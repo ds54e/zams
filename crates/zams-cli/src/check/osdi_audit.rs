@@ -218,8 +218,8 @@ impl Sample {
         self.bits.extend(values.iter().map(|v| v.to_bits()));
     }
 
-    fn solve(&mut self, c: &Circuit, [g, d, b, s]: [usize; 4]) -> zams_solve::Result<()> {
-        let x = c.dc(0., &Backend::Sparse)?;
+    fn solve(&mut self, mut c: Circuit, [g, d, b, s]: [usize; 4]) -> zams_solve::Result<()> {
+        let x = c.operating_point(None, None, &Backend::Sparse)?;
         self.record(&x);
         if self.non_finite > 0 {
             return Ok(());
@@ -337,7 +337,7 @@ fn measure(circuit: &Circuit, corners: &mut [Corner], workers: usize) -> Result<
     let run = |n| {
         circuit.map_source_sweep(SOURCES, &rows, n, |c, _| {
             let mut sample = Sample::default();
-            if let Err(e) = sample.solve(c, branches) {
+            if let Err(e) = sample.solve(c.clone(), branches) {
                 // Some public solver calls reject a vector before exposing
                 // its entries. Count that rejection as one observed failure.
                 if matches!(&e, zams_api::AmsError::ProtocolViolation(msg) if msg.contains("non-finite")) {

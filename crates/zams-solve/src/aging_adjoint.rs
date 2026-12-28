@@ -17,7 +17,7 @@ use crate::{
     error, linear, voltage, Circuit, CircuitBuilder, Config, DenseStep, DeviceEval, EvalPoint,
     LocalStamp, Method, Mos1, MosType, Node, Result, Simulator, Source, GAMMA, GROUND,
 };
-use std::sync::Arc;
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 pub use crate::adjoint::CrossingDirection;
 pub use crate::delta_eco::{Block, Device};
@@ -36,7 +36,7 @@ const KB_EV: f64 = 8.617333262145e-5;
 #[derive(Clone, Copy, Debug)]
 pub struct AgingLaw {
     pub lifetime_s: f64,
-    /// Uniform operating temperature for MOS1 and the BTI Arrhenius law.
+    /// Uniform operating temperature for devices and the BTI Arrhenius law.
     pub temperature_k: f64,
     pub a_bti: f64,
     pub ea_ev: f64,
@@ -90,6 +90,48 @@ pub enum Parameter {
     SourceLevel(usize, usize),
     TemperatureK,
     LifetimeS,
+}
+
+/// SPICE temperature coefficients of a nominal linear resistor or capacitor.
+/// The device index refers to the original `Block::devices` order.
+#[derive(Clone, Copy, Debug)]
+pub struct PassiveTemperature {
+    pub device: usize,
+    pub tnom_c: f64,
+    pub tc1: f64,
+    pub tc2: f64,
+}
+
+struct PassiveScale {
+    nominal: f64,
+    factor: f64,
+    slope: f64,
+}
+
+impl PassiveTemperature {
+    fn bind(self, block: &mut Block, temperature_k: f64) -> Result<PassiveScale> {
+        let value = match block.devices.get_mut(self.device) {
+            Some(Device::Resistor(_, _, v) | Device::Capacitor(_, _, v)) => v,
+            _ => {
+                return Err(error(
+                    "aging temperature coefficients require a linear R or C",
+                ))
+            }
+        };
+        let nominal = *value;
+        let dt = temperature_k - 273.15 - self.tnom_c;
+        let factor = 1. + dt * (self.tc1 + dt * self.tc2);
+        let slope = nominal * (self.tc1 + 2. * dt * self.tc2);
+        if self.tnom_c <= -273.15 || !factor.is_finite() || factor <= 0. || !slope.is_finite() {
+            return Err(error("invalid aging passive temperature law"));
+        }
+        *value = nominal * factor;
+        Ok(PassiveScale {
+            nominal,
+            factor,
+            slope,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -992,9 +1034,11 @@ impl Gradient {
 // times stay fixed. Scatter PWL sensitivities onto the two active ordinates.
 fn linear_gradients<const N: usize>(
     block: &Block,
+    scales: &BTreeMap<usize, PassiveScale>,
     sweeps: [(&Tape, &Weights); N],
     mut emit: impl FnMut(Parameter, f64, [f64; N]) -> Result<()>,
-) -> Result<()> {
+) -> Result<[f64; N]> {
+    let mut temperature = [0.; N];
     let branches = sweeps.map(|(tape, _)| tape.circuit.stiff_currents());
     for (device, item) in block.devices.iter().enumerate() {
         match item {
@@ -1025,7 +1069,18 @@ fn linear_gradients<const N: usize>(
                         };
                     }
                 }
-                emit(parameter, *v, values)?;
+                if let Some(scale) = scales.get(&device) {
+                    // Above, dG/dR = -1/R² for KCL, or dF/dR = -I for
+                    // stiff KVL. Chain each sweep through the same dR/dT
+                    // (or dC/dT) before converting to the nominal card axis.
+                    for (dt, partial) in temperature.iter_mut().zip(&mut values) {
+                        *dt += *partial * scale.slope;
+                        *partial *= scale.factor;
+                    }
+                    emit(parameter, scale.nominal, values)?;
+                } else {
+                    emit(parameter, *v, values)?;
+                }
             }
             Device::Voltage(p, n, src) | Device::Current(p, n, src) => {
                 let levels = match src {
@@ -1081,13 +1136,14 @@ fn linear_gradients<const N: usize>(
             _ => (),
         }
     }
-    Ok(())
+    Ok(temperature)
 }
 
 /// Evaluate the coupled objective and all primitive design gradients in one
 /// invocation. Voltage nodes are `Node(0)..Node(block.nodes)` and `GROUND`.
 /// Use unscaled MOS1 cards at their own TNOM, positive linear R/C and
 /// independent DC, continuous PWL or pulse sources. No input is mutated.
+/// For temperature-dependent R/C use [aging_adjoint_with_passives].
 /// Worker lanes own independent local contractions, with chronological sums.
 pub fn aging_adjoint(
     block: &Block,
@@ -1095,11 +1151,35 @@ pub fn aging_adjoint(
     analysis: Analysis,
     workers: usize,
 ) -> Result<AgingResult> {
+    aging_adjoint_with_passives(block, law, analysis, workers, &[])
+}
+
+/// As [aging_adjoint], with R/C values specified at each passive's TNOM.
+/// Unlisted passives are constant. R/C gradients refer to nominal values.
+pub fn aging_adjoint_with_passives(
+    block: &Block,
+    law: &AgingLaw,
+    analysis: Analysis,
+    workers: usize,
+    passives: &[PassiveTemperature],
+) -> Result<AgingResult> {
     let rates = law.rates()?;
     analysis.validate(block.nodes)?;
     if !(1..=256).contains(&workers) {
         return Err(error("aging requires 1 to 256 workers"));
     }
+    let mut bound = Cow::Borrowed(block);
+    let mut scales = BTreeMap::new();
+    for &passive in passives {
+        if scales.contains_key(&passive.device) {
+            return Err(error("duplicate aging passive temperature law"));
+        }
+        scales.insert(
+            passive.device,
+            passive.bind(bound.to_mut(), law.temperature_k)?,
+        );
+    }
+    let block = bound.as_ref();
     let models = transistors(block, law.temperature_k)?;
     let selected = if let Analysis::DcWithStress { device, .. } = analysis {
         if law.lifetime_s <= 0. {
@@ -1211,15 +1291,9 @@ pub fn aging_adjoint(
         temperature[1] += aged[i][TEMP] + explicit[i][TEMP];
         temperature[2] += feedback[i][TEMP];
     }
-    let mut temp = Gradient::new(Parameter::TemperatureK, law.temperature_k, temperature)?;
+    let temp_index = gradients.len();
     let sweeps = [(&fresh, &fresh_w), (&eol, &aged_w), (&fresh, &feedback_w)];
-    if let (Some(i), Some(shifts)) = (selected, &shifts) {
-        temp.set_stress(
-            shifts
-                .each_ref()
-                .map(|(g, _)| g.iter().map(|v| v[TEMP]).sum()),
-        )?;
-        gradients.push(temp);
+    let (linear_temp, stress_temp) = if let (Some(i), Some(shifts)) = (selected, &shifts) {
         let t = law.lifetime_s;
         let mut time = Gradient::new(Parameter::LifetimeS, t, [0., lifetime / t, 0.])?;
         time.set_stress([
@@ -1234,19 +1308,32 @@ pub fn aging_adjoint(
             (&fresh, &shifts[0].1),
             (&fresh, &shifts[1].1),
         ];
-        linear_gradients(block, all, |p, v, [a, b, c, dv, dk]| {
-            let mut g = Gradient::new(p, v, [a, b, c])?;
-            g.set_stress([dv, dk])?;
-            gradients.push(g);
-            Ok(())
-        })?;
+        let [a, b, c, dv, dk] =
+            linear_gradients(block, &scales, all, |p, v, [a, b, c, dv, dk]| {
+                let mut g = Gradient::new(p, v, [a, b, c])?;
+                g.set_stress([dv, dk])?;
+                gradients.push(g);
+                Ok(())
+            })?;
+        let [bt, hc] = shifts
+            .each_ref()
+            .map(|(g, _)| g.iter().map(|v| v[TEMP]).sum::<f64>());
+        ([a, b, c], Some([bt + dv, hc + dk]))
     } else {
-        gradients.push(temp);
-        linear_gradients(block, sweeps, |p, v, values| {
+        let dt = linear_gradients(block, &scales, sweeps, |p, v, values| {
             gradients.push(Gradient::new(p, v, values)?);
             Ok(())
         })?;
+        (dt, None)
+    };
+    for (total, linear) in temperature.iter_mut().zip(linear_temp) {
+        *total += linear;
     }
+    let mut temp = Gradient::new(Parameter::TemperatureK, law.temperature_k, temperature)?;
+    if let Some(stress) = stress_temp {
+        temp.set_stress(stress)?;
+    }
+    gradients.insert(temp_index, temp);
     let mut ranked: Vec<_> = degradation.iter().collect();
     ranked.sort_by(|a, b| b.impact.abs().total_cmp(&a.impact.abs()));
     let culprits = ranked.into_iter().map(|d| d.device).collect();
@@ -1422,6 +1509,182 @@ mod tests {
             .push(Device::Diode(Node(2), GROUND, 1e-15, 0.026));
         let e = aging_adjoint(&unsupported, &law, analysis, 1).unwrap_err();
         assert!(e.to_string().contains("unsupported device"));
+        Ok(())
+    }
+
+    #[test]
+    fn divider_and_pmos_temperature_match_central_differences() -> Result<()> {
+        let [vdd, out, gate] = [0, 1, 2].map(Node);
+        let divider = Block {
+            nodes: 2,
+            devices: vec![
+                Voltage(vdd, GROUND, Source::Dc(1.)),
+                Resistor(vdd, out, 1e3),
+                Resistor(out, GROUND, 1e3),
+                Device::Mos1(Box::new(Mos1 {
+                    vth: 0.4,
+                    kp: 1e-4,
+                    w: 1e-6,
+                    l: 1e-6,
+                    ..Mos1::level1(MosType::Nmos, [out, GROUND, GROUND, GROUND])
+                })),
+            ],
+        };
+        let amplifier = Block {
+            nodes: 3,
+            devices: vec![
+                Voltage(vdd, GROUND, Source::Dc(1.2)),
+                Resistor(out, GROUND, 1e3),
+                Voltage(gate, GROUND, Source::Dc(0.16)),
+                Device::Mos1(Box::new(Mos1 {
+                    vth: 0.37,
+                    kp: 2e-4,
+                    w: 3e-6,
+                    l: 0.5e-6,
+                    lambda: 0.04,
+                    ..Mos1::level1(MosType::Pmos, [out, gate, vdd, vdd])
+                })),
+            ],
+        };
+        let analysis = Analysis::DcWithStress {
+            output: out,
+            device: 3,
+        };
+        let (_, mut law, _) = inverter_chain();
+        law.a_hci = 1.;
+        // The two dividers both present 1160 ohms at 67 C but have
+        // different slopes. The PMOS load reverses the fresh slope's sign.
+        for (block, temp_c, tc1, tc2) in [
+            (&divider, 67., 0.004, 0.),
+            (&divider, 67., 0.0032, 2e-5),
+            (&amplifier, 85., 0.002, 4e-6),
+        ] {
+            law.temperature_k = temp_c + 273.15;
+            let tc = PassiveTemperature {
+                device: 1,
+                tnom_c: 27.,
+                tc1,
+                tc2,
+            };
+            let run = |n| aging_adjoint_with_passives(block, &law, analysis, n, &[tc]);
+            let one = run(1)?;
+            for n in [4, 8] {
+                assert_eq!(one.sha256(), run(n)?.sha256());
+            }
+            let gradient = |p| one.gradients.iter().find(|g| g.parameter == p).unwrap();
+            let temp = gradient(Parameter::TemperatureK);
+            let d = temp.derivative;
+            let stress = temp.stress.unwrap();
+            let r = gradient(Parameter::Resistance(1));
+            assert_eq!(r.nominal, 1e3);
+            // Rebuild the effective card independently at each perturbed T.
+            let forward = |delta: f64, nominal: f64| -> Result<_> {
+                let mut effective = block.clone();
+                let Resistor(_, _, ohms) = &mut effective.devices[1] else {
+                    unreachable!()
+                };
+                let dt = temp_c + delta - 27.;
+                *ohms = nominal * (1. + tc1 * dt + tc2 * dt * dt);
+                let shifted = AgingLaw {
+                    temperature_k: law.temperature_k + delta,
+                    ..law
+                };
+                let result = aging_adjoint(&effective, &shifted, analysis, 1)?;
+                let m = result.metrics;
+                let damage = &result.degradation[0];
+                Ok([
+                    m.fresh,
+                    m.eol,
+                    m.shift,
+                    damage.delta_vth,
+                    damage.delta_kp_over_kp,
+                ])
+            };
+            let h = 1e-3;
+            let (plus, minus) = (forward(h, 1e3)?, forward(-h, 1e3)?);
+            for (j, actual) in [
+                d.fresh,
+                d.eol,
+                d.shift,
+                stress.delta_vth,
+                stress.delta_kp_over_kp,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let fd = (plus[j] - minus[j]) / (2. * h);
+                assert!(
+                    (actual - fd).abs() < 1e-13 + 1e-7 * fd.abs(),
+                    "T={temp_c} metric {j}, adjoint={actual:e}, FD={fd:e}"
+                );
+            }
+            let fd = (forward(0., 1e3 + h)?[0] - forward(0., 1e3 - h)?[0]) / (2. * h);
+            assert!((r.derivative.fresh / fd - 1.).abs() < 1e-7);
+            if temp_c == 67. {
+                // Allow the small leakage slope of the off MOS.
+                let ideal = -1e6 * (tc1 + 80. * tc2) / 2160_f64.powi(2);
+                assert!((d.fresh - ideal).abs() < 2e-10);
+            } else {
+                assert!(d.fresh > 0. && d.eol < 0.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switching_temperature_includes_linear_charge_and_stress_feedback() -> Result<()> {
+        let (block, law, analysis) = inverter_chain();
+        let tc = PassiveTemperature {
+            device: 3,
+            tnom_c: 25.,
+            tc1: 0.002,
+            tc2: 1e-5,
+        };
+        let run = |passives: &[PassiveTemperature], n| {
+            aging_adjoint_with_passives(&block, &law, analysis, n, passives)
+        };
+        let result = run(&[tc], 1)?;
+        for n in [4, 8] {
+            assert_eq!(result.sha256(), run(&[tc], n)?.sha256());
+        }
+        let d = result
+            .gradients
+            .iter()
+            .find(|g| g.parameter == Parameter::TemperatureK)
+            .unwrap()
+            .derivative;
+        let forward = |h| {
+            let mut effective = block.clone();
+            let mut shifted = law;
+            shifted.temperature_k += h;
+            let dt = shifted.temperature_k - 273.15 - tc.tnom_c;
+            let Capacitor(_, _, c) = &mut effective.devices[3] else {
+                unreachable!()
+            };
+            *c *= 1. + tc.tc1 * dt + tc.tc2 * dt * dt;
+            oracle(&effective, &shifted, analysis)
+        };
+        let h = 1e-3;
+        let (plus, minus) = (forward(h)?, forward(-h)?);
+        for (i, actual) in [d.fresh, d.eol, d.shift].into_iter().enumerate() {
+            let fd = (plus[i] - minus[i]) / (2. * h);
+            assert!(
+                (actual / fd - 1.).abs() < 1e-6,
+                "adjoint={actual:e}, FD={fd:e}"
+            );
+        }
+        assert!(run(&[tc, tc], 1).is_err());
+        for bad in [
+            PassiveTemperature { device: 0, ..tc },
+            PassiveTemperature { device: 4, ..tc },
+            PassiveTemperature { tc1: -1., ..tc },
+            PassiveTemperature {
+                tc2: f64::NAN,
+                ..tc
+            },
+        ] {
+            assert!(run(&[bad], 1).is_err());
+        }
         Ok(())
     }
 

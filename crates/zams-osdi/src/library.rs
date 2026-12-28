@@ -409,6 +409,25 @@ pub(crate) enum JacobianSource {
     Values(Vec<OsdiJacobianValue>),
 }
 
+// OpenVAF can leave a switched V/I branch's residual units empty. Both
+// noise sources then target the same row, with no per-source discipline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlowResidual {
+    Voltage,
+    Current,
+    Ambiguous,
+}
+
+impl FlowResidual {
+    fn from_units(units: Option<&[u8]>) -> Self {
+        match units {
+            Some(b"V") => Self::Voltage,
+            Some(b"A") => Self::Current,
+            _ => Self::Ambiguous,
+        }
+    }
+}
+
 pub(crate) struct Model {
     pub layout: crate::arena::Layout,
     pub noise_sources: Vec<(String, OsdiNodePair)>,
@@ -426,7 +445,7 @@ pub(crate) struct Model {
     pub name: String,
     pub nodes: Vec<String>,
     pub node_class: Vec<SlotClass>,
-    pub voltage_residual: Vec<bool>,
+    pub flow_residual: Vec<FlowResidual>,
     pub terminals: usize,
     pub jac: Vec<OsdiJacobianEntry>,
     pub pairs: Vec<OsdiNodePair>,
@@ -1411,7 +1430,7 @@ impl Model {
             let mut implicit_states = Vec::new();
             let mut charge_offsets = Vec::new();
             let mut node_class = Vec::new();
-            let mut voltage_residual = Vec::new();
+            let mut flow_residual = Vec::new();
             let descriptor_nodes = array(d.nodes, d.num_nodes, "nodes")?;
             for (i, n) in descriptor_nodes.iter().enumerate() {
                 let node_name = name(n.name)?;
@@ -1479,7 +1498,7 @@ impl Model {
                     );
                 nodes.push(node_name);
                 node_class.push(class);
-                voltage_residual.push(residual_units == Some(b"V"));
+                flow_residual.push(FlowResidual::from_units(residual_units));
                 charge_offsets.push(n.react_residual_off);
                 electrical.push(
                     matches!(class, SlotClass::Terminal | SlotClass::Internal)
@@ -1763,7 +1782,7 @@ impl Model {
                 typed_noise: false,
                 nodes,
                 node_class,
-                voltage_residual,
+                flow_residual,
                 terminals: d.num_terminals as usize,
                 jac,
                 pairs,
@@ -1801,6 +1820,143 @@ impl Model {
             })
         }
     }
+}
+
+#[test]
+fn switched_flow_noise_cannot_assume_a_current_residual() {
+    assert_eq!(FlowResidual::from_units(Some(b"V")), FlowResidual::Voltage);
+    assert_eq!(FlowResidual::from_units(Some(b"A")), FlowResidual::Current);
+    for units in [Some(b"".as_slice()), None, Some(b"?")] {
+        assert_eq!(FlowResidual::from_units(units), FlowResidual::Ambiguous);
+    }
+}
+
+#[test]
+#[ignore = "requires openvaf-r and the matching zams executable on PATH"]
+fn switched_noise_matches_four_parallel_copies_or_reports_ambiguous_units() -> io::Result<()> {
+    use std::process::{Command, Output};
+
+    let dir = crate::mock::build_dir();
+    fs::write(
+        dir.join("swres.va"),
+        r#"`include "disciplines.vams"
+module swres(p,n);
+    inout p,n;
+    electrical p,n;
+    parameter integer form = 1;
+    parameter real strength = 1;
+    parameter real r = 1k;
+    analog begin
+        if (form == 1) begin
+            V(p,n) <+ r*I(p,n);
+            V(p,n) <+ white_noise(strength*4*1.380649e-23*$temperature*r, "a");
+        end else begin
+            I(p,n) <+ V(p,n)/r;
+            I(p,n) <+ white_noise(strength*4*1.380649e-23*$temperature/r, "b");
+        end
+    end
+endmodule
+module vres(p,n);
+    inout p,n;
+    electrical p,n;
+    parameter real r = 1k;
+    analog begin
+        V(p,n) <+ r*I(p,n);
+        V(p,n) <+ white_noise(4*1.380649e-23*$temperature*r, "a");
+    end
+endmodule
+module ires(p,n);
+    inout p,n;
+    electrical p,n;
+    parameter real r = 1k;
+    analog begin
+        I(p,n) <+ V(p,n)/r;
+        I(p,n) <+ white_noise(4*1.380649e-23*$temperature/r, "b");
+    end
+endmodule
+"#,
+    )?;
+    let build = Command::new("openvaf-r")
+        .current_dir(&dir)
+        .args(["swres.va", "-o", "swres.osdi"])
+        .output()?;
+    assert!(build.status.success(), "{build:?}");
+    let run = |cmd: &str, model: &str, devices: &str| -> io::Result<Output> {
+        fs::write(
+            dir.join("swres.sp"),
+            format!(
+                "* resistor\nI1 0 o dc 1u ac 1\n.model rm {model}\n{devices}\n.save v(o)\n.op\n.noise v(o) I1 lin 8 1k 8k\n.end\n"
+            ),
+        )?;
+        let solve = |n| {
+            Command::new("zams")
+                .current_dir(&dir)
+                .args([
+                    cmd,
+                    "--netlist",
+                    "swres.sp",
+                    "--osdi",
+                    "swres.osdi",
+                    "--threads",
+                    n,
+                ])
+                .output()
+        };
+        let output = solve("1")?;
+        for n in ["4", "8"] {
+            assert_eq!(output, solve(n)?, "{model}, {devices}, {cmd}, {n} threads");
+        }
+        Ok(output)
+    };
+    let column = |output: Output, index: usize| {
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(index).unwrap().parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let single = "N1 o 0 rm m=1";
+    let scaled = "N1 o 0 rm m=4";
+    let parallel = "N1 o 0 rm\nN2 o 0 rm\nN3 o 0 rm\nN4 o 0 rm";
+    let expected = 4. * 1.380649e-23 * 300.15 * 1e3;
+    let noise = |model, devices, copies: f64| -> io::Result<_> {
+        let psd = column(run("noise", model, devices)?, 1);
+        assert_eq!(psd.len(), 8);
+        for &p in &psd {
+            assert!((p / (expected / copies) - 1.).abs() < 1e-12, "{model}: {p}");
+        }
+        Ok(psd)
+    };
+    for model in ["swres form=0", "swres form=1"] {
+        for (devices, copies) in [(single, 1.), (scaled, 4.)] {
+            let volts = column(run("op", model, devices)?, 0);
+            assert_eq!(volts.len(), 1);
+            assert!((volts[0] / (1e-3 / copies) - 1.).abs() < 1e-12);
+        }
+        noise(model, single, 1.)?;
+        noise(model, parallel, 4.)?;
+        let silent = run("noise", &format!("{model} strength=0"), scaled)?;
+        assert_eq!(column(silent, 1), [0.; 8]);
+        let rejected = run("noise", model, scaled)?;
+        assert_eq!(rejected.status.code(), Some(4));
+        assert!(rejected.stdout.is_empty());
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            message.contains("UnsupportedFeature")
+                && message.contains("ambiguous voltage/current residual units for $mfactor"),
+            "{message}"
+        );
+    }
+    for model in ["vres", "ires"] {
+        let reference = noise(model, parallel, 4.)?;
+        let actual = noise(model, scaled, 4.)?;
+        for (a, b) in actual.iter().zip(reference) {
+            assert!((a / b - 1.).abs() < 1e-12);
+        }
+    }
+    fs::remove_dir_all(dir)
 }
 
 #[test]

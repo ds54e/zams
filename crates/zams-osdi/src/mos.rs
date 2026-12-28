@@ -53,10 +53,10 @@ pub fn take_bsim_temperature_inputs(params: &mut Vec<(String, f64)>) -> (Option<
     (temp, delta)
 }
 
-/// Loaded BSIM descriptors apply DTEMP to the selected setup temperature.
+/// Match native BSIM4. An explicit TEMP overrides ambient plus DTEMP.
 pub fn take_bsim_temperature(params: &mut Vec<(String, f64)>, ambient_c: f64) -> f64 {
     let (temp, delta) = take_bsim_temperature_inputs(params);
-    temp.unwrap_or(ambient_c) + delta
+    temp.unwrap_or(ambient_c + delta)
 }
 
 fn bsim3_alias(key: &str) -> &str {
@@ -254,6 +254,27 @@ impl OsdiLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bsim4_explicit_temperature_overrides_dtemp() {
+        let setup = |inputs: &[(&str, f64)]| {
+            let mut params = vec![("w".to_string(), 2e-6)];
+            params.extend(inputs.iter().map(|&(key, value)| (key.to_string(), value)));
+            let temp = take_bsim_temperature(&mut params, 27.);
+            assert_eq!(params, [("w".to_string(), 2e-6)]);
+            temp.to_bits()
+        };
+        assert_eq!(setup(&[]), 27_f64.to_bits());
+        let reference = setup(&[("temp", 77.)]);
+        assert_eq!(reference, 77_f64.to_bits());
+        assert_eq!(setup(&[("dtemp", 50.)]), reference);
+        assert_eq!(setup(&[("temp", 77.), ("dtemp", 50.)]), reference);
+        assert_eq!(setup(&[("DTEMP", 50.), ("TEMP", 77.)]), reference);
+        assert_eq!(
+            setup(&[("temp", 17.), ("dtemp", 5.), ("TEMP", 77.)]),
+            reference
+        );
+    }
 
     #[test]
     fn multiplier_fallback_requires_mfactor_and_respects_explicit_m() {

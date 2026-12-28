@@ -11,7 +11,7 @@ pub use certification::QualificationCache;
 mod qualification;
 
 use crate::abi::*;
-use crate::library::{Accept, JacobianSource, Model, Parameter, invalid};
+use crate::library::{Accept, FlowResidual, JacobianSource, Model, Parameter, invalid};
 use crate::{OsdiError, OsdiInitErrorReport, OsdiLibrary, PurityReport, Result, ScatterMap};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
@@ -2020,7 +2020,7 @@ impl OsdiArena {
                 let entry = &m.jac[k];
                 let row = entry.nodes.node_1 as usize;
                 m.node_class[row] == crate::SlotClass::Flow
-                    && m.voltage_residual[row]
+                    && m.flow_residual[row] == FlowResidual::Voltage
                     && entry.flags & (JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_RESIST_CONST)
                         == JACOBIAN_ENTRY_RESIST
             })
@@ -3052,15 +3052,26 @@ impl OsdiArena {
                     // already returns S/m for a voltage residual. Only a
                     // current residual needs m*S converted to S/m.
                     (Some(Flow), None | Some(Flow)) | (None, Some(Flow)) => {
-                        let voltage = |n: u32| desc.voltage_residual.get(n as usize);
-                        let a = voltage(pair.node_1);
-                        let b = voltage(pair.node_2);
-                        if a.zip(b).is_some_and(|(x, y)| x != y) {
+                        let residual = |n: u32| desc.flow_residual.get(n as usize).copied();
+                        let a = residual(pair.node_1);
+                        let b = residual(pair.node_2);
+                        if let Some(row) = [pair.node_1, pair.node_2]
+                            .into_iter()
+                            .find(|&n| residual(n) == Some(FlowResidual::Ambiguous))
+                        {
+                            // Setup probes only validate the native density. A real
+                            // noise request cannot guess between S/m and m*S.
+                            if !self.probing {
+                                return Err(OsdiError::UnsupportedFeature(format!(
+                                    "{} noise on {} has ambiguous voltage/current residual units for $mfactor",
+                                    desc.name, desc.nodes[row as usize]
+                                )));
+                            }
+                        } else if a.zip(b).is_some_and(|(x, y)| x != y) {
                             return Err(OsdiError::UnsupportedFeature(format!(
                                 "noise source {source} mixes voltage and current residuals with $mfactor"
                             )));
-                        }
-                        if a.or(b) != Some(&true) {
+                        } else if a.or(b) == Some(FlowResidual::Current) {
                             *p = *p / copies / copies;
                         }
                     }
@@ -5115,11 +5126,47 @@ mod setup_tests {
     use std::sync::OnceLock;
 
     fn setup_fixture(flags: &[&str]) -> Result<Arc<OsdiLibrary>> {
+        compile_fixture("mock_setup.c", flags)
+    }
+
+    fn compile_fixture(source: &str, flags: &[&str]) -> Result<Arc<OsdiLibrary>> {
         let dir = mock::build_dir();
-        mock::compile(&dir, "mock_setup.c", "setup", flags, true);
-        // SAFETY: the resistor fixture only injects malformed metadata,
+        mock::compile(&dir, source, "setup", flags, true);
+        // SAFETY: these fixtures only inject malformed metadata,
         // without accessing invalid pointers or reading invalid bools.
         unsafe { OsdiLibrary::load(dir.join("setup.osdi")) }
+    }
+
+    #[test]
+    fn ambiguous_flow_noise_uses_effective_multiplicity_after_setup() -> Result<()> {
+        let lib = compile_fixture("mock_compat.c", &["-DTHERMAL_NOII"])?;
+        let mut lib = Arc::into_inner(lib).unwrap();
+        // Give the thermal flow source the metadata of a switched branch.
+        lib.models[0].flow_residual[2] = FlowResidual::Ambiguous;
+        let lib = Arc::new(lib);
+        let card = || -> Result<_> {
+            let mut b = lib.instance("PSP103_mock")?;
+            b.set_real_param(ParamScope::Model, "m", 4.)?;
+            Ok(b)
+        };
+        let bias = [0.5, 0., 0.];
+        let mut scaled = card()?.setup(300., &[0, 1], 2)?;
+        scaled.eval(&bias, 0., ANALYSIS_DC)?;
+        assert!(matches!(
+            scaled.noise_tape(&bias, &[1.]),
+            Err(OsdiError::UnsupportedFeature(message))
+                if message.contains("flow(NOII)") && message.contains("$mfactor")
+        ));
+        assert!(matches!(
+            scaled.white_noise(&bias, 0.),
+            Err(OsdiError::UnsupportedFeature(_))
+        ));
+        let mut single = card()?;
+        single.set_real_param(ParamScope::Instance, "m", 1.)?;
+        let mut single = single.setup(300., &[0, 1], 2)?;
+        let power = 4. * 1.380649e-23 * 300.;
+        assert_eq!(single.spectral_noise(&bias, 1.)?[0], (2, GROUND, power));
+        Ok(())
     }
 
     fn resistor() -> InstanceBuilder {
