@@ -10,6 +10,9 @@ fn reactive_fixture(law: &str) -> Result<CircuitBuilder> {
         &source,
         r#"
 #define CUSTOM_DESCRIPTORS
+#ifdef FAIL_STEP
+#define VERSION_04
+#endif
 #ifdef HV
 #define CONTRACT_FD
 #elif !defined(JUNCTION)
@@ -61,7 +64,12 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     if (s->flags & (ANALYSIS_IC | ANALYSIS_DC)) {
         i->f[3] = v[3]-0.3; i->g[3*N+3] = 1.; i->q[3] = 0.3;
     } else {
-#ifndef IDLE
+#ifdef SWITCHED
+        // idt(V(p) > 3 ? 1 : 0, 0.3) has no gate derivative.
+        i->f[3] = v[0] > 3. ? -1. : 0.;
+#elif defined(FAIL_STEP)
+        if ((s->flags & ENABLE_LIM) && v[0] > 3.) return EVAL_RET_FLAG_FATAL;
+#elif defined(INTEGRAL)
         double en = m->scale == 2 || (m->scale == 4 && v[0] > 1.) ? 1e-6 : 0.;
         if (m->scale == 5 && v[0] > 1.) en = 4.;
         i->f[3] = en*(v[2]-(m->scale == 5 ? 0.7 : 0.3)); i->g[3*N+2] = en;
@@ -72,6 +80,14 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
 #endif
     return 0;
 }
+#ifdef SWITCHED
+// Only the diagonal is present in the last row of the sparse descriptor.
+static void load_switched_g(void *inst, void *model) {
+    Instance *i = inst;
+    for (int k=0; k<3*N; ++k) *i->jr[k] += i->g[k];
+    *i->jr[3*N] += i->g[3*N+3];
+}
+#endif
 MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR=0, OSDI_VERSION_MINOR=OSDI_VERSION_MINOR_CURR;
 MOCK_EXPORT uint32_t OSDI_DESCRIPTOR_SIZE=sizeof(OsdiDescriptor), OSDI_NUM_DESCRIPTORS=1;
 MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[1];
@@ -98,7 +114,7 @@ MOCK_INIT(descriptor_init) {
 #else
     nodes[3].name = "implicit_equation_0";
     nodes[3].units = nodes[3].residual_units = "";
-#ifdef IDLE
+#if defined(IDLE) || defined(SWITCHED) || defined(FAIL_STEP)
     // The dense mock still allocates slots for permanently zero gains.
     for (int k=0; k<NN-1; ++k) jac[k].flags |= JACOBIAN_ENTRY_RESIST_CONST;
 #endif
@@ -109,6 +125,14 @@ MOCK_INIT(descriptor_init) {
         jac[k].react_ptr_off = OFF(jq)+sizeof(double*)*k;
         jac[k].flags |= JACOBIAN_ENTRY_REACT;
     }
+#ifdef SWITCHED
+    static OsdiJacobianEntry sparse[3*N+1];
+    memcpy(sparse, jac, 3*N*sizeof(*jac));
+    sparse[3*N] = jac[3*N+3];
+    d.jacobian_entries = sparse;
+    d.num_jacobian_entries = 3*N+1;
+    d.load_jacobian_resist = load_switched_g;
+#endif
 #endif
     OSDI_DESCRIPTORS[0] = d;
 }
@@ -368,12 +392,64 @@ fn idle_integral_preserves_ic_in_hb_and_shooting() -> Result<()> {
             ..Default::default()
         };
         let sim = Simulator::new(c.worker_clone()?, cfg, vec![], true)?;
-        let hb = sim.harmonic_balance(1e6, 5)?;
         let expected = 0.05 / (1. + (std::f64::consts::TAU * 0.005).powi(2)).sqrt();
+        let mut bits = Vec::new();
+        for order in [3, 5, 7] {
+            let hb = sim.harmonic_balance(1e6, order)?;
+            assert_eq!(hb.harmonics.len(), order + 1);
+            assert!((hb.harmonics[0][state].re - 0.3).abs() < 1e-12);
+            for (k, harmonic) in hb.harmonics.iter().enumerate().skip(1) {
+                assert_eq!(
+                    harmonic[state],
+                    crate::Complex64::default(),
+                    "K={order}, k={k}"
+                );
+            }
+            assert!((hb.harmonics[0][o.0].re - 0.25).abs() < 1e-12);
+            assert!((2. * hb.harmonics[1][o.0].abs() - expected).abs() < 1e-12);
+            bits.extend(harmonic_bits(&hb));
+        }
+        Ok((bits, shooting_bits(&sim, 1e-6, state, 0.3)?))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn switched_integral_rejects_standalone_linearization_when_active() -> Result<()> {
+    let (c, gate, state) = gated_integral("-DSWITCHED", 3., 1., 1)?;
+    let run = |workers| -> Result<_> {
+        c.set_osdi_workers(workers);
+        let mut x = c.dc(0., &Backend::Auto)?;
+        let (g, q) = c.transient_jacobians(0., &x)?;
+        assert_eq!((g.get(state, state), q.get(state, state)), (1., 0.));
+        x[gate.0] = 4.;
+        let err = c.transient_jacobians(0., &x).unwrap_err().to_string();
+        assert!(err.contains("unexpected active integral"), "{err}");
+        Ok(err)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn failed_osdi04_step_restores_idle_integral_linearization() -> Result<()> {
+    let (c, _, state) = gated_integral("-DFAIL_STEP", 3., 1., 1)?;
+    assert_eq!(
+        c.osdi_model_info(0).unwrap().version,
+        zams_osdi::AbiVersion::V0_4
+    );
+    let run = |workers| -> Result<_> {
+        let mut sim = backward_euler(&c, workers, 1. / 32.)?;
+        let err = sim.step(1.).unwrap_err();
+        assert!(is_fatal_osdi_error(&err), "{err}");
+        assert_eq!(sim.time, 0.);
+        // Check the failed step's own pool before HB builds its phase workers.
+        let (g, q) = sim.circuit.transient_jacobians(sim.time, &sim.x)?;
+        assert_eq!((g.get(state, state), q.get(state, state)), (1., 0.));
+        let hb = sim.harmonic_balance(1., 3)?;
         assert!((hb.harmonics[0][state].re - 0.3).abs() < 1e-12);
-        assert!((hb.harmonics[0][o.0].re - 0.25).abs() < 1e-12);
-        assert!((2. * hb.harmonics[1][o.0].abs() - expected).abs() < 1e-12);
-        Ok((harmonic_bits(&hb), shooting_bits(&sim, 1e-6, state, 0.3)?))
+        Ok(harmonic_bits(&hb))
     };
     assert_eq!(run(1)?, run(4)?);
     Ok(())
@@ -404,13 +480,18 @@ fn weak_or_observable_integrals_keep_their_dynamic_row() -> Result<()> {
     Ok(())
 }
 
-fn gated_integral(offset: f64, scale: f64) -> Result<(Circuit, Node, usize)> {
-    let mut b = reactive_fixture("-DINTEGRAL")?;
+fn gated_integral(
+    law: &str,
+    offset: f64,
+    scale: f64,
+    expected_fixed: usize,
+) -> Result<(Circuit, Node, usize)> {
+    let mut b = reactive_fixture(law)?;
     let gate = b.node("gate");
     let wave = crate::AnalyticWaveform::parse("sin", &[offset, 0.75, 1.], 1. / 32., 1.)?;
     b.voltage(gate, GROUND, Source::Analytic(wave));
     add_reactive(&mut b, gate, scale)?;
-    assert_eq!(b.arenas[0].num_fixed_integrals(), 0);
+    assert_eq!(b.arenas[0].num_fixed_integrals(), expected_fixed);
     let c = b.build()?;
     let state = c.core.layouts[0].rows()[2];
     Ok((c, gate, state))
@@ -418,7 +499,7 @@ fn gated_integral(offset: f64, scale: f64) -> Result<(Circuit, Node, usize)> {
 
 #[test]
 fn gated_integral_resumes_after_cutoff_in_transient() -> Result<()> {
-    let (c, gate, state) = gated_integral(1.25, 5.)?;
+    let (c, gate, state) = gated_integral("-DINTEGRAL", 1.25, 5., 0)?;
     let run = |osdi_workers| -> Result<_> {
         let mut sim = backward_euler(&c, osdi_workers, 1. / 32.)?;
         let mut expected = 0.3;
@@ -460,7 +541,7 @@ fn gated_integral_keeps_its_state_through_idle_hb_phases() -> Result<()> {
         (1.25, 5., 0.7, HbKrylov::Standard),
         (0.8, 4., 0.3, cold),
     ] {
-        let (c, gate, state) = gated_integral(offset, scale)?;
+        let (c, gate, state) = gated_integral("-DINTEGRAL", offset, scale, 0)?;
         let run = |workers| -> Result<_> {
             c.set_osdi_workers(workers);
             let (hb, _) = c.harmonic_balance_krylov(1., 5, method)?;
