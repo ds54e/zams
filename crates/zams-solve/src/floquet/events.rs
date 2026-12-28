@@ -76,9 +76,7 @@ impl PeriodicOrbit {
                     s.circuit.add_shooting_breaks(cuts);
                     s.stats.failures = Default::default();
                     plates = forced::prepare_replay(s, cfg.period)?;
-                    if let Some(step) = forced::rounded_period_step(s, cfg.period) {
-                        forced::set_period_step(s, step);
-                    }
+                    s.align_forced_period(s.time + cfg.period, false);
                 }
                 let mut result = shoot_grid(s, cfg, &section, &mut iterations, strobe, cuts);
                 if let Ok((orbit, ..)) = &mut result {

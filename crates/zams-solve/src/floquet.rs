@@ -654,35 +654,31 @@ mod tests {
             atol: 1e-9,
             rtol: 1e-7,
         };
-        let simulator = |h, osdi_workers| {
-            Simulator::new(
-                c.clone(),
-                Config {
-                    method: Method::TrBdf2,
-                    initial_step: h,
-                    max_step: h,
-                    adaptive: false,
-                    osdi_workers,
-                    ..Default::default()
-                },
-                vec![],
-                true,
-            )
-        };
-        let run = |h, osdi_workers| -> Result<_> {
-            let sim = simulator(h, osdi_workers)?;
+        let coarse = 33.3333e-12;
+        let run = |h, max_step, osdi_workers| -> Result<_> {
+            let config = Config {
+                max_step,
+                ..fixed_grid(h, osdi_workers)
+            };
+            let sim = Simulator::new(c.clone(), config, vec![], true)?;
             let orbit = ForcedOrbit::shoot(&sim, cfg)?;
             orbit.require_stable()?;
             assert!(orbit.closure_error() <= 1.);
-            // RK4 shooting of diode voltage and inductor current at 16,000
-            // steps per period, including the two variational equations.
-            let radius = orbit.leading_floquet()?[0].abs();
-            assert!((radius - 0.87977049).abs() < 1e-4, "{radius}");
+            let mut bits = vec![orbit.closure_error().to_bits()];
+            // Also check the uniform mesh's tangent against RK4 shooting
+            // at 16,000 steps per period with both variational equations.
+            if h != coarse {
+                let radius = orbit.leading_floquet()?[0].abs();
+                assert!((radius - 0.87977049).abs() < 1e-4, "{radius}");
+                bits.push(radius.to_bits());
+            }
             let mut last = 0.;
-            let mut bits = vec![radius.to_bits(), orbit.closure_error().to_bits()];
             for (t, x) in ForcedOrbit::samples(&orbit) {
                 if t == 0. {
                     assert!((x[out] + 0.185245279).abs() < 1e-6, "{}", x[out]);
+                } else if h == coarse && t == cfg.period {
+                    // Allow one rounding error per addition before the clipped step.
+                    assert!((last - 1000. * h).abs() <= 1000. * f64::EPSILON * cfg.period);
                 } else {
                     assert!(t - last <= h && t - last > 0.99 * h);
                 }
@@ -693,16 +689,31 @@ mod tests {
             assert_eq!(last, cfg.period);
             Ok(bits)
         };
-        let reference = run(cfg.period / 1000., 1)?;
-        for h in [33.3333333333e-12, 33.33333333e-12] {
-            assert_eq!(run(h, 1)?, reference);
-            assert_eq!(run(h, 4)?, reference);
+        let exact = cfg.period / 1000.;
+        let reference = run(exact, exact, 1)?;
+        assert_eq!(run(exact, exact, 4)?, reference);
+        for h in [
+            exact.next_down(),
+            33.33333333333e-12,
+            33.3333333333e-12,
+            33.33333333e-12,
+        ] {
+            assert_eq!(run(h, h, 1)?, reference);
+            assert_eq!(run(h, h, 4)?, reference);
         }
+        // A fixed replay can inherit a proposal smaller than the hard cap.
+        let h = 33.3333333333 * 1e-12;
+        assert_eq!(run(h, 2. * h, 1)?, reference);
+        assert_eq!(run(h, 2. * h, 4)?, reference);
         // An ordinary clipped last interval keeps the requested grid.
-        let sim = simulator(33.3333e-12, 1)?;
-        assert!(forced::rounded_period_step(&sim, cfg.period).is_none());
+        assert_eq!(run(coarse, coarse, 1)?, run(coarse, coarse, 4)?);
         let event_pac = |threads| -> Result<_> {
-            let sim = simulator(33.3333333333e-12, threads)?;
+            let sim = Simulator::new(
+                c.clone(),
+                fixed_grid(33.3333333333e-12, threads),
+                vec![],
+                true,
+            )?;
             let orbit = PeriodicOrbit::shoot_events(&sim, cfg, None)?;
             let mut rhs = vec![Complex64::default(); sim.x.len()];
             rhs[c.branch("v1").unwrap().0].re = 1.;

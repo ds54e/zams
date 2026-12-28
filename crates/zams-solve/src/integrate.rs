@@ -6825,6 +6825,12 @@ impl Simulator {
 
     pub(crate) fn set_replay_step(&mut self, h: f64) {
         self.config.max_step = h;
+        self.set_replay_proposal(h);
+    }
+
+    // Change the fixed step without tightening the hard cap. This leaves
+    // room for a uniform period step to round up at an endpoint.
+    pub(crate) fn set_replay_proposal(&mut self, h: f64) {
         self.config.initial_step = h;
         // A replay inherits the snapshot's proposal, even on a fixed mesh.
         self.controller.next_h = h;
@@ -6851,17 +6857,28 @@ impl Simulator {
         self.set_replay_step(self.config.max_step * factor);
     }
 
-    pub(crate) fn prepare_forced_shooting(&mut self, end: f64) {
-        self.config.adaptive = false;
-        let h = self.controller.next_h;
+    pub(crate) fn align_forced_period(&mut self, end: f64, uniform: bool) {
+        // A fixed replay can inherit a proposal smaller than max_step.
+        let h = self.controller.next_h.min(self.config.max_step);
         let span = end - self.time;
         let intervals = (span / h).round();
-        // If a whole number of steps nominally spans the period but h is
-        // unrepresentable near its end, rounding down needs one more step.
-        // Spread it over the period to preserve uniform source quadrature.
-        if h == self.config.max_step && intervals * h == span && end - (end - h) != h {
-            self.controller.next_h = span / (intervals + 1.);
+        let tail = span - intervals * h;
+        let step = span / (intervals + 1.);
+        // A tiny final interval amplifies charge and flux roundoff by 1/dt
+        // in every tangent product. Spread the extra step over the period
+        // on both smooth and event grids, keeping ordinary clipped tails.
+        if intervals >= 1. && tail > 0. && tail < 1e-4 * h && step >= self.config.min_step {
+            self.set_replay_proposal(step);
+        } else if uniform && tail == 0. && h == self.config.max_step && end - (end - h) != h {
+            // Even an exact divisor needs an extra step if h cannot be
+            // represented near the end. Keep smooth source quadrature uniform.
+            self.controller.next_h = step;
         }
+    }
+
+    pub(crate) fn prepare_forced_shooting(&mut self, end: f64) {
+        self.config.adaptive = false;
+        self.align_forced_period(end, true);
     }
 
     pub(crate) fn fixed_mesh_step(&mut self, end: f64) -> Result<DenseStep> {

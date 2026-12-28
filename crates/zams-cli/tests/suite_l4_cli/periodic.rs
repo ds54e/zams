@@ -37,20 +37,24 @@ fn rows(run: std::process::Output) -> (String, Vec<Vec<f64>>) {
 }
 
 fn prescribed(source: &str, law: &str, probe: &str, args: &[&str]) -> std::process::Output {
-    let dir = crate::test_dir::create("pss-rate");
     let deck = format!(
         "prescribed rate\nV1 a 0 {source} AC 1\nR1 a o 1k\nR2 o 0 1k\n{law}\n.tran 5n 60u 0 5n\n.end\n"
     );
-    std::fs::write(dir.join("rate.sp"), deck).unwrap();
+    repeatable_pss(&deck, "10u", probe, args)
+}
+
+fn repeatable_pss(deck: &str, period: &str, probe: &str, args: &[&str]) -> std::process::Output {
+    let dir = crate::test_dir::create("pss");
+    std::fs::write(dir.join("test.sp"), deck).unwrap();
     let run = |threads| {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
             .args([
                 "pss",
                 "--netlist",
-                "rate.sp",
+                "test.sp",
                 "--period",
-                "10u",
+                period,
                 "--probe",
                 probe,
             ])
@@ -196,6 +200,55 @@ fn pac_rejects_a_pulse_longer_than_the_shooting_period() {
     );
     assert_eq!(wrong.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("does not repeat"));
+}
+
+#[test]
+fn forced_pss_rounded_tran_steps_preserve_the_diode_orbit() {
+    let run = |step: &str| {
+        let deck = format!(
+            "R-L-diode resonator
+V1 in 0 SIN(0 4 30meg)
+R1 in a 60
+L1 a out 10u
+D1 out 0 d
+.model d d(is=1e-14 cjo=10p vj=0.7)
+.tran {step} 1u
+.end\n"
+        );
+        let (_, data) = rows(repeatable_pss(
+            &deck,
+            "3.3333333333333334e-08",
+            "v(out)",
+            &[],
+        ));
+        assert_eq!(data[0][0], 0.);
+        assert!(data.windows(2).all(|w| w[0][0] < w[1][0]));
+        let end = data.last().unwrap();
+        assert!((end[0] - 1. / 30e6).abs() <= f64::EPSILON / 30e6);
+        assert!(
+            (data[0][1] + 0.1852444).abs() < 1e-7,
+            "{step} {:?}",
+            data[0]
+        );
+        assert!((end[1] - data[0][1]).abs() < 1e-7, "{step} {end:?}");
+        data
+    };
+    let reference = run("3.3333333333333335e-11");
+    for step in ["33.3333333333p", "33.33333333333p"] {
+        assert_eq!(run(step), reference, "{step}");
+    }
+    // The coarser rounding keeps a clipped last step. Compare at equal
+    // times, allowing 50 uV for linear interpolation near the diode knee.
+    let clipped = run("33.3333p");
+    assert_eq!(clipped[1][0], 33.3333e-12);
+    assert_eq!(clipped.len(), reference.len());
+    for (row, window) in clipped.iter().zip(reference.windows(2)) {
+        let (a, b) = (&window[0], &window[1]);
+        let fraction = (row[0] - a[0]) / (b[0] - a[0]);
+        assert!((0.0..=1.0).contains(&fraction));
+        let expected = a[1] + fraction * (b[1] - a[1]);
+        assert!((row[1] - expected).abs() < 5e-5, "{row:?} vs {expected}");
+    }
 }
 
 #[test]

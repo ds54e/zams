@@ -1,30 +1,7 @@
-//! Select the forced shooting mesh before taking the Newton replay snapshot.
+//! Prepare the forced shooting replay and project the closed orbit.
 use super::{shooting, NoiseReadout, NoiseSource, PacPoint, PstbReport, Shooting};
 use crate::{Complex64, Node, Result, Simulator};
 use std::collections::BTreeMap;
-
-// A rounded-down step can leave a final C/dt stamp over 10,000 times
-// larger than its neighbours. Spread the extra interval over the period
-// as for an unrepresentable exact divisor. Keep ordinary clipped meshes.
-pub(super) fn rounded_period_step(sim: &Simulator, period: f64) -> Option<f64> {
-    let h = sim.config.max_step;
-    // Keep an inherited adaptive proposal or a smaller initial step.
-    if sim.config.initial_step < h || (sim.config.adaptive && sim.time > 0.) {
-        return None;
-    }
-    let span = (sim.time + period) - sim.time;
-    let n = (span / h).round();
-    let tail = span - n * h;
-    let step = span / (n + 1.);
-    (n >= 1. && tail > 0. && tail < 1e-4 * h && step >= sim.config.min_step).then_some(step)
-}
-
-pub(super) fn set_period_step(sim: &mut Simulator, step: f64) {
-    // Leave room under the original hard cap for endpoint rounding.
-    let cap = sim.config.max_step;
-    sim.set_replay_step(step);
-    sim.config.max_step = cap;
-}
 
 pub(super) fn prepare_replay(sim: &mut Simulator, period: f64) -> Result<Vec<Node>> {
     if sim.circuit.has_winding_chords() {
@@ -250,7 +227,6 @@ impl ForcedOrbit {
             };
             Ok(Self(orbit, currents, replay))
         };
-        let step = rounded_period_step(sim, cfg.period);
         // With explicit ddt constraints the last LU amplifies roundoff
         // in integrated charge drift by 1/h. At a clock edge the seed
         // can already be periodic. Try it on nearby finer meshes before
@@ -259,17 +235,13 @@ impl ForcedOrbit {
             && sim.circuit.only_rate_storage()
             && sim.config.initial_step == sim.config.max_step;
         if sim.circuit.channels.is_empty()
-            && (step.is_some()
-                || sim.circuit.has_prescribed_rates()
+            && (sim.circuit.has_prescribed_rates()
                 || sim.circuit.has_winding_chords()
                 || rates_only)
         {
             let mark = sim.snapshot()?;
             return sim.with_isolated_replay(&mark, &mut None, |s| {
                 let plates = prepare_replay(s, cfg.period)?;
-                if let Some(step) = step {
-                    set_period_step(s, step);
-                }
                 if rates_only {
                     let probe = Shooting {
                         max_newton: 0,
@@ -287,9 +259,9 @@ impl ForcedOrbit {
                         if h < s.config.min_step || !h.is_finite() {
                             break;
                         }
-                        set_period_step(s, h);
+                        s.set_replay_proposal(h);
                     }
-                    set_period_step(s, original);
+                    s.set_replay_proposal(original);
                 }
                 finish(s, shoot(s)?, &plates)
             });
