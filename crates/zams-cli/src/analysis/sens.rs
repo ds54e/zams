@@ -5,11 +5,11 @@ use super::{circuit, hb, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
 use crate::devices::Extra;
 use std::collections::BTreeMap;
 use zams_solve::{
-    adjoint::{AdjointTape, TransientParameter},
+    adjoint::{AdjointTape, TransientObjective, TransientParameter},
     checkpoint_sens::{
         checkpointed_transient_sensitivity_with_mos1, CheckpointSchedule, Mos1Instance,
     },
-    Circuit, Node, ReducedPreset, SensOutput, GROUND,
+    CheckpointSensitivity, Circuit, Node, ReducedPreset, SensOutput, Simulator, GROUND,
 };
 
 // A .tran card alone must not change the default DC/AC selection.
@@ -290,6 +290,38 @@ struct TransientAxes {
     mos1: BTreeMap<String, Mos1Instance>,
 }
 
+impl TransientAxes {
+    fn terminal(
+        &self,
+        sim: &mut Simulator,
+        stop: f64,
+        output: Node,
+        schedule: Option<CheckpointSchedule>,
+        screening: bool,
+    ) -> zams_solve::Result<CheckpointSensitivity> {
+        // Adaptive grids already use a single reverse sweep. Fixed-grid
+        // screening and folded MOS1 cards need the explicit schedule API.
+        if schedule.is_none() && self.mos1.is_empty() && (!screening || sim.config.adaptive) {
+            return sim.transient_sensitivity(stop, output, &self.params);
+        }
+        // Use the solver's window cap here unless the caller chose a budget.
+        let budget = schedule.map_or(1024, CheckpointSchedule::max_checkpoints);
+        let schedule = if screening {
+            CheckpointSchedule::single_sweep(budget)?
+        } else {
+            CheckpointSchedule::new(budget)?
+        };
+        checkpointed_transient_sensitivity_with_mos1(
+            sim,
+            stop,
+            output,
+            &self.params,
+            schedule,
+            &self.mos1,
+        )
+    }
+}
+
 // Keep the same axes and flattened element order for both adjoint paths.
 fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes> {
     let mut mos1 = BTreeMap::new();
@@ -522,38 +554,25 @@ fn transient(
         return Err("transient sens requires a non-ground V(node) referenced to ground".into());
     }
     let config = transient_config(deck, workers, ax)?;
-    let TransientAxes {
-        labels,
-        params,
-        shorted,
-        mos1,
-    } = transient_parameters(deck, &c)?;
-    if params.is_empty() && shorted.is_empty() {
+    let axes = transient_parameters(deck, &c)?;
+    if axes.params.is_empty() && axes.shorted.is_empty() {
         return Err("no supported transient sensitivity parameters".into());
     }
     let screening = table.screening_limit.is_some() || export.is_some();
-    // Export needs the terminal solver's stage counts. Use the same solver
-    // for --top-k alone where supported. Smooth fixed switches, for example,
-    // can still be ranked on the general tape but cannot be replayed.
+    // Export needs stage counts and MOS1 needs the terminal solver's axes.
+    // Keep the general tape for non-replayable circuits such as fixed switches.
     let terminal = request.schedule.is_some()
         || c.transient_mos1_names().next().is_some()
         || export.is_some()
-        || (screening && c.check_checkpointed_adjoint().is_ok());
+        || c.check_checkpointed_adjoint().is_ok();
     let mut sim = deck
         .resistances(&c)?
         .start(c, config, vec![])
         .map_err(crate::outcome::execution)?;
     let (mut gradients, used, counters) = if terminal {
-        let mut schedule = request
-            .schedule
-            .unwrap_or(CheckpointSchedule::new(usize::MAX)?);
-        if screening {
-            schedule = CheckpointSchedule::single_sweep(schedule.max_checkpoints())?;
-        }
-        let result = checkpointed_transient_sensitivity_with_mos1(
-            &mut sim, stop, output, &params, schedule, &mos1,
-        )
-        .map_err(crate::outcome::execution)?;
+        let result = axes
+            .terminal(&mut sim, stop, output, request.schedule, screening)
+            .map_err(crate::outcome::execution)?;
         (
             result.gradients,
             request.schedule.map_or(0, |_| result.peak_checkpoints),
@@ -564,17 +583,10 @@ fn transient(
         )
     } else {
         let tape = AdjointTape::record(&mut sim, stop).map_err(crate::outcome::execution)?;
-        let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
-        *objective
-            .last_mut()
-            .and_then(|row| row.get_mut(output.0))
-            .ok_or("invalid transient sensitivity output")? = 1.;
-        (
-            tape.stage_gradient(&objective, &params, workers)
-                .map_err(crate::outcome::execution)?,
-            0,
-            None,
-        )
+        let (_, gradients) = tape
+            .objective_gradient(TransientObjective::Terminal(output), &axes.params, workers)
+            .map_err(crate::outcome::execution)?;
+        (gradients, 0, None)
     };
     // The number of accepted steps (and thus the peak) can vary by sweep point.
     let metadata = table.json.then_some("checkpoints_used");
@@ -584,10 +596,10 @@ fn transient(
             .chain(metadata)
             .map(String::from),
     )?;
-    if gradients.len() != labels.len() {
+    if gradients.len() != axes.labels.len() {
         return Err("incomplete transient sensitivity result".into());
     }
-    for (param, gradient) in params.iter().zip(&mut gradients) {
+    for (param, gradient) in axes.params.iter().zip(&mut gradients) {
         if let TransientParameter::Primitive(key) = param {
             if let Some(&(nominal, scale)) = deck.sensitivity_nominals.get(key) {
                 gradient.nominal = nominal;
@@ -598,7 +610,8 @@ fn transient(
             }
         }
     }
-    let mut rows = labels
+    let mut rows = axes
+        .labels
         .into_iter()
         .zip(gradients)
         .map(|(name, d)| Contribution {
@@ -606,7 +619,7 @@ fn transient(
             nominal: d.nominal,
             derivative: d.derivative,
         })
-        .chain(shorted);
+        .chain(axes.shorted);
     let mut ranked = Vec::new();
     if screening {
         ranked.extend(rows.by_ref());
@@ -627,6 +640,54 @@ fn transient(
             .into_iter()
             .chain(metadata.map(|_| used as f64));
         table.screening_row(format_args!("{label}"), fields.map(Some));
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_terminal_replay_matches_the_fixed_grid_tape_at_zero_ulp() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("ladder.sp");
+    std::fs::write(
+        &path,
+        "Biased RC ladder
+Vbias in 0 0.75
+Iin 0 mid PWL(0 0 2n 0.6m)
+R1 in mid 700
+C1 mid 0 0.4p
+R2 mid out 1.2k
+C2 out 0 0.6p
+.tran 0.5p 2n
+.options method=trbdf2 reltol=1e-10 vntol=1e-13
+.end",
+    )?;
+    let deck = crate::deck::load_transient_deck(&path, &Flags::new())?;
+    let stop = deck.tran.unwrap().1;
+    let c = deck.sensitivity_circuit()?;
+    let output = c.node("out").unwrap();
+    let axes = transient_parameters(&deck, &c)?;
+    let start = |threads| {
+        deck.resistances(&c)?
+            .start(c.clone(), transient_config(&deck, threads, false)?, vec![])
+    };
+    let mut reference = start(1)?;
+    let tape = AdjointTape::record(&mut reference, stop)?;
+    let (voltage, full) =
+        tape.objective_gradient(TransientObjective::Terminal(output), &axes.params, 1)?;
+    assert_eq!(full.len(), 5);
+    for threads in [1, 4] {
+        let run = axes.terminal(&mut start(threads)?, stop, output, None, false)?;
+        assert_eq!(run.forward_steps as u64, reference.stats.accepted);
+        assert!(run.forward_steps > 1024 && run.replayed_steps > 0);
+        assert!((1..=1024).contains(&run.peak_checkpoints));
+        assert!((1..=1024).contains(&run.peak_buffered_steps));
+        assert!((1..=1024).contains(&run.peak_replay_window));
+        assert_eq!(run.voltage.to_bits(), voltage.to_bits());
+        assert_eq!(run.gradients.len(), full.len());
+        for (g, expected) in run.gradients.iter().zip(&full) {
+            assert_eq!(g.nominal.to_bits(), expected.nominal.to_bits());
+            assert_eq!(g.derivative.to_bits(), expected.derivative.to_bits());
+        }
     }
     Ok(())
 }

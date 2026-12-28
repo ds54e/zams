@@ -177,6 +177,34 @@ fn checkpointed_csv_matches_full_tape_at_zero_ulp_and_central_differences() {
 }
 
 #[test]
+fn adaptive_terminal_replay_matches_unlimited_storage_at_zero_ulp() {
+    let src = "* RLC filter with diode diffusion
+V1 in 0 PULSE(0 5 100n 10n 10n 5u 10u)
+R1 in b 10
+C1 b 0 10n
+L1 b out 1u
+D1 out 0 dm
+.model dm d(is=1e-12 cjo=100p tt=10n)
+.temp 27
+.options reltol=1e-6
+.tran 10n 3.75u
+.sens V(out)
+.end";
+    // Adaptive runs contract in reverse order even when every step fits.
+    let full = success(
+        src,
+        &["--checkpoints", &usize::MAX.to_string(), "--threads", "1"],
+    );
+    assert_eq!(full.lines().count(), 6);
+    for threads in ["1", "4"] {
+        for [flag, value] in [["--analysis", "tran"], ["--probe", "tran(v(out))"]] {
+            let csv = success(src, &[flag, value, "--threads", threads]);
+            assert_eq!(csv, full, "{flag} {value}, {threads} threads");
+        }
+    }
+}
+
+#[test]
 fn checkpointed_json_has_ordered_rows_and_actual_peak_usage() {
     let src = deck().replace(".sens V(out)", "");
     let report = |threads| {
@@ -435,6 +463,9 @@ fn unsupported_checkpoint_requests_fail_without_partial_rows() {
         "R1 in mid",
         "S1 in mid in 0 sw1\n.model sw1 sw(ron=10 roff=1meg vt=.5 vh=.1)\nR1 in mid",
     );
+    // The switch stays on, so the general tape can handle the default request.
+    let plain = |threads| success(&switched, &["--analysis", "tran", "--threads", threads]);
+    assert_eq!(plain("1"), plain("4"));
     for (src, extra, expected) in [
         (switched, &[][..], "switch"),
         (deck(), &["--preset", "mx"], "mx"),
