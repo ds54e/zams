@@ -628,6 +628,263 @@ R2 out 0 1k
 }
 
 #[test]
+fn trap_preserves_thermal_noise_in_a_tank_and_a_biased_rc() -> Result<()> {
+    const KT: f64 = 1.380649e-23 * 300.15;
+    const FMAX: f64 = 2e9;
+    let omega = std::f64::consts::TAU * 100e6;
+    let cap = 20. / (omega * 1e3); // Parallel Q = omega*R*C
+    let tank = format!(
+        "R1 n 0 1k\nC1 n 0 {cap}\nL1 n 0 {}",
+        1. / (omega * omega * cap)
+    );
+    let h = 0.5 / FMAX;
+    let variance = |text: &str, bias: f64, seed, workers, cells: usize| -> Result<_> {
+        let stop = (cells + 2000) as f64 * h;
+        let deck = parse_spice_str(
+            &format!("Thermal noise\n{text}\n.tran {} {stop}", 2. * h),
+            None,
+        )?;
+        let mut cfg = deck.transient_config()?;
+        cfg.osdi_workers = workers;
+        cfg.white_noise_seed = Some(seed);
+        cfg.noise_fmax = Some(FMAX);
+        assert_eq!(cfg.method, Method::SpiceTrap);
+        let mut sim = configured_simulator(&deck, cfg)?;
+        let node = sim.circuit.node("n").unwrap();
+        sim.advance(2000. * h)?;
+        let mut sum = 0.;
+        let mut square = 0.;
+        while sim.time < stop {
+            let step = sim.step(stop)?.0;
+            // Integrate the dense quadratic and its square exactly. Weight by
+            // time so a draw that needs extra steps gets no extra weight.
+            let [a, m, b] = [0., 0.5, 1.].map(|u| step.node_at(node, u) - bias);
+            let dt = (step.end - step.start) / h;
+            sum += dt * (a + 4. * m + b) / 6.;
+            square += dt * ((a * a + 4. * m * m + b * b) / 6. - (a + b - 2. * m).powi(2) / 30.);
+        }
+        let variance = square / cells as f64 - (sum / cells as f64).powi(2);
+        Ok((variance, sim.trajectory_digest().unwrap()))
+    };
+    // At 2 GHz one draw lasts d = 0.25 RC. Averaging the stationary
+    // exponential response to held current over one cell gives this factor.
+    let d = h / (1e3 * 1e-12);
+    let rc_exact = KT / 1e-12 * 2. * (d + (-d).exp_m1()) / (d * d);
+    let rc = ["V1 in 0 0", "V1 in 0 1"].map(|v| format!("{v}\nR1 in n 1k\nC1 n 0 1p"));
+    let mut power = 0.;
+    for seed in 1..=3 {
+        let rlc = variance(&tank, 0., seed, 1, 65536)?.0;
+        power += rlc;
+        let zero = variance(&rc[0], 0., seed, 1, 32768)?.0;
+        let biased = variance(&rc[1], 1., seed, 1, 32768)?.0;
+        println!(
+            "seed={seed} RLC/(kT/C)={} RC at 0 V={zero:e}, 1 V={biased:e}",
+            rlc * cap / KT
+        );
+        for value in [zero, biased] {
+            assert!(
+                (value / rc_exact - 1.).abs() < 0.05,
+                "seed={seed} RC variance={value:e}"
+            );
+        }
+        assert!(
+            (biased / zero - 1.).abs() < 1e-3,
+            "seed={seed} {zero:e} vs {biased:e}"
+        );
+    }
+    // Adjacent tank cycles are correlated. Pool the three independent runs.
+    let ratio = power / 3. / (KT / cap);
+    assert!((ratio - 1.).abs() < 0.12, "RLC variance/(kT/C)={ratio}");
+    for (deck, bias) in [(&tank, 0.), (&rc[0], 0.), (&rc[1], 1.)] {
+        let run = |workers| variance(deck, bias, 1, workers, 512);
+        let serial = run(1)?;
+        assert_eq!(serial, run(4)?);
+        assert_eq!(serial, run(8)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn trap_integrates_nonlinear_supply_currents_on_ideal_ramps() -> Result<()> {
+    // The CLI implements B sources through DeviceEval. Stamp B1 c 0 I=1m*v(b)^4
+    // with the same output pair and read-only control.
+    struct Quartic([Node; 3]);
+    impl DeviceEval for Quartic {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn behavioral_source(&self) -> Option<&str> {
+            Some("b1")
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[0] = 1e-3 * p.x[2].powi(4);
+            s.f[1] = -s.f[0];
+            s.jf[2] = 4e-3 * p.x[2].powi(3);
+            s.jf[5] = -s.jf[2];
+            EvalFlags::default()
+        }
+    }
+
+    // Either half of the triangle sweeps V uniformly from 0 to 0.75 V.
+    // Integrate each static law over V, including MOS cutoff at 0.25 V.
+    let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+    let peak = 0.75_f64;
+    let junction = 1e-15 * ((peak / vt).exp_m1() * vt / peak - 1.);
+    let mos = "M1 c b 0 0 nm w=10u l=1u\n.model nm nmos(level=1 vto=0.25 kp=200u)";
+    let drain = 1e-3 * (peak - 0.25).powi(3) / (3. * peak);
+    // Neither charge on the prescribed gate nor a separate RC load at
+    // equilibrium on the same rail can detect curvature in the drain current.
+    let loaded = format!("{mos}\nCg b 0 1p\nR2 c x 1k\nC2 x 0 1p");
+    // The unloaded gate follows b through a parallel RC. Its free voltage
+    // has a charge row, but no drain current enters that equation.
+    let follower = format!("{}\nRg b g 1k\nCg b g 1p", mos.replace("c b", "c g"));
+    for (device, probe, mean) in [
+        (
+            "Q1 c b 0 np\n.model np npn(is=1e-15 bf=100)",
+            "vc",
+            junction,
+        ),
+        (mos, "vc", drain),
+        (loaded.as_str(), "vc", drain),
+        (follower.as_str(), "vc", drain),
+        ("", "vc", 1e-3 * peak.powi(4) / 5.),
+        ("D1 b 0 dd\n.model dd d(is=1e-15)", "vb", junction),
+    ] {
+        let mut previous = f64::INFINITY;
+        for option in [
+            ".option reltol=1e-3",
+            "",
+            ".option reltol=1e-5",
+            ".option reltol=1e-7",
+        ] {
+            let deck = parse_spice_str(
+                &format!("Ideal triangle\nVc c 0 1\nVb b 0 PWL(0 0 10u 0.75 20u 0)\n{device}\n{option}\n.tran 500n 20u"),
+                None,
+            )?;
+            let run = |workers| -> Result<_> {
+                let (mut sim, branch) = if device.is_empty() {
+                    let mut b = CircuitBuilder::new();
+                    let [out, input] = ["c", "b"].map(|name| b.node(name));
+                    let branch = b.voltage(out, GROUND, Source::Dc(1.));
+                    b.voltage(
+                        input,
+                        GROUND,
+                        Source::Pwl(vec![(0., 0.), (10e-6, peak), (20e-6, 0.)]),
+                    );
+                    b.device(Box::new(Quartic([out, GROUND, input])));
+                    let mut cfg = deck.transient_config()?;
+                    cfg.osdi_workers = workers;
+                    (Simulator::new(b.build()?, cfg, vec![], true)?, branch)
+                } else {
+                    let sim = simulator(&deck, workers)?;
+                    let branch = sim.circuit.branch(probe).unwrap();
+                    (sim, branch)
+                };
+                assert_eq!(sim.config.method, Method::SpiceTrap);
+                let mut charge = 0.;
+                let mut sample = None;
+                while sim.time < 20e-6 {
+                    let step = sim.step(20e-6)?.0;
+                    // .meas INTEG and FIND use the chord between accepted samples.
+                    let (a, b) = (step.first[branch.0], step.last[branch.0]);
+                    let h = step.end - step.start;
+                    charge += h * (a + b) / 2.;
+                    if step.start < 9.1e-6 && step.end >= 9.1e-6 {
+                        sample = Some(a + (b - a) * ((9.1e-6 - step.start) / h));
+                    }
+                }
+                Ok((
+                    charge.to_bits(),
+                    sample.unwrap().to_bits(),
+                    sim.trajectory_digest().unwrap(),
+                ))
+            };
+            let result = run(1)?;
+            assert_eq!(result, run(4)?);
+            assert_eq!(result, run(8)?);
+            let charge = f64::from_bits(result.0);
+            let error = (charge / (-20e-6 * mean) - 1.).abs();
+            let rtol = deck.transient_config()?.rtol;
+            assert!(
+                error < previous && error < rtol,
+                "{device} reltol={rtol:e} charge={charge:e} relative error={error:e} previous={previous:e}"
+            );
+            if option.is_empty() && device.starts_with('Q') {
+                let expected = -1e-15 * (0.91 * peak / vt).exp_m1();
+                assert!((f64::from_bits(result.1) / expected - 1.).abs() < 1e-3);
+            }
+            previous = error;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn trap_settles_cmos_supply_current_after_switching() -> Result<()> {
+    for gate in ["", "tox=10n cgdo=0.3n cgso=0.3n"] {
+        let deck = parse_spice_str(
+            &format!(
+                "Inverter with drain junction charge
+Vdd dd 0 1.8
+Vin in 0 PWL(0 0 1n 0 1.1n 1.8)
+Mp out in dd dd pm W=20u L=1u
+Mn out in 0 0 nm W=10u L=1u
+.model nm nmos(level=1 vto=0.45 kp=200u {gate} cbd=10f cbs=10f)
+.model pm pmos(level=1 vto=-0.45 kp=100u {gate} cbd=10f cbs=10f)
+Cl out 0 100f
+.tran 1n 100n"
+            ),
+            None,
+        )?;
+        let run = |workers| -> Result<_> {
+            let mut sim = simulator(&deck, workers)?;
+            assert_eq!(sim.config.method, Method::SpiceTrap);
+            let supply = sim.circuit.branch("vdd").unwrap();
+            let out = sim.circuit.node("out").unwrap();
+            assert!(sim.voltage(out) > 1.79);
+            let mut peak = 0_f64;
+            while sim.time < 100e-9 {
+                let step = sim.step(100e-9)?.0;
+                if step.end >= 50e-9 {
+                    assert!(sim.voltage(out).abs() < 1e-6);
+                    // Bound the entire dense current, including any interior extremum.
+                    let i = supply.0;
+                    let q =
+                        Quadratic::through(step.first[i], step.stage[i], step.last[i], step.middle);
+                    let vertex = -q.b / (2. * q.a);
+                    for u in [0., step.middle, 1., vertex] {
+                        if !(0. ..=1.).contains(&u) {
+                            continue;
+                        }
+                        let current = step.node_at(supply, u);
+                        peak = peak.max(current.abs());
+                        assert!(
+                            current.abs() < 1e-9,
+                            "t={} i(vdd)={current:e}",
+                            step.time_at(u)
+                        );
+                    }
+                }
+            }
+            Ok((peak.to_bits(), sim.trajectory_digest().unwrap()))
+        };
+        let serial = run(1)?;
+        assert_eq!(serial, run(4)?);
+        assert_eq!(serial, run(8)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn trap_constant_voltage_hold_preserves_leakage_current() -> Result<()> {
     // #521. The Trap history term 2CV/h is 2e7 A against a 10 uA load.
     let options = ".options method=trap reltol=1e-8 abstol=1e-15 vntol=1e-10 trtol=1";

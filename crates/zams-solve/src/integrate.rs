@@ -773,6 +773,7 @@ struct TrialScratch {
     // Voltage plateau to confirm on the very next, shorter trial only.
     rejected_edge: Option<Vec<f64>>,
     current_probe: Option<Box<NativeCurrentProbe>>,
+    supplies: Option<SupplyCurrents>,
     // Current, two DD3 lags, and the candidate. Only the current rate survives.
     solution: HistoryRing<4>,
     charge: HistoryRing<4>,
@@ -790,6 +791,14 @@ struct NativeCurrentProbe {
     worker: Circuit,
     load: Vec<(usize, usize, f64)>,
     private_scale: Vec<Option<f64>>,
+}
+
+// Keep the KCL row and its corresponding current unknown together. Both
+// fixed rails and time-dependent voltage clamps can supply a nonlinear load.
+#[derive(Debug)]
+struct SupplyCurrents {
+    topology: Arc<()>,
+    rows: Vec<(usize, usize)>,
 }
 
 // On a linear circuit capacitance() returns the assembled C_lin, including
@@ -3314,6 +3323,7 @@ impl Simulator {
         let inv_h01 = interval_inverse(h + h1);
         let inv_h012 = interval_inverse(h + h1 + h2);
         let spice = method == Method::SpiceTrap;
+        let clocked = spice && self.config.noise_scale != 0. && self.config.noise_clock_enabled();
         let spice_gear = !restart && method == Method::Gear2 && self.mx_spice_gear();
         let trtol = self
             .config
@@ -3355,7 +3365,17 @@ impl Simulator {
             } else {
                 scale * inv_h012(dd0 - dd1).abs()
             };
-            let tol = tolerance.rate(rates, last.abs().max(start.abs()), d0.abs().max(d1.abs()));
+            // Inside a held noise cell the DC charge is not a measure of
+            // the signal. Retain its roundoff floor when differencing Q.
+            let charge = last.abs().max(start.abs());
+            let rate = d0.abs().max(d1.abs());
+            let tol = if clocked {
+                tolerance
+                    .rate(rates, 0., rate)
+                    .max(64. * f64::EPSILON * charge / h)
+            } else {
+                tolerance.rate(rates, charge, rate)
+            };
             let tol = if roundoff > 0. {
                 tol.max(roundoff / h)
             } else {
@@ -3482,19 +3502,34 @@ impl Simulator {
                 && ((q[i] - self.accepted.q[i]).abs() > charge_roundoff(i)
                     || a.abs().min(b.abs()) > c.flow_atol(i))
         };
-        // A clamped behavioral voltage can have an exactly stationary
-        // charge but a nonzero, alternating trapezoidal rate. The voltage
-        // reversal screen below cannot see this parasitic mode.
+        // A clamp can have stationary charge but a nonzero alternating
+        // trapezoidal rate. The voltage reversal screen cannot see it.
+        // Device charge may still move slightly as the other plates settle.
+        // Require two quiet secants to avoid damping a physical turning point.
+        let device_charge = c.traits().nl_charge && self.control_device_current();
         if self.adaptive_analog()
             && method == Method::SpiceTrap
-            && c.has_behavioral_sources()
+            && (c.has_behavioral_sources() || device_charge)
             && (0..c.physical_unknowns()).any(|i| {
                 let (a, b) = (self.accepted.qdot[i], rate(i));
-                x[i] == self.x[i]
-                    && c.differential(i)
-                    && opposed(a, b)
-                    && a.abs().min(b.abs()) > c.flow_atol(i).max(charge_roundoff(i) / h)
-                    && (q[i] - self.accepted.q[i]).abs() <= charge_roundoff(i)
+                if x[i] != self.x[i] || !opposed(a, b) || !c.differential(i) {
+                    return false;
+                }
+                let floor = charge_roundoff(i);
+                let amplitude = a.abs().min(b.abs());
+                if amplitude <= c.flow_atol(i).max(floor / h) {
+                    return false;
+                }
+                let change = (q[i] - self.accepted.q[i]).abs();
+                if c.has_behavioral_sources() && change <= floor {
+                    return true;
+                }
+                let tol = c.flow_atol(i) + self.config.rtol * amplitude;
+                device_charge
+                    && c.device_storage(i)
+                    && change <= floor + h * tol
+                    && (self.accepted.q[i] - old.q[i]).abs() <= floor + (self.time - old.time) * tol
+                    && c.is_prescribed_voltage(Node(i), crate::GROUND)
             })
         {
             return Ok(Ringing::Retry);
@@ -3992,6 +4027,75 @@ impl Simulator {
             && self.config.method == Method::SpiceTrap
             && self.config.noise_seed().is_none()
             && self.circuit.has_diodes()
+    }
+
+    // Reduced solves have their own defect controls and replay mesh. A
+    // full-space current probe can also invalidate a projected RC stage.
+    fn control_device_current(&self) -> bool {
+        self.config.method == Method::SpiceTrap
+            && self.adaptive_analog()
+            && self.config.min_step < self.config.max_step
+            && !self.config.reduced_newton
+            && self.circuit.reduced_preset.is_none()
+    }
+
+    fn supply_rows<'a>(&self, cache: &'a mut Option<SupplyCurrents>) -> &'a [(usize, usize)] {
+        let c = &self.circuit;
+        if !self.control_device_current() || !c.traits().nl_static || c.traits().osdi {
+            return &[];
+        }
+        if cache
+            .as_ref()
+            .is_some_and(|plan| !Arc::ptr_eq(&plan.topology, &c.topology))
+        {
+            *cache = None;
+        }
+        let plan = cache.get_or_insert_with(|| SupplyCurrents {
+            topology: c.topology.clone(),
+            rows: c.prescribed_current_rows(),
+        });
+        &plan.rows
+    }
+
+    // On an ideal ramp Q can be linear while the supply current is
+    // sharply curved. Evaluate F on the chord so linear stamps (including
+    // the unknown branch current) cancel. The midpoint bend bounds the
+    // leading error in mean current, which is 2/3 of the bend. This also
+    // works on a restart, when no previous current slope is available.
+    fn supply_current_error(
+        &self,
+        end: f64,
+        [first, last]: [&[f64]; 2],
+        [qdot, fe]: [&[f64]; 2],
+        cache: &mut Option<SupplyCurrents>,
+        (bias, residual): (&mut Vec<f64>, &mut crate::circuit::FlowScratch),
+    ) -> Result<Option<LteScore>> {
+        let c = &self.circuit;
+        let rows = self.supply_rows(cache);
+        let t = self.time;
+        let tm = t.midpoint(end);
+        if rows.is_empty() || !(t < tm && tm < end) {
+            return Ok(None);
+        }
+        let chord = refill(bias, first.iter().zip(last).map(|(a, b)| a.midpoint(*b)));
+        // A comparator step has a finite jump at arbitrarily small h.
+        // Keep the existing edge resolution and independent charge checks.
+        if c.has_behavioral_sources()
+            && end - t <= self.behavioral_step_resolution()
+            && c.behavioral_jump([(t, first), (tm, chord), (end, last)])
+        {
+            return Ok(None);
+        }
+        c.flow_into(tm, chord, residual)?;
+        Ok(rows
+            .iter()
+            .map(|&(i, j)| {
+                let bend = (residual.r[i] - 0.5 * (fe[i] - qdot[i])).abs();
+                let scale = first[j].abs().max(last[j].abs());
+                let tol = c.current_tolerance() + self.config.rtol * scale;
+                (LteKind::Algebraic, j, bend / tol)
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2)))
     }
 
     // A short conduction pulse can hide between samples on either side
@@ -6111,6 +6215,13 @@ impl Simulator {
                 .into_iter()
                 .flatten()
                 .map(|(i, score)| (LteKind::Algebraic, i, score));
+            let supplies = self.supply_current_error(
+                end,
+                [&first, &last],
+                [&qdot, fe],
+                &mut scratch.supplies,
+                (&mut scratch.bias, &mut scratch.residual),
+            )?;
             // A memoryless limiter or comparator can have a fast edge even
             // when the driving state is a linear phase ramp. Monitor the
             // area between its dense quadratic and chord over a max step.
@@ -6153,6 +6264,7 @@ impl Simulator {
                 .chain(launches)
                 .chain(arrival)
                 .chain(junctions)
+                .chain(supplies)
                 .chain(native)
                 .chain(outputs)
                 .chain(pads);
@@ -6445,6 +6557,23 @@ impl Simulator {
                                         tol
                                     } else {
                                         self.limit_bias_tolerance(i, h, bias_cap, current_tol, tol)
+                                    };
+                                    // Euler's damping repeats at every noise edge. Bound
+                                    // its charge defect relative to the charge moved
+                                    // over one cell, even below VNTOL or on a DC rail.
+                                    // Both endpoint rates include the same held draw.
+                                    let tol = if let Some(cell) =
+                                        cell.filter(|cell| spice && restart && cell.scale != 0.)
+                                    {
+                                        let current = cell.current[i];
+                                        let rate =
+                                            (qdot[i] + current).abs().max((current - fe[i]).abs());
+                                        let span = 0.5 / cell.fmax;
+                                        let budget =
+                                            self.config.rtol * rate.max(c.flow_atol(i)) * span;
+                                        tol.min(budget / h).max(64. * f64::EPSILON * charge / h)
+                                    } else {
+                                        tol
                                     };
                                     let tol = tol.max(pulse_charge(i, rate) / h);
                                     // The ramp area measures incremental drive charge
@@ -7236,6 +7365,7 @@ impl Simulator {
         // damping does not repeatedly favour just one half-cycle.
         self.prepare_native_current(scratch)?;
         if self.control_diode_current()
+            || !self.supply_rows(&mut scratch.supplies).is_empty()
             || scratch.current_probe.is_some()
             || (self.control_feedback() && self.current_driven_bias())
         {

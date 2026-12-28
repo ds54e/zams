@@ -245,6 +245,65 @@ impl RateGuard {
 }
 
 impl Circuit {
+    // Pair each prescribed KCL row with its branch current for transient
+    // quadrature. A nonlinear load driving a free storage terminal already
+    // enters charge LTE there. A capacitor on a prescribed voltage does not
+    // provide that check. Decide per load so unrelated storage is harmless.
+    pub(crate) fn prescribed_current_rows(&self) -> Vec<(usize, usize)> {
+        if !self.has_behavioral_sources() && !self.has_pn_junctions() {
+            return Vec::new();
+        }
+        let mut rails = Vec::new();
+        let mut clamped = vec![false; self.core.init.len()];
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            if let Some((rail, _)) = super::circuit_components::grounded_rail(p, n) {
+                clamped[rail.0] = true;
+                rails.push((rail.0, law.row.0));
+            }
+        }
+        let mut loaded = vec![false; clamped.len()];
+        let mut load = |pins: &[Node]| {
+            if pins
+                .iter()
+                .any(|&p| p != GROUND && !clamped[p.0] && self.differential(p.0))
+            {
+                return;
+            }
+            for &p in pins {
+                if p != GROUND {
+                    loaded[p.0] = true;
+                }
+            }
+        };
+        for diode in &self.core.diodes {
+            load(&[diode.p, diode.n]);
+        }
+        let mut outputs = Vec::new();
+        for device in &self.core.devices {
+            let dev = &device.0;
+            if !dev.has_nonlinear_resist() {
+                continue;
+            }
+            // Read-only controls (including a MOS gate) cannot carry the
+            // load current. Use structural support even at a cutoff bias.
+            let pins = dev.nodes();
+            outputs.clear();
+            if dev.behavioral_source().is_some() {
+                outputs.extend(pins.iter().take(2));
+            } else {
+                for (row, &p) in pins.iter().enumerate() {
+                    if (0..pins.len()).any(|col| dev.resist_entry(row, col)) {
+                        outputs.push(p);
+                    }
+                }
+            }
+            load(&outputs);
+        }
+        rails.retain(|&(i, _)| loaded[i]);
+        rails
+    }
+
     pub(crate) fn limit_rate_crossings(&self, start: f64, mut end: f64) -> f64 {
         for guard in &self.core.rate_guards {
             let side = (guard.0)(start);
