@@ -3340,13 +3340,17 @@ impl<'a> DcSearch<'a> {
     // basin. On a miss, the next step resumes from the same accepted x
     // and callback history. Never use a partial Newton iterate as a seed.
     fn try_endpoint(&self, x: &[f64], terms: DcTerms) -> Result<Option<Vec<f64>>> {
-        match self.newton(
+        self.try_newton(
             x,
             DcTerms {
                 pass: DcPass::Endpoint,
                 ..terms
             },
-        ) {
+        )
+    }
+
+    fn try_newton(&self, x: &[f64], terms: DcTerms) -> Result<Option<Vec<f64>>> {
+        match self.newton(x, terms) {
             Ok(root) => Ok(Some(root)),
             Err(e) if is_fatal_osdi_error(&e) => Err(e),
             Err(_) => {
@@ -3525,10 +3529,25 @@ impl<'a> DcSearch<'a> {
                 // when cutbacks divide it into many small intervals.
                 let decade = probe_decade(g);
                 if decade != last_probe_decade {
+                    let first_weak = last_probe_decade.is_none();
                     last_probe_decade = decade;
                     let skip_probe = g == floor && remaining > 0 && release_covers_probe;
                     if !skip_probe {
-                        if let Some(root) = self.try_endpoint(&x, terms)? {
+                        // On release, weakly driven CMOS stack nodes can move
+                        // by only a thermal voltage per Newton iteration. Give
+                        // the first weak-shunt point one ordinary limiter-only
+                        // solve before smaller shunts amplify voltage noise.
+                        // Keep the anchor and subsequent probes bounded.
+                        let root = if first_weak
+                            && matches!(terms.watchdog, Watchdog::Disabled)
+                            && terms.clean()
+                            && self.circuit.core.itl1 > DcPass::ENDPOINT_BUDGET
+                        {
+                            self.try_newton(&x, terms)?
+                        } else {
+                            self.try_endpoint(&x, terms)?
+                        };
+                        if let Some(root) = root {
                             return Ok(root);
                         }
                     }

@@ -3106,6 +3106,41 @@ fn gmin_release_preserves_limiter_only_newton_and_clean_kcl() -> Result<()> {
 }
 
 #[test]
+fn gmin_releases_a_weak_stack_node_beyond_the_endpoint_budget() -> Result<()> {
+    // An off MOS leaves 100 pS to ground. Model the opposite device's
+    // exponential leakage with a junction. Removing the temporary shunt
+    // takes several thermal-voltage steps before Newton turns quadratic.
+    let mut b = offmos_builder()?;
+    let rail = b.node("rail");
+    let mid = b.node("mid");
+    b.voltage(rail, GROUND, Source::Dc(1.2));
+    b.diode(rail, mid, 1e-15, 0.026);
+    b.add_osdi_instance("offmos", &[], &[], &[], &[mid, GROUND, GROUND, GROUND], 27.)?;
+    let c = b.build()?;
+    let run = |workers| -> Result<_> {
+        let c = c.worker_clone()?;
+        c.set_osdi_workers(workers);
+        let stop = AtomicBool::new(false);
+        let mut path = search(&c, &stop);
+        let terms = DcTerms {
+            watchdog: Watchdog::Disabled,
+            ..DcTerms::CLEAN
+        };
+        let anchor = path.newton(&c.initial(), DcTerms { g: 5e-6, ..terms })?;
+        let weak = path.newton(&anchor, DcTerms { g: 5e-7, ..terms })?;
+        assert!(path.try_endpoint(&weak, terms)?.is_none());
+        let x = path.reduce_gmin(anchor, 5e-6, terms)?;
+        assert_eq!(path.steps.gmin, 1);
+        assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+        let current = 1e-15 * ((1.2 - x[mid.0]) / 0.026).exp_m1();
+        assert!((current - 1e-10 * x[mid.0]).abs() < 1e-18);
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn large_osdi_gmin_avoids_repeating_the_release_probe() -> Result<()> {
     let run = |rows, workers, itl1, target: f64| -> Result<_> {
         let (mut b, p) = weak_osdi_bias(target * 1e-12)?;
