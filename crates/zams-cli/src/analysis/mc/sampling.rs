@@ -145,7 +145,7 @@ impl Method {
             };
             trial().map_err(|e| zams_api::AmsError::ProtocolViolation(e.to_string()))
         };
-        let seed = distribution.seed;
+        let seed = distribution.sampling_seed(plan, draws.keys.len());
         let workers = spool.workers;
         match self.estimator {
             Estimator::Sobol { replicates } => {

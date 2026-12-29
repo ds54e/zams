@@ -1428,20 +1428,22 @@ fn issue_1225_ngspice_verifies_local_mos1_nominal_temperature() {
         return;
     }
     let f = Fixture::new();
-    let nmos = include_str!("../../../tests/fixtures/issues/1225/nmos.sp");
+    // Keep the same mesh for the temperature comparison by setting a
+    // tighter TMAX than the verification limit of 5 ns / 16.
+    let nmos = include_str!("../../../tests/fixtures/issues/1225/nmos.sp")
+        .replace(".tran 5n 1u 0 1n", ".tran 5n 1u 0 250p");
     let pmos = nmos
         .replace("PULSE(0 1", "PULSE(2 1")
         .replace("R1 d o", "R1 0 o")
         .replace("M1 o g 0 0", "M1 o g d d")
         .replace("nmos", "pmos")
         .replace("vto=0.4", "vto=-0.4");
-    for deck in [nmos, &pmos] {
+    for deck in [nmos, pmos] {
         fs::write(f.0.join("bench.sp"), deck).unwrap();
         let args = ["sim", "bench.sp", "--probe", "v(o)"];
-        assert_eq!(
-            f.success(&[&args[..], &["--verify-ngspice"]].concat()),
-            f.success(&args)
-        );
+        let (csv, log) = f.repeatable(&[&args[..], &["--verify-ngspice"]].concat());
+        assert_eq!(log_field(&log, "TMAX=").parse::<f64>().unwrap(), 250e-12);
+        assert_eq!(csv, f.success(&args));
     }
 }
 
@@ -1553,6 +1555,52 @@ Q1 out out 0 qm 2
         .unwrap();
         let (csv, _) = f.repeatable(&["sim", "bench.sp", "--verify-ngspice"]);
         assert_eq!(&csv, reference, "{card}");
+    }
+}
+
+#[test]
+fn ngspice_verifies_rc_current_after_a_coarse_pulse_edge() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let args = ["sim", "bench.sp", "--probe", "i(v1)"];
+    for edge in [10., 40., 160.] {
+        for cap in [100, 20] {
+            let deck = format!(
+                "Pulse into RC
+V1 a 0 PULSE(0 1 0.1u {edge}n {edge}n 0.4u 1u)
+R1 a o 1k
+C1 o 0 {cap}p
+.tran 10n 1u"
+            );
+            fs::write(f.0.join("bench.sp"), &deck).unwrap();
+            let (csv, log) = f.repeatable(&[&args[..], &["--verify-ngspice"]].concat());
+            assert_eq!(csv.lines().count(), 101);
+            let tmax = log_field(&log, "TMAX=");
+            assert_eq!(tmax.parse::<f64>().unwrap(), 10e-9 / 16.);
+            fs::write(f.0.join("bench.sp"), format!("{deck} 0 {tmax}")).unwrap();
+            assert_eq!(csv, f.success(&args));
+
+            // Superpose the two ramp responses, including the decaying tails
+            // where integration error can exceed the error just after the edge.
+            let tau = f64::from(cap); // ns for 1 kOhm and C in pF
+            let ramp = |ns: f64| {
+                let rise = ns.clamp(0., edge);
+                let decay = (ns - edge).max(0.);
+                tau / edge * (-rise / tau).exp_m1() * (-decay / tau).exp() / 1000.
+            };
+            for line in csv.lines().skip(1) {
+                let (time, current) = line.split_once(',').unwrap();
+                let ns = time.parse::<f64>().unwrap() * 1e9;
+                let expected = ramp(ns - 100.) - ramp(ns - 500. - edge);
+                let error = (current.parse::<f64>().unwrap() - expected).abs();
+                assert!(
+                    error <= 1e-9 + 1e-3 * expected.abs(),
+                    "{cap} pF, {edge} ns edge at {ns} ns: {error} A"
+                );
+            }
+        }
     }
 }
 
@@ -5693,6 +5741,22 @@ X1 x stage";
     assert!(deck.contains(".model p pmos vto=-0.4 tnom=1.2e2"), "{deck}");
     assert!(deck.contains(".model own nmos level=1 tnom=45"), "{deck}");
     assert_eq!(deck.matches("tnom=").count(), 3, "{deck}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ngspice_reference_refines_the_step_without_moving_the_print_grid() {
+    for source in ["V2 a 0 PULSE(0 1 0 1n 1n 2n 6n)", "V2 a 0 PWL(0 0 16n 1)"] {
+        let deck = verification_deck(source, false);
+        let tran = deck.lines().find(|line| line.starts_with("tran ")).unwrap();
+        let fields: Vec<_> = tran
+            .split_whitespace()
+            .skip(1)
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(&fields[..3], &[1e-9, 2e-9, 0.]);
+        assert_eq!(fields[3], fields[0] / 16., "{tran}");
+    }
 }
 
 #[cfg(unix)]

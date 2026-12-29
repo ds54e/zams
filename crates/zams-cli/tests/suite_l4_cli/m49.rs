@@ -129,12 +129,41 @@ C1 x 0 1
 B1 x 0 I=-0.06*v(x)+v(x)*v(x)*v(x)/300
 ";
 
+const LOAD: &str = "L1 x 0 1\nR1 x 0 20\nP1 x 0 port=1 z0=1000\n.end";
+
+#[test]
+fn vswr_rejects_ppv_before_overwriting_a_single_orbit() {
+    let export = [HB, &["--ppv-out", "phase.csv"]].concat();
+    let sweep = [
+        &export[..],
+        &["--vswr", "2", "--load-port", "P1", "--points", "4"],
+    ]
+    .concat();
+    let [one, four] = [1, 4].map(|workers| {
+        let b = Bench::new();
+        b.deck(&format!("{OSC}{LOAD}"));
+        let path = b.0.join("phase.csv");
+        let out = b.run("pss", &export, workers);
+        assert!(out.status.success(), "{out:?}");
+        let matched = fs::read(&path).unwrap();
+        assert!(matched.starts_with(b"theta_rad,row,ppv,omega0_ppv\n"));
+        let out = b.run("pss", &sweep, workers);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("--ppv-out") && error.contains("--vswr"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), matched);
+        matched
+    });
+    assert_eq!(one, four);
+}
+
 #[test]
 fn load_and_injection_tables() {
     let b = Bench::new();
-    b.deck(&format!(
-        "{OSC}L1 x 0 1\nR1 x 0 20\nP1 x 0 port=1 z0=1000\n.end"
-    ));
+    b.deck(&format!("{OSC}{LOAD}"));
     let sweep = b.replay(
         "pss",
         &[HB, &["--vswr", "2", "--load-port", "P1", "--points", "4"]].concat(),

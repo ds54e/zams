@@ -20,6 +20,11 @@ pub(super) fn run(deck: &LoadedDeck, flags: &Flags, out: impl std::io::Write) ->
         if points == 0 {
             return Err("expected positive --points".into());
         }
+        // Even a single angle can require both a matched and a loaded orbit.
+        if flags.contains_key("--ppv-out") {
+            return Err(crate::Exit::Usage
+                .error("--ppv-out requires one orbit and cannot be combined with --vswr"));
+        }
         let port = &deck.rf.ports[deck.rf.oscillator_load.ok_or("missing --load-port")?];
         let fund = fundamental(deck, flags)?;
         table.columns(

@@ -2239,6 +2239,12 @@ fn run_with_output(
             if verify && config.noise_fmax.is_some() {
                 return Err("--verify-ngspice compares deterministic transient samples and requires noise to be off".into());
             }
+            if verify && !accepted_grid && circuit.min_source_edge_time_before(stop).is_finite() {
+                // Both integrators can accumulate current error in the decay
+                // after even a slow ramp. Keep at least 16 steps per print
+                // interval, subject to the solver floor and any tighter cap.
+                config.max_step = config.max_step.min((dt / 16.).max(config.min_step));
+            }
             let reference_lines = verify
                 .then(|| {
                     plan.template
@@ -2527,6 +2533,11 @@ fn run_with_output(
             let mut staged = None;
             let mut reference = None;
             if let Some(lines) = &reference_lines {
+                writeln!(
+                    io::stderr(),
+                    "--verify-ngspice TMAX={:e} s",
+                    sim.config.max_step
+                )?;
                 if accepted_grid {
                     let stage = recording
                         .as_ref()

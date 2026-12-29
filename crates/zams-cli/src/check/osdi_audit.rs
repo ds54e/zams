@@ -201,6 +201,10 @@ fn isolate(deck: &LoadedDeck, instance: Option<&str>) -> Result<(Circuit, Device
     base.nodeset.clear();
     base.ic.clear();
     base.capacitor_ic.clear();
+    // The builder stamps global shunts after element selection. Their
+    // terminal currents belong to the surrounding circuit.
+    base.options.remove("rshunt");
+    base.options.remove("cshunt");
     for (pin, node) in ["d", "g", "s", "b"].iter().enumerate() {
         base.split_loop_pin(0, pin, node)?;
     }

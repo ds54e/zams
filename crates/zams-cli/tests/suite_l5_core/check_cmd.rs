@@ -1090,15 +1090,14 @@ fn compile_mos(flags: &[&str]) -> Fixture {
     dir
 }
 
-fn audit_fixed_mos(dir: &Fixture, code: i32) -> Json {
-    dir.write(
-        "fixed.sp",
-        "Fixed MOS geometry
+const FIXED_MOS: &str = "Fixed MOS geometry
 pre_osdi mos.osdi
 .model bin mos4
 M1 d g 0 0 bin rd=0 w=1u l=1u
-.end",
-    );
+.end";
+
+fn audit_fixed_mos(dir: &Fixture, code: i32) -> Json {
+    dir.write("fixed.sp", FIXED_MOS);
     json::parse(&dir.check(&["--osdi-audit", "fixed.sp", "--json"], code))
 }
 
@@ -1275,6 +1274,25 @@ fn osdi_audit_distinguishes_one_ulp_in_the_hot_charge_jacobian() {
         doc["summary"]["temperature_invariant_warning"],
         Json::False
     ));
+}
+
+#[test]
+fn osdi_audit_excludes_circuit_shunts() {
+    let dir = compile_mos(&[]);
+    let run = |options, threads| {
+        dir.write(
+            "mos.sp",
+            &FIXED_MOS.replace(".end", &format!("{options}\n.end")),
+        );
+        dir.check(&["--osdi-audit", "mos.sp", "--threads", threads], 0)
+    };
+    let baseline = run("", "1");
+    assert!(baseline.contains("PASS overall corners=75 failed_corners=0"));
+    for options in [".options rshunt=1e11", ".options rshunt=1e9 cshunt=1p"] {
+        for threads in ["1", "4"] {
+            assert_eq!(run(options, threads), baseline);
+        }
+    }
 }
 
 #[test]

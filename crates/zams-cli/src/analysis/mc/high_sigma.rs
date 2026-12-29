@@ -436,9 +436,10 @@ pub(super) fn run(
         .get("--runs")
         .map(|_| count(flags, "--runs").map(|n| n as usize))
         .transpose()?;
+    let seed = distribution.sampling_seed(plan, experiment.keys.len());
     match method {
-        "ais" => experiment.ais(samples.unwrap(), distribution.seed, spool.workers, table),
-        "sorm" => experiment.sorm(samples, distribution.seed, spool.workers, table),
+        "ais" => experiment.ais(samples.unwrap(), seed, spool.workers, table),
+        "sorm" => experiment.sorm(samples, seed, spool.workers, table),
         _ => Err("mc --method requires ais or sorm".into()),
     }
 }

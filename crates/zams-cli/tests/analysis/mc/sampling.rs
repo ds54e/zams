@@ -57,6 +57,62 @@ fn cell<'a>(data: &'a Json, name: &str) -> &'a Json {
 }
 
 #[test]
+fn sampling_methods_use_the_deck_seed_for_parameter_draws() {
+    let divider = |resistance: &str| {
+        let d = Deck::new();
+        d.write(&format!(
+            "Random divider
+.param r={resistance}
+V1 in 0 1
+R1 in out {{r}}
+R2 out 0 1k
+.end"
+        ));
+        d
+    };
+    let fixed = divider("1k");
+    let random = divider("agauss(1k,50,1)");
+    let source = &["--source", "V1", "--mean", "1", "--sigma", ".05"][..];
+    let mean = &["--runs", "64"][..];
+    let tail = &["--runs", "200", "--spec", "v(out) > 0.48"][..];
+    for (method, column, options) in [
+        ("qmc", "mean", mean),
+        ("mlmc", "mean", mean),
+        ("ais", "p_fail", tail),
+        ("sorm", "p_fail_adapted", tail),
+    ] {
+        let estimate = |deck: &Deck, variation: &[&str], seeds: &[&str]| {
+            let args = [&["--probe", "v(out)"][..], options, variation, seeds].concat();
+            let data = report(deck, method, &args);
+            cell(&data, column).number().to_bits()
+        };
+        // A source alone follows --seed, even with a parameter seed override.
+        let trial = |seeds: &[&str]| estimate(&fixed, source, seeds);
+        let five = trial(&["--seed", "5"]);
+        assert_ne!(five, trial(&["--seed", "6"]), "{method}");
+        assert_eq!(
+            five,
+            trial(&["--seed", "5", "--param-seed", "6"]),
+            "{method}"
+        );
+
+        // A random parameter makes the entire joint draw use the deck seed.
+        for variation in [&[][..], source] {
+            let draw = |seeds: &[&str]| estimate(&random, variation, seeds);
+            let five = draw(&["--param-seed", "5"]);
+            let six = draw(&["--param-seed", "6"]);
+            assert_ne!(five, six, "{method} {variation:?}");
+            assert_eq!(five, draw(&["--seed", "5"]), "{method} {variation:?}");
+            assert_eq!(
+                six,
+                draw(&["--seed", "5", "--param-seed", "6"]),
+                "{method} {variation:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn qmc_saturated_mos_mean_tail_and_equal_work_variance() {
     // All sampled MOS thresholds are in saturation, with the turn-off
     // boundary 17.5 sigma away. KCL gives Vout = 1 - 0.2 (0.8 - Vt)^2.

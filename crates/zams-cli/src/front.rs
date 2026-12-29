@@ -4177,6 +4177,10 @@ impl<'a> Template<'a> {
             .map(|(deck, _)| deck)
     }
 
+    pub(super) fn parameter_seed(&self) -> u64 {
+        self.seed
+    }
+
     pub(super) fn draw_key(&self, run: u64) -> DrawKey<'static> {
         DrawKey::new(self.seed, run)
     }

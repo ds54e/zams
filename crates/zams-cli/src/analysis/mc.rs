@@ -593,6 +593,16 @@ impl Distribution {
         Ok(Self { source, seed })
     }
 
+    // The estimators replace the deck draws with one joint sample, including
+    // an optional source coordinate. Only a source alone uses the trial seed.
+    fn sampling_seed(&self, plan: &DeckPlan, dimensions: usize) -> u64 {
+        if self.source.is_some() && dimensions == 1 {
+            self.seed
+        } else {
+            plan.template.parameter_seed()
+        }
+    }
+
     fn draw(&self, run: u64) -> Option<f64> {
         self.source.as_ref().map(|(_, mean, sigma)| {
             // The absolute run addresses the same two SplitMix counters at
