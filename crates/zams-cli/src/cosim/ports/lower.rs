@@ -47,21 +47,30 @@ fn connects_pad(item: &[&str], name: &str) -> bool {
     // Look past generate conditions and labels. A declaration can contain
     // several instances, including arrays and anonymous gate instances.
     for (i, &kind) in item.iter().enumerate() {
-        // Otherwise "begin : g if (...)" looks like an instance of g.
-        if matches!(&item[..i], [.., "begin" | "end", ":"]) {
+        // A block label or delay before a call is not a module type.
+        if matches!(
+            &item[..i],
+            [.., "begin" | "end" | "join" | "join_any" | "join_none", ":"] | [.., "#"]
+        ) {
             continue;
         }
         let tail = &item[i + 1..];
         match kind {
+            // A semicolon inside a procedure leaves the next statement on
+            // its own. "unique case (" and "return f (" both look like
+            // "type instance (", and an event control can contain "or".
             "assign" | "initial" | "always" | "always_comb" | "always_ff" | "always_latch"
-            | "final" | "function" | "task" | "assert" | "assume" | "cover" | "restrict" => {
-                return false
-            }
+            | "final" | "function" | "task" | "assert" | "assume" | "cover" | "restrict"
+            | "expect" | "unique" | "unique0" | "priority" | "return" | "casez" | "casex"
+            | "do" | "forever" | "fork" | "disable" | "@" => return false,
+            // A generate branch or the end of a block can precede a real instance.
+            "begin" | "end" | "generate" | "endgenerate" | "if" | "else" | "for" | "case"
+            | "default" | "endcase" | "endfunction" | "endtask" | "join" | "join_any"
+            | "join_none" => continue,
             "and" | "nand" | "or" | "nor" | "xor" | "xnor" | "buf" | "not" | "bufif0"
             | "bufif1" | "notif0" | "notif1" | "nmos" | "pmos" | "cmos" | "rnmos" | "rpmos"
             | "rcmos" | "tran" | "rtran" | "tranif0" | "tranif1" | "rtranif0" | "rtranif1"
             | "pullup" | "pulldown" => {}
-            "begin" | "end" | "generate" | "endgenerate" | "else" => continue,
             _ if (kind.starts_with(super::ident) || kind.starts_with('\\'))
                 && super::instance_follows(tail) => {}
             _ => continue,
@@ -310,11 +319,45 @@ endmodule"#;
     }
 
     #[test]
+    fn raw_pad_reads_in_procedural_statements_are_not_instances() {
+        // These are the fragments left after a preceding statement's semicolon.
+        for qualifier in ["unique", "unique0", "priority"] {
+            for branch in [
+                "case (pad) 1: q=f(1)",
+                "casez (pad) 1: q=f(1)",
+                "casex (pad) 1: q=f(1)",
+                "if (pad) q=f(1)",
+            ] {
+                let item = format!("{qualifier} {branch}");
+                assert!(!super::connects_pad(&tokens(&item), "pad"), "{item}");
+            }
+        }
+        for item in [
+            "return f(pad)",
+            "assert (f(pad)) else report(pad)",
+            "else if (pad) q=f(1)",
+            "endcase if (pad) q=f(1)",
+            "forever sample(pad)",
+            "#1 sample(pad)",
+            "join : lbl sample(pad)",
+            "join_any : lbl sample(pad)",
+            "join_none : lbl sample(pad)",
+            "default disable iff (pad)",
+            "@(posedge clk or negedge rst) sample(pad)",
+        ] {
+            assert!(!super::connects_pad(&tokens(item), "pad"), "{item}");
+        }
+    }
+
+    #[test]
     fn inout_wire_rejects_structural_drivers_before_simulator_launch() -> Result<()> {
         let map =
             r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"p","node":"pad"}]}}}"#;
         for driver in [
             "child u(p);",
+            "child #5 u(p);",
+            "child #W u(p);",
+            "myudp #5 g(p, a, b);",
             "child u(.pad(p));",
             "child #(.W(1)) u[0:0](.p);",
             "child u(.d(other), .p);",
@@ -322,6 +365,9 @@ endmodule"#;
             r"child u(.pad(\p ));",
             "generate if (EN) begin: io child u({p}); end endgenerate",
             "generate begin : g if (EN) child u(.p); end endgenerate",
+            "if (EN) child x(other); else if (ALT) child y(p);",
+            r"\return u(p);",
+            "or (q, p, other);",
             "bufif1 (p, data, en);",
             "bufif1 #(1) b(p, data, en);",
             "tranif0 t(other, p, en);",
@@ -329,7 +375,11 @@ endmodule"#;
         ] {
             let src = format!("module dut(inout wire p); {driver} endmodule");
             let err = lower(&src, map).unwrap_err();
-            assert!(err.to_string().contains("COSIM-INOUT"), "{driver}: {err}");
+            assert!(
+                err.to_string()
+                    .contains("COSIM-INOUT: child or gate connection to p"),
+                "{driver}: {err}"
+            );
         }
         let src = r#"module dut(inout wire p);
             child u(.p(other));

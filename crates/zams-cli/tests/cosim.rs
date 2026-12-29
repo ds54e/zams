@@ -541,6 +541,60 @@ R1 n1 0 10k
     }
 
     #[test]
+    fn raw_pad_procedural_reads_follow_the_pullup() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "pad\nVdd vdd 0 1\nRp vdd pad 1k\nR0 q 0 1k\n.tran 10p 1n\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
+            "io":[{"port":"pad","node":"pad"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+        );
+        let check = |backend, body| {
+            // Verilator needs the Z mask for the released drive in (q, out, oe) order.
+            let mask = if backend == "verilator" {
+                "assign zams_dpi::drive_bval = 3'b010;"
+            } else {
+                ""
+            };
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1fs
+                    module sar(inout wire pad, output logic q);
+                        function automatic logic f(input logic v); f=v; endfunction
+                        assign pad = 1'bz;
+                        {mask}
+                        {body}
+                    endmodule"
+                ),
+            );
+            let out = b.cosim(
+                "dut.sp",
+                &["--digital-backend", backend, "--no-wave", "--probe", "v(q)"],
+            );
+            let q = scalar(&expect_code(out, 0), "v(q)");
+            assert!((q - 1000. / 1050.).abs() < 1e-14, "{body}: {q}");
+        };
+        for body in [
+            "always_comb begin q=0; unique case (pad) 1: q=f(1); default: q=f(0); endcase end",
+            "always_comb begin q=0; priority case (pad) 1: q=f(1); default: q=f(0); endcase end",
+            "function automatic logic g(input logic dummy); logic t; t=dummy; return f(pad); endfunction assign q=g(pad);",
+        ] {
+            check("icarus", body);
+        }
+        // Icarus 12 does not parse unique if.
+        if verilator::available() {
+            check(
+                "verilator",
+                "always_comb begin q=0; unique if (pad) q=f(1); else q=f(0); end",
+            );
+        }
+    }
+
+    #[test]
     fn raw_pad_rejects_child_and_gate_drives_but_preserves_direct_assign() {
         let b = Bench::new();
         b.put(
@@ -564,7 +618,11 @@ R1 n1 0 10k
         for drive in ["child u(.p(pad));", "bufif1 g(pad,1'b0,1'b1);"] {
             dut(drive);
             for backend in ["xezim", "icarus", "verilator"] {
-                reject(&b, &["--digital-backend", backend], "COSIM-INOUT");
+                reject(
+                    &b,
+                    &["--digital-backend", backend],
+                    "COSIM-INOUT: child or gate connection to pad",
+                );
             }
         }
         dut("assign pad = 1'b0;");

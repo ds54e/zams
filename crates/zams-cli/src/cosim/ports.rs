@@ -131,11 +131,13 @@ fn declared_index(mut words: &[&str]) -> Option<usize> {
 }
 
 fn after_parameters<'a, 's>(words: &'a [&'s str]) -> &'a [&'s str] {
-    match words.strip_prefix(&["#", "("]) {
-        Some(params) => params
+    match words {
+        ["#", "(", params @ ..] => params
             .get(boundary(params, &[")"]) + 1..)
             .unwrap_or_default(),
-        None => words,
+        // A delay or parameter override can also be a bare number or identifier.
+        ["#", value, rest @ ..] if value.starts_with(ident) || value.starts_with('\\') => rest,
+        _ => words,
     }
 }
 
