@@ -12,6 +12,49 @@ pub enum Direction {
     Fall,
 }
 
+#[derive(Clone, Copy)]
+pub enum ArcKind {
+    Ordinary,
+    Dc,
+    Tran,
+}
+
+impl ArcKind {
+    // The initial bias and the first transient solve can differ by ten
+    // representable steps at the same time (#1485). Use a small ULP band
+    // around the level, never an absolute voltage or minimum elapsed time.
+    pub fn level_equal(self, value: f64, level: f64) -> bool {
+        let steps = match self {
+            Self::Ordinary => 0,
+            Self::Dc => 4,
+            Self::Tran => 16,
+        };
+        value == level
+            || (value.is_finite()
+                && level.is_finite()
+                && value != 0.
+                && level != 0.
+                && value.to_bits().abs_diff(level.to_bits()) <= steps)
+    }
+
+    /// Count arrival at a plateau, never departure or chatter within it.
+    /// Use the actual right endpoint for interpolation on both axes of FIND.
+    pub fn edge_level(self, x: f64, y: f64, level: f64) -> Option<f64> {
+        if matches!(self, Self::Ordinary) {
+            return Some(level);
+        }
+        if !x.is_finite() || !y.is_finite() || self.level_equal(x, level) {
+            return None;
+        }
+        Some(if self.level_equal(y, level) { y } else { level })
+    }
+}
+
+pub(crate) fn sampled_arrival(x: f64, y: f64, level: f64) -> Option<(Direction, f64)> {
+    let level = ArcKind::Tran.edge_level(x, y, level)?;
+    Some((arrival(x, y, level)?, level))
+}
+
 /// Test an ordered chord after the caller validates its domain. AC measurements
 /// also use an ordered negative infinity for zero magnitude in dB.
 pub fn arrival(x: f64, y: f64, level: f64) -> Option<Direction> {
@@ -32,13 +75,17 @@ pub fn linear_hit(t0: f64, t: f64, x: f64, y: f64, level: f64) -> (f64, f64) {
         return (t, 0.);
     }
     let hit = crossing_coordinate(t0, t, x, y, level);
-    // Recenter the chord at the rounded hit when both translations
-    // are exact. The remaining offset can be smaller than one clock
-    // ulp and still matter when subtracting two nearby events.
+    // Recenter the chord at the rounded hit if both endpoints can be
+    // shifted. Keep the sub-ulp offset for delays between nearby events.
     let (a, da) = difference(t0, hit);
     let (b, db) = difference(t, hit);
-    if da == 0. && db == 0. && (a != t0 || b != t) {
-        let offset = crossing_coordinate(a, b, x, y, level);
+    if a.is_finite() && b.is_finite() && a != t0 && b != t {
+        let mut offset = crossing_coordinate(a, b, x, y, level);
+        // On a steep first step, t - hit can round. Interpolate the
+        // translation errors with the same weights before rounding once.
+        if da != 0. || db != 0. {
+            offset += crossing_coordinate(da, db, x, y, level);
+        }
         return difference(hit, -offset);
     }
     (hit, 0.)
@@ -90,7 +137,7 @@ pub fn crossings<'a>(
         .windows(2)
         .zip(values.windows(2))
         .filter_map(move |(t, v)| {
-            let direction = arrival(v[0], v[1], level)?;
+            let (direction, level) = sampled_arrival(v[0], v[1], level)?;
             if wanted.is_some_and(|d| d != direction) {
                 return None;
             }
@@ -150,6 +197,26 @@ mod tests {
         );
         for y in [[0., 0., 0.], [0., 0., -1.], [1., 1., 1.]] {
             assert_eq!(crossings(&t[..3], &y, 0., None).unwrap().next(), None);
+        }
+    }
+
+    #[test]
+    fn transient_plateau_has_a_bounded_width_and_no_time_cutoff() {
+        let level = 1.5_f64;
+        let near = f64::from_bits(level.to_bits() - 16);
+        let below = f64::from_bits(level.to_bits() - 17);
+        let above = f64::from_bits(level.to_bits() + 17);
+        let dt = 2_f64.powi(-72);
+        for (sign, direction) in [(1., Rise), (-1., Fall)] {
+            let t = [0., dt, 2. * dt, 3. * dt];
+            let y = [near, below, above, near].map(|v| sign * v);
+            let hits: Vec<_> = crossings(&t, &y, sign * level, None)
+                .unwrap()
+                .map(|c| (c.t_cross.to_bits(), c.direction))
+                .collect();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0], ((1.5 * dt).to_bits(), direction));
+            assert_eq!(hits[1].0, t[3].to_bits());
         }
     }
 

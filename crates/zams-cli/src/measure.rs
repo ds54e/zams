@@ -1,8 +1,8 @@
 //! Streaming measurements over transient endpoints and DC/AC sweep points.
 pub(super) mod checkpoint;
 use crate::probe_core::{
-    dense_difference, interpolate, intersection, level_equal, phase_near, ArcKind, Component,
-    Direction, Reduction, Signal, SignalArc, Window,
+    dense_difference, interpolate, intersection, phase_near, ArcKind, Component, Direction,
+    Reduction, Signal, SignalArc, Window,
 };
 use crate::{
     analysis::op::Signals,
@@ -1364,7 +1364,7 @@ impl Reading<'_> {
                 curves.map(|q| q.at(end))
             };
             let arcs = std::array::from_fn(|i| SignalArc {
-                kind: ArcKind::DcOrTran,
+                kind: ArcKind::Tran,
                 t0: t,
                 t: time,
                 x: x[i],
@@ -1587,7 +1587,9 @@ impl Accumulator<'_> {
                 }
                 // Keep a block whose last sample can count as a
                 // plateau arrival even if it just misses the level.
-                lo < hi && (lo <= b || level_equal(lo, b)) && (a <= hi || level_equal(hi, a))
+                lo < hi
+                    && (lo <= b || ArcKind::Tran.level_equal(lo, b))
+                    && (a <= hi || ArcKind::Tran.level_equal(hi, a))
             }))
         };
         match &self.spec.kind {
@@ -1686,8 +1688,10 @@ impl Accumulator<'_> {
                 defined: [left[i], right[i]],
                 curvature: 0.,
             };
-            if matches!(self.spec.analysis.as_str(), "dc" | "tran") {
-                arc.kind = ArcKind::DcOrTran;
+            if self.spec.analysis == "tran" {
+                arc.kind = ArcKind::Tran;
+            } else if self.spec.analysis == "dc" {
+                arc.kind = ArcKind::Dc;
             } else if arc.defined() && signals[i].is_some_and(|s| s.component == Component::Phase) {
                 // Carry the short arc across the entire trace, including
                 // edge thresholds. An undefined phasor starts a new chain.
@@ -3113,6 +3117,20 @@ R1 x 0 1k
     }
 
     #[test]
+    fn first_transient_segment_retains_steep_edges_and_real_jumps() -> Result<()> {
+        // Earlier than the spurious 7e-22 s crossing in #1485. Rounding
+        // the weight 1/5 before multiplying by this span loses one ulp.
+        let dt = 7. * 2_f64.powi(-72);
+        for (selector, x, y) in [("rise", 1., 3.5), ("fall", 2., -0.5)] {
+            let op = format!("when v(a)=1.5 {selector}=1");
+            let hit = transient_value(&op, &[(0., x), (dt, y)])?;
+            assert_eq!(hit.to_bits(), (dt / 5.).to_bits());
+            assert_eq!(transient_value(&op, &[(0., x), (0., y)])?, 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dc_threshold_roundoff_counts_only_arrivals_and_keeps_sample_bits() -> Result<()> {
         let below = 1_f64.next_down();
         let above = 1_f64.next_up();
@@ -3147,10 +3165,10 @@ R1 x 0 1k
                 "{op}"
             );
         }
-        assert!(!level_equal(0., f64::from_bits(1)));
-        assert!(!level_equal(f64::MAX, f64::INFINITY));
-        assert!(!level_equal(1., f64::from_bits(1_f64.to_bits() + 5)));
-        assert!(level_equal(-1., -above));
+        assert!(!ArcKind::Dc.level_equal(0., f64::from_bits(1)));
+        assert!(!ArcKind::Dc.level_equal(f64::MAX, f64::INFINITY));
+        assert!(!ArcKind::Dc.level_equal(1., f64::from_bits(1_f64.to_bits() + 5)));
+        assert!(ArcKind::Dc.level_equal(-1., -above));
         Ok(())
     }
 

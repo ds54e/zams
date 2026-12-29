@@ -59,6 +59,100 @@ fn check_wave(b: &Bench, op: &str, expected: Option<f64>) {
 }
 
 #[test]
+fn issue_1485_comparator_counts_the_first_full_period_at_one_and_four_threads() {
+    let b = Bench::new();
+    let deck = "* CMOS comparator, sine input around the 1.5 V reference, .ic on the output
+.model n nmos level=1 vto=0.5 kp=170u lambda=0.08 gamma=0.45 phi=0.8 tox=7.6n cgso=0.24n cgdo=0.24n
+.model p pmos level=1 vto=-0.6 kp=58u lambda=0.1 gamma=0.4 phi=0.8 tox=7.6n cgso=0.24n cgdo=0.24n
+Vdd vdd 0 3
+Vb nb 0 0.8
+Vr r 0 1.5
+Vi i 0 SIN(1.5 0.5 1meg)
+M5 t nb 0 0 n w=20u l=1u
+M1 x r t 0 n w=20u l=0.5u
+M2 y i t 0 n w=20u l=0.5u
+M3 x x vdd vdd p w=10u l=0.5u
+M4 y x vdd vdd p w=10u l=0.5u
+M6 z y vdd vdd p w=20u l=0.5u
+M7 z y 0 0 n w=5u l=0.5u
+M8 o z vdd vdd p w=20u l=0.5u
+M9 o z 0 0 n w=10u l=0.5u
+CL o 0 100f
+.ic v(o)=0.4
+.tran 20n 5u
+.meas tran r1 when v(i)=1.5 rise=1
+.meas tran r2 when v(i)=1.5 rise=2
+.meas tran td trig v(i) val=1.5 rise=1 targ v(o) val=1.5 rise=2
+.end
+";
+    std::fs::write(b.0.join("case.sp"), deck).unwrap();
+    let run = |threads| {
+        b.ok(&[
+            "sim",
+            "case.sp",
+            "--threads",
+            threads,
+            "--probe",
+            "v(i),v(o)",
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "grid.zwf",
+            "--json",
+        ])
+    };
+    let doc = check_parity(&run("1"), &run("4"));
+    let values = &doc["runs"].array()[0]["measurements"];
+    assert!((values["r1"].number() - 1e-6).abs() < 1e-12, "{values:?}");
+    assert!((values["r2"].number() - 2e-6).abs() < 1e-12, "{values:?}");
+    assert!((values["td"].number() + 497e-9).abs() < 1e-9, "{values:?}");
+    for card in deck.lines().filter_map(|s| s.strip_prefix(".meas tran ")) {
+        let (name, op) = card.split_once(' ').unwrap();
+        check_wave(&b, op, Some(values[name].number()));
+    }
+}
+
+#[test]
+fn issue_1485_roundoff_at_start_and_on_a_plateau_is_not_an_edge() {
+    let below = f64::from_bits(1.5_f64.to_bits() - 10);
+    let above = f64::from_bits(1.5_f64.to_bits() + 10);
+    let b = waveform(&[
+        [0., 1.5, 1.5],
+        [0., below, above],
+        [1., 2., 1.],
+        [3., 1., 2.],
+        [5., below, above],
+        [6., above, below],
+        [7., below, above],
+        [8., 2., 1.],
+    ]);
+    for (op, expected) in [
+        ("when v(a)=1.5 rise=1", 5.),
+        ("when v(b)=1.5 fall=1", 5.),
+        ("when v(a)=1.5 cross=1", 2.),
+        ("when v(b)=1.5 cross=1", 2.),
+        ("trig v(a) val=1.5 rise=1 targ v(b) val=1.5 cross=1", -3.),
+        ("trig v(a) val=1.5 cross=1 targ v(b) val=1.5 fall=1", 3.),
+    ] {
+        check_wave(&b, op, Some(expected));
+    }
+    check_wave(&b, "when v(a)=1.5 cross=3", None);
+    assert_eq!(
+        b.ok(&["wave", "find", "grid.zwf", "--probe", "v(a)", "--cross", "1.5"]),
+        "row,time_s,direction\n3,2,fall\n4,5,rise\n"
+    );
+
+    // Neither block bound reaches the exact threshold. Both indexed scans
+    // must still visit the arrival at the first plateau sample.
+    let b = waveform(&[[0., 1., 2.], [1., below, above], [2., below, above]]);
+    check_wave(&b, "when v(b)=1.5 fall=1", Some(1.));
+    assert_eq!(
+        b.ok(&["wave", "find", "grid.zwf", "--probe", "v(a)", "--cross", "1.5"]),
+        "row,time_s,direction\n1,1,rise\n"
+    );
+}
+
+#[test]
 fn linear_edges_count_arrivals_in_each_inclusive_window() {
     // a crosses zero at 0.5, 3.5, 8 and 12. b = 2t + 1.
     let b = waveform(&[

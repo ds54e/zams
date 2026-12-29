@@ -7,7 +7,7 @@ use crate::{
 };
 use std::borrow::Cow;
 pub(crate) use zams_cli::crossing_contract::{
-    arrival, crossing_coordinate, difference, interpolate, Direction,
+    arrival, crossing_coordinate, difference, interpolate, ArcKind, Direction,
 };
 use zams_cli::crossing_contract::{fraction, linear_hit, weighted_interpolation};
 use zams_solve::{Circuit, Complex64, DenseStep, Node, Simulator, GROUND};
@@ -706,23 +706,6 @@ impl WindowIntegral {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ArcKind {
-    Ordinary,
-    DcOrTran,
-}
-
-// Allow a few rounding steps in a DC or transient sample. An absolute tolerance
-// would erase small signals and a relative tolerance can underflow near zero.
-pub(crate) fn level_equal(value: f64, level: f64) -> bool {
-    value == level
-        || (value.is_finite()
-            && level.is_finite()
-            && value != 0.
-            && level != 0.
-            && value.to_bits().abs_diff(level.to_bits()) <= 4)
-}
-
 // Move by at most one turn, preserving the sign of a half-turn tie and -0.
 pub(crate) fn phase_near(angle: f64, reference: f64) -> f64 {
     if angle - reference > 180. {
@@ -800,21 +783,7 @@ impl SignalArc {
     }
 
     pub(crate) fn edge_level(self, level: f64) -> Option<f64> {
-        match self.kind {
-            ArcKind::DcOrTran => {
-                // Count arrival at a plateau, never departure or chatter
-                // within it. Use the actual endpoint for both axes of FIND.
-                if !self.x.is_finite() || !self.y.is_finite() || level_equal(self.x, level) {
-                    return None;
-                }
-                Some(if level_equal(self.y, level) {
-                    self.y
-                } else {
-                    level
-                })
-            }
-            ArcKind::Ordinary => Some(level),
-        }
+        self.kind.edge_level(self.x, self.y, level)
     }
 
     pub(crate) fn defined(self) -> bool {

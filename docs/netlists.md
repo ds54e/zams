@@ -351,7 +351,7 @@ In transient and DC measurements, `WHEN V(a)=V(b) RISE=1` finds the first rising
 
 Use `RISE`, `FALL` or `CROSS` to disambiguate repeated crossings. Direct `--json` reports per-run measurements in `runs`. Check exit status and diagnostics for nulls. For a version 1 transient report use `sim --json-out -`.
 
-DC and transient measurements count an arrival at a plateau once. To absorb solver roundoff, nonzero samples within four floating-point steps of a nonzero threshold count as equal to it. A zero threshold retains exact comparisons.
+DC and transient measurements count an arrival at a plateau once. Starting on the threshold or leaving it does not count as a crossing. To absorb solver roundoff, nonzero samples count as equal to a nonzero threshold within four floating-point steps for DC and 16 for transients, including `wave meas` and `wave find`. A zero threshold retains exact comparisons.
 
 ### Initial conditions
 

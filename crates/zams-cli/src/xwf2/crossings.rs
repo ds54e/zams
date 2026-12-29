@@ -1,11 +1,13 @@
 use super::{invalid, Bounds, Reader, Result};
-use crate::crossing_contract::{arrival, linear_hit, Direction};
+use crate::crossing_contract::{linear_hit, sampled_arrival, ArcKind, Direction};
 use std::io::{Read, Seek};
 use std::ops::Range;
 
 impl Bounds {
     fn can_cross(self, level: f64) -> bool {
-        self.0 < self.1 && self.0 <= level && level <= self.1
+        self.0 < self.1
+            && (self.0 <= level || ArcKind::Tran.level_equal(self.0, level))
+            && (level <= self.1 || ArcKind::Tran.level_equal(self.1, level))
     }
 }
 
@@ -55,10 +57,7 @@ impl<R: Read + Seek> Reader<R> {
                 let mut times = None;
                 for (i, pair) in values.windows(2).enumerate() {
                     let (a, b) = (pair[0], pair[1]);
-                    if !a.is_finite() || !b.is_finite() {
-                        continue;
-                    }
-                    let Some(direction) = arrival(a, b, level) else {
+                    let Some((direction, level)) = sampled_arrival(a, b, level) else {
                         continue;
                     };
                     if times.is_none() {
