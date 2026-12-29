@@ -1,7 +1,10 @@
 //! Match on physical terminals, before the importer's short and pin aliases.
 //! Solver names come from the actual stamped branches, never from display names.
 use super::{LoadedDeck, Network, Result};
-use crate::{cards::lowercase, rc::WireMap};
+use crate::{
+    cards::lowercase,
+    rc::{ParasiticProvenance, PortTies, WireMap},
+};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -12,6 +15,7 @@ use zams_solve::{Circuit, CircuitBuilder, NameArena, GROUND};
 pub(super) struct Layout<'a> {
     pub rc: &'a Network,
     pub map: &'a WireMap,
+    pub records: Vec<&'a ParasiticProvenance>,
     pub nets: BTreeSet<String>,
     arena: Arc<NameArena>,
     names: Vec<Option<&'a str>>,
@@ -25,6 +29,17 @@ impl<'a> Layout<'a> {
         let mut names = vec![None; arena.len()];
         let mut shorted = vec![false; arena.len()];
         let mut nets = BTreeSet::new();
+        // Reduced DSPF ties are explicit branches. Keep their bound names
+        // even for ports that have no finite branch of their own.
+        if !map.dspf_shorts.is_empty() {
+            let bound = rc.circuit_names();
+            for p in &map.dspf_shorts {
+                nets.insert(p.net_name.to_ascii_lowercase());
+                for id in [p.endpoints.0, p.endpoints.1] {
+                    names[id as usize] = Some(bound[id as usize]);
+                }
+            }
+        }
         let mut resistors = rc.resistances();
         let mut capacitors = rc.capacitances();
         for p in &map.records {
@@ -58,6 +73,7 @@ impl<'a> Layout<'a> {
         Ok(Self {
             rc,
             map,
+            records: map.dspf_shorts.iter().chain(&map.records).collect(),
             nets,
             arena,
             names,
@@ -66,7 +82,7 @@ impl<'a> Layout<'a> {
     }
 
     fn key(&self, index: usize) -> (Cow<'_, str>, &str, &str, &str) {
-        let p = &self.map.records[index];
+        let p = self.records[index];
         // Mirror deduplication retains whichever D_NET appears first.
         let owner = if p.kind == "C_cc" {
             Cow::Borrowed("")
@@ -81,13 +97,14 @@ impl<'a> Layout<'a> {
     fn stamp(
         &self,
         builder: &mut CircuitBuilder,
+        ties: &mut PortTies,
         active: impl Iterator<Item = (usize, f64)> + Clone,
     ) {
         // Keep lumped pin aliases, but reopen both physical terminals of
         // a jumper so it can also be edited into a finite resistance.
         let id = |raw: u32, bound: u32| if self.shorted[raw as usize] { raw } else { bound } as usize;
         let branches = active.map(|(i, value)| {
-            let p = &self.map.records[i];
+            let p = self.records[i];
             (
                 id(p.source_nodes.0, p.endpoints.0),
                 id(p.source_nodes.1, p.endpoints.1),
@@ -116,7 +133,7 @@ impl<'a> Layout<'a> {
             for (i, j, resistor, value) in branches.clone().filter(|b| b.2 == r) {
                 let (p, n) = (nodes[i], nodes[j]);
                 if resistor && value == 0. {
-                    builder.spice_resistor(p, n, 0.);
+                    ties.stamp(builder, p, n);
                 } else if resistor {
                     builder.resistor(p, n, value);
                 } else if value != 0. {
@@ -167,7 +184,7 @@ fn order_route(
     let terminals = host.terminal_names()?;
     let ends = |edit: &Change| {
         let index = if adding { edit.new } else { edit.old };
-        layout.map.records[index.unwrap()].source_nodes
+        layout.records[index.unwrap()].source_nodes
     };
     let mut neighbors = BTreeMap::<_, Vec<_>>::new();
     for (a, b) in wires.iter().map(ends) {
@@ -223,12 +240,12 @@ pub(super) fn changes<'a>(
     // Match stable IDs first, so an inserted parallel branch cannot steal
     // an existing ID. Section indices can change when a file is re-exported.
     let mut unmatched = BTreeMap::<_, Vec<usize>>::new();
-    for i in 0..old.map.records.len() {
+    for i in 0..old.records.len() {
         unmatched.entry(old.key(i)).or_default().push(i);
     }
-    let mut paired = vec![None; new.map.records.len()];
+    let mut paired = vec![None; new.records.len()];
     for by_id in [true, false] {
-        for (j, p) in new.map.records.iter().enumerate() {
+        for (j, p) in new.records.iter().enumerate() {
             if paired[j].is_some() {
                 continue;
             }
@@ -236,7 +253,7 @@ pub(super) fn changes<'a>(
                 continue;
             };
             let at = ids.iter().position(|&i| {
-                let q = &old.map.records[i];
+                let q = old.records[i];
                 if by_id {
                     q.segment_id == p.segment_id
                 } else {
@@ -250,8 +267,8 @@ pub(super) fn changes<'a>(
     }
     let mut edits = Vec::new();
     for (j, previous) in paired.into_iter().enumerate() {
-        let p = &new.map.records[j];
-        if previous.is_some_and(|i| old.map.records[i].nominal_value == p.nominal_value) {
+        let p = new.records[j];
+        if previous.is_some_and(|i| old.records[i].nominal_value == p.nominal_value) {
             continue;
         }
         edits.push(Change {
@@ -263,7 +280,7 @@ pub(super) fn changes<'a>(
         });
     }
     for i in unmatched.into_values().flatten() {
-        let p = &old.map.records[i];
+        let p = old.records[i];
         edits.push(Change {
             net: p.net_name.to_ascii_lowercase(),
             kind: p.kind,
@@ -291,22 +308,21 @@ pub(super) fn replay(
     let rc = deck.parasitics.take();
     let mut builder = deck.builder_from(&deck.base)?;
     deck.parasitics = rc;
-    let mut values: Vec<_> = old
-        .map
-        .records
-        .iter()
-        .map(|p| Some(p.nominal_value))
-        .collect();
+    let mut values: Vec<_> = old.records.iter().map(|p| Some(p.nominal_value)).collect();
     let mut added = Vec::new();
     for edit in prefix {
         if let Some(i) = edit.old {
-            values[i] = edit.new.map(|j| new.map.records[j].nominal_value);
+            values[i] = edit.new.map(|j| new.records[j].nominal_value);
         } else if let Some(j) = edit.new {
-            added.push((j, new.map.records[j].nominal_value));
+            added.push((j, new.records[j].nominal_value));
         }
     }
+    // A replacement strap can close a loop until the old tie is removed.
+    // Track both sets of active ties together, afresh for each replay step.
+    let mut ties = PortTies::default();
     old.stamp(
         &mut builder,
+        &mut ties,
         values
             .iter()
             .copied()
@@ -314,7 +330,7 @@ pub(super) fn replay(
             .filter_map(|(i, v)| Some((i, v?))),
     );
     if !added.is_empty() {
-        new.stamp(&mut builder, added.iter().copied());
+        new.stamp(&mut builder, &mut ties, added.iter().copied());
     }
     deck.finish_circuit(builder)
 }

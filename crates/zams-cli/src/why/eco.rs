@@ -6,7 +6,10 @@ mod report;
 
 use super::{Flags, LoadedDeck, Result};
 use crate::{
-    analysis::pex::plan, deck::load_mixed_inputs, outcome, parse_flags_with_inputs, rc::Network,
+    analysis::pex::{plan, MetricValue},
+    deck::load_mixed_inputs,
+    outcome, parse_flags_with_inputs,
+    rc::Network,
     Exit,
 };
 use diff::Layout;
@@ -84,7 +87,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     // Steps 0..=edits.len() share the old pin bindings. Keep the actual new
     // import separate so a binding change cannot be charged to the last edit.
     let after_step = edits.len() + 1;
-    let solve = |step: usize| -> Result<f64> {
+    let solve = |step: usize| -> Result<MetricValue> {
         let (plan, cards) = if step == after_step {
             (&after, &new_cards)
         } else {
@@ -101,16 +104,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         } else {
             diff::replay(&mut deck, &old, &new, &edits[..step])?
         };
-        let value = metric.solve(&deck, circuit, &flags)?;
-        value
+        let reading = metric.solve(&deck, circuit, &flags)?;
+        reading
+            .value
             .is_finite()
-            .then_some(value)
+            .then_some(reading)
             .ok_or_else(|| Exit::Inconclusive.error("non-finite ECO metric"))
     };
     let values = evaluate(after_step + 1, workers, solve)?;
     let replay = &values[..after_step];
     let after_metric = values[after_step];
-    metric.check(after_metric);
+    metric.check(after_metric.value);
     report::publish(&metric.name, &old, &new, &edits, replay, after_metric)
 }
 
@@ -118,9 +122,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 fn evaluate(
     count: usize,
     workers: usize,
-    solve: impl Fn(usize) -> Result<f64> + Sync,
-) -> Result<Vec<f64>> {
-    let mut values = vec![0.; count];
+    solve: impl Fn(usize) -> Result<MetricValue> + Sync,
+) -> Result<Vec<MetricValue>> {
+    let mut values = vec![MetricValue::default(); count];
     std::thread::scope(|scope| -> Result<()> {
         let size = count.div_ceil(workers);
         let mut jobs = Vec::new();

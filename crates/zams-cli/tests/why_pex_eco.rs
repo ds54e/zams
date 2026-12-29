@@ -72,15 +72,21 @@ const ECO: &[&str] = &[
     "new.spef",
 ];
 
-fn run(c: &Case, threads: &str) -> Vec<u8> {
-    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
-        .current_dir(&c.0)
-        .args(ECO)
-        .args(["--spec", "td < 50p", "--threads", threads, "--json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    output.stdout
+fn deterministic(c: &Case, args: &[&str]) -> Json {
+    let run = |threads: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(args)
+            .args(["--threads", threads])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let one = run("1");
+    assert_eq!(one, run("4"));
+    json::parse(&one)
 }
 
 fn coords(j: &Json) -> Vec<f64> {
@@ -109,9 +115,7 @@ fn why_pex_eco_delay_matches_live_solves_and_physical_terminals() {
     let bridge = measure("bridge.spef");
     let new = measure("new.spef");
     assert!(old < 50e-12 && new > 100e-12 && new > bridge && bridge > old);
-    let bytes = run(&c, "1");
-    assert_eq!(bytes, run(&c, "4"));
-    let result = json::parse(std::str::from_utf8(&bytes).unwrap());
+    let result = deterministic(&c, &[ECO, &["--spec", "td < 50p", "--json"]].concat());
     let s = &result["summary"];
     assert_eq!(s["solves"].number(), 4.);
     assert_eq!(s["old_metric"].number(), old);
@@ -243,6 +247,15 @@ fn why_pex_eco_keeps_a_pin_rebinding_out_of_the_last_resistor_delta() {
     assert!(s["segments"].array().is_empty());
     assert_eq!(s["sum_attributed_delta"].number(), 0.);
     assert_eq!(s["residual"].number(), s["delta_metric"].number());
+
+    // A real pin change stays inconclusive even at picovolt scale.
+    c.write(
+        "d.sp",
+        "divider\nVin in 0 1p\nRfeed in out 1k\nRload out 0 1k\n.end",
+    );
+    let tiny = c.run(&[ECO, &["--spec", "v(out)"]].concat(), 5);
+    assert!(matches!(tiny["summary"]["additive"], Json::False));
+    assert!(check(&tiny, "additivity")["max"].number() < 1e-20);
 }
 
 #[test]
@@ -428,6 +441,7 @@ fn why_pex_eco_ac_gain_matches_the_one_pole_response() {
     assert!((s["new_metric"].number() - gain(2.)).abs() < 1e-14);
     assert!((s["delta_metric"].number() - (gain(2.) - gain(1.))).abs() < 1e-14);
     assert_eq!(s["segments"].array()[0]["delta_c"].number(), 1e-12);
+    assert!((check(&j, "additivity")["max"].number() - 1e-10).abs() < 1e-24);
 }
 
 #[test]
@@ -724,5 +738,508 @@ Rload out 0 1k
         assert_eq!(s["old_metric"].number(), before);
         assert_eq!(s["new_metric"].number(), after);
         assert_eq!(s["replay_all_metric"].number(), after);
+    }
+}
+
+#[test]
+fn why_pex_differential_voltage_keeps_both_terminals_in_every_solve() {
+    let c = Case::new(
+        "bridge
+V1 in 0 1
+R1 in a 1k
+R2 a 0 1k
+R3 in b 1k
+R4 b 0 1k
+.op
+.end",
+    );
+    c.write(
+        "w.dspf",
+        "*|DSPF 1.3
+*|NET a 1f
+*|I (R1:2 R1 2 B)
+*|I (R2:1 R2 1 B)
+Rw1 R1:2 a 100
+Rw2 a R2:1 10
+C1 a 0 1f",
+    );
+    // Compare the raw attribution, since --json also reports the thread budget.
+    let args = ["why", "pex", "d.sp", "--parasitics", "w.dspf", "--spec"];
+    let solve = |spec| deterministic(&c, &[&args[..], &[spec]].concat());
+    let expected = 1010. / 2110. - 0.5;
+    let s = solve("v(a,b) > -0.01");
+    assert_eq!(s["verdict"].string(), "EXPLAINED");
+    assert_eq!(s["screen"].string(), "adjoint");
+    assert_eq!(s["m_sch"].number(), 0.);
+    assert_eq!(s["m_joint"].number(), 0.);
+    assert!((s["m_full"].number() - expected).abs() < 1e-14);
+    let net = &s["nets"].array()[0];
+    assert_eq!(net["nets"].array()[0].string(), "a");
+    for key in ["loo", "aoi"] {
+        assert!((net[key].number() - expected).abs() < 1e-14);
+    }
+    let pass = solve("v(a,b) < 1");
+    assert_eq!(pass["verdict"].string(), "NO_VIOLATION");
+    assert_eq!(pass["m_sch"].number(), 0.);
+    assert_eq!(pass["m_full"].number(), s["m_full"].number());
+    assert!(pass["nets"].array().is_empty());
+}
+
+#[test]
+fn why_pex_keeps_measurement_terminals_and_current_with_an_explicit_probe() {
+    let c = Case::new(
+        "bridge
+.param load=1k
+V1 in 0 1 ac 1
+R1 in a 1k
+R2 a 0 {load}
+R3 in b 1k
+R4 b 0 1k
+.dc V1 0 1 1
+.meas dc supply find i(V1) at=1
+.meas dc diff find v(a,b) at=1
+.ac lin 2 1k 2k
+.meas ac gain find vm(a,b) at=1k
+.tran 1p 5p
+.meas tran sample find v(a,b) at=3p
+.end",
+    );
+    c.write("w.dspf", "*|NET a 0\nRw a 0 1k");
+    // The override gives V(a) = 2/3 V before extraction and 2/5 V after.
+    // V(b) stays at 1/2 V. Only the spec determines the selected column.
+    for (spec, sch, full) in [
+        ("v(a,b) > 0", 1. / 6., -0.1),
+        ("diff > 0", 1. / 6., -0.1),
+        ("sample > 0", 1. / 6., -0.1),
+        ("gain > 0.15", 1. / 6., 0.1),
+        ("supply > -1m", -1. / 1200., -1.1e-3),
+    ] {
+        let s = deterministic(
+            &c,
+            &[
+                "why",
+                "pex",
+                "d.sp",
+                "--parasitics",
+                "w.dspf",
+                "--probe",
+                "i(V1),v(a,b)",
+                "--set",
+                "load=2k",
+                "--spec",
+                spec,
+            ],
+        );
+        assert_eq!(s["verdict"].string(), "EXPLAINED", "{spec}");
+        assert!((s["m_sch"].number() - sch).abs() < 1e-14, "{spec}");
+        assert!((s["m_full"].number() - full).abs() < 1e-14, "{spec}");
+        assert_eq!(s["m_joint"].number(), s["m_sch"].number());
+    }
+}
+
+#[test]
+fn why_pex_operating_point_measurement_ranks_by_rc_without_an_adjoint() {
+    let c = Case::new(
+        "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.op
+.meas dc vo find v(out) at=0
+.end",
+    );
+    // The other net has more capacitance but a much smaller RC product.
+    c.write(
+        "w.dspf",
+        "*|NET a 0\nRa a 0 1\nCa a 0 10f\n*|NET out 0\nRw out 0 1k\nCw out 0 1f",
+    );
+    let args = [
+        "why",
+        "pex",
+        "d.sp",
+        "--parasitics",
+        "w.dspf",
+        "--top-nets",
+        "1",
+        "--spec",
+    ];
+    let s = deterministic(&c, &[&args[..], &["vo > 0.4"]].concat());
+    assert_eq!(s["screen"].string(), "rc_magnitude");
+    assert_eq!(s["adjoint_passes"].number(), 0.);
+    assert_eq!(s["verdict"].string(), "EXPLAINED");
+    assert_eq!(s["nets"].array()[0]["nets"].array()[0].string(), "out");
+    assert!((s["m_full"].number() - 1. / 3.).abs() < 1e-14);
+
+    let j = c.run(&[&args[..], &["i(V1) > 0"]].concat(), 3);
+    assert!(j["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("unknown --spec metric i(v1)"));
+}
+
+#[test]
+fn why_pex_eco_allows_roundoff_between_independent_nonlinear_solves() {
+    let c = Case::new(
+        "two level-1 stages
+V1 in 0 1.2
+R1 in out 1k
+M1 out in 0 0 nm w=2u l=1u
+M2 z out 0 0 nm w=4u l=1u
+R2 in z 2k
+.model nm nmos level=1 vto=0.4 kp=200u lambda=0.05
+.op
+.end",
+    );
+    let header = "*SPEF
+*DIVIDER /
+*DELIMITER :
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*D_NET out 0
+*CONN
+*I R1:2 O
+*I M1:d O
+*I M2:g I
+*RES";
+    c.write(
+        "old.spef",
+        &format!("{header}\n1 out R1:2 35\n2 out M1:d 120\n3 out M2:g 20\n*END"),
+    );
+    c.write(
+        "new.spef",
+        &format!("{header}\n1 out:1 R1:2 35\n2 out:1 out 50\n3 out M1:d 20\n4 out M2:g 20\n*END"),
+    );
+    let j = deterministic(&c, &[ECO, &["--spec", "v(z)", "--json"]].concat());
+    let s = &j["summary"];
+    let old = s["old_metric"].number();
+    let new = s["new_metric"].number();
+    assert!((old - 0.8362863545703689).abs() < 1e-12);
+    assert!((new - 0.8435897298220998).abs() < 1e-12);
+    let residual = s["residual"].number();
+    assert_eq!(residual, new - s["replay_all_metric"].number());
+    assert!(residual.abs() < 1e-12);
+    assert!(matches!(s["additive"], Json::True));
+    let check = check(&j, "additivity");
+    assert_eq!(check["status"].string(), "PASS");
+    assert_eq!(check["value"].number(), residual.abs());
+    assert!(check["max"].number() < (new - old) * 1e-6);
+}
+
+#[test]
+fn why_pex_eco_near_balanced_nonlinear_pair_uses_terminal_voltages() {
+    // Both arms are rerouted. The difference is tiny at either endpoint,
+    // even though the partially edited bridge is far from balanced.
+    for (r2, expected) in [(1000., -1e-12..1e-12), (1000.03, 9.8e-6..9.9e-6)] {
+        let c = matched_stages(r2);
+        let j = deterministic(&c, &[ECO, &["--spec", "v(p,n)", "--json"]].concat());
+        let s = &j["summary"];
+        for field in ["old_metric", "new_metric", "replay_all_metric"] {
+            assert!(expected.contains(&s[field].number()));
+        }
+        assert!(s["segments"]
+            .array()
+            .iter()
+            .any(|step| step["metric_after"].number().abs() > 0.02));
+        let tolerance = check(&j, "additivity")["max"].number();
+        assert!((tolerance - 1.2e-10).abs() < 1e-24);
+        assert_eq!(
+            s["residual"].number(),
+            s["new_metric"].number() - s["replay_all_metric"].number()
+        );
+        assert!(s["residual"].number().abs() <= tolerance);
+        assert!(matches!(s["additive"], Json::True));
+
+        let j = deterministic(&c, &[ECO, &["--spec", "vos", "--json"]].concat());
+        assert!(matches!(j["summary"]["additive"], Json::True));
+        assert!((check(&j, "additivity")["max"].number() - 1.2e-10).abs() < 1e-24);
+    }
+}
+
+#[test]
+fn why_pex_eco_scales_only_the_selected_voltage_at_its_sample() {
+    let c = Case::new(
+        "divider
+V1 in 0 pulse(0.25 1 1n 1p 1p 2n 4n)
+R1 in out 1k
+R2 out 0 1k
+.dc V1 0 1 0.5
+.meas dc vo find v(out) at=0.25
+.meas dc threshold find v(out) when v(in)=0.25
+.meas dc lowest min v(out) from=0.25
+.meas dc mean avg v(out) to=0.25
+.meas dc supply find i(V1) at=0.25
+.tran 1p 2n
+.meas tran sample find v(out) at=0.5n
+.end",
+    );
+    write_cap_eco(&c);
+    // Both analyses reach 1 V elsewhere. The requested points see only 0.25 V.
+    for (spec, scale) in [
+        ("vo", 0.25),
+        ("threshold", 0.25),
+        ("lowest", 0.25),
+        ("mean", 0.25),
+        ("sample", 0.25),
+        ("supply", 0.25 / 2000.),
+    ] {
+        let j = deterministic(&c, &[ECO, &["--spec", spec, "--json"]].concat());
+        let tolerance = check(&j, "additivity")["max"].number();
+        assert!((tolerance / (scale * 1e-10) - 1.).abs() < 1e-14, "{spec}");
+    }
+}
+
+#[test]
+fn why_pex_eco_split_supply_uses_node_voltages_even_at_zero_output() {
+    let c = Case::new(
+        "balanced divider
+V1 hi 0 1.2
+V2 lo 0 -1.2
+R1 hi out 1k
+R2 out lo 1k
+R3 hi lo 0.1
+.op
+.meas dc vo find v(out) at=0
+.end",
+    );
+    // Add equal paths to both rails, in a different stamp order from replay.
+    // The supply current exceeds 24 A and must not enter the voltage scale.
+    let header = "*SPEF\n*R_UNIT 1 OHM\n*D_NET out 0\n*RES";
+    c.write(
+        "old.spef",
+        &format!("{header}\n1 out hi 120\n2 out lo 120\n*END"),
+    );
+    c.write(
+        "new.spef",
+        &format!("{header}\n2 out lo 120\n3 out hi 35\n1 out hi 120\n4 out lo 35\n*END"),
+    );
+    for spec in ["v(out)", "vo"] {
+        let j = deterministic(&c, &[ECO, &["--spec", spec, "--json"]].concat());
+        let s = &j["summary"];
+        for field in ["old_metric", "new_metric", "replay_all_metric"] {
+            assert!(s[field].number().abs() < 1e-14);
+        }
+        assert!((check(&j, "additivity")["max"].number() - 1.2e-10).abs() < 1e-24);
+        assert!(matches!(s["additive"], Json::True));
+    }
+}
+
+#[test]
+fn why_pex_eco_matched_skew_uses_crossing_times() {
+    let c = matched_stages(1000.);
+    let j = deterministic(&c, &[ECO, &["--spec", "skew", "--json"]].concat());
+    let s = &j["summary"];
+    for field in ["old_metric", "new_metric", "replay_all_metric"] {
+        assert!(s[field].number().abs() < 1e-20);
+    }
+    let crossing = c.run(&[ECO, &["--spec", "crossing"]].concat(), 0);
+    let scale = check(&crossing, "additivity")["max"].number();
+    assert!((check(&j, "additivity")["max"].number() / scale - 1.).abs() < 1e-10);
+    assert!(matches!(s["additive"], Json::True));
+}
+
+#[test]
+fn why_pex_eco_nonlinear_transient_measurement_keeps_its_own_scale() {
+    let c = matched_stages(1000.03);
+    let crossing = |file| {
+        let j = c.run(&["sim", "d.sp", "--parasitics", file], 0);
+        j["runs"].array()[0]["measurements"]["crossing"].number()
+    };
+    let j = deterministic(&c, &[ECO, &["--spec", "crossing", "--json"]].concat());
+    let s = &j["summary"];
+    let old = crossing("old.spef");
+    let new = crossing("new.spef");
+    assert!(old - new > 100e-12);
+    assert_eq!(s["old_metric"].number(), old);
+    assert_eq!(s["new_metric"].number(), new);
+    let scale = old
+        .abs()
+        .max(new.abs())
+        .max(s["replay_all_metric"].number().abs());
+    assert_eq!(check(&j, "additivity")["max"].number(), 1e-10 * scale);
+    assert!(matches!(s["additive"], Json::True));
+}
+
+fn matched_stages(r2: f64) -> Case {
+    let c = Case::new(&format!(
+        "matched stages
+V1 in 0 dc 1.2 pulse(0.9 1.2 0.1n 0.1n 0.1n 2n 4n)
+R1 in p 1k
+R2 in n {r2}
+M1 p in 0 0 nm w=10u l=1u
+M2 n in 0 0 nm w=10u l=1u
+C1 p 0 500f
+C2 n 0 500f
+Rdiff p n 10k
+.model nm nmos level=1 vto=0.4 kp=200u lambda=0.05
+.tran 1p 1n
+.measure tran crossing when v(p)=0.62 fall=1
+.measure tran vos find v(p,n) at=0.9n
+.measure tran skew trig v(p) val=0.62 fall=1 targ v(n) val=0.62 fall=1
+.end"
+    ));
+    for (file, split) in [("old.spef", false), ("new.spef", true)] {
+        let mut spef = String::from("*SPEF\n*R_UNIT 1 OHM\n");
+        for (x, i) in [("p", 1), ("n", 2)] {
+            spef.push_str(&format!(
+                "*D_NET {x} 0\n*CONN\n*I R{i}:2 O\n*I M{i}:d O\n*RES\n"
+            ));
+            let wires = if split {
+                format!("1 {x}:1 {x} 50\n2 {x} M{i}:d 20\n3 {x}:1 R{i}:2 35")
+            } else {
+                format!("1 {x} R{i}:2 35\n2 {x} M{i}:d 120")
+            };
+            spef.push_str(&format!("{wires}\n*END\n"));
+        }
+        c.write(file, &spef);
+    }
+    c
+}
+
+#[test]
+fn why_pex_eco_replays_reduced_dspf_port_ties_once() {
+    let c = Case::new("strap\nV1 in 0 1\nR1 in a 1k\nR2 b 0 1k\nR3 c 0 1k\n.op\n.end");
+    for (name, ohms) in [("old", 100), ("new", 200)] {
+        let spef = format!("{name}.spef");
+        let dspf = format!("{name}.dspf");
+        c.write(
+            &spef,
+            &format!(
+                "*SPEF
+*DIVIDER /
+*DELIMITER :
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*PORTS
+a B
+b B
+c B
+*D_NET a 0
+*CONN
+*P a B
+*P b B
+*P c B
+*RES
+1 a b 0
+2 b c {ohms}
+*END"
+            ),
+        );
+        c.run(
+            &[
+                "pdk",
+                "rc",
+                "--netlist",
+                &spef,
+                "--reduce",
+                &dspf,
+                "--rtol",
+                "0",
+            ],
+            0,
+        );
+        let reduced = std::fs::read_to_string(c.0.join(dspf)).unwrap();
+        assert!(reduced.contains("R__zams_short_0 b a 0"));
+    }
+    // With a and b strapped, V(c) = 1 / (3 + 2 Rwire / 1 kOhm).
+    let (old, new) = (1. / 3.2, 1. / 3.4);
+    let compare = |a: &str, b: &str| {
+        let args = ["why", "pex", "d.sp", "--old-spef", a, "--new-spef", b];
+        deterministic(&c, &[&args[..], &["--spec", "v(c)"]].concat())
+    };
+    for ext in ["spef", "dspf"] {
+        let s = compare(&format!("old.{ext}"), &format!("new.{ext}"));
+        assert!((s["old_metric"].number() - old).abs() < 1e-14);
+        assert!((s["new_metric"].number() - new).abs() < 1e-14);
+        assert_eq!(s["replay_all_metric"].number(), s["new_metric"].number());
+        assert_eq!(s["residual"].number(), 0.);
+        assert!(matches!(s["additive"], Json::True));
+        for group in ["nets", "segments"] {
+            let rows = s[group].array();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["net"].string(), "a");
+            assert_eq!(rows[0]["delta_r"].number(), 100.);
+            assert!((rows[0]["delta_metric"].number() - (new - old)).abs() < 1e-14);
+        }
+    }
+
+    // Editing the tie itself must also work in either direction.
+    c.write("open.dspf", "*|DSPF 1.3\nR__zams_parasitic_0 a c 200");
+    let open = 1. / 2.2;
+    for (a, b, delta) in [
+        ("open.dspf", "new.dspf", new - open),
+        ("new.dspf", "open.dspf", open - new),
+    ] {
+        let s = compare(a, b);
+        assert!(matches!(s["additive"], Json::True));
+        assert_eq!(s["replay_all_metric"].number(), s["new_metric"].number());
+        let rows = s["segments"].array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["segment_id"].string(), "R__zams_short_0");
+        assert!((rows[0]["delta_metric"].number() - delta).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn why_pex_eco_parallel_spef_jumpers_share_one_constraint() {
+    let c = Case::new("strap\nV1 in 0 1\nR1 in a 1k\nR2 b 0 1k\n.end");
+    for (file, ohms) in [("old.spef", 1000), ("new.spef", 2000)] {
+        c.write(
+            file,
+            &format!(
+                "*SPEF
+*R_UNIT 1 OHM
+*D_NET a 0
+*CONN
+*P a B
+*P b B
+*RES
+1 a b 0
+2 b a 0
+3 b 0 {ohms}
+*END"
+            ),
+        );
+    }
+    let s = deterministic(&c, &[ECO, &["--spec", "v(b)"]].concat());
+    assert_eq!(s["segments"].array().len(), 1);
+    assert_eq!(s["segments"].array()[0]["segment_id"].string(), "3");
+    assert!((s["old_metric"].number() - 1. / 3.).abs() < 1e-14);
+    assert!((s["new_metric"].number() - 0.4).abs() < 1e-14);
+    assert!(matches!(s["additive"], Json::True));
+    assert_eq!(s["replay_all_metric"].number(), s["new_metric"].number());
+}
+
+#[test]
+fn why_pex_eco_three_port_strap_can_change_representative_mid_replay() {
+    let c = Case::new("strap\nV1 in 0 1\nR1 in a 1k\nR2 b 0 1k\nR3 c 0 1k\n.end");
+    let common = "*|DSPF 1.3\n*|NET a 0\nR__zams_short_0 b a 0";
+    let old = format!("{common}\nR__zams_short_1 c a 0");
+    c.write("old.dspf", &old);
+    c.write("new.dspf", &format!("{common}\nR__zams_short_1 c b 0"));
+    // The new tie is added before the old one is removed, closing a triangle.
+    // Also check a direct import of that intermediate circuit.
+    c.write("triangle.dspf", &format!("{old}\nR__zams_short_2 c b 0"));
+    for (file, edits) in [("new.dspf", 2), ("triangle.dspf", 1)] {
+        let s = deterministic(
+            &c,
+            &[
+                "why",
+                "pex",
+                "d.sp",
+                "--old-spef",
+                "old.dspf",
+                "--new-spef",
+                file,
+                "--spec",
+                "v(c)",
+            ],
+        );
+        assert_eq!(s["segments"].array().len(), edits);
+        assert!((s["old_metric"].number() - 1. / 3.).abs() < 1e-14);
+        assert!((s["new_metric"].number() - 1. / 3.).abs() < 1e-14);
+        assert!(matches!(s["additive"], Json::True));
+        assert_eq!(s["replay_all_metric"].number(), s["new_metric"].number());
+        for segment in s["segments"].array() {
+            assert_eq!(segment["delta_metric"].number(), 0.);
+        }
     }
 }

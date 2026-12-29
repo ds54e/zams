@@ -1,4 +1,4 @@
-use super::{diff::Change, Layout, Result};
+use super::{diff::Change, Layout, MetricValue, Result};
 use crate::{
     json_number,
     outcome::{self, Check},
@@ -52,16 +52,25 @@ fn location(xy: Option<[f64; 2]>, layer: Option<&str>, fields: String) -> String
     format!(r#""coord":{coord},{fields},"layer":{layer}"#)
 }
 
+// Reordering stamps can change Newton iterates. Use the relative term of
+// the native DC and transient small-update check, also used to bias AC.
+// Transient step control and deck RELTOL can be much looser than replay.
+fn residual_tolerance(before: MetricValue, after: MetricValue, replay_all: MetricValue) -> f64 {
+    1e-10 * before.scale.max(after.scale).max(replay_all.scale)
+}
+
 pub(super) fn publish(
     metric: &str,
     old: &Layout,
     new: &Layout,
     edits: &[Change],
-    replay: &[f64],
-    after: f64,
+    replay: &[MetricValue],
+    after: MetricValue,
 ) -> Result<()> {
-    let before = replay[0];
-    let replay_all = replay[edits.len()];
+    let tolerance = residual_tolerance(replay[0], after, replay[edits.len()]);
+    let before = replay[0].value;
+    let replay_all = replay[edits.len()].value;
+    let after = after.value;
     let total = after - before;
     // The ordered steps telescope on the old host. Subtract the endpoints
     // directly so rounding in per-net subtotals cannot create a residual.
@@ -73,10 +82,10 @@ pub(super) fn publish(
     let mut totals = BTreeMap::<&str, Delta>::new();
     let mut segments = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
-        let a = edit.old.map(|j| old.map.records[j].nominal_value);
-        let b = edit.new.map(|j| new.map.records[j].nominal_value);
+        let a = edit.old.map(|j| old.records[j].nominal_value);
+        let b = edit.new.map(|j| new.records[j].nominal_value);
         let value = b.unwrap_or_default() - a.unwrap_or_default();
-        let change = replay[i + 1] - replay[i];
+        let change = replay[i + 1].value - replay[i].value;
         // A mirrored coupling has already been deduplicated by the importer.
         // Charge it once to its owning D_NET, retaining the other plate by name.
         totals
@@ -89,7 +98,7 @@ pub(super) fn publish(
             Some(j) => (new, j),
             None => (old, edit.old.unwrap()),
         };
-        let p = &source.map.records[index];
+        let p = source.records[index];
         let site = source.map.segment_location(p);
         let fields = format!(
             r#""net":{},"segment_id":{},"kind":{},"aggressor_net":{},"status":"{}","step":{},"metric_before":{},"metric_after":{},"old_value":{},"new_value":{},{},{},"source_file":{},"line":{},"nodes":{}"#,
@@ -101,8 +110,8 @@ pub(super) fn publish(
                 .map_or_else(|| "null".into(), |n| quoted(&n.to_ascii_lowercase())),
             status(a.is_some(), b.is_some()),
             i + 1,
-            replay[i],
-            replay[i + 1],
+            replay[i].value,
+            replay[i + 1].value,
             json_number(a),
             json_number(b),
             delta.fields()?,
@@ -128,8 +137,6 @@ pub(super) fn publish(
         );
         nets.push((name, delta.metric, fields));
     }
-    let scale = replay.iter().map(|v| v.abs()).fold(after.abs(), f64::max);
-    let tolerance = 64. * f64::EPSILON * scale;
     let additive = residual.abs() <= tolerance;
     let mut check = Check::new(
         "ECO residual",
@@ -152,6 +159,31 @@ pub(super) fn publish(
         ranked(segments)
     )?;
     Ok(())
+}
+
+#[test]
+fn differential_residual_uses_the_largest_terminal_scale() {
+    let balanced = MetricValue {
+        value: 0.,
+        scale: 0.6,
+    };
+    let offset = MetricValue {
+        value: 1e-5,
+        scale: 0.625,
+    };
+    for (old, new, replay) in [
+        (offset, balanced, balanced),
+        (balanced, offset, balanced),
+        (balanced, balanced, offset),
+    ] {
+        assert_eq!(residual_tolerance(old, new, replay), 6.25e-11);
+    }
+    assert_eq!(residual_tolerance(balanced, balanced, balanced), 6e-11);
+    let tiny = MetricValue {
+        value: 1e-12,
+        scale: 1e-12,
+    };
+    assert_eq!(residual_tolerance(tiny, tiny, tiny), 1e-22);
 }
 
 fn ranked<K: Ord>(mut rows: Vec<(K, f64, String)>) -> String {

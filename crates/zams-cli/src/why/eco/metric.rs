@@ -1,10 +1,9 @@
 //! Evaluate a scalar on each complete circuit, including intermediate ECOs.
 //! Start all readings together so PARAM expressions see their predecessors.
-use super::{Flags, LoadedDeck, Result};
+use super::{Flags, LoadedDeck, MetricValue, Result};
 use crate::{
     analysis, measure,
     outcome::{self, Check},
-    probe_core::voltage_difference,
     sim, Exit,
 };
 use zams_solve::{linear::Backend, Circuit};
@@ -78,26 +77,28 @@ impl Metric {
         outcome::check(check);
     }
 
-    pub fn solve(&self, deck: &LoadedDeck, mut c: Circuit, flags: &Flags) -> Result<f64> {
-        let r = deck.resistances(&c)?;
+    pub fn solve(&self, deck: &LoadedDeck, mut c: Circuit, flags: &Flags) -> Result<MetricValue> {
         let Some(m) = deck
             .measures
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(&self.name))
         else {
-            let pair = deck.resolve_pair(&self.name, &c)?;
-            let bias = r.operating_point(&mut c, 0., None, None)?;
-            deck.check_swept_bias(&c, &bias)?;
-            return Ok(voltage_difference(&bias, pair));
+            return analysis::pex::op_voltage(deck, c, &self.name);
         };
+        let r = deck.resistances(&c)?;
         let mut readings = measure::start(&deck.measures, &m.analysis, &c)?;
+        let selected = readings
+            .iter()
+            .position(|reading| reading.name() == m.name)
+            .ok_or("missing ECO measurement")?;
+        let voltage = readings[selected].track_voltage_scale();
         match m.analysis.as_str() {
             "tran" => {
                 let stop = deck.tran.ok_or("missing .tran")?.1;
                 let (mut config, _) = sim::measurement_config(deck, &c, flags, stop)?;
                 config.osdi_workers = 1;
                 let mut sim = sim::start_transient(deck, c, config, &r)?;
-                measure::sample_state(&mut readings, sim.time, &sim.x);
+                measure::sample_at(&mut readings, &sim.circuit, sim.time, &sim.x)?;
                 let jumps = sim::prepare_transient(&mut sim, deck, &r)?;
                 sim::advance(
                     &mut sim,
@@ -115,9 +116,17 @@ impl Metric {
                 for batch in grid.chunks(32) {
                     let samples =
                         c.map_ac_frequencies_ref(batch, None, 1, &Backend::Auto, |p| {
-                            measure::ac_readings(p, &readings)
+                            let scale = voltage.then(|| {
+                                measure::voltage_scale(&c, |n| {
+                                    crate::probe_core::ac_value(p, n).abs()
+                                })
+                            });
+                            (measure::ac_readings(p, &readings), scale)
                         })?;
-                    for (&hz, values) in batch.iter().zip(samples) {
+                    for (&hz, (values, scale)) in batch.iter().zip(samples) {
+                        if let Some(scale) = scale {
+                            readings[selected].record_voltage_scale(scale);
+                        }
                         for (reading, value) in readings.iter_mut().zip(values) {
                             reading.record_ac(hz, value);
                         }
@@ -126,9 +135,8 @@ impl Metric {
             }
             "dc" => {
                 let mut sweep = |name: &str, values: &[f64]| {
-                    analysis::single_dc(deck, &mut c, &r, name, values, &mut None, |at, x, _| {
-                        measure::sample_state(&mut readings, at, x);
-                        Ok(())
+                    analysis::single_dc(deck, &mut c, &r, name, values, &mut None, |at, x, c| {
+                        measure::sample_at(&mut readings, c, at, x)
                     })
                 };
                 if let Some(list) = &deck.dc_list {
@@ -138,7 +146,7 @@ impl Metric {
                     sweep(&axis.source, &axis.values()?)?;
                 } else {
                     let bias = r.operating_point(&mut c, 0., None, None)?;
-                    measure::sample_state(&mut readings, 0., &bias);
+                    measure::sample_at(&mut readings, &c, 0., &bias)?;
                 }
             }
             other => {
@@ -147,10 +155,12 @@ impl Metric {
                 );
             }
         }
-        measure::graded_values(&readings)
-            .into_iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&self.name))
-            .and_then(|(_, value)| value)
+        measure::graded_values(&readings)[selected]
+            .1
+            .map(|value| MetricValue {
+                value,
+                scale: readings[selected].result_scale(value),
+            })
             .ok_or_else(|| {
                 Exit::Inconclusive.error(format!("unresolved ECO measurement {}", self.name))
             })

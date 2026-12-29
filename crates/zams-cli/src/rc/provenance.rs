@@ -35,6 +35,9 @@ pub(crate) struct WireMap {
     history: Vec<Arc<archive::Stage>>,
     pub file: String,
     pub records: Vec<ParasiticProvenance>,
+    // Explicit port ties are editable in ECO replay but have no slot in the
+    // reduction pullback, which only indexes the reduced RC cards.
+    pub dspf_shorts: Vec<ParasiticProvenance>,
     // Original *P / *|P node, expanded net owner and source line, before
     // alias folding can hide a mismatched port from the budget check.
     pub(super) port_owners: Vec<(u32, String, u64)>,
@@ -76,6 +79,7 @@ impl WireMap {
             history: Vec::new(),
             file: path.display().to_string(),
             records: Vec::new(),
+            dspf_shorts: Vec::new(),
             port_owners: Vec::new(),
             coordinates: BTreeMap::new(),
             reduction: None,
@@ -114,11 +118,12 @@ impl WireMap {
         segment: &str,
         line: u64,
         geometry: super::Geometry,
+        boundary_short: bool,
     ) {
         if !r {
             self.cap_indices.push(self.records.len());
         }
-        self.records.push(ParasiticProvenance {
+        let record = ParasiticProvenance {
             kind: if r { "R" } else { "C_gnd" },
             net_name: self.owner.clone(),
             aggressor_net: None,
@@ -132,7 +137,12 @@ impl WireMap {
             endpoints: (i, j),
             source_nodes: (i, j),
             aggressor_first: false,
-        });
+        };
+        if boundary_short {
+            self.dspf_shorts.push(record);
+        } else {
+            self.records.push(record);
+        }
     }
 
     pub(super) fn mirror(&mut self, index: usize) {
@@ -176,7 +186,7 @@ impl WireMap {
                 .as_deref()
                 .unwrap_or_else(|| names[id as usize].split(delimiter).next().unwrap())
         };
-        for p in &mut self.records {
+        for p in self.records.iter_mut().chain(&mut self.dspf_shorts) {
             let (i, j) = p.endpoints;
             p.endpoints = (canonical(i), canonical(j));
             let (a, b) = p.endpoints;

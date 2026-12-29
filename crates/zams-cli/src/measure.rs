@@ -947,6 +947,7 @@ impl Measure {
             prev: None,
             invalid_time: None,
             result: None,
+            voltage_scale: None,
             edges: [None; 2],
             edge_residuals: [0.; 2],
             counts: [0; 2],
@@ -1201,6 +1202,34 @@ fn sample_readings(
 // PARAM need one. All reporters visit readings in declaration order.
 type ScalarSlot = std::sync::Arc<std::sync::Mutex<Option<f64>>>;
 
+// A near-zero voltage may be the difference of two large signals, even
+// for a single-ended probe between split supplies. Exclude branch currents.
+pub(crate) fn voltage_scale(c: &Circuit, read: impl Fn(Node) -> f64) -> f64 {
+    c.named_nodes()
+        .map(|(_, n)| read(n).abs())
+        .fold(0., f64::max)
+}
+
+// Only the selected ECO voltage needs this extra channel. Follow the
+// measurement's interpolation and window, including projected samples.
+#[derive(Default)]
+struct VoltageScale {
+    previous: f64,
+    current: f64,
+    selected: f64,
+}
+
+impl VoltageScale {
+    fn push(&mut self, scale: f64) {
+        self.previous = self.current;
+        self.current = scale;
+    }
+
+    fn at(&self, arc: SignalArc, time: f64) -> f64 {
+        crate::probe_core::crossing_coordinate(self.previous, self.current, arc.t0, arc.t, time)
+    }
+}
+
 pub(crate) struct Accumulator<'a> {
     spec: &'a Measure,
     prev: Option<Sample>,
@@ -1208,6 +1237,7 @@ pub(crate) struct Accumulator<'a> {
     // and must also prevent the partial result from being checkpointed.
     invalid_time: Option<&'static str>,
     result: Option<f64>,
+    voltage_scale: Option<Box<VoltageScale>>,
     edges: [Option<f64>; 2],
     edge_residuals: [f64; 2],
     counts: [u64; 2],
@@ -1243,6 +1273,45 @@ pub(crate) fn ac_readings(
 }
 
 impl Reading<'_> {
+    pub(crate) fn track_voltage_scale(&mut self) -> bool {
+        let signal = match &self.accumulator.spec.kind {
+            Kind::Find(s, _)
+            | Kind::FindWhen(s, ..)
+            | Kind::Window(
+                Reduction::Min | Reduction::Max | Reduction::Pp | Reduction::Avg | Reduction::Rms,
+                s,
+                ..,
+            ) => s,
+            _ => return false,
+        };
+        if !matches!(signal.probe, Probe::Voltage(_))
+            || matches!(signal.component, Component::Phase | Component::Decibels)
+        {
+            return false;
+        }
+        self.accumulator.voltage_scale = Some(Box::default());
+        true
+    }
+
+    pub(crate) fn result_scale(&self, value: f64) -> f64 {
+        let acc = &self.accumulator;
+        if let Some(scale) = &acc.voltage_scale {
+            return scale.selected;
+        }
+        if acc.spec.analysis == "tran" && matches!(acc.spec.kind, Kind::Delay(..)) {
+            if let [Some(a), Some(b)] = acc.edges {
+                return a.abs().max(b.abs());
+            }
+        }
+        value.abs()
+    }
+
+    pub(crate) fn record_voltage_scale(&mut self, scale: f64) {
+        if let Some(channel) = &mut self.accumulator.voltage_scale {
+            channel.push(scale);
+        }
+    }
+
     pub(crate) fn at_ac(&self, point: &zams_solve::AcPoint) -> [Option<f64>; 2] {
         self.ac_values(|n| {
             let z = crate::probe_core::ac_value(point, n);
@@ -1485,7 +1554,7 @@ impl Reading<'_> {
                 }
             }
             if self.accumulator.prev != Some((time, values)) {
-                self.record(time, values);
+                self.record_state(&sim.circuit, time, state, values);
             }
         }
         Ok(())
@@ -1511,8 +1580,18 @@ impl Reading<'_> {
     }
 
     fn sample_at(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<()> {
-        self.record(t, self.state_values(c, t, x)?);
+        self.record_state(c, t, x, self.state_values(c, t, x)?);
         Ok(())
+    }
+
+    fn record_state(&mut self, c: &Circuit, t: f64, x: &[f64], values: [f64; 2]) {
+        let acc = &mut self.accumulator;
+        if let Some(scale) = &mut acc.voltage_scale {
+            if acc.result.is_none() || !matches!(acc.spec.kind, Kind::Find(..)) {
+                scale.push(voltage_scale(c, |n| zams_solve::voltage(x, n)));
+            }
+        }
+        self.record(t, values);
     }
 
     pub(crate) fn state_values(&self, c: &Circuit, t: f64, x: &[f64]) -> Result<[f64; 2]> {
@@ -1780,6 +1859,13 @@ impl Accumulator<'_> {
         edge.hit(arc, &mut self.counts[i])
     }
 
+    fn find(&mut self, arc: SignalArc, at: f64, component: Component) -> Option<f64> {
+        if let Some(scale) = &mut self.voltage_scale {
+            scale.selected = scale.at(arc, at);
+        }
+        arc.find(at, component)
+    }
+
     fn record_arcs(&mut self, arcs: [SignalArc; 2]) {
         let arc = arcs[0];
         let SignalArc { t0, t, x, y, .. } = arc;
@@ -1838,7 +1924,7 @@ impl Accumulator<'_> {
                 let time = *time;
                 // At a shared endpoint the emitted waveform uses the incoming segment.
                 if self.result.is_none() && arc.contains(time) {
-                    self.result = arc.find(time, signal.component);
+                    self.result = self.find(arc, time, signal.component);
                 }
             }
             Kind::Window(op, signal, from, to) => {
@@ -1852,6 +1938,23 @@ impl Accumulator<'_> {
                     }
                 }
                 self.window.record(arc, signal.component, (*from, *to), *op);
+                if let Some(scale) = &mut self.voltage_scale {
+                    // MIN and MAX select one point. Other voltage reductions
+                    // combine samples across the clipped window.
+                    let point = match (op, self.window.extrema) {
+                        (Reduction::Min, Some(e)) => Some(e.min),
+                        (Reduction::Max, Some(e)) => Some(e.max),
+                        _ => None,
+                    };
+                    if let Some((level, at)) = point {
+                        if arc.contains(at) && arc.find(at, signal.component) == Some(level) {
+                            scale.selected = scale.at(arc, at);
+                        }
+                    } else if let Some((a, b)) = intersection((t0.min(t), t0.max(t)), (*from, *to))
+                    {
+                        scale.selected = scale.selected.max(scale.at(arc, a)).max(scale.at(arc, b));
+                    }
+                }
             }
             Kind::Delay(a, b) => {
                 for (i, edge) in [a, b].into_iter().enumerate() {
@@ -1909,15 +2012,15 @@ impl Accumulator<'_> {
                         trigger.edge_level(e.level).and_then(|level| {
                             let (chord, threshold) =
                                 trigger.crossing_chord(level, e.probe.component);
-                            SignalArc {
+                            let output = SignalArc {
                                 t0: chord.x,
                                 t: chord.y,
                                 ..arc
-                            }
-                            .find(threshold, signal.component)
+                            };
+                            self.find(output, threshold, signal.component)
                         })
                     } else {
-                        arc.find(hit, signal.component)
+                        self.find(arc, hit, signal.component)
                     };
                 }
             }

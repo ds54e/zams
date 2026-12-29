@@ -10,7 +10,7 @@ pub(crate) use pins::PinBindings;
 mod provenance;
 mod reduction;
 mod rom;
-pub(crate) use provenance::{Selection, WireMap};
+pub(crate) use provenance::{ParasiticProvenance, Selection, WireMap};
 
 use crate::{expr::scalar, Result};
 use std::{
@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
-use zams_solve::CircuitBuilder;
+use zams_solve::{CircuitBuilder, Node};
 
 // Keep escaped separators out of path splitting and node identity until
 // binding to SPICE. A slash can also be a legacy path separator when a
@@ -181,6 +181,34 @@ fn find(parent: &mut [u32], mut id: u32) -> u32 {
     id
 }
 
+// Keep a spanning forest of ideal ties. Use the bound solver nodes because
+// aliases and different extractions can give one terminal several source IDs.
+#[derive(Default)]
+pub(crate) struct PortTies {
+    parent: BTreeMap<Node, Node>,
+}
+
+impl PortTies {
+    fn root(&mut self, mut node: Node) -> Node {
+        while let Some(&next) = self.parent.get(&node) {
+            let Some(&grandparent) = self.parent.get(&next) else {
+                return next;
+            };
+            self.parent.insert(node, grandparent);
+            node = grandparent;
+        }
+        node
+    }
+
+    pub(crate) fn stamp(&mut self, builder: &mut CircuitBuilder, p: Node, n: Node) {
+        let (a, b) = (self.root(p), self.root(n));
+        if a != b {
+            self.parent.insert(a, b);
+            builder.voltage(p, n, zams_solve::Source::Dc(0.));
+        }
+    }
+}
+
 impl Network {
     pub(crate) fn arena(&self) -> std::sync::Arc<zams_solve::NameArena> {
         self.names.clone()
@@ -248,7 +276,7 @@ impl Network {
     }
     // Flat ports and bound terminals are literal SPICE components. Other
     // extraction nodes may already be qualified paths into the host circuit.
-    fn circuit_names(&self) -> Vec<&str> {
+    pub(crate) fn circuit_names(&self) -> Vec<&str> {
         let mut names = self.ordered_names();
         for (&id, name) in &self.circuit_aliases {
             names[id as usize] = name;
@@ -315,11 +343,9 @@ impl Network {
                 }
             })
             .collect();
+        let mut ties = PortTies::default();
         for &(p, n) in &self.boundary_shorts {
-            let (p, n) = (nodes[p as usize], nodes[n as usize]);
-            if p != n {
-                b.voltage(p, n, zams_solve::Source::Dc(0.));
-            }
+            ties.stamp(b, nodes[p as usize], nodes[n as usize]);
         }
         for &(p, n, r) in &self.resistors {
             let (p, n) = (nodes[p as usize], nodes[n as usize]);
@@ -1593,14 +1619,14 @@ fn dspf_rc<'a>(
             BranchId::Capacitor(net.capacitors.len())
         });
     }
+    if let Some(map) = &mut net.wires {
+        map.record(r, (p, n, x), name, line, geometry, short);
+    }
     if short {
         net.boundary_shorts.push((p, n));
         return Ok(());
     }
     net.add(r, p, n, x)?;
-    if let Some(map) = &mut net.wires {
-        map.record(r, (p, n, x), name, line, geometry);
-    }
     if let Some(labels) = &mut net.labels {
         labels.push(r, name.into(), line)?;
     }
@@ -2490,7 +2516,7 @@ impl Spef {
                     self.cap_sum += value;
                 }
                 if let Some(map) = &mut net.wires {
-                    map.record(r, (p, n, value), cmd, fields[0].1, geometry);
+                    map.record(r, (p, n, value), cmd, fields[0].1, geometry, false);
                 }
                 if r && value == 0. {
                     self.shorts.push((p, n));

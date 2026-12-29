@@ -2,7 +2,9 @@
 //! evaluation, including any frequency grid or orbit refinement.
 pub(crate) mod budget;
 
-use super::{campaign, hb, lti, mc::scalar::ScalarRequest, DeckPlan, Flags, LoadedDeck, Result};
+use super::{
+    campaign, hb, lti, mc::scalar::ScalarRequest, Circuit, DeckPlan, Flags, LoadedDeck, Result,
+};
 use crate::{
     cards::Cards,
     json_number,
@@ -104,6 +106,23 @@ fn candidates(scores: &Scores, pairs: Vec<String>, adjoint: bool) -> Result<Vec<
     Ok(groups)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MetricValue {
+    pub value: f64,
+    pub scale: f64,
+}
+
+// Bind both terminals on each rebuilt circuit, just as the adjoint screen does.
+pub(crate) fn op_voltage(deck: &LoadedDeck, mut c: Circuit, label: &str) -> Result<MetricValue> {
+    let pair = deck.resolve_pair(label, &c)?;
+    let bias = super::dc_bias(deck, &mut c, &mut None)?;
+    deck.check_swept_bias(&c, &bias)?;
+    Ok(MetricValue {
+        value: crate::probe_core::voltage_difference(&bias, pair),
+        scale: crate::measure::voltage_scale(&c, |n| zams_solve::voltage(&bias, n)),
+    })
+}
+
 struct Metric {
     name: String,
     op: String,
@@ -195,12 +214,13 @@ impl Metric {
             }
         }
         let c = deck.circuit()?;
+        let direct_voltage = analysis == "op" && measure.is_none() && field.starts_with("v(");
         // A single-signal sweep can reuse the forward factorization. The
         // transpose pass adds no separate circuit evaluation to the screen.
         if let Some(scores) = screen {
             let ac = measure
                 .filter(|m| m.analysis == "ac" && matches!(m.signals(), [Some(_), None, None]));
-            if ac.is_some() || analysis == "op" {
+            if ac.is_some() || direct_voltage {
                 let rc = deck.parasitics.as_ref().unwrap();
                 let map = rc.wires.as_ref().unwrap();
                 let (grid, pair) = if let Some(m) = ac {
@@ -245,6 +265,9 @@ impl Metric {
                     .or_else(|| reading?.value())
                     .ok_or_else(|| "unresolved wire measure".into());
             }
+        }
+        if direct_voltage {
+            return Ok(op_voltage(deck, c, field)?.value);
         }
         let request = ScalarRequest::new(analysis, deck, &options)?;
         let column = request
