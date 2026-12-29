@@ -1154,6 +1154,7 @@ impl SpiceTemplate {
                 | "ingold"
                 | "plotwinsize"
                 | "savecurrents"
+                | "portnoise"
                 | "trannoise_fmax"
                 | "trannoise_seed"
                 | "trannoise_scale"
