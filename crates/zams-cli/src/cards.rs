@@ -1645,7 +1645,6 @@ impl Cards {
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(include, &mut stack, cache, Some(replay))?;
         commercial::lower(&mut cards)?;
-        parasitics::lower(&mut cards.lines)?;
         if let Some(sources) = &cache.control_sources {
             cards.lines = cards.control_declarations(sources, &BTreeMap::new());
         } else {
@@ -1909,7 +1908,6 @@ impl Cards {
     fn finish_root(cards: &mut Self, mut cache: CardCache, analysis: Option<&str>) -> Result<()> {
         cards.lines.retain(|line| !line.text.starts_with(OUTPUT));
         commercial::lower(cards)?;
-        parasitics::lower(&mut cards.lines)?;
         cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
             let mut trimmed = CardCache {
@@ -2499,7 +2497,7 @@ impl Cards {
                             && args.split_whitespace().any(|arg| {
                                 arg.starts_with(['r', 'R']) || arg.eq_ignore_ascii_case("temp")
                             }))
-                        || parasitics::candidate(line)
+                        || parasitics::candidate(&line.text)
                 }))
         {
             self.materialize_runs();

@@ -114,6 +114,8 @@ fn fixtures() -> &'static Fixtures {
         for (out, flag) in [
             ("null_units", "-DNULL_RESIDUAL_UNITS"),
             ("empty_units", "-DEMPTY_RESIDUAL_UNITS"),
+            ("mixed_missing_units", "-DMIXED_V_RESIDUAL=NULL"),
+            ("mixed_wrong_units", r#"-DMIXED_V_RESIDUAL="V""#),
             ("no_electrical_rows", "-DNO_ELECTRICAL_ROWS"),
             ("bad_version", "-DBAD_VERSION"),
             ("missing", "-DMISSING_DESCRIPTOR"),
@@ -2169,14 +2171,55 @@ fn frozen_rhs_detects_missing_small_signal_diagonals() {
 }
 
 #[test]
+fn issue_2070_non_electrical_potentials_qualify_without_charge_rows() -> zams_osdi::Result<()> {
+    compile(
+        &fixtures().0,
+        "mock_resistor.c",
+        "internal_thermal",
+        &[
+            r#"-DMOCK_POTENTIAL_UNITS="K""#,
+            r#"-DMOCK_FLOW_UNITS="W""#,
+            "-DNO_TERMINALS",
+        ],
+        true,
+    );
+    assert!(
+        matches!(open("internal_thermal"), Err(OsdiError::InvalidDescriptor(reason))
+        if reason.contains("no electrical rows"))
+    );
+    for (name, potential, flow) in [
+        ("thermal_load", "K", "W"),
+        ("magnetic_load", "A*turn", "Wb"),
+        ("rotational_load", "rads/s", "N*m"),
+    ] {
+        compile(
+            &fixtures().0,
+            "mock_resistor.c",
+            name,
+            &[
+                &format!(r#"-DMOCK_POTENTIAL_UNITS="{potential}""#),
+                &format!(r#"-DMOCK_FLOW_UNITS="{flow}""#),
+            ],
+            true,
+        );
+        let mut arena = setup_default(name)?;
+        assert_eq!(arena.eval(&[1., 0.], 0., ANALYSIS_DC)?.f, [0.001, -0.001]);
+    }
+    Ok(())
+}
+
+#[test]
 fn conservation_requires_electrical_residual_metadata() {
     for (fixture, message) in [
         ("null_units", "missing residual_units"),
         ("empty_units", "missing residual_units"),
+        ("mixed_missing_units", "missing residual_units for n"),
+        ("mixed_wrong_units", "no electrical rows"),
         ("no_electrical_rows", "no electrical rows"),
     ] {
         assert!(
-            matches!(open(fixture), Err(OsdiError::InvalidDescriptor(reason)) if reason.contains(message))
+            matches!(open(fixture), Err(OsdiError::InvalidDescriptor(reason)) if reason.contains(message)),
+            "{fixture}: expected {message}"
         );
     }
 }

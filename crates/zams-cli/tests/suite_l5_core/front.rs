@@ -1,5 +1,7 @@
 #[path = "../support/analysis_command.rs"]
 mod analysis_command;
+#[path = "../../../zams-osdi/tests/support/native.rs"]
+mod native;
 #[path = "../support/result.rs"]
 mod result;
 use result::serial_provenance;
@@ -15153,4 +15155,371 @@ fn issue_1281_bsim4_ecl_hot_device_sigma_matches_drain_current_slope() {
         .replace(".op", ".temp 60\n.op");
     assert_eq!(local, mismatch(&global, "1"));
     assert_eq!(local, mismatch(&source.replace("temp=60", "dtemp=33"), "4"));
+}
+
+// Compare all round-trippable solver samples, including signs of zero.
+fn deterministic_csv(deck: &Deck, cmd: &str, args: &[&str]) -> String {
+    let run = |threads: &str| {
+        output(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&deck.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .args([cmd, "--netlist", "test.sp", "--threads", threads])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    serial
+}
+
+#[test]
+fn issue_2066_series_elements_share_the_selected_include_scope() {
+    let includes = ".include c1.inc\n.include c2.inc";
+    let omega = std::f64::consts::TAU * 1e5;
+    for body in [
+        format!("X1 i o decap\n.subckt decap i o\n{includes}\n.ends"),
+        format!(".param q=1\n.if (q==1)\n{includes}\n.endif"),
+    ] {
+        let deck = Deck::new(&format!(
+            "split filter\nV1 i 0 1 ac 1\nR1 i o 1k\n{body}\n.ac lin 1 100k 100k"
+        ));
+        deck.write("c1.inc", "C1 i 0 1n Rser=10\n");
+        for (load, x) in [
+            ("C2 o 0 2n", 1. / (omega * 2e-9)),
+            ("L2 o 0 1m", omega * 1e-3),
+        ] {
+            deck.write("c2.inc", &format!("{load} Rser=20\n"));
+            let csv = deterministic_csv(&deck, "ac", &["--probe", "v(o)"]);
+            let row = csv.lines().nth(1).unwrap();
+            let magnitude = row.split(',').nth(3).unwrap().parse().unwrap();
+            close(magnitude, 20_f64.hypot(x) / 1020_f64.hypot(x), 1e-12);
+        }
+    }
+}
+
+#[test]
+fn issue_2066_inline_series_nodes_are_private_to_each_instance() {
+    let deck = Deck::new("");
+    let simulate = |elements| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "two filters
+Va a 0 ac 1
+Vb b 0 ac 2
+Xa a filter
+Xb b filter
+.subckt filter p
+{elements}
+.ends
+.ac dec 1 10k 1meg"
+            ),
+        );
+        deterministic_csv(&deck, "ac", &["--probe", "i(va),i(vb)"])
+    };
+    assert_eq!(
+        simulate("C1 p mid 1n Rser=10\nL1 mid 0 1m Rser=20"),
+        simulate("Rc p x 10\nC1 x mid 1n\nRl mid y 20\nL1 y 0 1m")
+    );
+}
+
+#[test]
+fn issue_2066_spectre_series_elements_preserve_scoped_operands() {
+    let deck = Deck::new("");
+    let simulate = |device, startup| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "simulator lang=spectre
+R1 (i 0) resistor r=800
+simulator lang=spice
+{device}
+.tran 1n 10n {startup}"
+            ),
+        );
+        deterministic_csv(&deck, "sim", &["--probe", "v(i)"])
+    };
+    assert_eq!(
+        simulate("V1 i 0 PAT(1 0 0 1n 1n 5n b10) Rser=100", ""),
+        simulate("Rs i x 100\nV1 x 0 PAT(1 0 0 1n 1n 5n b10)", "")
+    );
+    assert_eq!(
+        simulate("I1 0 i 1m\nL1 i 0 1u Rser=100 m=2 ic=0.1m", "uic"),
+        simulate("I1 0 i 1m\nRs i x 100 m=2\nL1 x 0 1u m=2 ic=0.1m", "uic")
+    );
+}
+
+#[test]
+fn issue_2067_extraction_binds_external_pins_before_parasitic_expansion() {
+    let deck = Deck::new("");
+    let probe = ["--probe", "i(v1)"];
+    let host = "extracted load\nV1 i 0 ac 1\n.ac dec 1 1meg 100meg";
+    let spice = format!("{host}\nR1 i o 100");
+    let embedded = "simulator lang=spice\nV1 i 0 ac 1\n.ac dec 1 1meg 100meg\nR1 i o 100";
+    let mixed = "simulator lang=spectre
+V1 (i 0) vsource mag=1
+R1 (i o) resistor r=100
+simulator lang=spice
+.ac dec 1 1meg 100meg";
+    let phasors = |csv: String| {
+        csv.lines()
+            .skip(1)
+            .map(|row| {
+                let mut fields = row.split(',').skip(1);
+                [(); 2].map(|_| fields.next().unwrap().parse::<f64>().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    for (name, value) in [("C1", "10p"), ("L1", "10u")] {
+        deck.write(
+            "w.dspf",
+            &format!(
+                "*|NET o 0
+*|I (R1:2 R1 2 X 0 0 0)
+*|I ({name}:1 {name} 1 X 0 0 0)
+Rw R1:2 {name}:1 400"
+            ),
+        );
+        deck.write(
+            "w.spef",
+            &format!(
+                "*DIVIDER /
+*DELIMITER :
+*R_UNIT 1 OHM
+*D_NET o 0
+*CONN
+*I R1:n I
+*I {name}:p I
+*RES
+1 R1:n {name}:p 400
+*END"
+            ),
+        );
+        for (options, load) in [
+            ("Rser=1", format!("{name} o x {value}\nRs x 0 1")),
+            ("Rpar=100k", format!("{name} o 0 {value}\nRp o 0 100k")),
+            ("Cpar=1p", format!("{name} o 0 {value}\nCp o 0 1p")),
+            (
+                "Rser=1 Rpar=100k Cpar=1p",
+                format!("{name} o x {value}\nRs x 0 1\nRp o 0 100k\nCp o 0 1p"),
+            ),
+        ] {
+            deck.write(
+                "test.sp",
+                &format!("{host}\nR1 i a 100\nRw a o 400\n{load}"),
+            );
+            let reference = phasors(output(deck.run("ac", &probe)));
+            assert_eq!(reference.len(), 3);
+            for (source, path) in [
+                (spice.as_str(), "w.dspf"),
+                (spice.as_str(), "w.spef"),
+                (embedded, "w.dspf"),
+                (mixed, "w.dspf"),
+            ] {
+                deck.write(
+                    "test.sp",
+                    &format!("{source}\n{name} o 0 {value} {options}"),
+                );
+                let actual = phasors(deterministic_csv(
+                    &deck,
+                    "ac",
+                    &["--probe", "i(v1)", "--parasitics", path],
+                ));
+                assert_eq!(actual.len(), reference.len());
+                for (value, expected) in actual.iter().flatten().zip(reference.iter().flatten()) {
+                    close(*value, *expected, 1e-14);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_2067_both_taps_follow_the_included_winding() {
+    let deck = Deck::new(
+        "winding
+V1 i 0 1
+R1 i o 100
+X1 o ret cell
+R2 ret 0 100
+.subckt cell p n
+.include load.inc
+.ends",
+    );
+    deck.write("load.inc", "L1 p n 1u Rser=100 Rpar=100 Cpar=10p");
+    deck.write(
+        "both.dspf",
+        "*|DIVIDER /
+*|NET o 0
+*|I (a R1 2 X 0 0 0)
+*|I (b X1/L1 1 X 0 0 0)
+Rw1 a b 400
+*|NET ret 0
+*|I (c X1/L1 2 X 0 0 0)
+*|I (d R2 1 X 0 0 0)
+Rw2 c d 350",
+    );
+    let args = ["--parasitics", "both.dspf", "--probe", "i(v1)"];
+    let csv = deterministic_csv(&deck, "dc", &args);
+    // 750 ohms of wire, 200 of load and 100 || 100 at DC.
+    close(csv.lines().nth(1).unwrap().parse().unwrap(), -0.001, 1e-14);
+    deck.write("load.inc", "L1 p wrong 1u Rser=100");
+    let bad = deck.run("dc", &args);
+    assert_eq!(bad.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("x1.l1:2 belongs to ret"));
+}
+
+#[test]
+fn issue_2067_only_the_voltage_source_owns_its_file_waveform() {
+    let deck = Deck::new("file drive\nV1 i 0 PWL FILE=w.txt Rser=100\nR1 i 0 800\n.tran 100u 1m");
+    deck.write("w.txt", "0 1\n1m 3");
+    deck.write(
+        "pins.dspf",
+        "*|NET i 0\n*|I (drive V1 1 X 0 0 0)\n*|I (load R1 1 X 0 0 0)\nRw drive load 100",
+    );
+    let csv = deterministic_csv(
+        &deck,
+        "sim",
+        &["--parasitics", "pins.dspf", "--probe", "v(load)"],
+    );
+    let (_, voltage) = csv.lines().last().unwrap().split_once(',').unwrap();
+    close(voltage.parse().unwrap(), 2.4, 1e-12);
+}
+
+// Ramp the applied power from zero to 1 W over one thermal time constant.
+// For R = 10 K/W, the temperature rise at that instant is 10/e K.
+fn check_thermal_ramp(deck: &Deck, model: &str, tau: &str, step: &str, max_step: &str) {
+    deck.write(
+        "test.sp",
+        &format!(
+            "thermal ramp
+I1 0 a PWL(0 0 {tau} 1)
+N1 a 0 m
+.model m {model}
+.tran {step} {tau} 0 {max_step}"
+        ),
+    );
+    let csv = deterministic_csv(deck, "sim", &["--osdi", "model.osdi", "--probe", "v(a)"]);
+    let (_, rise) = csv.lines().last().unwrap().split_once(',').unwrap();
+    close(rise.parse().unwrap(), 10. / std::f64::consts::E, 1e-4);
+}
+
+#[test]
+fn issue_2070_osdi_thermal_transient_is_thread_invariant() {
+    let deck = Deck::new("");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    // REQUIRED_R supplies a reactive term q = 1 ps * i.
+    native::compile(
+        &source,
+        &deck.0.join("model.osdi"),
+        &[
+            r#"-DMOCK_POTENTIAL_UNITS="K""#,
+            r#"-DMOCK_FLOW_UNITS="W""#,
+            "-DREQUIRED_R",
+        ],
+    );
+    check_thermal_ramp(&deck, "resistor resistance=10", "1p", "100f", "1f");
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_2070_non_electrical_modules_contribute_their_own_flow_laws() {
+    let deck = Deck::new("");
+    deck.write(
+        "loads.va",
+        r#"`include "disciplines.vams"
+module rth(a,b);
+    inout a,b; thermal a,b;
+    analog Pwr(a,b) <+ Temp(a,b)/10 + ddt(1e-3*Temp(a,b));
+endmodule
+module heater(p,n,t,g);
+    inout p,n,t,g; electrical p,n; thermal t,g;
+    analog begin
+        V(p,n) <+ I(p,n)*(1 + 0.01*Temp(t,g));
+        Pwr(t,g) <+ -V(p,n)*I(p,n);
+    end
+endmodule
+module mag(a,b);
+    inout a,b; magnetic a,b;
+    analog Phi(a,b) <+ MMF(a,b)/2;
+endmodule
+module rot(a,b);
+    inout a,b; rotational_omega a,b;
+    analog Tau(a,b) <+ 2*Omega(a,b);
+endmodule
+"#,
+    );
+    compile_osdi_fixture(&deck, &deck.0.join("loads.va"));
+    check_thermal_ramp(&deck, "rth", "10m", "1m", "10u");
+    for (load, input, expected) in [
+        (
+            "rth",
+            "V1 i 0 1\nN1 i 0 a 0 mh\n.model mh heater",
+            50. * (1.4_f64.sqrt() - 1.),
+        ),
+        ("mag", "I1 0 a 1", 2.),
+        ("rot", "I1 0 a 1", 0.5),
+    ] {
+        deck.write(
+            "test.sp",
+            &format!("one load\n{input}\nN2 a 0 m\n.model m {load}\n.op"),
+        );
+        let csv = deterministic_csv(&deck, "dc", &["--osdi", "model.osdi", "--probe", "v(a)"]);
+        close(csv.lines().nth(1).unwrap().parse().unwrap(), expected, 1e-7);
+    }
+}
+
+#[test]
+fn issue_2079_file_source_current_controls_match_inline_waveforms() {
+    let deck = Deck::new("");
+    deck.write("w.txt", "0 1\n1m 3\n");
+    for (control, first, last) in [
+        ("f1 (0 y) cccs gain=-1 probe=v1", 1.2, 3.),
+        ("h1 (y 0) ccvs rm=1k probe=v1", -1.2, -3.),
+        (
+            "simulator lang=spice\nF1 0 y v1 -1\nsimulator lang=spectre",
+            1.2,
+            3.,
+        ),
+        (
+            "simulator lang=spice\nH1 y 0 v1 1k\nsimulator lang=spectre",
+            -1.2,
+            -3.,
+        ),
+        (
+            "simulator lang=spice
+Vdd supply 0 1
+W1 supply y v1 gate
+.model gate CSW(ron=1k roff=9k it=-2m ih=0.1m)
+simulator lang=spectre",
+            0.5,
+            0.1,
+        ),
+    ] {
+        // File sources are registered after native devices. Use a forward
+        // reference so the inline control has the same matrix ordering.
+        let simulate = |wave| {
+            deck.write(
+                "test.sp",
+                &format!(
+                    "simulator lang=spectre
+r1 (in 0) resistor r=1k
+{control}
+ry (y 0) resistor r=1k
+v1 (in 0) vsource type=pwl {wave}
+t tran stop=1m step=100u"
+                ),
+            );
+            deterministic_csv(&deck, "sim", &["--probe", "v(y)"])
+        };
+        let csv = simulate("file=\"w.txt\"");
+        assert_eq!(csv, simulate("wave=[0 1 1m 3]"));
+        let voltage = |row: &str| row.split_once(',').unwrap().1.parse().unwrap();
+        close(voltage(csv.lines().nth(1).unwrap()), first, 1e-12);
+        close(voltage(csv.lines().last().unwrap()), last, 1e-12);
+    }
 }

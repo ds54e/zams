@@ -700,6 +700,19 @@ impl PinBindings<'_> {
             .ok_or_else(|| format!("missing extraction tap in {scope} for node {node}").into())
     }
 
+    pub(crate) fn bind_pair(
+        &mut self,
+        line: &SpiceLine,
+        instance: &str,
+        resolve: impl Fn(&str) -> String,
+    ) -> Result<Option<SpiceLine>> {
+        let Some(bindings) = self.pins.remove(instance) else {
+            return Ok(None);
+        };
+        let (terminals, _) = crate::front::source_prefix(split(&line.text).1)?;
+        self.rewrite(line, instance, bindings, &terminals, None, resolve)
+    }
+
     pub(crate) fn bind<'a>(
         &mut self,
         line: &SpiceLine,
@@ -713,7 +726,6 @@ impl PinBindings<'_> {
             return Ok(None);
         };
         let (cmd, args) = split(&line.text);
-        let path = instance.rsplit_once('.').map_or("", |(path, _)| path);
         let kind = cmd
             .as_bytes()
             .first()
@@ -820,6 +832,20 @@ impl PinBindings<'_> {
                 terminals = vec![p, n, cp, cn];
             }
         }
+        self.rewrite(line, instance, bindings, &terminals, formals, resolve)
+    }
+
+    fn rewrite(
+        &mut self,
+        line: &SpiceLine,
+        instance: &str,
+        bindings: Vec<&Pin>,
+        terminals: &[&str],
+        formals: Option<&[String]>,
+        resolve: impl Fn(&str) -> String,
+    ) -> Result<Option<SpiceLine>> {
+        let path = instance.rsplit_once('.').map_or("", |(path, _)| path);
+        let kind = split(&line.text).0.as_bytes()[0].to_ascii_lowercase();
         let divider = self.divider;
         let mut replacements = BTreeMap::new();
         for pin in bindings {

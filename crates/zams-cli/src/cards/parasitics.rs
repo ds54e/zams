@@ -1,12 +1,8 @@
-//! Expand LTspice two-terminal parasitics before hierarchy specialization.
+//! Expand LTspice two-terminal parasitics in the selected scope.
 //! The principal element retains its name for branch probes and coupling.
 use super::*;
 
-pub(super) fn candidate(line: &SpiceLine) -> bool {
-    has_parasitics(&line.text)
-}
-
-fn has_parasitics(text: &str) -> bool {
+pub(crate) fn candidate(text: &str) -> bool {
     let (cmd, args) = split(text);
     cmd.starts_with(['c', 'C', 'l', 'L', 'v', 'V'])
         && args.contains('=')
@@ -18,49 +14,50 @@ fn has_parasitics(text: &str) -> bool {
         })
 }
 
-pub(super) fn lower(lines: &mut Vec<SpiceLine>) -> Result<()> {
-    expand(
-        lines,
-        |line| (&line.text, true, line.source.as_ref()),
-        |line, text| SpiceLine {
-            text,
-            source: line.source.clone(),
-        },
-    )?;
-    Ok(())
+// Keep each SPICE card intact through include selection, .alter replacement
+// and pin binding. Only then do all its parts share the correct external
+// terminals and the same namespace as the rest of the selected instance.
+pub(crate) fn scoped<'a>(
+    lines: &'a [&'a SpiceLine],
+    reserved: &dyn Fn(&str) -> bool,
+    bind: &mut dyn FnMut(&SpiceLine) -> Result<Option<SpiceLine>>,
+) -> Result<impl Iterator<Item = Cow<'a, SpiceLine>>> {
+    let mut originals = lines;
+    let mut expanded = Vec::new();
+    if lines.iter().any(|line| candidate(&line.text)) {
+        originals = &[];
+        for &line in lines {
+            let bound = if candidate(&line.text) {
+                bind(line)?
+            } else {
+                None
+            };
+            expanded.push(bound.map_or(Cow::Borrowed(line), Cow::Owned));
+        }
+        expand(&mut expanded, reserved)?;
+    }
+    Ok(originals.iter().copied().map(Cow::Borrowed).chain(expanded))
 }
 
-// The generated names must also avoid native Spectre nets and devices.
-pub(crate) fn expand<T>(
-    lines: &mut Vec<T>,
-    read: impl Fn(&T) -> (&str, bool, Option<&SourceLine>),
-    make: impl Fn(&T, String) -> T,
-) -> Result<bool> {
-    let selected = |line: &T| {
-        let (text, spice, _) = read(line);
-        spice && has_parasitics(text)
-    };
-    if !lines.iter().any(selected) {
-        return Ok(false);
-    }
+fn expand(lines: &mut Vec<Cow<'_, SpiceLine>>, reserved: &dyn Fn(&str) -> bool) -> Result<()> {
     let mut tag = "__lt_".to_owned();
-    while lines
-        .iter()
-        .any(|line| read(line).0.to_ascii_lowercase().contains(&tag))
+    while reserved(&tag)
+        || lines
+            .iter()
+            .any(|line| line.text.to_ascii_lowercase().contains(&tag))
     {
         tag.push('_');
     }
     let mut owners = BTreeMap::new();
     for (index, line) in std::mem::take(lines).into_iter().enumerate() {
-        if !selected(&line) {
+        if !candidate(&line.text) {
             lines.push(line);
             continue;
         }
-        let (text, _, source) = read(&line);
-        let (cmd, args) = split(text);
+        let (cmd, args) = split(&line.text);
         // Keep private series nodes stable across edits of the same element.
         let index = *owners.entry(cmd.to_ascii_lowercase()).or_insert(index);
-        let at = |e| crate::front::located_at(source, e);
+        let at = |e| crate::front::located_at(line.source.as_ref(), e);
         let ([p, n], tail) = crate::front::source_prefix(args).map_err(at)?;
         let (tail, series) = take_scalar_option(tail, "rser").map_err(at)?;
         let (tail, parallel) = take_scalar_option(&tail, "rpar").map_err(at)?;
@@ -69,7 +66,13 @@ pub(crate) fn expand<T>(
             .map_err(at)?
             .map(|(_, m, _)| format!(" m={m}"))
             .unwrap_or_default();
-        let mut emit = |text| lines.push(make(&line, text));
+        let mut emit = |mut text: String| {
+            normalize_dc_voltage_unit(&mut text);
+            lines.push(Cow::Owned(SpiceLine {
+                text,
+                source: line.source.clone(),
+            }));
+        };
         let pin = if let Some(r) = series.filter(|v| v.parse::<f64>() != Ok(0.)) {
             let pin = format!("{tag}{index}");
             emit(format!("R{pin} {p} {pin} {r}{m}"));
@@ -85,7 +88,7 @@ pub(crate) fn expand<T>(
             emit(format!("Cp{tag}{index} {p} {n} {c}{m}"));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 // Only called for resistors at a lowered C, L or V site. An expression can
@@ -130,26 +133,4 @@ pub(crate) fn seed_series_capacitors(deck: &mut zams_solve::SpiceDeck) {
     for (plate, volts) in seeds {
         deck.ic.entry(plate).or_insert(volts);
     }
-}
-
-// All parts of one lowered card are adjacent and retain its physical origin.
-// Only group the generated elements, never a user's similarly named resistor.
-pub(crate) fn principal<'a>(group: &[&'a SpiceLine]) -> Option<&'a SpiceLine> {
-    if group.len() < 2 {
-        return None;
-    }
-    let mut principal = None;
-    for &line in group {
-        let cmd = split(&line.text).0;
-        if ["R__lt_", "Rp__lt_", "Cp__lt_"]
-            .iter()
-            .any(|tag| cmd.starts_with(tag))
-        {
-            continue;
-        }
-        if !cmd.starts_with(['c', 'C', 'l', 'L', 'v', 'V']) || principal.replace(line).is_some() {
-            return None;
-        }
-    }
-    principal
 }

@@ -900,14 +900,15 @@ fn evaluate(
             return Err(error);
         };
         let cmd = split(&entries[index].card).0.to_ascii_lowercase();
-        // A parasitic and its principal device share a single source site.
-        // Remove the whole expansion on failure so later cards can be checked.
-        let expanded = cards
-            .lines
-            .iter()
-            .filter(|l| l.source.as_ref() == Some(&issue.origin))
-            .nth(1)
-            .is_some();
+        // Parasitics now expand in the selected scope, so a single input
+        // card can still own the whole failing group at this site.
+        let expanded = crate::cards::parasitics::candidate(&entries[index].card)
+            || cards
+                .lines
+                .iter()
+                .filter(|l| l.source.as_ref() == Some(&issue.origin))
+                .nth(1)
+                .is_some();
         if !cards.spectre.is_empty()
             || (!cmd.starts_with('.') && !expanded)
             || matches!(

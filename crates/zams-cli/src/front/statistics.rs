@@ -544,10 +544,14 @@ pub(crate) fn sample_hierarchy<'a>(
         statistics: trial,
         hierarchy_warnings: layout.warnings.as_deref(),
         spectre_hierarchy: Some(Replay::new(layout)),
+        pending_network: layout.network.as_deref(),
         ..Default::default()
     };
     let mut out = Vec::new();
     expansion.render(&root, &[], Scope::point(coordinates), &mut out)?;
+    if let Some(pins) = expansion.pins.take() {
+        pins.finish()?;
+    }
     expansion.check_statistics()?;
     inputs.append(&mut expansion.inputs);
     let windings = SpiceWindings {

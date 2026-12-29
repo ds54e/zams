@@ -4,12 +4,21 @@ static OsdiDescriptor make_descriptor(void) {
         nodes[k]=(OsdiNode){.name=node_names[k],.units="V",.residual_units="A",
             .resist_residual_off=OFF(f)+8*k,.react_residual_off=OFF(q)+8*k,
             .resist_limit_rhs_off=OFF(lr)+8*k,.react_limit_rhs_off=OFF(lq)+8*k};
+#ifdef MOCK_POTENTIAL_UNITS
+        nodes[k].units=MOCK_POTENTIAL_UNITS;
+        nodes[k].residual_units=MOCK_FLOW_UNITS;
+#endif
     }
 #ifdef NULL_RESIDUAL_UNITS
     for (size_t k=0;k<N;k++) nodes[k].residual_units=NULL;
 #endif
 #ifdef EMPTY_RESIDUAL_UNITS
     nodes[0].residual_units="";
+#endif
+#ifdef MIXED_V_RESIDUAL
+    nodes[0].units="K";
+    nodes[0].residual_units="W";
+    nodes[1].residual_units=MIXED_V_RESIDUAL;
 #endif
 #ifdef NO_ELECTRICAL_ROWS
     for (size_t k=0;k<N;k++) nodes[k].is_flow=true;
@@ -35,6 +44,9 @@ static OsdiDescriptor make_descriptor(void) {
     };
 #ifdef MOCK_NOISE
     set_noise(&d);
+#endif
+#ifdef NO_TERMINALS
+    d.num_terminals=0;
 #endif
 #ifdef BAD_OFFSET
     d.node_mapping_offset=d.instance_size;

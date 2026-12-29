@@ -138,6 +138,10 @@ impl Files {
         self.sources.is_empty()
     }
     fn points(&self, line: &SpiceLine) -> Option<&Points> {
+        // Generated passives retain the physical location of their source.
+        if line.text.starts_with(['R', 'r', 'C', 'c', 'L', 'l']) {
+            return None;
+        }
         let loc = line.source.as_ref()?;
         // Generated parasitics share the physical line with their source.
         // Only the original device owns the waveform.
@@ -260,6 +264,26 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prebound_pwl_points_follow_ports_but_skip_passives_at_the_same_site() {
+        let origin = SourceLine {
+            file: Path::new("source.inc").into(),
+            line: 1,
+        };
+        let mut files = Files::default();
+        files.sources.insert(
+            (origin.file.clone(), origin.line),
+            ("P1".into(), Arc::from([(0., 1.)])),
+        );
+        for name in ["P1", "p1", "R1", "r1", "C1", "c1", "L1", "l1"] {
+            let line = SpiceLine {
+                text: format!("{name} p 0"),
+                source: Some(origin.clone()),
+            };
+            assert_eq!(files.points(&line).is_some(), name.starts_with(['P', 'p']));
+        }
+    }
 
     #[test]
     fn both_dialects_read_crlf_samples_relative_to_the_source() -> Result<()> {

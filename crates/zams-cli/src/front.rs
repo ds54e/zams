@@ -3067,6 +3067,7 @@ impl<'a> Template<'a> {
                 continue;
             }
             specialize |= c.starts_with('p') && c != "pre_osdi"
+                || (c.starts_with('v') && crate::cards::parasitics::candidate(&l.text))
                 || sources::may_be_port(&c, args)
                 || c.starts_with(['w', 'y'])
                 || matches!(
@@ -4436,6 +4437,9 @@ impl<'a> Template<'a> {
                     (index, &bindings)
                 };
                 let mut deck = template.point(index, bindings, &mut data.extra, &mut data.rf)?;
+                if let Some(rc) = &self.pins {
+                    rc.check_connections(&deck)?;
+                }
                 // Native Spectre lists bind in the declaring cell. Keep their
                 // order, including repeated biases, in one continued DC solve.
                 if let Some((source, values)) = deck.dc_list.take() {
@@ -6485,18 +6489,6 @@ impl<'a> Block<'a> {
         }
         Ok((Self::merge(lines, changes), calls))
     }
-    fn keyed<'b>(
-        lines: &'b [&'a SpiceLine],
-    ) -> impl Iterator<Item = (Option<String>, &'a SpiceLine)> + 'b {
-        lines
-            .chunk_by(|a, b| a.source.is_some() && a.source == b.source)
-            .flat_map(|group| {
-                let owner = crate::cards::parasitics::principal(group);
-                group
-                    .iter()
-                    .map(move |&line| (Self::key(owner.unwrap_or(line)), line))
-            })
-    }
     fn merge(lines: Vec<&'a SpiceLine>, changes: Vec<&'a SpiceLine>) -> Vec<&'a SpiceLine> {
         if changes.is_empty() {
             return lines;
@@ -6504,15 +6496,15 @@ impl<'a> Block<'a> {
         // Replace a group at its first position. In particular a case can
         // supply several .four cards in place of the base Fourier requests.
         let mut groups = BTreeMap::<String, Vec<&SpiceLine>>::new();
-        for (key, l) in Self::keyed(&changes) {
-            if let Some(k) = key {
+        for &l in &changes {
+            if let Some(k) = Self::key(l) {
                 groups.entry(k).or_default().push(l);
             }
         }
         let mut replaced = BTreeSet::new();
         let mut merged = Vec::new();
-        for (key, l) in Self::keyed(&lines) {
-            if let Some(k) = key.filter(|k| groups.contains_key(k)) {
+        for l in lines {
+            if let Some(k) = Self::key(l).filter(|k| groups.contains_key(k)) {
                 if replaced.insert(k.clone()) {
                     merged.extend_from_slice(&groups[&k]);
                 }
@@ -6521,9 +6513,9 @@ impl<'a> Block<'a> {
             }
         }
         merged.extend(
-            Self::keyed(&changes)
-                .filter(|(key, _)| key.as_ref().is_none_or(|k| !replaced.contains(k)))
-                .map(|(_, line)| line),
+            changes
+                .into_iter()
+                .filter(|l| Self::key(l).is_none_or(|k| !replaced.contains(&k))),
         );
         merged
     }
@@ -11662,7 +11654,43 @@ impl<'a> Expansion<'a> {
             inherited.insert(key.as_str(), (i, child));
             Some((i, child))
         };
-        for &l in lines {
+        let cards = crate::cards::parasitics::scoped(
+            lines,
+            &|tag| {
+                scope
+                    .ports
+                    .keys()
+                    .chain(&self.globals)
+                    .any(|s| s.contains(tag))
+                    || self.spectre_hierarchy.as_ref().is_some_and(|layout| {
+                        lines
+                            .iter()
+                            .filter_map(|line| layout.marker_text(&line.text))
+                            .any(|text| text.to_ascii_lowercase().contains(tag))
+                    })
+            },
+            &mut |line| {
+                let Some(pins) = &mut self.pins else {
+                    return Ok(None);
+                };
+                let name = scope.name(split(&line.text).0);
+                pins.bind_pair(line, &name, |node| {
+                    scope.pin_owner(node, &self.globals).qualified()
+                })
+                .map_err(|e| located(line, e).into())
+            },
+        )?;
+        for card in cards {
+            // Return generated parts to native Spectre compilation, just like
+            // explicit cards. PAT and L with IC or M still need this scope.
+            if self.spectre_hierarchy.is_some()
+                && matches!(card, Cow::Owned(_))
+                && !crate::spectre::sampling::scoped_spice_card(&card.text)
+            {
+                out.push(card.into_owned());
+                continue;
+            }
+            let l = card.as_ref();
             let (cmd, args) = split(&l.text);
             let c = lowercase(SpiceTemplate::spice_card_name(cmd, args));
             // Spectre translation prefixes calls with a synthetic 'x'. Use
@@ -11773,7 +11801,8 @@ impl<'a> Expansion<'a> {
                 Some((ref card, points)) => (card, Some(points)),
                 None => (l, None),
             };
-            let rebound = if let Some(pins) = &mut self.pins {
+            // Generated parts already carry the parent's rebound terminals.
+            let rebound = if let (Some(pins), Cow::Borrowed(_)) = (&mut self.pins, &card) {
                 pins.bind(
                     l,
                     &instance_name,
@@ -12022,9 +12051,20 @@ impl<'a> Expansion<'a> {
                     if bound_temperature.is_some() && layout.temperature(index) {
                         bound_temperature = None;
                     }
-                    let text = layout
+                    let mut text = layout
                         .bind_card(index, &scope.env, &scope.path)
                         .map_err(|e| located(l, e))?;
+                    if let Some(pins) = &mut self.pins {
+                        layout
+                            .bind_pair(
+                                index,
+                                &mut text,
+                                pins,
+                                |name| scope.name(name),
+                                |node| scope.pin_owner(node, &self.globals).qualified(),
+                            )
+                            .map_err(|e| located(l, e))?;
+                    }
                     out.push(rendered(text));
                 }
                 ".meas" | ".measure" => {

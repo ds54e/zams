@@ -1421,6 +1421,7 @@ impl Model {
             let mut nodes = Vec::new();
             let mut electrical = Vec::new();
             let mut non_voltage_potentials = Vec::new();
+            let mut only_non_electrical_terminals = d.num_terminals != 0;
             let mut implicit_states = Vec::new();
             let mut charge_offsets = Vec::new();
             let mut node_class = Vec::new();
@@ -1454,10 +1455,13 @@ impl Model {
                 } else {
                     SlotClass::Internal
                 };
-                if matches!(class, SlotClass::Terminal | SlotClass::Internal)
-                    && potential_units.is_some_and(|u| !u.is_empty() && u != b"V")
-                {
+                let non_voltage = matches!(class, SlotClass::Terminal | SlotClass::Internal)
+                    && potential_units.is_some_and(|u| !u.is_empty() && u != b"V");
+                if non_voltage {
                     non_voltage_potentials.push(i);
+                }
+                if i < d.num_terminals as usize {
+                    only_non_electrical_terminals &= class == SlotClass::Thermal || non_voltage;
                 }
                 // Generated dimensionless internal equations explicitly use "" for
                 // both units. A missing residual discipline on a potential is ambiguous.
@@ -1655,7 +1659,9 @@ impl Model {
             for (is_electrical, &class) in electrical.iter_mut().zip(&node_class) {
                 *is_electrical &= class != SlotClass::SmallSignal;
             }
-            if !electrical.iter().any(|&keep| keep) {
+            // Only a nonempty set of exclusively non-electrical potentials
+            // can dispense with electrical rows. Flow unknowns don't qualify.
+            if !electrical.iter().any(|&keep| keep) && !only_non_electrical_terminals {
                 return Err(invalid("no electrical rows for charge conservation"));
             }
             // I(n) <+ ddt(Q(V(n))) returns through implicit ground, which

@@ -480,11 +480,6 @@ pub(crate) fn check_statement(
 fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> Result<bool> {
     // Structural replays and deferred cell-local includes read fresh cards.
     let mut changed = !expand_models(lines)?.is_empty();
-    changed |= crate::cards::parasitics::expand(
-        lines,
-        |line| (&line.text, line.spice, Some(&line.origin)),
-        |line, text| input::Line::directive(text, line.origin.clone()),
-    )?;
     let ac = lines.iter().find_map(|line| {
         let (cmd, args) = split(&line.text);
         (line.spice && cmd.eq_ignore_ascii_case(".ac")).then(|| args.to_owned())
@@ -1328,7 +1323,7 @@ impl Template {
                 line.spice
                     && (crate::front::startup_directive(cmd, args)
                         || crate::front::has_inline_ic(cmd, args)
-                        || sampling::scoped_spice_card(line)
+                        || sampling::scoped_spice_card(&line.text)
                         || crate::front::dc_list_args(cmd, args).is_some()
                         || cmd.starts_with(['e', 'E', 'g', 'G', 'w', 'W'])
                         || spice_device(cmd, args)
@@ -1535,6 +1530,11 @@ impl Template {
         // original hierarchy so even an unswept deck can replay those draws.
         template.sampling = sampling.filter(|layout| {
             layout.hierarchy.has_spice_draws()
+                || layout
+                    .hierarchy
+                    .lines
+                    .iter()
+                    .any(|line| crate::cards::parasitics::candidate(&line.text))
                 || cards.statistics.is_some()
                 || rows.is_some()
                 || !template.grid().axes().is_empty()
@@ -1935,6 +1935,22 @@ impl Template {
             line_meters: BTreeSet::new(),
         })
     }
+
+    // Annotated extractions need the original cards. Mixed decks with
+    // scoped SPICE devices replay those cards before native compilation.
+    pub(super) fn bind_pins(&mut self, network: &std::sync::Arc<crate::rc::Network>) -> Result<()> {
+        let layout = self
+            .sampling
+            .as_mut()
+            .filter(|layout| layout.conditional && layout.replay.is_none())
+            .ok_or("this operation requires SPICE source cards")?;
+        layout.hierarchy.network = Some(network.clone());
+        for variant in &mut self.variants {
+            variant.bind_pins(network)?;
+        }
+        Ok(())
+    }
+
     // Both the sampled parameter hierarchy and the SPICE devices omitted
     // from the native deck can require a fresh expansion on each MC trial.
     pub(super) fn has_spice_draws(&self) -> bool {

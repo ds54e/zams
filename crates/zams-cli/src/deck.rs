@@ -1648,11 +1648,17 @@ fn load_inputs_with(
         rc.bind_ground(path, &mut cards, flags.get("--source").map(String::as_str))?;
         rc.prepare_import(path, flags, &cards)?;
     }
-    if network.as_ref().is_some_and(|rc| rc.needs_binding()) {
-        cards.spice_lines()?;
+    let network = network.map(Arc::new);
+    if let Some(rc) = network.as_ref().filter(|rc| rc.needs_binding()) {
+        if cards.spectre.is_empty() {
+            cards.spice_lines()?;
+        }
+        for template in &mut cards.spectre {
+            template.bind_pins(rc)?;
+        }
     }
     cards.inputs.extend(extraction);
-    Ok((cards, network.map(Arc::new)))
+    Ok((cards, network))
 }
 
 pub(super) fn binary_text(s: &str) -> bool {

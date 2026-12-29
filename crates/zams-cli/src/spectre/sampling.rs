@@ -222,15 +222,14 @@ fn binary_calls(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_
     })
 }
 
+// Keep parasitic options with the original terminals until pin binding.
 // Expand PAT only after the instance parameters are known. Likewise,
 // bind scalar L here so local m= divides L without scaling its IC.
 // Behavioral storage laws are stamped separately after specialization.
-pub(super) fn scoped_spice_card(line: &Line) -> bool {
-    if !line.spice {
-        return false;
-    }
-    let (cmd, args) = split(&line.text);
-    front::has_pattern(cmd, args)
+pub(crate) fn scoped_spice_card(text: &str) -> bool {
+    let (cmd, args) = split(text);
+    crate::cards::parasitics::candidate(text)
+        || front::has_pattern(cmd, args)
         || (cmd.starts_with(['l', 'L']) && args.contains('=') && !front::spice_storage(cmd, args))
 }
 
@@ -280,7 +279,7 @@ pub(super) fn needs_binding(line: &Line) -> bool {
     if line.spice {
         // An X call can target a native cell even without a SPICE .subckt.
         let (cmd, args) = split(&line.text);
-        return scoped_spice_card(line)
+        return scoped_spice_card(&line.text)
             || ((cmd.eq_ignore_ascii_case(".param") || cmd.starts_with(['x', 'X']))
                 && front::statistical_expression(args));
     }
@@ -311,6 +310,7 @@ pub(crate) struct Layout {
 }
 
 pub(crate) struct Hierarchy {
+    pub(crate) network: Option<std::sync::Arc<crate::rc::Network>>,
     pub(crate) warnings: Option<std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>>,
     pub(super) campaign: Option<std::sync::Arc<crate::cards::CampaignSources>>,
     pub(crate) swaps: Option<front::views::Swaps>,
@@ -342,6 +342,7 @@ impl Hierarchy {
                 declarations.cell(index, master)
             })?;
         Ok(Self {
+            network: None,
             warnings: None,
             campaign: None,
             swaps: None,
@@ -416,7 +417,7 @@ impl Hierarchy {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
                 } else if (selected.is_none()
-                    && (scoped_spice_card(line)
+                    && (scoped_spice_card(&line.text)
                         || crate::cards::commercial::hierarchy_option(cmd, args)))
                     || [
                         ".subckt", ".ends", ".param", ".if", ".elseif", ".else", ".endif",
@@ -586,6 +587,45 @@ impl<'a> Replay<'a> {
 
     pub(crate) fn model_name(&self, index: usize) -> Option<&str> {
         super::front::model_name(self.card(index).ok()?)
+    }
+
+    // Opaque markers still reserve names in their original scope.
+    pub(crate) fn marker_text(&self, text: &str) -> Option<&str> {
+        let index = text.strip_prefix(".spectre_card ")?.parse().ok()?;
+        Some(&self.card(index).ok()?.text)
+    }
+
+    // Other two-terminal devices on the extracted net are normally left
+    // to the native reader. Rebind their terminals on the selected card.
+    pub(crate) fn bind_pair(
+        &self,
+        index: usize,
+        marker: &mut String,
+        pins: &mut crate::rc::PinBindings<'_>,
+        instance: impl Fn(&str) -> String,
+        resolve: impl Fn(&str) -> String,
+    ) -> Result<()> {
+        let line = self.card(index)?;
+        let (_, bound) = split(split(marker).1);
+        let text = if bound.is_empty() { &line.text } else { bound };
+        let name = split(text).0;
+        if line.spice {
+            if !name.starts_with(['r', 'R', 'l', 'L', 'c', 'C', 'v', 'V', 'i', 'I']) {
+                return Ok(());
+            }
+        } else if !super::front::device_header(&fields(text)?, &BTreeSet::new())
+            .is_some_and(|header| header.pins.len() == 2)
+        {
+            return Ok(());
+        }
+        let card = SpiceLine {
+            text: text.to_owned(),
+            source: Some(line.origin.clone()),
+        };
+        if let Some(rebound) = pins.bind_pair(&card, &instance(name), resolve)? {
+            *marker = format!(".spectre_card {index} {}", rebound.text);
+        }
+        Ok(())
     }
 
     pub(crate) fn behavior_name(&self, name: &str) -> Option<&str> {

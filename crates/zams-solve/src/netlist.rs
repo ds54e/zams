@@ -267,7 +267,7 @@ fn stamp_voltage_gain(
 
 // Allocate output branches in card order, then bind controls in the same
 // order once all branch names (including later E and H cards) are known.
-enum BranchControl {
+pub(crate) enum BranchControl {
     Switch(usize),
     Gain {
         name: String,
@@ -298,7 +298,7 @@ impl BranchControl {
         })
     }
 
-    fn bind(self, b: &mut CircuitBuilder, control: &str) -> Result<()> {
+    pub(crate) fn bind(self, b: &mut CircuitBuilder, control: &str) -> Result<()> {
         match self {
             Self::Switch(index) => b.bind_switch_current(index, control),
             Self::Gain {
@@ -3914,11 +3914,9 @@ impl SpiceDeck {
                 Ok(())
             },
         )?;
-        for (device, control, loc) in branch_controls {
-            device
-                .bind(&mut b, &control)
-                .map_err(|e| located(loc.as_ref(), e))?;
-        }
+        // The caller can still add branches, including file-backed voltage
+        // sources. Resolve controls once the builder has the entire circuit.
+        b.branch_controls = branch_controls;
         b.nodeset.clone_from(&self.nodeset);
         for (n, &v) in &self.ic {
             b.initial_conditions

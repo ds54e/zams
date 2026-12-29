@@ -1379,6 +1379,7 @@ pub struct CircuitBuilder {
     invalid_resistor: Option<(usize, Option<SourceLine>)>,
     invalid_ic: Option<crate::api::AmsError>,
     pub(crate) branches: BTreeMap<String, Node>,
+    pub(crate) branch_controls: Vec<(crate::netlist::BranchControl, String, Option<SourceLine>)>,
     kvl: Vec<Kvl>,
     origins: diagnosis::Origins,
     ic_nodes: Vec<Node>,
@@ -3587,6 +3588,11 @@ impl CircuitBuilder {
     }
 
     fn assemble(mut self, live: Option<Circuit>) -> Result<Circuit> {
+        for (device, control, loc) in std::mem::take(&mut self.branch_controls) {
+            device
+                .bind(&mut self, &control)
+                .map_err(|e| crate::netlist::located(loc.as_ref(), e))?;
+        }
         if let Some(e) = self.names.failure.take() {
             return Err(e);
         }
