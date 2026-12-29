@@ -2,6 +2,45 @@
 use super::*;
 
 #[test]
+fn hb_grounded_private_contact_uses_voltage_roundoff_only() {
+    let mut g = Matrix::new(3);
+    g.add(0, 0, 0.04);
+    g.add(0, 1, -0.02);
+    g.add(0, 2, 1.);
+    g.add(1, 1, 1.);
+    g.add(2, 2, 1.);
+    let mut c = Matrix::new(3);
+    c.add(0, 0, 470e-18);
+    c.add(0, 1, -470e-18);
+    let mut sample = PhaseSamples {
+        roundoff: vec![(0., 0.); 3],
+        ..Default::default()
+    };
+    // Row 1 is a public pin and row 2 is a current unknown.
+    let update = |s: &mut PhaseSamples, vntol| {
+        s.private_voltage_roundoff([0, 2].into_iter(), |i| i != 2, vntol, &g, &c);
+    };
+    update(&mut sample, 1e-7);
+    let (f, q) = sample.roundoff[0];
+    assert!((2.1e-23..2.2e-23).contains(&f));
+    assert!((3.3e-37..3.4e-37).contains(&q));
+    assert_eq!(sample.roundoff[1..], [(0., 0.); 2]);
+    let peak = |a| {
+        scaled_block_peak(
+            &[Z::new(a, 0.)],
+            &[6e-20],
+            &sample.roundoff,
+            TAU * 1e8,
+            1e-11,
+        )
+    };
+    assert!(peak(2e-24) < 1.);
+    assert!(peak(1e-22) > 1.);
+    update(&mut sample, 1.);
+    assert!(sample.roundoff[0].0 < 2.2e-22);
+}
+
+#[test]
 fn verification_separates_dc_and_uses_each_rows_ac_peak_only_on_fine_grids() {
     let mut e = Evaluation {
         residual: vec![vec![Z::default(); 2]; 4],

@@ -1398,6 +1398,34 @@ struct PhaseSamples {
 }
 
 impl PhaseSamples {
+    // At a grounded MOS body, both |Gij Vj| and the local AC scale can
+    // vanish while the private contact still has a finite conductance.
+    // Bound the resulting backward error by roundoff at VNTOL, capped
+    // at its default. Only voltage columns contribute to this KCL bound.
+    fn private_voltage_roundoff(
+        &mut self,
+        rows: impl Iterator<Item = usize>,
+        voltage: impl Fn(usize) -> bool,
+        vntol: f64,
+        g: &Matrix,
+        c: &Matrix,
+    ) {
+        let dv =
+            16. * f64::EPSILON * vntol.min(crate::CircuitBuilder::DEFAULT_NEWTON_TOLERANCES[2]);
+        for i in rows.filter(|&i| voltage(i)) {
+            let bound = |m: &Matrix| {
+                m.row(i)
+                    .iter()
+                    .filter(|&&(j, _)| voltage(j))
+                    .map(|&(_, x)| dv * x.abs())
+                    .sum::<f64>()
+            };
+            let (f, q) = &mut self.roundoff[i];
+            *f = f.max(bound(g));
+            *q = q.max(bound(c));
+        }
+    }
+
     fn push(
         &mut self,
         circuit: &Circuit,
@@ -1420,6 +1448,19 @@ impl PhaseSamples {
             if mode != SampleMode::LineSearch {
                 let (g, c) = circuit.transient_jacobians(0., s)?;
                 self.update_scales(s, omega, ac_magnitudes, &circuit.core.q.lin, &g, &c)?;
+                for layout in circuit.core.layouts.iter() {
+                    self.private_voltage_roundoff(
+                        layout.internal_rows(),
+                        |i| {
+                            !circuit.core.thermal[i]
+                                && !circuit.source_branch(i)
+                                && !layout.has_flow_row(i)
+                        },
+                        circuit.newton_tolerances()[2],
+                        &g,
+                        &c,
+                    );
+                }
                 if mode == SampleMode::Newton {
                     *slot = (g, c);
                 }
