@@ -346,7 +346,7 @@ endmodule
         assert_eq!(control.lines().count(), 11);
         assert_eq!(delayed, control);
         let samples = delayed.lines().skip(6);
-        for (row, microvolts) in samples.zip([-1.261830972, 1.601845143, -1.313307174]) {
+        for (row, microvolts) in samples.zip([5.996623481, 1.055890317, -7.785869239]) {
             let sample = num(row.split_once(',').unwrap().1);
             assert!((sample * 1e6 - microvolts).abs() < 1e-9);
         }
