@@ -3,7 +3,7 @@ use crate::abi::{
     ANALYSIS_DC, ANALYSIS_IC, ANALYSIS_STATIC, ANALYSIS_TRAN, GROUND, JACOBIAN_ENTRY_REACT,
     JACOBIAN_ENTRY_REACT_CONST, JACOBIAN_ENTRY_RESIST, JACOBIAN_ENTRY_RESIST_CONST,
 };
-use crate::library::invalid;
+use crate::library::{FlowResidual, invalid};
 use crate::{InstanceEvalOutput, OsdiArena, OsdiStateSnapshot, Result, SlotClass};
 use std::collections::BTreeMap;
 
@@ -90,6 +90,81 @@ impl FixedIntegral {
 }
 
 impl OsdiArena {
+    /// Compact slots storing Q = x and their direct voltage and current gains.
+    /// Probe each configured instance since identical layouts can have different gains.
+    pub fn integrator_gains(&mut self) -> Result<Vec<(usize, [f64; 2])>> {
+        let map = self.scatter();
+        let mut states = Vec::new();
+        for &node in &self.model().implicit_states {
+            let slot = map.node_mapping[node];
+            if map.slot_class.get(slot as usize) != Some(&SlotClass::Internal)
+                || map.node_mapping.iter().filter(|&&s| s == slot).count() != 1
+            {
+                continue;
+            }
+            // A nonlinear use of ddt(q) also produces an implicit equation,
+            // but its charge differentiates a terminal or another state.
+            let mut storage = map
+                .jacobian
+                .iter()
+                .zip(self.reactive_entries())
+                .filter(|&(&(row, col), reactive)| reactive && (row == slot || col == slot));
+            if let Some((&(r, c), _)) = storage.next()
+                && (r, c) == (slot, slot)
+                && storage.next().is_none()
+            {
+                states.push((slot as usize, [0_f64; 2]));
+            }
+        }
+        if states.is_empty() {
+            return Ok(states);
+        }
+        let start = self.snapshot();
+        let lib = self.lib.clone();
+        let model = &lib.models[self.id];
+        let mut bias = vec![0.; self.active_nodes()];
+        for scale in [0., 0.75] {
+            self.drive_probe(&mut bias, scale);
+            for &(slot, _) in &states {
+                bias[slot] = scale / (slot + 1) as f64;
+            }
+            let probe = self.with_probe(|arena| {
+                let out = arena.eval_newton_with_gmin(&bias, 0., ANALYSIS_TRAN, arena.gmin)?;
+                states.retain_mut(|(slot, gains)| {
+                    if out.q[*slot] != bias[*slot] {
+                        return false;
+                    }
+                    for k in out.scatter.active_jacobian_indices() {
+                        let (row, col) = out.scatter.jacobian[k];
+                        if col as usize != *slot {
+                            continue;
+                        }
+                        if row == col && out.jq[k] != 1. {
+                            return false;
+                        }
+                        // Feedback into another state has units of a rate.
+                        // Counting it as output gain would include pole frequencies.
+                        let node = model.jac[k].nodes.node_1 as usize;
+                        match model.flow_residual[node] {
+                            FlowResidual::Voltage => gains[0] = gains[0].max(out.jr[k].abs()),
+                            FlowResidual::Current => gains[1] = gains[1].max(out.jr[k].abs()),
+                            FlowResidual::Ambiguous => (),
+                        }
+                    }
+                    true
+                });
+                Ok(())
+            });
+            self.restore(&start)?;
+            // A model can be undefined away from the solved operating point.
+            // Leave ordinary charge control intact on an inconclusive probe.
+            if probe.is_err() {
+                return Ok(Vec::new());
+            }
+        }
+        Ok(states)
+    }
+
     pub(super) fn identify_fixed_integrals(&mut self) -> Result<()> {
         if self.model().implicit_states.is_empty()
             || self.model_uses_abstime()

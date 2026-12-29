@@ -1244,10 +1244,10 @@ impl HistoryTolerance {
     }
 
     fn new(c: &Circuit, row: usize, cap: Option<f64>, config: &Config) -> Self {
-        let absolute = c.absolute_charge_tolerance(row);
-        if c.integrator_storage(row) {
+        if let Some(absolute) = c.integrator_atol(row, config.atol) {
             return Self::Integrator(absolute);
         }
+        let absolute = c.absolute_charge_tolerance(row);
         let flow = c.flow_atol(row);
         let electrical = Self::electrical(c, row);
         // At unit relative tolerance this returns the native/flux
@@ -3217,11 +3217,11 @@ impl Simulator {
         c.absolute_charge_tolerance(row)
             + c.relative_storage_tolerance(row, magnitude, self.config.rtol)
     }
-    // For a Laplace companion Q = tau*x, moving gain to the numerator
-    // divides Q, its rate and its declared charge tolerance by that gain.
-    // Electrical current and voltage floors would break this scaling.
-    fn state_rate_tolerance(&self, row: usize, h: f64, charge: f64, rate: f64) -> f64 {
-        self.circuit.absolute_charge_tolerance(row) / h + self.config.rtol * (charge / h).max(rate)
+    // The absolute allowance is in the units of the stored quantity,
+    // tau*x for a Laplace companion or x for an OpenVAF integrator.
+    // It already accounts for output gain. Convert it to a rate just once.
+    fn state_rate_tolerance(&self, absolute: f64, h: f64, charge: f64, rate: f64) -> f64 {
+        absolute / h + self.config.rtol * (charge / h).max(rate)
     }
     fn control_feedback(&self) -> bool {
         self.config.method == Method::SpiceTrap
@@ -3409,8 +3409,8 @@ impl Simulator {
     ) -> f64 {
         let c = &self.circuit;
         let rtol = self.config.rtol;
-        if c.integrator_storage(row) {
-            return self.state_rate_tolerance(row, h, charge, rate);
+        if let Some(absolute) = c.integrator_atol(row, self.config.atol) {
+            return self.state_rate_tolerance(absolute, h, charge, rate);
         }
         let (stored_tol, flow_atol) = if let Some(cap) = cap {
             let resolution = cap.abs() * self.config.atol;
@@ -4030,8 +4030,8 @@ impl Simulator {
                 * ((d2 - d1) / (end - t1) - (d1 - d0) / (t2 - t)).abs();
             let rate = d0.abs().max(d1.abs()).max(d2.abs());
             let charge = start[i].abs().max(last[i].abs());
-            let tol = if c.integrator_storage(i) {
-                self.state_rate_tolerance(i, h, charge, rate)
+            let tol = if let Some(absolute) = c.integrator_atol(i, self.config.atol) {
+                self.state_rate_tolerance(absolute, h, charge, rate)
             } else {
                 (c.flow_atol(i) + self.config.rtol * rate)
                     .max(self.storage_tolerance(i, charge) / h)
@@ -6589,8 +6589,10 @@ impl Simulator {
                                 let defect = cell.map_or(defect, |cell| defect - cell.current[i]);
                                 let rate = qdot[i].abs().max(fe[i].abs());
                                 let charge = q[i].abs().max(qe[i].abs());
-                                let tol = if c.integrator_storage(i) {
-                                    self.state_rate_tolerance(i, h, charge, rate)
+                                let tol = if let Some(absolute) =
+                                    c.integrator_atol(i, self.config.atol)
+                                {
+                                    self.state_rate_tolerance(absolute, h, charge, rate)
                                 } else {
                                     let current_tol = c.flow_atol(i) + self.config.rtol * rate;
                                     let stored_tol = self.storage_tolerance(i, charge);
@@ -6781,6 +6783,12 @@ impl Simulator {
                         };
                         if scale > 0. {
                             Some((LteKind::Charge, i, charge_defect(i) / scale))
+                        } else if isolated && c.traits().osdi && c.drives_differentiated_charge(i) {
+                            // At an isolated slope discontinuity the current
+                            // supplying a capacitor can jump even though its
+                            // voltage is continuous. Control the plate charge
+                            // above, as for a built-in voltage source.
+                            None
                         } else if !c.source_branch(i)
                             || !(c.traits().osdi || c.drives_differentiated_charge(i))
                         {

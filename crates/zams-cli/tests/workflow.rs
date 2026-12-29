@@ -94,6 +94,12 @@ impl Fixture {
         assert_eq!(one.stdout, four.stdout);
         if !args.contains(&"--profile") {
             assert_eq!(one.stderr, four.stderr);
+        } else if args[0] == "sim" {
+            let logs = [&one, &four].map(|run| std::str::from_utf8(&run.stderr).unwrap());
+            assert_eq!(
+                log_field(logs[0], "trajectory_hash="),
+                log_field(logs[1], "trajectory_hash=")
+            );
         }
         (
             String::from_utf8(one.stdout).unwrap(),
@@ -567,6 +573,211 @@ fn issue_1139_uic_initializes_integrators_and_respects_explicit_state() {
         let angle = std::f64::consts::TAU * 1e6 * values.next().unwrap();
         for expected in [angle.cos(), angle.sin()] {
             assert!((values.next().unwrap() - expected).abs() < 5e-5, "{row}");
+        }
+    }
+}
+
+#[test]
+fn issue_2068_scaled_idt_voltage_and_inductor_current() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "scaled",
+        r#"`include "disciplines.vams"
+module scaled(i,o);
+  inout i,o; electrical i,o;
+  analog V(o) <+ 1e9*idt(V(i), 0);
+endmodule
+module coil(p,n);
+  inout p,n; electrical p,n;
+  analog I(p,n) <+ idt(V(p,n), 0)/1e-9;
+endmodule"#,
+    ) {
+        return;
+    }
+    // Run separately so each integral must control the step on its own.
+    // At half a period the integral of sin(w*t) is 2/w. V1 supplies the coil.
+    for (model, load, probe, sign) in [
+        ("scaled", "N1 i o mm\nR1 o 0 1k", "v(o)", 1.),
+        ("coil", "N1 i 0 mm", "i(V1)", -1.),
+    ] {
+        let deck = format!(
+            "Scaled integral
+V1 i 0 SIN(0 1 100meg)
+{load}
+.model mm {model}
+.options reltol=1e-6 trtol=1
+.tran 1.25n 5n 0 1.25n
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        for method in ["trap", "gear"] {
+            let (csv, log) = f.repeatable(&[
+                "sim",
+                "bench.sp",
+                "--osdi",
+                "scaled.osdi",
+                "--method",
+                method,
+                "--probe",
+                probe,
+                "--profile",
+            ]);
+            let dt: f64 = log_field(&log, "dt_max=").parse().unwrap();
+            let (_, last) = csv.lines().last().unwrap().split_once(',').unwrap();
+            let value: f64 = last.parse().unwrap();
+            let expected = sign * 2e9 / (std::f64::consts::TAU * 1e8);
+            // Even the largest accepted step must be well below the 1.25 ns cap.
+            assert!(dt < 0.25e-9, "{method} {model}: {dt}");
+            assert!(
+                (value / expected - 1.).abs() < 3e-4,
+                "{method} {model}: {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_2068_cascaded_laplace_with_dc_offset() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "lpf2",
+        r#"`include "disciplines.vams"
+module lpf2(i,o);
+  inout i,o; electrical i,o;
+  parameter real w = 1e9; parameter real q = 0.7;
+  analog V(o) <+ laplace_nd(V(i), {1}, {1, 1/(q*w), 1/(w*w)});
+endmodule"#,
+    ) {
+        return;
+    }
+    for (amplitude, w) in [(1., 1e9), (1e-3, 1e9), (1., 1e10)] {
+        let deck = format!(
+            "Cascaded filters
+V1 i 0 SIN(0.4 {amplitude} 1meg)
+N1 i a mb
+N2 a b mb
+R1 b 0 1k
+.model mb lpf2 w={w} q=0.7
+.tran 5n 1u
+.meas tran x FIND v(b) AT=0.5u
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        // At half a period the steady-state sine response is -Im(H²).
+        let r = std::f64::consts::TAU * 1e6 / w;
+        let (a, b) = (1. - r * r, r / 0.7);
+        let expected = 2. * a * b / (a * a + b * b).powi(2);
+        for method in ["trap", "gear"] {
+            let (_, log) = f.repeatable(&[
+                "sim",
+                "bench.sp",
+                "--osdi",
+                "lpf2.osdi",
+                "--method",
+                method,
+                "--probe",
+                "v(a),v(b)",
+                "--profile",
+            ]);
+            let steps: usize = log_field(&log, "accepted=").parse().unwrap();
+            let x: f64 = log_field(&log, "x = ").parse().unwrap();
+            assert!(steps < 1000, "{method} {amplitude} {w}: {steps}");
+            assert!(
+                ((x - 0.4) / amplitude - expected).abs() < 5e-6,
+                "{method} {amplitude} {w}: {x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_2069_transition_comparator_resolves_output_edges() {
+    use std::f64::consts::{PI, TAU};
+
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "cmp",
+        r#"`include "disciplines.vams"
+module cmpt(i,o);
+  inout i,o; electrical i,o;
+  parameter real vt = 0.5; parameter real tr = 1n;
+  analog V(o) <+ transition(V(i) > vt ? 1.8 : 0.0, 0, tr);
+endmodule
+module cload(p,n);
+  inout p,n; electrical p,n;
+  analog I(p,n) <+ ddt(1p*V(p,n));
+endmodule"#,
+    ) {
+        return;
+    }
+    for (freq, vt, tr, load, pulses) in [
+        (1e6, 0.5, "1n", "", 3.),
+        (1.3e6, 0.6, "10n", "", 4.),
+        (1e6, 0.5, "1n", "C1 o 0 1p", 3.),
+        (1e6, 0.5, "1n", "Vsense o a 0\nC1 a 0 1p", 3.),
+        (1e6, 0.5, "1n", "N2 o 0 mc", 3.),
+        (1e6, 0.5, "1n", "Vsense o a 0\nN2 a 0 mc", 3.),
+    ] {
+        let metered = load.starts_with("Vsense");
+        let (probe, charge) = if metered {
+            // One complete rising edge, with the 1 kΩ load upstream of the meter.
+            (
+                "v(o),i(Vsense)",
+                ".meas tran charge INTEG i(Vsense) FROM=0.75u TO=1.25u",
+            )
+        } else {
+            ("v(o)", "")
+        };
+        let deck = format!(
+            "Comparator
+V1 i 0 SIN(0.5 0.5 {freq})
+N1 i o mm
+R1 o 0 1k
+{load}
+.model mm cmpt vt={vt} tr={tr}
+.model mc cload
+.tran 5n 3u
+.meas tran q INTEG v(o) FROM=0 TO=3u
+{charge}
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        // Equal rise and fall times preserve the area of each pulse.
+        let width = (PI - 2. * (2_f64 * vt - 1.).asin()) / (TAU * freq);
+        let expected = 1.8 * pulses * width;
+        for method in ["trap", "trbdf2", "gear", "be"] {
+            let (_, log) = f.repeatable(&[
+                "sim",
+                "bench.sp",
+                "--osdi",
+                "cmp.osdi",
+                "--method",
+                method,
+                "--probe",
+                probe,
+                "--profile",
+            ]);
+            let area: f64 = log_field(&log, "q = ").parse().unwrap();
+            let steps: usize = log_field(&log, "accepted=").parse().unwrap();
+            let limit = if method == "be" { 7000 } else { 2000 };
+            assert!(steps < limit, "{method} {freq} {load}: {steps}");
+            if metered {
+                // INTEG uses endpoint trapezoids even for Gear and backward Euler.
+                let coulombs: f64 = log_field(&log, "charge = ").parse().unwrap();
+                let tolerance = match method {
+                    "be" => 1e-2,
+                    "gear" => 3e-3,
+                    _ => 1e-3,
+                };
+                assert!(
+                    (coulombs / (1e-12 * 1.8) - 1.).abs() < tolerance,
+                    "{method} {load}: {coulombs}"
+                );
+            }
+            assert!(
+                (area / expected - 1.).abs() < 1e-3,
+                "{method} {freq} {load}: {area}"
+            );
         }
     }
 }

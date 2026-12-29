@@ -61,6 +61,9 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
 #else
     // Private output x follows idt(en*(target-x), 0.3).
     i->f[2] = v[2]-v[3]; i->g[2*N+2] = 1.; i->g[2*N+3] = -1.;
+#ifdef DIAGONAL_CHARGE
+    i->q[2] = 1e-12*v[2]; i->c[2*N+2] = 1e-12;
+#endif
     if (s->flags & (ANALYSIS_IC | ANALYSIS_DC)) {
         i->f[3] = v[3]-0.3; i->g[3*N+3] = 1.; i->q[3] = 0.3;
     } else {
@@ -122,7 +125,13 @@ MOCK_INIT(descriptor_init) {
     // The dense mock still allocates slots for permanently zero gains.
     for (int k=0; k<NN-1; ++k) jac[k].flags |= JACOBIAN_ENTRY_RESIST_CONST;
 #endif
+#ifdef DIAGONAL_CHARGE
+    nodes[2].name = "implicit_equation_1";
+    nodes[2].units = nodes[2].residual_units = "";
+    int entries[] = {2*N+2, 3*N+3};
+#else
     int entries[] = {3*N+3};
+#endif
 #endif
     for (size_t j=0; j<sizeof(entries)/sizeof(*entries); ++j) {
         int k = entries[j];
@@ -464,6 +473,92 @@ fn jacobian_probes_find_both_one_sided_domains() -> Result<()> {
             .map_err(native_error)?;
         assert!((out.f[0] - 1e-3 * expected).abs() < 1e-17);
     }
+    Ok(())
+}
+
+#[test]
+fn osdi_diagonal_charge_is_not_an_integrator() -> Result<()> {
+    let mut b = reactive_fixture("-DDIAGONAL_CHARGE")?;
+    let p = b.node("p");
+    add_reactive(&mut b, p, 1.)?;
+    let c = b.build()?;
+    // Both dimensionless equations have a lone diagonal. Grounding the
+    // second terminal shifts them to compact slots 1 and 2.
+    let layout = &c.core.layouts[0];
+    assert_eq!(layout.layout.absolute_storage, [1, 2]);
+    let start = c.initial().len();
+    assert_eq!(c.integrator_atol(start + 1, 1e-6), None);
+    assert_eq!(c.integrator_atol(start + 2, 1e-6), Some(1e-6));
+    Ok(())
+}
+
+#[test]
+fn osdi_collapsed_implicit_storage_distinguishes_idt_from_nonlinear_ddt() -> Result<()> {
+    let dir = crate::native::build_dir();
+    std::fs::write(
+        dir.join("mixed.va"),
+        r#"`include "disciplines.vams"
+module mixed(i,o);
+  inout i,o; electrical i,o,x;
+  parameter real r=0, gain=1;
+  real q;
+  analog begin
+    if (r>0) I(i,x) <+ V(i,x)/r;
+    else V(i,x) <+ 0;
+    q = 1p*V(x)*V(x);
+    I(x) <+ tanh(ddt(q));
+    V(o) <+ gain*idt(V(x),0);
+  end
+endmodule"#,
+    )
+    .unwrap();
+    let run = std::process::Command::new("openvaf-r")
+        .current_dir(&dir)
+        .args(["mixed.va", "-o", "mixed.osdi"])
+        .output();
+    if run.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        eprintln!("optional openvaf-r unavailable");
+        return Ok(());
+    }
+    let run = run.unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let mut b = super::tests::with_osdi_fixture(CircuitBuilder::new(), &dir.join("mixed.osdi"))?;
+    let input = b.node("i");
+    b.voltage(input, GROUND, Source::Dc(0.5));
+    let mut maps = Vec::new();
+    for (name, r, gain) in [("a", 0., 1e9), ("b", 100., 2.)] {
+        let out = b.node(name);
+        let card = [("r".into(), r), ("gain".into(), gain)];
+        b.add_osdi_instance("mixed", &card, &[], &[], &[input, out], 27.)?;
+        let arena = b.arenas.last().unwrap();
+        assert_eq!(!arena.collapsed_pairs().is_empty(), r == 0.);
+        maps.push((arena.scatter().local_to_external.clone(), gain));
+    }
+    let c = b.build()?;
+    assert_eq!(c.osdi_node(0, "x"), Some(input));
+    let mut bias = c.initial();
+    bias.fill(0.5);
+    let q = c.truncation_charges(0., &bias)?;
+    let mut start = bias.len();
+    for (device, (rows, gain)) in maps.iter().enumerate() {
+        let state = c.osdi_node(device, "implicit_equation_0").unwrap().0;
+        let charge = c.osdi_node(device, "implicit_equation_1").unwrap().0;
+        let layout = &c.core.layouts[device];
+        assert_eq!(layout.absolute_storage_rows().collect::<Vec<_>>(), [state]);
+        for (slot, &external) in rows.iter().enumerate() {
+            let row = external as usize;
+            assert_eq!(layout.rows()[slot], row);
+            let expected = (row == state).then_some(1e-6 / gain);
+            assert_eq!(c.integrator_atol(start + slot, 1e-6), expected);
+            if row == charge {
+                assert_eq!(q[start + slot], 0.25e-12);
+            } else if row == state {
+                assert_eq!(q[start + slot], bias[row]);
+            }
+        }
+        start += rows.len();
+    }
+    assert_eq!(start, q.len());
     Ok(())
 }
 

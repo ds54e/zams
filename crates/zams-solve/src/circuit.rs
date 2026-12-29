@@ -4033,6 +4033,7 @@ impl CircuitBuilder {
             thermal[n.0] = true;
         }
         let mut native_storage = vec![false; dim];
+        let mut implicit_storage = Vec::new();
         let mut storage_rows: Vec<_> = (0..dim)
             .map(|i| q.kind[i] == StorageKind::Device || !q.pat.row(i).is_empty())
             .collect();
@@ -4048,8 +4049,13 @@ impl CircuitBuilder {
                     .map(|d| d.p),
             );
             dc_voltage_rows.extend(gmin_nodes.iter().map(|n| n.0));
-            for arena in &self.arenas {
+            for arena in &mut self.arenas {
                 let start = storage_rows.len();
+                // DD3 samples native Q in compact device order, separately
+                // from the built-in charge on the corresponding MNA row.
+                for (slot, gains) in arena.integrator_gains().map_err(osdi::native_error)? {
+                    implicit_storage.push((start + slot, gains));
+                }
                 let map = arena.scatter();
                 storage_rows.resize(start + map.local_to_external.len(), false);
                 for (&(row, col), reactive) in map.jacobian.iter().zip(arena.reactive_entries()) {
@@ -4078,6 +4084,7 @@ impl CircuitBuilder {
                     }
                 }
             }
+            implicit_storage.sort_unstable_by_key(|&(i, _)| i);
             gmin_nodes.retain(|n| !thermal[n.0]);
             gmin_nodes.sort_unstable();
             gmin_nodes.dedup();
@@ -4267,6 +4274,7 @@ impl CircuitBuilder {
             std::mem::swap(&mut core.q.lin, &mut q.lin);
             std::mem::swap(&mut core.q.pat, &mut q.pat);
             core.q = q;
+            core.implicit_storage = implicit_storage;
             core.laws = laws;
             core.prepare_history_caps(&counts);
             circuit.restore_inputs()?;
@@ -4357,6 +4365,7 @@ impl CircuitBuilder {
             thermal,
             storage_rows,
             native_storage,
+            implicit_storage,
             auxiliary_rows: self.auxiliary_rows,
             nonlinear_voltage_rows,
             diode_supplies,
@@ -4649,6 +4658,7 @@ struct Core {
     thermal: Vec<bool>,
     storage_rows: Vec<bool>,
     native_storage: Vec<bool>,
+    implicit_storage: Vec<(usize, [f64; 2])>,
     auxiliary_rows: Vec<Node>,
     nonlinear_voltage_rows: Vec<usize>,
     diode_supplies: Vec<usize>,
@@ -15898,6 +15908,24 @@ impl Circuit {
             && !self.core.native_storage[i]
             && !self.source_branch(i)
     }
+    pub(crate) fn integrator_atol(&self, i: usize, vntol: f64) -> Option<f64> {
+        if i >= self.core.init.len() {
+            // Refer the voltage and current budgets back to Q = x through
+            // the output gains. Keep unit resolution for unobserved states.
+            let states = &self.core.implicit_storage;
+            let k = states.binary_search_by_key(&i, |&(row, _)| row).ok()?;
+            let [voltage, current] = states[k].1;
+            let absolute = vntol / voltage.max(1.);
+            Some(if current > 0. {
+                absolute.min(self.current_tolerance() / current)
+            } else {
+                absolute
+            })
+        } else {
+            self.integrator_storage(i)
+                .then(|| self.absolute_charge_tolerance(i))
+        }
+    }
     pub(crate) fn thermal_charge_atol(&self, i: usize) -> f64 {
         if self.core.thermal[i] {
             thermal_energy_tolerance(self.core.heat_capacity[i])
@@ -15991,6 +16019,20 @@ impl Circuit {
                 }
                 branches.push((row, p.min(n), !meter || p.max(n) == GROUND));
             }
+            // A native voltage contribution imposes the plate voltage too.
+            // Register each terminal KCL receiving its branch current before
+            // following series meters to built-in or native charge.
+            for (layout, (recipe, _)) in self.core.layouts.iter().zip(self.core.recipes.iter()) {
+                for (pin, flow, reactive) in layout.entries() {
+                    if !reactive
+                        && pin != GROUND
+                        && layout.has_flow_row(flow.0)
+                        && recipe.terminals.contains(&(pin.0 as u32))
+                    {
+                        branches.push((flow, self.residual_row(pin), true));
+                    }
+                }
+            }
             // A floating chain of ammeters only observes the network current.
             // Keep its algebraic LTE check. A source imposing a plate voltage,
             // even through a series meter, differentiates linear charge and
@@ -16036,7 +16078,7 @@ impl Circuit {
             }
             let mut driven = vec![false; dim];
             for (row, pin, _) in branches {
-                driven[row.0] = pin != GROUND && sets.root(pin.0) == dim;
+                driven[row.0] |= pin != GROUND && sets.root(pin.0) == dim;
             }
             driven
         })[i]
