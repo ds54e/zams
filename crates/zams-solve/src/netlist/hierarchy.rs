@@ -90,6 +90,11 @@ pub(super) struct Card {
     pub(super) source: Option<SourceLine>,
 }
 
+// Whole-line comments and blank lines do not break a '+' continuation.
+pub(super) fn ignored(line: &str) -> bool {
+    line.is_empty() || line.starts_with(['*', ';', '$']) || line.starts_with("//")
+}
+
 // A source snapshot can lend every single-line card to the hierarchy
 // reader. Only continuations need a scratch string. Cloning the cursor for
 // .lib selection retains neither the skipped nor the selected card texts.
@@ -243,7 +248,7 @@ fn read<T: AsRef<str>>(
             ".control" => control = true,
             ".endc" => control = false,
             ".end" => break,
-            ".include" | ".lib" | "pre_osdi" => {
+            _ if SpiceTemplate::is_include(&cmd, args) || cmd == "pre_osdi" => {
                 let (file, section) = if cmd == ".lib" {
                     let words = fields(args)?;
                     let [file, section] = words.as_slice() else {
@@ -350,12 +355,45 @@ fn read<T: AsRef<str>>(
 /// Split positional fields without splitting grouped expressions. Parenthesized
 /// argument lists on PULSE, .model and V(node) are opened by their card readers.
 pub(super) fn fields(s: &str) -> Result<Vec<&str>> {
+    fields_with_pins(s, 0..0)
+}
+
+pub(super) fn fields_with_pins(s: &str, pins: std::ops::Range<usize>) -> Result<Vec<&str>> {
     let mut out = vec![];
-    split_fields(s, &mut out)?;
+    split_fields(s, &mut out, pins)?;
     Ok(out)
 }
 
-fn split_fields<'a>(s: &'a str, out: &mut Vec<&'a str>) -> Result<()> {
+// The model determines the number of terminals on X and native devices.
+// Keep indexed names intact until model lookup can resolve those positions.
+pub(super) fn pin_limit(kind: u8) -> usize {
+    match kind {
+        b'.' => 0,
+        b'x' | b'm' | b'n' | b'o' => usize::MAX,
+        b's' | b't' | b'e' | b'g' | b'q' => 4,
+        b'j' => 3,
+        _ => 2,
+    }
+}
+
+// A numeric bit index may be followed by an extraction suffix, as in data(3):1.
+pub(super) fn bit_index(name: &str, s: &str) -> bool {
+    if name.eq_ignore_ascii_case("poly")
+        || super::SOURCE_KEYWORDS
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k))
+    {
+        return false;
+    }
+    let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < s.len() && rest.starts_with(')')
+}
+
+fn split_fields<'a>(
+    s: &'a str,
+    out: &mut Vec<&'a str>,
+    pins: std::ops::Range<usize>,
+) -> Result<()> {
     out.clear();
     let mut start = 0;
     let mut closes = vec![];
@@ -372,6 +410,7 @@ fn split_fields<'a>(s: &'a str, out: &mut Vec<&'a str>) -> Result<()> {
             if c == '('
                 && closes.is_empty()
                 && out.last() != Some(&"=")
+                && !(pins.contains(&out.len()) && bit_index(&s[start..i], &s[i + 1..]))
                 && s[start..i].starts_with(char::is_alphabetic)
                 && s[start..i]
                     .bytes()
@@ -418,7 +457,7 @@ fn terminals<'a>(w: &[&'a str]) -> Result<Vec<&'a str>> {
     let mut nodes = Vec::new();
     for &word in w {
         if let Some(inner) = word.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
-            nodes.extend(fields(inner)?);
+            nodes.extend(fields_with_pins(inner, 0..usize::MAX)?);
         } else {
             nodes.push(word);
         }
@@ -506,7 +545,7 @@ fn block(
                     ));
                 }
                 let at = |e| super::located(card.source.as_ref(), e);
-                let words = fields(args).map_err(at)?;
+                let words = fields_with_pins(args, 1..usize::MAX).map_err(at)?;
                 let (mut names, mut params) = header(&words).map_err(at)?;
                 if names.is_empty() || args.starts_with('(') {
                     return Err(at(error("missing subcircuit name")));
@@ -569,7 +608,8 @@ fn block(
             // Bind expressions only when entering the declaring scope.
             ".model" => body.models.push(model_pool::Declaration::parse(card)?),
             ".global" => {
-                let names = fields(args).map_err(|e| super::located(card.source.as_ref(), e))?;
+                let names = fields_with_pins(args, 0..usize::MAX)
+                    .map_err(|e| super::located(card.source.as_ref(), e))?;
                 if names.is_empty() || names.contains(&"=") {
                     return Err(super::located(
                         card.source.as_ref(),
@@ -880,6 +920,22 @@ pub struct SpiceTemplate {
     declared_temper: bool,
 }
 impl SpiceTemplate {
+    /// A dotless include can also name a current source. Only a single
+    /// quoted file or an explicit path disambiguates that spelling.
+    pub fn is_include(cmd: &str, args: &str) -> bool {
+        if cmd.eq_ignore_ascii_case("include") {
+            if let Some(q @ ('\'' | '"')) = args.chars().next() {
+                return args[1..]
+                    .split_once(q)
+                    .is_some_and(|(path, rest)| !path.is_empty() && rest.trim().is_empty());
+            }
+            return args.contains('/') && !args.contains(char::is_whitespace);
+        }
+        [".include", ".inc", ".lib"]
+            .iter()
+            .any(|k| cmd.eq_ignore_ascii_case(k))
+    }
+
     /// Identify the two legacy analysis forms accepted outside .control.
     /// Require a voltage probe for noise or a trailing UIC without line
     /// parameters for tran. Otherwise a dotless name denotes an element.
@@ -1517,7 +1573,8 @@ impl<'a> Elaborator<'a> {
                     && !(c.kind.is_none()
                         && c.cmd.starts_with('d')
                         && !deck.models.is_empty()
-                        && fields(&c.args).is_ok_and(|w| ambiguous_diode(&w, scope, deck)))
+                        && fields_with_pins(&c.args, 0..2)
+                            .is_ok_and(|w| ambiguous_diode(&w, scope, deck)))
             };
             if self.compact && scope.prefix != 0 && pack(first) {
                 let n = 1 + rest.iter().take_while(|c| pack(c)).count();
@@ -1542,9 +1599,10 @@ impl<'a> Elaborator<'a> {
                 continue;
             }
             let at = |e| super::located(source.as_ref(), e);
-            split_fields(args, &mut w).map_err(at)?;
+            let device = kind.unwrap_or(cmd.as_bytes()[0]);
+            split_fields(args, &mut w, 0..pin_limit(device)).map_err(at)?;
             let explicit = kind.is_some();
-            if kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
+            if device == b'x' {
                 // Definitions keeps the last expression and its position for
                 // each folded name, including both formal and implicit M.
                 let (mut names, mut params) = header(&w).map_err(at)?;
@@ -2075,7 +2133,7 @@ fn card(
         }
         let paths = &deck.expansion.paths;
         let node = |name| scope.probe_node(name, globals, paths);
-        let pins = fields(inner)?;
+        let pins = fields_with_pins(inner, 0..usize::MAX)?;
         match (kind.to_ascii_lowercase().as_str(), pins.as_slice()) {
             ("v", [p]) => Ok(SensOutput::Voltage(node(p), "0".into())),
             ("v", [p, n]) => Ok(SensOutput::Voltage(node(p), node(n))),
@@ -2480,6 +2538,49 @@ pub(super) fn instance_fields<'a, 's>(
     Ok((words, count))
 }
 
+// The native E/G stamps are linear. Accept the constant and first-order
+// POLY terms here, leaving higher degrees to the CLI behavioral evaluator.
+pub(super) struct LinearPoly<'a> {
+    pub pins: Vec<&'a str>,
+    pub coefficients: Vec<&'a str>,
+}
+
+pub(super) fn linear_poly<'a>(w: &[&'a str]) -> Result<LinearPoly<'a>> {
+    let [p, n, _, dimension, tail @ ..] = w else {
+        return Err(error("missing POLY dimension"));
+    };
+    let count = dimension
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0 && n <= tail.len())
+        .ok_or_else(|| error("invalid POLY dimension or missing controls"))?;
+    let mut pins = vec![*p, *n];
+    let mut rest = tail;
+    for _ in 0..count {
+        match rest {
+            [pair, fields @ ..] if pair.starts_with('(') => {
+                let nodes = terminals(&[*pair])?;
+                if nodes.len() != 2 {
+                    return Err(error("expected POLY control pair"));
+                }
+                pins.extend(nodes);
+                rest = fields;
+            }
+            [a, b, fields @ ..] => {
+                pins.extend([*a, *b]);
+                rest = fields;
+            }
+            _ => return Err(error("missing POLY control pair")),
+        }
+    }
+    let coefficients = arglist(rest)?;
+    if !(2..=count + 1).contains(&coefficients.len()) {
+        return Err(error("expected constant and linear POLY coefficients"));
+    }
+    Ok(LinearPoly { pins, coefficients })
+}
+
 // Keep one positional value or model followed by evaluated instance pairs.
 // A fixed value may precede or follow the model and overrides its RES.
 pub(super) fn resistor_args<'a>(
@@ -2678,7 +2779,15 @@ fn primitive(
     } else {
         None
     };
+    let poly = if matches!(kind, b'e' | b'g')
+        && matches!(w, [_, _, key, dim, ..] if key.eq_ignore_ascii_case("poly") && dim.starts_with('('))
+    {
+        Some(linear_poly(w)?)
+    } else {
+        None
+    };
     let count = match kind {
+        b'e' | b'g' if poly.is_some() => 2,
         b's' | b't' | b'e' | b'g' => 4,
         b'o' => w.len().saturating_sub(1),
         b'j' if grouped.is_none_or(|n| n == 3) && w.len() >= 4 => 3,
@@ -2697,7 +2806,8 @@ fn primitive(
     if w.len() < count {
         return Err(error("missing terminals"));
     }
-    let mut nodes: Vec<_> = w[..count]
+    let pins = poly.as_ref().map_or(&w[..count], |poly| &poly.pins);
+    let mut nodes: Vec<_> = pins
         .iter()
         .map(|n| terminal_name(n, explicit_kind.is_some()))
         .map(|n| match flat {
@@ -2735,7 +2845,7 @@ fn primitive(
         }
     };
     let mut e = Vec::new();
-    let mut args = &w[count..];
+    let mut args = poly.as_ref().map_or(&w[count..], |poly| &poly.coefficients);
     let mut bias;
     let mut excitation = None;
 
@@ -2774,6 +2884,16 @@ fn primitive(
         }
     }
     match (kind, args) {
+        (b'e' | b'g', _) if poly.is_some() => {
+            e.push("poly".into());
+            for coefficient in args {
+                e.push(if kind == b'g' {
+                    scaled_text(coefficient)?
+                } else {
+                    numeric_text(coefficient, scope)?
+                });
+            }
+        }
         (b'r' | b'c', [keyword, axes @ ..]) if keyword.eq_ignore_ascii_case("table") => {
             if axes.len() != 3 {
                 return Err(error("expected TABLE (voltages) (kelvins) (values)"));

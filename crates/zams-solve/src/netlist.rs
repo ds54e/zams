@@ -281,6 +281,35 @@ fn stamp_voltage_gain(
     b.record_sens_gain(name, rows, (c, d), gain, voltage)
 }
 
+fn stamp_linear_poly(
+    b: &mut CircuitBuilder,
+    name: &str,
+    pins: &[Node],
+    coefficients: &[&str],
+    voltage: bool,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<()> {
+    let offset = eval(coefficients[0])?;
+    let (p, n) = (pins[0], pins[1]);
+    let (p, n, sign) = if voltage {
+        (
+            b.dependent_voltage_with_offset(name, p, n, offset)?,
+            GROUND,
+            -1.,
+        )
+    } else {
+        if offset != 0. {
+            b.current(p, n, Source::Dc(offset));
+        }
+        (p, n, 1.)
+    };
+    let (controls, _) = pins[2..].as_chunks::<2>();
+    for (&[cp, cn], gain) in controls.iter().zip(&coefficients[1..]) {
+        b.vccs(p, n, cp, cn, sign * eval(gain)?);
+    }
+    Ok(())
+}
+
 // Allocate output branches in card order, then bind controls in the same
 // order once all branch names (including later E and H cards) are known.
 pub(crate) enum BranchControl {
@@ -1268,7 +1297,8 @@ impl SpiceComments {
         } else {
             self.quote = None;
             let (cmd, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
-            self.pending_path = cmd.eq_ignore_ascii_case(".include")
+            self.pending_path = cmd.eq_ignore_ascii_case("include")
+                || cmd.eq_ignore_ascii_case(".include")
                 || cmd.eq_ignore_ascii_case(".inc")
                 || cmd.eq_ignore_ascii_case(".lib")
                 || cmd.eq_ignore_ascii_case("pre_osdi");
@@ -1319,6 +1349,18 @@ impl SpiceComments {
         if !raw.contains(['\'', '"', ';', '$']) && !raw.contains("//") {
             return raw;
         }
+        // An attached dollar after a SPICE literal starts a comment.
+        // Preserve dollars embedded in extracted names and file paths.
+        let dollar = |i| {
+            if i == 0 || raw[..i].ends_with(char::is_whitespace) {
+                return dollar_comment(i);
+            }
+            i >= path_end
+                && raw[..i]
+                    .rsplit(|c: char| c.is_whitespace() || c == '=')
+                    .next()
+                    .is_some_and(|word| crate::expr::parse_scale(word).is_ok())
+        };
         let mut comment = None;
         for (i, c) in raw.char_indices() {
             if let Some(q) = self.quote {
@@ -1337,7 +1379,7 @@ impl SpiceComments {
                 } else if comment.is_none()
                     && (c == ';'
                         || i >= path_end && raw[i..].starts_with("//")
-                        || c == '$' && dollar_comment(i))
+                        || c == '$' && dollar(i))
                 {
                     comment = Some(i);
                 }
@@ -1345,7 +1387,7 @@ impl SpiceComments {
                 self.quote = Some(c);
             } else if c == ';'
                 || (i >= path_end && raw[i..].starts_with("//"))
-                || c == '$' && dollar_comment(i)
+                || c == '$' && dollar(i)
             {
                 return raw[..i].trim_end();
             }
@@ -1361,8 +1403,10 @@ impl SpiceComments {
         if raw.starts_with('.') && raw.contains("//") {
             let mut words = raw.split_whitespace();
             if words.next().is_some_and(|s| s.eq_ignore_ascii_case(".lib"))
-                && words.next().is_some_and(|s| !s.starts_with(['\'', '"']))
-                && words.next().is_none_or(|s| s.starts_with('$'))
+                && words.next().is_some_and(|s| {
+                    !s.starts_with(['\'', '"'])
+                        && (s.ends_with("//") || words.next().is_none_or(|s| s.starts_with('$')))
+                })
             {
                 return raw.split_once("//").unwrap().0.trim_end();
             }
@@ -1722,10 +1766,34 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     // subcircuit declarations before collecting any of their local options.
     // MOS cards also need hierarchical model selection even in a flat deck.
     let mut physical_lines = 0;
+    let mut fold_continuation = false;
     if template.is_some()
         || input.lines().any(|line| {
             physical_lines += 1;
             let line = line.trim_start();
+            if hierarchy::ignored(line) {
+                return false;
+            }
+            if line.starts_with('+') {
+                return fold_continuation;
+            }
+            // Keep continued sources and indexed pins out of the compact
+            // reader's waveform punctuation rewrite.
+            fold_continuation = line.starts_with(['v', 'V', 'i', 'I']);
+            if fold_continuation {
+                if line.starts_with(['i', 'I'])
+                    && SpiceTemplate::spice_line(line)
+                        .split_once(char::is_whitespace)
+                        .is_some_and(|(cmd, args)| SpiceTemplate::is_include(cmd, args.trim()))
+                {
+                    return true;
+                }
+                return line.contains('(')
+                    && line.split_whitespace().skip(1).take(2).any(|pin| {
+                        pin.split_once('(')
+                            .is_some_and(|(name, tail)| hierarchy::bit_index(name, tail))
+                    });
+            }
             if !line.starts_with('.') {
                 return false;
             }
@@ -1733,8 +1801,12 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             let Some(cmd) = fields.next() else {
                 return false;
             };
+            fold_continuation =
+                cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".params");
             cmd.eq_ignore_ascii_case(".subckt")
                 || cmd.eq_ignore_ascii_case(".step")
+                || SpiceTemplate::is_include(cmd, "")
+                || (cmd.eq_ignore_ascii_case(".ic") && line.contains("))"))
                 || (cmd.eq_ignore_ascii_case(".model")
                     && fields.nth(1).is_some_and(|ty| {
                         let kind = ty.split('(').next().unwrap_or_default();
@@ -1980,8 +2052,10 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         // Without grouping or field separators the full lexer produces
         // exactly the same fields as split_whitespace, including Unicode.
         if *grouped_card && field_syntax(s) {
-            let fields = hierarchy::fields(s)?;
-            let (pins, count) = hierarchy::instance_fields(s.as_bytes()[0], &fields[1..])?;
+            let kind = s.as_bytes()[0];
+            let fields =
+                hierarchy::fields_with_pins(s, 1..hierarchy::pin_limit(kind).saturating_add(1))?;
+            let (pins, count) = hierarchy::instance_fields(kind, &fields[1..])?;
             grouped = count;
             words.push(fields[0]);
             words.extend_from_slice(&pins);
@@ -2227,6 +2301,12 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     } else {
                         b.named_current(w[0], p, n, s, ac)?;
                     }
+                }
+                (k @ (b'g' | b'e'), ["poly", dim, ..]) if dim.starts_with('(') => {
+                    let poly = hierarchy::linear_poly(&w[1..])?;
+                    let mut pins = vec![p, n];
+                    pins.extend(poly.pins[2..].iter().map(|s| b.node_at(s, Some(&location))));
+                    stamp_linear_poly(&mut b, w[0], &pins, &poly.coefficients, k == b'e', eval)?;
                 }
                 (k @ (b'g' | b'e'), [cp, cn, g]) => {
                     let c = b.node_at(cp, Some(&location));
@@ -3961,6 +4041,17 @@ impl SpiceDeck {
                                 element.multiplier,
                             )?;
                         }
+                    }
+                    (kind @ ('e' | 'g'), ["poly", coefficients @ ..]) => {
+                        stamp_linear_poly(
+                            b,
+                            name,
+                            element.nodes,
+                            coefficients,
+                            kind == 'e',
+                            number,
+                        )
+                        .map_err(|e| located(loc, e))?;
                     }
                     (kind @ ('e' | 'g'), [g]) => {
                         let control = (element.nodes[2], element.nodes[3]);

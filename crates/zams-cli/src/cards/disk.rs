@@ -9,7 +9,8 @@ use std::io::{Read, Write};
 // v15 consumes SPICE headers and detects switches to Spectre in includes.
 // v16 excludes trees with stripped nested .ends mismatches or misfolded continuations.
 // v17 recognizes IP62 placeholder diodes and installed PDK includes.
-const SCHEMA: &[u8] = b"zams-spice-cards-v17";
+// v18 preserves indexed pins and extracted names in continued SPICE cards.
+const SCHEMA: &[u8] = b"zams-spice-cards-v18";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]

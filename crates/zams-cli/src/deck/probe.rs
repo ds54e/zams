@@ -33,6 +33,17 @@ pub(crate) fn validate_name(text: &str, role: &str) -> Result<()> {
                 }
                 ']' | '>' if closing == Some(ch) => closing = None,
                 '[' | ']' | '<' | '>' => return Err(invalid("unmatched brackets").into()),
+                // Extracted pins can carry a decimal index before a tap suffix.
+                '(' if node
+                    && closing.is_none()
+                    && !part.starts_with('(')
+                    && chars.peek().is_some_and(char::is_ascii_digit) =>
+                {
+                    while chars.next_if(char::is_ascii_digit).is_some() {}
+                    if chars.next() != Some(')') {
+                        return Err(invalid("expected ')' after numeric index").into());
+                    }
+                }
                 c if c.is_ascii_alphanumeric() || "_$:#-/+!".contains(c) => {}
                 c if node && (c.is_alphanumeric() || "@~&|^*?\\".contains(c)) => {}
                 _ => return Err(invalid(&format!("unexpected character {ch:?}")).into()),
@@ -126,6 +137,9 @@ mod tests {
             ("v(x1.p, bad node)", "reference node"),
             ("i(x1.v@1)", "branch name"),
             ("v(v(a))", "unexpected character"),
+            ("v(bus())", "unexpected character"),
+            ("v(bus(4x))", "numeric index"),
+            ("v(bus(4)", "numeric index"),
             ("v(a%2)", "%2e"),
             ("i(x1.v%zz)", "%25"),
             ("v(a[])", "brackets"),

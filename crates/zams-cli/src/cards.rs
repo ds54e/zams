@@ -1301,17 +1301,11 @@ impl SpiceDepth {
 }
 
 pub fn is_include(cmd: &str) -> bool {
-    [".include", ".inc", ".lib"]
-        .iter()
-        .any(|name| cmd.eq_ignore_ascii_case(name))
+    zams_solve::SpiceTemplate::is_include(cmd, "")
 }
 
-// Foundry files sometimes omit the dot. "include" is also a valid current
-// source name, so only a single quoted file argument disambiguates it.
 pub(crate) fn is_bare_include(cmd: &str, args: &str) -> bool {
-    cmd.eq_ignore_ascii_case("include")
-        && args.starts_with(['\'', '"'])
-        && matches!(file_arg(args), Ok((file, "")) if !file.is_empty())
+    cmd.eq_ignore_ascii_case("include") && zams_solve::SpiceTemplate::is_include(cmd, args)
 }
 
 pub(crate) fn include_file(args: &str, split_tail: bool) -> Result<(&str, &str)> {
@@ -3075,9 +3069,11 @@ impl ParsedCards {
             };
             let raw = physical.line(raw);
             let folded;
-            let raw = if raw.starts_with(['.', 'p', 'P']) && {
+            let raw = if raw.starts_with(['.', 'p', 'P', 'i', 'I']) && {
                 let cmd = split(raw).0;
-                is_include(cmd) || cmd.eq_ignore_ascii_case("pre_osdi")
+                is_include(cmd)
+                    || cmd.eq_ignore_ascii_case("include")
+                    || cmd.eq_ignore_ascii_case("pre_osdi")
             } {
                 folded = fold_include(raw, &mut lines, &mut physical);
                 SpiceComments::finish(&folded)
@@ -4042,6 +4038,8 @@ InClUdE 'device wrapper.spice' $wrapper
         for card in [
             ".include /opt/pdk//models.spice",
             ".inc //server/models.spice",
+            "include .//x.sp",
+            ".include 'cell ; // $ model.inc'",
             ".lib pdk//cells.lib tt",
             "R1 a 0 1k",
         ] {
@@ -4051,7 +4049,45 @@ InClUdE 'device wrapper.spice' $wrapper
     }
 
     #[test]
+    fn continued_include_paths_and_quoted_comments_survive_all_readers() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let root = dir.0.join("main.sp");
+        let pdk = dir.0.join("pdk");
+        std::fs::create_dir(&pdk)?;
+        std::fs::write(
+            pdk.join("models.lib"),
+            ".lib tt//typical\n.param r='500 +\n+ 500' ; total\n.endl tt",
+        )?;
+        std::fs::write(pdk.join("x.sp"), ".param r='500 + ; first\n+ 500'")?;
+        for request in [
+            ".lib pdk//models.lib\n+ tt",
+            ".lib pdk//models.lib\n* gap\n\n+ tt//select",
+            ".include\n+ pdk//x.sp",
+            "InClUdE .//pdk/x.sp",
+        ] {
+            std::fs::write(dir.0.join("wrapper.inc"), request)?;
+            for include in [request, ".include wrapper.inc"] {
+                for title in ["* paths", "simulator lang=spice"] {
+                    std::fs::write(&root, format!("{title}\n{include}\nR1 in 0 {{r}}\n.end"))?;
+                    let deck = zams_solve::parse_spice_file(&root)?;
+                    assert_eq!(deck.elements()[0].args, ["1000"], "{title} {request}");
+                    if title.starts_with('*') {
+                        let cards = super::Cards::load(&root)?;
+                        assert_eq!(cards.lines[0].text, ".param r='500 + 500'", "{request}");
+                        assert_eq!(
+                            cards.lines[0].source.as_ref().unwrap().line,
+                            if request.starts_with(".lib") { 2 } else { 1 }
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lib_section_names_end_at_attached_comments() -> crate::Result<()> {
+        assert_eq!(super::physical_card(".lib tt// typical", None), ".lib tt");
         let dir = crate::Scratch::new()?;
         let path = dir.0.join("deck.sp");
         std::fs::write(&path, "corner\n.lib .//models.lib tt//select\n.end")?;

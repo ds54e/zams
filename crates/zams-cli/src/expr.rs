@@ -170,6 +170,7 @@ fn normalize_literals_preserves_probe_names_and_scales_surrounding_values() -> R
     ] {
         assert_eq!(normalize_literals(input, true)?, expected, "{input}");
     }
+    assert!(matches!(Expr::parse("V(bus(4))")?, Expr::Voltage(p, n) if p == "bus(4)" && n == "0"));
     assert_eq!(decimal_bindings("x=V(3V)+100mV")?, "x=V(3V)+1e-1");
     Ok(())
 }
@@ -1290,9 +1291,11 @@ impl Parser<'_> {
             return Ok((expr, 1));
         }
         if name == "v" || name == "i" {
-            let (raw, rest) = self
-                .rest
-                .split_once(')')
+            // The first closing parenthesis may belong to a bus index.
+            let (probe, rest) = s.split_at(identifier_or_probe_len(s));
+            let raw = probe
+                .get(s.len() - self.rest.len()..)
+                .and_then(|args| args.strip_suffix(')'))
                 .ok_or("unterminated probe expression")?;
             self.rest = rest;
             // A third field already proves the probe invalid. Avoid allocating

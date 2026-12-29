@@ -593,6 +593,132 @@ fn divider_voltage(mut c: Circuit, workers: usize) -> Result<f64> {
 }
 
 #[test]
+fn quoted_continuations_end_before_physical_comments() -> Result<()> {
+    for parameter in [
+        ".param r='500 +\n+ 500' ; total",
+        ".param r='500 + ; first\n+ 500'",
+        ".param r='250 + // first\n* gap\n+ 250 +\n+ 500' ; r=1",
+    ] {
+        for title in ["* divider", "simulator lang=spice"] {
+            let text = format!("{title}\n{parameter}\nV1 in 0 2\nR1 in out {{r}}\nR2 out 0 1k");
+            let deck = crate::parse_spice_str(&text, None)?;
+            for circuit in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+                assert!((divider_voltage(circuit, 1)? - 1.).abs() < 1e-12, "{text}");
+            }
+        }
+    }
+    let text =
+        "* model\n.model rm r r='500 +\n+ 500' ; was r=2\nV1 in 0 2\nR1 in out rm\nR2 out 0 1k";
+    let deck = crate::parse_spice_str(text, None)?;
+    for circuit in [parse_netlist(text)?, deck.builtin_builder()?.build()?] {
+        assert!((divider_voltage(circuit, 1)? - 1.).abs() < 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_source_and_attached_numeric_dollar_comment() -> Result<()> {
+    let text = "* divider\nV1 (in 0) DC(5)\nR1 in out 1k$load\nR2 out 0 1k";
+    let deck = crate::parse_spice_str(text, None)?;
+    for circuit in [parse_netlist(text)?, deck.builtin_builder()?.build()?] {
+        assert!((divider_voltage(circuit, 1)? - 2.5).abs() < 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn poly_and_pwl_calls_are_not_indexed_pins() -> Result<()> {
+    for keyword in ["POLY", "pwl", "PwL"] {
+        for &kind in b"eg" {
+            let count = super::hierarchy::pin_limit(kind);
+            for (prefix, start) in [("", 0), ("E1 ", 1)] {
+                let read = |s| super::hierarchy::fields_with_pins(s, start..start + count);
+                let joined = format!("{prefix}out 0 {keyword}(2) a 0 b 0 0 1 1");
+                let spaced = joined.replace("(2)", " (2)");
+                assert_eq!(read(&joined)?, read(&spaced)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn poly_dimension_spacing_builds_identical_e_and_g_sources() -> Result<()> {
+    for (device, expected) in [("E1", 3.), ("G1", -3.)] {
+        let mut reference = None;
+        for keyword in ["POLY(2)", "POLY (2)", "pOlY(2)"] {
+            let text = format!("* two controls\nVa a 0 1\nVb b 0 2\n{device} out 0 {keyword} a 0 b 0 0 1 1\nRload out 0 1");
+            let deck = crate::parse_spice_str(&text, None)?;
+            let element = &deck.elements()[2];
+            assert_eq!(element.nodes, ["out", "0", "a", "0", "b", "0"]);
+            for circuit in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+                assert!(circuit.node("poly").is_none() && circuit.node("poly(2)").is_none());
+                let v = divider_voltage(circuit, 1)?;
+                assert!((v - expected).abs() < 1e-10, "{text}: {v}");
+                assert_eq!(*reference.get_or_insert(v.to_bits()), v.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn extracted_names_and_comments_survive_both_readers() -> Result<()> {
+    for body in [
+        "R$1 in mid$1 500 // segment
+C$1 mid$1 0 0.3f
+R$2 mid$1 out 500// tap",
+        ".subckt tap p // pins
+// continued below
++ q params: mult=1
+R$1 p mid$1 {1k/mult}
+R$2 mid$1 q 500
+.ends
+X$1 in out tap mult=2",
+        "R$1 in bit(3):1 500
+R$2 bit(3):1 out 500
+C$1 bit(3):1 0 0.3f",
+    ] {
+        let text = format!("* extracted divider\nV1 in 0 2\n{body}\nRload out 0 1k");
+        let deck = crate::parse_spice_str(&text, None)?;
+        for circuit in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+            assert!((divider_voltage(circuit, 1)? - 1.).abs() < 1e-12, "{body}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_pins_bind_through_grouped_calls_and_probes() -> Result<()> {
+    let text = "* bit routing
+V1 bus(4) 0 2
+X1 (bus(4), out) tap
+.subckt tap (d(1), q(2))
+R1 d(1) q(2) 1k
+.ends
+Rload out 0 1k
+.noise V(bus(4)) V1 lin 1 1k 1k";
+    let deck = crate::parse_spice_str(text, None)?;
+    assert_eq!(deck.noise.as_ref().unwrap().output.0, "bus(4)");
+    assert!((divider_voltage(deck.builtin_builder()?.build()?, 1)? - 1.).abs() < 1e-12);
+    let flat = "V1 bus(4) 0 2\nR1 bus(4) out 1k\nRload out 0 1k";
+    assert!((divider_voltage(parse_netlist(flat)?, 1)? - 1.).abs() < 1e-12);
+    for source in ["V1\n+ bus(4) 0 2", "I1 0\n+ bus(4) 1m"] {
+        let pins = format!("* continued pin\n{source}\nR1 bus(4) out 1k\nRload out 0 1k");
+        assert!(parse_netlist(&pins)?.node("bus(4)").is_some());
+        let text = format!("{pins}\n.ic V(bus(4))=2\n.nodeset V(bus(4))=1");
+        let deck = crate::parse_spice_str(&text, None)?;
+        assert_eq!(deck.ic["bus(4)"], 2.);
+        assert_eq!(deck.nodeset["bus(4)"], 1.);
+        for circuit in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+            assert!(circuit.node("bus(4)").is_some());
+            assert!((divider_voltage(circuit, 1)? - 1.).abs() < 1e-10);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn micro_suffixes_are_numeric_only_in_both_readers() -> Result<()> {
     for (literal, ascii) in [
         ("10µ", "10u"),

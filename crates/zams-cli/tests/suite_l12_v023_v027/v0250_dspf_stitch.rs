@@ -873,6 +873,12 @@ fn stitched_dspf_ignores_initial_bom_and_device_comment_tails() {
         c.write("amp.dspf", &data.replace("l=1u", "l=3u"));
         fails(&c, &base, 5);
     }
+    // The device and its RC tap share a name containing two separators.
+    c.write("amp.dspf", &clean.replace("R1:1", "a//b"));
+    c.write("d.sp", deck);
+    check(&args);
+    c.write("d.sp", &include);
+    check(&base);
     // A dollar within a device name is part of the name.
     c.write("d.sp", &deck.replace("M1 ", "M$1 "));
     c.write(

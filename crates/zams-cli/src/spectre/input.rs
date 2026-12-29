@@ -895,7 +895,9 @@ impl<'i> Reader<'i> {
             if (!spice
                 && (matches!(cmd, "include" | "inline") || super::structural::starts_branch(&text)))
                 || (spice
-                    && (crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case("pre_osdi")))
+                    && (crate::cards::is_include(cmd)
+                        || cmd.eq_ignore_ascii_case("include")
+                        || cmd.eq_ignore_ascii_case("pre_osdi")))
             {
                 while let Some(&(j, (raw, _))) = lines.peek() {
                     // Commit comment state only when consuming the line.

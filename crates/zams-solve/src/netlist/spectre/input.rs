@@ -352,9 +352,8 @@ impl Reader<'_> {
             // could attach the section selector to the preceding statement.
             let cmd = line.text.split_whitespace().next().unwrap_or_default();
             if spice
-                && (cmd.eq_ignore_ascii_case(".include")
-                    || cmd.eq_ignore_ascii_case(".inc")
-                    || cmd.eq_ignore_ascii_case(".lib")
+                && (super::SpiceTemplate::is_include(cmd, "")
+                    || cmd.eq_ignore_ascii_case("include")
                     || cmd.eq_ignore_ascii_case("pre_osdi"))
             {
                 while let Some(&(_, raw)) = lines.peek() {
@@ -459,10 +458,7 @@ impl Reader<'_> {
                     }
                 }
                 _ if (!spice && cmd == "include")
-                    || (spice
-                        && (cmd.eq_ignore_ascii_case(".include")
-                            || cmd.eq_ignore_ascii_case(".inc")
-                            || cmd.eq_ignore_ascii_case(".lib"))) =>
+                    || (spice && super::SpiceTemplate::is_include(cmd, args)) =>
                 {
                     self.include(cmd, args, dir, spice).map_err(at)?;
                     previous = None;
@@ -534,7 +530,14 @@ impl Reader<'_> {
         let path = path
             .canonicalize()
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
-        let key = (path.clone(), section.map(str::to_owned));
+        let section = section.map(|s| {
+            if cmd.eq_ignore_ascii_case(".lib") {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        });
+        let key = (path.clone(), section.clone());
         if self.stack.contains(&key) {
             return Err(error(format!("cyclic include {}", path.display())));
         }
@@ -548,7 +551,13 @@ impl Reader<'_> {
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
         inputs.insert(path.clone());
         self.stack.push(key);
-        self.read(&src, &path, path.parent().unwrap(), section, spice)?;
+        self.read(
+            &src,
+            &path,
+            path.parent().unwrap(),
+            section.as_deref(),
+            spice,
+        )?;
         self.stack.pop();
         Ok(())
     }

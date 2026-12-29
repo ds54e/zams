@@ -1,8 +1,8 @@
 //! Point-local primitive templates. All slots are local to a template until
 //! replay. In particular, indexing a terminal here never allocates an MNA row.
 use super::{
-    error, fields, primitive, BTreeMap, BTreeSet, Card, ParsedPrimitive, Result, Scope,
-    ScopedValues, SourceLine, SpiceDeck, SpiceElement,
+    error, fields_with_pins, pin_limit, primitive, BTreeMap, BTreeSet, Card, ParsedPrimitive,
+    Result, Scope, ScopedValues, SourceLine, SpiceDeck, SpiceElement,
 };
 use crate::{escape_spice_name, CircuitBuilder, Complex64, Node};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
@@ -394,7 +394,8 @@ impl Compiler {
             std::collections::hash_map::Entry::Vacant(e) => {
                 let mut elements = Vec::with_capacity(cards.len());
                 for card in cards {
-                    let w = fields(&card.args)
+                    let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
+                    let w = fields_with_pins(&card.args, 0..pin_limit(kind))
                         .map_err(|e| super::super::located(card.source.as_ref(), e))?;
                     let at = |e| {
                         let e = if card.kind.is_none() {

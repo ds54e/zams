@@ -154,6 +154,54 @@ Vpad y 0 3.0";
 }
 
 #[test]
+fn indexed_bus_probes_keep_extracted_tap_suffixes() {
+    let deck = Deck::new(
+        "extracted divider
+V1 bus(4) 0 2
+R$1 bus(4) bus(4):1 1k
+R$2 bus(4):1 0 1k
+.dc V1 0 2 1
+.end",
+    );
+    assert_eq!(
+        deterministic_rows(&deck, "dc", "v(bus(4)),v(bus(4):1)"),
+        [[0., 0., 0.], [1., 1., 0.5], [2., 2., 1.]]
+    );
+}
+
+#[test]
+fn poly_spacing_and_continued_library_match_across_workers() {
+    let deck = Deck::new("");
+    deck.write(
+        "models.lib",
+        ".lib tt//typical\n.include\n+ .//gains.inc\n.endl tt",
+    );
+    deck.write("gains.inc", ".param gain='0.5 + ; first\n+ 0.5' ; total");
+    for keyword in ["POLY(2)", "POLY (2)"] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "two controls
+.lib .//models.lib
++ tt
+Va a 0 1
+Vb (b 0) DC(2)
+E1 out 0 {keyword} a 0 b 0 0 {{gain}} 1
+G1 g 0 {keyword} a 0 b 0 0 1 1
+R1 g 0 1$load
+R2 out 0 1k
+.dc Va 0 2 1
+.end"
+            ),
+        );
+        assert_eq!(
+            deterministic_rows(&deck, "dc", "v(out),v(g)"),
+            [[0., 2., -2.], [1., 3., -3.], [2., 4., -4.]]
+        );
+    }
+}
+
+#[test]
 fn issue_2074_k_card_binds_ngspice_and_short_winding_paths() {
     let src = "coupled coils
 .subckt coil a b
