@@ -1019,6 +1019,7 @@ impl Declarations {
             global_nodes(lines)?
         };
         let mut spellings = BTreeMap::new();
+        let mut masters = vec![BTreeMap::new()];
         for (index, line) in lines.iter().enumerate() {
             scope_at.push(current);
             let (cmd, args) = split(&line.text);
@@ -1027,6 +1028,10 @@ impl Declarations {
                 continue;
             }
             if !line.spice {
+                if matches!(cmd, "subckt" | "model") {
+                    let name = crate::front::subckt_name(args);
+                    masters[current].insert(name.to_ascii_lowercase(), (name, &line.origin));
+                }
                 if let Some(params) = super::option_args(cmd, args) {
                     check_options(params).map_err(at)?;
                 } else if super::is_parameters(&line.text) && line.text.contains(',') {
@@ -1114,6 +1119,7 @@ impl Declarations {
                         .into());
                     }
                     let child = scopes.len();
+                    masters.push(BTreeMap::new());
                     if scopes[current]
                         .masters
                         .insert(name.to_ascii_lowercase(), Master::Cell(child))
@@ -1202,6 +1208,10 @@ impl Declarations {
                     // actual bin after binding geometry in the instance scope.
                     if matches!(native, Master::Mos1 | Master::Osdi) {
                         if let Some(base) = model_family(tail).map_err(at)? {
+                            if !line.spice {
+                                masters[current]
+                                    .insert(base.to_ascii_lowercase(), (base, &line.origin));
+                            }
                             scopes[current]
                                 .families
                                 .insert(base.to_ascii_lowercase(), native);
@@ -1307,6 +1317,19 @@ impl Declarations {
         }
         if let Some((name, origin)) = openings.last() {
             return Err(format!("{origin}: missing ends {name}").into());
+        }
+        // A later outer declaration is visible inside earlier cells. Check
+        // only ancestors, before specialization folds or renames the masters.
+        for (i, names) in masters.iter().enumerate() {
+            let mut parent = scopes[i].parent;
+            while let Some(id) = parent {
+                for (key, (local, origin)) in names {
+                    if let Some((outer, first)) = masters[id].get(key).filter(|(n, _)| n != local) {
+                        return Err(format!("{origin}: case-distinct Spectre masters {outer} and {local} (outer declaration at {first})").into());
+                    }
+                }
+                parent = scopes[id].parent;
+            }
         }
         let mut declarations = Self {
             source_mode: SourceMode::Waveform,

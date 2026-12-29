@@ -2174,6 +2174,15 @@ impl BoundLayout {
     }
 }
 
+pub(super) type OsdiPorts<'a> = BTreeMap<&'a str, &'a [String]>;
+
+#[derive(Clone, Copy)]
+pub(super) struct PointBindings<'a> {
+    pub params: &'a [(String, f64)],
+    // None selects the unmodified schematic for descriptor discovery.
+    pub ports: Option<&'a OsdiPorts<'a>>,
+}
+
 /// One lexical hierarchy and one sweep grid for the entire invocation.
 pub struct Template<'a> {
     transient: Option<Arc<TransientOptions>>,
@@ -2808,6 +2817,10 @@ fn stream_transient_rc(cards: &Cards) -> bool {
 }
 
 impl<'a> Template<'a> {
+    pub(super) fn needs_osdi_ports(&self) -> bool {
+        self.pins.as_ref().is_some_and(|rc| rc.needs_osdi_ports())
+    }
+
     pub fn new(cards: &'a Cards, seed: u64) -> Result<Self> {
         Self::build(cards, seed, None, DrawKey::new(seed, 0), false)
     }
@@ -4364,7 +4377,11 @@ impl<'a> Template<'a> {
         statistics: Option<&Trial>,
         sampled: Option<(&crate::spectre::Template, Env)>,
     ) -> Result<(ParsedDeck, Env)> {
-        self.elaborate_with_params(index, key, inputs, statistics, sampled, &[])
+        let bindings = PointBindings {
+            params: &[],
+            ports: Some(&BTreeMap::new()),
+        };
+        self.elaborate_with_params(index, key, inputs, statistics, sampled, bindings)
     }
 
     pub(super) fn elaborate_with_params(
@@ -4374,11 +4391,11 @@ impl<'a> Template<'a> {
         inputs: &mut BTreeSet<PathBuf>,
         statistics: Option<&Trial>,
         sampled: Option<(&crate::spectre::Template, Env)>,
-        params: &[(String, f64)],
+        bindings: PointBindings<'_>,
     ) -> Result<(ParsedDeck, Env)> {
         if let (case, point, Some(alter)) = self.case(index)? {
             let (deck, mut coordinates) =
-                case.elaborate_with_params(point, key, inputs, statistics, sampled, params)?;
+                case.elaborate_with_params(point, key, inputs, statistics, sampled, bindings)?;
             coordinates.insert("alter".into(), alter as f64);
             return Ok((deck, coordinates));
         }
@@ -4394,6 +4411,7 @@ impl<'a> Template<'a> {
         };
         // A study scalar has the same precedence as a swept --set at
         // this point. Only bind targets validated during deck preparation.
+        let params = bindings.params;
         if !params.is_empty() {
             let Body::Specialized { root, .. } = &self.body else {
                 return Err("study params require a SPICE deck".into());
@@ -4411,6 +4429,7 @@ impl<'a> Template<'a> {
         }
         let mut data = Expansion {
             hierarchy_warnings: Some(&self.cards.option_warnings),
+            osdi_ports: bindings.ports,
             batch_analysis: self
                 .cards
                 .analysis
@@ -4546,9 +4565,10 @@ impl<'a> Template<'a> {
                 dc_replaced,
                 ..
             } => {
-                data.layout = self
-                    .transient
-                    .as_ref()
+                let pins = bindings.ports.and(self.pins.as_deref());
+                data.layout = bindings
+                    .ports
+                    .and(self.transient.as_ref())
                     .map(|opts| BoundLayout::new(opts.fold));
                 data.hb_spectrum = *hb_spectrum;
                 data.dc_replaced = *dc_replaced;
@@ -4574,7 +4594,7 @@ impl<'a> Template<'a> {
                 data.render_point(
                     root,
                     &coordinates,
-                    self.pins.as_deref(),
+                    pins,
                     self.preserve_transient_names && self.point_count() == 1,
                     &mut out,
                 )?;
@@ -4643,7 +4663,7 @@ impl<'a> Template<'a> {
                         Some(params) => parse_bound_lines(lines, params, parse_lines),
                         None => parse_lines(lines),
                     }?;
-                    if let Some(rc) = &self.pins {
+                    if let Some(rc) = pins {
                         rc.check_connections(&deck)?;
                     }
                     Ok(deck)
@@ -8000,6 +8020,7 @@ impl ExprCache {
 struct Scope {
     // Solver names fold case. View paths retain the source spelling.
     view_path: String,
+    spectre: bool,
     expressions: Rc<ExprCache>,
     // Extracted devices bypass the solver's hierarchy expansion.
     multiplier: f64,
@@ -8173,6 +8194,16 @@ impl Scope {
         // A formal carries its caller's binding, even for a declared global.
         if let Some(port) = self.ports.get(n) {
             return port.clone();
+        }
+        // SPICE devices replayed from Spectre must share the native reader's
+        // literal-dot spelling, including when a child has the same name.
+        if self.spectre && n.contains("\\.") {
+            let label = n.replace("\\.", "%2e");
+            return if globals.contains(n) {
+                ScopedName::flat(&label)
+            } else {
+                ScopedName::flat(&self.path_to(&label))
+            };
         }
         if globals.contains(n) {
             return ScopedName::flat(&zams_solve::escape_spice_name(n));
@@ -9478,6 +9509,7 @@ struct Expansion<'a> {
     scale: Option<f64>,
     waves: Option<&'a crate::spectre::pwl::Files>,
     pending_network: Option<&'a crate::rc::Network>,
+    osdi_ports: Option<&'a OsdiPorts<'a>>,
     pins: Option<crate::rc::PinBindings<'a>>,
     extra: Vec<crate::devices::LocatedExtra>,
     batch_analysis: Option<&'a str>,
@@ -9595,6 +9627,7 @@ impl<'a> Expansion<'a> {
     ) -> Result<()> {
         let root = Block::read(&mut hierarchy.lines.iter(), None)?;
         let mut scope = Scope::point(deck.parameters.clone());
+        scope.spectre = true;
         if let Some(tnom) = deck.options.get("tnom") {
             scope.tnom = crate::expr::scalar(tnom)?;
         }
@@ -10916,6 +10949,7 @@ impl<'a> Expansion<'a> {
                 ngspice: self.ngspice,
                 reference_instance: self.reference_instance.take(),
                 pending_network: network,
+                osdi_ports: self.osdi_ports,
                 ..Default::default()
             };
             out.clear();
@@ -11811,11 +11845,16 @@ impl<'a> Expansion<'a> {
                     // Resolve the model before counting pins, including when
                     // it is followed by alternating parameter/value pairs.
                     |args| {
-                        mos_header(&c, args, &frames)?
+                        let count = mos_header(&c, args, &frames)?
                             .0
                             .len()
                             .checked_sub(1)
-                            .ok_or_else(|| "missing device model".into())
+                            .ok_or("missing device model")?;
+                        let names = self
+                            .osdi_ports
+                            .and_then(|ports| ports.get(instance_name.as_str()))
+                            .copied();
+                        Ok((count, names))
                     },
                     bjt_area,
                 )
@@ -12496,6 +12535,7 @@ impl<'a> Expansion<'a> {
                     }
                     let child_scope = Scope {
                         view_path,
+                        spectre: scope.spectre,
                         expressions: scope.expressions.clone(),
                         multiplier: scope.multiplier,
                         pending_m,

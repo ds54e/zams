@@ -21,7 +21,8 @@ pub(super) const MOS_TERMINALS: [&[&str]; 4] = [
 
 pub(super) fn named_terminal(kind: u8, term: &str) -> Option<usize> {
     let labels: &[&str] = match kind {
-        b'm' | b'n' => return MOS_TERMINALS.iter().position(|names| names.contains(&term)),
+        b'm' => return MOS_TERMINALS.iter().position(|names| names.contains(&term)),
+        b'n' => return None,
         b'j' => &["d", "g", "s"],
         b'q' => &["c", "b", "e", "s"],
         b'd' => &["a", "k"],
@@ -550,6 +551,19 @@ impl Network {
         !self.pins.is_empty() || !self.flat_ports.is_empty()
     }
 
+    pub(crate) fn needs_osdi_ports(&self) -> bool {
+        let divider = self.divider.unwrap_or('/');
+        self.pins.iter().any(|pin| {
+            pin.terminal.parse::<usize>().is_err()
+                && (pin.instance.starts_with('n')
+                    || (pin.instance.starts_with('x')
+                        && pin
+                            .instance
+                            .split([divider, '/', '.'])
+                            .any(|s| s.starts_with('n'))))
+        })
+    }
+
     // A pin rewrite can remove the last deck terminal on the original net.
     // Keep connected owners in stamp() spelling, even without a port record.
     pub(crate) fn bound_nets(&self) -> BTreeSet<&str> {
@@ -719,7 +733,7 @@ impl PinBindings<'_> {
         instance: &str,
         resolve: impl Fn(&str) -> String,
         ports: impl FnOnce(&str) -> Option<&'a [String]>,
-        mos_terminals: impl FnOnce(&str) -> Result<usize>,
+        device_terminals: impl FnOnce(&str) -> Result<(usize, Option<&'a [String]>)>,
         model_and_area: impl FnOnce(&str, &str) -> bool,
     ) -> Result<Option<SpiceLine>> {
         let Some(bindings) = self.pins.remove(instance) else {
@@ -750,10 +764,15 @@ impl PinBindings<'_> {
             .copied()
             .filter(|s| kind != b'x' || !s.eq_ignore_ascii_case("params:"))
             .flat_map(crate::front::terminal_fields);
+        let mut port_names = formals;
         let count = match kind {
             b'x' => formals.ok_or("missing extraction cell ports")?.len(),
             b'y' => crate::touchstone::spice_args(args)?.pins.len(),
-            b'm' | b'n' => mos_terminals(args)?,
+            b'm' | b'n' => {
+                let (count, names) = device_terminals(args)?;
+                port_names = names;
+                count
+            }
             b'j' => 3,
             b'q' => {
                 let mut fields = crate::front::grouped_fields(args, true)?;
@@ -832,7 +851,7 @@ impl PinBindings<'_> {
                 terminals = vec![p, n, cp, cn];
             }
         }
-        self.rewrite(line, instance, bindings, &terminals, formals, resolve)
+        self.rewrite(line, instance, bindings, &terminals, port_names, resolve)
     }
 
     fn rewrite(
@@ -841,7 +860,7 @@ impl PinBindings<'_> {
         instance: &str,
         bindings: Vec<&Pin>,
         terminals: &[&str],
-        formals: Option<&[String]>,
+        port_names: Option<&[String]>,
         resolve: impl Fn(&str) -> String,
     ) -> Result<Option<SpiceLine>> {
         let path = instance.rsplit_once('.').map_or("", |(path, _)| path);
@@ -851,29 +870,29 @@ impl PinBindings<'_> {
         for pin in bindings {
             let term = literal(&pin.terminal, divider);
             let term = term.as_ref();
-            let index = if let Some(formal) = formals {
-                let mut matches = formal.iter().enumerate().filter(|(_, n)| *n == term);
+            let index = if let Some(formal) = port_names {
+                let mut matches = formal
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.eq_ignore_ascii_case(term));
                 let first = matches.next().map(|(i, _)| i);
                 if matches.next().is_some() {
                     return Err(format!("ambiguous extraction pin {instance}:{term}").into());
                 }
-                // DSPF may identify X terminals by their one-based position.
-                // A numeric formal name still wins over a positional alias.
-                first.or_else(|| {
-                    term.parse::<usize>()
-                        .ok()?
-                        .checked_sub(1)
-                        .filter(|&i| i < formal.len())
-                })
+                first
+            } else if kind == b'n' {
+                // Without a descriptor only numbered pins are meaningful.
+                None
             } else {
-                named_terminal(kind, term)
-                    .or_else(|| match term {
-                        "+" => Some(0),
-                        "-" => Some(1),
-                        _ => term.parse::<usize>().ok()?.checked_sub(1),
-                    })
-                    .filter(|&i| i < terminals.len())
+                match term {
+                    "+" => Some(0),
+                    "-" => Some(1),
+                    _ => named_terminal(kind, term),
+                }
             }
+            // A numeric formal name wins over a one-based positional alias.
+            .or_else(|| term.parse::<usize>().ok()?.checked_sub(1))
+            .filter(|&i| i < terminals.len())
             .ok_or_else(|| format!("unknown extraction pin {instance}:{term}"))?;
             let actual = terminals.get(index).ok_or("missing deck terminal")?;
             let new = self.names[pin.node as usize];
@@ -884,7 +903,8 @@ impl PinBindings<'_> {
             }
             // SPICE resolves 0 and GND before formal substitution. Rewriting
             // such an actual would silently bypass the extracted return.
-            if formals.is_some_and(|ports| crate::front::is_spice_ground(&ports[index]))
+            if kind == b'x'
+                && port_names.is_some_and(|ports| crate::front::is_spice_ground(&ports[index]))
                 && !crate::front::is_spice_ground(new)
             {
                 return Err(
@@ -978,6 +998,48 @@ impl PinBindings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_1987_named_n_pins_follow_external_descriptor_order() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+        // The mock exposes c, b, e, s followed by the internal node dt.
+        assert!(std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-DVBIC_TERMINAL_PROBE"])
+            .arg(source)
+            .args(["-lm", "-o"])
+            .arg(dir.0.join("mock.osdi"))
+            .status()?
+            .success());
+        let host = dir.0.join("host.sp");
+        std::fs::write(
+            &host,
+            "* host\npre_osdi mock.osdi\nVe vee 0 0\nX1 vee cell\n\
+            .subckt cell rail\nN1 (c,b,rail,rail) qm\n.model qm vbic13_4t\n.ends\n.end",
+        )?;
+        let path = dir.0.join("wire.dspf");
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        let nodes = |pin: &str| -> Result<_> {
+            std::fs::write(
+                &path,
+                format!("*|NET vee 0\n*|I (tap X1/N1 {pin} I 0 0 0)\nRw vee tap 500"),
+            )?;
+            let deck = crate::deck::load_deck(&host, &flags)?;
+            let n = deck.elements().iter().find(|e| e.name == "x1.n1").unwrap();
+            Ok(n.nodes.clone())
+        };
+        assert_eq!(nodes("S")?, ["x1.c", "x1.b", "vee", "tap"]);
+        assert_eq!(nodes("S")?, nodes("4")?);
+        assert_eq!(nodes("E")?, ["x1.c", "x1.b", "tap", "vee"]);
+        assert_eq!(nodes("E")?, nodes("3")?);
+        for pin in ["dt", "source", "g", "+"] {
+            let err = nodes(pin).unwrap_err();
+            assert!(err.to_string().contains("unknown extraction pin"), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn partial_extraction_finds_both_child_and_literal_slash_nodes() -> Result<()> {

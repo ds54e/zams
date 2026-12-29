@@ -206,13 +206,20 @@ fn terminal_order(names: &[String]) -> Result<[usize; 4]> {
 }
 
 impl OsdiLibrary {
-    pub fn mos_roles(&self, descriptor: &str) -> Result<MosRoles> {
+    /// External terminals in descriptor order, excluding internal nodes.
+    pub fn terminal_names(&self, descriptor: &str) -> Option<&[String]> {
         let model = self
             .models
             .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(descriptor))
+            .find(|m| m.name.eq_ignore_ascii_case(descriptor))?;
+        Some(&model.nodes[..model.terminals])
+    }
+
+    pub fn mos_roles(&self, descriptor: &str) -> Result<MosRoles> {
+        let pins = self
+            .terminal_names(descriptor)
             .ok_or_else(|| OsdiError::UnknownModel(descriptor.into()))?;
-        roles(&model.nodes[..model.terminals])
+        roles(pins)
     }
 
     /// Native input ID, shared by every alias in this descriptor.
@@ -242,12 +249,10 @@ impl OsdiLibrary {
     /// Indices into a SPICE [drain, gate, source, bulk] array in native port
     /// order. Only external pins participate, before ties and ground collapse.
     pub fn mos_terminal_order(&self, descriptor: &str) -> Result<[usize; 4]> {
-        let model = self
-            .models
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(descriptor))
+        let pins = self
+            .terminal_names(descriptor)
             .ok_or_else(|| OsdiError::UnknownModel(descriptor.into()))?;
-        terminal_order(&model.nodes[..model.terminals])
+        terminal_order(pins)
     }
 }
 

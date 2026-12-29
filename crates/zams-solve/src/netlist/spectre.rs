@@ -115,6 +115,9 @@ impl SpiceTemplate {
             match words.as_slice() {
                 ["subckt" | ".subckt", name, ..] if !line.spice || words[0] == ".subckt" => {
                     scopes[active].declare(name, Master::Subckt).map_err(at)?;
+                    if !line.spice {
+                        scopes[active].spectre_masters.insert(folded(name), name);
+                    }
                     scopes.push(Namespace {
                         parent: Some((active, name, &line.origin)),
                         ..Default::default()
@@ -170,10 +173,12 @@ impl SpiceTemplate {
                                 scopes[active]
                                     .mos_families
                                     .insert(base.to_ascii_lowercase());
+                                scopes[active].spectre_masters.insert(folded(base), base);
                             }
                         }
                     }
                     scopes[active].declare(name, master).map_err(at)?;
+                    scopes[active].spectre_masters.insert(folded(name), name);
                 }
                 ["model", ..] if !line.spice => {
                     return Err(at(error("missing Spectre model name or type")))
@@ -211,6 +216,14 @@ impl SpiceTemplate {
         for ns in &scopes {
             let mut parent = ns.parent;
             while let Some((id, _, loc)) = parent {
+                for (key, local) in &ns.spectre_masters {
+                    if let Some(outer) = scopes[id].spectre_masters.get(key).filter(|n| *n != local)
+                    {
+                        return Err(error(format!(
+                            "{loc}: case-distinct Spectre masters {outer} and {local}"
+                        )));
+                    }
+                }
                 for (key, local) in &ns.params {
                     if let Some(outer) = scopes[id].params.get(key).filter(|outer| *outer != local)
                     {
@@ -352,6 +365,7 @@ fn spice_kind(ty: &str) -> Option<u8> {
 struct Namespace<'a> {
     parent: Option<(usize, &'a str, &'a SourceLine)>,
     masters: BTreeMap<String, Master>,
+    spectre_masters: BTreeMap<Cow<'a, str>, &'a str>,
     mos_families: BTreeSet<String>,
     params: BTreeMap<String, &'a str>,
 }

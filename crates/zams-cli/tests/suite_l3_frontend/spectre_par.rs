@@ -5771,6 +5771,88 @@ b alter param=base value=4";
 }
 
 #[test]
+fn issue_1988_lowered_terminals_share_literal_dots_with_native_devices() {
+    for card in [
+        "V1 (a_1 0) vsource dc=2 mag=1",
+        "I1 0 a_1 isource dc=1m mag=1",
+        "M1 (in in a_1 0) nm w=10u l=1u",
+        "S1 (a_1 out in 0) relay vt1=0.1 vt2=1 ropen=1G rclosed=1",
+        "T1 (a_1 0 out 0) tline z0=50 td=1n",
+        "F1 (out 0 a_1 0) svcvs numer=[1] denom=[1 1u]",
+        "L1 (a_1 out) inductor l=1u ic=0",
+        "C1 (a_1 0) capacitor c=1p ic=1",
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+Vb (in 0) vsource dc=2
+{card}
+R1 (in a_1) resistor r=1k
+R2 (a_1 0) resistor r=1k
+R3 (out 0) resistor r=1k
+model nm mos1 type=n vto=0.7 kp=100u
+op1 dc"
+        );
+        let expected = success(run("op", &deck, &[])).replace("a_1", "a.1");
+        let dotted = deck.replace("a_1", r"a\.1");
+        assert_eq!(success(run("op", &dotted, &[])), expected, "{card}");
+    }
+}
+
+#[test]
+fn issue_1988_lowered_source_keeps_literal_dot_distinct_from_child_path() {
+    let deck = r"simulator lang=spectre
+subckt leaf (p)
+R1 (p bit) resistor r=1k
+R2 (bit 0) resistor r=1k
+ends leaf
+subckt stage (in)
+q (in) leaf
+V1 (q\.bit 0) vsource dc=2 mag=1
+R3 (q\.bit out) resistor r=1k
+R4 (out 0) resistor r=1k
+ends stage
+Vb (in 0) vsource dc=1
+u (in) stage
+op1 dc";
+    assert_eq!(
+        success(run(
+            "dc",
+            deck,
+            &["--probe", "v(u.out),v(u.q.bit),v(u.q%2ebit)"]
+        )),
+        "v(u.out),v(u.q.bit),v(u.q%2ebit)\n1,0.5,2\n"
+    );
+}
+
+#[test]
+fn issue_1989_case_distinct_masters_are_diagnosed_across_lexical_scopes() {
+    for (outer, local) in [
+        ("model RM resistor r=3k", "model rm resistor r=1k"),
+        (
+            "subckt RM (a b)\nRa (a b) resistor r=3k\nends RM",
+            "subckt rm (a b)\nRa (a b) resistor r=1k\nends rm",
+        ),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+subckt cell (a b)
+{local}
+R1 (a b) RM
+ends cell
+V1 (in 0) vsource dc=2
+x1 (in out) cell
+R2 (out 0) resistor r=1k
+{outer}
+op1 dc"
+        );
+        assert_dc_error(&deck, 3, "case-distinct Spectre masters RM and rm");
+        let voltage = |s: &str| success(run("dc", s, &["--probe", "v(out)"]));
+        assert_eq!(voltage(&deck.replace("rm", "rlocal")), "v(out)\n0.5\n");
+        assert_eq!(voltage(&deck.replace("rm", "RM")), "v(out)\n1\n");
+    }
+}
+
+#[test]
 fn spectre_positional_pins_keep_case_before_spice_lowering() {
     assert_dc_error(
         "simulator lang=spectre\nsubckt Cell (p)\nv (p 0) vsource dc=max(0,1)\nends cell\nu (out) Cell",

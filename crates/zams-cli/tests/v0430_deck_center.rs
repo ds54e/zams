@@ -482,6 +482,46 @@ Rl y 0 1k
 }
 
 #[test]
+fn issue_1990_center_op_ignores_inline_spectre_dc_sweeps() {
+    let case = Case::new();
+    case.plan(2000., 500., 2500.);
+    let deck = "simulator lang=spectre
+parameters rt=2k vb=1
+V1 (in 0) vsource dc=vb
+R1 (in y) resistor r=rt
+R2 (y 0) resistor r=1k";
+    let run = |analysis: &str, min: f64, max: f64, code| {
+        case.write(
+            "targets.json",
+            &format!(r#"{{"deck":"divider.scs","analysis":"{analysis}","specs":[{{"metric":"v(y)","min":{min},"max":{max}}}]}}"#),
+        );
+        case.run(code, &[])
+    };
+    for dc in [
+        "d1 dc param=vb values=[3]",
+        "tsw dc param=temp start=-40 stop=125 step=5",
+        "op1 dc\ntsw dc param=temp start=-40 stop=125 step=5",
+    ] {
+        case.write("divider.scs", &format!("{deck}\n{dc}\n"));
+        let text = run("op", 0.42, 0.58, 0);
+        let r = report(&text);
+        close(vector(r, "final")[0], 1000., 1e-5);
+        for step in list(r, "trace") {
+            let rt = vector(step, "parameters")[0];
+            let value = vector(list(step, "corners")[0], "values")[0];
+            close(value, 1000. / (1000. + rt), 1e-12);
+        }
+    }
+    case.write(
+        "divider.scs",
+        &format!("{deck}\nd1 dc param=vb values=[3]\n"),
+    );
+    assert!(run("op", 0.9, 1.1, 1).contains("SPECS_NOT_MET"));
+    let swept = run("dc", 0.9, 1.1, 0);
+    assert_eq!(vector(report(&swept), "final"), [2000.]);
+}
+
+#[test]
 fn center_uses_nominal_parameters_at_every_spectre_trial() {
     let case = Case::new();
     case.plan(0.2, -1., 1.);

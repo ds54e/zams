@@ -2155,6 +2155,22 @@ impl<'a> DeckPlan<'a> {
         cache: &ModelCache,
         params: &[(String, f64)],
     ) -> Result<LoadedDeck> {
+        let empty = BTreeMap::new();
+        let bindings = crate::front::PointBindings {
+            params,
+            ports: (!self.template.needs_osdi_ports()).then_some(&empty),
+        };
+        self.build_with_bindings(index, variation, key, cache, bindings)
+    }
+
+    fn build_with_bindings(
+        &self,
+        index: usize,
+        variation: Option<crate::spectre::statistics::Variation>,
+        key: crate::front::DrawKey,
+        cache: &ModelCache,
+        bindings: crate::front::PointBindings<'_>,
+    ) -> Result<LoadedDeck> {
         let spectre = self.template.spectre_at(index)?;
         let dc_values = spectre.and_then(|t| t.dc_values.as_ref());
         let saves = spectre
@@ -2169,8 +2185,8 @@ impl<'a> DeckPlan<'a> {
                 trial.process_key = (!self.draw_island.is_empty()).then_some(key);
                 trial
             });
-        let key = key.in_island(self.draw_island);
         let elaborate = || {
+            let key = key.in_island(self.draw_island);
             let mut inputs = self.inputs.clone();
             let (sampled, coordinates) =
                 match (spectre.and_then(|t| t.sampling.as_ref()), stats.as_ref()) {
@@ -2188,7 +2204,7 @@ impl<'a> DeckPlan<'a> {
                 &mut inputs,
                 stats.as_ref(),
                 sampled.as_ref().zip(coordinates),
-                params,
+                bindings,
             )?;
             Ok((sampled, deck, inputs))
         };
@@ -2367,6 +2383,35 @@ impl<'a> DeckPlan<'a> {
                     format!("{origin}: Spectre model {name} requires an OSDI library").into(),
                 );
             }
+        }
+
+        // Only named N pins need a discovery pass. The selected model (including
+        // lexical scope and bin), pre_osdi and automatic PDK providers are now
+        // known. Replay this point with the same draw and cached library handles
+        // so ownership checks and reductions see the actual extracted pins.
+        if bindings.ports.is_none() {
+            let ports = deck
+                .elements()
+                .iter()
+                .filter(|e| e.kind == 'n')
+                .filter_map(|e| {
+                    let model = deck.models.get(e.args.first()?)?;
+                    let names = loaded_libraries
+                        .iter()
+                        .find_map(|lib| lib.terminal_names(&model.model_type))?;
+                    Some((e.name.as_str(), names))
+                })
+                .collect();
+            return self.build_with_bindings(
+                index,
+                variation,
+                key,
+                cache,
+                crate::front::PointBindings {
+                    ports: Some(&ports),
+                    ..bindings
+                },
+            );
         }
 
         inputs.extend(deck.libraries.iter().cloned());

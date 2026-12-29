@@ -212,15 +212,16 @@ pub(super) fn measure_point(args: &[String]) -> Result<ExitCode> {
         .get("--analysis")
         .ok_or("missing --analysis")?
         .as_str();
-    let kind = match analysis {
-        "op" | "dc" => "dc",
-        "ac" | "tran" => analysis,
-        _ => return Err("expected op, dc, ac or tran".into()),
-    };
+    if !matches!(analysis, "op" | "dc" | "ac" | "tran") {
+        return Err("expected op, dc, ac or tran".into());
+    }
+    // Spectre selects inline DC sweeps while reading the deck. Keep the
+    // requested analysis for both design-axis validation and trial points.
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
     outcome::phase(Exit::Input);
     if let Some(original) = flags.get("--original") {
-        let (cards, _) = crate::deck::load_inputs(Path::new(original), &flags, false, Some(kind))?;
+        let (cards, _) =
+            crate::deck::load_inputs(Path::new(original), &flags, false, Some(analysis))?;
         let seed = flags
             .get("--param-seed")
             .ok_or("missing --param-seed")?
@@ -233,7 +234,7 @@ pub(super) fn measure_point(args: &[String]) -> Result<ExitCode> {
             }
         }
     }
-    let (mut cards, rc) = crate::deck::load_inputs(path, &flags, false, Some(kind))?;
+    let (mut cards, rc) = crate::deck::load_inputs(path, &flags, false, Some(analysis))?;
     cards.scalar_dc = analysis == "dc";
     let plan = DeckPlan::new(&cards, &flags, rc)?;
     if plan.template.scalar_points()?.as_slice() != [0] {

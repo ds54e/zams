@@ -656,6 +656,8 @@ fn terminal_name(name: &str, spectre: bool) -> &str {
 #[derive(Default)]
 struct Scope<'a> {
     source_steps: Definitions,
+    // Spectre terminal spelling survives lowering to SPICE device syntax.
+    spectre: bool,
     multiplier: f64,
     prefix: u32,
     ports: BTreeMap<String, (u32, String)>,
@@ -678,13 +680,12 @@ impl Scope<'_> {
         &'a self,
         name: &'a str,
         globals: &BTreeSet<String>,
-        spectre: bool,
     ) -> (u32, std::borrow::Cow<'a, str>) {
         if name == "0" {
             (0, "0".into())
         } else if let Some((path, label)) = self.ports.get(name) {
             (*path, label.as_str().into())
-        } else if spectre && name.contains("\\.") {
+        } else if self.spectre && name.contains("\\.") {
             // A literal dot stays inside the component even when the name
             // before it is also a subcircuit instance in this scope.
             let path = if globals.contains(name) {
@@ -711,12 +712,12 @@ impl Scope<'_> {
             super::escape_spice_name(name)
         }
     }
-    fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths, spectre: bool) -> String {
+    fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths) -> String {
         if self.prefix == 0 && self.ports.is_empty() && !name.contains('.') {
             return self.qualify(name, paths);
         }
         let lower = name.to_ascii_lowercase();
-        let (path, label) = self.terminal(&lower, globals, spectre);
+        let (path, label) = self.terminal(&lower, globals);
         paths.terminal(path, &label)
     }
 
@@ -744,7 +745,7 @@ impl Scope<'_> {
         {
             self.probe(&lower, paths)
         } else {
-            self.node(terminal_name(name, false), globals, paths, false)
+            self.node(terminal_name(name, false), globals, paths)
         }
     }
     fn num(&self, s: &str) -> Result<f64> {
@@ -836,6 +837,7 @@ pub(super) fn single_point(
 /// A parsed hierarchy shared by independent parameter and temperature runs.
 pub struct SpiceTemplate {
     root: Block,
+    spectre: bool,
     globals: BTreeSet<String>,
     grid: super::SweepGrid,
     // Element paths are independent of sweep coordinates. Check the first
@@ -1036,6 +1038,7 @@ impl SpiceTemplate {
         root.cards = ordinary;
         Ok(Self {
             root,
+            spectre,
             globals,
             grid,
             unique_elements: Default::default(),
@@ -1136,6 +1139,7 @@ impl SpiceTemplate {
         tainted.retain(|name| overrides.contains_key(name));
         let scope = Scope {
             source_steps,
+            spectre: self.spectre,
             ports: self
                 .root
                 .ports
@@ -1524,6 +1528,7 @@ impl<'a> Elaborator<'a> {
                     .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
                 let child = Scope {
                     source_steps: Definitions::new(),
+                    spectre: scope.spectre,
                     multiplier,
                     prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
                     ports: inner
@@ -1531,8 +1536,7 @@ impl<'a> Elaborator<'a> {
                         .iter()
                         .cloned()
                         .zip(names.iter().map(|n| {
-                            let (path, label) =
-                                scope.terminal(terminal_name(n, explicit), globals, explicit);
+                            let (path, label) = scope.terminal(terminal_name(n, explicit), globals);
                             (path, label.into())
                         }))
                         .collect(),
@@ -2542,7 +2546,7 @@ fn primitive(
         .iter()
         .map(|n| terminal_name(n, explicit_kind.is_some()))
         .map(|n| match flat {
-            Some((paths, globals)) => scope.node(n, globals, paths, explicit_kind.is_some()),
+            Some((paths, globals)) => scope.node(n, globals, paths),
             None => n.to_ascii_lowercase(),
         })
         .collect();

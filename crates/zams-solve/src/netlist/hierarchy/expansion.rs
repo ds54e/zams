@@ -246,7 +246,6 @@ struct Parameters {
 impl SubcktTemplate {
     fn new(
         elements: &[ParsedPrimitive],
-        cards: &[Card],
         scope: &Scope,
         globals: &BTreeSet<String>,
     ) -> Result<Self> {
@@ -262,7 +261,7 @@ impl SubcktTemplate {
         };
         let mut slots = HashMap::with_capacity(count);
         t.offsets.push(0);
-        for ((e, _), card) in elements.iter().zip(cards) {
+        for (e, _) in elements {
             for name in &e.nodes {
                 let slot = if let Some(&slot) = slots.get(name.as_str()) {
                     slot
@@ -276,7 +275,7 @@ impl SubcktTemplate {
                         t.ports.push(name.clone());
                         Terminal::Port(binding)
                     } else {
-                        let (path, label) = scope.terminal(name, globals, card.kind.is_some());
+                        let (path, label) = scope.terminal(name, globals);
                         if path == 0 {
                             Terminal::Global(label.into_owned())
                         } else {
@@ -431,7 +430,7 @@ impl Compiler {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let id = index(plan.templates.len())?;
                         plan.templates
-                            .push(SubcktTemplate::new(&elements, cards, scope, globals)?);
+                            .push(SubcktTemplate::new(&elements, scope, globals)?);
                         *e.insert(id)
                     }
                 };
