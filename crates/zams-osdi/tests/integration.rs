@@ -28,6 +28,14 @@ fn fixtures() -> &'static Fixtures {
         compile(&dir, "mock_simparam.c", "simparam", &[], true);
         for (name, flags) in [
             ("bsim_charge", &[][..]),
+            ("bsim_small_kink", &["-DSMALL_BULK_KINK"]),
+            ("bsim_scaled", &["-DSMALL_BULK_KINK", "-DCGS_SCALE=1.01"]),
+            ("bsim_flipped", &["-DSMALL_BULK_KINK", "-DCGS_SCALE=-1.0"]),
+            ("bsim_dropped", &["-DSMALL_BULK_KINK", "-DCGS_SCALE=0.0"]),
+            (
+                "bsim_unbalanced",
+                &["-DSMALL_BULK_KINK", "-DUNBALANCED_SOURCE"],
+            ),
             ("bsim_flat", &["-DDROP_BULK_TANGENT"]),
             ("bsim_bad_q", &["-DEXTRA_BULK_CHARGE"]),
             ("bsim_bad_c", &["-DEXTRA_BULK_CAP"]),
@@ -257,6 +265,50 @@ fn bsim3v3_charge_conservation_across_zero_body_bias() -> zams_osdi::Result<()> 
         }
         Ok(bits)
     });
+    Ok(())
+}
+
+#[test]
+fn bsim3v3_resolves_small_bulk_charge_kink_with_grounded_body() -> zams_osdi::Result<()> {
+    let lib = open("bsim_small_kink")?;
+    // Only an independent source node exposes the ground-return dQb/dVs.
+    for (source, nodes) in [(GROUND, 2), (2, 3)] {
+        lib.instance("bsim3v3")?
+            .setup(300.15, &[0, 1, source, GROUND], nodes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim3v3_step_halving_rejects_source_column_defects() -> zams_osdi::Result<()> {
+    // The ground-return kink forces halving in the same column as dQg/dVs.
+    // Require a refined mismatch on the gate row for each balanced defect.
+    for name in [
+        "bsim_scaled",
+        "bsim_flipped",
+        "bsim_dropped",
+        "bsim_unbalanced",
+    ] {
+        let card = open(name)?.instance("bsim3v3")?;
+        let err = card
+            .setup(300.15, &[0, 1, 2, GROUND], 3)
+            .err()
+            .unwrap_or_else(|| panic!("{name} qualified"));
+        let OsdiError::QualificationFailed { reason, .. } = &err else {
+            panic!("{name}: {err}");
+        };
+        if name == "bsim_unbalanced" {
+            assert!(
+                reason.contains("nonconserving charge Jacobian column"),
+                "{name}: {err}"
+            );
+        } else {
+            assert!(
+                reason.contains("dQ/dV row 1 col 2") && reason.contains("refined FD"),
+                "{name}: {err}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2908,9 +2960,10 @@ endmodule
         }
         assert_eq!(setup(b)?.eval(&[1.], 0., ANALYSIS_DC)?.f, [0.001]);
     }
+    // The logged $fatal takes precedence over the generic setup status.
     assert!(matches!(
         setup(lib.instance("req")?),
-        Err(OsdiError::SetupFailed { .. })
+        Err(OsdiError::FatalMessage(message)) if message == "req: parameter r is required"
     ));
     assert!(matches!(
         setup(lib.instance("other")?),

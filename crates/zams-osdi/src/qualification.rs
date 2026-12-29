@@ -971,10 +971,13 @@ fn refine_column(
     let mut previous = [mismatch_limit.is_none(), false, false];
     let min_step = mismatch_limit.unwrap_or(0.);
     let mut failure = Refinement::Unresolved;
-    // From 1e-6 the last two steps are 3.8e-12 and 4.8e-13. Both
-    // resolve the inverse-square force even at a 1 nm gap.
+    // A small kink on a large standing charge can leave h/8 resolved
+    // but h/64 below the roundoff limit. Halve in that case so two
+    // one-sided checks can fit above the same limit. Otherwise keep
+    // the eightfold reduction to reach 4.8e-13 from 1e-6 for 1 nm gaps.
+    let reduction = if h / 64. <= min_step { 2. } else { 8. };
     for _ in 0..7 {
-        h /= 8.;
+        h /= reduction;
         let (hi, lo) = (x + h, x - h);
         if hi - x <= min_step || x - lo <= min_step {
             break;
@@ -1173,14 +1176,15 @@ fn tied_drain_bulk_probes_both_channel_directions_for_each_gate_polarity() -> Re
 
 #[test]
 fn bsim3_charge_kink_requires_a_consistent_column() {
-    let check = |column: [f64; 3]| {
+    let check = |column: [f64; 3], limit| {
         let result = refine_column(
             0.,
             1e-6,
-            Some(0.),
+            Some(limit),
             &[vec![0.; 3], vec![0.; 3]],
             &column.map(|q| [0., q * 1e-15]),
             |x| {
+                assert!(x.abs() > limit);
                 let q = x * if x > 0. { 1e-15 } else { 2e-15 };
                 Ok([vec![0.; 3], vec![q, 2. * q, -3. * q]])
             },
@@ -1188,10 +1192,14 @@ fn bsim3_charge_kink_requires_a_consistent_column() {
         .unwrap();
         matches!(result, Refinement::Matched)
     };
-    assert!(check([1., 2., -3.]));
-    assert!(check([2., 4., -6.]));
-    assert!(!check([1., 4., -3.]));
-    assert!(!check([3., 6., -9.]));
+    for limit in [0., 2e-8] {
+        assert!(check([1., 2., -3.], limit));
+        assert!(check([2., 4., -6.], limit));
+        assert!(!check([1., 4., -3.], limit));
+        assert!(!check([3., 6., -9.], limit));
+    }
+    // At most one halving fits. A single matching side cannot qualify.
+    assert!(!check([1., 2., -3.], 3e-7));
 }
 
 #[cfg(test)]

@@ -71,10 +71,30 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     double vg = s->prev_solve[i->mapping[1]];
     double vs = s->prev_solve[i->mapping[2]];
     double vbs = s->prev_solve[i->mapping[3]] - vs;
+#ifdef SMALL_BULK_KINK
+    // A small change in slope on a standing charge. At Vbs=0 the
+    // positive source-voltage perturbation follows the stamped branch.
+    double cbs = vbs <= 0. ? 2.35e-17 : 2.38e-17;
+    double cgs = 3e-16;
+    branch(i->q, i->c, 3, 2, -1.3e-14, 0.);
+#else
     double cbs = (m->scale < 0 ? -vbs : vbs) < 0 ? 2e-12 : 4e-12;
+    double cgs = 3e-12;
+#endif
     branch(i->q, i->c, 1, 0, 1e-12 * (vg - s->prev_solve[i->mapping[0]]), 1e-12);
-    branch(i->q, i->c, 1, 2, 3e-12 * (vg - vs), 3e-12);
+    branch(i->q, i->c, 1, 2, cgs * (vg - vs), cgs);
     branch(i->q, i->c, 3, 2, cbs * vbs, cbs);
+#ifdef CGS_SCALE
+    // Corrupt only the source column at the kink. Keep Q exact and
+    // balance the gate error on the source row so only the FD can catch it.
+    if (vbs == 0.) {
+        i->c[1*N+2] = -cgs * CGS_SCALE;
+        i->c[2*N+2] += cgs * (CGS_SCALE - 1.);
+    }
+#endif
+#ifdef UNBALANCED_SOURCE
+    if (vbs == 0.) i->c[2*N+2] += 2e-18;
+#endif
 #ifdef DROP_BULK_TANGENT
     // Still conservative, but neither one-sided derivative vanishes.
     if (vbs == 0.) branch(i->q, i->c, 3, 2, 0., -cbs);
