@@ -4398,6 +4398,67 @@ D3 0 dd 1e-14 0.026";
 }
 
 #[test]
+fn nodeset_selects_both_builtin_bsim4_sram_states() -> Result<()> {
+    for (low, high) in [("q", "qb"), ("qb", "q")] {
+        let cards = format!(
+            "* 6T SRAM cell in hold
+VDD vdd 0 1.8
+VWL wl 0 0
+VBL bl 0 1.8
+VBLB blb 0 1.8
+MPL q qb vdd vdd pm w=0.4u l=0.15u
+MNL q qb 0 0 nm w=0.8u l=0.15u
+MPR qb q vdd vdd pm w=0.4u l=0.15u
+MNR qb q 0 0 nm w=0.8u l=0.15u
+MAL bl wl q 0 nm w=0.5u l=0.15u
+MAR blb wl qb 0 nm w=0.5u l=0.15u
+.model nm nmos level=54 vth0=.5  k1=.53 k2=-.0186
+.model pm pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+.nodeset v({low})=0 v({high})=1.8
+.op
+.end"
+        );
+        let solve = |workers| -> Result<_> {
+            let mut c = crate::parse_netlist(&cards)?;
+            c.set_osdi_workers(workers);
+            let x = c.operating_point(None, None, &Backend::Auto)?;
+            assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
+            let lo = x[c.node(low).unwrap().0];
+            let hi = x[c.node(high).unwrap().0];
+            let idd = x[c.branch("vdd").unwrap().0];
+            // ngspice-47 reference for #1440. Both nodes move off the hinted rails.
+            assert!((lo - 1.101_840_78e-9).abs() < 1e-15, "{low} = {lo:e}");
+            assert!((hi - 1.799_999_989_694_085).abs() < 1e-14, "{high} = {hi:e}");
+            assert!((idd + 5.400_059_63e-12).abs() < 1e-18, "i(vdd) = {idd:e}");
+            Ok(x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+        };
+        assert_eq!(solve(1)?, solve(4)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn nodeset_survives_an_unrelated_builtin_bsim4_device() -> Result<()> {
+    let c = crate::parse_netlist(
+        "VDD vdd 0 1.8
+MP1 q b vdd vdd p1 w=2u l=0.5u
+MN1 q b 0 0 n1 w=1u l=0.5u
+MP2 b q vdd vdd p1 w=2u l=0.5u
+MN2 b q 0 0 n1 w=1u l=0.5u
+.model n1 nmos level=1 vto=0.45 kp=200u lambda=0.05
+.model p1 pmos level=1 vto=-0.45 kp=100u lambda=0.05
+.nodeset v(q)=1.8 v(b)=0
+M9 vdd vdd z 0 nm w=1u l=1u
+R9 z 0 10k
+.model nm nmos level=54",
+    )?;
+    let x = c.dc(0., &Backend::Auto)?;
+    assert!((x[c.node("q").unwrap().0] - 1.799_999_996_648_148).abs() < 1e-14);
+    assert!((x[c.node("b").unwrap().0] - 3.351_851_84e-9).abs() < 1e-15);
+    Ok(())
+}
+
+#[test]
 fn nodeset_selects_alternating_cmos_latches_without_reseeding_warm_solves() -> Result<()> {
     use crate::MosType::{Nmos, Pmos};
     use std::fmt::Write;

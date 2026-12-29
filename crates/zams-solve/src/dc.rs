@@ -1077,10 +1077,15 @@ impl Circuit {
         let result = (|| {
             let flow = &mut w.newton_scratch.flow;
             sample(x, flow)?;
-            // A cold limiter can pull an already balanced block solution
-            // away from its root. Keep x while its limiter history catches
-            // up. Newton still needs an unlimited step and a physical check.
-            if native_limited && self.search_balanced(&flow.r, &flow.scale) {
+            // On .nodeset release the built-in BSIM4 limiter can pull a
+            // balanced block solution away from the selected root. As for
+            // OSDI, keep x until Newton can take an unlimited step and
+            // check the physical residual.
+            let nodeset_limited = w.limited
+                && terms.cold_init
+                && !terms.clamp_nodeset
+                && !self.nodeset_clamps().is_empty();
+            if (native_limited || nodeset_limited) && self.search_balanced(&flow.r, &flow.scale) {
                 trial.copy_from_slice(x);
                 return Ok(radius);
             }
