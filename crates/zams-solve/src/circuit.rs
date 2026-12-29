@@ -16125,37 +16125,106 @@ impl Circuit {
         !self.core.diodes.is_empty()
     }
 
+    // A diode's intrinsic KCL includes the current through its own RS.
+    // Rounding at the external anode can therefore reach both junction
+    // plates, including private bottom and sidewall nodes.
+    fn diode_plates(&self) -> BTreeMap<usize, Vec<usize>> {
+        let mut plates = BTreeMap::<usize, Vec<usize>>::new();
+        let linear = |pin| {
+            let pin = self.residual_row(pin);
+            (pin != GROUND
+                && !self.core.thermal[pin.0]
+                && !self.source_branch(pin.0)
+                && !self.core.q.lin.row_is_empty(pin.0))
+            .then_some(pin.0)
+        };
+        let mut junction = |device: usize, anode| {
+            let dev = &self.core.devices[device].0;
+            if !dev.has_nonlinear_charge() {
+                return;
+            }
+            for &pin in dev.nodes() {
+                let row = self.residual_row(pin);
+                if row != GROUND {
+                    let rows = plates.entry(row.0).or_default();
+                    rows.extend(dev.nodes().iter().copied().filter_map(linear));
+                    if self.diffusion_row(row.0) {
+                        rows.extend(linear(anode));
+                    }
+                }
+            }
+        };
+        for diode in &self.core.diode_instances {
+            match diode {
+                DiodeInstance::Standard(i) => {
+                    let d = &self.core.diodes[*i];
+                    if let Some(device) = d.charge_device {
+                        let anode = d.series_resistor.map_or(d.p, |r| self.core.resistors[r].0);
+                        junction(device, anode);
+                    }
+                }
+                DiodeInstance::Foundry {
+                    pins, junctions, ..
+                } => {
+                    for device in junctions.clone() {
+                        junction(device, pins[0]);
+                    }
+                }
+            }
+        }
+
+        // TT * GMIN can be the only linear diagonal on a row that also
+        // stores device charge. A shared gate, for example, couples the
+        // two overlaps of a MOSFET. Stay within that charge stamp.
+        if self.has_diffusion() && !plates.is_empty() {
+            for Device(dev) in &self.core.devices {
+                if !dev.has_nonlinear_charge() || !dev.charge_conserving_terminals() {
+                    continue;
+                }
+                let nodes = dev.nodes();
+                for (col, &bias) in nodes.iter().enumerate() {
+                    if bias == GROUND {
+                        continue;
+                    }
+                    let coupled = nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(r, &pin)| dev.charge_entry(r, col).then_some(pin));
+                    for pin in coupled.clone() {
+                        let row = self.residual_row(pin);
+                        if row != GROUND && self.diffusion_row(row.0) {
+                            if let Some(rows) = plates.get_mut(&row.0) {
+                                rows.extend(coupled.clone().filter_map(linear));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for rows in plates.values_mut() {
+            rows.sort_unstable();
+            rows.dedup();
+        }
+        plates
+    }
+
     // At a junction, a rounded capacitive KCL balance on either terminal
     // perturbs the same diode charge. Bound the linear terms before they
     // cancel, even when both plates sit at almost the same DC potential.
     #[inline]
     pub(crate) fn diode_charge_roundoff(&self, i: usize, x: &[f64]) -> f64 {
-        if self.core.diode_charge_count == 0
+        if self.core.diode_instances.is_empty()
             || self.core.q.kind.get(i) != Some(&StorageKind::Device)
             || self.core.thermal[i]
             || self.source_branch(i)
         {
             return 0.;
         }
-        let plates = self.core.plans.diode_plates.get_or_init(|| {
-            let mut plates = BTreeMap::<usize, Vec<usize>>::new();
-            for d in self.core.diodes.iter().filter(|d| d.charge_device.is_some()) {
-                let pins = [d.p, d.n].map(|n| self.residual_row(n));
-                for pin in pins {
-                    if pin == GROUND || self.core.q.lin.row_is_empty(pin.0) {
-                        continue;
-                    }
-                    for row in pins.into_iter().filter(|&n| n != GROUND) {
-                        plates.entry(row.0).or_default().push(pin.0);
-                    }
-                }
-            }
-            for rows in plates.values_mut() {
-                rows.sort_unstable();
-                rows.dedup();
-            }
-            plates
-        });
+        let plates = self
+            .core
+            .plans
+            .diode_plates
+            .get_or_init(|| self.diode_plates());
         let Some(rows) = plates.get(&i) else {
             return 0.;
         };

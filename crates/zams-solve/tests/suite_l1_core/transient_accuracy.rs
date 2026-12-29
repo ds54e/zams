@@ -1687,6 +1687,105 @@ RL out 0 5
     )
 }
 
+// Sample FIND ... AT on the dense step without forcing the solver to
+// land there. Compare every accepted endpoint, including private RS nodes.
+fn diode_trap_sample(src: &str, p: &str, n: &str, at: f64) -> Result<f64> {
+    let deck = parse_spice_str(src, None)?;
+    let stop = deck.tran.unwrap().1;
+    let mut serial = simulator(&deck, 1)?;
+    let mut parallel = simulator(&deck, 4)?;
+    let [p, n] = [p, n].map(|name| serial.circuit.node(name).unwrap());
+    let mut value = f64::NAN;
+    while serial.time < stop {
+        assert!(serial.stats.accepted < 80_000, "stalled at {}", serial.time);
+        let a = serial.step(stop)?.0;
+        let b = parallel.step(stop)?.0;
+        assert_eq!(a.end.to_bits(), b.end.to_bits());
+        assert!(
+            a.last
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(b.last.iter().map(|x| x.to_bits())),
+            "state at {}",
+            a.end
+        );
+        if a.start < at && at <= a.end {
+            let sample = |s: &DenseStep| {
+                let u = (at - s.start) / (s.end - s.start);
+                s.node_at(p, u) - s.node_at(n, u)
+            };
+            value = sample(&a);
+            assert_eq!(value.to_bits(), sample(&b).to_bits());
+        }
+    }
+    assert_eq!(serial.trajectory_hash, parallel.trajectory_hash);
+    Ok(value)
+}
+
+#[test]
+fn diode_trap_reverse_clamp_on_ideal_supply_preserves_output() -> Result<()> {
+    let src = "PMOS stage on an ideal supply, with a reverse-biased diode across the supply
+vin vin 0 3.3
+iload out 0 PULSE(1m 50m 5u 0.1u 0.1u 5u 20u)
+rb 0 gp 75
+mp out gp vin vin pp w=5400u l=0.35u
+cout out esr 1u
+resr esr 0 20m
+.model pp pmos level=1 cgso=0.3n cgdo=0.3n
+d1 0 vin dd
+.model dd d tt=2n
+.tran 50n 15u
+.end";
+    let vend = |deck: &str| diode_trap_sample(deck, "out", "0", 15e-6);
+    let v = vend(src)?;
+    let control = vend(&src.replace("d1 0 vin dd\n", ""))?;
+    assert!((v - control).abs() < 1e-7, "{v} vs {control}");
+    // TR-BDF2 at a 0.5 ns maximum step.
+    assert!((v - 3.29864126).abs() < 1e-6, "{v}");
+    Ok(())
+}
+
+#[test]
+fn diode_trap_half_wave_with_series_resistance() -> Result<()> {
+    let src = "half-wave rectifier with two diodes in the current path
+V1 s 0 SIN(0 325 50)
+Rs s a 10
+D1 a p dm
+C1 p m 100u
+RL p m 470
+D4 m 0 dm
+.model dm D(IS=1e-9 N=1.8 RS=0.1 CJO=25p TT=3u)
+.tran 20u 60m
+.end";
+    let v = diode_trap_sample(src, "p", "0", 55e-3)?;
+    // The identical diodes carry equal currents. Solving for one junction
+    // and the load voltage with BDF2 at 31.25 ns gives -36.961392 V.
+    // ngspice-47 with a 0.5 us maximum step gives -36.9616 V.
+    assert!((v + 36.961392).abs() < 0.001, "{v}");
+    Ok(())
+}
+
+#[test]
+fn diode_trap_bridge_with_foundry_junctions() -> Result<()> {
+    let src = "bridge rectifier, 1N4001 data
+Vs s 0 SIN(0 9 50)
+Rs s a 0.566
+D1 a o D1N4001
+D2 0 o D1N4001
+D3 n a D1N4001
+D4 n 0 D1N4001
+C1 o n 0.00056
+RL o n 150
+Rg n 0 1meg
+.model D1N4001 D(IS=14.11n N=1.984 RS=33.89m IKF=94.81 XTI=3 EG=1.11 CJO=25.89p M=0.44 VJ=0.3245 FC=0.5 BV=75 IBV=10u TT=5.7u)
+.tran 8e-05 0.08
+.end";
+    let v = diode_trap_sample(src, "o", "n", 0.07992)?;
+    // ngspice-47 at both 1 us and 0.5 us maximum steps.
+    assert!((v - 6.89626).abs() < 0.0005, "{v}");
+    Ok(())
+}
+
 #[test]
 fn diode_clamp_trap_is_independent_of_the_dc_return() -> Result<()> {
     let run = |rail, workers| -> Result<_> {

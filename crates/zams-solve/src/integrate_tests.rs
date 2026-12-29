@@ -2005,6 +2005,24 @@ fn spice_trap_restarts_on_stalled_algebraic_lte() -> Result<()> {
 }
 
 #[test]
+fn diode_roundoff_reaches_across_rs_but_not_ground_or_unrelated_loads() -> Result<()> {
+    let c = crate::parse_netlist(
+        "D1 a 0 dm
+         D2 b 0 dm
+         .model dm D(RS=0.1 TT=3u CJO=25p)
+         C1 a 0 1e-4
+         C2 b 0 1e-12
+         C3 remote 0 1
+         R1 a remote 10",
+    )?;
+    let x = vec![1.; c.initial().len()];
+    let floor = |i| c.diode_charge_roundoff(c.diode_anode(i).0, &x);
+    assert_eq!(floor(0), 64. * f64::EPSILON * 100e-6);
+    assert_eq!(floor(1), 64. * f64::EPSILON * 1e-12);
+    Ok(())
+}
+
+#[test]
 fn spice_trap_diode_startup_resolves_device_charge_with_tiny_shunts() -> Result<()> {
     for (tt, shunt) in [("1n", ""), ("0", "C1 a 0 1e-21")] {
         let c = crate::parse_netlist(&format!(
