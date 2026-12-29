@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn adjoint_shunt_cannot_mask_an_unresolved_wire_tie() -> Result<()> {
+    // #2128. Exercise the entire reciprocal block even if the netlist
+    // solver eliminates a passive leaf or promotes a contact to a branch.
+    let verify = |tie: f64| {
+        let mut a = Matrix::new(6);
+        for (i, g) in [2000., 1. / 0.003, 1000., 1., tie].into_iter().enumerate() {
+            let j = i + 1;
+            a.add(i, i, g);
+            a.add(j, j, g);
+            a.add(i, j, -g);
+            a.add(j, i, -g);
+        }
+        a.add(4, 4, 1e-12);
+        a.add(5, 5, 1.);
+        let zero = [0.; 6];
+        let refs = [crate::linear::Reference::Ordinary; 6];
+        verify_blocks(&a, &zero, &zero, &zero, &refs, true, RankPolicy::Adjoint)
+    };
+    // The 1 S supply shunt is resolved in both cases. The internal
+    // branch must also clear the wire's 91 pS rounding threshold.
+    verify(1e-9)?;
+    assert!(verify(1e-12).is_err());
+    Ok(())
+}
+
+#[test]
 fn large_verification_reuses_symbolics_but_rechecks_graph_and_pivots() -> Result<()> {
     const N: usize = 7101;
     let stamp = |other, v: f64| {

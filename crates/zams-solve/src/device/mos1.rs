@@ -1063,7 +1063,10 @@ impl DeviceEval for Mos1 {
                 fraction = fraction.min((pnjlim(b, a, vt, critical) - a) / (b - a));
             }
         }
-        fraction.max(1e-12)
+        // A wide, saturated channel driving only GMIN can propose a
+        // quadrillion-volt correction. Raising the fraction to 1e-12
+        // would undo pnjlim and overflow the body diode exponential.
+        fraction.max(f64::MIN_POSITIVE)
     }
 
     fn evaluate(&self, p: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {

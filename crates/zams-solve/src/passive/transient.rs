@@ -1735,21 +1735,26 @@ impl Channel {
         Ok(())
     }
 
-    pub(crate) fn set_echo_tolerance(&mut self, [rel, _, volt]: [f64; 3], config: &crate::Config) {
+    pub(crate) fn set_echo_tolerance(
+        &mut self,
+        [rel, _, volt]: [f64; 3],
+        config: &crate::Config,
+        delayed_lines: bool,
+    ) {
         let model = &self.state.model;
         if let Some(line) = &model.rlgc {
             // The incident unknown is either a voltage or a power wave.
             let scale = (self.energy_divisor / line.reference).sqrt();
-            // Embedded stages check interpolation at the receiving nodes.
-            // Reflections can nearly cancel there, so the launch magnitude
-            // cannot supply a relative tolerance. Keep both the echo and
-            // its next full flight when they exceed the absolute floor.
-            self.echo_tol = if model.segmented().is_some()
-                && config.adaptive
-                && matches!(
-                    config.method,
-                    crate::Method::BackwardEuler | crate::Method::TrBdf2
-                ) {
+            // Embedded stages check interpolation at the receiver. Trap
+            // and Gear also check waves launched into ideal lines and
+            // delay taps. After cancellation there a jump small relative
+            // to this launch can still need an exact landing.
+            let check_receiver = match config.method {
+                crate::Method::BackwardEuler | crate::Method::TrBdf2 => true,
+                crate::Method::SpiceTrap | crate::Method::Gear2 => delayed_lines,
+                crate::Method::Trapezoidal => false,
+            };
+            self.echo_tol = if model.segmented().is_some() && config.adaptive && check_receiver {
                 [0., volt.min(config.atol.max(1e-12)) * scale]
             } else {
                 [rel, volt * scale]

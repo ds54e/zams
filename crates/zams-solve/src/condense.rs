@@ -2566,7 +2566,7 @@ impl State {
         let lost_coupling = AtomicBool::new(false);
         let lanes = workers_for(lanes, plan.kept.len(), PAR_MIN_ROWS);
         let warning = !all_rows(plan.kept.len(), lanes, |i| {
-            let limit = if policy == RankPolicy::Strict || plan.matrix.row(i).len() == 1 {
+            let limit = if policy.is_strict() || plan.matrix.row(i).len() == 1 {
                 conservative
             } else {
                 threshold
@@ -2681,13 +2681,13 @@ impl State {
             for &(row, source) in &scatter.split {
                 part[row] = split[source];
             }
-            if policy != RankPolicy::Strict {
+            if !policy.is_strict() {
                 finite_solution(part)?;
             }
             Ok(())
         })?;
         // Newton checks the full nonlinear KCL on the updated iterate.
-        if policy != RankPolicy::Strict {
+        if !policy.is_strict() {
             return Ok(());
         }
         let (pattern, slots) = self.plan.full.slots();
@@ -2781,7 +2781,7 @@ impl State {
             // before retaining the reduction. True cancellation, including
             // a lost matching, still requires the full pivoted solve.
             if !self.rank_warning
-                || policy != RankPolicy::Strict
+                || !policy.is_strict()
                 || self.cancellation_warning(rhs.len(), workers, RankPolicy::NonlinearNewton)?
             {
                 return Err(err);
@@ -3214,7 +3214,7 @@ impl State {
         // Only nonlinear transient corrections have an independent unlimited
         // KCL check. Stage entry (also rollback), a forced pivot search and
         // recovery after a failed reduction all need checked factors first.
-        let policy = if policy != RankPolicy::Strict
+        let policy = if !policy.is_strict()
             && stamp.k.is_finite()
             && stamp.k > 0.
             && stamp.iter != 0

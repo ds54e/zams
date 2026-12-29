@@ -1008,11 +1008,20 @@ pub(crate) fn schur_warning_threshold(n: usize) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RankPolicy {
     Strict,
+    // Verify uniqueness before the adjoint RHS is known. Each solution
+    // is checked separately against the original Jacobian.
+    Adjoint,
     // The nonlinear solver independently checks KCL at the accepted state.
     NonlinearNewton,
     // Same rank rules, but allow a finite CSC correction to go straight
     // to the nonlinear loop after the matrix-dependent checks.
     InteriorNewton,
+}
+
+impl RankPolicy {
+    pub(crate) fn is_strict(self) -> bool {
+        matches!(self, Self::Strict | Self::Adjoint)
+    }
 }
 
 /// Tests applied to an interior correction before it is used unrefined.
@@ -1549,9 +1558,13 @@ fn check_csc_rank(a: &Matrix, slots: &[usize], values: &[f64]) -> Result<()> {
 }
 
 pub(crate) fn check_live_rank(live: &Matrix) -> Result<()> {
+    check_live_rank_with_policy(live, RankPolicy::Strict)
+}
+
+pub(crate) fn check_live_rank_with_policy(live: &Matrix, policy: RankPolicy) -> Result<()> {
     let zero = vec![0.; live.dim()];
     let refs = restore_reference(live, &zero, &mut vec![0.; live.dim()]);
-    crate::sparse_lu::verify_blocks(live, &zero, &zero, &zero, &refs, true, RankPolicy::Strict)
+    crate::sparse_lu::verify_blocks(live, &zero, &zero, &zero, &refs, true, policy)
 }
 
 // A large global condition estimate is only a warning. Verify the actual

@@ -9401,6 +9401,106 @@ fn sensitivity_row(csv: &str, name: &str) -> Vec<f64> {
 }
 
 #[test]
+fn issue_2128_ac_sens_with_weakly_clamped_pad_and_series_wire() {
+    let pad = "AC-coupled pad with a segmented wire and two clamp diodes
+Vdd vdd 0 1.8
+Vin a 0 DC 0 AC 1
+C1 a w 1p
+R1 w w1 0.1
+R2 w1 w2 0.1
+R3 w2 out 0.1
+D1 0 out dx
+D2 out vdd dx
+C2 out 0 1p
+.model dx d(is=1e-15 cjo=0.2p)
+.end";
+    let args = ["sens", "test.sp", "--probe", "v(out)", "--start", "10meg"];
+    let unequal = pad
+        .replace("R1 w w1 0.1", "R1 w w1 0.05")
+        .replace("R2 w1 w2 0.1", "R2 w1 w2 0.3");
+    let contacts = pad
+        .replace(
+            "R1 w w1 0.1\nR2 w1 w2 0.1\nR3 w2 out 0.1",
+            "R1 w w1 1\nR2 w1 out 1",
+        )
+        .replace("cjo=0.2p", "cjo=0.2p rs=0.5");
+    // With capacitance on only the lower diode, Vdd affects the AC
+    // divider through the pad's DC bias. Identical capacitances would
+    // cancel the two contributions from motion of the pad.
+    let biased = unequal.replace(
+        "D2 out vdd dx",
+        "D2 out vdd upper\n.model upper d(is=1e-15)",
+    );
+    for src in [pad, &unequal, &contacts, &biased] {
+        let deck = Deck::new(src);
+        let result = String::from_utf8(super::deterministic_cli(&deck.0, &args, 0)).unwrap();
+        let slope = sensitivity_row(&result, "c1")[1];
+        // Re-solve DC and AC at +/- 0.1% of each parameter.
+        let ac = |from: &str, to: &str| {
+            deck.write("test.sp", &src.replace(from, to));
+            let csv = output(deck.run("ac", &args[2..]));
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let fd = (ac("C1 a w 1p", "C1 a w 1.001p") - ac("C1 a w 1p", "C1 a w 0.999p")) / 2e-15;
+        close(slope / fd, 1., 1e-6);
+        if src == biased {
+            let bias_fd =
+                (ac("vdd 0 1.8", "vdd 0 1.8018") - ac("vdd 0 1.8", "vdd 0 1.7982")) / 0.0036;
+            close(sensitivity_row(&result, "vdd.dc")[1] / bias_fd, 1., 0.005);
+        } else {
+            close(slope / 2.45986e11, 1., 1e-5);
+        }
+    }
+}
+
+#[test]
+fn issue_2128_ac_sens_rejects_a_weak_wire_behind_a_resistive_supply() {
+    // The supply's 1 S shunt shares a block with the wire, but only
+    // the two 1 pS clamps hold the wire's bias against assembly error.
+    let deck = Deck::new(
+        "AC-coupled pad with a weak tie to a resistive supply
+Vdd supply 0 1.8
+Rsupply supply vdd 1
+Vin a 0 DC 0 AC 1
+C1 a w 1p
+Rcontact w3 out 1
+R3 w2 w3 1m
+R2 w1 w2 3m
+R1 w w1 0.5m
+D1 0 out dx
+D2 out vdd upper
+C2 out 0 1p
+.model dx d(is=1e-15 cjo=0.2p)
+.model upper d(is=1e-15)
+.end",
+    );
+    for threads in ["1", "4"] {
+        let args = [
+            "--probe",
+            "v(out)",
+            "--start",
+            "10meg",
+            "--threads",
+            threads,
+        ];
+        // Establish that the forward bias and AC solve succeed. A DC
+        // portfolio failure can also mention a singular matrix block.
+        output(deck.run("ac", &args));
+        let out = deck.run("sens", &args);
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.starts_with("zams: singular matrix block"), "{error}");
+    }
+}
+
+#[test]
 fn issue_1337_spectre_relay_sens_uses_the_cubic_contact_law() {
     use zams_solve::Complex64 as Z;
     let source = include_str!("../../../../tests/fixtures/issues/1337/relay.scs");
@@ -12137,6 +12237,133 @@ Csense out 0 1p
             1e-15,
         );
         close(fields[4].parse().unwrap(), -1e-13, 1e-16);
+    }
+}
+
+fn trap_wave(deck: &Deck, probe: &str, threads: &str) -> (String, Vec<u8>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&deck.0)
+        .env("RAYON_NUM_THREADS", threads)
+        .args([
+            "sim",
+            "test.sp",
+            "--probe",
+            probe,
+            "--threads",
+            threads,
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "run.zwf",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stderr).unwrap();
+    (log, fs::read(deck.0.join("run.zwf")).unwrap())
+}
+
+#[test]
+fn issue_2105_trap_resolves_abrupt_ideal_supply_currents() {
+    let gated = "1 mS load, on while v(clk) > 0.5
+Vdd vdd 0 1.8
+Vclk clk 0 PULSE(0 1 1n 1n 1n 4n 10n)
+B1 vdd 0 I=v(clk)>0.5 ? 1m*v(vdd) : 0
+.tran 0.1n 20n
+.meas tran q integ i(Vdd) from=0 to=20n
+.end";
+    let inverters = "two MOS1 inverters without capacitance
+.model n nmos level=1 vto=0.5 kp=100u
+.model p pmos level=1 vto=-0.5 kp=50u
+Vdd vdd 0 3.3
+V1 a 0 PULSE(0 3.3 1u 1n 1n 1u 3u)
+MN1 b a 0 0 n w=1u l=1u
+MP1 b a vdd vdd p w=2u l=1u
+MN2 c b 0 0 n w=1u l=1u
+MP2 c b vdd vdd p w=2u l=1u
+.tran 10n 3u
+.meas tran m find v(c) at=1.5u
+.end";
+    let ramp = "diode load on a supply ramp, and an unrelated NMOS stage
+Vdd vdd 0 pwl(0 0 1n 3.3)
+D1 vdd x dd
+Rx x 0 10k
+M1 d vdd 0 0 nm w=2u l=1u
+Rd vdd d 10k
+Cd d 0 1p
+.model dd d(is=1e-14)
+.model nm nmos(level=1 vto=0.6 kp=100u tox=10n)
+.tran 1n 200n uic
+.meas tran vx find v(x) at=150n
+.end";
+    // Two 5 ns pulses at -1.8 mA. The inverter settles at Vdd and the
+    // ramp leaves the diode supplying a 10 kOhm load at its DC bias.
+    for (src, probe, name, expected, tol) in [
+        (gated, "i(vdd)", "q", -1.8e-11, 1e-17),
+        (inverters, "v(c),i(vdd)", "m", 3.3, 1e-6),
+        (ramp, "v(x),i(vdd)", "vx", 2.67895, 1e-5),
+    ] {
+        let deck = Deck::new(src);
+        let run = |threads: &str| {
+            let (log, wave) = trap_wave(&deck, probe, threads);
+            let value = log
+                .lines()
+                .find_map(|s| s.strip_prefix(&format!("{name} = ")))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            (value.to_bits(), wave)
+        };
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        close(f64::from_bits(serial.0), expected, tol);
+    }
+}
+
+#[test]
+fn issue_2105_trap_isolates_both_edges_of_an_unloaded_comparator_inverter() {
+    for scale in [1, 1000, 10_000_000] {
+        let deck = Deck::new(&format!(
+            "Comparator driving a capacitance-free MOS1 inverter
+.model n nmos level=1 vto=0.5 kp=100u
+.model p pmos level=1 vto=-0.5 kp=50u
+Vdd vdd 0 3.3
+Vin a 0 PULSE(0 3.3 1u 1n 1n 1u 3u)
+B1 b 0 V=v(a)>1.65 ? 3.3 : 0
+MN c b 0 0 n w={scale}u l=1u
+MP c b vdd vdd p w={}u l=1u
+.tran 10n 3u
+.end",
+            2 * scale
+        ));
+        let run = |threads| trap_wave(&deck, "v(c),i(vdd)", threads).1;
+        let serial = run("1");
+        assert!(serial == run("4"));
+        let mut wave = zams_cli::xwf2::Reader::open(std::io::Cursor::new(serial)).unwrap();
+        let rows = wave.run_rows(0).unwrap();
+        let times = wave.samples(0, rows.clone()).unwrap();
+        let volts = wave.samples(1, rows).unwrap();
+        let mut edges = 0;
+        for (t, v) in times.windows(2).zip(volts.windows(2)) {
+            if (v[1] - v[0]).abs() > 3. {
+                let h = t[1] - t[0];
+                if scale == 10_000_000 {
+                    // The charge budget requires less than one ulp here.
+                    // The 1e-21 s minimum step rounds to five at the first edge.
+                    assert!(h <= 5. * (t[1] - t[1].next_down()), "{scale} {h}");
+                } else {
+                    // Both rail currents are near zero, but the chord draws
+                    // 66 uA per unit width. Bound its area over a 10 ns step,
+                    // including the Trap controller's acceptance margin.
+                    assert!(
+                        h * 66e-6 * f64::from(scale) <= 1.25 * 1e-12 * 10e-9,
+                        "{scale} {h}"
+                    );
+                }
+                edges += 1;
+            }
+        }
+        assert_eq!(edges, 2);
     }
 }
 

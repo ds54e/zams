@@ -833,7 +833,7 @@ fn check_blocks(
         // even at numerical rank loss. A sensitivity also requires uniqueness,
         // including on blocks where the selector is identically zero.
         // Newton must rule out a zero rcond even for an exact correction.
-        if policy == RankPolicy::Strict
+        if policy.is_strict()
             && !require_rank
             && !weak_tie
             && rmax == 0.
@@ -937,14 +937,22 @@ fn check_blocks(
         // the rank threshold if the block is nonsingular and accurate.
         let rank_loss = !grounded && rcond <= crate::linear::rank_threshold(n);
         let reject_rank = match policy {
-            RankPolicy::Strict => rank_loss,
+            RankPolicy::Strict | RankPolicy::Adjoint => rank_loss,
             RankPolicy::NonlinearNewton | RankPolicy::InteriorNewton => {
                 let accurate = !weak_tie && relative <= crate::linear::RELATIVE_LIMIT;
                 !rcond.is_finite() || rcond <= 0. || (rank_loss && !accurate)
             }
         };
-        if unresolved_cut
-            || reject_rank
+        // A weak tie to a clamped supply prevents restoring the common
+        // voltage on the full stamp. For adjoint setup we only need to
+        // prove uniqueness of the homogeneous system, block by block.
+        let suspect = unresolved_cut || reject_rank;
+        let shunted = suspect
+            && policy == RankPolicy::Adjoint
+            && rcond.is_finite()
+            && rcond > 0.
+            && shunted_conductance_block(a, pairs, pattern, &certificate.original);
+        if (suspect && !shunted)
             || (rcond <= f64::EPSILON.sqrt() && relative > crate::linear::RELATIVE_LIMIT)
         {
             return Err(error(format!("singular matrix block (size={n}, MC64 rcond={rcond:e}, relative residual={relative:e})")));
@@ -954,6 +962,57 @@ fn check_blocks(
         certificate.valid = lu.valid && rcond.is_finite() && rcond > 0.;
     }
     Ok(())
+}
+
+// In a principal, irreducible conductance block the internal branches
+// cancel in the column sums. Off-block ties to prescribed voltages
+// contribute only to the diagonal. Require local dominance to assembly
+// precision and a shunt resolved against the error of the entire block.
+fn shunted_conductance_block(
+    a: &Matrix,
+    pairs: &[(usize, usize)],
+    pattern: &CscPattern,
+    original: &[f64],
+) -> bool {
+    let mut shunt = 0.;
+    let mut weakest = f64::INFINITY;
+    let mut uncertainty = 0.;
+    for (k, &(i, j)) in pairs.iter().enumerate() {
+        let d = a.get(j, j);
+        if i != j || d <= 0. {
+            return false;
+        }
+        let margin = crate::linear::rank_threshold(1) * d;
+        // Allow half an ulp of the final diagonal per contribution.
+        // Compensate the subtraction so reordering the branches does
+        // not itself create a shunt or consume the assembly allowance.
+        let bound = 0.5 * pattern.column(k).len() as f64 * (d.next_up() - d);
+        let mut excess = d;
+        let mut tail = 0.;
+        for s in pattern.column(k) {
+            let row = pairs[pattern.row_idx[s]].0;
+            if row == j {
+                continue;
+            }
+            let v = original[s];
+            if -v <= margin || v != a.get(j, row) {
+                return false;
+            }
+            weakest = weakest.min(-v);
+            let (sum, low) = crate::linear::two_sum(excess, v);
+            excess = sum;
+            tail += low;
+        }
+        excess += tail;
+        if !excess.is_finite() || excess < -bound {
+            return false;
+        }
+        shunt += excess.max(0.);
+        uncertainty += bound;
+    }
+    // Every proper subset has a branch leaving it. Resolve even the
+    // weakest branch so a strong shunt cannot mask a weakly tied wire.
+    shunt.is_finite() && shunt.min(weakest) > 64. * uncertainty
 }
 
 fn inverse(order: &[usize]) -> Vec<usize> {

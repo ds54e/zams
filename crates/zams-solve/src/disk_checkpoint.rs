@@ -116,7 +116,7 @@ impl PortableCheckpoint {
             let tolerances = circuit.newton_tolerances();
             for channel in Arc::make_mut(&mut channels) {
                 channel.decode(r, self.time, launch_events)?;
-                channel.set_echo_tolerance(tolerances, config);
+                channel.set_echo_tolerance(tolerances, config, !circuit.line_history.is_empty());
             }
         }
         Ok(channels)

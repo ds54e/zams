@@ -291,6 +291,7 @@ mod tests {
                     atol: 0.,
                     ..config.clone()
                 },
+                false,
             );
             assert!(channel.echo_tol[1] > 0.);
             channel.echo_gain = 0.;

@@ -1,6 +1,8 @@
 //! Real stage factors shared by forward tangents and reverse adjoints.
 use super::{matrix_csc, same_pattern, template, StageCsc, Templates};
-use crate::linear::{all_finite, check_live_rank, rank_threshold, two_sum, Matrix};
+use crate::linear::{
+    all_finite, check_live_rank_with_policy, rank_threshold, two_sum, Matrix, RankPolicy,
+};
 use crate::sparse_lu::{same_stamp, CscPattern, HelixLu, Symbolic};
 use crate::{error, Circuit, Node, Result};
 use std::sync::Arc;
@@ -179,7 +181,7 @@ impl AdjointLu {
                     live.add(p.row_idx[s], j, values[s]);
                 }
             }
-            check_live_rank(&live)?;
+            check_live_rank_with_policy(&live, RankPolicy::Adjoint)?;
             self.verify = true;
         }
         Ok(())
@@ -275,6 +277,54 @@ impl AdjointLu {
         }
         Err(error("adjoint solve failed residual check"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adjoint_pad_requires_resolved_reciprocal_conductances() -> Result<()> {
+    // #2128. Two 1 pS shunts, one to ground and one to an ideal supply.
+    let wire = |resistances: [f64; 3]| {
+        let mut pad = Matrix::new(6);
+        pad.add(0, 1, 1.);
+        pad.add(1, 0, 1.);
+        for (i, r) in (2..5).zip(resistances) {
+            let g = r.recip();
+            pad.add(i, i, g);
+            pad.add(i + 1, i + 1, g);
+            pad.add(i, i + 1, -g);
+            pad.add(i + 1, i, -g);
+        }
+        pad.add(0, 0, 1e-12);
+        pad.add(0, 5, -1e-12);
+        pad.add(5, 0, -1e-12);
+        pad
+    };
+    for resistances in [[0.1; 3], [0.05, 0.3, 0.1]] {
+        let mut pad = wire(resistances);
+        // The middle diagonals can round in either direction. They
+        // cannot ground the wire without a resolved shunt.
+        assert!(AdjointLu::factor(&pad).is_err());
+        pad.add(5, 5, 2e-12);
+        let lu = AdjointLu::factor(&pad)?;
+        assert!(lu.verify);
+        let mut rhs = [0., 1., 0., 0., 0., 0.];
+        lu.solve(&mut rhs, &mut Vec::new())?;
+        assert!((rhs[5] / 0.5 - 1.).abs() < 0.005, "{rhs:?}");
+        // Reject a real deficit even if the total shunt is positive.
+        pad.add(3, 3, -1e-13);
+        assert!(AdjointLu::factor(&pad).is_err());
+        pad.add(3, 3, 1e-13);
+        pad.add(3, 2, 1e-14);
+        assert!(AdjointLu::factor(&pad).is_err());
+    }
+    // The local shunt survives at 10 mOhm, but its precision on the
+    // scale of the whole wire is insufficient.
+    for r in [0.01, 0.001] {
+        let mut pad = wire([r; 3]);
+        pad.add(5, 5, 2e-12);
+        assert!(AdjointLu::factor(&pad).is_err());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

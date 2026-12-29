@@ -2776,7 +2776,7 @@ impl Simulator {
         if !circuit.channels.is_empty() {
             let tolerances = circuit.newton_tolerances();
             for channel in Arc::make_mut(&mut circuit.channels) {
-                channel.set_echo_tolerance(tolerances, &config);
+                channel.set_echo_tolerance(tolerances, &config, !circuit.line_history.is_empty());
                 channel.initialize(dc, &x);
             }
         }
@@ -4121,19 +4121,24 @@ impl Simulator {
         let c = &self.circuit;
         let rows = self.supply_rows(cache);
         let t = self.time;
+        // Stop refining the current chord at the minimum step or within
+        // four ulps of the endpoint. Other LTE checks still apply.
+        if rows.is_empty() || end <= t + self.step_floor().max(4. * (end - end.next_down())) {
+            return Ok(None);
+        }
         let tm = t.midpoint(end);
-        if rows.is_empty() || !(t < tm && tm < end) {
-            return Ok(None);
-        }
         let chord = refill(bias, first.iter().zip(last).map(|(a, b)| a.midpoint(*b)));
-        // A comparator step has a finite jump at arbitrarily small h.
-        // Keep the existing edge resolution and independent charge checks.
-        if c.has_behavioral_sources()
-            && end - t <= self.behavioral_step_resolution()
-            && c.behavioral_jump([(t, first), (tm, chord), (end, last)])
-        {
-            return Ok(None);
-        }
+        // A switched conductance or a high-gain algebraic stage can cross
+        // two different operating regions however short the chord. Once
+        // the edge is isolated, bound its contribution to the integrated
+        // supply current over a max step. Keep the pointwise test on the
+        // rest of the trajectory and the independent storage LTE throughout.
+        let h = end - t;
+        let weight = if h <= self.behavioral_step_resolution() {
+            h / self.reference_max_step()
+        } else {
+            1.
+        };
         if c.traits().osdi {
             // The endpoint residuals include native currents. Sample the
             // same built-in laws at all three points, even on a shared rail.
@@ -4161,7 +4166,7 @@ impl Simulator {
                 let bend = bend.abs();
                 let scale = first[j].abs().max(last[j].abs());
                 let tol = c.current_tolerance() + self.config.rtol * scale;
-                (LteKind::Algebraic, j, bend / tol)
+                (LteKind::Algebraic, j, weight * bend / tol)
             })
             .max_by(|a, b| a.2.total_cmp(&b.2)))
     }
@@ -6031,6 +6036,13 @@ impl Simulator {
             endpoint.bound_step = bound?;
             endpoint.native = None;
         } else {
+            // The UIC solve averaged the initial and final Meyer partitions.
+            // Its cached flow is not the outgoing flow of the ordinary law
+            // used for the next step's chord and history.
+            let mut report = report;
+            if startup.is_some() {
+                report.discard_balance();
+            }
             c.sample_endpoint_into(end, &last, report, charge_control, endpoint)?;
         }
         if let (Some(book), Some(k)) = (ledger, final_k) {

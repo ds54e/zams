@@ -1926,9 +1926,18 @@ fn line_measurements<const N: usize>(
     method: &str,
     names: [&str; N],
 ) -> ([f64; N], String, usize) {
+    line_measurements_with_restart(deck, method, names, None)
+}
+
+fn line_measurements_with_restart<const N: usize>(
+    deck: &str,
+    method: &str,
+    names: [&str; N],
+    save_at: Option<&str>,
+) -> ([f64; N], String, usize) {
     let bench = Bench::new();
     fs::write(bench.0.join("line.sp"), deck).unwrap();
-    let run = |threads| {
+    let run = |threads, flags: &[&str]| {
         let mut args = vec!["--profile", "--threads", threads, "--probe", "v(b)"];
         if method != "trap" {
             args.extend(["--method", method]);
@@ -1938,6 +1947,7 @@ fn line_measurements<const N: usize>(
             .env("RAYON_NUM_THREADS", threads)
             .args(["sim", "line.sp"])
             .args(args)
+            .args(flags)
             .output()
             .unwrap();
         let log = String::from_utf8(out.stderr).unwrap();
@@ -1960,16 +1970,26 @@ fn line_measurements<const N: usize>(
         });
         ((hash, values, steps), out.stdout)
     };
-    let (serial, wave) = run("1");
-    let (parallel, trace) = run("4");
+    let (serial, wave) = match save_at {
+        Some(t) => run("1", &["--save-state", "state", "--save-at", t]),
+        None => run("1", &[]),
+    };
+    let (parallel, trace) = run("4", &[]);
     assert_eq!(serial, parallel, "{method} {deck}");
     assert!(wave == trace, "{method} {deck}");
-    let (_, values, steps) = serial;
-    (
-        values.map(f64::from_bits),
-        String::from_utf8(wave).unwrap(),
-        steps,
-    )
+    let wave = String::from_utf8(wave).unwrap();
+    let (hash, values, steps) = serial;
+    if save_at.is_some() {
+        let ((resumed, measures, _), trace) = run("4", &["--restart", "state"]);
+        assert_eq!((hash, values), (resumed, measures), "{method} {deck}");
+        let trace = String::from_utf8(trace).unwrap();
+        let suffix = trace.split_once('\n').unwrap().1;
+        assert!(
+            !suffix.is_empty() && wave.ends_with(suffix),
+            "{method} {deck}"
+        );
+    }
+    (values.map(f64::from_bits), wave, steps)
 }
 
 #[test]
@@ -1998,6 +2018,40 @@ Vc c 0 PULSE(0 1 5n 1n 1n 9n 40n)
             .zip([1.086273875, 1.101054506, 1.083946876])
         {
             assert!((v - expected).abs() < 1e-6, "{method} {values:?}");
+        }
+    }
+}
+
+#[test]
+fn tline_switch_steps_cross_ideal_and_low_loss_lines_in_cascade() {
+    // #2120. Continue past switch opening and the returning echoes at
+    // 17.1 and 17.7 ns. Check v8 against LTRA at a 2 ps step and the
+    // nearly settled return against Trap and Gear with reltol=1e-5.
+    for line in [
+        "O2 b 0 q 0 lm\n.model lm ltra r=1 l=250n g=0 c=100p len=0.32",
+        "W2 b 0 q 0 rlgcmodel=lm n=1 l=0.32\n.model lm w modeltype=rlgc n=1 lo=250n co=100p ro=1 go=0",
+    ] {
+        let deck = format!("Cascaded lines
+Vs s 0 1
+S1 s a c 0 sm
+Vc c 0 PULSE(0 1 2n 0.1n 0.1n 9n 22n)
+R1 a 0 50
+T1 a 0 b 0 z0=50 td=0.6n
+{line}
+R2 q 0 10k
+.model sm sw vt=0.5 vh=0 ron=26 roff=1meg
+.tran 0.5n 22n
+.meas tran v8 find v(q) at=8n
+.meas tran v20 find v(q) at=20n
+.end");
+        for method in ["trap", "gear"] {
+            // Save before switch opening so the restored tolerance
+            // governs the returning echoes.
+            let ([v8, v20], _, steps) =
+                line_measurements_with_restart(&deck, method, ["v8", "v20"], Some("10n"));
+            assert!((v8 - 0.97425).abs() < 1e-5, "{method} {line} {v8}");
+            assert!((v20 - 4.97226e-5).abs() < 1e-6, "{method} {line} {v20}");
+            assert!(steps < 4000, "{method} {line} {steps} steps");
         }
     }
 }

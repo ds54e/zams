@@ -436,8 +436,8 @@ impl Difference {
         }
     }
 
-    fn resolved(self) -> bool {
-        self.slope == 0. || self.roundoff <= JAC_RTOL * self.slope.abs()
+    fn resolved(self, scale_floor: f64) -> bool {
+        self.slope == 0. || self.roundoff <= JAC_RTOL * self.slope.abs().max(scale_floor)
     }
 
     fn agrees(self, other: Self) -> bool {
@@ -540,12 +540,21 @@ impl Corner {
             self.failures.push(format!("non-finite {term} comparison"));
             return None;
         }
-        // Select the first two consecutive, resolved secants that agree
-        // with each other, independently of the stamp being tested.
-        let Some(&[a, b]) = estimates
-            .array_windows::<2>()
-            .find(|[a, b]| a.resolved() && b.resolved() && a.agrees(*b))
-        else {
+        let pair = |floor| {
+            estimates
+                .array_windows::<2>()
+                .find(|[a, b]| a.resolved(floor) && b.resolved(floor) && a.agrees(*b))
+        };
+        // Try every width before allowing a 1 pS resolution floor for
+        // non-gate terms. Agreement with both secants still uses their
+        // actual roundoff, independent of the stamp.
+        let Some(&[a, b]) = pair(0.).or_else(|| {
+            if GATE_TERMS.contains(&term) {
+                None
+            } else {
+                pair(JAC_ATOL)
+            }
+        }) else {
             self.failures.push(format!("{term} central FD unverified"));
             return None;
         };
@@ -849,12 +858,38 @@ mod tests {
     }
 
     #[test]
+    fn osdi_audit_prefers_resolved_secants_before_cutoff_fallback() {
+        // The narrow pair could mask a stamp error that the widest
+        // secant resolves. Select the same pair for both stamps.
+        let estimates = [
+            Difference {
+                slope: 1.002e-14,
+                roundoff: 3.2e-17,
+            },
+            Difference {
+                slope: 1e-14,
+                roundoff: 8e-18,
+            },
+            Difference {
+                slope: 1e-14,
+                roundoff: 2e-18,
+            },
+        ];
+        let mut good = Corner::default();
+        assert_eq!(good.compare("gm", 1e-14, estimates), Some(1e-14));
+        assert!(good.failures.is_empty());
+        let mut bad = Corner::default();
+        bad.compare("gm", 1.0015e-14, estimates);
+        assert!(!bad.failures.is_empty());
+    }
+
+    #[test]
     fn osdi_audit_requires_two_resolved_independent_steps() {
         let steps = fd_steps(1.2);
         // A small signal on a standing current needs the wider stencils.
         let slope = 4e-8;
         let estimates = steps.map(|h| Difference::central(0., h, 1. - h * slope, 1. + h * slope));
-        assert!(!estimates[0].resolved());
+        assert!(!estimates[0].resolved(JAC_ATOL));
         let mut good = Corner::default();
         assert_eq!(
             good.compare("gm", slope, estimates),

@@ -1159,6 +1159,61 @@ fn compile_thermal_mos(source: &str) -> Fixture {
 }
 
 #[test]
+fn osdi_audit_resolves_cold_cutoff_gm_on_top_of_drain_leakage() {
+    // #2109. Match the cold BSIM4 scales without requiring an external model.
+    let mos = MOS4.replace(
+        "double grad[N]={0};",
+        "if (i->temperature_k < 240 && over < 0) {
+            gm=1.275e-21; gds=1e-12;
+            i->op=gds*vds + gm*vgs;
+        }
+        double grad[N]={0};",
+    );
+    let dir = compile_thermal_mos(&mos);
+    dir.write(
+        "cold.sp",
+        "Cold cutoff
+pre_osdi mos.osdi
+.model bin mos4
+M1 d g 0 0 bin rd=0
+.end",
+    );
+    let run = |threads: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir.0)
+            .env("RAYON_NUM_THREADS", threads)
+            .args([
+                "check",
+                "--osdi-audit",
+                "cold.sp",
+                "--vdd",
+                "1.8",
+                "--json",
+                "--threads",
+                threads,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let report = run("1");
+    assert_eq!(
+        report,
+        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+    );
+    let doc = json::parse(&report);
+    let summary = &doc["summary"];
+    assert!(matches!(summary["bit_exact"], Json::True));
+    assert_eq!(summary["failed_corners"].number(), 0.);
+    let cold = &summary["temperatures"].array()[0];
+    assert_eq!(cold["temp_c"].number(), -40.);
+    let off = audit_corner(cold, "cutoff");
+    assert!(matches!(off["fd_verified"], Json::True));
+    assert!((off["fd_gm"].number() / 1.275e-21 - 1.).abs() < 0.02);
+}
+
+#[test]
 fn osdi_audit_certifies_tiny_gate_current_and_rejects_every_bad_stamp() {
     // The MOS channel is identical in every case. Only the gate-body branch
     // changes. Even a sign reversal is well inside a fixed 1 pS allowance.

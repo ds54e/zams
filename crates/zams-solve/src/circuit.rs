@@ -11047,6 +11047,12 @@ pub(crate) struct StageReport {
     balance: Option<VerifiedBalance>,
 }
 
+impl StageReport {
+    pub(crate) fn discard_balance(&mut self) {
+        self.balance = None;
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct EndpointSample {
     storage: crate::integrate::HistoryRing<4>,
