@@ -326,6 +326,7 @@ impl PortableCheckpoint {
         Simulator {
             event_shooting: false,
             defer_clock_projection: false,
+            sampled_clock: false,
             switch_plates: Vec::new(),
             uic_warnings: Vec::new(),
             tangent_scope: TangentScope::for_circuit(&circuit),
@@ -776,6 +777,8 @@ impl Simulator {
         next.scratch.chord = recycle(&mut old.chord);
         next.scratch.charge_defects = recycle(&mut old.charge_defects);
         next.scratch.mid_charge = recycle(&mut old.mid_charge);
+        // Sampling belongs to the enclosing replay, not the saved state.
+        next.sampled_clock = self.sampled_clock;
         next.flight_record = flight_record;
         *self = next;
     }

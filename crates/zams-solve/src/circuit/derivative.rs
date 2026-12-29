@@ -1,5 +1,7 @@
 //! Exact transient forcing for derivatives of prescribed voltages.
-use super::{Circuit, CircuitBuilder, Node, SmoothCurrent, Source, SourceLimit, GROUND};
+use super::{
+    Circuit, CircuitBuilder, DerivativeLaw, Node, SmoothCurrent, Source, SourceLimit, GROUND,
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 // The waveform data is already bound by the source table. Keep the
@@ -18,6 +20,26 @@ pub(super) enum PrescribedRate {
 }
 
 impl CircuitBuilder {
+    /// Watch discrete factors in a live derivative law. A factor can
+    /// switch at a continuous knee, so retain the complete law too.
+    pub fn derivative_guards(
+        &mut self,
+        inputs: &[Node],
+        law: DerivativeLaw,
+        levels: impl IntoIterator<Item = impl Fn(f64, &[f64]) -> f64 + Send + Sync + 'static>,
+        value: impl Fn(f64, &[f64]) -> f64 + Send + Sync + 'static,
+    ) {
+        self.derivative_guards.push(DerivativeGuard {
+            law,
+            inputs: inputs.into(),
+            levels: levels
+                .into_iter()
+                .map(|f| Box::new(f) as Box<Level>)
+                .collect(),
+            value: Arc::new(value),
+        });
+    }
+
     /// A time-only copy of a prescribed waveform has no source Jacobian.
     /// Keep the DAE equations for PAC and transient parameter adjoints, even
     /// when the nominal drive is DC and its time derivative vanishes.
@@ -230,6 +252,60 @@ impl Inputs {
     }
 }
 
+type Level = dyn Fn(f64, &[f64]) -> f64 + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct DerivativeGuard {
+    law: DerivativeLaw,
+    inputs: Arc<[Node]>,
+    levels: Arc<[Box<Level>]>,
+    value: Arc<Level>,
+}
+
+impl DerivativeGuard {
+    // Locate the change of this predicate along the trial chord. Compare
+    // the whole law immediately on either side, with all nested predicates
+    // evaluated at the same bias. The endpoint charge alone can be unchanged
+    // when a capacitance jump drives the voltage in the opposite direction.
+    fn limits(
+        &self,
+        level: &Level,
+        mut start: f64,
+        first: &[f64],
+        mut end: f64,
+        last: &[f64],
+    ) -> Option<(f64, f64)> {
+        let a = level(start, first);
+        let b = level(end, last);
+        if a == b || !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        let mut left = first.to_vec();
+        let mut right = last.to_vec();
+        let mut mid = vec![0.; first.len()];
+        for _ in 0..64 {
+            let t = start.midpoint(end);
+            for ((m, x), y) in mid.iter_mut().zip(&left).zip(&right) {
+                *m = x.midpoint(*y);
+            }
+            if level(t, &mid) == a {
+                start = t;
+                std::mem::swap(&mut left, &mut mid);
+            } else {
+                end = t;
+                std::mem::swap(&mut right, &mut mid);
+            }
+        }
+        Some(((self.value)(start, &left), (self.value)(end, &right)))
+    }
+}
+
+impl std::fmt::Debug for DerivativeGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DerivativeGuard")
+    }
+}
+
 // Expression knees can jump the rate between two waveform breakpoints.
 // Land on the first representable instant on the new side, so the same
 // left-limit and fixed-charge projection used for PWL applies there too.
@@ -343,6 +419,156 @@ impl Circuit {
         }
         rails.retain(|&(i, _)| loaded[i]);
         rails
+    }
+
+    // At a prescribed voltage jump the ordinary incoming solve sees
+    // only the old level. Test both limits of the drive against the same
+    // bias so the impulse step can transfer charge before projection.
+    pub(crate) fn derivative_drive_step(&self, incoming: &Self, t: f64, x: &[f64]) -> bool {
+        if self.core.derivative_guards.is_empty() {
+            return false;
+        }
+        use super::{circuit_components::grounded_rail, evaluate, voltage, EvalMode, LocalStamp};
+        let mut left = x.to_vec();
+        let mut right = x.to_vec();
+        let mut known = std::collections::BTreeSet::from([GROUND]);
+        for (law, i) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            if let Some((node, sign)) = grounded_rail(p, n) {
+                known.insert(node);
+                left[node.0] = sign * incoming.source_value(super::DcTerms::CLEAN, i, t, true);
+                right[node.0] = sign * self.source_value(super::DcTerms::CLEAN, i, t, true);
+            }
+        }
+        if left == right {
+            return false;
+        }
+        // Carry both limits through grounded voltage buffers and resistive
+        // feeds, including cascades in reverse netlist order.
+        let buffers: BTreeMap<_, _> = self
+            .core
+            .devices
+            .iter()
+            .filter_map(|device| {
+                let dev = &*device.0;
+                match dev.nodes() {
+                    [GROUND, row, ..]
+                        if dev.behavioral_source().is_some() && !dev.has_nonlinear_charge() =>
+                    {
+                        Some((*row, dev))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut local = Vec::new();
+        let mut stamp = LocalStamp::default();
+        loop {
+            let before = known.len();
+            for law in &self.core.kvl {
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                let Some((out, sign)) = grounded_rail(p, n) else {
+                    continue;
+                };
+                if known.contains(&out) {
+                    continue;
+                }
+                if let Some(term) = law.control_term {
+                    let (_, _, a, b, gain) = self.core.linear_branches[term];
+                    if !known.contains(&a) || !known.contains(&b) {
+                        continue;
+                    }
+                    for bias in [&mut left, &mut right] {
+                        bias[out.0] = -sign * gain * (voltage(bias, a) - voltage(bias, b));
+                    }
+                } else if let Some(&dev) = buffers.get(&law.row) {
+                    if !dev.nodes()[2..].iter().all(|n| known.contains(n)) {
+                        continue;
+                    }
+                    for bias in [&mut left, &mut right] {
+                        evaluate(dev, t, bias, EvalMode::SAMPLE, &mut local, &mut stamp);
+                        bias[out.0] = sign * stamp.f[0];
+                    }
+                } else {
+                    continue;
+                }
+                known.insert(out);
+            }
+            // A high-impedance control follows its series resistor. Use
+            // incremental KCL so dividers and a standing bias are preserved.
+            // Leave storage and rows with unsolved neighbors to the DAE.
+            for i in 0..self.physical_unknowns() {
+                if known.contains(&Node(i))
+                    || self.trap_storage(i)
+                    || self.source_branch(i)
+                    || self.core.q.derivative_outputs.contains_key(&i)
+                {
+                    continue;
+                }
+                let row = self.core.g.row(i);
+                let g = self.core.g.get(i, i);
+                if g <= 0.
+                    || row
+                        .iter()
+                        .any(|&(j, a)| j != i && a != 0. && !known.contains(&Node(j)))
+                {
+                    continue;
+                }
+                for bias in [&mut left, &mut right] {
+                    let delta = row
+                        .iter()
+                        .filter(|&&(j, _)| j != i)
+                        .map(|&(j, a)| a * (bias[j] - x[j]))
+                        .sum::<f64>();
+                    bias[i] = x[i] - delta / g;
+                }
+                known.insert(Node(i));
+            }
+            if known.len() == before {
+                break;
+            }
+        }
+        self.derivative_step(t, &left, t, &right)
+    }
+
+    pub(crate) fn derivative_step(
+        &self,
+        start: f64,
+        first: &[f64],
+        end: f64,
+        last: &[f64],
+    ) -> bool {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        self.core.derivative_guards.iter().any(|guard| {
+            left.clear();
+            right.clear();
+            for &node in guard.inputs.iter() {
+                left.push(super::voltage(first, node));
+                right.push(super::voltage(last, node));
+            }
+            guard.levels.iter().any(|level| {
+                let Some((a, b)) = guard.limits(&**level, start, &left, end, &right) else {
+                    return false;
+                };
+                // A knee can itself be at zero. Include the chord's
+                // magnitude when allowing for the last rounded midpoint.
+                let scale = a
+                    .abs()
+                    .max(b.abs())
+                    .max((guard.value)(start, &left).abs())
+                    .max((guard.value)(end, &right).abs());
+                let roundoff = 64. * f64::EPSILON * scale;
+                // Subtracting nearly equal control voltages can lose
+                // many more bits than the law itself, especially at Q=0.
+                let allowance = match guard.law {
+                    DerivativeLaw::Argument(row) => self.absolute_charge_tolerance(row.0),
+                    DerivativeLaw::Current => self.current_tolerance(),
+                    DerivativeLaw::Voltage => self.core.flux_rate_atol,
+                };
+                (a - b).abs() > roundoff.max(allowance)
+            })
+        })
     }
 
     pub(crate) fn limit_rate_crossings(&self, start: f64, mut end: f64) -> f64 {

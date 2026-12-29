@@ -74,7 +74,7 @@ pub(crate) use tline::LineHistory;
 pub use tline::{DelayTap, Tline};
 #[path = "circuit/derivative.rs"]
 mod derivative;
-use derivative::{PrescribedRate, RateGuard};
+use derivative::{DerivativeGuard, PrescribedRate, RateGuard};
 #[path = "diagnosis.rs"]
 mod diagnosis;
 use diagnosis::Kvl;
@@ -716,8 +716,30 @@ pub(crate) struct ChargeKnee {
     rising: bool,
 }
 
+/// Quantity compared across a discrete predicate in a derivative law.
+#[derive(Clone, Copy, Debug)]
+pub enum DerivativeLaw {
+    /// The private rate row owns the charge or flux allowance.
+    Argument(Node),
+    Current,
+    Voltage,
+}
+
+// A behavioral derivative has two private unknowns, z = argument and
+// y = dz/dt. Its storage is in row y, column z. The gain converts the
+// private rate to the current or voltage contributed by the source.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Derivative {
+    state: Node,
+    rate: Node,
+    pub(crate) flux: bool,
+    pub(crate) gain: f64,
+}
+
 #[derive(Clone, Debug)]
 struct ChargeModel {
+    derivatives: Vec<Derivative>,
+    derivative_outputs: BTreeMap<usize, Vec<usize>>,
     kind: Vec<StorageKind>,
     // Rows whose entire storage consists of multiple linear capacitors.
     shared_caps: Vec<bool>,
@@ -1488,6 +1510,7 @@ pub struct CircuitBuilder {
     current_jumps: Vec<f64>,
     periodic_current_jumps: std::collections::BTreeSet<usize>,
     rate_guards: Vec<RateGuard>,
+    derivative_guards: Vec<DerivativeGuard>,
     stepped_voltages: Vec<(Node, Node, Node)>,
     linearize_sources: bool,
     drivers: Vec<SsL2e>,
@@ -1497,6 +1520,8 @@ pub struct CircuitBuilder {
     voltage_terminals: Vec<Node>,
     diffusion_nodes: Vec<Node>,
     charge_atol: BTreeMap<Node, f64>,
+    derivatives: Vec<Derivative>,
+    derivative_outputs: BTreeMap<usize, Vec<usize>>,
 }
 
 // Keep the resistor prefix of the transient laws and its keys in stamp order.
@@ -1765,6 +1790,43 @@ impl CircuitBuilder {
             self.difference_inputs.insert(z, [p, n]);
         }
         z
+    }
+
+    /// Allocate the argument and rate of a behavioral derivative together.
+    /// A voltage output differentiates flux, a current output charge.
+    pub fn derivative_pair(
+        &mut self,
+        outputs: [Node; 2],
+        flux: bool,
+        gain: f64,
+        difference: Option<(Node, Node)>,
+    ) -> [Node; 2] {
+        let state = match difference {
+            Some((p, n)) => self.aux_difference(p, n),
+            None => self.aux_unknown(),
+        };
+        let rate = self.aux_unknown();
+        let gain = gain.abs();
+        let gain = if gain.is_finite() { gain } else { 1. };
+        let index = self.derivatives.len();
+        self.derivatives.push(Derivative {
+            state,
+            rate,
+            flux,
+            gain,
+        });
+        // A zero multiplier leaves the equations intact, but neither
+        // private unknown contributes to the output error.
+        if gain != 0. {
+            for output in outputs.into_iter().filter(|&node| node != GROUND) {
+                self.derivative_outputs
+                    .entry(output.0)
+                    .or_default()
+                    .push(index);
+            }
+            self.charge_atol(rate, DEVICE_CHARGE_FLOOR / gain);
+        }
+        [state, rate]
     }
 
     fn branch(&mut self) -> Node {
@@ -4133,6 +4195,8 @@ impl CircuitBuilder {
         // charge rows. Keep their offsets and entries contiguous.
         pat.freeze();
         let mut q = ChargeModel {
+            derivatives: self.derivatives,
+            derivative_outputs: self.derivative_outputs,
             sparse_linear_rows: ChargeModel::sparse_rows(&q),
             diagonal_charge: ChargeModel::diagonal(&q, &floating_plate),
             floating_plate,
@@ -4372,6 +4436,7 @@ impl CircuitBuilder {
             pwl_resets,
             periodic_current_jumps: self.periodic_current_jumps,
             rate_guards: self.rate_guards,
+            derivative_guards: self.derivative_guards,
             stepped_voltages: self.stepped_voltages,
             exp_edges,
         };
@@ -4934,6 +4999,7 @@ struct DeviceLaws {
     pwl_resets: Vec<usize>,
     periodic_current_jumps: std::collections::BTreeSet<usize>,
     rate_guards: Vec<RateGuard>,
+    derivative_guards: Vec<DerivativeGuard>,
     stepped_voltages: Vec<(Node, Node, Node)>,
     exp_edges: Vec<(f64, f64)>,
     has_periodic_source: bool,
@@ -14441,6 +14507,52 @@ impl Circuit {
             electrical
         }
     }
+
+    pub(crate) fn derivative(&self, row: usize) -> Option<&Derivative> {
+        let pairs = &self.core.q.derivatives;
+        pairs
+            .binary_search_by_key(&row, |d| d.rate.0)
+            .ok()
+            .map(|k| &pairs[k])
+    }
+
+    // A BE rate is an interval average. Bound its contribution to the
+    // KCL change, then convert that current to a terminal voltage through
+    // the linear load. Without a conductance there is no such bound.
+    pub(crate) fn derivative_voltage_change(&self, row: usize, first: &[f64], mid: &[f64]) -> f64 {
+        let q = &self.core.q;
+        let Some(indices) = q.derivative_outputs.get(&row) else {
+            return 0.;
+        };
+        let g = self.core.g.get(row, row);
+        if g <= 0. || self.source_branch(row) {
+            return 0.;
+        }
+        let current: f64 = indices
+            .iter()
+            .map(|&index| {
+                let d = q.derivatives[index];
+                let i = d.rate.0;
+                d.gain * (mid[i] - first[i]).abs()
+            })
+            .sum();
+        current / g
+    }
+
+    // Both the interpolation and storage checks see the argument in
+    // column z. Its absolute allowance belongs to the charge in row y.
+    #[inline]
+    pub(crate) fn interpolation_atol(&self, column: usize, vntol: f64) -> f64 {
+        let pairs = &self.core.q.derivatives;
+        if let Ok(k) = pairs.binary_search_by_key(&column, |d| d.state.0) {
+            if pairs[k].gain == 0. {
+                return f64::INFINITY;
+            }
+            return self.absolute_charge_tolerance(pairs[k].rate.0);
+        }
+        self.state_atol(column, vntol)
+    }
+
     // Storage Jacobian columns may differentiate flux with respect to a
     // branch current (including mutual inductance), not a node voltage.
     #[inline]
@@ -14448,7 +14560,7 @@ impl Circuit {
         if self.source_branch(column) {
             self.current_tolerance()
         } else {
-            self.state_atol(column, vntol)
+            self.interpolation_atol(column, vntol)
         }
     }
     fn residual_atol(&self, row: usize, electrical: f64) -> f64 {
@@ -14468,6 +14580,17 @@ impl Circuit {
         }
     }
     pub(crate) fn flow_atol(&self, row: usize) -> f64 {
+        if let Some(d) = self.derivative(row) {
+            if d.gain == 0. {
+                return f64::INFINITY;
+            }
+            let flow = if d.flux {
+                self.core.flux_rate_atol
+            } else {
+                self.current_tolerance()
+            };
+            return flow / d.gain;
+        }
         // Inductor branches are allocated in row order. Their flux rate
         // is a voltage, even though the state used in dQ/dx is a current.
         if self
@@ -19659,6 +19782,14 @@ impl Circuit {
             sources: (!sources.released.is_empty()).then_some(sources),
             knees: &[],
         };
+        // A live ddt divisor can be singular at the all-zero Newton
+        // guess even when its control is an ideal nonzero supply. Seed
+        // only the iterate, keeping the declared initial charge intact.
+        if !self.core.q.derivatives.is_empty() {
+            let mut bias = guess.to_vec();
+            self.seed_uic_supplies(&mut bias, &mut vec![false; guess.len()])?;
+            return self.project_jump(0., &bias, target, &[], backend);
+        }
         self.project_jump(0., guess, target, &[], backend)
     }
 

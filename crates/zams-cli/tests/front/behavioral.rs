@@ -968,6 +968,397 @@ fn issue_1159_uic_initializes_derivative_arguments() {
     close(run(&tank.replace("1n 1u", "0.1n 1u")), 1.455734455, 5e-5);
 }
 
+fn deterministic_transient(deck: &Deck, args: &[&str]) -> (String, String) {
+    let run = |threads: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .args(["sim", "test.sp", "--threads", threads])
+            .args(args)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        (output(out), log)
+    };
+    let one = run("1");
+    assert_eq!(one, run("4"));
+    one
+}
+
+#[test]
+fn issue_1445_ddt_charge_resolves_rc_startup_and_restart() {
+    let rc = "Charge a 10 pF capacitor
+Vin in 0 1
+Rz in z 1k
+B1 z 0 I={ddt(10p*v(z))}
+.tran 2u 100u uic
+.meas tran v10 find v(z) at=10n
+.meas tran t50 when v(z)=0.5 rise=1
+.end";
+    let device = Deck::new(rc);
+    let capacitor = Deck::new(&rc.replace("B1 z 0 I={ddt(10p*v(z))}", "Cz z 0 10p"));
+    // tau = 10 ns. ngspice-47 with a 10 ps maximum step gives
+    // 0.632121 V and 6.93147 ns on the physical capacitor.
+    let check = |log: &str, delay: f64| {
+        close(measurement(log, "v10"), 1. - (-1_f64).exp(), 0.003);
+        close(
+            measurement(log, "t50") - delay,
+            10e-9 * std::f64::consts::LN_2,
+            0.08e-9,
+        );
+    };
+    for method in ["trap", "gear", "trbdf2", "be"] {
+        let args = ["--method", method, "--probe", "v(z)"];
+        let (_, log) = deterministic_transient(&device, &args);
+        check(&log, 0.);
+        let reference = capacitor.run("sim", &args);
+        assert!(reference.status.success(), "{reference:?}");
+        let reference = String::from_utf8(reference.stderr).unwrap();
+        close(
+            measurement(&log, "v10"),
+            measurement(&reference, "v10"),
+            0.003,
+        );
+    }
+    let step = rc
+        .replace("Vin in 0 1", "Vin in 0 PWL(0 0 10u 0 10u 1)")
+        .replace(" uic", "")
+        .replace("at=10n", "at=10.01u");
+    check(&deterministic_transient(&Deck::new(&step), &[]).1, 10e-6);
+}
+
+fn rc_step(element: &str, method: &str, span: &str, drive: f64) -> (f64, usize) {
+    let deck = Deck::new(&format!(
+        "One RC time constant
+Vin in 0 {drive}
+Ven en 0 1
+Rz in z 1k
+{element}
+.tran {span} uic
+.meas tran v10 find v(z) at=10n
+.end"
+    ));
+    let out = deck.run("sim", &["--probe", "v(z)", "--method", method, "--profile"]);
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    output(out);
+    let steps = log
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("accepted="))
+        .unwrap_or_else(|| panic!("{log}"))
+        .parse()
+        .unwrap();
+    (measurement(&log, "v10"), steps)
+}
+
+#[test]
+fn issue_1445_live_ddt_multipliers_retain_their_constant_scales() {
+    let run = |law: &str, span, drive| rc_step(&format!("B1 z 0 I={{{law}}}"), "trap", span, drive);
+    // dQ/dV = 10 pF * (1 + 0.1 V) in either representation.
+    // At 1 V, -1.1 ln(1 - Vz) - 0.1 Vz = 1. At 10 uV the absolute
+    // charge allowance dominates and losing the 10 pF scale doubles the work.
+    for (drive, target) in [(1., 0.619160885), (10e-6, 6.3212e-6)] {
+        let (v, steps) = run("10p*(1+0.1*v(z))*ddt(v(z))", "10n 10n", drive);
+        let (reference, expected) = run("ddt(10p*(v(z)+0.05*v(z)^2))", "10n 10n", drive);
+        close(v, target, 0.003 * drive);
+        close(v, reference, 0.001 * drive);
+        assert!(
+            steps.abs_diff(expected) <= expected / 4,
+            "{steps} vs {expected}"
+        );
+    }
+    for law in [
+        "1e9*v(en)*ddt(1e-20*v(z))",
+        "v(en)/1e-9*ddt(1e-20*v(z))",
+        "ddt(1e-20*v(z))/(0.5e-9*(1+v(en)))",
+        "ddt(1e-20*v(z))/if(v(en)>0,1e-9,1)",
+        "ddt(1e-20*v(z))/pwl(v(en),0,1,1,1e-9)",
+        "ddt(1e-20*v(z))/max(v(en)-1,1e-9)",
+        "ddt(1e-20*v(z))/min(v(en),1e-9)",
+        "ddt(1e-20*v(z))/(1e-9+abs(v(en)-1))",
+        "if(v(en)>0,1e9,1)*ddt(1e-20*v(z))",
+        "pwl(v(en),0,0,1,1e9)*ddt(1e-20*v(z))",
+        "(1+1e9*v(en))*ddt(1e-20*v(z))",
+        "1e9*if(v(en)>0,ddt(1e-20*v(z)),0)",
+        "1e9*(abs(1e-12+ddt(1e-20*v(z)))-1e-12)",
+        "1e9*min(1,max(-1,ddt(1e-20*v(z))))",
+    ] {
+        // A coarse print grid must still resolve the first 10 ns.
+        close(run(law, "2u 100u", 1.).0, 1. - (-1_f64).exp(), 0.003);
+    }
+    let (_, active) = run("ddt(10p*v(z))", "10n 10n", 1.);
+    for inactive in ["ddt(v(z)^8)", "tanh(ddt(v(z)^8))", "1/(1+ddt(v(z)^8))"] {
+        let law = format!("ddt(10p*v(z))+0*({inactive})");
+        let (_, with_zero) = run(&law, "10n 10n", 1.);
+        assert_eq!(with_zero, active, "{law}");
+    }
+}
+
+#[test]
+fn issue_1445_continuous_ddt_knee_uses_ordinary_steps() {
+    let run = |arg: &str| rc_step(&format!("B1 z 0 I={{ddt({arg})}}"), "trap", "10n 10n", 1.);
+    // The same piecewise-linear charge written with positive ramps
+    // has no discrete guards. Crossing a knee should cost the same.
+    let half = "10p*v(z)+10p*uramp(v(z)-0.5)";
+    for (arg, ramps) in [
+        ("if(v(z)<0.5,10p*v(z),5p+20p*(v(z)-0.5))", half),
+        (
+            "if(v(z)<0.3,10p*v(z),3p+20p*(v(z)-0.3))",
+            "10p*v(z)+10p*uramp(v(z)-0.3)",
+        ),
+        (
+            "if(v(z)<0.2,10p*v(z),if(v(z)<0.4,2p+20p*(v(z)-0.2),6p+30p*(v(z)-0.4)))",
+            "10p*v(z)+10p*uramp(v(z)-0.2)+10p*uramp(v(z)-0.4)",
+        ),
+        ("10p*v(z)+10p*(v(z)-0.5)*u(v(z)-0.5)", half),
+        ("10p*v(z)+5p*(v(z)-0.5)*(1+sgn(v(z)-0.5))", half),
+    ] {
+        let (v, steps) = run(arg);
+        let (reference, expected) = run(ramps);
+        close(v, reference, 1e-6);
+        assert!(
+            steps.abs_diff(expected) <= 1,
+            "{arg}: {steps} vs {expected}"
+        );
+    }
+
+    // At 12 V common mode one input ULP can exceed the roundoff in
+    // a law that vanishes at the knee. Check both charge scalings
+    // and a continuous current beside the derivative.
+    for element in [
+        "Cz z 0 10p\nB1 z 0 I={ddt(10p*KNEE)}",
+        "Cz z 0 10p\nB1 z 0 I={10p*ddt(KNEE)}",
+        "B1 z 0 I={ddt(10p*v(z))+1m*KNEE}",
+    ] {
+        let shifted = |arg: &str| {
+            let law = element.replace("KNEE", arg);
+            rc_step(
+                &format!("Va a z 12\nVb b 0 12\n{law}"),
+                "trap",
+                "10n 10n",
+                1.,
+            )
+        };
+        let (v, steps) = shifted("(v(a,b)-0.5)*(v(a,b)>0.5)");
+        let (reference, expected) = shifted("uramp(v(a,b)-0.5)");
+        close(v, reference, 1e-6);
+        assert!(
+            steps.abs_diff(expected) <= 1,
+            "{element}: {steps} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn issue_1445_be_resolves_charge_without_limiting_the_voltage_slope() {
+    let (v, steps) = rc_step("B1 z 0 I={ddt(10p*v(z))}", "be", "10n 10n", 1.);
+    let (reference, expected) = rc_step("Cz z 0 10p", "be", "10n 10n", 1.);
+    close(v, reference, 0.001);
+    assert!(
+        steps.abs_diff(expected) <= expected / 4,
+        "{steps} vs {expected}"
+    );
+}
+
+#[test]
+fn issue_1445_switched_ddt_conserves_charge_across_the_comparison() {
+    let circuit = "Switch capacitance at 5 ns
+Vin in 0 1
+Ven en 0 PWL(0 0 10n 1)
+Rz in z 1k
+.tran 10n 10n uic
+";
+    // Doubling C halves the voltage, then the time constant is 20 ns.
+    let after = 0.5 * (1. - (-0.5_f64).exp());
+    let doubled = 1. - (1. - after) * (-0.25_f64).exp();
+    // Switching in Q = 10 pF * Vy instead jumps Q itself. Cz absorbs
+    // the impulse, leaving Vz = 0, then tau * Vz' + Vz = Vy.
+    let transferred = 1. - (-0.5_f64).exp() - 0.5 * (-1_f64).exp();
+    for (element, expected) in [
+        ("B1 z 0 I={ddt((10p+10p*(v(en)>0.5))*v(z))}", doubled),
+        (
+            "Ry in y 1k\nCy y 0 10p\nCz z 0 10p\nB1 z 0 I={ddt(10p*(v(en)>0.5)*v(y))}",
+            transferred,
+        ),
+    ] {
+        let ramp = format!("{circuit}{element}\n.end");
+        let step = ramp.replace("0 0 10n 1", "0 0 5n 0 5n 1");
+        let buffered = step.replace(
+            "Ven en 0",
+            "Bbuf en 0 V={2*v(buf)}\nEbuf buf 0 ctl 0 0.5\nVen ctl 0",
+        );
+        let resistive = step.replace("Ven en 0", "Ren ctl en 1k\nVen ctl 0");
+        for drive in [&ramp, &step, &buffered, &resistive] {
+            let deck = Deck::new(drive);
+            for method in ["trap", "gear", "trbdf2", "be"] {
+                let (csv, _) =
+                    deterministic_transient(&deck, &["--method", method, "--probe", "v(z)"]);
+                close(last_value(&csv, 1), expected, 0.003);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1445_stepped_ddt_doubles_capacitance_at_five_ns() {
+    // Each function switches from zero to one halfway up the ramp.
+    let after = 0.5 * (1. - (-0.5_f64).exp());
+    let expected = 1. - (1. - after) * (-0.25_f64).exp();
+    for level in [
+        "floor(v(en)+0.5)",
+        "ceil(v(en)-0.5)",
+        "int(v(en)+0.5)",
+        "nint(v(en))",
+        "round(v(en))",
+    ] {
+        let deck = Deck::new(&format!(
+            "Switched charge
+Vin in 0 1
+Ven en 0 PWL(0 0 10n 1)
+Rz in z 1k
+B1 z 0 I={{ddt((10p+10p*{level})*v(z))}}
+.tran 10n 10n uic
+.end"
+        ));
+        let (csv, _) = deterministic_transient(&deck, &["--method", "trap", "--probe", "v(z)"]);
+        close(last_value(&csv, 1), expected, 0.003);
+    }
+}
+
+#[test]
+fn issue_1445_ddt_charge_scale_survives_a_zero_crossing() {
+    let run = |law: &str| {
+        let deck = Deck::new(&format!(
+            "Clipped charge
+Vs s 0 sin(0.2 0.9 1meg)
+Rn s n 1k
+Cn n 0 200p
+B1 0 q I={{{law}}}
+Rq q 0 1k
+.tran 100n 2.5u
+.meas tran vq find v(q) at=2.5u
+.end"
+        ));
+        let out = deck.run("sim", &[]);
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        output(out);
+        measurement(&log, "vq")
+    };
+    // Vq = 1 us * tanh(Vn)^2 * dVn/dt for a 200 ns RC low-pass.
+    let outside = run("1n*ddt(v(n)-tanh(v(n)))");
+    let inside = run("ddt(1n*(v(n)-tanh(v(n))))");
+    close(outside, -0.69715538, 0.003);
+    close(outside, inside, 0.001);
+}
+
+#[test]
+fn issue_1445_be_checks_the_derivative_over_the_trial_interval() {
+    let deck = Deck::new(
+        "Current from a nonlinear charge
+Vs s 0 1
+Rn s n 1k
+Cn n 0 200p
+B1 0 q I={1n*ddt((v(n)-0.5)^2)}
+Rq q 0 1k
+.tran 10n 10n uic
+.end",
+    );
+    let csv = output(deck.run("sim", &["--method", "be", "--probe", "v(q)"]));
+    let decay = (-10_f64 / 200.).exp();
+    close(last_value(&csv, 1), 10. * (0.5 - decay) * decay, 0.01);
+}
+
+#[test]
+fn issue_1445_be_keeps_the_chord_check_for_a_stationary_rate() {
+    // At 1 uV the moving RC contributes at most 5 uV at q. Neither
+    // that rate nor a stationary one can account for the 1 V edge.
+    for source in [
+        "B1 0 q I={1n*ddt(v(n))+1m*(v(ctl)>0.5)}",
+        "B1 0 q I={1n*ddt(v(n))}\nB2 0 q I={1m*(v(ctl)>0.5)}",
+        "B1 0 q I={1n*ddt(v(n))+0.5m*(1+tanh(1e5*(v(ctl)-0.5)))}",
+    ] {
+        for drive in ["Rn n 0 1k", "Vs s 0 1u\nRn s n 1k"] {
+            let deck = Deck::new(&format!(
+                "Control edge at 5 ns
+Vctl ctl 0 PWL(0 0 10n 1)
+{drive}
+Cn n 0 200p
+{source}
+Rq q 0 1k
+.tran 10n 10n uic
+.meas tran edge when v(q)=0.5 rise=1
+.end"
+            ));
+            let (_, log) = deterministic_transient(&deck, &["--method", "be", "--probe", "v(q)"]);
+            close(measurement(&log, "edge"), 5e-9, 1e-14);
+        }
+    }
+}
+
+#[test]
+fn issue_1445_ddt_flux_resolves_rl_startup() {
+    // Voltage across a 10 nH winding fed through 1 ohm.
+    let rl = "RL step
+Vin in 0 1
+Rz in z 1
+B1 z 0 V={ddt(10n*i(B1))}
+.tran 2u 100u uic
+.meas tran v10 find v(z) at=10n
+.end";
+    let deck = Deck::new(rl);
+    let corner = Deck::new(
+        &rl.replace("Vin in 0 1", "Vin in 0 PWL(0 0 10u 0 10u 1)")
+            .replace(" uic", "")
+            .replace("at=10n", "at=10.01u"),
+    );
+    for method in ["trap", "gear", "trbdf2", "be"] {
+        for case in [&deck, &corner] {
+            let (_, log) = deterministic_transient(case, &["--method", method, "--probe", "v(z)"]);
+            close(measurement(&log, "v10"), (-1_f64).exp(), 0.003);
+        }
+    }
+}
+
+#[test]
+fn issue_1468_fixed_clock_resolves_passive_peak_detector() {
+    for step in ["40n", "20n"] {
+        let deck = Deck::new(&format!(
+            "Passive peak detector
+V1 in 0 PULSE(0 10 0 20n 20n 480n 1u)
+R1 in g 10
+C1 g 0 200p
+R2 g 0 10k
+D1 g o dm
+.model dm d(is=1e-12)
+Co o 0 10n
+Ro o 0 1meg
+.tran {step} 100u
+.end"
+        ));
+        let args = ["--probe", "v(o)", "--fixed-clock", "1u"];
+        let (csv, _) = deterministic_transient(&deck, &args);
+        let full = output(deck.run("sim", &[&args[..], &["--max-skip-cycles", "1"]].concat()));
+        let parse = |row: &str| {
+            row.split(',')
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let cycles: Vec<_> = full.lines().skip(1).map(parse).collect();
+        assert_eq!(cycles.len(), 100);
+        assert!(csv.lines().skip(1).count() < cycles.len());
+        for row in csv.lines().skip(1) {
+            let v = parse(row);
+            assert_eq!(v[1], v[0] * 1e-6);
+            assert!(v[4] >= 0. && v[5] <= 10., "{row}");
+            let reference = &cycles[v[0] as usize];
+            for i in 2..=5 {
+                close(v[i], reference[i], 0.002);
+            }
+        }
+        assert_eq!(last_value(&csv, 0), 99.);
+        // ngspice-47 at 100 us with a 1 ns maximum step.
+        close(last_value(&csv, 3), 9.55370, 0.001);
+    }
+}
+
 #[test]
 fn issue_1228_linear_flux_retains_sampled_winding_history() {
     let flux = include_str!("../../../../tests/fixtures/issues/1228/flux.sp");

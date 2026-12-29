@@ -83,12 +83,9 @@ pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
         clock.max_skip_cycles = max.get();
     }
     let mut config = periodic::forced_config(&deck, period, flags)?;
-    // At a discontinuous load threshold Newton can alternate between
-    // branches on a fixed transient step. Allow the usual cutbacks inside
-    // the cycle while keeping the strobe times and maximum step fixed.
-    config.adaptive = deck.extra.iter().any(|(device, _)| {
-        matches!(device, crate::devices::Extra::Behavior { expr, .. } if !expr.is_continuous_expr())
-    });
+    // Only the strobes are fixed. Each cycle map steps to its exact end
+    // with transient LTE control, including trials for skipped cycles.
+    config.adaptive = true;
     config.osdi_workers = workers;
     let circuit = deck.circuit()?;
     let node = deck.resolve(&probe, &circuit)?;

@@ -180,6 +180,10 @@ pub struct Table {
 }
 
 impl Table {
+    pub(super) fn ordinates(&self) -> impl Iterator<Item = f64> + '_ {
+        self.points.iter().map(|p| p.1)
+    }
+
     fn corner_radius(&self, i: usize, fraction: f64) -> f64 {
         let center = self.points[i].0;
         let left = i
@@ -410,6 +414,14 @@ mod tests {
                 assert_eq!(code(edge, 1.), code(edge.next_up(), -1.));
             }
         }
+    }
+
+    #[test]
+    fn issue_1445_ddt_table_divisor_uses_the_smallest_nonzero_magnitude() {
+        let table = Table::new(vec![(0., 0.), (1., -1e-9), (2., 2.)], false, 0.).unwrap();
+        let law = Expr::Table(table.into(), Box::new(Expr::Input(0)));
+        assert_eq!(crate::devices::constant_scale(&law, false), 2.);
+        assert_eq!(crate::devices::constant_scale(&law, true), 1e-9);
     }
 
     #[test]

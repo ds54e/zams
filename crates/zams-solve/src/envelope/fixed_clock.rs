@@ -656,9 +656,10 @@ pub(super) fn run_observed(
         return Err(EnvelopeError::UnsupportedHistory);
     }
     sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |s| {
-        // Replay piecewise-linear cycles on the ordinary transient mesh when
-        // skipping is disabled. Nonlinear clamps still need charge refinement.
-        if cfg.max_skip_cycles >= MIN_SKIP_CYCLES || c.traits().nonlinear() {
+        // Exact cycles and skip trials use the caller's transient mesh.
+        if s.config.adaptive {
+            s.prepare_sampled_clock();
+        } else if cfg.max_skip_cycles >= MIN_SKIP_CYCLES || c.traits().nonlinear() {
             s.prepare_clock_charge();
         }
         let nominal = |k: usize| (k as f64).mul_add(cfg.period, sim.time);
@@ -754,6 +755,61 @@ mod tests {
             }));
             assert_eq!(pairs, [(0., 0.), (1., 1.), (2., 1.), (3., 3.), (4., 3.)]);
         }
+    }
+
+    #[test]
+    fn adaptive_cycles_and_skip_trials_leave_the_fixed_mesh_intact() {
+        use crate::{parse_netlist, Config};
+
+        let c = parse_netlist("Vin in 0 1\nR1 in z 1k\nC1 z 0 10p").unwrap();
+        let z = c.node("z").unwrap();
+        let clock = FixedClock::new(10e-9, 64);
+        let config = Config {
+            adaptive: true,
+            uic: true,
+            initial_step: clock.period,
+            max_step: clock.period,
+            ..Config::default()
+        };
+        let sim = Simulator::new(c, config, vec![], false).unwrap();
+        let full = run_fixed_clock(
+            &sim,
+            FixedClock {
+                max_skip_cycles: 1,
+                ..clock
+            },
+        )
+        .unwrap();
+        let skipped = run_fixed_clock(&sim, clock).unwrap();
+        assert_eq!(full.strobes.len(), clock.cycles);
+        assert!(skipped.strobes.len() < clock.cycles);
+        // A fixed single TR-BDF2 step across one time constant misses this.
+        assert!((full.strobes[0].next[z.0] - (1. - (-1_f64).exp())).abs() < 1e-3);
+        for (k, strobe) in full.strobes.iter().enumerate() {
+            let actual = skipped.sample(k + 1, z).unwrap();
+            let expected = strobe.next[z.0];
+            assert!((actual - expected).abs() <= clock.scale(actual, expected).unwrap());
+        }
+        assert!(!sim.sampled_clock && sim.config.adaptive);
+        assert_eq!(sim.time, 0.);
+
+        // A trial restores the same in-memory snapshot used by follow().
+        // The replay owns the mode even when the cycle returns an error.
+        let start = sim.snapshot().unwrap();
+        let result = sim.with_isolated_replay(&start, &mut None, |trial| {
+            trial.prepare_sampled_clock();
+            let mark = trial.snapshot()?;
+            let checkpoint = trial.checkpoint(&[])?;
+            trial.advance(clock.period)?;
+            trial.restore(&mark)?;
+            assert!(trial.sampled_clock && trial.config.adaptive);
+            trial.resume(&checkpoint)?;
+            assert!(trial.sampled_clock && trial.config.adaptive);
+            Err::<(), _>(crate::error("failed trial"))
+        });
+        assert!(result.unwrap_err().to_string().contains("failed trial"));
+        assert!(!sim.sampled_clock && sim.config.adaptive);
+        assert_eq!(sim.time, 0.);
     }
 
     #[test]

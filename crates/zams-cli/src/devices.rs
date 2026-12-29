@@ -11,8 +11,8 @@ use std::sync::{
     Arc,
 };
 use zams_solve::{
-    CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Mos1, Node, Source, SpiceDeck,
-    GROUND,
+    CircuitBuilder, DerivativeLaw, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Mos1, Node,
+    Source, SpiceDeck, GROUND,
 };
 
 pub(crate) mod laplace;
@@ -1535,7 +1535,19 @@ pub fn stamp(
                     &mut nodes,
                     &mut derivatives,
                     transient && delay.is_none(),
+                    voltage,
+                    1.,
                 );
+                if transient && !derivatives.is_empty() && delay.is_none() {
+                    // A comparator contributing alongside a rate can switch
+                    // independently of the differentiated argument.
+                    let law = if voltage {
+                        DerivativeLaw::Voltage
+                    } else {
+                        DerivativeLaw::Current
+                    };
+                    derivative_guards(&expr, &nodes, b, law);
+                }
                 if transient && voltage_law && delay.is_none() && expr.is_continuous_expr() {
                     let mut guards = crate::expr::knots::SlopeGuards::new(&expr);
                     let mut ports = Vec::new();
@@ -1775,6 +1787,103 @@ fn prescribed_derivative(
     Some(Expr::Input(row))
 }
 
+// Keep the live factor in the source law: C(v) * ddt(v) must never
+// differentiate C. For a choice of scales budget for the largest gain,
+// which uses the smallest nonzero magnitude in a denominator.
+fn arm_scale(values: impl Iterator<Item = f64>, divisor: bool) -> f64 {
+    values
+        .map(f64::abs)
+        .filter(|&v| v != 0.)
+        .reduce(if divisor { f64::min } else { f64::max })
+        .unwrap_or(0.)
+}
+
+fn constant_scale(expr: &Expr, divisor: bool) -> f64 {
+    if let Ok(value) = expr.constant_value() {
+        return value.abs();
+    }
+    let scale = |x: &Expr| constant_scale(x, divisor);
+    match expr {
+        Expr::Neg(arg) => scale(arg),
+        Expr::Op(op, x, y) if op == "*" => scale(x) * scale(y),
+        Expr::Op(op, x, y) if op == "/" => scale(x) / constant_scale(y, !divisor),
+        // A positive offset is the floor of eps + abs(x), even
+        // when the live term has a much larger nominal scale.
+        Expr::Op(op, x, y) if divisor && op == "+" => [(x, y), (y, x)]
+            .into_iter()
+            .find_map(|(offset, term)| match &**term {
+                Expr::Call(name, _) if name == "abs" => {
+                    offset.constant_value().ok().filter(|&v| v > 0.)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| scale(x).max(scale(y))),
+        Expr::Op(op, x, y) if matches!(op.as_str(), "+" | "-") => scale(x).max(scale(y)),
+        Expr::Call(name, args) if name == "abs" => scale(&args[0]),
+        Expr::Call(name, args) if name == "if" => arm_scale(args[1..].iter().map(scale), divisor),
+        Expr::Call(name, args) if name == "pwl" => {
+            arm_scale(args[2..].iter().step_by(2).map(scale), divisor)
+        }
+        Expr::Pwl(points, _) => arm_scale(points.iter().map(|p| p.1), divisor),
+        Expr::Table(table, _) => arm_scale(table.ordinates(), divisor),
+        Expr::Call(name, args) if matches!(name.as_str(), "min" | "max") => {
+            // max(v, eps) bounds the denominator from below even when
+            // there is no constant scale on the live operand.
+            if divisor && name == "max" {
+                if let Some(floor) = args
+                    .iter()
+                    .filter_map(|x| x.constant_value().ok())
+                    .filter(|&v| v > 0.)
+                    .reduce(f64::max)
+                {
+                    return floor;
+                }
+            }
+            arm_scale(args.iter().map(scale), divisor)
+        }
+        _ => 1.,
+    }
+}
+
+fn derivative_guards(law: &Expr, nodes: &[Node], b: &mut CircuitBuilder, quantity: DerivativeLaw) {
+    fn collect(expr: &Expr, levels: &mut Vec<Expr>) {
+        match expr {
+            Expr::Neg(x) | Expr::Table(_, x) | Expr::Pwl(_, x) => collect(x, levels),
+            Expr::Op(op, x, y) => {
+                if crate::expr::is_comparison(op) || matches!(op.as_str(), "&&" | "||") {
+                    levels.push(expr.clone());
+                }
+                collect(x, levels);
+                collect(y, levels);
+            }
+            Expr::Call(name, args) => {
+                if zams_solve::expr::is_rounding(name)
+                    || matches!(name.as_str(), "u" | "sign" | "sgn" | "not" | "!")
+                {
+                    levels.push(expr.clone());
+                }
+                for x in args {
+                    collect(x, levels);
+                }
+            }
+            _ => (),
+        }
+    }
+    let mut levels = Vec::new();
+    collect(law, &mut levels);
+    if !levels.is_empty() {
+        let law = law.clone();
+        b.derivative_guards(
+            nodes,
+            quantity,
+            levels
+                .into_iter()
+                .map(|level| move |t, x: &[f64]| level.value(x, t)),
+            move |t, x| law.value(x, t),
+        );
+    }
+}
+
 // Give each ddt its own pair of equations, z = arg and y - dz/dt = 0.
 // The explicit z keeps the charge Jacobian constant even for time-only
 // arguments. The ordinary DAE machinery handles DC, AC and time history.
@@ -1786,14 +1895,30 @@ fn bind_derivatives(
     nodes: &mut Vec<Node>,
     derivatives: &mut Vec<(usize, Expr)>,
     transient: bool,
+    voltage: bool,
+    gain: f64,
 ) -> bool {
+    // Unsupported transformations have unknown scale, but cannot undo
+    // an enclosing zero multiplier.
+    let fallback = if gain == 0. { 0. } else { 1. };
     match expr {
-        Expr::Neg(arg) | Expr::Table(_, arg) | Expr::Pwl(_, arg) => {
-            bind_derivatives(arg, b, nodes, derivatives, transient)
+        Expr::Neg(arg) => bind_derivatives(arg, b, nodes, derivatives, transient, voltage, gain),
+        Expr::Table(_, arg) | Expr::Pwl(_, arg) => {
+            bind_derivatives(arg, b, nodes, derivatives, transient, voltage, fallback)
         }
-        Expr::Op(_, x, y) => {
-            let left = bind_derivatives(x, b, nodes, derivatives, transient);
-            let right = bind_derivatives(y, b, nodes, derivatives, transient);
+        Expr::Op(op, x, y) => {
+            let (gx, gy) = match op.as_str() {
+                "+" | "-" => (gain, gain),
+                _ if gain == 0. => (0., 0.),
+                "*" => (
+                    gain * constant_scale(y, false),
+                    gain * constant_scale(x, false),
+                ),
+                "/" => (gain / constant_scale(y, true), fallback),
+                _ => (fallback, fallback),
+            };
+            let left = bind_derivatives(x, b, nodes, derivatives, transient, voltage, gx);
+            let right = bind_derivatives(y, b, nodes, derivatives, transient, voltage, gy);
             left || right
         }
         Expr::Call(name, args) => {
@@ -1804,17 +1929,27 @@ fn bind_derivatives(
                 }
             }
             let mut found = false;
-            for arg in args.iter_mut() {
-                found |= bind_derivatives(arg, b, nodes, derivatives, transient);
+            for (i, arg) in args.iter_mut().enumerate() {
+                let scale = match name.as_str() {
+                    "abs" | "min" | "max" => gain,
+                    "if" if i != 0 => gain,
+                    _ => fallback,
+                };
+                found |= bind_derivatives(arg, b, nodes, derivatives, transient, voltage, scale);
             }
             if name == "ddt" {
                 let row = nodes.len();
                 let arg = args.pop().unwrap();
-                let z = match difference_inputs(&arg, nodes) {
-                    Some((p, n)) => b.aux_difference(p, n),
-                    None => b.aux_unknown(),
-                };
-                nodes.extend([z, b.aux_unknown()]);
+                let pair = b.derivative_pair(
+                    [nodes[0], nodes[1]],
+                    voltage,
+                    gain,
+                    difference_inputs(&arg, nodes),
+                );
+                if transient && gain != 0. && !arg.is_continuous_expr() {
+                    derivative_guards(&arg, nodes, b, DerivativeLaw::Argument(pair[1]));
+                }
+                nodes.extend(pair);
                 derivatives.push((row, arg));
                 *expr = Expr::Input(row + 1);
                 found = true;

@@ -1212,6 +1212,12 @@ impl ElectricalStencil {
 #[derive(Debug)]
 enum HistoryTolerance {
     Integrator(f64),
+    Derivative {
+        absolute: f64,
+        flow: f64,
+        gain: f64,
+        flux: bool,
+    },
     Storage {
         absolute: f64,
         flow: f64,
@@ -1245,7 +1251,20 @@ impl HistoryTolerance {
         (row >= c.physical_unknowns() || !c.source_branch(row)) && c.thermal_charge_atol(row) == 0.
     }
 
+    fn derivative(c: &Circuit, row: usize) -> Option<Self> {
+        let d = c.derivative(row)?;
+        Some(Self::Derivative {
+            absolute: c.absolute_charge_tolerance(row),
+            flow: c.flow_atol(row),
+            gain: d.gain,
+            flux: d.flux,
+        })
+    }
+
     fn new(c: &Circuit, row: usize, cap: Option<f64>, config: &Config) -> Self {
+        if let Some(tol) = Self::derivative(c, row) {
+            return tol;
+        }
         if let Some(absolute) = c.integrator_atol(row, config.atol) {
             return Self::Integrator(absolute);
         }
@@ -1287,6 +1306,19 @@ impl HistoryTolerance {
         };
         let (tol, electrical) = match *self {
             Self::Integrator(absolute) => return absolute / h + rtol * (charge / h).max(rate),
+            Self::Derivative {
+                absolute,
+                flow,
+                gain,
+                flux,
+            } => {
+                let tol = (flow + rtol * rate).max((absolute + rtol * charge) / h);
+                return if flux || gain == 0. {
+                    tol
+                } else {
+                    tol.max(floor.unwrap_or(0.) / gain)
+                };
+            }
             Self::Storage {
                 absolute,
                 flow,
@@ -1411,6 +1443,7 @@ pub struct Simulator {
     pub(crate) event_shooting: bool,
     // Forced shooting recovers algebraic clock resets after orbit closure.
     pub(crate) defer_clock_projection: bool,
+    pub(crate) sampled_clock: bool,
     // Only clocked replays may refine a fixed step for switch charge.
     // Ordinary fixed meshes also drive bit-exact replay and adjoints.
     switch_plates: Vec<usize>,
@@ -2581,6 +2614,7 @@ impl Simulator {
             config: self.config.clone(),
             event_shooting: self.event_shooting,
             defer_clock_projection: self.defer_clock_projection,
+            sampled_clock: self.sampled_clock,
             switch_plates: self.switch_plates.clone(),
             guards: s.guards.clone(),
             time: s.time,
@@ -2838,6 +2872,7 @@ impl Simulator {
             config,
             event_shooting: false,
             defer_clock_projection: false,
+            sampled_clock: false,
             switch_plates: Vec::new(),
             guards: guards.into(),
             reports: Default::default(),
@@ -3404,20 +3439,19 @@ impl Simulator {
             };
             factor * h * h
         };
-        // DD3 already divides Q''' by six. Use the full trapezoidal
-        // current defect h² Q'''/12 on these capacitors, or coarse steps
-        // can still integrate unequal charge over the two half-cycles.
-        let cap_scale = if spice && !restart && self.current_driven_bias() {
-            0.5 * h * h
-        } else {
-            scale
-        };
+        // DD3 already divides Q''' by six. Keep the full trapezoidal
+        // defect h² Q'''/12 for ddt, whose private argument can be the
+        // only storage stencil for the entire circuit. Current-driven
+        // capacitors need it to balance charge across both half-cycles.
+        let full_trap = spice && !restart;
+        let driven = full_trap && self.current_driven_bias();
         #[inline(always)]
         move |i, [last, start], tolerance: &HistoryTolerance, [d1, dd1], roundoff| {
             let d0 = inv_h(last - start);
             let dd0 = inv_h01(d0 - d1);
             let scale = match tolerance {
-                HistoryTolerance::Capacitor { .. } => cap_scale,
+                HistoryTolerance::Derivative { .. } if full_trap => 0.5 * h * h,
+                HistoryTolerance::Capacitor { .. } if driven => 0.5 * h * h,
                 _ => scale,
             };
             let defect = if restart {
@@ -4073,13 +4107,14 @@ impl Simulator {
             let d1 = (second[i] - first[i]) / (t2 - t1);
             let d2 = (last[i] - second[i]) / (end - t2);
             // The endpoint span of the third divided difference is h.
-            let defect = self.config.errpreset.trap_dd3_factor()
-                * h
-                * ((d2 - d1) / (end - t1) - (d1 - d0) / (t2 - t)).abs();
+            let factor = self.config.errpreset.trap_dd3_factor();
+            let defect = factor * h * ((d2 - d1) / (end - t1) - (d1 - d0) / (t2 - t)).abs();
             let rate = d0.abs().max(d1.abs()).max(d2.abs());
             let charge = start[i].abs().max(last[i].abs());
             let tol = if let Some(absolute) = c.integrator_atol(i, self.config.atol) {
                 self.state_rate_tolerance(absolute, h, charge, rate)
+            } else if let Some(tol) = HistoryTolerance::derivative(c, i) {
+                tol.rate(self.history_rates(h), charge, rate)
             } else {
                 (c.flow_atol(i) + self.config.rtol * rate)
                     .max(self.storage_tolerance(i, charge) / h)
@@ -5312,7 +5347,12 @@ impl Simulator {
         // Both views hold each PWL at its own incoming limit. A PWL
         // wrap alone does not force an event projection at the stop.
         let incoming = incoming.or_else(|| self.circuit.before_pwl_jump(t..end, end));
-        let c = incoming.as_ref().unwrap_or(&self.circuit);
+        let c = incoming
+            .as_ref()
+            .filter(|left| {
+                !self.adaptive_analog() || !self.circuit.derivative_drive_step(left, end, &self.x)
+            })
+            .unwrap_or(&self.circuit);
         // Average the two endpoint partitions only in the startup solve.
         // The accepted endpoint and all later steps use the ordinary law.
         let startup = (t == 0. && self.config.uic && c.has_meyer_gates())
@@ -6367,7 +6407,7 @@ impl Simulator {
                 .flatten()
                 .map(|i| {
                     let bend = (mid[i] - 0.5 * (first[i] + last[i])).abs();
-                    let tol = c.state_atol(i, self.config.atol)
+                    let tol = c.interpolation_atol(i, self.config.atol)
                         + self.config.rtol * first[i].abs().max(last[i].abs());
                     (
                         LteKind::Algebraic,
@@ -6644,6 +6684,7 @@ impl Simulator {
                             .filter(|&i| {
                                 c.has_charge_storage(i)
                                     && (check_differential
+                                        || (adaptive_trap_start && c.derivative(i).is_some())
                                         || !c.differential(i)
                                         || (startup_trap && !continuous_winding(i))
                                         || (switched && qdot[i].abs() > fe[i].abs()))
@@ -6657,6 +6698,10 @@ impl Simulator {
                                     c.integrator_atol(i, self.config.atol)
                                 {
                                     self.state_rate_tolerance(absolute, h, charge, rate)
+                                } else if let Some(tol) = HistoryTolerance::derivative(c, i) {
+                                    // The private storage column is already charge or flux.
+                                    // Use the same budget on Euler restarts as on a full stencil.
+                                    tol.rate(self.history_rates(h), charge, rate)
                                 } else {
                                     let current_tol = c.flow_atol(i) + self.config.rtol * rate;
                                     let stored_tol = self.storage_tolerance(i, charge);
@@ -6812,6 +6857,10 @@ impl Simulator {
                         // floor or change the linear row's voltage stencil.
                         let scale = if c.integrator_storage(i) {
                             self.storage_tolerance(i, q[i].abs().max(qe[i].abs()))
+                        } else if let Some(tol) = HistoryTolerance::derivative(c, i) {
+                            let charge = q[i].abs().max(qe[i].abs());
+                            let rate = qdot[i].abs().max(fe[i].abs());
+                            h * tol.rate(self.history_rates(h), charge, rate)
                         } else if let Some(cap) =
                             capacitance.as_ref().filter(|_| c.device_storage(i))
                         {
@@ -6847,11 +6896,14 @@ impl Simulator {
                         };
                         if scale > 0. {
                             Some((LteKind::Charge, i, charge_defect(i) / scale))
-                        } else if isolated && c.traits().osdi && c.drives_differentiated_charge(i) {
-                            // At an isolated slope discontinuity the current
-                            // supplying a capacitor can jump even though its
-                            // voltage is continuous. Control the plate charge
-                            // above, as for a built-in voltage source.
+                        } else if isolated
+                            && ((c.traits().osdi && c.drives_differentiated_charge(i))
+                                || (self.sampled_clock && !c.trap_storage(i)))
+                        {
+                            // At an isolated edge a capacitor supply current can
+                            // jump at fixed charge, and a storage-free switch node
+                            // can jump between stages. Clock extrema use solved
+                            // samples. Keep the plate charge check above.
                             None
                         } else if !c.source_branch(i)
                             || !(c.traits().osdi || c.drives_differentiated_charge(i))
@@ -6860,7 +6912,7 @@ impl Simulator {
                             // terminal charge above. Interpolating the discretized
                             // source current can amplify roundoff as h falls.
                             let interpolated = first[i] + m * (last[i] - first[i]);
-                            let scale = c.state_atol(i, self.config.atol)
+                            let scale = c.interpolation_atol(i, self.config.atol)
                                 + self.config.rtol * first[i].abs().max(last[i].abs());
                             let scale = if c.source_branch(i) {
                                 scale.max(pulse_charge(i, first[i].abs().max(last[i].abs())) / h)
@@ -6868,6 +6920,14 @@ impl Simulator {
                                 scale.max(c.winding_voltage_atol(i, h.recip()))
                             };
                             let mut defect = (mid[i] - interpolated).abs();
+                            if method == Method::BackwardEuler && !c.trap_storage(i) {
+                                // Keep the chord error that a changing interval
+                                // average cannot explain, including independent
+                                // edges on this terminal.
+                                let relief = c.derivative_voltage_change(i, &first, mid);
+                                let interval = (mid[i] - last[i]).abs();
+                                defect = defect.min(interval.max(defect - relief));
+                            }
                             if jump || native_pins.get(i) == Some(&true) {
                                 let plateau =
                                     (mid[i] - first[i]).abs().min((mid[i] - last[i]).abs());
@@ -6972,6 +7032,11 @@ impl Simulator {
         self.config.initial_step = h;
         // A replay inherits the snapshot's proposal, even on a fixed mesh.
         self.controller.next_h = h;
+    }
+
+    pub(crate) fn prepare_sampled_clock(&mut self) {
+        self.sampled_clock = true;
+        self.switch_plates.clear();
     }
 
     pub(crate) fn prepare_clock_charge(&mut self) {
@@ -7930,9 +7995,9 @@ impl Simulator {
                     start.largest = start.largest.max(h);
                 }
             }
-            // Bracket a discrete voltage transition before transferring the
-            // load charge in one implicit Euler interval. A smooth LTE estimate
-            // across this impulse is independent of the interval width.
+            // Bracket a discrete voltage or ddt argument transition before
+            // transferring charge in one implicit Euler interval. A smooth
+            // LTE estimate across an impulse is independent of its width.
             let voltage_step = self.adaptive_analog()
                 && self.circuit.voltage_steps(&first, &last).next().is_some()
                 && self.circuit.has_storage();
@@ -7955,7 +8020,9 @@ impl Simulator {
                     c.native_restore(&endpoint.native)?;
                     before != after
                 };
-            let impulse = voltage_step || integral_reset;
+            let impulse = voltage_step
+                || integral_reset
+                || (self.adaptive_analog() && c.derivative_step(self.time, &first, end, &last));
             if impulse {
                 let resolution = self.behavioral_step_resolution();
                 if h > resolution || !euler {
@@ -8444,7 +8511,7 @@ impl Simulator {
                 .any(|r| r.end == end && r.start < end);
             // A TABLE corner changes the current of an ideal voltage
             // constraint at fixed charge. Retain all coincident knees.
-            let slope_change = voltage_step
+            let slope_change = impulse
                 || (ramp_end || charge_corner.is_some()) && self.circuit.needs_slope_projection();
             let mut slope_only = false;
             if source_jump
