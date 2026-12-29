@@ -368,7 +368,7 @@ fn select_dc(cards: &Cards, key: DrawKey, mut initial: Env) -> Result<Vec<SpiceL
         return Ok(Vec::new());
     }
     let mut root = Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?;
-    root.sourcepath = Some(&cards.preloaded.sourcepath);
+    root.include_context = Some(&cards.preloaded);
     let grid = GridPlan::from_lines(&root.params.defs, root.grid_lines.iter().copied(), key)?;
     // A later include can change the temperature seen by an earlier guard.
     // Settle it as for point elaboration before choosing the sweep to lower.
@@ -3484,7 +3484,7 @@ impl<'a> Template<'a> {
         original_reference: bool,
         prior: usize,
     ) -> Result<Body<'a>> {
-        root.sourcepath = Some(&cards.preloaded.sourcepath);
+        root.include_context = Some(&cards.preloaded);
         root.dc_resistors.extend(cards.dc_resistor.iter().cloned());
         root.parameter_steps = Block::merge(root.grid_lines.clone(), root.grid_changes.clone())
             .into_iter()
@@ -6112,7 +6112,7 @@ pub(crate) fn instance_limit_error() -> String {
 // rules used by elaboration, before creating any island sweep axes.
 pub(crate) fn island_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<String>> {
     let mut block = Block::indexed(&mut cards.lines.iter(), None, &cards.preloaded.bins)?;
-    block.sourcepath = Some(&cards.preloaded.sourcepath);
+    block.include_context = Some(&cards.preloaded);
     let (known, _) = block.set_targets(cards, DrawKey::new(seed, 0), 0)?;
     Ok(known.into_iter().map(str::to_owned).collect())
 }
@@ -6120,7 +6120,7 @@ pub(crate) fn island_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<Str
 #[derive(Clone, Default)]
 struct Block<'a> {
     stream: Option<&'a Cards>,
-    sourcepath: Option<&'a crate::cards::SourcePath>,
+    include_context: Option<&'a CardCache>,
     dc_source: Option<SpiceLine>,
     dc_resistors: BTreeSet<String>,
     dc_outer: Option<String>,
@@ -10640,10 +10640,11 @@ impl<'a> Expansion<'a> {
         state: &mut Selection,
     ) -> Result<[Vec<SpiceLine>; 2]> {
         // Grid and temperature selection can run before a point owns a cache.
-        if let Some(paths) = block.sourcepath {
-            if !paths.is_empty() && self.include_cache.borrow().syntax.sourcepath.is_empty() {
-                self.include_cache.borrow_mut().syntax.sourcepath = paths.clone();
-            }
+        if let Some(context) = block.include_context {
+            self.include_cache
+                .borrow_mut()
+                .syntax
+                .inherit_context(context);
         }
         let mut protected = Cow::Borrowed(&block.alter_params);
         // Protect an explicit temp sweep, but let a selected .param temp
@@ -10692,6 +10693,9 @@ impl<'a> Expansion<'a> {
             )?
             .0;
         let mut sections = [base, changes];
+        for lines in &mut sections {
+            state.control.apply_spice_overrides(lines);
+        }
         if let Some(grid) = state
             .grid
             .as_mut()

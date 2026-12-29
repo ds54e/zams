@@ -842,6 +842,7 @@ impl BatchAnalysis {
 }
 
 pub struct Template {
+    batch_input: Option<Box<BatchInput>>,
     info: InfoCards,
     pub(super) epoch: Option<usize>,
     variant_by_point: Vec<usize>,
@@ -882,6 +883,14 @@ pub struct Template {
     pub(super) ahdl: BTreeMap<String, std::sync::Arc<ahdl::Unit>>,
     origins: Vec<Option<SourceLine>>,
     names: BTreeMap<usize, InstanceName>,
+}
+
+// A batch run can change options that participate in hierarchy expansion,
+// including the temperature used by device expressions. Keep the selected
+// analysis before lowering, with its original include and command sites.
+struct BatchInput {
+    lines: Vec<input::Line>,
+    dir: PathBuf,
 }
 
 enum InstanceName {
@@ -1010,6 +1019,7 @@ impl Template {
         } else {
             cards.control.present = flat.control.present;
             cards.control.units = std::mem::take(&mut flat.control.units);
+            cards.control.overrides = std::mem::take(&mut flat.control.overrides);
         }
         cards.has_control_output = runs.iter().any(crate::cards::ControlRun::has_output);
         if runs.len() > 1 {
@@ -1080,6 +1090,18 @@ impl Template {
         Ok(true)
     }
 
+    fn batch_point(cards: &crate::cards::Cards, analysis: Option<String>) -> crate::cards::Cards {
+        let mut point = crate::cards::Cards {
+            analysis,
+            invocation: cards.invocation,
+            cosim_config: cards.cosim_config.clone(),
+            mixed_functions: cards.mixed_functions,
+            ..Default::default()
+        };
+        point.preloaded.campaign = cards.preloaded.campaign.clone();
+        point
+    }
+
     fn batch_analyses(
         lines: &[input::Line],
         cards: &mut crate::cards::Cards,
@@ -1090,15 +1112,8 @@ impl Template {
         ) -> Result<()>,
     ) -> Result<()> {
         for (analysis, origin, selected) in alter::batch_analyses(lines)? {
-            let mut point = crate::cards::Cards {
-                analysis: Some(analysis.kind.into()),
-                invocation: cards.invocation,
-                control: std::mem::take(&mut cards.control),
-                cosim_config: cards.cosim_config.clone(),
-                mixed_functions: cards.mixed_functions,
-                ..Default::default()
-            };
-            point.preloaded.campaign = cards.preloaded.campaign.clone();
+            let mut point = Self::batch_point(cards, Some(analysis.kind.into()));
+            point.control = std::mem::take(&mut cards.control);
             let compiled = compile(analysis, selected, &mut point);
             cards.control = std::mem::take(&mut point.control);
             compiled?;
@@ -1128,6 +1143,61 @@ impl Template {
         Ok(())
     }
 
+    pub(crate) fn with_batch_options<'a>(
+        cards: &crate::cards::Cards,
+        mut options: impl Iterator<Item = &'a SpiceLine>,
+        replace_temp: bool,
+    ) -> Result<Option<Vec<Self>>> {
+        let Some(first) = options.next() else {
+            return Ok(None);
+        };
+        let unsupported = || {
+            crate::front::located(
+                first,
+                "batch option cannot change a preselected Spectre sweep",
+            )
+        };
+        let [template] = cards.spectre.as_slice() else {
+            return Err(unsupported().into());
+        };
+        let input = template.batch_input.as_ref().ok_or_else(unsupported)?;
+        let mut lines = input.lines.clone();
+        if replace_temp {
+            // As in deck::apply_overrides, set temp replaces the deck's
+            // temperature axis. An ordinary option leaves sweeps intact.
+            let mut scope = sweep::ScopeDepth::default();
+            lines.retain(|line| {
+                let (cmd, args) = split(&line.text);
+                !(scope.top_level(line)
+                    && line.spice
+                    && (cmd.eq_ignore_ascii_case(".temp")
+                        || cmd.eq_ignore_ascii_case(".step")
+                            && crate::front::is_temperature_step(args)))
+            });
+        }
+        for line in std::iter::once(first).chain(options) {
+            let origin = line.source.clone().ok_or("missing batch option origin")?;
+            lines.push(input::Line::directive(line.text.clone(), origin));
+        }
+        let mut point = Self::batch_point(cards, cards.analysis.clone());
+        Self::read_lines(
+            lines,
+            &input.dir,
+            None,
+            template.epoch,
+            cards.analysis.as_deref(),
+            false,
+            &mut point,
+        )?;
+        let [configured] = point.spectre.as_mut_slice() else {
+            return Err(unsupported().into());
+        };
+        if template.has_dc_sweep {
+            configured.continue_dc_source();
+        }
+        Ok(Some(point.spectre))
+    }
+
     fn read_lines(
         mut lines: Vec<input::Line>,
         dir: &Path,
@@ -1137,6 +1207,27 @@ impl Template {
         structural: bool,
         cards: &mut crate::cards::Cards,
     ) -> Result<()> {
+        let vm_options = cards.control.program.iter().any(|(_, command)| {
+            let (name, args) = split(command);
+            name.eq_ignore_ascii_case("option")
+                || name.eq_ignore_ascii_case("options")
+                || name.eq_ignore_ascii_case("set")
+                    && crate::front::comma_fields(args).is_ok_and(|fields| {
+                        fields
+                            .windows(2)
+                            .any(|w| w[0].eq_ignore_ascii_case("temp") && w[1] == "=")
+                    })
+        });
+        let batch_input = (vm_options && !structural).then(|| {
+            Box::new(BatchInput {
+                lines: lines.clone(),
+                dir: dir.into(),
+            })
+        });
+        // Plot and section selection above still rely on flattened offsets.
+        cards
+            .control
+            .apply_overrides(&mut lines, |line| (&line.text, Some(&line.origin)));
         // Cell-local conditions survive as SPICE guards. The same instance
         // name can denote different masters in different calls or samples.
         let guarded = lines
@@ -1345,7 +1436,10 @@ impl Template {
                             && (cmd.eq_ignore_ascii_case(".step")
                                 || cmd.eq_ignore_ascii_case(".temp"))
                     })))
-            && (cards.statistics.is_some() || has_match || spice_extension)
+            && (cards.statistics.is_some()
+                || has_match
+                || spice_extension
+                || (vm_options && rows.is_none()))
             && lines.iter().any(|l| l.spice)
             && lines.iter().all(|l| l.spice || is_parameters(&l.text))
             && !sweep::requires_temperature_replay(&lines, guarded)
@@ -1520,6 +1614,7 @@ impl Template {
             rows.is_some() || dynamic_grid.is_some(),
             sources.mode,
         )?;
+        template.batch_input = batch_input;
         template.dynamic_grid = dynamic_grid;
         if let Some(dc) = dc {
             template.has_dc_sweep = true;
@@ -1887,6 +1982,7 @@ impl Template {
             compile(&text)?
         };
         Ok(Self {
+            batch_input: None,
             ahdl: declarations.ahdl_units(),
             epoch: None,
             variant_by_point: vec![],

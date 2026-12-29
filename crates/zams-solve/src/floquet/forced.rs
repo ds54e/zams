@@ -21,6 +21,7 @@ pub(super) fn prepare_replay(sim: &mut Simulator, period: f64) -> Result<Vec<Nod
         // A jump here would leave a different Newton endpoint
         // (incoming dense stage) and closure state (outgoing projection).
         sim.circuit.defer_clock_currents(&mut plates, period);
+        sim.defer_clock_projection = true;
     }
     Ok(plates)
 }

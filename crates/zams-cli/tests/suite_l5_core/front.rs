@@ -4439,6 +4439,124 @@ fn file_waveform_with_ac_only_uses_first_sample_for_bias() {
 }
 
 #[test]
+fn issue_2096_repeating_pwl_keeps_the_ramp_at_a_rounded_stop() {
+    for (window, method) in [
+        ("0.5u 51u", "trap"),
+        ("2u 51u", "gear"),
+        ("0.5u 52u", "trap"),
+    ] {
+        let deck = Deck::new(&format!(
+            "sawtooth
+Va a 0 PWL(0 0 1u 0 11u 1) r=1u
+R1 a 0 1k
+.tran {window}
+.meas tran last avg v(a) from=41u to=51u
+.meas tran peak max v(a) from=50u to=51u
+.meas tran q integ i(Va) from=41u to=51u
+.end"
+        ));
+        let report = json::parse(&output(deck.run("sim", &["--method", method, "--json"])));
+        let m = &report["runs"].array()[0]["measurements"];
+        close(m["last"].number(), 0.5, 1e-12);
+        close(m["peak"].number(), 1., 1e-12);
+        close(m["q"].number(), -5e-9, 1e-20);
+    }
+}
+
+#[test]
+fn issue_2096_rounded_pwl_stop_keeps_the_incoming_derivative() {
+    // Sample C*dV/dt on a 1 nF load. The final segment falls at 0.2 V/us,
+    // whereas the next rises at 0.4 V/us. Vb ends its own ramp at the stop.
+    let deck = Deck::new(
+        "different slopes at a wrap
+Va a 0 PWL(0 0 1u 0 6u 2 11u 1) r=1u
+Ca a 0 Q='1n*x'
+Bq q 0 V={1u*ddt(v(a)*v(a))}
+Rq q 0 1k
+Vb b 0 PWL(0 0 50u 0 51u 1 54u 1)
+Bd d 0 V={1u*ddt(v(b))}
+Rd d 0 1k
+.tran 0.5u 51u
+.save v(a) i(Va) v(q) v(d)
+.end",
+    );
+    let csv = output(deck.run("sim", &[]));
+    let row: Vec<f64> = csv
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(row[0], 51e-6);
+    assert_eq!(row[1], 1.);
+    close(row[2], 2e-4, 1e-15);
+    close(row[3], -0.4, 1e-12);
+    assert_eq!(row[4], 0.);
+}
+
+#[test]
+fn issue_2096_pwl_and_pulse_publish_different_limits_at_the_same_stop() {
+    let deck = Deck::new(
+        "synchronous ramps
+Va a 0 PWL(0 0 1u 0 11u 1) r=1u
+Vb b 0 PULSE(0 1 1u 10u 1u 0 10u)
+Ra a 0 1k
+Rb b 0 1k
+.tran 0.5u 51u
+.meas tran last avg v(a) from=41u to=51u
+.meas tran saw find v(a) at=51u
+.meas tran pulse find v(b) at=51u
+.end",
+    );
+    for method in ["trap", "be"] {
+        for threads in ["1", "4"] {
+            let report = json::parse(&output(
+                deck.run("sim", &["--method", method, "--threads", threads, "--json"]),
+            ));
+            let m = &report["runs"].array()[0]["measurements"];
+            close(m["last"].number(), 0.5, 1e-12);
+            assert_eq!(m["saw"].number(), 1.);
+            assert_eq!(m["pulse"].number(), 0.);
+        }
+    }
+}
+
+#[test]
+fn issue_2099_pulse_filling_a_period_has_one_continuous_corner() {
+    // The active duration rounds below PER in the series circuit and above
+    // PER on the directly driven capacitor. Neither triangle has a reset.
+    let rc = Deck::new(
+        "series RC
+V1 a 0 PULSE(0 1 0 0.49n 0.26n 0 0.75n)
+C1 a b 10p
+R1 b 0 50
+.tran 0.015n 3.75n
+.meas tran imax max i(V1)
+.meas tran vbmin min v(b)
+.end",
+    );
+    let report = batch_report(&rc, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["imax"].number(), -m["vbmin"].number() / 50., 1e-12);
+    close(m["imax"].number(), 10.313e-3, 2e-6);
+
+    let cap = Deck::new(
+        "capacitor
+V1 a 0 PULSE(0 1 0 64n 61n 0 125n)
+C1 a 0 10p
+.tran 2.5n 2500n
+.meas tran imax max i(V1)
+.meas tran imin min i(V1)
+.end",
+    );
+    let report = batch_report(&cap, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["imax"].number(), 10e-12 / 61e-9, 1e-12);
+    close(m["imin"].number(), -10e-12 / 64e-9, 1e-12);
+}
+
+#[test]
 fn repeating_pwl_matches_explicit_transient_and_reports_invalid_repeat_at_origin() {
     let deck = Deck::new("delayed triangle\n.include drive.inc\nR1 x 0 1\n.tran 0.25 9");
     let simulate = || deck.run("sim", &["--probe", "v(x)"]);
@@ -7853,6 +7971,317 @@ fn laplace_preserves_slashes_in_both_control_terminals() {
         let csv = output(deck.run("dc", &["--probe", "v(out)"]));
         close(csv.lines().nth(1).unwrap().parse().unwrap(), 4.5, 1e-12);
     }
+}
+
+const CONTROL_DIVIDER: &str =
+    "divider\nV1 in 0 1 ac 1\nR1 in out 1k tc1=10m\nR2 out 0 1k\nC1 out 0 1n\n.save v(out)";
+
+#[test]
+fn issue_2090_cli_temp_overrides_guarded_control_and_include() {
+    let deck = Deck::new(CONTROL_DIVIDER);
+    let block = ".control\noption temp=127\nop\nprint v(out)\n.endc";
+    deck.write("script.inc", block);
+    for selected in [block, ".include script.inc"] {
+        deck.write(
+            "test.sp",
+            &format!("{CONTROL_DIVIDER}\n.if 1\n{selected}\n.endif\n.temp 27\n.end"),
+        );
+        // Establish that the selected command actually overrides the deck.
+        for (args, expected) in [(&[][..], 1. / 3.), (&["--temp", "27"][..], 0.5)] {
+            let csv = output(deck.run("op", args));
+            close(
+                csv.lines().last().unwrap().parse().unwrap(),
+                expected,
+                1e-12,
+            );
+        }
+    }
+}
+
+fn spectre_control_dividers() -> [String; 3] {
+    let mixed = CONTROL_DIVIDER.replace(
+        "divider",
+        "simulator lang=spectre\nparameters mult=1\nsimulator lang=spice",
+    );
+    let native = mixed.replace(
+        "R2 out 0 1k",
+        "simulator lang=spectre\nr2 (out 0) resistor r=1k\nsimulator lang=spice",
+    );
+    // A resistor named r2 can be translated to SPICE. A name without
+    // the R prefix forces the native template even with .save present.
+    let named = native.replace("r2 (out 0)", "load (out 0)");
+    [mixed, native, named]
+}
+
+#[test]
+fn issue_2090_native_spectre_batch_keeps_set_temp_with_shunt() {
+    let [_, _, named] = spectre_control_dividers();
+    let shunt = "option rshunt=1k";
+    for (options, card, expected) in [
+        (shunt, ".temp 27", &[0.2, 0.5][..]),
+        ("", ".temp 27", &[1. / 3., 0.5]),
+        (shunt, ".temp 27 77", &[0.2, 0.5, 0.4]),
+        (shunt, ".step temp list 27 77", &[0.2, 0.5, 0.4]),
+    ] {
+        let deck = Deck::new(&format!(
+            "{named}
+.control
+set temp=127
+{options}
+op
+print v(out)
+reset
+op
+print v(out)
+.endc
+{card}
+.end"
+        ));
+        let log = output(run_spice(&deck, &["-b"]));
+        let values: Vec<f64> = log
+            .lines()
+            .filter_map(|s| s.strip_prefix("v(out) = "))
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), expected.len(), "{log}");
+        for (value, &want) in values.into_iter().zip(expected) {
+            close(value, want, 1e-12);
+        }
+    }
+}
+
+#[test]
+fn issue_2090_control_overrides_later_deck_settings_and_sweeps() {
+    let body = CONTROL_DIVIDER;
+    let [mixed, native, named] = spectre_control_dividers();
+    let deck = Deck::new(body);
+    for (command, card) in [
+        ("option rshunt=1k", ".options rshunt=1e12"),
+        ("option temp=127", ".temp 27"),
+    ] {
+        let block = format!(".control\n{command}\nop\nprint v(out)\n.endc");
+        for netlist in [
+            format!("{body}\n{card}\n{block}"),
+            format!("{body}\n{block}\n{card}"),
+            format!("{body}\n.if 1\n{block}\n.endif\n{card}"),
+            format!("{mixed}\n{block}\n{card}"),
+            format!("{native}\n{block}\n{card}"),
+            format!("{named}\n{block}\n{card}"),
+        ] {
+            deck.write("test.sp", &format!("{netlist}\n.end"));
+            let csv = output(deck.run("op", &[]));
+            close(csv.lines().last().unwrap().parse().unwrap(), 1. / 3., 1e-12);
+            let log = output(run_spice(&deck, &[]));
+            let value = log
+                .lines()
+                .find_map(|s| s.strip_prefix("v(out) = "))
+                .unwrap();
+            close(value.parse().unwrap(), 1. / 3., 1e-12);
+        }
+        for circuit in [&mixed, &named] {
+            deck.write(
+                "test.sp",
+                &format!("{circuit}\n.if 0\n{block}\n.endif\n{card}\n.end"),
+            );
+            let csv = output(deck.run("op", &[]));
+            close(csv.lines().last().unwrap().parse().unwrap(), 0.5, 1e-9);
+        }
+    }
+    for (kind, command, card, probe, expected) in [
+        ("dc", "dc V1 0 2 0.5", ".dc V1 0 10 0.5", "v(out)", 1.),
+        (
+            "ac",
+            "ac lin 1 1k 1k",
+            ".ac lin 1 1meg 1meg",
+            "vm(out)",
+            0.5 / (std::f64::consts::PI * 1e-3).hypot(1.),
+        ),
+    ] {
+        let block = format!(".control\n{command}\nmeas {kind} top max {probe}\n.endc");
+        deck.write("test.sp", &format!("{body}\n{block}\n{card}\n.end"));
+        let report = json::parse(&output(deck.run(kind, &["--probe", "v(out)", "--json"])));
+        close(
+            report["runs"].array()[0]["measurements"]["top"].number(),
+            expected,
+            1e-12,
+        );
+        if kind == "dc" {
+            deck.write(
+                "m.json",
+                r#"{"schema_version":2,"cases":[{"name":"s","netlist":"test.sp","analysis":"dc","meas":[{"name":"top","min":4,"max":6}]}]}"#,
+            );
+            let check = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&deck.0)
+                .args(["check", "--manifest", "m.json"])
+                .output()
+                .unwrap();
+            assert_eq!(check.status.code(), Some(1), "{check:?}");
+        }
+
+        // A guarded include is parsed lazily. Its explicit command must
+        // still run before the measurement in the batch interpreter.
+        deck.write("script.inc", &block);
+        deck.write(
+            "test.sp",
+            &format!("{body}\n.if 1\n.include script.inc\n.endif\n{card}\n.end"),
+        );
+        for report in [
+            batch_report(&deck, &[]),
+            json::parse(&output(deck.run(kind, &["--probe", "v(out)", "--json"]))),
+        ] {
+            close(
+                report["runs"].array()[0]["measurements"]["top"].number(),
+                expected,
+                1e-12,
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_2090_batch_option_reports_its_site_for_a_structural_spectre_sweep() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters pick=1
+if (pick) { load (out 0) resistor r=1k }
+else { alt (out 0) resistor r=2k }
+simulator lang=spice
+V1 in 0 1
+R1 in out 1k
+.step param pick list 1 0
+.control
+option rshunt=1k
+op
+print v(out)
+.endc
+.end",
+    );
+    let run = run_spice(&deck, &[]);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(err.contains("test.sp:10: batch option"), "{err}");
+}
+
+#[test]
+fn issue_2090_guarded_batch_options_apply_only_to_subsequent_runs() {
+    let deck = Deck::new("guarded");
+    let script = ".control
+run
+meas tran first max v(out)
+option rshunt=1k temp=127
+tran 1n 2n
+meas tran short max v(out)
+run
+meas tran changed max v(out)
+reset
+run
+meas tran original max v(out)
+.endc";
+    deck.write("script.inc", script);
+    let spice = "guarded\nV1 in 0 1\nR1 in out 1k tc1=10m\nR2 out 0 1k";
+    let native = "simulator lang=spectre
+parameters shunt=1k
+load (out 0) resistor r=1k
+simulator lang=spice
+V1 in 0 1
+R1 in out 1k tc1=10m";
+    let parameterized = script.replace("rshunt=1k", "rshunt={shunt}");
+    for (body, block) in [
+        (spice, script),
+        (spice, ".include script.inc"),
+        (native, parameterized.as_str()),
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "{body}
+.save v(out)
+.if 1
+{block}
+.endif
+.options rshunt=2k
+.temp 27
+.tran 1n 4n
+.end"
+            ),
+        );
+        let report = batch_report(&deck, &[]);
+        let runs = report["runs"].array();
+        assert_eq!(runs.len(), 4);
+        for (run, (name, points, expected)) in runs.iter().zip([
+            ("first", 5., 0.4),
+            ("short", 3., 0.2),
+            ("changed", 5., 0.2),
+            ("original", 5., 0.4),
+        ]) {
+            assert_eq!(run["points"].number(), points);
+            close(run["measurements"][name].number(), expected, 1e-12);
+        }
+    }
+}
+
+#[test]
+fn issue_2090_control_stb_overrides_the_deck_but_noise_requires_separate_plots() {
+    let body = "sweeps\nV1 in 0 1 ac 1\nVtest in out 0\nR1 out 0 1k";
+    let deck = Deck::new(body);
+    for command in ["stb", "lstb"] {
+        deck.write(
+            "test.sp",
+            &format!("{body}\n.if 1\n.control\n{command} Vtest lin 2 10 20\n.endc\n.endif\n.stb Vtest lin 2 10 50"),
+        );
+        let report = json::parse(&output(deck.run("stb", &["--json"])));
+        assert_eq!(
+            report["runs"].array()[0]["table"]["rows"].array()[1].at(0),
+            20.
+        );
+    }
+
+    let block = ".control\nrun\nnoise v(out) V1 lin 2 10 20\n.endc";
+    let card = ".noise v(out) V1 lin 2 10 50";
+    for order in [format!("{block}\n{card}"), format!("{card}\n{block}")] {
+        deck.write("test.sp", &format!("{body}\n{order}\n.end"));
+        let error = deck.run("noise", &[]);
+        assert_eq!(error.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&error.stderr).contains("multiple .noise"));
+        let report = batch_report(&deck, &[]);
+        let runs = report["runs"].array();
+        assert_eq!(runs.len(), 2);
+        for (run, stop) in runs.iter().zip([50., 20.]) {
+            assert_eq!(run["table"]["rows"].array()[1].at(0), stop);
+        }
+    }
+}
+
+#[test]
+fn issue_2094_continued_quotes_end_before_the_inline_comment() {
+    for comment in ["; old ratio=3", "$ old ratio=3", "// old ratio=3", "; load"] {
+        let deck = Deck::new(&format!(
+            "continued parameter
+.param rload='500*
++ 2' ratio=1 {comment}
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {{rload*ratio}}
+.op
+.save v(out)
+.end"
+        ));
+        assert_eq!(output(deck.run("op", &[])), "v(out)\n0.5\n");
+    }
+    let deck = Deck::new(
+        "continued call
+V1 in 0 1
+X1 in out half w='0.5*
++ 2' mult=1 $ was mult=4
+.subckt half a b w=1 mult=1
+R1 a b 1k
+R2 b 0 {1k*w*mult}
+.ends
+.op
+.save v(out)
+.end",
+    );
+    assert_eq!(output(deck.run("op", &[])), "v(out)\n0.5\n");
 }
 
 #[test]

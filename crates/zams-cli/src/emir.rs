@@ -1591,6 +1591,30 @@ mod tests {
     }
 
     #[test]
+    fn issue_2096_sawtooth_wire_moments_at_rounded_stop() -> Result<()> {
+        let (_dir, mut flags) = rail("R1 a n0 1 W=1u layer=M1\n")?;
+        let deck = "Rret n0 0 1\nI1 0 a pwl(0 1m 1u 1m 11u 3m) r=1u\n.tran 0.5u 51u";
+        flags.insert("--solver".into(), "direct".into());
+        let report = run_rail(&flags, deck, Status::Pass)?;
+        let wire = &report["segments"].array()[0];
+        // One microsecond at 1 mA, then five full ramps from 1 to 3 mA.
+        close(1e-3 * 101. / 51., wire["i_avg_a"].number(), 1e-10);
+        close(
+            1e-3 * ((1. + 50. * 13. / 3.) / 51_f64).sqrt(),
+            wire["i_rms_a"].number(),
+            1e-10,
+        );
+        close(3e-3, wire["i_peak_a"].number(), 1e-10);
+        flags.insert("--solver".into(), "amg".into());
+        let err = analyze(&flags, 1, &mut 0, SelfHeating::parse(&flags)?).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported AMG waveform"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn amg_ramp_lands_on_stop_and_shared_pulse_corner() -> Result<()> {
         let (_dir, mut flags) = rail("R1 a n0 100 W=20u layer=M1\n")?;
         for load in [

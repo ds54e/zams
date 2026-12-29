@@ -81,7 +81,19 @@ pub(crate) struct ControlState {
     pub display: bool,
     card_count: usize,
     sweeps: Vec<(&'static str, SourceLine)>,
+    pub overrides: BTreeSet<IncludeSite>,
     pub outputs: Vec<(usize, SourceLine, Output)>,
+}
+
+// These analyses store the last sweep. Others, including .noise, diagnose
+// duplicate cards or have their own plot selection (notably .tran).
+fn control_sweep(command: &str) -> Option<&'static str> {
+    match command {
+        ".dc" => Some("dc"),
+        ".ac" => Some("ac"),
+        ".stb" | ".lstb" => Some("stb"),
+        _ => None,
+    }
 }
 
 impl ControlState {
@@ -98,12 +110,15 @@ impl ControlState {
             }
             self.started |= block.first_run == Some(index);
             self.check_option(card, origin)?;
-            match split(card).0 {
-                ".dc" => self.sweeps.push(("dc", origin.clone())),
-                ".ac" => {
-                    self.sweeps.push(("ac", origin.clone()));
-                    self.units.sweep = Some(self.units.radians);
-                }
+            if block.overrides_deck(card) {
+                self.overrides.insert((origin.file.clone(), origin.line));
+            }
+            let command = split(card).0;
+            if let Some(kind) = control_sweep(command) {
+                self.sweeps.push((kind, origin.clone()));
+            }
+            match command {
+                ".ac" => self.units.sweep = Some(self.units.radians),
                 ".control" if card == super::RUN => self.units.sweep = Some(self.units.radians),
                 ".meas" | ".measure" => {
                     self.units
@@ -222,8 +237,39 @@ impl ControlState {
             self.started = true;
         } else if let Some(origin) = &line.source {
             self.check_option(command, origin)?;
+            self.overrides.insert((origin.file.clone(), origin.line));
         }
         Ok(())
+    }
+
+    // The deck is read before the script executes. Keep command markers
+    // and measurements in lexical order. Apply selected settings after
+    // deck cards, preserving their order and the physical origins of all cards.
+    pub(crate) fn apply_overrides<T>(
+        &self,
+        lines: &mut [T],
+        card: impl Fn(&T) -> (&str, Option<&SourceLine>),
+    ) {
+        if self.overrides.is_empty() {
+            return;
+        }
+        for section in lines.split_mut(|l| split(card(l).0).0.eq_ignore_ascii_case(".alter")) {
+            section.sort_by_key(|line| {
+                let (text, origin) = card(line);
+                let cmd = split(text).0;
+                // A guarded include may add settings after deck::apply_overrides
+                // inserted the source-less --temp card. Keep that card last.
+                let cli_temp = cmd == ".temp" && origin.is_none();
+                let control = (matches!(cmd, ".option" | ".options" | ".temp")
+                    || control_sweep(cmd).is_some())
+                    && origin.is_some_and(|s| self.overrides.contains(&(s.file.clone(), s.line)));
+                (cli_temp, control)
+            });
+        }
+    }
+
+    pub(crate) fn apply_spice_overrides(&self, lines: &mut [SpiceLine]) {
+        self.apply_overrides(lines, |line| (&line.text, line.source.as_ref()));
     }
 }
 
@@ -289,6 +335,24 @@ fn analysis(name: &str) -> bool {
 }
 
 impl ControlBlock {
+    // The batch interpreter dispatches explicit sweeps separately and
+    // still needs every ordinary analysis in place for a bare run.
+    fn overrides_deck(&self, card: &str) -> bool {
+        match split(card).0 {
+            ".option" | ".options" | ".temp" => true,
+            cmd => self.program.is_empty() && control_sweep(cmd).is_some(),
+        }
+    }
+
+    pub(crate) fn option_settings(
+        args: &str,
+        invocation: Invocation,
+    ) -> Result<(Option<String>, String)> {
+        let (settings, _) = solver_settings(args, false, invocation)?;
+        let (mut options, rest) = crate::front::take_options(&settings, &["temp"])?;
+        Ok((options.remove("temp"), rest))
+    }
+
     pub(crate) fn accepts_functions(command: &str) -> bool {
         let name = lowercase(split(command).0);
         analysis(&name)
@@ -314,7 +378,7 @@ impl ControlBlock {
                     source: Some(source.clone()),
                 });
             }
-            if matches!(split(card).0, ".option" | ".options" | ".temp") {
+            if self.overrides_deck(card) {
                 lines.push(SpiceLine {
                     text: format!(".control {card}"),
                     source: Some(source.clone()),
@@ -548,17 +612,16 @@ impl ControlBlock {
             "plot" | "iplot" | "gnuplot" | "hardcopy" | "echo" | "display" | "remzerovec"
             | "acct" | "rusage" | "listing" => return Ok(()),
             "option" | "options" => {
-                let (mut settings, _) = solver_settings(args, false, invocation).map_err(|e| {
+                let (temp, settings) = Self::option_settings(args, invocation).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")
                 })?;
-                // The VM applies temperature when this command executes. Single-analysis
-                // readers have no VM, so give the override explicit .temp precedence.
-                let (mut options, rest) = crate::front::take_options(&settings, &["temp"])?;
-                if let Some(temp) = options.remove("temp") {
-                    if self.program.is_empty() {
-                        self.cards.push((format!(".temp {temp}"), origin.clone()));
-                    }
-                    settings = rest;
+                // Validate the entire script here. The VM applies settings
+                // only as it reaches each command, including after a run.
+                if invocation.sequential {
+                    return Ok(());
+                }
+                if let Some(temp) = temp {
+                    self.cards.push((format!(".temp {temp}"), origin.clone()));
                 }
                 if settings.is_empty() {
                     return Ok(());
@@ -1008,6 +1071,38 @@ R1 out 0 1k
             assert_eq!(deck.tran, Some((1e-9, 4e-9)));
             assert_eq!(deck.elements().len(), 2);
             assert!(!dir.0.join("wave;form.dat").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2090_control_tran_options_follow_the_complete_deck() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("options.sp");
+        for header in ["options", "simulator lang=spice"] {
+            fs::write(
+                &path,
+                format!(
+                    "{header}
+V1 out 0 1
+.control
+option reltol=1e-4 tnom=35 gmin=1e-10
+option reltol=1e-5
+tran 1n 4n
+.endc
+.options reltol=1e-3 tnom=27 gmin=1e-12 abstol=1e-9
+.end"
+                ),
+            )?;
+            let deck = crate::front::parse_spice_file(&path)?;
+            for (key, value) in [
+                ("reltol", 1e-5),
+                ("tnom", 35.),
+                ("gmin", 1e-10),
+                ("abstol", 1e-9),
+            ] {
+                assert_eq!(crate::expr::scalar(&deck.options[key])?, value);
+            }
         }
         Ok(())
     }

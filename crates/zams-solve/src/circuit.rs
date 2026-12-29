@@ -178,12 +178,31 @@ pub fn voltage(x: &[f64], n: Node) -> f64 {
     }
 }
 
+/// Relative time tolerance shared by source corners, projections and print samples.
+pub const SOURCE_SNAP_REL: f64 = 8. * f64::EPSILON;
+
 #[derive(Clone, Copy, Debug)]
 enum SourceLimit {
     Dc,
     Normal,
-    IncomingOnset(f64),
+    Incoming { start: f64, end: f64, onset: Option<f64> },
     OutgoingPwl(f64),
+}
+
+impl SourceLimit {
+    // Return the time for the segment's slope and the exact boundary level.
+    // Independent wraps can round to one stop alongside an unrelated corner.
+    fn pwl_sample(self, source: &Source, t: f64) -> Option<(f64, f64)> {
+        let Source::RepeatingPwl(p) = source else { return None };
+        match self {
+            Self::Incoming { start, end, .. } => {
+                let (wrap, _) = p.reset_level(end)?;
+                (start < wrap && wrap <= t).then(|| (wrap.next_down(), p.points.last().unwrap().1))
+            }
+            Self::OutgoingPwl(start) if t == start => p.reset_level(t).map(|(_, v)| (t, v)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -324,23 +343,29 @@ impl RepeatingPwl {
         let i = points.partition_point(|&p| shift(p).0 <= t);
         let a = shift(points[i.saturating_sub(1)]);
         let b = shift(points[i.min(points.len() - 1)]);
-        ([a, b], cycle > 0. && i == 1 && t == a.0)
+        ([a, b], cycle > 0. && i == 1)
     }
 
     fn value(&self, t: f64) -> f64 {
-        let (segment, seam) = self.segment(t);
+        let (segment, first) = self.segment(t);
         // The last specified level owns the exact endpoint. The outgoing
         // segment starts at the repeat level even if the two levels differ.
-        if seam {
+        if first && t == segment[0].0 {
             return self.points.last().unwrap().1;
         }
         pwl_value(&segment, t)
     }
 
-    fn reset_level(&self, t: f64) -> Option<f64> {
+    fn reset_level(&self, t: f64) -> Option<(f64, f64)> {
         let level = self.points[self.repeat].1;
-        (level != self.points.last().unwrap().1 && t >= self.end() && self.segment(t).1)
-            .then_some(level)
+        if level == self.points.last().unwrap().1 || t < self.end() {
+            return None;
+        }
+        let (segment, first) = self.segment(t);
+        // A caller can resume at a stop snapped just past the wrap. Project
+        // onto the outgoing segment without changing ordinary point samples.
+        let wrap = segment[0].0;
+        (first && t - wrap <= SOURCE_SNAP_REL * t).then(|| (wrap, pwl_value(&segment, t)))
     }
 
     pub(crate) fn next_break(&self, t: f64) -> Option<f64> {
@@ -428,8 +453,24 @@ impl PulseWaveform {
         }
     }
 
+    // Decimal TR, PW and TF are rounded separately, then added. When the
+    // fall fills the period, use the same restart for both the last knot
+    // and jump detection. Keep a genuinely interrupted ramp distinct.
+    fn fall_end(&self) -> f64 {
+        let high = self.rise + self.width;
+        let end = high + self.fall;
+        if self.period.is_finite()
+            && high < self.period
+            && (end - self.period).abs() <= 4. * f64::EPSILON * self.period
+        {
+            self.period
+        } else {
+            end
+        }
+    }
+
     fn active_duration(&self) -> f64 {
-        (self.rise + self.width + self.fall).min(self.period)
+        self.fall_end().min(self.period)
     }
 
     fn periodic_start(&self) -> f64 {
@@ -464,7 +505,8 @@ impl PulseWaveform {
         } else if cycle_start(k + 1.) <= t {
             k += 1.;
         }
-        let start = cycle_start(k);
+        // The first cycle also covers a one-shot with an infinite period.
+        let start = if k == 0. { self.delay } else { cycle_start(k) };
         let next = cycle_start(k + 1.);
         let high = self.rise + self.width;
         // Preserve the slope if the period cuts through either ramp.
@@ -473,14 +515,14 @@ impl PulseWaveform {
         } else {
             self.hi
         };
-        let end = self.active_duration();
-        let last = if high < self.period && high + self.fall > self.period {
+        let end = self.fall_end();
+        let last = if high < self.period && end > self.period {
             self.hi + (self.lo - self.hi) * ((self.period - high) / self.fall)
         } else {
             self.lo
         };
         let edge = |offset: f64| {
-            if offset == self.period {
+            if offset >= self.period {
                 next
             } else {
                 (start + offset).min(next)
@@ -3847,12 +3889,17 @@ impl CircuitBuilder {
         let mut breaks = Vec::new();
         let mut source_jumps = self.current_jumps;
         let mut pulse_resets = Vec::new();
+        let mut pwl_resets = Vec::new();
         breaks.extend_from_slice(&source_jumps);
         let mut exp_edges = Vec::new();
         for (index, (_, _, src)) in self.sources.iter().enumerate() {
             match src {
                 Source::Pwl(p) | Source::RepeatingPwl(RepeatingPwl { points: p, .. }) => {
-                    if matches!(src, Source::Pwl(_)) {
+                    if let Source::RepeatingPwl(wave) = src {
+                        if p[wave.repeat].1 != p.last().unwrap().1 {
+                            pwl_resets.push(index);
+                        }
+                    } else {
                         breaks.extend(p.iter().map(|&(t, _)| t));
                     }
                     for pair in p.windows(2) {
@@ -3871,7 +3918,7 @@ impl CircuitBuilder {
                         exp_edges.extend(edges);
                     }
                 }
-                Source::Pulse(p) if p.lo != p.hi && p.period < p.rise + p.width + p.fall => {
+                Source::Pulse(p) if p.lo != p.hi && p.period < p.fall_end() => {
                     pulse_resets.push(index);
                 }
                 _ => (),
@@ -4282,6 +4329,7 @@ impl CircuitBuilder {
             breaks,
             source_jumps,
             pulse_resets,
+            pwl_resets,
             periodic_current_jumps: self.periodic_current_jumps,
             rate_guards: self.rate_guards,
             stepped_voltages: self.stepped_voltages,
@@ -4838,6 +4886,7 @@ struct DeviceLaws {
     breaks: Vec<f64>,
     source_jumps: Vec<f64>,
     pulse_resets: Vec<usize>,
+    pwl_resets: Vec<usize>,
     periodic_current_jumps: std::collections::BTreeSet<usize>,
     rate_guards: Vec<RateGuard>,
     stepped_voltages: Vec<(Node, Node, Node)>,
@@ -18003,35 +18052,60 @@ impl Circuit {
             .chain(crossing)
             .min_by(f64::total_cmp)?;
         (td <= end).then(|| Self {
-            source_limit: SourceLimit::IncomingOnset(td),
+            source_limit: SourceLimit::Incoming { start, end, onset: Some(td) },
             ..self.clone()
         })
     }
 
-    // The exact PWL endpoint belongs to the incoming interval. Only the
-    // projection launching the next interval needs the repeat level.
+    fn pwl_resets_at(&self, t: f64) -> impl Iterator<Item = f64> + '_ {
+        self.core.pwl_resets.iter().filter_map(move |&i| {
+            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else { return None };
+            p.reset_level(t).map(|(wrap, _)| wrap)
+        })
+    }
+
+    // Exact wraps already publish the last point. Keep that same limit
+    // through a coincident event projection if the stop rounded past it.
+    pub(crate) fn before_pwl_jump(&self, step: std::ops::Range<f64>, sample: f64) -> Option<Self> {
+        let std::ops::Range { start, end } = step;
+        self.pwl_resets_at(end)
+            .any(|wrap| start < wrap && wrap < sample)
+            .then(|| Self {
+                source_limit: SourceLimit::Incoming { start, end, onset: None },
+                ..self.clone()
+            })
+    }
+
+    pub(crate) fn clear_source_limit(&mut self) {
+        self.source_limit = SourceLimit::Normal;
+    }
+
+    // Only the projection launching the next interval needs the repeat level.
     pub(crate) fn after_pwl_jump(&self, t: f64) -> Option<Self> {
-        (self.core.has_periodic_source && self.core.sources.iter().any(|(_, _, source)| {
-            matches!(source, Source::RepeatingPwl(p) if p.reset_level(t).is_some())
-        })).then(|| Self {
+        self.pwl_resets_at(t).next().map(|_| Self {
             source_limit: SourceLimit::OutgoingPwl(t),
             ..self.clone()
         })
     }
 
     fn source_value(&self, terms: DcTerms, index: usize, t: f64, tran: bool) -> f64 {
-        match self.source_limit {
-            SourceLimit::IncomingOnset(td) if t >= td => {
+        let source = &self.core.sources[index].2;
+        if let Some((_, level)) = self.source_limit.pwl_sample(source, t) {
+            return level * terms.alpha;
+        }
+        if let SourceLimit::Incoming { start, onset: Some(td), .. } = self.source_limit {
+            if t >= td {
                 // Interpolate up to the first knot at the edge. Normal
                 // evaluation selects the last knot for the outgoing state.
-                match &self.core.sources[index].2 {
+                match source {
                     Source::Analytic(w) if w.onset_jump() == Some(td) => return 0.,
                     Source::Pulse(p) => {
                         // The first coincident knot retains the incoming level
                         // even if the period truncates the rise or fall.
-                        let points = p.points(td.next_down());
-                        if points[4].0 == td {
-                            let i = points.partition_point(|&(time, _)| time < td);
+                        let points = p.points(start);
+                        let reset = points[4].0;
+                        if reset > start && reset <= t {
+                            let i = points.partition_point(|&(time, _)| time < reset);
                             return points[i].1 * terms.alpha;
                         }
                     }
@@ -18050,14 +18124,6 @@ impl Circuit {
                     _ => (),
                 }
             }
-            SourceLimit::OutgoingPwl(start) if t == start => {
-                if let Source::RepeatingPwl(p) = &self.core.sources[index].2 {
-                    if let Some(level) = p.reset_level(t) {
-                        return level * terms.alpha;
-                    }
-                }
-            }
-            _ => (),
         }
         terms.source_value(index, &self.core, t, tran)
     }
@@ -18108,13 +18174,22 @@ impl Circuit {
     // Independent pulse clocks can compute the same edge a few ulps apart.
     // Fixed meshes retain all explicit knots and line arrivals.
     pub(crate) fn coincident_pulse_end(&self, corner: f64, latest: f64, adaptive: bool) -> f64 {
-        if latest <= corner
-            || !self.core.has_periodic_source
-            || self.next_source_break(corner).is_none_or(|t| t > latest)
-        {
+        if latest <= corner || !self.core.has_periodic_source {
             return corner;
         }
+        let Some(next) = self.next_source_break(corner).filter(|&t| t <= latest) else {
+            return corner;
+        };
         let start = corner.next_down();
+        // A PWL wrap and pulse reset can straddle the same decimal edge.
+        // Avoid a one-ulp step while preserving each source's own limit.
+        if !self.core.pwl_resets.is_empty()
+            && self.next_pulse_reset(start).is_some_and(|t| t <= next)
+            && self.next_source_break(next).is_none_or(|t| t > latest)
+            && self.isolated_source_break(corner, next)
+        {
+            return next;
+        }
         let mut pulse_end = None;
         for (_, _, source) in &self.core.sources {
             if let Source::RepeatingPwl(p) = source {
@@ -18180,13 +18255,41 @@ impl Circuit {
         end
     }
 
-    // Only an isolated independent-source corner may move to the requested
-    // endpoint. Driver events and waves in flight have exact arrival times.
+    // Driver events and waves in flight have exact arrival times. A
+    // single source corner can share the stop with independent PWL wraps,
+    // but never hide a second knot of the same source or a short pulse.
     pub(crate) fn isolated_source_break(&self, corner: f64, limit: f64) -> bool {
-        self.next_source_break(corner).is_none_or(|t| t > limit)
-            && self
-                .next_exact_event(corner.next_down())
-                .is_none_or(|t| t > limit)
+        let start = corner.next_down();
+        if self.next_exact_event(start).is_some_and(|t| t <= limit) {
+            return false;
+        }
+        if self.next_source_break(corner).is_none_or(|t| t > limit) {
+            return true;
+        }
+        if !self.pwl_resets_at(limit).any(|wrap| wrap >= corner) {
+            return false;
+        }
+        let knots = &self.core.breaks;
+        let i = knots.partition_point(|&t| t < corner);
+        if knots.get(i + 1).is_some_and(|&t| t <= limit) {
+            return false;
+        }
+        let mut other = knots.get(i).copied().filter(|&t| t <= limit);
+        for (_, _, source) in &self.core.sources {
+            let Some(edge) = source.next_periodic_break(start).filter(|&t| t <= limit) else {
+                continue;
+            };
+            if source.next_periodic_break(edge).is_some_and(|t| t <= limit) {
+                return false;
+            }
+            if matches!(source, Source::RepeatingPwl(p) if p.reset_level(limit).is_some_and(|(wrap, _)| wrap == edge)) {
+                continue;
+            }
+            if other.replace(edge).is_some_and(|t| t != edge) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn arrival_near(&self, t: f64) -> bool {

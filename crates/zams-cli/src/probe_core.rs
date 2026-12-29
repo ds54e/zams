@@ -290,7 +290,7 @@ pub(crate) fn waveform_labels(axes: &[String]) -> Vec<String> {
 }
 
 fn sample_time_roundoff(time: f64) -> f64 {
-    8. * f64::EPSILON * time
+    zams_solve::SOURCE_SNAP_REL * time
 }
 
 // Both the dense writer and the reference breakpoints must use the same
@@ -399,9 +399,7 @@ pub(super) fn pulse_reset_sample<'a>(
     if sim.circuit.next_break(step.end) != Some(reset) {
         return Ok(None);
     }
-    let state =
-        sim.circuit
-            .jump_with_charge(reset, &sim.x, sim.accepted_charge(), &sim.config.backend)?;
+    let state = sim.project_pulse_reset(step, reset)?;
     Ok(Some(Cow::Owned(state)))
 }
 

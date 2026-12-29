@@ -1230,7 +1230,17 @@ impl BatchPlan {
             self.cards.rows = crate::rows::hspice(&mut self.cards.lines, Some(analysis))?;
             self.cards.override_data_columns();
         }
+        let original = if let Some(state) = &vm {
+            state
+                .configure(&mut self.cards)?
+                .map(|templates| std::mem::replace(&mut self.cards.spectre, templates))
+        } else {
+            None
+        };
         let result = self.execute_analysis(i, lines, report, plots, vm, monte);
+        if let Some(original) = original {
+            self.cards.spectre = original;
+        }
         if let Some((mut root, lines)) = restore {
             self.cards.lines = lines;
             std::mem::swap(&mut root.control, &mut self.cards.control);
@@ -1252,9 +1262,6 @@ impl BatchPlan {
         let step = &self.steps[i];
         let kind = step.analysis;
         let analysis = step.measurement_analysis();
-        if let Some(state) = &vm {
-            state.configure(&mut self.cards)?;
-        }
         self.cards.dc_resistor = None;
         let shared_axis = if kind == Analysis::Dc {
             batch_dc_grid(&mut self.cards, vm.is_some())?

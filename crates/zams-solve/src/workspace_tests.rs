@@ -2283,6 +2283,22 @@ fn source_edge_time_counts_starts_before_stop_without_clipping() -> Result<()> {
 }
 
 #[test]
+fn issue_2099_single_shot_pulse_returns_low_after_seven_ns() -> Result<()> {
+    let c = crate::parse_netlist("V1 p 0 PULSE(0 1 0 1n 1n 5n)")?;
+    let Source::Pulse(pulse) = c.core.sources[0].2 else { unreachable!() };
+    for period in [pulse.period, f64::INFINITY] {
+        let p = PulseWaveform { period, ..pulse };
+        assert_eq!(p.fall_end(), p.rise + p.width + p.fall);
+        let wave = Source::Pulse(p);
+        assert_eq!(wave.value(5e-9), 1.);
+        assert!((wave.value(6.5e-9) - 0.5).abs() < 1e-14);
+        assert_eq!(wave.value(7e-9_f64.next_up()), 0.);
+        assert_eq!(wave.value(8e-9), 0.);
+    }
+    Ok(())
+}
+
+#[test]
 fn pulse_filling_period_rounds_to_the_cycle_boundary() -> Result<()> {
     let line = "V1 p 0 PULSE(0 1 0 1n 1n 8n 10n)";
     let deck = crate::parse_spice_str(&format!("clock\n{line}\n.tran 1p 20n"), None)?;

@@ -1,6 +1,8 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
-use crate::circuit::{ChargeKnee, PredictionRange, ReducedFallbacks, JUNCTION_STEP};
+use crate::circuit::{
+    ChargeKnee, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
+};
 use crate::noise::NoiseCell;
 use crate::postmortem::{Failure, LteKind, NewtonEvidence, StageFailure, TopFive};
 use crate::profiling::{Integrate, Other};
@@ -1407,6 +1409,8 @@ impl TangentScope {
 #[derive(Debug)]
 pub struct Simulator {
     pub(crate) event_shooting: bool,
+    // Forced shooting recovers algebraic clock resets after orbit closure.
+    pub(crate) defer_clock_projection: bool,
     // Only clocked replays may refine a fixed step for switch charge.
     // Ordinary fixed meshes also drive bit-exact replay and adjoints.
     switch_plates: Vec<usize>,
@@ -2576,6 +2580,7 @@ impl Simulator {
             circuit,
             config: self.config.clone(),
             event_shooting: self.event_shooting,
+            defer_clock_projection: self.defer_clock_projection,
             switch_plates: self.switch_plates.clone(),
             guards: s.guards.clone(),
             time: s.time,
@@ -2832,6 +2837,7 @@ impl Simulator {
             circuit,
             config,
             event_shooting: false,
+            defer_clock_projection: false,
             switch_plates: Vec::new(),
             guards: guards.into(),
             reports: Default::default(),
@@ -2996,6 +3002,15 @@ impl Simulator {
     }
     pub fn accepted_charge(&self) -> &[f64] {
         &self.accepted.q
+    }
+    /// Project a pulse reset rounded just beyond the print stop. PWL
+    /// sources still own their incoming levels at the accepted endpoint.
+    pub fn project_pulse_reset(&self, step: &DenseStep, reset: f64) -> Result<Vec<f64>> {
+        self.circuit
+            .before_pwl_jump(step.start..step.end, reset)
+            .as_ref()
+            .unwrap_or(&self.circuit)
+            .jump_with_charge(reset, &self.x, self.accepted_charge(), &self.config.backend)
     }
     pub fn accepted_qdot(&self) -> &[f64] {
         &self.accepted.qdot
@@ -5293,6 +5308,10 @@ impl Simulator {
         let t = self.time;
         let h = end - t;
         let incoming = self.circuit.before_source_jump(t, end);
+        let source_jump = incoming.is_some();
+        // Both views hold each PWL at its own incoming limit. A PWL
+        // wrap alone does not force an event projection at the stop.
+        let incoming = incoming.or_else(|| self.circuit.before_pwl_jump(t..end, end));
         let c = incoming.as_ref().unwrap_or(&self.circuit);
         // Average the two endpoint partitions only in the startup solve.
         // The accepted endpoint and all later steps use the ordinary law.
@@ -5427,7 +5446,7 @@ impl Simulator {
         // imposing the incoming charge at the new source voltage.
         let outgoing = c
             .after_pwl_jump(t)
-            .filter(|_| self.config.adaptive && !c.nonlinear_nodal_charge());
+            .filter(|_| !self.defer_clock_projection && !c.nonlinear_nodal_charge());
         let trap_currents = self.config.method == Method::SpiceTrap && self.adaptive_analog();
         let (exp_corner, project_exp) = if trap_currents {
             c.exp_projection(t)
@@ -6905,7 +6924,7 @@ impl Simulator {
             hashed: pending,
             floating_group,
             smooth_mx,
-            source_jump: incoming.is_some(),
+            source_jump,
             restart_after_decay,
             max_c_igid_squared,
             first,
@@ -7442,7 +7461,7 @@ impl Simulator {
         let original_cap = cap;
         if cap < limit && cap < cell_end {
             let span = next_h.min(cap - self.time);
-            let slack = (8. * f64::EPSILON * cap).min(0.25 * span);
+            let slack = (SOURCE_SNAP_REL * cap).min(0.25 * span);
             let latest = (cap + slack).min(limit).min(cell_end);
             cap = if self.config.adaptive {
                 let horizon = (cap + self.endpoint_roundoff(cap, span)).min(cell_end);
@@ -7458,7 +7477,7 @@ impl Simulator {
         // Keep the requested time and retain the corner for history restart.
         if cap < limit
             && limit <= cell_end
-            && limit - cap <= (8. * f64::EPSILON * limit).min(0.25 * next_h.min(cap - self.time))
+            && limit - cap <= (SOURCE_SNAP_REL * limit).min(0.25 * next_h.min(cap - self.time))
             && self.circuit.isolated_source_break(cap, limit)
         {
             cap = limit;
@@ -8415,7 +8434,12 @@ impl Simulator {
                     x_minus: s.last.clone(),
                     q_minus: sample.q.clone(),
                 };
-                let mut circuit = sample.circuit.clone();
+                // Project the pulse and other events onto their right limits,
+                // but publish the incoming PWL levels until the next step.
+                let mut circuit = sample
+                    .circuit
+                    .before_pwl_jump(self.time..end, end)
+                    .unwrap_or_else(|| sample.circuit.clone());
                 Self::land_switches(&mut circuit, &switch_landing, &s.last, snap_switch);
                 let changed = apply_assignments(
                     &mut circuit,
@@ -8451,6 +8475,7 @@ impl Simulator {
                         kind,
                         &mut events,
                     )?;
+                    accepted.circuit.clear_source_limit();
                     self.restore_hysteresis(&mut accepted, &switch_landing);
                     post = Some((accepted, cell));
                 }

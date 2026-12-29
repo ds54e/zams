@@ -78,7 +78,7 @@ impl CircuitBuilder {
     fn stamp_rate(
         &mut self,
         binding: PrescribedRate,
-        rate: impl Fn(f64) -> (f64, Option<f64>) + Send + Sync + 'static,
+        rate: impl Fn(f64, SourceLimit) -> (f64, Option<f64>) + Send + Sync + 'static,
     ) -> Node {
         // A derivative is zero at DC. At startup and subsequent corners,
         // project the outgoing value at fixed charge after the incoming solve.
@@ -87,8 +87,10 @@ impl CircuitBuilder {
         self.stamp_vccs(row, GROUND, row, GROUND, 1.);
         let law = move |time, limit| match limit {
             SourceLimit::Dc => (0., Some(0.)),
-            SourceLimit::IncomingOnset(td) if time >= td => rate(td.next_down()),
-            _ => rate(time),
+            SourceLimit::Incoming { onset: Some(td), .. } if time >= td => {
+                rate(td.next_down(), SourceLimit::Normal)
+            }
+            _ => rate(time, limit),
         };
         self.prescribed_rates.push(binding);
         self.smooth.push(SmoothCurrent(GROUND, row, Arc::new(law)));
@@ -130,11 +132,12 @@ impl CircuitBuilder {
             self.register_rate_source(index);
         }
         let binding = PrescribedRate::Voltage { p, n, order };
-        Some(self.stamp_rate(binding, move |t| {
+        Some(self.stamp_rate(binding, move |t, limit| {
             let mut rate = 0.;
             let mut slope = Some(0.);
             for (sign, wave, curvature) in &terms {
-                rate += sign * wave.slope(t);
+                let time = limit.pwl_sample(wave, t).map_or(t, |(time, _)| time);
+                rate += sign * wave.slope(time);
                 if let Some(c) = curvature {
                     slope = slope.map(|s| s + sign * c.slope(t));
                 } else if matches!(wave, Source::Analytic(_)) {
@@ -164,7 +167,7 @@ impl CircuitBuilder {
             device: self.devices.len(),
             ports: ports.into(),
         };
-        Some(self.stamp_rate(binding, move |t| (inputs.eval(t, &evaluate), None)))
+        Some(self.stamp_rate(binding, move |t, limit| (inputs.eval(t, limit, &evaluate), None)))
     }
 
     /// Land on a continuous voltage law's slope changes, including clamps
@@ -204,7 +207,7 @@ impl CircuitBuilder {
         for guard in guards {
             let inputs = inputs.clone();
             self.rate_guards
-                .push(RateGuard(Arc::new(move |t| inputs.eval(t, &guard))));
+                .push(RateGuard(Arc::new(move |t| inputs.eval(t, SourceLimit::Normal, &guard))));
         }
         Some(inputs)
     }
@@ -213,13 +216,14 @@ impl CircuitBuilder {
 struct Inputs(Vec<Vec<(f64, Source)>>);
 
 impl Inputs {
-    fn eval<T>(&self, t: f64, f: &impl Fn(f64, &[f64], &[f64]) -> T) -> T {
+    fn eval<T>(&self, t: f64, limit: SourceLimit, f: &impl Fn(f64, &[f64], &[f64]) -> T) -> T {
         let mut data = vec![0.; 2 * self.0.len()];
         let (values, rates) = data.split_at_mut(self.0.len());
         for (i, path) in self.0.iter().enumerate() {
             for (sign, wave) in path {
-                values[i] += sign * wave.value(t);
-                rates[i] += sign * wave.slope(t);
+                let (time, value) = limit.pwl_sample(wave, t).unwrap_or_else(|| (t, wave.value(t)));
+                values[i] += sign * value;
+                rates[i] += sign * wave.slope(time);
             }
         }
         f(t, values, rates)

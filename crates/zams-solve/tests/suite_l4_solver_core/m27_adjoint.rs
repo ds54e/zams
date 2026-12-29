@@ -237,6 +237,56 @@ fn frozen<const N: usize>(
 }
 
 #[test]
+fn issue_2096_fixed_mesh_adjoint_crosses_repeating_pwl_reset() -> Result<()> {
+    let make = |r: f64, osdi_workers| {
+        let circuit = parse_netlist(&format!(
+            "I1 0 out PWL(0 0 1n 1m) r=0\nR1 out 0 {r}\nC1 out 0 1p"
+        ))?;
+        Simulator::new(
+            circuit,
+            Config {
+                method: Method::TrBdf2,
+                adaptive: false,
+                initial_step: 10e-12,
+                max_step: 10e-12,
+                osdi_workers,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    };
+    let stop = 1.5e-9;
+    let run = |workers| -> Result<_> {
+        let mut sim = make(1000., workers)?;
+        let out = sim.circuit.node("out").unwrap();
+        let tape = AdjointTape::record(&mut sim, stop)?;
+        let (value, gradient) = tape.objective_gradient(
+            Obj::Terminal(out),
+            &[Param::Primitive("r1".into())],
+            workers,
+        )?;
+        // RC = 1 ns. Superpose a unit ramp and a negative step at 1 ns.
+        close(
+            "terminal",
+            value,
+            0.5 + (-1.5_f64).exp() - 1. + (-0.5_f64).exp(),
+            2e-5,
+        );
+        let voltage = |r| -> Result<f64> {
+            let mut perturbed = make(r, workers)?;
+            perturbed.advance(stop)?;
+            Ok(perturbed.voltage(out))
+        };
+        let fd = (voltage(1000.1)? - voltage(999.9)?) / 0.2;
+        close("r1", gradient[0].derivative, fd, 1e-6);
+        Ok([value.to_bits(), gradient[0].derivative.to_bits()])
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn adaptive_stencils_windows_samples_and_crossing() -> Result<()> {
     let node = rc(RC)?.node("out").unwrap();
     for method in METHODS {

@@ -325,6 +325,7 @@ impl PortableCheckpoint {
         }
         Simulator {
             event_shooting: false,
+            defer_clock_projection: false,
             switch_plates: Vec::new(),
             uic_warnings: Vec::new(),
             tangent_scope: TangentScope::for_circuit(&circuit),

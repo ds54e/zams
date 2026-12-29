@@ -388,7 +388,8 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
     if !raw.contains([';', '$']) && !raw.contains("//") {
         return raw;
     }
-    let (cmd, args) = if let Some(rest) = raw.strip_prefix('+') {
+    let continuation = raw.strip_prefix('+');
+    let (cmd, args) = if let Some(rest) = continuation {
         let (cmd, args) = split(previous.unwrap_or(""));
         (
             cmd,
@@ -418,7 +419,7 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
         ]
         .iter()
         .any(|k| cmd.eq_ignore_ascii_case(k));
-    trim_inline(raw, path_end, |i| {
+    trim_inline(raw, continuation.and(previous), path_end, |i| {
         !(is_include(cmd) && raw.len() - args.len() == i && pdk_path::starts_variable(args))
             // Preserve device parameters such as $mfactor and node names.
             && (dollar_comment
@@ -431,24 +432,34 @@ pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str
 // In a DSPF device card, a separate $X=... token is a comment. A dollar
 // inside a name and doubled hierarchy separators still belong to the name.
 pub(crate) fn dspf_device_text(raw: &str) -> &str {
-    trim_inline(raw, raw.len(), |_| true)
+    trim_inline(raw, None, raw.len(), |_| true)
 }
 
-fn trim_inline(raw: &str, path_end: usize, dollar_comment: impl Fn(usize) -> bool) -> &str {
-    let mut quote = None;
+fn trim_inline<'a>(
+    raw: &'a str,
+    previous: Option<&str>,
+    path_end: usize,
+    dollar_comment: impl Fn(usize) -> bool,
+) -> &'a str {
+    let update = |quote, c| match (quote, c) {
+        (None, '\'' | '"') => Some(c),
+        (Some(q), _) if q == c => None,
+        _ => quote,
+    };
+    // The folded prefix has already lost its comments. Only a continuation
+    // can inherit a quote, including one opened several physical lines ago.
+    let mut quote = previous.and_then(|card| card.chars().fold(None, update));
     for (i, c) in raw.char_indices() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-        } else if matches!(c, '\'' | '"') {
-            quote = Some(c);
-        } else if c == ';'
-            || (i >= path_end && raw[i..].starts_with("//"))
-            || c == '$' && (i == 0 || raw[..i].ends_with(char::is_whitespace)) && dollar_comment(i)
+        if quote.is_none()
+            && (c == ';'
+                || (i >= path_end && raw[i..].starts_with("//"))
+                || c == '$'
+                    && (i == 0 || raw[..i].ends_with(char::is_whitespace))
+                    && dollar_comment(i))
         {
             return raw[..i].trim_end();
         }
+        quote = update(quote, c);
     }
     raw
 }
@@ -1661,6 +1672,7 @@ impl Cards {
     ) -> Result<Self> {
         let origin = include.origin;
         let mut cards = Self {
+            invocation: cache.invocation,
             include_paths: Some(IncludePaths::new()),
             ..Self::default()
         };
@@ -1946,6 +1958,10 @@ impl Cards {
         cache.campaign = cards.preloaded.campaign.take();
         cards.waves.campaign = cache.campaign.clone();
         cards.preloaded = cache;
+        // Guarded commands must stay inside their branches until selection.
+        if !cards.defer_controls {
+            cards.control.apply_spice_overrides(&mut cards.lines);
+        }
         // Even one explicit control tran overrides ordinary windows. Keep
         // its markers until guards, includes and .alter sections are known.
         if cards.control.present
@@ -2424,6 +2440,7 @@ impl Cards {
     }
 
     fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
+        cache.invocation = self.invocation;
         self.inputs.insert(path.to_owned());
         let header = crate::spectre::spice_alter_header(cache.read_source(path, true)?)
             .or_else(|| spice_function_header(self.invocation, path, cache));
@@ -2658,6 +2675,9 @@ impl CampaignSources {
 pub(crate) struct CardCache {
     pub(crate) campaign: Option<Arc<CampaignSources>>,
     pub(crate) sourcepath: SourcePath,
+    // Deferred includes must lower control sweeps and measurements in
+    // the same mode as eager includes, including during batch planning.
+    invocation: Invocation,
     control_sources: Option<crate::front::Sources>,
     // The batch planner has already copied selected top-level analysis
     // and measurement cards out of deferred includes in declaration order.
@@ -2671,6 +2691,16 @@ pub(crate) struct CardCache {
 }
 
 impl CardCache {
+    // Grid selection can read an include before point elaboration. Match
+    // its command language and skip analyses already scheduled by batch.
+    pub(crate) fn inherit_context(&mut self, root: &Self) {
+        self.invocation = root.invocation;
+        self.batch_scheduled = root.batch_scheduled;
+        if !root.sourcepath.is_empty() && self.sourcepath.is_empty() {
+            self.sourcepath = root.sourcepath.clone();
+        }
+    }
+
     fn control_at(&mut self, invocation: Invocation, origin: &SourceLine) -> Result<ControlBlock> {
         let mut lines = self.source(&origin.file)?.lines().enumerate();
         let (_, opening) = lines.nth(origin.line - 1).ok_or("missing .control")?;
@@ -3683,6 +3713,20 @@ InClUdE 'device wrapper.spice' $wrapper
         assert_eq!(lines, ordinary);
         assert!(!cards.has_deferred_cards());
         Ok(())
+    }
+
+    #[test]
+    fn issue_2094_continuation_keeps_comment_markers_inside_open_quotes() {
+        for quote in ['\'', '"'] {
+            let prefix = format!(".param name={quote}a b");
+            let part = format!("+ c ; $ // d{quote}");
+            let raw = format!("{part} ; ignored");
+            assert_eq!(super::physical_card(&raw, Some(&prefix)), part);
+            assert_eq!(
+                super::physical_card("R1 a 0 1k ; new", Some(&prefix)),
+                "R1 a 0 1k"
+            );
+        }
     }
 
     #[test]

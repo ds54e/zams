@@ -405,6 +405,98 @@ fn short_source_ramps_bound_restart_charge() -> Result<()> {
 }
 
 #[test]
+fn issue_2096_rounded_pwl_stop_preserves_both_sides_of_the_wrap() -> Result<()> {
+    let c = zams_solve::parse_netlist("V1 p 0 PWL(0 0 1u 0 11u 1) r=1u\nR1 p 0 1k")?;
+    let p = c.node("p").unwrap();
+    let stop = 51e-6_f64;
+    let edge = c.next_break(50e-6).unwrap();
+    assert_eq!(edge, stop.next_down());
+    // Point evaluation remains right of the discontinuity one ulp later.
+    assert!(c.dc(stop, &zams_solve::linear::Backend::Auto)?[p.0].abs() < 1e-14);
+    for adaptive in [false, true] {
+        let mut sim = Simulator::new(
+            c.clone(),
+            Config {
+                adaptive,
+                ..fixed(Method::SpiceTrap, 0.5e-6)
+            },
+            vec![],
+            true,
+        )?;
+        sim.advance(stop)?;
+        assert_eq!(sim.time, stop);
+        assert_eq!(sim.voltage(p), 1.);
+        let next = sim.step(52e-6)?.0;
+        assert!(next.first[p.0].abs() < 1e-14);
+        assert!((next.last[p.0] - (next.end - edge) / 10e-6).abs() < 1e-14);
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2096_pwl_wraps_share_a_stop_with_another_reset() -> Result<()> {
+    let stop = 51e-6_f64;
+    let late = stop.next_down();
+    let early = late.next_down();
+    for pulse in [false, true] {
+        // The second source either resets at the exact stop or wraps one
+        // ulp before Va. Check the dense step and the published state.
+        let other = if pulse {
+            "PULSE(0 2 0 51u 1u 0 51u)".to_owned()
+        } else {
+            format!("PWL(0 0 {early} 2) r=0")
+        };
+        let c =
+            zams_solve::parse_netlist(&format!("Va a 0 PWL(0 0 1u 0 11u 1) r=1u\nVb b 0 {other}"))?;
+        let [a, b] = ["a", "b"].map(|name| c.node(name).unwrap());
+        let edge = c.next_break(50e-6).unwrap();
+        assert_eq!(edge, if pulse { late } else { early });
+        assert_eq!(c.next_break(edge), Some(if pulse { stop } else { late }));
+        for adaptive in [false, true] {
+            let mut sim = Simulator::new(
+                c.clone(),
+                Config {
+                    adaptive,
+                    ..fixed(Method::SpiceTrap, 0.5e-6)
+                },
+                vec![],
+                true,
+            )?;
+            sim.advance(50.75e-6)?;
+            let last = sim.step(stop)?.0;
+            assert_eq!(last.end, stop);
+            assert_eq!(last.last[a.0], 1.);
+            assert_eq!(last.last[b.0], 2.);
+            assert_eq!(sim.voltage(a), 1.);
+            assert_eq!(sim.voltage(b), if pulse { 0. } else { 2. });
+            let next = sim.step(52e-6)?.0;
+            assert!(next.first[a.0].abs() < 1e-14);
+            assert!(next.first[b.0].abs() < 1e-14);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_2099_pulse_distinguishes_roundoff_from_a_real_gap_or_reset() -> Result<()> {
+    for (rise, fall, period) in [(0.49e-9, 0.26e-9, 0.75e-9), (64e-9, 61e-9, 125e-9)] {
+        let circuit = |period| {
+            zams_solve::parse_netlist(&format!("V1 p 0 PULSE(0 1 0 {rise} {fall} 0 {period})"))
+        };
+        let c = circuit(period)?;
+        assert_eq!(c.next_break(rise), Some(period));
+        assert_eq!(c.next_pulse_reset(0.), None);
+        assert_eq!(c.min_source_interval(), fall);
+        let longer = circuit(period * 1.000001)?;
+        assert_eq!(longer.next_break(rise), Some(rise + fall));
+        assert_eq!(longer.next_break(rise + fall), Some(period * 1.000001));
+        let shorter = circuit(period * 0.999999)?;
+        assert_eq!(shorter.next_pulse_reset(0.), Some(period * 0.999999));
+    }
+    Ok(())
+}
+
+#[test]
 fn computed_pulse_edge_merges_only_with_a_roundoff_tail() -> Result<()> {
     // 2 us + 8 us rounds one ulp below the decimal stop.
     let deck = parse_spice_str(

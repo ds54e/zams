@@ -173,7 +173,7 @@ impl Budget {
 // "set" evaluates a control expression immediately. An option can reference
 // deck parameters that only become available when the analysis is built.
 enum Temperature {
-    Set(f64),
+    Set(f64, SourceLine),
     Option(SpiceLine),
 }
 
@@ -207,9 +207,8 @@ pub(super) struct State {
     pub workers: usize,
     square: bool,
     temp: Option<Temperature>,
-    // The card reader lowers solver options into the deck. Track their
-    // control sites so reset can drop them without touching deck options.
-    options: BTreeMap<IncludeSite, bool>,
+    // Executed settings in script order, independent of the deck cards.
+    options: Vec<SpiceLine>,
     pub(super) ascii: bool,
     append: bool,
     wr: raw::Wrdata,
@@ -427,8 +426,7 @@ impl State {
         let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
         let mut tran_readings_only = true;
-        let mut options = BTreeMap::new();
-        for (origin, text) in program {
+        for (_, text) in program {
             let (cmd, args) = cards::split(text);
             let cmd = cmd.to_ascii_lowercase();
             // Only a straight-line program with no vector consumers can
@@ -440,9 +438,6 @@ impl State {
                     "meas" | "measure" => cards::split(args).0.eq_ignore_ascii_case("tran"),
                     _ => false,
                 };
-            if matches!(cmd.as_str(), "option" | "options") {
-                options.insert((origin.file.clone(), origin.line), true);
-            }
             if matches!(cmd.as_str(), "meas" | "measure") {
                 let (analysis, body) = cards::split(args);
                 if analysis.eq_ignore_ascii_case("tran") {
@@ -497,7 +492,7 @@ impl State {
             workers: 1,
             square: false,
             temp: None,
-            options,
+            options: Vec::new(),
             ascii: false,
             append: false,
             wr: Default::default(),
@@ -634,12 +629,10 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn configure(&self, cards: &mut Cards) -> Result<()> {
-        if self.resets > 0 && !self.options.is_empty() {
-            cards
-                .lines
-                .retain(|line| !site(line).is_some_and(|s| self.options.get(&s) == Some(&false)));
-        }
+    pub(super) fn configure(
+        &self,
+        cards: &mut Cards,
+    ) -> Result<Option<Vec<crate::spectre::Template>>> {
         self.edits.apply(cards)?;
         for line in &mut cards.lines {
             if line.text.contains('$')
@@ -648,29 +641,62 @@ impl State {
                 line.text = self.expand(&line.text)?;
             }
         }
-        match &self.temp {
-            Some(Temperature::Set(temp)) => crate::deck::apply_overrides(
-                cards,
-                &BTreeMap::from([("--temp".into(), temp.to_string())]),
-            )?,
-            Some(Temperature::Option(line)) => cards.insert_base(line.clone()),
-            None => (),
+        let evaluated;
+        let temp = match &self.temp {
+            Some(Temperature::Set(temp, _)) if cards.spectre.is_empty() => {
+                crate::deck::apply_overrides(
+                    cards,
+                    &BTreeMap::from([("--temp".into(), temp.to_string())]),
+                )?;
+                None
+            }
+            // Native analyses are rebuilt from their original input. Supply
+            // the evaluated temperature to the same pass as the other options.
+            Some(Temperature::Set(temp, origin)) => {
+                evaluated = SpiceLine {
+                    text: format!(".temp {temp}"),
+                    source: Some(origin.clone()),
+                };
+                Some(&evaluated)
+            }
+            Some(Temperature::Option(line)) => Some(line),
+            None => None,
+        };
+        let options = self.options.iter().chain(temp);
+        if !cards.spectre.is_empty() {
+            let replace_temp = matches!(self.temp, Some(Temperature::Set(..)));
+            return crate::spectre::Template::with_batch_options(cards, options, replace_temp);
         }
-        Ok(())
+        for line in options {
+            cards.insert_base(line.clone());
+        }
+        Ok(None)
     }
     fn reset(&mut self) {
         self.edits.reset();
         self.temp = None;
-        for enabled in self.options.values_mut() {
-            *enabled = false;
-        }
+        self.options.clear();
         self.resets += 1;
     }
 
     fn option(&mut self, origin: &SourceLine, args: &str) -> Result<()> {
-        self.options
-            .insert((origin.file.clone(), origin.line), true);
-        if let Some(temp) = crate::front::operating_temperature(".option", args)? {
+        let (temp, settings) = cards::ControlBlock::option_settings(
+            args,
+            cards::Invocation {
+                sequential: true,
+                command: None,
+            },
+        )?;
+        if !settings.is_empty() {
+            // A loop may revisit this command. Keep its latest execution.
+            self.options
+                .retain(|line| line.source.as_ref() != Some(origin));
+            self.options.push(SpiceLine {
+                text: format!(".option {settings}"),
+                source: Some(origin.clone()),
+            });
+        }
+        if let Some(temp) = temp {
             self.temp = Some(Temperature::Option(SpiceLine {
                 text: format!(".temp {temp}"),
                 source: Some(origin.clone()),
@@ -978,7 +1004,7 @@ impl State {
         append(rest)?;
         Ok((out, local))
     }
-    fn set(&mut self, args: &str) -> Result<()> {
+    fn set(&mut self, origin: &SourceLine, args: &str) -> Result<()> {
         let fields = crate::front::comma_fields(args)?;
         let mut it = fields.into_iter().peekable();
         while let Some(k) = it.next() {
@@ -1004,7 +1030,7 @@ impl State {
                         .workers
                         .min(std::thread::available_parallelism().map_or(1, usize::from));
                 }
-                "temp" => self.temp = Some(Temperature::Set(self.scalar(value)?)),
+                "temp" => self.temp = Some(Temperature::Set(self.scalar(value)?, origin.clone())),
                 "sqrnoise" => self.square = true,
                 "appendwrite" => self.append = true,
                 "filetype" => {
@@ -1404,7 +1430,7 @@ impl State {
                     .insert("--param-seed".into(), self.resets.to_string());
             }
             "save" => self.saves.save_command(args, origin)?,
-            "set" => self.set(args)?,
+            "set" => self.set(origin, args)?,
             "option" | "options" => self.option(origin, args)?,
             "unset" => {
                 for key in args.split_whitespace() {
@@ -1422,7 +1448,7 @@ impl State {
                     }
                 }
             }
-            "setplot" if args.eq_ignore_ascii_case("new") => self.set("curplot=new")?,
+            "setplot" if args.eq_ignore_ascii_case("new") => self.set(origin, "curplot=new")?,
             "setplot" => self.set_plot(args)?,
             "setscale" => self.set_scale(args)?,
             "setcs" => self.set_metadata(args)?,

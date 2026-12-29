@@ -25,7 +25,7 @@ impl Circuit {
         let Some(corner) = self.next_break(start).filter(|&t| t < stop) else {
             return stop;
         };
-        let slack = (8. * f64::EPSILON * corner).min(0.25 * dt.min(corner - start));
+        let slack = (crate::circuit::SOURCE_SNAP_REL * corner).min(0.25 * dt.min(corner - start));
         let end = self.coincident_pulse_end(corner, (corner + slack).min(stop), true);
         if stop - end <= slack && self.isolated_source_break(end, stop) {
             stop

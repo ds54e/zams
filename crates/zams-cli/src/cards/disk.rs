@@ -5,8 +5,8 @@ use super::*;
 use crate::compile::digest;
 use std::io::{Read, Write};
 
-// v13 records macro boundaries as ordinary subcircuit cards.
-const SCHEMA: &[u8] = b"zams-spice-cards-v13";
+// v14 strips inline comments after a quote closes on a continuation.
+const SCHEMA: &[u8] = b"zams-spice-cards-v14";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]
