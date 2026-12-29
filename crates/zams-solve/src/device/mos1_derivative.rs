@@ -79,8 +79,20 @@ impl std::ops::Mul for Jet {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Axis {
+    Voltage(usize),
+    Gamma { dvth: f64 },
+}
+
+impl Axis {
+    fn voltage(self, pin: usize) -> f64 {
+        f64::from(matches!(self, Self::Voltage(i) if i == pin))
+    }
+}
+
 struct Channel {
-    axis: usize,
+    axis: Axis,
     d: usize,
     s: usize,
     u: Jet,
@@ -177,6 +189,10 @@ impl Mos1 {
     }
 
     fn small_signal(&self, x: &[f64], axis: usize) -> Channel {
+        self.direction(x, Axis::Voltage(axis))
+    }
+
+    fn direction(&self, x: &[f64], axis: Axis) -> Channel {
         let sign = self.sign();
         let (d, s) = if sign * (x[0] - x[2]) < 0. {
             (2, 0)
@@ -186,7 +202,7 @@ impl Mos1 {
         let x: [Jet; 4] = from_fn(|i| {
             let mut z = Jet::constant(x[i]);
             z.g[i] = 1.;
-            z.dx = z.g[axis];
+            z.dx = axis.voltage(i);
             z
         });
         let overdrive = |i: usize| {
@@ -197,7 +213,14 @@ impl Mos1 {
             } else {
                 0.
             };
-            (x[1] - x[i]).scale(sign) - b.map(von, -body, -curve)
+            let mut threshold = b.map(von, -body, -curve);
+            if let Axis::Gamma { dvth } = axis {
+                // Von and VTH already share the thermal shift. Their
+                // difference contains only the bias-dependent body term.
+                threshold.dx = dvth + (von - self.vth) / self.gamma;
+                threshold.h = threshold.g.map(|v| v / self.gamma);
+            }
+            (x[1] - x[i]).scale(sign) - threshold
         };
         let (u, v) = (overdrive(s), overdrive(d));
         let vds = (x[d] - x[s]).scale(sign);
@@ -225,7 +248,10 @@ impl Mos1 {
             let mut z = Jet::constant(self.sign() * (x[1] - x[pin]) - self.vth);
             z.g[1] = self.sign();
             z.g[pin] = -self.sign();
-            z.dx = z.g[ch.axis];
+            z.dx = match ch.axis {
+                Axis::Voltage(i) => z.g[i],
+                Axis::Gamma { dvth } => -dvth,
+            };
             z
         };
         if self.gamma == 0. {
@@ -243,7 +269,21 @@ impl Mos1 {
             let bulk = gate(3);
             let [qs, qd] = [bulk - u, bulk - v].map(|gap| {
                 let (value, slope, curve) = shift(gap.v);
-                gap.map(value, slope, curve)
+                let mut q = gap.map(value, slope, curve);
+                if matches!(ch.axis, Axis::Gamma { .. }) {
+                    // The inverse depletion law is q = gamma * f(g - q).
+                    // The common VTH shift cancels in the gap. Its conversion
+                    // to the depletion law's 300.15 K reference still moves g.
+                    // Differentiate q and its slope with respect to gamma.
+                    let phi = surface_potential(self.phi, self.kelvin(), 300.15).max(0.);
+                    let dg = self.phi.sqrt() - phi.sqrt() - value / self.gamma;
+                    q.dx += value / self.gamma + slope * dg;
+                    let ds = slope * (1. - slope) / self.gamma + curve * dg;
+                    for (h, g) in q.h.iter_mut().zip(gap.g) {
+                        *h += ds * g;
+                    }
+                }
+                q
             });
             let delta = span(u - v + (qs - qd)) - span(u - v);
             (dep, (qs + qd + delta).scale(0.5))
@@ -331,6 +371,26 @@ impl Mos1 {
         self.stamp_partial(x, &self.small_signal(x, axis), out);
     }
 
+    // For nonzero GAMMA return the equivalent gate-voltage change for
+    // channel noise and the Meyer partition, both functions of overdrive.
+    pub(crate) fn gamma_stamp(
+        &self,
+        x: &[f64],
+        nominal_phi: f64,
+        out: &mut LocalStamp,
+    ) -> Option<f64> {
+        if self.gamma == 0. {
+            return None;
+        }
+        // Differentiate apply_temperature at the model's actual TNOM.
+        let dvth = self.phi.max(0.).sqrt() - nominal_phi.max(0.).sqrt();
+        let ch = self.direction(x, Axis::Gamma { dvth });
+        self.stamp_partial(x, &ch, out);
+        out.f[ch.d] = self.sign() * self.multiplier * ch.current.dx;
+        out.f[ch.s] = -out.f[ch.d];
+        Some(self.sign() * ch.u.dx)
+    }
+
     fn stamp_partial(&self, x: &[f64], ch: &Channel, out: &mut LocalStamp) {
         let Channel {
             axis,
@@ -364,7 +424,7 @@ impl Mos1 {
         }
         let vt = K_OVER_Q * self.kelvin();
         for (i, isat) in [0, 2].into_iter().zip(self.saturation_currents()) {
-            let dv = sign * (f64::from(axis == 3) - f64::from(axis == i));
+            let dv = sign * (axis.voltage(3) - axis.voltage(i));
             if dv == 0. {
                 continue;
             }

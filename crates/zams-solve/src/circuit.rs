@@ -3330,6 +3330,7 @@ impl CircuitBuilder {
         junctions: [usize; 2],
     ) -> usize {
         m.tnom = m.tnom.or(self.tnom);
+        let nominal_phi = m.phi;
         if m.apply_temperature(temp).is_err() {
             self.invalid_device.get_or_insert_with(|| {
                 error(format!(
@@ -3344,6 +3345,7 @@ impl CircuitBuilder {
         let end = self.resistors.len();
         let stamps = sens::Mos1Stamps {
             channel,
+            nominal_phi,
             junctions: junctions.iter().sum(),
             drain_junctions: junctions[0],
             series: end - series_count..end,

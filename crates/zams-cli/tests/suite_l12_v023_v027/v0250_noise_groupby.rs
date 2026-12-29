@@ -19,7 +19,7 @@ fn same_total_and_group_bits() {
     let base = ["noise", "d.sp", "--parasitics", "rc.dspf"];
     let plain = c.run(&base, 0);
     for (mode, labels) in [
-        ("instance", &["xa", "xb", "resistor[4]"][..]),
+        ("instance", &["xa", "xb", "parasitic.R0(b/b:1)"][..]),
         ("subckt", &["foo", "(top)"]),
         ("net", &["b", "(devices)"]),
     ] {

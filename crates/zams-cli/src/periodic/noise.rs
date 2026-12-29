@@ -274,7 +274,7 @@ pub(crate) fn load(
     if let Some(rc) = &deck.parasitics {
         for (i, (p, n, r)) in rc.resistances().enumerate() {
             devices.push(Device {
-                name: format!("parasitic.R{i}({p}/{n})"),
+                name: rc.resistor_label(i),
                 law: Law::Resistor(node(c, p)?, node(c, n)?, 4. * 1.380649e-23 * kelvin / r),
             });
         }

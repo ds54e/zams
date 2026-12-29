@@ -757,9 +757,12 @@ pub(super) fn run(
                         if !power.is_finite() {
                             return Err("non-finite ranked noise contribution".into());
                         }
+                        let wire = groups::wire_label(deck, id);
                         let label = names
                             .get(id)
-                            .map_or_else(|| deck.display_name(id), |c| &c.name);
+                            .map(|c| c.name.as_str())
+                            .or(wire.as_deref())
+                            .unwrap_or_else(|| deck.display_name(id));
                         let name = hb::quoted(&native.label(label), table.json);
                         table.row(&format!("{totals},{},{name},{power}", i + 1));
                     }

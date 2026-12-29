@@ -290,6 +290,18 @@ impl Network {
             .iter()
             .map(move |&(p, n, r)| (names[p as usize], names[n as usize], r))
     }
+    // Resolve only the ranked wires. Building labels for the entire
+    // extraction would defeat the bounded top-k sweep.
+    pub(crate) fn resistor_label(&self, i: usize) -> String {
+        let (p, n, _) = self.resistors[i];
+        let pin = |id| {
+            self.circuit_aliases
+                .get(&id)
+                .or_else(|| self.literal_names.get(&id))
+                .map_or_else(|| self.names.name(id), String::as_str)
+        };
+        format!("parasitic.R{i}({}/{})", pin(p), pin(n))
+    }
     // Use the same bound names and live branches as stamp(), including
     // ideal boundary ties that survived short collapse.
     pub(crate) fn passive_links(&self) -> impl Iterator<Item = (char, &str, &str)> {

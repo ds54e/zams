@@ -2,6 +2,8 @@
 //! The principal element retains its name for branch probes and coupling.
 use super::*;
 
+pub(crate) const PRIVATE_TAG: &str = "__lt_";
+
 pub(crate) fn candidate(text: &str) -> bool {
     let (cmd, args) = split(text);
     cmd.starts_with(['c', 'C', 'l', 'L', 'v', 'V'])
@@ -40,7 +42,7 @@ pub(crate) fn scoped<'a>(
 }
 
 fn expand(lines: &mut Vec<Cow<'_, SpiceLine>>, reserved: &dyn Fn(&str) -> bool) -> Result<()> {
-    let mut tag = "__lt_".to_owned();
+    let mut tag = PRIVATE_TAG.to_owned();
     while reserved(&tag)
         || lines
             .iter()
@@ -132,5 +134,18 @@ pub(crate) fn seed_series_capacitors(deck: &mut zams_solve::SpiceDeck) {
         .collect();
     for (plate, volts) in seeds {
         deck.ic.entry(plate).or_insert(volts);
+    }
+}
+
+// A series resistor shares its local name with the private pin apart
+// from the R designator. Parallel losses have no private pin.
+pub(crate) fn loss_parameter(r: &zams_solve::SpiceElement) -> Option<&'static str> {
+    let name = r.name.rsplit('.').next()?;
+    if name.starts_with("rp__lt_") {
+        Some("rpar")
+    } else {
+        (name.starts_with("r__lt_")
+            && name.strip_prefix('r')? == r.nodes.get(1)?.rsplit('.').next()?)
+        .then_some("rser")
     }
 }

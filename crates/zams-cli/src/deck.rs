@@ -699,7 +699,9 @@ impl LoadedDeck {
     }
     pub fn display_name<'a>(&'a self, name: &'a str) -> &'a str {
         let label = self.probe_name(name);
-        if label != name || !name.contains('%') {
+        if label != name
+            || !(name.contains('%') || name.contains(crate::cards::parasitics::PRIVATE_TAG))
+        {
             return label;
         }
         // Print literal SPICE components in reports only when the label
@@ -713,10 +715,69 @@ impl LoadedDeck {
                         names.insert(internal.clone(), public);
                     }
                 }
+                self.loss_spellings(&mut names);
                 names
             })
             .get(name)
             .map_or(name, String::as_str)
+    }
+    // Both losses share the principal's physical card. Include the instance
+    // path because repeated cells can even have identical external pins.
+    fn loss_spellings(&self, names: &mut BTreeMap<String, String>) {
+        fn split(name: &str) -> (&str, &str) {
+            name.rsplit_once('.').unwrap_or(("", name))
+        }
+        let losses: BTreeMap<_, _> = self
+            .elements()
+            .iter()
+            .filter(|r| r.kind == 'r')
+            .filter_map(|r| {
+                let axis = crate::cards::parasitics::loss_parameter(r)?;
+                let loc = r.location.as_ref()?;
+                let (scope, local) = split(&r.name);
+                Some(((&loc.file, loc.line, scope, axis), (r, local)))
+            })
+            .collect();
+        if losses.is_empty() {
+            return;
+        }
+        let mut bind = |owner: &str, pins: &[String], origin: &Option<zams_solve::SourceLine>| {
+            let Some(loc) = origin else { return };
+            let (scope, local) = split(owner);
+            for (axis, pin) in [("rser", &pins[0]), ("rpar", &pins[1])] {
+                let key = (&loc.file, loc.line, scope, axis);
+                let Some(&(r, resistor)) = losses.get(&key) else {
+                    continue;
+                };
+                // Cp and Rp share a generated tag and both external pins.
+                // The parallel capacitor is a sibling, never the principal.
+                if r.nodes.get(1) != Some(pin)
+                    || local.strip_prefix('c') == resistor.strip_prefix('r')
+                {
+                    continue;
+                }
+                let label = names
+                    .get(owner)
+                    .map_or_else(|| self.probe_name(owner), String::as_str);
+                names.insert(r.name.clone(), format!("{label}.{axis}"));
+            }
+        };
+        for e in self
+            .elements()
+            .iter()
+            .filter(|e| matches!(e.kind, 'c' | 'l' | 'v'))
+        {
+            bind(&e.name, &e.nodes, &e.location);
+        }
+        // A voltage source can be routed outside SpiceDeck.
+        for port in &self.rf.ports {
+            bind(&port.name, &port.pins, &port.origin);
+        }
+        for (extra, origin) in &self.extra {
+            if let crate::devices::Extra::FileSource { name, pins, .. } = extra {
+                bind(name, pins, origin);
+            }
+        }
     }
     pub(super) fn independent_sources(&self) -> impl Iterator<Item = (&str, bool, &[String])> {
         self.elements()

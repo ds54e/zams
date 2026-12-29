@@ -36,34 +36,51 @@ fn stitched_net(deck: &LoadedDeck, name: &str) -> Option<String> {
     Some(format!("{path}.{}", zams_solve::escape_spice_name(net)))
 }
 
+fn wire_index(deck: &LoadedDeck, name: &str) -> Option<usize> {
+    let range = deck.rc_range.get()?;
+    let crate::devices::NoiseStamp::Resistor(i) = crate::devices::NoiseStamp::parse(name)? else {
+        return None;
+    };
+    range.contains(&i).then(|| i - range.start)
+}
+
+pub(super) fn wire_label(deck: &LoadedDeck, name: &str) -> Option<String> {
+    let rc = deck.parasitics.as_ref()?;
+    Some(rc.resistor_label(wire_index(deck, name)?))
+}
+
 pub(crate) fn key(deck: &LoadedDeck, mode: &str, name: &str) -> String {
+    if mode == "instance" {
+        if let Some(label) = wire_label(deck, name) {
+            return label;
+        }
+    }
     if mode == "net" {
         if let Some(net) = stitched_net(deck, name) {
             return net;
         }
-        let idx = name
-            .strip_prefix("resistor[")
-            .and_then(|s| s.strip_suffix(']'))
-            .and_then(|s| s.parse::<usize>().ok())
-            .and_then(|i| {
-                let range = deck.rc_range.get()?;
-                range.contains(&i).then(|| i - range.start)
-            })
-            .or_else(|| {
-                name.strip_prefix("parasitic.R")?
-                    .split_once('(')?
-                    .0
-                    .parse()
-                    .ok()
-            });
+        let idx = wire_index(deck, name).or_else(|| {
+            name.strip_prefix("parasitic.R")?
+                .split_once('(')?
+                .0
+                .parse()
+                .ok()
+        });
         return idx
             .and_then(|i| deck.parasitics.as_ref()?.owner(i))
             .unwrap_or("(devices)")
             .into();
     }
-    let parent = name
-        .rsplit_once('.')
-        .and_then(|(path, _)| deck.instance_cells.get_key_value(path));
+    // Rser and Rpar can be ordinary resistors. Only look through a parameter
+    // suffix when the full name has no enclosing instance.
+    let cell = |n: &str| {
+        n.rsplit_once('.')
+            .and_then(|(path, _)| deck.instance_cells.get_key_value(path))
+    };
+    let parent = cell(name).or_else(|| match name.rsplit_once('.')? {
+        (owner, "rser" | "rpar") => cell(owner),
+        _ => None,
+    });
     if mode == "subckt" {
         parent
             .map(|(_, master)| deck.stitched.masters.get(master).unwrap_or(master).clone())

@@ -199,6 +199,8 @@ pub struct SensitivityPoint {
 #[derive(Clone, Debug)]
 pub(super) struct Mos1Stamps {
     pub channel: usize,
+    /// Surface potential before the operating-temperature adjustment to VTO.
+    pub nominal_phi: f64,
     pub junctions: usize,
     pub drain_junctions: usize,
     pub series: std::ops::Range<usize>,
@@ -712,6 +714,26 @@ pub(super) struct DiodePartial {
     pub(super) q: f64,
     g: f64,
     c: f64,
+}
+
+// Fixed-bias capacitance slopes shared by the two RF adjoints. TT also
+// stores charge on the noiseless GMIN shunt inside the series resistance.
+pub(super) fn diode_capacitance_partials(
+    d: &super::Diode,
+    cap: DiodeCapacitance,
+    v: f64,
+    g: f64,
+) -> impl Iterator<Item = (&'static str, f64, f64)> {
+    let area = d.area;
+    (cap.tt != 0.)
+        .then(|| ("tt", cap.tt, g + d.gmin_cap / cap.tt))
+        .into_iter()
+        .chain(
+            cap.nominal_partials(v, d.cap_scale.as_deref())
+                .into_iter()
+                .flatten()
+                .map(move |(axis, value, _, dc)| (axis, value, area * dc)),
+        )
 }
 
 pub(super) fn diode_partials(
@@ -1317,6 +1339,25 @@ impl Circuit {
             );
         }
         Ok(())
+    }
+
+    // Both RF adjoints differentiate the extrinsic resistance per copy.
+    // The private endpoint identifies the terminal even if only RS exists.
+    pub(super) fn mos1_series_parameters(&self) -> Vec<Entry> {
+        let mut series = Vec::new();
+        for (name, device) in self.core.sens_devices.ordinary() {
+            if let Device::Mos1(mos, _, stamps) = device {
+                for i in stamps.series.clone() {
+                    let (_, pin, r) = self.core.resistors[i];
+                    let axis = if pin == mos.terminals[0] { "rd" } else { "rs" };
+                    series.push((
+                        format!("{name}.{axis}"),
+                        Device::Resistor(i, r * mos.multiplier, 1. / mos.multiplier),
+                    ));
+                }
+            }
+        }
+        series
     }
 
     pub(super) fn hb_linear_partials<'a>(

@@ -16,7 +16,7 @@
 
 use super::{
     lti::BiasNoise,
-    sens::{difference, Device},
+    sens::{difference, diode_capacitance_partials, Device},
     voltage, Circuit, Node, XfSource, GROUND,
 };
 use crate::{
@@ -100,12 +100,13 @@ impl Circuit {
     /// spot has zero bandwidth and returns zero RMS and RMS derivatives.
     ///
     /// Columns cover named R/C/L and mutual coupling, controlled-source gains,
-    /// constant voltage and current drives (`.dc`), and Shockley diode `.is`
-    /// and `.rs` (when present). Diode KF and AF are fixed coefficients of
-    /// the bias-dependent flicker noise.
+    /// constant voltage and current drives (`.dc`), Shockley diode `.is` and,
+    /// when present, `.rs`, depletion `.cjo`, `.vj`, `.m` and diffusion `.tt`.
+    /// Diode KF and AF are fixed coefficients of the bias-dependent flicker noise.
     ///
     /// Intrinsic MOS1 columns are `.w`, `.l`, signed VTO (`.vth0`), `.kp`
-    /// and `.lambda` at operating temperature. A Meyer gate adds `.tox`,
+    /// and `.lambda` at operating temperature, plus nonzero `.gamma` and
+    /// per-copy series resistances `.rd` and `.rs`. A Meyer gate adds `.tox`,
     /// including the change in KP when derived from mobility and TOX.
     /// The reference is a unit excitation independent of AC card magnitude
     /// and phase. Both the AC and DC derivatives use analytic device stamps.
@@ -413,6 +414,7 @@ struct Channel<'a> {
     x: [f64; 4],
     rows: Pair,
     columns: BTreeMap<&'static str, usize>,
+    gamma: Option<(usize, f64)>,
 }
 
 struct Junction {
@@ -462,7 +464,8 @@ impl<'a> Model<'a> {
         let devices = &c.core.sens_devices;
         // The linear stamps already handle KVL resistors, flux constraints,
         // controlled sources and residual-row routing.
-        let linear = c.hb_linear_partials(devices.iter())?;
+        let series = c.mos1_series_parameters();
+        let linear = c.hb_linear_partials(devices.iter().chain(&series))?;
         let mut model = Self {
             parameters: linear.labels,
             ..Self::default()
@@ -535,6 +538,19 @@ impl<'a> Model<'a> {
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), i))
             .collect();
+        // The ordinary sweep groups series noise with the channel. The
+        // adjoint needs the individual thermal powers for RD and RS.
+        for (name, device) in series {
+            if let Device::Resistor(i, ..) = device {
+                model.labels[i] = name.as_str().into();
+                model.add_thermal(
+                    &columns,
+                    &name,
+                    i,
+                    c.core.resistor_branches.contains_key(&i),
+                )?;
+            }
+        }
         for (name, device) in devices {
             match device {
                 Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => {
@@ -553,12 +569,19 @@ impl<'a> Model<'a> {
                     model.parameters.push((format!("{name}.is"), d.nominal_is));
                     let junction = &mut model.junctions[*index];
                     junction.is_column = Some(j);
-                    let dg = junction.g / d.nominal_is;
+                    let g = junction.g;
+                    let dg = g / d.nominal_is;
                     let (rows, pins) = (junction.rows, junction.pins);
                     model.dc.push((j, rows, -junction.current / d.nominal_is));
                     model.stamp(Axis::Parameter(j), rows, pins, dg, cap.tt * dg);
+                    let v = voltage(bias, d.p) - voltage(bias, d.n);
+                    for (axis, value, dc) in diode_capacitance_partials(d, *cap, v, g) {
+                        let j = model.parameters.len();
+                        model.parameters.push((format!("{name}.{axis}"), value));
+                        model.stamp(Axis::Parameter(j), rows, pins, 0., dc);
+                    }
                 }
-                Device::Mos1(mos, gate, _) => {
+                Device::Mos1(mos, gate, stamps) => {
                     let x = mos.terminals.map(|node| voltage(bias, node));
                     mos.check_ac_bias(&x)?;
                     let mut channel = Channel {
@@ -566,6 +589,7 @@ impl<'a> Model<'a> {
                         gate: gate.as_deref(),
                         x,
                         columns: BTreeMap::new(),
+                        gamma: None,
                         rows: rows(c, (mos.terminals[0], mos.terminals[2])),
                     };
                     let mut add = |axis, nominal, channel_stamp: Option<&LocalStamp>| {
@@ -612,6 +636,15 @@ impl<'a> Model<'a> {
                     }
                     if let Some(gate) = gate {
                         add("tox", gate.oxide.tox, None);
+                    }
+                    if let Some(dv) = mos.gamma_stamp(&x, stamps.nominal_phi, &mut local) {
+                        add("gamma", mos.gamma, Some(&local));
+                        let j = channel.columns["gamma"];
+                        if let Some(gate) = gate {
+                            gate.gamma_partial(dv, bias, &mut local);
+                            model.local_stamp(c, Axis::Parameter(j), &gate.nodes, &local);
+                        }
+                        channel.gamma = Some((j, dv));
                     }
                     model.channels.push(channel);
                 }
@@ -818,6 +851,9 @@ impl<'a> Model<'a> {
         for m in &self.channels {
             let (dx, dp) = m.mos.noise_partials(&m.x, hz, m.gate.map(|g| &g.oxide))?;
             let weight = difference(h, m.rows).norm2();
+            if let Some((j, dv)) = m.gamma {
+                grad.direct[j] += weight * dx[1] * dv;
+            }
             for (node, v) in m.mos.terminals.into_iter().zip(dx) {
                 inject(&mut grad.bias, (node, GROUND), weight * v);
             }
@@ -1081,7 +1117,7 @@ mod tests {
     use super::*;
     use crate::{parse_netlist, CircuitBuilder, Source};
 
-    const N: usize = 16;
+    const N: usize = 21;
     const NAMES: [&str; N] = [
         "rs",
         "rload",
@@ -1099,10 +1135,15 @@ mod tests {
         "rout",
         "vin.dc",
         "vdd.dc",
+        "d1.cjo",
+        "d1.vj",
+        "d1.m",
+        "d1.tt",
+        "m1.gamma",
     ];
     const NOMINAL: [f64; N] = [
         100., 1200., 2500., 3e-12, 0.9e-12, 15e-9, 55e-6, 0.5e-6, 0.45, 140e-6, 1e-14, 0.08, 75.,
-        220., 0.72, 1.8,
+        220., 0.72, 1.8, 0.25e-12, 1., 0.5, 0.1e-9, 0.2,
     ];
     const GRID: [f64; 6] = [4e7, 8e7, 1.6e8, 2.7e8, 5e8, 9e8];
     const OPTIONS: NoiseAdjointOptions<'_> = NoiseAdjointOptions {
@@ -1117,7 +1158,8 @@ mod tests {
     // both capacitances visible in the noise figure. The diode conducts
     // at the drain bias and adds diffusion and depletion capacitance.
     fn lna(p: [f64; N]) -> Result<Circuit> {
-        let [rs, rl, rf, ci, co, ld, w, l, vt, kp, is, lambda, rd, ro, vin, vdd] = p;
+        let [rs, rl, rf, ci, co, ld, w, l, vt, kp, is, lambda, rd, ro, vin, vdd, cjo, vj, m, tt, gamma] =
+            p;
         parse_netlist(&format!(
             "* Common source LNA
 Vin input 0 DC {vin} AC 0.7 31
@@ -1131,9 +1173,9 @@ Cout drain 0 {co}
 Ldeg src tail {ld}
 Rdeg tail 0 {rd}
 M1 drain gate src 0 nch W={w} L={l}
-.model nch NMOS(level=1 kp={kp} vto={vt} lambda={lambda} gamma=0.2 cox=3m cgdo=0.5n kf=7e-25 af=1.1 nlev=1)
+.model nch NMOS(level=1 kp={kp} vto={vt} lambda={lambda} gamma={gamma} cox=3m cgdo=0.5n kf=7e-25 af=1.1 nlev=1)
 D1 drain 0 detector
-.model detector D(is={is} n=1.3 cjo=0.25p tt=0.1n)"
+.model detector D(is={is} n=1.3 cjo={cjo} vj={vj} m={m} tt={tt})"
         ))
     }
 
@@ -1375,7 +1417,7 @@ D1 drain 0 detector
     fn nonlinear_norton_diode_series_flicker_and_controlled_gains_two_steps() -> Result<()> {
         // The diode sees both gains and the DC drive. A nonunit AF makes
         // its flicker slope distinct from the shot-noise slope.
-        let build = |[rs, i, e, g, rl, r, is]: [f64; 7]| {
+        let build = |[rs, i, e, g, rl, r, is, cjo, vj, m, tt]: [f64; 11]| {
             parse_netlist(&format!(
                 "Iin 0 in DC {i} AC 2m
 Rs in 0 {rs}
@@ -1383,7 +1425,7 @@ E1 boost 0 in 0 {e}
 G1 0 out in 0 {g}
 Rl boost out {rl}
 D1 out 0 det area=2
-.model det D(is={is} n=1.3 rs={r} cjo=0.4p tt=0.1n kf=2e-10 af=1.35)"
+.model det D(is={is} n=1.3 rs={r} cjo={cjo} vj={vj} m={m} tt={tt} kf=2e-10 af=1.35)"
             ))
         };
         for resistance in [
@@ -1391,8 +1433,13 @@ D1 out 0 det area=2
             SourceResistance::Resistor("Rs"),
         ] {
             certify(
-                ["rs", "iin.dc", "e1", "g1", "rl", "d1.rs", "d1.is"],
-                [400., 1.4e-3, 1.5, 1.3e-3, 200., 75., 5e-14],
+                [
+                    "rs", "iin.dc", "e1", "g1", "rl", "d1.rs", "d1.is", "d1.cjo", "d1.vj", "d1.m",
+                    "d1.tt",
+                ],
+                [
+                    400., 1.4e-3, 1.5, 1.3e-3, 200., 75., 5e-14, 0.4e-12, 1., 0.5, 0.1e-9,
+                ],
                 build,
                 NoiseAdjointOptions {
                     source: "iin",

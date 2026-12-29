@@ -13,7 +13,7 @@
 //! solves per frequency in total. They share one DC factorization across the
 //! grid. Only local contractions and storage scale with the parameter count.
 
-use super::sens::{difference, Device};
+use super::sens::{difference, diode_capacitance_partials, Device};
 use super::{lti, voltage, Circuit, CircuitBuilder, Diode, Node, RfPort, Source, GROUND};
 use crate::device::{DiodeCapacitance, DiodeModel, MeyerGate};
 use crate::linear::Backend;
@@ -314,7 +314,8 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
     let mut sources = vec![false; core.sources.len()];
     let mut gains = 0;
     let mut gates = 0;
-    for (name, device) in &core.sens_devices {
+    let mut extra = circuit.mos1_series_parameters();
+    for (name, device) in core.sens_devices.iter().chain(&extra) {
         match *device {
             Device::Resistor(i, ..) | Device::DiodeSeries(i, _) => r[i] = true,
             Device::Capacitor(i) => c[i] = true,
@@ -357,7 +358,6 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
             "unsupported device or source for exact RF sensitivity",
         ));
     }
-    let mut extra = Vec::new();
     for (i, &(_, _, value)) in core.resistors.iter().enumerate() {
         if !r[i] {
             extra.push((format!("r[{i}]"), Device::Resistor(i, value, 1.)));
@@ -400,6 +400,13 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
                     include_dc: true,
                 },
             ));
+        }
+    }
+    // The offset of a dependent voltage law shares its KVL row with the
+    // gain. It is an assembly detail, not an independent bias source.
+    for law in &core.kvl {
+        if let (Some(_), Some(index)) = (law.control_term, law.source) {
+            sources[index] = true;
         }
     }
     // Each port adds one anonymous Norton current in registration order.
@@ -573,15 +580,9 @@ impl Partials {
             dvt,
             cap.tt * dvt,
         );
-        if cap.tt != 0. {
-            let p = self.label(name, "tt", cap.tt);
-            self.parameter(p, rows, pair, 0., 0., g + d.gmin_cap / cap.tt);
-        }
-        if let Some(parts) = cap.nominal_partials(v, d.cap_scale.as_deref()) {
-            for (axis, value, _, dc) in parts {
-                let p = self.label(name, axis, value);
-                self.parameter(p, rows, pair, 0., 0., d.area * dc);
-            }
+        for (axis, value, dc) in diode_capacitance_partials(d, cap, v, g) {
+            let p = self.label(name, axis, value);
+            self.parameter(p, rows, pair, 0., 0., dc);
         }
         Ok(())
     }

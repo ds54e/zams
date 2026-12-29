@@ -685,6 +685,13 @@ impl MeyerGate {
         start
     }
 
+    // GAMMA changes the Meyer fractions only through overdrive. Reuse
+    // the channel's equivalent gate shift, opposite in sign to signed VTO.
+    pub fn gamma_partial(&self, dv_gate: f64, bias: &[f64], out: &mut LocalStamp) {
+        self.partial("vto", bias, out);
+        out.scale(-dv_gate);
+    }
+
     // Differentiate the actual rate equations at fixed terminal voltages
     // and currents. The adjoint propagates the bias/history dependence.
     // For AC the operating-point rates are zero, but d(fraction)/dp

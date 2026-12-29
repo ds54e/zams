@@ -63,6 +63,397 @@ fn check_ranking(rows: &[Json], rank: usize, derivative: usize) {
     }
 }
 
+// Compare the entire table before parsing so even one differing bit in a
+// round-tripped float (or a change in tie order) fails the test.
+fn threaded_sweep(f: &Fixture, cmd: &str, flags: &[&str]) -> Json {
+    let run = |threads: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .env("RAYON_NUM_THREADS", threads)
+            .args([cmd, "test.sp", "--format", "json", "--threads", threads])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let one = run("1");
+    assert_eq!(one, run("4"));
+    parse(&one)
+}
+
+fn check_noise_slopes(deck: &str, kelvin: f64, axes: &[(&str, &str, f64)]) {
+    let f = Fixture::new(deck);
+    let table = threaded_sweep(&f, "noise", &["--sens"]);
+    // These voltage drives have no 50-ohm source resistor. The external
+    // reference contributes to the noise factor only, at circuit temperature.
+    let reference = &table["summary"]["noise_reference"].array()[0];
+    assert_eq!(reference["source_noise"].string(), "added");
+    let source_psd = 4. * 1.380649e-23 * kelvin * 50.;
+    let factor = |point: &Json| 1. + point.at(2) / source_psd;
+    let nominal = sweep(&f, "noise", &[]);
+    let grid = nominal["rows"].array();
+    assert_eq!(grid.len(), 5);
+    for &(label, key, value) in axes {
+        let (plus, minus, h) = perturbed(&f, "noise", key, value);
+        let (plus, minus) = (plus["rows"].array(), minus["rows"].array());
+        assert_eq!(plus.len(), grid.len());
+        assert_eq!(minus.len(), plus.len());
+        for ((a, b), point) in plus.iter().zip(minus).zip(grid) {
+            assert_eq!(a.at(0), b.at(0));
+            assert_eq!(a.at(0), point.at(0));
+            let row = table["rows"]
+                .array()
+                .iter()
+                .find(|r| r.at(0) == a.at(0) && r.array()[4].string() == label)
+                .unwrap_or_else(|| panic!("missing {label} at {} Hz", a.at(0)));
+            near(row.at(1), point.at(1), 1e-9);
+            near(row.at(2), 10. * factor(point).log10(), 1e-9);
+            near(row.at(5), value, 1e-14);
+            near(row.at(6), (a.at(1) - b.at(1)) / (2. * h), 1e-5);
+            near(
+                row.at(7),
+                10. * (factor(a) / factor(b)).log10() / (2. * h),
+                1e-5,
+            );
+        }
+    }
+}
+
+#[test]
+fn diode_noise_covers_depletion_and_diffusion_on_both_sides_of_the_knee() {
+    let deck = "junction bandwidth
+.param cj=1p pot=1 grading=0.5 transit=1n
+V1 in 0 DC 0.2 AC 1
+R1 in o 1k
+D1 o 0 dm
+.model dm d is=1e-14 rs=10 cjo={cj} vj={pot} m={grading}
+.noise v(o) V1 lin 5 300meg 500meg";
+    let axes = [
+        ("d1.cjo", "cj", 1e-12),
+        ("d1.vj", "pot", 1.),
+        ("d1.m", "grading", 0.5),
+        ("d1.tt", "transit", 1e-9),
+    ];
+    check_noise_slopes(deck, 300.15, &axes[..3]);
+    check_noise_slopes(
+        &deck
+            .replace("0.2", "0.7")
+            .replace("rs=10", "rs=10 tt={transit}"),
+        300.15,
+        &axes,
+    );
+}
+
+#[test]
+fn mos1_series_and_body_effect_noise_include_rebias_and_source_power() {
+    check_noise_slopes(
+        "body-biased amplifier
+.param sr=500 dr=20 gam=.4
+Vdd dd 0 3
+Vg g 0 1.4 ac 1
+Vb b 0 -1
+Rd dd d 1k
+C1 d 0 1p
+M1 d g 0 b n w=20u l=1u
+.model n nmos(level=1 vto=0.5 kp=100u lambda=.05 rs={sr} rd={dr} gamma={gam} tox=10n)
+.noise v(d) Vg lin 5 1meg 300meg",
+        300.15,
+        &[
+            ("m1.rs", "sr", 500.),
+            ("m1.rd", "dr", 20.),
+            ("m1.gamma", "gam", 0.4),
+        ],
+    );
+}
+
+#[test]
+fn mos1_hot_pmos_gamma_includes_the_thermal_threshold_shift() {
+    let deck = "body-biased PMOS with feedback
+.temp 85
+.param gam=.4
+Vdd dd 0 3
+Vg g 0 1.6 ac 1
+Vb b 0 4
+Rd d 0 1k
+Rf d a 10k
+Rg g a 500
+M1 d a dd b p w=20u l=1u m=2
+.model p pmos(level=1 vto=-0.5 kp=100u lambda=.05 gamma={gam} cox=3m)
+.noise v(d) Vg lin 5 1meg 3g";
+    // Exercise both the model's TNOM and the fixed 300.15 K reference
+    // in the depletion charge law. Put the Meyer gate in triode.
+    let cox = deck.replace("cox=3m", "cox=3m tnom=40");
+    let meyer = deck
+        .replace("cox=3m", "tox=10n tnom=40")
+        .replace("1.6 ac", "0.5 ac");
+    for model in [deck, &cox, &meyer] {
+        check_noise_slopes(model, 358.15, &[("m1.gamma", "gam", 0.4)]);
+        let f = Fixture::new(model);
+        let zero = threaded_sweep(&f, "noise", &["--sens", "--set", "gam=0"]);
+        let rows = zero["rows"].array();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_ne!(row.array()[4].string(), "m1.gamma");
+            assert!(row.at(6).is_finite() && row.at(7).is_finite());
+        }
+    }
+}
+
+#[test]
+fn sp_current_controlled_voltage_source_has_only_a_gain_parameter() {
+    let f = Fixture::new(
+        "current-controlled output
+P1 in 0 port=1 z0=50
+P2 out 0 port=2 z0=50
+H1 out 0 Vs 100
+Vs in a 0
+R1 a 0 50
+.sp lin 5 100meg 200meg",
+    );
+    let table = threaded_sweep(&f, "sp", &["--sens"]);
+    let rows = table["rows"].array();
+    assert_eq!(rows.len(), 5 * 4 * 3);
+    for group in rows.as_chunks::<3>().0 {
+        let mut names = group
+            .iter()
+            .map(|r| r.array()[6].string())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, ["h1", "r1", "vs.dc"]);
+        if group[0].array()[1].string() == "s21" {
+            let h = group
+                .iter()
+                .find(|r| r.array()[6].string() == "h1")
+                .unwrap();
+            near(h.at(8), 1. / 50., 1e-14);
+        }
+    }
+}
+
+#[test]
+fn sp_names_mos1_series_and_ranks_only_the_controlled_gain() {
+    let deck = "buffered bias
+P1 in 0 port=1 z0=50
+P2 out 0 port=2 z0=50 dc=1
+Vc ctl 0 0.7
+E1 b 0 ctl 0 1
+Rb b x 1k
+C1 in x 1n
+C2 x out 1n
+D1 x 0 dm
+M1 out ctl 0 0 nm w=20u l=1u
+.model dm d is=1e-14 rs=5
+.model nm nmos(level=1 vto=0.5 kp=100u rd=50 rs=30)
+.sp lin 5 100meg 200meg";
+    for rd in [true, false] {
+        let f = Fixture::new(&deck.replace("rd=50", if rd { "rd=50" } else { "" }));
+        let table = threaded_sweep(&f, "sp", &["--sens"]);
+        let rows = table["rows"].array();
+        assert!(rows.iter().all(|r| !r.array()[6].string().contains('[')));
+        for (name, value) in [("m1.rs", 30.), ("m1.rd", 50.), ("vc.dc", 0.7), ("e1", 1.)] {
+            let matches = rows
+                .iter()
+                .filter(|r| r.array()[6].string() == name && r.at(7) == value);
+            assert_eq!(matches.count(), if name == "m1.rd" && !rd { 0 } else { 20 });
+        }
+    }
+    let f = Fixture::new(deck);
+    let top = sweep(&f, "sp", &["--sens", "--top-k", "6"]);
+    assert!(top["rows"]
+        .array()
+        .iter()
+        .any(|r| r.array()[1].string() == "s21"
+            && r.at(0) == 1e8
+            && r.at(5) == 6.
+            && r.array()[6].string() == "e1"));
+}
+
+#[test]
+fn noise_groups_keep_literal_rser_and_inductor_loss_in_the_same_cell() {
+    for (instance, path) in [
+        ("X1 out load", "x1"),
+        (".subckt wrap p\nX2 p load\n.ends\nX1 out wrap", "x1.x2"),
+    ] {
+        let f = Fixture::new(&format!(
+            "two equal noise sources
+I1 0 out ac 1
+.subckt load p
+Rser p q 4
+Ld q 0 3n rser=4
+.ends
+{instance}
+.noise v(out) I1 lin 5 1meg 100meg"
+        ));
+        for (mode, expected) in [("subckt", "load"), ("instance", path)] {
+            let table = threaded_sweep(&f, "noise", &["--group-by", mode]);
+            let rows = table["rows"].array();
+            assert_eq!(rows.len(), 5, "{mode} {path}: {rows:?}");
+            for row in rows {
+                assert_eq!(row.array()[4].string(), expected);
+                near(row.at(5), 4. * 1.380649e-23 * 300.15 * 8., 1e-14);
+                assert_eq!(row.at(6), 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn noise_groups_keep_parallel_losses_with_repeated_owners_on_shared_pins() {
+    let f = Fixture::new(
+        "identical shunts
+I1 0 out ac 1
+.subckt load p
+Rpar p 0 4
+Cd p 0 1n rpar=4 cpar=1n
+.ends
+X1 out load
+X2 out load
+.noise v(out) I1 lin 5 1meg 100meg",
+    );
+    for (flags, labels) in [
+        (
+            ["--top-k", "4"],
+            &["x1.cd.rpar", "x1.rpar", "x2.cd.rpar", "x2.rpar"][..],
+        ),
+        (["--group-by", "instance"], &["x1", "x2"]),
+        (["--group-by", "subckt"], &["load"]),
+    ] {
+        let table = threaded_sweep(&f, "noise", &flags);
+        let rows = table["rows"].array();
+        assert_eq!(rows.len(), 5 * labels.len());
+        for group in rows.chunks_exact(labels.len()) {
+            let mut names = group
+                .iter()
+                .map(|r| r.array()[4].string())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(names, labels);
+            for row in group {
+                near(row.at(5), row.at(1) / labels.len() as f64, 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn series_losses_keep_their_flattened_owner_across_edits_and_analyses() {
+    let deck = "lossy input
+V1 in 0 dc 0 ac 1 rser=3
+Rs in a 50
+Lg a g 8n rser=9
+Cg g 0 0.4p rser=5 rpar=10k cpar=0.1p
+.subckt load p
+Ld p 0 3n rser=4
+Cp p 0 0.1p rpar=2k cpar=0.1p
+.ends
+G1 0 o g 0 20m
+X1 o load
+.noise v(o) V1 lin 5 2g 2.4g";
+    for extra in ["", "R__lt_2 in 0 1k\nRp__lt_3 in 0 2k\n"] {
+        let deck = deck.replace("Rs in", &format!("{extra}Rs in"));
+        let f = Fixture::new(&deck);
+        let ports = if extra.is_empty() {
+            Fixture::new(&deck.replace("V1 in 0", "P1 p 0 port=1\nP2 o 0 port=2\nV1 in p"))
+        } else {
+            // A voltage-source port is bound outside the primitive list.
+            Fixture::new(&deck.replace("rser=3", "portnum 1 z0 50 rser=3\nP2 o 0 port=2"))
+        };
+        for (table, column, count) in [
+            (threaded_sweep(&f, "noise", &["--top-k", "10"]), 4, 5),
+            (threaded_sweep(&f, "noise", &["--sens"]), 4, 5),
+            (
+                threaded_sweep(&f, "sens", &["--probe", "v(o)", "--start", "2.4g"]),
+                1,
+                1,
+            ),
+            (
+                threaded_sweep(&ports, "sp", &["--start", "2.4g", "--sens"]),
+                6,
+                4,
+            ),
+        ] {
+            let rows = table["rows"].array();
+            let matches = |name: &str| {
+                rows.iter()
+                    .filter(|r| r.array()[column].string() == name)
+                    .count()
+            };
+            for name in [
+                "lg.rser",
+                "cg.rser",
+                "cg.rpar",
+                "v1.rser",
+                "x1.ld.rser",
+                "x1.cp.rpar",
+            ] {
+                assert_eq!(matches(name), count, "{name} in {rows:?}");
+            }
+            assert_eq!(matches("r__lt_2"), if extra.is_empty() { 0 } else { count });
+            assert_eq!(
+                matches("rp__lt_3"),
+                if extra.is_empty() { 0 } else { count }
+            );
+        }
+    }
+}
+
+#[test]
+fn ranked_and_grouped_wires_share_the_periodic_noise_labels() {
+    let f = Fixture::new(
+        "divider
+Vin in 0 dc 1 ac 1
+R1 in out 1k
+R2 out 0 1k
+.noise v(out) Vin lin 5 1k 5k",
+    );
+    for (file, network) in [
+        (
+            "w.dspf",
+            "*|DSPF 1.3
+*|NET out 0
+*|I (R1:2 R1 2 B 0 0 0)
+*|I (R2:1 R2 1 B 0 0 0)
+Ra R1:2 out 100
+Rb out R2:1 300",
+        ),
+        (
+            "w.spef",
+            "*SPEF \"IEEE 1481-1998\"
+*DESIGN \"divider\"
+*DIVIDER /
+*DELIMITER :
+*R_UNIT 1 OHM
+*C_UNIT 1 PF
+*D_NET out 0
+*CONN
+*I R1:2 B
+*I R2:1 B
+*RES
+1 R1:2 out 100
+2 out R2:1 300
+*END",
+        ),
+    ] {
+        std::fs::write(f.0.join(file), network).unwrap();
+        for [option, arg] in [["--top-k", "5"], ["--group-by", "instance"]] {
+            let table = threaded_sweep(&f, "noise", &["--parasitics", file, option, arg]);
+            let rows = table["rows"].array();
+            assert_eq!(rows.len(), 20);
+            for group in rows.as_chunks::<4>().0 {
+                assert_eq!(group[2].array()[4].string(), "parasitic.R1(out/r2:1)");
+                assert_eq!(group[3].array()[4].string(), "parasitic.R0(r1:2/out)");
+                near(group[2].at(5), 0.3 * group[1].at(5), 1e-13);
+                near(group[3].at(5), 0.1 * group[0].at(5), 1e-13);
+            }
+        }
+    }
+}
+
 #[test]
 fn s11_and_s21_match_complex_and_magnitude_differences() {
     let f = Fixture::new(MATCHING);
