@@ -245,6 +245,15 @@ impl RateGuard {
 }
 
 impl Circuit {
+    // OSDI keeps charge history per terminal. A quiet sum on the rail
+    // cannot establish that those terminals have settled. A structurally
+    // reactive pin can even have zero charge at the chosen parameters.
+    pub(crate) fn is_builtin_charge_clamp(&self, row: usize) -> bool {
+        self.core.q.kind[row] == super::StorageKind::Device
+            && !self.core.native_storage[row]
+            && self.is_prescribed_voltage(Node(row), GROUND)
+    }
+
     // Pair each prescribed KCL row with its branch current for transient
     // quadrature. A nonlinear load driving a free storage terminal already
     // enters charge LTE there. A capacitor on a prescribed voltage does not

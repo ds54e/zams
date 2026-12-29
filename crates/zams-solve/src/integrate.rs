@@ -3526,10 +3526,9 @@ impl Simulator {
                 }
                 let tol = c.flow_atol(i) + self.config.rtol * amplitude;
                 device_charge
-                    && c.device_storage(i)
                     && change <= floor + h * tol
                     && (self.accepted.q[i] - old.q[i]).abs() <= floor + (self.time - old.time) * tol
-                    && c.is_prescribed_voltage(Node(i), crate::GROUND)
+                    && c.is_builtin_charge_clamp(i)
             })
         {
             return Ok(Ringing::Retry);
@@ -8777,6 +8776,28 @@ mod ringing_retry_tests;
 #[cfg(test)]
 mod ringing_tests {
     use super::*;
+
+    #[test]
+    fn settled_clamp_checks_charge_storage_per_rail() -> Result<()> {
+        use crate::{CircuitBuilder, NonlinearCapacitor, Source, GROUND};
+
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        let [builtin, native, shared] = ["builtin", "native", "shared"].map(|name| b.node(name));
+        for rail in [builtin, native, shared] {
+            b.voltage(rail, GROUND, Source::Dc(1.));
+        }
+        for rail in [builtin, shared] {
+            b.nonlinear_capacitor(NonlinearCapacitor::new(rail, GROUND, 1e-12, 1.));
+        }
+        for rail in [native, shared] {
+            b.add_osdi_instance("quadratic", &[], &[], &[], &[rail, GROUND], 27.)?;
+        }
+        let c = b.build()?;
+        assert!(c.is_builtin_charge_clamp(builtin.0));
+        assert!(!c.is_builtin_charge_clamp(native.0));
+        assert!(!c.is_builtin_charge_clamp(shared.0));
+        Ok(())
+    }
 
     #[test]
     fn mx_coupled_crossing_checks_plate_charge_and_trap_balance() -> Result<()> {
