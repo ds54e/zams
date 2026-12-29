@@ -4694,13 +4694,19 @@ impl<'a> Template<'a> {
                 let m = element.multiplier;
                 let axis = match (element.kind, element.args.as_slice()) {
                     ('c', [v, ..]) | ('g', [v]) | ('f', [_, v]) => (crate::expr::scalar(v)? / m, m),
-                    ('l', [v, ..]) | ('h', [_, v]) => (crate::expr::scalar(v)? * m, m.recip()),
+                    ('r' | 'l', [v, ..]) | ('h', [_, v]) => {
+                        (crate::expr::scalar(v)? * m, m.recip())
+                    }
                     _ => continue,
                 };
-                data.rf
-                    .sensitivity_nominals
-                    .entry(element.name.clone())
-                    .or_insert(axis);
+                // The ordinary solver consumes resistor axes at stamp time.
+                // The compact BJT adjoint builds its own network.
+                let nominals = if element.kind == 'r' {
+                    &mut data.rf.resistor_nominals
+                } else {
+                    &mut data.rf.sensitivity_nominals
+                };
+                nominals.entry(element.name.clone()).or_insert(axis);
             }
         }
         deck.series_branch_mode = match self.cards.analysis.as_deref() {
@@ -10052,7 +10058,10 @@ impl<'a> Expansion<'a> {
             nominals.insert(scope.name(&cmd), (x, scale));
         }
         if kind == "l" && m != 1. {
-            if self.ngspice {
+            // Mixed-language expansion passes text to the native reader,
+            // so keep M there for sensitivity. With IC, fold M here as the
+            // specified current already belongs to the combined branch.
+            if self.ngspice || (self.spectre_hierarchy.is_some() && ic.is_none()) {
                 let mut text = format!("{cmd} {} {:e} m={m:e}", pins.join(" "), x * factor);
                 if let Some(value) = ic {
                     write!(text, " ic={value:e}")?;

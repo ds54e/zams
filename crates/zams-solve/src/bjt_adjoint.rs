@@ -21,7 +21,7 @@
 //! The transport axes are IS, BF, BR, NF and NR. CJE, CJC, TF and AREA are
 //! reported even when defaulted. Other continuous fields (including VAF,
 //! VAR, RB, RC and RE) are reported when present and enabled. Discrete
-//! choices, TNOM and BJT parallel-copy counts are fixed. Linear elements
+//! choices, TNOM and parallel-copy counts are fixed. Independent sources
 //! must have unit multiplier after flattening. Unsupported laws such as
 //! excess phase and current-dependent base resistance return errors.
 
@@ -774,8 +774,10 @@ fn assemble<'a>(
         if !matches!(e.kind, 'r' | 'c' | 'l' | 'v' | 'i') {
             return Err(error(format!("unsupported BJT adjoint device {}", e.name)));
         }
-        // Scalar R already holds R/M. I cards retain M for bias replacement.
-        if e.kind != 'r' && e.multiplier != 1. {
+        // Scalar passive arguments already hold R/M, C*M and L/M. Use those
+        // values for both the stamp and its derivative in flattened units.
+        // Current sources retain M for per-copy bias replacement.
+        if !matches!(e.kind, 'r' | 'c' | 'l') && e.multiplier != 1. {
             return Err(error(format!(
                 "unsupported linear multiplier on {}",
                 e.name
@@ -1667,6 +1669,27 @@ Re x 0 0.035
                 err.to_string().contains(&format!("adjoint field n.{key}")),
                 "{err}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multiplied_passives_match_flattened_ac_and_dc_gradients() -> Result<()> {
+        let load = |copies: &str, values: [&str; 3]| {
+            let [r, c, l] = values;
+            stage("", 0.)
+                + &format!(
+                    "X1 out cell {copies}\n.subckt cell a\nR1 k 0 {r}\nC1 a 0 {c}\nL1 a k {l}\n.ends\n"
+                )
+        };
+        let multiplied = load("m=2", ["2k", "1p", "1u"]);
+        let flat = load("", ["1k", "2p", "0.5u"]);
+        let one = run(&multiplied, &config(1))?;
+        assert_eq!(one.sha256(), run(&multiplied, &config(4))?.sha256());
+        assert_eq!(one.sha256(), run(&flat, &config(1))?.sha256());
+        for name in ["x1.c1", "x1.l1"] {
+            let g = one.gradients.iter().find(|g| g.parameter == name).unwrap();
+            assert_ne!(g.derivative.gain, ZERO);
         }
         Ok(())
     }

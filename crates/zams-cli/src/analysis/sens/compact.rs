@@ -170,10 +170,13 @@ impl Request {
         let report = bjt_adjoint::reference(&base, output).map_err(crate::outcome::execution)?;
         let mut rows = BTreeMap::new();
         for (key, (value, gradient)) in report.gradients {
+            // The adjoint differentiates flattened R/C/L values. Report the
+            // original card and move all its parallel copies together.
             let (nominal, scale) = deck
                 .rf
                 .resistor_nominals
                 .get(&key)
+                .or_else(|| deck.sensitivity_nominals.get(&key))
                 .copied()
                 .unwrap_or((value, 1.));
             let d = DcMismatchDerivative {

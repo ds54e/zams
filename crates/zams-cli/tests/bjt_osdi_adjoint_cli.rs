@@ -113,8 +113,12 @@ fn osdi_op_composes_local_and_inherited_copies() {
 }
 
 fn table(b: &Bench, args: &[&str]) -> json::Json {
+    table_for(b, "case.sp", args)
+}
+
+fn table_for(b: &Bench, file: &str, args: &[&str]) -> json::Json {
     let run = |threads| {
-        let mut flags = vec!["sens", "case.sp", "--format", "json", "--threads", threads];
+        let mut flags = vec!["sens", file, "--format", "json", "--threads", threads];
         flags.extend(args);
         b.ok(&flags)
     };
@@ -198,6 +202,83 @@ fn certify(b: &Bench, library: Option<&Path>, axes: &[(&str, &str, f64)]) -> f64
         }
     }
     output
+}
+
+#[test]
+fn bjt_passive_multipliers_match_parallel_copies_in_card_units() {
+    let b = Bench::new();
+    let solve = |file: &str, load: &str| {
+        let header = if file.ends_with(".scs") {
+            "simulator lang=spice"
+        } else {
+            "Common emitter"
+        };
+        let deck = format!(
+            "{header}
+.model qn npn is=1e-16 bf=100
+Vcc vcc 0 5
+Vb b 0 0.7
+Rc vcc out 1k
+Q1 out b 0 qn
+{load}
+.end"
+        );
+        std::fs::write(b.0.join(file), deck).unwrap();
+        let result = table_for(&b, file, &["--compact", "bjt", "--probe", "v(out)"]);
+        result["rows"]
+            .array()
+            .iter()
+            .map(|r| {
+                (
+                    r.array()[0].string().to_owned(),
+                    [r.at(1), r.at(2), r.at(3)],
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let cell = |calls: &str, body: &str| {
+        solve(
+            "case.sp",
+            &format!("{calls}\n.subckt cell a\n{body}\n.ends"),
+        )
+    };
+    let copies = "X1 out cell\nX2 out cell";
+    let cap = "C1 a 0 1p";
+    let parallel = cell(copies, cap);
+    for (result, name) in [
+        (cell("X1 out cell m=2", cap), "x1.c1"),
+        (cell("X1 out cell", "C1 a 0 1p m=2"), "x1.c1"),
+        (solve("case.scs", "Ce out 0 1p m=2"), "ce"),
+    ] {
+        assert_eq!(result["rc"], parallel["rc"]);
+        assert_eq!(result[name], parallel["x1.c1"]);
+    }
+
+    let rl = "L1 a k 1u\nR1 k 0 1meg";
+    let parallel = cell(copies, rl);
+    let dr = parallel["x1.r1"][1] + parallel["x2.r1"][1];
+    // Separate branch rows can change the order of the solve. Moving the
+    // shared resistor card changes both copies, so their derivatives add.
+    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-12 * b.abs(), "{a} vs {b}");
+    // Keep a Spectre device in the deck to exercise mixed-language expansion
+    // as well as the all-SPICE path for an L card with a local multiplier.
+    let mixed = "L1 out k 1u m=2
+simulator lang=spectre
+R1 (k 0) resistor r=1M m=2
+simulator lang=spice";
+    for (result, prefix) in [
+        (cell("X1 out cell m=2", rl), "x1."),
+        (solve("case.scs", "L1 out k 1u m=2\nR1 k 0 1meg m=2"), ""),
+        (solve("case.scs", mixed), ""),
+    ] {
+        close(result["rc"][1], parallel["rc"][1]);
+        close(result["rc"][2], parallel["rc"][2]);
+        let [l, dl, _] = result[&format!("{prefix}l1")];
+        assert_eq!([l, dl], [1e-6, 0.]);
+        let [r, d, _] = result[&format!("{prefix}r1")];
+        assert_eq!(r, 1e6);
+        close(d, dr);
+    }
 }
 
 #[test]
