@@ -1,6 +1,11 @@
 //! Solved-state inspection. Keep numeric rows until the ordered sweep commits.
 use super::{op, Circuit, DeckPlan, Flags, LoadedDeck, Result, Table};
-use std::{collections::BTreeMap, fmt::Write as _, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    io::Write,
+    path::Path,
+};
 use zams_cli::quote_json as quote;
 use zams_solve::{voltage, Node, TerminalCaps, GROUND};
 
@@ -76,6 +81,7 @@ struct InfoRow {
     volts: Vec<f64>,
 }
 
+type Omissions = BTreeMap<(usize, String), String>;
 type Names = BTreeMap<Node, String>;
 fn names(c: &Circuit) -> Names {
     c.named_nodes()
@@ -97,10 +103,12 @@ fn rows(
     x: &[f64],
     point: usize,
     time: Option<f64>,
-    omitted: Option<&mut BTreeMap<String, String>>,
+    kind: Kind,
+    omitted: &mut Omissions,
 ) -> Result<Sample> {
     let names = names(c);
     let mut out = vec![];
+    let mut unreduced = BTreeMap::new();
     let (mut native, mut bipolar, mut jfet) = (0, 0, 0);
     // CircuitBuilder stamps Spectre MOS1 extras after ordinary elements.
     let mut mos1 = c.mos1_points(x);
@@ -123,7 +131,27 @@ fn rows(
                 );
             }
             let family = op::ModelFamily::classify(info.name);
-            let caps = || c.osdi_caps(i, x).map_err(|err| format!("{path}: {err}"));
+            let scale = c.osdi_opvar_scale(i)?;
+            // A custom model can export gm/gds per copy or already
+            // scaled. Compare like quantities with the assembled Cgg.
+            let stamp = if matches!(family, op::ModelFamily::Other | op::ModelFamily::OtherPsp)
+                && scale == 1.
+                && c.osdi_mos_terminals(i).is_some()
+                && c.osdi_width_multiplier(i)? != 1.
+            {
+                c.osdi_mos_admittance(i, x)
+                    .map(|(caps, gm, gds)| (caps, Some((gm, gds))))
+            } else {
+                c.osdi_caps(i, x).map(|caps| (caps, None))
+            };
+            let (caps, conductances) = match stamp {
+                Ok(stamp) => stamp,
+                Err(err) if time.is_none() && TerminalCaps::is_singular_reduction(&err) => {
+                    unreduced.insert((point, path), err.to_string());
+                    continue;
+                }
+                Err(err) => return Err(format!("{path}: {err}").into()),
+            };
             if family == op::ModelFamily::Vbic13 {
                 let [gm, go, bc, be, ce] =
                     c.info_opvars(i, x, ["gm", "go", "vbc", "vbe", "vce"])?;
@@ -139,28 +167,16 @@ fn rows(
                     "vbc",
                     gm,
                     gds,
-                    caps()?,
+                    caps,
                 )
             } else {
                 let values = c.info_opvars(i, x, op::MARGIN_KEYS)?;
                 let m = op::mos_margins(c, i, op::model_polarity(deck, e), values);
                 let [gm, gds, region] = c.info_opvars(i, x, ["gm", "gds", "region"])?;
-                let scale = c.osdi_opvar_scale(i)?;
-                // A custom model can export gm/gds per copy or already
-                // scaled. Compare like quantities with the assembled Cgg.
-                let (caps, gm, gds) =
-                    if matches!(family, op::ModelFamily::Other | op::ModelFamily::OtherPsp)
-                        && scale == 1.
-                        && c.osdi_mos_terminals(i).is_some()
-                        && c.osdi_width_multiplier(i)? != 1.
-                    {
-                        let (caps, gm, gds) = c
-                            .osdi_mos_admittance(i, x)
-                            .map_err(|err| format!("{path}: {err}"))?;
-                        (caps, Some(gm), Some(gds))
-                    } else {
-                        (caps()?, gm.map(|v| v * scale), gds.map(|v| v * scale))
-                    };
+                let (gm, gds) = match conductances {
+                    Some((gm, gds)) => (Some(gm), Some(gds)),
+                    None => (gm.map(|v| v * scale), gds.map(|v| v * scale)),
+                };
                 (
                     "osdi",
                     m.region.or(region),
@@ -175,7 +191,7 @@ fn rows(
             }
         } else if element.is_some_and(|e| deck.builtin_bsim4_instance(e)) {
             return Err(format!("{path}: BSIM4 device info requires bsim4_ecl.osdi").into());
-        } else if let Some(e) = element.filter(|e| e.kind == 'j' && omitted.is_none()) {
+        } else if let Some(e) = element.filter(|e| e.kind == 'j' && kind == Kind::Oppoint) {
             // Captab handles JFET storage separately, including omissions.
             let caps = c.jfet_caps(jfet, x)?;
             jfet += 1;
@@ -262,13 +278,21 @@ fn rows(
             volts,
         });
     }
+    // Keep useful rows in a mixed deck, but never report an empty success
+    // when every device failed reduction.
+    if out.is_empty() {
+        if let Some(((_, path), err)) = unreduced.first_key_value() {
+            return Err(format!("{path}: {err}").into());
+        }
+    }
+    omitted.append(&mut unreduced);
     let mut storage = Vec::new();
-    if let Some(omitted) = omitted {
+    if kind == Kind::Captab {
         let mut add = |name: &str, caps: zams_solve::Result<TerminalCaps>| {
             let caps = match caps {
                 Ok(caps) => caps,
                 Err(err) => {
-                    omitted.insert(deck.probe_name(name).into(), err.to_string());
+                    omitted.insert((point, deck.probe_name(name).into()), err.to_string());
                     return;
                 }
             };
@@ -285,7 +309,7 @@ fn rows(
                 let (Some(a), Some(b)) = (a, b) else {
                     storage.truncate(first);
                     omitted.insert(
-                        deck.probe_name(name).into(),
+                        (point, deck.probe_name(name).into()),
                         "non-voltage charge control".into(),
                     );
                     return;
@@ -400,7 +424,7 @@ pub(crate) struct Report {
     pairs: Vec<(usize, Option<f64>, String, String, Pair)>,
     points: Vec<String>,
     samples: Vec<String>,
-    omitted: BTreeMap<String, String>,
+    omitted: Omissions,
     extracted: bool,
 }
 
@@ -446,8 +470,7 @@ impl Report {
         time: Option<f64>,
         base: Option<(&Circuit, &Sample)>,
     ) -> Result<()> {
-        let omitted = (self.kind == Kind::Captab).then_some(&mut self.omitted);
-        let sample = rows(deck, c, x, point, time, omitted)?;
+        let sample = rows(deck, c, x, point, time, self.kind, &mut self.omitted)?;
         if let Some(t) = time {
             let volts = c
                 .named_nodes()
@@ -534,7 +557,7 @@ pub(super) fn op(deck: &LoadedDeck, flags: &Flags, table: &mut Table, kind: Kind
     let base = if kind == Kind::Captab && deck.parasitics.is_some() {
         let original = reference(flags, point, false, false)?;
         let (c, x) = bias(&original)?;
-        let devices = rows(&original, &c, &x, point, None, Some(&mut report.omitted))?;
+        let devices = rows(&original, &c, &x, point, None, kind, &mut report.omitted)?;
         Some((c, devices))
     } else {
         None
@@ -579,7 +602,8 @@ pub(crate) fn transient(
                     &sim.x,
                     point,
                     Some(sim.time),
-                    Some(&mut report.omitted),
+                    Kind::Captab,
+                    &mut report.omitted,
                 )?);
                 Ok(())
             },
@@ -873,14 +897,35 @@ impl Report {
                 delta
             )?;
         }
-        if self.kind == Kind::Captab {
+        if self.kind == Kind::Captab || !self.omitted.is_empty() {
             write!(out, r#"],"omitted":["#)?;
-            for (i, (name, reason)) in self.omitted.iter().enumerate() {
+            // Preserve the sorted list of names for existing readers. A sweep
+            // can report the same device successfully at other points.
+            let paths: BTreeSet<_> = self.omitted.keys().map(|(_, path)| path).collect();
+            for (i, name) in paths.into_iter().enumerate() {
                 if i > 0 {
                     write!(out, ",")?;
                 }
                 write!(out, "{}", quote(name))?;
-                eprintln!("warning: captab omitted {name}: {reason}");
+            }
+            if self.points.len() > 1 && !self.omitted.is_empty() {
+                write!(out, r#"],"omissions":["#)?;
+                for (i, ((point, name), reason)) in self.omitted.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ",")?;
+                    }
+                    write!(
+                        out,
+                        r#"{{"point":{point},"path":{},"reason":{}}}"#,
+                        quote(name),
+                        quote(reason)
+                    )?;
+                    eprintln!("warning: {kind} omitted {name} at point {point}: {reason}");
+                }
+            } else {
+                for ((_, name), reason) in &self.omitted {
+                    eprintln!("warning: {kind} omitted {name}: {reason}");
+                }
             }
         }
         writeln!(out, "]}}")?;

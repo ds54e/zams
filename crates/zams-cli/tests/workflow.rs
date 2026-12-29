@@ -125,6 +125,72 @@ impl Fixture {
 }
 
 #[test]
+fn idle_integrator_has_no_terminal_capacitance_and_driven_rows_stay_singular() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "idle",
+        r#"`include "disciplines.vams"
+module idle(p,n); inout p,n; electrical p,n,x;
+  parameter real en=0, feed=0;
+  analog begin
+    V(x) <+ idt((feed*V(p,n)+en*(0.3-V(x)))/1n, 0.3);
+    I(p,n) <+ V(p,n)/1k;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let write = |params: &str, other: &str| {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!("integrator\nV1 a 0 0.5\nR1 a o 1k\nN1 o 0 q\n.model q idle {params}\n{other}\n.op\n.end"),
+        )
+        .unwrap();
+    };
+    for kind in ["oppoint", "captab"] {
+        let args = ["op", "bench.sp", "--osdi", "idle.osdi", "--info", kind];
+        let [idle, weak] = ["en=0", "en=1u"].map(|params| {
+            write(params, "");
+            f.repeatable(&args)
+        });
+        assert_eq!(idle, weak);
+        assert!(idle.0.contains(r#""c":[0.0, 0.0, 0.0, 0.0]"#));
+
+        write("feed=1", "");
+        assert_eq!(f.run(&args).status.code(), Some(3));
+        let mos = "M1 a o 0 0 nm\n.model nm nmos level=1 vto=0.1 kp=100u";
+        write("feed=1", mos);
+        let (report, warning) = f.repeatable(&args);
+        assert!(report.contains(r#""path":"m1""#));
+        assert!(report.contains(r#""omitted":["n1"]"#));
+        assert!(warning.contains("omitted n1: singular internal conductance"));
+
+        write(
+            "feed={drive}",
+            &format!("{mos}\n.param drive=0\n.step param drive list 0 1 0 1"),
+        );
+        let (sweep, warnings) = f.repeatable(&args);
+        assert!(sweep.contains(r#""omitted":["n1"]"#));
+        assert_eq!(
+            sweep
+                .matches(r#""reason":"singular internal conductance"#)
+                .count(),
+            2
+        );
+        for point in [0, 2] {
+            assert!(sweep.contains(&format!(r#""point":{point},"time":null,"path":"n1""#)));
+        }
+        for point in [1, 3] {
+            assert!(sweep.contains(&format!(
+                r#""point":{point},"path":"n1","reason":"singular internal conductance"#
+            )));
+            assert!(warnings.contains(&format!("omitted n1 at point {point}:")));
+        }
+        eprintln!("verified {kind} with compiled idle.osdi and stepped drive");
+    }
+}
+
+#[test]
 fn issue_1016_static_coupled_losses_limit_the_step() {
     let f = Fixture::new();
     let deck = include_str!("../../../tests/fixtures/issues/1016/w.sp");

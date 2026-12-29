@@ -479,6 +479,78 @@ hold (d 0) capacitor c=1p ic=0";
 }
 
 #[test]
+fn psp_nqs_inactive_integrals_preserve_both_device_rows() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/psp103_nqs.osdi");
+    if !lib.is_file() {
+        eprintln!("skipping NQS sweep, missing {}", lib.display());
+        return;
+    }
+    let case = Case::new();
+    case.write(
+        "nqs.sp",
+        "NQS and MOS1
+.param count=5
+.step param count list 0 1 2 3 4 5 6 7 8 9
+Vd d 0 1.2
+Vg g 0 0.6
+N1 d g 0 0 q w=2u l=130n
+N2 d g 0 0 q w=2u l=130n m=2
+M1 d g 0 0 nm w=2u l=1u
+.model q pspnqs103va type=1 swnqs={count}
+.model nm nmos level=1 vto=0.4 kp=100u
+.op
+.end",
+    );
+    for kind in ["oppoint", "captab"] {
+        let run = |threads| {
+            case.ok(&[
+                "op",
+                "nqs.sp",
+                "--osdi",
+                lib.to_str().unwrap(),
+                "--info",
+                kind,
+                "--threads",
+                threads,
+            ])
+        };
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        let report = json::parse(&serial);
+        let rows = report["rows"].array();
+        assert_eq!(rows.len(), 30);
+        for point in 0..10 {
+            let device = |path: &str| {
+                rows.iter()
+                    .find(|r| r["point"].number() == f64::from(point) && r["path"].string() == path)
+                    .unwrap()
+            };
+            conserved(device("m1"));
+            let single = device("n1");
+            let double = device("n2");
+            for row in [single, double] {
+                conserved(row);
+                assert_eq!(row["caps"]["reduction"].string(), "Schur1");
+                assert!(row["cgg_F"].number() > 0.);
+                assert!(row["gm"].number() > 0.);
+            }
+            for field in ["gm", "cgg_F"] {
+                let expected = 2. * single[field].number();
+                assert!(
+                    (double[field].number() - expected).abs() <= 1e-10 * expected,
+                    "{kind} {point} {field}"
+                );
+            }
+        }
+        eprintln!(
+            "verified {kind} for {} NQS sweep rows with {}",
+            rows.len(),
+            lib.display()
+        );
+    }
+}
+
+#[test]
 fn osdi_oppoint_parallel_copies_preserve_gm_id_and_ft() {
     let case = Case::new();
     for (model, card, device) in [

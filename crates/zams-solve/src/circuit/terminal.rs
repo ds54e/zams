@@ -23,6 +23,13 @@ pub struct TerminalCaps {
 }
 
 impl TerminalCaps {
+    const SINGULAR: &str = "singular internal conductance in Schur1 reduction";
+
+    /// Distinguish an undefined terminal reduction from a failed model evaluation.
+    pub fn is_singular_reduction(err: &crate::api::AmsError) -> bool {
+        matches!(err, crate::api::AmsError::ProtocolViolation(msg) if msg == Self::SINGULAR)
+    }
+
     /// Total gate capacitance at fixed external drain, source and bulk voltages.
     pub fn cgg(&self) -> Result<f64> {
         let gate = self
@@ -131,7 +138,7 @@ fn responses(a: &mut [f64], r: &mut [f64], lt: &mut [f64], p: usize) -> Result<(
             .unwrap();
         let d = a[pivot * n + k];
         if !d.is_finite() || d.abs() <= tol {
-            return Err(error("singular internal conductance in Schur1 reduction"));
+            return Err(error(TerminalCaps::SINGULAR));
         }
         *slot = pivot;
         if pivot != k {

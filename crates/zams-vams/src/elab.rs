@@ -453,6 +453,7 @@ pub(crate) fn elaborate_inner(
         osdi,
         typed,
         typed_nodes: NodeIndex::default(),
+        logic_nets: Vec::new(),
         remaining_generated: MAX_GENERATED_ITEMS,
         remaining_instances: generate::MAX_INSTANCES,
         structure: generate::Structure::default(),
@@ -478,19 +479,27 @@ pub(crate) fn elaborate_inner(
         hier_prefix: top_name.clone(),
         flat_prefix: prefix,
         port_map: top_net_map,
+        aliases: BTreeMap::new(),
         nets: BTreeMap::new(),
         overrides: BTreeMap::new(),
     })];
+    let mut crossings = Vec::new();
     while let Some(step) = pending.pop() {
         match step {
             ElabStep::Visit(instance) => ctx.elaborate_module(instance, &mut pending),
-            ElabStep::Connections(pairs) => {
-                for (mut boundary, cm) in pairs {
-                    boundary.partition = boundaries.len() as u32;
-                    boundaries.push(boundary);
-                    inserted_connectmodules.push(cm);
-                }
+            ElabStep::Connections(nets) => crossings.extend(nets),
+        }
+    }
+    // A later sibling can drive a net through any number of aliases.
+    // Select rules only once every active instance has contributed its ports.
+    for crossing in crossings {
+        match ctx.resolve_crossing(crossing) {
+            Ok((mut boundary, cm)) => {
+                boundary.partition = boundaries.len() as u32;
+                boundaries.push(boundary);
+                inserted_connectmodules.push(cm);
             }
+            Err(d) => ctx.diagnostics.push(d),
         }
     }
 
@@ -708,6 +717,45 @@ struct NetEndpoint<'a> {
     dir: PortDir,
 }
 
+impl PortDir {
+    fn opposite(self) -> Self {
+        match self {
+            Self::Input => Self::Output,
+            Self::Output => Self::Input,
+            Self::Inout => Self::Inout,
+        }
+    }
+}
+
+// Keep independent drivers and taps distinct from a true inout.
+#[derive(Clone, Copy, Default)]
+struct Directions {
+    driver: bool,
+    receiver: bool,
+    inout: bool,
+}
+
+impl Directions {
+    fn add(&mut self, dir: PortDir) {
+        self.driver |= dir != PortDir::Input;
+        self.receiver |= dir != PortDir::Output;
+        self.inout |= dir == PortDir::Inout;
+    }
+}
+
+struct Crossing<'a> {
+    net_name: String,
+    hier_path: String,
+    bnd_name: String,
+    span: Span,
+    bit_range: Option<(u32, u32)>,
+    discrete_dom: SignalDomain,
+    electrical: Directions,
+    discrete: Directions,
+    alias: Option<usize>,
+    disciplines: Vec<(SignalDomain, &'a str)>,
+}
+
 struct ResolvedConnectModule<'a> {
     decl: Option<&'a ConnectModuleDecl>,
     name: String,
@@ -728,6 +776,7 @@ struct Instance<'a> {
     flat_prefix: String,
     port_map: BTreeMap<String, String>,
     nets: BTreeMap<String, NetType<'a>>,
+    aliases: BTreeMap<&'a str, usize>,
     overrides: BTreeMap<String, Override>,
 }
 
@@ -735,13 +784,14 @@ struct Instance<'a> {
 // boundaries after all children so their partition numbers retain postorder.
 enum ElabStep<'a> {
     Visit(Instance<'a>),
-    Connections(Vec<(Boundary, InsertedConnectModule)>),
+    Connections(Vec<Crossing<'a>>),
 }
 
 struct ElabContext<'a> {
     osdi: Option<&'a mut BTreeMap<&'static str, Span>>,
     typed: Option<&'a mut TypedAnalogIr>,
     typed_nodes: NodeIndex,
+    logic_nets: Vec<Directions>,
     remaining_generated: i64,
     remaining_instances: usize,
     structure: generate::Structure,
@@ -787,6 +837,7 @@ impl<'a> ElabContext<'a> {
             flat_prefix,
             mut port_map,
             mut nets,
+            mut aliases,
             mut overrides,
         } = instance;
         let m = module.decl;
@@ -1163,26 +1214,27 @@ impl<'a> ElabContext<'a> {
 
         // Collect all endpoints connected to each net in this module
         let mut net_endpoints: BTreeMap<String, Vec<NetEndpoint>> = BTreeMap::new();
+        let mut unresolved_inouts = BTreeMap::new();
         // Viewed from inside this module, an input drives the local net
         // and an output receives it. Child directions already face the net.
         for port in &m.ports {
-            let net = nets[&port.name];
-            let Some(dir) = net.port_dir else {
+            if let Some(&id) = aliases.get(port.name.as_str()) {
+                if port.dir == Some(PortDir::Inout) {
+                    unresolved_inouts.insert(port.name.as_str(), id);
+                }
                 continue;
-            };
-            let dir = match dir {
-                PortDir::Input => PortDir::Output,
-                PortDir::Output => PortDir::Input,
-                PortDir::Inout => PortDir::Inout,
-            };
-            net_endpoints
-                .entry(port.name.clone())
-                .or_default()
-                .push(NetEndpoint {
-                    span: port.span,
-                    net,
-                    dir,
-                });
+            }
+            let net = nets[&port.name];
+            if let Some(dir) = net.port_dir {
+                net_endpoints
+                    .entry(port.name.clone())
+                    .or_default()
+                    .push(NetEndpoint {
+                        span: port.span,
+                        net,
+                        dir: dir.opposite(),
+                    });
+            }
         }
 
         let child_start = pending.len();
@@ -1233,6 +1285,7 @@ impl<'a> ElabContext<'a> {
             let mut child_port_map = BTreeMap::new();
             let mut inherited = BTreeMap::new();
             let before_ports = self.diagnostics.len();
+            let mut child_aliases = BTreeMap::new();
             for PortBinding {
                 formal: pd,
                 net: net_name,
@@ -1289,14 +1342,30 @@ impl<'a> ElabContext<'a> {
                     net.discipline = Some((disc, pd.discipline_location()));
                 }
                 net.bit_range = pd.bit_range.or(net.bit_range);
-                inherited.insert(pd.name.clone(), net);
-                // Passing a net through an alias adds no local driver or load.
-                if let Some(dir) = pd.endpoint_dir() {
+                unresolved_inouts.remove(net_name);
+                // Untyped aliases share a direction summary across the whole
+                // connected subtree. Preserve the explicit return path of an
+                // inout connected to a typed input.
+                let typed_input = module
+                    .ports
+                    .get(net_name)
+                    .is_some_and(|p| p.discipline.is_some() && p.dir == Some(PortDir::Input));
+                if net.domain == SignalDomain::Logic
+                    && pd.discipline.is_none()
+                    && (pd.dir.is_none() || (pd.dir == Some(PortDir::Inout) && !typed_input))
+                {
+                    let id = aliases.entry(net_name).or_insert_with(|| {
+                        self.logic_nets.push(Directions::default());
+                        self.logic_nets.len() - 1
+                    });
+                    child_aliases.insert(pd.name.as_str(), *id);
+                } else if let Some(dir) = pd.endpoint_dir() {
                     net_endpoints
                         .entry(net_name.to_string())
                         .or_default()
                         .push(NetEndpoint { span, net, dir });
                 }
+                inherited.insert(pd.name.clone(), net);
                 child_port_map.insert(pd.name.clone(), mapped_net);
             }
             // Avoid secondary terminal errors from lowering a partially bound child.
@@ -1368,21 +1437,37 @@ impl<'a> ElabContext<'a> {
                 ),
                 port_map: child_port_map,
                 nets: inherited,
+                aliases: child_aliases,
                 overrides,
             }));
         }
 
+        // An untyped inout with no active child binding is itself an
+        // endpoint. A receiver on another branch cannot rule out a driver.
+        for id in unresolved_inouts.into_values() {
+            self.logic_nets[id].add(PortDir::Inout);
+        }
+
         let mut connections = Vec::new();
-        // Inspect each net for mixed-signal boundaries and auto-insert connectmodules
-        for (net_name, endpoints) in &net_endpoints {
-            let declared = nets.get(net_name);
-            let declared_dom = declared.map_or(SignalDomain::Unknown, |net| net.domain);
-            let mut electrical = endpoints
-                .iter()
-                .filter(|e| e.net.domain == SignalDomain::Electrical);
-            let electrical_driver = electrical.clone().any(|e| e.dir != PortDir::Input);
-            let electrical_load = electrical.any(|e| e.dir != PortDir::Output);
-            if declared_dom != SignalDomain::Electrical && !electrical_driver && !electrical_load {
+        for (net_name, endpoints) in net_endpoints {
+            let declared = nets.get(&net_name);
+            let alias = aliases.get(net_name.as_str()).copied();
+            let mut electrical = Directions::default();
+            let mut discrete = Directions::default();
+            for ep in &endpoints {
+                if ep.net.domain == SignalDomain::Electrical {
+                    electrical.add(ep.dir);
+                } else if ep.net.domain.is_discrete() {
+                    discrete.add(ep.dir);
+                    if let Some(id) = alias.filter(|_| ep.net.domain == SignalDomain::Logic) {
+                        self.logic_nets[id].add(ep.dir);
+                    }
+                }
+            }
+            if !electrical.driver
+                && !electrical.receiver
+                && declared.is_none_or(|n| n.domain != SignalDomain::Electrical)
+            {
                 continue;
             }
 
@@ -1412,103 +1497,6 @@ impl<'a> ElabContext<'a> {
                 continue;
             }
 
-            let discrete_dom = first.domain;
-            let (has_driver, has_receiver) = if discrete_eps.is_empty() {
-                // Infer the bridge direction from the electrical loads and drivers.
-                (electrical_load, electrical_driver)
-            } else {
-                (
-                    discrete_eps.iter().any(|e| e.dir != PortDir::Input),
-                    discrete_eps.iter().any(|e| e.dir != PortDir::Output),
-                )
-            };
-
-            let (direction, from_disc, to_disc) = match discrete_dom {
-                SignalDomain::Wreal => (Direction::RealSense, "wreal", "electrical"),
-                SignalDomain::Norton => {
-                    if has_driver && has_receiver {
-                        (Direction::Bidir, "norton", "electrical")
-                    } else if has_driver {
-                        (Direction::L2e, "norton", "electrical")
-                    } else {
-                        (Direction::E2l, "electrical", "norton")
-                    }
-                }
-                SignalDomain::Logic => {
-                    // A logic input (including an untyped tap) can read the
-                    // local driver. It needs a return path only if the
-                    // electrical side can drive. Honor explicit inout ports.
-                    let can_return =
-                        electrical_driver || discrete_eps.iter().any(|e| e.dir == PortDir::Inout);
-                    if has_driver && has_receiver && can_return {
-                        (Direction::Bidir, "logic", "electrical")
-                    } else if has_driver {
-                        (Direction::L2e, "logic", "electrical")
-                    } else {
-                        (Direction::E2l, "electrical", "logic")
-                    }
-                }
-                _ => continue,
-            };
-
-            // A custom discipline qualifies its aliases' crossings too. Generic
-            // rules still match the corresponding domain in declaration order.
-            let matches_discipline = |rule: &str, domain: &str| {
-                if canonical_discipline(rule) == domain {
-                    return true;
-                }
-                let expected = if domain == "electrical" {
-                    SignalDomain::Electrical
-                } else {
-                    discrete_dom
-                };
-                declared
-                    .into_iter()
-                    .chain(endpoints.iter().map(|e| &e.net))
-                    .any(|net| {
-                        net.domain == expected
-                            && net.discipline.is_some_and(|(name, _)| {
-                                self.disciplines.same_discipline(name, rule)
-                            })
-                    })
-            };
-            let cm =
-                match self.resolve_connectmodule(direction, from_disc, to_disc, matches_discipline)
-                {
-                    Ok(resolved) => resolved,
-                    Err(d) => {
-                        self.diagnostics.push(d);
-                        continue;
-                    }
-                };
-
-            let logic_model = if discrete_dom == SignalDomain::Logic {
-                let model = match LogicConnectModule::lower(
-                    &cm.params,
-                    cm.decl,
-                    self.disciplines,
-                    cm.rule_span.unwrap_or(m.span),
-                ) {
-                    Ok(model) => model,
-                    Err(mut error) => {
-                        error.message.push_str(&format!(
-                            " on {hier_prefix}.{net_name} ({}) for {from_disc} -> {to_disc}",
-                            cm.name
-                        ));
-                        self.diagnostics.push(error);
-                        continue;
-                    }
-                };
-                Some(model)
-            } else {
-                None
-            };
-
-            let coupling = match discrete_dom {
-                SignalDomain::Wreal => Coupling::Sense,
-                _ => self.opts.default_coupling,
-            };
-
             let bit_range = declared
                 .and_then(|net| net.bit_range)
                 .or_else(|| discrete_eps.iter().find_map(|e| e.net.bit_range))
@@ -1516,40 +1504,28 @@ impl<'a> ElabContext<'a> {
 
             // The reference can be sensed at a boundary, but it is implicit
             // in Verilog-A and must never become a numeric module terminal.
-            let node = map_node(net_name, parent_port_map, flat_prefix);
+            let node = map_node(&net_name, parent_port_map, flat_prefix);
             if node != "0" {
                 self.boundary_nodes.insert(node);
             }
             let hier_path = format!("{hier_prefix}.{net_name}");
-            let bnd_name = format!("auto_{}", qualified(flat_prefix, net_name));
-            let boundary = Boundary {
-                name: bnd_name.clone(),
-                hier_path: hier_path.clone(),
-                direction,
-                partition: 0,
-                domain: self.opts.default_domain.clone(),
-                coupling,
+            let bnd_name = format!("auto_{}", qualified(flat_prefix, &net_name));
+            connections.push(Crossing {
+                net_name,
+                hier_path,
+                bnd_name,
+                span: m.span,
                 bit_range,
-                strength: None,
-            };
-
-            let inserted = InsertedConnectModule {
-                instance_name: format!("__cm_{net_name}"),
-                connectmodule: cm.name,
-                logic_model,
-                net_hier_path: hier_path,
-                direction,
-                from_discipline: from_disc.to_string(),
-                to_discipline: to_disc.to_string(),
-                coupling,
-                params: cm
-                    .params
-                    .0
+                discrete_dom: first.domain,
+                electrical,
+                discrete,
+                alias,
+                disciplines: declared
                     .into_iter()
-                    .map(|(name, n)| (name, n.value))
+                    .chain(endpoints.iter().map(|e| &e.net))
+                    .filter_map(|n| Some((n.domain, n.discipline?.0)))
                     .collect(),
-            };
-            connections.push((boundary, inserted));
+            });
         }
         if !connections.is_empty() {
             pending.push(ElabStep::Connections(connections));
@@ -1557,6 +1533,128 @@ impl<'a> ElabContext<'a> {
         // The stack pops the first child first, then its siblings, then the
         // current instance's connections. No Rust frame per hierarchy level.
         pending[child_start..].reverse();
+    }
+
+    fn resolve_crossing(
+        &self,
+        crossing: Crossing<'a>,
+    ) -> Result<(Boundary, InsertedConnectModule), Diagnostic> {
+        let Crossing {
+            net_name,
+            hier_path,
+            bnd_name,
+            span,
+            bit_range,
+            discrete_dom,
+            electrical,
+            discrete,
+            alias,
+            disciplines,
+        } = crossing;
+        let peers = alias.map_or(discrete, |id| self.logic_nets[id]);
+        let (has_driver, has_receiver) = if peers.driver || peers.receiver {
+            (peers.driver, peers.receiver)
+        } else {
+            // With no discrete endpoints infer direction from the electrical side.
+            (electrical.receiver, electrical.driver)
+        };
+
+        let (direction, from_disc, to_disc) = match discrete_dom {
+            SignalDomain::Wreal => (Direction::RealSense, "wreal", "electrical"),
+            SignalDomain::Norton => {
+                if has_driver && has_receiver {
+                    (Direction::Bidir, "norton", "electrical")
+                } else if has_driver {
+                    (Direction::L2e, "norton", "electrical")
+                } else {
+                    (Direction::E2l, "electrical", "norton")
+                }
+            }
+            SignalDomain::Logic => {
+                // A logic input (including an untyped tap) can read the
+                // local driver. It needs a return path only if the
+                // electrical side can drive. Honor explicit inout ports.
+                let can_return = electrical.driver || peers.inout;
+                if has_driver && has_receiver && can_return {
+                    (Direction::Bidir, "logic", "electrical")
+                } else if has_driver {
+                    (Direction::L2e, "logic", "electrical")
+                } else {
+                    (Direction::E2l, "electrical", "logic")
+                }
+            }
+            _ => unreachable!("crossings require a discrete discipline"),
+        };
+
+        // A custom discipline qualifies its aliases' crossings too. Generic
+        // rules still match the corresponding domain in declaration order.
+        let matches_discipline = |rule: &str, domain: &str| {
+            if canonical_discipline(rule) == domain {
+                return true;
+            }
+            let expected = if domain == "electrical" {
+                SignalDomain::Electrical
+            } else {
+                discrete_dom
+            };
+            disciplines.iter().any(|&(domain, name)| {
+                domain == expected && self.disciplines.same_discipline(name, rule)
+            })
+        };
+        let cm = self.resolve_connectmodule(direction, from_disc, to_disc, matches_discipline)?;
+        let logic_model = if discrete_dom == SignalDomain::Logic {
+            Some(
+                LogicConnectModule::lower(
+                    &cm.params,
+                    cm.decl,
+                    self.disciplines,
+                    cm.rule_span.unwrap_or(span),
+                )
+                .map_err(|mut error| {
+                    error.message.push_str(&format!(
+                        " on {hier_path} ({}) for {from_disc} -> {to_disc}",
+                        cm.name
+                    ));
+                    error
+                })?,
+            )
+        } else {
+            None
+        };
+
+        let coupling = match discrete_dom {
+            SignalDomain::Wreal => Coupling::Sense,
+            _ => self.opts.default_coupling,
+        };
+
+        let boundary = Boundary {
+            name: bnd_name,
+            hier_path: hier_path.clone(),
+            direction,
+            partition: 0,
+            domain: self.opts.default_domain.clone(),
+            coupling,
+            bit_range,
+            strength: None,
+        };
+
+        let inserted = InsertedConnectModule {
+            instance_name: format!("__cm_{net_name}"),
+            connectmodule: cm.name,
+            logic_model,
+            net_hier_path: hier_path,
+            direction,
+            from_discipline: from_disc.to_string(),
+            to_discipline: to_disc.to_string(),
+            coupling,
+            params: cm
+                .params
+                .0
+                .into_iter()
+                .map(|(name, n)| (name, n.value))
+                .collect(),
+        };
+        Ok((boundary, inserted))
     }
 
     fn resolve_connectmodule(

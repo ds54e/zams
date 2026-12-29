@@ -10,6 +10,7 @@ use crate::{
     Exit,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use zams_osdi::mos::{is_bsim4, is_psp103};
 use zams_solve::{SourceLine, SpiceLine};
 
 pub(super) struct Extracted {
@@ -188,7 +189,7 @@ fn select(s: &Spec) -> Result<(Vec<Extracted>, Option<Cards>)> {
             depth += 1;
         } else if cmd.eq_ignore_ascii_case(".ends") {
             depth -= 1;
-        } else if depth == 0 && !cmd.starts_with('.') {
+        } else if depth == 0 && !cmd.starts_with('.') && !cmd.eq_ignore_ascii_case("pre_osdi") {
             wrapper = true;
         }
     }
@@ -262,6 +263,23 @@ fn rail(n: &str) -> bool {
     matches!(n, "0" | "vdd")
 }
 
+fn is_pmos(kind: char, model: &zams_solve::ModelCard) -> Option<bool> {
+    match (kind, model.model_type.as_str()) {
+        ('m', "pmos" | "__cli_pmos1") => Some(true),
+        ('m', "nmos" | "__cli_nmos1") => Some(false),
+        // Level routing replaces NMOS/PMOS with the descriptor name and
+        // records the polarity in TYPE. Only accept known D/G/S/B models.
+        ('m' | 'n', name) if is_bsim4(name) || is_psp103(name) => {
+            match model.numeric.iter().rev().find(|(k, _)| k == "type")?.1 {
+                -1. => Some(true),
+                1. => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn analyze(
     def: &Definition,
     signals: &[&str],
@@ -288,12 +306,12 @@ fn analyze(
         let [d, g, s, b] = e.nodes.as_slice() else {
             return Err(def.topology(format!("unsupported device {}", e.name)));
         };
-        let model = e.args.first().and_then(|m| deck.models.get(m));
-        let pmos = match (e.kind, model.map(|m| m.model_type.as_str())) {
-            ('m', Some("pmos")) => true,
-            ('m', Some("nmos")) => false,
-            _ => return Err(def.topology(format!("unknown MOS polarity for {}", e.name))),
-        };
+        let pmos = e
+            .args
+            .first()
+            .and_then(|m| deck.models.get(m))
+            .and_then(|model| is_pmos(e.kind, model))
+            .ok_or_else(|| def.topology(format!("unknown MOS polarity for {}", e.name)))?;
         let supply = if pmos { "vdd" } else { "0" };
         if b != supply || d == s || [d, s].iter().any(|n| rail(n) && *n != supply) {
             return Err(def.topology(format!("invalid channel or body connection at {}", e.name)));

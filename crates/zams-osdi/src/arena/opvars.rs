@@ -259,6 +259,25 @@ pub struct PinStamp {
     pub c: Vec<f64>,
 }
 
+// For an implicit equation d(delta x)/dt = 0 the response is exactly zero
+// at every nonzero frequency, hence also in the low-frequency limit. Check
+// the actual AC stamp: even a weak return or a charge input changes the law.
+fn held_integral(ac: &InstanceEvalOutput<'_>, row: u32) -> bool {
+    let mut storage = 0.;
+    for (k, &(r, col)) in ac.scatter.jacobian.iter().enumerate() {
+        if r != row {
+            continue;
+        }
+        if ac.jr[k] != 0. || (col != row && ac.jq[k] != 0.) {
+            return false;
+        }
+        if col == row {
+            storage += ac.jq[k];
+        }
+    }
+    storage.is_finite() && storage != 0. && ac.f[row as usize] == 0.
+}
+
 impl OsdiArena {
     pub fn pin_stamp(&mut self, bias: &[f64]) -> Result<PinStamp> {
         self.pin_stamp_at(bias, 0., self.gmin)
@@ -314,16 +333,27 @@ impl OsdiArena {
                 }
                 *slot = p;
             }
+            // Use the separated pin map, since undoing ties can renumber
+            // private states. Omit both the row and column of a held state.
+            let mut fixed: Vec<_> = a
+                .model()
+                .implicit_states
+                .iter()
+                .map(|&node| a.scatter.node_mapping[node])
+                .filter(|&row| a.scatter.slot_class.get(row as usize) == Some(&SlotClass::Internal))
+                .collect();
+            let ac = a.eval_with_gmin(v, time, ANALYSIS_AC, gmin)?;
+            fixed.retain(|&row| held_integral(&ac, row));
             let mut n = ports.len();
-            for (slot, class) in order.iter_mut().zip(&a.scatter.slot_class) {
+            for (i, (slot, class)) in order.iter_mut().zip(&ac.scatter.slot_class).enumerate() {
                 if *slot == usize::MAX
                     && !matches!(class, SlotClass::Thermal | SlotClass::SmallSignal)
+                    && !fixed.contains(&(i as u32))
                 {
                     *slot = n;
                     n += 1;
                 }
             }
-            let ac = a.eval_with_gmin(v, time, ANALYSIS_AC, gmin)?;
             let mut g = vec![0.; n * n];
             let mut c = vec![0.; n * n];
             for (k, &(row, col)) in ac.scatter.jacobian.iter().enumerate() {

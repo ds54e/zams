@@ -624,6 +624,46 @@ fn ibis_corners_resum_once_and_reproduce_both_fixtures() {
 }
 
 #[test]
+#[cfg(unix)]
+fn inaccessible_validator_path_is_optional_for_both_formats() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Dir::new();
+    let locked = dir.0.join("locked");
+    fs::create_dir(&locked).unwrap();
+    // Even a privileged test process that can search the directory gets
+    // EACCES trying to execute a file without any execute bits.
+    for name in ["sta", "opensta", "ibischk5"] {
+        fs::write(locked.join(name), "").unwrap();
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    for (ibis, name) in [(false, "cell.lib"), (true, "pad.ibs")] {
+        let run = |threads: &str, strict: bool| {
+            let mut cmd = dir.command(ibis, "");
+            cmd.env("PATH", &locked).args(["--threads", threads]);
+            if strict {
+                cmd.arg("--strict-external-check");
+            }
+            cmd.output().unwrap()
+        };
+        let path = dir.0.join(name);
+        assert_eq!(run("1", true).status.code(), Some(5));
+        assert!(!path.exists());
+        let artifacts = ["1", "4"].map(|threads| {
+            let out = run(threads, false);
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("NOT_CHECKED"));
+            let text = fs::read_to_string(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert!(!text.is_empty());
+            text
+        });
+        assert_eq!(artifacts[0], artifacts[1]);
+    }
+    fs::set_permissions(locked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
 fn strict_external_failure_preserves_previous_output_and_zero_load_rebuilds() {
     let dir = Dir::new();
     let spec = "slews_ps=[20]\nloads_ff=[0,5]";

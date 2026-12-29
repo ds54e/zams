@@ -9,6 +9,16 @@ use std::{fs, process::Command};
 
 const STA_VERSION: &str = "3.1.0";
 
+// PATH lookup can report EACCES instead of ENOENT when a directory
+// could not be searched and no later entry supplied the program.
+fn unavailable(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied
+    )
+}
+
 fn sta_version(stage: &crate::Scratch, program: &str) -> std::io::Result<bool> {
     let v = Command::new(program)
         .current_dir(&stage.0)
@@ -50,7 +60,7 @@ pub fn validate(text: &str, ibis: bool, name: &str, strict: bool) -> Result<&'st
     for &program in programs {
         if !ibis {
             match sta_version(&stage, program) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if unavailable(&e) => continue,
                 Ok(true) => {}
                 _ => {
                     return Err(
@@ -67,7 +77,7 @@ pub fn validate(text: &str, ibis: bool, name: &str, strict: bool) -> Result<&'st
             cmd.env("HOME", &stage.0).args(["-exit", "read.tcl"]);
         }
         let output = match cmd.output() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if unavailable(&e) => continue,
             result => result?,
         };
         let log = format!(

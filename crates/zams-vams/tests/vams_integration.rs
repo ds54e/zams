@@ -1539,6 +1539,128 @@ fn directionless_wrapper_does_not_create_a_return_path() {
 }
 
 #[test]
+fn logic_peers_determine_the_rule_inside_an_untyped_wrapper() {
+    let src = "connectmodule drive(input logic d, output electrical a);
+          parameter real vsup=1.8, rout=50;
+        endconnectmodule
+        connectrules cr; connect drive #(.rout(25)) (logic, electrical); endconnectrules
+        module load(inout electrical x); analog I(x) <+ V(x)/1000.0; endmodule
+        module wrap(p); load u(p); endmodule
+        module drv(output logic y); endmodule
+        module top; logic sig; wrap w0(.p(sig)); drv d0(sig); endmodule";
+    for port in ["p", "inout p"] {
+        let src = src.replace("wrap(p)", &format!("wrap({port})"));
+        let out = compile_vams(&src, &Default::default()).unwrap();
+        assert_eq!(out.manifest.boundaries.len(), 1);
+        assert!(out.ams_toml.contains("direction = \"l2e\""));
+        let cm = &out.inserted_connectmodules[0];
+        assert_eq!(cm.connectmodule, "drive");
+        assert_eq!(cm.params["rout"], 25.);
+        let bad = src.replace("rout(25)", "vsup(-1)");
+        let errors = compile_vams(&bad, &Default::default()).unwrap_err();
+        assert!(errors.iter().any(|d| d.code == "VAMS-L004"), "{errors:?}");
+        for (dir, expected) in [("input", Direction::E2l), ("inout", Direction::Bidir)] {
+            let other = src.replace("output logic", &format!("{dir} logic"));
+            let out = compile_vams(&other, &Default::default()).unwrap();
+            assert_eq!(out.manifest.boundaries[0].direction, expected);
+        }
+        let tapped = src
+            .replace("inout electrical x", "input electrical x")
+            .replace(
+                "module top;",
+                "module tap(input logic x); endmodule module top;",
+            )
+            .replace("drv d0(sig);", "drv d0(sig); tap t(sig);");
+        let out = compile_vams(&tapped, &Default::default()).unwrap();
+        assert_eq!(out.inserted_connectmodules[0].connectmodule, "drive");
+    }
+}
+
+#[test]
+fn directionless_wrapper_preserves_the_electrical_ports_return_path() {
+    let source = "module drv(output logic y); endmodule
+        module tap(input logic x); endmodule
+        module wrap(p); drv d(p); tap t(p); endmodule
+        module top(input electrical a, output electrical b);
+            wrap left(a); wrap right(b);
+        endmodule";
+    let out = compile_vams(source, &Default::default()).unwrap();
+    let bridges = &out.inserted_connectmodules;
+    assert_eq!(bridges.len(), 2);
+    assert_eq!(bridges[0].direction, Direction::Bidir);
+    assert_eq!(bridges[1].direction, Direction::L2e);
+}
+
+#[test]
+fn nested_logic_aliases_match_direct_crossings_in_serial_and_parallel() {
+    let compile = || {
+        let mut results = Vec::new();
+        for port in ["p", "inout p"] {
+            for (load, expected) in [("inout", Direction::Bidir), ("input", Direction::L2e)] {
+                let src = format!(
+                    "module load({load} electrical x); analog I(x) <+ V(x)/1000.0; endmodule
+                     module wrap({port}); load u(p); endmodule
+                     module drv(output logic y); endmodule
+                     module dwrap(inout p); drv u(p); endmodule
+                     module tap(input logic x); endmodule
+                     module outer(p); tap t0(p); wrap w0(p); endmodule
+                     module opaque(inout p); endmodule
+                     module outbuf(output logic y); wrap w0(.p(y)); drv d0(y); endmodule
+                     module direct(output logic y); load w0(y); drv d0(y); endmodule
+                     module top;
+                        logic sig, nested, flat, partial, q, refq, rx, pad;
+                        load l(flat); drv d(flat); tap t(flat);
+                        wrap w0(.p(sig)); dwrap d0(.p(sig)); tap t0(sig);
+                        dwrap d1(nested); outer w1(nested);
+                        load l2(partial); tap t2(partial); dwrap d2(partial);
+                        outbuf b0(q); direct b1(refq);
+                        tap t3(rx); wrap w3(rx);
+                        wrap w4(pad); tap t4(pad); opaque io(pad);
+                     endmodule"
+                );
+                let out = compile_vams(&src, &Default::default()).unwrap();
+                let paths = [
+                    ("top.flat", expected),
+                    ("top.w0.p", expected),
+                    ("top.w1.w0.p", expected),
+                    ("top.partial", expected),
+                    ("top.b0.w0.p", expected),
+                    ("top.b1.y", expected),
+                    ("top.w3.p", Direction::E2l),
+                    ("top.w4.p", Direction::Bidir),
+                ];
+                assert_eq!(out.manifest.boundaries.len(), paths.len());
+                for (path, dir) in paths {
+                    let b = out
+                        .manifest
+                        .boundaries
+                        .iter()
+                        .find(|b| b.hier_path == path)
+                        .unwrap();
+                    let cm = &out.inserted_connectmodules[b.partition as usize];
+                    assert_eq!(b.direction, dir, "{path} in {src}");
+                    assert_eq!(cm.net_hier_path, path);
+                    assert_eq!(cm.direction, dir);
+                }
+                results.push((
+                    out.ams_toml,
+                    out.analog_ir.emit_openvaf_va(),
+                    out.inserted_connectmodules,
+                ));
+            }
+        }
+        results
+    };
+    let serial = compile();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4).map(|_| scope.spawn(compile)).collect();
+        for worker in workers {
+            assert_eq!(serial, worker.join().unwrap());
+        }
+    });
+}
+
+#[test]
 fn untyped_wrappers_inherit_each_instances_discipline_and_range() {
     // Two levels of untyped aliases separate the declared buses from the
     // crossings. Reusing each wrapper in the leaf's own domain adds no bridge.

@@ -344,6 +344,70 @@ fn characterize_static_cmos_truth_arcs_three_corners_and_worker_determinism() {
 }
 
 #[test]
+fn routed_mos_polarity_drives_subcircuit_truth_and_timing() {
+    let f = Fixture::new();
+    let cells = "* inverter
+.subckt inv1 a y vdd vss
+MP y a vdd vdd pch w=2u l=0.1u
+MN y a vss vss nch w=1u l=0.1u
+.ends
+";
+    fs::write(
+        f.0.join("models.sp"),
+        ".lib bsim4
+.model nch nmos level=54 vth0=0.42 k1=0.45 k2=-0.0186 u0=0.035 toxe=2.2n
+.model pch pmos level=54 vth0=-0.42 k1=0.45 k2=-0.0186 u0=0.012 toxe=2.2n
+.endl
+.lib psp
+.model nch psp103va type=1
+.model pch psp103va type=-1
+.endl
+",
+    )
+    .unwrap();
+    for (section, select) in [("bsim4", "subckts=[\"inv1\"]"), ("psp", "subckt=\"inv1\"")] {
+        let mut deck = cells.to_owned();
+        if section == "psp" {
+            let dir = zams_cli::env_compat::osdi_dir(None).unwrap();
+            let Some(lib) = [dir.join("osdi/psp103.osdi"), dir.join("psp103.osdi")]
+                .into_iter()
+                .find(|path| path.is_file())
+            else {
+                eprintln!(
+                    "skipping PSP characterization, missing psp103.osdi in {}",
+                    dir.display()
+                );
+                continue;
+            };
+            writeln!(deck, "pre_osdi \"{}\"", lib.display()).unwrap();
+        }
+        fs::write(f.0.join("cells.sp"), deck).unwrap();
+        let spec = format!(
+            r#"netlist="cells.sp"
+{select}
+slews_ps=[30,80]
+loads_ff=[5,20]
+[[corners]]
+name="TT"
+vdd=1.2
+temp_c=27
+model="models.sp"
+section="{section}"
+"#
+        );
+        let run = |threads| {
+            let report = f.run(&spec, threads, 0);
+            let lib = fs::read_to_string(f.0.join("std.TT.lib")).unwrap();
+            assert!(lib.contains("function : \"!a\""));
+            assert!(lib.contains("cell_rise (delay)") && lib.contains("cell_fall (delay)"));
+            (report.replace("\"threads\":1", "\"threads\":4"), lib)
+        };
+        assert_eq!(run(1), run(4));
+        eprintln!("verified {section} characterization at one and four threads");
+    }
+}
+
+#[test]
 fn characterize_rejects_nonstatic_drivers_and_feedback_before_publication() {
     let f = Fixture::new();
     let spec = "cell=\"Mystery\"\nnetlist=\"bad.sp\"";
