@@ -62,8 +62,19 @@ pub(super) fn rebuild_dc(
         return Ok(None);
     };
     let line = &lines[i];
-    let Some(dc) = crate::front::rebuild_dc_axes(split(&line.text).1, false, false)
-        .map_err(|e| located(Some(&line.origin), e))?
+    let args = split(&line.text).1;
+    // Avoid a declaration pass for ordinary V/I and temperature sweeps.
+    let sources = args
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .any(|s| s.starts_with(['r', 'R']))
+        .then(|| super::front::SweepSources::collect(lines))
+        .transpose()?;
+    let Some(dc) = crate::front::rebuild_dc_axes(args, false, false, |name| {
+        sources
+            .as_ref()
+            .is_some_and(|s| s.spectre_source_for_spice(i, name))
+    })
+    .map_err(|e| located(Some(&line.origin), e))?
     else {
         return Ok(None);
     };

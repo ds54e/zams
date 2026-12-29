@@ -865,17 +865,21 @@ impl SpiceTemplate {
         }
     }
 
-    /// Bind a control operand relative to the current scope. Recognize
-    /// ngspice's voltage-source prefix before adding any outer instance
-    /// path. Ordinary dotted source names remain one escaped component.
+    /// Bind a controlling source or coupled winding relative to this scope.
+    /// Strip ngspice's type prefix only for a matching leaf under a known
+    /// instance. Ordinary dotted names remain one escaped component.
     pub fn branch_reference(name: &str, is_instance: impl FnOnce(&str) -> bool) -> String {
         let name = name.to_ascii_lowercase();
         let path = name
-            .strip_prefix("v.")
-            .filter(|p| {
-                p.starts_with('x') && p.rsplit_once('.').is_some_and(|(_, s)| s.starts_with('v'))
+            .split_once('.')
+            .filter(|&(kind, path)| {
+                matches!(kind, "v" | "l")
+                    && path.starts_with('x')
+                    && path
+                        .rsplit_once('.')
+                        .is_some_and(|(_, leaf)| leaf.starts_with(kind))
             })
-            .unwrap_or(&name);
+            .map_or(name.as_str(), |(_, path)| path);
         if super::spice_terminal_instance(path).is_some_and(is_instance) {
             path.to_owned()
         } else {

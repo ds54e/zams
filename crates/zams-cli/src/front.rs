@@ -267,14 +267,19 @@ pub(super) fn rebuild_dc_axes(
     args: &str,
     scalar: bool,
     mismatch: bool,
+    spectre_source: impl Fn(&str) -> bool,
 ) -> Result<Option<RebuiltDc>> {
     let (name, _) = crate::cards::positional(args);
     let fields = comma_fields(args)?;
     let first_temp = name.eq_ignore_ascii_case("temp");
     let list = dc_list_args(".dc", args).is_some();
     let nested = !list && fields.len() == 8;
-    let inner_r = name.starts_with(['r', 'R']);
-    let mixed = mixed_dc_axes(&fields);
+    // A Spectre source can have an R name on either axis. Keep such a
+    // source on the solver's continuation path even beside a real resistor.
+    let resistor = |s: &str| s.starts_with(['r', 'R']) && !spectre_source(s);
+    let inner_r = resistor(name);
+    let outer_r = nested && resistor(fields[4]);
+    let nested_r = (inner_r || outer_r) && (mixed_dc_axes(&fields) || dc_resistor_pair(&fields));
     if scalar && nested {
         return Err(
             "scalar DC measurements require a single sweep axis; use .step for the outer source"
@@ -284,7 +289,7 @@ pub(super) fn rebuild_dc_axes(
     let mut source = None;
     let mut outer = None;
     let outer_temp = nested && fields[4].eq_ignore_ascii_case("temp");
-    let axis = if (outer_temp || mixed) && !inner_r {
+    let axis = if (outer_temp || nested_r) && !inner_r {
         if first_temp {
             return Err("duplicate .dc temperature axis".into());
         }
@@ -292,7 +297,7 @@ pub(super) fn rebuild_dc_axes(
         fields[4..].join(" ")
     } else if first_temp && nested && !mismatch {
         return Err("nested .dc requires temp as the second axis".into());
-    } else if mixed || outer_temp || dc_resistor_pair(&fields) || (first_temp && nested) {
+    } else if nested_r || outer_temp || (first_temp && nested) {
         outer = Some(format!(".step {}", fields[4..].join(" ")));
         fields[..4].join(" ")
     } else if (first_temp || inner_r) && (list || fields.len() == 4) {
@@ -302,7 +307,7 @@ pub(super) fn rebuild_dc_axes(
     };
     Ok(Some(RebuiltDc {
         outer_name: nested.then(|| fields[4].to_ascii_lowercase()),
-        resistor: (inner_r || mixed || (first_temp && nested && fields[4].starts_with(['r', 'R'])))
+        resistor: (inner_r || outer_r)
             .then(|| if inner_r { name } else { fields[4] }.to_ascii_lowercase()),
         inner: source.is_none().then(|| name.to_ascii_lowercase()),
         source,
@@ -3362,8 +3367,8 @@ impl<'a> Template<'a> {
         };
         if let Some(line) = sweep {
             let args = split(&line.text).1;
-            if let Some(dc) =
-                rebuild_dc_axes(args, cards.scalar_dc, mismatch).map_err(|e| located(&line, e))?
+            if let Some(dc) = rebuild_dc_axes(args, cards.scalar_dc, mismatch, |_| false)
+                .map_err(|e| located(&line, e))?
             {
                 if dc.inner.as_deref() == Some("temp") {
                     if let Some(name) = &dc.outer_name {

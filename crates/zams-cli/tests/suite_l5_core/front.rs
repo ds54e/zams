@@ -74,6 +74,145 @@ fn close(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol, "{a} != {b}");
 }
 
+fn deterministic_rows(deck: &Deck, analysis: &str, probe: &str) -> Vec<Vec<f64>> {
+    let run = |threads: &str| {
+        let csv = output(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&deck.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .args([analysis, "--netlist", "test.sp"])
+                .args(["--probe", probe, "--threads", threads])
+                .output()
+                .unwrap(),
+        );
+        csv.lines()
+            .skip(1)
+            .map(|line| {
+                line.split(',')
+                    .map(|s| s.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = run("1");
+    let parallel = run("4");
+    assert_eq!(rows.len(), parallel.len());
+    for (a, b) in rows.iter().zip(&parallel) {
+        let bits = |row: &[f64]| row.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(a), bits(b), "{a:?} vs {b:?}");
+    }
+    rows
+}
+
+#[test]
+fn issue_2074_k_card_binds_ngspice_and_short_winding_paths() {
+    let src = "coupled coils
+.subckt coil a b
+L1 a b 1u
+.ends
+V1 in 0 AC 1
+R1 in p 100
+K1 l.x1.l1 l.x2.l1 0.5
+X1 p 0 coil
+X2 s 0 coil
+R2 s 0 100
+.ac lin 1 10meg 10meg";
+    let deck = Deck::new(src);
+    let rows = deterministic_rows(&deck, "ac", "v(s)");
+    // 100 X / (Z² - X²), with Z = 100 + jwL and X = jwL/2.
+    close(rows[0][1], 0.1902914921011104, 1e-14);
+    close(rows[0][2], 0.10659278145920874, 1e-14);
+    deck.write("test.sp", &src.replace("l.x", "x"));
+    assert_eq!(rows, deterministic_rows(&deck, "ac", "v(s)"));
+
+    for (second, reason) in [
+        ("X1.L1", "self-coupling of inductor x1.l1"),
+        ("l.x9.l1", "unknown coupled inductor l.x9.l1"),
+    ] {
+        deck.write("test.sp", &src.replace("l.x2.l1", second));
+        let run = deck.run("ac", &["--probe", "v(s)"]);
+        assert_eq!(run.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains(reason),
+            "{run:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_2075_eg_value_accepts_delimited_laws_without_equals() {
+    for (e, g) in [
+        ("VALUE {2*v(in)}", "VALUE {1m*v(in)}"),
+        ("Value '2 * v(in)'", "value '1m * v(in)'"),
+        ("VALUE={2*v(in)}", "VALUE={1m*v(in)}"),
+        ("value 0 2", "value 0 1m"),
+    ] {
+        let deck = Deck::new(&format!(
+            "behavioral sources and a linear control named value
+V1 in 0 0.3
+V2 value 0 0.3
+E1 a 0 {e}
+R1 a 0 1k
+G1 0 b {g}
+R2 b 0 1k
+.op"
+        ));
+        assert_eq!(deterministic_rows(&deck, "dc", "v(a),v(b)"), [[0.6, 0.3]]);
+    }
+}
+
+#[test]
+fn issue_2076_tline_zo_and_z0_share_one_impedance() {
+    let src = "matched line
+V1 in 0 AC 1
+R1 in a 50
+T1 a 0 b 0 ZO=50 TD=1n
+R2 b 0 100
+.ac lin 1 100meg 100meg";
+    let deck = Deck::new(src);
+    let rows = deterministic_rows(&deck, "ac", "v(b)");
+    let phase = -0.2 * std::f64::consts::PI;
+    close(rows[0][1], 2. / 3. * phase.cos(), 1e-14);
+    close(rows[0][2], 2. / 3. * phase.sin(), 1e-14);
+    deck.write("test.sp", &src.replace("ZO", "Z0"));
+    assert_eq!(rows, deterministic_rows(&deck, "ac", "v(b)"));
+    deck.write("test.sp", &src.replace("ZO", "Z0=50 ZO"));
+    let run = deck.run("ac", &["--probe", "v(b)"]);
+    assert_eq!(run.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("repeated Tline parameter"));
+}
+
+#[test]
+fn issue_2077_spice_dc_uses_the_spectre_source_type() {
+    let src = "simulator lang=spectre
+ref (in 0) vsource dc=1
+r1 (in out) resistor r=1k
+r2 (out 0) resistor r=1k
+simulator lang=spice
+.dc ref 0 2 1";
+    let deck = Deck::new(src);
+    assert_eq!(
+        deterministic_rows(&deck, "dc", "v(out)"),
+        [[0., 0.], [1., 0.5], [2., 1.]]
+    );
+    deck.write("test.sp", &src.replace("ref 0 2 1", "REF list 2 0 1"));
+    assert_eq!(
+        deterministic_rows(&deck, "dc", "v(out)"),
+        [[2., 1.], [0., 0.], [1., 0.5]]
+    );
+    // Both names begin with R. Only the slow axis changes a resistance.
+    deck.write("test.sp", &src.replace("0 2 1", "0 1 1 r1 1k 3k 2k"));
+    assert_eq!(
+        deterministic_rows(&deck, "dc", "v(out)"),
+        [
+            [1000., 0., 0.],
+            [1000., 1., 0.5],
+            [3000., 0., 0.],
+            [3000., 1., 0.25],
+        ]
+    );
+}
+
 #[test]
 fn mx_exact_caps_keeps_eligible_couplings_only_when_requested() {
     let deck = Deck::new(

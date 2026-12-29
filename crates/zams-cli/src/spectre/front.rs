@@ -416,6 +416,14 @@ impl SweepSources {
         let scope = &self.names[self.scope_at[index]];
         scope.spectre.contains(name) || scope.spice.contains(&name.to_ascii_lowercase())
     }
+
+    // A SPICE .dc card looks up even Spectre instance names without case.
+    pub(super) fn spectre_source_for_spice(&self, index: usize, name: &str) -> bool {
+        self.names[self.scope_at[index]]
+            .spectre
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name))
+    }
 }
 
 pub(super) fn expression(s: &str) -> Result<String> {

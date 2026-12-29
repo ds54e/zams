@@ -220,13 +220,23 @@ pub enum Extra {
     Mutual(String, String, String, f64),
 }
 
-pub(crate) fn eg_value(tail: &str) -> Option<&str> {
+fn eg_assignment(tail: &str) -> Option<(&str, &str)> {
+    // VALUE can also be the first control node of a linear source. Without
+    // '=', require a delimited expression, which may itself contain '='.
+    let (mode, rhs) = positional(tail);
+    if mode.eq_ignore_ascii_case("value") && rhs.starts_with(['{', '\'']) {
+        return Some((mode, rhs));
+    }
     let (lhs, rhs) = tail.split_once('=')?;
-    matches!(
-        lhs.trim().to_ascii_lowercase().as_str(),
-        "value" | "vol" | "cur"
-    )
-    .then_some(rhs)
+    let mode = lhs.trim();
+    ["value", "vol", "cur"]
+        .iter()
+        .any(|key| mode.eq_ignore_ascii_case(key))
+        .then_some((mode, rhs))
+}
+
+pub(crate) fn eg_value(tail: &str) -> Option<&str> {
+    eg_assignment(tail).map(|(_, rhs)| rhs)
 }
 
 fn freq_table(law: &str) -> bool {
@@ -340,7 +350,7 @@ pub(crate) fn replace_e_gain(name: &str, args: &str, value: &str) -> Result<Stri
 }
 
 // Removing an option must not join fragments of a malformed expression.
-// Linear gains may follow options. A B or VALUE law starts at its '='.
+// Linear gains may follow options. Keep B and VALUE laws together.
 fn source_option<'a>(
     name: &str,
     kind: u8,
@@ -730,12 +740,7 @@ impl Extra {
                     td,
                 });
             }
-            if let Some(rhs) = eg_value(tail) {
-                let mode = tail
-                    .split_once('=')
-                    .ok_or("missing source assignment")?
-                    .0
-                    .trim();
+            if let Some((mode, rhs)) = eg_assignment(tail) {
                 if mode.eq_ignore_ascii_case(if kind == b'e' { "cur" } else { "vol" }) {
                     return Err(format!("{name}: use VOL on E or CUR on G").into());
                 }
@@ -862,7 +867,9 @@ fn winding_inductance(
     };
     let winding = match element {
         Some(e) if e.kind == 'l' => e,
-        None if !known_extra() => return Err(format!("unknown coupled inductor {name}").into()),
+        None if !known_extra() => {
+            return Err(format!("unknown coupled inductor {}", crate::spice_spelling(name)).into())
+        }
         _ => return Err(format!("{name} is not an inductor").into()),
     };
     let l = if let Some(card) = deck.parameterized_storage(winding)? {

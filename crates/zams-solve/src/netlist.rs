@@ -2777,7 +2777,7 @@ fn add_tline<'a>(
         }
         let value = eval(text).map_err(|e| parameter_error(key, text, e))?;
         let field = match key {
-            "z0" => &mut z0,
+            "z0" | "zo" => &mut z0,
             "td" => &mut td,
             "f" => &mut f,
             "nl" => &mut nl,
