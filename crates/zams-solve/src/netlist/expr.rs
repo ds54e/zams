@@ -584,7 +584,9 @@ impl Resolver<'_> {
             let mut tainted = false;
             let value = parse_partial(expr, true, &mut tainted, |key, tainted| {
                 self.reads.record(key);
-                if override_expr.is_some() && self.overrides.spectre_call {
+                // On an instance, W=W reads the caller even when the
+                // caller has no W. A body .param still shadows its parent.
+                if override_expr.is_some() && (self.overrides.spectre_call || key == name) {
                     return self.caller.require(key, tainted).map(Some);
                 }
                 if (override_expr.is_some() && !self.overrides.precedes(key, name))

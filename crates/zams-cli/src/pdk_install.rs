@@ -1373,69 +1373,56 @@ impl Engine {
         }
     }
 
-    /// Numeric-only lookup. Use [`Self::for_card_with_strings`] for parsed
-    /// cards, which store dotted releases such as 3.2.4 in the string fields.
-    pub fn for_card(kind: &str, params: &[(String, f64)]) -> Option<Self> {
-        Self::for_card_with_strings(kind, params, &[])
-    }
-
-    /// Numeric and string fields retain no relative order. The last string
-    /// version takes precedence. Discovery defaults to 3.3 for malformed
-    /// releases, but binding rejects them before looking up providers.
+    /// Return no provider for unsupported revisions. Use the fallible
+    /// lookup when binding so callers get the specific model diagnostic.
     pub fn for_card_with_strings(
         kind: &str,
         params: &[(String, f64)],
         strings: &[(String, String)],
     ) -> Option<Self> {
-        Self::try_for_card_with_strings(kind, params, strings).unwrap_or(Some(Self::Bsim3))
+        Self::try_for_card_with_strings(kind, params, strings)
+            .ok()
+            .flatten()
     }
 
-    /// Reject malformed BSIM3 versions retained as strings by the parser.
-    /// Bare malformed releases are already rejected during parsing.
     pub fn try_for_card_with_strings(
         kind: &str,
         params: &[(String, f64)],
         strings: &[(String, String)],
     ) -> Result<Option<Self>> {
-        fn last<'a, T>(fields: &'a [(String, T)], key: &str) -> Option<&'a T> {
-            fields
+        use zams_osdi::mos::{bsim3_revision, Bsim3Revision};
+        let family = Self::family(kind, params);
+        if matches!(family, Some(Self::Bsim3 | Self::Bsim3v32)) {
+            return Ok(Some(match bsim3_revision(kind, params, strings)? {
+                Bsim3Revision::V32 => Self::Bsim3v32,
+                Bsim3Revision::V33 => Self::Bsim3,
+            }));
+        }
+        Ok(family)
+    }
+
+    /// Check the model type alone, including inactive declarations and
+    /// cards whose version has not yet been evaluated.
+    pub fn recognizes(kind: &str, params: &[(String, f64)]) -> bool {
+        Self::family(kind, params).is_some()
+    }
+
+    fn family(kind: &str, params: &[(String, f64)]) -> Option<Self> {
+        match kind {
+            "nmos" | "pmos" => match params
                 .iter()
                 .rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, value)| value)
-        }
-
-        fn dotted_release(text: &str) -> bool {
-            text.matches('.').count() == 2
-                && text
-                    .split('.')
-                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        }
-
-        Ok(match kind {
-            "nmos" | "pmos" => match last(params, "level").copied() {
-                Some(8. | 49. | 53.) => {
-                    // Real-valued BSIM versions encode 3.2.4 as 3.24.
-                    let is_32 = |v: f64| (3.2..3.3).contains(&v);
-                    let v32 = if let Some(text) = last(strings, "version") {
-                        let v = text.trim();
-                        match v.parse::<f64>() {
-                            Ok(number) if number.is_finite() => is_32(number),
-                            _ if dotted_release(v) => v.starts_with("3.2."),
-                            _ => return Err(format!("invalid BSIM3 version {text:?}").into()),
-                        }
-                    } else {
-                        last(params, "version").copied().is_some_and(is_32)
-                    };
-                    Some(if v32 { Self::Bsim3v32 } else { Self::Bsim3 })
-                }
-                Some(14. | 54.) => Some(Self::Bsim4),
-                Some(72.) => Some(Self::BsimCmg),
+                .find(|(k, _)| k.eq_ignore_ascii_case("level"))?
+                .1
+            {
+                8. | 49. | 53. => Some(Self::Bsim3),
+                14. | 54. => Some(Self::Bsim4),
+                72. => Some(Self::BsimCmg),
                 _ => None,
             },
             "bsim4" => Some(Self::Bsim4),
             _ => Self::ALL.into_iter().find(|engine| engine.provides(kind)),
-        })
+        }
     }
 }
 
@@ -1531,8 +1518,8 @@ pub fn check_corners(cards: &Path, kit: Kit) -> Result<()> {
     let text = fs::read_to_string(cards.join(index))?;
     let mut names = BTreeSet::new();
     let mut open = None;
-    for (i, line) in text.lines().enumerate() {
-        let line = line.trim();
+    for (i, line) in crate::pdk_cards::file_directives(&text) {
+        let line = zams_solve::SpiceComments::finish(&line);
         let boundary = line.find(|c: char| c.is_whitespace() || c == ';' || c == '/');
         let (cmd, args) = line.split_at(boundary.unwrap_or(line.len()));
         let close = cmd.eq_ignore_ascii_case(".endl");
@@ -1882,12 +1869,12 @@ pub fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
 fn bsim3_string_versions_take_precedence_over_numeric_versions() {
     let params = |version| [("level".into(), 49.), ("version".into(), version)];
     for (text, numeric, expected) in [
-        ("3.2.4", 3.3, 3.24),
-        ("3.24", 3.3, 3.24),
-        ("3.3.0", 3.24, 3.3),
-        ("3.2.4a", 3.24, 3.3),
-        ("3.2.", 3.24, 3.3),
-        ("3.2.4.0", 3.24, 3.3),
+        ("3.2.4", 3.3, Some("bsim3v32")),
+        ("3.24", 3.3, Some("bsim3v32")),
+        ("3.3.0", 3.24, Some("bsim3v3")),
+        ("3.2.4a", 3.24, None),
+        ("3.2.", 3.24, None),
+        ("3.2.4.0", 3.24, None),
     ] {
         let strings = [
             ("version".into(), "3.2.0".into()),
@@ -1896,9 +1883,12 @@ fn bsim3_string_versions_take_precedence_over_numeric_versions() {
         assert_eq!(
             Engine::for_card_with_strings("nmos", &params(numeric), &strings)
                 .map(Engine::descriptor),
-            Engine::for_card("nmos", &params(expected)).map(Engine::descriptor),
+            expected,
             "{text}"
         );
+    }
+    for value in [3., 3.1, 3.21, 3.25, 3.31, 3.4, f64::NAN, f64::INFINITY] {
+        assert!(Engine::for_card_with_strings("nmos", &params(value), &[]).is_none());
     }
 }
 

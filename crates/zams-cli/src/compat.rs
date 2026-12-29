@@ -247,7 +247,7 @@ fn check_models(entries: &mut [Entry], dialect: &str, known: impl Fn(&str) -> bo
         }
         if !matches!(ty.as_str(), "w" | "nmos" | "pmos" | "njf" | "pjf")
             && !known(&ty)
-            && zams_cli::pdk_install::Engine::for_card(&ty, &[]).is_none()
+            && !zams_cli::pdk_install::Engine::recognizes(&ty, &[])
         {
             entry.issue = Some(format!("{}: unsupported model type {ty}", entry.origin));
         }

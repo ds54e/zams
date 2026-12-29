@@ -760,6 +760,170 @@ fn foundry_levels_preserve_polarity_and_native_models() {
 }
 
 #[test]
+fn literal_versions_stay_numeric_outside_bsim3() -> Result<()> {
+    for (level, version, expected, descriptor) in [
+        (54, "4.50", 4.5, "bsim4_ecl"),
+        (72, "107", 107., "bsimcmg_va"),
+    ] {
+        for fields in [
+            format!("level={level} version={version}"),
+            format!("version={version} level={{{level}}}"),
+        ] {
+            let card = format!(".model n nmos {fields}");
+            let deck = elaborate(&card)?;
+            assert_eq!(deck.models["n"].model_type, descriptor);
+            // Also exercise the native renderer used by unrouted cards.
+            let rendered = native_model(
+                &cards(&card).lines[0],
+                &ScopedEnv::default(),
+                DrawKey::default(),
+                None,
+            )?;
+            let native = zams_solve::parse_spice_str(&format!("title\n{rendered}"), None)?;
+            for model in [&deck.models["n"], &native.models["n"]] {
+                assert!(
+                    model.numeric.contains(&("version".into(), expected)),
+                    "{card}"
+                );
+                assert!(model.strings.is_empty(), "{card}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_spice_decks(path: &Path, cards: &Cards) -> Result<[SpiceDeck; 2]> {
+    let cli = Template::new(cards, 0)?
+        .elaborate(0, &mut BTreeSet::new())?
+        .0;
+    Ok([cli, zams_solve::parse_spice_file(path)?])
+}
+
+#[test]
+fn dollar_comments_preserve_continued_globals_and_include_paths() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("deck.sp");
+    std::fs::create_dir(dir.0.join("dir"))?;
+    std::fs::write(dir.0.join("dir/x.inc"), "Rload out 0 1k")?;
+    for header in ["title", "simulator lang=spice"] {
+        for globals in [
+            ".global vdd\n$ analog supplies\n+ vss $was gnda",
+            ".global vdd\n$\n+ vss $was gnda",
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "{header}\n{globals}
+.subckt cell p
+R1 vdd gnda 1k
+R2 gnda vss 1k
+.ends
+X1 out cell
+.end"
+                ),
+            )?;
+            let cards = Cards::load(&path)?;
+            if header == "title" {
+                assert_eq!(cards.lines[0].text, ".global vdd vss");
+            }
+            for deck in read_spice_decks(&path, &cards)? {
+                assert_eq!(deck.elements()[0].nodes, ["vdd", "x1.gnda"]);
+                assert_eq!(deck.elements()[1].nodes, ["x1.gnda", "vss"]);
+            }
+        }
+        let include = ".include $ note\n+ dir//x.inc";
+        std::fs::write(&path, format!("{header}\n{include}\n.end"))?;
+        let cards = Cards::load(&path)?;
+        for deck in read_spice_decks(&path, &cards)? {
+            assert_eq!(deck.elements().len(), 1);
+            assert_eq!(deck.elements()[0].nodes, ["out", "0"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn continued_model_and_file_operands_survive_cli_and_library_readers() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("deck.sp");
+    let models = dir.0.join("dir");
+    std::fs::create_dir(&models)?;
+    std::fs::write(
+        models.join("models.lib"),
+        ".lib ff\n.param dvth=1\n.endl\n.lib tt//typical\n.param dvth=0.125\n.endl",
+    )?;
+    let includes = ".include\n+ dir//x.inc\n.lib dir//models.lib\n+ tt // selector";
+    std::fs::write(dir.0.join("nested.inc"), includes)?;
+    for header in ["title", "simulator lang=spice"] {
+        for comment in [";", "//", "$"] {
+            let model = format!(".model n nmos level=1 vto='vth0 + {comment} don't fold\n+ dvth' {comment} corner shift\n+ kp=100u");
+            std::fs::write(models.join("x.inc"), format!(".param vth0=0.5\n{model}"))?;
+            for body in [includes, ".include nested.inc"] {
+                std::fs::write(&path, format!("{header}\n{body}\n.end"))?;
+                let cards = Cards::load(&path)?;
+                for deck in read_spice_decks(&path, &cards)? {
+                    let fields = &deck.models["n"].numeric;
+                    assert!(fields.contains(&("vto".into(), 0.625)), "{fields:?}");
+                    assert!(fields.contains(&("kp".into(), 1e-4)), "{fields:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_spice_backslash_file_operands_reach_both_readers() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("deck.sp");
+    std::fs::create_dir(dir.0.join("dir"))?;
+    std::fs::write(dir.0.join("dir/x.inc"), "R1 out 0 1k")?;
+    std::fs::write(
+        dir.0.join("dir/models.lib"),
+        ".lib TT\nV1 out 0 1\n.endl tt",
+    )?;
+    std::fs::write(
+        &path,
+        r"simulator lang=spice
+.include \
+dir//x.inc
+.lib \
+dir//models.lib tt
+.end",
+    )?;
+    let cards = Cards::load(&path)?;
+    for deck in read_spice_decks(&path, &cards)? {
+        let names: Vec<_> = deck.elements().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["r1", "v1"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn spice_backslash_closes_the_quote_before_plus_continuations() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("deck.sp");
+    std::fs::write(
+        &path,
+        r"simulator lang=spice
+.param vth0=0.5 dvth=0.125
+.model n nmos level=1 vto='vth0 + \
+  dvth' // shift
++ kp=100u $ don't drop
++ lambda=0.1
+.end",
+    )?;
+    let cards = Cards::load(&path)?;
+    for deck in read_spice_decks(&path, &cards)? {
+        let fields = &deck.models["n"].numeric;
+        assert!(fields.contains(&("vto".into(), 0.625)), "{fields:?}");
+        assert!(fields.contains(&("kp".into(), 1e-4)), "{fields:?}");
+        assert!(fields.contains(&("lambda".into(), 0.1)), "{fields:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn level_54_preserves_ecl_binunit_and_descriptor() -> Result<()> {
     for units in [1, 2] {
         let deck = elaborate(&format!(

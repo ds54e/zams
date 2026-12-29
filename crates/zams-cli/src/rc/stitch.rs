@@ -297,8 +297,9 @@ fn parse_cell(path: &Path) -> Result<Cell> {
         }
         // Strip each physical comment before folding the next '+' line.
         let device = instances && device_card(head);
+        let mut comments = zams_solve::SpiceComments::default();
         let mut text = if device {
-            crate::cards::dspf_device_text(head)
+            crate::cards::dspf_device_text(head, &mut comments)
         } else {
             head
         }
@@ -307,7 +308,7 @@ fn parse_cell(path: &Path) -> Result<Cell> {
             let tail = &tail[1..];
             text.push(' ');
             text.push_str(if device {
-                crate::cards::dspf_device_text(tail)
+                crate::cards::dspf_device_text(tail, &mut comments)
             } else {
                 tail
             });

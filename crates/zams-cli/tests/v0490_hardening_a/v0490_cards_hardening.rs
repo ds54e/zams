@@ -42,6 +42,53 @@ fn reject(cases: &[(&str, &str)], suffix: &str) {
 }
 
 #[test]
+fn spice_instance_parameters_use_caller_scope_and_only_flat_ends_can_warn() {
+    let b = Bench::new();
+    let body = ".param w=2u l=1u
+.option parhier=local
+.subckt cell d w=1u l=2u
+M1 d d 0 0 n w=w l=l// local geometry
+.ends typo
+.model n nmos level=1 vto=0.5 kp=1m // inline
+V1 d 0 1
+X1 d cell w=w l=l
+.op";
+    b.deck(body);
+    let out = b.run(&["op", "case.sp"], true);
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        log.contains("warning:")
+            && log.contains(".ends typo does not match .subckt cell")
+            && log.contains("closing cell"),
+        "{log}"
+    );
+    b.deck(
+        &body
+            .replace(".ends typo", ".ends cell")
+            .replace("X1 d cell w=w l=l", "X1 d cell w=2u l=1u"),
+    );
+    assert_eq!(out.stdout, b.run(&["op", "case.sp"], true).stdout);
+    b.deck(
+        &body
+            .replace(".subckt cell", ".subckt outer d\n.subckt cell")
+            .replace(".ends typo", ".ends typo\n.ends outer"),
+    );
+    input_error(
+        &b,
+        &["op", "case.sp"],
+        "case.sp:7:",
+        ".ends typo does not match .subckt cell",
+    );
+    b.deck(&body.replace("w=2u", "w=w"));
+    input_error(
+        &b,
+        &["op", "case.sp"],
+        "case.sp:2:",
+        ".param dependency cycle: w -> w",
+    );
+}
+
+#[test]
 fn transient_windows_require_complete_finite_operands() {
     reject(
         &[

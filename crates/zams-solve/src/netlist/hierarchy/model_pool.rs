@@ -112,13 +112,17 @@ enum Input {
 }
 
 impl Input {
-    fn parse(text: String) -> Self {
+    fn parse(key: &str, text: String) -> Self {
         // Only fold complete numeric tokens. Use the same evaluator as for
         // expressions, including the handling of signed zero and suffixes.
         let token = text.strip_prefix(['+', '-']).unwrap_or(&text);
         if !token.is_empty() && crate::expr::numeric_token_len(token) == token.len() {
             if let Ok(value) = super::value(&text, &Default::default()) {
-                return Self::Literal(value);
+                // Keep noncanonical release tokens until LEVEL is known.
+                // Folding 3.20 and 3.200 together would bypass the allowlist.
+                if key != "version" || text == value.to_string() {
+                    return Self::Literal(value);
+                }
             }
         }
         Self::Expression(text)
@@ -151,7 +155,10 @@ impl Declaration {
             bounds,
             params: params
                 .into_iter()
-                .map(|(k, v)| (k, Input::parse(v)))
+                .map(|(k, v)| {
+                    let input = Input::parse(&k, v);
+                    (k, input)
+                })
                 .collect(),
         })
     }
@@ -180,16 +187,39 @@ impl Declaration {
             strings: vec![],
         };
         card.numeric.reserve(self.params.len());
+        let mut release = None;
         for (k, input) in &self.params {
             let k = card.numeric_parameter(k)?;
             let n = match input {
                 Input::Literal(n) => *n,
                 Input::Expression(v) => match num(v) {
-                    Ok(n) => n,
-                    Err(_)
+                    Ok(n) => {
+                        if k == "version" {
+                            let text = v.trim_matches('\'');
+                            let token = text.strip_prefix(['+', '-']).unwrap_or(text);
+                            if !token.is_empty()
+                                && crate::expr::numeric_token_len(token) == token.len()
+                            {
+                                release = Some((text, card.numeric.len(), None));
+                            }
+                        }
+                        n
+                    }
+                    Err(e)
                         if self.native
-                            && (model_string(v) || (k == "version" && dotted_release(v))) =>
+                            && k == "version"
+                            && !v.starts_with('"')
+                            && !dotted_release(v) =>
                     {
+                        // An identifier may be an opaque string on another
+                        // model, but a BSIM3 release must resolve numerically.
+                        if model_string(v) {
+                            card.strings.push((k.into(), v.trim_matches('\'').into()));
+                        }
+                        release = Some((v, card.numeric.len(), Some(e)));
+                        continue;
+                    }
+                    Err(_) if self.native && (model_string(v) || k == "version") => {
                         card.strings
                             .push((k.into(), v.trim_matches(['"', '\'']).into()));
                         continue;
@@ -198,6 +228,24 @@ impl Declaration {
                 },
             };
             card.numeric.push((scratch.key(k), n));
+        }
+        // LEVEL may follow VERSION and can itself be an expression.
+        if let Some((text, index, failure)) = release {
+            use crate::circuit::Bsim;
+            if Bsim::from_card(&self.kind, &card.numeric) == Some(Bsim::Bsim3) {
+                if let Some(e) = failure {
+                    return Err(error(format!(
+                        "MODEL_UNAVAILABLE: invalid BSIM3 version {text:?} for {}: {e}",
+                        self.kind
+                    )));
+                }
+                card.numeric.remove(index);
+                card.strings.push(("version".into(), text.into()));
+            } else if let Some(e) = failure {
+                if !model_string(text) {
+                    return Err(parameter_error("version", text, e));
+                }
+            }
         }
         // Bind the default where the model is declared, even if a descendant
         // uses it under a different nominal temperature.

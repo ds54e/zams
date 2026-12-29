@@ -981,6 +981,8 @@ fn drop_in_spectre_and_spice_language_includes() {
     d.write("inner.inc", ".include $PDK_ROOT/$PDK/bias.inc");
     for src in [
         "simulator lang=spice\n.include inner.inc\n.end",
+        "simulator lang=spice\n.lib \\\n$PDK_ROOT/k/corners.lib tt\n.end",
+        "simulator lang=spice\n.include \\\n${PDK_ROOT}/$PDK/bias.inc\n.end",
         "simulator lang=spectre\nsimulator lang=spice\n.lib $PDK_ROOT/$PDK/corners.lib tt\n.end",
         "simulator lang=spectre\ninclude \"$PDK_ROOT/$PDK/bias.scs\"",
         "simulator lang=spectre\nsimulator lang=spice\n.include ${PDK_ROOT}/$PDK/bias.inc\n.end",

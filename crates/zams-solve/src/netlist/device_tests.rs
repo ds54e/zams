@@ -7,6 +7,21 @@ use crate::{
 const VT: f64 = 1.380649e-23 / 1.602176634e-19 * 300.15;
 
 #[test]
+fn backslash_keeps_the_first_spice_file_operand_pending() {
+    for (directive, operand) in [
+        (".lib", "$PDK_ROOT/sky130.lib.spice tt"),
+        (".include", "dir//x.inc"),
+    ] {
+        let mut comments = crate::SpiceComments::default();
+        let head = format!("{directive} \\");
+        assert_eq!(comments.card(&head, false), head);
+        assert_eq!(comments.card("$ note", true), "");
+        assert_eq!(comments.card(&format!("{operand} $ note"), true), operand);
+        assert_eq!(comments.card("+ $PDK_ROOT/trailer", false), "+");
+    }
+}
+
+#[test]
 fn both_readers_bind_temper_before_parameters_and_device_stamps() -> Result<()> {
     for (cards, expected) in [
         ("", 27.),
@@ -453,6 +468,102 @@ fn both_readers_reject_duplicate_model_keys_before_binding_values() {
             );
         }
     }
+}
+
+#[test]
+fn spice_slash_comments_end_before_continuations_and_preserve_quoted_text() -> Result<()> {
+    let text = "* title\n.model dm d (is=1p// diode\n// skip\n+ n=1) // tail\nR1 x 0 1k// load";
+    parse_netlist(text)?;
+    crate::parse_spice_str(text, None)?
+        .builtin_builder()?
+        .build()?;
+    let card = r#".model m native label="a//b" url="https://host/path" // header
++ file='dir//cell.inc'// file"#;
+    for header in ["title", "simulator lang=spice"] {
+        let deck = crate::parse_spice_str(&format!("{header}\n{card}"), None)?;
+        assert_eq!(
+            deck.models["m"].strings,
+            [
+                ("label".into(), "a//b".into()),
+                ("url".into(), "https://host/path".into()),
+                ("file".into(), "dir//cell.inc".into()),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn spice_quoted_model_continuations_keep_the_following_parameter() -> Result<()> {
+    for header in ["title", "simulator lang=spice"] {
+        for comment in [";", "//"] {
+            for opening in [
+                "",
+                " ; nominal",
+                " // nominal",
+                " ; don't fold",
+                " // don't fold",
+            ] {
+                let text = format!(
+                    "{header}
+.param vth0=0.5 dvth=0.125
+.model n nmos level=1 vto='vth0 +{opening}
++ dvth' {comment} corner shift
++ kp=100u"
+                );
+                let deck = crate::parse_spice_str(&text, None)?;
+                let fields = &deck.models["n"].numeric;
+                assert!(
+                    fields.contains(&("vto".into(), 0.625)),
+                    "{text}: {fields:?}"
+                );
+                assert!(fields.contains(&("kp".into(), 1e-4)), "{text}: {fields:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bsim3_invalid_version_reports_the_evaluation_error() {
+    for version in ["vers", "'vers+0.1'"] {
+        let text = format!("title\n.model n nmos version={version} level=49");
+        let error = crate::parse_spice_str(&text, None).unwrap_err().to_string();
+        assert!(
+            error.contains("MODEL_UNAVAILABLE: invalid BSIM3 version")
+                && error.contains("undefined parameter vers"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn instance_parameters_read_the_caller_but_definitions_still_shadow_it() -> Result<()> {
+    let text = "geometry
+.param w=6u l=2u
+.model n nmos level=1
+.subckt cell d w=1u l=1u
+M1 d d 0 0 n w=w l=l
+.ends cell
+X1 a cell W=w L=l
+X2 b cell w=3u l=l";
+    let deck = crate::parse_spice_str(text, None)?;
+    assert_eq!(deck.elements().len(), 2);
+    for (device, width) in deck.elements().iter().zip([6e-6, 3e-6]) {
+        assert_eq!(device.args[2].parse::<f64>().unwrap(), width);
+        assert_eq!(device.args[4].parse::<f64>().unwrap(), 2e-6);
+    }
+    for (source, reason) in [
+        (
+            text.replace("w=6u", "w=w"),
+            "circular .param dependency at w",
+        ),
+        (text.replace("w=6u ", ""), "undefined parameter w"),
+    ] {
+        let error = crate::parse_spice_str(&source, None).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    Ok(())
 }
 
 #[test]

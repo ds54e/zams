@@ -24,6 +24,61 @@ pub fn is_bsim3(name: &str) -> bool {
         .any(|s| name.eq_ignore_ascii_case(s))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bsim3Revision {
+    V32,
+    V33,
+}
+
+/// Resolve an instantiated BSIM3 card before looking for a provider. As in
+/// model setup, string assignments follow numeric ones. Leave the actual
+/// version on the card so the descriptor receives the requested patch.
+pub fn bsim3_revision(
+    kind: &str,
+    params: &[(String, f64)],
+    strings: &[(String, String)],
+) -> std::result::Result<Bsim3Revision, String> {
+    fn version<T>(fields: &[(String, T)]) -> Option<&T> {
+        fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("version"))
+            .map(|(_, v)| v)
+    }
+
+    let explicit_v32 = kind.eq_ignore_ascii_case(BSIM3V32);
+    let numeric;
+    let release = if let Some(text) = version(strings) {
+        text.as_str()
+    } else if let Some(value) = version(params) {
+        // Real-valued descriptors encode 3.2.4 as 3.24.
+        numeric = value.to_string();
+        &numeric
+    } else if explicit_v32 {
+        // A named 3.2 descriptor already specifies its revision.
+        return Ok(Bsim3Revision::V32);
+    } else {
+        use std::{io::Write, sync::Once};
+        static WARNING: Once = Once::new();
+        WARNING.call_once(|| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: missing BSIM3 version, assuming 3.3 (bsim3v3)"
+            );
+        });
+        return Ok(Bsim3Revision::V33);
+    };
+    match release {
+        "3.2" | "3.2.0" | "3.20" | "3.2.2" | "3.22" | "3.2.3" | "3.23" | "3.2.4" | "3.24" => {
+            Ok(Bsim3Revision::V32)
+        }
+        "3.3" | "3.3.0" | "3.30" if !explicit_v32 => Ok(Bsim3Revision::V33),
+        _ => Err(format!(
+            "MODEL_UNAVAILABLE: invalid BSIM3 version {release:?} for {kind}"
+        )),
+    }
+}
+
 pub fn is_bsim4(name: &str) -> bool {
     ["bsim4", "bsim4va", "bsim4_ecl"]
         .iter()

@@ -22,7 +22,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
-use zams_solve::{SourceLine, SpiceLine};
+use zams_solve::{SourceLine, SpiceComments, SpiceLine};
 
 pub(crate) type IncludeTarget = (PathBuf, Option<String>);
 pub(crate) type IncludeSite = (Arc<Path>, usize);
@@ -391,94 +391,78 @@ pub(crate) fn file_arg(s: &str) -> Result<(&str, &str)> {
     }
 }
 
-// Strip comments before folding continuations or classifying .lib cards.
-// A continuation inherits the dollar-comment rules of the original card.
-pub(crate) fn physical_card<'a>(raw: &'a str, previous: Option<&str>) -> &'a str {
-    let raw = raw.trim();
-    // Discard the trailer before a backslash can continue the .end card.
-    if raw.starts_with('.') {
-        let cmd = split(raw).0;
-        if cmd.eq_ignore_ascii_case(".end") {
-            return cmd;
+// Standalone cards have no pending continuation or section selector.
+pub(crate) fn physical_card<'a>(raw: &'a str, state: Option<&mut PhysicalCards>) -> &'a str {
+    match state {
+        Some(state) => state.line(raw),
+        None => SpiceComments::finish(PhysicalCards::default().line(raw)),
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PhysicalCards {
+    comments: SpiceComments,
+}
+
+impl PhysicalCards {
+    fn line<'a>(&mut self, raw: &'a str) -> &'a str {
+        self.spice_line(raw, false)
+    }
+
+    pub(crate) fn spice_line<'a>(&mut self, raw: &'a str, continued: bool) -> &'a str {
+        let raw = raw.trim();
+        if !continued {
+            let cmd = split(raw).0;
+            // Discard the trailer before a backslash can continue .end.
+            if cmd.eq_ignore_ascii_case(".end") {
+                return cmd;
+            }
+            if cmd.eq_ignore_ascii_case("include") {
+                return self.comments.line(raw, false, |i, comment| {
+                    comment
+                        || (raw[..i].ends_with(char::is_whitespace)
+                            && is_bare_include(cmd, split(&raw[..i]).1))
+                });
+            }
         }
+        self.comments.card(raw, continued)
     }
-    if !raw.contains([';', '$']) && !raw.contains("//") {
-        return raw;
+}
+
+// Includes are executed immediately, so consume their continuations before
+// deciding whether .lib names a section or references another file.
+fn fold_include<'a>(
+    head: &'a str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
+    state: &mut PhysicalCards,
+) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(head);
+    while let Some(&(_, raw)) = lines.peek() {
+        let mut next = *state;
+        // The SPICE header shortcut also reads mixed-language includes.
+        // Keep a pending file operand across comments after a backslash.
+        let continued = text.ends_with('\\');
+        let part = next.spice_line(raw, continued);
+        if continued && !part.is_empty() && !part.starts_with('*') {
+            text.to_mut().pop();
+            append_continuation(text.to_mut(), part);
+        } else if let Some(rest) = part.strip_prefix('+') {
+            append_continuation(text.to_mut(), rest);
+        } else if !part.is_empty() && !part.starts_with('*') {
+            break;
+        }
+        *state = next;
+        lines.next();
     }
-    let continuation = raw.strip_prefix('+');
-    let (cmd, args) = if let Some(rest) = continuation {
-        let (cmd, args) = split(previous.unwrap_or(""));
-        (
-            cmd,
-            if args.is_empty() {
-                rest.trim_start()
-            } else {
-                ""
-            },
-        )
-    } else {
-        split(raw)
-    };
-    // Doubled separators belong to an unquoted file argument. A
-    // one-argument .lib opens a section and has no file argument.
-    let (first, tail) = split(args);
-    let section = cmd.eq_ignore_ascii_case(".lib")
-        && (tail.is_empty() || tail.starts_with([';', '$']) || tail.starts_with("//"));
-    let path_end =
-        if is_include(cmd) && !section && !first.is_empty() && !first.starts_with(['\'', '"']) {
-            raw.len() - args.len() + first.len()
-        } else {
-            0
-        };
-    let dollar_comment = is_include(cmd)
-        || [
-            ".endl", ".ends", ".eom", ".global", ".param", ".params", ".func", ".control", ".endc",
-        ]
-        .iter()
-        .any(|k| cmd.eq_ignore_ascii_case(k));
-    trim_inline(raw, continuation.and(previous), path_end, |i| {
-        !(is_include(cmd) && raw.len() - args.len() == i && pdk_path::starts_variable(args))
-            // Preserve device parameters such as $mfactor and node names.
-            && (dollar_comment
-                || raw[i + 1..].starts_with(char::is_whitespace)
-                || i + 1 == raw.len()
-                || is_bare_include(cmd, split(&raw[..i]).1))
-    })
+    text
 }
 
 // In a DSPF device card, a separate $X=... token is a comment. A dollar
 // inside a name and doubled hierarchy separators still belong to the name.
-pub(crate) fn dspf_device_text(raw: &str) -> &str {
-    trim_inline(raw, None, raw.len(), |_| true)
-}
-
-fn trim_inline<'a>(
-    raw: &'a str,
-    previous: Option<&str>,
-    path_end: usize,
-    dollar_comment: impl Fn(usize) -> bool,
-) -> &'a str {
-    let update = |quote, c| match (quote, c) {
-        (None, '\'' | '"') => Some(c),
-        (Some(q), _) if q == c => None,
-        _ => quote,
-    };
-    // The folded prefix has already lost its comments. Only a continuation
-    // can inherit a quote, including one opened several physical lines ago.
-    let mut quote = previous.and_then(|card| card.chars().fold(None, update));
-    for (i, c) in raw.char_indices() {
-        if quote.is_none()
-            && (c == ';'
-                || (i >= path_end && raw[i..].starts_with("//"))
-                || c == '$'
-                    && (i == 0 || raw[..i].ends_with(char::is_whitespace))
-                    && dollar_comment(i))
-        {
-            return raw[..i].trim_end();
-        }
-        quote = update(quote, c);
-    }
-    raw
+pub(crate) fn dspf_device_text<'a>(raw: &'a str, comments: &mut SpiceComments) -> &'a str {
+    comments.trim_spice_comment(raw, raw.len(), |i| {
+        i == 0 || raw[..i].ends_with(char::is_whitespace)
+    })
 }
 
 pub(crate) fn section_name(s: &str) -> Result<&str> {
@@ -621,12 +605,7 @@ impl Subckts {
                 let message = format!(
                     "{origin}: .ends {args} does not match .subckt {name} (opened at {opening})"
                 );
-                if args.split_whitespace().count() != 1
-                    || self
-                        .openings
-                        .iter()
-                        .any(|(outer, _)| args.eq_ignore_ascii_case(outer))
-                {
+                if !self.openings.is_empty() || args.split_whitespace().count() != 1 {
                     return Err(message.into());
                 }
                 let _ = writeln!(std::io::stderr(), "warning: {message}, closing {name}");
@@ -3067,6 +3046,7 @@ impl ParsedCards {
         let mut previous = None::<usize>;
         let mut output = OutputCard::default();
         let mut data = false;
+        let mut physical = PhysicalCards::default();
         while let Some((i, raw)) = lines.next() {
             let source = || SourceLine {
                 file: file.clone(),
@@ -3076,7 +3056,17 @@ impl ParsedCards {
                 text,
                 source: Some(source()),
             };
-            let raw = physical_card(raw, previous.map(|i| self.lines[i].text.as_str()));
+            let raw = physical.line(raw);
+            let folded;
+            let raw = if raw.starts_with(['.', 'p', 'P']) && {
+                let cmd = split(raw).0;
+                is_include(cmd) || cmd.eq_ignore_ascii_case("pre_osdi")
+            } {
+                folded = fold_include(raw, &mut lines, &mut physical);
+                SpiceComments::finish(&folded)
+            } else {
+                raw
+            };
             if raw.is_empty() || raw.starts_with('*') {
                 continue;
             }
@@ -3128,7 +3118,7 @@ impl ParsedCards {
                         }
                     }
                     self.first_section.get_or_insert_with(|| name.to_owned());
-                    active = Some((name, origin));
+                    active = Some((name.to_owned(), origin));
                     previous = None;
                     continue;
                 }
@@ -3293,7 +3283,7 @@ impl ParsedCards {
                     let mut end = start + raw.len();
                     while let Some((_, next)) = lines.next_if(|(_, next)| {
                         next.trim_start().starts_with(['*', '+'])
-                            || physical_card(next, Some(raw)).is_empty()
+                            || physical_card(next, None).is_empty()
                     }) {
                         if next.trim_start().starts_with('+') {
                             end = offset(next) + next.len();
@@ -3570,6 +3560,27 @@ print result
                     && err.contains("Inner")
                     && err.contains("deck.sp:3"),
                 "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_unnested_ends_may_drop_a_mismatched_label() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        std::fs::write(&deck, "title\n.subckt cell p\nR1 p 0 1k\n.ends typo\n.end")?;
+        let cards = super::Cards::load(&deck)?;
+        assert_eq!(cards.lines[2].text, ".ends");
+        for header in ["title", "simulator lang=spice"] {
+            std::fs::write(
+                &deck,
+                format!("{header}\n.subckt outer p\n.subckt cell p\n.ends typo\n.ends outer"),
+            )?;
+            let error = super::Cards::load(&deck).err().unwrap().to_string();
+            assert!(
+                error.contains("deck.sp:4: .ends typo does not match .subckt cell"),
+                "{error}"
             );
         }
         Ok(())
@@ -3984,10 +3995,27 @@ InClUdE 'device wrapper.spice' $wrapper
             let prefix = format!(".param name={quote}a b");
             let part = format!("+ c ; $ // d{quote}");
             let raw = format!("{part} ; ignored");
-            assert_eq!(super::physical_card(&raw, Some(&prefix)), part);
+            let mut state = super::PhysicalCards::default();
+            assert_eq!(super::physical_card(&prefix, Some(&mut state)), prefix);
+            let mut continued = state;
+            assert_eq!(super::physical_card(&raw, Some(&mut continued)), part);
             assert_eq!(
-                super::physical_card("R1 a 0 1k ; new", Some(&prefix)),
+                super::physical_card("R1 a 0 1k ; new", Some(&mut state)),
                 "R1 a 0 1k"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_comments_leave_quoted_model_fields_and_paths_intact() {
+        for card in [
+            r#".model m native label="a//b" url="https://host/path" file='dir//name.inc'"#,
+            r#".include "dir//cell.inc""#,
+            "M1 d g 0 0 n w=w l=l",
+        ] {
+            assert_eq!(
+                super::physical_card(&format!("{card}// trailing"), None),
+                card
             );
         }
     }

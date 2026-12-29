@@ -1206,7 +1206,177 @@ impl SpiceCounts {
     }
 }
 
+/// Physical-line state for one SPICE input. Blank lines and full-line
+/// comments do not interrupt a continued card.
+#[derive(Clone, Copy, Default)]
+pub struct SpiceComments {
+    quote: Option<char>,
+    pending_path: bool,
+    directive_dollar: bool,
+}
+
+impl SpiceComments {
+    /// Recognize a PDK variable at the start of a file operand. Expansion
+    /// belongs to the CLI, but all readers must preserve the same token.
+    pub fn pdk_variable(text: &str) -> Option<(&str, &str)> {
+        let rest = text.strip_prefix('$')?;
+        let (key, rest) = if let Some(braced) = rest.strip_prefix('{') {
+            braced.split_once('}')?
+        } else {
+            rest.split_at(
+                rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(rest.len()),
+            )
+        };
+        matches!(key, "PDK_ROOT" | "PDK").then_some((key, rest))
+    }
+
+    /// A standalone dollar starts a comment even on a device card.
+    pub fn dollar_comment(text: &str) -> bool {
+        text.strip_prefix('$')
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+    }
+
+    /// In mixed-language inputs a trailing backslash can continue the
+    /// previous card without a leading plus.
+    pub fn card<'a>(&mut self, raw: &'a str, continued: bool) -> &'a str {
+        self.line(raw, continued, |_, comment| comment)
+    }
+
+    /// The caller can override the standard dollar rule at an index in
+    /// the trimmed line.
+    pub fn line<'a>(
+        &mut self,
+        raw: &'a str,
+        continued: bool,
+        dollar_rule: impl Fn(usize, bool) -> bool,
+    ) -> &'a str {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.starts_with('*') {
+            return raw;
+        }
+        if raw.starts_with(';')
+            || raw.starts_with("//")
+            || raw.starts_with('$') && dollar_rule(0, Self::dollar_comment(raw))
+        {
+            return "";
+        }
+        let args = if continued {
+            raw
+        } else if let Some(rest) = raw.strip_prefix('+') {
+            rest.trim_start()
+        } else {
+            self.quote = None;
+            let (cmd, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+            self.pending_path = cmd.eq_ignore_ascii_case(".include")
+                || cmd.eq_ignore_ascii_case(".inc")
+                || cmd.eq_ignore_ascii_case(".lib")
+                || cmd.eq_ignore_ascii_case("pre_osdi");
+            self.directive_dollar = cmd.starts_with('.')
+                && (self.pending_path
+                    || [
+                        ".endl", ".ends", ".eom", ".global", ".param", ".params", ".func",
+                        ".control", ".endc",
+                    ]
+                    .iter()
+                    .any(|k| cmd.eq_ignore_ascii_case(k)));
+            args.trim_start()
+        };
+        // Preserve device parameters such as $mfactor and dollars inside names.
+        let attached = self.directive_dollar;
+        let path_start = self.pending_path.then_some(raw.len() - args.len());
+        let dollar_comment = |i| {
+            let comment = (i == 0 || raw[..i].ends_with(char::is_whitespace))
+                && (attached || Self::dollar_comment(&raw[i..]))
+                && !(path_start == Some(i) && Self::pdk_variable(args).is_some());
+            dollar_rule(i, comment)
+        };
+        // A .lib selector can arrive on the next line. Treat its first
+        // operand as a path until the entire card is available.
+        let mut path_end = 0;
+        if let Some(start) = path_start {
+            if let Some(first) = args.split_whitespace().next().filter(|s| {
+                !s.starts_with(';')
+                    && !matches!(*s, "//" | "\\")
+                    && !(s.starts_with('$') && dollar_comment(start))
+            }) {
+                self.pending_path = false;
+                if !first.starts_with(['\'', '"']) {
+                    path_end = start + first.len();
+                }
+            }
+        }
+        self.trim_spice_comment(raw, path_end, dollar_comment)
+    }
+
+    /// Keep doubled separators through path_end (the whole line for DSPF).
+    pub fn trim_spice_comment<'a>(
+        &mut self,
+        raw: &'a str,
+        path_end: usize,
+        dollar_comment: impl Fn(usize) -> bool,
+    ) -> &'a str {
+        if !raw.contains(['\'', '"', ';', '$']) && !raw.contains("//") {
+            return raw;
+        }
+        let mut comment = None;
+        for (i, c) in raw.char_indices() {
+            if let Some(q) = self.quote {
+                if c == q {
+                    // An apostrophe in a comment (e.g. "don't") is not
+                    // the closing delimiter of the continued expression.
+                    if comment.is_some()
+                        && c == '\''
+                        && raw[..i].ends_with(char::is_alphanumeric)
+                        && raw[i + 1..].starts_with(char::is_alphanumeric)
+                    {
+                        continue;
+                    }
+                    self.quote = None;
+                    comment = None;
+                } else if comment.is_none()
+                    && (c == ';'
+                        || i >= path_end && raw[i..].starts_with("//")
+                        || c == '$' && dollar_comment(i))
+                {
+                    comment = Some(i);
+                }
+            } else if matches!(c, '\'' | '"') {
+                self.quote = Some(c);
+            } else if c == ';'
+                || (i >= path_end && raw[i..].starts_with("//"))
+                || c == '$' && dollar_comment(i)
+            {
+                return raw[..i].trim_end();
+            }
+        }
+        // Balanced literals protect delimiters. An open expression keeps
+        // its quote across lines, but the physical comment ends here.
+        comment.map_or(raw, |i| raw[..i].trim_end())
+    }
+
+    /// Only a one-operand .lib declares a section. Its unquoted label
+    /// can end in an attached comment, unlike a library file name.
+    pub fn finish(raw: &str) -> &str {
+        if raw.starts_with('.') && raw.contains("//") {
+            let mut words = raw.split_whitespace();
+            if words.next().is_some_and(|s| s.eq_ignore_ascii_case(".lib"))
+                && words.next().is_some_and(|s| !s.starts_with(['\'', '"']))
+                && words.next().is_none_or(|s| s.starts_with('$'))
+            {
+                return raw.split_once("//").unwrap().0.trim_end();
+            }
+        }
+        raw
+    }
+}
+
 impl SpiceTemplate {
+    /// Strip comments on a standalone SPICE card.
+    pub fn spice_line(raw: &str) -> &str {
+        SpiceComments::finish(SpiceComments::default().card(raw, false))
+    }
+
     /// Lowercase SPICE settings consumed by the solver or its front end.
     pub fn spice_solver_option(name: &str) -> bool {
         matches!(
@@ -1453,7 +1623,7 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
     let mut body = Vec::with_capacity((input.len() / 32).min(1 << 20));
     let mut counts = SpiceCounts::default();
     for (i, (raw, lower)) in input.lines().zip(folded.lines()).enumerate() {
-        let s = lower.split(';').next()?.trim();
+        let s = SpiceTemplate::spice_line(lower);
         if s.is_empty() || s.starts_with('*') {
             continue;
         }
@@ -1470,7 +1640,7 @@ fn flat_mos(input: &str) -> Option<CircuitBuilder> {
             _ => return None,
         }
         loc.line = i + 1;
-        header.push((raw.split(';').next()?, Some(loc.clone())));
+        header.push((SpiceTemplate::spice_line(raw), Some(loc.clone())));
     }
     // Count even declarations conservatively against MAX_FLAT_ELEMENTS.
     if counts.mos == 0 || counts.elements + header.len() > 1 << 26 {
@@ -1593,12 +1763,9 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut control = false;
     let mut model_line: Option<usize> = None;
     let mut lines: Vec<(Cow<'_, str>, bool)> = Vec::with_capacity(physical_lines);
+    let mut comments = SpiceComments::default();
     for raw in folded.lines() {
-        let end = raw
-            .bytes()
-            .position(|b| matches!(b, b';' | b'$'))
-            .unwrap_or(raw.len());
-        let s = raw[..end].trim();
+        let s = comments.line(raw, false, |_, _| true);
         let grouped = s.starts_with(['j', 'q', 't', 'o', 'd', 'c', 'r', 'l', 'e', 'g', 'f', 'h']);
         let cmd = if s.starts_with('.') {
             s.split_whitespace().next()

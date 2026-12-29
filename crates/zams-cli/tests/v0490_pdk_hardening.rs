@@ -198,6 +198,78 @@ fn flat_manifest_checks_every_pin_even_with_a_good_sidecar() {
 }
 
 #[test]
+fn bsim3_versions_fail_before_binding_and_default_only_once() {
+    let b = Bench::new();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c");
+    native::compile(&source, &b.0.join("bsim3v3.osdi"), &[]);
+    let run = |assignment: &str, ok| {
+        b.deck(&format!("Vd d 0 1\nM1 d d 0 0 nch\nM2 d d 0 0 pch\n\
+                         .model nch nmos level=49 {assignment}\n.model pch pmos level=8 {assignment}\n.op"));
+        b.run(&["op", "case.sp", "--osdi", "bsim3v3.osdi", "--json"], ok)
+    };
+    for version in [
+        "3.0",
+        "3.1",
+        "3.4",
+        "4.0",
+        "abc",
+        "3.2.4a",
+        "3.2.1",
+        "3.200",
+        "3.3v",
+        "3.3e0",
+        "3.3.1",
+        "\"3.30x\"",
+        "\"3.3.0 \"",
+        "vers",
+        "'vers+0.1'",
+        "{vers+0.1}",
+    ] {
+        let explicit = run(&format!("version={version}"), false);
+        let discovery = b.run(&["op", "case.sp", "--json"], false);
+        for out in [explicit, discovery] {
+            assert_eq!(out.status.code(), Some(3), "{version}: {out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            let doc = json::parse(&text);
+            let diagnostic = &doc["diagnostics"].array()[0];
+            assert_eq!(diagnostic["code"].string(), "MODEL_UNAVAILABLE", "{text}");
+            assert!(
+                diagnostic["message"].string().contains("BSIM3 version"),
+                "{text}"
+            );
+            if version.contains("vers") {
+                assert!(
+                    diagnostic["message"]
+                        .string()
+                        .contains("undefined parameter vers"),
+                    "{text}"
+                );
+            }
+        }
+    }
+    let missing = run("", true);
+    let warnings = String::from_utf8(missing.stderr).unwrap();
+    assert_eq!(
+        warnings.matches("missing BSIM3 version").count(),
+        1,
+        "{warnings}"
+    );
+    let explicit = run("version=3.3.0", true);
+    assert!(!String::from_utf8_lossy(&explicit.stderr).contains("missing BSIM3 version"));
+    native::compile(
+        &source,
+        &b.0.join("bsim3v32.osdi"),
+        &[r#"-DMODEL_NAME="bsim3v32""#],
+    );
+    b.deck("Vd d 0 1\nM1 d d 0 0 nch\n.model nch nmos level=49 version='3.2.4'\n.op");
+    b.run(
+        &["op", "case.sp", "--osdi", "bsim3v32.osdi", "--json"],
+        true,
+    );
+}
+
+#[test]
 fn corner_declarations_are_distinct_from_references_and_preserve_good_receipts() {
     let b = Bench::new();
     flat(&b);
@@ -252,6 +324,37 @@ fn corner_declarations_are_distinct_from_references_and_preserve_good_receipts()
 }
 
 #[test]
+fn pdk_cards_reject_nested_variable_references_before_publication() {
+    let b = Bench::new();
+    flat(&b);
+    let root = b.0.join("flat");
+    let nested = root.join("nested.inc");
+    fs::write(
+        root.join(Kit::GF_INDEX),
+        ".lib tt\n.include nested.inc\n.endl",
+    )
+    .unwrap();
+    fs::write(&nested, ".param value=1").unwrap();
+    let install = ["pdk", "install", "gf180mcu", "--from", "flat"];
+    b.ok(&install);
+    let receipt = b.0.join(CACHE).join("gf180mcu");
+    let saved = fs::read(&receipt).unwrap();
+    for (card, path) in [
+        (".lib $PDK_ROOT/x.lib tt", "$PDK_ROOT/x.lib"),
+        (".lib\n+ ${PDK_ROOT}/x.lib tt", "${PDK_ROOT}/x.lib"),
+        (".include $PDK/x.inc", "$PDK/x.inc"),
+    ] {
+        fs::write(&nested, format!("* nested\n{card}")).unwrap();
+        let err = b.error(&install);
+        assert!(
+            err.contains(&format!("nested.inc:2: invalid PDK include {path}")),
+            "{err}"
+        );
+        assert_eq!(fs::read(&receipt).unwrap(), saved);
+    }
+}
+
+#[test]
 fn card_archives_check_corners_and_contain_includes_before_publication() {
     let b = Bench::new();
     let host = host_archive(&b);
@@ -275,6 +378,10 @@ fn card_archives_check_corners_and_contain_includes_before_publication() {
             "missing PDK include",
         ),
         (".lib typical\n.endl", ""),
+        (
+            ".lib typical // process corner\r\n.param w=2u// width\r\n.endl\r\n",
+            "",
+        ),
     ] {
         fs::write(&index, src).unwrap();
         let hash = sha256_file(&index).unwrap();
@@ -283,10 +390,9 @@ fn card_archives_check_corners_and_contain_includes_before_publication() {
         let receipt = store.join("pdk/gf180mcu");
         if why.is_empty() {
             let cards = b.ok(&install);
-            assert_eq!(
-                fs::read_to_string(b.0.join(cards.trim()).join(Kit::GF_INDEX)).unwrap(),
-                src
-            );
+            let installed = b.0.join(cards.trim()).join(Kit::GF_INDEX);
+            assert_eq!(sha256_file(&installed).unwrap(), hash);
+            assert_eq!(fs::read_to_string(installed).unwrap(), src);
             assert!(receipt.is_file());
         } else {
             let error = b.error(&install);

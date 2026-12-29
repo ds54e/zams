@@ -2,7 +2,7 @@
 use super::expr::{resolve, value, Definitions, ScopedValues};
 use super::{
     ac_phasor, ac_polar, error, split_ac, AcScale, AcSweep, BTreeMap, DcSweep, ModelCard, Path,
-    PathBuf, Result, SourceLine, SpiceDeck, SpiceElement, SpiceLine,
+    PathBuf, Result, SourceLine, SpiceComments, SpiceDeck, SpiceElement, SpiceLine,
 };
 use crate::circuit::SourceMultiplier;
 use crate::expr::references_name;
@@ -99,12 +99,13 @@ fn logical_lines<'a>(
     title: bool,
 ) -> Result<impl Iterator<Item = (std::borrow::Cow<'a, str>, Option<SourceLine>)> + Clone> {
     let file: Arc<Path> = path.into();
+    let mut comments = SpiceComments::default();
     let mut lines = src
         .lines()
         .enumerate()
         .skip(usize::from(title))
-        .filter_map(|(i, raw)| {
-            let line = raw.split(';').next().unwrap().trim();
+        .filter_map(move |(i, raw)| {
+            let line = comments.card(raw, false);
             (!line.is_empty() && !line.starts_with('*')).then_some((i + 1, line))
         })
         .peekable();
@@ -118,6 +119,10 @@ fn logical_lines<'a>(
             let buffer = text.to_mut();
             buffer.push(' ');
             buffer.push_str(&rest[1..]);
+        }
+        let end = SpiceComments::finish(&text).len();
+        if end < text.len() {
+            text.to_mut().truncate(end);
         }
         Some((
             text,
@@ -138,16 +143,14 @@ fn include_lines(
     let file: Arc<Path> = path.into();
     let mut lines = std::io::BufReader::new(input).lines().enumerate();
     let mut pending = None::<SpiceLine>;
+    let mut comments = SpiceComments::default();
     Ok(std::iter::from_fn(move || {
         for (i, line) in lines.by_ref() {
             let mut text = match line {
                 Ok(s) => s,
                 Err(e) => return Some(Err(error(format!("{}: {e}", file.display())))),
             };
-            if let Some(end) = text.find(';') {
-                text.truncate(end);
-            }
-            let trimmed = text.trim();
+            let trimmed = comments.card(&text, false);
             if trimmed.is_empty() || trimmed.starts_with('*') {
                 continue;
             }
@@ -159,7 +162,7 @@ fn include_lines(
                 last.text.push_str(rest);
                 continue;
             }
-            text.truncate(text.trim_end().len());
+            text.truncate(text.len() - text.trim_start().len() + trimmed.len());
             let next = SpiceLine {
                 text,
                 source: Some(SourceLine {
@@ -208,6 +211,8 @@ fn read<T: AsRef<str>>(
     cards.reserve(lines.size_hint().0.min(4096));
     for line in lines {
         let (text, source) = line?;
+        // The source reader already stripped physical comments. Front ends
+        // can also supply DSPF names with literal doubled separators.
         let line = text.as_ref().trim();
         if line.is_empty() || line.starts_with('*') {
             continue;

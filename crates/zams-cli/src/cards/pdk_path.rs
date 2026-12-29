@@ -9,37 +9,25 @@ use std::{
     env,
     path::{Path, PathBuf},
 };
+pub(super) use zams_cli::pdk_cards::has_variable;
+use zams_solve::SpiceComments;
 
-fn variable(text: &str) -> Option<(&str, &str)> {
-    let rest = text.strip_prefix('$')?;
-    let (key, rest) = if let Some(braced) = rest.strip_prefix('{') {
-        braced.split_once('}')?
-    } else {
-        rest.split_at(
-            rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .unwrap_or(rest.len()),
-        )
-    };
-    matches!(key, "PDK_ROOT" | "PDK").then_some((key, rest))
-}
-
-pub(super) fn starts_variable(text: &str) -> bool {
-    variable(text).is_some()
-}
-
-pub(super) fn has_variable(text: &str) -> bool {
-    text.match_indices('$')
-        .any(|(i, _)| starts_variable(&text[i..]))
+fn starts_variable(text: &str) -> bool {
+    SpiceComments::pdk_variable(text).is_some()
 }
 
 pub(super) fn uses_root(text: &str) -> bool {
-    text.match_indices('$')
-        .any(|(i, _)| matches!(variable(&text[i..]), Some(("PDK_ROOT", _))))
+    text.match_indices('$').any(|(i, _)| {
+        matches!(
+            SpiceComments::pdk_variable(&text[i..]),
+            Some(("PDK_ROOT", _))
+        )
+    })
 }
 
 pub(super) fn uses_kit(text: &str) -> bool {
     text.match_indices('$')
-        .any(|(i, _)| matches!(variable(&text[i..]), Some(("PDK", _))))
+        .any(|(i, _)| matches!(SpiceComments::pdk_variable(&text[i..]), Some(("PDK", _))))
 }
 
 pub(super) fn search(dir: &Path, file: &str, paths: &[PathBuf]) -> Result<(PathBuf, bool)> {
@@ -64,7 +52,7 @@ pub(super) fn substitute(name: &str, root: &Path, kit: &Path) -> PathBuf {
     let mut rest = name;
     while let Some((prefix, suffix)) = rest.split_once('$') {
         out.push(prefix);
-        if let Some((key, tail)) = variable(&rest[prefix.len()..]) {
+        if let Some((key, tail)) = SpiceComments::pdk_variable(&rest[prefix.len()..]) {
             out.push(if key == "PDK_ROOT" { root } else { kit });
             rest = tail;
         } else {

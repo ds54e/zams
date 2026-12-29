@@ -1023,7 +1023,8 @@ mod tests {
             ("nmos level=8 version=3.2", "bsim3v32"),
             ("pmos level=49 version=3.24", "bsim3v32"),
             ("pmos level=53 version=3.3.0", "bsim3v3"),
-            ("nmos level=8 version=\"3.2.4a\"", "bsim3v3"),
+            ("bsim3v3 version=3.24", "bsim3v32"),
+            ("bsim3 version=3.2.2", "bsim3v32"),
             ("nmos level=49 version=3.3.0", "bsim3v3"),
             ("pmos level=8 version=3.3", "bsim3v3"),
             ("nmos level=49", "bsim3v3"),
@@ -1090,10 +1091,11 @@ mod tests {
             "MOS\nM1 d g 0 0 m\n.model m nmos level=49 version=\"3.2.4a\"",
             None,
         )?;
+        assert!(required_descriptors(&deck).is_empty());
         let err = bind(&deck, &[]).err().expect("invalid BSIM3 version");
         assert_eq!(
             err.to_string(),
-            ".model m: invalid BSIM3 version \"3.2.4a\""
+            ".model m: MODEL_UNAVAILABLE: invalid BSIM3 version \"3.2.4a\" for nmos"
         );
         Ok(())
     }
@@ -1216,6 +1218,51 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn bsim3_discovery_and_osdi_agree_on_revision() -> Result<()> {
+        use crate::deck::{DeckPlan, ModelCache};
+        with_flat_store(|root| {
+            for engine in [Engine::Bsim3, Engine::Bsim3v32] {
+                compile_router_model(&root.join(engine.filename()), engine.descriptor(), "")?;
+            }
+            let path = root.join("revision.sp");
+            let cache = ModelCache::default();
+            let flags = Default::default();
+            for (versions, expected) in [
+                (
+                    &[
+                        "3.2", "3.2.0", "3.20", "3.2.2", "3.22", "3.2.3", "3.23", "3.2.4", "3.24",
+                    ][..],
+                    "bsim3v32",
+                ),
+                (&["3.3", "3.3.0", "3.30"][..], "bsim3v3"),
+            ] {
+                for version in versions {
+                    for spelling in [
+                        version.to_string(),
+                        format!("\"{version}\""),
+                        format!("'{version}'"),
+                    ] {
+                        let text = format!("revision\n.model n nmos version={spelling} level=49\nM1 d g 0 0 n\n.op");
+                        let deck = zams_solve::parse_spice_str(&text, None)?;
+                        assert_eq!(required_descriptors(&deck), [expected], "{spelling}");
+                        fs::write(&path, text)?;
+                        let cards = crate::cards::Cards::load(&path)?;
+                        let plan = DeckPlan::new(&cards, &flags, None)?;
+                        let circuit = plan.point(0, &cache)?.circuit()?;
+                        assert_eq!(
+                            circuit.osdi_model_info(0).unwrap().name,
+                            expected,
+                            "{spelling}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn bsim3_mixed_providers_are_bit_exact_at_one_and_four_threads() -> Result<()> {
         use crate::deck::{DeckPlan, ModelCache};
         use zams_solve::{linear::Backend, BranchPool};
@@ -1260,6 +1307,26 @@ M2 d g 0 0 pch
             assert_eq!(run(1)?, run(4)?);
             Ok(())
         })
+    }
+
+    #[test]
+    fn gf180_staging_follows_continued_file_operands_without_rewriting_cards() -> Result<()> {
+        let dir = Scratch::new()?;
+        let src = dir.0.join("models");
+        let cards = dir.0.join("cards");
+        fs::create_dir_all(src.join("dir"))?;
+        let index =
+            ".lib typical\n.include\n+ dir//x.inc\n.lib dir//models.lib\n+ tt // corner\n.endl";
+        fs::write(src.join(GF_INDEX), index)?;
+        fs::write(src.join("dir/x.inc"), ".param k=1")?;
+        fs::write(src.join("dir/models.lib"), ".lib tt\n.endl")?;
+        pdk_cards::copy_tree(&src, GF_INDEX, &cards, Kit::Gf180)?;
+        pdk_install::check_corners(&cards, Kit::Gf180)?;
+        assert_eq!(fs::read_to_string(cards.join(GF_INDEX))?, index);
+        for name in ["dir/x.inc", "dir/models.lib"] {
+            assert_eq!(fs::read(cards.join(name))?, fs::read(src.join(name))?);
+        }
+        Ok(())
     }
 
     #[test]

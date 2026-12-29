@@ -5,6 +5,7 @@ use crate::{
     quote_json,
 };
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs,
     path::{Component, Path, PathBuf},
@@ -70,8 +71,43 @@ pub fn verify(cards: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A portable card tree cannot depend on the caller's PDK settings.
+pub fn has_variable(text: &str) -> bool {
+    text.match_indices('$')
+        .any(|(i, _)| zams_solve::SpiceComments::pdk_variable(&text[i..]).is_some())
+}
+
+// Use the same logical operands for copying a tree and checking corners.
+// Only file directives need to be folded. Never rewrite the staged bytes.
+pub(crate) fn file_directives(text: &str) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
+    let mut comments = zams_solve::SpiceComments::default();
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .filter_map(move |(i, raw)| {
+            let line = comments.card(raw, false);
+            (!line.is_empty() && !line.starts_with('*')).then_some((i, line))
+        })
+        .peekable();
+    std::iter::from_fn(move || {
+        let (i, line) = lines.find(|(_, s)| {
+            let cmd = s.split_whitespace().next().unwrap_or_default();
+            [".inc", ".include", "include", ".lib", ".endl"]
+                .iter()
+                .any(|name| cmd.eq_ignore_ascii_case(name))
+        })?;
+        let mut line = Cow::Borrowed(line);
+        while let Some((_, rest)) = lines.next_if(|(_, next)| next.starts_with('+')) {
+            let buffer = line.to_mut();
+            buffer.push(' ');
+            buffer.push_str(rest[1..].trim());
+        }
+        Some((i, line))
+    })
+}
+
 fn operand(line: &str) -> Result<Option<&str>> {
-    let line = line.trim();
+    let line = zams_solve::SpiceComments::finish(line);
     let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let lib = cmd.eq_ignore_ascii_case(".lib");
     if !lib
@@ -94,6 +130,9 @@ fn operand(line: &str) -> Result<Option<&str>> {
     }
     if name.is_empty() || name.contains(['\\', ':']) || !name.is_ascii() {
         return Err("invalid PDK include".into());
+    }
+    if has_variable(name) {
+        return Err(format!("invalid PDK include {name}: expected a relative file path").into());
     }
     Ok(Some(name))
 }
@@ -134,8 +173,8 @@ pub fn copy_tree(root: &Path, index: &str, cards: &Path, kit: Kit) -> Result<()>
         });
         fs::create_dir_all(dest.parent().unwrap())?;
         fs::write(dest, &text)?;
-        for (i, line) in text.lines().enumerate() {
-            let next = operand(line)
+        for (i, line) in file_directives(&text) {
+            let next = operand(&line)
                 .and_then(|name| {
                     name.map(|s| resolve(root, rel.parent().unwrap(), s))
                         .transpose()

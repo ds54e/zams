@@ -141,6 +141,7 @@ impl<'a> Arguments<'a> {
         // Spectre evaluates all arguments in the caller, including m. Only
         // SPICE X cards can see siblings by card position or forward reference.
         if !self.spectre
+            && name != formal
             && self.defs.get(name).is_some_and(|(i, _)| {
                 *i < self.defs[formal].0 || !self.caller.env.contains_key(name)
             })

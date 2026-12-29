@@ -1233,7 +1233,7 @@ impl LoadedDeck {
         // Mixed Spectre decks can retain the original NMOS/PMOS level card.
         // Match the solver's descriptor preference before counting OSDI slots.
         let ty = card.model_type.as_str();
-        Engine::for_card(ty, &card.numeric) == Some(Engine::Bsim4)
+        Engine::for_card_with_strings(ty, &card.numeric, &card.strings) == Some(Engine::Bsim4)
             && (ty != "bsim4" || !self.known_model_type(ty))
             && !self.known_model_type("bsim4_ecl")
             && (ty == "bsim4_ecl" || !self.known_model_type("bsim4va"))
@@ -1253,7 +1253,7 @@ impl LoadedDeck {
         for (name, model) in &base.models {
             let ty = model.model_type.as_str();
             if model.is_mos1()
-                || zams_cli::pdk_install::Engine::for_card(ty, &model.numeric).is_some()
+                || zams_cli::pdk_install::Engine::recognizes(ty, &model.numeric)
                 || (ty == "grid"
                     && name
                         .rsplit('.')
@@ -1768,7 +1768,8 @@ impl SpiceText {
         let first_card = at.line == 1;
         if ambiguous_encoding(text) && self.verified.insert((at.file.clone(), first_card)) {
             let mut reader = source_text::SourceText::load(&at.file)?;
-            let (mut raw, mut previous) = (String::new(), String::new());
+            let mut raw = String::new();
+            let mut physical = crate::cards::PhysicalCards::default();
             for line in 1.. {
                 let (len, utf8) = reader
                     .read_line_with_utf8_prefix(&mut raw, u64::MAX)
@@ -1779,7 +1780,7 @@ impl SpiceText {
                 if line == 1 && !first_card {
                     continue;
                 }
-                let card = crate::cards::physical_card(&raw, Some(&previous));
+                let card = crate::cards::physical_card(&raw, Some(&mut physical));
                 if card.is_empty() || card.starts_with('*') {
                     continue;
                 }
@@ -1791,9 +1792,6 @@ impl SpiceText {
                         at.file.display()
                     )
                     .into());
-                }
-                if !card.starts_with('+') {
-                    std::mem::swap(&mut raw, &mut previous);
                 }
             }
         }
@@ -1812,9 +1810,10 @@ impl SpiceText {
             line: 0,
         };
         let mut parameter = false;
+        let mut physical = crate::cards::PhysicalCards::default();
         while reader.read_line(&mut raw, u64::MAX)? != 0 {
             origin.line += 1;
-            let card = crate::cards::physical_card(&raw, parameter.then_some(".param"));
+            let card = crate::cards::physical_card(&raw, Some(&mut physical));
             if card.is_empty() || card.starts_with('*') {
                 continue;
             }

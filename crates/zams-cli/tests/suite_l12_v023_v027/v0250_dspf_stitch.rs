@@ -827,6 +827,20 @@ R3 mid 0 1k
 }
 
 #[test]
+fn stitched_dspf_double_slashes_reach_the_solver_on_device_terminals() {
+    let c = Case::new(DECK);
+    c.write("x.dspf", DSPF);
+    let reference = rows(&c.run(DC, 0))[0].at(0);
+    c.write("x.dspf", &DSPF.replace("M1:D", "drain//tap"));
+    assert_eq!(rows(&c.run(DC, 0))[0].at(0), reference);
+    c.write(
+        "d.sp",
+        &DECK.replace("x1 a", ".dspf_include \"x.dspf\"\nx1 a"),
+    );
+    assert_eq!(rows(&c.run(&DC[..4], 0))[0].at(0), reference);
+}
+
+#[test]
 fn stitched_dspf_ignores_initial_bom_and_device_comment_tails() {
     let deck = include_str!("../../../../tests/fixtures/issues/1323/top.sp");
     let clean = include_str!("../../../../tests/fixtures/issues/1323/clean.dspf");

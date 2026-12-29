@@ -843,6 +843,7 @@ impl<'i> Reader<'i> {
         let mut conditions = MixedConditions::default();
         let mut branches = super::structural::Branches::default();
         let mut pending = None::<(usize, String)>;
+        let mut physical = crate::cards::PhysicalCards::default();
         let mut output = crate::cards::OutputCard::default();
         let mut block = None;
         let mut lines = lines.enumerate().peekable();
@@ -852,10 +853,7 @@ impl<'i> Reader<'i> {
             }
             let native;
             let text = if spice && block.is_none() {
-                let clean = crate::cards::physical_card(
-                    raw,
-                    previous.map(|i| self.flat.lines[i].text.as_str()),
-                );
+                let clean = physical.spice_line(raw, pending.is_some());
                 self.flat.translated |= clean.len() != raw.trim().len();
                 if super::split(clean).0 == "simulator" && clean.contains("/*") {
                     native = SpiceTemplate::spectre_line(clean, &mut block, i + 1);
@@ -896,16 +894,18 @@ impl<'i> Reader<'i> {
             let cmd = super::split(&text).0;
             if (!spice
                 && (matches!(cmd, "include" | "inline") || super::structural::starts_branch(&text)))
-                || (spice && cmd.eq_ignore_ascii_case(".lib"))
+                || (spice
+                    && (crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case("pre_osdi")))
             {
                 while let Some(&(j, (raw, _))) = lines.peek() {
                     // Commit comment state only when consuming the line.
                     // The next card may open or close a block comment.
                     let mut next_block = block;
+                    let mut next_physical = physical;
                     let part = if block.is_none() && raw.trim_start().starts_with('*') {
                         Cow::Borrowed("")
                     } else if spice {
-                        Cow::Borrowed(crate::cards::physical_card(raw, Some(&text)))
+                        Cow::Borrowed(crate::cards::physical_card(raw, Some(&mut next_physical)))
                     } else {
                         SpiceTemplate::spectre_line(raw, &mut next_block, j + 1)
                     };
@@ -917,6 +917,7 @@ impl<'i> Reader<'i> {
                     }
                     lines.next();
                     block = next_block;
+                    physical = next_physical;
                     if text.ends_with('\\') {
                         break;
                     }
@@ -925,6 +926,13 @@ impl<'i> Reader<'i> {
                     text.to_mut().pop();
                     pending = Some((start, text.into_owned()));
                     continue;
+                }
+            }
+            if spice {
+                let end = zams_solve::SpiceComments::finish(&text).len();
+                if end < text.len() {
+                    text.to_mut().truncate(end);
+                    self.flat.translated = true;
                 }
             }
             let origin = SourceLine {

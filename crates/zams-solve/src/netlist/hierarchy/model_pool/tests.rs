@@ -136,7 +136,7 @@ fn folded_literals_and_model_expressions_match_scope_bits() -> Result<()> {
             expected
         );
         let mut tainted = false;
-        let actual = match Input::parse(text.into()) {
+        let actual = match Input::parse("vth0", text.into()) {
             Input::Literal(n) => n,
             Input::Expression(expr) => model_value(&expr, &scope.values, &mut tainted)?,
         };

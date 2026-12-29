@@ -2388,7 +2388,9 @@ fn needs_expansion(cards: &Cards) -> bool {
                     && args.to_ascii_lowercase().contains("dtemp"))
                 || (cmd.eq_ignore_ascii_case(".model") && {
                     let (kind, fields) = model_parts(args);
-                    passive::model_kind(kind).is_some() || has_model_level(fields)
+                    passive::model_kind(kind).is_some()
+                        || has_model_level(fields)
+                        || zams_osdi::mos::is_bsim3(kind)
                 })
                 || (cmd.starts_with(['x', 'X'])
                     && args.contains('=')
@@ -3250,6 +3252,7 @@ impl<'a> Template<'a> {
                     && (args.contains(['{', '\''])
                         || model_parts(args).0.eq_ignore_ascii_case("w")
                         || has_model_level(model_parts(args).1)
+                        || zams_osdi::mos::is_bsim3(model_parts(args).0)
                         || passive::model_kind(model_parts(args).0).is_some()
                         || cmc_mfactor(args)
                         || bins::base(split(args).0).is_some()))
@@ -9779,28 +9782,67 @@ fn native_model(
     if !mos && !materializes_local_tnom(kind) {
         local_tnom = None;
     }
-    if local_tnom.is_none() && !has_model_level(params) && !dialect_expression(params) {
+    let named_bsim3 = zams_osdi::mos::is_bsim3(kind);
+    if local_tnom.is_none()
+        && !named_bsim3
+        && !has_model_level(params)
+        && !dialect_expression(params)
+    {
         return group_values(&line.text, env, key);
     }
     let model = split(args).0;
     let mut text = format!(".model {model} {kind}");
     let mut level = 1.;
+    let mut version = None;
     visit_model_params(params, |name, expr| {
         if name.eq_ignore_ascii_case("tnom") {
             local_tnom = None;
         }
         let expr = expr.join(" ");
-        // The native reader permits arbitrary string-valued model fields.
-        // LEVEL must resolve numerically even for a non-routed descriptor.
-        let value = if name.eq_ignore_ascii_case("level") {
+        write!(text, " {name}=")?;
+        if (mos || named_bsim3) && name.eq_ignore_ascii_case("version") {
+            // LEVEL can follow VERSION and can itself be an expression.
+            version = Some((text.len(), expr));
+        } else if name.eq_ignore_ascii_case("level") {
             level = model_level(model, &expr, env, key)?;
-            level.to_string()
+            write!(text, "{level}")?;
         } else {
-            model_value(&expr, env, key.named(&name.to_ascii_lowercase()))?
-        };
-        write!(text, " {name}={value}")?;
+            text.push_str(&model_value(
+                &expr,
+                env,
+                key.named(&name.to_ascii_lowercase()),
+            )?);
+        }
         Ok(())
     })?;
+    if let Some((offset, expr)) = version {
+        let bsim3 = named_bsim3 || matches!(level, 8. | 49. | 53.);
+        // Only BSIM3 needs literal spellings protected from unit normalization
+        // (3.3V must not become 3.3). Computed revisions are numeric inputs.
+        let token = expr.trim_matches('\'');
+        let value = if bsim3
+            && !token.is_empty()
+            && zams_solve::expr::numeric_token_len(token) == token.len()
+        {
+            format!("\"{token}\"")
+        } else {
+            let rendered = match model_value(&expr, env, key.named("version")) {
+                Err(e) if bsim3 => {
+                    return Err(format!(
+                        ".model {model}: MODEL_UNAVAILABLE: invalid BSIM3 version {expr:?}: {e}"
+                    )
+                    .into());
+                }
+                result => result?,
+            };
+            if bsim3 && rendered != expr {
+                rendered.parse::<f64>().map_or(rendered, |x| x.to_string())
+            } else {
+                rendered
+            }
+        };
+        text.insert_str(offset, &value);
+    }
     if let Some(tnom) = local_tnom.filter(|_| !mos || level == 1.) {
         write!(text, " tnom={tnom:e}")?;
     }

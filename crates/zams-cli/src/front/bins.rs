@@ -49,9 +49,13 @@ impl LazyBody {
 
 fn fold(raw: &str) -> String {
     let mut lines = raw.lines();
-    let mut text = crate::cards::physical_card(lines.next().unwrap_or_default(), None).to_owned();
+    let mut physical = crate::cards::PhysicalCards::default();
+    let mut text =
+        crate::cards::physical_card(lines.next().unwrap_or_default(), Some(&mut physical))
+            .to_owned();
     for line in lines {
-        if let Some(rest) = crate::cards::physical_card(line, Some(&text)).strip_prefix('+') {
+        if let Some(rest) = crate::cards::physical_card(line, Some(&mut physical)).strip_prefix('+')
+        {
             crate::cards::append_continuation(&mut text, rest);
         }
     }
@@ -88,8 +92,9 @@ fn duplicate_bound(raw: &str) -> bool {
 fn header(raw: &str, origin: &SourceLine) -> Option<Card> {
     let mut text = String::new();
     let mut seen = 0u8;
+    let mut physical = crate::cards::PhysicalCards::default();
     for line in raw.lines() {
-        let part = crate::cards::physical_card(line, Some(&text));
+        let part = crate::cards::physical_card(line, Some(&mut physical));
         let part = if text.is_empty() {
             part
         } else if let Some(rest) = part.strip_prefix('+') {

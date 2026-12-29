@@ -188,17 +188,59 @@ pub(super) fn detected(src: &str, path: &Path) -> bool {
 struct Selection<'a> {
     wanted: Option<&'a str>,
     section: Option<(String, SourceLine)>,
+    spice_section: bool,
     library: Option<(String, SourceLine)>,
     found: bool,
 }
 
 impl Selection<'_> {
     fn active(&self) -> bool {
-        self.section.as_ref().map(|(s, _)| s.as_str()) == self.wanted
+        match (&self.section, self.wanted) {
+            (Some((name, _)), Some(wanted)) if self.spice_section => {
+                name.eq_ignore_ascii_case(wanted)
+            }
+            (section, wanted) => section.as_ref().map(|(s, _)| s.as_str()) == wanted,
+        }
     }
 
-    fn boundary(&mut self, cmd: &str, args: &str, origin: &SourceLine) -> Result<bool> {
+    fn boundary(
+        &mut self,
+        cmd: &str,
+        args: &str,
+        origin: &SourceLine,
+        spice: bool,
+    ) -> Result<bool> {
         match cmd {
+            _ if spice && cmd.eq_ignore_ascii_case(".lib") => {
+                let words = fields(args)?;
+                let [name] = words.as_slice() else {
+                    // A second operand requests a section from another file.
+                    return Ok(false);
+                };
+                if self.section.is_some() {
+                    return Err(error("nested .lib section"));
+                }
+                self.spice_section = true;
+                self.section = Some((name.trim_matches(['\'', '"']).into(), origin.clone()));
+                if self.active() && std::mem::replace(&mut self.found, true) {
+                    return Err(error(format!("duplicate .lib section {name}")));
+                }
+            }
+            _ if cmd.eq_ignore_ascii_case(".endl") => {
+                let Some((name, opening)) = self.section.take().filter(|_| self.spice_section)
+                else {
+                    return Err(error("unmatched .endl"));
+                };
+                if !args.is_empty() {
+                    let label = args.trim_matches(['\'', '"']);
+                    if !label.eq_ignore_ascii_case(&name) || fields(args)?.len() != 1 {
+                        return Err(error(format!(
+                            ".endl {args} does not match .lib {name} opened at {opening}"
+                        )));
+                    }
+                }
+                self.spice_section = false;
+            }
             "library" | "section" => {
                 if args.split_whitespace().count() != 1 || self.section.is_some() {
                     return Err(error(format!("invalid {cmd} {args}")));
@@ -262,6 +304,7 @@ impl Reader<'_> {
         };
         let mut conditions = crate::SpiceConditions::default();
         let mut pending = None::<Line>;
+        let mut comments = crate::SpiceComments::default();
         let mut block = None;
         let mut lines = src
             .trim_start_matches('\u{feff}')
@@ -274,7 +317,7 @@ impl Reader<'_> {
             }
             let native;
             let text = if spice && block.is_none() {
-                let raw = raw.split(';').next().unwrap().trim();
+                let raw = comments.card(raw, pending.is_some());
                 if raw.split_whitespace().next() == Some("simulator") {
                     native = super::SpiceTemplate::spectre_line(raw, &mut block, i + 1);
                     native.as_ref()
@@ -307,7 +350,35 @@ impl Reader<'_> {
             line.text.push_str(text);
             // Includes are executed immediately, before a normal leading '+'
             // could attach the section selector to the preceding statement.
-            if !spice && line.text.split_whitespace().next() == Some("include") {
+            let cmd = line.text.split_whitespace().next().unwrap_or_default();
+            if spice
+                && (cmd.eq_ignore_ascii_case(".include")
+                    || cmd.eq_ignore_ascii_case(".inc")
+                    || cmd.eq_ignore_ascii_case(".lib")
+                    || cmd.eq_ignore_ascii_case("pre_osdi"))
+            {
+                while let Some(&(_, raw)) = lines.peek() {
+                    let mut next = comments;
+                    let part = next.card(raw, false);
+                    if let Some(rest) = part.strip_prefix('+') {
+                        line.text.push(' ');
+                        line.text.push_str(rest.trim());
+                    } else if !part.is_empty() && !part.starts_with('*') {
+                        break;
+                    }
+                    comments = next;
+                    lines.next();
+                    if line.text.ends_with('\\') {
+                        break;
+                    }
+                }
+                if line.text.ends_with('\\') {
+                    line.text.pop();
+                    continue;
+                }
+                line.text
+                    .truncate(crate::SpiceComments::finish(&line.text).len());
+            } else if !spice && cmd == "include" {
                 while let Some((j, raw)) =
                     lines.next_if(|(_, s)| block.is_none() && s.trim_start().starts_with('+'))
                 {
@@ -327,7 +398,10 @@ impl Reader<'_> {
                 .unwrap_or((&line.text, ""));
             let args = args.trim();
             let at = |e| located(Some(&line.origin), e);
-            if selection.boundary(cmd, args, &line.origin).map_err(at)? {
+            if selection
+                .boundary(cmd, args, &line.origin, spice)
+                .map_err(at)?
+            {
                 previous = None;
                 continue;
             }
@@ -387,9 +461,10 @@ impl Reader<'_> {
                 _ if (!spice && cmd == "include")
                     || (spice
                         && (cmd.eq_ignore_ascii_case(".include")
-                            || cmd.eq_ignore_ascii_case(".inc"))) =>
+                            || cmd.eq_ignore_ascii_case(".inc")
+                            || cmd.eq_ignore_ascii_case(".lib"))) =>
                 {
-                    self.include(args, dir, spice).map_err(at)?;
+                    self.include(cmd, args, dir, spice).map_err(at)?;
                     previous = None;
                 }
                 _ if spice && cmd.eq_ignore_ascii_case("pre_osdi") => {
@@ -435,13 +510,17 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn include(&mut self, args: &str, dir: &Path, spice: bool) -> Result<()> {
+    fn include(&mut self, cmd: &str, args: &str, dir: &Path, spice: bool) -> Result<()> {
         let inputs = self
             .inputs
             .as_mut()
             .ok_or_else(|| error("includes are not allowed in an inline deck"))?;
         let words = fields(args)?;
         let (file, section) = match words.as_slice() {
+            [file, name] if cmd.eq_ignore_ascii_case(".lib") => (file, Some(*name)),
+            _ if cmd.eq_ignore_ascii_case(".lib") => {
+                return Err(error("expected .lib file section"))
+            }
             [file] => (file, None),
             [file, "section", "=", name] => (file, Some(*name)),
             _ => return Err(error("expected include \"file\" [section=name]")),
@@ -499,4 +578,43 @@ pub(super) fn read(
         }
     }
     Ok(reader.lines)
+}
+
+#[test]
+fn spice_section_boundaries_check_the_opening_label_and_location() -> Result<()> {
+    let select = |src: &str| {
+        Reader {
+            inputs: None,
+            stack: Vec::new(),
+            lines: Vec::new(),
+        }
+        .read(
+            src,
+            Path::new("corners.lib"),
+            Path::new(""),
+            Some("tt"),
+            true,
+        )
+    };
+    for label in ["", "TT", "'tt'", "\"Tt\""] {
+        select(&format!(".lib 'Tt'\n.endl {label} $ end"))?;
+    }
+    for (src, diagnostic) in [
+        (
+            ".lib tt\n.endl ff",
+            "2: .endl ff does not match .lib tt opened at corners.lib:1",
+        ),
+        (
+            ".lib tt\n.endl tt extra",
+            "2: .endl tt extra does not match .lib tt",
+        ),
+        (".lib tt\n.lib ff", "2: nested .lib section"),
+        (".lib tt\n.endl\n.lib TT", "3: duplicate .lib section TT"),
+        (".endl tt", "1: unmatched .endl"),
+        (".lib tt", "1: unclosed tt"),
+    ] {
+        let err = select(src).unwrap_err().to_string();
+        assert!(err.contains(&format!("corners.lib:{diagnostic}")), "{err}");
+    }
+    Ok(())
 }

@@ -504,8 +504,9 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     let file: Arc<Path> = path.into();
     let mut output: Vec<_> = src.lines().map(Cow::Borrowed).collect();
     let mut lines = src.lines().enumerate();
+    let mut physical = crate::cards::PhysicalCards::default();
     while let Some((i, raw)) = lines.next() {
-        let text = crate::cards::physical_card(raw, None);
+        let text = crate::cards::physical_card(raw, Some(&mut physical));
         let (cmd, args) = split(text);
         if cmd == "simulator" {
             spice = grouped_fields(args, true)?.as_slice() == ["lang", "=", "spice"];

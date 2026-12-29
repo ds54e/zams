@@ -7,7 +7,8 @@ use std::io::{Read, Write};
 
 // v14 strips inline comments after a quote closes on a continuation.
 // v15 consumes SPICE headers and detects switches to Spectre in includes.
-const SCHEMA: &[u8] = b"zams-spice-cards-v15";
+// v16 excludes trees with stripped nested .ends mismatches or misfolded continuations.
+const SCHEMA: &[u8] = b"zams-spice-cards-v16";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]
@@ -162,7 +163,7 @@ impl CardCache {
         let mut validated = Vec::new();
         let mut parent_index = 0;
         let mut source = self.sources.get(&root.0)?.clone();
-        let mut lines = source.lines().enumerate();
+        let mut lines = source.lines().enumerate().peekable();
         while !edges.0.is_empty() {
             let parent = edges.number()?;
             let target = targets.get(parent)?;
@@ -177,7 +178,7 @@ impl CardCache {
                     return None;
                 }
                 parent_index = parent;
-                lines = source.lines().enumerate();
+                lines = source.lines().enumerate().peekable();
             }
             let origin = SourceLine {
                 file: target.0.as_path().into(),
@@ -188,7 +189,9 @@ impl CardCache {
             // Publication visits each parent's eager edges in physical order.
             // Never resolve a path supplied only by the manifest.
             let (_, physical) = lines.find(|(i, _)| *i + 1 == origin.line)?;
-            if hash.len() != 64 || physical_card(physical, None) != raw {
+            let mut state = PhysicalCards::default();
+            let head = state.line(physical);
+            if hash.len() != 64 || fold_include(head, &mut lines, &mut state) != raw {
                 return None;
             }
             let (cmd, args) = split(raw);
@@ -1135,6 +1138,18 @@ M1 d g 0 0 nch l=1u w=1u
                 assert_eq!(cards.lines.len(), count);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_hit_validates_continued_include_against_its_source() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.pdk.0.join("mid.inc"),
+            ".include\n* comment\n+ .//leaf.inc // models",
+        )?;
+        assert_eq!(fixture.load()?, (0, 0.4f64.to_bits()));
+        assert_eq!(fixture.load()?, (1, 0.4f64.to_bits()));
         Ok(())
     }
 

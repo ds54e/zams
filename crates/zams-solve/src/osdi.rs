@@ -159,19 +159,12 @@ impl Bsim {
     ) -> Result<&'a str> {
         let available = |name: &str| libraries.find_model(name).is_some();
         if self == Self::Bsim3 {
-            // Match apply_model_inputs: strings follow numeric assignments.
-            // Numeric BSIM versions encode 3.2.4 as 3.24.
-            let v32 = version(strings)
-                .map(|v| v.trim().starts_with("3.2"))
-                .or_else(|| version(params).map(|v| (3.2..3.3).contains(v)))
-                .unwrap_or(kind == BSIM3V32);
-            if v32 {
+            if zams_osdi::mos::bsim3_revision(kind, params, strings).map_err(error)?
+                == zams_osdi::mos::Bsim3Revision::V32
+            {
                 return available(BSIM3V32)
                     .then_some(BSIM3V32)
                     .ok_or_else(|| error("MODEL_UNAVAILABLE: unknown OSDI model bsim3v32"));
-            }
-            if kind == BSIM3V32 {
-                return Err(error("bsim3v32 requires BSIM3 version 3.2.x"));
             }
         } else {
             check_bsim4_version(params, strings, libraries)?;
@@ -12444,7 +12437,89 @@ mod tests {
         for model in v33_cards {
             assert_eq!(select(&with_v32, model)?, "bsim3v3", "{model}");
         }
+        for revision in [
+            "3.0",
+            "3.1",
+            "3.2.1",
+            "3.2.5",
+            "3.200",
+            "3.3.1",
+            "3.4",
+            "abc",
+            "\"3.2.4a\"",
+        ] {
+            let model = format!("nmos level=49 version={revision}");
+            let err = select(&with_v32, &model).unwrap_err();
+            assert!(
+                err.to_string().contains("MODEL_UNAVAILABLE"),
+                "{model}: {err}"
+            );
+        }
+        for (i, release) in ["3.20", "3.2.2", "3.23", "3.2.4", "3.24"]
+            .into_iter()
+            .enumerate()
+        {
+            let deck = crate::parse_spice_str(
+                &format!("patch\n.model nch nmos level=49 version={release}"),
+                None,
+            )?;
+            let card = &deck.models["nch"];
+            with_v32.add_osdi_instance(
+                &card.model_type,
+                &card.numeric,
+                &card.strings,
+                &[],
+                &[GROUND; 4],
+                27.,
+            )?;
+            assert_eq!(
+                with_v32.arenas[i]
+                    .get_string_param(ParamScope::Model, "version")
+                    .unwrap(),
+                release
+            );
+        }
         assert!(select(&with_v32, "bsim3v32 version=3.3").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bsim3_real_version_descriptors_receive_the_numeric_release() -> Result<()> {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_bsim.c");
+        let dir = crate::native::build_dir();
+        let mut builder = CircuitBuilder::new();
+        for name in ["bsim3v32", "bsim3v3"] {
+            let path = dir.join(format!("{name}.osdi"));
+            crate::native::compile(
+                &source,
+                &path,
+                &["-DREAL_VERSION", &format!(r#"-DMODEL_NAME="{name}""#)],
+            );
+            builder = with_osdi_fixture(builder, &path)?;
+        }
+        for (release, expected) in [("3.2", 3.2), ("3.20", 3.2), ("3.30", 3.3), ("3.2.4", 3.24)] {
+            // The CLI quotes BSIM3 literals to preserve the original spelling.
+            let deck = crate::parse_spice_str(
+                &format!("real version\n.model n nmos level=49 version=\"{release}\""),
+                None,
+            )?;
+            let card = &deck.models["n"];
+            builder.add_osdi_instance(
+                &card.model_type,
+                &card.numeric,
+                &card.strings,
+                &[],
+                &[GROUND; 4],
+                27.,
+            )?;
+            let arena = builder.arenas.last_mut().unwrap();
+            assert_eq!(
+                arena.get_real_param(ParamScope::Model, "version").unwrap(),
+                expected,
+                "{release}"
+            );
+        }
         Ok(())
     }
 
