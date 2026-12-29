@@ -4954,18 +4954,20 @@ fn sp_step_rejects_irregular_oversized_and_overwritten_inputs() {
         .unwrap()
         .set_len((256 << 20) + 1)
         .unwrap();
-    let mut cases = vec![
+    let cases = vec![
         vec!["dir.s2p", "--stop", "1n"],
         vec!["huge.s2p", "--stop", "1n"],
         vec!["missing.s2p", "--stop", "1n"],
     ];
     #[cfg(unix)]
-    {
+    let cases = {
         fs::hard_link(bench.0.join("lp.s2p"), bench.0.join("alias.csv")).unwrap();
         std::os::unix::fs::symlink("lp.s2p", bench.0.join("link.csv")).unwrap();
+        let mut cases = cases;
         cases.push(vec!["lp.s2p", "--stop", "1n", "--out", "alias.csv"]);
         cases.push(vec!["lp.s2p", "--stop", "1n", "--out", "link.csv"]);
-    }
+        cases
+    };
     let before = bench.read("lp.s2p");
     for args in cases {
         let out = passive_step(&bench, &args);

@@ -213,9 +213,6 @@ impl Output {
     }
 
     fn conflicts_with_input(&self, input: &Path) -> bool {
-        if path_key(input) == path_key(&self.path) {
-            return true;
-        }
         #[cfg(unix)]
         if let Some(prior) = &self.prior {
             use std::os::unix::fs::MetadataExt;
@@ -223,7 +220,7 @@ impl Output {
                 return true;
             }
         }
-        false
+        path_key(input) == path_key(&self.path)
     }
 
     fn recheck(&self) -> Result<()> {

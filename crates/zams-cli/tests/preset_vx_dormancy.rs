@@ -237,8 +237,16 @@ fn ax_static_qr_preset_isolation_matches_87aae2e1() {
     let diode = controlled_load("Dclamp out 0 junction\n.model junction D(is=1e-14 n=1)");
     fs::write(dir.join("dut.sp"), diode).unwrap();
     let (_, log) = success(run(&dir, "ax", 1, &[]));
-    assert_eq!(field(&log, "trajectory_hash="), "5bea531865eedeaa");
     assert_eq!(field(&log, "chord_solves="), "303");
+    // The diode uses the host exp and expm1. Keep the original digest on
+    // its reference platform and compare every accepted state locally
+    // against the legacy path (TRAL disables static Q/R admission).
+    let hash = field(&log, "trajectory_hash=");
+    assert_ne!(hash, "unavailable");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    assert_eq!(hash, "5bea531865eedeaa");
+    let (_, legacy) = success(run(&dir, "ax", 4, &["--tral", "on"]));
+    assert_eq!(hash, field(&legacy, "trajectory_hash="));
 }
 
 #[test]

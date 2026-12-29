@@ -656,7 +656,7 @@ fn channel_bad_inputs_exit_three() {
     let good = format!(
         r#""channel":"../lp.s2p","ui_s":{UI:e},"masks":{{"eye_height_v":{{"lower":0.5}}}}"#
     );
-    let mut cases = vec![
+    let cases = vec![
         (good.replace("lp.s2p", "none.s2p"), "none.s2p"),
         (good.replace("lp.s2p", "dir.s2p"), "expected a regular file"),
         (good.replace("lp.s2p", "bad.s2p"), "bad.s2p"),
@@ -701,17 +701,19 @@ fn channel_bad_inputs_exit_three() {
         ),
     ];
     #[cfg(unix)]
-    {
+    let cases = {
         let status = std::process::Command::new("mkfifo")
             .arg(dir.0.join("fifo.s2p"))
             .status()
             .unwrap();
         assert!(status.success());
+        let mut cases = cases;
         cases.push((
             good.replace("lp.s2p", "fifo.s2p"),
             "expected a regular file",
         ));
-    }
+        cases
+    };
     for (spec, reason) in cases {
         let out = result_v2(&check_channel(&dir, &spec, &[]), 3, "ERROR");
         assert!(out.contains(reason), "missing {reason} in {out}");

@@ -444,12 +444,9 @@ impl Stage {
 
 fn private_dir(dest: &Path, purpose: &str) -> Result<PathBuf> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
     loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dest.join(format!(".zams-{purpose}-{}-{seq}", std::process::id()));

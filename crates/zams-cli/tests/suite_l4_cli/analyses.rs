@@ -1023,7 +1023,7 @@ fn control_write_and_wrdata_check_deck_boundary_and_inputs_before_publication() 
     let absolute = format!("write \"{}\"", report.display());
     let invalid = "(expected a relative output path without parent traversal)";
     let overwrite = "output would overwrite input";
-    let mut requests = vec![
+    let requests = [
         (absolute.as_str(), invalid),
         ("write ../escape.raw", invalid),
         ("write /* before path */ ../escape.raw", invalid),
@@ -1034,7 +1034,7 @@ fn control_write_and_wrdata_check_deck_boundary_and_inputs_before_publication() 
         ("WrDaTa \\\n+ load.raw v(out)", overwrite),
     ];
     #[cfg(unix)]
-    {
+    let requests = {
         use std::os::unix::fs::symlink;
         symlink(&dir, root.join("results/link")).unwrap();
         symlink(&input, root.join("alias.raw")).unwrap();
@@ -1042,6 +1042,7 @@ fn control_write_and_wrdata_check_deck_boundary_and_inputs_before_publication() 
         symlink(dir.join("missing"), root.join("dangling")).unwrap();
         fs::hard_link(&include, root.join("hardlink.raw")).unwrap();
         let outside = "output outside the allowed directory";
+        let mut requests = requests.to_vec();
         requests.extend([
             ("write results/link/new.raw", outside),
             ("wrdata results/link/escape v(out)", outside),
@@ -1053,7 +1054,8 @@ fn control_write_and_wrdata_check_deck_boundary_and_inputs_before_publication() 
                 "hard-linked output could overwrite input",
             ),
         ]);
-    }
+        requests
+    };
     for (header, overridden) in [
         ("test", true),
         ("simulator lang=spice", true),
