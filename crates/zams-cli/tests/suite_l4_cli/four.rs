@@ -501,6 +501,66 @@ Bout out 0 V=v(in)+0.12*v(in)^2+0.4*v(in)^3
 }
 
 #[test]
+fn hb_pmos_on_an_ideal_supply_matches_transient_four() {
+    for model in [
+        "level=1 vto=-0.5 kp=100u rs=0.1",
+        "level=54 vth0=-0.5 k1=.53 k2=-.0186 tnoimod=1",
+    ] {
+        let deck = Deck::new(
+            "hb-pmos",
+            &format!(
+                "PMOS common-source stage
+.model pm pmos {model}
+Vdd vdd 0 1.8
+Vin g 0 dc 1 sin(1 0.05 200meg)
+M1 o g vdd vdd pm w=10u l=0.5u
+RL o 0 3k
+CL o 0 200f
+.tran 5p 20n 0 5p
+.four 200meg v(o)
+.end"
+            ),
+        );
+        let hb = |threads| {
+            deck.run(
+                "hb",
+                &[
+                    "--fund",
+                    "200meg",
+                    "--harmonics",
+                    "9",
+                    "--probe",
+                    "v(o)",
+                    "--threads",
+                    threads,
+                    "--format",
+                    "json",
+                ],
+            )
+            .unwrap()
+        };
+        let serial = hb("1");
+        assert_eq!(serial, hb("4"));
+        let spectrum = json::parse(&serial);
+        let reference = json::parse(&deck.run("four", &["--format", "json"]).unwrap());
+        let rows = spectrum["rows"].array();
+        let four = reference["rows"].array();
+        assert_eq!((rows.len(), four.len()), (10, 10));
+        for (h, (actual, expected)) in rows.iter().zip(four).enumerate() {
+            // Use absolute peak voltage for harmonics near the transient noise floor.
+            let error = (actual.at(4) - expected.at(4)).abs();
+            assert!(error < 1e-7, "{model}, h={h}, amplitude error {error:e} V");
+            if h == 1 || h == 2 {
+                assert!(
+                    (actual.at(5) - expected.at(5)).abs() < 1e-3,
+                    "{model}, h={h}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn filtered_doubler_retains_resolved_sub_ppm_fundamental() {
     for step in ["1n", "100p"] {
         let deck = Deck::new(

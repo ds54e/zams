@@ -1807,20 +1807,12 @@ pub(crate) fn continue_from<T: Clone>(
     Ok(x)
 }
 
-// A grounded independent voltage source imposes its waveform directly.
-// The sampling circuit has its sources zeroed, so check the actual
-// Fourier drive on every retained band, even for sub-ulp tones.
+// A DC voltage law equates its terminals' AC coefficients. Only the
+// component containing ground must have zero AC, even through a meter.
+// Sampling sources are zeroed, so test the actual drive in every band.
 fn dc_rails(circuit: &Circuit, drive: &[Vec<Z>]) -> Vec<usize> {
     circuit
-        .startup_voltage_sources()
-        .filter_map(|(law, _)| {
-            let (_, _, p, n, _) = circuit.core.linear_branches[law.voltage_term];
-            let (rail, _) = super::circuit_components::grounded_rail(p, n)?;
-            drive
-                .iter()
-                .all(|band| band[law.row.0] == Z::default())
-                .then_some(rail.0)
-        })
+        .fixed_voltages(|row| drive.iter().all(|band| band[row.0] == Z::default()))
         .collect()
 }
 

@@ -43,24 +43,33 @@ pub(super) fn node_name(names: &crate::names::Nodes, node: Node) -> String {
 }
 
 impl Circuit {
-    // Only independent drives with a path to ground fix an absolute voltage.
-    // A floating source, controlled source or finite resistance cannot do so.
-    fn fixed_voltages(&self, dim: usize) -> Vec<bool> {
+    // Only a path to ground through the selected independent voltage laws
+    // and ideal jumpers fixes an absolute voltage.
+    pub(super) fn fixed_voltages(
+        &self,
+        include: impl Fn(Node) -> bool,
+    ) -> impl Iterator<Item = usize> {
+        let dim = self.core.init.len();
         let mut sets = Components::new(dim + 1);
-        for (law, _) in self.startup_voltage_sources() {
+        let sources = self.startup_voltage_sources().map(|(law, _)| {
             let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
-            sets.join(p.0.min(dim), n.0.min(dim));
-        }
-        for (_, p, n) in self.ideal_jumpers() {
-            sets.join(p.0.min(dim), n.0.min(dim));
+            (law.row, p, n)
+        });
+        for (row, p, n) in sources.chain(self.ideal_jumpers()) {
+            if include(row) {
+                sets.join(p.0.min(dim), n.0.min(dim));
+            }
         }
         let ground = sets.root(dim);
-        (0..dim).map(|i| sets.root(i) == ground).collect()
+        (0..dim).filter(move |&i| sets.root(i) == ground)
     }
 
     pub(super) fn validate_capacitance(&self) -> Result<()> {
         let dim = self.core.q.lin.dim();
-        let fixed = self.fixed_voltages(dim);
+        let mut fixed = vec![false; dim];
+        for i in self.fixed_voltages(|_| true) {
+            fixed[i] = true;
+        }
         // Sum magnitudes before parallel cancellation, including returns to
         // fixed voltages. A remote shunt must not set this node's tolerance.
         let mut incident = vec![0.; dim];

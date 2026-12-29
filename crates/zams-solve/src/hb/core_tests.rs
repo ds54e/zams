@@ -41,7 +41,7 @@ fn pmos_ideal_supply_has_zero_ac_but_carries_signal_current() -> Result<()> {
                 M1 o g vdd vdd pm w=10u l=0.5u
                 RL o 0 3k
                 CL o 0 200f";
-    let run = |threads| -> Result<_> {
+    let run = |deck: &str, threads| -> Result<_> {
         let c = crate::parse_netlist(deck)?;
         c.set_osdi_workers(threads);
         let hb = c.harmonic_balance(200e6, 9)?;
@@ -69,12 +69,27 @@ fn pmos_ideal_supply_has_zero_ac_but_carries_signal_current() -> Result<()> {
             .map(bits)
             .collect::<Vec<_>>())
     };
-    assert_eq!(run(1)?, run(4)?);
+    // A series ammeter or jumper leaves the terminal voltage prescribed.
+    for supply in [
+        "Vdd vdd 0 1.8",
+        "Vsense rail vdd 0\nVdd rail 0 1.8",
+        "Rwire vdd rail 0\nVdd rail 0 1.8",
+    ] {
+        let stage = deck.replace("Vdd vdd 0 1.8", supply);
+        assert_eq!(run(&stage, 1)?, run(&stage, 4)?);
 
-    // A real drive below the ULP of the bias must still be diagnosed.
-    let weak = crate::parse_netlist(&deck.replace("0 1.8", "0 sin(1.8 1e-20 200meg)"))?;
-    let err = weak.harmonic_balance(200e6, 9).unwrap_err();
-    assert!(err.to_string().contains("retained AC rounds"), "{err}");
+        // An ideal connection must also pass a real drive below the bias ULP.
+        let weak = crate::parse_netlist(&stage.replace("0 1.8", "0 sin(1.8 1e-20 200meg)"))?;
+        let err = weak.harmonic_balance(200e6, 9).unwrap_err();
+        assert!(err.to_string().contains("retained AC rounds"), "{err}");
+    }
+
+    // Even a milliohm leaves a real AC drop at the device terminal.
+    let series = crate::parse_netlist(&deck.replace("Vdd vdd", "Rx rail vdd 1m\nVdd rail"))?;
+    let hb = series.harmonic_balance(200e6, 9)?;
+    let v = hb.harmonics[1][series.node("vdd").unwrap().0];
+    let i = hb.harmonics[1][series.branch("vdd").unwrap().0];
+    assert!(v.abs() > 1e-8 && (v - i * 1e-3).abs() < 1e-15);
     Ok(())
 }
 
