@@ -59,6 +59,7 @@ use zams_solve::{
 #[derive(Debug)]
 struct Fault(i32, String);
 type Result<T> = std::result::Result<T, Fault>;
+const INVALID_DECK: i32 = -32003;
 
 fn invalid(detail: impl Into<String>) -> Fault {
     Fault(-32602, detail.into())
@@ -82,7 +83,7 @@ fn failure(id: &str, Fault(code, detail): Fault) -> String {
         -32602 => "Invalid params",
         -32001 => "Unknown session",
         -32002 => "No deck loaded",
-        -32003 => "Invalid deck",
+        INVALID_DECK => "Invalid deck",
         -32004 => "Unknown snapshot",
         -32005 => "Unsupported operation",
         _ => "Solver error",
@@ -171,6 +172,7 @@ fn finite(key: &str, s: &str) -> Result<f64> {
 struct Session {
     workers: usize,
     deck: Option<Box<Deck>>,
+    invalid_deck: bool,
     snapshots: BTreeMap<usize, Snapshot>,
 }
 
@@ -182,6 +184,7 @@ pub struct RpcServer {
     default_workers: Option<usize>,
     last_session: usize,
     last_snapshot: usize,
+    closed_with_invalid_deck: bool,
 }
 
 impl RpcServer {
@@ -195,6 +198,12 @@ impl RpcServer {
             default_workers: Some(workers),
             ..Self::default()
         }
+    }
+
+    /// A successful replacement clears a rejected load in that session.
+    /// Closing a session without correcting the input preserves the failure.
+    pub fn has_invalid_deck(&self) -> bool {
+        self.closed_with_invalid_deck || self.sessions.values().any(|s| s.invalid_deck)
     }
 
     /// Process one complete line, returning no output for notifications.
@@ -272,6 +281,7 @@ impl RpcServer {
                     Session {
                         workers,
                         deck: None,
+                        invalid_deck: false,
                         snapshots: BTreeMap::new(),
                     },
                 );
@@ -324,6 +334,7 @@ impl RpcServer {
             .ok_or_else(|| Fault(-32001, id.to_string()))?;
         match method {
             "session.close" => {
+                self.closed_with_invalid_deck |= session.invalid_deck;
                 self.sessions.remove(&id);
                 Ok(r#"{"closed":true}"#.into())
             }
@@ -334,7 +345,9 @@ impl RpcServer {
                     // Keep the newline so diagnostics count the title.
                     Some("true") => src.find('\n').map_or("", |i| &src[i..]),
                     _ => return Err(invalid("expected boolean titled")),
-                })?;
+                })
+                .inspect_err(|fault| session.invalid_deck |= fault.0 == INVALID_DECK)?;
+                session.invalid_deck = false;
                 session.deck = Some(Box::new(deck));
                 session.snapshots.clear();
                 Ok(r#"{"loaded":true}"#.into())
@@ -445,6 +458,17 @@ fn bindings(values: &Values) -> Vec<(&str, f64)> {
 
 impl Deck {
     fn load(src: &str) -> Result<Self> {
+        const SPICE_ONLY: &str = "use a self-contained SPICE deck with built-in models";
+        let bad_deck = |e: AmsError| Fault(INVALID_DECK, e.to_string());
+        let file: Arc<std::path::Path> = std::path::Path::new("<rpc>").into();
+        // Diagnose Spectre syntax at its source before a SPICE reader can
+        // mistake the language header for a switch. Never resolve includes.
+        if SpiceTemplate::spectre_inline(src, &file)
+            .map_err(bad_deck)?
+            .is_some()
+        {
+            return Err(unsupported(SPICE_ONLY));
+        }
         // The template accepts title-free, continuation-folded cards. Screen
         // file directives before it has an opportunity to resolve any path.
         let mut cards: Vec<String> = Vec::new();
@@ -465,9 +489,7 @@ impl Deck {
             let cmd = text.split_whitespace().next().unwrap().to_ascii_lowercase();
             match cmd.as_str() {
                 ".include" | ".inc" | ".lib" | "pre_osdi" | ".control" => {
-                    return Err(unsupported(
-                        "use a self-contained SPICE deck with built-in models",
-                    ));
+                    return Err(unsupported(SPICE_ONLY));
                 }
                 ".end" => break,
                 ".title" => continue,
@@ -477,8 +499,6 @@ impl Deck {
                 }
             }
         }
-        let bad_deck = |e: AmsError| Fault(-32003, e.to_string());
-        let file: Arc<std::path::Path> = std::path::Path::new("<rpc>").into();
         let origins = line_numbers.into_iter().map(|line| {
             Some(zams_solve::SourceLine {
                 file: file.clone(),
@@ -491,7 +511,7 @@ impl Deck {
         }
         let base = Point::build(&template, &Values::new(), None).map_err(bad_deck)?;
         if base.circuit.named_voltages().next().is_none() {
-            return Err(Fault(-32003, "empty circuit".into()));
+            return Err(Fault(INVALID_DECK, "empty circuit".into()));
         }
         Ok(Self {
             cards,
@@ -1669,6 +1689,21 @@ C1 out 0 {c:e}
     }
 
     #[test]
+    fn spectre_diagnostics_do_not_enable_file_access_or_simulation() {
+        let deck = "simulator lang=spectre\nV1 (in 0) vsource dc=1\nR1 (in 0) resistor r=1k";
+        let err = Deck::load(deck).err().unwrap();
+        assert_eq!(err.0, -32005);
+        for include in [
+            "include \"models.scs\"",
+            "simulator lang=spice\n.inc models.sp",
+        ] {
+            let err = Deck::load(&format!("{deck}\n{include}")).err().unwrap();
+            assert_eq!(err.0, INVALID_DECK);
+            assert!(err.1.contains("includes are not allowed"), "{err:?}");
+        }
+    }
+
+    #[test]
     fn failed_load_preserves_state_and_handles_are_scoped() {
         let mut server = loaded(&nonlinear(NOMINAL), 1);
         call(&mut server, "snap.capture", r#""session":1"#);
@@ -1716,11 +1751,13 @@ C1 out 0 {c:e}
         );
         let cold = call(&mut server, "sim.run", r#""session":1"#);
         assert_eq!(call(&mut server, "snap.fork_eval", fork), cold);
+        assert!(server.has_invalid_deck());
         call(
             &mut server,
             "session.load_deck",
             &load("V1 x 0 1\nR1 x 0 1k"),
         );
+        assert!(!server.has_invalid_deck());
         error(&mut server, &request(1, "snap.fork_eval", fork), -32004);
         call(&mut server, "session.close", r#""session":1"#);
         error(

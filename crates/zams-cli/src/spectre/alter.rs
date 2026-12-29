@@ -980,7 +980,7 @@ fn apply(
                     state,
                     Target::Model(name, Some((kind, args))),
                     cells,
-                    Params::read(args)?,
+                    Params::model(name, args)?,
                     line,
                     targets,
                 );

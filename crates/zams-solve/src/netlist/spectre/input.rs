@@ -239,7 +239,7 @@ impl Selection<'_> {
 }
 
 struct Reader<'a> {
-    inputs: &'a mut BTreeSet<PathBuf>,
+    inputs: Option<&'a mut BTreeSet<PathBuf>>,
     stack: Vec<(PathBuf, Option<String>)>,
     lines: Vec<Line>,
 }
@@ -436,6 +436,10 @@ impl Reader<'_> {
     }
 
     fn include(&mut self, args: &str, dir: &Path, spice: bool) -> Result<()> {
+        let inputs = self
+            .inputs
+            .as_mut()
+            .ok_or_else(|| error("includes are not allowed in an inline deck"))?;
         let words = fields(args)?;
         let (file, section) = match words.as_slice() {
             [file] => (file, None),
@@ -463,7 +467,7 @@ impl Reader<'_> {
         }
         let src = std::fs::read_to_string(&path)
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
-        self.inputs.insert(path.clone());
+        inputs.insert(path.clone());
         self.stack.push(key);
         self.read(&src, &path, path.parent().unwrap(), section, spice)?;
         self.stack.pop();
@@ -475,11 +479,15 @@ pub(super) fn read(
     src: &str,
     path: &Path,
     dir: &Path,
-    inputs: &mut BTreeSet<PathBuf>,
+    inputs: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<Vec<Line>> {
     let mut reader = Reader {
+        stack: if inputs.is_some() {
+            vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)]
+        } else {
+            Vec::new()
+        },
         inputs,
-        stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
         lines: Vec::new(),
     };
     reader.read(src, path, dir, None, false)?;

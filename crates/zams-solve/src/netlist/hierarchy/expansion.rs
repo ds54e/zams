@@ -1253,6 +1253,23 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_model_keys_are_checked_even_in_unused_cells() -> Result<()> {
+        let text = ".subckt cell p\n.model cm c(cj=1 cj=2)\n.ends";
+        let err = located_template(text).err().expect("duplicate CJ accepted");
+        assert_eq!(
+            err.to_string(),
+            "array.sp:2: .model cm: duplicate model parameter cj"
+        );
+        let valid = text.replace("cj=1 cj=2", "cj={density}");
+        located_template(&valid)?.point(0)?;
+        let cells = format!("{valid}\nXa a cell density=1\nXb b cell density=2");
+        let deck = located_template(&cells)?.point(0)?;
+        assert_eq!(deck.models["xa.cm"].value("cj"), Some(1.));
+        assert_eq!(deck.models["xb.cm"].value("cj"), Some(2.));
+        Ok(())
+    }
+
+    #[test]
     fn late_hierarchy_errors_match_flat_diagnostics_exactly() -> Result<()> {
         for (cards, expected) in [
             (
@@ -1276,8 +1293,8 @@ mod tests {
                 "array.sp:2: d1 p 0 missing: unknown model missing",
             ),
             (
-                ".model cm c(cj=1 cj=2)",
-                "array.sp:2: duplicate capacitor model parameter cj",
+                ".model rm r(r=1 res=2)",
+                "array.sp:2: duplicate resistor model parameter res",
             ),
             (
                 "D1 p 0 junction area=1 area=2",

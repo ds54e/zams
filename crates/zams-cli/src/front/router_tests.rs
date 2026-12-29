@@ -591,6 +591,83 @@ fn model_card_duplicate_parameters_are_case_insensitive_and_local() -> Result<()
     Ok(())
 }
 
+fn reject_spectre_model(body: &str, diagnostic: &str) -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("models.scs");
+    let text = format!("simulator lang=spectre\nV1 (in 0) vsource dc=1\n{body}\n");
+    std::fs::write(&path, text)?;
+    let err = crate::deck::load_deck(&path, &BTreeMap::new())
+        .err()
+        .expect(body)
+        .to_string();
+    assert!(err.contains(&format!("models.scs:{diagnostic}")), "{err}");
+    Ok(())
+}
+
+#[test]
+fn spectre_duplicate_sheet_resistance_precedes_unsupported_parameter() -> Result<()> {
+    reject_spectre_model(
+        "model rm resistor rsh=100 rsh=200",
+        "3: model rm: duplicate parameter rsh",
+    )
+}
+
+#[test]
+fn spectre_grouped_model_continuation_keeps_the_opening_line() -> Result<()> {
+    reject_spectre_model(
+        "model dm diode (IS=1p \\\n is=2p)",
+        "3: model dm: duplicate parameter is",
+    )
+}
+
+#[test]
+fn spectre_duplicate_level_precedes_mos_master_selection() -> Result<()> {
+    reject_spectre_model(
+        "model nch nmos LEVEL=1 level=54",
+        "3: model nch: duplicate parameter level",
+    )
+}
+
+#[test]
+fn spectre_duplicate_bin_bound_identifies_the_numbered_member() -> Result<()> {
+    reject_spectre_model(
+        "model nch bsimcmg {\n 2: lmin=1n lmin=2n\n}",
+        "4: model nch.2: duplicate parameter lmin",
+    )
+}
+
+#[test]
+fn spectre_duplicate_altergroup_key_points_to_the_overlay() -> Result<()> {
+    reject_spectre_model(
+        "model dm diode is=1p\nchange altergroup {\nmodel dm diode is=2p is=3p\n}",
+        "5: model dm: duplicate parameter is",
+    )
+}
+
+#[test]
+fn spectre_duplicate_version_precedes_osdi_descriptor_lookup() -> Result<()> {
+    reject_spectre_model(
+        "model native osdi descriptor=foo version=\"4.8.2\" version=4",
+        "3: model native: duplicate parameter version",
+    )
+}
+
+#[test]
+fn spectre_duplicate_length_precedes_mtline_operand_checks() -> Result<()> {
+    reject_spectre_model(
+        "model line mtline len=1 len=2",
+        "3: model line: duplicate parameter len",
+    )
+}
+
+#[test]
+fn spectre_language_switch_keeps_spice_model_diagnostics() -> Result<()> {
+    reject_spectre_model(
+        "simulator lang=spice\n.model m nmos level=49 version=3.2.4 version=3.3",
+        "4: .model m: duplicate model parameter version",
+    )
+}
+
 #[test]
 fn model_card_rejects_malformed_headers_and_parameter_lists() {
     for (card, reason) in [

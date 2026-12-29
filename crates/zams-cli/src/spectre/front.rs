@@ -609,11 +609,14 @@ impl Params {
     pub(super) fn read(fields: &[&str]) -> Result<Self> {
         Self::read_with(fields, str::to_ascii_lowercase)
     }
+    pub(super) fn model(name: &str, fields: &[&str]) -> Result<Self> {
+        Self::read(fields).map_err(|e| format!("model {name}: {e}").into())
+    }
     fn read_with(fields: &[&str], canonical: fn(&str) -> String) -> Result<Self> {
         let mut p = BTreeMap::new();
         super::parameters::visit(fields, |key, value| {
             if p.insert(canonical(key), value.join(" ")).is_some() {
-                return Err(format!("invalid or duplicate parameter {key}").into());
+                return Err(format!("duplicate parameter {key}").into());
             }
             Ok(())
         })?;
@@ -1170,7 +1173,7 @@ impl Declarations {
                         "diode" | "d" | "sw" | "resistor" | "capacitor" => Master::Builtin,
                         "nmos" | "pmos"
                             if !line.spice
-                                && Params::read(&words[3..])
+                                && Params::model(name, &words[3..])
                                     .map_err(at)?
                                     .0
                                     .get("level")
@@ -1618,10 +1621,10 @@ impl Declarations {
             }
             ["model", name, "mtline", rest @ ..] => spice(format!(
                 ".model {name} __cli_mtline {}",
-                super::mtline::operands(Params::read(rest)?.0)?
+                super::mtline::operands(Params::model(name, rest)?.0)?
             )),
             ["model", name, ty @ ("diode" | "resistor" | "capacitor"), rest @ ..] => {
-                let mut params = Params::read(rest)?;
+                let mut params = Params::model(name, rest)?;
                 if *ty == "capacitor"
                     && params
                         .0
@@ -1638,7 +1641,7 @@ impl Declarations {
                 spice(format!(".model {name} {kind} {}", params.render(false)?))
             }
             ["model", name, ty, rest @ ..] => {
-                let mut p = Params::read(rest)?;
+                let mut p = Params::model(name, rest)?;
                 if self.master(self.scope, name) == Some(Master::Mos1) {
                     if let Some(level) = p.0.remove("level") {
                         if number(&level)? != 1. {

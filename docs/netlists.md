@@ -69,6 +69,10 @@ Rlower out 0 {rload}
 
 Use `.include "models.sp"` for a file or `.lib "models.lib" tt` for a section. Nested paths resolve relative to their containing file. Match model family and geometry units before [loading a PDK](pdk.md). Native `pre_osdi` directives load executable code.
 
+Specify each parameter once per SPICE `.model` or Spectre `model` declaration.
+Names are case-insensitive across continuation lines. For example, `version`
+and `VERSION` on the same card conflict even if one value is quoted.
+
 Direct and `-b` runs schedule analyses in the selected SPICE branch, including analyses from files it includes. The space before a condition is optional in `.if(corner==1)` and `.elseif(corner==2)`.
 
 Spectre starts with `simulator lang=spectre`. Put nodes in parentheses, use named device types and arguments, and give analyses instance names. For example, save as `bias.scs` and run `zams dc --netlist bias.scs --probe 'v(out)'` for 0.5 V.

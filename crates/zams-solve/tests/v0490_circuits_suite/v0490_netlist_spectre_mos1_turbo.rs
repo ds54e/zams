@@ -298,8 +298,8 @@ fn invalid_drawn_scaled_and_effective_geometry() {
 
 #[test]
 fn repeated_spice_model_values_preserve_first_and_last_bindings() -> Result<()> {
-    // The intrinsic KP assignment uses the last occurrence. The separate
-    // geometry, threshold shift, series and junction lookups use the first.
+    // Intrinsic and setup fields used to disagree on which value to use.
+    // Only the unambiguous card may reach either lookup.
     let run = |model, workers| {
         let text = SPICE.replace("kp=0.00011", model).replace(
             "m=2 w=0.000002",
@@ -307,14 +307,14 @@ fn repeated_spice_model_values_preserve_first_and_last_bindings() -> Result<()> 
         );
         simulate(&text, workers)
     };
-    let reference = run(
-        "kp=110u ld=5n rsh=20 delvto=0.01 delvt0=0.02 cjsw=1n mjsw=0.2 cbd=2f",
-        1,
-    )?;
+    let unique = "kp=110u ld=5n rsh=20 delvto=0.01 delvt0=0.02 cjsw=1n mjsw=0.2 cbd=2f";
+    let reference = run(unique, 1)?;
     let repeated = "kp=100u kp=110u ld=5n ld=10n rsh=20 rsh=30 delvto=0.01 delvto=0.05 \
                     delvt0=0.02 cjsw=1n cjsw=5n mjsw=0.2 mjsw=0.4 cbd=2f cbd=8f";
     for workers in [1, 4, 8] {
-        assert_eq!(run(repeated, workers)?, reference);
+        let err = run(repeated, workers).unwrap_err().to_string();
+        assert_eq!(err, "<input>:7: .model nch: duplicate model parameter kp");
+        assert_eq!(run(unique, workers)?, reference);
     }
     Ok(())
 }

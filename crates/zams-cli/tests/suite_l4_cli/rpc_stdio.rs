@@ -4,7 +4,7 @@
 use crate::json::{self, Json};
 use std::{
     io::{BufRead, BufReader, Write},
-    process::{ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
     time::Duration,
@@ -78,7 +78,7 @@ impl Client {
     }
 }
 
-fn conversation(flags: &[&str], inject_errors: bool) -> String {
+fn start(flags: &[&str]) -> (Child, Client) {
     let mut child = rpc()
         .arg("--stdio")
         .args(flags)
@@ -86,11 +86,16 @@ fn conversation(flags: &[&str], inject_errors: bool) -> String {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut client = Client {
+    let client = Client {
         input: child.stdin.take().unwrap(),
         output: BufReader::new(child.stdout.take().unwrap()),
         transcript: String::new(),
     };
+    (child, client)
+}
+
+fn conversation(flags: &[&str], inject_errors: bool) -> String {
+    let (mut child, mut client) = start(flags);
     // Bound a regression that waits for EOF before flushing the first reply.
     let (done, deadline) = mpsc::channel();
     let process = thread::spawn(move || {
@@ -213,19 +218,44 @@ fn exercise_solver(client: &mut Client) {
 }
 
 #[test]
+fn rpc_rejects_duplicate_model_keys_before_simulation() {
+    let run = |threads: &str, deck: &str, diagnostic: &str| {
+        let (mut child, mut client) = start(&["--threads", threads]);
+        client.call(1, "session.open", "");
+        let deck = zams_cli::quote_json(deck);
+        let load = client.exchange(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{{"session":1,"deck":{deck}}}}}"#
+        ));
+        assert_eq!(load["error"]["code"].number(), -32003.);
+        assert_eq!(load["error"]["data"].string(), diagnostic);
+        let sim = client.exchange(
+            r#"{"jsonrpc":"2.0","id":3,"method":"sim.run","params":{"session":1,"analysis":"op"}}"#,
+        );
+        assert_eq!(sim["error"]["code"].number(), -32002.);
+        drop(client.input);
+        assert!(client.output.fill_buf().unwrap().is_empty());
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+        client.transcript
+    };
+    for (deck, diagnostic) in [
+        (
+            "* diode\nV1 in 0 1\nR1 in out 1k\nD1 out 0 dm\nC1 out 0 1p\n\
+             .model dm d is=1e-14 IS=1e-10\n.tran 1n 20n\n.end",
+            "<rpc>:6: .model dm: duplicate model parameter is",
+        ),
+        (
+            "simulator lang=spectre\nmodel rm resistor rsh=100 rsh=200\nV1 (in 0) vsource dc=1",
+            "<rpc>:2: model rm: duplicate parameter rsh",
+        ),
+    ] {
+        assert_eq!(run("1", deck, diagnostic), run("4", deck, diagnostic));
+    }
+}
+
+#[test]
 fn rpc_validates_decks_and_settles_switches_at_single_point_bias() {
     let run = |threads: &str| {
-        let mut child = rpc()
-            .args(["--stdio", "--threads", threads])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut client = Client {
-            input: child.stdin.take().unwrap(),
-            output: BufReader::new(child.stdout.take().unwrap()),
-            transcript: String::new(),
-        };
+        let (mut child, mut client) = start(&["--threads", threads]);
         client.call(1, "session.open", "");
         for (invalid, message) in [
             (".options rseries=10", "unknown .options name rseries"),

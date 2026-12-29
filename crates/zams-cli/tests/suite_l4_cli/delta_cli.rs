@@ -197,6 +197,21 @@ fn localized_resistor_edit_reuses_the_other_island() {
 }
 
 #[test]
+fn duplicate_model_keys_in_either_deck_cannot_trigger_a_cold_fallback() {
+    let case = Case::new(BASE);
+    let bad = BASE.replace(".tran", ".model dm d is=1p IS=2p\n.tran");
+    fs::write(case.0.join("bad.sp"), bad).unwrap();
+    for (base, edit) in [("bad.sp", "base.sp"), ("base.sp", "bad.sp")] {
+        let report = case.run(&["delta", base, edit, "--json"], 3);
+        assert!(
+            report.contains(".model dm: duplicate model parameter is"),
+            "{report}"
+        );
+        assert!(json::parse(&report)["runs"].array().is_empty());
+    }
+}
+
+#[test]
 fn changing_only_output_cards_reuses_the_entire_trajectory() {
     let case = Case::new(BASE);
     let edited = BASE.replace(

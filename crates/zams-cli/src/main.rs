@@ -195,7 +195,7 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
                     .take()
                     .map_or_else(reserve_stdout, Ok)
                     .map_err(outcome::output)?;
-                rpc::serve(stream, workers)?;
+                return Ok(rpc::serve(stream, workers)?.code());
             }
             return Ok(ExitCode::SUCCESS);
         }

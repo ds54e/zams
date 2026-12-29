@@ -1,12 +1,12 @@
 //! Point-local interning. Syntax belongs to a declaration, evaluated values
 //! to a call, and only the validated immutable payload can cross scopes.
 use super::{
-    bins, dotted_release, error, fields, model_params, model_string, Bin, Card, ModelBinding,
-    ModelCard, Result, Scope, SpiceDeck,
+    bins, dotted_release, error, fields, model_assignments, model_string, Bin, Card, ModelBinding,
+    ModelCard, Result, Scope, SourceLine, SpiceDeck,
 };
-use crate::netlist::{expr::model_value, located, model_assignments, parameter_error};
+use crate::netlist::{expr::model_value, located, parameter_error};
 use std::{
-    collections::{hash_map::Entry, BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
@@ -16,9 +16,6 @@ type Declarations = BTreeMap<String, (ModelBinding, Option<Bin>)>;
 
 #[derive(Default)]
 pub(super) struct ModelPool {
-    // The source cards are immutable throughout expansion. Neither table
-    // determines traversal order or substitutes a new name on an element.
-    syntax: HashMap<*const Card, Declaration>,
     buckets: HashMap<u64, Vec<Canonical>>,
     scratch: Scratch,
 }
@@ -61,21 +58,13 @@ struct Canonical {
     card: Arc<ModelCard>,
 }
 
-// Keep assignments in their original order, including repeated parameters.
+// Keep assignments in their original order.
 // Level and version are ordinary numeric or string assignments.
 fn numeric(card: &ModelCard) -> impl Iterator<Item = (&str, u64)> {
     card.numeric.iter().map(|(k, v)| (k.as_str(), v.to_bits()))
 }
 
 impl ModelPool {
-    fn declaration(&mut self, line: &Card) -> Result<(&Declaration, &mut Scratch)> {
-        let declaration = match self.syntax.entry(std::ptr::from_ref(line)) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Declaration::parse(&line.args)?),
-        };
-        Ok((declaration, &mut self.scratch))
-    }
-
     fn fingerprint(card: &ModelCard, context: Context) -> u64 {
         let mut hash = DefaultHasher::new();
         context.hash(&mut hash);
@@ -108,7 +97,8 @@ impl ModelPool {
     }
 }
 
-struct Declaration {
+pub(super) struct Declaration {
+    source: Option<SourceLine>,
     name: String,
     kind: String,
     native: bool,
@@ -136,31 +126,43 @@ impl Input {
 }
 
 impl Declaration {
-    fn parse(args: &str) -> Result<Self> {
-        let w = fields(args)?;
+    pub(super) fn parse(line: Card) -> Result<Self> {
+        let at = |e| located(line.source.as_ref(), e);
+        let w = fields(&line.args).map_err(at)?;
         let [name, ty, rest @ ..] = &w[..] else {
-            return Err(error("malformed .model"));
+            return Err(at(error("malformed .model")));
         };
         let kind = ty.to_ascii_lowercase();
         let native = !matches!(
             kind.as_str(),
             "d" | "c" | "r" | "res" | "sw" | "csw" | "npn" | "pnp" | "njf" | "pjf" | "ltra" | "mtl"
         );
-        let mut params = model_params(rest)?;
+        let mut params = model_assignments(name, rest).map_err(at)?;
         let bounds = if native && bins::base_name(name).is_some() {
             Bin::take_bounds(&mut params)
         } else {
             vec![]
         };
         Ok(Self {
+            source: line.source,
             name: (*name).into(),
             kind,
             native,
             bounds,
-            params: model_assignments(ty, params)
+            params: params
+                .into_iter()
                 .map(|(k, v)| (k, Input::parse(v)))
                 .collect(),
         })
+    }
+
+    pub(super) fn reads_argument(&self, name: &str) -> bool {
+        use crate::expr::references_name;
+        self.bounds.iter().any(|(_, v)| references_name(v, name))
+            || self
+                .params
+                .iter()
+                .any(|(_, input)| matches!(input, Input::Expression(v) if references_name(v, name)))
     }
 
     fn evaluate(
@@ -225,22 +227,16 @@ impl Declaration {
 pub(super) fn declare(
     mut pool: Option<&mut ModelPool>,
     deck: &mut SpiceDeck,
-    cards: &[Card],
+    models: &[Declaration],
     scope: &Scope,
     local_tnom: Option<(f64, bool)>,
 ) -> Result<Declarations> {
     let mut declarations = Declarations::new();
     let tnom = local_tnom.map(|(v, _)| v);
-    for line in cards.iter().filter(|c| c.cmd == ".model") {
-        let fresh;
+    for declaration in models {
         let mut local = Scratch::default();
-        let (declaration, scratch) = match pool.as_deref_mut() {
-            Some(pool) => pool.declaration(line)?,
-            None => {
-                fresh = Declaration::parse(&line.args)?;
-                (&fresh, &mut local)
-            }
-        };
+        let scratch = pool.as_deref_mut().map_or(&mut local, |p| &mut p.scratch);
+        let source = declaration.source.as_ref();
         let name = declaration.name.to_ascii_lowercase();
         let qualified = scope.qualify(&name, &deck.expansion.paths);
         if declarations.contains_key(&name) {
@@ -248,13 +244,13 @@ pub(super) fn declare(
                 ".model",
                 &name,
                 deck.model_origins.get(&qualified),
-                line.source.as_ref(),
+                source,
             ));
         }
         let mut tainted = local_tnom.is_some_and(|(_, tainted)| tainted);
         let (card, bounds) = declaration
             .evaluate(scope, tnom, &mut tainted, scratch)
-            .map_err(|e| located(line.source.as_ref(), e))?;
+            .map_err(|e| located(source, e))?;
         if let Some(tnom) = tnom.filter(|_| declaration.native && !card.is_mos1()) {
             // A native descriptor need not expose TNOM as a model parameter.
             deck.osdi_tnom.insert(qualified.clone(), tnom);
@@ -269,7 +265,7 @@ pub(super) fn declare(
                 .insert(qualified.clone(), bounds.as_array());
         }
         declarations.insert(name, (binding, bin));
-        if let Some(origin) = &line.source {
+        if let Some(origin) = source {
             deck.model_origins.insert(qualified.clone(), origin.clone());
         }
         let card = match pool.as_deref_mut() {

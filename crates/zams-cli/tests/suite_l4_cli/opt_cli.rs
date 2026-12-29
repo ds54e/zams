@@ -36,6 +36,19 @@ impl Case {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn check_input_error(&self, cmd: &str, diagnostic: &str) {
+        for threads in [1, 4] {
+            let args = format!("{cmd} --threads {threads} --json");
+            let report = parse(&self.run(&args.split_whitespace().collect::<Vec<_>>(), 3));
+            assert_eq!(report["exit_code"].number(), 3.);
+            assert!(report["runs"].array().is_empty());
+            let error = &report["diagnostics"].array()[0];
+            assert_eq!(error["code"].string(), "INPUT");
+            let message = error["message"].string();
+            assert!(message.contains(diagnostic), "{cmd}: {message}");
+        }
+    }
+
     fn dc(&self, settings: &[&str]) -> [f64; 2] {
         let args = [
             &["dc", "case.sp", "--probe", "v(out),i(vdd)", "--json"][..],
@@ -109,6 +122,10 @@ fn study_commands_agree_on_spice_validation_and_divider_voltage() {
             ".model dm d is=1p\n.model DM d is=2p\nR1 in out 1k",
             "duplicate .model dm",
         ),
+        (
+            ".model dm d is=1p IS=2p\nR1 in out 1k",
+            ".model dm: duplicate model parameter is",
+        ),
     ] {
         let b = divider(upper);
         for cmd in commands {
@@ -158,6 +175,72 @@ fn study_commands_agree_on_spice_validation_and_divider_voltage() {
                 _ => unreachable!(),
             };
             assert!((value - expected).abs() < 1e-14, "{cmd}: {serial}");
+        }
+    }
+}
+
+#[test]
+fn op_delta_and_opt_reject_duplicate_model_keys_before_solving() {
+    let circuit = |model: &str| {
+        Case::new(&format!(
+            "* diode\n.param drive=1\nV1 in 0 {{drive}}\nR1 in out 1k\nD1 out 0 dm\n\
+             C1 out 0 1p\n.model dm {model}\n.tran 1n 20n\n.end\n"
+        ))
+    };
+    let valid = circuit("d is=1e-14");
+    for cmd in [
+        "op case.sp",
+        "delta case.sp case.sp",
+        "opt case.sp --param drive=0.5:2 --objective v(out) --budget 16",
+    ] {
+        for model in ["d is=1e-14 is=1e-10", "D(IS=1e-14,\n+ is=1e-10)"] {
+            circuit(model).check_input_error(cmd, ":7: .model dm: duplicate model parameter is");
+        }
+        let voltage = |threads| {
+            let args = format!("{cmd} --threads {threads} --json");
+            let report = parse(&valid.run(&args.split_whitespace().collect::<Vec<_>>(), 0));
+            match report["command"].string() {
+                "op" => report["runs"].array()[0]["table"]["rows"].array()[0].at(1),
+                "delta" => report["summary"]["endpoints"]["v(out)"].number(),
+                "opt" => report["summary"]["initial_objective"].number(),
+                _ => unreachable!(),
+            }
+        };
+        let serial = voltage(1);
+        assert!((serial - 0.62944).abs() < 1e-5, "{cmd}: {serial}");
+        assert_eq!(serial.to_bits(), voltage(4).to_bits(), "{cmd}");
+    }
+}
+
+#[test]
+fn commands_locate_duplicate_model_keys_in_spice_and_spectre() {
+    for (deck, diagnostic) in [
+        (
+            "* divider\n.param drive=1\n.model rm r rsh=100 RSH=200\n\
+             V1 in 0 {drive}\nR1 in out 1k\nR2 out 0 3k\n.tran 1n 8n\n.end",
+            ":3: .model rm: duplicate model parameter rsh",
+        ),
+        (
+            "simulator lang=spectre\nparameters drive=1\nmodel rm resistor rsh=100 rsh=200\n\
+             V1 (in 0) vsource dc=drive\nR1 (in out) resistor r=1k\nR2 (out 0) resistor r=3k\n\
+             tran1 tran stop=8n step=1n",
+            ":3: model rm: duplicate parameter rsh",
+        ),
+    ] {
+        let case = Case::new(deck);
+        for cmd in [
+            "op case.sp",
+            "dc case.sp",
+            "ac case.sp --probe v(out)",
+            "sim case.sp --probe v(out)",
+            "noise case.sp",
+            "stb case.sp",
+            "mc case.sp --runs 2 --probe v(out)",
+            "delta case.sp case.sp",
+            "opt case.sp --param drive=0.5:2 --objective v(out) --budget 16",
+            "yield case.sp --vary drive=0.05 --node out --lower 0.62 --samples 512 --target-sigma 0.5",
+        ] {
+            case.check_input_error(cmd, diagnostic);
         }
     }
 }

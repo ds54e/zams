@@ -1008,6 +1008,13 @@ Repeat --osdi to list operating-point outputs from multiple trusted libraries."
 mod tests {
     use super::*;
 
+    fn required_descriptors(deck: &SpiceDeck) -> Vec<&'static str> {
+        required_engines(deck)
+            .into_iter()
+            .map(Engine::descriptor)
+            .collect()
+    }
+
     #[test]
     fn bsim3_discovery_uses_the_instantiated_cards_revision() -> Result<()> {
         for (model, expected) in [
@@ -1015,8 +1022,7 @@ mod tests {
             ("pmos level=8 version=\"3.2.0\"", "bsim3v32"),
             ("nmos level=8 version=3.2", "bsim3v32"),
             ("pmos level=49 version=3.24", "bsim3v32"),
-            ("nmos level=49 version=3.2.4 version=3.3", "bsim3v32"),
-            ("pmos level=53 version=3.24 version=3.3.0", "bsim3v3"),
+            ("pmos level=53 version=3.3.0", "bsim3v3"),
             ("nmos level=8 version=\"3.2.4a\"", "bsim3v3"),
             ("nmos level=49 version=3.3.0", "bsim3v3"),
             ("pmos level=8 version=3.3", "bsim3v3"),
@@ -1034,11 +1040,7 @@ mod tests {
                 ),
                 None,
             )?;
-            let engines = required_engines(&deck)
-                .into_iter()
-                .map(Engine::descriptor)
-                .collect::<Vec<_>>();
-            assert_eq!(engines, [expected], "{model}");
+            assert_eq!(required_descriptors(&deck), [expected], "{model}");
         }
         // A malformed bare release is rejected before provider discovery.
         assert!(zams_solve::parse_spice_str(
@@ -1048,6 +1050,37 @@ mod tests {
         .is_err());
         assert!(!Engine::Bsim3.provides("BSIM3V32"));
         assert!(!Engine::Bsim3v32.provides("bsim3v3"));
+        Ok(())
+    }
+
+    #[test]
+    fn bsim3_duplicate_versions_are_rejected_before_provider_lookup() {
+        for model in [
+            "nmos level=49 version=3.2.4 version=3.3",
+            "pmos level=53 version=3.24 version=3.3.0",
+        ] {
+            let text = format!("MOS\nM1 d g 0 0 m\n.model m {model}");
+            let err = zams_solve::parse_spice_str(&text, None).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "<input>:3: .model m: duplicate model parameter version",
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn bsim3_discovery_prefers_string_versions_on_edited_cards() -> Result<()> {
+        // A programmatic edit can leave a version in both fields of a ModelCard.
+        for (model, numeric, expected) in [
+            ("nmos level=49 version=3.2.4", 3.3, "bsim3v32"),
+            ("pmos level=53 version=3.3.0", 3.24, "bsim3v3"),
+        ] {
+            let text = format!("MOS\nM1 d g 0 0 m\n.model m {model}");
+            let mut deck = zams_solve::parse_spice_str(&text, None)?;
+            deck.mutate_model("m", |card| card.numeric.push(("version".into(), numeric)))?;
+            assert_eq!(required_descriptors(&deck), [expected], "{model}");
+        }
         Ok(())
     }
 

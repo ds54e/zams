@@ -62,6 +62,57 @@ fn both_readers_locate_unknown_options_and_duplicate_declarations() {
     }
 }
 
+#[test]
+fn both_readers_reject_duplicate_model_keys_before_binding_values() {
+    for (model, key) in [
+        ("d is=1e-14 is=1e-10", "is"),
+        ("D(IS=1p, n=1 is = 2p)", "is"),
+        ("d (is=1p\n+ IS=2p)", "is"),
+        ("r rsh=1 RSH=2", "rsh"),
+        ("c (cj=1 CJ=1)", "cj"),
+        ("l l=1m L=2m", "l"),
+        ("npn bf=100 BF=50", "bf"),
+        ("njf beta=1 BETA=2", "beta"),
+        ("nmos(level=1 LEVEL=54)", "level"),
+        ("sw ron=10 RON=20", "ron"),
+        ("ltra len=1 LEN=2", "len"),
+        ("native version=\"4.8.2\" VERSION=4", "version"),
+        ("native gain={missing} GAIN 2", "gain"),
+    ] {
+        let text = format!("* unused model\n.model dev {model}\n.end");
+        for err in [
+            parse_netlist(&text).unwrap_err(),
+            crate::parse_spice_str(&text, None).unwrap_err(),
+        ] {
+            assert_eq!(
+                err.to_string(),
+                format!("<input>:2: .model dev: duplicate model parameter {key}"),
+                "{model}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_model_continuations_keep_comment_and_line_boundaries() -> Result<()> {
+    let text = ".model dm d (is=1p $ diode\n* comment\n+ n=1)\nR1 x 0 1k $ load";
+    parse_netlist(text)?;
+    let err = parse_netlist(&format!("{text}\n+ 2k"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("line 5: unexpected continuation"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn spectre_model_duplicate_names_include_the_declaration() {
+    for model in ["diode is=1p IS=2p", "diode (IS=1p is=2p)"] {
+        let text = format!("simulator lang=spectre\nmodel dev {model}");
+        let err = parse_netlist(&text).unwrap_err().to_string();
+        assert_eq!(err, "<input>:2: model dev: duplicate parameter is");
+    }
+}
+
 fn divider_voltage(mut c: Circuit, workers: usize) -> Result<f64> {
     c.set_osdi_workers(workers);
     let bias = c.operating_point(None, None, &Backend::Auto)?;

@@ -147,7 +147,10 @@ fn malformed_bin_metadata_reports_model_line() {
             "lmin=1 lmax=2 wmin=1 wmax=unknown",
             "undefined parameter unknown",
         ),
-        ("lmin=1 lmax=2 wmin=1 wmax=2 LMIN=0", "duplicate lmin"),
+        (
+            "lmin=1 lmax=2 wmin=1 wmax=2 LMIN=0",
+            ".model example.2: duplicate model parameter lmin",
+        ),
     ] {
         let err = parse_spice_str(&format!("title\n.model example.2 native {attrs}"), None)
             .unwrap_err()

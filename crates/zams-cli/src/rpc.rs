@@ -41,10 +41,15 @@ pub fn prepare(args: &[String], mut out: impl Write) -> Result<Option<usize>> {
     Ok(Some(workers.unwrap_or(1)))
 }
 
-pub fn serve(stream: impl Write, workers: usize) -> Result<()> {
+pub fn serve(stream: impl Write, workers: usize) -> Result<Exit> {
     outcome::phase(Exit::Output);
-    RpcServer::with_default_workers(workers).serve(io::stdin().lock(), stream)?;
-    Ok(())
+    let mut server = RpcServer::with_default_workers(workers);
+    server.serve(io::stdin().lock(), stream)?;
+    Ok(if server.has_invalid_deck() {
+        Exit::Input
+    } else {
+        Exit::Ok
+    })
 }
 
 #[test]

@@ -1551,11 +1551,12 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
     let mut ic = vec![];
     // Fold once. Card spans (including deferred IC and control names)
-    // borrow this buffer through both passes. Only source-style punctuation
-    // needs a rewritten line. Preserve physical offsets even inside .control.
+    // borrow this buffer through both passes. Preserve physical offsets even
+    // inside .control and across continued model declarations.
     let folded = input.to_ascii_lowercase();
     let mut control = false;
-    let mut lines = Vec::with_capacity(physical_lines);
+    let mut model_line: Option<usize> = None;
+    let mut lines: Vec<(Cow<'_, str>, bool)> = Vec::with_capacity(physical_lines);
     for raw in folded.lines() {
         let end = raw
             .bytes()
@@ -1568,6 +1569,18 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         } else {
             None
         };
+        // Fold only model continuations. Other cards retain the compact
+        // reader's unexpected-continuation diagnostic.
+        if !control && !s.is_empty() && !s.starts_with('*') {
+            if let (Some(line), Some(rest)) = (model_line, s.strip_prefix('+')) {
+                let model = lines[line].0.to_mut();
+                model.push(' ');
+                model.push_str(rest.trim_start());
+                lines.push((Cow::Borrowed(""), false));
+                continue;
+            }
+            model_line = (cmd == Some(".model")).then_some(lines.len());
+        }
         match cmd {
             Some(".control") => control = true,
             Some(".endc") => {
@@ -1682,7 +1695,9 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             numeric: Vec::new(),
             strings: Vec::new(),
         };
-        for (key, value) in model_assignments(kind, hierarchy::model_params(rest)?) {
+        let params = hierarchy::model_assignments(model, rest)
+            .map_err(|e| located(Some(&location(line)), e))?;
+        for (key, value) in params {
             let name = card.numeric_parameter(&key)?;
             let val = if matches!(
                 card.model_type.as_str(),
@@ -1703,9 +1718,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             } else {
                 number(&value)?
             };
-            if card.value(name).is_none() {
-                card.numeric.push((name.into(), val));
-            }
+            card.numeric.push((name.into(), val));
         }
         card.validate_jfet()?;
         if BjtType::from_model(kind).is_some() {
@@ -2210,20 +2223,6 @@ fn mos_geometry_factor(key: &str, scale: f64) -> f64 {
     }
 }
 
-// Keep the first spelling of a repeated diode parameter. Distinct
-// aliases still reach numeric_parameter for conflict checking, as do
-// repeated fields on strict cards such as BJT and LTRA.
-fn model_assignments(
-    kind: &str,
-    params: Vec<(String, String)>,
-) -> impl Iterator<Item = (String, String)> {
-    let diode = kind.eq_ignore_ascii_case("d");
-    let mut seen = std::collections::BTreeSet::new();
-    params
-        .into_iter()
-        .filter(move |(key, _)| !diode || seen.insert(key.clone()))
-}
-
 impl ModelCard {
     // SPICE level cards use the deck scale. Direct native descriptors
     // receive SI geometry, as supplied by front ends that already scaled it.
@@ -2307,6 +2306,7 @@ impl ModelCard {
             "npn" | "pnp" => ("BJT", if key == "tref" { "tnom" } else { key }),
             _ => return Ok(key),
         };
+        // Distinct spellings can still name the same device parameter.
         if self.value(key).is_some() {
             return Err(error(format!("duplicate {kind} model parameter {key}")));
         }

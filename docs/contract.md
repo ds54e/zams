@@ -82,6 +82,10 @@ returns 6 and cannot receive the document.
 For `rpc --stdio`, `--json` applies only to CLI errors before startup.
 Once the server starts, stdout carries only JSON-RPC replies. Protocol
 errors are returned in the stream and EOF ends it without a summary.
+If `session.load_deck` reports an invalid deck (`-32003`), the previous
+deck stays loaded. The process exits 3 at EOF unless a subsequent load in
+the same session succeeds. Closing the session preserves an outstanding
+input error.
 
 | Field | How to read it |
 | --- | --- |

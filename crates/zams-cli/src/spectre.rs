@@ -243,7 +243,7 @@ fn expand_bins<T>(
         for (id, origin, params) in bins {
             let values = fields(&params)
                 .and_then(|w| parameters::assignments(&w))
-                .map_err(|e| located(Some(&origin), e))?;
+                .map_err(|e| format!("{origin}: model {name}.{id}: {e}"))?;
             for key in crate::front::BIN_BOUNDS {
                 if !values.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
                     return Err(format!("{origin}: missing {key} on model bin {name}.{id}").into());

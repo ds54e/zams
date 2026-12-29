@@ -503,7 +503,7 @@ impl Design {
 
 // SpiceTemplate::from_stream expects folded cards without the title.
 // Retain the cards so a restricted build can use the very same declarations.
-fn cards(sp: &str) -> Result<Vec<String>> {
+fn parse_cards(sp: &str) -> Result<(Vec<String>, SpiceTemplate)> {
     let mut lines: Vec<String> = vec![];
     for raw in sp.lines().skip(1) {
         let text = raw.split(';').next().unwrap().trim();
@@ -520,14 +520,14 @@ fn cards(sp: &str) -> Result<Vec<String>> {
             lines.push(text.to_owned());
         }
     }
-    Ok(lines)
+    let template = SpiceTemplate::from_stream(lines.iter().map(|line| (line, None)))?;
+    Ok((lines, template))
 }
 
-fn build<'a>(
-    lines: impl Iterator<Item = &'a str>,
+fn build(
+    template: SpiceTemplate,
     configure: impl FnOnce(&mut CircuitBuilder) -> Result<()>,
 ) -> Result<(Circuit, SpiceDeck)> {
-    let template = SpiceTemplate::from_stream(lines.map(|text| (text, None)))?;
     if template.grid().point_count() != 1 {
         return Err(error("delta requires a single SPICE analysis point"));
     }
@@ -555,10 +555,14 @@ struct Input {
 
 impl Input {
     fn parse(sp: &str) -> Result<Self> {
-        let lines = cards(sp)?;
+        let (lines, template) = parse_cards(sp)?;
+        Self::from_template(lines, template)
+    }
+
+    fn from_template(lines: Vec<String>, template: SpiceTemplate) -> Result<Self> {
         // Keep the deck's LTE budget separate from the tighter Newton solve.
         let mut tolerances = [0.; 3];
-        let (circuit, mut analysis) = build(lines.iter().map(String::as_str), |b| {
+        let (circuit, mut analysis) = build(template, |b| {
             tolerances = b.newton_tolerances();
             frozen_tolerances(b)
         })?;
@@ -892,7 +896,8 @@ impl Input {
     fn adaptive(&self, times: &[f64]) -> Result<Vec<Wave>> {
         // Newton tolerances also affect the adaptive step history.
         // Rebuild with the deck's own settings, just as sim does.
-        let (c, deck) = build(self.lines.iter().map(String::as_str), |_| Ok(()))?;
+        let template = SpiceTemplate::from_stream(self.lines.iter().map(|line| (line, None)))?;
+        let (c, deck) = build(template, |_| Ok(()))?;
         let mut config = deck.transient_config()?;
         config.spd_ldlt = c.sparse_rc_candidate();
         transient(c, config, times, false, &mut 0)
@@ -1069,7 +1074,8 @@ impl Input {
             }
             Some(line.as_str())
         });
-        let (c, mut local) = build(lines, |b| {
+        let template = SpiceTemplate::from_stream(lines.map(|line| (line, None)))?;
+        let (c, mut local) = build(template, |b| {
             frozen_tolerances(b)?;
             for pin in cuts {
                 let node = b
@@ -1358,9 +1364,9 @@ impl NetlistTrajectory {
 }
 
 /// Run a transient ECO on two SPICE texts. Pass a borrowed baseline to avoid
-/// a cold base solve, or None to build it here. A missing or malformed edited
-/// analysis is an error since there is no valid edited waveform to return.
-/// A malformed base invalidates every block of the edited deck.
+/// a cold base solve, or None to build it here. Both decks must parse.
+/// Failure to elaborate a parsed base invalidates every block of the edited
+/// deck. The edited analysis must always be valid.
 ///
 /// For netlist certification, `boundary_tol` (V) and `wf_tol` (A) can tighten
 /// the 1e-12 KVL and KCL limits respectively. Cut voltages must match bitwise.
@@ -1391,7 +1397,8 @@ pub fn run_netlist_delta<'a>(
     }
     let edited = Input::parse(edited_sp)?;
     let new = &edited.design.graph;
-    let base = match Input::parse(base_sp) {
+    let (lines, template) = parse_cards(base_sp)?;
+    let base = match Input::from_template(lines, template) {
         Ok(base) => base,
         Err(e) => {
             let all: Vec<_> = new.blocks.keys().cloned().collect();

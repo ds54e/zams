@@ -44,7 +44,19 @@ impl SpiceTemplate {
         if !input::detected(src, path) {
             return Ok(None);
         }
-        let lines = input::read(src, path, dir, inputs)?;
+        Self::from_spectre_lines(input::read(src, path, dir, Some(inputs))?).map(Some)
+    }
+
+    /// Parse a self-contained Spectre deck without resolving any files.
+    /// The path is used only for language detection and diagnostics.
+    pub fn spectre_inline(src: &str, path: &Path) -> Result<Option<Self>> {
+        if !input::detected(src, path) {
+            return Ok(None);
+        }
+        Self::from_spectre_lines(input::read(src, path, Path::new(""), None)?).map(Some)
+    }
+
+    fn from_spectre_lines(lines: Vec<input::Line>) -> Result<Self> {
         let mut scopes = vec![Namespace::default()];
         let mut active = 0;
         let mut statements = Vec::with_capacity(lines.len());
@@ -85,9 +97,7 @@ impl SpiceTemplate {
                 words[1] = "dc";
             }
             // Open a declaration group once, before recording spellings or bin families.
-            if let ["parameters", group] | ["model", _, "mos1" | "nmos" | "pmos" | "diode", group] =
-                words.as_slice()
-            {
+            if let ["parameters", group] | ["model", _, _, group] = words.as_slice() {
                 if !line.spice && group.starts_with('(') {
                     let args = arglist(&[*group]).map_err(at)?;
                     words.pop();
@@ -136,7 +146,7 @@ impl SpiceTemplate {
                         let master = match kind {
                             b'r' | b'l' => Master::Passive(
                                 kind,
-                                super::hierarchy::model_params(rest).map_err(at)?,
+                                super::hierarchy::model_assignments(name, rest).map_err(at)?,
                             ),
                             _ => Master::Builtin(kind),
                         };
@@ -147,7 +157,12 @@ impl SpiceTemplate {
                     let master = match *ty {
                         "diode" => Master::Builtin(b'd'),
                         "mos1" | "nmos" | "pmos" => Master::Mos1,
-                        _ => return Err(at(error(format!("unsupported Spectre model type {ty}")))),
+                        _ => {
+                            // Diagnose ambiguous assignments even for model types
+                            // that require the extended CLI front end.
+                            Params::model(name, rest).map_err(at)?;
+                            return Err(at(error(format!("unsupported Spectre model type {ty}"))));
+                        }
                     };
                     if matches!(master, Master::Mos1) {
                         if let Some(base) = super::hierarchy::bin_base(name) {
@@ -293,7 +308,7 @@ impl SpiceTemplate {
                 source: Some(origin.clone()),
             });
         }
-        Self::from_cards(cards, true).map(Some)
+        Self::from_cards(cards, true)
     }
 }
 
@@ -445,6 +460,10 @@ fn normalize(s: &str, out: &mut String) -> Result<()> {
 
 struct Params<'a>(BTreeMap<Cow<'a, str>, Cow<'a, str>>);
 impl<'a> Params<'a> {
+    fn model(name: &str, words: &[&'a str]) -> Result<Self> {
+        Self::read(words).map_err(|e| error(format!("model {name}: {e}")))
+    }
+
     fn read(words: &[&'a str]) -> Result<Self> {
         let mut params = BTreeMap::new();
         let mut insert = |key: Cow<'a, str>, value| {
@@ -657,7 +676,7 @@ fn lower<'a>(
             directive(".global", nodes.join(" "))
         }
         ["model", name, ty @ ("mos1" | "nmos" | "pmos"), rest @ ..] => {
-            let mut params = Params::read(rest)?;
+            let mut params = Params::model(name, rest)?;
             if let Some(level) = params.0.remove("level") {
                 if super::number(&expression(&level)?)? != 1. {
                     return Err(error("expected MOS level 1"));
@@ -673,7 +692,7 @@ fn lower<'a>(
             directive(".model", params.render(&[name, kind], None)?)
         }
         ["model", name, "diode", rest @ ..] => {
-            let params = Params::read(rest)?;
+            let params = Params::model(name, rest)?;
             let params = params.render(
                 &[name, "d"],
                 Some(&["is", "n", "tnom", "eg", "xti", "cjo", "vj", "m", "fc", "tt"]),

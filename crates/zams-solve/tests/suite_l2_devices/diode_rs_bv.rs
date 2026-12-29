@@ -21,10 +21,14 @@ fn first_model_and_first_parameter_determine_diode_bias() -> Result<()> {
         assert!(err.contains("<input>:6: duplicate .model dd"), "{err}");
         assert!(err.contains("first defined at <input>:5"), "{err}");
 
+        let repeated = format!("{circuit}\n.model dd d(is=1e-14 IS=1e-12)");
+        let err = build(&repeated).unwrap_err().to_string();
+        assert_eq!(err, "<input>:5: .model dd: duplicate model parameter is");
+
         let mut reference = None;
-        for params in ["is=1e-14", "is=1e-14 IS=1e-12"] {
-            let c = build(&format!("{circuit}\n.model dd d({params})"))?;
-            for workers in [1, 20] {
+        for card in ["d(is=1e-14)", "D IS=1e-14"] {
+            let c = build(&format!("{circuit}\n.model dd {card}"))?;
+            for workers in [1, 4, 20] {
                 c.set_osdi_workers(workers);
                 let a = c.dc(0., &Backend::Auto)?[c.node("a").unwrap().0];
                 assert!((a - 0.629).abs() < 0.001, "{a}");

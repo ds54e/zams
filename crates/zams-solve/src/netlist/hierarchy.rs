@@ -45,6 +45,7 @@ struct Block {
     params: Definitions,
     origins: BTreeMap<String, SourceLine>,
     children: BTreeMap<String, Block>,
+    models: Vec<model_pool::Declaration>,
     cards: Vec<Card>,
 }
 
@@ -53,6 +54,7 @@ impl Block {
     // descendants, never by an unused subcircuit definition.
     fn reads_argument(&self, name: &str) -> bool {
         self.params.values().any(|rhs| references_name(rhs, name))
+            || self.models.iter().any(|model| model.reads_argument(name))
             || self.cards.iter().any(|card| {
                 if card.rc.is_some() {
                     return false; // packed runs contain literals only
@@ -542,6 +544,9 @@ fn block(
                     body.params.insert(key, value);
                 }
             }
+            // Validate each declaration once, including in unused cells.
+            // Bind expressions only when entering the declaring scope.
+            ".model" => body.models.push(model_pool::Declaration::parse(card)?),
             ".global" => {
                 let names = fields(args).map_err(|e| super::located(card.source.as_ref(), e))?;
                 if names.is_empty() || names.contains(&"=") {
@@ -1233,7 +1238,7 @@ impl<'a> Elaborator<'a> {
         let declarations = model_pool::declare(
             self.models.as_mut().filter(|_| scope.prefix != 0),
             deck,
-            &body.cards,
+            &body.models,
             &scope,
             local_tnom,
         )?;
@@ -1348,9 +1353,6 @@ impl<'a> Elaborator<'a> {
                 kind,
                 ..
             } = first;
-            if cmd == ".model" {
-                continue;
-            }
             if kind.is_none() && cmd == "pre_osdi" {
                 let p = PathBuf::from(args);
                 if !deck.libraries.contains(&p) {
@@ -1631,7 +1633,23 @@ fn model_string(value: &str) -> bool {
         value.starts_with('\'') && text.contains('/') && Path::new(text).extension().is_some();
     identifier || filename
 }
-pub(super) fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
+
+// Check the folded keys before extracting bin bounds or evaluating any
+// values. MOS instance fields share the tokenizer but have their own rules.
+pub(super) fn model_assignments(name: &str, w: &[&str]) -> Result<Vec<(String, String)>> {
+    let params = model_params(w)?;
+    let mut seen = BTreeSet::new();
+    for (key, _) in &params {
+        if !seen.insert(key) {
+            return Err(error(format!(
+                ".model {name}: duplicate model parameter {key}"
+            )));
+        }
+    }
+    Ok(params)
+}
+
+fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
     let mut params = Vec::with_capacity(w.len() / 3);
     let mut words: Vec<_> = w.iter().copied().rev().collect();
     while let Some(name) = words.pop() {
