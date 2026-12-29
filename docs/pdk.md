@@ -2,7 +2,7 @@
 
 ## Built-in BSIM4
 
-A fresh installation can run qualified level 54 and 14 NMOS and PMOS cards with the built-in quasi-static BSIM4.8.3 engine. No OSDI installation is needed for this inverter. The same model works with `zams op`, `zams dc`, `zams ac`, electrical rule checks and the [convergence doctor](cli.md#diagnose-convergence-and-check-electrical-rules).
+A fresh installation can run qualified level 54 and 14 NMOS and PMOS cards with the built-in quasi-static BSIM4.8.3 engine. No OSDI installation is needed for this inverter. The same model works with `zams op`, `zams dc`, `zams ac`, electrical rule checks and the [convergence doctor](checks.md#diagnose-convergence-and-check-electrical-rules).
 
 ```sh
 cat > inverter.sp <<'SPICE'

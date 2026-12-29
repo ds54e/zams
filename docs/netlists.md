@@ -85,7 +85,7 @@ Spectre net, port and instance names accept `\<`, `\>`, `\[`, `\]`, `\+`, `\-` a
 
 Append `d1 dc dev=bias values=[0 1 0.5]` to visit those source voltages in order. The divider produces 0, 0.5 and 0.25 V at `out`. Repeated values and reversals keep the previous operating point for DC continuation.
 
-After `simulator lang=spice`, use `.lib "models.lib" tt` to select a SPICE library section. The [element and temperature sweeps](#element-and-temperature-sweeps) below also work in that section of a mixed deck. In SPICE parameter and resistor expressions, `temper` reads the operating temperature in °C. Monte Carlo runs draw fresh `agauss` and `gauss` values for each trial.
+After `simulator lang=spice`, use `.lib "models.lib" tt` to select a SPICE library section. The [element and temperature sweeps](sweeps.md#element-and-temperature-sweeps) also work in that section of a mixed deck. In SPICE parameter and resistor expressions, `temper` reads the operating temperature in °C. Monte Carlo runs draw fresh `agauss` and `gauss` values for each trial.
 
 Spectre source parameters `mag` and `pacmag` default to zero. A phase alone supplies no excitation. In Spectre expressions, `2**3**2` evaluates to 512, `-2**2` to 4 and `2==1<1` to 0. SPICE keeps left-associative powers.
 
@@ -217,6 +217,10 @@ Diode models accept `IS=0` for breakdown clamps and junction capacitors, includi
 
 For level-1 BJTs, omitted `RBM` defaults to `RB` at `TNOM`. The two resistances then scale independently with temperature. `TRB1` and `TRB2` apply to `RB`, while `TRM1` and `TRM2` apply to `RBM` with or without `IRB`.
 
+Scalar SPICE R uses a 1 pΩ jumper at zero and floors smaller magnitudes to 1 pΩ. Negative R gives active conductance without Johnson noise.
+
+The SPICE fields `short` and `narrow` specify offsets per side, giving `rsh * (l - 2*short) / (w - 2*narrow)`. For SKY130 HSA models that specify `dl` and `dw` per side, add `.options res2dw=1` to the deck. These fields then give `rsh * (l - 2*dl) / (w - 2*dw)`. Omit the option or set `res2dw=0` to subtract `dl` and `dw` once. In either mode, `dlr` is an alias for `dl`, and both effective dimensions must be positive.
+
 Built-in resistors accept only isothermal `sw_et=0`. Set `isnoisy=0` on the model or `noisy=0` on a resistor to disable Johnson and flicker noise. Like ngspice, Zams warns about and ignores the SKY130 voltage coefficients `p2`, `q2`, `p3`, `q3`.
 
 Magic PEX shunts such as `C65 top_c0.n1 VSUBS -1.04934f` retain their sign if the linear capacitance matrix on free nodes is positive semidefinite within roundoff. Ground paths through ideal independent voltage sources or zero-ohm jumpers fix nodes. MOS bias charge and diode `TT * GMIN` charge cannot offset negative shunts.
@@ -252,124 +256,15 @@ In behavioral sources a sign after `^` or `**` applies to the following power ch
 
 E/G take a node pair (`a 0`, `(a 0)` or `(a,0)`) and gain. F/H take a controlling branch and gain. F, H and W accept both `x1.vs` and `v.x1.vs` for the controlling voltage source `Vs` in instance `X1`. For `POLY(n)`, supply n pairs or branches, then coefficients in ascending total degree. `m=` scales output currents for F, B with `I=`, and linear, TABLE or VALUE G.
 
-## Element and temperature sweeps
+## Sweeps and measurements
 
-`.step R1 1k 3k 1k` runs the analysis at 1, 2 and 3 kΩ. A bare name selects a top-level independent source or scalar R/C/L instance before a parameter of the same name. When a passive uses its own declared parameter, as in `CL out 0 {cl/2}`, `.step CL` sweeps that parameter. Use `.step param R1 ...` to select the parameter explicitly. Unknown targets stop the run.
-
-Each column in a SPICE `.data` sweep must name a top-level parameter or a free parameter in an expression. A declaration local to a `.subckt` does not qualify.
-
-Direct element steps and scalar `alter` commands reject capacitors with `Q=` and inductors with `flux=`. To vary a coefficient while preserving the law, use `.param cc=1n`, `C1 y 0 Q='{cc}*x'` and `.step param cc list 1n 4n`.
-
-Transient analyses reject direct steps like `.step V1` or `.step I1` on `PULSE`, `SIN`, `PWL` (including `PWL FILE=`), `EXP`, `SFFM` and `AM` sources. To sweep an amplitude, use `.param amp=1`, `V1 in 0 PULSE(0 {amp} 0 1n 1n 5n 10n)` and `.step param amp list 1 3`. In DC analyses a direct source step sets the bias.
-
-`.dc R1 1k 3k 1k` sweeps nominal resistance and `.dc temp 27 127 50` sweeps temperature in °C. Zams rebuilds each point to apply temperature coefficients and continues from the previous solution and settled switch states in sweep order. Each outer step or Monte Carlo trial starts a fresh curve. For `mismatch dc`, the nominal circuit and the statistical perturbations use the same point temperature, including expressions that read `temper`. Measurements use the full curve, so `.meas dc mid find v(out) at=77` reads the 77 °C point.
-
-For a SPICE analysis with `data=NAME`, a scalar `--set rr=2k` replaces the `rr` column in every selected row. The row order and other columns stay unchanged. A list such as `--set rr=2k,5k` conflicts with the existing table axis.
-
-Spectre `d1 dc param=vin start=0 stop=2 step=1` also produces one DC curve per corner. Zams reevaluates dependent expressions at each value and carries the settled bias and switch state across compatible points. Both direct runs and `zams dc` measure the entire curve. The RAW scale is `param-sweep` for a design parameter and `temp-sweep` for `param=temp`.
-
-Spectre waveform sources use `dc` for DC and AC bias. For `type=sine`, `sinedc` sets the transient and harmonic-balance offset, defaulting to `dc`. Direct execution sweeps only analyses inside the `sweep` braces. Others retain nominal values. Interleaved `alter` cards affect subsequent analyses.
-
-For a Spectre independent source, `sweep dev=drive param=dc values=[1 0.5 0 0.5]` around a DC operating point follows the list in order. Both direct execution and `zams dc` continue from the preceding solution, so a hysteretic switch can have different states on the two visits to 0.5 V.
-
-In a mixed Spectre deck, a SPICE `.four` card uses the preceding transient and its sweep, or the first transient if the card comes first. Run `dcmatch`, `acmatch` and `hbmatch` separately with `zams mismatch dc`, `zams mismatch ac` and `zams mismatch hb` respectively. Direct execution and `zams compat` report these cards as unsupported in batch mode.
-
-Scalar SPICE R uses a 1 pΩ jumper at zero and floors smaller magnitudes to 1 pΩ. Negative R gives active conductance without Johnson noise.
-
-The SPICE fields `short` and `narrow` specify offsets per side, giving `rsh * (l - 2*short) / (w - 2*narrow)`. For SKY130 HSA models that specify `dl` and `dw` per side, add `.options res2dw=1` to the deck. These fields then give `rsh * (l - 2*dl) / (w - 2*dw)`. Omit the option or set `res2dw=0` to subtract `dl` and `dw` once. In either mode, `dlr` is an alias for `dl`, and both effective dimensions must be positive.
-
-Restating `.tran`, `.dc` or `.ac` replaces that analysis for the case. An alternate `.ic` or `.nodeset` overrides only the specified nodes of the same directive. Each `.alter` case keeps the base `.assert`, `.biaschk` and `.soa` limits and adds any new limits, including bounds on the same probe.
-
-Spectre expressions can read `temp` and `tnom` in degrees Celsius. Both default to 27. An operating temperature sweep or alter updates `temp`.
-
-## Control blocks and batch output
-
-For `zams -b circuit.sp`, put solver options first. Issue analyses inside `.control` or use `run` with deck analyses. Both forms share the [control plot and sample limits](limits.md#control-plots-and-samples). This example assumes `.tran` and node `out`.
-
-```spice
-.save v(out)
-.control
-  set wr_singlescale
-  set numdgt=17
-  run
-  meas tran peak MAX v(out)
-  write transient.raw v(out)
-  wrdata samples.dat v(out)
-.endc
-```
-
-Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` computes a separate vector for each plot. `print p` and `echo "result = $&p"` report each plot in run order, including when redirected with `>` or `>>`. A literal message or a list of explicitly named vectors such as `print op1.p op2.p` prints once. `write` saves every RAW plot and `wrdata` concatenates text rows in run order. Use `setplot` to select one plot. A nested `dc` keeps all curves in one plot, including resistor and temperature sweeps. The vector `outer_value` gives the outer coordinate of each sample.
-
-In direct and batch runs, a `.control` block inside an `.alter` case runs only for that case. Cases without a local block inherit the base script or the deck analyses. Use `run` in a local block to execute the deck analyses with that case's changes.
-
-After `op`, `echo "out = $&v(out) V" "current = $&i(v1) A"` substitutes the two probe values and removes each pair of quotes. Device edits take effect in command order. For example, `alter @v1[dc] = 3` followed by `alter v1 = 5` sets the bias to 5 V. Use `alter r.x1.r1 = 3k` to change only R1 in X1. The `l` in `alter @m1[l] = 2u` sets channel length. It also selects length on modeled resistors and capacitors, and inductance on inductors. `reset` discards device edits and applies pending `alterparam` values.
-
-`write FILE`, `write FILE all`, `wrdata FILE all` and `print all` include the plot's saved signals and its `let` vectors. A native `meas tran` probe such as `v(out)` uses accepted time steps even when a `let` supplies the threshold or window after the analysis. Measurements on computed vectors use their plot samples.
-
-`reset` restores device values and solver options from the deck, including temperature, and applies pending `alterparam` changes. Existing plots remain available.
-
-For multiple `dc` or multiple `ac` commands in `.control`, run `zams circuit.sp` or `zams -b circuit.sp` to measure each plot in order. The `dc`, `ac` and corresponding `mc --analysis` commands accept one control sweep of the selected kind. A second sweep gives input error 3.
-
-In `.control` expressions, `im(x)` and `imag(x)` both return the imaginary part of `x`. Use `mag(i(vin))` for the magnitude of the current through source `Vin`.
-
-In `.control`, `log(x)` and `ln(x)` use the natural logarithm. Use `log10(x)` for base 10.
-Trigonometric functions use radians by default. Phase readouts such as `vp(out)`
-default to degrees in direct runs and radians with `-b`. Use `set units=degrees`
-or `set units=radians` to select the same units for both.
-
-Use `write gain.raw vdb(out) vp(out)` after an AC sweep or
-`write diff.raw v(a)-v(b)` after a transient. The RAW columns retain the
-expression names.
-
-Use separate directories for independent runs. Batch `-r FILE.raw` overrides deck writes. Batch defaults to the deck stem plus `.raw`. Use `.save all` or explicit signals, and `.option savecurrents` for branch currents. Without `--probe`, `sim` uses `.print`, `.save` and `.probe` in deck order. Move loops, conditionals, `let` and `alterparam` to a host script.
-
-A constant signal in a `.four` measurement produces an undefined THD error. Full HB and PSS spectra retain a constant signal's DC value and zero harmonics, with an empty THD field (`null` in JSON). For a varying signal with an unresolved fundamental, deck `.four` retains the other harmonics and reports THD as `NaN` in text and `null` in JSON.
-
-### DC list sweeps
-
-For a nested DC sweep, `.meas dc` cards and `meas dc` commands measure each
-outer bias independently. For example, `meas dc area integ v(x)` with outer
-source `V2` at 0 and 10 V reports `area@v2=0` and `area@v2=10`. When both
-measurements succeed, `area[0]` and `area[1]` hold the results in sweep order.
-
-`.dc Vin LIST 0 2 2 1 0` retains both visits to 2 V and the reversal. Commas are optional, including after `LIST`, as in `.dc Iload LIST, 0, 1m, -1m`. A linear sweep uses `.dc Vin 0 2 0.1`. Nested axes report the outer coordinate before the inner one. `.step param rload list 1k 2k` repeats the analysis with each load. Declare the parameter or reference it in an expression. `.temp -40 27 125` adds temperature points. Each `.alter` starts from the original case (`alter=0`). Keep the combined [grid under the allocation limit](limits.md#pre-allocation-point-limits).
-
-### FIND, WHEN and DERIV measurements
-
-| Card | Result |
-| --- | --- |
-| `.meas tran sample FIND V(out) WHEN V(in)=1 RISE=1` | Output at first rising 1 V input |
-| `.meas tran last_edge WHEN V(out)=250m CROSS=LAST` | Last crossing time in seconds |
-| `.meas tran slew DERIV V(out) AT=3n` | Slope from bracketing accepted samples, V/s |
-| `.meas dc first FIND V(out) AT=1` | Output at source value 1 |
-| `.meas tran load FIND @r1[i] AT=5n` | Current through R1 at 5 ns |
-| `.meas dc gain FIND @m1[gm] AT=1` | MOS transconductance at source value 1 |
-
-Direct runs, `sim`, `dc` and `ac` accept device observables in `.meas` without a `.save` card. Where no branch current exists, `i(r1)` selects `@r1[i]` and `i(m1)` selects `@m1[id]`. The `check` and `compat` commands still reject these device measurements.
-
-In transient and DC measurements, `WHEN V(a)=V(b) RISE=1` finds the first rising zero crossing of `V(a)-V(b)`. The condition also works with `FIND` and `DERIV`. The two sides can use up to two distinct probes in total, including expressions such as `'2*V(b)'`. The output can use a separate probe, as in `.meas dc load FIND I(Vs) WHEN V(a)=V(b)`. Direct measurements and `wave meas` subtract before interpolating.
-
-Use `RISE`, `FALL` or `CROSS` to disambiguate repeated crossings. Direct `--json` reports per-run measurements in `runs`. Check exit status and diagnostics for nulls. For a version 1 transient report use `sim --json-out -`.
-
-DC and transient measurements count an arrival at a plateau once. Starting on the threshold or leaving it does not count as a crossing. To absorb solver roundoff, nonzero samples count as equal to a nonzero threshold within four floating-point steps for DC and 16 for transients, including `wave meas` and `wave find`. A zero threshold retains exact comparisons.
-
-### Initial conditions
-
-`.tran TPRINT TSTOP [TSTART [TMAX]]` defaults to DC startup with optional clamps like `.ic V(out)=0`. Trailing `UIC`, `sim --uic` or Spectre `skipdc=yes` uses `.ic` and capacitor/inductor `ic=` values, defaulting to zero. Parallel inductors preserve their initial flux difference under UIC. DC sets it to zero. See [OSDI startup limits](limits.md#transient-startup-and-thermal-limits) and the [ring startup pulse](limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
-
-### Transient verification with ngspice
-
-Transient queries use print times and stop time. Recordings include the initial state if `TSTART` is zero. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
-
-With ngspice available, run `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` from the example directory. Keep source, units and time grid fixed. For saved reference CSVs use the [check manifest](cli.md#check-manifest-v2).
-
-Verification marks both `EXP` delays and the sample times in the reference run. It preserves the grouping written in behavioral sources. ngspice 47 gives relational operators higher precedence than equality, so parenthesize mixed comparisons such as `(v(cmd)==v(sense))>0.5` for portable results.
-
-### Spectre Monte Carlo
-
-The [statistical divider](../crates/zams-cli/examples/divider.scs) gives both legs a shared process parameter and correlated local mismatch. `--variation process` keeps the ideal ratio fixed. See [seeded variation](analyses.md#variation-and-yield).
-
-When a parent passes a varied resistor value to a child parameter with no variation law, `ohms=r` and `ohms=1*r` both pass the parent's sample. If the child binds the same varied parameter with `r=r`, it shares the process value and draws its own local mismatch.
+- <a id="element-and-temperature-sweeps"></a> [Element and temperature sweeps](sweeps.md#element-and-temperature-sweeps)
+- <a id="dc-list-sweeps"></a> [DC list sweeps](sweeps.md#dc-list-sweeps)
+- <a id="spectre-monte-carlo"></a> [Spectre Monte Carlo](sweeps.md#spectre-monte-carlo)
+- <a id="control-blocks-and-batch-output"></a> [Control blocks and batch output](sweeps.md#control-blocks-and-batch-output)
+- <a id="find-when-and-deriv-measurements"></a> [FIND, WHEN and DERIV measurements](sweeps.md#find-when-and-deriv-measurements)
+- <a id="initial-conditions"></a> [Initial conditions](sweeps.md#initial-conditions)
+- <a id="transient-verification-with-ngspice"></a> [Transient verification with ngspice](sweeps.md#transient-verification-with-ngspice)
 
 ## IEEE 1481 SPEF hierarchical pins
 

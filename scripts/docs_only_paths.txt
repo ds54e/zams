@@ -8,6 +8,7 @@ crates/zams-cli/examples/characterization.md
 docs/analyses.md
 docs/benchmarks-history.md
 docs/benchmarks.md
+docs/checks.md
 docs/cli.md
 docs/contract.md
 docs/cosim-checks.md
@@ -20,8 +21,10 @@ docs/oscillators.md
 docs/pdk.md
 docs/pmic.md
 docs/reliability.md
+docs/rf.md
 docs/roadmap.md
 docs/schemas.md
 docs/sensitivity.md
 docs/sta-paths.md
+docs/sweeps.md
 docs/verification.md

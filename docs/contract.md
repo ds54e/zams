@@ -47,7 +47,7 @@ specifications and EM limit files accept a leading UTF-8 byte order mark.
 | `check scope`, `check --erc`, `check --sta-paths`, `check si` | Audit variation, check electrical rules, verify timing paths or grade signal integrity. |
 | `compat DECK [--json]` | Detect SPICE, Spectre, HSPICE or LTspice syntax and check sweep points without solving. Use trusted decks because validation can load native model libraries. |
 | `why DECK` | Inspect conflicting drivers and singularities. Add `--live` to run the selected solves and `--live --json` for ranked diagnostics. |
-| `why convergence`, `why pex` | Trace [solver recovery](cli.md#diagnose-convergence-and-check-electrical-rules) or [diagnose an extracted limit](analyses.md#diagnose-an-extracted-limit). |
+| `why convergence`, `why pex` | Trace [solver recovery](checks.md#diagnose-convergence-and-check-electrical-rules) or [diagnose an extracted limit](analyses.md#diagnose-an-extracted-limit). |
 | `wave summary FILE.zwf [--json]` | Summarize one run as JSON. Use `--signals`, `--max-signals`, `--run`, `--from` and `--to` to select signals and samples. Add `--json` for JSON errors. |
 | `wave` | Use `query`, `zoom`, `diff`, `find`, `eye`, `meas`, `four`, `fft`, `linearity` or `soa`. |
 | `wave import`, `wave export` | Import RAW or PSF-ASCII. Export CSV, RAW, NPY (`--format npy`), PSF-ASCII (`--format psfascii`), FST or VCD. VCD export requires `--events`. |

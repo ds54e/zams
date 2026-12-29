@@ -62,7 +62,7 @@ Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declar
 
 ## Pin map
 
-`zams cosim --connect pins.json` reads one JSON object. See `zams cosim --help map` and the [parser](../crates/zams-cli/src/cosim/map.rs). Map version, runner protocol and [check manifest](cli.md#check-manifest-v2) are independent.
+`zams cosim --connect pins.json` reads one JSON object. See `zams cosim --help map` and the [parser](../crates/zams-cli/src/cosim/map.rs). Map version, runner protocol and [check manifest](checks.md#check-manifest-v2) are independent.
 
 See [fields](cosim-checks.md#map-migration) and [AC and stability](cosim-checks.md#frozen-ac-and-loop-stability). Root `power_domains` requires v4.
 

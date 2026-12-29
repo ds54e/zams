@@ -64,8 +64,10 @@ tables. The changelog, release notes and sealed reports may mention retired
 schemas, map versions and options. Their links and fragments are still checked.
 
 Stage new pages before checking. Keep `llms.txt` within 80 lines and 8,192
-bytes. Guides warn above 32 KiB and fail above 48 KiB. The
-[benchmark archive](benchmarks-history.md) has a separate 64 KiB limit.
+bytes. Keep each active guide at or below 28 KiB. The check fails above
+32 KiB. Sealed reports, generated files and changelogs are exempt from the
+guide limit. The [benchmark archive](benchmarks-history.md) retains its
+64 KiB limit.
 
 Set `ZAMS_BIN` to the matching release executable to compare every section
 of the [help transcript](cli-help.txt) and run the documented examples.

@@ -1,45 +1,68 @@
 # Zams 0.62.0
 
-Run `zams <cmd> --help` first (and nested help such as `zams mismatch dc --help`). Offline, read matching `=== zams ...` sections in [docs/cli-help.txt](docs/cli-help.txt).
-Expect `zams 0.62.0` from `zams --version`. Run `zams demo` for a zero-file smoke check.
+Run `zams <cmd> --help` first, then mode help such as `zams mismatch dc --help`. If offline, read just the matching `=== zams ...` section of the [CLI help transcript](docs/cli-help.txt).
+
+Expect `zams 0.62.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
 Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.62.0/ and follow links relative to each source file.
 
 ## Guides
 
-- [CLI](docs/cli.md) — Install, presets, RPC, sizing, batch commands.
-- [Netlists](docs/netlists.md) — SPICE/Spectre syntax, `.meas`, RC extract, restarts.
-- [Analyses](docs/analyses.md) — DC, AC, RF, yield, cells, converter/eye metrics.
-- [Sensitivity](docs/sensitivity.md) — Parameter derivatives, wire ranking, transient adjoints.
-- [Oscillators](docs/oscillators.md) — Startup, frequency trim, phase noise, jitter.
-- [Power converters](docs/pmic.md) — Switching stability, loop gain, PMIC limits.
-- [EM and IR drop](docs/emir.md) — Wire current, supply drop, self-heating.
-- [Timing paths](docs/sta-paths.md) — Frozen OpenSTA path verification, SDF export.
-- [Reliability](docs/reliability.md) — Rare-event yield, `.assert`, aging models.
-- [Models and PDKs](docs/pdk.md) — Built-in BSIM4, passive RC export, PDK staging.
-- [Co-simulation](docs/cosim.md) — HDL runners, pin maps, checkpoints, restore.
-- [Co-simulation checks](docs/cosim-checks.md) — Timing limits, RTL observe, supply rails, sampled AC.
-- [Integrations](docs/integrations.md) — C/Python API (`libzams`/`pyzams`), Xschem, CACE, GTKWave/Surfer.
+- [CLI](docs/cli.md) and [checks](docs/checks.md) — Install Zams, run decks, check results and query waveforms.
+- [Netlists](docs/netlists.md) and [sweeps](docs/sweeps.md) — Write SPICE or Spectre, measure signals, extract RC and restart transients.
+- [Analyses](docs/analyses.md) and [RF](docs/rf.md) — Run DC, AC and yield studies, characterize cells and measure eyes.
+- [Sensitivity](docs/sensitivity.md) — Differentiate shared parameters, rank wires and replay transient adjoints.
+- [Oscillators](docs/oscillators.md) — Check startup, trim frequency and measure phase noise or jitter.
+- [Power converters](docs/pmic.md) — Measure switching stability, loop gain and PMIC limits.
+- [EM and IR drop](docs/emir.md) — Check wire current, supply drop and self-heating.
+- [Timing paths](docs/sta-paths.md) — Verify frozen OpenSTA paths and write SDF.
+- [Reliability](docs/reliability.md) — Estimate rare failures, check assertions and model aging.
+- [Models and PDKs](docs/pdk.md) — Use built-in BSIM4, export passive RC or stage and qualify a kit.
+- [Co-simulation](docs/cosim.md) — Connect HDL, map pins, choose a runner and restore a run.
+- [Co-simulation checks](docs/cosim-checks.md) — Set timing limits, observe RTL, inspect supply rails and sample AC or loop gain.
+- [Integrations](docs/integrations.md) — Run SPICE from C or Python and use Xschem, CACE, GTKWave or Surfer.
 
 ## Reference
 
-- [CLI and data contract](docs/contract.md) — Exit codes, JSON schemas, waveforms, runner protocol.
-- [Schemas](docs/schemas.md) — Study plans, corner grading, JSON report fields.
-- [Limits](docs/limits.md) — Error diagnosis, model/solver/platform restrictions.
+- [CLI and data contract](docs/contract.md) — Look up exit codes, JSON versions, waveforms and the runner protocol.
+- [Schemas](docs/schemas.md) — Build study plans, grade corners and interpret JSON reports.
+- [Limits](docs/limits.md) — Diagnose errors and check model, solver or platform restrictions.
 
 ## Project & Evidence
 
-- [Benchmarks](docs/benchmarks.md) — Current measurements, methodology, sealed reports.
-- [Benchmark history](docs/benchmarks-history.md) — Earlier SAR ADC runs, profiles, waveform errors.
-- [Verification](docs/verification.md) — Trace comparison, Linux release and OSDI archive checks.
-- [Roadmap](docs/roadmap.md) — Planned work and promotion criteria.
+- [Benchmarks](docs/benchmarks.md) — Cite current measurements, methodology and sealed reports.
+- [Benchmark history](docs/benchmarks-history.md) — Compare earlier SAR ADC runs, profiles and waveform errors.
+- [Verification](docs/verification.md) — Compare solver traces and verify Linux releases and OSDI archives.
+- [Roadmap](docs/roadmap.md) — Review planned work and promotion criteria.
+
+## Common tasks
+
+- [Run SPICE in C or Python](tools/zams-capi/README.md) with `libzams` and `pyzams`. Use `ZamsSessionPool` for sweeps and `verify_cold=True` for bitwise checks. Use the CLI for `.control`, Spectre and OSDI.
+- Compare extractions with `why pex DECK --old-spef OLD --new-spef NEW`, align traces with `wave diff A B --ttol 10p` and size over DC corners with `opt --mode minimax-pvt`.
+- Try [parallel clock windows](docs/cli.md#parallel-clock-windows), [frozen AC](docs/schemas.md#frozen-state-ac-snapshots) or [loop stability](docs/schemas.md#frozen-state-loop-stability).
+- Measure [converter FFT, INL and DNL](docs/analyses.md#converter-measurements) or [eye width and jitter](docs/analyses.md#eye-measurements-and-clock-recovery). Grade a [fitted channel](docs/checks.md#grade-a-fitted-channel).
+- Check [sequential yield](docs/schemas.md#sequential-joint-yield), [center a design](docs/schemas.md#deck-driven-centering) or [compare waveforms across corners](docs/schemas.md#pvt-waveform-equivalence).
+- Use [RFIC](docs/schemas.md#rfic-study-plans), [trim](docs/schemas.md#study-trim-plan), [SRAM](docs/schemas.md#6t-sram-stability-and-yield) and [fault](docs/schemas.md#study-fault-plan) plans.
+- Export [device lookup tables](docs/limits.md#device-lookup-tables), [Liberty and IBIS](crates/zams-cli/examples/characterization.md) or [passive RC models](docs/pdk.md#passive-rc-export).
 
 ## Invocation rules
 
-- **Exit codes & silent-pass traps:** `0` pass/completed, `1` failed check, `2` usage, `3` input, `4` execution, `5` inconclusive/unresolved, `6` publication. `check` exits `0` for `PASS` or smoke-only `COMPLETED` — always inspect `status`.
-- **Signal selection:** `sim --wave-out` and `--verify-ngspice` require `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals; `.meas` alone selects none.
-- **Presets & accuracy:** `cx` (reference), `ax` (timing), `mx` (fast); `--preset vx` adds OSDI dormancy (check critical edges against `cx`).
-- **JSON & stdout truncation:** `--json` emits one [zams.result/2](docs/contract.md) object even on failure (`rpc --stdio` emits only JSON-RPC). Stdout truncates tables at 20 rows; use `-o` or CSV for full output.
-- **Thread budgets:** `zams <deck>` / `sim` default to `--threads 1`; sweep commands (`dc`, `ac`, `noise`) default to 20 workers. `.control` `set num_threads=` does not override CLI `--threads`.
-- **Wave crossings & queries:** prefer `.meas tran` on accepted steps (`sim --wave-grid accepted` stores solver steps). `wave query` errors on empty windows; `wave zoom` accepts them.
-- **Co-simulation contracts:** `pins.json` requires `schema_version` 3 (or 4 for rails/snapshots; see [docs/cosim-checks.md](docs/cosim-checks.md#map-v4)). SystemVerilog tries Xezim then Icarus; checkpoints are create-only. The standalone Celox 0.19.0 companion uses Rust 1.100.1.
-- **OSDI & output safety:** use trusted OSDI inputs (see [docs/limits.md](docs/limits.md#transient-startup-and-thermal-limits) for `.ic`/`uic` startup). Use distinct regular output/checkpoint paths (no symlinks/FIFOs).
+- The [CLI](docs/cli.md#33-primary-commands) has 33 primary commands. Use [`cert` for transient repeatability](docs/cli.md#certify-transient-repeatability), `swcap` for switched-circuit adjoints and [`opt` for sizing, `delta` for transient edits and `rpc --stdio` for JSON-RPC sessions](docs/cli.md#sizing-edits-and-rpc).
+- Use `yield` (alias `six-sigma`) for rare events and `fork campaign|tree|zoom` to branch from checkpoints. For RC reduction, `rom` and `reduce` are aliases for `pdk rc`.
+- Use [`fom` to rank parameter sensitivities for analog figures of merit](docs/cli.md#analog-figures-of-merit). Run `zams fom --help` for the five modes and their deck requirements.
+- `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
+- [Transient presets](docs/cli.md#presets-and-accuracy) include `cx` (reference), `ax` (timing) and `mx` (fast). Opt in with `--preset vx` for `mx` time and RC settings plus OSDI dormancy. The default keeps device latency on where supported.
+- `zams <deck>` and `sim` default to `--threads 1`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. In `sim`, ngspice `.control` hints like `set num_threads=4` leave the CLI budget unchanged.
+- Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id`, `sim --soa`, `pss --pac` or `pss --pnoise`. Use `study sim|pss|mc` for corners and campaigns.
+- Run `zams deck.sp` with `--json` for measurements or `-o out.zwf`, `-o out.fst`, `-o out.raw` or `-o out.npy` for waves. Exit codes are 0 success, 1 failed check, 2 usage, 3 input, 4 execution, 5 inconclusive or unresolved, 6 publication.
+- For `sim --wave-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none.
+- `check` exits 0 for PASS or COMPLETED (smoke only), 1 FAIL, 2 usage, 3 input, 5 INCONCLUSIVE. Inspect status. `--manifest` requires `"schema_version": 2`.
+- `pins.json` requires `"schema_version":3`, or 4 for [snapshots and supply rails](docs/cosim-checks.md#map-v4). Use `structure.ports`, `structure.settings`, `observe`, `checks` and `report`. Use `wave query --events FILE.events --observe FILE.observe` to merge boundary and passive RTL logs.
+- Use `--json` for one [zams.result/2](docs/contract.md) document, even on failure. An active `rpc --stdio` stream always carries only JSON-RPC replies. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
+- Co-simulation timing limits bind when supplied. Set `report_only` per check for observation. Recordings survive failed limits. See [check rules](docs/cosim-checks.md).
+- Stdio co-simulation allows 300 s for startup and a renewable 300 s simulation idle budget. Probes, writes and final EOF have 5 s deadlines. The standalone Celox 0.19.0 companion uses Rust 1.100.1.
+- `wave query FILE.zwf` errors on empty windows. `wave zoom --wave-in FILE.zwf` accepts them and emits `samples,min,max`. For crossings prefer `.meas tran` on accepted steps. `wave find` interpolates stored samples. Use `sim --wave-grid accepted` to store solver steps.
+- SystemVerilog `cosim` tries Xezim then Icarus. Defaults are `cosim.xwf2` and `cosim.events`. Use `--wave-out` to rename and `--no-clobber` to prevent replacement. Checkpoints are create-only.
+- Use trusted OSDI inputs. Archive installs need no Python. Signed installs require `gpgv` and release pins. Named kits use prebuilt engines and Rust card verification.
+- Batch `.control` executes `run`, `write`, `wrdata` and `meas`. Honor `.save` and check paths.
+- For OSDI `.ic` and `uic`, inspect fallback warnings and [startup limits](docs/limits.md#transient-startup-and-thermal-limits). Nonzero node ICs trigger private-node bias before charge initialization. A ring may need a [short pulse](docs/limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
+- Use distinct regular output and checkpoint files. Avoid symlinks and FIFOs.
