@@ -3,7 +3,7 @@ use super::{
     checkpoint, jitter::Crossings, AnalogSolverBridge, Logic, Node, PhysTime, Result, SvTick, Tick,
 };
 use std::io::Read;
-use zams_solve::{voltage, CommittedSegment};
+use zams_solve::{voltage, CommittedSegment, STARTUP_VNTOL};
 
 pub(super) struct Request {
     pub name: String,
@@ -29,6 +29,7 @@ impl Request {
 
 pub(super) struct Pin {
     pub wire_only: bool,
+    pub receiver: bool,
     pub transfer: super::map::Transfer,
     pub group: usize,
     pub slot: usize,
@@ -39,6 +40,50 @@ pub(super) struct Pin {
 }
 
 impl Pin {
+    fn initial_level(&self, values: [f64; 3]) -> Option<bool> {
+        if self.residual(values, true) >= 0. {
+            Some(true)
+        } else if self.residual(values, false) <= 0. {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn startup(&self, values: [f64; 3]) -> Transition {
+        // Equality initializes a level but does not confirm a crossing.
+        if self.residual(values, true) > 0. {
+            Transition::SupplyRise
+        } else {
+            Transition::Initial(self.initial_level(values))
+        }
+    }
+
+    fn startup_on_segment(&self, seg: &CommittedSegment<'_>) -> Option<PhysTime> {
+        fn first_positive(
+            seg: &CommittedSegment<'_>,
+            value: impl Fn(&[f64]) -> f64,
+        ) -> Option<PhysTime> {
+            let mut first = None;
+            Crossings(Some(false)).segment(seg, value, &mut |at, rising| {
+                if rising {
+                    first.get_or_insert(at);
+                }
+            });
+            first
+        }
+        // Leakage of either sign can persist while the rails coincide.
+        // A pad following VDD may never cross either threshold. A capacitive
+        // pull-up that lags below VIL by more than 1 µV confirms a real low.
+        let low = first_positive(seg, |x| {
+            -self.residual(self.nodes().map(|n| voltage(x, n)), false) - STARTUP_VNTOL
+        });
+        let clear = first_positive(seg, |x| {
+            voltage(x, self.pad) - voltage(x, self.reference) - STARTUP_VNTOL
+        });
+        low.into_iter().chain(clear).min()
+    }
+
     fn residual(&self, [pad, reference, rail]: [f64; 3], high: bool) -> f64 {
         let level = self.levels[usize::from(high)];
         pad - reference
@@ -64,10 +109,24 @@ struct Signal {
     sides: [Crossings; 2],
     delivered: Option<bool>,
     level: Option<bool>,
+    startup: Startup,
     departure: Option<PhysTime>,
     peak: f64,
     runt: Option<(f64, PhysTime)>,
     runts: u64,
+}
+
+// A clock or enable can clear the leakage limit before
+// reaching VIH. Its receiver may respond several exchanges later.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    Normal,
+    InBand,
+    // An active-high enable still has its provisional wire low. Wait
+    // through startup X, then count a real rise from that low.
+    AwaitKnown,
+    AwaitReceiver,
+    FellBeforeDelivery,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,23 +170,28 @@ impl Row {
 #[derive(Default)]
 struct History {
     last: [Option<PhysTime>; 2],
+    // Previous data arrival for setup, or the peer fall before a provisional high.
     prior: Option<PhysTime>,
     cycles: u64,
     rows: [[Option<Row>; 5]; 2],
-    // Hold starts at the last capture preceding departure. Setup is
-    // deferred while the data is between thresholds, until arrival or runt.
+    // Setup waits for an arrival or runt. For non-overlap these slots
+    // hold the worst peer pulses that ended against a provisional high.
     pending: [Option<Row>; 5],
     // Start of a high phase for non-overlap, or an X/Z interval for wire setup/hold.
     since: [Option<PhysTime>; 2],
+    provisional: [bool; 2],
     end: PhysTime,
 }
 
 impl History {
     fn record(&mut self, k: usize, row: Row, kind: Kind) {
-        let setup = kind == Kind::SetupHold && k == 0;
+        Self::insert(&mut self.rows[k], row, kind == Kind::SetupHold && k == 0);
+    }
+
+    fn insert(rows: &mut [Option<Row>; 5], row: Row, setup: bool) {
         let key = |r: Row| r.gap(setup, Tick::Ps);
         let mut next = Some(row);
-        for slot in &mut self.rows[k] {
+        for slot in rows {
             let Some(r) = next else { break };
             if slot.is_none_or(|s| (key(r), r.clock) < (key(s), s.clock)) {
                 std::mem::swap(slot, &mut next);
@@ -174,20 +238,53 @@ impl History {
             self.prior = self.last[0].replace(at);
         }
     }
+
+    fn seed_high(&mut self, i: usize, at: PhysTime) {
+        if self.since[i].is_none() {
+            self.since[i] = Some(at);
+            self.provisional[i] = true;
+            // A later peer pulse may replace last before delivery. Only a
+            // confirmed peer can have fallen, so at most one pin needs this.
+            self.prior = self.last[1 - i];
+        }
+    }
+
+    fn resolve_high(&mut self, i: usize, keep: bool) {
+        if !std::mem::take(&mut self.provisional[i]) {
+            return;
+        }
+        let prior = self.prior.take();
+        if keep {
+            // A filtered rise from the band leaves the wire asserted. Its
+            // first VIL starts a real phase, unlike the seed at tick zero.
+            self.last[1 - i] = prior;
+            if let Some(at) = self.since[i].filter(|&t| t != PhysTime(0)) {
+                self.edge(Kind::NonOverlap, i, true, at, at, DataState::Stable);
+            }
+            for row in std::mem::take(&mut self.pending).into_iter().flatten() {
+                self.record(1 - i, row, Kind::NonOverlap);
+            }
+        } else {
+            self.since[i] = None;
+            self.pending.fill(None);
+        }
+    }
+
     fn overlap(&mut self, falling: usize, at: PhysTime) {
         let [Some(a), Some(b)] = self.since else {
             return;
         };
         // Only the interval where both phases are high is an overlap.
-        self.record(
-            falling,
-            Row {
-                data: a.max(b),
-                clock: at,
-                cycle: self.cycles,
-            },
-            Kind::NonOverlap,
-        );
+        let row = Row {
+            data: a.max(b),
+            clock: at,
+            cycle: self.cycles,
+        };
+        if self.provisional[1 - falling] {
+            Self::insert(&mut self.pending, row, false);
+        } else {
+            self.record(falling, row, Kind::NonOverlap);
+        }
     }
 
     fn edge(
@@ -262,14 +359,31 @@ impl History {
                         )
                     }
                 } else {
-                    if self.since[other].is_some() {
-                        self.overlap(i, at);
-                    } else {
+                    self.overlap(i, at);
+                    // Retain the gap origin in case the peer follows VDD.
+                    if self.since[other].is_none() || self.provisional[other] {
                         self.last[i] = Some(at)
                     }
                     self.since[i] = None;
                 }
             }
+        }
+    }
+}
+
+enum Transition {
+    Initial(Option<bool>),
+    SupplyRise,
+    Departure { rising: bool, voltage: f64 },
+    Arrival(bool),
+}
+
+impl Transition {
+    fn crossing(high: bool, rising: bool, voltage: f64) -> Self {
+        if high == rising {
+            Self::Arrival(rising)
+        } else {
+            Self::Departure { rising, voltage }
         }
     }
 }
@@ -282,7 +396,8 @@ pub(super) struct Check {
     binding: bool,
     physical: History,
     wire: History,
-    pending: Vec<(PhysTime, usize, bool, bool, f64)>,
+    wire_sample: Option<[Option<Logic>; 2]>,
+    pending: Vec<(PhysTime, usize, Transition)>,
     extrema: Vec<(PhysTime, usize, f64)>,
 }
 impl Check {
@@ -294,6 +409,7 @@ impl Check {
                 sides: Default::default(),
                 delivered: None,
                 level: None,
+                startup: Startup::Normal,
                 departure: None,
                 peak: 0.,
                 runt: None,
@@ -312,6 +428,7 @@ impl Check {
             binding: !req.report_only,
             physical: History::default(),
             wire: History::default(),
+            wire_sample: None,
             pending: vec![],
             extrema: vec![],
         })
@@ -326,20 +443,54 @@ impl Check {
             .then_some([data.pin.pad, clock.pin.pad])
     }
 
-    pub fn wire(&mut self, tick: SvTick, drives: &[Option<Logic>], senses: &[Logic]) {
-        let at = PhysTime::at(tick);
-        self.wire.end = at;
-        let mut data = DataState::Stable;
-        for (i, s) in self.signals.iter_mut().enumerate() {
+    fn require_seal(&self) -> Result<()> {
+        if self.wire_sample.is_some() {
+            return Err(format!("timing check {} has an unsealed DRIVE", self.name).into());
+        }
+        Ok(())
+    }
+
+    pub fn wire(&mut self, tick: SvTick, drives: &[Option<Logic>], senses: &[Logic]) -> Result<()> {
+        self.require_seal()?;
+        self.wire.end = PhysTime::at(tick);
+        let bits = self.signals.each_ref().map(|s| {
             let slot = s.pin.slot;
-            let bit = if slot < drives.len() {
-                drives[slot]
-            } else {
+            if s.pin.receiver {
                 Some(senses[slot - drives.len()])
-            };
+            } else {
+                drives[slot]
+            }
+        });
+        // Each DRIVE has one seal before the next exchange or checkpoint.
+        // Wait for that pad sample to distinguish power-up from a real edge.
+        if self.wire_only() {
+            self.record_wire(bits);
+        } else {
+            self.wire_sample = Some(bits);
+        }
+        Ok(())
+    }
+
+    fn record_wire(&mut self, mut bits: [Option<Logic>; 2]) {
+        // Restore both provisional phases before either can end on this DRIVE.
+        for (i, (s, bit)) in self.signals.iter_mut().zip(&mut bits).enumerate() {
+            if s.pin.receiver && s.suppress_seed(self.kind, *bit, &mut self.wire, i) {
+                *bit = None;
+            }
+        }
+        let at = self.wire.end;
+        let mut data = DataState::Stable;
+        for (i, (s, bit)) in self.signals.iter_mut().zip(bits).enumerate() {
             let high = match bit {
                 Some(Logic::Low) => false,
                 Some(Logic::High) => true,
+                // Ignore startup X/Z until this wire has a known level.
+                // Thereafter only a known low rules out an active phase.
+                Some(Logic::X | Logic::Z)
+                    if self.kind == Kind::NonOverlap && s.delivered.is_some() =>
+                {
+                    true
+                }
                 Some(Logic::X | Logic::Z) if self.kind == Kind::SetupHold => {
                     // Keep the last known bit to distinguish a return to the
                     // same level from an edge when the wire becomes valid.
@@ -411,12 +562,35 @@ impl Check {
                     .push((PhysTime(seg.start.0 + offset.min(span)), i, q.at(vertex)));
             }
             self.extrema.push((seg.end, i, q.at(hi)));
+            let start = if s.seeded() {
+                let Some(at) = s.pin.startup_on_segment(seg) else {
+                    continue;
+                };
+                Some(at)
+            } else {
+                None
+            };
+            let mut next = seg.end;
             for high in [false, true] {
                 let value = |x: &[f64]| s.pin.residual(s.pin.nodes().map(|n| voltage(x, n)), high);
                 s.sides[usize::from(high)].segment(seg, value, &mut |at, rising| {
-                    self.pending
-                        .push((at, i, high, rising, q.at(seg.fraction(at))))
+                    if start.is_none_or(|t| at > t && !super::jitter::coincident(at, t)) {
+                        next = next.min(at);
+                        let event = Transition::crossing(high, rising, q.at(seg.fraction(at)));
+                        self.pending.push((at, i, event));
+                    }
                 });
+            }
+            if let Some(at) = start {
+                // The pad can clear the leakage limit and VIH together.
+                // Decide on the open interval before the next crossing,
+                // but date the transition at the release itself.
+                let u = (seg.fraction(at) + seg.fraction(next)) * 0.5;
+                let values = s.pin.nodes().map(|n| match seg.right_limit {
+                    Some(x) if at == seg.end => voltage(x, n),
+                    _ => step.node_at(n, u),
+                });
+                self.pending.push((at, i, s.pin.startup(values)));
             }
         }
     }
@@ -431,27 +605,25 @@ impl Check {
                 .pin
                 .nodes()
                 .map(|n| solver.group_voltage_at(s.pin.group, at, n));
-            let values = [a?, b?, c?];
-            for high in [false, true] {
-                s.sides[usize::from(high)].sample(
-                    at,
-                    s.pin.residual(values, high),
-                    &mut |at, rising| {
-                        self.pending
-                            .push((at, i, high, rising, values[0] - values[1]))
-                    },
-                );
-            }
-            // Only seed the initial sample. A later exact zero belongs to
-            // Crossings, which waits for the outgoing side to confirm the edge.
-            if at == PhysTime(0) && s.level.is_none() && !self.pending.iter().any(|e| e.1 == i) {
-                s.level = if s.pin.residual(values, true) >= 0. {
-                    Some(true)
-                } else if s.pin.residual(values, false) <= 0. {
-                    Some(false)
-                } else {
-                    None
-                };
+            let values @ [pad, reference, rail] = [a?, b?, c?];
+            let voltage = pad - reference;
+            self.extrema.push((at, i, voltage));
+            if s.seeded() {
+                // A settled jump can release the seed without a crossing.
+                if voltage <= STARTUP_VNTOL && s.pin.residual(values, false) >= -STARTUP_VNTOL {
+                    continue;
+                }
+                self.pending.push((at, i, s.pin.startup(values)));
+            } else if at == PhysTime(0)
+                && s.level.is_none()
+                && !self.pending.iter().any(|e| e.1 == i)
+            {
+                if s.pin.rail.is_some() && zams_solve::at_collapsed_low_rail(pad, rail, reference) {
+                    // Neither threshold has a confirmed side at power-up.
+                    s.level = Some(false);
+                    continue;
+                }
+                s.level = s.pin.initial_level(values);
                 if self.kind == Kind::NonOverlap {
                     match s.logical_level() {
                         Some(true) => self.physical.since[i] = Some(at),
@@ -462,15 +634,24 @@ impl Check {
                     }
                 }
             }
-            self.extrema.push((at, i, values[0] - values[1]));
+            for high in [false, true] {
+                s.sides[usize::from(high)].sample(
+                    at,
+                    s.pin.residual(values, high),
+                    &mut |at, rising| {
+                        self.pending
+                            .push((at, i, Transition::crossing(high, rising, voltage)))
+                    },
+                );
+            }
         }
         // Merge independently committed islands. At a discontinuity visit
         // thresholds in the direction of travel before sampling the clock.
         self.pending
-            .sort_by_key(|&(t, i, high, rising, _)| (t, i, high == rising));
+            .sort_by_key(|(t, i, event)| (*t, *i, matches!(event, Transition::Arrival(_))));
         self.extrema.sort_by_key(|e| e.0);
         let mut samples = self.extrema.drain(..).peekable();
-        for (at, i, high, rising, voltage) in self.pending.drain(..) {
+        for (at, i, event) in self.pending.drain(..) {
             while let Some((_, pin, v)) = samples.next_if(|e| e.0 <= at) {
                 self.signals[pin].sample_peak(v);
             }
@@ -478,11 +659,73 @@ impl Check {
             let data = &self.signals[0];
             let state = data.data_state(at, data.logical_level(), data.departure);
             let s = &mut self.signals[i];
+            let initialize = (self.kind == Kind::SetupHold && i == 1)
+                || (self.kind == Kind::NonOverlap
+                    && matches!(s.pin.transfer, super::map::Transfer::Invert));
+            let in_band = s.startup == Startup::InBand;
+            let event = match event {
+                Transition::SupplyRise if initialize => Transition::Initial(Some(true)),
+                Transition::Arrival(high) if in_band => Transition::Initial(Some(high)),
+                _ => event,
+            };
+            let rising = match event {
+                Transition::Initial(level) => {
+                    s.level = level;
+                    if self.kind == Kind::NonOverlap && s.pin.receiver && level.is_none() {
+                        // Neither polarity counts a startup X. Discard any
+                        // earlier overlap with an inverted low.
+                        self.wire.resolve_high(i, false);
+                        if !initialize {
+                            s.startup = Startup::AwaitKnown;
+                        }
+                    }
+                    if initialize {
+                        s.startup = match level {
+                            None => Startup::InBand,
+                            Some(true) if s.pin.receiver => {
+                                if self.kind == Kind::SetupHold {
+                                    self.wire.since[i] = None;
+                                }
+                                Startup::AwaitReceiver
+                            }
+                            _ => Startup::Normal,
+                        };
+                    }
+                    if self.kind == Kind::NonOverlap && in_band && level == Some(false) {
+                        // The first fall to VIL ends the gap from the peer's
+                        // last fall even if the inverted wire was already high.
+                        self.physical.edge(self.kind, i, true, at, at, state);
+                        if s.delivered == Some(true) {
+                            self.wire.edge(self.kind, i, true, at, at, state);
+                        }
+                    } else if self.kind == Kind::NonOverlap && s.logical_level() == Some(true) {
+                        self.physical.since[i] = Some(at);
+                        if initialize && s.pin.receiver && s.delivered == Some(true) {
+                            // The inverted low was already on the wire at power-up.
+                            self.wire.resolve_high(i, true);
+                            self.wire.since[i].get_or_insert(at);
+                        }
+                    }
+                    continue;
+                }
+                Transition::SupplyRise => true,
+                Transition::Arrival(false) if s.startup == Startup::AwaitReceiver => {
+                    // The pad can also rise again before the next DRIVE.
+                    if self.kind == Kind::NonOverlap && s.delivered == Some(true) {
+                        // If it powered up in band, the first VIL is the
+                        // earliest possible start of the inverted phase.
+                        self.wire.seed_high(i, at);
+                    }
+                    s.startup = Startup::FellBeforeDelivery;
+                    false
+                }
+                Transition::Departure { rising, .. } | Transition::Arrival(rising) => rising,
+            };
             let logical = rising ^ matches!(s.pin.transfer, super::map::Transfer::Invert);
             let qualifies = s.edge.is_none_or(|e| e == logical);
             let initial = s.level.is_none();
             let level = *s.level.get_or_insert(!rising);
-            if high != rising {
+            if let Transition::Departure { voltage, .. } = event {
                 if level != rising && s.departure.is_none() {
                     s.departure = Some(at);
                     s.peak = voltage;
@@ -516,6 +759,9 @@ impl Check {
         for (_, pin, v) in samples {
             self.signals[pin].sample_peak(v);
         }
+        if let Some(sample) = self.wire_sample.take() {
+            self.record_wire(sample);
+        }
         Ok(())
     }
 
@@ -524,7 +770,9 @@ impl Check {
             // At stop the earlier phase has not fallen yet. The overlap
             // already observed is a lower bound on the violation.
             for h in [&mut self.physical, &mut self.wire] {
-                h.overlap(usize::from(h.since[1] < h.since[0]), h.end);
+                if !h.provisional.contains(&true) {
+                    h.overlap(usize::from(h.since[1] < h.since[0]), h.end);
+                }
             }
         }
     }
@@ -650,7 +898,8 @@ impl Check {
         )
     }
 
-    pub fn save(&self, out: &mut Vec<u8>) {
+    pub fn save(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.require_seal()?;
         out.extend(b"TIM2");
         // A changed limit can reuse gaps. Changing the terminals or edge
         // selectors would assign those gaps to a different measurement.
@@ -658,10 +907,24 @@ impl Check {
         fn put(out: &mut Vec<u8>, time: Option<PhysTime>) {
             out.extend(time.map_or(u128::MAX, |t| t.0).to_le_bytes())
         }
-        for s in &self.signals {
-            for side in [s.sides[0].0, s.sides[1].0, s.delivered, s.level] {
+        for (i, s) in self.signals.iter().enumerate() {
+            for side in [s.sides[0].0, s.sides[1].0] {
                 out.push(side.map_or(2, u8::from));
             }
+            // Keep the provisional wire bit independent of the pad's startup
+            // history. Both still fit in the two TIM2 level bytes.
+            out.push(if self.wire.provisional[i] {
+                3
+            } else {
+                s.delivered.map_or(2, u8::from)
+            });
+            out.push(match s.startup {
+                Startup::Normal => s.level.map_or(2, u8::from),
+                Startup::InBand => 3,
+                Startup::AwaitReceiver => 4,
+                Startup::FellBeforeDelivery => 5 + u8::from(s.level == Some(true)),
+                Startup::AwaitKnown => 7 + s.level.map_or(2, u8::from),
+            });
             put(out, s.departure);
             out.extend(s.peak.to_le_bytes());
             out.extend(s.runts.to_le_bytes());
@@ -683,6 +946,7 @@ impl Check {
                 }
             }
         }
+        Ok(())
     }
 
     fn history_identity(&self) -> [u8; 19] {
@@ -718,19 +982,31 @@ impl Check {
             }
             Ok(v)
         }
-        for s in &mut self.signals {
-            let mut side = || -> Result<_> {
-                Ok(match checkpoint::read_bytes(input)? {
-                    [0] => Some(false),
-                    [1] => Some(true),
-                    [2] => None,
+        for (i, s) in self.signals.iter_mut().enumerate() {
+            let side = |tag| -> Result<_> {
+                Ok(match tag {
+                    0 => Some(false),
+                    1 => Some(true),
+                    2 => None,
                     _ => return Err("invalid checkpoint timing side".into()),
                 })
             };
-            s.sides[0].0 = side()?;
-            s.sides[1].0 = side()?;
-            s.delivered = side()?;
-            s.level = side()?;
+            let [low, high, wire, pad] = checkpoint::read_bytes(input)?;
+            s.sides[0].0 = side(low)?;
+            s.sides[1].0 = side(high)?;
+            self.wire.provisional[i] = wire == 3 && self.kind == Kind::NonOverlap;
+            s.delivered = if self.wire.provisional[i] {
+                Some(true)
+            } else {
+                side(wire)?
+            };
+            (s.level, s.startup) = match pad {
+                3 => (None, Startup::InBand),
+                4 => (Some(true), Startup::AwaitReceiver),
+                5 | 6 => (Some(pad == 6), Startup::FellBeforeDelivery),
+                7..=9 => (side(pad - 7)?, Startup::AwaitKnown),
+                _ => (side(pad)?, Startup::Normal),
+            };
             s.departure = time(input, sealed)?;
             s.peak = peak(input)?;
             s.runts = u64::from_le_bytes(checkpoint::read_bytes(input)?);
@@ -766,6 +1042,69 @@ impl Check {
     }
 }
 impl Signal {
+    fn suppress_seed(
+        &mut self,
+        kind: Kind,
+        bit: Option<Logic>,
+        wire: &mut History,
+        i: usize,
+    ) -> bool {
+        match self.startup {
+            Startup::Normal
+                if kind == Kind::NonOverlap
+                    && self.seeded()
+                    && self.logical_level() == Some(true) =>
+            {
+                // Peer pulses can end before this pad leaves the collapsed rail.
+                if bit == Some(Logic::High) {
+                    self.delivered = Some(true);
+                    wire.seed_high(i, wire.end);
+                }
+                true
+            }
+            Startup::Normal => false,
+            Startup::InBand => true,
+            Startup::AwaitKnown => {
+                if self.level.is_none() || !matches!(bit, Some(Logic::Low | Logic::High)) {
+                    return true;
+                }
+                self.startup = Startup::Normal;
+                false
+            }
+            Startup::AwaitReceiver | Startup::FellBeforeDelivery => {
+                let returned =
+                    self.startup == Startup::FellBeforeDelivery && self.level == Some(true);
+                let delivered = bit == Some(self.pin.transfer.apply(Logic::High));
+                // After lockout the first known low can reach the DUT on
+                // the same tick as the pad's return above VIH.
+                let low = bit == Some(self.pin.transfer.apply(Logic::Low));
+                let establish_low = self.startup == Startup::FellBeforeDelivery
+                    && low
+                    && (!returned || self.delivered.is_none());
+                // An unrelated DRIVE can sample the same provisional low
+                // before the pad rises again. Keep its original wire time.
+                let keep_seed = returned || establish_low;
+                if kind == Kind::NonOverlap && (keep_seed || delivered) {
+                    wire.resolve_high(i, keep_seed);
+                }
+                if !delivered && !establish_low {
+                    return true;
+                }
+                if !keep_seed {
+                    self.delivered = None;
+                }
+                self.startup = Startup::Normal;
+                false
+            }
+        }
+    }
+
+    // A collapsed low is the only low with neither threshold sampled.
+    // These sides are also preserved across checkpoint and restore.
+    fn seeded(&self) -> bool {
+        self.level == Some(false) && self.sides.iter().all(|side| side.0.is_none())
+    }
+
     fn data_state(
         &self,
         at: PhysTime,

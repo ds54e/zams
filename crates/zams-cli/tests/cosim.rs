@@ -97,13 +97,16 @@ impl Bench {
         )
     }
 
+    fn compare_recordings(&self, sources: &[&str], args: &[&str], workers: &[&str]) -> String {
+        self.compare_runs("dut.sp", &[sources, args].concat(), 0, workers)
+    }
+
     // Compare every recorded float at 0 ULP, plus the events, trajectory
     // hash and scalar probes. Keep the final recording for the assertions.
-    fn compare_recordings(&self, sources: &[&str], args: &[&str], workers: &[&str]) -> String {
+    fn compare_runs(&self, deck: &str, args: &[&str], exit: i32, workers: &[&str]) -> String {
         let run = |n: &str| {
             let args = [
-                &["cosim", "dut.sp", "--top", "sar", "--connect", "map.json"][..],
-                sources,
+                &["cosim", deck, "--top", "sar", "--connect", "map.json"][..],
                 args,
                 &["--threads", n],
             ]
@@ -114,7 +117,7 @@ impl Bench {
                 .output()
                 .unwrap();
             (
-                expect_code(out, 0),
+                expect_code(out, exit),
                 self.bytes("cosim.events"),
                 self.bytes("cosim.xwf2"),
             )
@@ -204,6 +207,11 @@ mod boundary {
 
     fn repeat_project(b: &Bench, sources: &[&str], args: &[&str]) -> String {
         b.compare_recordings(sources, args, &["4", "8"])
+    }
+
+    fn icarus_1t_4t(b: &Bench, args: &[&str], exit: i32) -> String {
+        let flags = ["dut.sv", "--digital-backend", "icarus"];
+        b.compare_runs("s.sp", &[&flags[..], args].concat(), exit, &["4"])
     }
 
     pub(super) fn scalar(stdout: &str, name: &str) -> f64 {
@@ -702,6 +710,869 @@ Rq q0 0 1k
             let clocks = edges(log.as_bytes(), "ck");
             assert_eq!(clocks.len(), 6);
             assert!(clocks[0].0 >= 2000.);
+        }
+    }
+
+    const SETUP: &str = r#""setup_hold":[{"name":"cap","data":"a","clock":"b","setup_ps":10}]"#;
+    const PHASES: &str = r#""non_overlap":[{"name":"ph","a":"a","b":"b","non_overlap_ps":50}]"#;
+    const RAMP: &str = "PWL(0 0 100p 1)";
+    const STEP: &str = "PWL(0 0 100p 0 100p 1)";
+    const CLOCK: &str = "PULSE(0 1 299.4p 1p 1p 99p 200p)";
+    const MISSED_STARTUP: &str = "PWL(0 0 20p 0.2 21p 0 299.4p 0 300.4p 1)";
+    const BETWEEN_DRIVES: &str = "PWL(0 0 100p 0 100p 1 110p 1 111p 0 117p 0 118p 1)";
+    const PHASE_A: &str = "Va a 0 PULSE(0 1 0.5n 2p 2p 0.398n 1n)";
+    const PHASE_B: &str = "PULSE(0 1 1.0n 2p 2p 0.398n 1n)";
+    const PULL_UP: &str = "Rpu a vdd 100k\nIleak 0 a 1p";
+    const PULL_UP_SINK: &str = "Rpu a vdd 100k\nIleak a 0 1p";
+    const PULL_UP_LIMIT: &str = "Rpu a vdd 100k\nIleak a 0 10p";
+    // At -1 µV the rising pad clears +1 µV between VIL and VIH.
+    const TRACKING_PADS: [(&str, &str, &str); 5] = [
+        (RAMP, PULL_UP, RAMP),
+        (RAMP, PULL_UP_SINK, "PWL(0 -100n 100p 1)"),
+        (RAMP, PULL_UP_LIMIT, "PWL(0 -1u 100p 1)"),
+        (STEP, PULL_UP_SINK, "PWL(0 -100n 100p -100n 100p 1)"),
+        (STEP, PULL_UP_LIMIT, "PWL(0 -1u 100p -1u 100p 1)"),
+    ];
+
+    fn timing_run(
+        supply: &str,
+        a: &str,
+        clock: &str,
+        settings: &str,
+        check: &str,
+        exit: i32,
+    ) -> String {
+        let b = timing_bench(supply, a, clock, settings, check);
+        icarus_1t_4t(&b, &[], exit)
+    }
+
+    fn timing_bench(supply: &str, a: &str, clock: &str, settings: &str, check: &str) -> Bench {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "module sar(input a,b,output reg q=0); always @(posedge b) q<=a; endmodule",
+        );
+        b.put(
+            "s.sp",
+            &format!(
+                "Timing
+Vdd vdd 0 {supply}
+{a}
+Vb b 0 {clock}
+Rq q 0 1k
+.tran 10p 3n
+.end\n"
+            ),
+        );
+        b.put(
+            "map.json",
+            &format!(
+                r#"{{"schema_version":3,"structure":{{"settings":{settings},"ports":{{
+                "a2d":[{{"port":"a","node":"a"}},{{"port":"b","node":"b"}}],
+                "d2a":[{{"port":"q","node":"q"}}]}}}},"checks":{{{check}}}}}"#
+            ),
+        );
+        b
+    }
+
+    #[test]
+    fn physical_timing_includes_the_first_rise_after_power_up() {
+        for supply in [RAMP, "PWL(0 1m 100p 1)"] {
+            // 9.8 ps of physical setup rounds to 10 ps on the wire.
+            let setup = timing_run(
+                supply,
+                "Va a 0 PWL(0 0 489.6p 0 490.6p 1)",
+                CLOCK,
+                "{}",
+                SETUP,
+                1,
+            );
+            assert!((scalar(&setup, "timing_cap_physical_setup_slack_s") + 0.2e-12).abs() < 1e-18);
+            assert_eq!(scalar(&setup, "timing_cap_wire_setup_slack_s"), 0.);
+            let phases = timing_run(supply, PHASE_A, PHASE_B, "{}", PHASES, 0);
+            for direction in ["ab", "ba"] {
+                let name = format!("timing_ph_physical_non_overlap_{direction}_slack_s");
+                assert!((scalar(&phases, &name) - 148e-12 / 3.).abs() < 1e-18);
+            }
+        }
+    }
+
+    #[test]
+    fn physical_timing_counts_the_first_fall_after_tracking_vdd() {
+        let setup = timing_run(
+            RAMP,
+            "Va a 0 PWL(0 0 100p 1 489.6p 1 490.6p 0)",
+            CLOCK,
+            "{}",
+            SETUP,
+            1,
+        );
+        assert!((scalar(&setup, "timing_cap_physical_setup_slack_s") + 0.2e-12).abs() < 1e-18);
+        assert_eq!(scalar(&setup, "timing_cap_wire_setup_slack_s"), 0.);
+    }
+
+    #[test]
+    fn physical_timing_dates_the_startup_rise_on_the_analog_ramp() {
+        let quiet = timing_run(RAMP, "Rpd a 0 100k\nIleak 0 a 1p", CLOCK, "{}", SETUP, 0);
+        assert!(quiet.contains("timing_cap_physical_setup_slack_s = unresolved"));
+
+        let setup = timing_run(RAMP, PULL_UP, CLOCK, "{}", SETUP, 0);
+        // The pad starts 0.1 µV above VSS. It reaches 1 µV after 0.00009 ps.
+        let capture_ps = 299.4 + 2. / 3.;
+        let slack = scalar(&setup, "timing_cap_physical_setup_slack_s");
+        assert!(
+            (slack * 1e12 - (capture_ps - 0.00009 - 10.)).abs() < 1e-6,
+            "{slack}"
+        );
+    }
+
+    #[test]
+    fn physical_timing_counts_a_rise_that_clears_leakage_and_vih_together() {
+        // A 5 pA sink puts the pad 0.5 µV below VDD. At 1.5 µV of
+        // supply the pad crosses both +1 µV and VIH (2/3 VDD).
+        let setup = timing_run(RAMP, "Rpu a vdd 100k\nIleak a 0 5p", CLOCK, "{}", SETUP, 0);
+        let slack = scalar(&setup, "timing_cap_physical_setup_slack_s");
+        assert!((slack * 1e12 - (299.4 + 2. / 3. - 0.00015 - 10.)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_clock_following_vdd_does_not_capture_a_pulled_up_input() {
+        for (supply, _, clock) in TRACKING_PADS {
+            let b = timing_bench(supply, PULL_UP, clock, "{}", SETUP);
+            let quiet = icarus_1t_4t(&b, &[], 5);
+            for domain in ["physical", "wire"] {
+                assert!(quiet.contains(&format!("timing_cap_{domain}_setup_slack_s = unresolved")));
+            }
+            // A capture with steady data would also have unresolved slack.
+            let report = expect_code(
+                b.cosim("s.sp", &["--digital-backend", "icarus", "--json"]),
+                5,
+            );
+            assert_eq!(report.matches(r#""captures":0"#).count(), 2, "{report}");
+        }
+
+        let setup = timing_run(
+            RAMP,
+            PULL_UP,
+            "PWL(0 0 100p 1 200p 1 201p 0 299.4p 0 300.4p 1)",
+            "{}",
+            SETUP,
+            0,
+        );
+        let slack = scalar(&setup, "timing_cap_physical_setup_slack_s");
+        assert!((slack * 1e12 - (299.4 + 2. / 3. - 0.00009 - 10.)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn first_clock_fall_counts_after_negative_startup_leakage() {
+        let falling = SETUP.replace(r#""setup_ps""#, r#""clock_edge":"falling","setup_ps""#);
+        for offset in ["-1e-19", "-100n", "-1u"] {
+            let setup = timing_run(
+                RAMP,
+                PULL_UP,
+                &format!("PWL(0 {offset} 100p 1 200p 1 201p 0)"),
+                r#"{"tx_ps":20}"#,
+                &falling,
+                0,
+            );
+            let ps = scalar(&setup, "timing_cap_physical_setup_slack_s") * 1e12;
+            assert!((ps - (200. + 2. / 3. - 0.00009 - 10.)).abs() < 1e-6);
+            assert!((scalar(&setup, "timing_cap_wire_setup_slack_s") - 190e-12).abs() < 1e-18);
+        }
+    }
+
+    #[test]
+    fn wire_clock_counts_the_first_rise_after_min_span_hides_the_startup_high() {
+        let setup = timing_run(
+            RAMP,
+            "Va a 0 PWL(0 0 200p 0 201p 1)",
+            MISSED_STARTUP,
+            r#"{"min_span_v":0.5}"#,
+            SETUP,
+            0,
+        );
+        assert!((scalar(&setup, "timing_cap_physical_setup_slack_s") - 89.4e-12).abs() < 1e-18);
+        assert!((scalar(&setup, "timing_cap_wire_setup_slack_s") - 90e-12).abs() < 1e-18);
+    }
+
+    fn filtered_startup_clock(data: &str) -> String {
+        let b = timing_bench(
+            STEP,
+            data,
+            "PWL(0 0 100p 0 100p 1 110p 1 111p 0 299.4p 0 300.4p 1)",
+            r#"{"tx_ps":20}"#,
+            SETUP,
+        );
+        let setup = icarus_1t_4t(&b, &[], 0);
+        let ck = edges(&b.bytes("cosim.events"), "b");
+        assert_eq!(ck.len(), 1);
+        assert!(ck[0].1 == 1 && (320.0..321.0).contains(&ck[0].0), "{ck:?}");
+        setup
+    }
+
+    #[test]
+    fn wire_clock_counts_the_first_rise_after_tx_filters_the_startup_high() {
+        let setup = filtered_startup_clock("Va a 0 PWL(0 0 200p 0 201p 1)");
+        assert!((scalar(&setup, "timing_cap_wire_setup_slack_s") - 90e-12).abs() < 1e-18);
+    }
+
+    #[test]
+    fn wire_clock_counts_a_filtered_startup_with_no_data_exchange() {
+        filtered_startup_clock("Va a 0 0");
+    }
+
+    #[test]
+    fn wire_clock_counts_a_fall_and_rise_between_drives() {
+        // With steady data a single capture passes as quiet. No capture gives exit 5.
+        timing_run(
+            STEP,
+            "Va a 0 0",
+            BETWEEN_DRIVES,
+            r#"{"tx_ps":20}"#,
+            SETUP,
+            0,
+        );
+        // Lockout instead of a provisional low leaves no known bit to rise from.
+        timing_run(
+            STEP,
+            "Va a 0 0",
+            BETWEEN_DRIVES,
+            r#"{"min_span_v":0.5,"tx_ps":20}"#,
+            SETUP,
+            5,
+        );
+        // A slightly longer low reaches the wire at 131 ps. At that
+        // exchange the pad has already risen again at 130.87 ps.
+        timing_run(
+            STEP,
+            "Va a 0 0",
+            "PWL(0 0 100p 0 100p 1 110p 1 111p 0 130.2p 0 131.2p 1)",
+            r#"{"min_span_v":0.5,"tx_ps":20}"#,
+            SETUP,
+            0,
+        );
+    }
+
+    #[test]
+    fn wire_clock_remembers_a_fall_between_drives_across_a_checkpoint() {
+        // Data forces a DRIVE at 125 ps, after the second pad rise at 117.67 ps
+        // but before the receiver's only high at 137.67 ps.
+        let b = timing_bench(
+            STEP,
+            "Va a 0 PWL(0 0 104p 0 105p 1)",
+            BETWEEN_DRIVES,
+            r#"{"tx_ps":20}"#,
+            SETUP,
+        );
+        let out = check_clock_across_checkpoints(&b, "event", 137. + 2. / 3., &["125"], 1);
+        assert!((scalar(&out, "timing_cap_wire_setup_slack_s") - 3e-12).abs() < 1e-18);
+    }
+
+    fn check_clock_across_checkpoints(
+        b: &Bench,
+        mode: &str,
+        rise_ps: f64,
+        cuts: &[&str],
+        captures: usize,
+    ) -> String {
+        let exit = if captures == 0 { 5 } else { 0 };
+        let expected = format!(r#""captures":{captures},"#);
+        let cold = icarus_1t_4t(b, &["--mode", mode], exit);
+        let ck = edges(&b.bytes("cosim.events"), "b");
+        assert_eq!(ck.len(), 1);
+        assert!(ck[0].1 == 1 && (ck[0].0 - rise_ps).abs() < 1e-6, "{ck:?}");
+        check_icarus_checkpoints(b, &["--mode", mode, "--json"], cuts, exit, |out| {
+            assert_eq!(out.matches(&expected).count(), 2, "{out}");
+        });
+        cold
+    }
+
+    fn check_icarus_checkpoints(
+        b: &Bench,
+        args: &[&str],
+        cuts: &[&str],
+        exit: i32,
+        check: impl Fn(&str),
+    ) {
+        let events = b.bytes("cosim.events");
+        let wave = b.bytes("cosim.xwf2");
+        for &cut in cuts {
+            for flags in [&["--save-at", cut, cut][..], &["--restore", cut]] {
+                let options = [args, &["--digital-backend", "icarus"], flags].concat();
+                let result = b.cosim("s.sp", &options);
+                if flags[0] == "--save-at" {
+                    let err = String::from_utf8_lossy(&result.stderr);
+                    assert!(
+                        err.contains(&format!("saved cosim checkpoint at {cut} ps")),
+                        "{err}"
+                    );
+                }
+                check(&expect_code(result, exit));
+                assert!(b.bytes("cosim.events") == events);
+                assert!(b.bytes("cosim.xwf2") == wave);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_startup_clock_survives_checkpoints_before_and_after_rail_rise() {
+        // Land exactly at VIH or above it. Sample the old low before delivery.
+        for high in ["0.5", "1"] {
+            let clock = format!("PWL(0 -100n 100p -100n 100p {high})");
+            let b = timing_bench(
+                STEP,
+                PULL_UP_SINK,
+                &clock,
+                r#"{"high_ratio":0.5,"tx_ps":20}"#,
+                SETUP,
+            );
+            check_clock_across_checkpoints(&b, "sampled", 120., &["50", "110"], 0);
+        }
+    }
+
+    #[test]
+    fn startup_clock_survives_a_checkpoint_between_vil_and_vih() {
+        // At the cut the pad is at VDD/2. Reaching VIH at 300 ps initializes the clock.
+        let clock = "PWL(0 0 100p 0 100p 0.5 299p 0.5 302p 1)";
+        let b = timing_bench(STEP, PULL_UP, clock, "{}", SETUP);
+        check_clock_across_checkpoints(&b, "sampled", 300., &["200"], 0);
+    }
+
+    #[test]
+    fn physical_setup_waits_for_data_that_powers_up_between_thresholds() {
+        for (supply, data) in [
+            (RAMP, "Va a 0 PWL(0 0 100p 0.5 490.6p 0.5 491.6p 0)"),
+            (STEP, "Va a 0 PWL(0 0 100p 0 100p 0.5 490.6p 0.5 491.6p 0)"),
+        ] {
+            let setup = timing_run(supply, data, CLOCK, "{}", SETUP, 1);
+            // The first capture at VIH waits for data to fall through VIL.
+            let expected_ps = (299.4 + 2. / 3.) - (490.6 + 1. / 3.) - 10.;
+            let slack = scalar(&setup, "timing_cap_physical_setup_slack_s");
+            assert!((slack * 1e12 - expected_ps).abs() < 1e-6, "{slack}");
+        }
+    }
+
+    #[test]
+    fn physical_setup_is_inconclusive_when_power_up_ends_between_thresholds() {
+        for (supply, data) in [
+            (RAMP, "Va a 0 PWL(0 0 100p 0.5)"),
+            (STEP, "Va a 0 PWL(0 0 100p 0 100p 0.5)"),
+        ] {
+            let setup = timing_run(supply, data, CLOCK, "{}", SETUP, 5);
+            assert!(setup.contains("timing_cap_physical_setup_slack_s = unresolved"));
+        }
+    }
+
+    #[test]
+    fn physical_timing_does_not_carry_leakage_through_a_plateau_at_vih() {
+        let setup = timing_run(
+            "PWL(0 0 1p 0 101p 1)",
+            "Va a 0 PWL(0 100n 1p 0 101p 0.5)",
+            CLOCK,
+            r#"{"high_ratio":0.5}"#,
+            SETUP,
+            0,
+        );
+        assert!(setup.contains("timing_cap_physical_setup_slack_s = unresolved"));
+    }
+
+    #[test]
+    fn non_overlap_counts_a_pulled_up_enable_through_each_pulse() {
+        let phases = timing_run(RAMP, PULL_UP, PHASE_B, "{}", PHASES, 1);
+        // B is active from its rising VIL to its falling VIL, plus the 50 ps limit.
+        let physical = scalar(&phases, "timing_ph_physical_non_overlap_ba_slack_s");
+        assert!(
+            (physical + (450. + 2. / 3.) * 1e-12).abs() < 1e-18,
+            "{physical}"
+        );
+        assert!((scalar(&phases, "timing_ph_wire_non_overlap_ba_slack_s") + 450e-12).abs() < 1e-18);
+    }
+
+    fn phase_bench(settings: &str, dut: &str, ports: &str) -> Bench {
+        let b = Bench::new();
+        b.put("dut.sv", dut);
+        b.put(
+            "inv.vams",
+            "connectmodule inv(input electrical x, output logic y);
+             analog begin if (V(x) <= 0.3) y = 1; if (V(x) >= 0.7) y = 0; end
+             endconnectmodule",
+        );
+        b.put(
+            "map.json",
+            &format!(
+                r#"{{"schema_version":3,"structure":{{"settings":{settings},"connectmodules":["inv.vams"],
+                "ports":{{{ports}}}}},"checks":{{{PHASES}}}}}"#
+            ),
+        );
+        b
+    }
+
+    const ACTIVE_LOW_PORTS: &str = r#""a2d":[{"port":"a","node":"a","connectmodule":"inv"},
+                                              {"port":"b","node":"b","connectmodule":"inv"}]"#;
+
+    fn active_low_bench(settings: &str) -> Bench {
+        phase_bench(
+            settings,
+            "module sar(input a,b); endmodule",
+            ACTIVE_LOW_PORTS,
+        )
+    }
+
+    fn phase_deck(bench: &Bench, supply: &str, a: &str, b: &str) {
+        bench.put(
+            "s.sp",
+            &format!("Enables\nVdd vdd 0 {supply}\nVa a 0 {a}\nVb b 0 {b}\n.tran 10p 3n\n.end\n"),
+        );
+    }
+
+    #[test]
+    fn non_overlap_counts_active_low_enables_held_low_through_power_up() {
+        let b = active_low_bench("{}");
+        for supply in [RAMP, STEP] {
+            phase_deck(
+                &b,
+                supply,
+                "PWL(0 0 300p 0 301p 1)",
+                "PWL(0 0 400p 0 401p 1)",
+            );
+            for mode in ["event", "sampled"] {
+                let out = icarus_1t_4t(&b, &["--mode", mode], 1);
+                let slack = scalar(&out, "timing_ph_wire_non_overlap_ab_slack_s");
+                assert!((slack * 1e12 + 351.).abs() < 1e-6, "{mode}: {slack}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_overlap_keeps_a_peer_pulse_that_ends_before_power_up() {
+        for (pad, exit) in [("PWL(0 0 300p 0 301p 1)", 1), (STEP, 5)] {
+            let b = phase_bench(
+                "{}",
+                "`timescale 1ps/1fs
+                 module sar(output reg a=0, input b);
+                 initial begin #20 a=1; #40 a=0; end
+                 endmodule",
+                r#""d2a":[{"port":"a","node":"a"}],
+                   "a2d":[{"port":"b","node":"b","connectmodule":"inv"}]"#,
+            );
+            b.put(
+                "s.sp",
+                &format!(
+                    "Enables\nVdd vdd 0 {STEP}\nRa a 0 1k\nVb b 0 {pad}\n.tran 10p 3n\n.end\n"
+                ),
+            );
+            // A closes at 60 ps. Only at 100 ps can we tell whether B
+            // was active from tick zero or just followed its supply.
+            let check = |out: &str| {
+                let name = "timing_ph_wire_non_overlap_ab_slack_s";
+                if exit == 1 {
+                    assert!((scalar(out, name) * 1e12 + 90.).abs() < 1e-6, "{out}");
+                } else {
+                    assert!(out.contains(&format!("{name} = unresolved")), "{out}");
+                }
+            };
+            check(&icarus_1t_4t(&b, &[], exit));
+            check_icarus_checkpoints(&b, &[], &["60"], exit, check);
+        }
+    }
+
+    #[test]
+    fn non_overlap_ignores_startup_x_on_an_active_high_enable() {
+        for (level, exit) in [(0, 5), (1, 1)] {
+            let b = timing_bench(
+                STEP,
+                &format!("Va a 0 PWL(0 0 100p 0 100p 0.5 300p 0.5 301p {level})"),
+                "PWL(0 0 150p 0 151p 1 260p 1 261p 0)",
+                r#"{"x_policy":"x"}"#,
+                PHASES,
+            );
+            let check = |out: &str| {
+                let name = "timing_ph_wire_non_overlap_ba_slack_s";
+                if level == 0 {
+                    assert!(out.contains(&format!("{name} = unresolved")), "{out}");
+                } else {
+                    // The real high at tick 301 is only 40 ps after B falls.
+                    assert!((scalar(out, name) * 1e12 + 10.).abs() < 1e-6, "{out}");
+                }
+            };
+            check(&icarus_1t_4t(&b, &[], exit));
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            assert!(log.contains("\ta2d\ta\tx\n"), "{log}");
+            check_icarus_checkpoints(&b, &[], &["261"], exit, check);
+        }
+    }
+
+    fn in_band_phase_bench(settings: &str, a: &str) -> Bench {
+        let b = phase_bench(
+            settings,
+            "module sar(input a,b); endmodule",
+            r#""a2d":[{"port":"a","node":"a","connectmodule":"inv"},{"port":"b","node":"b"}]"#,
+        );
+        phase_deck(
+            &b,
+            STEP,
+            a,
+            "PWL(0 0 150p 0 151p 1 260p 1 261p 0 460p 0 461p 1 560p 1 561p 0)",
+        );
+        b
+    }
+
+    #[test]
+    fn non_overlap_counts_the_gap_before_the_first_active_low_phase_from_the_band() {
+        let b = in_band_phase_bench(
+            "{}",
+            "PWL(0 0 100p 0 100p 0.5 300p 0.5 301p 0 400p 0 401p 1 620p 1 621p 0)",
+        );
+        // B falls at 260 2/3 ps (wire tick 261). A reaches VIL at 300.4 ps.
+        // Both later handovers meet the 50 ps minimum.
+        let check = |out: &str| {
+            let physical = 300.4 - (260. + 2. / 3.) - 50.;
+            for (domain, ps) in [("physical", physical), ("wire", -10.6)] {
+                let name = format!("timing_ph_{domain}_non_overlap_ba_slack_s");
+                let slack = scalar(out, &name);
+                assert!((slack * 1e12 - ps).abs() < 1e-6, "{name} = {slack}");
+            }
+        };
+        check(&icarus_1t_4t(&b, &[], 1));
+        check_icarus_checkpoints(&b, &[], &["261"], 1, check);
+    }
+
+    #[test]
+    fn non_overlap_keeps_the_wire_gap_after_a_filtered_rise_from_the_band() {
+        let b = in_band_phase_bench(
+            r#"{"tx_ps":20}"#,
+            "PWL(0 0 100p 0 100p 0.5 310p 0.5 311p 1 320p 1 321p 0 400p 0 401p 1 620p 1 621p 0)",
+        );
+        // The pad meets the limit, but B's delayed fall at tick 281 leaves
+        // only 39.7 ps before A reaches VIL with its wire still asserted.
+        let out = icarus_1t_4t(&b, &[], 1);
+        assert!(scalar(&out, "timing_ph_physical_non_overlap_ba_slack_s") > 0.);
+        let slack = scalar(&out, "timing_ph_wire_non_overlap_ba_slack_s");
+        assert!((slack * 1e12 + 10.3).abs() < 1e-6, "{slack}");
+    }
+
+    #[test]
+    fn non_overlap_counts_both_gaps_for_opposite_polarities_at_power_up() {
+        let b = phase_bench(
+            "{}",
+            "module sar(input a,b); endmodule",
+            r#""a2d":[{"port":"a","node":"a"},{"port":"b","node":"b","connectmodule":"inv"}]"#,
+        );
+        for supply in [RAMP, STEP] {
+            phase_deck(
+                &b,
+                supply,
+                "PWL(0 0 460p 0 461p 1 900p 1 901p 0)",
+                "PWL(0 0 400p 0 401p 1 960p 1 961p 0)",
+            );
+            let out = icarus_1t_4t(&b, &["--mode", "event"], 0);
+            for direction in ["ab", "ba"] {
+                let name = format!("timing_ph_wire_non_overlap_{direction}_slack_s");
+                let slack = scalar(&out, &name);
+                assert!((slack * 1e12 - 10.).abs() < 1e-6, "{name} = {slack}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_overlap_excludes_time_in_band_before_the_first_active_low_phase() {
+        let b = active_low_bench("{}");
+        // A starts at VDD/2 and reaches VIL at 200 ps. It releases at tick 301.
+        phase_deck(
+            &b,
+            STEP,
+            "PWL(0 0 100p 0 100p 0.5 198p 0.5 203p 0 300p 0 301p 1)",
+            "PWL(0 0 400p 0 401p 1)",
+        );
+        let out = icarus_1t_4t(&b, &[], 1);
+        let slack = scalar(&out, "timing_ph_wire_non_overlap_ab_slack_s");
+        assert!((slack * 1e12 + 151.).abs() < 1e-6, "{slack}");
+    }
+
+    #[test]
+    fn non_overlap_starts_at_vil_after_a_filtered_rise_from_the_band() {
+        let b = active_low_bench(r#"{"tx_ps":20}"#);
+        // A crosses VIH at 132 ps, falls to VIL at 147 ps before delivery,
+        // then rises again. Its wire deasserts at tick 178.
+        phase_deck(
+            &b,
+            STEP,
+            "PWL(0 0 100p 0 100p 0.5 130p 0.5 135p 1 140p 1 150p 0 157p 0 158p 1)",
+            "PWL(0 0 400p 0 401p 1)",
+        );
+        let check = |out: &str| {
+            let slack = scalar(out, "timing_ph_wire_non_overlap_ab_slack_s");
+            assert!((slack * 1e12 + 81.).abs() < 1e-6, "{slack}");
+        };
+        check(&icarus_1t_4t(&b, &[], 1));
+        let args = ["--mode", "sampled"];
+        check(&icarus_1t_4t(&b, &args, 1));
+        check_icarus_checkpoints(&b, &args, &["140", "155"], 1, check);
+    }
+
+    #[test]
+    fn non_overlap_with_an_oe_counts_the_active_low_wire_during_power_up() {
+        let b = phase_bench(
+            "{}",
+            "module sar(output reg o=0, a=1, input i,b); endmodule",
+            r#""io":[{"out":"o","oe":"a","in":"i","node":"pad"}],
+               "a2d":[{"port":"b","node":"b","connectmodule":"inv"}]"#,
+        );
+        // OE makes the pair wire-only. B follows VDD but its wire is high until 100 ps.
+        b.put(
+            "s.sp",
+            &format!("Enables\nVdd vdd 0 {STEP}\nVb b 0 {STEP}\nRp pad 0 1k\n.tran 10p 3n\n.end\n"),
+        );
+        let out = icarus_1t_4t(&b, &[], 1);
+        let slack = scalar(&out, "timing_ph_wire_non_overlap_ba_slack_s");
+        assert!((slack * 1e12 + 150.).abs() < 1e-6, "{slack}");
+    }
+
+    #[test]
+    fn non_overlap_counts_the_first_active_low_phase_after_min_span_lockout() {
+        let b = active_low_bench(r#"{"min_span_v":0.5}"#);
+        b.put(
+            "s.sp",
+            &format!(
+                "Enables
+Vdd vdd 0 {RAMP}
+Va a 0 PWL(0 0 100p 1 150p 1 151p 0 200p 0 201p 1)
+Vb b 0 {MISSED_STARTUP}
+.tran 10p 3n
+.end\n"
+            ),
+        );
+        // B is asserted when lockout ends, throughout A's 50 ps wire pulse.
+        let out = icarus_1t_4t(&b, &[], 1);
+        for (domain, ps) in [("physical", -100.4), ("wire", -100.)] {
+            let name = format!("timing_ph_{domain}_non_overlap_ab_slack_s");
+            let slack = scalar(&out, &name);
+            assert!((slack * 1e12 - ps).abs() < 1e-6, "{name} = {slack}");
+        }
+    }
+
+    #[test]
+    fn non_overlap_counts_an_active_low_phase_between_drives() {
+        let b = active_low_bench(r#"{"tx_ps":20}"#);
+        // Only B -> A has a gap. B deasserts at 138 ps and A asserts at 221 ps.
+        phase_deck(
+            &b,
+            STEP,
+            "PWL(0 0 100p 0 100p 1 200p 1 201p 0 300p 0 301p 1)",
+            BETWEEN_DRIVES,
+        );
+        let gap = icarus_1t_4t(&b, &[], 5);
+        // At A's release, B has already fallen and risen again before delivery.
+        check_icarus_checkpoints(&b, &[], &["120"], 5, |out| {
+            let timing = |line: &&str| line.starts_with("timing_");
+            assert!(
+                out.lines().filter(timing).eq(gap.lines().filter(timing)),
+                "{out}"
+            );
+        });
+        // Both wires stay asserted from zero until the same DRIVE at 138 ps.
+        // The physical overlap spans just 110.3 to 117.7 ps.
+        phase_deck(&b, STEP, BETWEEN_DRIVES, BETWEEN_DRIVES);
+        let overlap = icarus_1t_4t(&b, &[], 1);
+        for (domain, gap_ps, overlap_ps) in [("physical", 32.6, -57.4), ("wire", 33., -188.)] {
+            for (out, direction, ps) in [(&gap, "ba", gap_ps), (&overlap, "ab", overlap_ps)] {
+                let name = format!("timing_ph_{domain}_non_overlap_{direction}_slack_s");
+                let slack = scalar(out, &name);
+                assert!((slack * 1e12 - ps).abs() < 1e-6, "{name} = {slack}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_overlap_preserves_the_active_low_interval_on_an_unrelated_drive() {
+        let b = phase_bench(
+            r#"{"tx_ps":20}"#,
+            "module sar(input a,b,wake); endmodule",
+            &format!(r#"{ACTIVE_LOW_PORTS},"host":[{{"port":"wake","width":1,"init":"0"}}]"#),
+        );
+        phase_deck(&b, STEP, BETWEEN_DRIVES, BETWEEN_DRIVES);
+        // Both pads are low at the extra DRIVE. Neither wire changes until 138 ps.
+        b.put("wake.dtl", "#zams.dtl/1 tick_fs=1000\n115 wake 1\n");
+        let out = icarus_1t_4t(&b, &["--branch-stim", "wake.dtl"], 1);
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        assert!(log.contains("115.0000000000000000\thost\twake\t1"), "{log}");
+        let slack = scalar(&out, "timing_ph_wire_non_overlap_ab_slack_s");
+        assert!((slack * 1e12 + 188.).abs() < 1e-6, "{slack}");
+    }
+
+    #[test]
+    fn non_overlap_does_not_assert_active_low_enables_that_track_vdd() {
+        let b = active_low_bench(r#"{"tx_ps":20}"#);
+        for (supply, a, pad) in TRACKING_PADS {
+            b.put(
+                "s.sp",
+                &format!("Enables\nVdd vdd 0 {supply}\n{a}\nVb b 0 {pad}\n.tran 10p 200p\n.end\n"),
+            );
+            for mode in ["event", "sampled"] {
+                let out = icarus_1t_4t(&b, &["--mode", mode], 5);
+                for domain in ["physical", "wire"] {
+                    for direction in ["ab", "ba"] {
+                        assert!(out.contains(&format!(
+                            "timing_ph_{domain}_non_overlap_{direction}_slack_s = unresolved"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // The first real active-low pulses still supply both gaps.
+        b.put(
+            "s.sp",
+            "Enables
+Vdd vdd 0 PWL(0 0 100p 1)
+Va a 0 PWL(0 0 100p 1 500p 1 501p 0 700p 0 701p 1 1100p 1 1101p 0 1300p 0 1301p 1)
+Vb b 0 PWL(0 0 100p 1 800p 1 801p 0 1000p 0 1001p 1)
+.tran 10p 3n
+.end\n",
+        );
+        let out = icarus_1t_4t(&b, &[], 0);
+        for direction in ["ab", "ba"] {
+            for (domain, ps) in [("physical", 49.6), ("wire", 50.)] {
+                let name = format!("timing_ph_{domain}_non_overlap_{direction}_slack_s");
+                let slack = scalar(&out, &name);
+                assert!((slack * 1e12 - ps).abs() < 1e-6, "{name} = {slack}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_overlap_ignores_initial_x_during_min_span_lockout() {
+        let phases = timing_run(RAMP, PHASE_A, PHASE_B, r#"{"min_span_v":0.5}"#, PHASES, 0);
+        for direction in ["ab", "ba"] {
+            let name = format!("timing_ph_wire_non_overlap_{direction}_slack_s");
+            assert!((scalar(&phases, &name) - 50e-12).abs() < 1e-18);
+        }
+    }
+
+    #[test]
+    fn leakage_on_a_pulled_down_enable_does_not_clock_the_dut() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "module sar(input ck,output reg q=0); always @(posedge ck) q<=1; endmodule",
+        );
+        for (ramp, settings) in [
+            ("0 1n 1", "{}"),
+            ("1u 1n 1", "{}"),
+            // Keep the 0.1 µV leakage between VIL and VIH for multiple ticks.
+            // Even a transition from 0 to X would clock the DUT.
+            ("0 100p 1u 1n 1", r#"{"x_policy":"x"}"#),
+        ] {
+            b.put(
+                "map.json",
+                &format!(
+                    r#"{{"schema_version":3,"structure":{{"settings":{settings},"ports":{{
+                    "a2d":[{{"port":"ck","node":"ck"}}],
+                    "d2a":[{{"port":"q","node":"q0"}}]}}}}}}"#
+                ),
+            );
+            b.put(
+                "s.sp",
+                &format!(
+                    "Leakage
+Vdd vdd 0 PWL(0 {ramp})
+Rpd ck 0 100k
+Ileak 0 ck 1p
+Rq q0 0 1k
+.tran 10p 4.8n
+.end\n"
+                ),
+            );
+            let out = icarus_1t_4t(&b, &["--probe", "v(q0),v(ck)"], 0);
+            assert_eq!(scalar(&out, "v(ck)"), 1e-7);
+            assert_eq!(scalar(&out, "v(q0)"), 0.);
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            assert_eq!(log.matches("\ta2d\tck\t").count(), 1, "{log}");
+            assert!(log.contains("\ta2d\tck\t0\n"), "{log}");
+        }
+    }
+
+    fn enable_bench() -> Bench {
+        let b = Bench::new();
+        b.put(
+            "s.sp",
+            "Enables\nVdd vdd 0 1\nR1 pa 0 1k\nR2 pb 0 1k\n.tran 10p 3n\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"io":[
+            {"out":"o1","oe":"oe1","in":"i1","node":"pa"},
+            {"out":"o2","oe":"oe2","in":"i2","node":"pb"}]}},
+            "checks":{"non_overlap":[{"name":"bbm","a":"oe1","b":"oe2","non_overlap_ps":20}]}}"#,
+        );
+        b
+    }
+
+    #[test]
+    fn non_overlap_ignores_pre_reset_x_until_each_enable_is_known() {
+        let b = enable_bench();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1fs
+module sar(output reg o1, oe1, o2, oe2, input i1, i2);
+ initial begin o1=1; o2=1;
+ #50 oe1=1'bz; #50 oe2=1; #100 oe1=0;
+ #805 oe2=0; #25 oe1=1;
+ #470 oe1=0; #100 oe2=1; #500 oe2=0;
+ end
+endmodule",
+        );
+        let out = icarus_1t_4t(&b, &[], 0);
+        assert!((scalar(&out, "timing_bbm_wire_non_overlap_ba_slack_s") - 5e-12).abs() < 1e-18);
+        assert!((scalar(&out, "timing_bbm_wire_non_overlap_ab_slack_s") - 80e-12).abs() < 1e-18);
+    }
+
+    #[test]
+    fn non_overlap_is_inconclusive_when_an_enable_is_never_known() {
+        let b = enable_bench();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1fs
+module sar(output reg o1, oe1, o2, oe2, input i1, i2);
+ initial begin o1=1; o2=1; oe2=0;
+ #100 oe2=1; #100 oe1=1'bz; #100 oe2=0; #100 oe1=1'bx;
+ end
+endmodule",
+        );
+        let out = icarus_1t_4t(&b, &[], 5);
+        for direction in ["ab", "ba"] {
+            assert!(out.contains(&format!(
+                "timing_bbm_wire_non_overlap_{direction}_slack_s = unresolved"
+            )));
+        }
+    }
+
+    #[test]
+    fn non_overlap_counts_possible_enable_time_through_x_and_z() {
+        let b = enable_bench();
+        for (bit, resolved, exit, expected) in [
+            ("1", 1, 1, -75.),
+            ("x", 1, 1, -75.),
+            ("z", 1, 1, -75.),
+            ("x", 0, 1, -75.),
+            ("z", 0, 1, -75.),
+            ("0", 1, 0, 5.),
+        ] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1fs
+module sar(output reg o1, oe1, o2, oe2, input i1, i2);
+ initial begin o1=1; o2=1; oe1=0; oe2=1;
+ #950 oe1=1'b{bit}; #55 oe2=0; #25 oe1={resolved};
+ #470 oe1=0; #100 oe2=1; #500 oe2=0;
+ end
+endmodule"
+                ),
+            );
+            let out = icarus_1t_4t(&b, &[], exit);
+            let slack = scalar(&out, "timing_bbm_wire_non_overlap_ba_slack_s");
+            assert!((slack * 1e12 - expected).abs() < 1e-6, "{bit}: {slack}");
         }
     }
 

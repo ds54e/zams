@@ -278,7 +278,7 @@ impl Circuit<'_> {
             meter.save(&mut out);
         }
         for check in &self.scalars.timing {
-            check.save(&mut out);
+            check.save(&mut out)?;
         }
         // Verification reruns the whole trajectory, including the prefix
         // preceding a restore. Retain the accepted maxima for that prefix.

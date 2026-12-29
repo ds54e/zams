@@ -231,6 +231,25 @@ pub enum GuardPolicy {
     Snap,
     X,
 }
+
+// Use the default voltage tolerance only to recognize a pad at the
+// collapsed rail. A live supply can have much smaller valid thresholds.
+pub const STARTUP_VNTOL: f64 = crate::CircuitBuilder::DEFAULT_NEWTON_TOLERANCES[2];
+
+/// Shared power-up convention for ratiometric receivers and physical timing.
+pub fn at_collapsed_low_rail(pad: f64, vdd: f64, vss: f64) -> bool {
+    vdd <= vss && (pad - vss).abs() <= STARTUP_VNTOL
+}
+
+// The first rise from a collapsed rail needs no rearm excursion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Arm {
+    Spent = 0,
+    Ready = 1,
+    Startup = 2,
+}
+
 #[derive(Clone, Debug)]
 pub struct SsE2l {
     pub pad: Node,
@@ -249,7 +268,7 @@ pub struct SsE2l {
     pub slot: u32,
     pub driver: AmsDriverHandle,
     state: Logic,
-    armed: [bool; 2],
+    armed: [Arm; 2],
     initial_above: bool,
     vams: Option<(crate::vams::EventKind, f64)>,
     actions: Option<SnapshotData<Vec<crate::vams::Assignment>>>,
@@ -266,7 +285,7 @@ pub struct Crossing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GuardMemory {
     state: Logic,
-    armed: [bool; 2],
+    armed: [Arm; 2],
     pending: Option<(f64, Logic)>,
 }
 impl GuardMemory {
@@ -279,9 +298,9 @@ impl GuardMemory {
 
     pub(crate) fn encode(self, w: &mut crate::disk_io::Encoder) {
         w.word(self.state as u64);
-        for armed in self.armed {
-            w.flag(armed);
-        }
+        // Preserve the two flag bytes of existing guard snapshots.
+        w.flag(self.armed[0] == Arm::Ready);
+        w.0.push(self.armed[1] as u8);
         w.flag(self.pending.is_some());
         if let Some((deadline, logic)) = self.pending {
             w.float(deadline);
@@ -291,7 +310,15 @@ impl GuardMemory {
     pub(crate) fn decode(r: &mut crate::disk_io::Decoder) -> Result<Self> {
         Ok(Self {
             state: Logic::from_tag(r.word()?)?,
-            armed: [r.flag()?, r.flag()?],
+            armed: [
+                if r.flag()? { Arm::Ready } else { Arm::Spent },
+                match r.0.split_off_first() {
+                    Some(0) => Arm::Spent,
+                    Some(1) => Arm::Ready,
+                    Some(2) => Arm::Startup,
+                    _ => return Err(crate::disk_io::invalid()),
+                },
+            ],
             pending: r
                 .flag()?
                 .then(|| Ok((r.nonnegative()?, Logic::from_tag(r.word()?)?)))
@@ -441,7 +468,7 @@ impl SsE2l {
             epsilon_g: 0.,
             epsilon_arm: 0.,
             state: Logic::X,
-            armed: [true; 2],
+            armed: [Arm::Ready; 2],
             initial_above: false,
             vams: None,
             actions: None,
@@ -671,14 +698,18 @@ impl SsE2l {
         })
     }
     fn rearm(&mut self, g: [f64; 2]) {
-        self.armed[0] |= g[0] >= self.epsilon_arm;
-        self.armed[1] |= g[1] <= -self.epsilon_arm;
+        if g[0] >= self.epsilon_arm {
+            self.armed[0] = Arm::Ready;
+        }
+        if self.armed[1] != Arm::Startup && g[1] <= -self.epsilon_arm {
+            self.armed[1] = Arm::Ready;
+        }
     }
     fn target(&mut self, v: impl Fn(Node) -> f64) -> Logic {
         let g = self.guards(&v);
         // Initialization and instantaneous jumps have no error channel.
         if !g[0].is_finite() || !g[1].is_finite() {
-            self.armed = [true; 2];
+            self.armed = [Arm::Ready; 2];
             return Logic::X;
         }
         self.rearm(g);
@@ -688,26 +719,35 @@ impl SsE2l {
             Some((_, level @ (Logic::High | Logic::Low))) => level,
             _ => self.state,
         };
-        if g == [0.; 2] {
-            if held != Logic::X || self.vams.is_some() {
-                return held;
-            }
-            // At power-up the pad can equal both rails. Prefer the low
-            // rail in this tie, as for a supply just above zero.
-            if self.epsilon_g == 0.
-                && matches!(self.threshold, Threshold::Ratio { vdd, vss, .. } if v(vdd) == v(vss))
+        if g == [0.; 2] && (held != Logic::X || self.vams.is_some()) {
+            return held;
+        }
+        if let Threshold::Ratio { vdd, vss, .. } = self.threshold {
+            if held == Logic::X
+                && self.vams.is_none()
+                && self.epsilon_g == 0.
+                && at_collapsed_low_rail(v(self.pad), v(vdd), v(vss))
             {
+                self.armed[1] = Arm::Startup;
                 return Logic::Low;
+            }
+            if self.armed[1] == Arm::Startup {
+                // Moving thresholds can sweep past leakage. Even a low
+                // to X transition would trigger a Verilog posedge.
+                if v(self.pad) - v(vss) <= STARTUP_VNTOL && g[0] >= -STARTUP_VNTOL {
+                    return Logic::Low;
+                }
+                self.armed[1] = Arm::Ready;
             }
         }
         if g[1] >= self.epsilon_g {
-            if self.armed[1] {
+            if self.armed[1] == Arm::Ready {
                 Logic::High
             } else {
                 self.state
             }
         } else if g[0] <= -self.epsilon_g {
-            if self.armed[0] {
+            if self.armed[0] == Arm::Ready {
                 Logic::Low
             } else {
                 self.state
@@ -719,7 +759,7 @@ impl SsE2l {
         }
     }
     pub fn initialize(&mut self, x: &[f64]) {
-        self.armed = [true; 2];
+        self.armed = [Arm::Ready; 2];
         self.restore_level(Logic::X);
         let v = |n| voltage(x, n);
         if !self.undervoltage(v) {
@@ -734,10 +774,10 @@ impl SsE2l {
         self.state = v;
         self.pending = None;
         if v == Logic::Low {
-            self.armed[0] = false
+            self.armed[0] = Arm::Spent
         }
         if v == Logic::High {
-            self.armed[1] = false
+            self.armed[1] = Arm::Spent
         }
     }
     fn publication(&self, time: f64) -> Crossing {
@@ -772,7 +812,7 @@ impl SsE2l {
         if self.undervoltage(&v) {
             // Power loss preempts even an already pending mid-band X. Arm
             // both levels so the pad can return to its pre-lockout level.
-            self.armed = [true; 2];
+            self.armed = [Arm::Ready; 2];
             self.pending = (self.state != Logic::X).then_some((t, Logic::X));
         } else {
             let target = self.target(v);
@@ -964,7 +1004,14 @@ impl SsE2l {
             let duplicate = self.epsilon_g == 0.
                 && self.epsilon_arm == 0.
                 && ![first, middle, last].into_iter().flatten().any(|g| g == 0.);
-            for &(i, level) in &levels[..if duplicate { 2 } else { 4 }] {
+            // Only a low more than the leakage tolerance below VIL
+            // releases the provisional low before the pad rises.
+            let startup_low = (self.armed[1] == Arm::Startup).then_some((0, -STARTUP_VNTOL));
+            for (i, level) in levels[..if duplicate { 2 } else { 4 }]
+                .iter()
+                .copied()
+                .chain(startup_low)
+            {
                 let p = Quadratic::through(
                     first[i] - level,
                     middle[i] - level,
@@ -975,6 +1022,18 @@ impl SsE2l {
                     return Err(error("non-finite guard"));
                 }
                 for u in p.unit_roots() {
+                    cuts.push(u);
+                }
+            }
+        }
+        // A pad following VDD may never cross VIH. Split the first open
+        // interval at the leakage limit so the rise is dated there.
+        if self.armed[1] == Arm::Startup {
+            if let Threshold::Ratio { vss, .. } = self.threshold {
+                let margin = |u| s.node_at(self.pad, u) - s.node_at(vss, u) - STARTUP_VNTOL;
+                for u in Quadratic::through(margin(0.), margin(s.middle), margin(1.), s.middle)
+                    .unit_roots()
+                {
                     cuts.push(u);
                 }
             }
@@ -1040,9 +1099,9 @@ impl SsE2l {
                 let first = self.guards(|n| s.node_at(n, 1. - 2. * h))[i];
                 (3. * g[i] - 4. * mid + first) / (2. * h)
             };
-            let target = if g[1] == self.epsilon_g && slope(1) > 0. && self.armed[1] {
+            let target = if g[1] == self.epsilon_g && slope(1) > 0. && self.armed[1] == Arm::Ready {
                 Some(Logic::High)
-            } else if g[0] == -self.epsilon_g && slope(0) < 0. && self.armed[0] {
+            } else if g[0] == -self.epsilon_g && slope(0) < 0. && self.armed[0] == Arm::Ready {
                 Some(Logic::Low)
             } else {
                 None
@@ -1260,6 +1319,8 @@ mod tests {
     fn collapsed_supply_starts_low_without_overriding_lockout_or_live_trips() {
         let mut g = ratio_receiver();
         for ground in [0., 1.] {
+            g.initialize(&[ground, ground - 1e-9, ground]);
+            assert_eq!(g.state(), Logic::Low);
             g.initialize(&[ground; 3]);
             assert_eq!(g.state(), Logic::Low);
             assert!(g.jump(0., &[ground; 3]).is_none());
@@ -1277,6 +1338,129 @@ mod tests {
         g.threshold = Threshold::Absolute { low: 0., high: 0. };
         g.initialize(&[0.]);
         assert_eq!(g.state(), Logic::High);
+    }
+
+    #[test]
+    fn leakage_at_collapsed_rails_needs_a_real_rising_edge() -> Result<()> {
+        for ground in [0., 1.] {
+            let mut g = ratio_receiver();
+            let pad = ground + 1e-7;
+            let ramp = DenseStep {
+                start: 0.,
+                end: 1e-9,
+                middle: 0.5,
+                method: crate::Method::TrBdf2,
+                first: vec![pad, ground, ground].into(),
+                stage: vec![pad, ground + 0.5, ground],
+                last: vec![pad, ground + 1., ground].into(),
+            };
+            g.initialize(&ramp.first);
+            assert_eq!(g.state(), Logic::Low);
+            assert!(g.jump(0., &ramp.first).is_none());
+            assert!(g.observe(&ramp)?.is_empty());
+            let high = [ground + 1., ground + 1., ground];
+            assert_eq!(g.jump(2e-9, &high).unwrap().value, Logic::High);
+
+            // A simultaneous pad and rail step need not cross below VIH first.
+            g.initialize(&ramp.first);
+            assert_eq!(g.jump(1e-9, &high).unwrap().value, Logic::High);
+            g.initialize(&[pad, pad, ground]);
+            assert_eq!(g.state(), Logic::High);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn x_policy_waits_until_the_pad_leaves_the_startup_tolerance() {
+        let mut g = ratio_receiver();
+        g.policy = GuardPolicy::X;
+        g.initialize(&[1e-7, 0., 0.]);
+        assert!(g.jump(1e-9, &[1e-7, 2e-7, 0.]).is_none());
+        assert_eq!(g.state(), Logic::Low);
+        assert_eq!(g.jump(2e-9, &[2e-6, 4e-6, 0.]).unwrap().value, Logic::X);
+    }
+
+    #[test]
+    fn pad_following_the_supply_ramp_rises_once_despite_initial_leakage() -> Result<()> {
+        let mut g = ratio_receiver();
+        let ramp = DenseStep {
+            start: 0.,
+            end: 1e-9,
+            middle: 0.5,
+            method: crate::Method::TrBdf2,
+            first: vec![1e-7, 0., 0.].into(),
+            stage: vec![0.5 + 1e-7, 0.5, 0.],
+            last: vec![1. + 1e-7, 1., 0.].into(),
+        };
+        g.initialize(&ramp.first);
+        assert_eq!(g.state(), Logic::Low);
+        let edges = g.observe(&ramp)?;
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].value, Logic::High);
+        assert_eq!(g.state(), Logic::High);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_guard_survives_a_snapshot_and_releases_on_a_jump() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.epsilon_arm = 0.1;
+        g.initialize(&[1e-7, 0., 0.]);
+        let mut bytes = crate::disk_io::Encoder(Vec::new());
+        g.memory().encode(&mut bytes);
+        g.restore(GuardMemory::decode(&mut crate::disk_io::Decoder(&bytes.0))?);
+        let at_limit = [STARTUP_VNTOL, STARTUP_VNTOL, 0.];
+        assert!(g.jump(1e-9, &at_limit).is_none());
+        let above = STARTUP_VNTOL.next_up();
+        assert_eq!(
+            g.jump(2e-9, &[above, above, 0.]).unwrap().value,
+            Logic::High
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_rise_does_not_require_a_rearm_excursion() -> Result<()> {
+        for leakage in [-1e-7, 0., 1e-7, STARTUP_VNTOL] {
+            let mut g = ratio_receiver();
+            g.epsilon_arm = 0.6875;
+            let ramp = DenseStep {
+                start: 0.,
+                end: 1e-9,
+                middle: 0.5,
+                method: crate::Method::TrBdf2,
+                first: vec![leakage, 0., 0.].into(),
+                stage: vec![0.5 + leakage, 0.5, 0.],
+                last: vec![1. + leakage, 1., 0.].into(),
+            };
+            g.initialize(&ramp.first);
+            assert_eq!(g.state(), Logic::Low);
+            assert!(g.jump(0., &ramp.first).is_none());
+            let edges = g.observe(&ramp)?;
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].value, Logic::High);
+            assert!((edges[0].time - (STARTUP_VNTOL - leakage) * ramp.end).abs() < 1e-24);
+
+            // Subsequent rises still require the full rearm margin.
+            assert!(g.jump(ramp.end, &ramp.last).is_none());
+            assert_eq!(g.jump(2e-9, &[0.2, 1., 0.]).unwrap().value, Logic::Low);
+            assert!(g.jump(3e-9, &ramp.last).is_none());
+            assert!(g.jump(4e-9, &[0., 1., 0.]).is_none());
+            assert_eq!(g.jump(5e-9, &ramp.last).unwrap().value, Logic::High);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negative_leakage_does_not_arm_a_rise_on_collapsed_rails() {
+        let mut g = ratio_receiver();
+        for leakage in [-STARTUP_VNTOL, -1e-7, -1e-19] {
+            let low = [leakage, 0., 0.];
+            g.initialize(&low);
+            assert!(g.jump(1e-9, &low).is_none());
+            assert!(g.jump(2e-9, &[1e-7, 0., 0.]).is_none());
+            assert_eq!(g.jump(3e-9, &[1., 1., 0.]).unwrap().value, Logic::High);
+        }
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub(super) fn advance(
         };
         c.observe(&events, log)?;
         // DRIVE stays at the cut, but receivers still update on each OPEN.
-        c.sample_wires(tick);
+        c.sample_wires(tick)?;
         let settled = c.settle_islands(PhysTime::at(tick), &[])?;
         c.observe(&settled, log)?;
         let before = if let Some(row) = row {

@@ -885,6 +885,7 @@ impl<'a> Circuit<'a> {
                         };
                         Ok(timing::Pin {
                             wire_only: is_oe(slot),
+                            receiver: slot >= n,
                             transfer: transfers[slot],
                             group,
                             pad,
@@ -1385,7 +1386,7 @@ impl<'a> Circuit<'a> {
         }
         // The OPEN reply is now on the SV inputs. The DRIVE frame carries the
         // settled outputs of that same exchange, before any analog corrections.
-        self.sample_wires(tick);
+        self.sample_wires(tick)?;
         let deliver_next = self.power.edge || !events.is_empty();
         self.observe(&events, log)?;
         Ok(Settlement {
@@ -1394,11 +1395,12 @@ impl<'a> Circuit<'a> {
         })
     }
 
-    fn sample_wires(&mut self, tick: SvTick) {
+    fn sample_wires(&mut self, tick: SvTick) -> Result<()> {
         for check in &mut self.scalars.timing {
-            check.wire(tick, &self.drives, &self.senses);
+            check.wire(tick, &self.drives, &self.senses)?;
         }
         self.power.wire(&self.drives, &self.senses, &self.host.bits);
+        Ok(())
     }
 
     fn settle_islands(
@@ -4567,7 +4569,7 @@ mod tests {
             (3, High, High),
             (4, Low, High),
         ] {
-            check.wire(SvTick(tick), &[Some(Low), Some(oe)], &[Low, clk, Low]);
+            check.wire(SvTick(tick), &[Some(Low), Some(oe)], &[Low, clk, Low])?;
         }
         let slack: Vec<_> = check.report(Tick::Ps).map(|(_, v)| v).collect();
         assert_eq!(slack, [None, None, Some(2e-12), Some(1e-12)]);
@@ -4576,6 +4578,12 @@ mod tests {
         assert!(checks
             .iter()
             .all(|c| c.exit == crate::Exit::Ok && c.name.contains("wire")));
+        // The pad pair must wait for its analog seal before another DRIVE
+        // or a checkpoint can consume the timing history.
+        let pads = &mut c.scalars.timing[0];
+        pads.wire(SvTick(0), &[Some(Low); 2], &[Low; 3])?;
+        assert!(pads.wire(SvTick(1), &[Some(Low); 2], &[High; 3]).is_err());
+        assert!(pads.save(&mut Vec::new()).is_err());
         Ok(())
     }
 
