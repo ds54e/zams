@@ -41,24 +41,21 @@ fn source_message(file: &Path, d: Diagnostic) -> String {
 fn voltage_guard<'a>(
     expr: &'a Expr,
     params: &ParameterValues,
-    check: &impl Fn(&BranchAccess) -> std::result::Result<(), Diagnostic>,
+    reference: &impl Fn(&'a BranchAccess) -> std::result::Result<&'a str, Diagnostic>,
 ) -> std::result::Result<(&'a str, &'a str, f64), Diagnostic> {
     match expr {
-        Expr::Branch(b) if b.kind == AccessKind::Voltage => {
-            check(b)?;
-            Ok((&b.p, b.n.as_deref().unwrap_or("0"), 0.))
-        }
+        Expr::Branch(b) if b.kind == AccessKind::Voltage => Ok((&b.p, reference(b)?, 0.)),
         Expr::Unary {
             op: UnaryOp::Pos,
             expr,
             ..
-        } => voltage_guard(expr, params, check),
+        } => voltage_guard(expr, params, reference),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
             ..
         } => {
-            let (p, n, level) = voltage_guard(expr, params, check)?;
+            let (p, n, level) = voltage_guard(expr, params, reference)?;
             Ok((n, p, -level))
         }
         Expr::Binary {
@@ -72,7 +69,7 @@ fn voltage_guard<'a>(
             } else {
                 (lhs, params.evaluate(rhs)?)
             };
-            let (p, n, offset) = voltage_guard(guard, params, check)?;
+            let (p, n, offset) = voltage_guard(guard, params, reference)?;
             Ok((p, n, offset - value))
         }
         Expr::Binary {
@@ -84,18 +81,16 @@ fn voltage_guard<'a>(
             if let (Expr::Branch(a), Expr::Branch(b)) = (lhs.as_ref(), rhs.as_ref()) {
                 if a.kind == AccessKind::Voltage
                     && b.kind == AccessKind::Voltage
-                    && a.n.as_deref().unwrap_or("0") == b.n.as_deref().unwrap_or("0")
+                    && reference(a)? == reference(b)?
                 {
-                    check(a)?;
-                    check(b)?;
                     return Ok((&a.p, &b.p, 0.));
                 }
             }
             if let Ok(level) = params.evaluate(lhs) {
-                let (p, n, offset) = voltage_guard(rhs, params, check)?;
+                let (p, n, offset) = voltage_guard(rhs, params, reference)?;
                 return Ok((n, p, -level - offset));
             }
-            let (p, n, offset) = voltage_guard(lhs, params, check)?;
+            let (p, n, offset) = voltage_guard(lhs, params, reference)?;
             Ok((p, n, offset + params.evaluate(rhs)?))
         }
         _ => Err(Diagnostic::error(
@@ -354,11 +349,6 @@ pub fn bind_parsed_driver(
             }
         }
     }
-    // Allocate on first use so an unused declaration adds no floating row.
-    let mut node = |builder: &mut CircuitBuilder, name: &str| match locals.get_mut(name) {
-        Some(local) => *local.get_or_insert_with(|| builder.private_node()),
-        None => builder.node(name),
-    };
     let values = ParameterValues::from_defaults(params).map_err(diagnostic)?;
     let variables: BTreeMap<_, _> = nets
         .iter()
@@ -469,7 +459,17 @@ pub fn bind_parsed_driver(
         values
             .event_tolerance(vtol.as_ref(), "expr_tol")
             .map_err(diagnostic)?;
-        let (p, n, level) = voltage_guard(expr, &values, &check).map_err(diagnostic)?;
+        let (p, n, level) = voltage_guard(expr, &values, &|branch| {
+            check(branch)?;
+            // Cancel common references using the same ground as node binding.
+            let n = branch.n.as_deref().unwrap_or("0");
+            if n.eq_ignore_ascii_case("gnd") || locals.get(n) == Some(&Some(GROUND)) {
+                Ok("0")
+            } else {
+                Ok(n)
+            }
+        })
+        .map_err(diagnostic)?;
         if !level.is_finite() {
             return Err(diagnostic(Diagnostic::error(
                 "VAMS-ELAB007",
@@ -511,6 +511,11 @@ pub fn bind_parsed_driver(
         pending.push((slot, (p, n, level), kind, ttol, assignments));
     }
 
+    // Allocate on first use so an unused declaration adds no floating row.
+    let mut node = |builder: &mut CircuitBuilder, name: &str| match locals.get_mut(name) {
+        Some(local) => *local.get_or_insert_with(|| builder.private_node()),
+        None => builder.node(name),
+    };
     let mut bound = Vec::with_capacity(transitions.len());
     for (lhs, initial, (delay, rise, fall), span) in transitions {
         let line = location(span);

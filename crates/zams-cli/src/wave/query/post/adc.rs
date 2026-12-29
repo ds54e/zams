@@ -251,7 +251,10 @@ fn linearity(flags: &Flags, y: &[f64], x: &[f64], codes: usize) -> Result<()> {
                     })
                     .collect()
             } else {
-                if x[..y.len()].windows(2).any(|p| p[1] <= p[0]) {
+                // Adaptive recordings can bracket a code change with two
+                // identical voltages. Keep both samples for the midpoint.
+                let x = &x[..y.len()];
+                if x.windows(2).any(|p| p[1] < p[0]) || (x.len() > 1 && x.first() == x.last()) {
                     return Err("--input requires an increasing ramp".into());
                 }
                 monotonic = y.windows(2).all(|p| p[0] <= p[1]);

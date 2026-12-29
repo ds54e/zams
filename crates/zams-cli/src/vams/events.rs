@@ -97,6 +97,9 @@ pub(super) fn bind(
     }
     let mut voltage = |level, delay, rise, fall| {
         let node = b.private_node();
+        // Stamp validation reads the initial node vector before the DC
+        // solve enforces the held slot and transition voltages.
+        b.ic(node, level);
         nodes.push(node);
         b.transition_voltage(node, GROUND, level, delay, rise, fall)
             .map_err(diagnostic)

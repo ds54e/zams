@@ -561,6 +561,36 @@ fn typed_cosim_replay_and_worker_counts_are_bit_exact() {
 }
 
 #[test]
+fn initial_step_resistance_is_available_for_the_first_stamp() {
+    let model = "module m(inout electrical out);
+        parameter real w=2u, l=1u;
+        real r;
+        analog begin
+          @(initial_step) r=1k*l/w;
+          I(out)<+V(out)/r;
+        end endmodule";
+    let b = Bench::new(model);
+    for hint in ["", ".nodeset v(out)=0.5"] {
+        b.write(
+            "bench.sp",
+            &format!("divider\nVin in 0 1\nR1 in out 500\n{hint}\n.tran 1n 3n\n.end"),
+        );
+        assert_eq!(b.rows("dc", &[]), [vec![0.5]]);
+        let rows = b.rows("sim", &[]);
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row[1], 0.5);
+        }
+    }
+
+    // A genuinely singular initial law must still fail stamp validation.
+    b.write("model.va", &model.replace("1k*l/w", "0"));
+    let run = b.run(&[&["dc"], MODEL, PROBE].concat());
+    assert_eq!(run.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("invalid initial device stamp"));
+}
+
+#[test]
 fn startup_events_fire_once_and_static_analyses_freeze_the_bias() {
     let b = Bench::new(
         "module m(inout electrical in,out);

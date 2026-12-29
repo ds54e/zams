@@ -29,9 +29,13 @@ fn comparator() -> Result<Simulator> {
 
 #[test]
 fn driver_crossings_accept_signed_offsets_ground_and_constant_sqrt() -> Result<()> {
-    for (parameter, expr, fraction) in [
+    for (declaration, expr, fraction) in [
         ("parameter real neg_vth = -0.3;", "V(in) + neg_vth", 0.3),
         ("", "V(in, 0) - V(ref)", 0.6),
+        ("", "V(in,GND) - V(ref)", 0.6),
+        ("electrical vss; ground vss;", "V(in,vss) - V(ref)", 0.6),
+        ("ground vss;", "V(in) - V(ref,vss)", 0.6),
+        ("ground a,b;", "V(in,a) - V(ref,b)", 0.6),
         ("parameter real vth = sqrt(0.81);", "V(in) - vth", 0.9),
     ] {
         let mut builder = CircuitBuilder::new();
@@ -41,7 +45,7 @@ fn driver_crossings_accept_signed_offsets_ground_and_constant_sqrt() -> Result<(
         builder.voltage(reference, GROUND, Source::Dc(0.6));
         let source = format!(
             "module drive(input electrical in, input electrical ref);
-             {parameter}
+             {declaration}
              analog begin
                @(cross({expr}, +1)) ;
              end endmodule"
@@ -53,6 +57,18 @@ fn driver_crossings_accept_signed_offsets_ground_and_constant_sqrt() -> Result<(
         assert!((events[0].time - fraction * 1e-9).abs() < 1e-15, "{expr}");
     }
     Ok(())
+}
+
+#[test]
+fn driver_cannot_cancel_an_ungrounded_reference() {
+    let source = "module drive(input electrical in, input electrical ref);
+        electrical vss;
+        analog @(cross(V(in,vss) - V(ref), 1)) ;
+        endmodule";
+    let err = bind_module(CircuitBuilder::new(), source, "drive", 1)
+        .err()
+        .expect("unequal references");
+    assert!(err.to_string().contains("VAMS-ELAB007"), "{err}");
 }
 
 #[test]

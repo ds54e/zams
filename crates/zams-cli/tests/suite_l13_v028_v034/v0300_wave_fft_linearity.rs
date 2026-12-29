@@ -154,6 +154,53 @@ fn ramp_and_nonmonotonic_levels() {
     assert_eq!(value(&s, "missing_codes"), 1.);
     assert_eq!(value(&s, "max_dnl_lsb"), 1.);
 }
+
+#[test]
+fn transition_ramp_keeps_both_sides_of_adaptive_code_edges() {
+    let b = Bench::new();
+    let measure = |trips: [f64; 7], status| {
+        let mut w = Writer::new(
+            std::fs::File::create(b.0.join("adc.zwf")).unwrap(),
+            &["time_s".into(), "v(ramp)".into(), "r(code)".into()],
+        )
+        .unwrap();
+        for (i, v) in trips.into_iter().enumerate() {
+            let t = (i + 1) as f64;
+            // The input can also round to the same value at the next time.
+            w.row(&[t, v, i as f64]).unwrap();
+            w.row(&[t, v, (i + 1) as f64]).unwrap();
+            w.row(&[t.next_up(), v, (i + 1) as f64]).unwrap();
+        }
+        w.finish().unwrap();
+        b.run(
+            &[
+                "wave",
+                "linearity",
+                "adc.zwf",
+                "--probe",
+                "r(code)",
+                "--bits",
+                "3",
+                "--method",
+                "transition",
+                "--input",
+                "v(ramp)",
+            ],
+            status,
+        )
+    };
+    let mut trips = [0.1, 0.2, 0.3, 0.43, 0.5, 0.6, 0.7];
+    let s = measure(trips, 0);
+    for metric in ["max_dnl_lsb", "max_inl_lsb"] {
+        assert!((value(&s, metric) - 0.3).abs() < 1e-12, "{s}");
+    }
+    assert_eq!(value(&s, "missing_codes"), 0.);
+    assert!(s.contains("\"monotonic\":true"));
+    trips.swap(2, 3);
+    measure(trips, 3);
+    measure([0.1; 7], 3);
+}
+
 #[test]
 fn cdac_binary_carry_unit_mismatch() {
     // Independent unit-error axes. At midscale every unit changes state.
