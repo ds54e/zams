@@ -436,7 +436,7 @@ impl Circuit {
     }
 
     // Both tables follow allocation order of fresh MNA branch unknowns.
-    fn transition_index(&self, row: Node) -> Option<usize> {
+    pub(super) fn transition_index(&self, row: Node) -> Option<usize> {
         self.transitions
             .binary_search_by_key(&row, |tr| tr.branch)
             .ok()

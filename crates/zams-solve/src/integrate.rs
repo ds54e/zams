@@ -4053,7 +4053,7 @@ impl Simulator {
     // Reduced solves have their own defect controls and replay mesh. A
     // full-space current probe can also invalidate a projected RC stage.
     fn control_device_current(&self) -> bool {
-        self.config.method == Method::SpiceTrap
+        matches!(self.config.method, Method::SpiceTrap | Method::Gear2)
             && self.adaptive_analog()
             && self.config.min_step < self.config.max_step
             && !self.config.reduced_newton
@@ -5587,7 +5587,10 @@ impl Simulator {
             let [up, down] = d.slopes(t);
             (up + down != 0.).then_some(i)
         });
-        let mut ramp_mid = None;
+        let isolated = self.adaptive_analog() && h <= self.behavioral_step_resolution();
+        let isolated_stage = isolated && matches!(method, Method::BackwardEuler | Method::TrBdf2);
+        let probe_diode = isolated && self.control_diode_current() && c.has_behavioral_sources();
+        let mut probe_mid = None;
         let mut refined_charge = None;
         let mut sampled_midpoint = false;
         let mut dense_rate = None;
@@ -5718,12 +5721,15 @@ impl Simulator {
                 (GAMMA, mid, last, report)
             }
             Method::SpiceTrap | Method::Gear2 => {
-                if restart
-                    && self.config.adaptive
-                    && self.config.noise_seed().is_none()
-                    && ramp_pads.clone().next().is_some()
+                // A chord cannot distinguish a diode voltage jump from a
+                // smooth ramp. Sample the circuit at the edge resolution.
+                if probe_diode
+                    || (restart
+                        && self.config.adaptive
+                        && self.config.noise_seed().is_none()
+                        && ramp_pads.clone().next().is_some())
                 {
-                    ramp_mid = Some(c.midpoint_state(tr(Auxiliary, 0.5)?));
+                    probe_mid = Some(c.midpoint_state(tr(Auxiliary, 0.5)?));
                     c.native_restore(&sample.native)?;
                 }
                 // At the mesh floor, Trap integrates the dense current chord
@@ -6259,6 +6265,10 @@ impl Simulator {
                     0.
                 }
             };
+            let stage = probe_mid.as_ref().unwrap_or(mid);
+            let jump = (isolated_stage || probe_diode)
+                && c.has_behavioral_sources()
+                && c.behavioral_jump([(t, &first), (t + m * h, stage), (end, &last)]);
             let junctions = self
                 .control_diode_current()
                 .then(|| {
@@ -6268,6 +6278,7 @@ impl Simulator {
                         self.config.rtol,
                         h,
                         self.config.trtol.unwrap_or(7.),
+                        jump.then_some(stage),
                     )
                 })
                 .into_iter()
@@ -6300,7 +6311,7 @@ impl Simulator {
             // Bound interpolation error directly: a guard can cross inside
             // one step, irrespective of the integrated charge error.
             let pads = ramp_pads.map(|i| {
-                let sample = ramp_mid.as_ref().unwrap_or(mid)[i];
+                let sample = stage[i];
                 let chord = first[i] + m * (last[i] - first[i]);
                 let tol = c.state_atol(i, self.config.atol)
                     + self.config.rtol * first[i].abs().max(last[i].abs());
@@ -6721,13 +6732,7 @@ impl Simulator {
                 // Once a behavioral step is isolated to the same resolution
                 // as a voltage impulse, the stage can be on either plateau.
                 // Keep charge and port quadrature under their usual budgets.
-                let isolated = matches!(method, Method::BackwardEuler | Method::TrBdf2)
-                    && self.adaptive_analog()
-                    && h <= self.behavioral_step_resolution();
-                let jump = isolated
-                    && c.has_behavioral_sources()
-                    && c.behavioral_jump([(t, &first), (t + m * h, mid), (end, &last)]);
-                let native_pins = if isolated {
+                let native_pins = if isolated_stage {
                     c.algebraic_osdi_pins()
                 } else {
                     &[]

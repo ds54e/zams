@@ -21275,13 +21275,13 @@ impl Circuit {
             };
             let first = self.differentiated_trial(t, x, trial_target, workspace, verify);
             // A free common-mode rate can spoil rank on a floating plate
-            // even in an intermediate Newton tangent. Retry in scaled rate
-            // units, retaining verification of the final physical rows.
+            // even in an intermediate Newton tangent. At a linear corner,
+            // cancelling DC flux terms can also leave a spurious winding
+            // voltage. Refine in scaled rate units and verify the original rows.
             let retry = || {
                 !self.core.groups.is_empty()
                     || (verify
-                        && (workspace.native.is_some()
-                            || (!self.has_inductors() && self.is_purely_linear_for_lu_reuse())))
+                        && (workspace.native.is_some() || self.is_purely_linear_for_lu_reuse()))
             };
             let mut trial = match first {
                 Err(e) if mode == JumpSolve::Strict && retry() => {
@@ -22182,12 +22182,23 @@ impl Circuit {
         rtol: f64,
         h: f64,
         trtol: f64,
+        jump_mid: Option<&'a [f64]>,
     ) -> impl Iterator<Item = (usize, f64)> + Clone + 'a {
         self.core.diodes.iter().map(move |d| {
             let (v0, i0, g0) = d.operating_point(first);
             let (v1, i1, g1) = d.operating_point(last);
             let tol = self.current_tolerance() + rtol * i0.abs().max(i1.abs());
             let row = if d.p == GROUND { d.n } else { d.p };
+            // Across an isolated comparator edge, a memoryless diode can
+            // jump between two plateaus. The smooth ramp estimate then
+            // never shrinks. Require a solved plateau on this junction.
+            if let Some(mid) = jump_mid.filter(|_| d.charge_device.is_none()) {
+                let vm = voltage(mid, d.p) - voltage(mid, d.n);
+                let vtol = self.core.tolerances[2] + rtol * v0.abs().max(v1.abs());
+                if (vm - v0).abs().min((vm - v1).abs()) <= vtol {
+                    return (row.0, 0.);
+                }
+            }
             // An error in mean junction current transfers h times that
             // error in charge, including during reverse recovery.
             let tol = if d.diffusion_only && row != GROUND {

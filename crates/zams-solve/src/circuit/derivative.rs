@@ -257,19 +257,29 @@ impl Circuit {
     // Pair each prescribed KCL row with its branch current for transient
     // quadrature. A nonlinear load driving a free storage terminal already
     // enters charge LTE there. A capacitor on a prescribed voltage does not
-    // provide that check. Decide per load so unrelated storage is harmless.
+    // provide that check. Decide separately for each current path.
     pub(crate) fn prescribed_current_rows(&self) -> Vec<(usize, usize)> {
         if !self.has_behavioral_sources() && !self.has_pn_junctions() {
             return Vec::new();
         }
         let mut rails = Vec::new();
-        let mut clamped = vec![false; self.core.init.len()];
-        for (law, _) in self.startup_voltage_sources() {
+        let ground = self.core.init.len();
+        let mut clamped = vec![false; ground];
+        let mut dc = super::circuit_components::Components::new(ground + 1);
+        for (law, source) in self.startup_voltage_sources() {
             let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            if matches!(self.core.sources[source].2, Source::Dc(_))
+                && self.transition_index(law.row).is_none()
+            {
+                dc.join(p.0.min(ground), n.0.min(ground));
+            }
             if let Some((rail, _)) = super::circuit_components::grounded_rail(p, n) {
                 clamped[rail.0] = true;
                 rails.push((rail.0, law.row.0));
             }
+        }
+        for (_, p, n) in self.ideal_jumpers() {
+            dc.join(p.0.min(ground), n.0.min(ground));
         }
         let mut loaded = vec![false; clamped.len()];
         let mut load = |pins: &[Node]| {
@@ -289,8 +299,26 @@ impl Circuit {
             load(&[diode.p, diode.n]);
         }
         let mut outputs = Vec::new();
-        for device in &self.core.devices {
+        let mut channels = self.core.mos1_group.iter().peekable();
+        for (index, device) in self.core.devices.iter().enumerate() {
             let dev = &device.0;
+            if let Some((_, mos)) = channels.next_if(|(i, _)| *i == index) {
+                // A free drain sees the channel and drain junction. The
+                // source-to-bulk current bypasses it, and vice versa.
+                let [d, _, s, _] = mos.terminals;
+                if d != s {
+                    load(&[d, s]);
+                }
+                // A fixed junction drop gives constant current. Selecting
+                // its rail would instead measure curvature of the channel
+                // already controlled by the free terminal's charge.
+                dev.dc_junctions(&mut |p, n, isat, _| {
+                    if isat > 0. && dc.root(p.0.min(ground)) != dc.root(n.0.min(ground)) {
+                        load(&[p, n]);
+                    }
+                });
+                continue;
+            }
             if !dev.has_nonlinear_resist() {
                 continue;
             }

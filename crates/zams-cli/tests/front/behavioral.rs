@@ -1188,3 +1188,155 @@ fn issue_1169_comparator_steps_transfer_charge_and_restart_at_both_edges() {
         close(measurement(&run(mos, method), "x"), 9.78534e-8, 1e-10);
     }
 }
+
+fn replay_transient(deck: &Deck, probes: &str, options: &[&str]) -> String {
+    let run = |threads| {
+        let args = [
+            "--threads",
+            threads,
+            "--probe",
+            probes,
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "run.zwf",
+        ];
+        let result = deck.run("sim", &[&args[..], options].concat());
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{threads}T {options:?}: {log}");
+        (log, std::fs::read(deck.0.join("run.zwf")).unwrap())
+    };
+    let (log, wave) = run("1");
+    let (parallel, other) = run("4");
+    assert_eq!(log, parallel);
+    assert!(
+        wave == other,
+        "accepted samples differ at 1T and 4T: {options:?}"
+    );
+    log
+}
+
+#[test]
+fn issue_2047_transformer_preserves_dc_bias_at_pulse_corners() {
+    let source = "AC-coupled transformer with a biased secondary
+V1 a 0 PULSE(0 1 1u 0.1u 0.1u 5u 10u)
+C1 a w 1u
+Rs w b 5
+L1 b 0 10u
+Vdd q 0 1
+R2 q e 0.3
+L2 e 0 10u
+K1 L1 L2 0.5
+.tran 0.1u 20u
+.meas tran bias FIND i(L2) AT=1u
+.meas tran vb FIND v(b) AT=20u
+.meas tran i2 FIND i(L2) AT=20u
+.end";
+    let deck = Deck::new(source);
+    let rser = Deck::new(&source.replace("R2 q e 0.3\nL2 e 0 10u", "L2 q 0 10u rser=0.3"));
+    // RK4 at 1 ns and 0.5 ns on the capacitor voltage and both winding
+    // currents. Allow for first-order truncation with backward Euler.
+    for (circuit, method) in [
+        (&deck, "trap"),
+        (&deck, "gear"),
+        (&deck, "be"),
+        (&deck, "trbdf2"),
+        (&rser, "trap"),
+    ] {
+        let log = replay_transient(circuit, "v(b),i(L1),i(L2)", &["--method", method]);
+        close(measurement(&log, "bias"), 1. / 0.3, 1e-12);
+        let tol = if method == "be" { 2e-3 } else { 3e-4 };
+        close(measurement(&log, "vb"), 0.0198222385, tol);
+        close(measurement(&log, "i2"), 3.3854539284, tol);
+    }
+}
+
+#[test]
+fn issue_2048_mos1_bulk_charge_with_a_capacitive_load() {
+    for pins in ["in g out", "out g in"] {
+        let deck = Deck::new(&format!(
+            "Forward-biased PMOS pass device
+Vdd vdd 0 1.2
+Vin in 0 PWL(0 0 4u 1.9 8u 0)
+Vg g 0 0
+M1 {pins} vdd pm w=10u l=1u
+C1 out 0 10p
+R1 out 0 10k
+.model pm PMOS(level=1 vto=-0.5 kp=80u is=1e-14)
+.tran 50n 10u
+.meas tran q INTEG i(Vdd) FROM=0 TO=10u
+.end"
+        ));
+        // The driven junction alone contributes 2 Is Vt exp(0.7/Vt) / slope.
+        // Allow 0.25% for the other junction and quadrature on the two ramps.
+        for options in [&[][..], &["--reltol", "1e-6"], &["--method", "gear"]] {
+            let log = replay_transient(&deck, "i(Vdd),v(out)", options);
+            close(measurement(&log, "q") / 6.17523163e-10, 1., 0.0025);
+        }
+    }
+}
+
+#[test]
+fn issue_2048_ideal_bulk_short_preserves_the_loaded_drain_voltage() {
+    // Both pins move, but Vbs stays zero. Inserting a current meter or
+    // jumper must leave the channel on the drain capacitor's error control.
+    for method in ["trap", "gear"] {
+        let drain = |bulk: &str, tie: &str| {
+            let deck = Deck::new(&format!(
+                "MOS1 with a moving source and shorted bulk
+Vdd vdd 0 2
+Vg g 0 PULSE(0 1.5 1n 1n 1n 100n 200n)
+R1 vdd d 50k
+C1 d 0 100f
+Vs s 0 PWL(0 0.1 6n 0.2)
+{tie}
+M1 d g s {bulk} nm w=2u l=1u
+.model nm NMOS(level=1 vto=0.5 kp=20u lambda=0.05)
+.tran 50p 6n
+.meas tran vd FIND v(d) AT=6n
+.end"
+            ));
+            let log = replay_transient(&deck, "v(d)", &["--method", method]);
+            measurement(&log, "vd")
+        };
+        let tied = drain("s", "");
+        for tie in ["Vb b s 0", "Rb b s 0"] {
+            close(drain("b", tie), tied, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn issue_2049_behavioral_step_into_a_memoryless_diode() {
+    for (drive, rs, voltage) in [
+        ("B1 0 o I='v(in)>0.9 ? 1m : 0'", 0, 0.62944091),
+        ("B1 0 o I='v(in)>0.9 ? 1m : 0'", 100, 0.66103282),
+        ("B1 p 0 V='v(in)>0.9 ? 1 : 0'\nRs p o 1k", 0, 0.49881294),
+    ] {
+        let deck = Deck::new(&format!(
+            "Comparator driving a diode
+Vin in 0 PULSE(0 1.8 1n 1n 1n 4n 10n)
+{drive}
+D1 o 0 dm
+R1 o 0 1k
+.model dm D(is=1e-14 rs={rs})
+.tran 0.1n 20n
+.meas tran v FIND v(o) AT=4n
+.meas tran up WHEN v(o)=0.3 RISE=1
+.meas tran down WHEN v(o)=0.3 FALL=1
+.end"
+        ));
+        for options in [
+            &[][..],
+            &["--preset", "ax"],
+            &["--preset", "mx"],
+            &["--reltol", "1e-6"],
+        ] {
+            let log = replay_transient(&deck, "v(in),v(o)", options);
+            // Solve I = Is expm1((v - I Rs) / Vt) with I = Idrive - v / 1k.
+            close(measurement(&log, "v"), voltage, 1e-6);
+            close(measurement(&log, "up"), 1.5e-9, 1e-15);
+            close(measurement(&log, "down"), 6.5e-9, 1e-15);
+        }
+    }
+}
