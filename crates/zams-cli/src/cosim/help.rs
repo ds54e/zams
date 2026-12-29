@@ -32,7 +32,7 @@ Recordings and results
   --event-log FILE                Transitions (default cosim.events)
   --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
   --observe-out FILE.observe      Record passive RTL changes separately from boundary events
-  --verify-timing                 Rerun with half the largest accepted step per island
+  --verify-timing                 Rerun with smaller steps and tighter local error control
   --vcd-out FILE, --vcd FILE      Merged voltages and transitions in VCD
   --fst-out FILE, --fst FILE      Same trace in binary FST
   --no-clobber                    Refuse existing files. By default, a successful

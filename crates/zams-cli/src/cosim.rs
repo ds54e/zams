@@ -2884,7 +2884,10 @@ impl Session {
                 return Err(format!("missing timing check {} at half step", check.name).into());
             }
             if let Some((a, b)) = check.margin.zip(other.margin) {
-                let uncertainty = (a - b).abs();
+                // We report the coarse slack. At half step its leading error is
+                // 2x the change for Euler and 4/3x for second order. As in EM/IR,
+                // allow extra room for moving extrema and timestamp roundoff.
+                let uncertainty = 4. * (a - b).abs() + 64. * f64::EPSILON * self.end;
                 check.uncertainty = Some(uncertainty);
                 if a.abs() <= uncertainty {
                     check.exit = crate::Exit::Inconclusive;
@@ -3069,8 +3072,9 @@ impl Session {
                 config.max_step = config.max_step.min(cap);
             }
             if let Some(steps) = coarse_steps {
-                // Refine each island independently. Adaptive stepping can keep
-                // the entire coarse mesh well below even the deck's limit.
+                // The longest step can be in a quiet interval. Also refine
+                // startup, the sqrt(reltol) ramp bound and the adaptive LTE
+                // budget (a cubic local defect falls eightfold at half step).
                 let used = steps[inputs.len()];
                 if used > 0. {
                     config.max_step = config.max_step.min(used);
@@ -3081,6 +3085,11 @@ impl Session {
                         "--verify-timing would require a step below the solver minimum".into(),
                     );
                 }
+                config.initial_step = (0.5 * config.initial_step).max(config.min_step);
+                config.rtol *= 0.25;
+                // Use the stricter default of 1 for both restart and history
+                // steps. SpiceTrap otherwise relaxes the latter to 7.
+                config.trtol = Some(config.trtol.unwrap_or(1.) * 0.125);
             }
             crate::sim::noise::seed_trial(&mut config, run);
             if named_islands {

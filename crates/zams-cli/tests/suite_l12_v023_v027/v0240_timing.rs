@@ -71,6 +71,105 @@ fn closed_form_rc_two_steps_and_uncertainty() {
 }
 
 #[test]
+fn issue_1854_verified_timing_covers_rc_crossing_error() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module dut(input wire ck, d, output reg q);
+  initial q = 0;
+  always @(posedge ck) q <= d;
+endmodule\n",
+    );
+    // The fast deck takes its largest steps between edges. The slow deck
+    // reaches the step cap near the crossing too.
+    for (scale, cap, setup) in [(1, 1000, 49.8), (10, 200, 494.24)] {
+        let k = f64::from(scale);
+        let ns = |ps: u32| f64::from(ps * scale) / 1000.;
+        let period = ns(10000);
+        let edge = ns(20);
+        b.put(
+            "d.sp",
+            &format!(
+                "Data through RC into a flop
+Vdd vdd 0 1.2
+Vck ck 0 PULSE(0 1.2 {period}n {edge}n {edge}n {}n {period}n)
+Vd dd 0 PULSE(0 1.2 {}n {edge}n {edge}n {}n {}n)
+Rd dd d {}k
+Cd d 0 100f
+Rq q 0 100k
+.tran {scale}n {}n
+.end\n",
+                ns(4980),
+                ns(9800),
+                ns(9980),
+                ns(20000),
+                1.4 * k,
+                ns(60000)
+            ),
+        );
+        // Reverse the pins for hold. The direct ramp departs at 1/3 Vdd
+        // instead of arriving at 2/3, so subtract that time from the limit
+        // to give both checks the same exact slack.
+        let ramp = 20. * k;
+        let pins = |setup: f64| {
+            let hold = setup - ramp / 3.;
+            format!(
+                r#"{{"schema_version":3,"structure":{{"timing_max_step_ps":{cap},"settings":{{"vdd":"vdd"}},
+"ports":{{"a2d":[{{"port":"ck","node":"ck"}},{{"port":"d","node":"d"}}],"d2a":[{{"port":"q","node":"q"}}]}}}},
+"checks":{{"setup_hold":[{{"name":"cap","data":"d","clock":"ck","setup_ps":{setup},"hold_ps":10}},
+                        {{"name":"rev","data":"ck","clock":"d","hold_ps":{hold}}}]}}}}"#
+            )
+        };
+        b.put("map.json", &pins(setup));
+        let verify = |threads: &str| {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&b.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .args(["cosim", "d.sp", "dut.sv", "--top", "dut"])
+                .args(["--connect", "map.json", "--digital-backend", "icarus"])
+                .args(["--verify-timing", "--no-wave", "--json"])
+                .args(["--threads", threads])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(5), "{out:?}");
+            // Compare every byte except the thread count in provenance.
+            String::from_utf8(out.stdout).unwrap().replacen(
+                &format!("\"threads\":{threads}"),
+                "\"threads\":1",
+                1,
+            )
+        };
+        let single = verify("1");
+        assert_eq!(single, verify("4"));
+        let r = json::parse(&single);
+
+        // Closed-form time in ps to reach 2/3 Vdd after a linear ramp into RC.
+        let tau = 140. * k;
+        let arrival = tau * (3. * tau / ramp * (ramp / tau).exp_m1()).ln();
+        let exact = (200. * k + ramp * 2. / 3. - arrival - setup) * 1e-12;
+        assert!(exact < 0.);
+        for name in ["cap_physical_setup", "rev_physical_hold"] {
+            let c = check(&r, name);
+            let margin = c["margin"].number();
+            assert!(margin > 0., "{c:?}");
+            assert!(c["uncertainty_s"].number() >= margin - exact, "{c:?}");
+            assert_eq!(c["status"].string(), "INCONCLUSIVE");
+        }
+        assert_eq!(check(&r, "cap_physical_hold")["status"].string(), "PASS");
+        b.cosim(
+            &pins(30. * k),
+            "icarus",
+            &["--verify-timing", "--no-wave"],
+            0,
+        );
+    }
+}
+
+#[test]
 fn verified_sweep_matches_each_standalone_setup_check() {
     if !installed("iverilog") {
         return;

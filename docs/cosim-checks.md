@@ -24,9 +24,15 @@ Negative slack gives exit 1. Set `report_only` per check or under `report`
 to keep verdicts without binding the exit status.
 
 Set `structure.timing_max_step_ps` to cap the analog step. With
-`--verify-timing`, a second run limits each island to half its largest
-accepted step, even when adaptive stepping stayed below the cap. A margin within
-`uncertainty_s` is inconclusive. With `--sweep --verify-timing`, each corner
+`--verify-timing`, a second run halves each island's initial step and limits
+its maximum step to half the largest accepted step. It also tightens the
+ramp and local error controls so that edges get finer steps even when the
+longest step was in a quiet interval.
+
+The reported slack comes from the original run. Its estimated
+`uncertainty_s` is four times the absolute change in slack plus an allowance
+for timestamp roundoff. A slack within that distance of zero is inconclusive
+(exit 5). With `--sweep --verify-timing`, each corner
 gets its own second run. The table adds `timing_*_uncertainty_s` columns
 for configured limits and keeps the original run's slack and hashes.
 JSON checks identify the corner by `point`. For a single run, inspect
