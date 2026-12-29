@@ -296,6 +296,78 @@ Rload out 0 1k
 }
 
 #[test]
+fn transient_rectifier_finds_the_load_limit_with_and_without_junction_charge() {
+    let charged = "Half-wave rectifier
+.param r=1k
+V1 in 0 SIN(0 2 10meg)
+D1 in out dd
+C1 out 0 100p
+R1 out 0 {r}
+.model dd d(is=1e-14 cjo=1p tt=1n)
+.tran 5n 500n 0 1n
+.end";
+    let no_charge = charged.replace(" cjo=1p tt=1n", "");
+    let no_tmax = charged.replace(" 0 1n", "");
+    for (deck, r, seed) in [
+        (charged, 1060, "63"),
+        (charged, 1090, "63"),
+        (charged, 940, "7"),
+        (charged, 910, "63"),
+        (no_charge.as_str(), 1090, "63"),
+        (no_tmax.as_str(), 1090, "63"),
+    ] {
+        // The terminal voltage increases with load resistance. Set the
+        // bound with a tighter independent solve at a known signed draw.
+        let at_limit = deck.replace("r=1k", &format!("r={r}"));
+        let wave = run(
+            &at_limit,
+            "sim",
+            &["--probe", "v(out)", "--reltol", "1e-6"],
+            0,
+        );
+        let limit = wave.lines().last().unwrap().split_once(',').unwrap().1;
+        let u = (f64::from(r) - 1000.) / 30.;
+        let estimate = |threads| {
+            run(
+                deck,
+                "yield",
+                &[
+                    "--analysis",
+                    "tran",
+                    "--node",
+                    "out",
+                    "--vary",
+                    "r=30",
+                    if u > 0. { "--upper" } else { "--lower" },
+                    limit,
+                    "--samples",
+                    "256",
+                    "--target-sigma",
+                    "1",
+                    "--seed",
+                    seed,
+                    "--threads",
+                    threads,
+                    "--json",
+                ],
+                0,
+            )
+        };
+        let report = estimate("4");
+        if deck == charged && r == 1090 {
+            assert_eq!(report, estimate("1"));
+        }
+        let doc = json::parse(&report);
+        let s = &doc["summary"];
+        assert!((s["mpp"].at(0) - u).abs() < 0.01, "{report}");
+        assert!(
+            (s["sigma_equiv"].number() - u.abs()).abs() < 0.05,
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn bad_inputs_and_failed_spice_evaluations_withhold_the_certificate() {
     let reject = |extra: &[&str], code, message: &str| {
         let mut args = vec!["--node", "out", "--json"];

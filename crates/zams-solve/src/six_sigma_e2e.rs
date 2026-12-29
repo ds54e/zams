@@ -588,7 +588,13 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             .transient
             .as_ref()
             .ok_or_else(|| error("missing .tran"))?;
-        let mut sim = Simulator::new(circuit, config.clone(), vec![], true)?;
+        let mut config = config.clone();
+        // The adjoint differentiates on the accepted grid. With nonlinear
+        // charge, tiny changes in the draw can perturb successive LTE
+        // proposals enough to swamp the HL-RF residual. Round proposals
+        // to the adaptive ladder in both the search and the sample.
+        config.step_ladder = circuit.nonlinear_nodal_charge();
+        let mut sim = Simulator::new(circuit, config, vec![], true)?;
         if let Some(schedule) = schedule {
             let result = checkpointed_objective_sensitivity(
                 &mut sim,
