@@ -561,7 +561,9 @@ impl Measure {
             |operand, analysis| {
                 let name = operand.to_ascii_lowercase();
                 let component = match (analysis, single_call(&name)) {
-                    ("ac", Some("vp" | "ip" | "ph" | "phase" | "arg" | "cph")) => Component::Phase,
+                    // cph already yields a continuous vector in the selected
+                    // units. Only principal angles need short-arc unwrapping.
+                    ("ac", Some("vp" | "ip" | "ph" | "phase" | "arg")) => Component::Phase,
                     ("ac", Some("vdb" | "idb" | "db" | "db20")) => Component::Decibels,
                     _ => Component::Real,
                 };

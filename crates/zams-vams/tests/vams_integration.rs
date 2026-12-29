@@ -553,7 +553,14 @@ module top;
   load u_load(.p(net1));
 endmodule"
         );
-        compile_vams(&src, &Default::default())
+        // The single-endpoint cases leave the other module uninstantiated.
+        compile_vams(
+            &src,
+            &ElaborateOptions {
+                top_module: Some("top".into()),
+                ..Default::default()
+            },
+        )
     };
     let monitor = "monitor u_mon(.x(net1));";
     let driver = "driver u_drv(.y(net1));";

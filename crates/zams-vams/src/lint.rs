@@ -79,6 +79,7 @@ pub(crate) type ConnectModules<'a> = BTreeMap<&'a str, ConnectModuleSymbols<'a>>
 pub(crate) struct LintOutput<'a> {
     pub diagnostics: Vec<Diagnostic>,
     pub modules: Modules<'a>,
+    pub instantiated: BTreeSet<&'a str>,
     pub connect_modules: ConnectModules<'a>,
 }
 
@@ -198,6 +199,7 @@ pub(crate) fn lint_source_inner<'a>(
     LintOutput {
         diagnostics: diags,
         modules,
+        instantiated,
         connect_modules,
     }
 }

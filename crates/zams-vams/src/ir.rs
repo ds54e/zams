@@ -473,7 +473,7 @@ pub(crate) fn lower_stmt(
             else_branch,
             ..
         } => {
-            let condition = format_expr(cond, &mut node, scope)?;
+            let condition = render_expr(cond, &mut node, scope)?.text;
             let mut yes = Vec::new();
             let mut no = Vec::new();
             lower_stmt(
@@ -1110,6 +1110,27 @@ fn render_operand(
     node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
     scope: EmitScope<'_>,
 ) -> Result<Operand, Diagnostic> {
+    let mut value = render_expr(expr, node, scope)?;
+    // OpenVAF can coerce the other arm of ?: or operand of == to bool.
+    // Materialize the Verilog-A integer result, leaving conditions intact.
+    let boolean = match expr {
+        Expr::Unary {
+            op: UnaryOp::Not, ..
+        } => true,
+        Expr::Binary { op, .. } => op.is_predicate() || matches!(op, BinaryOp::And | BinaryOp::Or),
+        _ => false,
+    };
+    if boolean {
+        value.text = format!("({} ? 1 : 0)", value.text);
+    }
+    Ok(value)
+}
+
+fn render_expr(
+    expr: &Expr,
+    node: &mut impl FnMut(&BranchAccess) -> Result<ResolvedBranch, Diagnostic>,
+    scope: EmitScope<'_>,
+) -> Result<Operand, Diagnostic> {
     let (inst, params) = (scope.prefix, scope.params);
     let invalid = |msg| Diagnostic::error("VAMS-ELAB007", expr.span(), msg);
     let mut kind = NumericKind::Real;
@@ -1235,6 +1256,9 @@ fn render_operand(
                         && matches!(a, Expr::Array(zeros, _) if zeros.is_empty())
                     {
                         Ok(String::new()) // LRM null zeros argument.
+                    } else if name == "idt" && i == 2 {
+                        // Like an if condition, the reset takes a predicate directly.
+                        Ok(render_expr(a, node, scope)?.text)
                     } else {
                         let operand = render_operand(a, node, scope)?;
                         promoted = promoted.promote(operand.kind);
@@ -1415,7 +1439,7 @@ fn render_operand(
         } => {
             crate::typed::constant::check_ternary(then_expr, else_expr)
                 .map_err(|msg| Diagnostic::error("VAMS-ELAB007", *span, msg))?;
-            let test = format_expr(cond, node, scope)?;
+            let test = render_expr(cond, node, scope)?.text;
             let yes = render_operand(then_expr, node, scope.guarded_by(cond, true))?;
             let no = render_operand(else_expr, node, scope.guarded_by(cond, false))?;
             kind = yes.kind.promote(no.kind);
@@ -1649,6 +1673,22 @@ mod tests {
             AnalogElement::BehavioralContrib { .. }
         ));
         assert!(ir.emit_openvaf_va().contains("ddt(V(a), Voltage)"));
+    }
+
+    #[test]
+    fn idt_keeps_reset_as_a_condition_but_promotes_nested_numeric_predicates() {
+        let src = "module m(inout electrical p);
+            parameter integer k=1;
+            analog I(p) <+ idt(V(p), k > 0 ? 2 : k < 0, (V(p) > 0) == 2);
+            endmodule";
+        let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+        let va = ir.emit_openvaf_va();
+        let initial = "((k > 0) ? 2 : ((k < 0) ? 1 : 0))";
+        let reset = "(((V(p) > 0) ? 1 : 0) == 2)";
+        assert!(
+            va.contains(&format!("idt(V(p), {initial}, {reset})")),
+            "{va}"
+        );
     }
 
     #[test]

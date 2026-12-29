@@ -1028,13 +1028,19 @@ impl State {
         let selected = if target.eq_ignore_ascii_case(active) {
             self.current.clone()
         } else {
-            let plots = self
-                .plots
-                .iter()
+            let live = self.plots.iter().filter(|(_, plot)| plot.solved());
+            let in_group = |name: &str, plot: &Data| {
+                name == self.current || (p.run >= group_start && plot.run >= group_start)
+            };
+            // Only widen the search when this run could supply an operating
+            // point as a DC fallback. A separate AC run still cannot supply DC.
+            let prefer_sweep = target.eq_ignore_ascii_case("dc")
+                && live.clone().any(|(name, plot)| {
+                    in_group(name, plot) && report.runs[plot.run].analysis == "op"
+                });
+            let plots = live
                 .filter(|(name, plot)| {
-                    plot.solved()
-                        && (**name == self.current
-                            || (p.run >= group_start && plot.run >= group_start))
+                    in_group(name, plot) || (prefer_sweep && report.runs[plot.run].analysis == "dc")
                 })
                 .map(|(name, plot)| (plot.run, report.runs[plot.run].analysis, name));
             measurement_plot(target, plots)
@@ -1686,7 +1692,8 @@ impl Session<'_> {
                 let args = expanded.as_str();
                 let site = (origin.file.clone(), origin.line);
                 if let Some(range) = self.plan.cases[self.index].dispatch.get(&site).cloned() {
-                    vm.sweeps.clear();
+                    // Keep the deck points of earlier sweeps together for
+                    // meas dc after op. Explicit plot selection still isolates a point.
                     vm.group_start = self.report.runs.len();
                     for i in range {
                         self.step(i, vm)?;

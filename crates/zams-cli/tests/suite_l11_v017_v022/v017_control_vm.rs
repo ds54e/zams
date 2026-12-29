@@ -80,6 +80,117 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) {
+    let b = Bench::new();
+    let reports = ["1", "4"].map(|workers| {
+        let mut cmd = b.command(deck);
+        if batch {
+            cmd.arg("-b");
+        }
+        let out = cmd
+            .env("RAYON_NUM_THREADS", workers)
+            .args(["bench.sp", "--json", "--threads", workers])
+            .output()
+            .unwrap();
+        json::parse(&success(out))
+    });
+    for &(run, name, reference) in expected {
+        let [one, four] = reports
+            .each_ref()
+            .map(|report| report["runs"].array()[run]["measurements"][name].number());
+        assert_eq!(one.to_bits(), four.to_bits(), "{name}");
+        assert!(
+            (one - reference).abs() <= 1e-12 * reference.abs().max(1.),
+            "{name}: {one} vs {reference}"
+        );
+    }
+}
+
+#[test]
+fn issue_1867_continuous_phase_is_unwrapped_once_across_many_turns() {
+    for (batch, units, degree) in [
+        (false, "", 1.),
+        (false, "set units=radians", 1f64.to_radians()),
+        (true, "", 1f64.to_radians()),
+    ] {
+        // A matched line has phase -360 * frequency * delay in degrees.
+        let deck = format!(
+            "matched delay
+V1 in 0 dc 0 ac 1
+T1 in 0 out 0 z0=50 td=1u
+R1 out 0 50
+.control
+{units}
+ac lin 501 1k 5meg
+let p=cph(v(out))
+meas ac mid find cph(v(out)) at=2.5meg
+meas ac late find cph(v(out)) at=4.5meg
+meas ac low min cph(v(out))
+meas ac edge when cph(v(out))={} fall=1
+meas ac saved find p at=2.5meg
+meas ac wrapped find vp(out) at=2.5meg
+.endc
+.end",
+            -900. * degree
+        );
+        check_measurements(
+            &deck,
+            batch,
+            &[
+                (0, "mid", -900. * degree),
+                (0, "late", -1620. * degree),
+                (0, "low", -1800. * degree),
+                (0, "edge", 2.5e6),
+                (0, "saved", -900. * degree),
+                (0, "wrapped", -900. * degree),
+            ],
+        );
+    }
+}
+
+#[test]
+fn issue_1868_dc_prefers_the_latest_live_sweep_over_op() {
+    let deck = |commands: &str| {
+        format!(
+            "divider
+V1 in 0 dc 0.3 ac 1
+R1 in out 1k
+R2 out 0 1k
+.control
+{commands}
+meas dc peak max v(out)
+.endc
+.end"
+        )
+    };
+    let sweep = "dc v1 0 2 0.1";
+    let after_op = deck(&format!("{sweep}\nop"));
+    for batch in [false, true] {
+        let input = after_op.replace(".endc", "meas op bias max v(out)\n.endc");
+        check_measurements(&input, batch, &[(0, "peak", 1.), (1, "bias", 0.15)]);
+    }
+    let stepped = after_op.replace(
+        "R2 out 0 1k",
+        ".param load=1k\n.step param load list 1k 3k\nR2 out 0 {load}",
+    );
+    check_measurements(&stepped, false, &[(0, "peak", 1.), (1, "peak", 1.5)]);
+    let mixed =
+        deck(&format!("{sweep}\nrun")).replace(".control", ".op\n.ac lin 1 1k 1k\n.control");
+    check_measurements(&mixed, false, &[(0, "peak", 1.)]);
+    let two = format!("{sweep}\ndc v1 0 4 0.1\nop");
+    check_measurements(&deck(&two), false, &[(1, "peak", 2.)]);
+    for command in ["destroy dc2", "setplot dc1"] {
+        check_measurements(
+            &deck(&format!("{two}\n{command}")),
+            false,
+            &[(0, "peak", 1.)],
+        );
+    }
+    check_measurements(&deck("op"), false, &[(0, "peak", 0.15)]);
+    let err = Bench::new().fail(&deck(&format!("{sweep}\nac lin 1 1k 1k")));
+    assert!(err.contains("active plot is ac"), "{err}");
+}
+
 #[test]
 fn log_and_trigonometry_agree_in_direct_and_batch_runs() {
     let b = Bench::new();

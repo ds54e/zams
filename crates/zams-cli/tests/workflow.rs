@@ -40,14 +40,16 @@ impl Fixture {
         fs::write(dir.join("bench.sp"), DECK).unwrap();
         Self(dir)
     }
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .env("XDG_CACHE_HOME", self.0.join("cache"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.env("XDG_CACHE_HOME", self.0.join("cache"))
             .args(analysis_command::args(args[0]))
             .args(&args[1..])
-            .current_dir(&self.0)
-            .output()
-            .unwrap()
+            .current_dir(&self.0);
+        cmd
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
     fn success(&self, args: &[&str]) -> String {
         let run = self.run(args);
@@ -80,7 +82,12 @@ impl Fixture {
     // including signed zero, and retain the serial log for diagnostics.
     fn repeatable(&self, args: &[&str]) -> (String, String) {
         let [one, four] = ["1", "4"].map(|workers| {
-            let run = self.run(&[args, &["--threads", workers]].concat());
+            let run = self
+                .command(args)
+                .env("RAYON_NUM_THREADS", workers)
+                .args(["--threads", workers])
+                .output()
+                .unwrap();
             assert!(run.status.success(), "{args:?} {run:?}");
             run
         });
@@ -535,6 +542,122 @@ fn osdi_source_warning_precedes_cached_descriptor_rejection() {
         err.starts_with(&warning) && err.contains(r#""extension":"absdelay","action":"rejected""#),
         "{err}"
     );
+}
+
+fn openvaf_compiler() -> Option<PathBuf> {
+    zams_cli::env_compat::OPENVAF_BIN
+        .absolute_path()
+        .unwrap()
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(format!("openvaf-r{}", std::env::consts::EXE_SUFFIX)))
+                .find(|p| p.is_file())
+        })
+}
+
+#[test]
+fn issue_1869_typed_vams_and_compile_require_an_unambiguous_top() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "divider\nVa a 0 2\nRb b 0 1k\n.op\n.print op v(b) i(va)\n.end",
+    )
+    .unwrap();
+    let one = "module res1k(inout electrical a,b); analog I(a,b) <+ V(a,b)/1k; endmodule";
+    let three = one.replace("1k", "3k");
+    let typed = ["op", "bench.sp", "--typed-vams", "load.vams"];
+    let compiler = openvaf_compiler();
+    for src in [format!("{one}\n{three}"), format!("{three}\n{one}")] {
+        fs::write(f.0.join("load.vams"), src).unwrap();
+        for args in [
+            &typed[..],
+            &["compile", "load.vams", "--openvaf-bin", "missing"],
+        ] {
+            let run = f.run(args);
+            assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+            let err = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                err.contains("res1k, res3k") && err.contains("--top"),
+                "{err}"
+            );
+        }
+        for (name, row) in [("res1k", "1,-0.001"), ("res3k", "0.5,-0.0005")] {
+            let (csv, _) = f.repeatable(&[&typed[..], &["--top", name]].concat());
+            assert_eq!(csv.lines().nth(1), Some(row));
+            if let Some(bin) = &compiler {
+                let path = f.success(&[
+                    "compile",
+                    "load.vams",
+                    "--openvaf-bin",
+                    bin.to_str().unwrap(),
+                    "--top",
+                    name,
+                ]);
+                let va = fs::read_to_string(PathBuf::from(path.trim()).with_file_name("model.va"))
+                    .unwrap();
+                assert!(va.contains(&format!("module {name}_analog(")), "{va}");
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1870_typed_vams_and_compiled_integer_comparisons_agree() {
+    let f = Fixture::new();
+    let src = "module sel(inout electrical a,b,c,d,e,f);
+        parameter integer N=7, two=2, mode=1;
+        parameter real vt=0.5, vh=1;
+        analog begin
+            I(a) <+ -1m*(mode ? N : (vh>vt));
+            I(b) <+ -1m*((mode==0) ? (vh>vt) : N);
+            I(c) <+ -1m*(two == (vh>vt));
+            I(d) <+ -1m*(mode ? N : 1);
+            I(e) <+ -1m*((vh>vt) != two);
+            I(f) <+ -1m*(mode ? N : (!(vh<vt) && mode));
+        end
+    endmodule";
+    let deck = "integer comparisons
+Ra a 0 1k
+Rb b 0 1k
+Rc c 0 1k
+Rd d 0 1k
+Re e 0 1k
+Rf f 0 1k
+.op
+.print op v(a) v(b) v(c) v(d) v(e) v(f)
+.end";
+    fs::write(f.0.join("load.vams"), src).unwrap();
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let (typed, _) = f.repeatable(&["op", "bench.sp", "--typed-vams", "load.vams"]);
+    assert_eq!(typed.lines().nth(1), Some("7,7,0,7,1,7"));
+
+    // Check the emitted model even when the external compiler is absent.
+    let va = zams_vams::compile_vams_for_osdi(src, &Default::default())
+        .unwrap()
+        .analog_ir
+        .emit_openvaf_va();
+    assert_eq!(va.matches("((vh > vt) ? 1 : 0)").count(), 4, "{va}");
+    let Some(bin) = openvaf_compiler() else {
+        eprintln!("optional openvaf-r unavailable");
+        return;
+    };
+    let path = f.success(&[
+        "compile",
+        "load.vams",
+        "--openvaf-bin",
+        bin.to_str().unwrap(),
+    ]);
+    let compiled = deck.replace(".op", ".model mm sel_analog\nN1 a b c d e f mm\n.op");
+    fs::write(f.0.join("bench.sp"), &compiled).unwrap();
+    let args = ["op", "bench.sp", "--osdi", path.trim()];
+    assert_eq!(f.repeatable(&args).0, typed);
+    fs::write(
+        f.0.join("bench.sp"),
+        compiled.replace("sel_analog", "sel_analog mode=0"),
+    )
+    .unwrap();
+    assert_eq!(f.repeatable(&args).0.lines().nth(1), Some("1,1,0,1,1,0"));
 }
 
 #[test]
@@ -5866,7 +5989,7 @@ fn typed_vams_reports_operator_and_contribution_errors_before_deck_binding() {
         "module spare; endmodule\n  module load; endmodule",
     )
     .unwrap();
-    let run = f.run(&[SIM, &["--typed-vams", "load.vams"]].concat());
+    let run = f.run(&[SIM, &["--typed-vams", "load.vams", "--top", "load"]].concat());
     let err = String::from_utf8_lossy(&run.stderr);
     assert!(!run.status.success() && run.stdout.is_empty());
     assert!(

@@ -24,7 +24,7 @@ use zams_api::{A2dTick, AmsManifest, Boundary, Coupling, Direction};
 /// Options controlling elaboration.
 #[derive(Clone, Debug)]
 pub struct ElaborateOptions {
-    /// Optional explicit top module name. If `None`, the last non-instantiated module is chosen.
+    /// With no explicit top, exactly one module must be uninstantiated.
     pub top_module: Option<String>,
     /// Optional explicit `connectrules` name to activate. If `None`, the first declared is used.
     pub connectrules: Option<String>,
@@ -337,6 +337,7 @@ pub(crate) fn elaborate_inner(
     let LintOutput {
         mut diagnostics,
         modules,
+        instantiated,
         connect_modules,
     } = lint_source_inner(
         file,
@@ -358,15 +359,11 @@ pub(crate) fn elaborate_inner(
     let mut nature_tolerances = BTreeMap::new();
     let disciplines = file.disciplines();
     let mut blocks = Vec::new();
-    let mut module_order: Vec<String> = Vec::new();
 
     for item in &file.items {
         match item {
-            TopItem::Discipline(_) | TopItem::ConnectModule(_) => {}
+            TopItem::Discipline(_) | TopItem::ConnectModule(_) | TopItem::Module(_) => {}
             TopItem::ConnectRules(cr) => blocks.push(cr),
-            TopItem::Module(m) => {
-                module_order.push(m.name.clone());
-            }
             TopItem::Nature(n) => {
                 nature_tolerances.insert(n.name.clone(), n.abstol);
             }
@@ -401,13 +398,7 @@ pub(crate) fn elaborate_inner(
 
     let top_name = match &opts.top_module {
         Some(name) => name.clone(),
-        None => infer_top_module(&modules, &module_order).ok_or_else(|| {
-            vec![Diagnostic::error(
-                "VAMS-ELAB001",
-                Span::default(),
-                "no module declarations found in source file",
-            )]
-        })?,
+        None => infer_top_module(&modules, &instantiated)?,
     };
 
     let Some(top_symbols) = modules.get(top_name.as_str()) else {
@@ -1690,19 +1681,39 @@ fn check_instance_cycles(top: &ModuleDecl, modules: &Modules<'_>) -> Result<(), 
     Ok(())
 }
 
-fn infer_top_module(modules: &Modules<'_>, order: &[String]) -> Option<String> {
-    let mut instantiated = BTreeSet::new();
-    for m in modules.values() {
-        for inst in m.decl.all_instances() {
-            instantiated.insert(inst.module_name.as_str());
-        }
+fn infer_top_module(
+    modules: &Modules<'_>,
+    instantiated: &BTreeSet<&str>,
+) -> Result<String, Vec<Diagnostic>> {
+    let roots: Vec<_> = modules
+        .keys()
+        .copied()
+        .filter(|name| !instantiated.contains(name))
+        .collect();
+    match roots.as_slice() {
+        [name] => Ok((*name).to_owned()),
+        // With no root, retain the last declaration as the starting point
+        // for the instance-cycle diagnostic.
+        [] => modules
+            .values()
+            .max_by_key(|m| m.decl.span.start)
+            .map(|m| m.decl.name.clone())
+            .ok_or_else(|| {
+                vec![Diagnostic::error(
+                    "VAMS-ELAB001",
+                    Span::default(),
+                    "no module declarations found in source file",
+                )]
+            }),
+        [first, ..] => Err(vec![Diagnostic::error(
+            "VAMS-ELAB019",
+            modules[first].decl.span,
+            format!(
+                "ambiguous top module: choose one of {} with --top MODULE",
+                roots.join(", ")
+            ),
+        )]),
     }
-    for name in order.iter().rev() {
-        if !instantiated.contains(name.as_str()) {
-            return Some(name.clone());
-        }
-    }
-    order.last().cloned()
 }
 
 /// Emits a canonical `ams.toml` string from an [`AmsManifest`] that round-trips cleanly through
