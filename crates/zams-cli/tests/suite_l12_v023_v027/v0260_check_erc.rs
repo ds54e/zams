@@ -84,6 +84,67 @@ fn floating_gate() {
     let d = check("floating_gate", &format!("{m}\n{many}"), &[], 1);
     assert_eq!(d["summary"]["violations"].number(), 9.);
 }
+
+#[cfg(unix)]
+#[test]
+fn floating_gate_keeps_osdi_uncertainty_local_to_the_bias_net() {
+    let deck = "OSDI divider
+.model rva resistor r=27k
+.model nm nmos level=1 vto=0.4 kp=200u
+Vdd vdd 0 1.2
+N1 vdd g rva
+N2 g 0 rva
+M1 d g 0 0 nm w=2u l=0.13u
+RL vdd d 1k
+.tran 1n 3n
+.end\n";
+    let f = Fixture::new(deck);
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    assert!(std::process::Command::new("cc")
+        .current_dir(&f.0)
+        .args(["-shared", "-fPIC"])
+        .arg(source)
+        .args(["-lm", "-o", "res.osdi"])
+        .status()
+        .unwrap()
+        .success());
+    let run = |rules, exit| {
+        f.deterministic(
+            &[
+                "check",
+                "--erc",
+                "test.sp",
+                "--osdi",
+                "./res.osdi",
+                "--rules",
+                rules,
+            ],
+            exit,
+        )
+    };
+    let d = run("floating_gate,dyn_highz", 5);
+    assert_eq!(d["summary"]["violations"].number(), 0.);
+    assert!(d["checks"]
+        .array()
+        .iter()
+        .all(|c| c["status"].string() == "INCONCLUSIVE"));
+    assert_eq!(d["diagnostics"].array()[0]["object"].string(), "n1");
+
+    // The uncertainty reaches M1 through a resistor, but cannot hide M2.
+    let remote = deck.replace("M1 d g", "Rg g gate 100\nM1 d gate");
+    std::fs::write(f.0.join("test.sp"), &remote).unwrap();
+    run("floating_gate", 5);
+    let mixed = remote.replace(
+        ".end",
+        "M2 d other 0 0 nm w=2u l=0.13u\nC2 other 0 1p\n.end",
+    );
+    std::fs::write(f.0.join("test.sp"), mixed).unwrap();
+    let d = run("floating_gate", 1);
+    assert_eq!(d["summary"]["violations"].number(), 1.);
+    assert_eq!(d["checks"].array()[1]["object"].string(), "m2");
+}
+
 #[test]
 fn level_shifter() {
     let m = ".model m pmos(level=1 vto=-.3)\nMrecv out gate vdd vdd m w=1u l=1u\nR1 out 0 10k";

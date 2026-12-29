@@ -2189,6 +2189,68 @@ M6 qb wl br 0 n w=1.5u l=1u
 }
 
 #[test]
+fn sram_write_sweeps_file_and_port_voltage_sources() {
+    let c = Case::new();
+    let plan = r#"{"vdd":1,"sweep_points":101,"write":{"deck":"write.sp","sweep_source":"Vbl",
+        "probe_q":"v(q)","probe_qb":"v(qb)","min_margin_v":0.1}}"#;
+    c.write("plan", plan);
+    c.write("bl.txt", "0 1\n1n 1\n2n 0\n");
+    let deck = |source: &str| {
+        c.write(
+            "write.sp",
+            format!(
+                "6T write
+.model n nmos vto=0.35 kp=250u
+.model p pmos vto=-0.38 kp=90u
+Mn1 q qb 0 0 n w=0.2u l=0.1u
+Mp1 q qb vdd vdd p w=0.1u l=0.1u
+Ma1 bl wl q 0 n w=0.12u l=0.1u
+Mn2 qb q 0 0 n w=0.2u l=0.1u
+Mp2 qb q vdd vdd p w=0.1u l=0.1u
+Ma2 blb wl qb 0 n w=0.12u l=0.1u
+Vdd vdd 0 1
+Vblb blb 0 1
+Vwl wl 0 1
+{source}
+.nodeset v(q)=1 v(qb)=0
+.end\n"
+            ),
+        );
+    };
+    let args = ["study", "sram", "plan", "--json"];
+    let margin = |source| {
+        deck(source);
+        // SRAM uses serial DC continuation and has no --threads option.
+        let [one, four] = ["1", "4"].map(|workers| {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&c.0)
+                .env("RAYON_NUM_THREADS", workers)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{source}: {out:?}");
+            out.stdout
+        });
+        assert_eq!(one, four);
+        let doc = json::parse(std::str::from_utf8(&one).unwrap());
+        doc["summary"]["sram_yield"]["write_margin_v"]["mean"].number()
+    };
+    let inline = margin("Vbl bl 0 PWL(0 1 1n 1 2n 0)");
+    assert!((inline - 0.436180).abs() < 1e-6);
+    assert_eq!(margin("Vbl bl 0 PWL FILE='bl.txt'"), inline);
+    let series = margin("Vbl src 0 1\nRport src bl 1");
+    let port = margin("Vbl bl 0 DC 1 portnum=1 z0=1");
+    assert!((port - series).abs() < 1e-10, "{port} vs {series}");
+
+    deck("Ibl bl 0 PWL FILE='bl.txt'");
+    c.write("plan", plan.replace("Vbl", "Ibl"));
+    let bad = c.check(&args, 3);
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("expected independent voltage source Ibl")
+    );
+}
+
+#[test]
 fn sram_coincident_butterfly_has_no_margin_at_nonbinary_supply() {
     let c = Case::new();
     c.write(

@@ -324,7 +324,6 @@ impl Circuit {
         }
 
         let mut rails = vec![false; dim];
-        let mut owner = vec![None; dim];
         for k in &core.kvl {
             let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
             if let Some((rail, _)) = grounded_rail(p, n) {
@@ -332,21 +331,9 @@ impl Circuit {
                     protect(rail, CompetingVoltageLaws);
                 }
             }
-            owner[k.row.0] = Some(k);
         }
-        self.visit_topology(|stamp, pins| {
-            for &p in pins.iter().filter(|&&p| p != GROUND) {
-                if let Some(k) = owner[p.0] {
-                    let own_control =
-                        matches!(stamp, Stamp::Linear(i) if Some(i) == k.control_term);
-                    if !own_control && !stamp.belongs_to(k) {
-                        // Losing exclusive ownership is permanent for this pass.
-                        owner[p.0] = None;
-                    }
-                }
-            }
-        });
 
+        let owner = self.exclusive_branches();
         let mut dc_boundaries = Vec::new();
         for k in &core.kvl {
             let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
@@ -453,6 +440,26 @@ impl Circuit {
             });
         }
         resistive
+    }
+
+    // Check all branch currents in one topology pass, including series meters.
+    pub(super) fn exclusive_branches(&self) -> Vec<Option<&Kvl>> {
+        let mut owner = vec![None; self.core.init.len()];
+        for k in &self.core.kvl {
+            owner[k.row.0] = Some(k);
+        }
+        self.visit_topology(|stamp, pins| {
+            for &p in pins.iter().filter(|&&p| p != GROUND) {
+                if let Some(k) = owner[p.0] {
+                    let own_control =
+                        matches!(stamp, Stamp::Linear(i) if Some(i) == k.control_term);
+                    if !own_control && !stamp.belongs_to(k) {
+                        owner[p.0] = None;
+                    }
+                }
+            }
+        });
+        owner
     }
 
     pub(super) fn branch_used_by_other_element(&self, kvl: &Kvl) -> bool {

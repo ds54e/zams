@@ -3643,20 +3643,29 @@ impl Circuit {
         self.core.passive_rlc
     }
     pub(crate) fn pinned_supplies(&self, dim: usize) -> Vec<bool> {
-        // The small-signal voltage at an ideal grounded supply is zero.
-        // Its KCL only determines the supply current. Keep the connection
-        // if another element actually senses that current.
-        let mut pinned = vec![false; dim];
+        self.pinned_supplies_except(dim, None)
+    }
+
+    pub(crate) fn pinned_supplies_except(
+        &self,
+        dim: usize,
+        open_branch: Option<Node>,
+    ) -> Vec<bool> {
+        // Ideal sources impose equal incremental voltages at their terminals.
+        // Only the component containing ground is fixed. Keep a signal path
+        // wherever another element senses the branch current.
+        let owner = self.exclusive_branches();
+        let mut fixed = super::circuit_components::Components::new(dim + 1);
         for (law, _) in self.startup_voltage_sources() {
-            let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
-            let pins = [a, b].map(|node| self.residual_row(node));
-            if let [v, GROUND] | [GROUND, v] = pins {
-                if v != GROUND && !self.branch_used_by_other_element(law) {
-                    pinned[v.0] = true;
-                }
+            if Some(law.row) == open_branch || owner[law.row.0].is_none() {
+                continue;
             }
+            let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
+            let [p, n] = [a, b].map(|node| self.residual_row(node).0.min(dim));
+            fixed.join(p, n);
         }
-        pinned
+        let ground = fixed.root(dim);
+        (0..dim).map(|row| fixed.root(row) == ground).collect()
     }
 
     pub(crate) fn stability_probe(

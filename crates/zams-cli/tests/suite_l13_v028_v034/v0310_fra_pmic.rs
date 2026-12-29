@@ -501,6 +501,52 @@ fn product_peak_is_verified_and_dwell_excludes_replays() {
 }
 
 #[test]
+fn pmic_psrr_requires_voltage_drive_with_and_without_period() {
+    let b = Bench::new("psrr-source");
+    b.put(
+        "buck.sp",
+        "Output stage
+Vin in 0 5
+Rpass in out 0.1
+RL out 0 10
+Iload out 0 0.1
+Vck ck 0 PULSE(0 1 0 1n 1n 500n 1u)
+Rck ck 0 1k
+.tran 10n 5u
+.end",
+    );
+    for period in ["", r#""period":1e-6,"#] {
+        let run = |source, exit| {
+            b.put(
+                "plan.json",
+                &format!(
+                    r#"{{"schema":"zams.pmic/1","tests":[{{"name":"psrr","netlist":"buck.sp",
+                    "kind":"psrr","probe":"v(out)","source":"{source}",{period}
+                    "frequencies":[1e4],"limits":{{"min_db":20}}}}]}}"#
+                ),
+            );
+            let [one, four] = ["1", "4"].map(|workers| {
+                b.run(
+                    &["study", "pmic", "plan.json", "--threads", workers, "--json"],
+                    exit,
+                )
+                .replacen(&format!(r#""threads":{workers}"#), r#""threads":1"#, 1)
+            });
+            assert_eq!(one, four);
+            one
+        };
+        let error = run("Iload", 3);
+        assert!(error.contains("PSRR requires an independent voltage supply"));
+        assert!(error.contains(r#""checks":[]"#));
+
+        let report = run("Vin", 1);
+        let (_, check) = report.split_once("psrr.min_db@10000Hz").unwrap();
+        let expected = 20. * (10.1_f64 / 10.).log10();
+        assert!((field(check, "value") - expected).abs() < 1e-10, "{report}");
+    }
+}
+
+#[test]
 fn pmic_suite_reports_devices_steps_startup_fault_and_psrr() {
     let b = Bench::new("study");
     b.put(

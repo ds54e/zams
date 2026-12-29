@@ -231,6 +231,73 @@ fn rc_mesh_and_feed_forward_are_not_loops() {
 }
 
 #[test]
+fn series_supplies_do_not_link_amplifier_stages() {
+    let analyze = |supply: &str, feedback: &str| {
+        let deck = format!(
+            "Three common-source stages
+{supply}
+Vin in 0 0.6
+Ri in g 10k
+{feedback}
+M1 b g 0 0 n W=1u L=.18u
+R1 vdd b 10k
+M2 c b 0 0 n W=1u L=.18u
+R2 vdd c 4k
+M3 d c 0 0 n W=1u L=.18u
+R3 vdd d 4k
+C3 d 0 10p
+.model n nmos level=1 vto=.4 kp=200u lambda=.1 cgso=2e-10
+.ac dec 10 1e5 1e11
+.end"
+        );
+        let d = Case::new(&deck).identical(&["stb", "--loops"], 0);
+        assert!(d["summary"]["not_analyzed"].array().is_empty());
+        d
+    };
+    // Vp is a floating meter on the real feedback path.
+    let feedback = "Vp d dp 0\nRf dp g 40k";
+    let direct = analyze("Vdd vdd 0 1.8", feedback);
+    let reference = &direct["summary"]["loops"].array()[0];
+    for supply in [
+        "Vdd rail 0 1.8\nVam rail vdd 0",
+        "Vss vss 0 0.1\nVdd vdd vss 1.7",
+        "Vam vdd rail 0\nVdd rail vss 1.7\nVss vss 0 0.1",
+    ] {
+        let open = analyze(supply, "");
+        assert!(open["summary"]["loops"].array().is_empty());
+        let closed = analyze(supply, feedback);
+        let loops = closed["summary"]["loops"].array();
+        assert_eq!(loops.len(), 1);
+        let members: Vec<_> = loops[0]["members"]
+            .array()
+            .iter()
+            .map(Json::string)
+            .collect();
+        assert_eq!(members, ["vp", "rf", "m1", "m2", "m3"]);
+        for key in ["phase_margin_deg", "unity_gain_hz"] {
+            let ratio = loops[0][key].number() / reference[key].number();
+            assert!((ratio - 1.).abs() < 1e-8, "{supply}: {key} ratio {ratio}");
+        }
+    }
+}
+
+#[test]
+fn feedback_graph_keeps_a_meter_whose_current_drives_another_stage() {
+    use zams_solve::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::new();
+    let [rail, tap, load, out] = ["rail", "tap", "load", "out"].map(|s| b.node(s));
+    b.voltage(rail, GROUND, Source::Dc(1.8));
+    b.voltage(rail, tap, Source::Dc(0.));
+    let meter = b.voltage(tap, load, Source::Dc(0.));
+    b.resistor(load, GROUND, 1e3);
+    b.vccs(out, GROUND, meter, GROUND, 1.);
+    b.resistor(out, GROUND, 1e3);
+    let pinned = b.build().unwrap().feedback_bias().unwrap().pinned;
+    assert!(pinned[rail.0] && pinned[tap.0]);
+    assert!(!pinned[load.0] && !pinned[out.0]);
+}
+
+#[test]
 fn separate_amplifiers_have_no_companions() {
     let second = "E2 driver 0 0 sense 100
 R2 driver load 1k

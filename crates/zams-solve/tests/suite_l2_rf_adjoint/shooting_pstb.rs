@@ -46,6 +46,33 @@ fn compare_workers(a: &PstbReport, b: &PstbReport) {
 }
 
 #[test]
+fn pstb_opens_only_the_probe_in_a_series_supply() -> Result<()> {
+    let grid = [0., 0.125, 0.25, 1.];
+    for pins in ["rail tap", "tap rail"] {
+        let orbit = |load: &str| {
+            let circuit = zams_solve::parse_netlist(&format!(
+                "Vdd supply 0 1\nVmeter rail supply 0\nVprobe {pins} 0\nR1 tap x 1\n{load}"
+            ))?;
+            shoot(&circuit, Method::TrBdf2, 1., 16)
+        };
+        // The meter keeps rail fixed. Without a separate clamp at tap,
+        // the resistor would have two floating terminals in the remainder.
+        let passive = orbit("")?;
+        let report = passive.pstb(&grid, "Vprobe")?;
+        compare_workers(&report, &passive.pstb_with_workers(&grid, "Vprobe", 4)?);
+        assert!(report.points.iter().all(|p| p.return_ratio == Z::default()));
+
+        // With tap grounded, the load has a growing pole at +0.25 / s.
+        let growing = orbit("C1 x 0 1\nG1 0 x x 0 1.25")?;
+        assert!(matches!(
+            growing.pstb(&grid, "Vprobe"),
+            Err(zams_solve::api::AmsError::UnstableProbeRemainder)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_gmin_default_off_switch_is_supported_by_pstb() -> Result<()> {
     let mut circuit = zams_solve::parse_netlist(
         ".options gmin=0

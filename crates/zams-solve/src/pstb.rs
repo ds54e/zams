@@ -299,14 +299,15 @@ impl ShootingMesh {
     // and ground, so a separate oscillator remains in the closed spectrum.
     fn check_remainder(&self, clamps: [Node; 3], workers: usize) -> Result<()> {
         let dim = self.initial.len();
-        let pinned = self.circuit.pinned_supplies(dim);
+        // Opening the probe removes its voltage constraint. A supply on one
+        // side can no longer pin the opposite terminal through the probe.
+        let probe = clamps[2];
+        let pinned = self.circuit.pinned_supplies_except(dim, Some(probe));
         // An ideal grounded supply already holds its terminal at AC ground.
         // Replacing its KCL would leave the supply current undetermined.
         let grounded: Vec<_> = clamps
             .into_iter()
-            .filter(|&v| {
-                !pinned[v.0] && (v == clamps[2] || !self.circuit.voltage_driven(v, clamps[2]))
-            })
+            .filter(|&v| !pinned[v.0] && (v == probe || !self.circuit.voltage_driven(v, probe)))
             .collect();
         let terminal = grounded
             .first()

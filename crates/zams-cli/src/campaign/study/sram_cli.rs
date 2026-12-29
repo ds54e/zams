@@ -240,9 +240,8 @@ impl Mode {
     fn sweep(&self, mut deck: LoadedDeck, p: &Plan, validate_only: bool) -> Result<Option<f64>> {
         let source = deck.element_name(&self.source)?.to_owned();
         if !deck
-            .elements()
-            .iter()
-            .any(|e| e.kind == 'v' && e.name.eq_ignore_ascii_case(&source))
+            .independent_sources()
+            .any(|(name, voltage, _)| voltage && name.eq_ignore_ascii_case(&source))
         {
             return Err(format!("expected independent voltage source {}", self.source).into());
         }

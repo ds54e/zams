@@ -721,6 +721,8 @@ fn static_checks<'a>(
             if p.kind != 'm' {
                 out.missing(GATE, p, "gate identity");
                 out.missing(BULK, p, "junction polarity");
+                // An opaque terminal may supply a DC path to this net.
+                unresolved.push(p);
             }
         }
         if p.pins.len() < 2 {
@@ -788,10 +790,10 @@ fn static_checks<'a>(
         let gate = p.pins[1];
         if !grounded.contains(gate) || floating.contains(&gate) {
             if let Some(source) = uncertain.get(gate) {
-                let path = if uncertain_current(source) {
-                    "a known DC path through a behavioral law"
-                } else {
-                    "a known DC path through the line"
+                let path = match source.kind {
+                    'b' => "a known DC path through a behavioral law",
+                    'n' => "a known DC path through the OSDI model",
+                    _ => "a known DC path through the line",
                 };
                 out.missing(GATE, source, path);
             } else {

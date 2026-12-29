@@ -192,8 +192,18 @@ impl Plan {
     }
 
     fn psrr(&self, deck: &LoadedDeck, workers: usize) -> Result<Vec<Check>> {
+        const SUPPLY_ERROR: &str = "PSRR requires an independent voltage supply";
         let cap = &self.test.capture[0];
         let c = deck.circuit()?;
+        let source = deck.element_name(&cap.drives)?;
+        let Ok(supply @ XfSource::Voltage(_)) = c.xf_source(source) else {
+            // PAC also recognizes current drives and RF ports. Only a name
+            // absent from that inventory is an unknown periodic drive.
+            if self.period.is_some() && !deck.has_dc_source(&cap.drives)? {
+                return Err(crate::periodic::UNKNOWN_SOURCE.into());
+            }
+            return Err(SUPPLY_ERROR.into());
+        };
         let pair = deck.resolve_pair(&cap.probe, &c)?;
         let r = deck.resistances(&c)?;
         let gains = if let Some(period) = self.period {
@@ -219,15 +229,14 @@ impl Plan {
                 return Err("switched PSRR requires period".into());
             }
             r.check_implicit_dc(&c)?;
-            let source = deck.element_name(&cap.drives)?;
             let xf = c
                 .xf_sweep_with_workers(&cap.grid, pair, workers, &Backend::Auto)
                 .map_err(outcome::execution)?;
             let i = xf
                 .sources
                 .iter()
-                .position(|v| matches!(v,XfSource::Voltage(s) if s.eq_ignore_ascii_case(source)))
-                .ok_or("PSRR requires an independent voltage supply")?;
+                .position(|s| s == &supply)
+                .ok_or(SUPPLY_ERROR)?;
             xf.points.iter().map(|p| p.gains[i]).collect()
         };
         Ok(gains

@@ -225,6 +225,8 @@ pub(super) fn bind_fixed_load_controls(
     Ok(())
 }
 
+pub(super) const UNKNOWN_SOURCE: &str = "unknown independent PAC source";
+
 pub(super) fn drive(
     analysis: &str,
     deck: &LoadedDeck,
@@ -327,7 +329,7 @@ pub(super) fn drive(
         )?;
     }
     if selected.is_some() && !found {
-        return Err("unknown independent PAC source".into());
+        return Err(UNKNOWN_SOURCE.into());
     }
     if active == 0 {
         let hint = if deck.rf.pac_sources.is_empty() {
