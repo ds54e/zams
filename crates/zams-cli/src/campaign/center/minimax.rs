@@ -51,10 +51,7 @@ fn maximize(mut rows: Vec<Vec<f64>>, n: usize) -> Result<Vec<f64>, Failure> {
     Err(Failure::SolverFailures)
 }
 
-// Gradients and displacements use fractions of each parameter's physical
-// span. Split each displacement into two nonnegative variables and maximize
-// t subject to t <= (margin_i - worst) + g_i . (positive - negative).
-// Keep *all* limits here. A distant, steep surface can become the bottleneck.
+// Measured gradients and displacements use fractions of the physical span.
 pub(super) fn propose(
     surfaces: &[CenterSurface],
     design: &[f64],
@@ -63,6 +60,38 @@ pub(super) fn propose(
     protect_margins: bool,
 ) -> Result<(Vec<f64>, f64), Failure> {
     let a = ranked(surfaces, design.len())?;
+    step(&a, design, bounds, radius, protect_margins, |lo, hi| {
+        hi - lo
+    })
+}
+
+// Frozen gradients and radii use design units, even for an axis pinned by
+// equal bounds. A weighted gradient can descend on a tied surface at every
+// radius, so optimize the lower envelope of all the planes.
+pub(super) fn surrogate(
+    surfaces: &[CenterSurface],
+    design: &[f64],
+    bounds: &[(f64, f64)],
+    radius: f64,
+) -> Result<(Vec<f64>, f64), Failure> {
+    let a = ranked(surfaces, design.len())?;
+    if a.iter().flat_map(|s| &s.gradient).all(|&g| g == 0.) {
+        return Err(Failure::NoGradient);
+    }
+    step(&a, design, bounds, radius, false, |_, _| 1.)
+}
+
+// Split each displacement into two nonnegative variables and maximize
+// t subject to t <= (margin_i - worst) + g_i . (positive - negative).
+// Keep *all* limits here. A distant, steep surface can become the bottleneck.
+fn step(
+    a: &[&CenterSurface],
+    design: &[f64],
+    bounds: &[(f64, f64)],
+    radius: f64,
+    protect_margins: bool,
+    unit: impl Fn(f64, f64) -> f64,
+) -> Result<(Vec<f64>, f64), Failure> {
     let scale = a[0].gradient.iter().map(|g| g.abs()).fold(0., f64::max);
     if scale == 0. {
         return Ok((design.to_vec(), 0.));
@@ -70,7 +99,7 @@ pub(super) fn propose(
     let n = 2 * design.len() + 1;
     let mut rows = Vec::with_capacity(n + a.len());
     for (i, (&x, &(lo, hi))) in design.iter().zip(bounds).enumerate() {
-        let span = hi - lo;
+        let span = unit(lo, hi);
         for (side, slack) in [hi - x, x - lo].into_iter().enumerate() {
             let mut row = vec![0.; n + 1];
             row[2 * i + side] = 1.;
@@ -78,7 +107,7 @@ pub(super) fn propose(
             rows.push(row);
         }
     }
-    for s in &a {
+    for s in a {
         let mut row = Vec::with_capacity(n + 1);
         for &g in &s.gradient {
             let g = finite(g / scale)?;
@@ -100,7 +129,7 @@ pub(super) fn propose(
     let mut delta = Vec::with_capacity(design.len());
     for (i, (&x, &(lo, hi))) in design.iter().zip(bounds).enumerate() {
         let step = (solution[2 * i] - solution[2 * i + 1]).clamp(-radius, radius);
-        let span = hi - lo;
+        let span = unit(lo, hi);
         let y = if step >= (hi - x) / span {
             hi
         } else if step <= (lo - x) / span {
@@ -111,7 +140,7 @@ pub(super) fn propose(
         trial.push(y);
         delta.push((y - x) / span);
     }
-    let predicted = prediction(&a, &vec![0.; design.len()], &delta)?;
+    let predicted = prediction(a, &vec![0.; design.len()], &delta)?;
     Ok((trial, predicted))
 }
 
@@ -124,6 +153,23 @@ mod tests {
             gradient: gradient.to_vec(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn surrogate_follows_the_ridge_in_nanometres() {
+        let rows = [row(-1., &[10e9, 1e9]), row(-1., &[-9e9, 1e9])];
+        let (x, gain) = surrogate(&rows, &[0.; 2], &[(-3e-9, 3e-9); 2], 0.5e-9).unwrap();
+        assert!(x[0].abs() < 1e-23);
+        assert!((x[1] - 0.5e-9).abs() < 1e-23);
+        assert!((gain - 0.5).abs() < 1e-14);
+    }
+
+    #[test]
+    fn flat_limiting_surface_caps_the_surrogate_gain() {
+        let flat = row(-1., &[0.]);
+        let step = |other| surrogate(&[flat.clone(), other], &[0.], &[(-1., 1.)], 0.5);
+        assert_eq!(step(row(0., &[1.])), Ok((vec![0.], 0.)));
+        assert_eq!(step(row(0., &[0.])), Err(Failure::NoGradient));
     }
 
     #[test]

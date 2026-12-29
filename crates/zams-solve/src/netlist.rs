@@ -71,8 +71,8 @@ fn source(builder: &mut CircuitBuilder, w: &[&str], (step, stop): (f64, f64)) ->
 }
 
 // After expression binding, options are name/value pairs following the knots.
-// Use stamp_number throughout, including R, so literal suffixes compare with
-// exactly the same rounding used to interpolate the original waveform.
+// Compare times with the decimal rounding used by parameter binding. Keep
+// the original stamp rounding for interpolation and checkpoint replay.
 fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String> {
     let start = fields
         .iter()
@@ -87,6 +87,7 @@ fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String>
     }
     let mut delay = None;
     let mut repeat = None;
+    let mut repeat_key = None;
     for option in options.chunks(2) {
         let name = option[0].as_ref();
         let slot = match name {
@@ -97,6 +98,9 @@ fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String>
         if slot.is_some() {
             return Err(format!("duplicate PWL {name}"));
         }
+        if name == "r" {
+            repeat_key = option.get(1).and_then(|v| number(v.as_ref()).ok());
+        }
         let value = option
             .get(1)
             .and_then(|v| stamp_number(v.as_ref()).ok())
@@ -106,19 +110,31 @@ fn pwl_source(fields: &[impl AsRef<str>]) -> std::result::Result<Source, String>
     }
     let delay = delay.unwrap_or(0.);
     let mut points = Vec::with_capacity(pairs.len());
+    let mut previous = None;
+    let mut repeat_stamp = None;
     for (i, [time, level]) in pairs.iter().enumerate() {
         let pair = i + 1;
-        let time = stamp_number(time.as_ref())
+        let key = number(time.as_ref())
             .ok()
             .filter(|v| v.is_finite() && *v >= 0.)
             .ok_or_else(|| format!("PWL time at pair {pair} must be finite and nonnegative"))?;
+        // Use the first stamp for a vertical edge and the matched stamp
+        // for the period. Distinct adjacent binary64 times stay distinct.
+        let time = match previous {
+            Some((last, stamp)) if last == key => stamp,
+            _ => stamp_number(time.as_ref()).map_err(|e| e.to_string())?,
+        };
+        previous = Some((key, time));
+        if repeat_key == Some(key) {
+            repeat_stamp = Some(time);
+        }
         let level = stamp_number(level.as_ref())
             .ok()
             .filter(|v| v.is_finite())
             .ok_or_else(|| format!("PWL value at pair {pair} must be finite"))?;
         points.push((time, level));
     }
-    Source::timed_pwl(points, repeat, delay)
+    Source::timed_pwl(points, repeat_stamp.or(repeat), delay)
 }
 
 impl SpiceElement {

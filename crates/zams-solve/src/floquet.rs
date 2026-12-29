@@ -505,6 +505,32 @@ mod tests {
     }
 
     #[test]
+    fn shooting_resolves_small_supply_drops_with_a_native_load() -> Result<()> {
+        use crate::{AnalyticWaveform, Source};
+        let h = DRIVE.period / 200.;
+        let drive = AnalyticWaveform::parse("sin", &[1.7, 0.05, 1e6], h, DRIVE.period)?;
+        for wire in [1e-6, 1e-4, 1e-3] {
+            let mut b = CircuitBuilder::with_mock_resistor()?;
+            let [rail, tap, out, input] = ["rail", "tap", "out", "in"].map(|s| b.node(s));
+            b.voltage(rail, GROUND, Source::Dc(1.8));
+            b.spice_resistor(rail, tap, wire);
+            b.resistor(tap, out, 100e3);
+            b.add_osdi_instance("resistor", &[], &[], &[], &[out, input], 25.)?;
+            b.voltage(input, GROUND, Source::Analytic(drive.clone()));
+            let sim = Simulator::new(b.build()?, fixed_grid(h, 1), vec![], true)?;
+            let orbit = ForcedOrbit::shoot(&sim, DRIVE)?;
+            assert!(orbit.closure_error() <= 1.);
+            for (_, x) in orbit.samples() {
+                // The native resistor is 1 kΩ. Check the divider at every phase.
+                let current = (1.8 - x[input.0]) / (wire + 101e3);
+                assert!((x[tap.0] - (1.8 - current * wire)).abs() < 1e-12);
+                assert!((x[out.0] - (x[input.0] + current * 1e3)).abs() < 1e-12);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ac_coupled_native_load_keeps_its_bias_on_fine_meshes() -> Result<()> {
         use crate::{AnalyticWaveform, Source};
         let run = |c, h, threads| -> Result<_> {

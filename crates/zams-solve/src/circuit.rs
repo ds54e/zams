@@ -4645,6 +4645,9 @@ pub(crate) struct HistoryLte {
     pub(crate) caps: Box<[(Node, Node, f64, usize)]>,
 }
 
+// Per-row voltage drops (p, n, scale) subject to common-mode cancellation.
+type WireDrops = BTreeMap<usize, Vec<(usize, usize, f64)>>;
+
 // A plan is valid for exactly one assembled parameter set. Read-only
 // workers share the cells through Arc<Core>. A parameter edit retires
 // the entire group before Workspace::new binds numeric storage to it.
@@ -4658,8 +4661,9 @@ struct NumericalPlans {
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
     weak_floating_return: std::sync::OnceLock<bool>,
-    rail_feeds: std::sync::OnceLock<BTreeMap<usize, Vec<(usize, f64)>>>,
     diode_windings: std::sync::OnceLock<BTreeMap<Node, f64>>,
+    rail_feeds: std::sync::OnceLock<WireDrops>,
+    shooting_wires: WireDrops,
     diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
@@ -14250,6 +14254,20 @@ impl Circuit {
     // this integral even when the strobe voltages already repeat.
     pub(crate) fn tighten_shooting_stages(&mut self) {
         if self.core.traits.osdi {
+            // Tightening ABSTOL can expose the rounding of a supply drop
+            // on the load side too. In nodal KCL the drop is multiplied by
+            // G. An explicit series current instead leaves Vp - Vn - R*I
+            // in its own KVL row. Keep both local to this shooting replay.
+            let mut wires = WireDrops::new();
+            for &(rail, pad, g) in self.rail_feeds().values().flatten() {
+                wires.entry(pad).or_default().push((rail, pad, g));
+            }
+            for (&index, &row) in &self.core.resistor_branches {
+                let (p, n, r) = self.core.resistors[index];
+                if r > 0. && p != GROUND && n != GROUND {
+                    wires.entry(row.0).or_default().push((p.0, n.0, 1.));
+                }
+            }
             let core = Arc::make_mut(&mut self.core);
             for (v, limit) in core.tolerances.iter_mut().zip([1e-8, 1e-16, 1e-12]) {
                 *v = v.min(limit);
@@ -14257,8 +14275,12 @@ impl Circuit {
             // ABSTOL and VNTOL select the transient row pattern. Keep a
             // replay's projection and factors separate if that choice flips.
             let previous = core.plans.weak_floating_return.take();
-            if previous.is_some_and(|old| old != core.projects_floating_kcl()) {
+            let rebuild = previous.is_some_and(|old| old != core.projects_floating_kcl());
+            if rebuild {
                 core.retire_plans();
+            }
+            core.plans.shooting_wires = wires;
+            if rebuild {
                 let workers = self.workspace.lock().unwrap().workers;
                 self.workspace = self.fresh_workspace();
                 self.set_osdi_workers(workers);
@@ -16203,10 +16225,10 @@ impl Circuit {
         })[i]
     }
     // Independent sources fix the rail even through a series ammeter.
-    // Do not extend the allowance to floating sources or free KCL rows.
-    fn rail_feeds(&self) -> &BTreeMap<usize, Vec<(usize, f64)>> {
+    // Only fixed rows qualify for the branch-order retry.
+    fn rail_feeds(&self) -> &WireDrops {
         self.core.plans.rail_feeds.get_or_init(|| {
-            let mut rails = BTreeMap::<usize, Vec<_>>::new();
+            let mut rails = WireDrops::new();
             if self.core.resistors.is_empty() || self.core.kvl.is_empty() {
                 return rails;
             }
@@ -16232,7 +16254,10 @@ impl Circuit {
                         && !self.core.thermal[pin.0]
                         && (!self.trap_storage(pin.0) || self.startup_rc(pin.0).is_some())
                     {
-                        rails.entry(pin.0).or_default().push((pad.0, r.recip()));
+                        rails
+                            .entry(pin.0)
+                            .or_default()
+                            .push((pin.0, pad.0, r.recip()));
                     }
                 }
             }
@@ -16256,12 +16281,16 @@ impl Circuit {
         // common part of each pair in card order. RELTOL already covers
         // the load current. A tap at zero contributes nothing.
         let mut cancelled = 0.;
-        for &(j, g) in self.rail_feeds().get(&i)? {
-            if !y[j].is_finite() {
+        let drops = self
+            .rail_feeds()
+            .get(&i)
+            .or_else(|| self.core.plans.shooting_wires.get(&i))?;
+        for &(p, n, g) in drops {
+            if !y[p].is_finite() || !y[n].is_finite() {
                 return None;
             }
-            if y[i].is_sign_positive() == y[j].is_sign_positive() {
-                cancelled += g * y[i].abs().min(y[j].abs());
+            if y[p].is_sign_positive() == y[n].is_sign_positive() {
+                cancelled += g * y[p].abs().min(y[n].abs());
             }
         }
         let floor = 8. * f64::EPSILON * cancelled;
@@ -23422,6 +23451,26 @@ mod reduced_stage_tests {
         );
         assert!(residual.abs() <= tolerance + floor);
         assert!(floor <= 8. * f64::EPSILON * 1800.);
+        Ok(())
+    }
+
+    #[test]
+    fn shooting_allows_explicit_wire_roundoff_only_in_the_kvl_row() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let [rail, pad] = ["rail", "pad"].map(|s| b.node(s));
+        b.voltage(rail, GROUND, Source::Dc(1.8));
+        b.spice_resistor(rail, pad, 1e-6);
+        b.add_osdi_instance("resistor", &[], &[], &[], &[pad, GROUND], 25.)?;
+        let mut c = b.build()?;
+        let branch = c.spice_resistor_probe(rail, pad, 1e-6).1.unwrap();
+        let mut y = c.initial();
+        y[rail.0] = 1.8;
+        y[pad.0] = 1.8;
+        assert_eq!(c.rail_roundoff(branch.0, &y), None);
+        c.tighten_shooting_stages();
+        assert_eq!(c.rail_roundoff(rail.0, &y), None);
+        assert_eq!(c.rail_roundoff(pad.0, &y), None);
+        assert_eq!(c.rail_roundoff(branch.0, &y), Some(8. * f64::EPSILON * 1.8));
         Ok(())
     }
 

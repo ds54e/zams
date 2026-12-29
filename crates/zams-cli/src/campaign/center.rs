@@ -431,13 +431,17 @@ impl TrustRegionStepper {
                 return Err(LowBudget);
             }
             let d = &p.current_design;
-            let (trial, mut predicted) = cauchy_propose(&p.surfaces, d, &f.bounds, p.radius)?;
+            let (trial, mut predicted) = if p.surfaces.len() == 1 {
+                cauchy_propose(&p.surfaces, d, &f.bounds, p.radius)?
+            } else {
+                minimax::surrogate(&p.surfaces, d, &f.bounds, p.radius)?
+            };
             let (trial, changed) = snap(&trial, &f.grid_step, &f.bounds);
             budget.steps_used += 1;
             let mut expand = false;
             if trial != *d {
                 if changed {
-                    predicted = prediction(&active(&p.surfaces, d.len())?, d, &trial)?;
+                    predicted = prediction(&ranked(&p.surfaces, d.len())?, d, &trial)?;
                 }
                 let (beta, surfaces) = self.sample(o, &trial, &mut budget.evals_used)?;
                 let gain = finite(beta - p.worst_beta)?;

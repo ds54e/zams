@@ -445,6 +445,28 @@ fn cli_center_pass_matches_core_report_bit_for_bit() {
 }
 
 #[test]
+fn cli_center_follows_a_shared_improving_direction_on_a_ridge() {
+    let cli = CenterCli::new("ridge");
+    for (a, b) in [(10, -9), (3, -2), (10, -10)] {
+        let surfaces = format!(
+            r#"[{{"spec_name":"a","surface_id":0,"beta":-1,"gradient":[{a},1]}},
+                {{"spec_name":"b","surface_id":1,"beta":-1,"gradient":[{b},1]}}]"#
+        );
+        cli.plan(&[
+            ("initial", "[0,0]"),
+            ("bounds", "[[-3,3],[-3,3]]"),
+            ("grid_step", "[0,0]"),
+            ("radius", "0.5"),
+            ("surfaces", &surfaces),
+        ]);
+        let text = cli.run(&["study", "center", "plan.json"], 5);
+        // The smaller margin cannot exceed y - 1, with equality at x = 0.
+        assert!(text.contains(r#""final":[0.0, 3.0]"#), "{text}");
+        assert!(text.ends_with("INCONCLUSIVE center.final_beta 2 SURROGATE_UNVERIFIED\n"));
+    }
+}
+
+#[test]
 fn cli_center_fails_an_improved_but_nonpositive_prediction() {
     let cli = CenterCli::new("nonpositive");
     for (initial, end) in [(-2., "-0.5"), (-1.5, "0.0")] {

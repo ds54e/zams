@@ -223,6 +223,63 @@ R1 out 0 1k
 }
 
 #[test]
+fn pwl_matches_equivalent_times_across_literal_and_parameter_spellings() {
+    for (time, wave, tran, at, expected) in [
+        ("5u", "PWL(0 0 5u 1 7u 0) R={t0}", "10n 12u", "10u", 0.5),
+        ("5u", "PWL(0 0 5u 1 7u 0) R=5e-6", "10n 12u", "10u", 0.5),
+        ("5u", "PWL(0 0 {t0} 1 7u 0) R=5u", "10n 12u", "10u", 0.5),
+        ("1u", "PWL(0 0 {5*t0} 1 7u 0) R=5u", "10n 12u", "10u", 0.5),
+        (
+            "100n",
+            "PWL(0 0 100n 1 {t0} 1.5 200n 0)",
+            "1n 200n",
+            "150n",
+            0.75,
+        ),
+    ] {
+        let deck = format!(
+            "Mixed PWL times\n.param t0={time}\nV1 out 0 {wave}\nR1 out 0 1k\n.tran {tran}\n.meas tran x find v(out) at={at}\n.end"
+        );
+        assert_measurements(run("sim", &deck), &[("x", expected)]);
+    }
+}
+
+#[test]
+fn crossing_counts_bind_parameters_and_expressions_in_each_clause() {
+    let deck = "Clock
+.param n=4
+V1 out 0 PULSE(0 1 10n 1n 1n 20n 50n)
+R1 out 0 1k
+.tran 1n 400n
+.meas tran tn trig v(out) val=0.5 rise=1 targ v(out) val=0.5 rise='n+1'
+.meas tran per param='tn/n'
+.meas tran delay trig v(out) val=0.5 fall={n-3} targ v(out) val=0.5 fall=n
+.meas tran hit when v(out)=0.5 cross={n+1}
+.end";
+    assert_measurements(
+        run("sim", deck),
+        &[
+            ("tn", 200e-9),
+            ("per", 50e-9),
+            ("delay", 150e-9),
+            ("hit", 110.5e-9),
+        ],
+    );
+    for count in ["'n-4'", "{n-5}", "'n/3'", "{2^64}", "18446744073709551616"] {
+        let bad = run(
+            "sim",
+            &deck.replace("cross={n+1}", &format!("cross={count}")),
+        );
+        assert_eq!(bad.status.code(), Some(3), "{count}: {bad:?}");
+        let message = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            message.contains("expected a positive crossing count or LAST"),
+            "{count}: {message}"
+        );
+    }
+}
+
+#[test]
 fn chained_params_use_final_crossings_and_deck_parameters() {
     let output = run(
         "tran",

@@ -390,10 +390,17 @@ impl Edge {
                     let count = match *value {
                         "last" => None,
                         s => {
-                            let n = s
-                                .parse::<std::num::NonZeroU64>()
-                                .map_err(|_| "expected a positive crossing count or LAST")?;
-                            Some(n.get())
+                            // Keep literal counts exact above 2^53. For evaluated
+                            // operands the first out-of-range value is 2^64.
+                            if let Ok(n) = s.parse::<std::num::NonZeroU64>() {
+                                Some(n.get())
+                            } else {
+                                let n = parse_value(clause, key, s)?;
+                                if !(1.0..u64::MAX as f64).contains(&n) || n.fract() != 0. {
+                                    return Err("expected a positive crossing count or LAST".into());
+                                }
+                                Some(n as u64)
+                            }
                         }
                     };
                     selector = Some((*key, count));

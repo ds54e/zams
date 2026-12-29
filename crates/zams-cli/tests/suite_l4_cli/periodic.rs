@@ -203,6 +203,41 @@ fn pac_rejects_a_pulse_longer_than_the_shooting_period() {
 }
 
 #[test]
+fn forced_pss_osdi_bsim4_with_a_low_resistance_supply_lead() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let lib = lib.canonicalize().unwrap();
+    for r in ["1u", "100u", "1m", "10m"] {
+        let deck = format!(
+            "Common source
+Vs s0 0 1.8
+Rw s0 vdd {r}
+Vin in 0 SIN(0.7 0.05 100meg)
+Rg in g 50
+RD vdd d 2k
+M1 d g 0 0 mn w=5u l=0.16u
+CL d 0 50f
+.model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186
+.tran 0.05n 10n
+.end"
+        );
+        let (_, data) = rows(repeatable_pss(
+            &deck,
+            "10n",
+            "v(d)",
+            &["--osdi", lib.to_str().unwrap()],
+        ));
+        let end = data.last().unwrap();
+        assert_eq!(end[0], 1e-8);
+        assert!((end[1] - data[0][1]).abs() < 1e-6, "{r}: {end:?}");
+        // The wire drops under 1 µV. The zero-wire reference is 1.76699 V.
+        assert!((end[1] - 1.76699).abs() < 5e-6, "{r}: {end:?}");
+    }
+}
+
+#[test]
 fn forced_pss_rounded_tran_steps_preserve_the_diode_orbit() {
     let run = |step: &str| {
         let deck = format!(
