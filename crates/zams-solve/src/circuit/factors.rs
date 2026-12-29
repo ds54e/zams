@@ -71,7 +71,7 @@ impl FactorCaches {
         use OrderingPolicy::*;
         let policy = circuit.ordering_policy;
         let shared = match policy {
-            AmdDefault if circuit.traits().nonlinear() && circuit.projects_floating_kcl() => {
+            AmdDefault if circuit.traits().nonlinear() && circuit.core.projects_transient() => {
                 Some(2)
             }
             AmdDefault => None,
@@ -989,6 +989,9 @@ impl Workspace {
         }
         for (b, h) in self.rhs.iter_mut().zip(history) {
             *b += h;
+        }
+        if let Some(projection) = &self.floating {
+            projection.winding_rhs(&circuit.core, &mut self.rhs, None);
         }
         let assembly = start.elapsed();
         let cache = &mut self.sparse;

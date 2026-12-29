@@ -1412,6 +1412,7 @@ pub struct CircuitBuilder {
     diode_charge_count: usize,
     external_devices: Vec<usize>,
     windings: Vec<(Node, Node, f64)>,
+    ideal_turns: BTreeMap<Node, (Node, f64)>,
     nport_origin: Option<(String, SourceLine)>,
     diodes: Vec<Diode>,
     diode_instances: Vec<DiodeInstance>,
@@ -2407,6 +2408,18 @@ impl CircuitBuilder {
         self.record_sens_mutual(name, branches, inductances, k);
         let m = k * inductances.0.sqrt() * inductances.1.sqrt();
         self.windings.push((branches.0, branches.1, m));
+        if k.abs() == 1. {
+            // Orient each ideal group towards earlier branches. Its lowest
+            // numbered winding retains the flux equation, even for cyclic K cards.
+            let ((p, s), (lp, ls)) = if branches.0 < branches.1 {
+                (branches, inductances)
+            } else {
+                ((branches.1, branches.0), (inductances.1, inductances.0))
+            };
+            self.ideal_turns
+                .entry(s)
+                .or_insert((p, k * ls.sqrt() / lp.sqrt()));
+        }
     }
 
     pub(crate) fn set_next_source_bias(&mut self, value: f64) -> Result<()> {
@@ -3649,6 +3662,9 @@ impl CircuitBuilder {
         self.stamp_stiff_links();
         self.constrain_jumper_loops();
         let flux_loops = self.constrain_parallel_flux()?;
+        // A parallel chord already has an integrated flux constraint in place of KVL.
+        self.ideal_turns
+            .retain(|s, (p, _)| !flux_loops.contains_key(p) && !flux_loops.contains_key(s));
         let coupled_windings = !self.windings.is_empty();
         // Integrated flux already fixes the current split on these chords.
         dc_chords.retain(|row| !flux_loops.contains_key(row));
@@ -4121,6 +4137,7 @@ impl CircuitBuilder {
             diode_charge_count: self.diode_charge_count,
             external_devices: self.external_devices,
             coupled_windings,
+            ideal_turns: self.ideal_turns,
             only_diode_charges: self.devices.len() == self.diode_charge_count,
             pure_osdi_transient: osdi::pure_osdi_transient(&self.arenas, stateful),
             replayable_limiters: circuit_probe::replayable_limiters(&self.arenas),
@@ -4673,6 +4690,7 @@ struct DeviceLaws {
     diode_charge_count: usize,
     external_devices: Vec<usize>,
     coupled_windings: bool,
+    ideal_turns: BTreeMap<Node, (Node, f64)>,
     only_diode_charges: bool,
     pure_osdi_transient: bool,
     replayable_limiters: bool,
@@ -4727,6 +4745,13 @@ impl std::ops::DerefMut for Core {
 }
 
 impl Core {
+    fn projects_transient(&self) -> bool {
+        self.projects_floating_kcl()
+            || (!self.ideal_turns.is_empty()
+                && self.groups.is_empty()
+                && !(self.traits.osdi && self.traits.nl_charge))
+    }
+
     // A nonlinear device elsewhere does not change the charge balance
     // of a floating linear capacitor network.
     fn projects_floating_kcl(&self) -> bool {
@@ -10389,12 +10414,13 @@ fn summed_kcl(group: &[usize], values: &[f64], tails: &[f64]) -> f64 {
 
 // A floating capacitor component retains one summed KCL row. Jump
 // equations replace differential rows with specified charges, while
-// transient equations retain their ordinary G + kC rows.
+// transient equations retain G + kC except for dependent winding fluxes.
 #[derive(Debug)]
 struct Projection {
     matrix: Matrix,
     base: Vec<f64>,
     moves: Vec<(usize, usize)>,
+    turns: Vec<(usize, f64)>,
     differential: Vec<usize>,
     summed: Vec<bool>,
     // Algebraic terminal KCL added to the floating transient rows.
@@ -10453,6 +10479,13 @@ impl Projection {
             }
         }
         rows.extend_from_slice(&terminals);
+        // At |K| = 1, phi_s = n phi_p. Subtract n times the primary
+        // KVL before scaling by 1/h. This leaves Vs - n Vp = 0 without
+        // exposing a pivot of order h²/(LC) to numerical cancellation.
+        let mut turns = Vec::new();
+        if transient && !core.ideal_turns.is_empty() {
+            differential.retain(|&i| !core.ideal_turns.contains_key(&Node(i)));
+        }
         let pattern = if !transient && core.groups.is_empty() {
             // Without floating components each jump row comes entirely
             // from either the charge pattern or the static equations.
@@ -10476,9 +10509,21 @@ impl Projection {
                     pattern.add(d, j, 1.);
                 }
             }
+            if transient {
+                for (&Node(s), &(Node(p), ratio)) in &core.ideal_turns {
+                    for &(j, g) in core.g.row(p) {
+                        pattern.add(s, j, 1.);
+                        turns.push((s, j, -ratio * g));
+                    }
+                }
+            }
             pattern.freeze();
             pattern
         };
+        let turns = turns
+            .into_iter()
+            .map(|(i, j, v)| (pattern.slot(i, j), v))
+            .collect();
         let mut base = vec![0.; pattern.nnz()];
         for &i in &differential {
             for &(j, q) in core.q.lin.row(i) {
@@ -10510,6 +10555,7 @@ impl Projection {
             matrix: pattern,
             base,
             moves,
+            turns,
             differential,
             summed,
             terminals,
@@ -10523,6 +10569,9 @@ impl Projection {
         }
         for &(d, s) in &self.moves {
             target[d].1 += g[s].1;
+        }
+        for &(slot, value) in &self.turns {
+            target[slot].1 += value;
         }
     }
     fn project_kcl(&self, groups: &[Vec<usize>], rhs: &mut [f64], tails: &mut InjectionTails) {
@@ -10539,6 +10588,13 @@ impl Projection {
         self.stamp_matrix(g, 1.);
         for &i in &self.differential {
             rhs[i] = q[i];
+        }
+    }
+    // The turns constraint has no history. Subtracting two rounded,
+    // scaled flux histories would inject a false voltage at small steps.
+    fn winding_rhs(&self, core: &Core, rhs: &mut [f64], delta: Option<&[f64]>) {
+        for &Node(s) in core.ideal_turns.keys() {
+            rhs[s] = delta.map_or(0., |x| -self.matrix.boundary_product(s, x));
         }
     }
 }
@@ -11525,9 +11581,10 @@ impl Workspace {
             })
             .collect();
         let projection = Projection::new(&pattern, core, false);
-        // Keep the extra summed-row slots out of the DC and small-signal
+        // Keep the extra projection slots out of the DC and small-signal
         // patterns. Even structural zeros can change sparse pivot order.
-        let floating = core.projects_floating_kcl()
+        let floating = core
+            .projects_transient()
             .then(|| Projection::new(&pattern, core, true));
         let prepared = core
             .devices
@@ -12471,6 +12528,7 @@ impl Workspace {
                             self.rhs[d] += h;
                         }
                     }
+                    floating.winding_rhs(&circuit.core, &mut self.rhs, delta.then_some(x));
                     return;
                 }
                 // Both TR-BDF2 stages use the same coefficient. For a new
@@ -14759,7 +14817,7 @@ impl Circuit {
     /// must be large, dominate the matrix and fit the border budget everywhere.
     /// Call this after selecting the adapter mode.
     pub(crate) fn favors_reduced_newton(&self) -> bool {
-        if self.projects_floating_kcl() {
+        if self.core.projects_transient() {
             return false;
         }
         let w = self.workspace.lock().unwrap();
@@ -19131,7 +19189,7 @@ impl Circuit {
         // Reduced Newton consumes physical row histories. Only the stage
         // dispatcher receives a history with a summed KCL row in its place.
         if self.reduced_newton
-            && !self.projects_floating_kcl()
+            && !self.core.projects_transient()
             && self.rail_rows.is_none()
             && !matches!(backend, Backend::Schur { .. })
         {

@@ -24,6 +24,7 @@ impl Workspace {
             matrix: pattern(&p.matrix),
             base: p.base.clone(),
             moves: p.moves.clone(),
+            turns: p.turns.clone(),
             differential: p.differential.clone(),
             summed: p.summed.clone(),
             terminals: p.terminals.clone(),

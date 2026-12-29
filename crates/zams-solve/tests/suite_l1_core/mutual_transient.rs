@@ -86,6 +86,45 @@ fn perfect_transformer_jump_with_both_windings_shunted_by_capacitors() -> Result
 }
 
 #[test]
+fn ideal_transformer_keeps_the_signed_turns_ratio_on_sparse_lu_reuse() -> Result<()> {
+    // A binary step reuses one factor while the flux history changes.
+    let h = 1. / (1_u64 << 42) as f64;
+    let run = |osdi_workers| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let [p, s] = ["p", "s"].map(|name| b.node(name));
+        b.current(GROUND, p, Source::Pwl(vec![(0., 0.), (16. * h, 0.02)]));
+        let ip = b.inductor(p, GROUND, 1.);
+        let is = b.inductor(s, GROUND, 2.);
+        b.mutual_inductance("k1", (is, ip), (2., 1.), -1.);
+        b.capacitor(p, GROUND, 100e-12);
+        b.capacitor(s, GROUND, 50e-12);
+        let config = Config {
+            method: Method::BackwardEuler,
+            backend: linear::Backend::Sparse,
+            osdi_workers,
+            adaptive: false,
+            initial_step: h,
+            max_step: h,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], false)?;
+        let mut trace = Vec::new();
+        for i in 1..=16 {
+            sim.step(16. * h)?;
+            let vp = sim.voltage(p);
+            let vs = sim.voltage(s);
+            assert!(vp > 0. && (vs + 2_f64.sqrt() * vp).abs() < 1e-14 * vp);
+            assert_eq!(sim.time, i as f64 * h);
+            trace.extend(sim.x.iter().map(|x| x.to_bits()));
+        }
+        assert!(sim.circuit.linear_lu_hits() > 0);
+        Ok(trace)
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
 fn perfect_transformer_switch_closure() -> Result<()> {
     let run = |workers, l| -> Result<_> {
         let mut b = CircuitBuilder::new();

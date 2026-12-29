@@ -105,6 +105,53 @@ fn numbers(csv: &str) -> Vec<f64> {
         .flat_map(|line| line.split(',').filter_map(|s| s.parse::<f64>().ok()))
         .collect()
 }
+
+#[test]
+fn ideal_transformer_with_two_winding_capacitors_at_a_nanosecond_edge() {
+    let b = Bench::new();
+    b.write(
+        "deck.sp",
+        "ideal 1:2 transformer with winding capacitance, 1 ns edge
+V1 in 0 PULSE(0 1 1u 1n 1n 5u 10u)
+R1 in p 50
+L1 p 0 1
+L2 s 0 4
+K1 L1 L2 1
+C1 p 0 100p
+C2 s 0 25p
+R2 s 0 1k
+.tran 100n 30u
+.meas tran vs find v(s) at=2.2u
+.end
+",
+    );
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        let run = |threads| {
+            let out = b.run(&format!(
+                "sim deck.sp --method {method} --threads {threads} --probe v(s) --profile"
+            ));
+            let log = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{method} {threads}T: {log}");
+            let vs: f64 = log
+                .lines()
+                .find_map(|s| s.strip_prefix("vs = "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            // Reflect the secondary to 250 ohms and 100 pF. Integrating the
+            // 1 ns ramp against the two poles of 200 pF*s² + 0.024 S*s + 1/H
+            // gives twice the primary voltage at 2.2 us.
+            assert!((vs - 1.666584527459).abs() < 1e-7, "{method}: {vs}");
+            let hash = log
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix("trajectory_hash="))
+                .unwrap();
+            (vs.to_bits(), hash.to_owned(), out.stdout)
+        };
+        assert_eq!(run(1), run(4), "{method}");
+    }
+}
+
 #[test]
 fn parallel_inductors_preserve_uic_trapped_flux() {
     let b = Bench::new();
