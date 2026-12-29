@@ -311,9 +311,12 @@ impl TangentStage {
 }
 
 impl Jump {
-    // P = [Q_d; F_a] can leave a source current undetermined. Recover it
-    // from the outgoing DAE F_d x + Q_d x' = b_d and F_a x' = b'_a. This
-    // form requires constant storage Jacobians within each switch mode.
+    // With linear storage, P = [Q_d; F_a] can leave a source current,
+    // a cutset voltage or a winding current combination undetermined.
+    // The outgoing DAE fixes the finite state x via
+    //     F_d x + Q_d x' = b_d,   F_a x' = b'_a.
+    // Each free rate in ker(P) can instead carry an impulse z in that
+    // same direction. Integrated KCL/KVL then conserves Q_d x + F_d z.
     fn constrained_projection(
         c: &Circuit,
         point: &Point,
@@ -325,60 +328,24 @@ impl Jump {
         }
         let n = projection.dim();
         let (flow, _) = c.transient_jacobians(point.t, &point.x)?;
+        let null =
+            crate::linear::jump_nullspace(projection).map_err(|_| CellError::SingularProjection)?;
         let mut system = Matrix::new(2 * n);
-        let mut branches = vec![Vec::new(); n];
-        let mut stored = vec![false; n];
         for i in 0..n {
             for &(j, a) in projection.row(i) {
                 system.add(i, j, a);
-                system.add(n + i, n + j, a);
-                if c.source_branch(j) && a != 0. {
-                    branches[j].push((i, a));
+                // Only pivot columns are needed for x'. The other
+                // slots hold the impulse amplitudes in the upper block.
+                if null.get(j, j) == 0. {
+                    system.add(n + i, n + j, a);
                 }
             }
         }
         for &i in rows {
-            stored[i] = true;
             for &(j, a) in flow.row(i) {
                 system.add(n + i, j, a);
-                if c.source_branch(j) && a != 0. {
-                    branches[j].push((i, a));
-                }
-            }
-        }
-
-        // Eliminate ideal branch currents along chains of algebraic KCL
-        // rows. A path between two stored nodes (or ground) has no pivot
-        // in P. Use its free current-rate slot for the source impulse in
-        // the two charge rows. Their sum is then conserved across a probe.
-        let ground = n;
-        let mut parent: Vec<_> = (0..=ground).collect();
-        for (j, pins) in branches.iter().enumerate() {
-            let (p, m) = match *pins.as_slice() {
-                [(p, a)] if a.abs() == 1. => (p, ground),
-                [(p, a), (m, b)] if a.abs() == 1. && a == -b => (p, m),
-                _ => continue,
-            };
-            if c.source_branch(p) || (m != ground && c.source_branch(m)) {
-                continue;
-            }
-            let [p, m] = [p, m].map(|mut i| {
-                while parent[i] != i {
-                    parent[i] = parent[parent[i]];
-                    i = parent[i];
-                }
-                i
-            });
-            if p != ground && !stored[p] {
-                parent[p] = m;
-            } else if m != ground && !stored[m] {
-                parent[m] = p;
-            } else {
-                if p != ground {
-                    system.add(p, n + j, 1.);
-                }
-                if m != ground {
-                    system.add(m, n + j, -1.);
+                for &(k, weight) in null.row(j) {
+                    system.add(i, n + k, a * weight);
                 }
             }
         }

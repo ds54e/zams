@@ -654,6 +654,187 @@ fn poincare_cli() -> std::path::PathBuf {
     cli
 }
 
+fn switched_rc(branch: &str) -> String {
+    format!(
+        "switched RC with an extra branch at node o
+Va a 0 1.5
+Vc clk 0 pulse(0 1 0.1u 10n 10n 0.4u 1u)
+S1 a x clk 0 sw1
+R1 x o 100
+R2 o 0 2k
+Co o 0 2n
+.model sw1 sw ron=1 roff=1meg vt=0.5 vh=0.1
+.option method=trbdf2
+.tran 1n 60u 59u 1n
+{branch}
+.end\n"
+    )
+}
+
+const SERIES: &str = "L1 o p 1u\nL2 p q 1u\nR9 q 0 1k";
+const COUPLED: &str = "L1 o p 1u\nL2 q 0 4u\nK1 L1 L2 1\nR9 p 0 1k\nR8 q 0 1k";
+const SENSED: &str = "V1 o p 0\nC2 p 0 1n\nF1 0 q V1 0.5\nR9 q 0 100";
+
+#[test]
+fn issue_1505_poincare_matches_controls() {
+    let cli = poincare_cli();
+    let path = std::env::temp_dir().join(format!("pss-linear-{}.sp", std::process::id()));
+    let strobe = |branch| {
+        std::fs::write(&path, switched_rc(branch)).unwrap();
+        let out = std::process::Command::new(&cli)
+            .args(["pss", "--poincare", "--netlist"])
+            .arg(&path)
+            .args(["--period", "1u", "--probe", "v(o)"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            out.status.success() && log.lines().any(|line| line.starts_with("STABLE lambda=")),
+            "{branch}\n{log}"
+        );
+        let csv = String::from_utf8(out.stdout).unwrap();
+        let (t, v) = csv.lines().nth(1).unwrap().split_once(',').unwrap();
+        assert_eq!(t.parse::<f64>().unwrap(), 0.);
+        v.parse::<f64>().unwrap()
+    };
+    for (branch, control) in [
+        (SERIES, "L1 o q 2u\nR9 q 0 1k"),
+        (
+            COUPLED,
+            "L1 o p 1u\nL2 q 0 4u\nK1 L1 L2 0.999\nR9 p 0 1k\nR8 q 0 1k",
+        ),
+        (SENSED, "V1 o p 0\nC2 p 0 1n\nG1 0 q o 0 0.5m\nR9 q 0 100"),
+    ] {
+        // K = 0.999 has a small leakage inductance.
+        let error = (strobe(branch) - strobe(control)).abs();
+        assert!(error < 1e-8, "{branch}: {error:e}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+// The CLI elaborates K cards before passing the deck to the solver.
+// Allocate terminals and branches in deck order for the same MNA rows
+// and compare both meshes before CSV rounding.
+fn switched_storage(branch: &str) -> (Circuit, Node) {
+    let mut b = CircuitBuilder::new();
+    let a = b.node("a");
+    b.voltage(a, GROUND, Source::Dc(1.5));
+    let clk = b.node("clk");
+    b.voltage(
+        clk,
+        GROUND,
+        Source::Pulse(PulseWaveform {
+            lo: 0.,
+            hi: 1.,
+            delay: 0.1e-6,
+            rise: 1e-8,
+            fall: 1e-8,
+            width: 0.4e-6,
+            period: 1e-6,
+        }),
+    );
+    let x = b.node("x");
+    b.switch(Switch {
+        p: a,
+        n: x,
+        control: Some((clk, GROUND)),
+        ron: 1.,
+        roff: 1e6,
+        threshold: 0.5,
+        hysteresis: 0.1,
+        on: false,
+    });
+    let o = b.node("o");
+    b.resistor(x, o, 100.);
+    b.resistor(o, GROUND, 2e3);
+    b.capacitor(o, GROUND, 2e-9);
+    let p = b.node("p");
+    match branch {
+        SERIES => {
+            b.inductor(o, p, 1e-6);
+            let q = b.node("q");
+            b.inductor(p, q, 1e-6);
+            b.resistor(q, GROUND, 1e3);
+        }
+        COUPLED => {
+            let primary = b.inductor(o, p, 1e-6);
+            let q = b.node("q");
+            let secondary = b.inductor(q, GROUND, 4e-6);
+            b.mutual_inductance("k1", (primary, secondary), (1e-6, 4e-6), 1.);
+            b.resistor(p, GROUND, 1e3);
+            b.resistor(q, GROUND, 1e3);
+        }
+        SENSED => {
+            let probe = b.voltage(o, p, Source::Dc(0.));
+            b.capacitor(p, GROUND, 1e-9);
+            let q = b.node("q");
+            b.vccs(GROUND, q, probe, GROUND, 0.5);
+            b.resistor(q, GROUND, 100.);
+        }
+        _ => unreachable!(),
+    }
+    (b.build().unwrap(), o)
+}
+
+#[test]
+fn issue_1505_linear_storage_is_bitwise_deterministic() {
+    // Exact strobe and leading multiplier from the linear flows on
+    // [0,106], [106,516] and [516,1000] ns. The independent storage is
+    // 2 uH in series, i1 + 2*i2 at unit coupling, or 3 nF at the probe.
+    for (branch, strobe, lambda) in [
+        (SERIES, 0.8725808784, 0.0618645276),
+        (COUPLED, 0.8727110906, 0.0619502596),
+        (SENSED, 1.2791552635, 0.2187121872),
+    ] {
+        let run = |workers| {
+            let (circuit, out) = switched_storage(branch);
+            let cfg = Config {
+                osdi_workers: workers,
+                initial_step: 1e-9,
+                max_step: 1e-9,
+                ..config(64)
+            };
+            let sim = Simulator::new(circuit, cfg, vec![], true).unwrap();
+            let orbit = PeriodicOrbit::shoot_events(
+                &sim,
+                Shooting {
+                    period: 1e-6,
+                    ..shot()
+                },
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{branch}: {e}"));
+            let mut bits = vec![];
+            for (grid, spectrum) in [
+                (&orbit.coarse, &orbit.multipliers),
+                (&orbit.refined, &orbit.refined_multipliers),
+            ] {
+                let v = grid.samples().next().unwrap().1[out.0];
+                assert!((v - strobe).abs() < 2e-7, "{branch}: {v}");
+                assert!(
+                    (spectrum[0] - Complex64::new(lambda, 0.)).abs() < 2e-7,
+                    "{branch}: {:?}",
+                    spectrum[0]
+                );
+                for (t, x) in grid.samples() {
+                    bits.push(t.to_bits());
+                    bits.extend(x.iter().map(|v| v.to_bits()));
+                }
+                for z in spectrum {
+                    bits.extend([z.re.to_bits(), z.im.to_bits()]);
+                }
+            }
+            bits
+        };
+        let one = run(1);
+        let four = run(4);
+        assert_eq!(one.len(), four.len());
+        for (i, (a, b)) in one.iter().zip(&four).enumerate() {
+            assert_eq!(a, b, "{branch}: mismatch at value {i}");
+        }
+    }
+}
+
 #[test]
 fn event_shooting_cannot_certify_a_numerically_damped_tank() {
     let solve = |method, g: f64, ron: f64, omega: f64| {

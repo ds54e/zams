@@ -6074,7 +6074,7 @@ fn eliminate_ordered(
     let pivots = ordered_pivots(&mut rows, col_rows, retry, &mut [], |j| {
         free[j].push((j, 1.))
     })?;
-    constraint_back_substitution(&rows, &pivots, free, required)
+    constraint_back_substitution(&rows, &pivots, free)?.unique(required)
 }
 
 struct CutsetColumn {
@@ -6597,11 +6597,76 @@ impl Markowitz {
 }
 
 fn eliminate_markowitz(
-    mut rows: Vec<ConstraintRow>,
+    rows: Vec<ConstraintRow>,
     col_rows: Vec<Vec<usize>>,
     required: std::ops::Range<usize>,
     retry: bool,
 ) -> Result<Vec<f64>> {
+    markowitz_solution(rows, col_rows, retry)?.unique(required)
+}
+
+struct ConstraintSolution {
+    x: Vec<f64>,
+    free: Vec<Vec<(usize, f64)>>,
+}
+
+impl ConstraintSolution {
+    fn unique(self, required: std::ops::Range<usize>) -> Result<Vec<f64>> {
+        if self.free[required].iter().any(|f| !f.is_empty()) {
+            return Err(error("underdetermined jump state"));
+        }
+        Ok(self.x)
+    }
+}
+
+// Column k of the returned matrix is the null vector with free coordinate
+// k set to one. Pivot columns are empty. Check each direction against the
+// original rows before using it as an impulse in the jump linearization.
+pub(crate) fn jump_nullspace(p: &Matrix) -> Result<Matrix> {
+    let equations = p
+        .rows()
+        .map(|row| (row.iter().copied().collect(), 0., 0.))
+        .collect();
+    let (rows, col_rows) = compact_constraints(equations, p.dim());
+    let free = markowitz_solution(rows, col_rows, false)?.free;
+    if free.iter().all(Vec::is_empty) {
+        return Err(error("no free jump rates"));
+    }
+    for row in p.rows() {
+        if free_coefficients(row, &free)
+            .values()
+            .any(|&(sum, scale)| !scale.is_finite() || sum.abs() > MARKOWITZ_ROW_TOL * scale)
+        {
+            return Err(error("unresolved jump nullspace"));
+        }
+    }
+    Ok(Matrix {
+        rows: free,
+        flat: None,
+    })
+}
+
+// Coefficients and absolute scales of the free variables in a row.
+fn free_coefficients(
+    row: &[(usize, f64)],
+    free: &[Vec<(usize, f64)>],
+) -> BTreeMap<usize, (f64, f64)> {
+    let mut coefficients = BTreeMap::new();
+    for &(k, v) in row {
+        for &(gauge, weight) in &free[k] {
+            let (sum, scale) = coefficients.entry(gauge).or_insert((0., 0.));
+            *sum += v * weight;
+            *scale += (v * weight).abs();
+        }
+    }
+    coefficients
+}
+
+fn markowitz_solution(
+    mut rows: Vec<ConstraintRow>,
+    col_rows: Vec<Vec<usize>>,
+    retry: bool,
+) -> Result<ConstraintSolution> {
     let columns = col_rows.len();
     // A state coefficient can be smaller than the cancellation threshold
     // in every equation that contains it (e.g. unit state, 2^50 slope).
@@ -6650,15 +6715,14 @@ fn eliminate_markowitz(
             }
         }
     }
-    constraint_back_substitution(&rows, &pivots, free, required)
+    constraint_back_substitution(&rows, &pivots, free)
 }
 
 fn constraint_back_substitution(
     rows: &[ConstraintRow],
     pivots: &[ConstraintPivot],
     mut free: Vec<Vec<(usize, f64)>>,
-    required: std::ops::Range<usize>,
-) -> Result<Vec<f64>> {
+) -> Result<ConstraintSolution> {
     let mut x = vec![0.; free.len()];
     // Track the coefficient of each free variable. A state may depend on
     // several slopes whose free parts cancel (e.g. the shared flux rate
@@ -6668,29 +6732,19 @@ fn constraint_back_substitution(
         // A Markowitz pivot may be anywhere in its sorted row.
         let tail = r.iter().filter(|&&(k, _)| k != j);
         if tail.clone().any(|&(k, _)| !free[k].is_empty()) {
-            let mut coefficients = BTreeMap::new();
-            for &(k, v) in tail.clone() {
-                for &(gauge, weight) in &free[k] {
-                    let (sum, scale) = coefficients.entry(gauge).or_insert((0., 0.));
-                    *sum -= v * weight;
-                    *scale += (v * weight).abs();
-                }
-            }
-            for (gauge, (sum, scale)) in coefficients {
+            // The pivot has no free coefficients yet.
+            for (gauge, (sum, scale)) in free_coefficients(r, &free) {
                 if !scale.is_finite() {
                     return Err(error("non-finite constraint coefficient"));
                 }
                 if sum.abs() > ROUND_OFF * scale {
-                    free[j].push((gauge, sum / d));
+                    free[j].push((gauge, -sum / d));
                 }
             }
         }
         x[j] = (b - tail.map(|&(k, v)| x[k] * v).sum::<f64>()) / d;
     }
-    if free[required].iter().any(|f| !f.is_empty()) {
-        return Err(error("underdetermined jump state"));
-    }
-    Ok(x)
+    Ok(ConstraintSolution { x, free })
 }
 
 #[cfg(test)]
@@ -6764,7 +6818,7 @@ mod markowitz_jump_tests {
         // singletons during a retry compete with the two rate columns.
         state.singletons_row.clear();
         let pivots = state.eliminate(&mut rows)?;
-        let x = constraint_back_substitution(&rows, &pivots, vec![vec![]; 2 * n], 0..n)?;
+        let x = constraint_back_substitution(&rows, &pivots, vec![vec![]; 2 * n])?.unique(0..n)?;
         // The resistor alone should carry 1 pA. A spurious capacitor
         // current can mask most of its error in the full KCL residual.
         let imbalance = 1e-3_f64.mul_add(x[1], -1e-12);
