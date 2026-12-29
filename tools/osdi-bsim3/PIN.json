@@ -1,0 +1,15 @@
+{
+  "repository": "imr/ngspice",
+  "commit": "a80f6e3e95d51534905b1f23410a951802666656",
+  "version": "47",
+  "archive": "ngspice-47.tar.gz",
+  "url": "https://sourceforge.net/projects/ngspice/files/ng-spice-rework/47/ngspice-47.tar.gz/download",
+  "sha256": "894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f",
+  "COPYING": "6d939001e899ede403277fb37124c2af6f1cf92926465cd8f4bf59859e06f579",
+  "B3TERMS_OF_USE": "9d3a286e73db496419ffd4fb433795f500cca09616e6fcfa3106d30f4baf34d9",
+  "osdi.h": "0f3eeb9ef3c9f0bea9b3c59f34c632555e2367f6e28722e219d8c3f1d655a16f",
+  "models": {
+    "bsim3v32": {"version": "3.2.4", "directory": "bsim3v32"},
+    "bsim3v3": {"version": "3.3.0", "directory": "bsim3"}
+  }
+}
