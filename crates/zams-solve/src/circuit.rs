@@ -19051,6 +19051,8 @@ impl Circuit {
             || core.mos1_group.is_empty()
             || core.mos1_group.len() > 128
             || core.mos1_group.len() != core.devices.len()
+            // OSDI currents are stamped separately from core.devices, even without charge.
+            || core.traits.osdi
             || core.traits.nl_charge
             || core.traits.smooth_src
             || !core.diodes.is_empty()

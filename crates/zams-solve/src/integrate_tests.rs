@@ -2380,6 +2380,85 @@ fn switch_config(method: Method, step: f64, osdi_workers: usize) -> Config {
     }
 }
 
+fn mos_divider_with_osdi_load(count: usize) -> Result<(Circuit, Node)> {
+    use crate::{CircuitBuilder, Mos1, MosType, PulseWaveform, Source, GROUND};
+    // The mock has no reactive entries or residuals. Its conductance changes after 1 s.
+    let mut b = CircuitBuilder::with_mock_model("time_resistor")?;
+    let [vdd, gate, out] = ["vdd", "in", "out"].map(|name| b.node(name));
+    b.voltage(vdd, GROUND, Source::Dc(1.8));
+    let pulse =
+        PulseWaveform::from_spice(&[0., 1.8, 10e-9, 1e-9, 1e-9, 40e-9, 100e-9], 1e-9, 100e-9)?;
+    b.voltage(gate, GROUND, Source::Pulse(pulse));
+    b.resistor(vdd, out, 1e4);
+    let mut mos = Mos1::level1(MosType::Nmos, [out, gate, GROUND, GROUND]);
+    mos.vth = 0.5;
+    mos.kp = 200e-6;
+    mos.w = 10e-6;
+    mos.l = 1e-6;
+    b.mos1(mos);
+    let params = [("r".into(), 1e4 * count as f64)];
+    for _ in 0..count {
+        b.add_osdi_instance("resistor", &params, &[], &[], &[out, GROUND], 27.)?;
+    }
+    b.capacitor(out, GROUND, 1e-12);
+    let c = b.build()?;
+    assert!(c.traits().osdi && !c.traits().nl_charge);
+    Ok((c, out))
+}
+
+#[test]
+fn small_mos_stage_keeps_charge_free_osdi_load() -> Result<()> {
+    let (c, out) = mos_divider_with_osdi_load(1)?;
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        let run = |osdi_workers| -> Result<_> {
+            let config = Config {
+                initial_step: 1e-11,
+                atol: 1e-6,
+                ..switch_config(method, 1e-9, osdi_workers)
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            let mut trace = Vec::new();
+            while sim.time < 100e-9 {
+                sim.step(100e-9)?;
+                let v = sim.voltage(out);
+                if sim.time <= 10e-9 {
+                    // The off-state junction leakage shifts the divider by about 5 nV.
+                    assert!((v - 0.9).abs() < 1e-8, "{method:?} at {}: {v}", sim.time);
+                }
+                trace.push(sim.time.to_bits());
+                trace.extend(sim.x.iter().map(|v| v.to_bits()));
+            }
+            // The 10 kOhm divider has had 48 ns to recover with a 5 ns time constant.
+            let v = sim.voltage(out);
+            assert!((v - 0.9).abs() < 1e-4, "{method:?}: {v}");
+            Ok(trace)
+        };
+        assert_eq!(run(1)?, run(4)?, "{method:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_osdi_load_holds_the_off_state_mos_divider() -> Result<()> {
+    // Split the same 10 kOhm load across eight batches without adding unknowns.
+    let (c, out) = mos_divider_with_osdi_load(256)?;
+    let run = |osdi_workers| -> Result<_> {
+        let config = switch_config(Method::SpiceTrap, 1e-9, osdi_workers);
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        sim.advance(10e-9)?;
+        let v = sim.voltage(out);
+        assert!((v - 0.9).abs() < 1e-8, "{v}");
+        Ok((v.to_bits(), sim.trajectory_digest().unwrap()))
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
 #[test]
 fn sine_driven_native_conductance_jump_is_localized() -> Result<()> {
     use crate::{AnalyticWaveform, Source};
