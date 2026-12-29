@@ -75,14 +75,14 @@ impl AdjointPool {
         let (p, plan) = template(
             &mut self.templates,
             &self.stage.pattern,
-            HelixLu::newton_plan,
+            HelixLu::adjoint_plan,
         )?;
         let mut lu = AdjointLu::new(p.clone(), plan.clone(), self.workers);
         lu.install(&self.stage.values, &mut self.rank_work)?;
         Ok(lu)
     }
 
-    pub(super) fn initial_dc(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<AdjointLu> {
+    pub(crate) fn initial_dc(&mut self, c: &Circuit, t: f64, x: &[f64]) -> Result<AdjointLu> {
         let (f, q) = c.jacobians(t, x)?;
         self.linearize(&f, &q, 0., c.dc_clamps())
     }
@@ -107,7 +107,7 @@ impl AdjointLu {
 
     pub(crate) fn factor(a: &Matrix) -> Result<Self> {
         let (pattern, values) = matrix_csc(a);
-        let plan = HelixLu::newton_plan(&pattern)?;
+        let plan = HelixLu::adjoint_plan(&pattern)?;
         let mut lu = Self::new(Arc::new(pattern), plan, 1);
         lu.install(&values, &mut Vec::new())?;
         Ok(lu)
@@ -122,7 +122,7 @@ impl AdjointLu {
         workers: usize,
     ) -> Result<(Self, f64, bool)> {
         let n = pattern.n;
-        let plan = HelixLu::newton_plan(&pattern)?;
+        let plan = HelixLu::adjoint_plan(&pattern)?;
         let mut lu = Self::new(Arc::new(pattern), plan, workers);
         lu.factor_numeric(values)?;
         let condition = lu.helix.estimate_kappa_1(values);
@@ -131,6 +131,10 @@ impl AdjointLu {
                 || !condition.is_finite()
                 || condition * rank_threshold(n) >= 1.);
         Ok((lu, condition, rank_warning))
+    }
+
+    pub(crate) fn plan_metadata(&self) -> crate::sparse_lu::LuPlanMetadata {
+        self.helix.plan_metadata()
     }
 
     fn values(&self) -> &[f64] {

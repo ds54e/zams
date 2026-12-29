@@ -9290,6 +9290,13 @@ pub(super) enum StampForm {
     SeededDelta(f64),
 }
 
+// Single-chunk primitive stamps and uncolored native stamps historically
+// accumulate device conductances before kC. Batched stamps start at G + kC.
+// Use the immutable plan even when a trial runs its colors serially.
+pub(super) fn seed_charge(devices: usize, native: Option<&Native>) -> bool {
+    devices > DEVICE_GRAIN || native.is_some_and(|n| n.plan.colors.is_some())
+}
+
 // The RHS keeps the original row order independently of the CSC seed.
 #[derive(Debug, Default)]
 struct LinearRows {
@@ -9335,7 +9342,13 @@ impl LinearDeltaPlan {
         }
         Ok(Self {
             rows,
-            jac: fused::LinearJacobian::new(&native.resist_csc, linear, rc)?,
+            jac: fused::LinearJacobian::new(
+                &native.resist_csc,
+                linear,
+                rc,
+                &native.plan.touched,
+                seed_charge(0, Some(native)),
+            )?,
         })
     }
 }
@@ -11797,6 +11810,7 @@ impl Native {
         if JACOBIAN {
             self.linear.invalidate();
             plan.jac.build(&mut self.jr, base, k);
+            plan.jac.add_deferred_charge(&mut self.jr, k);
             if k != 0. && !self.combined_jacobian {
                 for (v, &slot) in self.jr.iter_mut().zip(&self.charge_at_resist) {
                     *v += k * self.jq_csc[slot];

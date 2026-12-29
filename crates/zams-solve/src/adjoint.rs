@@ -925,12 +925,7 @@ impl AdjointTape {
         } else {
             &self.stages.get(sample - 1)?.lu
         };
-        // Preserve the tape/replay convention that counts the upper BTF
-        // couplings in U. HELIX already includes them in the solve cost.
-        let mut plan = lu.helix.plan_metadata();
-        plan.upper_nnz += plan.off_block_nnz;
-        plan.off_block_nnz = 0;
-        Some(plan)
+        Some(lu.plan_metadata())
     }
 
     fn half_step(&self, i: usize, parent: usize, alpha: f64, flow: f64) -> HalfStep<'_> {

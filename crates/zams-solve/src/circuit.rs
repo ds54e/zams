@@ -11308,6 +11308,9 @@ enum StampForm {
     DenseDelta,
 }
 
+// Minimum size of a built-in device evaluation chunk.
+const DEVICE_GRAIN: usize = 128;
+
 impl Workspace {
     fn prepare_reduced(&mut self, circuit: &Circuit) -> bool {
         if self.reduced.is_none() && self.reduced_ineligible.is_none() {
@@ -11823,7 +11826,7 @@ impl Workspace {
         let mode = self.mode;
         let group = &core.mos1_group;
         if group.len() < 4 {
-            crate::linear::parallel(&mut self.prepared, workers, 128, |i, d| {
+            crate::linear::parallel(&mut self.prepared, workers, DEVICE_GRAIN, |i, d| {
                 d.flags = evaluate(&*core.devices[i].0, t, x, mode, &mut d.local, &mut d.out);
                 Ok(())
             })?;
@@ -11843,7 +11846,7 @@ impl Workspace {
             .len()
             .div_ceil(crate::linear::INLINE_JOBS)
             .next_multiple_of(4)
-            .max(128);
+            .max(DEVICE_GRAIN);
         crate::linear::parallel_chunks(&mut self.prepared, chunk, workers, |start, part| {
             let first = group.partition_point(|(i, _)| *i < start);
             let last = group.partition_point(|(i, _)| *i < start + part.len());
@@ -12114,7 +12117,7 @@ impl Workspace {
             && matches!(eq, Equation::Transient(..));
         if resist && direct {
             // Independent evaluations, followed by the usual ordered CSC scatter.
-            if let Err(e) = crate::linear::parallel(&mut self.prepared, self.workers, 128, |i, d| {
+            if let Err(e) = crate::linear::parallel(&mut self.prepared, self.workers, DEVICE_GRAIN, |i, d| {
                 let m = &mos[i].1;
                 let bias = m.terminals.map(|node| voltage(x, node));
                 let (f, jf) = m.resist_only(&bias);
@@ -12174,10 +12177,11 @@ impl Workspace {
                 self.rhs[i] -= entries[slot].1 * x[j];
             }
         }
-        // The residual above needs G alone. Start unprojected sparse
-        // Newton sums at G + kC in both CSR and direct CSC.
-        // Shorted and floating rows must first project the static system.
-        let seed_rc = form == StampForm::Delta && self.shorts.is_empty() && self.floating.is_none();
+        // The residual above needs G alone. Match the direct CSC order on
+        // shared slots. Shorted and floating rows project the static system first.
+        let seed_delta =
+            form == StampForm::Delta && self.shorts.is_empty() && self.floating.is_none();
+        let seed_rc = seed_delta && osdi::seed_charge(devices.len(), self.native.as_deref());
         if let (true, Equation::Transient(k, _)) = (seed_rc, eq) {
             if let Err(e) = self.rc.stamp(entries, self.workers, |v, _, c| *v += k * c) {
                 self.constant_devices = None;
@@ -12234,7 +12238,7 @@ impl Workspace {
             let gmin = circuit.core.gmin;
             let mode = self.mode.with_sources(perturb);
             let form = match (delta, eq) {
-                (true, Equation::Transient(k, _)) if seed_rc => {
+                (true, Equation::Transient(k, _)) if seed_delta => {
                     native.seed_csr(entries);
                     osdi::StampForm::SeededDelta(k)
                 }
@@ -12709,7 +12713,7 @@ impl Workspace {
                 osdi::StampForm::SeededDelta(k),
             )?;
             if JACOBIAN {
-                native.add_split_charge(k);
+                native.finish_delta(plan, k);
             }
         }
         // The Jacobian is complete. Only the history-dependent rows remain.

@@ -13,7 +13,7 @@
 use super::sens::{diode_partials, Device};
 use super::{Source, GROUND};
 use crate::adjoint::{
-    step_linearize, Measurement, Midpoint, PencilLu, ScopedParam, TransientParameter,
+    AdjointLu, AdjointPool, Measurement, Midpoint, ScopedParam, TransientParameter,
 };
 pub use crate::adjoint::{CrossingDirection, TransientObjective};
 use crate::{
@@ -791,9 +791,9 @@ impl TralTrace {
 // when both Jacobians are constant and the integration coefficient matches
 // exactly (in particular, the two stages of one passive TR-BDF2 step).
 struct StageSolver {
-    pool: PencilLu,
+    pool: AdjointPool,
     constant: Option<Arc<Jacobians>>,
-    last_alpha: Option<f64>,
+    last: Option<(u64, Arc<AdjointLu>)>,
     // Adjacent frames in a window share the very same accepted endpoint.
     left: Option<(f64, Arc<[f64]>, Arc<Jacobians>)>,
     work: Vec<f64>,
@@ -802,14 +802,14 @@ impl StageSolver {
     fn new(sim: &Simulator) -> Result<Self> {
         let c = &sim.circuit;
         Ok(Self {
-            pool: PencilLu::new(),
+            pool: AdjointPool::new(sim.config.osdi_workers),
             constant: c
                 .core
                 .passive_rlc
                 .then(|| c.transient_jacobians(sim.time, &sim.x))
                 .transpose()?
                 .map(Arc::new),
-            last_alpha: None,
+            last: None,
             left: None,
             work: vec![0.; sim.x.len()],
         })
@@ -827,23 +827,26 @@ impl StageSolver {
         if !alpha.is_finite() || rhs.iter().any(|v| !v.is_finite()) {
             return Err(error("non-finite checkpointed adjoint RHS or coefficient"));
         }
-        let lu = if let Some((f, q)) = self.constant.as_deref() {
-            if self.last_alpha == Some(alpha) {
-                self.pool
-                    .last()
-                    .expect("a matching coefficient has a factorization")
-            } else {
-                let lu = self.pool.factor(f, q, alpha)?;
-                self.last_alpha = Some(alpha);
-                lu
+        // A checkpoint window must use the same pivot and transpose order
+        // as AdjointTape, even when recycling the previous numeric workspace.
+        let key = alpha.to_bits();
+        if self.constant.is_some() {
+            if let Some((_, lu)) = self.last.as_ref().filter(|(k, _)| *k == key) {
+                return lu.solve_transpose(rhs, &mut self.work);
             }
-        } else if let Some((f, q)) = assembled {
-            self.pool.factor(f, q, alpha)?
-        } else {
-            let (f, q) = circuit.transient_jacobians(t, x)?;
-            self.pool.factor(&f, &q, alpha)?
+        }
+        let fresh;
+        let (f, q) = match self.constant.as_deref().or(assembled) {
+            Some(matrices) => matrices,
+            None => {
+                fresh = circuit.transient_jacobians(t, x)?;
+                &fresh
+            }
         };
-        lu.solve_transpose(rhs, &mut self.work);
+        let previous = self.last.take().map(|(_, lu)| lu);
+        let lu = self.pool.reuse(f, q, alpha, previous)?;
+        lu.solve_transpose(rhs, &mut self.work)?;
+        self.last = Some((key, lu));
         Ok(())
     }
 }
@@ -1808,12 +1811,14 @@ impl Sweep<'_> {
         }
         if dc {
             let circuit = self.probe.as_ref().unwrap_or(&self.sim.circuit);
-            let (f, q) = circuit.jacobians(t, &x)?;
-            step_linearize(&f, &q, 0., &[])?
-                .solve_transpose(&mut initial.rhs, &mut self.solver.work);
+            self.solver.last = None;
+            let lu = self.solver.pool.initial_dc(circuit, t, &x)?;
+            let result = lu.solve_transpose(&mut initial.rhs, &mut self.solver.work);
+            // Preserve the DC overflow diagnostic when HELIX rejects the result.
             if initial.rhs.iter().any(|v| !v.is_finite()) {
                 return Err(error("non-finite initial DC adjoint"));
             }
+            result?;
             self.contract(&[Sample {
                 t,
                 tral: TralStage::default(),
@@ -2458,7 +2463,6 @@ mod tests {
     fn inspection_of_tape_and_replay_factors_preserves_gradient_bits() -> crate::Result<()> {
         use super::{checkpointed_transient_sensitivity, CheckpointSchedule, StageSolver};
         use crate::adjoint::{AdjointTape, TransientParameter};
-        use crate::sparse_lu::SparseLuBackend;
         use crate::{parse_netlist, Config, Method, Simulator};
 
         let h = 2_f64.powi(-34);
@@ -2502,7 +2506,7 @@ mod tests {
                 Ok(rhs.into_iter().map(f64::to_bits).collect())
             };
             let first = solve(&mut solver)?;
-            let plan = solver.pool.last().unwrap().plan_metadata().unwrap();
+            let plan = solver.last.as_ref().unwrap().1.plan_metadata();
             for i in 1..count {
                 assert_eq!(tape.factor_plan(i), Some(plan));
             }
@@ -2536,7 +2540,7 @@ mod tests {
                 .solve(&mut solver, &sim.circuit, 0., &sim.x, 1., None)
                 .unwrap_err();
             assert!(err.to_string().contains("RHS"));
-            assert!(solver.pool.last().is_none());
+            assert!(solver.last.is_none());
         }
         Ok(())
     }

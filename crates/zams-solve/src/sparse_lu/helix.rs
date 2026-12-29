@@ -407,8 +407,16 @@ impl Symbolic {
     }
 
     fn build_limited(a: &CscPattern, matched: &[usize], limit: usize) -> Result<Self> {
+        Self::build_ordered(a, matched, limit, ordering::btf_amd(a, matched))
+    }
+
+    fn build_ordered(
+        a: &CscPattern,
+        matched: &[usize],
+        limit: usize,
+        (perm, block_ends): (Vec<usize>, Vec<usize>),
+    ) -> Result<Self> {
         let n = a.n;
-        let (perm, block_ends) = ordering::btf_amd(a, matched);
         let row_perm: Vec<_> = perm.iter().map(|&j| matched[j]).collect();
         let row_order = inverse(&row_perm);
         let mut position = vec![(0, 0); n];
@@ -1025,6 +1033,16 @@ impl HelixLu {
     // emits each column in ascending row order, as matching requires.
     pub(crate) fn newton_plan(a: &CscPattern) -> Result<Arc<Symbolic>> {
         Symbolic::cached(a, &super::matching(a)?, hard_limit(a))
+    }
+
+    // Keep the BTF/AMD permutation, but eliminate the couplings into U
+    // as in a full Gilbert–Peierls factor. Applying the raw couplings to
+    // solved blocks instead changes the rounding of both x and lambda.
+    pub(crate) fn adjoint_plan(a: &CscPattern) -> Result<Arc<Symbolic>> {
+        let matched = super::matching(a)?;
+        let (perm, mut ends) = ordering::btf_amd(a, &matched);
+        ends.retain(|&end| end == a.n);
+        Symbolic::build_ordered(a, &matched, hard_limit(a), (perm, ends)).map(Arc::new)
     }
 
     // A grounded voltage source has a singleton branch column. Pair it

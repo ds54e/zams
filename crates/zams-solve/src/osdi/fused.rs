@@ -13,6 +13,9 @@ struct LinearTerms {
 pub(super) struct LinearJacobian {
     csc: Vec<LinearTerms>,
     pub(super) linear_chunks: Vec<usize>,
+    // Only shared slots need the post-device addition. The seed restores
+    // G on each visit because these destinations are in the touched list.
+    deferred: Vec<(usize, f64)>,
 }
 
 impl LinearJacobian {
@@ -20,6 +23,8 @@ impl LinearJacobian {
         map: &[usize],
         linear: &[(usize, usize, usize)],
         rc: &RcStamp,
+        touched: &[usize],
+        seed_charge: bool,
     ) -> Result<Self> {
         let mut csc: Vec<_> = (0..map.len().div_ceil(CHUNK_CSC))
             .map(|_| LinearTerms::default())
@@ -30,9 +35,14 @@ impl LinearJacobian {
                 .resist
                 .push((rc_index(dst % CHUNK_CSC)?, rc_index(slot)?));
         }
+        let mut deferred = Vec::new();
         for (slot, c) in rc.capacitance() {
             let dst = map[slot];
-            csc[dst / CHUNK_CSC].charge.push((dst % CHUNK_CSC, c));
+            if !seed_charge && touched.binary_search(&dst).is_ok() {
+                deferred.push((dst, c));
+            } else {
+                csc[dst / CHUNK_CSC].charge.push((dst % CHUNK_CSC, c));
+            }
         }
         let linear_chunks = csc
             .iter()
@@ -41,7 +51,17 @@ impl LinearJacobian {
                 (!terms.resist.is_empty() || !terms.charge.is_empty()).then_some(i)
             })
             .collect();
-        Ok(Self { csc, linear_chunks })
+        Ok(Self {
+            csc,
+            linear_chunks,
+            deferred,
+        })
+    }
+
+    pub(super) fn add_deferred_charge(&self, values: &mut [f64], k: f64) {
+        for &(dst, c) in &self.deferred {
+            values[dst] += k * c;
+        }
     }
 
     pub(super) fn build(&self, seed: &mut [f64], frozen: &[(usize, f64)], k: f64) {
@@ -166,7 +186,12 @@ impl Native {
         self.linear.seed(&mut self.jr, &self.plan.touched);
     }
 
-    pub(in crate::circuit) fn add_split_charge(&mut self, k: f64) {
+    pub(in crate::circuit) fn finish_delta(&mut self, plan: &LinearDeltaPlan, k: f64) {
+        plan.jac.add_deferred_charge(&mut self.jr, k);
+        self.add_split_charge(k);
+    }
+
+    fn add_split_charge(&mut self, k: f64) {
         if k != 0. && !self.combined_jacobian {
             for &dst in &self.plan.touched {
                 let src = self.charge_at_resist[dst];
@@ -257,7 +282,13 @@ impl Fused {
         touched.sort_unstable();
         touched.dedup();
         Ok(Self {
-            jac: LinearJacobian::new(map, linear, rc)?,
+            jac: LinearJacobian::new(
+                map,
+                linear,
+                rc,
+                &touched,
+                seed_charge(prepared.len(), native),
+            )?,
             touched,
             linear: LinearBase::new(values.len()),
             diodes,
@@ -362,6 +393,9 @@ impl Workspace {
         } else {
             &mut plan.values
         };
+        if JACOBIAN {
+            plan.jac.add_deferred_charge(values, k);
+        }
         if !self.rc.slots.is_empty() {
             core.q.subtract_rows(x, k, rhs, self.workers)?;
         }
@@ -732,6 +766,7 @@ mod tests {
                 charge: vec![(0, 0.5), (1, -0.), (2, 0.25)],
             }],
             linear_chunks: vec![0],
+            deferred: Vec::new(),
         };
         let mut linear = LinearBase::new(3);
         let frozen = [(0, -0.), (1, -0.)];
