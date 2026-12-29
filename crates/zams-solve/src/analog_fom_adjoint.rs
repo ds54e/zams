@@ -773,7 +773,7 @@ impl Direction<'_> {
         );
     }
 
-    fn mos(&mut self, base: usize, m: &Mos1) -> Result<()> {
+    fn mos(&mut self, base: usize, m: &Mos1) {
         let local = m.terminals.map(|node| voltage(self.x, node));
         let (d, _, bias, vds) = m.op_bias(&local);
         let sign = polarity(m);
@@ -829,26 +829,16 @@ impl Direction<'_> {
         }
         // Physical drain and source junctions retain their original
         // orientations in inverse operation. Gmin has no curvature.
-        let mut boundary = false;
         m.dc_junctions(&mut |a, b, isat, vt| {
-            let v = self.node(a) - self.node(b);
             if isat == 0. || a == b {
                 return;
             }
-            if (v.v + 3. * vt).abs() <= 8. * f64::EPSILON * vt {
-                boundary = true;
-            }
-            if v.v > -3. * vt {
-                let g = m.multiplier * isat / vt * crate::detmath::exp(v.v / vt);
-                let gradient = v.map(g, g / vt, g / vt / vt);
-                self.pair([a, b], a.0, gradient);
-                self.pair([a, b], b.0, gradient.scale(-1.));
-            }
+            let v = self.node(a) - self.node(b);
+            let [_, g, dg, ddg] = Mos1::junction(v.v, isat, vt);
+            let gradient = v.map(g, dg, ddg).scale(m.multiplier);
+            self.pair([a, b], a.0, gradient);
+            self.pair([a, b], b.0, gradient.scale(-1.));
         });
-        if boundary {
-            return Err(error("non-differentiable MOS1 junction bias"));
-        }
-        Ok(())
     }
 
     // Mixed.v must reproduce the device evaluator's F_p before its
@@ -903,7 +893,7 @@ impl Offset {
             direction.resistor(r);
         }
         for (p, model) in &tape.transistors {
-            direction.mos(*p, model)?;
+            direction.mos(*p, model);
         }
 
         let changes = direction.checked_changes(tape)?;
@@ -1344,9 +1334,9 @@ mod tests {
         let dc = AdjointLu::factor(&g)?;
         let offset = Offset::solve(&tape, &dc, &drives, &x, REFERENCE)?;
         let mut active = false;
-        m.dc_junctions(&mut |a, b, isat, vt| {
+        m.dc_junctions(&mut |a, b, isat, _| {
             let bias = voltage(&x, a) - voltage(&x, b);
-            if a != b && isat > 0. && bias > -3. * vt && bias > 0. {
+            if a != b && isat > 0. && bias > 0. {
                 assert_ne!(voltage(&offset.u, a), voltage(&offset.u, b));
                 active = true;
             }

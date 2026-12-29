@@ -3,10 +3,6 @@ use crate::pnjlim;
 #[path = "mos1_derivative.rs"]
 mod derivative;
 
-fn diode_tangent(v: f64, isat: f64, vt: f64) -> (f64, f64, f64) {
-    super::diode_charge::diode_tangent_math::<true>(v, isat, vt)
-}
-
 fn depletion(v: f64, c0: f64, m: f64, pb: f64, fc: f64) -> (f64, f64) {
     if c0 == 0. || m == 0. || v == 0. {
         (c0 * v, c0)
@@ -277,6 +273,50 @@ impl Mos1 {
         } else {
             [self.js * self.ad, self.js * self.asrc]
         }
+    }
+
+    // Junction current and its first three voltage derivatives, before
+    // GMIN and parallel copies. The offset adjoint differentiates G twice.
+    #[inline]
+    pub(crate) fn junction(v: f64, isat: f64, vt: f64) -> [f64; 4] {
+        // A hard switch at -3 VT skips Is*exp(-3) in KCL. Keep Shockley
+        // through the knee and reach the exact reverse plateau within
+        // 0.1% of its voltage, so deep reverse bias adds no conductance.
+        let lo = -3.003 * vt;
+        let hi = -3.001 * vt;
+        if v <= lo {
+            return [-isat, 0., 0., 0.];
+        }
+        if isat == 0. {
+            return [0.; 4];
+        }
+        if v >= hi {
+            let (i, g) = if v == 0. {
+                (isat * v, isat / vt)
+            } else {
+                let (_, i, g) = super::diode_charge::diode_tangent_math::<true>(v, isat, vt);
+                (i, g)
+            };
+            return [i, g, g / vt, g / vt / vt];
+        }
+
+        // Multiply only the exponential by a C3 smoothstep. Its first
+        // derivative is 140 x^3 (1-x)^3, so the join is monotone and
+        // all three derivatives match at both ends.
+        let x = (v - lo) / (hi - lo);
+        let q = x * (1. - x);
+        let k = vt / (hi - lo);
+        let w = x.powi(4) * (35. + x * (-84. + x * (70. - 20. * x)));
+        let dw = 140. * k * q.powi(3);
+        let ddw = 420. * k.powi(2) * q.powi(2) * (1. - 2. * x);
+        let dddw = 840. * k.powi(3) * q * (1. - 5. * q);
+        let e = isat * crate::detmath::exp(v / vt);
+        [
+            e * w - isat,
+            e / vt * (w + dw),
+            e / vt / vt * (w + 2. * dw + ddw),
+            e / vt / vt / vt * (w + 3. * (dw + ddw) + dddw),
+        ]
     }
 
     /// Signed distance to cutoff, including body effect and reverse operation.
@@ -1115,17 +1155,7 @@ impl Mos1 {
         let gmin = self.gmin / self.multiplier;
         for (i, isat) in [0, 2].into_iter().zip(self.saturation_currents()) {
             let v = sign * (x[3] - x[i]);
-            let (current, conductance) = if v <= -3. * vt {
-                (-isat, 0.)
-            } else if isat == 0. {
-                (0., 0.)
-            } else if v == 0. && isat > 0. {
-                // A source tied to its bulk has exp(0) = 1 exactly.
-                (isat * v, isat / vt)
-            } else {
-                let (_, current, g) = diode_tangent(v, isat, vt);
-                (current, g)
-            };
+            let [current, conductance, ..] = Self::junction(v, isat, vt);
             f[i] -= sign * (current + gmin * v);
             if JAC {
                 pair(&mut jf, i, 3, conductance + gmin);
@@ -1232,6 +1262,36 @@ impl Mos1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_junction_matches_both_limits_and_voltage_derivatives() {
+        let vt = K_OVER_Q * 398.15;
+        let isat = 1e-9;
+        let at = |v| Mos1::junction(v, isat, vt);
+        let lo = -3.003 * vt;
+        let hi = -3.001 * vt;
+        assert_eq!(at(lo), [-isat, 0., 0., 0.]);
+        assert_eq!(at(lo.next_up())[0], -isat);
+        let [i, g, dg, ddg] = at(hi);
+        assert_eq!([dg, ddg], [g / vt, g / vt / vt]);
+        assert!((at(hi.next_down())[0] - i).abs() <= 2. * f64::EPSILON * isat);
+
+        // Check the derivatives used by Newton, AC and the offset Hessian
+        // against the next lower order, including both signs of curvature.
+        let h = 1e-4 * (hi - lo);
+        for x in [0.2, 0.5, 0.8] {
+            let v = lo + x * (hi - lo);
+            let [left, mid, right] = [v - h, v, v + h].map(at);
+            assert!(-isat < mid[0] && mid[0] < i && mid[1] > 0.);
+            for order in 1..=3 {
+                let fd = (right[order - 1] - left[order - 1]) / (2. * h);
+                assert!(
+                    (mid[order] / fd - 1.).abs() < 1e-6,
+                    "{x} {order} {mid:?} {fd}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn mos1_inversion_at_zero_vds_has_no_intrinsic_gate_bulk_capacitance() {

@@ -1043,15 +1043,24 @@ fn offline_matches_online_measurements_on_accepted_endpoints() {
 
 #[test]
 fn nonlinear_power_replays_products_of_linear_terminals() {
+    // Two equal print intervals give 13/12 of the exact energy. On the
+    // accepted grid, current curvature drives the error below RELTOL.
+    let coarse = power_replay_ratio("print");
+    let refined = power_replay_ratio("accepted");
+    assert!((coarse - 13. / 12.).abs() < 1e-14, "{coarse}");
+    assert!((refined - 1.).abs() < 1e-4, "{refined}");
+}
+
+fn power_replay_ratio(grid: &str) -> f64 {
     let f = Fixture::new();
     let deck = "ramp with quadratic load
 V1 in 0 PWL(0 0 1u 1)
 Bload in 0 I=1m*v(in)^2
-.tran 50n 1u 0 500n
+.tran 500n 1u 0 500n
 .meas tran energy integ p(in,v1)
 .meas tran power avg p(in,v1)
 .end";
-    let online = f.record_accepted(deck, "v(in),i(v1)");
+    let online = f.record_grid(deck, "v(in),i(v1)", grid);
     let online = &online["runs"].array()[0];
     let csv = String::from_utf8(f.success(&["export", "a.xwf2", "--format", "csv"])).unwrap();
     let mut lines = csv.lines();
@@ -1072,13 +1081,13 @@ Bload in 0 I=1m*v(in)^2
         })
         .sum();
     let analytic = 1e-3 * 1e-6 / 4.; // P(t) = 1 mW * (t / 1 us)^3
-    assert!(replay_energy > analytic * 1.05);
     for (name, op, divisor) in [("energy", "integ", 1.), ("power", "avg", 1e-6)] {
         let card = format!("tran {name} {op} p(in,v1)");
         let post = f.post(&["meas", "a.xwf2", "--meas", &card]);
         assert!((online["measurements"][name].number() * divisor / analytic - 1.).abs() < 1e-12);
         assert!((post["measurements"][name].number() * divisor / replay_energy - 1.).abs() < 1e-14);
     }
+    replay_energy / analytic
 }
 
 #[test]

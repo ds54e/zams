@@ -369,9 +369,8 @@ impl Mos1 {
                 continue;
             }
             let v = sign * (x[3] - x[i]);
-            if v > -3. * vt {
-                pair(&mut jf, i, 3, dv * diode_tangent(v, isat, vt).2 / vt);
-            }
+            let [_, _, dg, _] = Self::junction(v, isat, vt);
+            pair(&mut jf, i, 3, dv * dg);
             if self.cj != 0. {
                 let at = v.min(0.5 * self.pb);
                 let cap = depletion(at, self.cj, self.mj, self.pb, 0.5).1;

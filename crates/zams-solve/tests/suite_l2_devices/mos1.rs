@@ -171,6 +171,28 @@ fn ngspice47_bulk_diodes_follow_physical_terminals_in_both_modes() {
 }
 
 #[test]
+fn hot_reverse_junctions_follow_shockley_through_three_thermal_voltages() {
+    let vt = 398.15 * 8.617330337217213e-5;
+    for (kind, sign) in [(MosType::Nmos, 1.), (MosType::Pmos, -1.)] {
+        let m = model(kind).at_temperature(125.);
+        for i in [0, 2] {
+            for z in [-3.000001_f64, -3., -2.999999] {
+                let mut bias = [0., -sign, 0., 0.];
+                bias[i] = -sign * z * vt;
+                let op = stamp(&m, bias);
+                let g = m.isat * z.exp() / vt;
+                close(op.f[i], -sign * m.isat * z.exp_m1());
+                close(op.f[3], -op.f[i]);
+                close(op.jf[4 * i + i], g);
+                let mut partial = LocalStamp::default();
+                assert!(m.ac_jacobian_partial(&bias, i, &mut partial));
+                close(partial.jf[4 * i + i], -sign * g / vt);
+            }
+        }
+    }
+}
+
+#[test]
 fn ngspice47_hard_cutoff_and_submillivolt_channel_modulation() {
     let m = model(MosType::Nmos);
     for gate in [0., 0.44, 0.45] {
