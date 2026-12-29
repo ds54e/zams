@@ -569,7 +569,7 @@ fn local_law(expr: &Expr, name: &str, p: &str, n: &str) -> bool {
         Expr::Number(_) | Expr::Time => true,
         Expr::Voltage(a, b) => [a, b].iter().all(|v| [p, n, "0"].contains(&v.as_str())),
         Expr::Current(branch) => branch == name,
-        Expr::Neg(e) | Expr::Table(_, e) | Expr::Pwl(_, e) => local(e),
+        Expr::Neg(e) | Expr::Table(_, e) | Expr::Pwl(_, e) | Expr::Integral(_, e) => local(e),
         Expr::Op(_, lhs, rhs) => local(lhs) && local(rhs),
         Expr::Call(_, args) => args.iter().all(local),
         Expr::Name(_) | Expr::Input(_) => false,

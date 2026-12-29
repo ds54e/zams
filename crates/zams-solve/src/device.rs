@@ -335,6 +335,12 @@ pub trait DeviceEval: Send + Sync {
         None
     }
 
+    /// Explain a failed behavioral charge or flux evaluation at this local
+    /// bias. Called only for a non-finite stamp, outside the hot path.
+    fn storage_error(&self, _bias: &[f64]) -> Option<String> {
+        None
+    }
+
     /// Initialize private storage coordinates from the declared global UIC
     /// state before sampling charge. Only write the device's own auxiliary rows.
     fn seed_uic(&self, _state: &mut [f64]) {}

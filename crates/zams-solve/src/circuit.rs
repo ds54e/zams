@@ -4450,12 +4450,7 @@ impl Circuit {
             let bias = seed.as_deref().unwrap_or(&self.core.init);
             for index in behavioral_sources {
                 let dev = &*self.core.devices[index].0;
-                validate_initial_stamp(dev, bias).map_err(|e| match e {
-                    crate::api::AmsError::ProtocolViolation(msg) => {
-                        error(format!("{}: {msg}", dev.behavioral_source().unwrap()))
-                    }
-                    _ => e,
-                })?;
+                validate_initial_stamp(dev, bias)?;
             }
         }
         self.check_norton_shorts(None)?;
@@ -4891,20 +4886,41 @@ impl EvalMode {
         analysis: Analysis::Tran,
     };
 }
+
+const STORAGE_FAILURE: &str = "storage evaluation failed:";
+
+pub(crate) fn is_storage_error(cause: &crate::api::AmsError) -> bool {
+    matches!(cause, crate::api::AmsError::ProtocolViolation(msg) if msg.starts_with(STORAGE_FAILURE))
+}
+
+fn check_storage(dev: &dyn DeviceEval, local: &[f64], stamp: &LocalStamp) -> Result<()> {
+    // Behavioral storage uses the first row of Q, or F for a flux loop.
+    if stamp.q.first().is_some_and(|v| !v.is_finite())
+        || stamp.f.first().is_some_and(|v| !v.is_finite())
+    {
+        if let Some(reason) = dev.storage_error(local) {
+            return Err(error(format!("{STORAGE_FAILURE} {reason}")));
+        }
+    }
+    Ok(())
+}
+
 fn validate_initial_stamp(dev: &dyn DeviceEval, bias: &[f64]) -> Result<()> {
     let mut sample = LocalStamp::default();
-    evaluate(
-        dev,
-        0.,
-        bias,
-        EvalMode::SAMPLE,
-        &mut Vec::new(),
-        &mut sample,
-    );
-    sample.validate(
-        dev.nodes().len(),
-        dev.has_nonlinear_charge() && dev.charge_conserving_terminals(),
-    )
+    let mut local = Vec::new();
+    evaluate(dev, 0., bias, EvalMode::SAMPLE, &mut local, &mut sample);
+    check_storage(dev, &local, &sample)?;
+    sample
+        .validate(
+            dev.nodes().len(),
+            dev.has_nonlinear_charge() && dev.charge_conserving_terminals(),
+        )
+        .map_err(|e| match (dev.behavioral_source(), e) {
+            (Some(name), crate::api::AmsError::ProtocolViolation(msg)) => {
+                error(format!("{name}: {msg}"))
+            }
+            (_, e) => e,
+        })
 }
 
 fn evaluate(
@@ -10289,6 +10305,7 @@ impl NewtonScratch {
 pub(crate) struct FlowScratch {
     pub(crate) r: Vec<f64>,
     scale: Vec<f64>,
+    storage_error: Option<crate::api::AmsError>,
     tails: InjectionTails,
     local: Vec<f64>,
     out: LocalStamp,
@@ -11936,10 +11953,13 @@ impl Workspace {
         let _phase = crate::profiling::Phase::Eval.enter();
         let mode = self.mode;
         let group = &core.mos1_group;
+        let check = |i: usize, d: &PreparedDevice| {
+            check_storage(&*core.devices[i].0, &d.local, &d.out)
+        };
         if group.len() < 4 {
             crate::linear::parallel(&mut self.prepared, workers, DEVICE_GRAIN, |i, d| {
                 d.flags = evaluate(&*core.devices[i].0, t, x, mode, &mut d.local, &mut d.out);
-                Ok(())
+                check(i, d)
             })?;
             return Ok(());
         }
@@ -12015,7 +12035,13 @@ impl Workspace {
                     &mut d.out,
                 );
             }
-        })
+        })?;
+        if group.len() + core.diode_charge_count != core.devices.len() {
+            for (i, d) in self.prepared.iter().enumerate() {
+                check(i, d)?;
+            }
+        }
+        Ok(())
     }
 
     fn stamp_newton(
@@ -18315,10 +18341,12 @@ impl Circuit {
         let FlowScratch {
             r,
             scale,
+            storage_error,
             tails,
             local,
             out,
         } = scratch;
+        *storage_error = None;
         use crate::linear::{workers_for, CHUNK_ROWS};
         let mut workers = native.map_or(1, |n| n.workers);
         r.resize(n, 0.);
@@ -18638,6 +18666,11 @@ impl Circuit {
                     local,
                     out,
                 );
+                // DC merit samples bypass the prepared stamps. Q is absent
+                // from the merit norm, but a trial still needs a valid law.
+                if !tran && storage_error.is_none() {
+                    *storage_error = check_storage(&*dev.0, local, out).err();
+                }
                 (flags, &*out)
             };
             if let Some(q) = charge

@@ -384,7 +384,7 @@ fn scaled_gain(name: &str, gain: f64, scaled: f64) -> Result<f64> {
 
 // Prove affinity from the complete law, before or after binding inputs.
 // Matching slopes at sampled phases cannot exclude an inactive nonlinear arm.
-fn affine_law(expr: &Expr) -> bool {
+pub(crate) fn affine_law(expr: &Expr) -> bool {
     match expr {
         Expr::Number(_) | Expr::Voltage(..) | Expr::Current(_) | Expr::Input(_) => true,
         Expr::Neg(x) => affine_law(x),
@@ -1611,7 +1611,7 @@ fn collect_voltage_ports(
                 collect_voltage_ports(b, nodes, ports)?;
             }
         }
-        Expr::Neg(arg) | Expr::Table(_, arg) | Expr::Pwl(_, arg) => {
+        Expr::Neg(arg) | Expr::Table(_, arg) | Expr::Pwl(_, arg) | Expr::Integral(_, arg) => {
             collect_voltage_ports(arg, nodes, ports)?
         }
         Expr::Call(name, args) if name != "ddt" => {
@@ -1623,6 +1623,23 @@ fn collect_voltage_ports(
         _ => return None,
     }
     Some(())
+}
+
+// Temperature, element and subcircuit multipliers may wrap the primitive.
+// Keep the endpoint derivative independent of the quadrature work.
+fn storage_integral(expr: &Expr) -> Option<(&crate::expr::Integral, &Expr, f64)> {
+    match expr {
+        Expr::Integral(law, input) => Some((law, input, 1.)),
+        Expr::Op(op, a, b) if op == "*" => {
+            let (m, inner) = match (&**a, &**b) {
+                (Expr::Number(m), e) | (e, Expr::Number(m)) => (m, e),
+                _ => return None,
+            };
+            let (law, input, scale) = storage_integral(inner)?;
+            Some((law, input, scale * m))
+        }
+        _ => None,
+    }
 }
 
 // A prescribed voltage is an algebraic constraint. Its exact derivative
@@ -1648,10 +1665,17 @@ fn prescribed_derivative(
         let (p, n) = ports[i];
         b.prescribed_voltage_derivative(p, n, order)?
     } else if order == 1 {
-        let guards = crate::expr::knots::SlopeGuards::new(&law);
+        // The sole voltage port of an integral is now Input(0), exactly
+        // the coordinate used by its coefficient and the slope guards.
+        let guards = crate::expr::knots::SlopeGuards::new(
+            storage_integral(&law).map_or(&law, |(f, _, _)| &f.coefficient),
+        );
         b.prescribed_expression_derivative(
             &ports,
-            move |t, values, rates| law.time_path(values, t, rates).1,
+            move |t, values, rates| match storage_integral(&law) {
+                Some((f, _, scale)) => scale * f.at(values[0]) * rates[0],
+                None => law.time_path(values, t, rates).1,
+            },
             guards.predicates(),
         )?
     } else {
@@ -1760,6 +1784,12 @@ impl DeviceEval for Behavior {
 
     fn behavioral_source(&self) -> Option<&str> {
         self.resistor.is_none().then_some(&self.label)
+    }
+
+    fn storage_error(&self, bias: &[f64]) -> Option<String> {
+        let (law, input, _) = storage_integral(&self.expr)?;
+        let reason = law.integrate(input.value(bias, 0.)).err()?;
+        Some(format!("{}: {reason}", self.label))
     }
 
     fn ac_jacobian_partial(&self, bias: &[f64], axis: usize, out: &mut LocalStamp) -> bool {
@@ -1924,6 +1954,7 @@ impl DeviceEval for Behavior {
         };
         // A directional derivative can come from a different branch at a tie.
         // Only the literal law belongs in the residual.
+        let integral = self.dynamic.then(|| storage_integral(&self.expr)).flatten();
         let value = self.expr.value(p.x, time);
         let Some(resistor) = &self.resistor else {
             for (row, arg) in &self.derivatives {
@@ -1950,7 +1981,12 @@ impl DeviceEval for Behavior {
             residual[0] = value;
             residual[1] = -value;
             for j in 0..m {
-                let (_, d) = self.expr.eval(p.x, time, j);
+                let d = if let Some((law, input, scale)) = integral {
+                    let (u, du) = input.eval(p.x, time, j);
+                    scale * law.at(u) * du
+                } else {
+                    self.expr.eval(p.x, time, j).1
+                };
                 jacobian[j] = d;
                 jacobian[m + j] = -d;
             }

@@ -894,6 +894,7 @@ impl Plan {
             tails,
             local,
             out,
+            ..
         } = flow;
         for &(i, j) in block {
             if !x[j].is_finite() {
@@ -978,6 +979,7 @@ impl Plan {
         for &i in &list.devices {
             let dev = &*core.devices[i].0;
             evaluate(dev, search.t, x, DC_MODE, local, out);
+            check_storage(dev, local, out)?;
             for (&pin, &v) in dev.nodes().iter().zip(&out.f) {
                 add(pin, v);
             }

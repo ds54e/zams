@@ -950,6 +950,9 @@ impl Circuit {
         };
         let flow = &mut w.newton_scratch.flow;
         self.physical_flow_into(t, x, terms, false, w.native.as_ref(), None, flow);
+        if flow.storage_error.is_some() {
+            return false;
+        }
         // The tangent can change on every iteration. Retain capacity only.
         let islands = &mut w.newton_scratch.stiff_islands;
         islands.visited.clear();
@@ -1071,7 +1074,7 @@ impl Circuit {
                 )?;
             }
             self.physical_flow_into(time, v, terms, false, w.native.as_ref(), None, flow);
-            Ok(())
+            flow.storage_error.take().map_or(Ok(()), Err)
         };
         let mut accepted = None;
         let result = (|| {
@@ -1095,6 +1098,7 @@ impl Circuit {
             if self.traits().osdi {
                 std::mem::swap(r, &mut flow.r);
             }
+            let mut storage_failure = None;
             for _ in 0..32 {
                 check_stop(stop)?;
                 for ((v, &a), &d) in trial.iter_mut().zip(x).zip(step.iter()) {
@@ -1104,7 +1108,10 @@ impl Circuit {
                     match sample(trial, flow) {
                         Ok(()) => (),
                         Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                        Err(_) => {
+                        Err(e) => {
+                            if is_storage_error(&e) {
+                                storage_failure = Some(e);
+                            }
                             #[cfg(any(test, feature = "profiling-counters"))]
                             crate::profiling::count(|c| &mut c.watchdog_backtracks);
                             alpha *= 0.5;
@@ -1165,7 +1172,7 @@ impl Circuit {
                 crate::profiling::count(|c| &mut c.watchdog_backtracks);
                 alpha *= 0.5;
             }
-            Err(error("DC line search exhausted"))
+            Err(storage_failure.unwrap_or_else(|| error("DC line search exhausted")))
         })();
         if let Some(pool) = arenas {
             pool.restore(&history)?;
@@ -3206,6 +3213,9 @@ impl<'a> DcSearch<'a> {
         self.resume()?;
         self.circuit
             .terminal_balance_into(self.t, x, self.terms, false, flow)?;
+        if let Some(e) = flow.storage_error.take() {
+            return Err(e);
+        }
         finite_sample(&flow.r)?;
         finite_sample(&flow.scale)?;
         Ok(())
@@ -3931,23 +3941,32 @@ impl<'a> DcSearch<'a> {
                     };
                 }
                 let initial = norm(rhs);
+                let mut storage_failure = None;
                 loop {
                     update(trial, alpha);
                     // The accepted residual is already in rhs. Trial samples
                     // can overwrite the previous one, even after a cutback.
-                    if let Some(plan) = &mut plan {
-                        plan.sample(self, id, block, trial, flow)?;
+                    let sample = if let Some(plan) = &mut plan {
+                        plan.sample(self, id, block, trial, flow)
                     } else {
-                        full_sample(trial, flow)?;
-                    }
-                    let residual = block.iter().fold(0.0_f64, |s, &(i, _)| s.hypot(flow.r[i]));
-                    if residual < initial {
-                        std::mem::swap(x, trial);
-                        break;
+                        full_sample(trial, flow)
+                    };
+                    match sample {
+                        Err(e) if is_storage_error(&e) => storage_failure = Some(e),
+                        Err(e) => return Err(e),
+                        Ok(()) => {
+                            let residual =
+                                block.iter().fold(0.0_f64, |s, &(i, _)| s.hypot(flow.r[i]));
+                            if residual < initial {
+                                std::mem::swap(x, trial);
+                                break;
+                            }
+                        }
                     }
                     alpha *= 0.5;
                     if alpha < 1e-12 {
-                        return Err(error("DC block line search exhausted"));
+                        return Err(storage_failure
+                            .unwrap_or_else(|| error("DC block line search exhausted")));
                     }
                 }
             }

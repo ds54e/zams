@@ -1,5 +1,7 @@
 //! SPICE scalar expressions shared by elaboration and behavioral sources.
 mod bounds;
+mod integral;
+pub(crate) use integral::Integral;
 pub(crate) mod knots;
 use crate::{front::DrawKey, Result};
 pub(crate) use bounds::Bounds;
@@ -288,6 +290,9 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     Table(std::sync::Arc<crate::devices::table::Table>, Box<Expr>),
     Pwl(std::sync::Arc<[(f64, f64)]>, Box<Expr>),
+    /// Integral from zero to the second argument. Input(0) in the first
+    /// argument is the integration variable, independent of circuit ports.
+    Integral(std::sync::Arc<Integral>, Box<Expr>),
 }
 
 #[derive(Clone, Copy)]
@@ -390,7 +395,9 @@ impl Expr {
         match self {
             Self::Number(_) => true,
             Self::Time => allow_time,
-            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.independent(allow_time),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) | Self::Integral(_, x) => {
+                x.independent(allow_time)
+            }
             Self::Op(_, x, y) => x.independent(allow_time) && y.independent(allow_time),
             Self::Call(_, args) => args.iter().all(|x| x.independent(allow_time)),
             _ => false,
@@ -400,7 +407,9 @@ impl Expr {
     pub fn reads_input(&self, col: usize) -> bool {
         match self {
             Self::Input(i) => *i == col,
-            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) => a.reads_input(col),
+            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) | Self::Integral(_, a) => {
+                a.reads_input(col)
+            }
             Self::Op(_, a, b) => a.reads_input(col) || b.reads_input(col),
             Self::Call(_, args) => args.iter().any(|a| a.reads_input(col)),
             _ => false,
@@ -410,7 +419,9 @@ impl Expr {
     pub fn uses_time(&self) -> bool {
         match self {
             Self::Time => true,
-            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) => a.uses_time(),
+            Self::Neg(a) | Self::Table(_, a) | Self::Pwl(_, a) | Self::Integral(_, a) => {
+                a.uses_time()
+            }
             Self::Op(_, a, b) => a.uses_time() || b.uses_time(),
             Self::Call(_, args) => args.iter().any(Self::uses_time),
             _ => false,
@@ -470,7 +481,9 @@ impl Expr {
     pub fn forcing_tones(&self, tones: &mut Vec<f64>) -> bool {
         match self {
             Self::Time => false,
-            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.forcing_tones(tones),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) | Self::Integral(_, x) => {
+                x.forcing_tones(tones)
+            }
             // Visit every operand even when one contains an opaque time law.
             Self::Op(_, x, y) => x.forcing_tones(tones) & y.forcing_tones(tones),
             Self::Call(f, args) => {
@@ -499,7 +512,9 @@ impl Expr {
             {
                 1
             }
-            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.forcing_harmonic_order(),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) | Self::Integral(_, x) => {
+                x.forcing_harmonic_order()
+            }
             Self::Op(op, x, y) => {
                 let a = x.forcing_harmonic_order();
                 let b = y.forcing_harmonic_order();
@@ -523,7 +538,9 @@ impl Expr {
     }
     pub fn bind(&mut self, resolve: &mut impl FnMut(&Expr) -> Result<Expr>) -> Result<()> {
         match self {
-            Self::Neg(e) | Self::Table(_, e) | Self::Pwl(_, e) => e.bind(resolve)?,
+            Self::Neg(e) | Self::Table(_, e) | Self::Pwl(_, e) | Self::Integral(_, e) => {
+                e.bind(resolve)?
+            }
             Self::Op(_, a, b) => {
                 a.bind(resolve)?;
                 b.bind(resolve)?;
@@ -664,7 +681,9 @@ impl Expr {
     // when its value at the bias is well away from that threshold.
     pub(crate) fn is_continuous_expr(&self) -> bool {
         match self {
-            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) => x.is_continuous_expr(),
+            Self::Neg(x) | Self::Table(_, x) | Self::Pwl(_, x) | Self::Integral(_, x) => {
+                x.is_continuous_expr()
+            }
             Self::Op(op, a, b) => {
                 !is_comparison(op)
                     && !matches!(op.as_str(), "&&" | "||" | "%")
@@ -785,22 +804,19 @@ impl Expr {
         let eval = |e: &Self| e.eval_side(x, time, dt, seed, mode);
         Some(match self {
             Self::Number(v) => (*v, 0.),
+            Self::Integral(coefficient, input) => {
+                let (u, du) = eval(input)?;
+                // Use the endpoint coefficient itself for the Jacobian,
+                // independent of subdivision choices in the integral.
+                let slope = coefficient.at(u);
+                (coefficient.integrate(u).ok()?, slope * du)
+            }
             Self::Table(table, input) => {
                 let (u, du) = eval(input)?;
                 let (y, slope) = table.eval(u);
                 (y, slope * du)
             }
-            Self::Pwl(points, input) => {
-                let (a, d) = eval(input)?;
-                // At a knot take the segment on its right. Extrapolate with
-                // the first and last segments outside the tabulated range.
-                let upper = points
-                    .partition_point(|p| p.0 <= a)
-                    .clamp(1, points.len() - 1);
-                let (x0, y0) = points[upper - 1];
-                let (x1, y1) = points[upper];
-                interpolate((a, d), ((x0, 0.), (y0, 0.)), ((x1, 0.), (y1, 0.)))
-            }
+            Self::Pwl(points, input) => pwl(points, eval(input)?),
             Self::Time => mode.input(time, dt),
             Self::Input(i) => mode.input(*x.get(*i)?, seed(*i)),
             Self::Neg(a) => {
@@ -974,6 +990,17 @@ impl Expr {
             Self::Name(_) | Self::Voltage(..) | Self::Current(_) => return None,
         })
     }
+}
+
+fn pwl(points: &[(f64, f64)], input: (f64, f64)) -> (f64, f64) {
+    // At a knot take the segment on its right. Extrapolate with
+    // the first and last segments outside the tabulated range.
+    let upper = points
+        .partition_point(|p| p.0 <= input.0)
+        .clamp(1, points.len() - 1);
+    let (x0, y0) = points[upper - 1];
+    let (x1, y1) = points[upper];
+    interpolate(input, ((x0, 0.), (y0, 0.)), ((x1, 0.), (y1, 0.)))
 }
 
 type Knot = ((f64, f64), (f64, f64));

@@ -211,6 +211,12 @@ impl DeviceEval for ParallelFlux {
         (s.f[0], s.jf[0], s.jf[1]) = self.terms(p.x);
         crate::EvalFlags::default()
     }
+    fn storage_error(&self, bias: &[f64]) -> Option<String> {
+        // The parallel constraint moves the winding flux from Q into F.
+        // Recover the original winding label and its local current.
+        let check = |dev: &Device, i| dev.0.storage_error(&[0., i, 0., 0.][..dev.0.nodes().len()]);
+        check(&self.chord, bias[0]).or_else(|| check(self.tree.as_ref()?, bias[1]))
+    }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         h.bytes(b"parallel flux");

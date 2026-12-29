@@ -754,8 +754,10 @@ struct TrialScratch {
     ringing_rows: Option<RingingRows>,
     ringing_profile: RingingProfile,
     stage_iterations: usize,
-    // Row and magnitude of the largest final-stage defect, with the stage
-    // history it is measured against. Only sampled for a flight record.
+    // Keep a rejected law's diagnostic only through retries of this step.
+    storage_failure: Option<crate::api::AmsError>,
+    // Measure the final-stage defect for the flight record and to check
+    // that a storage cutback still advances the physical state.
     stage_defect: (usize, f64),
     defect_history: Vec<f64>,
     last_ring_row: Option<usize>,
@@ -2089,7 +2091,7 @@ impl TrialFailure {
 
     // factored_stage also reports assembly, structural and device errors.
     // A shorter interval can change convergence and the numerical pivots
-    // of G + kC. Never step around an invalid stamp at the probe time.
+    // of G + kC, or bring a storage trial back into its domain.
     fn retryable_probe(&self) -> bool {
         let (Some(_), crate::api::AmsError::ProtocolViolation(msg)) =
             (self.newton_time, &self.cause)
@@ -2112,10 +2114,19 @@ impl TrialFailure {
         ) || msg.starts_with("singular sparse pivot")
             || msg.starts_with("singular matrix block")
             || msg.starts_with("singular or inaccurate linear solve")
+            || crate::circuit::is_storage_error(&self.cause)
     }
 
     #[cold]
-    fn record(&self, history: &mut crate::FailureHistory, h: f64) {
+    fn record(
+        &self,
+        history: &mut crate::FailureHistory,
+        h: f64,
+        storage: &mut Option<crate::api::AmsError>,
+    ) {
+        if crate::circuit::is_storage_error(&self.cause) {
+            *storage = Some(self.cause.clone());
+        }
         if let Some(t) = self.newton_time {
             let evidence = self.evidence.as_deref().copied().unwrap_or_default();
             history.record(t, h, Failure::Newton(evidence));
@@ -5230,13 +5241,12 @@ impl Simulator {
             Endpoint,
         }
         use StageRole::{Auxiliary, Endpoint, Intermediate};
-        let recording = self.flight_record.enabled();
+        let recording = self.flight_record.enabled() || scratch.storage_failure.is_some();
         let ledger = scratch.ledger.as_deref();
         let defects = &mut scratch.charge_defects;
         if let Some(book) = ledger {
             defects.resize(book.rows.len(), [0.; 2]);
         }
-        scratch.stage_defect = (0, 0.);
         let mut final_k = None;
         let final_history = &mut scratch.defect_history;
         let mut stage = |role,
@@ -5972,16 +5982,34 @@ impl Simulator {
                 *re = endpoint.flow[i] + (k * endpoint.charge[i] - *re);
             }
         }
+        scratch.stage_defect = (0, 0.);
         if let Some(k) = final_k.filter(|_| recording) {
-            // Rows keep their own units. Ties go to the first unknown.
-            scratch.stage_defect = endpoint
+            for (i, ((&flow, &charge), &history)) in endpoint
                 .flow
                 .iter()
                 .zip(&endpoint.charge)
                 .zip(&scratch.defect_history)
-                .map(|((f, q), history)| (f + (k * q - history)).abs())
                 .enumerate()
-                .fold((0, 0.), worst_defect);
+            {
+                let scaled_charge = k * charge;
+                let rate = scaled_charge - history;
+                let defect = (flow + rate).abs();
+                scratch.stage_defect = worst_defect(scratch.stage_defect, (i, defect));
+                // Coupling can change the row charge even at a stalled pole.
+                // Check the balance, allowing for roundoff in kQ - history.
+                let Some(reason) = &scratch.storage_failure else {
+                    continue;
+                };
+                if !c.device_storage(i) {
+                    continue;
+                }
+                let tolerance = c.flow_atol(i)
+                    + self.config.rtol * flow.abs().max(rate.abs())
+                    + f64::EPSILON * scaled_charge.abs();
+                if defect > tolerance {
+                    return Err(TrialFailure::newton(end, false, reason.clone().into()));
+                }
+            }
         }
         if trap_currents {
             c.recover_plate_currents(t..end, &first, &mut mid, &mut last, &mut endpoint.flow);
@@ -6966,11 +6994,21 @@ impl Simulator {
             self.circuit.retry_rail_rows(Some(&self.x));
         }
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
+        let storage_failure = scratch.storage_failure.take();
         self.scratch = scratch;
         self.circuit.collect_limited_nr(&mut self.stats.limited_nr);
         self.circuit.native_exact_step(false);
         self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {
+            if !crate::circuit::is_fatal_osdi_error(cause)
+                && !crate::circuit::is_storage_error(cause)
+            {
+                if let (Some(failure), crate::api::AmsError::ProtocolViolation(message)) =
+                    (storage_failure, &mut *cause)
+                {
+                    message.push_str(&format!("\n{failure}"));
+                }
+            }
             if !had_rail_rows {
                 self.circuit.rail_rows = None;
             }
@@ -7625,7 +7663,7 @@ impl Simulator {
                     self.circuit.reset_trial_caches(true);
                     // Neither its fallbacks nor its successes were accepted.
                     drop(fallbacks);
-                    e.record(&mut self.stats.failures, h);
+                    e.record(&mut self.stats.failures, h, &mut scratch.storage_failure);
                     // A predictor can cross a cutoff even at the minimum step.
                     // Retry once from the accepted bias (or the TR stage), keeping
                     // the integration stencil, noise interval and LTE test intact.
@@ -7943,7 +7981,7 @@ impl Simulator {
                         self.circuit.reset_trial_caches(true);
                         drop(fallbacks);
                         scratch.recycle_trial(&self.circuit, &self.config, stage, last);
-                        e.record(&mut self.stats.failures, h);
+                        e.record(&mut self.stats.failures, h, &mut scratch.storage_failure);
                         let Some(shorter) =
                             cutback().filter(|_| can_retry(&e) && e.retryable_probe())
                         else {

@@ -106,6 +106,17 @@ impl Expr {
                 let a = eval(e)?;
                 Bounds::new(-a.hi, -a.lo)
             }
+            Self::Pwl(points, e) => {
+                let a = eval(e)?;
+                let at = |u| super::pwl(points, (u, 0.)).0;
+                let start = points.partition_point(|p| p.0 <= a.lo);
+                let end = points.partition_point(|p| p.0 < a.hi);
+                points[start..end.max(start)]
+                    .iter()
+                    .fold(Bounds::hull(at(a.lo), at(a.hi)), |range, &(_, y)| {
+                        range.union(Bounds::point(y))
+                    })
+            }
             Self::Table(t, e) => {
                 let a = eval(e)?;
                 let (lo, hi) = t.bounds(a.lo, a.hi);

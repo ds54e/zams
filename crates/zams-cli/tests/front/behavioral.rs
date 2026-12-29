@@ -441,6 +441,446 @@ fn measurement(log: &str, name: &str) -> f64 {
 }
 
 #[test]
+fn issue_1406_differential_storage_conserves_charge_and_flux() {
+    let cap = "* AC-coupled varactor: no net charge can reach node o
+V1 a 0 PULSE(0 2 0.1u 20n 20n 0.4u 1u)
+R0 a b 1k
+Cx b o 10p
+C1 o 0 C='10p*(1+0.3*v(o))'
+.ic v(o)=0.3
+Rb o 0 100g
+.tran 0.1u 100u
+.end";
+    let coil = "* saturating inductor in a low-loss loop: no net volt-seconds
+I1 0 p PULSE(0 2 0.1u 20n 20n 0.4u 1u)
+Rp p 0 1k
+Lp p 0 10u
+Ls s 0 10u
+K1 Lp Ls 0.5
+Rm s t 1m
+L1 t 0 L='10u*(1+0.3*i(L1))'
+.tran 0.1u 100u
+.end";
+
+    for (src, probe, law, primitive, expected) in [
+        (
+            cap,
+            "v(o)",
+            "C='10p*(1+0.3*v(o))'",
+            "Q='10p*(v(o)+0.15*v(o)*v(o))'",
+            0.29997,
+        ),
+        (
+            coil,
+            "i(L1)",
+            "L='10u*(1+0.3*i(L1))'",
+            "flux='10u*(x+0.15*x*x)'",
+            -0.001012,
+        ),
+    ] {
+        // Keep all 100 periods at default settings. Two periods also exercise
+        // carry-over with each explicit method, including the costlier BE run.
+        for method in ["", "trap", "gear", "be", "trbdf2"] {
+            let mut args = vec!["--probe", probe];
+            let mut src = src.to_owned();
+            if !method.is_empty() {
+                args.extend(["--method", method]);
+                src = src.replace("100u", "2u");
+            }
+            let deck = Deck::new(&src);
+            let serial = output(deck.run("sim", &args));
+            let reference = output(Deck::new(&src.replace(law, primitive)).run("sim", &args));
+            // The default is one thread. CSV round-trips every f64.
+            args.extend(["--threads", "4"]);
+            assert!(serial == output(deck.run("sim", &args)), "{probe} {method}");
+            if method.is_empty() {
+                close(last_value(&serial, 1), expected, 5e-6);
+            }
+            // Compare at the end of each cycle, after the edge has settled.
+            assert_eq!(
+                serial.lines().count(),
+                if method.is_empty() { 1001 } else { 21 }
+            );
+            assert_eq!(serial.lines().count(), reference.lines().count());
+            for (actual, control) in serial.lines().zip(reference.lines()).skip(10).step_by(10) {
+                close(last_value(actual, 1), last_value(control, 1), 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1406_nonlinear_coefficients_use_terminal_voltage_and_per_copy_current() {
+    // At 0.5 us, Q = 0.5 nC = 1 nC * (1-exp(-v)), and each of two
+    // windings has flux -0.5 uWb = 1 uWb * atan(i/2).
+    for voltage in ["v(b,a)", "(v(b)-v(a))"] {
+        let deck = Deck::new(&format!(
+            "integrated nonlinear storage
+I1 0 a 1m
+C1 a b C='1n*exp({voltage})'
+Vb b 0 2
+.ic v(a)=2 v(b)=2
+Vdrive l 0 -1
+L1 l 0 L='1u/(1+i(L1)^2)' m=2
+.tran 5n 0.5u uic
+.end"
+        ));
+        let csv = output(deck.run("sim", &["--probe", "v(a,b),i(L1)"]));
+        close(last_value(&csv, 1), std::f64::consts::LN_2, 1e-9);
+        close(last_value(&csv, 2), -2. * 0.5_f64.tan(), 1e-9);
+    }
+}
+
+#[test]
+fn issue_1406_localized_peaks_keep_their_charge() {
+    // At 1 uA each us adds 1 pC. The triangle has area 0.105 pC,
+    // the Gaussian 0.1*sqrt(pi) pC (both tails are negligible).
+    for (law, stop, volts) in [
+        (
+            "pwl(v(a), 0,1p, 0.28,1p, 0.38,2p, 0.49,1p, 5,1p)",
+            2.605,
+            2.5,
+        ),
+        (
+            "1p*(1+exp(-((v(a)-1.94)/0.1)^2))",
+            5. + 0.1 * std::f64::consts::PI.sqrt(),
+            5.,
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "localized capacitance
+I1 0 a 1u
+C1 a 0 C='{law}'
+.tran 10n {stop}u uic
+.end"
+        ));
+        let run = |threads| output(deck.run("sim", &["--probe", "v(a)", "--threads", threads]));
+        let csv = run("1");
+        assert!(csv == run("4"), "{law}");
+        close(last_value(&csv, 0), stop * 1e-6, 1e-20);
+        close(last_value(&csv, 1), volts, 1e-8);
+        // Beyond the peak, every sample must retain the entire extra area.
+        for row in csv.lines().skip(1) {
+            let time = last_value(row, 0) * 1e6;
+            if time > stop - 1. {
+                close(last_value(row, 1), volts + time - stop, 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1406_piecewise_laws_split_at_each_boundary() {
+    // The voltage difference sees a 0.105 pC rectangle. The two
+    // windings each cross the same triangle in the negative direction.
+    let deck = Deck::new(
+        "localized charge and flux
+I1 0 a 1u
+Vb b 0 2
+C1 a b C='if(v(a)-v(b)<0.28,1p,if(v(a)-v(b)<0.385,2p,1p))'
+Vdrive l 0 -1
+L1 l 0 L='pwl(-i(L1),0,1u,0.28,1u,0.38,2u,0.49,1u,5,1u)' m=2
+.ic v(a)=2 v(b)=2
+.tran 10n 2.605u uic
+.end",
+    );
+    let csv = output(deck.run("sim", &["--probe", "v(a,b),i(L1)"]));
+    close(last_value(&csv, 1), 2.5, 1e-8);
+    close(last_value(&csv, 2), -5., 1e-8);
+}
+
+#[test]
+fn issue_1406_storage_trials_backtrack_inside_the_domain() {
+    // At zero the nonlinear sink has zero slope. The first Newton update
+    // is 1 V, beyond the 0.9 V pole, but KCL balances at exactly 0.75 V.
+    let source = "varactor trial outside the domain
+I1 0 a PWL(0 1m 1n 1m 2n 0.8m)
+R1 a 0 1k
+B1 a 0 I='v(a)^2/2250'
+Cvar a 0 C='1p/sqrt(1-v(a)/0.9)'
+.tran 100p 5n
+.end";
+    let deck = Deck::new(source);
+    check_dc(&deck, "v(a)", 0.75);
+    let reference =
+        Deck::new(&source.replace("C='1p/sqrt(1-v(a)/0.9)'", "Q='1.8p*(1-sqrt(1-x/0.9))'"));
+    let run = |deck: &Deck, threads| {
+        let run = deck.run("sim", &["--probe", "v(a)", "--threads", threads]);
+        assert!(
+            run.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        output(run)
+    };
+    let actual = run(&deck, "1");
+    assert_eq!(actual, run(&deck, "4"));
+    let expected = run(&reference, "1");
+    assert_eq!(actual.lines().count(), expected.lines().count());
+    for (row, control) in actual.lines().zip(expected.lines()).skip(1) {
+        close(last_value(row, 1), last_value(control, 1), 1e-8);
+    }
+
+    // The first equal-inductance split also proposes 1 A. Here the
+    // integral enters the DC merit residual directly through the loop.
+    let pair = Deck::new(
+        "winding trial outside the domain
+I1 0 a 2
+Lvar a 0 L='1m/sqrt(1-i(Lvar)/0.9)'
+L2 a 0 1m
+.op
+.end",
+    );
+    check_dc(&pair, "i(lvar)", 0.8);
+}
+
+#[test]
+fn issue_1406_transient_storage_overshoot_retries_the_step() {
+    // The initial BE step is 1% of TSTEP. Charging from zero by 1 pC
+    // proposes 1 V on the first tangent. After cutback, Q(V) = 1 pC
+    // has the exact solution V = 13/18 V.
+    let source = "large initial charge step
+I1 0 a 1u
+Cvar a 0 C='1p/sqrt(1-v(a)/0.9)'
+.tran 100u 1u uic
+.end";
+    let run = |source: &str| {
+        let run = Deck::new(source).run("sim", &["--probe", "v(a)", "--method", "be"]);
+        assert!(
+            run.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        last_value(&output(run), 1)
+    };
+    let actual = run(source);
+    close(actual, 13. / 18., 1e-10);
+    close(
+        actual,
+        run(&source.replace("C='1p/sqrt(1-v(a)/0.9)'", "Q='1.8p*(1-sqrt(1-x/0.9))'")),
+        1e-10,
+    );
+    // At 12 pC the exponential law's first trial is nearly 6 V. The
+    // coefficient stays finite but quadrature runs out of panels.
+    let exponential = source
+        .replace("I1 0 a 1u", "I1 0 a 12u")
+        .replace("C='1p/sqrt(1-v(a)/0.9)'", "C='2p+4e-22*exp(v(a)/0.02585)'");
+    close(
+        run(&exponential),
+        run(&exponential.replace(
+            "C='2p+4e-22*exp(v(a)/0.02585)'",
+            "Q='2p*x+0.02585*4e-22*(exp(x/0.02585)-1)'",
+        )),
+        1e-10,
+    );
+}
+
+#[test]
+fn issue_1406_storage_retry_tolerates_sub_ulp_leakage() {
+    // The first BE trial overshoots the varactor pole. On cutback the
+    // 10 pA leak removes less than one ulp of 10 uC * atan(1) from C2.
+    let deck = Deck::new(
+        "small leak during varactor retry
+I1 0 a 10m
+Cvar a 0 C='1p/sqrt(1-v(a)/0.9)'
+C2 y 0 C='10u/(1+v(y)^2)'
+I2 y 0 10p
+.ic v(y)=1
+.tran 10n 100p uic
+.end",
+    );
+    let csv = output(deck.run("sim", &["--probe", "v(a),v(y)", "--method", "be"]));
+    close(last_value(&csv, 1), 13. / 18., 1e-10);
+    close(last_value(&csv, 2), 1., 1e-14);
+}
+
+#[test]
+fn issue_1406_overcharge_fails_promptly_even_while_another_node_moves() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Neither an independent RC nor a coupling capacitor that changes
+    // the total row charge can prevent the varactor reaching its pole.
+    for branch in [
+        "",
+        "V2 x 0 SIN(0 1 1meg)\nR2 x y 1k\nC2 y 0 1n",
+        "V2 x 0 SIN(0 1 1meg)\nC2 x a 10f",
+    ] {
+        let deck = Deck::new(&format!(
+            "varactor overcharge
+I1 0 a 2u
+Cvar a 0 C='1p/sqrt(1-v(a)/0.9)'
+{branch}
+.tran 100u 1u uic
+.end"
+        ));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .args(["sim", "--netlist", "test.sp"])
+            .args(["--probe", "v(a)", "--method", "be"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stalled at the varactor pole with branch {branch:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains("cvar:"),
+            "{branch:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn issue_1406_storage_errors_identify_the_law() {
+    for (card, expected) in [
+        (
+            "Cbad a 0 C='10p/sqrt(v(a))'",
+            "cbad: non-finite storage coefficient at zero",
+        ),
+        (
+            "Lbad a 0 L='1u/sqrt(i(Lbad))'",
+            "lbad: non-finite storage coefficient at zero",
+        ),
+        (
+            "Cbad a 0 C='1p/sqrt(1-v(a))'",
+            "cbad: non-finite storage coefficient or integral",
+        ),
+        (
+            "Cbad a 0 C='1p*(2+sin(1meg*v(a)))'",
+            "cbad: storage integral exhausted its panel budget",
+        ),
+        ("Cbad a 0 C='1p*ddt(v(a))'", "ddt"),
+        ("Lbad a 0 L='1u*ddt(i(Lbad))'", "ddt"),
+    ] {
+        let deck = Deck::new(&format!("invalid law\nV1 a 0 1 AC 1\n{card}\n.end"));
+        let run = deck.run("ac", &["--probe", "i(V1)", "--start", "1meg"]);
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && error.contains(expected),
+            "{card}: {error}"
+        );
+    }
+
+    // In a parallel winding constraint the failed flux appears in the
+    // DC residual. The error must still identify the original winding.
+    let pair = Deck::new(
+        "parallel storage error
+I1 0 a 1
+Lbad a 0 L='1m*(2+sin(1meg*i(Lbad)))'
+L2 a 0 1m
+.op
+.end",
+    );
+    let run = pair.run("dc", &["--probe", "i(Lbad)"]);
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success()
+            && error.contains("lbad: storage integral exhausted its panel budget"),
+        "{error}"
+    );
+}
+
+#[test]
+fn issue_1406_integral_ac_hb_and_shooting_match_explicit_charge() {
+    let source = "nonlinear low pass
+V1 in 0 DC 1 AC 1 SIN(1 0.2 1meg)
+R1 in a 1k
+C1 a 0 C='100p*(1+v(a)^2)'
+.tran 10n 3u
+.end";
+    let deck = Deck::new(source);
+    let control = Deck::new(&source.replace("C='100p*(1+v(a)^2)'", "Q='100p*(x+x^3/3)'"));
+    // The bias is 1 V, so the small-signal capacitance is 200 pF.
+    let ac = output(deck.run("ac", &["--probe", "v(a)", "--start", "1meg"]));
+    let wc = std::f64::consts::TAU * 1e6 * 1e3 * 200e-12;
+    close(last_value(&ac, 1), 1. / (1. + wc * wc), 1e-12);
+    close(last_value(&ac, 2), -wc / (1. + wc * wc), 1e-12);
+    for (command, args, col, tolerance) in [
+        (
+            "hb",
+            &["--probe", "v(a)", "--fund", "1meg", "--harmonics", "9"][..],
+            4,
+            1e-10,
+        ),
+        ("pss", &["--probe", "v(a)", "--period", "1u"][..], 1, 1e-7),
+    ] {
+        let actual = output(deck.run(command, args));
+        let reference = output(control.run(command, args));
+        assert!(actual.lines().count() > 5);
+        assert_eq!(actual.lines().count(), reference.lines().count());
+        for (row, expected) in actual.lines().zip(reference.lines()).skip(1) {
+            close(last_value(row, col), last_value(expected, col), tolerance);
+        }
+    }
+}
+
+#[test]
+fn issue_1406_integral_checkpoint_replays_and_rejects_product_history() {
+    let source = "restart nonlinear storage
+V1 in 0 SIN(1 0.2 1meg)
+R1 in a 1k
+C1 a 0 C='100p*(1+v(a)^2)'
+.tran 10n 3u
+.end";
+    let deck = Deck::new(source);
+    let save = |path| {
+        output(deck.run(
+            "sim",
+            &["--probe", "v(a)", "--save-state", path, "--save-at", "1.1u"],
+        ))
+    };
+    let full = save("state");
+    let restart = |path| {
+        deck.run(
+            "sim",
+            &["--probe", "v(a)", "--restart", path, "--threads", "4"],
+        )
+    };
+    let resumed = output(restart("state"));
+    let (_, tail) = resumed.split_once('\n').unwrap();
+    assert!(tail.lines().count() > 100 && full.ends_with(tail));
+
+    // An external control retains the old coefficient * ddt(v) stamp.
+    deck.write("test.sp", &source.replace("v(a)^2", "v(a)^2+0*v(in)"));
+    save("product");
+    deck.write("test.sp", source);
+    let rejected = restart("product");
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        !rejected.status.success() && error.contains("checkpoint") && error.contains("mismatch"),
+        "{error}"
+    );
+}
+
+#[test]
+fn issue_1406_external_controls_do_not_drive_held_storage_states() {
+    // Both coefficients ramp, but dv/dt and di/dt are zero.
+    let deck = Deck::new(
+        "externally controlled storage
+V1 a 0 1
+V2 c 0 PWL(0 0 1u 1)
+C1 a 0 C='1n*(1+v(a)+v(c))'
+I1 0 l 1m
+L1 l 0 L='1u*(1+1000*i(L1)+time*1meg)'
+.tran 10n 1u
+.end",
+    );
+    let csv = output(deck.run("sim", &["--probe", "i(V1),v(l)"]));
+    close(last_value(&csv, 1), 0., 1e-12);
+    close(last_value(&csv, 2), 0., 1e-12);
+}
+
+#[test]
 fn issue_1157_guarded_pulses_integrate_both_limits() {
     let source = include_str!("../../../../tests/fixtures/issues/1157/step.sp");
     for (start, end) in [(1954., 1956.), (1484., 1486.), (394., 398.), (2014., 2018.)] {
