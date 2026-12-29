@@ -6966,6 +6966,12 @@ impl Simulator {
         Ok(step)
     }
 
+    /// Resume with the startup proposal after a forced short interval.
+    /// Keep the accepted history, step bounds and adaptive error checks.
+    pub fn restart_step_proposal(&mut self) {
+        self.controller.next_h = self.config.initial_step.min(self.config.max_step);
+    }
+
     /// Advance one accepted DAE step. Only explicitly invasive guards or a
     /// switch topology change can shorten a step after root isolation.
     pub fn step(&mut self, limit: f64) -> Result<(DenseStep, Vec<Crossing>)> {

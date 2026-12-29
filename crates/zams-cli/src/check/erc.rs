@@ -626,10 +626,18 @@ fn check_jumpers(parts: &[Part], c: &Circuit, uic: bool, out: &mut Report) {
 }
 
 fn reach<'a>(graph: &Graph<'a>, start: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
+    reach_avoiding(graph, start, &BTreeSet::new())
+}
+
+fn reach_avoiding<'a>(
+    graph: &Graph<'a>,
+    start: impl IntoIterator<Item = &'a str>,
+    rails: &BTreeSet<&str>,
+) -> BTreeSet<&'a str> {
     let mut todo: Vec<_> = start.into_iter().collect();
     let mut visited = BTreeSet::new();
     while let Some(node) = todo.pop() {
-        if visited.insert(node) {
+        if !rails.contains(node) && visited.insert(node) {
             if let Some(next) = graph.get(node) {
                 todo.extend(next);
             }
@@ -641,6 +649,88 @@ fn link<'a>(edges: &mut Graph<'a>, a: &'a str, b: &'a str) {
     edges.entry(a).or_default().push(b);
     edges.entry(b).or_default().push(a);
 }
+
+fn link_channels<'a>(
+    graph: &mut Graph<'a>,
+    rails: &BTreeSet<&str>,
+    channels: Vec<(usize, &Part<'a>, zams_solve::ChannelDrive)>,
+    g_min: f64,
+    volts: impl Fn(&str) -> f64,
+    flow: impl Fn(&str) -> Option<f64>,
+    missing: &mut Vec<(usize, &'a str)>,
+) -> Vec<(&'a str, &'a str)> {
+    // Freeze the passive components before adding any channel edges.
+    // A common supply does not short independently biased gates together.
+    let mut roots = BTreeMap::new();
+    for &pin in graph.keys() {
+        if !rails.contains(pin) && !roots.contains_key(pin) {
+            for node in reach_avoiding(graph, [pin], rails) {
+                roots.insert(node, pin);
+            }
+        }
+    }
+    let net = |pin: &'a str| roots.get(pin).copied().unwrap_or(pin);
+    let mut pending = Vec::new();
+    let mut edges = Vec::new();
+    for (i, p, drive) in channels {
+        let (a, b) = (p.pins[0], p.pins[2]);
+        let (drain, source) = if drive.reversed { (b, a) } else { (a, b) };
+        // A control tied to the drain adds its partial there. A control
+        // following the source keeps its source-relative voltage fixed.
+        let mut gd = drive.drain_conductance;
+        let mut gs = drive.drain_conductance;
+        for (i, gm) in [(1, drive.gm), (3, drive.gmbs)] {
+            if let Some(&pin) = p.pins.get(i) {
+                if net(pin) == net(drain) {
+                    gd += gm;
+                }
+                if net(pin) != net(source) {
+                    gs += gm;
+                }
+            }
+        }
+        let limit = g_min * (volts(drain) - volts(source)).abs().max(0.026);
+        for (from, to, slope, current) in [
+            (source, drain, gd, drive.current),
+            (drain, source, gs, -drive.current),
+        ] {
+            if slope >= g_min {
+                edges.push((from, to));
+                graph.entry(from).or_default().push(to);
+            } else if current.abs() > limit && !rails.contains(to) {
+                pending.push((i, from, to, current.signum(), limit));
+            }
+        }
+    }
+
+    // Sum -dQ/dt over the reachable load, including wiring and pass gates.
+    // Balanced DC current supplies no slew. Apply each round together so a
+    // stack of saturated devices resolves independently of netlist order.
+    while !pending.is_empty() {
+        let mut added = Vec::new();
+        pending.retain(|&(p, from, to, sign, limit)| {
+            let total: Option<f64> = reach_avoiding(graph, [to], rails)
+                .into_iter()
+                .map(&flow)
+                .sum();
+            match total {
+                Some(i) if sign * i > limit => added.push((from, to)),
+                Some(_) => return true,
+                None => missing.push((p, to)),
+            }
+            false
+        });
+        if added.is_empty() {
+            break;
+        }
+        for (from, to) in added {
+            edges.push((from, to));
+            graph.entry(from).or_default().push(to);
+        }
+    }
+    edges
+}
+
 fn bulk_checks(parts: &[Part], t: f64, read: impl Fn(&str) -> Option<f64>, out: &mut Report) {
     for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
         let Some(model) = &p.mos else {
@@ -1164,8 +1254,12 @@ impl Monitor {
         series: &BTreeMap<String, zams_solve::Node>,
     ) -> Active<'a> {
         let samples = inventory::sample(parts, c, x, t, true);
-        let network = (out.rules.contains_key(&HIGHZ) || out.rules.contains_key(&FLOAT_PATH))
-            .then(|| gth::Network::new(c, parts, &samples, l.g));
+        let network =
+            (out.rules.contains_key(&HIGHZ) || out.rules.contains_key(&FLOAT_PATH)).then(|| {
+                let mut net = gth::Network::new(c, parts, &samples, l.g);
+                net.add_drives(c, parts, &samples, x, t);
+                net
+            });
         let mut keys = BTreeSet::new();
         if let Some(net) = network.as_ref().filter(|_| out.rules.contains_key(&HIGHZ)) {
             for (name, _) in c.named_nodes().filter(|(name, _)| l.selected(name)) {

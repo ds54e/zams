@@ -567,6 +567,9 @@ pub(super) fn generate(s: &Spec, m: &MacroSpec) -> Result<Report> {
         }
         models.push(model);
     }
+    if s.max_hidden.is_some() && !models.iter().any(|model| model.hidden) {
+        return Err(Exit::Input.error("max_hidden_j requires a hidden arc with unchanged output"));
+    }
     if s.min_slack.is_some() && models.iter().all(|model| model.hidden) {
         return Err(Exit::Input.error("slack requires a switching arc"));
     }

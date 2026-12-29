@@ -24,6 +24,19 @@ pub use tabulated::TabulatedPassive;
 mod sensitivity;
 pub(crate) use sensitivity::TransistorSensitivity;
 
+/// Intrinsic channel drive in the conducting orientation, excluding junctions.
+/// Current is signed into the active drain, which is pin S when reversed.
+/// Separate the partials with respect to Vds, Vgs and Vbs so the caller
+/// can account for tied terminals.
+#[derive(Clone, Copy, Debug)]
+pub struct ChannelDrive {
+    pub reversed: bool,
+    pub current: f64,
+    pub drain_conductance: f64,
+    pub gm: f64,
+    pub gmbs: f64,
+}
+
 /// Fixed mutual flux law on two winding current rows.
 pub struct Mutual(pub [Node; 2], pub f64);
 impl DeviceEval for Mutual {

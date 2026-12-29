@@ -90,6 +90,52 @@ arcs=["a:y:00"]"#;
 }
 
 #[test]
+fn macro_hidden_limit_requires_a_declared_unchanged_output() {
+    let dir = Case::new();
+    fs::write(
+        dir.0.join("nand.sp"),
+        include_str!("../../../../tests/fixtures/issues/1161/nand.sp"),
+    )
+    .unwrap();
+    let nand = include_str!("../../../../tests/fixtures/issues/1161/m.toml");
+    let spec =
+        format!("max_hidden_j=1e-30\nslews_ps=[20,40]\nloads_ff=[10,20]\nmax_step_ps=1\n{nand}");
+    let mixed = spec.replace(r#""a:y:01""#, r#""a:y:01","a:y:00""#);
+    let (lib, _) = dir.run(&mixed.replace("1e-30", "1e-12"), &[]);
+    assert!(lib.contains("rise_power (passive)"));
+    for (input, exit, reason) in [
+        (
+            spec.replace(r#""a:y:01""#, ""),
+            3,
+            "max_hidden_j requires a hidden arc",
+        ),
+        (spec, 3, "max_hidden_j requires a hidden arc"),
+        (mixed, 1, "hidden J"),
+    ] {
+        let [one, four] = ["1", "4"].map(|workers| {
+            let out = dir
+                .command(&input)
+                .args(["--threads", workers])
+                .env("RAYON_NUM_THREADS", workers)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(exit), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{out:?}"
+            );
+            assert_eq!(fs::read_to_string(dir.0.join("cell.lib")).unwrap(), lib);
+            String::from_utf8(out.stdout).unwrap().replacen(
+                &format!(r#""threads":{workers}"#),
+                r#""threads":1"#,
+                1,
+            )
+        });
+        assert_eq!(one, four);
+    }
+}
+
+#[test]
 fn issue_1161_macro_inputs_without_arcs_measure_charge() {
     let dir = Case::new();
     fs::write(

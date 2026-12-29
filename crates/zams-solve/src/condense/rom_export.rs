@@ -10,6 +10,7 @@
 use super::super::lanczos3d::Border;
 use super::{apply_ldl, finite_solution, PassiveSchur, CACHE_BYTES};
 use crate::circuit::circuit_components::Components;
+use crate::complex::ComplexSum;
 use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
 use crate::linear::ldl_railless::{LdlWorkspace, Plan};
 use crate::linear::{parallel_indexed_jobs, two_sum, Matrix};
@@ -746,13 +747,49 @@ fn solve_symmetric(
         // therefore also controls absolute solution error in RHS units.
         let mut residual = 0_f64;
         let mut scale = 0_f64;
+        let mut terms = 0_f64;
         for i in 0..n {
             let v = b(i, k);
-            let r = col.iter().enumerate().fold(v, |r, (j, &x)| r - a(i, j) * x);
+            let mut r = v;
+            let mut row = 0.;
+            for (j, &x) in col.iter().enumerate() {
+                let ax = a(i, j) * x;
+                r -= ax;
+                row += ax.re.abs() + ax.im.abs();
+            }
             residual = residual.hypot(r.abs());
             scale = scale.hypot(v.abs());
+            terms = terms.hypot(row);
         }
-        if !(scale.is_finite() && residual <= 128. * gamma(n) * scale) {
+        // Across a low-resistance strap the individual Z0 Y x terms can
+        // dwarf the excitation. Even a zero rounded residual is unreliable
+        // when the dot product's roundoff exceeds the RHS error budget.
+        let tolerance = 128. * gamma(n) * scale;
+        if residual > tolerance || gamma(n) * terms > tolerance {
+            let mut rhs = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut r = ComplexSum::from(b(i, k));
+                for (j, &x) in col.iter().enumerate() {
+                    r.add_product(a(i, j), x * -1.);
+                }
+                rhs.push(r.value());
+            }
+            let mut correction = rhs.clone();
+            plan.apply_into(ws, &mut correction)
+                .map_err(|_| error("RC frequency refinement failed"))?;
+            // Check b - A(x + dx) as (b - Ax) - A dx before the final
+            // rounding of x + dx can reintroduce the large cancellation.
+            residual = 0.;
+            for (i, r) in rhs.into_iter().enumerate() {
+                let error = correction
+                    .iter()
+                    .enumerate()
+                    .fold(r, |r, (j, &d)| r - a(i, j) * d);
+                residual = residual.hypot(error.abs());
+                col[i] += correction[i];
+            }
+        }
+        if !(scale.is_finite() && terms.is_finite() && residual <= tolerance) {
             return Err(error("unresolved RC frequency solution"));
         }
     }

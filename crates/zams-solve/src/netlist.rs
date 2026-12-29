@@ -3319,6 +3319,15 @@ impl SpiceDeck {
     /// [drain, gate, source] voltages. With RD or RS the external voltages
     /// alone do not describe the intrinsic channel during a transient.
     pub fn jfet_channel(&self, element: &SpiceElement) -> Result<impl Fn([f64; 3]) -> f64> {
+        let drive = self.jfet_channel_drive(element)?;
+        Ok(move |bias| drive(bias).drain_conductance)
+    }
+
+    /// Bind the signed current and both intrinsic channel slopes to a JFET.
+    pub fn jfet_channel_drive(
+        &self,
+        element: &SpiceElement,
+    ) -> Result<impl Fn([f64; 3]) -> crate::ChannelDrive> {
         let Some((model, args)) = element.args.split_first().filter(|_| element.kind == 'j') else {
             return Err(error("expected a JFET instance"));
         };
@@ -3343,7 +3352,7 @@ impl SpiceDeck {
             0.,
             || GROUND,
         )?;
-        Ok(move |bias| jf.channel_conductance(bias))
+        Ok(move |bias| jf.channel_drive(bias))
     }
 
     fn switch_parameters(

@@ -173,7 +173,10 @@ Use `scripts/check_char.sh /path/to/zams --macro` to compare cold and warm
 Liberty bytes and binary64 readings at 1, 4, 12 and 20 workers.
 
 Optional top-level limits are `max_leakage_w`, `max_hidden_j` and
-`min_slack_ps`. For slack, include `required_ps` in the context. Slack
+`min_slack_ps`. Zams checks `max_hidden_j` on both directions of every
+declared pair whose output stays unchanged. If no such pair appears in
+`arcs`, requesting this limit exits 3. For slack, declare a switching
+pair and include `required_ps` in the context. Slack
 equals required time minus input arrival and arc delay. A definite
 violation exits 1. An interval crossing a limit exits 5. Invalid input
 exits 3, a failed solve or rejected library exits 4, and publication

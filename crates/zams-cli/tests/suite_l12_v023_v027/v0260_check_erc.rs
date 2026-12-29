@@ -259,6 +259,241 @@ fn dyn_highz() {
         &[],
     );
 }
+
+const BJT_DRIVER: &str = "BiCMOS driver
+VDD vdd 0 1.8
+VIN in 0 pulse(0 1.8 5n 1n 1n 100n 200n)
+RB in b 20k
+Q1 x b 0 qn
+M2 x in vdd vdd p w=10u l=1u
+CL x 0 50f
+M8 o x 0 0 n w=1u l=1u
+RO vdd o 10k
+.model qn npn is=1e-15 bf=100
+.model n nmos level=1 vto=0.4 kp=100u
+.model p pmos level=1 vto=-0.4 kp=50u
+.tran 1n 40n
+.end";
+
+fn check_driver(deck: &str, extra: &[&str], exit: i32) {
+    let fixture = Fixture::new(deck);
+    let [one, four] = ["1", "4"].map(|workers| {
+        let mut args = vec!["check", "--erc", "test.sp", "--rules", "dyn_highz"];
+        args.extend(["--threads", workers]);
+        args.extend_from_slice(extra);
+        fixture.run(&args, exit)
+    });
+    assert_eq!(one, four);
+    assert!(one.contains(if exit == 0 {
+        "PASS dyn_highz"
+    } else {
+        "FAIL dyn_highz(x)"
+    }));
+}
+
+#[test]
+fn dyn_highz_saturated_bjt_holds_a_discharged_gate() {
+    // At 18 mV the collector current settles to zero. Grounding the
+    // base instead leaves the gate genuinely floating after M2 turns off.
+    check_driver(BJT_DRIVER, &[], 0);
+    check_driver(&BJT_DRIVER.replace("RB in", "RB 0"), &[], 1);
+}
+
+#[test]
+fn dyn_highz_forward_active_bjt_discharges_a_large_gate_load() {
+    // Q1 sinks about 0.55 mA throughout the slow discharge, with no Early effect.
+    let slow = BJT_DRIVER
+        .replace("RB in b 20k", "RB in b 200k")
+        .replace("CL x 0 50f", "CL x 0 100p");
+    check_driver(&slow, &[], 0);
+}
+
+fn check_gate(deck: &str, g_min: &str, exit: i32) {
+    check_driver(deck, &["--node", "x", "--g-min", g_min], exit);
+}
+
+fn with_bsim4(deck: &str) -> String {
+    deck.replace(
+        "level=1 vto=0.4 kp=100u",
+        "level=54 vth0=.4 k1=.53 k2=-.0186",
+    )
+}
+
+#[test]
+fn dyn_highz_pnp_charges_and_holds_a_gate() {
+    let pnp = BJT_DRIVER
+        .replace("pulse(0 1.8", "pulse(1.8 0")
+        .replace("Q1 x b 0 qn", "Q1 x b vdd qp")
+        .replace("M2 x in vdd vdd p", "M2 x in 0 0 n")
+        .replace("qn npn", "qp pnp");
+    check_gate(&pnp, "10u", 0);
+    check_gate(&pnp.replace("RB in", "RB vdd"), "10u", 1);
+    // A negative collector current charges the load throughout the ramp.
+    let slow = pnp.replace("20k", "200k").replace("50f", "100p");
+    check_gate(&slow, "10u", 0);
+}
+
+#[test]
+fn dyn_highz_forward_active_emitter_follower_drives_a_mos_gate() {
+    let follower = "Emitter follower with a current sink
+VDD vdd 0 3.3
+VIN in 0 1.8
+VBIAS bias 0 0.7
+Q1 vdd in x qn
+Q2 x bias 0 qn
+M8 o x 0 0 n w=1u l=1u
+RO vdd o 10k
+.model qn npn is=1e-15 bf=100
+.model n nmos level=1 vto=0.4 kp=100u
+.tran 1n 10n
+.end";
+    check_driver(follower, &[], 0);
+    // Reflect the follower about mid-supply to check the PNP gm sign.
+    let pnp = follower
+        .replace("in 0 1.8", "in 0 1.5")
+        .replace("bias 0 0.7", "bias 0 2.6")
+        .replace("Q1 vdd in x qn", "Q1 0 in x qp")
+        .replace("Q2 x bias 0 qn", "Q2 x bias vdd qp")
+        .replace("qn npn", "qp pnp");
+    check_gate(&pnp, "10u", 0);
+}
+
+#[test]
+fn dyn_highz_source_follower_drives_a_mos_gate() {
+    // Both channels are saturated. Only the source of the upper device
+    // supplies the 300 µS slope at x, independent of printed D/S order.
+    for pins in ["vdd in x", "x in vdd"] {
+        let deck = |bias, devices| {
+            format!(
+                "Source follower
+VDD vdd 0 3.3
+VIN in 0 1.8
+VBIAS bias 0 {bias}
+{devices}
+M8 o x 0 0 n w=1u l=1u
+RO vdd o 10k
+.model n nmos level=1 vto=0.4 kp=100u
+.tran 1n 10n
+.end"
+            )
+        };
+        let mos = deck(
+            "0.7",
+            format!("M1 {pins} 0 n w=10u l=1u\nM2 x bias 0 0 n w=10u l=1u"),
+        );
+        let jfet = deck(
+            "-0.7",
+            format!("J1 {pins} j\nJ2 x bias 0 j\n.model j njf vto=-1 beta=500u"),
+        );
+        check_gate(&with_bsim4(&mos), "50u", 0);
+        // With the bulk fixed, gmbs adds 61.7 µS at Vs = 0.8792 V.
+        // Shorting it to the source keeps the original 300 µS slope.
+        let body = mos.replace("kp=100u", "kp=100u gamma=.5 phi=.6");
+        check_gate(&body, "360u", 0);
+        check_gate(&body, "363u", 1);
+        let tied = body.replace(&format!("M1 {pins} 0 n"), &format!("M1 {pins} x n"));
+        for follower in [mos, jfet, tied] {
+            check_gate(&follower, "10u", 0);
+            check_gate(&follower, "299u", 0);
+            check_gate(&follower, "301u", 1);
+        }
+    }
+}
+
+#[test]
+fn dyn_highz_depletion_load_charges_through_the_source() {
+    // At fixed Vgs the DC slope vanishes. The 1.75 mA source current
+    // still charges x, with the opposite sign to the active drain flow.
+    for device in [
+        "J1 dd x x j\n.model j njf vto=-1 beta=1.75m",
+        "J1 x g dd j\nRG x g 100\n.model j njf vto=-1 beta=1.75m",
+        "M1 dd x x x n w=1u l=1u\n.model n nmos level=1 vto=-1 kp=3.5m",
+    ] {
+        let deck = format!(
+            "Depletion load\nVdd dd 0 3\n{device}\nCL x 0 100p ic=0\n.tran 100p 10n uic\n.end"
+        );
+        check_gate(&deck, "10u", 0);
+        check_gate(&deck, "1m", 1);
+    }
+}
+
+#[test]
+fn dyn_highz_saturated_fet_discharges_a_large_gate_load() {
+    let slew = |device: &str| {
+        BJT_DRIVER
+            .replace("RB in b 20k\nQ1 x b 0 qn", device)
+            .replace("50f", "100p")
+    };
+    // A 0.98 mA channel discharges x even where gds vanishes.
+    check_gate(&slew("M1 y in 0 0 n w=10u l=1u\nRW y x 1"), "10u", 0);
+    let opposed =
+        slew("M1 y in 0 0 n w=10u l=1u\nRW y x 1\nIhold 0 x pulse(0 975u 5n 1n 1n 100n 200n)");
+    check_gate(&opposed, "1u", 0);
+    check_gate(&opposed, "10u", 1);
+    // Both channels saturate. Only after the upper FET reaches the
+    // capacitor can the lower one see the 0.32 mA discharge through y.
+    let tail = "M1 y in 0 0 tail w=10u l=1u";
+    let upper = "M3 x vdd y 0 n w=40u l=1u";
+    for pair in [[tail, upper], [upper, tail]] {
+        let stack = format!(
+            "{}\n.model tail nmos level=1 vto=1 kp=100u",
+            pair.join("\n")
+        );
+        check_gate(&slew(&stack), "10u", 0);
+    }
+    for (d, s) in [("x", "0"), ("0", "x")] {
+        let mos = slew(&format!("M1 {d} in {s} 0 n w=10u l=1u"));
+        check_gate(&mos, "10u", 0);
+        check_gate(&with_bsim4(&mos), "200u", 0);
+        // Opposing current leaves just 5 µA discharging the load.
+        let balanced = mos.replace("CL x", "Ihold 0 x pulse(0 975u 5n 1n 1n 100n 200n)\nCL x");
+        check_gate(&balanced, "1u", 0);
+        check_gate(&balanced, "10u", 1);
+        let jfet = format!(
+            "Vctl ctl 0 pulse(-1.8 0 5n 1n 1n 100n 200n)
+J1 {d} ctl {s} j
+.model j njf vto=-1.4 beta=500u"
+        );
+        check_gate(&slew(&jfet), "10u", 0);
+    }
+}
+
+#[test]
+fn dyn_highz_diode_connected_mirror_input_includes_transconductance() {
+    // The 120 kΩ feed alone falls below 10 µS. Tying the gate to the
+    // active drain makes the MOS1 channel contribute about 145 µS.
+    for pins in ["x x 0", "0 x x"] {
+        let mirror = format!(
+            "NMOS mirror
+VDD vdd 0 1.8
+R1 vdd x 120k
+M1 {pins} 0 n w=10u l=1u
+M2 o x 0 0 n w=10u l=1u
+RO vdd o 10k
+.model n nmos level=1 vto=0.4 kp=100u
+.tran 1n 10n
+.end"
+        );
+        check_gate(&mirror, "10u", 0);
+        check_gate(&mirror, "150u", 1);
+        let via_rg = mirror
+            .replace(&format!("M1 {pins} 0 n"), "M1 x g 0 0 n")
+            .replace("RO vdd", "RG x g 100\nRO vdd");
+        check_gate(&via_rg, "10u", 0);
+        // A 10 µV central difference along Vg = Vd gives 246.4 µS.
+        // The fixed bulk contributes no gmbs to the diode slope.
+        let bsim = with_bsim4(&mirror);
+        check_gate(&bsim, "10u", 0);
+        check_gate(&bsim, "245u", 0);
+        check_gate(&bsim, "248u", 1);
+        let jfet = mirror.replace(
+            &format!("M1 {pins} 0 n w=10u l=1u"),
+            &format!("J1 {pins} j\n.model j njf vto=-.01 beta=200u"),
+        );
+        check_gate(&jfet, "10u", 0);
+    }
+}
+
 #[test]
 fn dyn_dcpath() {
     // Both threshold crossings lie strictly inside source ramps. V/R

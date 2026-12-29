@@ -1,7 +1,10 @@
 //! Equivalent DC driving-point conductance to the common clamped reference.
-//! The symmetric graph includes only non-negative branch conductances. Active
-//! gm + gmb feedback and charge transfer require separate circuit review.
-use super::{driven, link, through, uncertain_current, Circuit, Graph, Part};
+//! The symmetric graph includes only non-negative branch conductances.
+//! Qualify directional channel drive and slew separately at the sampled bias.
+use super::{
+    driven, link, link_channels, reach_avoiding, through, uncertain_current, voltage, Circuit,
+    Graph, Part,
+};
 use crate::inventory::Sample;
 use std::{
     cell::OnceCell,
@@ -35,8 +38,11 @@ pub(super) struct Network<'a> {
     ids: BTreeMap<&'a str, usize>,
     names: Vec<&'a str>,
     low: Bound,
+    loaded: Option<Bound>,
     high: Option<Bound>,
     limit: f64,
+    driven: BTreeSet<&'a str>,
+    uncertain: BTreeMap<&'a str, Option<usize>>,
 }
 
 impl<'a> Network<'a> {
@@ -134,6 +140,21 @@ impl<'a> Network<'a> {
                 }
             }
         }
+        // A biased controlled channel and its opposing load must not pool
+        // their slopes to certify a drive. Keep the full small-signal G_th
+        // for the witness. At zero bias and for series-reduced models the
+        // channel remains a passive branch in the equivalent network.
+        let controlled = |e: &Branch| {
+            e.g.is_some()
+                && samples[e.part].drive.is_some_and(|d| {
+                    d.current.is_finite() && d.current != 0. && (d.gm != 0. || d.gmbs != 0.)
+                })
+        };
+        let loaded = branches.iter().any(controlled).then(|| {
+            let bound = Bound::new(names.len(), &branches, false);
+            branches.retain(|e| !controlled(e));
+            bound
+        });
         let low = Bound::new(names.len(), &branches, false);
         let high = branches
             .iter()
@@ -143,12 +164,117 @@ impl<'a> Network<'a> {
             ids,
             names,
             low,
+            loaded,
             high,
             limit: minimum * (1. - 1e-9),
+            driven: BTreeSet::new(),
+            uncertain: BTreeMap::new(),
+        }
+    }
+
+    // Evaluate the directed channel paths separately. A chain of passive
+    // edges above the threshold is not itself proof of a low impedance.
+    pub fn add_drives(
+        &mut self,
+        c: &Circuit,
+        parts: &[Part<'a>],
+        samples: &[Sample],
+        x: &[f64],
+        t: f64,
+    ) {
+        if !samples.iter().any(|s| s.drive.is_some()) {
+            return;
+        }
+        let mut rails = BTreeSet::from(["0"]);
+        let mut graph = Graph::new();
+        let mut channels = Vec::new();
+        for (i, (p, s)) in parts.iter().zip(samples).enumerate() {
+            let &[a, b, ..] = p.pins.as_slice() else {
+                continue;
+            };
+            if let Some(d) = s.drive {
+                if p.pins.len() >= 3
+                    && [d.drain_conductance, d.gm, d.gmbs]
+                        .iter()
+                        .all(|v| v.is_finite())
+                {
+                    channels.push((i, p, d));
+                }
+                continue;
+            }
+            match p.kind {
+                'v' | 'e' | 'h' => {
+                    link(&mut graph, a, b);
+                    if a == "0" || b == "0" {
+                        rails.extend([a, b]);
+                    }
+                }
+                'l' => link(&mut graph, a, b),
+                't' | 'o' => {
+                    if let Some((u, v)) = through(p).filter(|_| {
+                        p.kind == 't' || p.value.is_some_and(|r| r.recip() >= self.limit)
+                    }) {
+                        link(&mut graph, u, v);
+                    }
+                }
+                _ if s.conductance.is_some_and(|g| g >= self.limit) => {
+                    let end = if matches!(p.kind, 'm' | 'q' | 'j') && p.pins.len() > 2 {
+                        p.pins[2]
+                    } else {
+                        b
+                    };
+                    link(&mut graph, a, end);
+                }
+                _ => (),
+            }
+        }
+        let flow = OnceCell::new();
+        let mut missing = Vec::new();
+        let edges = link_channels(
+            &mut graph,
+            &rails,
+            channels,
+            self.limit,
+            |pin| c.node(pin).map_or(0., |n| voltage(x, n)),
+            |pin| {
+                let f = flow.get_or_init(|| c.flow(t, x).ok()).as_ref()?;
+                Some(voltage(f, c.node(pin)?))
+            },
+            &mut missing,
+        );
+        let mut seeds = Vec::new();
+        let mut unknown: Vec<_> = missing.into_iter().map(|(i, to)| (Some(i), to)).collect();
+        for (from, to) in edges {
+            if rails.contains(to) {
+                continue;
+            }
+            match self.passive(from) {
+                Verdict::Pass => seeds.push(to),
+                Verdict::Unknown(i) => unknown.push((i, to)),
+                Verdict::Fail => (),
+            }
+        }
+        self.driven = reach_avoiding(&graph, seeds, &rails);
+        for (i, to) in unknown {
+            for pin in reach_avoiding(&graph, [to], &rails) {
+                self.uncertain.entry(pin).or_insert(i);
+            }
         }
     }
 
     pub fn verdict(&self, name: &str) -> Verdict {
+        if self.driven.contains(name) {
+            return Verdict::Pass;
+        }
+        match self.passive(name) {
+            Verdict::Fail if self.uncertain.contains_key(name) => {
+                Verdict::Unknown(self.uncertain[name])
+            }
+            other => other,
+        }
+    }
+
+    fn passive(&self, name: &str) -> Verdict {
         let i = self.ids[name];
         let low = self.low.passes(i, self.limit);
         if low == Some(true) {
@@ -166,7 +292,12 @@ impl<'a> Network<'a> {
     pub fn witness(&self, name: &str, parts: &[Part]) -> Witness {
         let mut i = self.ids[name];
         let upper = self.high.as_ref().filter(|_| self.low.missing(i).is_some());
-        let bound = upper.unwrap_or(&self.low);
+        // Report the full conductance when it too witnesses the failure.
+        // Otherwise distinguish the passive drive from the loaded value.
+        let loaded = self.loaded.as_ref().filter(|_| upper.is_none());
+        let bound = upper
+            .or_else(|| loaded.filter(|b| b.passes(i, self.limit) == Some(false)))
+            .unwrap_or(&self.low);
         // Refine a bounded failure for reporting when the mesh fits.
         let exact = bound.exact(i);
         let value = exact.unwrap_or_else(|| bound.upper_bound(i));
@@ -178,6 +309,13 @@ impl<'a> Network<'a> {
         let mut detail = format!("G_th {relation} {value:e} S, strongest path");
         if upper.is_some() {
             detail.push_str(" (uncertain branches shorted)");
+        }
+        if let Some(full) = loaded.filter(|b| b.passes(i, self.limit) == Some(true)) {
+            detail.push_str(" (passive drive alone");
+            if let Some(g) = full.exact(i) {
+                let _ = write!(detail, ", {g:e} S including biased channels");
+            }
+            detail.push(')');
         }
         let r = bound.distance[i];
         if r.is_finite() {

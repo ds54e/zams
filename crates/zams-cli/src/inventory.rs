@@ -6,13 +6,13 @@ use crate::{
     expr::Expr,
 };
 use std::{cell::OnceCell, collections::BTreeMap, rc::Rc};
-use zams_solve::{voltage, Circuit, MosType, SourceLine, SpiceElement};
+use zams_solve::{voltage, ChannelDrive, Circuit, MosType, SourceLine, SpiceElement};
 
 // Only primitive stamps consume an ordinal in their device family. In
 // particular neither OSDI nor the built-in BSIM4 evaluator owns a MOS1 slot.
 pub enum Stamp<'a> {
     Primitive(usize),
-    Jfet(Box<dyn Fn([f64; 3]) -> f64>),
+    Jfet(Box<dyn Fn([f64; 3]) -> ChannelDrive>),
     Osdi(usize),
     Bsim4(Rc<Bsim4Probe<'a>>),
 }
@@ -132,7 +132,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
         } else if e.kind == 'j' && c.is_some() {
             // A device with private RD/RS rows has no external-only probe.
             // Keep the ordinary missing-sample path for that case.
-            match deck.jfet_channel(e) {
+            match deck.jfet_channel_drive(e) {
                 Ok(channel) => (Stamp::Jfet(Box::new(channel)), None),
                 Err(_) => primitive(e.kind),
             }
@@ -327,6 +327,8 @@ impl Law {
 pub struct Sample {
     pub currents: Vec<f64>,
     pub conductance: Option<f64>,
+    // Keep directional derivatives and slew separate from the passive G_th stamp.
+    pub drive: Option<ChannelDrive>,
     // A terminal Jacobian can establish a passive drive even when the
     // operating-point outputs required for current-path checks are incomplete.
     pub missing_native_gds: bool,
@@ -374,20 +376,43 @@ impl Bsim4Probe<'_> {
         // Sample the resistive stamp, excluding displacement current. The solver
         // rejects four-pin replay if the model also needs private bias rows.
         let currents = probe.dc_residual(0., &pins).ok()?;
-        // Differentiate the active source current with respect to the drain.
-        // This off-diagonal excludes body junctions, GMIN and gm + gmb.
-        let (d, s) = if (pins[0] < pins[2]) == (self.kind == MosType::Nmos) {
-            (2, 0)
-        } else {
-            (0, 2)
+        let reversed = match self.kind {
+            MosType::Nmos => pins[0] < pins[2],
+            MosType::Pmos => pins[0] > pins[2],
         };
-        let conductance = probe
-            .jacobians(0., &pins)
-            .ok()
-            .and_then(|(g, _)| channel(-g.get(s, d)));
+        let (d, s) = if reversed { (2, 0) } else { (0, 2) };
+        // Cross derivatives exclude the terminal-to-bulk junctions.
+        let Ok((g, _)) = probe.jacobians(0., &pins) else {
+            return Some(Sample {
+                currents,
+                ..Sample::default()
+            });
+        };
+        // The source derivative includes body effect. Recover gmbs by
+        // common-mode invariance without using the junction-loaded bulk column.
+        let gds = -g.get(s, d);
+        let gm = g.get(d, 1);
+        let gmbs = -g.get(d, s) - (gds + gm);
+        // For slew only, subtract source leakage with the channel at zero Vds.
+        let current = if pins[d] == pins[s] {
+            0.
+        } else {
+            let mut zero = pins;
+            zero[d] = pins[s];
+            probe
+                .dc_residual(0., &zero)
+                .map_or(f64::NAN, |idle| idle[s] - currents[s])
+        };
         Some(Sample {
             currents,
-            conductance,
+            conductance: channel(gds),
+            drive: Some(ChannelDrive {
+                reversed,
+                current,
+                drain_conductance: gds,
+                gm,
+                gmbs,
+            }),
             ..Sample::default()
         })
     }
@@ -399,8 +424,11 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
     let channels: Vec<_> = c
         .mos_models_with_series()
         .map(|(m, r)| {
-            let g = m.channel_conductance(&m.terminals.map(|node| voltage(x, node)));
-            series_channel(g, r)
+            let drive = m.channel_drive(&m.terminals.map(|node| voltage(x, node)));
+            (
+                series_channel(drive.drain_conductance, r),
+                (r == 0.).then_some(drive),
+            )
         })
         .collect();
     let bjt = c.bipolar_flows(x);
@@ -431,7 +459,12 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     let [d, g, s] = p.pins.as_slice() else {
                         return Sample::default();
                     };
-                    return pair(None, channel(probe([*d, *g, *s].map(read))));
+                    let drive = probe([*d, *g, *s].map(read));
+                    return Sample {
+                        conductance: channel(drive.drain_conductance),
+                        drive: Some(drive),
+                        ..Sample::default()
+                    };
                 }
                 Stamp::Osdi(i) => {
                     let [id, ids, ig, is, ib, gds] = c
@@ -444,6 +477,7 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                             .map(|v| v.unwrap_or(f64::NAN))
                             .collect(),
                         conductance: c.osdi_channel_conductance(*i, x, t).ok().and_then(channel),
+                        drive: None,
                         missing_native_gds: !gds.is_some_and(f64::is_finite),
                     };
                 }
@@ -455,22 +489,44 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                 }
             };
             match p.kind {
-                'm' => Sample {
-                    currents: mos.get(index).cloned().unwrap_or_default(),
-                    conductance: channels.get(index).copied().flatten(),
-                    ..Sample::default()
-                },
-                'q' => Sample {
-                    currents: bjt.get(index).cloned().unwrap_or_default(),
-                    conductance: c.bjt_point(index, x).ok().and_then(|p| {
+                'm' => {
+                    let (conductance, drive) = channels.get(index).copied().unwrap_or_default();
+                    Sample {
+                        currents: mos.get(index).cloned().unwrap_or_default(),
+                        conductance,
+                        drive,
+                        ..Sample::default()
+                    }
+                }
+                'q' => {
+                    let currents = bjt.get(index).cloned().unwrap_or_default();
+                    let point = c.bjt_point(index, x).ok();
+                    let series = c.bjt_series_resistance(index);
+                    let conductance = point.as_ref().and_then(|p| {
                         // The collector row keeps physical pin order. In
                         // inverse operation gds includes the active gain.
                         let forward = channel(p.gds)?;
                         let reverse = channel(p.gds + p.gm)?;
-                        series_channel(forward.min(reverse), c.bjt_series_resistance(index)?)
-                    }),
-                    ..Sample::default()
-                },
+                        series_channel(forward.min(reverse), series?)
+                    });
+                    // Keep C/E fixed even in saturation, where Ic can vanish.
+                    let drive = point
+                        .filter(|_| series == Some(0.))
+                        .zip(currents.first())
+                        .map(|(q, &current)| ChannelDrive {
+                            reversed: false,
+                            current,
+                            drain_conductance: q.gds,
+                            gm: q.gm,
+                            gmbs: 0.,
+                        });
+                    Sample {
+                        currents,
+                        conductance,
+                        drive,
+                        ..Sample::default()
+                    }
+                }
                 'r' => {
                     let g = value().map(f64::recip);
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)

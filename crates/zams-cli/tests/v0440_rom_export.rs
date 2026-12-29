@@ -314,6 +314,67 @@ fn worker_count_and_output_names_do_not_change_any_bytes() {
 }
 
 #[test]
+fn milliohm_straps_preserve_the_lossless_dc_mode_and_stub_response() {
+    let b = Bench::new();
+    for ohms in [0.05, 0.01, 0.001, 0.0005] {
+        fs::write(
+            b.0.join("strap.sp"),
+            format!("* strap\nR0 a b {ohms}\nR1 a c 58\nC0 c 0 12f\n.end\n"),
+        )
+        .unwrap();
+        let [one, four] = ["1", "4"].map(|workers| {
+            let out = b
+                .command(&[
+                    "pdk",
+                    "rc",
+                    "--netlist",
+                    "strap.sp",
+                    "--ports",
+                    "a,b",
+                    "--subckt-out",
+                    "strap.sub",
+                    "--touchstone-out",
+                    "strap.s2p",
+                    "--threads",
+                    workers,
+                    "--json",
+                ])
+                .env("RAYON_NUM_THREADS", workers)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let json = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(certificate(&json)["dc_open"], "false");
+            (b.text("strap.sub"), b.text("strap.s2p"), json)
+        });
+        assert_eq!(one, four);
+        let data = touchstone64::parse_touchstone(&one.1, Some(2)).unwrap();
+        assert_eq!(data.references(), [50., 50.]);
+        let unit = C::new(1., 0.);
+        let g = 50. / ohms;
+        // Expand det(I + Z0 Y) analytically so the g^2 terms cancel exactly.
+        for sample in data.samples() {
+            let yc = C::new(0., TAU * sample.freq_hz * 12e-15);
+            let stub = yc * 50. / (unit + yc * 58.);
+            let det = unit * (1. + 2. * g) + stub * (1. + g);
+            let through = unit * (2. * g) / det;
+            let expected = [
+                (unit - stub * (1. + g)) / det,
+                through,
+                through,
+                (unit + stub * (1. - g)) / det,
+            ];
+            for (&s, target) in sample.s.iter().zip(expected) {
+                assert!(
+                    (s - target).abs() < 2e-11,
+                    "{ohms} ohm: {s:?} vs {target:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn spice_ground_aliases_preserve_rc_shunts() {
     let b = Bench::new();
     let export = |r_ground: &str, c_ground: &str| {

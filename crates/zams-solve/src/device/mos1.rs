@@ -237,8 +237,20 @@ impl Mos1 {
     /// Intrinsic small-signal gds at fixed gate, active source and bulk.
     /// The channel law excludes junctions and numerical shunts.
     pub fn channel_conductance(&self, pins: &[f64; 4]) -> f64 {
+        self.channel_drive(pins).drain_conductance
+    }
+
+    /// Evaluate the channel current and its partials at the intrinsic bias.
+    pub fn channel_drive(&self, pins: &[f64; 4]) -> super::ChannelDrive {
         let b = self.bias(pins);
-        self.multiplier * self.channel(b.u, b.vds).2
+        let (id, gm, gds) = self.channel(b.u, b.vds);
+        super::ChannelDrive {
+            reversed: b.d == 2,
+            current: self.sign() * self.multiplier * id,
+            drain_conductance: self.multiplier * gds,
+            gm: self.multiplier * gm,
+            gmbs: self.multiplier * (gm * b.body),
+        }
     }
 
     fn white_power(&self, gm: f64) -> f64 {

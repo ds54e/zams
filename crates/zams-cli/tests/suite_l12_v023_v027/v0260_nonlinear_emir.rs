@@ -248,6 +248,64 @@ M1 d g 0 0 n w=1u l=1u
 }
 
 #[test]
+fn lossy_line_refines_around_coincident_arrivals() {
+    let case = Case::new(
+        "supply wire with a 0.5 ns flight time
+Vp supply 0 1
+O1 load 0 b 0 m
+.model m ltra(r=1 l=250n c=100p len=0.1)
+I1 b 0 PULSE(1m 5m 1n 0.2n 0.2n 1n 4n)
+R9 b 0 1k
+.tran 10p 10n
+.end",
+    );
+    fs::write(case.0.join("wire.dspf"), "R1 supply load 1 W=1u layer=M1\n").unwrap();
+    for (limit, exit) in [(1., 0), (0.01, 1)] {
+        fs::write(
+            case.0.join("limits.toml"),
+            format!("[M1]\navg=\"1 A/um\"\nrms=\"1 A/um\"\npeak=\"{limit} A/um\"\n"),
+        )
+        .unwrap();
+        let [one, four] = ["1", "4"].map(|workers| {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&case.0)
+                .args(EM)
+                .args(["--netlist", "test.sp", "--json", "--threads", workers])
+                .env("RAYON_NUM_THREADS", workers)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(exit), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().replacen(
+                &format!(r#""threads":{workers}"#),
+                r#""threads":1"#,
+                1,
+            )
+        });
+        assert_eq!(one, four);
+        let report = wave_b::json::parse(&one);
+        assert!(matches!(report["summary"]["time_resolved"], Json::True));
+        let wire = &report["summary"]["segments"].array()[0];
+        assert_eq!(
+            wire["status"].string(),
+            if exit == 0 { "PASS" } else { "FAIL" }
+        );
+        // Reference currents from the same package at a 1 ps print step.
+        assert!((wire["i_avg_a"].number() - 0.00309467).abs() < 1e-7);
+        assert!((wire["i_peak_a"].number() - 0.01608264).abs() < 1e-7);
+    }
+
+    // A subminimum source ramp is a real feature even if the remaining
+    // intervals have ample room for bisection.
+    fs::write(
+        case.0.join("test.sp"),
+        "ramp\nVp supply 0 1\nI1 load 0 pwl(0 1m 1e-22 5m 1n 1m)\n.tran 10p 10n\n.end\n",
+    )
+    .unwrap();
+    let report = case.report(EM, 5);
+    assert!(matches!(report["summary"]["time_resolved"], Json::False));
+}
+
+#[test]
 fn coupled_bond_wires_use_linear_current_bounds() {
     let k = include_str!("../../../../tests/fixtures/issues/1242/k.sp");
     let tee = include_str!("../../../../tests/fixtures/issues/1242/tee.sp");

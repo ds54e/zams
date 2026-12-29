@@ -210,18 +210,21 @@ impl Jfet {
         (c.gain * c.shape, c.gm, c.gd)
     }
 
+    // Hold the conducting source fixed when taking the drain derivative.
+    fn orient(&self, pins: &mut [f64; 3]) -> f64 {
+        let vds = self.sign * (pins[0] - pins[2]);
+        if vds < 0. {
+            pins.swap(0, 2);
+        }
+        vds
+    }
+
     pub(crate) fn point(
         &self,
         mut pins: [f64; 3],
         caps: crate::TerminalCaps,
     ) -> crate::DevicePoint {
-        // Use the conducting orientation for both derivatives. The charge
-        // matrix and reported terminal voltages stay in physical pin order.
-        let vds = self.sign * (pins[0] - pins[2]);
-        let reversed = vds < 0.;
-        if reversed {
-            pins.swap(0, 2);
-        }
+        let vds = self.orient(&mut pins);
         let drive = self.sign * (pins[1] - pins[2]);
         let vov = drive - self.vto;
         let (_, gm, gd) = self.channel(&pins);
@@ -229,7 +232,7 @@ impl Jfet {
             caps,
             gm: self.m * gm,
             gds: self.m * gd,
-            reversed,
+            reversed: vds < 0.,
             drive,
             vov: Some(vov),
             headroom: vds.abs() - vov.max(0.),
@@ -238,11 +241,16 @@ impl Jfet {
 
     // Measure only the channel. The gate junctions and numerical shunts
     // are not part of the drain-to-source drive.
-    pub(crate) fn channel_conductance(&self, mut bias: [f64; 3]) -> f64 {
-        if self.sign * (bias[0] - bias[2]) < 0. {
-            bias.swap(0, 2);
+    pub(crate) fn channel_drive(&self, mut bias: [f64; 3]) -> super::ChannelDrive {
+        let reversed = self.orient(&mut bias) < 0.;
+        let (id, gm, gds) = self.channel(&bias);
+        super::ChannelDrive {
+            reversed,
+            current: self.sign * self.m * id,
+            drain_conductance: self.m * gds,
+            gm: self.m * gm,
+            gmbs: 0.,
         }
-        self.m * self.channel_law(&bias).gd
     }
 
     #[inline]

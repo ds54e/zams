@@ -360,6 +360,138 @@ fn jfet_channel_drives_a_mos_gate_only_above_the_dynamic_threshold() {
     }
 }
 
+mod channel_drive {
+    use super::*;
+
+    fn highz_threshold(b: &Bench, body: &str, low: &str, high: &str) {
+        b.deck(&format!("{body}\n.tran 100p 3n"));
+        let run = |g, exit| erc(b, "dyn_highz", &["--node", "o", "--g-min", g], exit);
+        run(low, 0);
+        assert_eq!(hits(&run(high, 1)), ["o"]);
+    }
+
+    #[test]
+    fn erc_highz_uses_channel_tangents_in_saturation_and_subthreshold() {
+        let b = Bench::new();
+        // At 0.4 V overdrive, the saturated channel contributes 8 µS.
+        // Check both the loaded output and the channel alone in either orientation.
+        for pins in ["o g 0", "0 g o"] {
+            let mos = format!(
+                "Vg g 0 .8\nM1 {pins} 0 mn w=1u l=1u
+.model mn nmos level=1 vto=.4 kp=1m lambda=.1"
+            );
+            highz_threshold(
+                &b,
+                &format!("Vdd dd 0 1\nR1 dd o 1k\n{mos}"),
+                ".99m",
+                "1.04m",
+            );
+            highz_threshold(&b, &format!("I1 0 o 88u\n{mos}"), "7.99u", "8.01u");
+        }
+        for (pins, options) in [("o b 0", ""), ("0 b o", ""), ("o b 0", ".option gmin=1m")] {
+            let body = format!(
+                "Vdd dd 0 1\nVb b 0 .6\nR1 dd o 1k\nQ1 {pins} np
+.model np npn(is=1e-14 bf=100)\n{options}"
+            );
+            highz_threshold(&b, &body, ".99m", "1.01m");
+        }
+        // BSIM4 has finite subthreshold gds even though Vgs < Vth0.
+        highz_threshold(
+            &b,
+            "Vg g 0 .35\nM1 o g 0 0 mn w=10u l=1u\nC1 o 0 1p
+.model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186",
+            "1n",
+            "1m",
+        );
+    }
+
+    #[test]
+    fn dyn_highz_distinguishes_channel_slope_from_bias_current() {
+        let b = Bench::new();
+        let loaded = |device: &str, low, high| {
+            highz_threshold(&b, &format!("Vdd dd 0 3\nR1 dd o 1k\n{device}"), low, high);
+        };
+        // A saturated FET draws 1.75 mA at 1.25 V (1.4 mS secant)
+        // with zero channel slope. Only the 1 kΩ load sets the threshold.
+        for device in [
+            "Vg g 0 1\nM1 o g 0 0 n w=1u l=1u\n.model n nmos level=1 vto=.5 kp=14m",
+            "J1 0 0 o j\n.model j njf vto=-1 beta=1.75m",
+        ] {
+            loaded(device, ".99m", "1.01m");
+        }
+        // A gate shorted to the source keeps Vgs fixed as the load moves.
+        highz_threshold(
+            &b,
+            "Vdd dd 0 3\nJ1 dd o o j\nR1 o 0 1k\n.model j njf vto=-1 beta=1.75m",
+            ".99m",
+            "1.01m",
+        );
+        highz_threshold(
+            &b,
+            "Vdd dd 0 3\nJ1 o g dd j\nRG o g 100\nR1 o 0 1k\n.model j njf vto=-1 beta=1.75m",
+            ".99m",
+            "1.01m",
+        );
+        // With channel-length modulation and two copies, Id = 1.5 mA
+        // times (1 + Vds / 1 V). The 1.5 mS slope now exceeds the load.
+        for device in [
+            "Vg g 0 1\nM1 0 g o 0 n w=1u l=1u m=2\n.model n nmos level=1 vto=.5 kp=6m lambda=1",
+            "J1 o 0 0 j m=2\n.model j njf vto=-.5 beta=3m lambda=1",
+        ] {
+            loaded(device, "1.49m", "1.51m");
+        }
+        // At Vgs = 0.4 V a 10 µV central difference gives 0.30 µS,
+        // compared with a 1.15 µS secant. Reverse D/S to check orientation.
+        highz_threshold(
+            &b,
+            "Vdd dd 0 1.8
+R1 dd o 1meg
+Vg g 0 .4
+M1 0 g o 0 n w=200u l=1u
+.model n nmos level=54 vth0=.5 k1=.53 k2=-.0186",
+            ".99u",
+            "1.01u",
+        );
+    }
+
+    #[test]
+    fn dyn_highz_distinguishes_collector_and_emitter_drive() {
+        let b = Bench::new();
+        let deck = |body: &str| format!("Vdd dd 0 3\n.model qn npn is=1e-15 bf=100\n{body}");
+        // With no Early effect and no net charging current, a 1.81 mA
+        // collector bias contributes no drive beyond the 1 kΩ pull-up.
+        highz_threshold(
+            &b,
+            &deck("Vb b 0 .73\nQ1 o b 0 qn\nR1 dd o 1k"),
+            ".99m",
+            "1.01m",
+        );
+        // At 113 µA the follower sees about 4.4 mS looking into the
+        // emitter. A collector tied to the base also sees the gm term.
+        highz_threshold(
+            &b,
+            &deck("Vb b 0 1.8\nQ1 dd b o qn\nR1 o 0 10k"),
+            "1m",
+            "5m",
+        );
+        highz_threshold(&b, &deck("Q1 o o 0 qn\nR1 dd o 1k"), "10m", "100m");
+
+        // An unresolved collector supply affects the follower output.
+        // Uncertainty on the emitter cannot hide a high-impedance collector.
+        let follower = |drive| {
+            deck(&format!(
+                "Vb b 0 1.8\nR1 dd c 2k\nQ1 c b o qn\nR2 o 0 10k\n{drive}\n.tran 100p 3n"
+            ))
+        };
+        b.deck(&follower("B1 dd c i=v(dd,c)*1m"));
+        let d = erc(&b, "dyn_highz", &["--node", "o", "--g-min", "1m"], 5);
+        assert_eq!(d["diagnostics"].array()[0]["object"].string(), "b1");
+        b.deck(&follower("B1 o 0 i=v(o)*1u"));
+        let d = erc(&b, "dyn_highz", &["--node", "c", "--g-min", "1m"], 1);
+        assert_eq!(hits(&d), ["c"]);
+    }
+}
+
 #[test]
 fn jfet_gate_is_separate_and_unavailable_channel_bias_is_located() {
     let b = Bench::new();

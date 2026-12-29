@@ -821,7 +821,11 @@ fn analyze(
         // A global maximum step can shrink repeatedly without changing any
         // samples near an edge. Bisect each original accepted interval, keeping
         // the adaptive controller free to insert further steps if needed.
-        let mut mesh = vec![0.];
+        // Store the endpoint, subdivision count and whether both ends are scheduled.
+        let mut mesh = vec![(0., 1usize, false)];
+        let scheduled = |c: &Circuit, t: f64| c.next_break(t.next_down()) == Some(t);
+        let step_floor = |t: f64| config.min_step.max(2. * (t.next_up() - t));
+        let shortest_source = c.min_source_interval();
         let empty = traces.clone();
         let mut previous = vec![[0.; 3]; traces.len()];
         let mut straddles = vec![false; traces.len()];
@@ -870,30 +874,42 @@ fn analyze(
             let mut steps = 0;
             resolved = stop > 0.;
             let mut time = 0.;
-            let divisions = 1usize << level;
+            let mut at_break = scheduled(&c, time);
             let mut interval = 0;
             let mut part = 1;
             while time < stop {
                 steps += 1;
-                let limit = if level == 0 {
-                    stop
+                let (limit, divisions) = if level == 0 {
+                    (stop, 1)
                 } else {
-                    let start = mesh[interval];
-                    let end = mesh[interval + 1];
-                    if part == divisions {
+                    let start = mesh[interval].0;
+                    let (end, divisions, _) = mesh[interval + 1];
+                    let limit = if part == divisions {
                         end
                     } else {
                         start + (end - start) * (part as f64 / divisions as f64)
-                    }
+                    };
+                    (limit, divisions)
                 };
-                let (step, right) = match &mut engine {
+                let (step, right, end_break) = match &mut engine {
                     Engine::Direct(sim) => {
                         resolved &= sim.emir_time_resolved();
                         let (step, _) = sim.step(sim.emir_step_limit(limit))?;
                         resistances.check_endpoint(sim, &step)?;
                         gamma = gamma.max(sim.stats.last_linear.gamma_dim);
                         time = sim.time;
-                        (step, &sim.x)
+                        // Delayed arrivals live in the simulator's evolving history.
+                        let end_break = resolved && scheduled(&sim.circuit, time);
+                        if at_break
+                            && end_break
+                            && time - step.start < 2. * step_floor(time)
+                            && shortest_source >= 2. * step_floor(time)
+                        {
+                            // A rounding gap would otherwise force the following
+                            // adaptive step down to min_step as well.
+                            sim.restart_step_proposal();
+                        }
+                        (step, &sim.x, end_break)
                     }
                     Engine::Amg(g, x, dt) => {
                         let step = g.step(&c, &config, time, limit, x, dt)?;
@@ -904,11 +920,11 @@ fn analyze(
                             && step.end <= time + config.max_step + 8. * f64::EPSILON * step.end;
                         time = step.end;
                         *x = step.last.clone();
-                        (step, &*x)
+                        (step, &*x, level == 0 && scheduled(&c, time))
                     }
                 };
                 if level == 0 && resolved {
-                    mesh.push(time);
+                    mesh.push((time, 1, at_break && end_break));
                 } else if time == limit {
                     if part == divisions {
                         interval += 1;
@@ -917,6 +933,7 @@ fn analyze(
                         part += 1;
                     }
                 }
+                at_break = end_break;
                 if let Some(h) = &mut heating {
                     if h.samples.is_empty() {
                         h.sample(0., &step.first, &traces, pad);
@@ -1011,10 +1028,26 @@ fn analyze(
             if !resolved || level >= 2 && !straddles.contains(&true) {
                 break;
             }
-            if mesh.windows(2).any(|w| {
-                let half = (w[1] - w[0]) / (2 * divisions) as f64;
-                half < config.min_step || half < 2. * (w[1].next_up() - w[1])
-            }) {
+            // A delayed arrival can land a few ulps from a source corner.
+            // Only a gap between scheduled events may keep its current
+            // subdivisions while the other intervals are bisected.
+            let mut start = 0.;
+            let mut refined = false;
+            for (end, divisions, between_breaks) in mesh.iter_mut().skip(1) {
+                let end = *end;
+                let next = *divisions * 2;
+                let floor = step_floor(end);
+                if (end - start) / next as f64 >= floor {
+                    *divisions = next;
+                    refined = true;
+                } else if !*between_breaks || shortest_source < 2. * floor {
+                    // An adaptive step or a real pulse can hide a fast transient.
+                    refined = false;
+                    break;
+                }
+                start = end;
+            }
+            if !refined {
                 if level == 0 {
                     resolved = false;
                     uncertainty.fill([f64::INFINITY; 3]);
@@ -1988,6 +2021,24 @@ mod tests {
             ),
         ] {
             reject(&flags, &format!("{wave}\n.tran 1p 10p"), reason);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_step_near_minimum_cannot_skip_bisection() -> Result<()> {
+        let (_dir, mut flags) = rail("R1 n0 load 1 W=1u layer=M1\n")?;
+        // The first step is 1% of the print step. Split a 4e-21 s ramp so
+        // the 1.5e-21 s interval touches only the left or only the right corner.
+        for solver in ["direct", "amg"] {
+            flags.insert("--solver".into(), solver.into());
+            for step in ["1.5e-19", "2.5e-19"] {
+                let deck = format!(
+                    "Rpad n0 0 1\nI1 load 0 pwl(0 1m 4e-21 2m)\n.option method=trbdf2\n.tran {step} 1e-18"
+                );
+                let report = run_rail(&flags, &deck, Status::Inconclusive)?;
+                assert!(matches!(report["time_resolved"], json::Json::False));
+            }
         }
         Ok(())
     }
