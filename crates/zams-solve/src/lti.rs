@@ -3901,13 +3901,14 @@ impl StabilityPoint {
     }
 }
 
-/// A single frozen Tian sweep. The first crossings are refined on the
-/// original linearization. Missing crossings have no numerical margin.
+/// A single frozen Tian sweep. Crossings are refined on the original
+/// linearization. Missing crossings have no numerical margin.
 #[derive(Debug)]
 pub struct FrozenStability {
     pub points: Vec<StabilityPoint>,
     /// Unwrapped phase on the requested grid, in the same order as `points`.
     pub phase_deg: Vec<f64>,
+    /// Frequency of the lowest signed phase margin in the sweep.
     pub unity_gain_hz: Option<f64>,
     pub phase_margin_deg: Option<f64>,
     pub phase_crossing_hz: Option<f64>,
@@ -4123,7 +4124,15 @@ impl FrozenStability {
         let mut previous: Option<StabilityPoint> = None;
         let mut phase = 0.;
         let mut phase_origin = 0.;
-        let mut first_entry = None;
+        let mut pending_entry = None;
+        // A rising crossing is finalized after its passband exit, so
+        // explicitly prefer the earlier frequency on an exact tie.
+        let mut consider_unity = |hz, angle: f64, origin: f64| {
+            let pm = 180. - (angle - origin).abs();
+            if unity.is_none_or(|(freq, best)| pm < best || (pm == best && hz < freq)) {
+                unity = Some((hz, pm));
+            }
+        };
         let mut failed = rhp_poles.is_some_and(|n| n > 0);
         let mut unity_plateau = false;
         for &point in &points {
@@ -4177,24 +4186,18 @@ impl FrozenStability {
                     let angle = p.phase_near(if first { phase } else { last });
                     if before < 1. {
                         phase_origin = phase_turn(angle);
-                        if unity.is_none() {
-                            first_entry = Some((p.frequency_hz, angle));
-                        }
+                        pending_entry = Some((p.frequency_hz, angle));
                     } else {
                         exit_phase = angle;
+                        consider_unity(p.frequency_hz, angle, phase_origin);
                     }
-                    let pm = 180. - (angle - phase_origin).abs();
-                    unity.get_or_insert((p.frequency_hz, pm));
-                    failed |= pm <= 0.;
                 }
                 // Measure an outward crossing from the exit turn, just as
                 // an inward crossing uses the entry turn. A change of turn
                 // on the |T| >= 1 arc requires passing the ray left of -1.
                 if mag < 1. || b.frequency_hz == stop.frequency_hz {
-                    if let Some((hz, entry)) = first_entry.take() {
-                        let pm = 180. - (entry - phase_turn(exit_phase)).abs();
-                        unity = Some((hz, pm));
-                        failed |= pm <= 0.;
+                    if let Some((hz, angle)) = pending_entry.take() {
+                        consider_unity(hz, angle, phase_turn(exit_phase));
                     }
                 }
                 // A zero of T has no phase. Only the negative real ray
@@ -4214,6 +4217,7 @@ impl FrozenStability {
             }
             phase_deg.push(phase);
         }
+        failed |= unity.is_some_and(|(_, pm)| pm <= 0.);
         if unity_plateau || points.len() == 1 {
             unity = None;
         }
@@ -6186,10 +6190,10 @@ mod tests {
         )?;
         let f0 = 1e6 / std::f64::consts::TAU;
         let grid = [0.5 * f0, f0, 2. * f0];
-        // The report gives the first in-band crossing. Start at f0
-        // for the second one. Unity requires 16 x^4 - 31 x^2 + 12 = 0.
-        for (start, sign) in [(0, -1.), (1, 1.)] {
-            let report = c.stb_sweep_at_state(&grid[start..], "vprobe", (0., &c.initial()), 1)?;
+        // Unity requires 16 x^4 - 31 x^2 + 12 = 0. Check each crossing
+        // in isolation, then the smaller margin across the full band.
+        for (band, sign) in [(&grid[..2], -1.), (&grid[1..], 1.), (&grid[..], 1.)] {
+            let report = c.stb_sweep_at_state(band, "vprobe", (0., &c.initial()), 1)?;
             let x = ((31. + sign * 193_f64.sqrt()) / 32.).sqrt();
             let pm = 180. - (x / 4.).atan2(1. - x * x).to_degrees();
             assert_eq!(report.rhp_poles, Some(0));
@@ -6198,7 +6202,7 @@ mod tests {
                 (report.phase_margin_deg.unwrap() - pm).abs() < 1e-4,
                 "{report:?}"
             );
-            assert_eq!(report.stable, Some(true));
+            assert_eq!(report.stable, (sign > 0.).then_some(true));
         }
         Ok(())
     }

@@ -194,6 +194,121 @@ fn transient_plots_follow_xwf_samples_on_both_grids() {
 }
 
 #[test]
+fn accepted_grid_clips_the_first_chord_at_tran_start() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("deck.sp"),
+        "startup overshoot
+V1 a 0 PWL(0 0 0.5u 1.8 1u 1.8 1.2u 1 2u 1)
+V2 ramp 0 PWL(0 0 2u 2)
+R1 a 0 1k
+.tran 10n 2u 1.5u 10n
+.meas tran pk max v(a)
+.meas tran av avg v(a)
+.end",
+    )
+    .unwrap();
+    let record = |workers, extra: &[&str]| {
+        let args = [
+            "--probe",
+            "v(a),v(ramp)",
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "a.xwf2",
+            "--raw-out",
+            "a.raw",
+            "--threads",
+            workers,
+        ];
+        let out = invoke(&f, "sim", &[args.as_slice(), extra].concat());
+        assert!(out.status.success(), "{out:?}");
+        let log = String::from_utf8_lossy(&out.stderr);
+        if extra.contains(&"--verify-cold") {
+            assert!(log.contains("cache_hit=true"), "{log}");
+            assert!(log.contains("verify_cold_0_ulp=true"), "{log}");
+        }
+        for name in ["pk", "av"] {
+            let prefix = format!("{name} = ");
+            let value = log
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap();
+            assert_eq!(value.parse::<f64>().unwrap(), 1.);
+        }
+        ["a.xwf2", "a.raw"].map(|file| fs::read(f.0.join(file)).unwrap())
+    };
+    let files = record("1", &[]);
+    for workers in ["1", "4"] {
+        let save = ["--save-state", "state", "--save-at", "1u"];
+        assert_eq!(files, record(workers, &save));
+        assert_eq!(files, record(workers, &["--restart", "state"]));
+        let cache = ["--incremental", "--cache-dir", workers];
+        assert_eq!(files, record(workers, &cache));
+        assert_eq!(files, record(workers, &cache));
+        assert_eq!(
+            files,
+            record(workers, &[&cache[..], &["--verify-cold"]].concat())
+        );
+    }
+    let query = f.success(&["query", "a.xwf2", "--probe", "v(a),v(ramp)"]);
+    let rows = csv_bits(std::str::from_utf8(&query).unwrap());
+    assert_eq!(read_plots(&files[1], false)[0].rows, rows);
+    assert_eq!(f64::from_bits(rows[0][0]), 1.5e-6);
+    assert!((f64::from_bits(rows[0][2]) - 1.5).abs() < 1e-14);
+    for (name, op) in [("pk", "max"), ("av", "avg")] {
+        let card = format!("tran {name} {op} v(a)");
+        let report = f.post(&["meas", "a.xwf2", "--meas", &card]);
+        assert_eq!(report["measurements"][name].number(), 1.);
+    }
+    let report = f.post(&["soa", "a.xwf2", "--probe", "v(a)", "--limit", "1.2"]);
+    assert!(matches!(report["violated"], super::json::Json::False));
+}
+
+#[test]
+fn accepted_grid_keeps_both_limits_of_a_source_jump_at_tran_start() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("deck.sp"),
+        "delayed carrier
+Vfm fm 0 SFFM(0 1 5 0 1 .25 0 90)
+Rfm fm 0 1
+.tran .01 .5 .25
+.end",
+    )
+    .unwrap();
+    let record = |workers| {
+        let out = invoke(
+            &f,
+            "sim",
+            &[
+                "--probe",
+                "v(fm)",
+                "--wave-grid",
+                "accepted",
+                "--wave-out",
+                "jump.zwf",
+                "--raw-out",
+                "jump.raw",
+                "--threads",
+                workers,
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        ["jump.zwf", "jump.raw"].map(|file| fs::read(f.0.join(file)).unwrap())
+    };
+    let files = record("1");
+    assert_eq!(files, record("4"));
+    let query = f.success(&["query", "jump.zwf", "--probe", "v(fm)"]);
+    let rows = csv_bits(std::str::from_utf8(&query).unwrap());
+    assert_eq!(rows[0], [0.25_f64.to_bits(), 0.0_f64.to_bits()]);
+    assert_eq!(rows[1], [0.25_f64.to_bits(), 1.0_f64.to_bits()]);
+    assert!(f64::from_bits(rows[2][0]) > 0.25);
+    // SPICE3 keeps the settled value where the native recording has both.
+    assert_eq!(read_plots(&files[1], false)[0].rows, rows[1..]);
+}
+
+#[test]
 fn transient_raw_defaults_follow_each_step_and_alter_topology() {
     let f = Fixture::new();
     let base = "vary topology\nV1 a 0 1\nR1 a 0 1k\n.tran 1n 2n";

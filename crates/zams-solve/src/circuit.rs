@@ -16945,6 +16945,14 @@ impl Circuit {
         })
     }
 
+    pub(crate) fn envelope_laws(&self) -> impl Iterator<Item = &dyn DeviceEval> {
+        self.core
+            .devices
+            .iter()
+            .map(|d| d.0.as_ref())
+            .filter(|d| d.needs_envelope_trace())
+    }
+
     // A flat load permits clock skips only up to its next knot. Comparing
     // endpoint values alone would miss a pulse wholly inside a macro-step.
     pub(crate) fn periodic_until(&self, start: f64, period: f64) -> f64 {

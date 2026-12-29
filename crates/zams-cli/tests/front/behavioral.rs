@@ -1349,6 +1349,188 @@ fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     close(measurement(&log, "last"), 1. / (12. * 200e3), 3e-9);
 }
 
+fn startup_supply(gain: &str, cap: &str, load: &str) -> Deck {
+    loaded_supply(gain, cap, "400k", load)
+}
+
+fn loaded_supply(gain: &str, cap: &str, bleed: &str, load: &str) -> Deck {
+    Deck::new(&format!(
+        "switched current charging a loaded supply
+Vck ck 0 PULSE(0 1 0 10n 10n 490n 1u)
+G1 0 out ck 0 {gain}
+C1 out 0 {cap}
+R1 out 0 {bleed}
+{load}
+.tran 1u 6m 0 10n
+.end"
+    ))
+}
+
+fn startup_csv(deck: &Deck, extra: &[&str]) -> String {
+    let run = |threads| {
+        let args = ["--probe", "v(out)", "--threads", threads];
+        output(deck.run("sim", &[args.as_slice(), extra].concat()))
+    };
+    let csv = run("1");
+    assert_eq!(csv, run("4"));
+    csv
+}
+
+fn startup_envelope(deck: &Deck) -> String {
+    let csv = startup_csv(deck, &["--fixed-clock", "1u"]);
+    // At least 90% of the 6000 cycles must still be skipped.
+    assert!(csv.lines().skip(1).count() <= 600);
+    csv
+}
+
+#[test]
+fn fixed_clock_resolves_voltage_dependent_startup_load() {
+    for (load, expected) in [
+        ("pwl(v(out), 0,0, 0.9,0, 1.0,12u, 1.1,0, 5,0)", 0.96302),
+        ("pwl(v(out), 0,0, 0.9,0, 1.0,5u, 1.1,0, 5,0)", 3.06787),
+        // Both peaks are below the midpoint of the original 0.892 to 1.104 V skip.
+        ("pwl(v(out), 0,0, 0.92,0, 0.94,12u, 0.96,0, 5,0)", 0.932535),
+        ("12u*exp(-(((v(out)-0.94)/0.01)^2))", 0.933062),
+    ] {
+        let deck = startup_supply("20u", "10n", &format!("Bic out 0 I='{load}'"));
+        let csv = startup_envelope(&deck);
+        // Compare with full transients. The 12 uA loads settle on their
+        // rising flank. The 5 uA load lowers the voltage at 6 ms by about 40 mV.
+        if expected > 1.1 {
+            // Require 0.1% (the default envelope rtol), then check refinement.
+            close(last_value(&csv, 3), expected, 1e-3 * expected);
+            let refined = startup_csv(&deck, &["--fixed-clock", "1u", "--max-skip-cycles", "32"]);
+            close(last_value(&refined, 3), expected, 1e-3);
+        } else {
+            close(last_value(&csv, 3), expected, 1e-6);
+        }
+        assert!(csv
+            .lines()
+            .skip(1)
+            .any(|line| (0.9..1.1).contains(&last_value(line, 3))));
+    }
+}
+
+#[test]
+fn fixed_clock_checks_resistance_and_charge_laws() {
+    // Final voltages from full TR-BDF2 transients. The resistor traps
+    // startup on its rising conductance flank. The capacitor absorbs 2 nC
+    // in a narrow voltage interval and delays the rest of the ramp.
+    for (load, expected, tolerance) in [
+        (
+            "Rload out 0 R='1/(1n+12u*exp(-(((v(out)-0.94)/0.01)^2)))'",
+            0.93359205,
+            1e-6,
+        ),
+        (
+            "Cload out 0 Q='pwl(v(out), 0,0, 0.92,0, 0.96,2n, 5,2n)'",
+            3.047009,
+            3e-3,
+        ),
+        (
+            "Cload out 0 Q='1n*(1+tanh((v(out)-0.94)/0.005))'",
+            3.047009,
+            3e-3,
+        ),
+    ] {
+        let deck = startup_supply("20u", "10n", load);
+        let csv = startup_envelope(&deck);
+        close(last_value(&csv, 3), expected, tolerance);
+        assert!(csv
+            .lines()
+            .skip(1)
+            .any(|line| (0.92..0.96).contains(&last_value(line, 3))));
+    }
+}
+
+#[test]
+fn fixed_clock_requires_positive_resistance_between_samples() {
+    let deck = Deck::new(
+        "invalid resistance inside a ramp
+Vin in 0 PWL(0 0 20u 1)
+Rbad in 0 R='1k*((v(in)-0.493)^2-1u)'
+.tran 10n 20u
+.end",
+    );
+    let run = deck.run("sim", &["--fixed-clock", "1u", "--probe", "v(in)"]);
+    assert_eq!(run.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("positive behavioral resistance"));
+}
+
+#[test]
+fn fixed_clock_resolves_a_nanoamp_load_with_flat_branches() {
+    // Scale the supply by 1/1000. Both endpoint currents and both
+    // derivatives can be zero while a 5 nA load delays startup by 111 mV.
+    let deck = loaded_supply(
+        "20n",
+        "10p",
+        "400meg",
+        "Bic out 0 I='v(out)>0.93 ? (v(out)<1.1 ? 5n : 0) : 0'",
+    );
+    close(last_value(&startup_envelope(&deck), 3), 2.99762819, 3e-3);
+}
+
+#[test]
+fn fixed_clock_checks_load_while_switch_is_on() {
+    let deck = startup_supply(
+        "20u",
+        "10n",
+        "S1 out sw ck 0 swmod
+.model swmod sw(vt=0.5 ron=1 roff=1g)
+R2 sw 0 100meg
+Bic sw 0 I='pwl(v(sw), 0,0, 0.9,0, 1.0,24u, 1.1,0, 5,0)'",
+    );
+    let csv = startup_envelope(&deck);
+    let full = startup_csv(&deck, &["--method", "trbdf2"]);
+    close(last_value(&full, 1), 0.963178, 1e-6);
+    close(last_value(&csv, 3), last_value(&full, 1), 1e-6);
+}
+
+#[test]
+fn fixed_clock_checks_inactive_branch_and_keeps_smooth_skips() {
+    // The true arm is inactive at every clock boundary. The references
+    // are the final voltages of the 6000-cycle transient without skips.
+    let gated = startup_supply(
+        "20u",
+        "10n",
+        "Bic out 0 I='v(ck)>0.5 ? pwl(v(out), 0,0, 0.9,0, 1.0,24u, 1.1,0, 5,0) : 0'",
+    );
+    close(last_value(&startup_envelope(&gated), 3), 0.963209, 1e-6);
+    let smooth = startup_supply("1m", "1u", "Bic out 0 I='1m*v(out) - 0.1m*v(out)**3'");
+    close(last_value(&startup_envelope(&smooth), 3), 0.510159, 5e-4);
+}
+
+#[test]
+fn fixed_clock_checks_unbounded_intervals_and_reports_lost_skips() {
+    // Remainder has no interval enclosure for a moving input.
+    let deck = Deck::new(
+        "unresolved load
+Vck ck 0 PULSE(0 1 0 10n 10n 490n 1u)
+G1 0 out ck 0 20u
+C1 out 0 10n
+R1 out 0 400k
+Bic out 0 I='1u*(v(out)%1)'
+.tran 10n 40u
+.end",
+    );
+    let full = startup_csv(&deck, &["--fixed-clock", "1u", "--max-skip-cycles", "1"]);
+    for workers in ["1", "4"] {
+        let run = deck.run(
+            "sim",
+            &[
+                "--fixed-clock",
+                "1u",
+                "--probe",
+                "v(out)",
+                "--threads",
+                workers,
+            ],
+        );
+        assert!(String::from_utf8_lossy(&run.stderr).contains("resolved every cycle"));
+        assert_eq!(output(run), full);
+    }
+}
+
 #[test]
 fn issue_1344_fixed_clock_resolves_switch_node_charge() {
     let buck = include_str!("../../../../tests/fixtures/issues/1344/buck.sp");

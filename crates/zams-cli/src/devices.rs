@@ -1959,6 +1959,60 @@ impl DeviceEval for Behavior {
         Some(format!("{}: {reason}", self.label))
     }
 
+    fn needs_envelope_trace(&self) -> bool {
+        !self.has_constant_jacobian()
+    }
+
+    fn crosses_envelope_boundary(&self, time: f64, from: &[f64], to: &[f64], rtol: f64) -> bool {
+        use crate::expr::Bounds;
+
+        let time = Bounds::point(time);
+        let span = |i| Bounds::hull(from[i], to[i]);
+        let crosses = |law: &Expr, dynamic: bool| {
+            if affine_law(law) {
+                return false;
+            }
+            // Both sampled cycles can miss a load peak, even for smooth
+            // laws. Subdivide if the law can leave its endpoint range or
+            // the interval spans a PWL knot or cannot be bounded.
+            let Some(range) = law.envelope_bounds(&span, time) else {
+                return true;
+            };
+            if range.lo == range.hi {
+                return false;
+            }
+            let at = |x: &[f64]| law.bounds(&|i| Bounds::point(x[i]), time);
+            at(from).zip(at(to)).is_none_or(|(a, b)| {
+                let ends = a.union(b);
+                // The state atol has no meaning in the law's units. If
+                // interval arithmetic loses cancellation, a one-signed
+                // directional derivative proves the endpoints are exact.
+                let slack = 0.01 * rtol * ends.lo.abs().max(ends.hi.abs());
+                if dynamic {
+                    // Even monotone Q can hide a capacitance peak. Along
+                    // the unit chord the average slope is exactly ΔQ. If
+                    // it lies outside the endpoint slopes, subdivide.
+                    let slope = |x| law.eval_path(x, time.lo, 0., &|i| to[i] - from[i]).1;
+                    let d = Bounds::hull(slope(from), slope(to));
+                    let change = b.lo - a.lo;
+                    if !d.lo.is_finite()
+                        || !d.hi.is_finite()
+                        || change < d.lo - slack
+                        || change > d.hi + slack
+                    {
+                        return true;
+                    }
+                }
+                (range.lo < ends.lo - slack || range.hi > ends.hi + slack)
+                    && !law
+                        .path_slope_bounds(from, to, time)
+                        .is_some_and(|d| d.lo >= 0. || d.hi <= 0.)
+            })
+        };
+        crosses(&self.expr, self.dynamic)
+            || self.derivatives.iter().any(|(_, law)| crosses(law, true))
+    }
+
     fn ac_jacobian_partial(&self, bias: &[f64], axis: usize, out: &mut LocalStamp) -> bool {
         let n = bias.len();
         out.clear(n);

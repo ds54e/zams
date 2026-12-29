@@ -55,6 +55,18 @@ impl Bounds {
         self.lo <= 0. && self.hi >= 0.
     }
 
+    fn powf(self, power: f64) -> Option<Self> {
+        if (self.lo < 0. && power.fract() != 0.) || (self.zero() && power < 0.) {
+            return None;
+        }
+        let ends = Self::hull(self.lo.powf(power), self.hi.powf(power));
+        Some(if self.zero() && power > 0. {
+            ends.union(Self::point(0.))
+        } else {
+            ends
+        })
+    }
+
     fn bool(always: bool, possible: bool) -> Self {
         Self::new(f64::from(always), f64::from(possible))
     }
@@ -85,19 +97,71 @@ impl Bounds {
 }
 
 impl Expr {
+    // Bound df/ds along x(s) = from + s (to - from). Propagate the
+    // direction through the expression so repeated inputs can cancel.
+    // Guards and other discontinuities cannot be certified by their slopes.
+    pub(crate) fn path_slope_bounds(
+        &self,
+        from: &[f64],
+        to: &[f64],
+        time: Bounds,
+    ) -> Option<Bounds> {
+        let value = |e: &Self| e.bounds(&|i| Bounds::hull(from[i], to[i]), time);
+        let slope = |e: &Self| e.path_slope_bounds(from, to, time);
+        let neg = |v: Bounds| Bounds::new(-v.hi, -v.lo);
+        let d = match self {
+            Self::Number(_) | Self::Time => Bounds::point(0.),
+            Self::Input(i) => Bounds::point(to[*i] - from[*i]),
+            Self::Neg(a) => neg(slope(a)?),
+            Self::Op(op, a, b) => match op.as_str() {
+                "+" => slope(a)?.add(slope(b)?),
+                "-" => slope(a)?.add(neg(slope(b)?)),
+                "*" => slope(a)?.mul(value(b)?).add(value(a)?.mul(slope(b)?)),
+                "/" => slope(a)?
+                    .add(neg(value(self)?.mul(slope(b)?)))
+                    .mul(value(b)?.powf(-1.)?),
+                "^" | "**" => {
+                    let Self::Number(p) = **b else { return None };
+                    Bounds::point(p).mul(value(a)?.powf(p - 1.)?).mul(slope(a)?)
+                }
+                _ => return None,
+            },
+            Self::Call(name, args) => {
+                let a = &args[0];
+                let factor = match name.as_str() {
+                    "exp" => value(self)?,
+                    "sin" => value(a)?.trig(true),
+                    "cos" => neg(value(a)?.trig(false)),
+                    _ => return None,
+                };
+                factor.mul(slope(a)?)
+            }
+            _ => return None,
+        };
+        (d.lo.is_finite() && d.hi.is_finite()).then_some(d)
+    }
+
     pub(crate) fn bounds(&self, input: &impl Fn(usize) -> Bounds, time: Bounds) -> Option<Bounds> {
-        self.bounds_with_guard(input, time, &|guard| guard.bounds(input, time))
+        self.bounds_with_guard::<false>(input, time, &|guard| guard.bounds(input, time))
+    }
+
+    pub(crate) fn envelope_bounds(
+        &self,
+        input: &impl Fn(usize) -> Bounds,
+        time: Bounds,
+    ) -> Option<Bounds> {
+        self.bounds_with_guard::<true>(input, time, &|guard| guard.envelope_bounds(input, time))
     }
 
     // A derivative can fix the truth of nested guards on one side of a tie
     // while all arithmetic still uses point bounds at the unperturbed bias.
-    pub(super) fn bounds_with_guard(
+    pub(super) fn bounds_with_guard<const SPLIT_PWL: bool>(
         &self,
         input: &impl Fn(usize) -> Bounds,
         time: Bounds,
         guard: &impl Fn(&Expr) -> Option<Bounds>,
     ) -> Option<Bounds> {
-        let eval = |e: &Expr| e.bounds_with_guard(input, time, guard);
+        let eval = |e: &Expr| e.bounds_with_guard::<SPLIT_PWL>(input, time, guard);
         let b = match self {
             Self::Input(i) => input(*i),
             Self::Number(v) => Bounds::point(*v),
@@ -108,6 +172,12 @@ impl Expr {
             }
             Self::Pwl(points, e) => {
                 let a = eval(e)?;
+                // Clock skips must stop at a knot even when both endpoint
+                // values are flat. Other analyses need the full enclosure.
+                if SPLIT_PWL && super::pwl_segment(points, a.lo) != super::pwl_segment(points, a.hi)
+                {
+                    return None;
+                }
                 let at = |u| super::pwl(points, (u, 0.)).0;
                 let start = points.partition_point(|p| p.0 <= a.lo);
                 let end = points.partition_point(|p| p.0 < a.hi);
@@ -140,18 +210,7 @@ impl Expr {
                     "*" => a.mul(b),
                     "/" if !b.zero() => Bounds::hull(a.lo / b.lo, a.hi / b.lo)
                         .union(Bounds::hull(a.lo / b.hi, a.hi / b.hi)),
-                    "^" | "**"
-                        if b.lo == b.hi
-                            && (a.lo >= 0. || b.lo.fract() == 0.)
-                            && !(a.zero() && b.lo < 0.) =>
-                    {
-                        let ends = Bounds::hull(a.lo.powf(b.lo), a.hi.powf(b.lo));
-                        if a.zero() && b.lo > 0. {
-                            ends.union(Bounds::point(0.))
-                        } else {
-                            ends
-                        }
-                    }
+                    "^" | "**" if b.lo == b.hi => a.powf(b.lo)?,
                     "^" | "**" if a.lo > 0. => Bounds::hull(a.lo.powf(b.lo), a.lo.powf(b.hi))
                         .union(Bounds::hull(a.hi.powf(b.lo), a.hi.powf(b.hi))),
                     "<" => Bounds::bool(a.hi < b.lo, a.lo < b.hi),
@@ -271,4 +330,23 @@ impl Expr {
         };
         (b.lo.is_finite() && b.hi.is_finite() && b.lo <= b.hi).then_some(b)
     }
+}
+
+#[test]
+fn envelope_slope_includes_every_moving_terminal() -> crate::Result<()> {
+    let mut law = Expr::parse("v(x)-v(y)^3")?;
+    law.bind(&mut |e| {
+        Ok(Expr::Input(usize::from(
+            matches!(e, Expr::Voltage(p, _) if p == "y"),
+        )))
+    })?;
+    let slope = |a: &[f64], b: &[f64]| law.path_slope_bounds(a, b, Bounds::point(0.)).unwrap();
+    // Both partials have fixed signs, but the chord can still turn.
+    let origin = [0., 0.];
+    let turn = slope(&origin, &[1., 1.]);
+    assert_eq!((turn.lo, turn.hi), (-2., 1.));
+    let end = [1., 0.5];
+    assert!(slope(&origin, &end).lo > 0.);
+    assert!(slope(&end, &origin).hi < 0.);
+    Ok(())
 }

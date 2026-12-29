@@ -126,6 +126,34 @@ impl Resistances {
         Ok(())
     }
 
+    // Cover every sampled phase and the chords between resolved cycles.
+    // A skip's endpoint agreement alone cannot establish positive R.
+    pub fn check_envelope(
+        &self,
+        envelope: &zams_solve::envelope::Envelope,
+        period: f64,
+    ) -> Result<()> {
+        for law in &self.laws {
+            for (i, end) in envelope.strobes.iter().enumerate() {
+                let start = &envelope.strobes[i.saturating_sub(1)];
+                let input = |j: usize| {
+                    let (a, b) = start.range[j];
+                    let (c, d) = end.range[j];
+                    Bounds::new(a.min(c), b.max(d))
+                };
+                let time =
+                    Bounds::new(start.cycle as f64 * period, (end.cycle + 1) as f64 * period);
+                if !law.expr.bounds(&input, time).is_some_and(|r| r.lo > 0.) {
+                    return Err(format!(
+                        "{}: cannot certify finite positive behavioral resistance over clock cycles {} through {}",
+                        law.name, start.cycle, end.cycle
+                    ).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate only the portion of the DAE polynomial that the host committed.
     /// Source corners are step endpoints. At a jump, check both limiting states.
     pub fn check_segment(&self, segment: &zams_solve::CommittedSegment<'_>) -> Result<()> {

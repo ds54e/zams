@@ -75,7 +75,8 @@ pub struct PpvAdjoint {
     /// Orbits with |mu - 1| > 1e-6 require mesh refinement.
     pub phase_multiplier: f64,
     /// Relative infinity norm of the left eigenvector residual in
-    /// coordinates scaled by the peak values of the state variables.
+    /// coordinates scaled by peak state magnitudes with a floor set by
+    /// the shooting tolerances.
     pub floquet_residual: f64,
     /// Derivatives in request order.
     pub gradients: Vec<Sensitivity>,
@@ -238,7 +239,12 @@ impl Mesh {
         let mut q0 = sim.circuit.charges_at(start, x0)?;
         let mut samples = vec![Sample::new(start, sim.x.clone())];
         let mut steps = Vec::new();
-        let mut scale = vec![0_f64; n];
+        // Below the shooting norm's absolute/relative crossover, peak
+        // currents can be pure roundoff. Inverting such a peak hides large
+        // adjoint errors on an unloaded branch. Cap the floor at unit
+        // scale, also covering absolute-only shooting (rtol = 0).
+        let floor = tol.atol / tol.rtol.max(tol.atol);
+        let mut scale: Vec<_> = x0.iter().map(|x| x.abs().max(floor)).collect();
         let (mut low, mut high) = (x0[p], x0[p]);
         // Use the shooting verification norm for every landing and the seam.
         // Reconstructing the initial charge (e.g. across a biased capacitor)
@@ -311,7 +317,8 @@ impl Mesh {
         {
             return Err(error("open, damped or unpinned oscillator orbit"));
         }
-        // Equilibrate voltage and branch-current unknowns in orbit units.
+        // Even a positive atol can underflow in the crossover ratio.
+        // A coordinate that stayed identically zero then has no natural scale.
         for value in &mut scale {
             if *value == 0. {
                 *value = 1.;
@@ -325,7 +332,7 @@ impl Mesh {
         })
     }
 
-    // S M^T S^-1 in coordinates scaled by the peak state magnitudes.
+    // S M^T S^-1 in the equilibrated replay coordinates.
     fn product(&self, sweep: &mut Sweep, x: &[f64], out: &mut [f64]) -> f64 {
         for ((b, v), s) in out.iter_mut().zip(x).zip(&self.scale) {
             *b = v / s;
@@ -1063,6 +1070,9 @@ mod tests {
         };
         assert!(PpvAdjoint::shoot(&sim, coarse, &[]).is_err());
         let mut bad = cfg;
+        bad.shooting.atol = 0.;
+        assert!(PpvAdjoint::from_orbit(&sim, bad, &orbit, &[]).is_err());
+        bad = cfg;
         bad.probe = GROUND;
         assert!(PpvAdjoint::shoot(&sim, bad, &[]).is_err());
         bad = cfg;

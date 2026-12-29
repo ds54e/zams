@@ -139,6 +139,39 @@ Greturn p 0 z 0 8m
     }
 
     #[test]
+    fn stbtimes_pairs_the_lowest_ldo_margin_with_its_crossing() -> Result<()> {
+        isolated(|| {
+            let deck = "LDO with bulk and ceramic output capacitors
+Vref ref 0 0.6
+Gea 0 g ref fb 1m
+Rg g 0 1k
+Cg g 0 31.8p
+Gp 0 out g 0 30
+Rl out 0 10
+Lb out b1 1n
+Rb b1 b2 5m
+Cb b2 0 10u
+Cc out c1 100n
+Rc c1 0 5m
+Vprobe out fb 0
+.tran 100n 300u
+.stb Vprobe dec 100 1k 1g
+";
+            let one = measure(deck, "250u", 1)?;
+            let four = measure(deck, "250u", 4)?;
+            assert_eq!(one.exit, Exit::Ok, "{:?}", one.diagnostics);
+            assert_eq!(one.fields, four.fields);
+            assert_eq!(one.checks, four.checks);
+            let text = &one.fields["stbtimes"];
+            assert!(text.contains(r#""stable":true,"rhp_poles":0"#));
+            // |30 Zout / (1 + s Rg Cg)| = 1 at 0.44, 7.87 and 22.02 MHz.
+            assert!((values(text, "unity_gain_hz")?[0] - 22_023_123.58).abs() < 1.);
+            assert!((values(text, "phase_margin_deg")?[0] - 24.22353).abs() < 1e-4);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn probe_caps_share_one_voltage_state_in_the_pole_count() -> Result<()> {
         isolated(|| {
             for caps in [
@@ -192,12 +225,18 @@ Greturn p 0 x 0 1m
 .tran 100n 1u
 .stb Vprobe dec 20 10k 1meg
 ";
-            let report = measure(deck, "1u", 4)?;
-            assert_eq!(report.exit, Exit::Ok, "{:?}", report.diagnostics);
-            assert_eq!(report.checks[0].reason.as_deref(), Some("PASS"));
-            let text = &report.fields["stbtimes"];
-            assert!(text.contains(r#""stable":true,"rhp_poles":0"#));
-            assert!((values(text, "phase_margin_deg")?[0] - 158.55638).abs() < 1e-4);
+            // Swapping the reactances reverses the order of the two margins.
+            // The critical crossing is falling for low-pass and rising for high-pass.
+            let high_pass = deck.replace("L1 b x 1m\nC1 x 0 1n", "C1 b x 1n\nL1 x 0 1m");
+            for (circuit, hz) in [(deck, 188_508.86), (high_pass.as_str(), 134_371.91)] {
+                let report = measure(circuit, "1u", 4)?;
+                assert_eq!(report.exit, Exit::Ok, "{:?}", report.diagnostics);
+                assert_eq!(report.checks[0].reason.as_deref(), Some("PASS"));
+                let text = &report.fields["stbtimes"];
+                assert!(text.contains(r#""stable":true,"rhp_poles":0"#));
+                assert!((values(text, "unity_gain_hz")?[0] - hz).abs() < 0.01);
+                assert!((values(text, "phase_margin_deg")?[0] - 36.31457).abs() < 1e-4);
+            }
 
             let unstable = LOOP.replace("Greturn p 0 z 0 8m", "Greturn p 0 z 0 20m");
             let report = measure(&unstable, "0", 1)?;

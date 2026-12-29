@@ -2,7 +2,7 @@
 //! a full transient cycle at its own absolute time, including source edges.
 //! Samples use the simulator's starting phase. Only the strobes carry
 //! resolved switching cycles. Tolerances control local extrapolation error.
-use crate::{api::AmsError, floquet::GmresWorkspace, Method, Node, Simulator};
+use crate::{api::AmsError, floquet::GmresWorkspace, voltage, DeviceEval, Method, Node, Simulator};
 use std::sync::Arc;
 
 pub const MIN_SKIP_CYCLES: usize = 5;
@@ -152,6 +152,97 @@ impl Envelope {
 
 fn finite(x: f64) -> Result<f64> {
     x.is_finite().then_some(x).ok_or(EnvelopeError::NonFinite)
+}
+
+// Only the last accepted cycle and the current replay need phase samples.
+// Store the nonlinear laws' terminals, leaving the full state and dense
+// step buffers available for reuse by the transient solver.
+#[derive(Default)]
+struct PhaseTrace {
+    times: Vec<f64>,
+    values: Vec<f64>,
+}
+
+impl PhaseTrace {
+    fn push(&mut self, time: f64, state: &[f64], nodes: &[Node]) {
+        let start = self.values.len();
+        self.values.extend(nodes.iter().map(|&n| voltage(state, n)));
+        if self.times.last() == Some(&time)
+            && self.values[start - nodes.len()..start] == self.values[start..]
+        {
+            self.values.truncate(start);
+        } else {
+            self.times.push(time);
+        }
+    }
+
+    fn crosses(&self, other: &Self, laws: &[&dyn DeviceEval], rtol: f64) -> bool {
+        !laws.is_empty()
+            && self.any_phase(other, |time, mut from, mut to| {
+                for law in laws {
+                    let n = law.nodes().len();
+                    if law.crosses_envelope_boundary(time, &from[..n], &to[..n], rtol) {
+                        return true;
+                    }
+                    from = &from[n..];
+                    to = &to[n..];
+                }
+                false
+            })
+    }
+
+    fn any_phase(&self, other: &Self, mut check: impl FnMut(f64, &[f64], &[f64]) -> bool) -> bool {
+        let width = self.values.len() / self.times.len();
+        let row = |i| i * width..(i + 1) * width;
+        let mut scratch = vec![0.; width];
+        let (mut i, mut j) = (0, 0);
+        // Walk the union of the two meshes. Pair coincident limits in
+        // order, interpolating only inside a continuous chord when a
+        // transient refinement introduced an extra phase on one side.
+        let (n, m) = (self.times.len(), other.times.len());
+        while i < n || j < m {
+            // A jump can vanish in just one cycle. Reuse its last sample
+            // for any remaining limits of the other cycle at the same phase.
+            let (p, q) = (i.min(n - 1), j.min(m - 1));
+            let (t, u) = (self.times[p], other.times[q]);
+            let a = t - self.times[0];
+            let b = u - other.times[0];
+            let roundoff = 8. * f64::EPSILON * t.abs().max(u.abs());
+            let (mut from, mut to) = (&self.values[row(p)], &other.values[row(q)]);
+            if (a - b).abs() <= roundoff {
+                i += 1;
+                j += 1;
+            } else if i >= n || j >= m {
+                return true;
+            } else {
+                let (trace, k) = if a < b { (other, j) } else { (self, i) };
+                let h = trace.times[k] - trace.times[k - 1];
+                let gap = (a - b).abs();
+                if h <= 0. || gap > h + roundoff {
+                    return true;
+                }
+                let f = (gap / h).min(1.);
+                for ((x, &lo), &hi) in scratch
+                    .iter_mut()
+                    .zip(&trace.values[row(k - 1)])
+                    .zip(&trace.values[row(k)])
+                {
+                    *x = if f == 1. { lo } else { hi + f * (lo - hi) };
+                }
+                if a < b {
+                    to = &scratch;
+                    i += 1;
+                } else {
+                    from = &scratch;
+                    j += 1;
+                }
+            }
+            if check(self.times[0] + a.min(b), from, to) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn measure_cycle(
@@ -381,15 +472,24 @@ impl FixedClock {
         self,
         sim: &mut Simulator,
         time: impl Fn(usize) -> f64,
-        mut measure: impl FnMut(&mut Simulator, usize, f64, &mut usize) -> Result<Strobe>,
+        laws: &[&dyn DeviceEval],
+        mut measure: impl FnMut(
+            &mut Simulator,
+            usize,
+            f64,
+            &mut usize,
+            &mut PhaseTrace,
+        ) -> Result<Strobe>,
     ) -> Result<Envelope> {
         let mut run = Envelope::default();
         let mut gmres = GmresWorkspace::default();
         gmres.workers = sim.config.osdi_workers.clamp(1, 256);
         let mut proposal = MIN_SKIP_CYCLES;
         let mut smooth = 0;
+        let mut phases = PhaseTrace::default();
+        let mut trial_phases = PhaseTrace::default();
         run.strobes
-            .push(measure(sim, 0, time(1), &mut run.cycle_maps)?);
+            .push(measure(sim, 0, time(1), &mut run.cycle_maps, &mut phases)?);
         while run.strobes.last().unwrap().cycle + 1 < self.cycles {
             let a = run.strobes.last().unwrap();
             let k = a.cycle;
@@ -436,13 +536,20 @@ impl FixedClock {
                     sim.x = x.into();
                     // A failed transient from an extrapolated state rejects
                     // only this skip. Exact cycles still report the failure.
-                    match measure(sim, k + m, time(k + m + 1), &mut run.cycle_maps) {
+                    match measure(
+                        sim,
+                        k + m,
+                        time(k + m + 1),
+                        &mut run.cycle_maps,
+                        &mut trial_phases,
+                    ) {
                         Ok(b) => Ok(Some(b)),
                         Err(EnvelopeError::Transient(_)) => Ok(None),
                         Err(e) => Err(e),
                     }
                 };
-                if let Some(b) = self.correct(a, prev, m, &mut map, &mut gmres)? {
+                let trial = self.correct(a, prev, m, &mut map, &mut gmres)?;
+                if let Some(b) = trial {
                     let order = if b.kind == StepKind::BackwardEuler {
                         2.
                     } else {
@@ -451,10 +558,16 @@ impl FixedClock {
                     let factor = (0.85 / b.scaled_lte.powf(1. / order)).clamp(0.25, 4.);
                     proposal = (m as f64 * factor) as usize;
                     if b.scaled_lte <= 1. {
-                        accepted = Some(b);
-                        break;
+                        // The converged correction is the last cycle replay.
+                        // A switched load can be invisible at both strobes.
+                        if !phases.crosses(&trial_phases, laws, self.rtol) {
+                            accepted = Some(b);
+                            break;
+                        }
+                        m /= 2;
+                    } else {
+                        m = proposal.min(m - 1);
                     }
-                    m = proposal.min(m - 1);
                 } else {
                     m /= 2;
                 }
@@ -469,8 +582,15 @@ impl FixedClock {
                 b
             } else {
                 proposal = MIN_SKIP_CYCLES;
-                measure(sim, k + 1, time(k + 2), &mut run.cycle_maps)?
+                measure(
+                    sim,
+                    k + 1,
+                    time(k + 2),
+                    &mut run.cycle_maps,
+                    &mut trial_phases,
+                )?
             };
+            std::mem::swap(&mut phases, &mut trial_phases);
             run.strobes.push(b);
         }
         Ok(run)
@@ -553,15 +673,27 @@ pub(super) fn run_observed(
                 t
             }
         };
-        Ok(cfg.follow(s, boundary, |sim, k, end, maps| {
-            measure_cycle(
-                sim,
-                k,
-                end,
-                [nominal(k), nominal(k + 1)],
-                maps,
-                &mut observe,
-            )
+        let laws: Vec<_> = c
+            .envelope_laws()
+            .filter(|_| cfg.max_skip_cycles >= MIN_SKIP_CYCLES)
+            .collect();
+        let nodes: Vec<_> = laws.iter().flat_map(|law| law.nodes()).copied().collect();
+        Ok(cfg.follow(s, boundary, &laws, |sim, k, end, maps, phases| {
+            let window = [nominal(k), nominal(k + 1)];
+            if !nodes.is_empty() {
+                phases.times.clear();
+                phases.values.clear();
+                phases.push(window[0], &sim.x, &nodes);
+            }
+            measure_cycle(sim, k, end, window, maps, &mut |cycle, step, right| {
+                if !nodes.is_empty() {
+                    phases.push(step.start, &step.first, &nodes);
+                    phases.push(step.time_at(step.middle), &step.stage, &nodes);
+                    phases.push(step.end, &step.last, &nodes);
+                    phases.push(step.end, right, &nodes);
+                }
+                observe(cycle, step, right);
+            })
         }))
     })?
 }
@@ -569,6 +701,60 @@ pub(super) fn run_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_phases_include_both_refinements_and_jump_limits() {
+        let a = PhaseTrace {
+            times: vec![0., 0.25, 0.5, 0.5, 1.],
+            values: vec![0., 0.5, 1., 3., 4.],
+        };
+        let b = PhaseTrace {
+            times: vec![10., 10.5, 10.5, 10.75, 11.],
+            values: vec![0., 1., 3., 3.5, 4.],
+        };
+        let mut pairs = Vec::new();
+        assert!(!a.any_phase(&b, |time, x, y| {
+            pairs.push((time, x[0]));
+            x != y
+        }));
+        assert_eq!(
+            pairs,
+            [
+                (0., 0.),
+                (0.25, 0.5),
+                (0.5, 1.),
+                (0.5, 3.),
+                (0.75, 3.5),
+                (1., 4.)
+            ]
+        );
+    }
+
+    #[test]
+    fn unmatched_limits_use_the_coincident_corner_and_final_sample() {
+        let edge = 0.5 - f64::EPSILON;
+        let jumped = PhaseTrace {
+            times: vec![0., edge, edge, 1., 1.],
+            values: vec![0., 1., 2., 3., 4.],
+        };
+        let smooth = PhaseTrace {
+            times: vec![10., 10.5, 11.],
+            values: vec![0., 1., 3.],
+        };
+        for reverse in [false, true] {
+            let (a, b) = if reverse {
+                (&smooth, &jumped)
+            } else {
+                (&jumped, &smooth)
+            };
+            let mut pairs = Vec::new();
+            assert!(!a.any_phase(b, |_, x, y| {
+                pairs.push(if reverse { (y[0], x[0]) } else { (x[0], y[0]) });
+                false
+            }));
+            assert_eq!(pairs, [(0., 0.), (1., 1.), (2., 1.), (3., 3.), (4., 3.)]);
+        }
+    }
 
     #[test]
     fn adjacent_load_knot_shares_the_clock_boundary() {

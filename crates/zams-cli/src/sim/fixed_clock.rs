@@ -1,6 +1,6 @@
 //! Report the transient cycles actually resolved by the envelope follower.
 use crate::{analysis::Table, deck::Probe, outcome, periodic, Exit, Result};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Write, path::Path};
 use zams_solve::envelope::{run_fixed_clock, EnvelopeError, FixedClock};
 
 pub(super) const FLAGS: &[&str] = &[
@@ -83,6 +83,12 @@ pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
         clock.max_skip_cycles = max.get();
     }
     let mut config = periodic::forced_config(&deck, period, flags)?;
+    // At a discontinuous load threshold Newton can alternate between
+    // branches on a fixed transient step. Allow the usual cutbacks inside
+    // the cycle while keeping the strobe times and maximum step fixed.
+    config.adaptive = deck.extra.iter().any(|(device, _)| {
+        matches!(device, crate::devices::Extra::Behavior { expr, .. } if !expr.is_continuous_expr())
+    });
     config.osdi_workers = workers;
     let circuit = deck.circuit()?;
     let node = deck.resolve(&probe, &circuit)?;
@@ -90,9 +96,6 @@ pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
         return Err("--fixed-clock requires a non-ground voltage probe".into());
     }
     let resistances = deck.resistances(&circuit)?;
-    if !resistances.is_empty() {
-        return Err("--fixed-clock cannot check behavioral resistance on skipped cycles".into());
-    }
     crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     outcome::phase(Exit::Exec);
     let mut sim = super::start_transient(&deck, circuit, config, &resistances)?;
@@ -103,6 +106,15 @@ pub(super) fn run(flags: &BTreeMap<String, String>) -> Result<()> {
         | EnvelopeError::UnsupportedHistory => outcome::input(e),
         _ => outcome::execution(e),
     })?;
+    resistances.check_envelope(&envelope, period)?;
+    if envelope.rejected > 0 && envelope.strobes.len() == cycles {
+        let message = format!(
+            "--fixed-clock rejected all {} skip attempts and resolved every cycle. Use --max-skip-cycles 1 to avoid retrying skips",
+            envelope.rejected
+        );
+        writeln!(std::io::stderr(), "warning: {message}")?;
+        outcome::report().diagnostic("NO_CLOCK_SKIPS", "warning", &message);
+    }
     outcome::field("probe", crate::quoted(&probe.to_string()));
     outcome::field("period_s", period.to_string());
     outcome::field("cycles", cycles.to_string());

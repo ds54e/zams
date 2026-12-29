@@ -368,6 +368,24 @@ pub trait DeviceEval: Send + Sync {
         None
     }
 
+    /// Record this device's terminals for checks across skipped cycles.
+    /// Physical resistors can have nonlinear laws without being sources.
+    fn needs_envelope_trace(&self) -> bool {
+        false
+    }
+
+    /// Can a behavioral law leave its endpoint range during a clock skip?
+    /// Both samples are in local terminal order at the same clock phase.
+    fn crosses_envelope_boundary(
+        &self,
+        _time: f64,
+        _from: &[f64],
+        _to: &[f64],
+        _rtol: f64,
+    ) -> bool {
+        false
+    }
+
     /// Initialize private storage coordinates from the declared global UIC
     /// state before sampling charge. Only write the device's own auxiliary rows.
     fn seed_uic(&self, _state: &mut [f64]) {}

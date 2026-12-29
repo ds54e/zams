@@ -75,6 +75,63 @@ fn clocked_conversions_match_serial_and_are_worker_independent() {
 }
 
 #[test]
+fn clock_windows_honor_tran_start_on_both_grids() {
+    let b = Bench::new();
+    let period = 2_f64.powi(-23);
+    for (grid, divisor) in [("print", 8.), ("accepted", 257.)] {
+        // The print grid lands on pulse knots. The accepted grid starts
+        // inside a ramp in the third cycle, between solver endpoints.
+        let deck = SAR.replace(" 0 {t/128}", &format!(" {{2*t+t/{divisor}}} {{t/128}}"));
+        b.put("sar.sp", &deck);
+        let args = [
+            "sim",
+            "sar.sp",
+            "--probe",
+            "v(msb),v(hold)",
+            "--wave-grid",
+            grid,
+            "-o",
+            "a.csv",
+            "-o",
+            "a.zwf",
+        ];
+        b.run(&args, 0);
+        let reference = [b.read("a.csv"), b.read("a.zwf")];
+        let csv = std::str::from_utf8(&reference[0]).unwrap();
+        let mut first = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse::<f64>().unwrap());
+        assert_eq!(first.next().unwrap(), period * (2. + 1. / divisor));
+        assert!((first.next().unwrap() - (0.1 + 8. / divisor)).abs() < 1e-12);
+        for workers in ["1", "4"] {
+            let clock = ["--clock-period", PERIOD, "--threads", workers, "--verbose"];
+            let run = b.run(&[&args[..], &clock].concat(), 0);
+            let log = String::from_utf8(run.stderr).unwrap();
+            assert!(log.contains("clock windows=8"), "{log}");
+            assert!(!log.contains("fallback=serial"), "{log}");
+            assert_eq!(reference, [b.read("a.csv"), b.read("a.zwf")]);
+        }
+    }
+
+    // The envelope command reports whole cycles and requires a zero start.
+    let run = b.run(
+        &[
+            "sim",
+            "sar.sp",
+            "--probe",
+            "v(hold)",
+            "--fixed-clock",
+            PERIOD,
+        ],
+        3,
+    );
+    assert!(String::from_utf8_lossy(&run.stderr).contains("requires .tran from zero"));
+}
+
+#[test]
 fn partial_final_cycle_preserves_measurements_and_dense_print_samples() {
     let b = Bench::new();
     let partial = SAR

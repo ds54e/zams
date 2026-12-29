@@ -152,6 +152,79 @@ fn nonlinear_lc_ppv_matches_central_differences_and_tank_scaling() {
 }
 
 #[test]
+fn ppv_resolves_bias_inductors_with_roundoff_current() {
+    let deck = Deck::new(
+        "cross-coupled VCO with a bond wire on the tail gate
+Vdd vdd 0 1.2
+L1 vdd op 2n
+L2 vdd on 2n
+C1 op 0 1p
+C2 on 0 1p
+R1 op on 800
+M1 op on s 0 n W=20u L=.18u
+M2 on op s 0 n W=20u L=.18u
+Vb bias 0 .75
+Rw bias bw .1
+Lw bw bg 1n
+Cw bg 0 10p
+M3 s bg 0 0 nt W=100u L=.5u
+Ik op 0 PWL(0 0 20p 1m 100p 1m 120p 0)
+.model n nmos(level=1 vto=.4 kp=200u lambda=.1 cox=8m cgso=.2n cgdo=.2n)
+.model nt nmos(level=1 vto=.4 kp=200u lambda=.1)
+.tran 4p 40n
+.end",
+    );
+    let noise = |threads| {
+        deck.run(
+            &[
+                "osc",
+                "osc.sp",
+                "--probe",
+                "v(op)",
+                "--sens",
+                "Vb",
+                "--frequency",
+                "1meg",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            true,
+        )
+        .stdout
+    };
+    let level = || {
+        let one = noise("1");
+        assert_eq!(one, noise("4"));
+        let doc = parse(std::str::from_utf8(&one).unwrap());
+        doc["summary"]["phase_noise"].array()[0]["l_dbc_per_hz"].number()
+    };
+    // The unloaded gate sees essentially the same noise as a direct bias.
+    let tail = level();
+    assert!((tail + 120.744).abs() < 0.01, "{tail}");
+
+    // Independent autonomous PNoise gives -127.0985 dBc/Hz for this
+    // varactor with a noisy tuning line and no DC gate current.
+    deck.write(
+        "varactor
+Vdd vdd 0 1.2
+L1 vdd op 2n
+R1 op vdd 250
+B1 op vdd I='-5m*tanh(2*v(op,vdd))'
+C1 op vdd Q='1p*v(op,vdd)*(1+0.2*(v(bg)-0.6))'
+Vb bias 0 0.6
+Rw bias bw 10
+Lw bw bg 10n
+Cw bg 0 2p
+Ik op 0 PWL(0 0 20p 1m 100p 1m 120p 0)
+.tran 4p 40n
+.end",
+    );
+    let varactor = level();
+    assert!((varactor + 127.0985).abs() < 0.01, "{varactor}");
+}
+
+#[test]
 fn ppv_tank_capacitor_to_dc_supply_matches_ground() {
     let circuit = "Nonlinear LC oscillator
 Vdd rail 0 1.8

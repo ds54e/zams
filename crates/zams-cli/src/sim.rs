@@ -2450,7 +2450,7 @@ fn run_with_output(
             let identity;
             let mut cache = if let Some(root) = cache_dir.as_deref() {
                 identity = format!(
-                    "zams/sim/v3 {:?} {:?} {probes:?} {nodes:?} {coords:?} {accepted_grid} {recording_wave} {solve_print_rows} {:?}",
+                    "zams/sim/v4 {:?} {:?} {probes:?} {nodes:?} {coords:?} {accepted_grid} {recording_wave} {solve_print_rows} {:?}",
                     deck.tran, deck.tran_start, deck.measures
                 );
                 Some(RollingCache::new(
@@ -2732,16 +2732,46 @@ fn run_with_output(
                 if hit || restart_time.is_some() {
                     actual.last_sample = Some(sim.time);
                 }
-                // Waveform recordings include the initial state. Standalone probe
-                // queries keep their requested print times, as used by zams check.
-                let include_initial = accepted_grid || (recording_wave && deck.tran_start == 0.);
-                if include_initial {
+                // Keep the initial state for interpolation, but record it only
+                // when the output window starts at zero. Standalone queries
+                // keep their requested print times, as used by zams check.
+                let include_initial = (accepted_grid || recording_wave) && deck.tran_start == 0.;
+                if accepted_grid || include_initial {
                     endpoint(&mut actual.row, sim.time, &sim.x);
-                    if actual.last_sample.is_none() {
+                    if include_initial && actual.last_sample.is_none() {
                         emit(&mut rows, &actual.row, SampleKind::OffGrid)?;
                     }
                     actual.last_sample = Some(sim.time);
                 }
+                // Keep the preceding endpoint private until TSTART. Clip a
+                // straddling chord in probe space just like .meas FIND AT,
+                // without changing solver steps or merging limits at a jump.
+                let emit_endpoint = |row: &mut [f64],
+                                     time: f64,
+                                     state: &[f64],
+                                     kind: SampleKind,
+                                     emit: &mut dyn FnMut(&[f64], SampleKind) -> Result<()>|
+                 -> Result<()> {
+                    let start = deck.tran_start;
+                    let previous = row[coords.len()];
+                    let cut =
+                        (accepted_grid && previous < start && start < time).then(|| row.to_vec());
+                    let changed = endpoint(row, time, state);
+                    if let Some(mut cut) = cut {
+                        cut[coords.len()] = start;
+                        let first = coords.len() + 1;
+                        for (value, &next) in cut[first..].iter_mut().zip(&row[first..]) {
+                            *value = crate::probe_core::crossing_coordinate(
+                                *value, next, previous, time, start,
+                            );
+                        }
+                        emit(&cut, SampleKind::OffGrid)?;
+                    }
+                    if !accepted_grid || (changed && time >= start) {
+                        emit(row, kind)?;
+                    }
+                    Ok(())
+                };
                 let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
                 let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
                 let print_time = |index, sim: &Simulator| grid.time(index, &sim.config, &jumps);
@@ -2780,21 +2810,20 @@ fn run_with_output(
                         for (time, state) in crate::measure::accepted_samples(step, sim) {
                             // At a source corner step.first can be a new current
                             // at the cut itself. A manual restart excludes both
-                            // limits there, even when the checkpoint is at zero.
-                            if restart_time == Some(time) {
+                            // limits there. Before TSTART keep the outgoing
+                            // value for clipping the first recorded chord.
+                            if restart_time == Some(time) && time >= deck.tran_start {
                                 continue;
                             }
-                            if endpoint(row, time, state) {
-                                let kind = if landing == Landing::ModulationJump
-                                    && time == step.end
-                                    && std::ptr::eq(state, &*step.last)
-                                {
-                                    SampleKind::Incoming
-                                } else {
-                                    SampleKind::Grid
-                                };
-                                emit(row, kind)?;
-                            }
+                            let kind = if landing == Landing::ModulationJump
+                                && time == step.end
+                                && std::ptr::eq(state, &*step.last)
+                            {
+                                SampleKind::Incoming
+                            } else {
+                                SampleKind::Grid
+                            };
+                            emit_endpoint(row, time, state, kind, emit)?;
                         }
                         *last_sample = Some(step.end);
                         return Ok(());
@@ -2901,8 +2930,13 @@ fn run_with_output(
                             verbose,
                         };
                         output.advance(sim, clock, &deck, &mut measurements, |time, state| {
-                            endpoint(&mut actual.row, time, state);
-                            emit(&mut rows, &actual.row, SampleKind::Grid)?;
+                            emit_endpoint(
+                                &mut actual.row,
+                                time,
+                                state,
+                                SampleKind::Grid,
+                                &mut |row, kind| emit(&mut rows, row, kind),
+                            )?;
                             actual.last_sample = Some(time);
                             actual.index += 1;
                             Ok(())

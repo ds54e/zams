@@ -905,7 +905,7 @@ impl Expr {
                 if !arm(literal).value(x, time).is_finite() {
                     return None;
                 }
-                let domain = arm(selected).bounds_with_guard(
+                let domain = arm(selected).bounds_with_guard::<false>(
                     &|i| Bounds::point(x.get(i).copied().unwrap_or(f64::NAN)),
                     Bounds::point(time),
                     &|test| {
@@ -1027,17 +1027,21 @@ impl Expr {
 }
 
 fn pwl(points: &[(f64, f64)], input: (f64, f64)) -> (f64, f64) {
-    // At a knot take the segment on its right. Extrapolate with
-    // the first and last segments outside the tabulated range.
-    let upper = points
-        .partition_point(|p| p.0 <= input.0)
-        .clamp(1, points.len() - 1);
-    let (x0, y0) = points[upper - 1];
-    let (x1, y1) = points[upper];
-    interpolate(input, ((x0, 0.), (y0, 0.)), ((x1, 0.), (y1, 0.)))
+    let (left, right) = pwl_segment(points, input.0);
+    interpolate(input, left, right)
 }
 
 type Knot = ((f64, f64), (f64, f64));
+
+// At a knot take the segment on its right. Extrapolate with the first
+// and last segments outside the tabulated range.
+fn pwl_segment(points: &[(f64, f64)], x: f64) -> (Knot, Knot) {
+    let upper = points
+        .partition_point(|p| p.0 <= x)
+        .clamp(1, points.len() - 1);
+    let knot = |(x, y)| ((x, 0.), (y, 0.));
+    (knot(points[upper - 1]), knot(points[upper]))
+}
 
 fn interpolate(
     (a, d): (f64, f64),
