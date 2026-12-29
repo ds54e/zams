@@ -778,6 +778,40 @@ pub(super) fn check_stop(stop: &AtomicBool) -> Result<()> {
 
 const STIFF_CONDUCTANCE: f64 = 1e2;
 
+impl Core {
+    // At a stiff supply, forming the diagonal and then subtracting G*x
+    // can lose more than the total leakage. Use the same branch drops
+    // as the line search before scattering the native device currents.
+    pub(super) fn subtract_native_dc_linear(
+        &self,
+        linear: &[(usize, usize, usize)],
+        entries: &[(usize, f64)],
+        base: &[f64],
+        x: &[f64],
+        rhs: &mut [f64],
+    ) {
+        for row in linear.chunk_by(|a, b| a.0 == b.0) {
+            let i = row[0].0;
+            let terms = row.iter().map(|&(_, j, slot)| (j, entries[slot].1));
+            if row.len() == 1 || !terms.clone().any(|(_, g)| g.abs() >= STIFF_CONDUCTANCE) {
+                for (j, g) in terms {
+                    rhs[i] -= g * x[j];
+                }
+            } else if self.ports.is_empty() && row.iter().all(|&(_, _, k)| entries[k].1 == base[k])
+            {
+                let flow = self.plans.screened_flow.get_or_init(|| FlowRows::new(self));
+                for &(p, n, g) in &flow.terms[flow.offsets[i]..flow.offsets[i + 1]] {
+                    rhs[i] -= g * (voltage(x, p) - voltage(x, n));
+                }
+            } else {
+                // Lumped ports, mutable stamps and reduced leaves need the
+                // live coefficients. Retain the low bits of their products.
+                rhs[i] = crate::linear::compensated_row(terms, x, rhs[i]).0;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct StiffIslands {
     visited: Vec<bool>,

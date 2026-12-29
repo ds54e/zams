@@ -590,6 +590,36 @@ fn dc_norms_respect_strict_update_and_inclusive_residual_limits() -> Result<()> 
 }
 
 #[test]
+fn issue_2157_osdi_dc_milliohm_feeds_preserve_total_leakage() -> Result<()> {
+    // Each 1 kOhm native load draws about 2 pA. Only a few ulps of
+    // voltage separate the supply and each tap, even at full bias.
+    let bias = 1.8 - 2e-9;
+    // At 3 mOhm even the assembled diagonal loses low bits.
+    for (count, r) in [(50, 1e-3), (50, 3e-3), (120, 1e-2)] {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let [dd, low] = ["dd", "low"].map(|s| b.node(s));
+        let supply = b.voltage(dd, GROUND, Source::Dc(1.8));
+        b.voltage(low, GROUND, Source::Dc(bias));
+        for _ in 0..count {
+            let tap = b.private_node();
+            b.resistor(dd, tap, r);
+            b.add_osdi_instance("resistor", &[], &[], &[], &[tap, low], 25.)?;
+        }
+        let c = b.build()?;
+        let run = |workers| -> Result<_> {
+            let worker = c.worker_clone()?;
+            worker.set_osdi_workers(workers);
+            let x = worker.dc(0., &Backend::Auto)?;
+            let leakage = count as f64 * (1.8 - bias) / (1000. + r);
+            assert!((x[supply.0] + leakage).abs() < 1e-14, "{count}: {x:?}");
+            Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn dc_roundoff_rejects_net_current_on_stiff_interconnect() -> Result<()> {
     let run = |workers, across_wire| -> Result<_> {
         let mut b = CircuitBuilder::new();

@@ -4810,6 +4810,12 @@ impl Core {
             {
                 return false;
             }
+            // The same projection replaces dependent winding fluxes with
+            // the turns constraint. Even a well-grounded pair of capacitor
+            // plates must keep that constraint at perfect coupling.
+            if !self.ideal_turns.is_empty() {
+                return true;
+            }
             // Delta Newton and passive elimination can retain the individual
             // plate equations when every plate has a strong resistive return.
             // A drop of VNTOL across a weak link can hide inside ABSTOL.
@@ -12374,6 +12380,14 @@ impl Workspace {
             && matches!(eq, Equation::Transient(k, _) if k != 0.);
         if let Some(floating) = self.floating.as_mut().filter(|_| project_delta) {
             floating.stamp_matrix(entries, 0.);
+        } else if delta && matches!(eq, Equation::Dc(_)) && self.native.is_some() {
+            circuit.core.subtract_native_dc_linear(
+                &self.linear_terms,
+                entries,
+                &self.rc.base,
+                x,
+                &mut self.rhs,
+            );
         } else if delta {
             for &(i, j, slot) in &self.linear_terms {
                 self.rhs[i] -= entries[slot].1 * x[j];

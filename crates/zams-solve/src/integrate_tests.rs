@@ -5391,6 +5391,82 @@ fn inductive_startup_keeps_exact_pre_jump_dc_bias() -> Result<()> {
 }
 
 #[test]
+fn issue_2159_perfect_transformer_with_resistively_returned_capacitor_plates() -> Result<()> {
+    use crate::{CircuitBuilder, DiodeModel, PulseWaveform, Source, GROUND};
+
+    let deck = crate::parse_spice_str("transformer\n.tran 40n 8u", None)?;
+    let pulse = PulseWaveform::from_spice(&[-3., 5., 0., 2e-9, 2e-9, 0.8e-6, 2e-6], 40e-9, 8e-6)?;
+    for (divider, r, ls, turns, expected) in [
+        (true, 0.2, 20e-3, 2., 15.9959),
+        (false, 10., 500e-3, 10., 61.8206),
+    ] {
+        let mut b = CircuitBuilder::new();
+        let [input, p, s, out] = ["in", "p", "s", "o"].map(|name| b.node(name));
+        b.voltage(input, GROUND, Source::Pulse(pulse));
+        b.resistor(input, p, r);
+        let ret = if divider {
+            let [a, c] = [b.node("a"), b.node("c")];
+            b.resistor(input, a, 1e3);
+            b.resistor(a, GROUND, 1e3);
+            b.capacitor(a, c, 1e-12);
+            b.resistor(c, GROUND, 1e3);
+            GROUND
+        } else {
+            let x = b.node("x");
+            b.resistor(x, GROUND, 100.);
+            x
+        };
+        let ip = b.inductor(p, GROUND, 5e-3);
+        let is = b.inductor(s, ret, ls);
+        b.mutual_inductance("k1", (ip, is), (5e-3, ls), 1.);
+        b.capacitor(s, ret, 4e-12);
+        b.resistor(s, ret, 4e3);
+        b.diode_model(
+            s,
+            out,
+            DiodeModel {
+                isat: 1e-12,
+                rs: 1.,
+                ..Default::default()
+            },
+        )?;
+        b.resistor(out, ret, 23e3);
+        let circuit = b.build()?;
+        for method in [
+            Method::SpiceTrap,
+            Method::Gear2,
+            Method::BackwardEuler,
+            Method::TrBdf2,
+        ] {
+            let config = Config {
+                method,
+                ..deck.transient_config()?
+            };
+            let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+            // Bound the number of steps so a return to tiny steps fails promptly.
+            for _ in 0..20_000 {
+                let (step, _) = sim.step(8e-6)?;
+                let vs = sim.voltage(s) - sim.voltage(ret);
+                assert!(
+                    (vs - turns * sim.voltage(p)).abs() < 1e-9,
+                    "{method:?} {vs}"
+                );
+                if step.start < 0.5e-6 && step.end >= 0.5e-6 {
+                    let u = (0.5e-6 - step.start) / (step.end - step.start);
+                    let sample = step.node_at(s, u) - step.node_at(ret, u);
+                    assert!((sample - expected).abs() < 1e-3, "{method:?} {sample}");
+                }
+                if sim.time == 8e-6 {
+                    break;
+                }
+            }
+            assert_eq!(sim.time, 8e-6, "{method:?} divider={divider}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn current_ramp_projects_outgoing_winding_voltage_at_constant_flux() -> Result<()> {
     let c = crate::parse_netlist("I1 0 p PWL(0 0 1u 1m 2u 1m 3u 0)\nL1 p 0 1m")?;
     let p = c.node("p").unwrap();

@@ -981,28 +981,10 @@ C1 {p} {n} 100m
 
 #[test]
 fn resistive_osdi_supply_converges_without_newton_cutbacks() -> Result<()> {
-    use std::fmt::Write;
     let Some(path) = bsim4::library() else {
         return Ok(());
     };
-    let mut src = String::from(
-        "Resistive PMOS feeds
-.model mn bsim4_ecl type=1 vth0=.5 k1=.53 k2=-.0186
-.model mp bsim4_ecl type=-1 vth0=-.5 k1=.53 k2=-.0186
-Vdd dd 0 1.8
-Vin in 0 PWL(0 0 50p 0 90p 1.8)
-",
-    );
-    for k in 1..=100 {
-        writeln!(
-            src,
-            "R{k} dd d{k} 0.1
-Mp{k} o{k} in d{k} d{k} mp l=160n w=1.1u
-Mn{k} o{k} in 0 0 mn l=160n w=1.1u
-C{k} o{k} 0 4f"
-        )
-        .unwrap();
-    }
+    let src = resistive_osdi_inverters(100, "0.1");
     // An unrelated built-in device disables the branch-order retry.
     for extra in ["", "D1 x 0 dm\nRx x 0 1k\n.model dm D(cjo=1p)"] {
         let mut deck = parse_spice_str(&format!("{src}{extra}\n.tran 10p .3n"), None)?;
@@ -1030,6 +1012,51 @@ C{k} o{k} 0 4f"
         };
         assert_eq!(run(1)?, run(4)?);
     }
+    Ok(())
+}
+
+fn resistive_osdi_inverters(count: usize, resistance: &str) -> String {
+    use std::fmt::Write;
+    let mut src = String::from(
+        "Resistive PMOS feeds
+.model mn bsim4_ecl type=1 vth0=.5 k1=.53 k2=-.0186
+.model mp bsim4_ecl type=-1 vth0=-.5 k1=.53 k2=-.0186
+Vdd dd 0 1.8
+Vin in 0 PWL(0 0 50p 0 90p 1.8)
+",
+    );
+    for k in 1..=count {
+        writeln!(
+            src,
+            "R{k} dd d{k} {resistance}
+Mp{k} o{k} in d{k} d{k} mp l=160n w=1.1u
+Mn{k} o{k} in 0 0 mn l=160n w=1.1u
+C{k} o{k} 0 4f"
+        )
+        .unwrap();
+    }
+    src
+}
+
+#[test]
+fn issue_2157_osdi_inverters_keep_the_single_gate_dc_bias() -> Result<()> {
+    let Some(path) = bsim4::library() else {
+        return Ok(());
+    };
+    let bias = |count, threads| -> Result<_> {
+        let src = resistive_osdi_inverters(count, "1m");
+        let mut deck = parse_spice_str(&format!("{src}.tran 10p .3n"), None)?;
+        deck.libraries.push(path.clone());
+        let sim = simulator(&deck, threads)?;
+        Ok((1..=count)
+            .map(|k| sim.voltage(sim.circuit.node(&format!("o{k}")).unwrap()))
+            .collect::<Vec<_>>())
+    };
+    let reference = bias(1, 1)?[0];
+    assert!((reference - 1.799999998).abs() < 5e-10);
+    let outputs = bias(50, 1)?;
+    assert!(outputs.iter().all(|v| (v - reference).abs() < 1e-12));
+    assert_eq!(outputs, bias(50, 4)?);
     Ok(())
 }
 
