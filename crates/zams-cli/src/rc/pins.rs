@@ -3,7 +3,7 @@
 use super::{literal, Network};
 use crate::{
     cards::split,
-    devices::{laplace, poly, table},
+    devices::{laplace, poly, source_pair, table},
     front::header,
     Result,
 };
@@ -543,8 +543,8 @@ impl Network {
     }
 
     // A pin rewrite can remove the last deck terminal on the original net.
-    // Keep only connected port owners, using the same names as stamp().
-    pub(crate) fn bound_ports(&self) -> BTreeSet<&str> {
+    // Keep connected owners in stamp() spelling, even without a port record.
+    pub(crate) fn bound_nets(&self) -> BTreeSet<&str> {
         self.pins
             .iter()
             .filter_map(|pin| {
@@ -554,7 +554,7 @@ impl Network {
                     .get(id)
                     .or_else(|| self.literal_names.get(id))
                     .unwrap_or(&pin.net);
-                (self.ports.contains(id) && !self.detached.contains(name)).then_some(name.as_str())
+                (!self.detached.contains(name)).then_some(name.as_str())
             })
             .collect()
     }
@@ -778,7 +778,7 @@ impl PinBindings<'_> {
         }
         let mut terminals: Vec<_> = words.by_ref().take(count).collect();
         if matches!(kind, b'e' | b'g') {
-            let (p, n, tail) = crate::cards::positional_pair(args);
+            let (p, n, tail) = source_pair(instance, args, "output")?;
             // Recognition and replacement offsets must both refer to line.text.
             let delay = crate::cards::scalar_option(tail, "TD")?;
             let tail = match delay {
@@ -798,18 +798,17 @@ impl PinBindings<'_> {
                 terminals = vec![p, n];
                 terminals.extend(card.control_pins());
             } else {
-                let (cp, rest) = crate::cards::positional(tail);
                 // A TD assignment can also sit between the two control pins.
-                let rest = match delay {
+                let (cp, cn, _) = match delay {
                     Some((before, _, after))
                         if crate::cards::positional(before).1.is_empty()
                             && !before.trim().is_empty() =>
                     {
-                        after
+                        let (cn, rest) = crate::cards::positional(after);
+                        (crate::cards::positional(before).0, cn, rest)
                     }
-                    _ => rest,
+                    _ => source_pair(instance, tail, "control")?,
                 };
-                let (cn, _) = crate::cards::positional(rest);
                 terminals = vec![p, n, cp, cn];
             }
         }

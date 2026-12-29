@@ -3,7 +3,7 @@
 
 use crate::analysis::op::{DeviceIndex, DeviceSlot, ModelFamily, Signals, StreamOpvars};
 use crate::deck::{probe, LoadedDeck, Probe, TransientProbes};
-use crate::probe_core::{voltage_difference, waveform_node_label};
+use crate::probe_core::voltage_difference;
 use crate::{Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -103,8 +103,7 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
         .map(|name| deck.probe_name(name).to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     pins.into_iter()
-        .filter(|name| c.node(name).is_some_and(|node| node != GROUND))
-        .map(|name| Probe::Voltage(waveform_node_label(deck, name)))
+        .filter_map(|name| deck.default_voltage(c, name))
         .chain(branches.into_iter().map(Probe::Current))
         .collect()
 }

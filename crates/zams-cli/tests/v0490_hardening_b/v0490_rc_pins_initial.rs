@@ -16,15 +16,26 @@ const DC: &[&str] = &[
 
 fn parity(b: &Bench, args: &[&str], code: i32) -> Output {
     let run = |threads| {
-        let out = b.run(&[args, &["--threads", threads]].concat(), code == 0);
+        let out = b
+            .command(args)
+            .args(["--threads", threads])
+            .env("RAYON_NUM_THREADS", threads)
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
-        out
+        // Compare the binary samples too, so any nonzero ULP difference fails.
+        let recording = args.windows(2).find_map(|pair| match pair[0] {
+            "--raw-out" | "--wave-out" if code == 0 => Some(fs::read(b.0.join(pair[1])).unwrap()),
+            _ => None,
+        });
+        (out, recording)
     };
-    let serial = run("1");
-    let parallel = run("4");
-    assert_eq!(parallel.stdout, serial.stdout);
-    assert_eq!(parallel.stderr, serial.stderr);
+    let (serial, recording) = run("1");
+    let (parallel, other) = run("4");
+    assert_eq!(serial.stdout, parallel.stdout);
+    assert_eq!(serial.stderr, parallel.stderr);
+    assert_eq!(recording, other);
     serial
 }
 
@@ -38,6 +49,181 @@ fn rejected(b: &Bench, args: &[&str], reason: &str) -> String {
 
 fn pins(b: &Bench, text: &str) {
     fs::write(b.0.join("pins.dspf"), text).unwrap();
+}
+
+// Check the named CSV column and the corresponding binary RAW sample.
+fn bias(b: &Bench, args: &[&str], label: &str, expected: f64) -> String {
+    let args = [args, &["--raw-out", "op.raw"]].concat();
+    let csv = String::from_utf8(parity(b, &args, 0).stdout).unwrap();
+    let (header, row) = csv.split_once('\n').unwrap();
+    let col = header
+        .split(',')
+        .position(|s| s == label)
+        .unwrap_or_else(|| panic!("{csv}"));
+    let value: f64 = row.trim().split(',').nth(col).unwrap().parse().unwrap();
+    assert!((value - expected).abs() < 1e-12, "{csv}");
+
+    let bytes = fs::read(b.0.join("op.raw")).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let (header, _) = text.split_once("Binary:\n").unwrap();
+    assert_eq!(header.matches(label).count(), 1, "{header}");
+    assert!(
+        header.contains(&format!("\t{col}\t{label}\tvoltage")),
+        "{header}"
+    );
+    let offset = header.len() + "Binary:\n".len() + 8 * col;
+    let sample = f64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    assert_eq!(sample.to_bits(), value.to_bits());
+    csv
+}
+
+fn check_extracted_net(node: &str, port: &str) {
+    let b = Bench::new();
+    let deck = format!("V1 in 0 1\nR1 in {node} 1k\nR2 {node} 0 1k");
+    let dspf = format!(
+        "*|DSPF 1.3\n*|DIVIDER /\n*|NET {node} 0\n{port}\n\
+         *|I (R1:2 R1 2 O)\n*|I (R2:1 R2 1 I)\n\
+         Ra R1:2 tap 50\nRb tap {node} 50\nRc {node} R2:1 300"
+    );
+    pins(&b, &dspf);
+    let spef = format!(
+        "*SPEF\n*R_UNIT 1 OHM\n*D_NET {node} 0\n*CONN\n*I R1:2 O\n*I R2:1 I\n\
+         *RES\n1 R1:2 {node} 100\n2 {node} R2:1 300\n*END"
+    );
+    fs::write(b.0.join("pins.spef"), spef).unwrap();
+    let label = format!("v({node})");
+    for file in ["pins.spef", "pins.dspf"] {
+        let args = ["op", "case.sp", "--parasitics", file];
+        b.deck(&format!("{deck}\n.op"));
+        let op = b.ok(&args);
+        let header = op.lines().next().unwrap();
+        assert_eq!(header.split(',').count(), 5, "{op}");
+        assert!(!header.contains("%2e") && !header.contains("v(tap)"));
+        b.deck(&format!("{deck}\n.save all\n.op\n.tran 1n 2n"));
+        assert_eq!(bias(&b, &args, &label, 1300. / 2400.), op);
+
+        let sim = [
+            "sim",
+            "case.sp",
+            "--parasitics",
+            file,
+            "--wave-out",
+            "v.zwf",
+        ];
+        parity(&b, &sim, 0);
+        let wave = b.ok(&["wave", "query", "v.zwf", "--probe", &label]);
+        let mut rows = wave.lines();
+        assert_eq!(rows.next().unwrap(), format!("time_s,{label}"));
+        assert_eq!(rows.clone().count(), 3);
+        for row in rows {
+            let v: f64 = row.split_once(',').unwrap().1.parse().unwrap();
+            assert!((v - 1300. / 2400.).abs() < 1e-12, "{wave}");
+        }
+    }
+}
+
+#[test]
+fn extracted_net_without_a_port_still_has_a_default_voltage() {
+    check_extracted_net("out", "");
+}
+
+#[test]
+fn extracted_dotted_net_keeps_its_public_label() {
+    check_extracted_net("a.b", "*|P (a.b B 0)");
+
+    // The literal dot must stay escaped if the public name selects a child.
+    let b = Bench::new();
+    b.deck(
+        "V1 in 0 1\nR1 in x1.n 1k\nR2 x1.n 0 1k\nX1 0 cell\n\
+            .subckt cell ref\nVchild n ref 0.4\n.ends\n.op",
+    );
+    pins(
+        &b,
+        "*|DIVIDER /\n*|NET x1.n 0\n*|P (x1.n B)\n\
+              *|I (a R1 2 O)\n*|I (b R2 1 I)\nRa a x1.n 100\nRb x1.n b 100",
+    );
+    let args = ["op", "case.sp", "--parasitics", "pins.dspf"];
+    let op = bias(&b, &args, "v(x1%2en)", 0.5);
+    assert!(op.contains("v(x1.n)"), "{op}");
+}
+
+#[test]
+fn extracted_controlled_sources_bind_grouped_output_pairs() {
+    let b = Bench::new();
+    let check = |source: &str, file: &str, expected| {
+        b.deck(&format!(
+            "V1 in 0 1\n{source}\nRs x y 1k\nRload y 0 1k\n.op"
+        ));
+        let args = ["dc", "case.sp", "--parasitics", file, "--probe", "v(y)"];
+        bias(&b, &args, "v(y)", expected);
+    };
+    for (source, device, term, expected) in [
+        ("E1 (x 0) in 0 2", "E1", 1, 2000. / 2100.),
+        ("G1 (0 x) in 0 2m\nRg x 0 1k", "G1", 2, 2. / 3.),
+    ] {
+        let tap = format!("{device}:{term}");
+        pins(
+            &b,
+            &format!("*|NET x 0\n*|I ({tap} {device} {term} B)\nRw x {tap} 100"),
+        );
+        check(source, "pins.dspf", expected);
+    }
+    // Move the sense pin as well. Its divider halves the input voltage.
+    fs::write(
+        b.0.join("pins.spef"),
+        "*R_UNIT 1 OHM\n*D_NET x 0\n*CONN\n*I E1:1 O\n*RES\n1 x E1:1 100\n*END\n\
+         *D_NET in 0\n*CONN\n*I E1:cp I\n*RES\n1 in E1:cp 1000\n2 E1:cp 0 1000\n*END",
+    )
+    .unwrap();
+    for control in ["TD=1n (in, 0)", "in TD=1n 0"] {
+        check(
+            &format!("E1 (x, 0) {control} 2"),
+            "pins.spef",
+            1000. / 2100.,
+        );
+    }
+}
+
+#[test]
+fn quoted_dspf_divider_works_for_bias_emir_and_rc_inspection() {
+    let b = Bench::new();
+    b.deck("V1 a 0 1\nR1 a b 1k\nRL b 0 1k\n.op");
+    pins(
+        &b,
+        r#"*|DSPF 1.3
+*|DIVIDER "/"
+*|DELIMITER ":"
+*|NET a 0
+*|P (a B 0)
+*|I (R1:1 R1 1 B)
+Rw1 a R1:1 500
+*|NET b 0
+*|P (b B 0)
+*|I (R1:2 R1 2 B)
+Rw2 b R1:2 500"#,
+    );
+    bias(
+        &b,
+        &["op", "case.sp", "--parasitics", "pins.dspf"],
+        "v(b)",
+        1. / 3.,
+    );
+    let rc = ["pdk", "rc", "--netlist", "pins.dspf"];
+    assert_eq!(b.ok(&rc).trim(), "nodes=4 resistors=2 capacitors=0");
+    // DC alone reports wire currents but cannot certify the segments.
+    let args = ["emir", "case.sp", "--parasitics", "pins.dspf", "--pad", "a"];
+    let emir = b.run(&args, false);
+    assert_eq!(emir.status.code(), Some(5), "{emir:?}");
+    let report = crate::json::parse(std::str::from_utf8(&emir.stdout).unwrap());
+    let wires = report["payload"]["segments"].array();
+    assert_eq!(wires.len(), 2);
+    for wire in wires {
+        assert!((wire["i_avg_a"].number().abs() - 1. / 3000.).abs() < 1e-12);
+    }
+    for bad in ["\"/.", "\"\"", "\"ab\""] {
+        pins(&b, &format!("*|DIVIDER {bad}\nRw a b 1"));
+        assert!(b.error(&rc).contains("invalid DSPF divider"));
+    }
 }
 
 #[test]

@@ -276,7 +276,11 @@ fn b_source(tail: &str) -> Result<(bool, &str)> {
 
 // Keep bus names such as a(4) intact inside a parenthesized pair. Never
 // register an option (e.g. TD=1n in place of a return pin) as a new node.
-fn source_pair<'a>(name: &str, text: &'a str, role: &str) -> Result<(&'a str, &'a str, &'a str)> {
+pub(crate) fn source_pair<'a>(
+    name: &str,
+    text: &'a str,
+    role: &str,
+) -> Result<(&'a str, &'a str, &'a str)> {
     let expected = || format!("{name}: expected two {role} nodes");
     let (a, b, tail) = if let Some(group) = text.strip_prefix('(') {
         let mut depth = 1;

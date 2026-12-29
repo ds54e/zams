@@ -1331,7 +1331,12 @@ fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<
     let mut w = s.split_whitespace();
     let Some(cmd) = w.next() else { return Ok(()) };
     if cmd.eq_ignore_ascii_case("*|DIVIDER") {
-        net.divider = Some(separator(w.next(), "divider")?);
+        let token = w.next().ok_or("missing DSPF divider")?;
+        let value = match token.strip_prefix('"') {
+            Some(quoted) => quoted.strip_suffix('"').ok_or("invalid DSPF divider")?,
+            None => token,
+        };
+        net.divider = Some(value.parse().map_err(|_| "invalid DSPF divider")?);
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|GROUND_NET") {

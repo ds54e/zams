@@ -590,12 +590,11 @@ impl LoadedDeck {
         if let Some(net) = &self.parasitics {
             let count = probes.len();
             probes.extend(
-                net.bound_ports()
+                net.bound_nets()
                     .into_iter()
-                    .filter(|name| circuit.node(name).is_some_and(|n| n != zams_solve::GROUND))
-                    .map(|name| Probe::Voltage(name.to_owned())),
+                    .filter_map(|name| self.default_voltage(circuit, name)),
             );
-            // A device omitted from the extraction may still use the port.
+            // A device omitted from the extraction may still use the net.
             if probes.len() != count {
                 probes.sort_unstable();
                 probes.dedup();
