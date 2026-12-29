@@ -451,6 +451,64 @@ R1 n1 0 10k
     }
 
     #[test]
+    fn host_constant_ranges_and_packed_types_preserve_bit_order() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "host\nVdd vdd 0 1\nR1 q 0 1k\n.tran 1n 20n\n.end\n",
+        );
+        for (ty, init, high, low) in [
+            ("logic [3:0]", "1010", 3, 0),
+            ("logic [2*W-1:0]", "1010", 3, 0),
+            ("logic [p::W-1:0]", "1010", 3, 0),
+            ("logic [BITS-1:0]", "1010", 3, 0),
+            ("logic [2**W-1:0]", "1010", 3, 0),
+            ("logic [(1<<W)-1:0]", "1010", 3, 0),
+            ("p::word_t [1:0]", "1010", 3, 0),
+            ("word_t [1:0]", "1010", 3, 0),
+            ("logic [$clog2(16)-1:0]", "1010", 3, 0),
+            ("logic [W:W+p::W-1]", "1010", 2, 5),
+            ("logic [1:0][1:0]", "1010", 3, 0),
+            ("p::state_t", "10", 1, 0),
+            ("p::pair_t", "1010", 3, 0),
+        ] {
+            b.put(
+                "map.json",
+                &format!(
+                    r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd"}},"ports":{{
+                "host":[{{"port":"sel","width":{},"init":"{init}"}}],
+                "d2a":[{{"port":"q","node":"q"}}]}}}}}}"#,
+                    init.len()
+                ),
+            );
+            let check = if init.len() == 2 { "p::C" } else { "4'b1010" };
+            b.put(
+                "dut.sv",
+                &format!(
+                    "package p;
+                parameter W=4, BITS=W;
+                typedef logic [1:0] word_t;
+                typedef enum logic [1:0] {{A,B,C,D}} state_t;
+                typedef struct packed {{logic [1:0] a,b;}} pair_t;
+            endpackage
+            module sar import p::*; #(parameter W=2) (input {ty} sel, output q,
+                output [2*W-1:0] dbg, output [1:0][1:0] trace);
+                assign q = sel == {check};
+                assign dbg = '0;
+                assign trace = '0;
+            endmodule"
+                ),
+            );
+            let msb = format!("d(sel[{high}])");
+            let lsb = format!("d(sel[{low}])");
+            let out = b.deterministic_recording(&["--probe", &format!("v(q),{msb},{lsb}")]);
+            assert_eq!(scalar(&out, &msb), 1.);
+            assert_eq!(scalar(&out, &lsb), 0.);
+            assert!((scalar(&out, "v(q)") - 1000. / 1050.).abs() < 1e-14, "{ty}");
+        }
+    }
+
+    #[test]
     fn host_rejects_unresolved_and_mismatched_explicit_ranges() {
         let b = host_bench();
         for (range, reason) in [

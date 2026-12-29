@@ -689,6 +689,7 @@ pub(super) fn run(
             if flags.contains_key("--harmonics") || flags.contains_key("--fund") {
                 return Err("--fund and --harmonics require --engine hb".into());
             }
+            crate::periodic::bind_fixed_load_controls(deck, flags)?;
             (positive("--f1")?, None)
         }
         "qphb" => {

@@ -2,6 +2,7 @@
 pub(super) mod celox;
 mod electrical;
 mod hierarchy;
+pub(super) mod host;
 pub(crate) mod inventory;
 mod legacy;
 pub(super) use electrical::electrical;
@@ -11,7 +12,6 @@ pub(super) mod readmem;
 mod sky130;
 use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
-pub(super) use hierarchy::zero_based_typedef_ports;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -702,6 +702,7 @@ fn inspect_module<'a>(
         Ok(())
     };
     let mut checked = Checked::default();
+    let mut host_ranges = host::Ranges::new(words, top);
     let lower = &mut checked.lower;
     let mut found = BTreeSet::new();
     let mut rest = words;
@@ -718,6 +719,10 @@ fn inspect_module<'a>(
             // of the whole net. The harness checks its elaborated width.
             let scalar = kind.is_some_and(logic_kind);
             let kind = kind.unwrap_or_default();
+            if mapping == "host" && width > 1 && !scalar {
+                let bounds = host_ranges.resolve(params, name, kind, width)?;
+                checked.ranges.insert(name.to_owned(), bounds);
+            }
             let bits = mapped_width(kind, params, width <= 1)?;
             if mapping == "acmi" {
                 // A scalar node and a singleton nodes array both carry one
@@ -1021,10 +1026,10 @@ fn inspect_module<'a>(
             }
         }
         if let Some(name) = mapped.keys().find(|name| !declared.contains(**name)) {
-            let code = if mapped[name].0 == "inout" {
-                "COSIM-INOUT"
-            } else {
-                "COSIM-DIRECTION"
+            let code = match mapped[name].0 {
+                "inout" => "COSIM-INOUT",
+                "host" => "COSIM-WIDTH",
+                _ => "COSIM-DIRECTION",
             };
             let hint = declared
                 .iter()

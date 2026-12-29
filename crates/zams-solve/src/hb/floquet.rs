@@ -1,11 +1,23 @@
 //! Per-worker storage for the variational pencil and its charge map.
+use super::super::super::circuit_components::Components;
 use super::{error, Jacobian, Matrix, Result, WavePort, Z};
 use crate::{
     adjoint::PencilLu,
     sparse_lu::{GpLu, SparseLuBackend},
 };
 
+#[derive(Clone, Copy)]
+enum Incidence {
+    Empty,
+    Pin(usize, f64),
+    Pair(usize, usize),
+    Other,
+}
+
 pub(super) struct StepScratch {
+    components: Components,
+    incidence: Vec<Incidence>,
+    representative: Vec<Option<usize>>,
     pencil: PencilLu,
     rhs: Vec<f64>,
     work: Vec<f64>,
@@ -18,6 +30,9 @@ pub(super) struct StepScratch {
 impl StepScratch {
     pub(super) fn new(dim: usize, n: usize, ports: usize) -> Self {
         Self {
+            components: Components::new(0),
+            incidence: Vec::new(),
+            representative: Vec::new(),
             pencil: PencilLu::new(),
             rhs: vec![0.; dim],
             work: vec![0.; dim],
@@ -91,12 +106,61 @@ impl StepScratch {
             &mut self.charge,
             ports,
         )?;
+        if rows.len() > 1 {
+            self.match_charge_columns(g, c, rows);
+        }
         if self.wave_drives_charge && self.charge_drives_wave {
             return Err(error(
                 "HB Floquet stability undecidable for dynamic wave feedback",
             ));
         }
         Ok(())
+    }
+
+    // An unsensed ideal voltage branch k has G e_k = ±(e_p - e_n)
+    // and C e_k = 0. Thus columns p and n of C (G + alpha C)^-1
+    // are identical. Independent solves can turn this exact null
+    // mode into a small negative root, mimicking a fast growing pole.
+    fn match_charge_columns(&mut self, g: &Matrix, c: &Matrix, rows: &[usize]) {
+        use Incidence::*;
+        // Inspect the entire pencil, including current controls and nodes
+        // omitted from the charge map between two series ammeters.
+        self.incidence.clear();
+        self.incidence.resize(g.dim(), Empty);
+        for i in 0..g.dim() {
+            for &(k, v) in g.row(i) {
+                if v != 0. {
+                    self.incidence[k] = match self.incidence[k] {
+                        Empty if v.abs() == 1. => Pin(i, v),
+                        Pin(p, sign) if v == -sign => Pair(p, i),
+                        _ => Other,
+                    };
+                }
+            }
+            for &(k, v) in c.row(i) {
+                if v != 0. {
+                    self.incidence[k] = Other;
+                }
+            }
+        }
+        self.components.reset(g.dim());
+        for &column in &self.incidence {
+            if let Pair(p, n) = column {
+                self.components.join(p, n);
+            }
+        }
+        self.representative.clear();
+        self.representative.resize(g.dim(), None);
+        for (j, &node) in rows.iter().enumerate() {
+            let root = self.components.root(node);
+            if let Some(i) = self.representative[root] {
+                for row in &mut self.charge {
+                    row[j] = row[i];
+                }
+            } else {
+                self.representative[root] = Some(j);
+            }
+        }
     }
 }
 

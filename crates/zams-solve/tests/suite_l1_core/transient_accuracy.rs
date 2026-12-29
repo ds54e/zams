@@ -829,6 +829,58 @@ fn trap_integrates_nonlinear_supply_currents_on_ideal_ramps() -> Result<()> {
 }
 
 #[test]
+fn trap_integrates_bjt_base_charge_with_an_osdi_load() -> Result<()> {
+    let model = crate::mock_mos::compile_mock("offmos");
+    // Integrate Is/Bf * (exp(Vbe/Vt) - 1) over the plateau and both ramps.
+    let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+    let peak = 0.9_f64;
+    let rise = 0.7e-6;
+    let expected = -1e-18 * ((peak / vt).exp_m1() * (0.2e-6 + 2. * rise * vt / peak) - 2. * rise);
+    // Share the collector rail directly or through a series ammeter.
+    for (drain, meter) in [("z", ""), ("vdd", ""), ("x", "Vm vdd x 0")] {
+        let mut deck = parse_spice_str(
+            &format!(
+                "base charge
+V1 a 0 PULSE(0 0.9 0.2u 0.7u 0.7u 0.2u 2.4u)
+Vdd vdd 0 1.8
+{meter}
+Q1 vdd a 0 qq
+.model qq npn is=1e-16 bf=100
+N9 {drain} 0 0 0 nz
+V9 z 0 1
+.model nz offmos
+.tran 0.1u 2.4u
+.end"
+            ),
+            None,
+        )?;
+        deck.libraries.push(model.clone());
+        for rtol in [deck.transient_config()?.rtol, 1e-6] {
+            let run = |threads| -> Result<_> {
+                let mut config = deck.transient_config()?;
+                config.osdi_workers = threads;
+                config.rtol = rtol;
+                assert_eq!(config.method, Method::SpiceTrap);
+                let mut sim = configured_simulator(&deck, config)?;
+                let base = sim.circuit.branch("v1").unwrap().0;
+                let mut charge = 0.;
+                while sim.time < 2.4e-6 {
+                    let step = sim.step(2.4e-6)?.0;
+                    charge += (step.end - step.start) * (step.first[base] + step.last[base]) / 2.;
+                }
+                assert!(
+                    (charge / expected - 1.).abs() < rtol,
+                    "{drain} {rtol} {charge:e}"
+                );
+                Ok((charge.to_bits(), sim.trajectory_digest().unwrap()))
+            };
+            assert_eq!(run(1)?, run(4)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn trap_settles_cmos_supply_current_after_switching() -> Result<()> {
     for gate in ["", "tox=10n cgdo=0.3n cgso=0.3n"] {
         let deck = parse_spice_str(

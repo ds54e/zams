@@ -4062,7 +4062,7 @@ impl Simulator {
 
     fn supply_rows<'a>(&self, cache: &'a mut Option<SupplyCurrents>) -> &'a [(usize, usize)] {
         let c = &self.circuit;
-        if !self.control_device_current() || !c.traits().nl_static || c.traits().osdi {
+        if !self.control_device_current() || !c.traits().nl_static {
             return &[];
         }
         if cache
@@ -4107,11 +4107,31 @@ impl Simulator {
         {
             return Ok(None);
         }
-        c.flow_into(tm, chord, residual)?;
+        if c.traits().osdi {
+            // The endpoint residuals include native currents. Sample the
+            // same built-in laws at all three points, even on a shared rail.
+            // Native devices have their own current probe and charge history.
+            c.builtin_flow_into(tm, chord, residual)?;
+            refill(bias, rows.iter().map(|&(i, _)| residual.r[i]));
+            for (time, state) in [(t, first), (end, last)] {
+                c.builtin_flow_into(time, state, residual)?;
+                for (bend, &(i, _)) in bias.iter_mut().zip(rows) {
+                    *bend -= 0.5 * residual.r[i];
+                }
+            }
+        } else {
+            c.flow_into(tm, chord, residual)?;
+            refill(
+                bias,
+                rows.iter()
+                    .map(|&(i, _)| residual.r[i] - 0.5 * (fe[i] - qdot[i])),
+            );
+        }
         Ok(rows
             .iter()
-            .map(|&(i, j)| {
-                let bend = (residual.r[i] - 0.5 * (fe[i] - qdot[i])).abs();
+            .zip(bias)
+            .map(|(&(_, j), bend)| {
+                let bend = bend.abs();
                 let scale = first[j].abs().max(last[j].abs());
                 let tol = c.current_tolerance() + self.config.rtol * scale;
                 (LteKind::Algebraic, j, bend / tol)

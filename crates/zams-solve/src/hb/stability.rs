@@ -3183,7 +3183,15 @@ fn intrinsic_device_count(c: &Circuit) -> usize {
 }
 
 fn intrinsic_devices(c: &Circuit) -> bool {
-    c.core.layouts.is_empty() && c.core.devices.len() == intrinsic_device_count(c)
+    // A fixed affine load contributes the same constant Jacobians as a
+    // linear stamp. Only devices capable of varying need a drive mask.
+    c.core.layouts.is_empty()
+        && c.core
+            .devices
+            .iter()
+            .filter(|d| !d.0.has_constant_jacobian())
+            .count()
+            == intrinsic_device_count(c)
 }
 
 // The behavioral adapter identifies its complete bound expression by the

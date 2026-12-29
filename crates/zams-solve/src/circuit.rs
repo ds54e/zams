@@ -18080,6 +18080,14 @@ impl Circuit {
         };
         Ok((finite_sample(r)?, bound))
     }
+    // Sample the built-in contribution to KCL without disturbing a native
+    // model's endpoint, limiter history or pending transient trial.
+    pub(crate) fn builtin_flow_into(&self, t: f64, x: &[f64], flow: &mut FlowScratch) -> Result<()> {
+        self.physical_flow_into(t, x, DcTerms::CLEAN, true, None, None, flow);
+        finite_sample(&flow.r)?;
+        Ok(())
+    }
+
     pub(crate) fn flow_into(&self, t: f64, x: &[f64], flow: &mut FlowScratch) -> Result<f64> {
         let bound =
             if self.evolution.is_some() || self.traits().osdi || !self.core.devices.is_empty() {

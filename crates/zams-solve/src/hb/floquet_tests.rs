@@ -60,6 +60,40 @@ fn pencil(theta: f64, n: usize) -> Jacobian {
 }
 
 #[test]
+fn shared_and_series_ammeters_have_one_charge_column() -> Result<()> {
+    // Vs1 s1 t 0 and Vs2 s2 t 0. Number the shared node t last,
+    // then omit its capacitor so it drops out of the charge map.
+    for rows in [&[0, 1, 2][..], &[0, 1]] {
+        let mut g = Matrix::new(5);
+        let mut c = Matrix::new(5);
+        for (s, branch) in [(0, 3), (1, 4)] {
+            for (node, sign) in [(s, 1.), (2, -1.)] {
+                g.add(node, branch, sign);
+                g.add(branch, node, sign);
+            }
+        }
+        for &i in rows {
+            g.add(i, i, [0.013, 0.021, 0.005][i]);
+            c.add(i, i, [1.3e-12, 0.7e-12, 2.1e-12][i]);
+        }
+        let mut step = StepScratch::new(5, rows.len(), 0);
+        let mut pencil = (g, c);
+        for alpha in [1e9, 6.4e10, 1e13] {
+            step.driven(&pencil, rows, &[], alpha, alpha)?;
+            for row in &step.charge {
+                assert!(row[0].re > 0.);
+                assert!(row.iter().all(|&z| bits(z) == bits(row[0])));
+            }
+        }
+        // A current-controlled load sensing Vs2 breaks the identity.
+        pencil.0.add(0, 4, 0.25);
+        step.driven(&pencil, rows, &[], 1e9, 1e9)?;
+        assert_ne!(step.charge[0][0].re, step.charge[0][1].re);
+    }
+    Ok(())
+}
+
+#[test]
 fn driven_spectrum_four_way_zero_ulp() -> Result<()> {
     let n = 9;
     let rows: Vec<_> = (0..n).collect();

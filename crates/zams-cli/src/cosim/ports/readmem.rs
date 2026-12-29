@@ -69,12 +69,15 @@ fn unambiguous(decl: Words<'_>, name: &str) -> bool {
             i = decl.len() - after_parameters(rest).len();
             continue;
         }
-        if sv_name(rest[0]) == name
-            && !matches!(
-                &decl[..i],
-                [.., "$readmemh" | "$readmemb" | "if", "("] | [.., "." | "="]
-            )
-        {
+        // References in conditions and system-task arguments (including
+        // repeated displays of the path) cannot declare a local variable.
+        if let [call, "(", args @ ..] = rest {
+            if *call == "if" || call.starts_with('$') {
+                i += 2 + boundary(args, &[")"]);
+                continue;
+            }
+        }
+        if sv_name(rest[0]) == name && !matches!(&decl[..i], [.., "." | "="]) {
             declarations += 1;
         }
         i += 1;
@@ -196,6 +199,69 @@ fn module_name(words: Words<'_>) -> Option<&str> {
     }
 }
 
+// Find the end of one guarded statement or generate block. A guard
+// stops applying at its matching end, even if another load follows it.
+fn after_statement(mut words: Words<'_>) -> Option<Words<'_>> {
+    words = words.strip_prefix(&["initial"]).unwrap_or(words);
+    if words.starts_with(&["#"]) {
+        words = after_parameters(words);
+    }
+    if !words.starts_with(&["begin"]) {
+        // A nested if may own the following else. Only consume a simple
+        // statement here, leaving ambiguous control flow unresolved.
+        let end = boundary(words, &[";", "if", "begin", "end", "endmodule"]);
+        return words[end..].strip_prefix(&[";"]);
+    }
+    let mut depth = 0;
+    for (i, &word) in words.iter().enumerate() {
+        match word {
+            "begin" => depth += 1,
+            "end" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(match &words[i + 1..] {
+                        [":", _, rest @ ..] => rest,
+                        rest => rest,
+                    });
+                }
+            }
+            _ => (),
+        }
+    }
+    None
+}
+
+// Evaluate only the empty binding of the actual filename parameter.
+// Nonempty overrides still contribute their files to the resume identity.
+fn inactive_when_empty(words: Words<'_>, call: usize, name: &str) -> bool {
+    for i in (0..call).rev() {
+        if words[i] == "module" || words[i] == "macromodule" {
+            break;
+        }
+        let ["if", "(", rest @ ..] = &words[i..] else {
+            continue;
+        };
+        let (guard, branch) = match rest {
+            [guard, ")", body @ ..] | [guard, "!", "=", "\"\"", ")", body @ ..] => (guard, body),
+            [guard, "=", "=", "\"\"", ")", body @ ..] => {
+                let Some(["else", other @ ..]) = after_statement(body) else {
+                    continue;
+                };
+                (guard, other)
+            }
+            _ => continue,
+        };
+        let remaining = words.len() - call;
+        if sv_name(guard) == name
+            && remaining <= branch.len()
+            && after_statement(branch).is_some_and(|tail| tail.len() < remaining)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(in crate::cosim) fn study_memories<'a>(
     words: Words<'a>,
     top: Option<&'a str>,
@@ -221,15 +287,9 @@ pub(in crate::cosim) fn study_memories<'a>(
                 let files = owner
                     .and_then(|owner| design.as_ref()?.paths(owner, sv_name(arg)))
                     .ok_or_else(unresolved)?;
-                // Only this call is known to be inactive, and only for
-                // instances where the tested parameter is actually empty.
-                let prefix = &words[..i];
-                let guarded = matches!(
-                    prefix.strip_suffix(&["begin"]).unwrap_or(prefix),
-                    [.., "if", "(", guard, "!", "=", "\"\"", ")"] if sv_name(guard) == sv_name(arg)
-                );
                 for path in files {
-                    if !guarded || !path.as_os_str().is_empty() {
+                    if !path.as_os_str().is_empty() || !inactive_when_empty(words, i, sv_name(arg))
+                    {
                         paths.insert((task, path));
                     }
                 }
@@ -288,6 +348,40 @@ mod tests {
             study_memories(&words, Some("top"))?,
             BTreeSet::from([("$readmemh", "active.hex".into())])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_guards_are_local_to_their_branch_and_binding() -> Result<()> {
+        let src = r#"module rom #(parameter FILE="");
+            generate if (FILE != "") begin : g
+                initial begin $display("load %s", FILE); $readmemh(FILE,mem); end
+            end endgenerate
+            initial if (FILE == "") begin k=0; end else $readmemb(FILE,mem);
+        endmodule
+        module top; rom a(); rom #(.FILE("data.hex")) b(); endmodule"#;
+        assert_eq!(
+            study_memories(&tokens(src), Some("top"))?,
+            BTreeSet::from([
+                ("$readmemh", "data.hex".into()),
+                ("$readmemb", "data.hex".into()),
+            ])
+        );
+        for prefix in [
+            "if (FILE) k=0;",
+            "if (FILE) k=0; else",
+            r#"if (FILE == "") if (OTHER) k=0; else"#,
+            "if (OTHER)",
+        ] {
+            let sv = format!(
+                r#"module top #(parameter FILE="");
+                   initial begin {prefix} $readmemh(FILE,mem); end endmodule"#
+            );
+            assert_eq!(
+                study_memories(&tokens(&sv), Some("top"))?,
+                BTreeSet::from([("$readmemh", PathBuf::new())])
+            );
+        }
         Ok(())
     }
 

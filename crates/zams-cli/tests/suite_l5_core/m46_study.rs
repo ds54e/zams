@@ -549,7 +549,28 @@ endmodule
         .replace(r#" #(parameter FILE="none.hex")"#, "")
         .replace("readmemh(FILE,", r#"readmemh("rom.hex","#)
         .replace(r#" #(.FILE("rom.hex"))"#, "");
-    for (name, sv) in [("guard", guard), ("child", child), ("literal", &literal)] {
+    let condition = r#"if (INIT != "")"#;
+    let truthy = guard.replace(condition, "if (INIT)");
+    let otherwise = guard.replace(condition, r#"if (INIT == "") k=0; else"#);
+    let generate = guard.replace(
+        r#"if (INIT != "") $readmemh(INIT,mem);
+  end"#,
+        r#"end
+  generate if (INIT != "") begin : g
+    initial #0 $readmemh(INIT,mem);
+  end endgenerate"#,
+    );
+    assert_ne!(generate, guard);
+    let display = child.replace("$readmemh", r#"$display("load %s",FILE); $readmemh"#);
+    for (name, sv, active) in [
+        ("guard", guard, false),
+        ("truthy", &truthy, false),
+        ("otherwise", &otherwise, false),
+        ("generate", &generate, false),
+        ("display", &display, true),
+        ("child", child, true),
+        ("literal", &literal, true),
+    ] {
         f.write(&format!("{name}.sv"), sv);
         let study = manifest(
             &format!(
@@ -559,16 +580,27 @@ endmodule
             r#"{"name":"hi","test":"t","calc":"v(q)","min":0.9}"#,
             2,
         );
-        if name != "guard" {
+        if active {
             f.write("rom.hex", "1\n".repeat(8));
         }
-        f.run(&study, name, 0);
+        f.write("study.json", &study);
+        let run = |n: &str, dir: &str| {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&f.0)
+                .env("RAYON_NUM_THREADS", n)
+                .args(["study", "run", "study.json", "--out", dir, "--threads", n])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{name}: {out:?}");
+            (out.stdout, records(&f.ledgers(dir, "t")[1]))
+        };
+        assert_eq!(run("1", name), run("4", &format!("{name}-parallel")));
         let resume = ["study", "run", "study.json", "--out", name, "--resume"];
         let unchanged = f.check(&resume, 0);
         assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
 
         f.write("rom.hex", "0\n".repeat(8));
-        if name == "guard" {
+        if !active {
             let unchanged = f.check(&resume, 0);
             assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
         } else {

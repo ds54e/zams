@@ -2455,6 +2455,147 @@ fn hb_noise_figure_checks_the_fifth_conversion_harmonic() {
 }
 
 #[test]
+fn trap_integrates_exponential_b_source_with_an_osdi_load() {
+    // Exercise the CLI's actual behavioral adapter with the base-current
+    // law from trap_integrates_bjt_base_charge_with_an_osdi_load.
+    let b = Bench::new();
+    native::compile(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../zams-solve/tests/support/mock_offmos.c"),
+        &b.0.join("offmos.osdi"),
+        &[],
+    );
+    let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+    let peak = 0.9_f64;
+    let rise = 0.7e-6;
+    let expected = -1e-18 * ((peak / vt).exp_m1() * (0.2e-6 + 2. * rise * vt / peak) - 2. * rise);
+    for rtol in [1e-4, 1e-6] {
+        let deck = format!(
+            "base charge
+V1 a 0 PULSE(0 0.9 0.2u 0.7u 0.7u 0.2u 2.4u)
+Vdd vdd 0 1.8
+Vm vdd x 0
+B1 a 0 I='1e-18*(exp(v(a)/{vt})-1)'
+N9 x 0 0 0 nz
+.model nz offmos
+.option reltol={rtol}
+.tran 0.1u 2.4u
+.meas tran charge integ i(v1) from=0 to=2.4u
+.end"
+        );
+        let run = |threads| {
+            let out = b.analysis(
+                "sim",
+                "base.sp",
+                &deck,
+                &["--osdi", "offmos.osdi", "--threads", threads, "--json"],
+            );
+            let text = success(out);
+            let charge = json::parse(&text)["runs"].array()[0]["measurements"]["charge"].number();
+            assert!((charge / expected - 1.).abs() < rtol, "{text}");
+            charge.to_bits()
+        };
+        assert_eq!(run("1"), run("4"));
+    }
+}
+
+#[test]
+fn shooting_rf_resolves_ammeter_and_fixed_load_controls() {
+    let b = Bench::new();
+    let write_deck = |body: &str| {
+        let deck = format!(
+            "two-port
+V1 p1 0 DC 0 AC 1 portnum 1 z0 50
+V2 p2 0 DC 0 AC 0 portnum 2 z0 50
+{body}
+.end\n"
+        );
+        fs::write(b.0.join("rf.sp"), deck).unwrap();
+    };
+    let base = [
+        "rf",
+        "--netlist",
+        "rf.sp",
+        "--f1",
+        "1g",
+        "--rs",
+        "50",
+        "--rl",
+        "50",
+    ];
+    let run = |body: &str, mode: &[&str]| {
+        write_deck(body);
+        let report = super::deterministic_cli(&b.0, &[&base[..], mode].concat(), 0);
+        String::from_utf8(report).unwrap()
+    };
+    let lna = "Vdd vdd 0 1.8
+Vb vb 0 0.8
+Rb vb g 5k
+C1 p1 g 100p
+M1 d g s 0 nm w=100u l=0.5u
+Rs s 0 5
+RL vdd d 100
+C2 d p2 100p
+Vx d x 0
+Cd x 0 0.2p
+.model nm nmos level=1 vto=0.5 kp=200u lambda=0.05 cbd=20f cbs=20f";
+    // The series ammeter imposes the same small-signal voltage on d and x.
+    let controlled = lna.replace("RL vdd d 100", "Vt t 0 1\nRL vdd d R='100/v(t)'");
+    // Keep 0.2 pF total while placing the shared node last, with and
+    // without its own charge row.
+    let shared = lna.replace(
+        "Vx d x 0\nCd x 0 0.2p",
+        "Cx x 0 0.1p\nVs1 d t 0\nVs2 x t 0\nCt t 0 0.1p",
+    );
+    let series = lna.replace("Vx d x 0", "Vs1 d t 0\nVs2 x t 0");
+    assert_ne!(shared, lna);
+    assert_ne!(series, lna);
+    for stage in [lna, &controlled, &shared, &series] {
+        let report = run(stage, &["--p1db", "--ip3", "1.1g"]);
+        assert!(
+            (cell(&report, 0, "input_p1db_dbm") - 4.650).abs() < 0.002,
+            "{report}"
+        );
+        assert!(
+            (cell(&report, 0, "iip3_dbm") - 9.919).abs() < 0.002,
+            "{report}"
+        );
+    }
+
+    let clip = "Vt t 0 1
+C1 p1 0 1p
+R1 p1 p2 10
+D1 p1 0 dm
+.model dm d is=1e-14";
+    for load in ["Rb p1 0 R='1k/v(t)'", "B1 p1 0 I='1m*v(p1)*v(t)'"] {
+        let report = run(&format!("{clip}\n{load}"), &["--p1db"]);
+        assert!(
+            (cell(&report, 0, "input_p1db_dbm") - 10.041).abs() < 0.002,
+            "{load} {report}"
+        );
+    }
+
+    // Start near zero to stay on the unstable small-signal orbit. The
+    // negative shunt exceeds both port terminations by about 13 mS.
+    write_deck(&format!("{clip}\nB1 p1 0 I='-50m*v(p1)*v(t)'"));
+    for workers in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .env("RAYON_NUM_THREADS", workers)
+            .args(base)
+            .args(["--p1db", "--start-dbm", "-120", "--threads", workers])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unstable orbit in forced shooting"),
+            "{out:?}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
 fn driven_affine_loads_preserve_rc_poles_and_conversion() {
     let b = Bench::new();
     let rc = include_str!("../../../../tests/fixtures/issues/1053/rc.sp");

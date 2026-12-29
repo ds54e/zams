@@ -104,7 +104,7 @@ pub(super) fn modules(mut words: Words<'_>) -> BTreeMap<&str, Option<Words<'_>>>
 
 // A generate region does not introduce a scope of its own. Port lowering
 // still excludes the whole region, since it requires unconditional items.
-fn scope_tokens(body: Words<'_>, observe: bool) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn scope_tokens(body: Words<'_>, observe: bool) -> impl Iterator<Item = usize> + '_ {
     let mut depth = 0usize;
     let mut skip_until = None;
     let mut classes = 0usize;
@@ -271,25 +271,30 @@ fn child_in_body<'a>(
 }
 
 #[derive(Clone)]
-enum SignalType<'a> {
+pub(super) enum SignalType<'a> {
     Logic,
-    Packed(Words<'a>),
+    Packed(Words<'a>, Option<&'a str>),
     Real,
     Array,
-    Aggregate(Rc<BTreeMap<&'a str, SignalType<'a>>>),
+    Aggregate(Rc<BTreeMap<&'a str, SignalType<'a>>>, bool),
 }
 
 // The empty qualifier denotes a name visible without a package prefix.
-type Types<'a> = BTreeMap<(&'a str, &'a str), SignalType<'a>>;
+pub(super) type Types<'a> = BTreeMap<(&'a str, &'a str), SignalType<'a>>;
 
 fn data_type<'a>(prefix: Words<'a>, types: &Types<'a>) -> Option<SignalType<'a>> {
     let mut kind = None;
     for (i, &word) in prefix.iter().enumerate() {
         match word {
             "[" if super::logic_kind(&prefix[..i]) => {
-                return Some(SignalType::Packed(&prefix[i..]));
+                return Some(SignalType::Packed(&prefix[i..], None));
             }
             "[" | "=" => break,
+            "enum" => {
+                let base = &prefix[i + 1..];
+                return data_type(&base[..boundary(base, &["{"])], types)
+                    .or(Some(SignalType::Logic));
+            }
             "struct" | "union" => {
                 let tail = &prefix[i..];
                 let fields = tail.get(boundary(tail, &["{"]) + 1..)?;
@@ -298,11 +303,14 @@ fn data_type<'a>(prefix: Words<'a>, types: &Types<'a>) -> Option<SignalType<'a>>
                 let members = declarations(&fields[..boundary(fields, &["}"])])
                     .flat_map(|item| signals(item, types))
                     .collect();
-                return Some(SignalType::Aggregate(Rc::new(members)));
+                return Some(SignalType::Aggregate(
+                    Rc::new(members),
+                    tail.get(1) == Some(&"packed"),
+                ));
             }
             "real" | "realtime" => return Some(SignalType::Real),
             "input" | "output" | "inout" | "integer" | "int" | "byte" | "shortint" | "longint"
-            | "time" | "enum" | "parameter" | "localparam" => kind = Some(SignalType::Logic),
+            | "time" | "parameter" | "localparam" => kind = Some(SignalType::Logic),
             w if super::logic_kind(&[w]) => kind = Some(SignalType::Logic),
             "const" | "static" | "automatic" | "packed" => (),
             w => {
@@ -423,7 +431,11 @@ fn unit_types(words: Words<'_>) -> Types<'_> {
                 let mut package_local = BTreeSet::new();
                 for item in declarations(&body[..boundary(body, &["endpackage"])]) {
                     if let Some(symbol) = add_type(item, &mut package, &mut package_local) {
-                        types.insert((name, symbol), package[&("", symbol)].clone());
+                        let ty = package.get_mut(&("", symbol)).unwrap();
+                        if let SignalType::Packed(_, scope) = ty {
+                            scope.get_or_insert(name);
+                        }
+                        types.insert((name, symbol), ty.clone());
                     }
                 }
             }
@@ -433,30 +445,12 @@ fn unit_types(words: Words<'_>) -> Types<'_> {
     types
 }
 
-// Keep known left bounds for width checks. A package constant may hide
-// the width of a [size-1:0] typedef until the simulator elaborates it.
-pub(in crate::cosim) fn zero_based_typedef_ports<'a>(
-    words: Words<'a>,
-    top: &str,
-) -> Result<BTreeMap<&'a str, Option<i128>>> {
-    let (imports, ports, body) = module_parts(definition(&modules(words), top)?)?;
+// Host inputs may name any typedef visible in the selected header.
+pub(super) fn host_types<'a>(words: Words<'a>, top: &str) -> Result<Types<'a>> {
+    let (imports, _, _) = module_parts(definition(&modules(words), top)?)?;
     let mut types = unit_types(words);
     add_types(declarations(imports), &mut types);
-    let inputs = declarations(body).filter(|item| item.starts_with(&["input"]));
-    Ok(std::iter::once(ports)
-        .chain(inputs)
-        .flat_map(|item| signals(item, &types))
-        .filter_map(|(name, ty)| {
-            let SignalType::Packed(dim @ ["[", left @ .., ":", "0", "]"]) = ty else {
-                return None;
-            };
-            if left.is_empty() || left.contains(&"]") || super::oversized_index(left) {
-                return None;
-            }
-            let msb = super::range_bounds(dim, &[]).map(|(i, _)| i);
-            msb.is_none_or(|i| i >= 0).then_some((name, msb))
-        })
-        .collect())
+    Ok(types)
 }
 
 fn named_block<'a>(body: Words<'a>, name: &str) -> Result<Option<Words<'a>>> {
@@ -510,7 +504,7 @@ pub(super) fn observe(
             if let Some((_, mut kind)) = signal {
                 // Once we find a signal, only its own fields may follow.
                 for member in parts {
-                    let SignalType::Aggregate(fields) = kind else {
+                    let SignalType::Aggregate(fields, _) = kind else {
                         return Err(missing().into());
                     };
                     kind = fields.get(member).cloned().ok_or_else(missing)?;

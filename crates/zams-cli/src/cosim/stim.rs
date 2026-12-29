@@ -1,6 +1,7 @@
 //! Host latches are digital only. No guard slots or analog pads are allocated.
 use super::{
     dtl::{HostPort, HostStim},
+    ports::host::host_bounds,
     *,
 };
 use std::sync::{Arc, OnceLock};
@@ -45,37 +46,6 @@ pub(super) fn veryl_top(flags: &Flags, top: &str) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-fn host_bounds(host: &[HostPort], words: &[&str], top: Option<&str>) -> Result<Bounds> {
-    let inventory = ports::inventory::extract(words, top)?;
-    let mut typedefs = BTreeMap::new();
-    let mut bounds = Bounds::new();
-    for port in host.iter().filter(|p| p.init.len() > 1) {
-        let unresolved = || {
-            format!(
-                "COSIM-WIDTH: unresolved range on host port {}.{}",
-                inventory.top, port.name
-            )
-        };
-        let decl = inventory.ports.get(&port.name).ok_or_else(unresolved)?;
-        let (left, right) = if let Some(range) = decl.bounds {
-            range
-        } else {
-            // Hidden typedefs use [width-1:0]. Do not silently relabel
-            // an ascending or shifted bus, or treat a scalar as a bus.
-            if typedefs.is_empty() {
-                typedefs = ports::zero_based_typedef_ports(words, &inventory.top)?;
-            }
-            let left = typedefs.get(port.name.as_str()).ok_or_else(unresolved)?;
-            (left.unwrap_or((port.init.len() - 1) as i128), 0)
-        };
-        if left.abs_diff(right) != (port.init.len() - 1) as u128 {
-            return Err(format!("COSIM-WIDTH: host width mismatch on {}", port.name).into());
-        }
-        bounds.insert(port.name.clone(), (left, right));
-    }
-    Ok(bounds)
 }
 
 fn load_host_bounds(host: &[HostPort]) -> Result<Bounds> {
@@ -470,6 +440,7 @@ mod tests {
             let src = format!(
                 "package p; parameter W=2; typedef logic [1:0] sel_t;
                  typedef logic [W-1:0] word_t; typedef logic [2:0] wide_t; endpackage
+                 package q; parameter W=3; endpackage
                  typedef logic [0:1] sel_t;
                  module dut {decl}; endmodule"
             );
@@ -480,10 +451,35 @@ mod tests {
         assert_eq!(inspect("(input p::word_t sel)")?["sel"], (1, 0));
         assert_eq!(inspect("import p::*; (input sel_t sel)")?["sel"], (1, 0));
         assert_eq!(inspect("(input wire [4:5] sel)")?["sel"], (4, 5));
+        assert_eq!(
+            inspect("#(parameter N=4, M=(N+1)*2) (input [M/2-1:p::W+1] sel)")?["sel"],
+            (4, 3)
+        );
         for decl in [
+            "import p::*; (input [W-1:0] sel)",
+            "import p::W; #(parameter N=W) (input [N-1:0] sel)",
+            "import p::*, q::*; #(parameter W=2) (input [W-1:0] sel)",
+            "#(parameter N=1) (input [2**N-1:0] sel)",
+            "(input [(1<<1+1)-3:0] sel)",
+            "(input [2*2**2-7:0] sel)",
+        ] {
+            assert_eq!(inspect(decl)?["sel"], (1, 0), "{decl}");
+        }
+        for decl in [
+            "import p::*, q::*; (input [W-1:0] sel)",
+            "import p::*; #(parameter W=missing) (input [W-1:0] sel)",
+            "import p::*; #(parameter logic [2:0] W=5) (input [W-1:0] sel)",
+            "(input p::word_t [1:0] sel)",
+            "(input [1<<128:0] sel)",
+            "(input [2**128:0] sel)",
+            "(input [1<<-1:0] sel)",
             "(input sel_t sel)",
             "(input p::wide_t sel)",
             "(input wire [W-1:0] sel)",
+            "(input wire [p::UNKNOWN-1:0] sel)",
+            "(input wire [4/0:0] sel)",
+            "(input wire [1:0][1:0] sel)",
+            "(input wire [2*p::W-1:0] sel)",
             "(input wire [2:0] sel)",
             "(input wire sel)",
             "(input p::sel_t other)",
@@ -491,6 +487,14 @@ mod tests {
             let err = inspect(decl).unwrap_err();
             assert!(err.to_string().contains("COSIM-WIDTH"), "{decl}: {err}");
         }
+        let unit = ports::tokens(
+            "package p; parameter W=2; endpackage
+             package q; parameter W=3; endpackage
+             import p::*;
+             module sibling import q::*; (); endmodule
+             module dut(input [W-1:0] sel); endmodule",
+        );
+        assert_eq!(host_bounds(&host, &unit, Some("dut"))?["sel"], (1, 0));
         Ok(())
     }
 
