@@ -499,25 +499,63 @@ impl crate::CircuitBuilder {
 }
 
 impl crate::Circuit {
+    fn triggers(&self) -> impl Iterator<Item = &Trigger> {
+        self.event_bindings.iter().flat_map(|b| b.triggers.iter())
+    }
+
     pub(crate) fn typed_guards(&self) -> impl Iterator<Item = &crate::SsE2l> {
-        self.event_bindings
-            .iter()
-            .flat_map(|b| b.triggers.iter())
-            .filter_map(|t| {
-                if let Trigger::Guard(g) = t {
-                    Some(g)
-                } else {
-                    None
-                }
-            })
+        self.triggers().filter_map(|t| {
+            if let Trigger::Guard(g) = t {
+                Some(g)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn first_tick_after(&self, t: f64) -> Option<f64> {
+        self.triggers()
+            .filter_map(|e| e.next_tick(t))
+            .min_by(f64::total_cmp)
+    }
+
+    // Independent start + n * period calculations can round a common tick
+    // differently. Land on the earliest tick and consume its whole group.
+    // Reconstruct that boundary from the epochs, including on replay or at
+    // an intervening stop. A stop just before the first tick consumes none.
+    fn timer_cutoff(&self, t: f64) -> f64 {
+        const ULPS: u64 = 4;
+        if t <= 0. {
+            return t;
+        }
+        let before = f64::from_bits(t.to_bits().saturating_sub(ULPS + 1));
+        let Some(first) = self.first_tick_after(before).filter(|&tick| tick <= t) else {
+            return t;
+        };
+        let mut through = f64::from_bits((first.to_bits() + ULPS).min(f64::INFINITY.to_bits()));
+        // Never merge successive ticks of the same clock.
+        for trigger in self.triggers() {
+            if let Some(next) = trigger
+                .next_tick(before)
+                .filter(|&tick| tick <= through)
+                .and_then(|tick| trigger.next_tick(tick))
+            {
+                through = through.min(next.next_down());
+            }
+        }
+        through.max(t)
     }
 
     pub(crate) fn next_timer(&self, t: f64) -> Option<f64> {
-        self.event_bindings
-            .iter()
-            .flat_map(|b| b.triggers.iter())
-            .filter_map(|e| e.next_tick(t))
-            .min_by(f64::total_cmp)
+        self.first_tick_after(self.timer_cutoff(t))
+    }
+
+    pub(crate) fn schedule_timers(&self, actions: &mut Vec<Assignment>, start: f64, end: f64) {
+        let after = self.timer_cutoff(start);
+        let through = self.timer_cutoff(end);
+        self.schedule_events(actions, |e| {
+            e.next_tick(after).is_some_and(|tick| tick <= through)
+        });
     }
 
     pub(crate) fn schedule_events(

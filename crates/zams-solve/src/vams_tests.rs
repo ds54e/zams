@@ -46,6 +46,32 @@ fn guard(node: Node, level: f64, kind: EventKind) -> crate::SsE2l {
 }
 
 #[test]
+fn exact_endpoint_arms_the_return_edge_before_feedback() -> Result<()> {
+    for (kind, start) in [(EventKind::Rising, -1.), (EventKind::Falling, 1.)] {
+        let step = DenseStep {
+            start: 0.,
+            end: 1.,
+            middle: 0.5,
+            first: vec![start].into(),
+            stage: vec![start * 0.5],
+            last: vec![0.].into(),
+            method: Method::Trapezoidal,
+        };
+        let mut g = guard(Node(0), 0., kind);
+        g.initialize(&step.first);
+        let initial = g.state();
+        let edges = g.observe(&step)?;
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].time, step.end);
+        // The instantaneous reversal is filtered by direction, but must
+        // put the guard back on the starting side of the next crossing.
+        assert!(g.jump(step.end, &step.first).is_none());
+        assert_eq!(g.state(), initial);
+    }
+    Ok(())
+}
+
+#[test]
 fn secant_isolates_both_directions_in_one_step() {
     let step = DenseStep {
         start: 0.,

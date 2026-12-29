@@ -218,6 +218,46 @@ fn monitor_rng(sim: &Simulator) -> Vec<u8> {
 }
 
 #[test]
+fn coincident_timers_share_one_landing_across_replay() -> Result<()> {
+    let first = 1_f64;
+    let late = first.next_up().next_up();
+    let separate = f64::from_bits(first.to_bits() + 16);
+    let mut b = CircuitBuilder::new();
+    let once = |start| Trigger::Timer {
+        start,
+        period: None,
+    };
+    let clock = Trigger::Timer {
+        start: separate,
+        period: Some(separate.next_up() - separate),
+    };
+    b.bind_stateful_events(
+        "top.m",
+        SEED,
+        vec![once(late), once(first), clock],
+        vec![],
+        vec![],
+        Arc::new(Sampler),
+    )?;
+    let mut sim = simulator(b, false)?;
+    assert_eq!(sim.circuit.next_timer(first.next_down()), Some(first));
+    sim.advance(first)?;
+    let mark = sim.snapshot()?;
+    for _ in 0..2 {
+        for t in [first, first.next_up(), late] {
+            assert_eq!(sim.circuit.next_timer(t), Some(separate));
+        }
+        sim.advance(separate)?;
+        let times: Vec<_> = runtime(&sim).strobes.iter().map(|s| s.time).collect();
+        assert_eq!(times, [first, first, separate]);
+        // A second tick of the same clock must remain pending even one ULP away.
+        assert_eq!(sim.circuit.next_timer(separate), Some(separate.next_up()));
+        sim.restore(&mark)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn initial_step_monitor_settles_in_one_pass() -> Result<()> {
     use crate::api::{AmsDriverHandle, AmsSignalId};
     use std::sync::atomic::{AtomicUsize, Ordering};

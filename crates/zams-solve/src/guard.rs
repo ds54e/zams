@@ -670,6 +670,10 @@ impl SsE2l {
                 && ((a > margin && b > margin) || (a < -margin && b < -margin))
         })
     }
+    fn rearm(&mut self, g: [f64; 2]) {
+        self.armed[0] |= g[0] >= self.epsilon_arm;
+        self.armed[1] |= g[1] <= -self.epsilon_arm;
+    }
     fn target(&mut self, v: impl Fn(Node) -> f64) -> Logic {
         let g = self.guards(&v);
         // Initialization and instantaneous jumps have no error channel.
@@ -677,12 +681,7 @@ impl SsE2l {
             self.armed = [true; 2];
             return Logic::X;
         }
-        if g[0] >= self.epsilon_arm {
-            self.armed[0] = true
-        }
-        if g[1] <= -self.epsilon_arm {
-            self.armed[1] = true
-        }
+        self.rearm(g);
         // Hold the Schmitt decision through its propagation delay. A
         // pending X is not a trip and may still clear on recovery.
         let held = match self.pending {
@@ -1049,6 +1048,10 @@ impl SsE2l {
                 None
             };
             if let Some(target) = target {
+                // This slope-qualified landing bypasses target(). Arm the
+                // return edge before an assignment can move the threshold
+                // back across the signal at this same instant.
+                self.rearm(g);
                 self.request(s.end, target);
                 out.extend(self.flush(s.end));
             }

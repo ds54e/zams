@@ -8294,7 +8294,7 @@ impl Simulator {
             sample.circuit.accept_wave_step(&s, merged_corner)?;
             if !self.circuit.event_bindings.is_empty() {
                 self.circuit
-                    .schedule_events(&mut assignments, |e| e.next_tick(self.time) == Some(end));
+                    .schedule_timers(&mut assignments, self.time, end);
             }
             let mut post = None;
             let line_jump = self.circuit.line_jump_arrives(end);

@@ -50,6 +50,30 @@ impl Bench {
         let probe = if analysis == "op" { &[][..] } else { PROBE };
         csv(&self.ok(&[&[analysis], MODEL, probe, extra].concat()).0)
     }
+    fn accepted_rows(&self, probes: &str) -> Vec<Vec<f64>> {
+        let wave = |threads: &str, file: &str| {
+            let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&self.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .arg("sim")
+                .args(MODEL)
+                .args(["--threads", threads, "--probe", probes])
+                .args(["--wave-grid", "accepted", "--wave-out", file])
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            fs::read(self.0.join(file)).unwrap()
+        };
+        assert!(
+            wave("1", "one.zwf") == wave("4", "four.zwf"),
+            "accepted waveforms differ"
+        );
+        csv(&self.ok(&["wave", "query", "one.zwf", "--probe", probes]).0)
+    }
 }
 fn csv(text: &str) -> Vec<Vec<f64>> {
     text.lines()
@@ -59,6 +83,75 @@ fn csv(text: &str) -> Vec<Vec<f64>> {
 }
 fn close(x: f64, want: f64, tol: f64) {
     assert!((x - want).abs() <= tol, "{x} vs {want}");
+}
+
+#[test]
+fn cross_rearms_when_its_own_threshold_jumps() {
+    let b = Bench::new(
+        "module m(inout electrical ph,nx);
+        integer n;
+        analog begin
+          @(initial_step) n=1;
+          @(cross(V(ph)-V(nx),1)) n=n+1;
+          V(nx)<+n;
+        end endmodule",
+    );
+    b.write(
+        "bench.sp",
+        "moving threshold
+I1 0 ph 2u
+C1 ph 0 100p ic=0
+R1 nx 0 1k
+.tran 50n 1.01m uic
+.end",
+    );
+    let rows = b.accepted_rows("v(ph),v(nx)");
+    // At 20 mV/us, the ramp passes each integer volt once every 50 us.
+    let mut threshold = 1.;
+    assert_eq!(rows[0][2], threshold);
+    for row in &rows {
+        if row[2] != threshold {
+            close(row[1], threshold, 1e-8);
+            threshold += 1.;
+            assert_eq!(row[2], threshold);
+        }
+    }
+    close(rows.last().unwrap()[1], 20.2, 1e-8);
+    assert_eq!(threshold, 21.);
+}
+
+#[test]
+fn coincident_timers_count_then_dump_at_the_same_instant() {
+    let b = Bench::new(
+        "module m(inout electrical s,c,w);
+        integer cnt,r,bad,windows;
+        real tick;
+        analog begin
+          @(initial_step) begin cnt=0; r=5; bad=0; windows=0; end
+          @(timer(10n,10n)) begin cnt=cnt+1; tick=$abstime; end
+          @(timer(50n,50n)) begin
+            r=cnt; if (cnt!=5 || tick!=$abstime) bad=bad+1;
+            cnt=0; windows=windows+1;
+          end
+          V(s)<+transition(r,0,1n);
+          V(c)<+transition(bad,0,1n);
+          V(w)<+windows;
+        end endmodule",
+    );
+    b.write(
+        "bench.sp",
+        "accumulate and dump
+R1 s 0 1k
+R2 c 0 1k
+R3 w 0 1k
+.tran 25n 2.025u
+.end",
+    );
+    let rows = b.accepted_rows("v(s),v(c),v(w)");
+    assert_eq!(rows.last().unwrap()[3], 40.);
+    for row in rows {
+        assert_eq!(&row[1..3], &[5., 0.], "t={}", row[0]);
+    }
 }
 
 #[test]
