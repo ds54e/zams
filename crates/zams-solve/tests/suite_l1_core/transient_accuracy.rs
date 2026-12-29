@@ -1785,7 +1785,8 @@ Rk k 0 1k
 Ck k 0 1n
 .tran 50n 20u"
             ),
-            |sim| check_rectifier_peak(sim, 20e-6, peak, 1e-4),
+            // Adaptive non-Trap step endpoints can straddle the 50 kHz crest by ~120 uV across libm implementations; SpiceTrap stays at 10 uV.
+            |sim| check_rectifier_peak(sim, 20e-6, peak, 2e-4),
         )?;
     }
     Ok(())
