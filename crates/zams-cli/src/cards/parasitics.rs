@@ -102,6 +102,36 @@ pub(crate) fn check_resistance(name: &str, value: f64) -> Result<()> {
     Ok(())
 }
 
+// Under UIC the private plate starts at the declared terminal voltage.
+// Match the pair emitted by expand after port binding, so .ic can live in
+// either the caller or the cell. An explicit C ic= still sets its own charge.
+pub(crate) fn seed_series_capacitors(deck: &mut zams_solve::SpiceDeck) {
+    if deck.ic.is_empty() {
+        return;
+    }
+    let seeds: Vec<_> = deck
+        .elements()
+        .array_windows()
+        .filter_map(|[r, c]| {
+            if r.kind != 'r'
+                || c.kind != 'c'
+                || r.location.as_ref()? != c.location.as_ref()?
+                || !r.name.rsplit('.').next()?.starts_with("r__lt_")
+            {
+                return None;
+            }
+            let [terminal, plate] = r.nodes.as_slice() else {
+                return None;
+            };
+            let volts = *deck.ic.get(terminal)?;
+            (c.nodes.first()? == plate).then(|| (plate.clone(), volts))
+        })
+        .collect();
+    for (plate, volts) in seeds {
+        deck.ic.entry(plate).or_insert(volts);
+    }
+}
+
 // All parts of one lowered card are adjacent and retain its physical origin.
 // Only group the generated elements, never a user's similarly named resistor.
 pub(crate) fn principal<'a>(group: &[&'a SpiceLine]) -> Option<&'a SpiceLine> {

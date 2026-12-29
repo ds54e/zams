@@ -1,5 +1,5 @@
 //! Every benchmark has an independent physical oracle. A failure to compile,
-//! report, execute or match even one deck fails the stronger 60/60 gate.
+//! report, execute or match even one deck fails the entire suite.
 #[path = "../support/test_dir.rs"]
 mod test_dir;
 use std::{f64::consts::FRAC_1_SQRT_2 as POLE, fs, process::Command};
@@ -457,7 +457,7 @@ Ediff delta 0 a b 1",
         &[0.5],
     ),
 ];
-const LTSPICE: [Case; 20] = [
+const LTSPICE: [Case; 21] = [
     (
         "stepped source",
         "dc",
@@ -643,6 +643,9 @@ x3 b c vdd inv
 .meas tran stagger trig v(a) val=0.9 rise=2 targ v(c) val=0.9 rise=2",
         &[3.],
     ),
+    // At one time constant, y = 2 - (2 - Vcap(0)) / (2e).
+    // The terminal .ic seeds the private plate unless the capacitor
+    // specifies its own initial voltage.
     (
         "snubber",
         "sim",
@@ -650,6 +653,17 @@ x3 b c vdd inv
         "V1 a 0 2
 R1 a y 100
 C1 y 0 10n Rser=100
+.ic v(y)=1
+.tran 5n 2u uic",
+        &[2. - 0.5 / std::f64::consts::E],
+    ),
+    (
+        "snubber with uncharged capacitor",
+        "sim",
+        "v(y)",
+        "V1 a 0 2
+R1 a y 100
+C1 y 0 10n Rser=100 ic=0
 .ic v(y)=1
 .tran 5n 2u uic",
         &[1.63212056],
@@ -743,7 +757,7 @@ fn verify_report(text: &str, dialect: &str, src: &str) {
     }
 }
 
-fn run(dialect: &str, ext: &str, cases: &[Case; 20]) {
+fn run(dialect: &str, ext: &str, cases: &[Case]) {
     let dir = test_dir::create("commercial");
     fs::write(dir.join("match.s1p"), "# Hz S RI R 50\n1e3 0 0\n").unwrap();
     let mut failed = Vec::new();
@@ -844,8 +858,9 @@ fn run(dialect: &str, ext: &str, cases: &[Case; 20]) {
     fs::remove_dir_all(dir).unwrap();
     assert!(
         failed.is_empty(),
-        "{}/20 passed\n{}",
-        20 - failed.len(),
+        "{}/{} passed\n{}",
+        cases.len() - failed.len(),
+        cases.len(),
         failed.join("\n")
     );
 }

@@ -2249,6 +2249,7 @@ impl<'a> DeckPlan<'a> {
             }
         }
         if uic {
+            crate::cards::parasitics::seed_series_capacitors(&mut deck);
             // Newton guesses must never supply stored charge in a UIC run.
             extra.retain(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)));
         }

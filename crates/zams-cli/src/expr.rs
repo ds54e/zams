@@ -327,6 +327,13 @@ impl EvalMode {
 }
 
 impl Expr {
+    /// Check a discarded operand before substitution. Function declarations
+    /// can still be pending, and an unused draw must not reach the trial.
+    pub(crate) fn check_syntax(s: &str) -> Result<()> {
+        let s = zams_solve::SpiceTemplate::normalize_micro_suffixes(s)?;
+        Self::parse_law(&s, None, scalar, Law::Syntax).map(drop)
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         Self::parse_with_seed(s, None)
     }
@@ -1147,6 +1154,7 @@ impl std::fmt::Display for ExpressionTooDeep {
 impl std::error::Error for ExpressionTooDeep {}
 
 enum Law {
+    Syntax,
     Scalar,
     Measurement,
     Live { allow_ddt: bool },
@@ -1172,7 +1180,11 @@ impl Parser<'_> {
     fn complete_expression(&mut self, remaining: usize) -> Result<(Expr, usize)> {
         let expr = self.expression(0, remaining)?;
         if !self.rest.trim().is_empty() {
-            return Err(syntax_error("unexpected expression suffix", self.rest).into());
+            let message = match self.law {
+                Law::Syntax => "expression syntax near",
+                _ => "unexpected expression suffix",
+            };
+            return Err(syntax_error(message, self.rest).into());
         }
         Ok(expr)
     }
@@ -1296,19 +1308,29 @@ impl Parser<'_> {
             };
             return Ok((probe, 1));
         }
+        // A user .func can take any number of arguments, including zero.
+        // Check the argument expressions without binding the function.
+        let syntax = matches!(self.law, Law::Syntax);
+        if syntax && core::take(&mut self.rest, ")") {
+            return Ok((Expr::Call(name, Vec::new()), 1));
+        }
         let (first, first_height) = self.expression(0, child)?;
         let mut height = first_height;
         let mut args = vec![first];
         while core::take(&mut self.rest, ",") {
             // Only these variadic functions can accept a fourth argument.
-            if args.len() == 3 && !matches!(name.as_str(), "min" | "max" | "pwl") {
+            if !syntax && args.len() == 3 && !matches!(name.as_str(), "min" | "max" | "pwl") {
                 return Err(format!("invalid function {name} or argument count").into());
             }
             let (arg, arg_height) = self.expression(0, child)?;
             height = height.max(arg_height);
             args.push(arg);
         }
-        if !core::take(&mut self.rest, ")")
+        let closed = core::take(&mut self.rest, ")");
+        if syntax && closed {
+            return Ok((Expr::Call(name, args), height + 1));
+        }
+        if !closed
             || !match (name.as_str(), args.len()) {
                 ("if" | "limit" | "agauss" | "gauss", 3) => true,
                 ("ddt", 1) => matches!(self.law, Law::Live { allow_ddt: true }),

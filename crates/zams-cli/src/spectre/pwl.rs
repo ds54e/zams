@@ -35,7 +35,7 @@ pub(crate) struct Files {
     pub(crate) campaign: Option<Arc<crate::cards::CampaignSources>>,
     data: RwLock<BTreeMap<(PathBuf, bool), Points>>,
     // Prebound cards can read immutable waveform data directly on every die.
-    sources: BTreeMap<(Arc<Path>, usize), Points>,
+    sources: BTreeMap<(Arc<Path>, usize), (String, Points)>,
 }
 impl Files {
     pub fn load(
@@ -139,7 +139,12 @@ impl Files {
     }
     fn points(&self, line: &SpiceLine) -> Option<&Points> {
         let loc = line.source.as_ref()?;
-        self.sources.get(&(loc.file.clone(), loc.line))
+        // Generated parasitics share the physical line with their source.
+        // Only the original device owns the waveform.
+        let (owner, points) = self.sources.get(&(loc.file.clone(), loc.line))?;
+        owner
+            .eq_ignore_ascii_case(split(&line.text).0)
+            .then_some(points)
     }
     pub fn source(
         &self,
@@ -175,7 +180,8 @@ impl Files {
         let path = crate::source_text::canonicalize_input(&path).unwrap_or(path);
         let points = self.read(&path, false)?;
         inputs.insert(path);
-        self.sources.insert(key, points);
+        self.sources
+            .insert(key, (split(&text).0.to_owned(), points));
         line.text = text;
         Ok(())
     }

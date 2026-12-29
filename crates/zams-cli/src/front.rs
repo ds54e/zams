@@ -5683,6 +5683,22 @@ struct Parameters {
 }
 
 impl Parameters {
+    // Scalar --set replaces the definition itself. Sweeps and call arguments
+    // instead shadow it in the selected scope. Check the original RHS at
+    // either boundary, using the same units and origin as a nominal run.
+    fn check_replaced<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        for name in names {
+            let Some(rhs) = self.defs.get(name) else {
+                continue;
+            };
+            let origin = self.origins.get(name).and_then(Option::as_ref);
+            crate::expr::decimal_bindings(rhs)
+                .and_then(|s| Expr::check_syntax(&s))
+                .map_err(|e| located_at(origin, e))?;
+        }
+        Ok(())
+    }
+
     fn at(defs: Defs, line: &SpiceLine) -> Self {
         let origins = defs
             .keys()
@@ -6269,6 +6285,7 @@ impl<'a> Block<'a> {
                 }
                 self.fallback_params.insert(name.clone());
             } else {
+                self.params.check_replaced([name])?;
                 self.params.extend(Parameters::parse(args, line)?);
                 // Protect the CLI value during both base and .alter replay,
                 // including guards after a deferred declaration of this name.
@@ -10020,7 +10037,7 @@ impl<'a> Expansion<'a> {
                 .try_into()
                 .map_err(|_| format!("expected two terminals on {cmd}").into())
         };
-        let nominal = stepped.unwrap_or(&nominal);
+        let nominal = passive::stepped_value(&nominal, stepped)?;
         if charge_or_flux || (kind != "r" && behavioral_resistance(nominal)) {
             if self.reference {
                 if charge_or_flux {
@@ -10742,7 +10759,11 @@ impl<'a> Expansion<'a> {
                     // Block::read already hoisted the final unconditional values.
                     // Only replay names shadowed by selected declarations.
                     if guard_depth > 0 || !shadowed.is_empty() {
-                        let mut declarations = parameters(Parameters::parse(args, line)?);
+                        let declarations = Parameters::parse(args, line)?;
+                        if !self.collecting_temperature && selected.is_some() {
+                            declarations.check_replaced(protected)?;
+                        }
+                        let mut declarations = parameters(declarations);
                         if guard_depth > 0 {
                             shadowed.extend(declarations.defs.keys().cloned());
                         } else {
@@ -10803,6 +10824,9 @@ impl<'a> Expansion<'a> {
             selected.push((key.clone(), file.clone()));
             self.includes.push((key, file.clone()));
             self.inputs.extend(file.inputs.iter().cloned());
+            if !self.collecting_temperature {
+                file.params.check_replaced(protected)?;
+            }
             let defaults = parameters(file.params.clone());
             shadowed.extend(defaults.defs.keys().cloned());
             if let Some(grid) = &mut state.grid {
@@ -11270,6 +11294,9 @@ impl<'a> Expansion<'a> {
             )?;
         }
         scope.process_args.clear();
+        if !self.collecting_temperature {
+            b.params.check_replaced(scope.overrides.keys())?;
+        }
         scope.apply_overrides();
         if let Some(line) = temperature_card {
             resolve("temper", &defaults, &mut scope.env, scope_key)

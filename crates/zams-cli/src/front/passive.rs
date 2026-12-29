@@ -1,6 +1,17 @@
 //! Apply the final deck scale to passive devices and rectangular junctions.
 use super::*;
 
+// Only the nominal expression belongs to the sweep. After removing any
+// model and modifiers, it must still be one complete operand.
+pub(super) fn stepped_value<'a>(nominal: &'a str, step: Option<&'a str>) -> Result<&'a str> {
+    if let Some(value) = step {
+        Expr::check_syntax(nominal)?;
+        Ok(value)
+    } else {
+        Ok(nominal)
+    }
+}
+
 pub(super) fn model_kind(kind: &str) -> Option<&'static str> {
     if kind.eq_ignore_ascii_case("c") {
         Some("C")
@@ -90,6 +101,7 @@ impl Models {
             let Some((_, r)) = params.iter_mut().find(|(k, _)| resistor && k == "r") else {
                 return Err(format!("cannot .step geometry-derived value of {cmd}").into());
             };
+            Expr::check_syntax(r)?;
             value.clone_into(r);
         }
         // Model expressions and statistical draws belong to the declaration.

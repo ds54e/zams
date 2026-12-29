@@ -32,14 +32,30 @@ impl Deck {
     fn run(&self, cmd: &str, args: &[&str]) -> Output {
         self.run_netlist("test.sp", cmd, args)
     }
-    fn run_netlist(&self, name: &str, cmd: &str, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_zams"))
+    fn command(&self, name: &str, cmd: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+        command
             .current_dir(&self.0)
             .args(analysis_command::args(cmd))
             .args(["--netlist", name])
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
+    }
+    fn run_netlist(&self, name: &str, cmd: &str, args: &[&str]) -> Output {
+        self.command(name, cmd, args).output().unwrap()
+    }
+    fn run_exact(&self, cmd: &str, args: &[&str]) -> Output {
+        let run = |n| {
+            self.command("test.sp", cmd, args)
+                .args(["--threads", n])
+                .env("RAYON_NUM_THREADS", n)
+                .output()
+                .unwrap()
+        };
+        // CSV uses round-trip precision. Compare every field and diagnostic.
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        serial
     }
 }
 impl Drop for Deck {
@@ -3759,6 +3775,27 @@ R2 out dd 2k
 }
 
 #[test]
+fn issue_2038_file_pwl_keeps_its_series_and_shunt_elements() {
+    let probe = ["--probe", "v(a),i(v1)"];
+    for (options, bias) in [
+        ("Rser=1k", "1,-0.001"),
+        ("Rpar=1k", "2,-0.004"),
+        ("Rser=1k Cpar=1n", "1,-0.001"),
+    ] {
+        let text = format!(
+            "file source\nV1 a 0 PWL FILE=\"w.txt\" {options}\nRL a 0 1k\n.op\n.tran 1u 2u"
+        );
+        let deck = Deck::new(&text);
+        deck.write("w.txt", "0 2\n1u 4\n");
+        let dc = output(deck.run_exact("dc", &probe));
+        assert_eq!(dc, format!("v(a),i(v1)\n{bias}\n"));
+        let wave = output(deck.run_exact("sim", &probe));
+        deck.write("test.sp", &text.replace("FILE=\"w.txt\"", "(0 2 1u 4)"));
+        assert_eq!(wave, output(deck.run_exact("sim", &probe)));
+    }
+}
+
+#[test]
 fn file_waveforms_keep_independent_dc_ac_and_transient_values() {
     for (volts, amps) in [
         ("DC {bias} PWL FILE=\"v.txt\" AC 3", "4 PWL FILE=\"i.txt\""),
@@ -4799,6 +4836,34 @@ fn uic_starts_without_dc_and_diagnoses_conflicting_options_at_the_card() {
         error.contains("run.inc:2: conflicting") && error.contains("run.inc:1"),
         "{error}"
     );
+}
+
+#[test]
+fn issue_2035_uic_seeds_only_the_private_plate_of_a_series_capacitor() {
+    let decay = 10. / 10.005 * (-50e-6_f64 / (10.005 * 10e-6)).exp();
+    let check = |text: &str, probe: &str, volts: f64| {
+        let deck = Deck::new(&format!("ESR\n{text}\n.ic v(out)=5\n.tran 1u 100u uic"));
+        let csv = output(deck.run_exact("sim", &["--probe", probe]));
+        let (t, v) = csv.lines().nth(50).unwrap().split_once(',').unwrap();
+        close(t.parse().unwrap(), 50e-6, 1e-18);
+        close(v.parse().unwrap(), volts * decay, 3e-5);
+    };
+    for (card, volts) in [
+        ("C1 out 0 10u Rser=5m", 5.),
+        ("C1 0 out 10u Rser=5m", 5.),
+        ("C1 out 0 10u Rser=5m ic=1", 1.),
+        (".subckt cell p\nC1 p 0 10u Rser=5m\n.ends\nX1 out cell", 5.),
+        ("R__lt_0 out __lt_0 5m\nC1 __lt_0 0 10u", 0.),
+    ] {
+        check(&format!("{card}\nRL out 0 10"), "v(out)", volts);
+    }
+    for pins in ["out ref", "ref out"] {
+        check(
+            &format!("C1 {pins} 10u Rser=5m\nRL out ref 10\nVref ref 0 2\n.ic v(ref)=2"),
+            "v(out,ref)",
+            3.,
+        );
+    }
 }
 
 #[test]
@@ -13242,6 +13307,121 @@ R2 out 0 1k
         assert_eq!(runs[1]["points"].number(), 2.);
         assert_eq!(runs[0]["table"]["rows"].array()[2].at(2), 1.5);
         assert_eq!(runs[1]["table"]["rows"].array()[1].at(2), 1.);
+    }
+}
+
+#[test]
+fn issue_2036_parameter_overrides_check_syntax_without_evaluating_defaults() {
+    let circuit =
+        "divider\n.param load=1k\n.param w=1k load 5k\nV1 a 0 2\nR1 a o {w}\nR2 o 0 {load}\n.op";
+    let step = format!("{circuit}\n.step param w list 1k 2k");
+    let guarded = circuit.replace(
+        ".param w=1k load 5k",
+        ".if load\n.param w=1k load 5k\n.endif",
+    );
+    let cell = "simulator lang=spectre
+parameters load=1k
+subckt cell (a b)
+parameters w=1k load 5k
+R1 (a b) resistor r=w
+R2 (b 0) resistor r=load
+ends cell
+V1 (a 0) vsource dc=2
+X1 (a o) cell w=2k
+d1 dc";
+    let probe = ["--probe", "v(o)"];
+    let set = ["--probe", "v(o)", "--set", "w=2k"];
+    for (text, args, location) in [
+        (step.as_str(), &probe[..], ":3:"),
+        (circuit, &set, ":3:"),
+        (&guarded, &set, ":4:"),
+        (cell, &probe, ":4:"),
+    ] {
+        let deck = Deck::new(text);
+        let run = || deck.run_exact("dc", args);
+        let bad = run();
+        assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+        assert!(bad.stdout.is_empty());
+        let error = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            error.contains(location) && error.contains("expression syntax near \"load "),
+            "{error}"
+        );
+
+        deck.write("test.sp", &text.replace("1k load 5k", "{missing+1/0}"));
+        let csv = output(run());
+        assert!(csv.ends_with("0.6666666666666666\n"), "{csv}");
+    }
+    let good = Deck::new(&step.replace("load 5k", "load=5k"));
+    let csv = output(good.run_exact("dc", &probe));
+    assert_eq!(
+        csv,
+        "w,v(o)\n1000,1.6666666666666665\n2000,1.4285714285714286\n"
+    );
+    // --set can replace a definition before user functions are expanded.
+    let functions = circuit.replace(
+        ".param w=1k load 5k",
+        ".func f() {1/0}\n.func choose(a,b,c,d) {missing+d}\n.param w={choose(1,2,3,f())}",
+    );
+    let csv = output(Deck::new(&functions).run_exact("dc", &set));
+    assert_eq!(csv, "v(o)\n0.6666666666666666\n");
+}
+
+#[test]
+fn issue_2037_sweeps_validate_the_original_passive_or_source_operand() {
+    let divider =
+        "divider\nV1 a 0 1\nR1 a o 1k\nR2 o 0 1k rpoly\n.model rpoly r(tc1=10m)\n.temp 127";
+    let probe = ["--probe", "v(o)"];
+    for sweep in [".step R2 list 1k 2k\n.op", ".dc R2 1k 2k 1k"] {
+        let valid = format!("{divider}\n{sweep}");
+        let deck = Deck::new(&valid);
+        let csv = output(deck.run_exact("dc", &probe));
+        assert_eq!(csv, "r2,v(o)\n1000,0.6666666666666666\n2000,0.8\n");
+        deck.write("test.sp", &valid.replace("1k rpoly", "{missing+1/0} rpoly"));
+        assert_eq!(csv, output(deck.run_exact("dc", &probe)));
+        for (bad, expected) in [
+            ("1k rpolly", "expression syntax near \"rpolly\""),
+            ("1k tc1 10m", "expression syntax near \"tc1"),
+            ("{1 +} rpoly", "expected expression"),
+        ] {
+            deck.write("test.sp", &valid.replace("1k rpoly", bad));
+            let run = deck.run_exact("dc", &probe);
+            assert_eq!(run.status.code(), Some(3), "{bad}: {run:?}");
+            assert!(run.stdout.is_empty());
+            let error = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                error.contains("test.sp:4:") && error.contains(expected),
+                "{error}"
+            );
+        }
+    }
+    for (cmd, card, axis, typo) in [
+        ("ac", "C2 o 0 1n cpolly", "C2 list 1n 2n", "cpolly"),
+        (
+            "ac",
+            "C2 o 0 {1 +} cpoly",
+            "C2 list 1n 2n",
+            "expected expression",
+        ),
+        ("dc", "V2 o 0 1 ACC 1", "V2 list 1 2", "ACC"),
+        (
+            "dc",
+            "V2 o 0 DC 1 ACC 1 PWL FILE=w.txt",
+            "V2 list 1 2",
+            "ACC",
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "sweep\nV1 a 0 1 AC 1\nR1 a o 1k\n{card}\n.model cpoly c(tc1=10m)\n.ac lin 1 100k 100k\n.step {axis}"
+        ));
+        deck.write("w.txt", "0 1\n1u 2\n");
+        let run = deck.run_exact(cmd, &probe);
+        assert_eq!(run.status.code(), Some(3), "{run:?}");
+        assert!(run.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains(typo),
+            "{run:?}"
+        );
     }
 }
 

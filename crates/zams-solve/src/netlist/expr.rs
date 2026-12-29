@@ -474,8 +474,9 @@ impl<F: FnMut(&str, &mut bool) -> Result<Operand>> Parser<'_, F> {
         self.active.then(|| finite(v)).transpose()
     }
 }
-fn evaluate_partial(
+fn parse_partial(
     s: &str,
+    active: bool,
     tainted: &mut bool,
     lookup: impl FnMut(&str, &mut bool) -> Result<Operand>,
 ) -> Result<Operand> {
@@ -483,7 +484,7 @@ fn evaluate_partial(
     // signs, engineering units and diagnostics in the expression parser.
     if matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'.')) {
         if let Ok(value) = s.parse::<f64>() {
-            return finite(value).map(Some);
+            return active.then(|| finite(value)).transpose();
         }
     }
     let normalized = micro_suffixes(s, false)?;
@@ -491,7 +492,7 @@ fn evaluate_partial(
         rest: &normalized,
         lookup,
         tainted,
-        active: true,
+        active,
     };
     let v = parser.parse(0, 0)?;
     if !parser.rest.is_empty() {
@@ -499,13 +500,20 @@ fn evaluate_partial(
     }
     Ok(v)
 }
+
+// An override discards the value just like an inactive conditional arm.
+// Consume the entire expression without resolving names or doing arithmetic.
+pub(super) fn check_syntax(s: &str) -> Result<()> {
+    parse_partial(s, false, &mut false, |_, _| Ok(None)).map(|_| ())
+}
+
 fn evaluate(
     s: &str,
     tainted: &mut bool,
     mut lookup: impl FnMut(&str, &mut bool) -> Result<f64>,
 ) -> Result<f64> {
     // Only the dependency walk can return a deferred operand.
-    evaluate_partial(s, tainted, |name, flag| lookup(name, flag).map(Some))?
+    parse_partial(s, true, tainted, |name, flag| lookup(name, flag).map(Some))?
         .ok_or_else(|| error("unresolved parameter expression"))
 }
 
@@ -554,7 +562,7 @@ impl Resolver<'_> {
                 .ok_or_else(|| error(format!("undefined parameter {name}")))?;
             let start = work.len();
             let mut tainted = false;
-            let value = evaluate_partial(expr, &mut tainted, |key, tainted| {
+            let value = parse_partial(expr, true, &mut tainted, |key, tainted| {
                 if override_expr.is_some() && self.overrides.spectre_call {
                     return self.caller.require(key, tainted).map(Some);
                 }
@@ -666,6 +674,11 @@ pub(super) fn resolve_with_taint(
     origins: &BTreeMap<String, super::SourceLine>,
     tainted: BTreeSet<String>,
 ) -> Result<ScopedValues> {
+    for name in overrides.keys() {
+        if let Some(rhs) = defaults.get(name) {
+            check_syntax(rhs).map_err(|e| super::located(origins.get(name), e))?;
+        }
+    }
     let mut resolver = Resolver {
         caller,
         defaults,

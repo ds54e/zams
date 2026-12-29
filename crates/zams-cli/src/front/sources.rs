@@ -515,17 +515,20 @@ pub(super) fn scoped_waveform(text: &str, scope: &Scope, key: DrawKey) -> Result
     Ok(Some(result))
 }
 
-fn dc_value(name: &str, fields: &[&str], scope: &Scope, key: DrawKey) -> Result<f64> {
+fn dc_operand(name: &str, fields: &[&str]) -> Result<String> {
     let fields = match fields {
         [dc, rest @ ..] if dc.eq_ignore_ascii_case("dc") => rest,
         other => other,
     };
-    let bias = match fields {
-        [] => return Err("missing DC source value".into()),
-        [v] if name.starts_with(['v', 'V']) => voltage_literal(v).unwrap_or(v).to_owned(),
-        _ => fields.join(" "),
-    };
-    scope.value(&bias, key)
+    match fields {
+        [] => Err("missing DC source value".into()),
+        [v] if name.starts_with(['v', 'V']) => Ok(voltage_literal(v).unwrap_or(v).to_owned()),
+        _ => Ok(fields.join(" ")),
+    }
+}
+
+fn dc_value(name: &str, fields: &[&str], scope: &Scope, key: DrawKey) -> Result<f64> {
+    scope.value(&dc_operand(name, fields)?, key)
 }
 
 fn voltage_port_option(word: &str) -> bool {
@@ -847,6 +850,9 @@ impl Sources {
         if scope.path.is_empty() {
             self.check_waveform_step(name)?;
             if let Some(bias) = self.steps.get(name) {
+                if !fields.is_empty() {
+                    Expr::check_syntax(&dc_operand(name, fields)?)?;
+                }
                 return Ok(Some(scope.value(bias, key)?));
             }
         }
@@ -967,6 +973,9 @@ impl Sources {
             && matches!(dc, [v] if zams_solve::expr::scalar(v).is_ok_and(|x| !x.is_finite()))
         {
             return Err(format!("invalid independent source {name}: non-finite DC value").into());
+        }
+        if (stepped || sampled) && !dc.is_empty() {
+            Expr::check_syntax(&dc.join(" "))?;
         }
         // Without a bias the waveform supplies the operating point too.
         // A dual binding keeps both clauses in the same instance and draw.

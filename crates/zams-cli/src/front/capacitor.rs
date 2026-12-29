@@ -64,7 +64,7 @@ pub(super) fn instance_override(
         .last()
         .unwrap()
         .scope
-        .value(stepped.unwrap_or(expr), seed.named("c"))?;
+        .value(passive::stepped_value(expr, stepped)?, seed.named("c"))?;
     Ok(Some((index, name, with_cap(line, value)?)))
 }
 

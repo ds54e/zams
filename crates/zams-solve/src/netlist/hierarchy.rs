@@ -2590,6 +2590,10 @@ fn primitive(
                 .iter()
                 .position(|v| super::is_waveform(v))
                 .unwrap_or(bias.len());
+            if end > 0 {
+                let first = usize::from(bias[0].eq_ignore_ascii_case("dc"));
+                super::expr::check_syntax(&bias[first..end].join(" "))?;
+            }
             bias.splice(..end, [dc.as_str()]);
         }
         args = &bias;
