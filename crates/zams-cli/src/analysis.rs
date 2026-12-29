@@ -1714,6 +1714,7 @@ fn distinct_probes(flags: &Flags, probes: &[impl std::fmt::Display]) -> Result<(
 }
 
 // Stage one point at a time for ordered sweep publication.
+// Some analyses retain complete rows within a failed point.
 #[derive(Default)]
 pub(crate) struct Table {
     groups: Option<String>,
@@ -1745,6 +1746,7 @@ pub(crate) struct Table {
     rows: String,
     row_count: usize,
     nonfinite: Vec<(usize, usize, f64)>,
+    keep_partial_rows: bool,
     waveform_rows: Option<Vec<Option<f64>>>,
     run: usize,
     requests: std::sync::Arc<[raw::Request]>,

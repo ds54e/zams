@@ -258,13 +258,15 @@ impl Output {
     fn commit(&mut self, point: Point) -> Result<()> {
         let mut table = point.table;
         table.emit_phase_warning()?;
-        // A DC source sweep may have produced rows before its last solve failed.
-        let partial = point
-            .error
-            .as_ref()
-            .is_some_and(|e| !e.keep_previous && e.code == crate::Exit::Exec)
-            && (!table.rows.is_empty()
-                || table.waveform_rows.as_ref().is_some_and(|v| !v.is_empty()));
+        // A DC source sweep can retain its prefix. Independent PXF offsets
+        // can also succeed on either side of a failed solve.
+        let partial = table.keep_partial_rows
+            || (point
+                .error
+                .as_ref()
+                .is_some_and(|e| !e.keep_previous && e.code == crate::Exit::Exec)
+                && (!table.rows.is_empty()
+                    || table.waveform_rows.as_ref().is_some_and(|v| !v.is_empty())));
         if let Some(sample) = table.dc_sample.take().filter(|_| point.error.is_none()) {
             if self.dc_samples.len() != sample.offset {
                 return Err("DC measurement set changed during sweep".into());
@@ -401,6 +403,7 @@ impl Output {
             self.rows.push(table.rows);
         }
         if let Some(error) = point.error {
+            self.incomplete = table.keep_partial_rows;
             return Err(error.code.error(error.message));
         }
         Ok(())

@@ -64,8 +64,8 @@ fn option(deck: &LoadedDeck, key: &str, default: f64) -> Result<f64> {
     deck.options.get(key).map_or(Ok(default), |s| scalar(s))
 }
 
-// Check the instantiated descriptors before the orbit search. A transient
-// startup source or a failed Newton solve must not mask declared flicker.
+// Check the configured instances before startup so a failed Newton solve
+// cannot mask a flicker source.
 pub(crate) fn validate_hb(deck: &LoadedDeck, circuit: &Circuit) -> Result<()> {
     validate_white_models(deck)?;
     validate_native(deck, circuit, false)
@@ -76,22 +76,25 @@ pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: b
         .elements()
         .iter()
         .filter(|e| matches!(e.kind, 'm' | 'n'));
-    let mut checked = std::collections::BTreeSet::new();
     for (instance, e) in native.enumerate() {
-        if transient || checked.insert(e.args.first()) {
-            let mut arena = circuit.osdi_probe_arena(instance)?;
-            if transient && arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly {
-                continue;
-            }
-            arena.require_white_noise_declarations().map_err(|err| {
-                let analysis = if transient {
-                    "transient noise"
-                } else {
-                    "autonomous HB PNoise"
-                };
-                format!("{}: {analysis} requires white noise: {err}", e.name)
-            })?;
+        let mut arena = circuit.osdi_probe_arena(instance)?;
+        let capability = arena.noise_capability();
+        if capability == zams_osdi::NoiseCapability::WhiteOnly {
+            continue;
         }
+        arena.require_white_noise_declarations().map_err(|err| {
+            let analysis = if transient {
+                "transient noise"
+            } else {
+                "autonomous HB PNoise"
+            };
+            let hint = if !transient && capability == zams_osdi::NoiseCapability::Colored {
+                ". Use --flicker to include flicker noise"
+            } else {
+                ""
+            };
+            format!("{}: {analysis} requires white noise: {err}{hint}", e.name)
+        })?;
     }
     Ok(())
 }

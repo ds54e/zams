@@ -6,7 +6,7 @@ use super::{fft, BandSolves, Circuit, HarmonicBalance, Jacobian, Operator, GROUN
 use crate::floquet::GmresWorkspace;
 use crate::linear::parallel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
-use crate::{api::AmsError, error, Node, Result, XfPoint, XfTable};
+use crate::{api::AmsError, error, Node, Result, XfPoint, XfSource, XfTable};
 use std::f64::consts::TAU;
 use std::sync::{Arc, OnceLock};
 
@@ -131,6 +131,7 @@ pub(super) struct Conversion {
     solves: BandSolves,
     dim: usize,
     bands: Vec<Sideband>,
+    phase: Option<PhasePreconditioner>,
     terms: Arc<ConversionTerms>,
     diagonals: Vec<Vec<Z>>,
     scratch: std::sync::Mutex<SolveScratch>,
@@ -287,6 +288,49 @@ impl Circuit {
         Ok(table)
     }
 
+    /// Fractional AM and phase (radians) per unit source at a positive offset.
+    /// On the grid centered at the drive, bands +1 and -1 are the upper
+    /// sideband and the conjugate of the lower sideband. Combine the readouts
+    /// before solving so the phase pole cancels in the AM right-hand side.
+    pub fn hb_auto_modulation(
+        &self,
+        orbit: &HarmonicBalance,
+        offset_hz: f64,
+        output: (Node, Node),
+    ) -> Result<Vec<(XfSource, Z, Z)>> {
+        if !(offset_hz > 0. && offset_hz < orbit.frequency_hz / 2.) {
+            return Err(super::HbInputDiagnostic::InvalidFrequency
+                .error("autonomous PXF requires 0 < offset < f0/2"));
+        }
+        let selector = self.output_selector(output)?;
+        let system = self.hb_sideband_system(orbit, offset_hz, SidebandAnalysis::Autonomous)?;
+        let y = orbit
+            .resolved_carrier(output)
+            .ok_or_else(|| error("unresolved PXF carrier"))?;
+        let k = system.bands.len() / 2;
+        let n = system.dim;
+        let (sources, drives) = self.xf_drives();
+        let readout = |weight: Z| -> Result<Vec<Z>> {
+            let mut rhs = vec![Z::default(); system.bands.len() * n];
+            for (i, &v) in selector.iter().enumerate() {
+                let upper = (v * weight / y).conj();
+                rhs[(k + 1) * n + i] = upper;
+                rhs[(k - 1) * n + i] = upper.conj();
+            }
+            let h = system.solve_counted(rhs, Operator::Adjoint, &mut HbPacStats::default())?;
+            let input = &h[k * n..(k + 1) * n];
+            Ok(drives.iter().map(|d| d.project(input).conj()).collect())
+        };
+        let am = readout(Z::new(0.5, 0.))?;
+        let pm = readout(Z::new(0., -0.5))?;
+        Ok(sources
+            .into_iter()
+            .zip(am)
+            .zip(pm)
+            .map(|((s, a), p)| (s, a, p))
+            .collect())
+    }
+
     /// Signed source gains for attribution of time-averaged HB noise. Unlike
     /// [Self::hb_pxf], these act on a single covariance grid, so conjugate
     /// overlap at DC and multiples of half the pump frequency is valid.
@@ -366,21 +410,34 @@ impl Circuit {
     ) -> Result<Conversion> {
         let k = orbit.harmonics.len().saturating_sub(1);
         analysis.check_center(orbit.frequency_hz, center_hz, k)?;
-        if matches!(analysis, SidebandAnalysis::Autonomous) {
-            if let Some(plan) = &self.cached_adjoint(orbit)?.conversion {
-                let order = plan.terms.shifts.len() / 2;
-                if overlapping_grids(orbit.frequency_hz, center_hz, order) {
-                    return Err(error("overlapping autonomous HB conversion sidebands"));
-                }
-                return plan.at_center(self, orbit.frequency_hz, order, center_hz);
+        let adjoint = matches!(analysis, SidebandAnalysis::Autonomous)
+            .then(|| self.cached_adjoint(orbit))
+            .transpose()?;
+        let mut system = if let Some(plan) = adjoint.as_ref().and_then(|a| a.conversion.as_ref()) {
+            let order = plan.terms.shifts.len() / 2;
+            if overlapping_grids(orbit.frequency_hz, center_hz, order) {
+                return Err(error("overlapping autonomous HB conversion sidebands"));
+            }
+            plan.at_center(self, orbit.frequency_hz, order, center_hz)?
+        } else {
+            self.prepare_hb_conversion(orbit, analysis)?.at_center(
+                self,
+                orbit.frequency_hz,
+                k,
+                center_hz,
+            )?
+        };
+        if let Some(a) = adjoint {
+            // Locate the baseband on both drive- and carrier-centered grids.
+            if let Some(dc) = system
+                .bands
+                .iter()
+                .position(|b| b.frequency_hz.abs() < 0.5 * orbit.frequency_hz)
+            {
+                system.phase = Some(PhasePreconditioner::new(&system, &a.harmonics, dc)?);
             }
         }
-        self.prepare_hb_conversion(orbit, analysis)?.at_center(
-            self,
-            orbit.frequency_hz,
-            k,
-            center_hz,
-        )
+        Ok(system)
     }
 
     pub(super) fn prepare_hb_conversion(
@@ -562,9 +619,8 @@ impl SidebandAnalysis {
         // PAC/PXF distinguish a real probe from its conjugate. Time-average
         // noise uses the covariance on one signed grid, even at DC or f0/2.
         if !matches!(self, SidebandAnalysis::Noise) && overlapping_grids(f0, center_hz, k) {
-            return Err(error(
-                "HB conversion half-integer aliasing: 2*center_hz = m*f0 with |m| <= 2K",
-            ));
+            return Err(super::HbInputDiagnostic::InvalidFrequency
+                .error("HB conversion half-integer aliasing: 2*center_hz = m*f0 with |m| <= 2K"));
         }
         Ok(())
     }
@@ -1015,6 +1071,7 @@ impl PreparedConversion {
             terms: Arc::clone(&self.terms),
             dim: self.pattern.n,
             bands: Vec::with_capacity(count),
+            phase: None,
             scratch: Default::default(),
         }
     }
@@ -1113,6 +1170,58 @@ impl PreparedConversion {
         crate::linear::parallel_jobs(jobs, workers, |(part, diagonal)| {
             part.iter_mut().try_for_each(|band| factor(band, diagonal))
         })
+    }
+}
+
+// Near the carrier the timing adjoint p is almost a null vector of
+// A = I + D^-H E^H. Right precondition by I + p p^H / (||p|| ||Ap||).
+// Compute Ap once, before the large phase gain can cause cancellation in
+// every product. Keep the actual offset matrix, even on a refined grid.
+struct PhasePreconditioner {
+    direction: Vec<Z>,
+    image: Vec<Z>,
+    scale: f64,
+}
+
+impl PhasePreconditioner {
+    fn norm(v: &[Z]) -> f64 {
+        v.iter().fold(0_f64, |r, z| r.hypot(z.abs()))
+    }
+
+    fn new(system: &Conversion, ppv: &[Vec<Z>], dc: usize) -> Result<Self> {
+        let mut direction = vec![Z::default(); system.dim * system.bands.len()];
+        for (i, block) in direction.chunks_exact_mut(system.dim).enumerate() {
+            if let Some(p) = ppv.get(i.abs_diff(dc)) {
+                for (z, &v) in block.iter_mut().zip(p) {
+                    *z = if i < dc { v.conj() } else { v };
+                }
+            }
+        }
+        let mut image = vec![Z::default(); direction.len()];
+        system.mixing_into(&direction, Operator::Adjoint, &mut image);
+        system.precondition_into(&mut image, Operator::Adjoint, &mut Vec::new());
+        for (a, &v) in image.iter_mut().zip(&direction) {
+            *a += v;
+        }
+        let scale = (Self::norm(&direction) * Self::norm(&image)).recip();
+        if !scale.is_finite() {
+            return Err(error("singular autonomous HB phase direction"));
+        }
+        Ok(Self {
+            direction,
+            image,
+            scale,
+        })
+    }
+
+    fn project(&self, v: &[f64]) -> Z {
+        self.direction
+            .iter()
+            .zip(v.as_chunks::<2>().0)
+            .fold(Z::default(), |a, (q, &[re, im])| {
+                a + q.conj() * Z::new(re, im)
+            })
+            * self.scale
     }
 }
 
@@ -1395,6 +1504,10 @@ impl Conversion {
         self.precondition_into(mixed, op, work);
         rhs.clear();
         rhs.extend(mixed.iter().flat_map(|z| [-z.re, -z.im]));
+        let phase = self
+            .phase
+            .as_ref()
+            .filter(|_| matches!(op, Operator::Adjoint));
         // In real GMRES coordinates each unknown has both quadratures,
         // including h=0. Apply D^-1 J = I + D^-1 E without assembling J.
         workspace.workers = self.solves.workers;
@@ -1407,9 +1520,40 @@ impl Conversion {
             for ((a, b), dst) in z.iter().zip(mixed.iter()).zip(out.as_chunks_mut::<2>().0) {
                 *dst = [a.re + b.re, a.im + b.im];
             }
+            if let Some(phase) = phase {
+                let gain = phase.project(v);
+                for (&a, dst) in phase.image.iter().zip(out.as_chunks_mut::<2>().0) {
+                    let delta = a * gain;
+                    dst[0] += delta.re;
+                    dst[1] += delta.im;
+                }
+            }
         })?;
+        if phase.is_some() {
+            z.clone_from(&x);
+        }
         for (v, &[re, im]) in x.iter_mut().zip(dx.as_chunks::<2>().0) {
             *v += Z::new(re, im);
+        }
+        if let Some(phase) = phase {
+            let gain = phase.project(dx);
+            for (v, &a) in x.iter_mut().zip(&phase.direction) {
+                *v += a * gain;
+            }
+            // GMRES sees the cached Ap. Reapply the original operator to the
+            // full solution and check (I + D^-H E^H)x against x0 = D^-H b.
+            stats.products += 1;
+            self.mixing_into(&x, op, mixed);
+            self.precondition_into(mixed, op, work);
+            for ((m, &v), &x0) in mixed.iter_mut().zip(&x).zip(z.iter()) {
+                *m = (*m + v) - x0;
+            }
+            let defect = PhasePreconditioner::norm(mixed);
+            if !defect.is_finite()
+                || defect > super::MAX_TRUNCATION_RTOL * PhasePreconditioner::norm(z)
+            {
+                return Err(error("unresolved autonomous HB conversion residual"));
+            }
         }
         stats.iterations += workspace.iterations;
         for band in x.chunks_exact_mut(self.dim) {

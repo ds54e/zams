@@ -44,6 +44,8 @@ V9 v9 0 SIN(0 1 1meg)
         ];
         b.run(&[&args[..], mode].concat(), code)
     };
+    let conflict = run("fine.sp", &["--sample-phase", "1.6u", "--tdnoise"], "1", 3);
+    assert!(conflict.contains("crossing options conflict with terminal sampling"));
     let unresolved = run("floor.sp", &["--sample-phase", "1e-21"], "1", 5);
     assert!(unresolved.contains("time resolution"), "{unresolved}");
     for (file, mode) in [

@@ -607,11 +607,11 @@ impl Circuit {
 
     /// Long-term white timing diffusion. Use [Self::hb_phase_response] for
     /// the bias correction to the SSB Lorentzian at nonzero offsets.
-    /// A declared flicker process is unsupported even when its power is zero
-    /// at the sampled biases.
+    /// A flicker process must be disabled at every bias. Zero power at just
+    /// the sampled biases is insufficient.
     /// Use [Self::hb_auto_pnoise_at] for the linearized spectrum including flicker.
     pub fn hb_auto_pnoise(&self, orbit: &HarmonicBalance) -> Result<PhaseDiffusion> {
-        self.require_white_declarations("autonomous HB PNoise", true)?;
+        self.require_white_declarations("autonomous HB PNoise", false)?;
         // A reversing junction needs product integration of |I| on both
         // grids. Reuse the same quadrature as its signed sideband powers.
         if !self.core.diodes.is_empty() {

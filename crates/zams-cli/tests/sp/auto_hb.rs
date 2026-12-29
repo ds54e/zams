@@ -714,6 +714,171 @@ Bspring fb 0 V=-(v(tune)-0.2*v(supply))*v(tank)"
 }
 
 #[test]
+fn colpitts_pxf_resolves_close_in_phase_and_keeps_other_offsets() {
+    let bench = Bench::new();
+    let deck = "Colpitts
+.model qn npn is=1e-16 bf=100 vaf=50 rb=30 re=1 rc=5 cje=5f cjc=3f tf=.5p br=2
+Vcc vcc 0 5
+Vb b0 0 1.35
+Rb b0 b 100
+Cb b 0 10p
+L1 vcc c 1n
+Rp vcc c 700
+C1 c e .6p
+C2 e 0 2.4p
+Re e 0 1k
+Q1 c b e qn
+.end";
+    let run = |input: &str, threads, extra: &[&str]| {
+        let mut args = vec![
+            "--autonomous",
+            "--probe",
+            "v(c)",
+            "--fund",
+            "7.25g",
+            "--harmonics",
+            "31",
+            "--threads",
+            threads,
+        ];
+        args.extend(extra);
+        bench.analysis("hb", "vco.sp", input, &args)
+    };
+    // At low offset, FM tends to the tuning slope and AM to d(log amplitude)/dV.
+    let spectrum = |bias| success(run(&deck.replace("1.35", bias), "1", &["--spectrum"]));
+    let lo = spectrum("1.349");
+    let hi = spectrum("1.351");
+    let df = (cell(&hi, 1, "fundamental_hz") - cell(&lo, 1, "fundamental_hz")) / 0.002;
+    let (a, b) = (cell(&lo, 1, "amplitude"), cell(&hi, 1, "amplitude"));
+    let am = (b - a) / (0.001 * (b + a));
+    let slope = cell(&success(run(deck, "1", &["--sens", "Vb"])), 0, "df0_dp");
+    assert!((slope / df - 1.).abs() < 1e-6);
+    let pxf = |threads, grid| run(deck, threads, &["--pxf", grid, "--source", "Vb"]);
+    let grid = "100k,20k,10k,1k,100,10,1";
+    let csv = success(pxf("1", grid));
+    assert_eq!(csv, success(pxf("4", grid)));
+    let offsets = [1e5, 2e4, 1e4, 1e3, 100., 10., 1.];
+    assert_eq!(csv.lines().count(), offsets.len() + 1);
+    for (i, offset) in offsets.into_iter().enumerate() {
+        assert_eq!(cell(&csv, i, "offset_hz"), offset);
+        let fm = cell(&csv, i, "fm_pm_hz");
+        let gain = cell(&csv, i, "am_real");
+        assert!(
+            (fm / slope.abs() - 1.).abs() < 2e-6,
+            "{offset} Hz: {fm} vs {slope}"
+        );
+        assert!((-offset * cell(&csv, i, "pm_imag") / slope - 1.).abs() < 2e-6);
+        assert!((gain / am - 1.).abs() < 1e-4, "{offset} Hz: {gain} vs {am}");
+    }
+    // A sub-ulp offset rounds to the carrier. Keep both neighboring solves.
+    let partial = pxf("1", "100k,1n,1k");
+    assert_eq!(partial.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&partial.stderr).contains("aliasing"));
+    let rows = String::from_utf8(partial.stdout).unwrap();
+    let expected: Vec<_> = csv.lines().collect();
+    assert_eq!(
+        rows.lines().collect::<Vec<_>>(),
+        [expected[0], expected[1], expected[4]]
+    );
+
+    // At 100 microhertz the grid is distinct but the solved residual fails.
+    // The first failure determines the exit code in either order.
+    for (grid, code) in [("100u,1n,1k", 4), ("1n,100u,1k", 3)] {
+        let out = pxf("1", grid);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("conversion residual") && error.contains("aliasing"),
+            "{error}"
+        );
+        let rows = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(rows.lines().collect::<Vec<_>>(), [expected[0], expected[4]]);
+    }
+
+    let typo = run(deck, "1", &["--pxf", "1n,1k", "--source", "Rb"]);
+    assert_eq!(typo.status.code(), Some(3));
+    assert!(typo.stdout.is_empty());
+    let error = String::from_utf8_lossy(&typo.stderr);
+    assert_eq!(error.matches("unknown autonomous PXF source").count(), 1);
+    assert!(!error.contains("offset"), "{error}");
+
+    // This offset lies below f0/2 only at the first bias.
+    let stepped = run(
+        &deck.replace("Vb b0 0 1.35", ".param bias=1.35\nVb b0 0 {bias}"),
+        "4",
+        &[
+            "--set",
+            "bias=1.349,1.351",
+            "--pxf",
+            "3.62505g",
+            "--source",
+            "Vb",
+        ],
+    );
+    assert_eq!(stepped.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&stepped.stderr).contains("offset < f0/2"));
+    let rows = String::from_utf8(stepped.stdout).unwrap();
+    assert_eq!(rows.lines().count(), 2);
+    assert_eq!(cell(&rows, 0, "bias"), 1.349);
+    assert_eq!(cell(&rows, 0, "offset_hz"), 3.62505e9);
+}
+
+#[test]
+fn hb_pnoise_checks_configured_bsim4_flicker() {
+    let root = zams_cli::env_compat::osdi_dir(None).unwrap();
+    let lib = root.join("osdi/bsim4_ecl.osdi");
+    if zams_cli::env_compat::OSDI_DIR.get().is_none() && !lib.try_exists().unwrap() {
+        return;
+    }
+    let lib = lib.canonicalize().unwrap();
+    let bench = Bench::new();
+    let run = |kf, flicker| {
+        let deck = format!("BSIM4 LC
+.model nx nmos level=54 tnom=27 vth0=.45 k1=.53 k2=-.0186 toxe=3n u0=0.04 vsat=1.2e5 rdsw=150 cgso=3e-10 cgdo=3e-10 cjs=1e-3 tnoimod=0 fnoimod=0 kf={kf}
+Vdd vdd 0 1.2
+L1 vdd a 5n
+L2 vdd b 5n
+R1 vdd a 200
+R2 vdd b 200
+C1 a 0 3p
+C2 b 0 3p
+M1 a b t 0 nx w=20u l=0.18u
+M2 b a t 0 nx w=20u l=0.18u
+It t 0 2m
+Ct t 0 0.2p
+.end");
+        let mut args = vec![
+            "--autonomous",
+            "--osdi",
+            lib.to_str().unwrap(),
+            "--probe",
+            "v(a,b)",
+            "--fund",
+            "1.2g",
+            "--harmonics",
+            "31",
+            "--pnoise",
+            "100k",
+            "--threads",
+            "1",
+        ];
+        if flicker {
+            args.push("--flicker");
+        }
+        bench.analysis("hb", "vco.sp", &deck, &args)
+    };
+    let white = success(run("0", false));
+    assert!(cell(&white, 0, "diffusion_s") > 0. && cell(&white, 0, "sigma_dT_s") > 0.);
+    assert!((cell(&white, 0, "l_dbc_per_hz") + 100.6183).abs() < 0.001);
+    let rejected = run("1e-24", false);
+    assert_eq!(rejected.status.code(), Some(3));
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--flicker"));
+    let colored = success(run("1e-24", true));
+    assert!(cell(&colored, 0, "flicker_phase_psd") > 0.);
+}
+
+#[test]
 fn hb_pnoise_rejects_psp103_flicker_declaration_before_startup() {
     let root = zams_cli::env_compat::osdi_dir(None).unwrap();
     if zams_cli::env_compat::OSDI_DIR.get().is_none() && !root.try_exists().unwrap() {

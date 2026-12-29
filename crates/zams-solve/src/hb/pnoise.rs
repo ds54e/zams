@@ -722,7 +722,7 @@ impl Circuit {
     }
 
     pub fn hb_auto_white_parts(&self, orbit: &HarmonicBalance) -> Result<Vec<HbNoisePart>> {
-        self.require_white_declarations("autonomous HB PNoise", true)?;
+        self.require_white_declarations("autonomous HB PNoise", false)?;
         Ok(self.phase_band(orbit, 0., Projection::Ranked)?.parts)
     }
 

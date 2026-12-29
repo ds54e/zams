@@ -401,14 +401,21 @@ pub(super) fn pxf(
     {
         return Err("autonomous PXF uses the carrier pair only".into());
     }
-    let circuit = deck.circuit()?;
-    let (_, hb, probe) = solve(deck, &circuit, flags, workers, &mut table.diagnostics)?;
-    let y = hb.resolved_carrier(probe).ok_or("unresolved PXF carrier")?;
     let source = flags
         .get("--source")
         .or_else(|| deck.rf.hb_readouts.get("hbxf")?.source.as_ref())
         .map(|s| deck.element_name(s))
         .transpose()?;
+    if !deck
+        .independent_sources()
+        .map(|(name, _, _)| name)
+        .chain(deck.rf.ports.iter().map(|p| p.name.as_str()))
+        .any(|name| source.is_none_or(|s| s.eq_ignore_ascii_case(name)))
+    {
+        return Err("unknown autonomous PXF source".into());
+    }
+    let circuit = deck.circuit()?;
+    let (_, hb, probe) = solve(deck, &circuit, flags, workers, &mut table.diagnostics)?;
     table.columns(
         [
             "offset_hz",
@@ -425,28 +432,19 @@ pub(super) fn pxf(
         ]
         .map(String::from),
     )?;
-    let k = hb.harmonics.len() - 1;
-    for fm in super::frequencies(deck, flags, "--pxf", "hbxf")? {
-        let f0 = hb.frequency_hz;
-        if !(fm > 0. && fm < f0 / 2.) {
-            return Err("autonomous PXF requires 0 < offset < f0/2".into());
-        }
-        let upper = circuit.hb_auto_pxf(&hb, f0 + fm, probe)?;
-        let lower = circuit.hb_auto_pxf(&hb, f0 - fm, probe)?;
-        let mut found = false;
-        for (i, s) in upper.sources.iter().enumerate() {
-            if source.is_some_and(|v| !super::source_matches(deck, s, v)) {
+    let f0 = hb.frequency_hz;
+    let offset = |fm: f64, table: &mut super::Table| -> Result<()> {
+        let gains = circuit
+            .hb_auto_modulation(&hb, fm, probe)
+            .map_err(super::driven_error)?;
+        for (s, am, pm) in gains {
+            if source.is_some_and(|v| !super::source_matches(deck, &s, v)) {
                 continue;
             }
-            found = true;
-            let (name, unit) = super::source_name(deck, s);
+            let (name, unit) = super::source_name(deck, &s);
             let name = super::quoted(name, table.json);
-            let u = upper.points[k - 1].gains[i] / y;
-            let l = (lower.points[k - 1].gains[i] / y).conj();
-            let am = (u + l) * 0.5;
-            let pm = (u - l) * Complex64::new(0., -0.5);
             if !am.abs().is_finite() || !(fm * pm.abs()).is_finite() {
-                return Err("non-finite autonomous PXF".into());
+                return Err(crate::outcome::execution("non-finite autonomous PXF"));
             }
             table.row(&format!(
                 "{fm},{f0},{name},\"{unit}\",{},{},{},{},{},{},{}",
@@ -459,9 +457,26 @@ pub(super) fn pxf(
                 fm * pm.abs()
             ));
         }
-        if !found {
-            return Err("unknown autonomous PXF source".into());
+        Ok(())
+    };
+    let mut failures = Vec::new();
+    let mut code = None;
+    for fm in super::frequencies(deck, flags, "--pxf", "hbxf")? {
+        let start = table.rows.len();
+        let count = table.row_count;
+        if let Err(e) = offset(fm, table) {
+            code.get_or_insert_with(|| crate::outcome::classify(e.as_ref()));
+            // Commit a complete carrier pair for every requested source or
+            // no rows at this offset. Continue with the remaining offsets.
+            table.rows.truncate(start);
+            table.row_count = count;
+            failures.push(format!("offset {fm} Hz: {e}"));
         }
+    }
+    if let Some(code) = code {
+        // Earlier sweep points may have rows even if every offset here failed.
+        table.keep_partial_rows = true;
+        return Err(code.error(failures.join("; ")));
     }
     Ok(())
 }

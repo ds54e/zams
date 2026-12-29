@@ -239,7 +239,10 @@ pub(super) fn run(deck: LoadedDeck, f: &Flags, workers: usize) -> Result<()> {
     if has("--sample-phase")
         && f.keys().any(|k| {
             k.starts_with("--trigger")
-                || matches!(k.as_str(), "--threshold" | "--direction" | "--occurrence")
+                || matches!(
+                    k.as_str(),
+                    "--tdnoise" | "--threshold" | "--direction" | "--occurrence"
+                )
         })
     {
         return Err("crossing options conflict with terminal sampling".into());

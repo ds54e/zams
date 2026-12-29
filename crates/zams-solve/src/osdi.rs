@@ -2203,7 +2203,7 @@ impl Circuit {
     pub(crate) fn require_white_declarations(
         &self,
         analysis: &str,
-        autonomous: bool,
+        strict_descriptor: bool,
     ) -> Result<()> {
         if self.core.resistor_models.values().any(|m| m.kf != 0.) {
             return Err(error(format!(
@@ -2215,7 +2215,7 @@ impl Circuit {
                 "{analysis} does not support diode 1/f flicker noise"
             )));
         }
-        self.require_native_white_declarations(autonomous)?;
+        self.require_native_white_declarations(strict_descriptor)?;
         for device in &self.core.devices {
             let reason = match device.0.noise_capability() {
                 crate::NoiseCapability::WhiteOnly => continue,
@@ -2227,10 +2227,11 @@ impl Circuit {
         Ok(())
     }
 
-    pub(crate) fn require_native_white_declarations(&self, autonomous: bool) -> Result<()> {
+    pub(crate) fn require_native_white_declarations(&self, strict_descriptor: bool) -> Result<()> {
         if let Some(native) = &self.workspace.lock().unwrap().native {
             for arena in &mut native.pool.lock().unwrap().devices {
-                if !autonomous && arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly
+                if !strict_descriptor
+                    && arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly
                 {
                     continue;
                 }

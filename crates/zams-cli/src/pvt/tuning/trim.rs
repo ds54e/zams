@@ -130,9 +130,13 @@ pub(super) fn curve(flags: &Flags, corner: &str, file: &str) -> Result<String> {
             let order = flags
                 .get("--fit-order")
                 .map_or(Ok(1), |v| crate::integer::<usize>(v))?;
-            if !(1..=5).contains(&order) || temps.len() < order + 2 {
+            let mut distinct = temps.clone();
+            distinct.sort_unstable_by(f64::total_cmp);
+            distinct.dedup();
+            if !(1..=5).contains(&order) || distinct.len() < order + 2 {
                 return Err(
-                    "TCXO requires --fit-order 1..5 and at least order+2 temperatures".into(),
+                    "TCXO requires --fit-order 1..5 and at least order+2 distinct temperatures"
+                        .into(),
                 );
             }
             let solve = |t: f64| {

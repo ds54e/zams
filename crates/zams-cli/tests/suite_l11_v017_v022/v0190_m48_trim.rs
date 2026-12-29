@@ -688,10 +688,9 @@ fn tcxo_recovers_centered_fit_and_enforces_degrees_of_freedom() {
         "--ref-temp",
         "25",
         "--fit-order",
-        "3",
-        "--temp",
     ];
-    let rows = b.replay(&[&args[..], &["-40,0,25,85,125"]].concat());
+    let fit = |order, temps| [&args[..], &[order, "--temp", temps]].concat();
+    let rows = b.replay(&fit("3", "-40,0,25,85,125"));
     assert_eq!(
         rows.lines().next(),
         Some("corner,temp_c,f0_hz,ppm,fit_ppm,residual_ppm,df_unc_hz")
@@ -701,6 +700,14 @@ fn tcxo_recovers_centered_fit_and_enforces_degrees_of_freedom() {
         assert!(num(row, 5).abs() < 1e-7);
         assert!(num(row, 6) / num(row, 2) <= 1e-9);
     }
-    let short = b.run(&[&args[..], &["-40,0,25,85"]].concat(), "1");
-    assert!(!short.status.success() && short.stdout.is_empty());
+    for (order, temps) in [
+        ("3", "-40,0,25,85"),
+        ("2", "-40,25,25,125"),
+        ("2", "-40,0,125,-0"),
+    ] {
+        let short = b.run(&fit(order, temps), "1");
+        assert_eq!(short.status.code(), Some(2), "{short:?}");
+        assert!(short.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&short.stderr).contains("order+2 distinct temperatures"));
+    }
 }
