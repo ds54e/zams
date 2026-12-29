@@ -1,7 +1,10 @@
 //! Lower inferred DUT crossings into the same pin lists as explicit maps.
 //! A raw wire uses the same Bidir triple, with enable derived from Z.
 use super::*;
-use crate::cosim::{ie_for_scope, ports::Crossing};
+use crate::cosim::{
+    ie_for_scope,
+    ports::{self, Crossing},
+};
 use zams_cli::cosim_config::IeCard;
 
 pub(super) fn instance(j: &mut Json<'_>) -> Result<String> {
@@ -320,74 +323,14 @@ impl Cards<'_> {
 
 // Only discover names and shapes here. The normal ACMI pass still validates
 // the selected top, widths, directions, wire pads and Norton declarations.
-fn top_ports(src: &str, top: &str) -> Result<Option<BTreeMap<String, usize>>> {
-    let mut rest = src;
-    let mut words = Vec::new();
-    let mut found = false;
-    while !rest.is_empty() {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
-        }
-        if rest.starts_with("//") {
-            rest = rest.split_once('\n').map_or("", |(_, r)| r);
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            rest = comment.split_once("*/").ok_or("unterminated SV comment")?.1;
-        } else if let Some(string) = rest.strip_prefix('"') {
-            let mut chars = string.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '\\' => {
-                        chars.next();
-                    }
-                    '"' => break,
-                    _ => (),
-                }
-            }
-            rest = chars.as_str();
-        } else {
-            let len = rest
-                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$'))
-                .unwrap_or(rest.len())
-                .max(rest.chars().next().unwrap().len_utf8());
-            let (word, tail) = rest.split_at(len);
-            rest = tail;
-            if found && word == ";" {
-                break;
-            }
-            words.push(word);
-            if words.ends_with(&["module", top]) || words.ends_with(&["macromodule", top]) {
-                found = true;
-                words.clear();
-            }
-        }
-    }
-    if !found {
+fn top_ports(words: &[&str], top: &str) -> Result<Option<BTreeMap<String, usize>>> {
+    let Some(declarations) = ports::top_port_list(words, top)? else {
         return Ok(None);
-    }
+    };
     let error = || {
         format!(
             "COSIM-AUTO-CONNECT: expected simple top ports with literal zero-based ranges on {top}"
         )
-    };
-    let mut header = words.as_slice();
-    if let ["#", "(", params @ ..] = header {
-        let mut depth = 1;
-        let end = params
-            .iter()
-            .position(|&word| {
-                match word {
-                    "(" => depth += 1,
-                    ")" => depth -= 1,
-                    _ => (),
-                }
-                depth == 0
-            })
-            .ok_or_else(error)?;
-        header = &params[end + 1..];
-    }
-    let ["(", declarations @ .., ")"] = header else {
-        return Err(error().into());
     };
     let mut ports = BTreeMap::new();
     let mut packed = 0;
@@ -434,30 +377,24 @@ pub(super) fn discover(
     controller: Option<&crate::cosim::controller::Controller>,
 ) -> Result<BTreeMap<String, usize>> {
     let top = flags.get("--top").ok_or("auto_connect requires --top")?;
+    let Some(controller) = controller else {
+        return ports::inspect_project(flags, includes, |words| {
+            top_ports(words, top)?.ok_or_else(|| {
+                format!("COSIM-AUTO-CONNECT: missing top {top} in --sv or -f").into()
+            })
+        });
+    };
+    let ports = top_ports(&ports::tokens(&controller.interface()?), top)?
+        .ok_or_else(|| format!("missing top {top}"))?;
     // Celox emits [width-1:0] regardless of the SV bounds. Apply the same
     // literal range checks to the original SV top for multi-bit ports.
-    let interface = if let Some(controller) = controller {
-        let ports = top_ports(&controller.interface()?, top)?
-            .ok_or_else(|| format!("missing top {top}"))?;
-        if controller.backend != "celox"
-            || (!flags.contains_key("--sv") && !flags.contains_key("-f"))
-            || ports.values().all(|&width| width <= 1)
-        {
-            return Ok(ports);
-        }
-        Some(ports)
-    } else {
-        None
-    };
-    let mut selected = None;
-    for path in crate::cosim::sv_files(flags, includes)?.sources {
-        if let Some(ports) = top_ports(&crate::cosim::read_sv(&path)?, top)? {
-            if selected.replace(ports).is_some() {
-                return Err(format!("COSIM-AUTO-CONNECT: ambiguous top {top}").into());
-            }
-        }
-    }
-    if let Some(ports) = interface {
+    if controller.backend == "celox"
+        && (flags.contains_key("--sv") || flags.contains_key("-f"))
+        && ports.values().any(|&width| width > 1)
+    {
+        let inputs = ports::read_sources(&crate::cosim::sv_files(flags, includes)?.sources)?;
+        let words: Vec<_> = inputs.iter().flat_map(|src| ports::tokens(src)).collect();
+        let selected = top_ports(&words, top)?;
         if selected.is_none() && crate::cosim::stim::veryl_top(flags, top)? {
             return Ok(ports);
         }
@@ -469,9 +406,8 @@ pub(super) fn discover(
                 .into());
             }
         }
-        return Ok(ports);
     }
-    selected.ok_or_else(|| format!("COSIM-AUTO-CONNECT: missing top {top} in --sv or -f").into())
+    Ok(ports)
 }
 
 pub(super) struct Pin {

@@ -272,6 +272,7 @@ fn child_in_body<'a>(
 
 #[derive(Clone)]
 pub(super) enum SignalType<'a> {
+    Implicit,
     Logic,
     Packed(Words<'a>, Option<&'a str>),
     Real,
@@ -283,6 +284,9 @@ pub(super) enum SignalType<'a> {
 pub(super) type Types<'a> = BTreeMap<(&'a str, &'a str), SignalType<'a>>;
 
 fn data_type<'a>(prefix: Words<'a>, types: &Types<'a>) -> Option<SignalType<'a>> {
+    if matches!(prefix, ["input" | "output" | "inout"]) {
+        return Some(SignalType::Implicit);
+    }
     let mut kind = None;
     for (i, &word) in prefix.iter().enumerate() {
         match word {
@@ -497,11 +501,19 @@ pub(super) fn observe(
         let mut parts = path.split('.').peekable();
         while let Some(part) = parts.next() {
             add_types(declarations(imports).chain(declarations(body)), &mut types);
-            let signal = std::iter::once(ports)
-                .chain(declarations(body))
-                .flat_map(|item| signals(item, &types))
-                .find(|(name, _)| *name == part);
-            if let Some((_, mut kind)) = signal {
+            // A non-ANSI direction alone (output y;) is a fallback. The
+            // type may be declared separately (real y;) in either order.
+            let signal = {
+                let mut matches = std::iter::once(ports)
+                    .chain(declarations(body))
+                    .flat_map(|item| signals(item, &types))
+                    .filter_map(|(name, kind)| (name == part).then_some(kind));
+                match matches.next() {
+                    Some(SignalType::Implicit) => Some(matches.next().unwrap_or(SignalType::Logic)),
+                    other => other,
+                }
+            };
+            if let Some(mut kind) = signal {
                 // Once we find a signal, only its own fields may follow.
                 for member in parts {
                     let SignalType::Aggregate(fields, _) = kind else {
@@ -612,6 +624,23 @@ pub(super) fn check_ports<'a>(
 mod tests {
     use super::*;
     use crate::cosim::ports::{tokens, Crossing};
+
+    #[test]
+    fn observation_resolves_split_types_per_port_in_the_declaring_scope() -> Result<()> {
+        let words = tokens(
+            "module dut(a, b, q);
+             output a, b, q;
+             task t; real q; endtask
+             realtime unused, b;
+             real a;
+             endmodule",
+        );
+        let paths = ["a", "b", "q"].map(|s| (s.to_owned(), s.to_owned()));
+        let mut real = BTreeSet::new();
+        observe(&words, "dut", &paths, &mut real)?;
+        assert_eq!(real, BTreeSet::from(["a".into(), "b".into()]));
+        Ok(())
+    }
 
     #[test]
     fn observation_skips_subroutines_as_complete_items() -> Result<()> {

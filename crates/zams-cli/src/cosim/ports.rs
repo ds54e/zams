@@ -538,7 +538,7 @@ fn range_width(dim: &[&str], header: &[&str]) -> Option<usize> {
 
 // Labels start at the right bound. Controllers and typedefs can supply
 // a width independently of the range visible in the source.
-pub(super) fn check_labels((left, right): (i128, i128), width: usize) -> Result<()> {
+fn check_labels((left, right): (i128, i128), width: usize) -> Result<()> {
     let offset = width.saturating_sub(1) as i128;
     right
         .checked_add(if left < right { -offset } else { offset })
@@ -794,7 +794,7 @@ fn inspect_module<'a>(
                 if let Some(bounds) = parse_range(dimension, literal_index) {
                     check_labels(bounds, width)?;
                     checked.ranges.insert(name.to_owned(), bounds);
-                } else if width > 1 && !dimension.is_empty() {
+                } else if width > 1 && (!dimension.is_empty() || kind.contains(&"`")) {
                     return Err(format!(
                         "COSIM-WIDTH: cannot resolve packed indices of {top}.{name}: \
                          use literal integer bounds"
@@ -1474,6 +1474,29 @@ pub(super) fn inspect_sources<T>(
     inspect(&inputs, &words, confirm_scales)
 }
 
+// Discovery and direction inference must see the same active compilation unit.
+pub(super) fn inspect_project<T>(
+    flags: &super::Flags,
+    includes: &[PathBuf],
+    inspect: impl FnOnce(&[&str]) -> Result<T>,
+) -> Result<T> {
+    let backend = Backend::select(flags)?;
+    let (project, args) = super::sv_project(flags, includes, &backend)?;
+    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+        inspect(words)
+    })
+}
+
+pub(super) fn top_port_list<'a>(words: &'a [&'a str], top: &str) -> Result<Option<&'a [&'a str]>> {
+    let modules = hierarchy::modules(words);
+    let Some(decl) = modules.get(top) else {
+        return Ok(None);
+    };
+    let decl = decl.ok_or_else(|| format!("COSIM-AUTO-CONNECT: ambiguous top {top}"))?;
+    let (_, ports, _) = hierarchy::module_parts(decl)?;
+    Ok(Some(ports))
+}
+
 pub(super) fn infer<'a>(
     flags: &super::Flags,
     includes: &[PathBuf],
@@ -1508,11 +1531,7 @@ pub(super) fn infer<'a>(
         }
         return infer(&tokens(&controller.interface()?));
     }
-    let backend = Backend::select(flags)?;
-    let (project, args) = super::sv_project(flags, includes, &backend)?;
-    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
-        infer(words)
-    })
+    inspect_project(flags, includes, infer)
 }
 
 pub(super) fn validate(
@@ -1633,6 +1652,38 @@ fn mappings(map: &Map) -> Mappings<'_> {
         mapped.insert(pin.port.as_str(), ("a2d_real", "input", 64));
     }
     mapped
+}
+
+// V4 only carries widths. Validate the mapped SV buses using the same
+// declaration walk as a native harness, ignoring unrelated port shapes.
+pub(super) fn controller_ranges(
+    map: &Map,
+    flags: &super::Flags,
+    includes: &[PathBuf],
+) -> Result<BTreeMap<String, (i128, i128)>> {
+    let mut buses = mappings(map);
+    buses.retain(|name, (kind, _, width)| {
+        let option = match *kind {
+            "a2d" => "--runner-a2d",
+            "d2a" => "--runner-d2a",
+            _ => return false,
+        };
+        // Explicit runner bindings can regroup several map entries into
+        // one SV port. Only direct bindings have a corresponding declaration.
+        *width > 1
+            && flags.get(option).is_none_or(|specs| {
+                specs
+                    .split_ascii_whitespace()
+                    .any(|spec| spec.split_once(':').is_some_and(|(pin, _)| pin == *name))
+            })
+    });
+    let top = &flags["--top"];
+    if buses.is_empty() || super::stim::veryl_top(flags, top)? {
+        return Ok(BTreeMap::new());
+    }
+    let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
+    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
+    Ok(check_ports(&words, top, &buses, &BTreeMap::new(), false)?.ranges)
 }
 
 // A deckless IE report has no later harness validation. Check explicit
@@ -1764,6 +1815,40 @@ mod tests {
         assert_eq!(width(&format!("[{max}:1]")), Some(max));
         assert_eq!(width(&format!("[{max}:0]")), None);
         assert_eq!(width(&format!("[-1:{max}]")), None);
+    }
+
+    #[test]
+    fn controller_bus_ranges_ignore_unmapped_dimensions() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("design.sv");
+        std::fs::write(
+            &path,
+            "module dut #(parameter W=4)(input [1:0][3:0] dbg,
+             input [0:2] spare, a, output [4:2] b, output [2*W-1:0] trace);
+             endmodule",
+        )?;
+        let flags = super::super::Flags::from([
+            ("--sv".into(), path.display().to_string()),
+            ("--top".into(), "dut".into()),
+        ]);
+        let map = Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{
+            "a2d":[{"port":"a","nodes":["a0","a1","a2"]}],
+            "d2a":[{"port":"b","nodes":["b0","b1","b2"]}]}}}"#,
+        )?;
+        assert_eq!(
+            controller_ranges(&map, &flags, &[])?,
+            BTreeMap::from([("a".into(), (0, 2)), ("b".into(), (4, 2))])
+        );
+        std::fs::write(
+            &path,
+            "`define RANGE [0:2]\nmodule dut(input `RANGE a, output [4:2] b); endmodule",
+        )?;
+        assert!(controller_ranges(&map, &flags, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("COSIM-WIDTH"));
+        Ok(())
     }
 
     #[test]

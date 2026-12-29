@@ -1376,16 +1376,20 @@ impl<'a> Circuit<'a> {
         }
         // The OPEN reply is now on the SV inputs. The DRIVE frame carries the
         // settled outputs of that same exchange, before any analog corrections.
-        for check in &mut self.scalars.timing {
-            check.wire(tick, &self.drives, &self.senses);
-        }
-        self.power.wire(&self.drives, &self.senses, &self.host.bits);
+        self.sample_wires(tick);
         let deliver_next = self.power.edge || !events.is_empty();
         self.observe(&events, log)?;
         Ok(Settlement {
             deliver_next,
             feedback,
         })
+    }
+
+    fn sample_wires(&mut self, tick: SvTick) {
+        for check in &mut self.scalars.timing {
+            check.wire(tick, &self.drives, &self.senses);
+        }
+        self.power.wire(&self.drives, &self.senses, &self.host.bits);
     }
 
     fn settle_islands(

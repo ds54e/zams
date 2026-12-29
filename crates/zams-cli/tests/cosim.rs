@@ -315,6 +315,129 @@ R1 n1 0 10k
     }
 
     #[test]
+    fn held_drive_checks_receiver_edges_after_the_cut_2083() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "Delayed data
+Vdd vdd 0 1
+Vck ck 0 PWL(0 0 200p 0 201p 1 300p 1 301p 0 600p 0 601p 1 700p 1 701p 0)
+Vd d 0 PWL(0 0 100p 0 101p 1 400p 1 401p 0 580p 0 581p 1)
+Vs s 0 PWL(0 0 500p 0 900p 1)
+.tran 1p 1n
+.end\n",
+        );
+        b.put("dut.sv", "module sar(input ck, d, input real s); endmodule");
+        // The ramp forces an exchange between the two clock pulses in event mode.
+        b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{
+            "a2d":[{"port":"ck","node":"ck"},{"port":"d","node":"d","tx_ps":15}],
+            "a2d_real":[{"port":"s","node":"s","delta_abs":0.05}]}},
+            "checks":{"setup_hold":[{"name":"s","data":"d","clock":"ck","setup_ps":10,"hold_ps":10}]}}"#);
+        for mode in ["event", "sampled"] {
+            let image = format!("{mode}.ckp");
+            let run = |args: &[&str]| {
+                let common = ["--digital-backend", "icarus", "--mode", mode];
+                let out = expect_code(b.cosim("dut.sp", &[&common[..], args].concat()), 1);
+                scalar(&out, "timing_s_wire_setup_slack_s")
+            };
+            let cold = run(&["--save-at", "450", &image]);
+            assert_eq!(cold, -5e-12);
+            assert_eq!(
+                run(&["--restore", &image, "--held-drive", "--no-wave"]),
+                cold
+            );
+        }
+    }
+
+    #[test]
+    fn celox_keeps_mapped_bit_names_with_unrelated_ranges_2084() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "Unequal pulses
+Vdd vdd 0 1
+Vck ck 0 pulse(0 1 1n 10p 10p 90p 1n)
+Vcw ckw 0 pulse(0 1 1n 10p 10p 490p 1n)
+R0 n0 0 10k
+R1 n1 0 10k
+R2 n2 0 10k
+R3 n3 0 10k
+.tran 10p 3n
+.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{
+            "a2d":[{"port":"clk","node":"ck"},{"port":"clkw","node":"ckw"}],
+            "d2a":[{"port":"ph","nodes":["n0","n1","n2","n3"]}]}},
+            "checks":{"pulse":[{"name":"w0","signal":"ph[0]","high_ps":300,"low_ps":100}]}}"#,
+        );
+        let celox = celox_available();
+        for range in ["[1:0][3:0]", "[2*W-1:0]"] {
+            let src = format!(
+                "module sar #(parameter W=4)(input logic clk, clkw,
+                output logic [0:3] ph, output logic {range} dbg);
+                assign ph = {{clk,2'b00,clkw}}; assign dbg = 0; endmodule"
+            );
+            b.put("dut.sv", &src);
+            let run = |backend| {
+                let out = expect_code(b.cosim("dut.sp", &["--digital-backend", backend]), 1);
+                assert!((scalar(&out, "timing_w0_wire_high_slack_s") + 200e-12).abs() < 1e-24);
+                b.bytes("cosim.events")
+            };
+            let expected = run("icarus");
+            if celox {
+                assert_eq!(run("celox"), expected);
+            }
+            // Mapped ranges must fail before the runner is launched.
+            b.put("dut.sv", &src.replace("[0:3]", range));
+            let out = b.cosim(
+                "dut.sp",
+                &["--digital-backend", "celox", "--digital-bin", "./absent"],
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("COSIM-WIDTH"),
+                "{out:?}"
+            );
+            expect_code(out, 3);
+        }
+    }
+
+    #[test]
+    fn auto_connect_uses_the_preprocessed_top_2087() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`ifdef REV_A
+            module sar(output logic q); assign q=1; endmodule
+            `else
+            module sar(output logic q, en); assign q=1; assign en=1; endmodule
+            `endif\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"auto_connect":true,"settings":{"vdd":"vdd"}}}"#,
+        );
+        let deck = "Auto\nVdd vdd 0 1\nRq q 0 1k\nRe en 0 1k\n.tran 10p 1n\n.end\n";
+        b.put("dut.sp", deck);
+        let run = |args: &[&str]| {
+            b.cosim(
+                "dut.sp",
+                &[&["--digital-backend", "icarus"][..], args].concat(),
+            )
+        };
+        let report = success(run(&["--ie-report", "--format", "json"]));
+        assert!(report.contains(r#""port":"en","node":"en""#), "{report}");
+        let out = success(run(&["--no-wave", "--probe", "v(en)"]));
+        assert!((scalar(&out, "v(en)") - 1000. / 1050.).abs() < 1e-14);
+        b.put("dut.sp", &deck.replace("Re en 0 1k\n", ""));
+        let out = run(&[]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains(r#""code":"unmatched","port":"en""#));
+        expect_code(out, 3);
+        success(run(&["-D", "REV_A", "--no-wave"]));
+    }
+
+    #[test]
     fn auto_connect_rejects_ascending_sv_even_with_width_only_celox_ports() {
         let b = Bench::new();
         // Exercise the normalized V4 declaration even without the companion.

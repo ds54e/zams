@@ -1449,30 +1449,8 @@ impl Map {
                 }
             }
         }
-        // V4 carries widths only. Recover literal SV declarations from
-        // the selected top when the controller owns the compilation.
-        if map.controller.is_some()
-            && !flags.contains_key("--veryl")
-            && map.d2a.iter().chain(&map.a2d).any(|p| p.nodes.len() > 1)
-        {
-            for path in super::sv_files(flags, includes)?.sources {
-                let src = super::read_sv(&path)?;
-                let words = super::ports::tokens(&src);
-                if let Ok(top) =
-                    super::ports::inventory::extract(&words, flags.get("--top").map(String::as_str))
-                {
-                    for (name, port) in top.ports {
-                        if let Some(range) = port.bounds {
-                            map.controller_ranges.insert(name, range);
-                        }
-                    }
-                }
-            }
-            for pin in map.d2a.iter().chain(&map.a2d) {
-                if let Some(&range) = map.controller_ranges.get(&pin.name) {
-                    super::ports::check_labels(range, pin.nodes.len())?;
-                }
-            }
+        if map.controller.is_some() && (flags.contains_key("--sv") || flags.contains_key("-f")) {
+            map.controller_ranges = super::ports::controller_ranges(&map, flags, includes)?;
         }
         if let Some(adc) = &map.capture {
             for source in super::sv_files(flags, includes)?.sources {

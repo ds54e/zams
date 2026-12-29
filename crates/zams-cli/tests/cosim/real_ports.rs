@@ -1,5 +1,53 @@
 use super::{column, Bench};
 
+#[test]
+fn observe_split_real_output_preserves_fractional_value_2112() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "Gain\nVin x 0 0.7\nRq q 0 1k\n.tran 1p 10p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "a2d_real":[{"port":"x","node":"x"}],
+        "d2a_real":[{"port":"y","node":"q","r_ohm":1000}]}},
+        "observe":{"rtl":[{"name":"vctl","path":"u.vctl"}]}}"#,
+    );
+    for decl in [
+        "output vctl; real vctl;",
+        "real vctl; output vctl;",
+        "output real vctl;",
+    ] {
+        b.put(
+            "dut.sv",
+            &format!(
+                "module sar(input real x, output real y);
+            lf u(.vin(x), .vctl(y)); endmodule
+            module lf(vin, vctl); input real vin; {decl}
+            always @(vin) vctl = 3.0 * vin; endmodule"
+            ),
+        );
+        b.recording(
+            "dut.sp",
+            "sar",
+            "gain",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--observe-out",
+                "gain.observe",
+            ],
+        );
+        let expected = (3.0 * 0.7_f64).to_bits();
+        assert_eq!(
+            b.bytes("gain.observe"),
+            format!("#zams.observe/1\n0\tvctl\tr{expected:016x}\n").as_bytes(),
+            "{decl}"
+        );
+    }
+}
+
 fn check_real_ports(backend: &str, bin: &str) {
     let b = Bench::new();
     b.put(
