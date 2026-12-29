@@ -1947,12 +1947,31 @@ impl CircuitBuilder {
             }
         }
         let g = |term: usize| self.linear_branches[term].4;
-        // An explicit R card can stand in for diode RS. Follow unbranched
-        // leads before peeling consumes the incidence lists. Leaving the
-        // lead nodal next to an RS current row can lose the reverse current
-        // to roundoff in the lead's voltage drop.
+        // A rounded lead drop can swamp the reverse current through RS.
+        // Follow the current through series ammeters and windings as well.
+        // These already have current rows, so keep them out of the
+        // conductance comparison below.
         let contacts = junctions.map(|pins| {
-            let rails: std::collections::BTreeSet<_> = self.voltage_terminals.iter().collect();
+            let mut remaining: Vec<_> = incident.iter().map(Vec::len).collect();
+            let mut through = BTreeMap::<Node, Vec<usize>>::new();
+            for law in &self.kvl {
+                let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
+                let series = law.control_term.is_none()
+                    && law
+                        .source
+                        .is_none_or(|i| matches!(self.sources[i].2, Source::Dc(0.)))
+                    && p != GROUND
+                    && n != GROUND
+                    && self.valid_port_pair(p, n);
+                for pin in [p, n] {
+                    if pin.0 < remaining.len() {
+                        remaining[pin.0] += 1;
+                        if series {
+                            through.entry(pin).or_default().push(law.voltage_term);
+                        }
+                    }
+                }
+            }
             let mut reached = vec![false; self.linear_branches.len()];
             let mut pending: Vec<_> = pins
                 .iter()
@@ -1960,14 +1979,20 @@ impl CircuitBuilder {
                 .filter(|n| n.0 < incident.len())
                 .collect();
             while let Some(pin) = pending.pop() {
-                for &term in &incident[pin.0] {
-                    if reached[term] || g(term) < Self::DC_SERIES_LIMIT.recip() {
+                let leads = incident[pin.0]
+                    .iter()
+                    .filter(|&&t| g(t) >= Self::DC_SERIES_LIMIT.recip());
+                for &term in leads.chain(through.get(&pin).into_iter().flatten()) {
+                    if reached[term] {
                         continue;
                     }
                     reached[term] = true;
-                    let (p, n, ..) = self.linear_branches[term];
+                    let (_, _, p, n, _) = self.linear_branches[term];
                     let next = if p == pin { n } else { p };
-                    if incident[next.0].len() == 2 && load[next.0] == 0. && !rails.contains(&next) {
+                    // Several diode legs can drain through one common lead.
+                    // Continue only once all but one path are accounted for.
+                    remaining[next.0] -= 1;
+                    if remaining[next.0] == 1 && load[next.0] == 0. {
                         pending.push(next);
                     }
                 }
@@ -2119,7 +2144,15 @@ impl CircuitBuilder {
                     // RS moves d.p to a private node. The external anode
                     // remains a contact even if other devices share it.
                     if let Some(i) = d.series_resistor {
-                        junctions.insert(self.resistors[i].0);
+                        let anode = self.resistors[i].0;
+                        junctions.insert(anode);
+                        // A floating clamp can see a common-mode slew
+                        // across an inductive cut. Keep its RS current
+                        // explicit so the differentiated KCL need not
+                        // recover leakage from two voltage rates.
+                        if anode != GROUND && d.n != GROUND && !self.inductors.is_empty() {
+                            floating.insert(d.p);
+                        }
                     }
                 }
                 if d.charge_device.is_none() || d.diffusion_only {
@@ -2135,14 +2168,21 @@ impl CircuitBuilder {
                 }
             }
         }
-        // A clamp on a low-ohm grid does not turn its mesh edges into RS.
+        // Skip the grid walk unless a junction can enter it directly
+        // or through a series branch. A grounded supply ends the walk.
+        let touches = |p, n| junctions.contains(&p) || junctions.contains(&n);
         let contacts = (!junctions.is_empty()
             && self.stiff_links.iter().any(|&(i, ..)| {
+                let r = self.resistors[i].2;
+                r > 1e-6 && r <= Self::DC_SERIES_LIMIT
+            })
+            && (self.stiff_links.iter().any(|&(i, ..)| {
                 let (p, n, r) = self.resistors[i];
-                r > 1e-6
-                    && r <= Self::DC_SERIES_LIMIT
-                    && (junctions.contains(&p) || junctions.contains(&n))
-            }))
+                r <= Self::DC_SERIES_LIMIT && touches(p, n)
+            }) || self.kvl.iter().any(|law| {
+                let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
+                p != GROUND && n != GROUND && touches(p, n)
+            })))
         .then(|| self.weak_return_links(Some(&junctions)));
         // A DC current source sets the current at a passive leaf. Above 1 µΩ
         // keep the one-hop KCL sum in dc::Leaf for static current drives.
@@ -4928,8 +4968,9 @@ impl Core {
                 && !(self.traits.osdi && self.traits.nl_charge))
     }
 
-    // A nonlinear device elsewhere does not change the charge balance
-    // of a floating linear capacitor network.
+    // Built-in junctions store equal and opposite charges, so their
+    // displacement currents cancel in a floating component just like
+    // those of a linear capacitor.
     fn projects_floating_kcl(&self) -> bool {
         if self.groups.is_empty() || (self.traits.osdi && self.traits.nl_charge) {
             return false;
@@ -4941,11 +4982,12 @@ impl Core {
             if !self.q.switched_diffusion.is_empty() {
                 return self.projection_groups(true).next().is_some();
             }
-            if self
-                .groups
-                .iter()
-                .flatten()
-                .any(|&i| self.q.kind[i] != StorageKind::Linear)
+            if !self.only_diode_charges
+                && self
+                    .groups
+                    .iter()
+                    .flatten()
+                    .any(|&i| self.q.kind[i] != StorageKind::Linear)
             {
                 return false;
             }
@@ -10655,8 +10697,9 @@ struct Projection {
     turns: Vec<(usize, f64)>,
     differential: Vec<usize>,
     summed: Vec<bool>,
-    // Algebraic terminal KCL added to the floating transient rows.
+    // Algebraic terminal KCL added to the floating rows.
     terminals: Vec<(usize, usize)>,
+    clamped_winding: bool,
     // Primary and secondary KVL rows and the signed turns ratio.
     perfect_couplings: Vec<(usize, usize, f64)>,
 }
@@ -10675,10 +10718,32 @@ impl Projection {
         }
         let mut differential = vec![];
         let mut rows = vec![];
+        let mut terminals = Vec::new();
+        let mut internal = BTreeMap::new();
+        if !core.groups.is_empty() && core.shorts.is_empty() {
+            // A charged junction already belongs to the floating group.
+            // Add a charge-free private RS node just once, keeping its own
+            // KCL to determine the small junction current in either case.
+            for diode in &core.diodes {
+                let Some(rs) = diode.series_resistor else {
+                    continue;
+                };
+                let p = core.resistors[rs].0;
+                let n = diode.n;
+                if p == GROUND || n == GROUND {
+                    continue;
+                }
+                if let Some(d) = dest[p.0].filter(|&d| summed[d] && dest[n.0] == Some(d)) {
+                    if core.q.pat.row_is_empty(diode.p.0) {
+                        terminals.push((diode.p.0, d));
+                    }
+                    internal.insert(diode.p.0, d);
+                }
+            }
+        }
         // Include the other end of a floating source when it stores no
         // charge. Its own KCL stays in the system. Cancelling the source
         // current here exposes the return before numerical elimination.
-        let mut terminals = Vec::new();
         if transient && core.shorts.is_empty() {
             for law in core.kvl.iter().filter(|law| law.is_voltage_source) {
                 let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
@@ -10696,6 +10761,17 @@ impl Projection {
             terminals.sort_unstable();
             terminals.dedup();
         }
+        // A winding crossing a clamped group can determine its common
+        // voltage only through the winding rate. An unrelated inductor
+        // elsewhere in the circuit needs no change of jump equations.
+        let clamped_winding = !transient && !internal.is_empty() && {
+            let groups: std::collections::BTreeSet<_> = internal.values().copied().collect();
+            let group = |pin: Node| dest.get(pin.0).copied().flatten();
+            core.inductors.iter().any(|&(p, n, ..)| {
+                let (a, b) = (group(p), group(n));
+                a != b && [a, b].into_iter().flatten().any(|d| groups.contains(&d))
+            })
+        };
         for (i, target) in dest.into_iter().enumerate() {
             if let Some(d) = target {
                 rows.push((i, d));
@@ -10765,7 +10841,14 @@ impl Projection {
         let mut moves = Vec::with_capacity(rows.iter().map(|&(i, _)| g.row(i).len()).sum());
         for (i, d) in rows {
             for src in g.row_slots(i) {
-                moves.push((pattern.slot(d, g.column_at(src)), src));
+                let j = g.column_at(src);
+                // Every current controlled by this private voltage stays
+                // inside the group. Summing rounded RS and junction
+                // conductances can otherwise invent a path out of the
+                // inductive cut and remove its winding-rate constraint.
+                if !summed[d] || internal.get(&j) != Some(&d) {
+                    moves.push((pattern.slot(d, j), src));
+                }
             }
         }
         let mut perfect_couplings = Vec::new();
@@ -10791,6 +10874,7 @@ impl Projection {
             differential,
             summed,
             terminals,
+            clamped_winding,
             perfect_couplings,
         }
     }
@@ -10806,7 +10890,12 @@ impl Projection {
             target[slot].1 += value;
         }
     }
-    fn project_kcl(&self, core: &Core, rhs: &mut [f64], tails: &mut InjectionTails) {
+    fn project_kcl<'a>(
+        &self,
+        groups: impl IntoIterator<Item = &'a Vec<usize>>,
+        rhs: &mut [f64],
+        tails: &mut InjectionTails,
+    ) {
         // Fold external injections before rounding either KCL.
         for &(pin, d) in &self.terminals {
             let value = rhs[pin];
@@ -10814,13 +10903,7 @@ impl Projection {
             tails.add(rhs, Node(d), value);
             tails.add(rhs, Node(d), tail);
         }
-        tails.project(rhs, core.projection_groups(true));
-    }
-    fn stamp(&mut self, g: &[(usize, f64)], rhs: &mut [f64], q: &[f64]) {
-        self.stamp_matrix(g, 1.);
-        for &i in &self.differential {
-            rhs[i] = q[i];
-        }
+        tails.project(rhs, groups);
     }
     // The turns constraint has no history. Subtracting two rounded,
     // scaled flux histories would inject a false voltage at small steps.
@@ -10843,7 +10926,13 @@ struct PreparedDevice {
     jump_rows: Vec<Node>,
 }
 impl PreparedDevice {
-    fn new(dev: &dyn DeviceEval, core: &Core, a: &Matrix, proj: &Projection) -> Self {
+    fn new(
+        dev: &dyn DeviceEval,
+        core: &Core,
+        a: &Matrix,
+        proj: &Projection,
+        floating: Option<&Projection>,
+    ) -> Self {
         let nodes = dev.nodes();
         let rows: Vec<_> = nodes.iter().map(|&n| core.representative(n)).collect();
         let jump_rows: Vec<_> = rows
@@ -10875,12 +10964,18 @@ impl PreparedDevice {
                 })
             })
             .collect();
+        // A floating transient and a jump both omit charge on the
+        // summed KCL rows. Keep the unmasked rows for pole-zero analysis.
+        let jq = match floating {
+            Some(p) => slots(&jump_rows, &p.matrix),
+            None => slots(&rows, a),
+        };
         Self {
             flags: Default::default(),
             local: Vec::with_capacity(nodes.len()),
             out: LocalStamp::with_capacity(nodes.len()),
             jf: slots(nodes, a),
-            jq: slots(&rows, a),
+            jq,
             jump_jq,
             rows,
             jump_rows,
@@ -11827,7 +11922,7 @@ impl Workspace {
         let prepared = core
             .devices
             .iter()
-            .map(|d| PreparedDevice::new(&*d.0, core, &pattern, &projection))
+            .map(|d| PreparedDevice::new(&*d.0, core, &pattern, &projection, floating.as_ref()))
             .collect();
         let slot =
             |(i, j): (Node, Node)| (i != GROUND && j != GROUND).then(|| pattern.slot(i.0, j.0));
@@ -12520,9 +12615,8 @@ impl Workspace {
         }
         // Sum the static coefficients before multiplying by x. Summing
         // rounded G*x terms can move an otherwise isolated return by mV.
-        let project_delta = delta
-            && self.shorts.is_empty()
-            && matches!(eq, Equation::Transient(k, _) if k != 0.);
+        let floating_stage = projected && matches!(eq, Equation::Transient(..));
+        let project_delta = delta && floating_stage && self.shorts.is_empty();
         if let Some(floating) = self.floating.as_mut().filter(|_| project_delta) {
             floating.stamp_matrix(entries, 0.);
         } else if delta && matches!(eq, Equation::Dc(_)) && self.native.is_some() {
@@ -12533,6 +12627,13 @@ impl Workspace {
                 x,
                 &mut self.rhs,
             );
+        } else if delta && floating_stage {
+            // Contact rows still have to merge. Preserve the low parts of
+            // each branch current until both ends reach the KCL sum.
+            for &(i, j, slot) in &self.linear_terms {
+                self.injection_tails
+                    .add(&mut self.rhs, Node(i), -entries[slot].1 * x[j]);
+            }
         } else if delta {
             for &(i, j, slot) in &self.linear_terms {
                 self.rhs[i] -= entries[slot].1 * x[j];
@@ -12550,13 +12651,24 @@ impl Workspace {
                 return;
             }
         }
+        // An ideal contact replaces its tied pin's KCL with a voltage
+        // constraint. Stamp conduction on that pin before the short merges
+        // the rows. Only untied junctions can reuse the projected Q slots.
         for (d, slots) in circuit.core.diodes.iter().zip(&self.diodes) {
+            if floating_stage && d.projected_junction(&self.prepared).is_some() {
+                continue;
+            }
             let v = voltage(x, d.p) - voltage(x, d.n);
             let (_, i, g) = d.tangent(v);
             let offset = if delta { -i } else { g * v - i };
             slots.add(entries, g);
-            inject(&mut self.rhs, d.p, offset);
-            inject(&mut self.rhs, d.n, -offset);
+            if floating_stage && !self.shorts.is_empty() {
+                self.injection_tails.add(&mut self.rhs, d.p, offset);
+                self.injection_tails.add(&mut self.rhs, d.n, -offset);
+            } else {
+                inject(&mut self.rhs, d.p, offset);
+                inject(&mut self.rhs, d.n, -offset);
+            }
         }
         #[cfg(any(test, feature = "profiling-counters"))]
         let scatter = (!devices.is_empty()).then(|| crate::profiling::Phase::Scatter.enter());
@@ -12690,20 +12802,35 @@ impl Workspace {
                 for (i, &value) in current.iter().take(self.rhs.len()).enumerate() {
                     self.injection_tails.add(&mut self.rhs, Node(i), value);
                 }
-                self.injection_tails
-                    .project(&mut self.rhs, &circuit.core.groups);
+                self.projection.project_kcl(
+                    &circuit.core.groups,
+                    &mut self.rhs,
+                    &mut self.injection_tails,
+                );
+                // Refresh the summed conductances on every Newton tangent.
+                // Differentiated KCL uses only G here and reads the individual
+                // terminal flows from the unprojected matrix.
+                let jump = matches!(eq, Equation::Jump(..));
+                if jump || !circuit.core.groups.is_empty() {
+                    self.projection
+                        .stamp_matrix(entries, if jump { 1. } else { 0. });
+                }
                 let Equation::Jump(q, _) = eq else {
-                    // Differentiated KCL needs both the summed static rows
-                    // and the individual terminal flows on all other rows.
-                    if !circuit.core.groups.is_empty() {
-                        self.projection.stamp_matrix(entries, 0.);
-                    }
                     return;
                 };
-                self.projection.stamp(entries, &mut self.rhs, q.charge);
-                if delta {
-                    for &i in &self.projection.differential {
-                        circuit.core.q.subtract_linear(i, x, 1., &mut self.rhs[i]);
+                // Match builtin_charge_into's summation order. Subtracting
+                // the linear and junction charges separately from a rounded
+                // target can move an already consistent switch voltage by
+                // an ulp on every iteration, amplified by 1/RS in the lead.
+                let charge_delta = delta && self.native.is_none() && circuit.core.traits.nl_charge;
+                for &i in &self.projection.differential {
+                    if charge_delta {
+                        self.rhs[i] = -circuit.core.q.linear_row(i, x);
+                    } else {
+                        self.rhs[i] = q.charge[i];
+                        if delta {
+                            circuit.core.q.subtract_linear(i, x, 1., &mut self.rhs[i]);
+                        }
                     }
                 }
                 if let Some(native) = &mut self.native {
@@ -12733,13 +12860,18 @@ impl Workspace {
                         );
                     }
                 }
+                if charge_delta {
+                    for &i in &self.projection.differential {
+                        self.rhs[i] += q.charge[i];
+                    }
+                }
             }
             Equation::Transient(c, history) => {
                 let scatter_charge = |entries: &mut [(usize, f64)], rhs: &mut [f64]| {
                     for (dev, d) in devices.iter().zip(&self.prepared) {
                         if dev.0.has_nonlinear_charge() {
                             d.scatter(
-                                &d.rows,
+                                if floating_stage { &d.jump_rows } else { &d.rows },
                                 &d.jq,
                                 &d.out.q,
                                 delta,
@@ -12753,7 +12885,7 @@ impl Workspace {
                 };
                 if let Some(floating) = self.floating.as_mut().filter(|_| c != 0.) {
                     floating.project_kcl(
-                        &circuit.core,
+                        circuit.core.projection_groups(true),
                         &mut self.rhs,
                         &mut self.injection_tails,
                     );
@@ -12764,12 +12896,31 @@ impl Workspace {
                             }
                         }
                     }
-                    // Any device charge here lies outside the summed rows.
-                    // Scatter on the original slots before moving G + kC.
+                    floating.stamp_matrix(entries, c);
                     if circuit.core.traits.nl_charge {
+                        // The conducting junction has the same two pins as
+                        // its charge. Keep its large incremental conductance
+                        // out of the KCL sum too. Adding it to a load before
+                        // cancellation can leave a fictitious ground path.
+                        let entries = floating.matrix.entries_mut();
+                        for d in &circuit.core.diodes {
+                            if let Some(i) = d.projected_junction(&self.prepared) {
+                                let stamp = &self.prepared[i];
+                                let (_, current, g) = d.tangent(voltage(x, d.p) - voltage(x, d.n));
+                                stamp.scatter(
+                                    &stamp.jump_rows,
+                                    &stamp.jq,
+                                    &[current, -current],
+                                    delta,
+                                    &[g, -g, -g, g],
+                                    1.,
+                                    entries,
+                                    &mut self.rhs,
+                                );
+                            }
+                        }
                         scatter_charge(entries, &mut self.rhs);
                     }
-                    floating.stamp_matrix(entries, c);
                     if delta {
                         for &i in &floating.differential {
                             circuit.core.q.subtract_linear(i, x, c, &mut self.rhs[i]);
@@ -14008,6 +14159,10 @@ impl Circuit {
 }
 
 impl Diode {
+    fn projected_junction(&self, prepared: &[PreparedDevice]) -> Option<usize> {
+        self.charge_device.filter(|&i| prepared[i].rows == [self.p, self.n])
+    }
+
     fn current(&self, bias: &[f64]) -> f64 {
         self.operating_point(bias).1
     }
@@ -14346,6 +14501,18 @@ impl Circuit {
     }
     pub fn branch(&self, name: &str) -> Option<Node> {
         resolve_branch(&self.core.branches, name)
+    }
+
+    // A series stamp moves the noise injection to KVL, but power and
+    // voltage measurements still refer to the physical resistor pins.
+    pub(crate) fn named_resistor(&self, name: &str) -> Option<(Node, Node, f64, Option<Node>)> {
+        self.core.sens_devices.iter().find_map(|(key, device)| match device {
+            sens::Device::Resistor(i, ..) if key.eq_ignore_ascii_case(name) => {
+                let (p, n, r) = self.core.resistors[*i];
+                Some((p, n, r, self.core.resistor_branches.get(i).copied()))
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn stiff_currents(&self) -> BTreeMap<(Node, Node, u64), Node> {
@@ -19338,7 +19505,7 @@ impl Circuit {
             // physical plate currents for the next integration history.
             rows.clone_from(r);
             tails.finish(r);
-            projection.project_kcl(&self.core, rows, tails);
+            projection.project_kcl(self.core.projection_groups(true), rows, tails);
             for &(pin, d) in &projection.terminals {
                 let h = history.get(pin).copied().unwrap_or(0.);
                 rows[d] -= h;
@@ -19891,8 +20058,11 @@ impl Circuit {
         // UIC source impulses replace nodal charge constraints with KVL
         // and any floating supernode totals. Recover finite branch currents
         // from differentiated KCL in the same solve.
+        // An internal clamp cannot set the common voltage of an inductive
+        // cut. Rounded junction tangents can make even the first static
+        // projection look invertible, so use rates throughout Newton.
         let (stamp, source_jump) = match eq {
-            Equation::Jump(q, current) if q.sources.is_some() => {
+            Equation::Jump(q, current) if q.sources.is_some() || w.projection.clamped_winding => {
                 (Equation::Differentiated(current), Some((q, current)))
             }
             _ => (eq, None),
@@ -22013,7 +22183,16 @@ impl Circuit {
             equations.push((r, rhs, floor));
         }
         for group in &self.core.groups {
-            equations.push(derivative(group))
+            let mut law = derivative(group);
+            if workspace.projection.clamped_winding || !workspace.projection.terminals.is_empty() {
+                // Use the same summed G as the static KCL. The added
+                // private RS nodes have no explicit time dependence.
+                law.0.retain(|&j, _| j < n);
+                for &(j, v) in workspace.projection.matrix.row(group[0]) {
+                    law.0.insert(n + j, v);
+                }
+            }
+            equations.push(law)
         }
         if target.mode == JumpSolve::Refined
             && self.has_inductors()
@@ -23211,6 +23390,58 @@ mod reduced_stage_tests {
         };
         assert_eq!(run(1)?, run(4)?);
         assert!(!c.projects_floating_kcl());
+        Ok(())
+    }
+
+    #[test]
+    fn closed_contact_keeps_the_tied_diode_current_in_source_kcl() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [g, s, a, o] = ["g", "s", "a", "o"].map(|name| b.node(name));
+        let vs = b.voltage(s, g, Source::Pwl(vec![(0., 0.), (1e-6, 0.6)]));
+        b.resistor(g, GROUND, 1e6);
+        b.resistor(o, g, 100.);
+        b.capacitor(o, g, 1e-9);
+        let cap = DiodeCapacitance::new(1e-10, 1., 0.5, 0.5, 5e-9)?;
+        b.diode_with_capacitance(a, o, 1e-12, 0.026, cap);
+        let mut c = b.build()?;
+        let initial = c.close_contact_at_jump(0., s, a, &c.initial(), &Backend::Auto)?;
+        assert!(c.projects_floating_kcl());
+        // A single backward Euler step from zero junction charge.
+        let (x, _) = c.stage(1e-6, &initial, 1e6, &[], &Backend::Auto)?;
+        let diode = c.diode_bias(0, &x).unwrap().0 + 1e6 * c.charges(&x)?[s.0];
+        assert!(diode > 1e-4);
+        assert!((x[vs.0] + diode).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn differentiated_cut_refreshes_the_external_diode_conductance() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, g] = ["p", "g"].map(|name| b.node(name));
+        b.capacitor(p, g, 1e-12);
+        b.inductor(g, GROUND, 3e-9);
+        b.diode_model(
+            g,
+            p,
+            DiodeModel {
+                rs: 1.,
+                ..Default::default()
+            },
+        )?;
+        b.diode(p, GROUND, 1e-12, 0.026);
+        let c = b.build()?;
+        let mut x = c.initial();
+        let mut w = c.workspace.lock().unwrap();
+        assert!(w.projection.clamped_winding);
+        // Only the second diode crosses the cut. Its changing tangent
+        // must survive the cancellation of the internal clamp.
+        for bias in [0.4, 0.55] {
+            x[p.0] = bias;
+            w.stamp(&c, 0., &x, Equation::Differentiated(&[]));
+            let expected = c.diode_bias(1, &x).unwrap().1;
+            let actual = w.projection.matrix.get(p.0, p.0);
+            assert!((actual - expected).abs() < 1e-12 * expected);
+        }
         Ok(())
     }
 

@@ -1446,6 +1446,99 @@ Riso g 0 {isolation}
 }
 
 #[test]
+fn isolated_rectifier_preserves_the_return_with_diffusion_charge() -> Result<()> {
+    // The CLI can bind the dependent source after the diode. Exercise
+    // both orders of the load and junction terms in the summed KCL.
+    let drive = "E1 s g p 0 1";
+    let diode = "D1 s o dm";
+    for (isolation, first, second) in [
+        ("10k", drive, diode),
+        ("1meg", drive, diode),
+        ("100meg", drive, diode),
+        ("10k", diode, drive),
+        ("1meg", diode, drive),
+        ("100meg", diode, drive),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Isolated rectifier
+Vp p 0 PULSE(0 12 1u 50n 50n 5u 10u)
+{first}
+{second}
+Co o g 10u
+Rl o g 100
+Riso g 0 {isolation}
+.model dm d(is=1e-12 rs=0.05 cjo=100p tt=5n)
+.tran 10n 30u"
+            ),
+            |sim| {
+                let [o, g] = ["o", "g"].map(|v| sim.circuit.node(v).unwrap());
+                while sim.time < 29e-6 {
+                    sim.step(29e-6)?;
+                    // The single connection to ground carries no current.
+                    assert!(
+                        sim.voltage(g).abs() < 1e-8,
+                        "{} at {} s",
+                        sim.voltage(g),
+                        sim.time
+                    );
+                }
+                check_output(sim, sim.voltage(o) - sim.voltage(g), 11.2965, 1e-4, 0.001);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_rectifier_balances_source_and_diode_currents_without_rs() -> Result<()> {
+    let source = "Vs s g PULSE(0 12 1u 50n 50n 5u 10u)";
+    let isolation = "Riso g 0 1meg";
+    for (first, second) in [(isolation, source), (source, isolation)] {
+        check_transient_methods(
+            &format!(
+                "Isolated rectifier, RS = 0
+{first}
+{second}
+D1 s o dm
+Co o g 10u
+Rl o g 100
+.model dm d(is=1e-12 cjo=100p tt=5n)
+.tran 10n 30u"
+            ),
+            |sim| {
+                let s = sim.circuit.node("s").unwrap();
+                let vs = sim.circuit.branch("vs").unwrap();
+                sim.advance(20e-6)?;
+                // Only Vs and D1 meet at s. Integrate both conduction
+                // currents and add the junction's net displacement charge.
+                let start_charge = sim.accepted_charge()[s.0];
+                let mut source = 0.;
+                let mut diode = 0.;
+                while sim.time < 30e-6 {
+                    let step = sim.step(30e-6)?.0;
+                    let h = step.end - step.start;
+                    for x in [&step.first, &step.last] {
+                        source += 0.5 * h * x[vs.0];
+                        diode += 0.5 * h * sim.circuit.diode_bias(0, x).unwrap().0;
+                    }
+                }
+                diode += sim.accepted_charge()[s.0] - start_charge;
+                let (ivs, id) = (source / 10e-6, diode / 10e-6);
+                // The load draws about 11.3 V / 100 ohms. Trapezoidal
+                // sampling of the narrow charging pulse differs most from
+                // backward Euler's endpoint rule (about 0.12 mA).
+                assert!((ivs + 0.113).abs() < 1e-3, "{ivs}");
+                assert!((ivs + id).abs() < 1.5e-4, "{ivs} vs {id}");
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn floating_dividers_keep_summed_kcl_with_a_separate_diode() -> Result<()> {
     // Separate input rails give the summed row an extra sparse column.
     let deck = parse_spice_str(
@@ -1511,6 +1604,69 @@ R1 b 0 10
                 assert!((sim.voltage(a) - sim.voltage(b)).abs() < 1e-12);
                 sim.advance(20e-9)?;
                 assert!((sim.voltage(b) - 0.01).abs() < 1e-12);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inductive_package_keeps_winding_balance_with_a_series_clamp() -> Result<()> {
+    // Both sampling histories must cross the falling edge.
+    for (rs, load, limit, charge) in [
+        ("0.1", "Cq q 0 1p", 13e-9, ""),
+        ("1", "Cq q 0 1p", 13e-9, ""),
+        ("10", "Cq q 0 1p", 13e-9, ""),
+        ("10", "Cq q 0 1p", 7e-9, ""),
+        ("12", "Cq q 0 1p", 13e-9, ""), // Nodal RS beyond the stiff-link range.
+        ("0.1", "", 13e-9, ""),
+        ("0.1", "Cq q 0 1p", 13e-9, "cjo=1p"),
+        ("1", "Cq q 0 1p", 13e-9, "cjo=1p"),
+        ("10", "Cq q 0 1p", 7e-9, "cjo=1p"),
+        ("12", "Cq q 0 1p", 13e-9, "cjo=1p"),
+        ("10", "Cq q 0 1p", 13e-9, "tt=5n"),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Packaged driver with a reverse-biased clamp
+Vi in g PULSE(0 1 1.1n 0.2n 0.2n 6n 14n)
+Rs in p 5
+Cx p g 1p
+Lg g 0 3n
+Lp p q 4n
+Rl q 0 50
+{load}
+D1 g p dm
+.model dm d(is=1e-9 n=1.8 rs={rs} {charge})
+.tran 0.1n 13n"
+            ),
+            |sim| {
+                let [g, p, q] = ["g", "p", "q"].map(|v| sim.circuit.node(v).unwrap());
+                let [lg, lp] = ["lg", "lp"].map(|l| sim.circuit.branch(l).unwrap());
+                sim.advance(1.1e-9 + 0.2e-9)?;
+                // At the right limit both the winding currents and their
+                // rates must sum to zero. Use V = L di/dt for the latter.
+                let check_balance = |step: &DenseStep| {
+                    let right = &step.first;
+                    assert!((right[lg.0] + right[lp.0]).abs() < 1e-10);
+                    let balance = 4. * right[g.0] + 3. * (right[p.0] - right[q.0]);
+                    assert!(balance.abs() < 1e-7, "{balance} at {}", step.start);
+                };
+                let mut step = sim.step(limit)?.0;
+                check_balance(&step);
+                while step.end < 7e-9 {
+                    step = sim.step(limit)?.0;
+                }
+                let u = (7e-9 - step.start) / (step.end - step.start);
+                assert!((step.node_at(q, u) - 50. / 55.).abs() < 1e-6);
+                for corner in [7.3e-9, 7.5e-9] {
+                    while step.start < corner - 1e-22 {
+                        step = sim.step(13e-9)?.0;
+                    }
+                    assert!((step.start - corner).abs() < 1e-22, "{}", step.start);
+                    check_balance(&step);
+                }
                 Ok(())
             },
         )?;
@@ -1606,6 +1762,33 @@ Ck k 0 1n
         "Rs j d 10m\nD1 j k dm\n.model dm D(is=1e-14)",
         4.302768,
     )
+}
+
+#[test]
+fn diode_rs_microohm_leads_through_series_and_parallel_branches() -> Result<()> {
+    // Compare with the direct anode lead and the two independent leads.
+    // The additional microohm drops change the peak by less than 10 uV.
+    for (path, peak) in [
+        ("Vm d a 0\nD1 a k dm", 4.302768),
+        ("L1 d a 10n\nD1 a k dm", 4.302768),
+        ("Ra d a 50u\nRb d b 50u\nD1 a k dm\nD2 b k dm", 4.320593),
+    ] {
+        check_transient_methods(
+            &format!(
+                "Rectifier with a shared or remote lead
+V1 vin 0 SIN(0 5 50k)
+Rf vin s 1
+Rl s d 50u
+{path}
+.model dm D(is=1e-14 rs=10m)
+Rk k 0 1k
+Ck k 0 1n
+.tran 50n 20u"
+            ),
+            |sim| check_rectifier_peak(sim, 20e-6, peak, 1e-4),
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -1996,6 +2179,31 @@ R1 out 0 20
         |sim| {
             let average = average_output(sim, 80e-6, 100e-6)?;
             check_output(sim, average, 10.5539, 0.002, 0.04);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn power_diode_boost_preserves_charge_at_the_switch_node() -> Result<()> {
+    check_transient_methods(
+        "Boost converter with switch and junction capacitance
+Vin in 0 12
+L1 in sw 8.4u
+S1 sw 0 g 0 sm
+.model sm sw vt=2.5 vh=0.5 ron=0.14 roff=1g
+.model dm d is=1e-9 n=1 rs=10m cjo=50p tt=5n
+Vg g 0 PULSE(0 5 0 5n 5n 0.889u 1.497u)
+D1 sw out dm
+Csw sw 0 100p
+Co out 0 3u
+RL out 0 20
+.tran 20n 60u",
+        |sim| {
+            let average = average_output(sim, 0., 60e-6)?;
+            // ngspice-47 with a 2 ns ceiling. Allow for the coarser
+            // 20 ns ceiling and backward Euler's first-order error.
+            check_output(sim, average, 28.612, 0.03, 0.06);
             Ok(())
         },
     )

@@ -129,38 +129,29 @@ impl Port {
 struct Resistor {
     pins: Port,
     resistance: f64,
+    branch: Option<Node>,
 }
 
 impl Resistor {
-    fn bind(c: &Circuit, name: &str, n: usize) -> Result<Self> {
-        // This iterator exposes the named resistor's two assembled rows.
-        // Only ordinary two-terminal conductances have voltage rows here.
-        let (_, (p, q, _)) = c
-            .named_resistor_noise()
-            .find(|(label, _)| label.eq_ignore_ascii_case(name))
+    fn bind(c: &Circuit, name: &str) -> Result<Self> {
+        let (p, q, resistance, branch) = c
+            .named_resistor(name)
             .ok_or_else(|| error(format!("unknown converter resistor {name}")))?;
         if c.residual_row(p) == c.residual_row(q)
             || [p, q].iter().any(|r| *r != GROUND && c.source_branch(r.0))
         {
             return Err(error(format!("unsupported converter resistor {name}")));
         }
-        // A scaled SPICE card can have R_eff != R_card. On a unit test
-        // voltage, -R_card dG/dR_card gives the assembled conductance.
-        let node = if c.residual_row(p) == GROUND { q } else { p };
-        let mut x = vec![0.; n];
-        let mut w = vec![(0., 0.); n];
-        x[node.0] = 1.;
-        w[c.residual_row(node).0] = (1., 0.);
+        // Validate the card separately from the scaled resistance used for power.
         let param = TransientParameter::Primitive(name.to_owned());
-        let d =
-            c.transient_derivative(&param, std::iter::once((0., &x[..], ANALYSIS_TRAN, &w[..])))?;
-        let resistance = (-d.nominal * d.derivative).recip();
+        let d = c.transient_derivative(&param, std::iter::empty())?;
         if !(d.nominal > 0. && resistance.is_finite() && resistance > 0.) {
             return Err(error(format!("invalid converter resistance {name}")));
         }
         Ok(Self {
             pins: Port(p, q),
             resistance,
+            branch,
         })
     }
 }
@@ -183,14 +174,14 @@ impl Ports {
             .branch(spec.input)
             .ok_or_else(|| error("missing supply current"))?;
         let input = Port::kvl(dc, supply)?;
-        let load = Resistor::bind(c, spec.load, dc.dim())?;
+        let load = Resistor::bind(c, spec.load)?;
         let winding = if let Some((name, dcr)) = spec.winding {
             let branch = c
                 .branch(name)
                 .filter(|&b| c.inductor_branches().any(|l| l == b))
                 .ok_or_else(|| error(format!("unknown converter inductor {name}")))?;
             let Port(a, b) = Port::kvl(dc, branch)?;
-            let r = Resistor::bind(c, dcr, dc.dim())?;
+            let r = Resistor::bind(c, dcr)?;
             // The common KCL must be an unbranched series connection.
             // A shunt at the output is not the winding's copper resistance.
             let mut shared = [a, b]
@@ -199,13 +190,18 @@ impl Ports {
             let joint = shared
                 .next()
                 .ok_or_else(|| error("disconnected winding resistance"))?;
+            // A promoted DCR contributes only its current column to the joint.
+            let series = |node| match r.branch {
+                Some(row) => node == row,
+                None => [r.pins.0, r.pins.1].contains(&node),
+            };
             if shared.next().is_some()
                 || spec.load.eq_ignore_ascii_case(dcr)
                 || q.row(joint.0).iter().any(|&(_, v)| v != 0.)
                 || dc
                     .row(joint.0)
                     .iter()
-                    .any(|&(i, v)| v != 0. && ![branch, r.pins.0, r.pins.1].contains(&Node(i)))
+                    .any(|&(i, v)| v != 0. && i != branch.0 && !series(Node(i)))
             {
                 return Err(error("expected a series winding resistance"));
             }
