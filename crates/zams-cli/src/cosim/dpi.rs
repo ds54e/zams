@@ -5,6 +5,10 @@ use super::{fs, vpi::DriveWord, width, Map, Path, SvTick, Tick};
 
 use std::{ffi::OsString, path::PathBuf, process::Command};
 
+// Keep both preprocessing passes consistent with elaboration, including
+// the warning policy for a command-line macro redefined by the source.
+pub(super) const SV_FLAGS: &[&str] = &["--timing", "--assert", "--relative-includes", "-Wno-fatal"];
+
 // Verilator puts user CFLAGS after its makefile optimization defaults.
 const BUILD: &[&str] = &[
     "--verilate-jobs",
@@ -22,6 +26,7 @@ const BUILD: &[&str] = &[
 const PLANES: &str = r#"
     bit [@D@:0] drive_bval;
     bit [@A@:0] sense_bval, sense_four_state;
+    bit before_open = 1;
 
     function automatic string decode_planes(input string payload, output bit [@A@:0] mask);
         int pos;
@@ -70,7 +75,7 @@ fn plane_harness(mut sv: String) -> crate::Result<String> {
     )?;
     edit(
         "senses = reply;",
-        "{sense_bval, senses} = {reply_bval, reply};",
+        "{before_open, sense_bval, senses} = {1'b0, reply_bval, reply};",
     )?;
     edit(
         "assign changed = ",
@@ -119,24 +124,52 @@ pub(super) fn build(
     top: &str,
     sources: &[&Path],
     includes: &[OsString],
+    lower_timing: bool,
 ) -> crate::Result<PathBuf> {
     fs::write(dir.join("main.cpp"), include_str!("dpi_main.cpp.in"))?;
     let wrapper = dir.join("cosim.sv");
     fs::write(&wrapper, plane_harness(fs::read_to_string(&wrapper)?)?)?;
+    let package = dir.join("zams_dpi.sv");
+    let mut files = vec![package.as_path()];
+    files.extend_from_slice(sources);
+    let timed = dir.join("timed.sv");
+    if lower_timing {
+        // Restore file-local defaults between sources in the combined timed.sv.
+        // Includes still inherit their enclosing file's settings.
+        let reset = dir.join("nettype.sv");
+        fs::write(&reset, "`default_nettype wire\n/*verilator timing_on*/\n")?;
+        // Include lowered pads and expanded headers in the timing pass.
+        // Keep Verilator's line directives for diagnostics.
+        let expanded = Command::new(compiler)
+            .arg("-E")
+            .args(SV_FLAGS)
+            .args(includes)
+            .arg(&package)
+            .args(sources.iter().flat_map(|&file| [reset.as_path(), file]))
+            .output()
+            .map_err(|e| crate::digital::start_error(compiler, e))?;
+        if !expanded.status.success() {
+            return Err(format!(
+                "Verilator DPI preprocessing failed: {}",
+                String::from_utf8_lossy(&expanded.stderr)
+            )
+            .into());
+        }
+        let src = String::from_utf8(expanded.stdout)?;
+        if let Some(text) = super::ports::timing::lower(&src, top)? {
+            fs::write(&timed, text)?;
+            files = vec![&timed];
+        }
+    }
     // Inlining a delayed DUT into the 1 fs harness can rescale its delays
     // to the harness time unit (Verilator 5.020).
     let build = Command::new(compiler)
+        .args(["--cc", "--exe", "--build"])
+        .args(SV_FLAGS)
         .args([
-            "--cc",
-            "--exe",
-            "--build",
-            "--timing",
-            "--assert",
             "-fno-inline",
-            "--relative-includes",
             "--top-module",
             top,
-            "-Wno-fatal",
             // Using the first delay for every edge can turn a violation into a pass.
             "-Werror-RISEFALLDLY",
             "-Werror-USERERROR",
@@ -146,8 +179,7 @@ pub(super) fn build(
         .arg(dir.join("obj_dir"))
         .args(BUILD)
         .args(includes)
-        .arg(dir.join("zams_dpi.sv"))
-        .args(sources)
+        .args(files)
         .arg(dir.join("main.cpp"))
         .output()
         .map_err(|e| crate::digital::start_error(compiler, e))?;
@@ -183,6 +215,9 @@ pub(super) fn write(
     if map.drive_words().any(|word| word == DriveWord::Conductance) {
         sv.push_str(include_str!("portable_norton.sv"));
     }
+    // The bridge's 1fs timescale must not override a compilation-unit
+    // timeprecision in the first user file.
+    sv.push_str("\n`resetall\n");
     let cpp = include_str!("dpi.cpp.in")
         .replace("@OFFER@", &map.peer_offer(quantum))
         .replace("@DIGEST@", &super::layout_digest(&map.peer_offer(quantum)))

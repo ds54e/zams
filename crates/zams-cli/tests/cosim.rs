@@ -227,6 +227,440 @@ mod boundary {
     }
 
     #[test]
+    fn bare_defines_have_numeric_values_in_cli_and_filelists() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "macros\nVdd vdd 0 1\nR0 q0 0 1k\nR1 q1 0 1k\nR2 q2 0 1k\n.tran 1p 5p\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","nodes":["q0","q1","q2"]}]}}}"#,
+        );
+        b.put("project.f", "+define+EXTRA dut.sv\n");
+        b.put(
+            "dut.sv",
+            "module sar(output logic [2:0] q);
+             `ifdef EMPTY
+             assign q = (`LANES + 3'd0) + (`EXTRA + 3'd0) + `OFFSET `EMPTY;
+             `endif
+             endmodule",
+        );
+        let mut peers = vec![("icarus", PathBuf::from("iverilog"))];
+        peers.extend(xezim::binary().map(|bin| ("xezim", bin)));
+        if verilator::available() {
+            peers.push(("verilator", "verilator".into()));
+        }
+        if celox_available() {
+            peers.push(("celox", "zams-celox-cosim".into()));
+        }
+        for (backend, bin) in peers {
+            b.compare_recordings(
+                &[
+                    "-f",
+                    "project.f",
+                    "-D",
+                    "LANES",
+                    "--define",
+                    "OFFSET=2",
+                    "-D",
+                    "EMPTY=",
+                ],
+                &[
+                    "--digital-backend",
+                    backend,
+                    "--digital-bin",
+                    bin.to_str().unwrap(),
+                ],
+                &["4"],
+            );
+            let mut wave = b.wave("cosim.xwf2");
+            assert_eq!(
+                code(&mut wave, ["d(q[0])", "d(q[1])", "d(q[2])"]),
+                4,
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn verilator_package_delay_and_clocking_skew_across_files() {
+        if !verilator::available() {
+            return;
+        }
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "clock\nVdd vdd 0 1\nRclk clk 0 1k\n.tran 1p 50p\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"clk","node":"clk"}]}}}"#,
+        );
+        b.put("project.f", "params.sv dut.sv\n");
+        b.put(
+            "params.sv",
+            "timeprecision 1ps;
+             `default_nettype none
+             `define FOO
+             package my_pkg;
+               timeunit 1ps;
+               localparam real T_HALF = 20.5;
+             endpackage
+             /*verilator timing_off*/",
+        );
+        b.put(
+            "dut.sv",
+            "module sar(output logic clk);
+               timeunit 1ps;
+               parameter T_SKEW = 1;
+               assign implicit_net = clk;
+               default clocking cb @(posedge clk);
+                 default input #1step output #0;
+               endclocking
+               clocking cb2 @(posedge clk);
+                 default input #1ns output #T_SKEW;
+                 input #0.5 clk;
+               endclocking
+               initial begin clk = 0; forever #my_pkg::T_HALF clk = ~clk; end
+             endmodule",
+        );
+        b.compare_recordings(
+            &["-f", "project.f", "-D", "FOO"],
+            &["--digital-backend", "verilator", "--tick", "100fs"],
+            &["4"],
+        );
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        let changes: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("\td2a\tclk\t"))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                "0.0000000000000000\td2a\tclk\t0",
+                "210.0000000000000000\td2a\tclk\t1",
+                "420.0000000000000000\td2a\tclk\t0",
+            ]
+        );
+    }
+
+    #[test]
+    fn verilator_preserves_header_parameters_and_rounds_absolute_delays() {
+        if !verilator::available() {
+            return;
+        }
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "delays\nVdd vdd 0 1\nRq q 0 1k\nRr r 0 1k\n.tran 10p 2n\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"},
+            {"port":"r","node":"r"}]}}}"#,
+        );
+        b.put(
+            "dut.sv",
+            "`timescale 1ns/1ps
+             package p; endpackage
+             module dut import p::*; #(parameter real D = 1.5) (output logic q); initial begin q = 0; #(D) q = 1; end endmodule
+             module sar(output wire q, output logic r);
+               dut u(q);
+               initial begin r = 0; #20.5ps r = 1; end
+             endmodule",
+        );
+        b.compare_recordings(
+            &["dut.sv"],
+            &[
+                "--digital-backend",
+                "verilator",
+                "--tick",
+                "100fs",
+                "--probe",
+                "d(q),d(r)",
+            ],
+            &["4"],
+        );
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        for (port, tick) in [("q", 15000), ("r", 210)] {
+            let key = format!("\td2a\t{port}\t");
+            let changes = log.lines().filter(|line| line.contains(&key));
+            let expected =
+                [(0, 0), (tick, 1)].map(|(t, bit)| format!("{t}.0000000000000000{key}{bit}"));
+            assert!(changes.eq(expected), "{port}: {log}");
+        }
+    }
+
+    #[test]
+    fn verilator_rounds_each_delay_at_its_own_precision() {
+        if !verilator::available() {
+            return;
+        }
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "clocks\nVdd vdd 0 1\nRa a 0 1k\nRb b 0 1k\nRc c 0 1k\n.tran 1p 700p\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"a","node":"a"},
+            {"port":"b","node":"b"},{"port":"c","node":"c"}]}}}"#,
+        );
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps
+             module sar(output logic a, output wire b, c);
+                initial begin
+                  a = 0;
+                  #(19.5:20.5:21.5) a = ~a;
+                  forever #20.5 a = ~a;
+                end
+                ns_clock #(.D(0.03125)) u(b);
+                fine_clock v(c);
+             endmodule
+             module ns_clock #(parameter real D = 1.0)(output logic q);
+                timeunit 1ns; timeprecision 1ps;
+                initial begin q = 0; forever #(D) q = ~q; end
+             endmodule
+             `timescale 1ps/1fs
+             module fine_clock(output logic q);
+                initial begin q = 0; forever #20.5 q = ~q; end
+             endmodule",
+        );
+        b.compare_recordings(
+            &["dut.sv"],
+            &["--digital-backend", "verilator", "--tick", "100fs"],
+            &["4"],
+        );
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        // Check every edge through the eleventh rise, in 100 fs ticks.
+        for (port, half) in [("a", 210), ("b", 310), ("c", 205)] {
+            let key = format!("\td2a\t{port}\t");
+            let changes = log.lines().filter(|line| line.contains(&key));
+            let expected =
+                (0..=21).map(|i| format!("{}.0000000000000000\td2a\t{port}\t{}", i * half, i % 2));
+            assert!(changes.take(22).eq(expected), "{port}: {log}");
+        }
+    }
+
+    #[test]
+    fn verilator_rounds_intra_assignment_continuous_and_net_delays() {
+        if !verilator::available() {
+            return;
+        }
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "delays\nVdd vdd 0 1\nRq q 0 1k\nRy y 0 1k\nRn n 0 1k\nRyf yf 0 1k\nRnf nf 0 1k\n.tran 10p 9n\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[
+            {"port":"q","node":"q"},{"port":"y","node":"y"},{"port":"z","node":"n"},
+            {"port":"yf","node":"yf"},{"port":"zf","node":"nf"}]}}}"#,
+        );
+        b.put(
+            "dut.sv",
+            "`timescale 1ns/1ps
+             module sar(output logic q, output wire y, z, yf, zf);
+               localparam real TCQ = 0.0625;
+               logic x = 0;
+               wire d = x;
+               initial begin #1 x = 1; #4 x = 0; end
+               always @(d) q <= #TCQ d;
+               assign #1.5 y = x;
+               wire #1.5 n;
+               assign n = y;
+               assign z = n;
+               assign #0.03125 yf = x;
+               wire #0.0625 nf;
+               assign nf = yf;
+               assign zf = nf;
+             endmodule",
+        );
+        b.compare_recordings(
+            &["dut.sv"],
+            &["--digital-backend", "verilator", "--tick", "100fs"],
+            &["4"],
+        );
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        // The 1.5 ns stages are exact. The fractional stages must round
+        // separately to 31 ps and 63 ps, observable on the finer 100 fs grid.
+        for (port, delay_ps) in [("q", 63), ("y", 1500), ("z", 3000), ("yf", 31), ("zf", 94)] {
+            let key = format!("\td2a\t{port}\t");
+            let changes = log.lines().filter(|line| line.contains(&key));
+            let expected = [(0, 0), (1000 + delay_ps, 1), (5000 + delay_ps, 0)]
+                .map(|(ps, bit)| format!("{}.0000000000000000{key}{bit}", ps * 10));
+            assert!(changes.eq(expected), "{port}: {log}");
+        }
+    }
+
+    #[test]
+    fn verilator_arms_derived_resets_but_not_register_driven_child_clocks() {
+        if !verilator::available() {
+            return;
+        }
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "reset and ripple divider
+Vdd vdd 0 1
+Vck ck 0 PULSE(0 1 100p 1p 1p 99p 200p)
+Vr rn 0 PWL(0 0 50p 0 51p 1)
+R0 q 0 1k
+R1 div 0 1k
+.tran 1p 450p
+.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[
+            {"port":"clk","node":"ck"},{"port":"rst_n","node":"rn"},{"port":"por_n","node":"vdd"}],
+            "d2a":[{"port":"q","node":"q"},{"port":"div","node":"div"}]}}}"#,
+        );
+        b.put(
+            "dut.sv",
+            r#"`timescale 1ps/1ps
+            module stage(input logic clk, output logic q = 0);
+              always_ff @(negedge clk) q <= ~q;
+            endmodule
+            module sar(input logic clk, rst_n, por_n, output logic q, output wire div);
+              wire rst_int_n = rst_n & por_n;
+              wire [1:0] c;
+              assign c[0] = clk;
+              stage first(c[0], c[1]);
+              stage second(c[1], div);
+              logic en_q = 0;
+              always_ff @(posedge clk) en_q <= 1;
+              wire gclk = clk & en_q;
+              wire gated_q, rst_d;
+              stage gated(.clk(gclk), .q(gated_q));
+              assign #1 rst_d = rst_n;
+              always @(negedge rst_d) $fatal(1, "spurious delayed reset");
+              logic high_reset_seen = 0, local_clk = 0, other_clk = 0;
+              function automatic logic f(input logic local_clk); return local_clk; endfunction
+              task automatic t(input logic other_clk); endtask
+              always @(negedge local_clk or negedge other_clk) $fatal(1, "spurious local edge");
+              always_ff @(posedge clk or negedge rst_int_n)
+                if (!rst_int_n) q <= 1; else q <= 0;
+              always_ff @(posedge clk or posedge por_n)
+                if (por_n) high_reset_seen <= 1;
+              initial begin
+                #25 if (!q || !high_reset_seen || !c[1] || div || gated_q) $fatal(1, "bad startup");
+                #200 if (c[1] || !div || !gated_q || !rst_d) $fatal(1, "missed first fall");
+                #200 if (q || !c[1] || !div || gated_q) $fatal(1, "missed second fall");
+              end
+            endmodule"#,
+        );
+        b.compare_recordings(
+            &["dut.sv"],
+            &["--digital-backend", "verilator", "--probe", "d(q),d(div)"],
+            &["4"],
+        );
+        let mut wave = b.wave("cosim.xwf2");
+        let q = column(&mut wave, "d(q)");
+        let div = column(&mut wave, "d(div)");
+        assert_eq!((q[0], div[0]), (1., 0.));
+        assert_eq!((q.last(), div.last()), (Some(&0.), Some(&1.)));
+    }
+
+    #[test]
+    fn verilator_startup_skips_generated_reset_instances() {
+        if !verilator::available() {
+            return;
+        }
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "generated resets
+Vdd vdd 0 1
+Vr rn 0 PWL(0 0 10p 0 11p 1 20p 1 21p 0)
+R0 q0 0 1k
+R1 q1 0 1k
+R2 q2 0 1k
+.tran 1p 30p
+.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"rst_n","node":"rn"}],
+            "d2a":[{"port":"q","nodes":["q0","q1","q2"]}]}}}"#,
+        );
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps
+             module child(input rst_n, output logic q = 0);
+               always @(negedge rst_n) q <= 1;
+             endmodule
+             module sar(input rst_n, output wire [2:0] q);
+               generate
+                 for (genvar i = 0; i < 2; i++) begin : g
+                   child u(rst_n, q[i]);
+                 end
+               endgenerate
+               child direct(rst_n, q[2]);
+             endmodule",
+        );
+        b.compare_recordings(&["dut.sv"], &["--digital-backend", "verilator"], &["4"]);
+        let mut wave = b.wave("cosim.xwf2");
+        // Only the direct child is armed at OPEN. Both g[i].u instances
+        // must still respond to the subsequent falling edge.
+        for (i, initial) in [0., 0., 1.].into_iter().enumerate() {
+            let q = column(&mut wave, &format!("d(q[{i}])"));
+            assert_eq!(q[0], initial);
+            assert_eq!(q.last(), Some(&1.));
+        }
+    }
+
+    #[test]
+    fn verilator_initial_async_reset_precedes_the_first_clock() {
+        if !verilator::available() {
+            return;
+        }
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "reset before first rising clock
+Vdd vdd 0 1
+Vck ck 0 PULSE(0 1 100p 1p 1p 99p 200p)
+Vr rn 0 PWL(0 0 50p 0 51p 1)
+R0 q0 0 1k
+R1 q1 0 1k
+R2 q2 0 1k
+R3 q3 0 1k
+.tran 1p 550p
+.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"clk","node":"ck"},
+            {"port":"rst_n","node":"rn"},{"port":"idle_n","node":"vdd"}],
+            "d2a":[{"port":"q","nodes":["q0","q1","q2","q3"]}]}}}"#,
+        );
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps
+             module sar(input logic clk, rst_n, idle_n, output logic [3:0] q);
+                logic seen = 0, internal_clk = 0;
+                always_ff @(posedge clk) seen <= 1;
+                always @(negedge idle_n or negedge internal_clk) $fatal(1, \"spurious falling edge\");
+                always_ff @(posedge clk or negedge rst_n)
+                    if (!rst_n) q <= 4'd11; else q <= q + 4'd1;
+                initial begin
+                    #25 if (seen || q != 11) $fatal(1, \"bad initial edges\");
+                    internal_clk = 1;
+                end
+             endmodule",
+        );
+        b.compare_recordings(&["dut.sv"], &["--digital-backend", "verilator"], &["4"]);
+        let mut wave = b.wave("cosim.xwf2");
+        for (i, bit) in [0., 1., 1., 1.].into_iter().enumerate() {
+            assert_eq!(column(&mut wave, &format!("d(q[{i}])")).last(), Some(&bit));
+        }
+    }
+
+    #[test]
     fn supply_ramp_does_not_clock_or_latch_grounded_inputs() {
         let b = Bench::new();
         b.put(

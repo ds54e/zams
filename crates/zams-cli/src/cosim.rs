@@ -1854,9 +1854,14 @@ fn sv_project(
     if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
         crate::digital::engine_args(flags, &mut include_args);
     }
-    for define in std::mem::take(&mut project.defines) {
+    for mut define in std::mem::take(&mut project.defines) {
         if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
             return Err("filelist defines require icarus, xezim or verilator".into());
+        }
+        // Xezim and Verilator expand a bare name to an empty token list.
+        // Normalize it for both port preprocessing and compilation.
+        if !define.contains('=') {
+            define.push_str("=1");
         }
         if matches!(backend, Backend::Verilator(_)) {
             include_args.push(format!("-D{define}").into());
@@ -2804,7 +2809,14 @@ impl Session {
         let backend = match backend {
             Backend::Sv(backend) => backend,
             Backend::Verilator(compiler) => {
-                let program = dpi::build(&compiler, &dir.0, harness_top, &sources, &include_args)?;
+                let program = dpi::build(
+                    &compiler,
+                    &dir.0,
+                    harness_top,
+                    &sources,
+                    &include_args,
+                    design.ports.dpi_timing,
+                )?;
                 return backend::peer(dir, program, harness_top, Vec::new(), self.stop_fs());
             }
         };

@@ -12,6 +12,7 @@ mod lower;
 mod power;
 pub(super) mod readmem;
 mod sky130;
+pub(super) mod timing;
 use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
 use host::Ranges;
@@ -152,6 +153,16 @@ fn after_header_imports_and_parameters<'a, 's>(mut words: &'a [&'s str]) -> &'a 
     after_parameters(words)
 }
 
+// A semicolon can end a header import just before the parameter port list.
+fn scope_header<'a, 's>(words: &'a [&'s str]) -> Option<(&'s str, &'a [&'s str])> {
+    match words {
+        ["static" | "automatic", name, rest @ ..] | [name, rest @ ..] => {
+            Some((sv_name(name), after_header_imports_and_parameters(rest)))
+        }
+        [] => None,
+    }
+}
+
 // An instance array still requires a connection list after all dimensions.
 // In particular, a declaration such as 'wire child [3:0]' is not an instance.
 fn instance_follows(words: &[&str]) -> bool {
@@ -215,9 +226,23 @@ fn net_delay_prefix(mut prefix: &[&str]) -> bool {
     false
 }
 
+// UDP declarations may follow their uses. Their instances take delays
+// in the same position as module parameter overrides.
+fn primitive_names<'a>(words: &[&'a str]) -> BTreeSet<&'a str> {
+    words
+        .windows(2)
+        .filter(|pair| pair[0] == "primitive")
+        .map(|pair| sv_name(pair[1]))
+        .collect()
+}
+
 // Recognize timing controls in the preprocessed design. A hash on a type,
-// module declaration or parameterized instance is not a parenthesized delay.
-fn timing_delay<'a, 's>(words: &'a [&'s str], i: usize) -> Option<&'a [&'s str]> {
+// module declaration or parameterized instance is not a delay.
+fn delay_value<'a, 's>(
+    words: &'a [&'s str],
+    i: usize,
+    primitives: &BTreeSet<&str>,
+) -> Option<&'a [&'s str]> {
     let prev = i.checked_sub(1).and_then(|n| words.get(n)).copied();
     if prev == Some("#") {
         return None; // cycle delay (##)
@@ -275,18 +300,35 @@ fn timing_delay<'a, 's>(words: &'a [&'s str], i: usize) -> Option<&'a [&'s str]>
             _
         ]
     );
-    Some(match tail {
-        ["(", rest @ ..]
-            if after_label
-                || prev.is_some_and(|w| DELAY_PREFIX.contains(&w))
-                || net_delay_prefix(&words[..i]) =>
-        {
-            &rest[..boundary(rest, &[")"])]
-        }
+    let delay_prefix = after_label
+        || prev.is_some_and(|w| DELAY_PREFIX.contains(&w) || primitives.contains(sv_name(w)))
+        || net_delay_prefix(&words[..i]);
+    let value = match tail {
+        ["(", rest @ ..] if delay_prefix => &rest[..boundary(rest, &[")"])],
         ["(", ..] | ["#", ..] | [] => return None,
-        [_, ".", _, ..] => &tail[..3],
-        _ => &tail[..1],
-    })
+        _ => {
+            let mut end = match tail {
+                [_, ":", ":", _, ..] => 4, // package-qualified parameter
+                [_, ".", _, ..] => 3,
+                _ => 1,
+            };
+            if tail[0].starts_with(|c: char| c.is_ascii_digit())
+                && tail[end - 1].ends_with(['e', 'E'])
+                && matches!(&tail[end..], ["+" | "-", _, ..])
+            {
+                end += 2;
+            }
+            // A shorthand override such as "foo #2.5 u(...)" must stay constant.
+            if !delay_prefix
+                && prev.is_some_and(|w| w.starts_with(ident) || w.starts_with('\\'))
+                && instance_follows(&tail[end..])
+            {
+                return None;
+            }
+            &tail[..end]
+        }
+    };
+    Some(value)
 }
 
 #[derive(PartialEq)]
@@ -341,6 +383,15 @@ fn has_specify_delay(words: &[&str]) -> bool {
     })
 }
 
+// Clocking skews must stay constant. A reference such as `default clocking cb;`
+// or a modport's `clocking cb` has no event and opens no block.
+fn clocking_block_len(words: &[&str]) -> Option<usize> {
+    if matches!(words, ["clocking", "@", ..] | ["clocking", _, "@", ..]) {
+        return Some(words.iter().position(|&w| w == "endclocking")? + 1);
+    }
+    None
+}
+
 // Skip only a literal-false branch with a known end. Unknown expressions and
 // unrecognized generate items remain in the conservative reachability scan.
 fn inactive_branch_len(words: &[&str], is_module: impl Fn(&str) -> bool) -> Option<usize> {
@@ -378,6 +429,7 @@ struct InstanceTree<'a> {
 fn instance_tree<'a>(mut words: &[&'a str], top: &'a str) -> InstanceTree<'a> {
     let mut tree = InstanceTree::default();
     let mut modules = BTreeMap::new();
+    let primitives = primitive_names(words);
     let mut directive = false;
     let mut unit = false;
     while let Some((&word, rest)) = words.split_first() {
@@ -394,18 +446,11 @@ fn instance_tree<'a>(mut words: &[&'a str], top: &'a str) -> InstanceTree<'a> {
                     _ => "endmodule",
                 };
                 let n = rest.iter().position(|&w| w == end).unwrap_or(rest.len());
-                let mut body = &rest[..n];
                 words = rest.get(n + 1..).unwrap_or_default();
-                if matches!(body.first(), Some(&"static" | &"automatic")) {
-                    body = &body[1..];
-                }
-                if let Some((&name, body)) = body.split_first() {
+                if let Some((name, body)) = scope_header(&rest[..n]) {
                     modules.insert(
-                        sv_name(name),
-                        (
-                            directive || unit || body.contains(&"timeunit"),
-                            after_header_imports_and_parameters(body),
-                        ),
+                        name,
+                        (directive || unit || body.contains(&"timeunit"), body),
                     );
                 }
             }
@@ -423,6 +468,10 @@ fn instance_tree<'a>(mut words: &[&'a str], top: &'a str) -> InstanceTree<'a> {
         let mut i = 0;
         while i < body.len() {
             let w = body[i];
+            if let Some(n) = clocking_block_len(&body[i..]) {
+                i += n;
+                continue;
+            }
             if w == "if" {
                 if let Some(n) = inactive_branch_len(&body[i..], |name| modules.contains_key(name))
                 {
@@ -431,7 +480,7 @@ fn instance_tree<'a>(mut words: &[&'a str], top: &'a str) -> InstanceTree<'a> {
                 }
             }
             if w == "#" {
-                if let Some(value) = timing_delay(body, i) {
+                if let Some(value) = delay_value(body, i, &primitives) {
                     if !timed && delay_kind(value) == Delay::UnitDependent {
                         tree.delayed.insert(name);
                     }
@@ -1443,6 +1492,7 @@ pub(super) struct Validated {
     sources: Vec<PathBuf>,
     // Pinned includes must remain available for every build of this design.
     _headers: Option<crate::Scratch>,
+    pub dpi_timing: bool,
     pub real: BTreeSet<String>,
 }
 
@@ -1518,7 +1568,7 @@ fn preprocess(
         Backend::Verilator(bin) => {
             let mut cmd = Command::new(bin);
             // Match the DPI build: separate headers may redefine a macro.
-            cmd.args(["-E", "-P", "--relative-includes", "-Wno-fatal"]);
+            cmd.args(super::dpi::SV_FLAGS).args(["-E", "-P"]);
             cmd
         }
         Backend::Sv(DigitalBackend::Xezim(bin)) => {
@@ -1714,6 +1764,9 @@ pub(super) fn validate(
                     Some(sky130::validate(words, top, mask).map_err(|e| format!("SKY130: {e}")));
             }
             if matches!(backend, Backend::Verilator(_)) {
+                // Reinspect rewritten pads in the actual compilation unit.
+                validated.dpi_timing =
+                    !validated.lowered.is_empty() || timing::needs_lowering(words)?;
                 // A two-state pin carries only aval. The explicit DPI adapter
                 // assigns the matching mask in the selected, preprocessed top.
                 let modules = hierarchy::modules(words);
@@ -1918,6 +1971,7 @@ fn validate_ports(
         ranges,
         check_timescales: tree.delayed.into_iter().map(str::to_owned).collect(),
         lowered,
+        dpi_timing: false,
         real,
     })
 }
@@ -2333,6 +2387,28 @@ mod tests {
     }
 
     #[test]
+    fn udp_delays_require_units_but_module_overrides_do_not() {
+        let src = "module dut; my_udp #1 u(y, x); endmodule
+            primitive my_udp(y, x); output y; input x; table 0:0; 1:1; endtable endprimitive";
+        for delay in ["#1", "#(1)", "#1.5"] {
+            assert_eq!(
+                untimed_delays(&tokens(&src.replace("#1", delay)), "dut"),
+                BTreeSet::from(["dut"]),
+                "{delay}"
+            );
+        }
+        for timed in [
+            format!("`timescale 1ns/1ps\n{src}"),
+            src.replace("#1", "#1ns"),
+            src.replace("#1", "#0"),
+            "module dut; child #1 u(y, x); endmodule module child #(W = 1) (y, x); endmodule"
+                .into(),
+        ] {
+            assert!(untimed_delays(&tokens(&timed), "dut").is_empty(), "{timed}");
+        }
+    }
+
+    #[test]
     fn specify_paths_require_effective_units_except_for_literal_zero_2117() {
         for delay in ["0.9", "T", "(0, 900)", "(0:1:0, 0:0:0)"] {
             let src = format!(
@@ -2426,12 +2502,14 @@ mod tests {
     #[test]
     fn non_ansi_clocking_and_covergroup_declarations_are_local() {
         let mapped = BTreeMap::from([("data", ("d2a", "output", 1))]);
-        let scope = "clocking cb @(posedge clk); inout data; endclocking
+        let scope = "localparam T = 1;
+                     clocking cb @(posedge clk); default input #0.5 output #T; inout data; endclocking
                      default clocking cb;
                      covergroup cg with function sample(bit data); endgroup";
         for direction in ["output", "inout"] {
             let src =
                 format!("module dut(data,clk); input clk; {scope} {direction} data; endmodule");
+            assert!(untimed_delays(&tokens(&src), "dut").is_empty());
             let result = check(&tokens(&src), "dut", &mapped, &BTreeMap::new());
             if direction == "output" {
                 result.unwrap();
