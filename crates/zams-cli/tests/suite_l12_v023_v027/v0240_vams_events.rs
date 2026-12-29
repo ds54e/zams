@@ -247,8 +247,21 @@ fn hidden_state_and_unsupported_events_report_the_offending_token() {
     for (body, col, token, cause) in [
         ("V(out)<+x;", 11, "x", "VAMS-L006"),
         ("if (V(out)>0) @(timer(1p)) x=1;", 17, "@", "VAMS-TYPE001"),
-        ("@(cross(V(out)*2-1)) x=1;", 17, "*", "VAMS-TYPE001"),
-        ("@(cross(sin(V(out)))) x=1;", 11, "sin", "VAMS-TYPE001"),
+        // Both expressions are valid. The voltage-only adapter rejects the guard.
+        ("@(cross(V(out)*2-1)) x=1;", 5, "cross", "VAMS-BIND001"),
+        ("@(cross(sin(V(out)))) x=1;", 5, "cross", "VAMS-BIND001"),
+        (
+            "I(out)<+transition(V(out)>0,0,1p) + absdelay(V(out),2p);",
+            28,
+            ">",
+            "VAMS-BIND001",
+        ),
+        (
+            "I(out)<+transition(V(out),0,1p);",
+            11,
+            "transition",
+            "VAMS-TRANS001",
+        ),
         ("@(timer(V(out))) x=1;", 3, "@", "VAMS-TYPE001"),
         ("@(timer(1p,V(out))) x=1;", 14, "V", "VAMS-ELAB007"),
     ] {

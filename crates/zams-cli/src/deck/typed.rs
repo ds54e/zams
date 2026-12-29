@@ -1,5 +1,4 @@
 //! A typed law is lowered once per deck. Each circuit gets its own MNA rows.
-use super::vams_diagnostic;
 use crate::{devices::laplace::Transfer, Result};
 use std::{path::Path, sync::Arc};
 use zams_solve::{CircuitBuilder, Node, GROUND};
@@ -30,7 +29,7 @@ impl TypedLaw {
             let Span { line, col, .. } = span;
             format!("UNSUPPORTED_VAMS {file}:{line}:{col} construct={construct} analysis={analysis} cause={cause}")
         };
-        let ir = zams_vams::compile_typed_vams_for_circuit(source, &options).map_err(|ds| {
+        let diagnostics = |ds: Vec<Diagnostic>| {
             let mut message = String::new();
             for d in &ds {
                 // Event diagnostics can point at an operator, a variable or
@@ -40,6 +39,8 @@ impl TypedLaw {
                     "VAMS-L006"
                         | "VAMS-TYPE001"
                         | "VAMS-TYPE004"
+                        | "VAMS-TRANS001"
+                        | "VAMS-BIND001"
                         | "VAMS-ELAB007"
                         | "TABLE_MODEL_UNSUPPORTED"
                 ) {
@@ -49,7 +50,9 @@ impl TypedLaw {
                 }
             }
             message + &super::vams_diagnostics(path, ds)
-        })?;
+        };
+        let ir =
+            zams_vams::compile_typed_vams_for_circuit(source, &options).map_err(diagnostics)?;
         let features = ir.capabilities().bits() & (Capabilities::EVENTS | Capabilities::TRANSITION);
         if features != 0 && !matches!(analysis, "tran" | "cosim") {
             for event in ir.events() {
@@ -61,33 +64,30 @@ impl TypedLaw {
                 return Err(refusal(event.span, construct, "VAMS-TYPE001").into());
             }
         }
-        Self::new(ir, path)
+        // Expression crossings can type-check and still require a guard
+        // the circuit adapter cannot bind. Keep the source span until here.
+        Self::bind(ir).map_err(|d| diagnostics(vec![d]).into())
     }
 
-    fn new(mut ir: TypedAnalogIr, path: &Path) -> Result<Self> {
+    fn bind(mut ir: TypedAnalogIr) -> std::result::Result<Self, Diagnostic> {
         ir.fold_laplace_gains();
         let terminals = ir.nodes().len();
         let filters = ir
             .laplace_sites()
             .iter()
             .map(|site| {
-                Transfer::from_site(site).map_err(|e| {
-                    vams_diagnostic(
-                        path,
-                        Diagnostic::error("VAMS-BIND001", site.span, e.to_string()),
-                    )
-                })
+                Transfer::from_site(site)
+                    .map_err(|e| Diagnostic::error("VAMS-BIND001", site.span, e.to_string()))
             })
             .collect::<std::result::Result<_, _>>()?;
-        let (ir, _) = ir
-            .bind_laplace_sites(vec![(); terminals], |_| Ok(()))
-            .map_err(|d| vams_diagnostic(path, d))?;
-        if ir.delay_taps().is_empty() {
-            ir.validate_current_law()
+        let (ir, _) = ir.bind_laplace_sites(vec![(); terminals], |_| Ok(()))?;
+        // Full validation checks expression guards first. Defer the remaining
+        // checks for delay taps only when the adapter can bind every guard.
+        if ir.delay_taps().is_empty() || ir.expr_crossings().next().is_some() {
+            ir.validate_current_law()?;
         } else {
-            ir.validate_current_contributions()
+            ir.validate_current_contributions()?;
         }
-        .map_err(|d| vams_diagnostic(path, d))?;
         Ok(Self {
             ir: Arc::new(ir),
             terminals,

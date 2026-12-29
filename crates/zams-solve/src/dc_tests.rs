@@ -2175,6 +2175,23 @@ fn arclength_follows_sram_write_branch() -> Result<()> {
 }
 
 #[test]
+fn speculative_recovery_requires_memoryless_external_devices() -> Result<()> {
+    let budget = |c: &Circuit| {
+        c.set_osdi_workers(4);
+        search(c, &AtomicBool::new(false)).recovery_workers()
+    };
+    let opaque = one_port(|x| (x * x - 1., 2. * x))?;
+    assert_eq!(budget(&opaque), (1, 4));
+
+    let mut b = CircuitBuilder::new();
+    let gate = b.node("gate");
+    b.voltage(gate, GROUND, Source::Dc(0.7));
+    square_source(&mut b, gate)?;
+    assert_eq!(budget(&b.build()?), (4, 1));
+    Ok(())
+}
+
+#[test]
 fn recovery_lanes_share_the_sweep_thread_budget() -> Result<()> {
     use std::{collections::HashSet, sync::Mutex, thread};
 

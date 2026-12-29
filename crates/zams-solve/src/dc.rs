@@ -2734,7 +2734,16 @@ impl<'a> DcSearch<'a> {
     // order. This also keeps the first Gmin clone eligible for the direct LU.
     fn recovery_workers(&self) -> (usize, usize) {
         let core = &self.circuit.core;
-        if self.circuit.large_dc_recovery() {
+        // Worker clones share external DeviceEval instances. Unless the law
+        // declares itself memoryless, speculative lanes can change another
+        // lane's limiter history. Keep the parallel budget inside each solve.
+        if self.workers == 1
+            || self.circuit.large_dc_recovery()
+            || core
+                .external_devices
+                .iter()
+                .any(|&i| core.devices[i].0.checkpoint_fingerprint().is_none())
+        {
             (1, self.workers)
         } else {
             let lanes = if core.layouts.is_empty() && core.recipes.is_empty() {
