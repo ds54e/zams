@@ -563,8 +563,11 @@ fn scalar_passive<const N: usize>(
     crate::device::positive_parameter(key, "temperature factor", factor)?;
     crate::device::positive_parameter(key, "m", m)?;
     crate::device::positive_parameter(key, "scale", scale)?;
-    let value = if key == "r" { nominal / m } else { nominal * m };
-    let derivative = if key == "r" { scale / m } else { scale * m };
+    let (value, derivative) = if key == "c" {
+        (nominal * m, scale * m)
+    } else {
+        (nominal / m, scale / m)
+    };
     Ok((value * scale * factor, temp + 273.15, derivative * factor))
 }
 
@@ -650,24 +653,49 @@ fn stamp_resistor<'a>(
     Ok(())
 }
 
-fn scalar_cap(
+/// One scalar capacitor or inductor at a deck point.
+pub struct ScalarStorage {
+    /// Value of a single copy at the nominal temperature.
+    pub nominal: f64,
+    /// Value used by the circuit, including temperature and parallel copies.
+    pub effective: f64,
+    /// Derivative of the effective value with respect to the nominal value.
+    pub scale: f64,
+    ic: Option<f64>,
+}
+
+fn scalar_storage(
+    kind: char,
     pos: &[&str],
     fields: &[&str],
     temp: f64,
     tnom: f64,
     eval: impl Fn(&str) -> Result<f64>,
-) -> Result<(f64, Option<f64>)> {
-    let v = instance_values(fields, &["c", "tc1", "tc2", "dtemp", "m", "tnom", "ic"])?;
-    let nominal = match (pos, v.get("c")) {
+) -> Result<ScalarStorage> {
+    let keys = if kind == 'c' {
+        &["c", "tc1", "tc2", "dtemp", "m", "tnom", "ic"]
+    } else {
+        &["l", "tc1", "tc2", "dtemp", "m", "tnom", "ic"]
+    };
+    let v = instance_values(fields, keys)?;
+    let nominal = match (pos, v.get(keys[0])) {
         ([], Some(&c)) => c,
         ([c], None) => stamp_number(c).or_else(|_| eval(c))?,
         ([_, _, ..], None) => eval(&pos.join(" "))?,
-        _ => return Err(error("expected one c value")),
+        _ => return Err(error(format!("expected one {kind} value"))),
     };
-    Ok((
-        scalar_passive(&v, nominal, None, temp, tnom)?.0,
-        v.get("ic").copied(),
-    ))
+    let (effective, _, scale) = scalar_passive(&v, nominal, None, temp, tnom)?;
+    // Parallel copies share the capacitor voltage and add winding currents.
+    let mut ic = v.get("ic").copied();
+    if kind == 'l' {
+        ic = ic.map(|current| current * v.get("m").copied().unwrap_or(1.));
+    }
+    Ok(ScalarStorage {
+        nominal,
+        effective,
+        scale,
+        ic,
+    })
 }
 
 fn semiconductor_cap(
@@ -752,20 +780,16 @@ fn semiconductor_cap(
 
 fn stamp_inductor(
     builder: &mut CircuitBuilder,
-    (p, n): (crate::Node, crate::Node),
+    (p, n): (Node, Node),
     name: &str,
-    args: &[&str],
-    eval: impl Fn(&str) -> Result<f64>,
+    inductance: f64,
+    ic: Option<f64>,
 ) -> Result<()> {
-    let (l, ic) = hierarchy::inductor_args(args);
-    // Keep the historical rounding of raw stamps for literal inductances.
-    let inductance = stamp_number(&l).or_else(|_| eval(&l))?;
     if !inductance.is_finite() || inductance <= 0. {
         return Err(error(format!(
             "inductor {name}: inductance must be finite and positive, got {inductance:e} H"
         )));
     }
-    let ic = ic.as_deref().map(eval).transpose()?;
     let branch = builder.inductor(p, n, inductance);
     builder.branches.insert(name.to_owned(), branch);
     if let Some(current) = ic {
@@ -1909,7 +1933,8 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     let (c, ic) = if let Some(card) = model {
                         semiconductor_cap(card, &fields, temp, tnom, geometry_scale)?
                     } else {
-                        scalar_cap(pos, &fields, temp, tnom, eval)?
+                        let cap = scalar_storage('c', pos, &fields, temp, tnom, eval)?;
+                        (cap.effective, cap.ic)
                     };
                     let stamped = if model.is_some() {
                         b.semiconductor_capacitor(p, n, c)
@@ -1923,7 +1948,18 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         return Ok(());
                     }
                 }
-                (b'l', args) => stamp_inductor(&mut b, (p, n), w[0], args, eval)?,
+                (b'l', args) => {
+                    let (l, ic) = hierarchy::inductor_args(args);
+                    // Preserve the historical rounding of literal inductances.
+                    let inductance = stamp_number(&l).or_else(|_| eval(&l))?;
+                    stamp_inductor(
+                        &mut b,
+                        (p, n),
+                        w[0],
+                        inductance,
+                        ic.as_deref().map(eval).transpose()?,
+                    )?;
+                }
                 (b'i', [.., "m", copies]) => {
                     let multiplier = hierarchy::combined_multiplier(1., eval(copies)?)?;
                     let (element, excitation) =
@@ -2357,7 +2393,8 @@ pub struct SpiceElement {
     pub args: Vec<String>,
     /// Parallel copies for J, Q, bare/inline D, S, W, T, O, I, scalar R/C/L
     /// and G/F/H gains. Current, scalar passive and gain arguments already
-    /// include this factor. Diode IS and replacement DC biases are per copy.
+    /// include this factor (as an M field for temperature-dependent L).
+    /// Diode IS and replacement DC biases are per copy.
     pub multiplier: f64,
     /// Small-signal excitation of an independent voltage or current source.
     pub ac: Option<Complex64>,
@@ -3186,6 +3223,32 @@ impl SpiceDeck {
         self.scope_temperature(name).map_or(global, |(_, &v)| v)
     }
 
+    /// Resolve a scalar C/L with instance parameters using the stamping law.
+    /// Plain values (including a lone IC) already have their copies folded by
+    /// hierarchy expansion. Model and table capacitors use separate laws.
+    pub fn parameterized_storage(&self, element: &SpiceElement) -> Result<Option<ScalarStorage>> {
+        let args = element.args.as_slice();
+        if !matches!(element.kind, 'c' | 'l')
+            || args.len() <= 1
+            || matches!(args, [_, key, _] if key == "ic")
+            || (element.kind == 'c' && (args[0] == "table" || self.models.contains_key(&args[0])))
+        {
+            return Ok(None);
+        }
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (pos, fields) = args.split_at(args.len() % 2);
+        scalar_storage(
+            element.kind,
+            pos,
+            fields,
+            self.option("temp", 27.)?,
+            self.instance_tnom(&element.name, self.option("tnom", 27.)?),
+            number,
+        )
+        .map(Some)
+        .map_err(|e| located(element.location.as_ref(), e))
+    }
+
     /// Evaluate a flattened JFET at its intrinsic D/G/S voltages, using the
     /// same temperature corrections and channel law as the netlist stamp.
     pub fn jfet_point(
@@ -3593,31 +3656,42 @@ impl SpiceDeck {
                             return Ok(());
                         }
                     }
-                    ('c', args) => {
-                        let (c, inline_ic) = if let [c] = args {
-                            (element.literal.map_or_else(|| stamp_number(c), Ok)?, None)
+                    (kind @ ('c' | 'l'), args) => {
+                        let (value, inline_ic) = if let [v] = args {
+                            (element.literal.map_or_else(|| stamp_number(v), Ok)?, None)
                         } else {
                             let (pos, fields) = args.split_at(args.len() % 2);
-                            scalar_cap(pos, fields, temp, self.instance_tnom(name, tnom), number)
-                                .map_err(|e| located(loc, e))?
+                            let card = scalar_storage(
+                                kind,
+                                pos,
+                                fields,
+                                temp,
+                                self.instance_tnom(name, tnom),
+                                number,
+                            )
+                            .map_err(|e| located(loc, e))?;
+                            (card.effective, card.ic)
                         };
-                        // The model-capacitor path already retains an index
-                        // for zero effective C without stamping any storage.
-                        let stamped = if self.retain_zero_capacitance {
-                            b.semiconductor_capacitor(p, n, c)
+                        if kind == 'l' {
+                            stamp_inductor(b, (p, n), name, value, inline_ic)
+                                .map_err(|e| located(loc, e))?;
                         } else {
-                            b.stamp_capacitor(p, n, c)
-                        };
-                        if let Some(ic) = cap_ic.or_else(|| inline_ic.map(|v| (cap_index, name, v)))
-                        {
-                            b.record_capacitor_ic(p, n, c, ic);
-                        }
-                        if !stamped {
-                            return Ok(());
+                            // Retain zero-valued storage only for sensitivity axes.
+                            let stamped = if self.retain_zero_capacitance {
+                                b.semiconductor_capacitor(p, n, value)
+                            } else {
+                                b.stamp_capacitor(p, n, value)
+                            };
+                            if let Some(ic) =
+                                cap_ic.or_else(|| inline_ic.map(|v| (cap_index, name, v)))
+                            {
+                                b.record_capacitor_ic(p, n, value, ic);
+                            }
+                            if !stamped {
+                                return Ok(());
+                            }
                         }
                     }
-                    ('l', args) => stamp_inductor(b, (p, n), name, args, number)
-                        .map_err(|e| located(loc, e))?,
                     (kind @ ('v' | 'i'), args) => {
                         let s = source(b, args, self.tran.unwrap_or((1e-12, 1.)))
                             .map_err(|e| located(loc, e))?;

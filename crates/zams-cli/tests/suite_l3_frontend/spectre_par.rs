@@ -5919,6 +5919,14 @@ run tran step=0.1n stop=2n skipdc=yes"
             "l (out 0) inductor l=1u ic=2m",
         ),
         (
+            "opts options temp=77 tnom=37\nc (out 0) capacitor c=1p ic=1 m=copies tc2=0.0004 tnom=27",
+            "c (out 0) capacitor c=4p ic=1",
+        ),
+        (
+            "opts options temp=77 tnom=27\nl (out 0) inductor l=2u ic=base m=copies tc1=0.02",
+            "l (out 0) inductor l=2u ic=2m",
+        ),
+        (
             "i (0 out) isource type=pwl wave=[0 base 2 * dt 0] m=copies",
             "i (0 out) isource type=pwl wave=[0 2m 2n 0]",
         ),

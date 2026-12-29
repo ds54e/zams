@@ -312,7 +312,7 @@ pub(super) fn rebuild_dc_axes(
 }
 
 impl Cards {
-    // Transient sensitivity selects the tran analysis.
+    // Card sensitivities can use a separate analysis (AC, tran or stb).
     fn requests_sensitivity(&self) -> bool {
         self.analysis.as_deref() == Some("sens") || self.invocation.command == Some("sens")
     }
@@ -4690,8 +4690,19 @@ impl<'a> Template<'a> {
             // Native hierarchy expansion folds M into the stamp. The SPICE
             // expander may already have saved the original card and its
             // temperature factor, which take precedence over this inversion.
-            for element in deck.elements().iter().filter(|e| e.multiplier != 1.) {
+            for element in deck.elements() {
+                // Storage with temperature coefficients keeps its instance
+                // fields through stamping, even for one copy or zero C.
+                if let Some(card) = deck.parameterized_storage(element)? {
+                    data.rf
+                        .sensitivity_nominals
+                        .insert(element.name.clone(), (card.nominal, card.scale));
+                    continue;
+                }
                 let m = element.multiplier;
+                if m == 1. {
+                    continue;
+                }
                 let axis = match (element.kind, element.args.as_slice()) {
                     ('c', [v, ..]) | ('g', [v]) | ('f', [_, v]) => (crate::expr::scalar(v)? / m, m),
                     ('r' | 'l', [v, ..]) | ('h', [_, v]) => {
@@ -4956,10 +4967,17 @@ pub(super) fn spice_storage(cmd: &str, args: &str) -> bool {
 
 pub(super) fn spice_resistance(args: &str) -> bool {
     let value = split(split(args).1).1;
-    value
+    // Keep scalar R= assignments on the native resistor stamp, which
+    // records both the nominal and its temperature-adjusted derivative.
+    let assigned = value
         .split_once('=')
-        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("r"))
-        || behavioral_resistance(value)
+        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("r"));
+    behavioral_resistance(value)
+        || (assigned
+            && (dialect_expression(value)
+                || comma_fields(value).is_ok_and(|fields| {
+                    assignment_keys(&fields).any(|(_, k)| k.eq_ignore_ascii_case("noisy"))
+                })))
 }
 
 fn behavioral_resistance(expr: &str) -> bool {
@@ -9772,7 +9790,7 @@ impl<'a> Expansion<'a> {
         // DTEMP affects only the device law. Model and instance expressions
         // (including references to temper) keep their original lexical scopes.
         let ambient = lookup(&frames[0].scope.env, "temper")?;
-        let dtemp = if cmd.starts_with(['r', 'c']) {
+        let dtemp = if cmd.starts_with(['r', 'c']) || self.spectre_hierarchy.is_some() {
             take_passive_parameter(&mut fields, &["dtemp"])?
                 .map(|s| scope.value(&s, seed.named("dtemp")))
                 .transpose()?
@@ -9894,6 +9912,14 @@ impl<'a> Expansion<'a> {
             let mut coefficient = |key| params.remove(key).map_or(Ok(0.), |s| number(&s, key));
             let tc1 = coefficient("tc1")?;
             let tc2 = coefficient("tc2")?;
+            // Embedded L and capacitor IC replay use the same local TNOM
+            // as scalar passives handled directly by the Spectre reader.
+            let mut tnom = scope.tnom;
+            if self.spectre_hierarchy.is_some() {
+                if let Some(expr) = params.remove("tnom") {
+                    tnom = check_temperature(number(&expr, "tnom")?)?;
+                }
+            }
             let m = params.remove("m").map_or(Ok(1.), |s| number(&s, "m"))?;
             if !m.is_finite() || m <= 0. {
                 return Err(format!("{cmd}: m must be finite and positive").into());
@@ -9919,7 +9945,7 @@ impl<'a> Expansion<'a> {
                 )
                 .into());
             }
-            let delta = temp - scope.tnom;
+            let delta = temp - tnom;
             let factor = 1. + delta * (tc1 + delta * tc2);
             if !factor.is_finite() || factor <= 0. {
                 return Err(format!(

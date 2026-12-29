@@ -1208,6 +1208,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         "dc" => Some("dc"),
         "dcmatch" => Some("dcmatch"),
         "sens" => Some("sens"),
+        "stb" | "eye" if flags.contains_key("--sens") => Some("sens"),
         "stbmatch" | "tranmatch" => Some("mismatch"),
         _ => None,
     };

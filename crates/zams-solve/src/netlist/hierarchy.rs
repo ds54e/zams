@@ -2685,9 +2685,14 @@ fn primitive(
             // Copies add capacitance but share the same initial voltage.
             e.extend([scaled_text(value)?, "ic".into(), numeric_text(ic, scope)?]);
         }
-        (b'c', args) if args.contains(&"=") => {
-            // Like scalar resistors, keep temperature coefficients until
-            // stamping, when the final operating temperature is known.
+        (b'c' | b'l', args)
+            if args
+                .windows(2)
+                .any(|w| w[1] == "=" && (kind == b'c' || !w[0].eq_ignore_ascii_case("ic"))) =>
+        {
+            // Keep the nominal and temperature coefficients together until
+            // the operating temperature is known. A lone IC uses the folded
+            // C/L paths, including the original current convention for L.
             let end = args.windows(2).position(|w| w[1] == "=").unwrap_or(0);
             let (pos, fields) = args.split_at(end);
             if !pos.is_empty() {

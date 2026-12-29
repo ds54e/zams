@@ -13466,6 +13466,151 @@ fn run_sensitivity_row(deck: &str, args: &[&str], name: &str) -> Vec<f64> {
 }
 
 #[test]
+fn issue_1661_mixed_spice_gains_and_reactive_cards_match_spice() {
+    let deck = Deck::new("");
+    for (body, args) in [
+        ("Vs in q 0\nR3 q 0 1k\nF1 0 out Vs 2 m=3", &[][..]),
+        (
+            "R1 in out 1k m=2\nC1 out 0 2n m=3\nL1 out 0 1m m=2",
+            &["--start", "100k"],
+        ),
+    ] {
+        deck.write(
+            "test.sp",
+            &format!("* reference\nV1 in 0 dc 1 ac 1\nR2 out 0 1k\n{body}"),
+        );
+        deck.write(
+            "test.scs",
+            &format!(
+                "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+{body}"
+            ),
+        );
+        let args = [&["--probe", "v(out)"][..], args].concat();
+        assert_eq!(
+            output(deck.run_netlist("test.scs", "sens", &args)),
+            output(deck.run("sens", &args))
+        );
+    }
+}
+
+#[test]
+fn issue_1661_spectre_temperature_scaled_passives_keep_card_sensitivities() {
+    // At 75 C the R, C and L factors are 1.5, 2.5 and 2. Compare the
+    // feedback loop with the equivalent branches after applying M as well.
+    let feedback = "Vloop tap ret 0
+Rtop ret fb 5k
+Rbottom fb 0 20k
+Rfeed out fb 100k
+G1 a 0 fb 0 20m
+G2 b 0 0 a 1m
+R2 b 0 1k
+C2 b 0 400p
+G3 out 0 0 b 1m
+R3 out 0 1k
+C3 out 0 100p
+.stb Vloop dec 40 100 10meg
+.ac lin 3 100k 300k
+.tran 10n 100n";
+    let deck = Deck::new(&format!(
+        "* effective values
+V1 in 0 dc 1 ac 1
+R1 a in 10k
+C1 a 0 10n
+L1 out tap 1m
+{feedback}"
+    ));
+    let run = |cmd: &str, args: &[&str]| {
+        let scs = |threads: &str| {
+            output(
+                Command::new(env!("CARGO_BIN_EXE_zams"))
+                    .current_dir(&deck.0)
+                    .env("RAYON_NUM_THREADS", threads)
+                    .args([cmd, "--netlist", "test.scs", "--threads", threads])
+                    .args(args)
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let one = scs("1");
+        assert_eq!(one, scs("4"), "{cmd} {args:?}");
+        let reference = output(deck.run(cmd, &[args, &["--threads", "1"]].concat()));
+        (one, reference)
+    };
+    let copies = [("r1", 20e3, 0.5), ("c1", 2e-9, 5.), ("l1", 2e-3, 0.5)];
+    for (cards, axes) in [
+        (
+            "R1 (a in) resistor r=20k tc1=0.01 m=3
+C1 (a 0) capacitor c=2n tc1=0.01 tc2=0.0004 m=2
+L1 (out tap) inductor l=2m tc1=0.01 tc2=0.0002 m=4
+simulator lang=spice",
+            copies,
+        ),
+        (
+            "simulator lang=spice
+R1 a in r=20k tc1=0.01 m=3
+C1 a 0 2n m=2 tc1=0.01 tc2=0.0004
+L1 out tap 2m tc2=0.0004 m=4",
+            copies,
+        ),
+        // Even a single copy needs the temperature derivative.
+        (
+            "R1 (a in) resistor r=5k tc1=0.02
+C1 (a 0) capacitor c=5n tc1=0.02
+L1 (out tap) inductor l=500u tc1=0.02
+simulator lang=spice",
+            [("r1", 5e3, 2.), ("c1", 5e-9, 2.), ("l1", 5e-4, 2.)],
+        ),
+    ] {
+        deck.write(
+            "test.scs",
+            &format!(
+                "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+setup options temp=75 tnom=25
+{cards}
+{feedback}"
+            ),
+        );
+        for (cmd, args) in [
+            ("op", &[][..]),
+            ("dc", &["--probe", "v(out)"]),
+            ("ac", &["--probe", "v(out)"]),
+            ("sim", &["--probe", "v(out)", "--uic"]),
+        ] {
+            let (actual, expected) = run(cmd, args);
+            assert_eq!(actual, expected, "{cmd}");
+        }
+        let (actual, reference) = run("sens", &["--probe", "v(out)", "--start", "100k"]);
+        for (name, nominal, scale) in axes {
+            let row = sensitivity_row(&actual, name);
+            let merged = sensitivity_row(&reference, name);
+            assert_eq!(row[0], nominal);
+            for i in [1, 2] {
+                close(row[i] / merged[i], scale, 1e-12);
+            }
+        }
+        let (actual, reference) = run("stb", &["--sens", "r1,c1,l1", "--format", "json"]);
+        let (actual, reference) = (json::parse(&actual), json::parse(&reference));
+        let rows = actual["rows"].array();
+        assert_eq!(rows.len(), 12);
+        for (row, merged) in rows.iter().zip(reference["rows"].array()) {
+            let name = row.array()[3].string();
+            let (_, nominal, scale) = axes.into_iter().find(|a| a.0 == name).unwrap();
+            assert_eq!(row.array()[0].string(), merged.array()[0].string());
+            assert_eq!(name, merged.array()[3].string());
+            assert_eq!(row.at(1), merged.at(1));
+            assert_eq!(row.at(4), nominal);
+            close(row.at(5) / merged.at(5), scale, 1e-12);
+            close(row.at(6) / merged.at(6), 1., 1e-12);
+        }
+    }
+}
+
+#[test]
 fn issue_0915_sens_differentiates_unmerged_card_values() {
     let dc = include_str!("../../../../tests/fixtures/issues/0915/dc.sp");
     for (probe, name, value, slope) in [

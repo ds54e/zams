@@ -24,6 +24,13 @@ derivative. Transient tables include the gains of Spectre `vccs`, `vcvs`,
 
 For SPICE R, C, L, F and G cards, the value and derivative refer to the nominal card value before parallel copies are merged. For example, `C1 out 0 1n m=3` reports a value of 1 nF. Changing that card by 1 pF changes the total capacitance by 3 pF. The derivative includes this factor and any scaling from enclosing subcircuit calls.
 
+For scalar R, C and L cards in Spectre and embedded SPICE, `sens` and
+`stb --sens` report the value of one copy at its nominal temperature.
+The derivative includes the temperature factor
+`1 + tc1 * dT + tc2 * dT²`, where `dT` is the device temperature minus
+`tnom` in degrees Celsius. Parallel copies multiply this factor by `m`
+for C and divide it by `m` for R and L.
+
 For SPICE and Spectre decks, DC sensitivities report the resistor value and MOS1 `kp` per copy. The derivative includes the effect of all parallel copies specified by `m=`.
 
 ## Compact device sensitivities

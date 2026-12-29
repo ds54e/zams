@@ -2230,10 +2230,16 @@ impl Declarations {
                         };
                         let value = params.expr(key)?;
                         let ic = params.expr("ic")?;
+                        let mut temperature = String::new();
+                        for key in ["tc1", "tc2", "dtemp", "tnom"] {
+                            if params.contains(key) {
+                                temperature.push_str(&format!(" {key}={}", params.expr(key)?));
+                            }
+                        }
                         let m = params.multiplier()?;
                         params.finish()?;
                         return spice(format!(
-                            "{} {pins} {value} ic={ic}{m}",
+                            "{} {pins} {value}{temperature} ic={ic}{m}",
                             self.name(name, kind)
                         ));
                     }

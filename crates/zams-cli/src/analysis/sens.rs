@@ -133,7 +133,7 @@ pub(crate) fn resolve_output(deck: &LoadedDeck, c: &Circuit) -> Result<(Node, No
 // A scalar C across one node has identically zero terminal voltage.
 // It has no storage slot, even in a circuit retaining zero-farad axes.
 fn shorted_capacitor(e: &zams_solve::SpiceElement) -> Option<f64> {
-    let ('c', [p, n], [value]) = (e.kind, e.nodes.as_slice(), e.args.as_slice()) else {
+    let ('c', [p, n], [value, ..]) = (e.kind, e.nodes.as_slice(), e.args.as_slice()) else {
         return None;
     };
     if p == n || (crate::front::is_spice_ground(p) && crate::front::is_spice_ground(n)) {

@@ -958,8 +958,11 @@ fn lower<'a>(
             if kind == b'c' && p.0.contains_key("ic") {
                 write!(args, " ic={{{}}}", p.take("ic")?).unwrap();
             }
-            if kind == b'r' {
-                for key in ["temp", "dtemp", "tc1", "tc2", "tnom"] {
+            if kind == b'r' && p.0.contains_key("temp") {
+                write!(args, " temp={{{}}}", p.take("temp")?).unwrap();
+            }
+            if matches!(kind, b'r' | b'c' | b'l') {
+                for key in ["dtemp", "tc1", "tc2", "tnom"] {
                     if p.0.contains_key(key) {
                         args.push_str(&format!(" {key}={{{}}}", p.take(key)?));
                     }

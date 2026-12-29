@@ -843,6 +843,7 @@ impl Extra {
 }
 
 fn winding_inductance(
+    deck: &SpiceDeck,
     name: &str,
     element: Option<&zams_solve::SpiceElement>,
     extra: &[LocatedExtra],
@@ -859,11 +860,15 @@ fn winding_inductance(
         None if !known_extra() => return Err(format!("unknown coupled inductor {name}").into()),
         _ => return Err(format!("{name} is not an inductor").into()),
     };
-    let value = winding
-        .args
-        .first()
-        .ok_or_else(|| format!("missing inductance for coupled inductor {name}"))?;
-    let l = scalar(value).map_err(|e| format!("invalid inductance for {name}: {e}"))?;
+    let l = if let Some(card) = deck.parameterized_storage(winding)? {
+        card.effective
+    } else {
+        let value = winding
+            .args
+            .first()
+            .ok_or_else(|| format!("missing inductance for coupled inductor {name}"))?;
+        scalar(value).map_err(|e| format!("invalid inductance for {name}: {e}"))?
+    };
     if l <= 0. {
         return Err(format!("coupled inductor {name} must have positive inductance").into());
     }
@@ -902,8 +907,8 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
         };
         for winding in [a, b] {
             if let Some(element) = windings.remove(winding.as_str()) {
-                let l =
-                    winding_inductance(winding, element, extra).map_err(|e| at(e.to_string()))?;
+                let l = winding_inductance(deck, winding, element, extra)
+                    .map_err(|e| at(e.to_string()))?;
                 inductances.insert(winding.clone(), l);
             }
         }
