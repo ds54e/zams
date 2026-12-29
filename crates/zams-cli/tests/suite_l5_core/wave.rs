@@ -424,6 +424,74 @@ fn export_includes_decimal_tick_bounds_without_rounding_neighboring_cuts() {
 }
 
 #[test]
+fn issue_1958_raw_export_round_trips_ac_and_dc_words_and_projects_whole_probes() {
+    let f = Fixture::new();
+    for (plot, flags, axis, stride) in [
+        ("AC Analysis", "complex", "frequency\tfrequency", 2),
+        (
+            "DC transfer characteristic",
+            "real",
+            "v(v-sweep)\tvoltage",
+            1,
+        ),
+    ] {
+        let header = format!(
+            "Plotname: {plot}\nFlags: {flags}\nNo. Variables: 3\nNo. Points: 2\n\
+            Variables:\n\t0\t{axis}\n\t1\tv(out)\tvoltage\n\t2\ti(v1)\tcurrent\nBinary:\n"
+        );
+        let mut input = format!("Title: original\n{header}").into_bytes();
+        // Include nonzero imaginary frequency, signed zero, and adjacent doubles.
+        let words = [
+            1_f64,
+            -0.5,
+            1.,
+            1_f64.next_up(),
+            -0.,
+            4.,
+            2.,
+            0.,
+            5.,
+            -6.,
+            7.,
+            -8.,
+        ];
+        let payload: Vec<_> = words[..6 * stride]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        input.extend(&payload);
+        fs::write(f.0.join("input.raw"), input).unwrap();
+        f.success(&["import", "input.raw", "--out", "a.zwf"]);
+        let args = ["wave", "export", "a.zwf", "--format", "raw"];
+        let raw = super::deterministic_cli(&f.0, &args, 0);
+        assert_eq!(
+            raw,
+            [format!("Title: XWF2 run 0\n{header}").as_bytes(), &payload].concat()
+        );
+        let projected = f.success(&[&args[1..], &["--probe", "i(v1)", "--end", "1"]].concat());
+        let mut expected = format!("Title: XWF2 run 0\nPlotname: {plot}\nFlags: {flags}\n\
+            No. Variables: 2\nNo. Points: 1\nVariables:\n\t0\t{axis}\n\t1\ti(v1)\tcurrent\nBinary:\n").into_bytes();
+        expected.extend(&payload[..stride * 8]);
+        expected.extend(&payload[2 * stride * 8..3 * stride * 8]);
+        assert_eq!(projected, expected);
+    }
+}
+
+#[test]
+fn issue_1958_raw_export_rejects_mismatched_complex_pairs_before_writing() {
+    let f = Fixture::new();
+    let mut w = f.writer(
+        "a",
+        &["frequency", "imag(frequency)", "real(v(a))", "imag(v(b))"],
+    );
+    w.row(&[1., 0., 2., 3.]).unwrap();
+    w.finish().unwrap();
+    let out = f.run(&["export", "a", "--format", "raw"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn raw_round_trip_reads_each_plot_as_binary64() {
     let f = Fixture::new();
     let bits = [

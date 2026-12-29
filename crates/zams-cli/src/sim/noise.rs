@@ -105,9 +105,24 @@ fn setting<T: PartialEq>(
     Ok(cli.or(card))
 }
 
+pub(crate) fn unsupported_options<'a>(
+    deck: &'a zams_solve::SpiceDeck,
+    command: &'a str,
+) -> impl Iterator<Item = (&'a str, String)> {
+    deck.options
+        .keys()
+        .filter(|k| k.starts_with("trannoise_"))
+        .map(move |key| {
+            (
+                key.as_str(),
+                format!("{command} does not support transient noise ({key})"),
+            )
+        })
+}
+
 pub(crate) fn reject_unsupported(deck: &zams_solve::SpiceDeck, command: &str) -> Result<()> {
-    if let Some(key) = deck.options.keys().find(|k| k.starts_with("trannoise_")) {
-        return Err(format!("{command} does not support transient noise ({key})").into());
+    if let Some((_, reason)) = unsupported_options(deck, command).next() {
+        return Err(reason.into());
     }
     Ok(())
 }

@@ -68,23 +68,59 @@ enum BranchId {
 
 // Only sensitivity needs to retain device identifiers on large imports.
 #[derive(Default)]
-struct DspfLabels {
+struct SensLabels {
     resistors: Vec<(String, usize)>,
     capacitors: Vec<(String, usize)>,
 }
 
-pub(crate) struct DspfTerminal<'a> {
+impl SensLabels {
+    fn push(&mut self, resistor: bool, name: String, line: u64) -> Result<()> {
+        let labels = if resistor {
+            &mut self.resistors
+        } else {
+            &mut self.capacitors
+        };
+        labels.push((name, usize::try_from(line)?));
+        Ok(())
+    }
+}
+
+// SPEF folding removes mirrored couplings and branches bypassed by shorts.
+// Compact the optional sensitivity labels with the same selection.
+fn retain_branches(
+    branches: &mut Vec<(u32, u32, f64)>,
+    labels: Option<&mut Vec<(String, usize)>>,
+    mut keep: impl FnMut(&mut (u32, u32, f64)) -> bool,
+) {
+    let Some(labels) = labels else {
+        return branches.retain_mut(keep);
+    };
+    let mut index = 0;
+    let mut retained = 0;
+    branches.retain_mut(|branch| {
+        let live = keep(branch);
+        if live {
+            labels.swap(index, retained);
+            retained += 1;
+        }
+        index += 1;
+        live
+    });
+    labels.truncate(retained);
+}
+
+pub(crate) struct SensTerminal<'a> {
     pub spice: &'a str,
     pub hierarchical_path: Option<&'a str>,
 }
 
-pub(crate) enum DspfBranch<'a> {
+pub(crate) enum SensBranch<'a> {
     Short(&'a str, &'a str),
     Named {
         name: String,
         line: usize,
-        p: DspfTerminal<'a>,
-        n: DspfTerminal<'a>,
+        p: SensTerminal<'a>,
+        n: SensTerminal<'a>,
         value: f64,
     },
 }
@@ -110,7 +146,7 @@ pub struct Network {
     island: Option<String>,
     ignored_devices: bool,
     resistor_owners: Vec<(usize, String)>,
-    labels: Option<DspfLabels>,
+    labels: Option<SensLabels>,
     pub(crate) wires: Option<WireMap>,
     names: std::sync::Arc<zams_solve::NameArena>,
     // Keep metadata-only *N declarations out of the electrical name arena.
@@ -308,7 +344,7 @@ impl Network {
         }
         Ok(start..b.resistor_count())
     }
-    pub(crate) fn take_dspf_branches(&mut self) -> Option<impl Iterator<Item = DspfBranch<'_>>> {
+    pub(crate) fn take_sens_branches(&mut self) -> Option<impl Iterator<Item = SensBranch<'_>>> {
         let labels = self.labels.take()?;
         let names = self.ordered_names();
         let aliases = &self.circuit_aliases;
@@ -316,7 +352,7 @@ impl Network {
         let shorts: Vec<_> = self
             .boundary_shorts
             .iter()
-            .map(|&(p, n)| DspfBranch::Short(solver_name(p), solver_name(n)))
+            .map(|&(p, n)| SensBranch::Short(solver_name(p), solver_name(n)))
             .collect();
         // Only a dot in the solver spelling separates path components.
         // Keep the original card tokens distinct even when both X1.mid
@@ -324,7 +360,7 @@ impl Network {
         let terminal = move |id: u32| {
             let spice = names[id as usize];
             let path = aliases.get(&id).map_or(spice, String::as_str);
-            DspfTerminal {
+            SensTerminal {
                 spice,
                 hierarchical_path: path.contains('.').then_some(path),
             }
@@ -335,7 +371,7 @@ impl Network {
             .zip(labels.resistors)
             .chain(self.capacitors.iter().zip(labels.capacitors))
             .filter(|((_, _, value), _)| *value != 0.)
-            .map(move |(&(p, n, value), (name, line))| DspfBranch::Named {
+            .map(move |(&(p, n, value), (name, line))| SensBranch::Named {
                 name,
                 line,
                 p: terminal(p),
@@ -447,7 +483,7 @@ impl Network {
         let mut reader = crate::source_text::SourceText::load(path)?;
         let mut net = Self {
             wires: matches!(import, Import::Wire | Import::Reduce(_)).then(|| WireMap::new(path)),
-            labels: matches!(import, Import::Sensitivity).then(DspfLabels::default),
+            labels: matches!(import, Import::Sensitivity).then(SensLabels::default),
             // Only export needs to retain the input record layout.
             dspf: reduction.then(reduction::Dspf::new),
             ..Self::default()
@@ -757,7 +793,6 @@ impl Network {
             .into());
         }
         if spef {
-            net.labels = None;
             if let Some((start, _)) = lexer.quoted {
                 return Err(format!(
                     "{}:{start}: unterminated quoted SPEF metadata",
@@ -1567,12 +1602,7 @@ fn dspf_rc<'a>(
         map.record(r, (p, n, x), name, line, geometry);
     }
     if let Some(labels) = &mut net.labels {
-        let branches = if r {
-            &mut labels.resistors
-        } else {
-            &mut labels.capacitors
-        };
-        branches.push((name.into(), usize::try_from(line)?));
+        labels.push(r, name.into(), line)?;
     }
     Ok(())
 }
@@ -2470,6 +2500,15 @@ impl Spef {
                     self.couplings.push((net.capacitors.len(), self.net_index));
                 }
                 net.add(r, p, n, value)?;
+                if let Some(labels) = &mut net.labels {
+                    // Segment numbers are local to each *D_NET and RC section.
+                    let kind = if r { 'r' } else { 'c' };
+                    labels.push(
+                        r,
+                        format!("{kind}_spef_{}_{cmd}", self.net_index),
+                        fields[0].1,
+                    )?;
+                }
             }
             _ if self.section == Section::Metadata && !spef_keyword(cmd) => {
                 if !cmd.starts_with('"') {
@@ -2495,7 +2534,8 @@ impl Spef {
         let mut records = self.couplings.drain(..).peekable();
         let mut index = 0;
         let canonical = Network::canonical_node(&net.aliases);
-        net.capacitors.retain(|&(p, n, value)| {
+        let labels = net.labels.as_mut().map(|l| &mut l.capacitors);
+        retain_branches(&mut net.capacitors, labels, |&mut (p, n, value)| {
             let record = records.next_if(|&(i, _)| i == index);
             index += 1;
             let Some((_, owner)) = record else {

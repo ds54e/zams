@@ -1560,7 +1560,9 @@ fn load_inputs_with(
             || flags.contains_key("--erc") && !flags.contains_key("--collapse-shorts")
         {
             crate::rc::Network::load_wires(&path)
-        } else if matches!(analysis, Some("sens" | "ac-sens")) {
+        } else if matches!(analysis, Some("sens" | "ac-sens"))
+            || matches!(analysis, Some("noise" | "hb")) && flags.contains_key("--sens")
+        {
             crate::rc::Network::load_for_sens(&path)
         } else {
             crate::rc::Network::load(&path)

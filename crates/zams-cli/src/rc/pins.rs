@@ -150,8 +150,16 @@ impl Network {
                 *end = kept;
             }
         }
-        for branches in [&mut self.resistors, &mut self.capacitors] {
-            branches.retain_mut(|(p, n, _)| {
+        let (resistors, capacitors) = self
+            .labels
+            .as_mut()
+            .map(|labels| (&mut labels.resistors, &mut labels.capacitors))
+            .unzip();
+        for (branches, labels) in [
+            (&mut self.resistors, resistors),
+            (&mut self.capacitors, capacitors),
+        ] {
+            super::retain_branches(branches, labels, |(p, n, _)| {
                 let was_self = p == n;
                 *p = canonical(*p);
                 *n = canonical(*n);

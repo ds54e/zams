@@ -75,7 +75,7 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
     let rows = if analysis == "tran" {
         window.sampled_rows(&mut r, run)?
     } else {
-        sweep_window(&mut r, run, axis, window)?
+        sweep_window(&mut r, run, axis, &window)?
     };
     if rows.is_empty() {
         return Err("no samples in waveform window".into());
@@ -155,7 +155,12 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
     }
 }
 
-fn sweep_window(r: &mut Recording, run: u64, axis: usize, window: Window) -> Result<Range<u64>> {
+pub(super) fn sweep_window(
+    r: &mut Recording,
+    run: u64,
+    axis: usize,
+    window: &Window,
+) -> Result<Range<u64>> {
     let rows = r.run_rows(run)?;
     let lo = window.start.unwrap_or(f64::MIN);
     let hi = window.end.unwrap_or(f64::MAX);

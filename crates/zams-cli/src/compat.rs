@@ -111,7 +111,11 @@ impl Entry {
                 "Supply both diode terminals before the model name, for example D1 out 0 dm."
             }
             Some(s) if s.contains("does not support transient noise (trannoise_") => {
-                "Use .meas or zams wave soa to check limits on a noisy waveform."
+                if self.card.to_ascii_lowercase().contains("trannoise") {
+                    "Remove transient noise settings for periodic analysis."
+                } else {
+                    "Use .meas or zams wave soa to check limits on a noisy waveform."
+                }
             }
             Some(s) if s.contains("model") || s.contains("OSDI") => {
                 "Check the model type and parameters or install the matching OSDI provider."
@@ -756,6 +760,19 @@ fn evaluate(
             )?;
             for i in 0..plan.template.point_count() {
                 let point = plan.point(i, &plan.models)?;
+                if let Some(periodic @ ("pss" | "pac" | "pnoise")) = mode {
+                    // Report the same settings refused by transient_config,
+                    // once per active card even across multiple sweep points.
+                    for (key, reason) in crate::sim::noise::unsupported_options(&point, periodic) {
+                        let Some(origin) = point.option_origins.get(key) else {
+                            return Err(reason.into());
+                        };
+                        noise
+                            .borrow_mut()
+                            .entry((origin.file.clone(), origin.line))
+                            .or_insert_with(|| noise_message(&point, origin, &reason));
+                    }
+                }
                 if i == 0 {
                     check_models(entries, dialect, |ty| point.known_model_type(ty));
                 }

@@ -12439,6 +12439,193 @@ X.a.X.b q inner
 }
 
 #[test]
+fn issue_1959_compat_reports_active_periodic_refusals_at_the_card() {
+    let deck = Deck::new("");
+    let check = |mode: &str, body: &str, problem: Option<(&str, &str)>| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "periodic\nV1 in 0 SIN(0 1 1meg) AC 1\nR1 in a 50\n\
+            {body}\nR2 b 0 50\n.tran 10n 1u\n.end"
+            ),
+        );
+        let mut args = vec!["compat", "test.sp", "--analysis", mode];
+        if mode == "hb" {
+            args.extend(["--fund", "1meg", "--harmonics", "5"]);
+        } else {
+            args.extend(["--period", "1u"]);
+            if mode != "pss" {
+                args.extend(["--start", "10k"]);
+            }
+        }
+        let exit = if problem.is_some() { 3 } else { 0 };
+        let report = String::from_utf8(super::deterministic_cli(&deck.0, &args, exit)).unwrap();
+        if let Some((card, reason)) = problem {
+            assert!(report.contains(&format!("unsupported {card}")), "{report}");
+            assert!(report.contains(reason), "{report}");
+            assert!(
+                report.contains("1 unsupported, 0 silent ignores"),
+                "{report}"
+            );
+        }
+    };
+    for mode in ["pss", "pac", "pnoise"] {
+        check(
+            mode,
+            "R3 a b 50\n.trannoise fmax=100meg",
+            Some((".trannoise", "trannoise_fmax")),
+        );
+    }
+    check(
+        "pss",
+        "R3 a b 50\n.if 0\n.trannoise fmax=100meg\n.endif",
+        None,
+    );
+    let line = "O1 a 0 b 0 lt\n.model lt ltra r=0 l=250n c=100p len=0.5";
+    check("pss", line, Some(("O1", "TLINE_UNSUPPORTED element=o1")));
+    check("pss", &line.replace("r=0", "r=2"), None);
+    check("hb", line, None);
+    check(
+        "hb",
+        "R3 a b 50\nB1 0 b I=1m*exp(-time/1u)",
+        Some(("B1", "time-invariant")),
+    );
+    check(
+        "hb",
+        "R3 a b 50\nB1 0 b I=1m*v(a)\n.if 0\nB2 0 b I=time\n.endif",
+        None,
+    );
+}
+
+#[test]
+fn issue_1951_sens_spef_keeps_only_live_branches_with_their_segment_numbers() {
+    let deck = Deck::new("wire\nVin in 0 6 AC 1\nRload out 0 2k\n.sens v(out)\n.end");
+    // The short bypasses R2 and C1. The second net mirrors C2 as C1
+    // and reuses index 2 for a different grounded capacitor.
+    deck.write(
+        "wire.spef",
+        "*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 PF\n*R_UNIT 1 OHM
+*D_NET in 2
+*CONN
+*P in I
+*P out O
+*CAP
+1 in tap 1
+2 in out 1
+*RES
+1 in tap 0
+2 in tap 123
+3 tap out 1000
+*END
+*D_NET out 3
+*CAP
+1 out in 1
+2 out 2
+*END",
+    );
+    let args = ["sens", "test.sp", "--parasitics", "wire.spef"];
+    let csv = String::from_utf8(super::deterministic_cli(&deck.0, &args, 0)).unwrap();
+    assert_eq!(csv.lines().count(), 6, "{csv}");
+    for (name, value, derivative) in [
+        ("r_spef_1_3", 1000., -6. * 2000. / 9e6),
+        ("c_spef_1_2", 1e-12, 0.),
+        ("c_spef_2_2", 2e-12, 0.),
+    ] {
+        let row = csv
+            .lines()
+            .find(|r| r.starts_with(&format!("\"{name}\",")))
+            .unwrap();
+        let mut fields = row.split(',').skip(1);
+        assert_eq!(fields.next().unwrap().parse::<f64>().unwrap(), value);
+        close(fields.next().unwrap().parse().unwrap(), derivative, 1e-15);
+    }
+}
+
+#[test]
+fn issue_1951_noise_and_hb_sens_extracted_rows_match_centered_differences() {
+    // These single-ended probes have no embedded CSV separators.
+    fn row<'a>(csv: &'a str, parameter: &str) -> std::collections::BTreeMap<&'a str, &'a str> {
+        let mut lines = csv.lines();
+        let header = lines.next().unwrap();
+        let mut matches =
+            lines.filter(|line| line.split(',').any(|v| v.trim_matches('"') == parameter));
+        let line = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing {parameter}: {csv}"));
+        assert!(matches.next().is_none(), "duplicate {parameter}: {csv}");
+        header.split(',').zip(line.split(',')).collect()
+    }
+    let host = "wire
+Vin in 0 sin(0.4 0.2 1meg) ac 1
+Rs in a 1k
+Rload out 0 2k
+D1 out 0 dm
+.model dm d is=1e-14\n";
+    let deck = Deck::new(host);
+    deck.write(
+        "wire.dspf",
+        "*|DSPF 1.3\n*|NET a 1p\nRw1 a out 5000\nCw1 out 0 1p",
+    );
+    deck.write(
+        "wire.spef",
+        "*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 PF\n*R_UNIT 1 OHM\n\
+        *D_NET a 1\n*CAP\n1 out 1\n*RES\n1 a out 5000\n*END",
+    );
+    for (cmd, flags, nominal, quantities) in [
+        (
+            "noise",
+            &[
+                "--sens", "--probe", "v(out)", "--source", "Vin", "--start", "1meg",
+            ][..],
+            "nominal",
+            &[("output_psd", "d_output_psd")][..],
+        ),
+        (
+            "hb",
+            &["--fund", "1meg", "--harmonics", "5", "--sens", "v(out)"],
+            "value",
+            &[
+                ("output_real", "derivative_real"),
+                ("output_imag", "derivative_imag"),
+            ],
+        ),
+    ] {
+        let extracted = |file| {
+            let args = [&[cmd, "test.sp", "--parasitics", file][..], flags].concat();
+            String::from_utf8(super::deterministic_cli(&deck.0, &args, 0)).unwrap()
+        };
+        let dspf = extracted("wire.dspf");
+        let spef = extracted("wire.spef");
+        for (name, segment, value) in [("rw1", "r_spef_1_1", 5000.), ("cw1", "c_spef_1_1", 1e-12)] {
+            let step = value * 1e-4;
+            let sample = |x| {
+                let (r, c) = if name == "rw1" {
+                    (x, 1e-12)
+                } else {
+                    (5000., x)
+                };
+                deck.write(
+                    "inline.sp",
+                    &format!("{host}Rw1 a out {r:e}\nCw1 out 0 {c:e}"),
+                );
+                output(deck.run_netlist("inline.sp", cmd, flags))
+            };
+            let (lo, hi) = (sample(value - step), sample(value + step));
+            let (lo, hi) = (row(&lo, name), row(&hi, name));
+            for actual in [row(&dspf, name), row(&spef, segment)] {
+                assert_eq!(actual[nominal].parse::<f64>().unwrap(), value);
+                for &(output, derivative) in quantities {
+                    let delta =
+                        hi[output].parse::<f64>().unwrap() - lo[output].parse::<f64>().unwrap();
+                    let fd = delta / (2. * step);
+                    close(actual[derivative].parse().unwrap(), fd, fd.abs() * 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bug_487_sens_reports_dspf_rwire_and_cwire_once_with_inline_derivatives() {
     let deck = Deck::new("wire");
     deck.write(

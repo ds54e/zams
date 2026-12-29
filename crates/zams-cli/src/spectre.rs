@@ -527,6 +527,7 @@ fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> 
 fn spice_device(cmd: &str, args: &str) -> bool {
     match cmd.as_bytes().first().map(u8::to_ascii_lowercase) {
         Some(b'b' | b'k') => true,
+        Some(b'v') => crate::front::is_voltage_port(cmd, args),
         Some(b'r') => {
             crate::front::spice_resistance(args) || crate::front::statistical_expression(args)
         }

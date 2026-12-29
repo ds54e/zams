@@ -1,5 +1,5 @@
 use super::layout::{Layout, TraceLayout};
-use super::raw::validate_raw_name;
+use super::raw::{validate_raw_name, RawAnalysis, Sweep};
 use super::{vcd, WRITE_BUFFER_BYTES};
 use crate::{cosim::Tick, number, parse_flags, Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
@@ -488,7 +488,13 @@ fn export(
     };
     let csv = flags.get("--format").is_some_and(|f| f == "csv");
     let multi_csv = runs.end - runs.start > 1 && csv;
-    let mut cols = columns(r, flags.get("--probe"))?;
+    let probes = flags.get("--probe");
+    let (mut cols, plot) = if raw {
+        let (cols, plot) = raw_projection(r, probes)?;
+        (cols, Some(plot))
+    } else {
+        (columns(r, probes)?, None)
+    };
     if command == "export"
         && csv
         && !flags.contains_key("--probe")
@@ -497,9 +503,9 @@ fn export(
         cols.remove(1);
     }
     // Projected sweep CSV needs all axes preceding time_s, even when
-    // the probe list omits them. Other projections start with time alone.
-    if raw || is_fst || psf || flags.contains_key("--probe") {
-        let time = if raw || is_fst {
+    // the probe list omits them. RAW handles its own scale and probes.
+    if !raw && (is_fst || psf || probes.is_some()) {
+        let time = if is_fst {
             r.time_column()?
         } else {
             r.time_column().unwrap_or(0)
@@ -518,7 +524,6 @@ fn export(
         let mut seen = BTreeSet::new();
         cols.retain(|&col| seen.insert(col));
     }
-    let variables = raw.then(|| raw_variables(r, &cols)).transpose()?;
     let dest = flags.get("--out").filter(|s| s.as_str() != "-");
     if is_fst && dest.is_none() {
         return Err("FST requires --out FILE.fst (stdout is unsupported)".into());
@@ -615,8 +620,8 @@ fn export(
             if multi_csv {
                 buffer.run_prefix = format!("{run},");
             }
-            let (rows, raw_bytes) = if let Some(variables) = &variables {
-                let (rows, bytes) = raw_header(w, variables, r, window, run)?;
+            let (rows, raw_bytes) = if let Some(plot) = &plot {
+                let (rows, bytes) = raw_header(w, plot, r, window, run)?;
                 (rows, Some(bytes))
             } else {
                 let rows = window.sampled_rows(r, run)?;
@@ -870,6 +875,112 @@ struct RawVariable {
     unit: &'static str,
 }
 
+struct RawPlot {
+    analysis: RawAnalysis,
+    variables: Vec<RawVariable>,
+}
+
+// RAW projections select whole complex variables. Requesting either recorded
+// component or the original probe keeps both words, in real/imaginary order.
+fn raw_ac_columns(r: &Recording, probes: Option<&String>) -> Result<Vec<usize>> {
+    let Some(probes) = probes else {
+        return Ok((0..r.labels().len()).collect());
+    };
+    let mut cols = vec![0, 1];
+    let mut seen = BTreeSet::from([0]);
+    for probe in crate::deck::probe::list(probes) {
+        let index = match find_column(r, probe)? {
+            Some(index) => index,
+            None => column(r, &format!("real({probe})"))?,
+        };
+        let real = index - index % 2;
+        if seen.insert(real) {
+            if real + 1 >= r.labels().len() {
+                return Err("incomplete complex RAW variable".into());
+            }
+            cols.extend([real, real + 1]);
+        }
+    }
+    Ok(cols)
+}
+
+fn dc_sweep(label: &str, outer: bool) -> Option<Sweep> {
+    [
+        Sweep::Voltage,
+        Sweep::Current,
+        Sweep::Resistance,
+        Sweep::Temperature,
+        Sweep::Parameter,
+    ]
+    .into_iter()
+    .find(|axis| label.eq_ignore_ascii_case(axis.axis(outer).0))
+}
+
+// XWF2 keeps column labels, not the original RAW header. Invert the
+// importer's layout and project the physical sample columns together with
+// their logical RAW variables, so the existing binary writer can stream them.
+fn raw_projection(r: &Recording, probes: Option<&String>) -> Result<(Vec<usize>, RawPlot)> {
+    if let Ok(time) = r.time_column() {
+        let mut cols = columns(r, probes)?;
+        cols.retain(|&col| col != time);
+        cols.insert(0, time);
+        let plot = raw_variables(r, &cols)?;
+        return Ok((cols, plot));
+    }
+
+    let labels = r.labels();
+    let mut reserved = BTreeSet::new();
+    let mut variables = Vec::new();
+    let mut add = |name: &str, unit| -> Result<()> {
+        validate_raw_name(name)?;
+        super::raw::reserve_name(&mut reserved, name)?;
+        variables.push(RawVariable {
+            name: name.into(),
+            unit,
+        });
+        Ok(())
+    };
+    let (cols, analysis) = if complex_frequency_scale(labels) {
+        let cols = raw_ac_columns(r, probes)?;
+        add(&labels[0], "frequency")?;
+        let (pairs, tail) = cols[2..].as_chunks::<2>();
+        if !tail.is_empty() {
+            return Err("incomplete complex RAW variable".into());
+        }
+        for &[re, im] in pairs {
+            let name = labels[re]
+                .strip_prefix("real(")
+                .and_then(|s| s.strip_suffix(')'))
+                .filter(|s| labels[im] == format!("imag({s})"))
+                .ok_or("expected paired real and imaginary RAW variables")?;
+            add(name, raw_probe_unit(name)?)?;
+        }
+        (cols, RawAnalysis::Ac)
+    } else {
+        let inner = dc_sweep(&labels[0], false).ok_or("unrecognized RAW sweep axis")?;
+        let outer = labels.get(1).and_then(|name| dc_sweep(name, true));
+        add(&labels[0], inner.axis(false).1.as_str())?;
+        if let Some(axis) = outer {
+            add(&labels[1], axis.axis(true).1.as_str())?;
+        }
+        let axes = 1 + usize::from(outer.is_some());
+        let mut cols = columns(r, probes)?;
+        cols.retain(|&col| col >= axes);
+        for &col in &cols {
+            add(&labels[col], raw_probe_unit(&labels[col])?)?;
+        }
+        cols.splice(..0, 0..axes);
+        (cols, RawAnalysis::Dc(inner, outer))
+    };
+    Ok((
+        cols,
+        RawPlot {
+            analysis,
+            variables,
+        },
+    ))
+}
+
 fn raw_probe_unit(label: &str) -> Result<&'static str> {
     // Keep the original case-sensitive RAW mapping for arbitrary XWF2 labels.
     let unit = if label.starts_with("v(") {
@@ -884,7 +995,7 @@ fn raw_probe_unit(label: &str) -> Result<&'static str> {
     Ok(unit)
 }
 
-fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
+fn raw_variables(r: &Recording, cols: &[usize]) -> Result<RawPlot> {
     let time = r.time_column()?;
     if cols.first() != Some(&time) || cols[1..].contains(&time) {
         return Err("RAW requires a single leading time variable".into());
@@ -899,7 +1010,8 @@ fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
             super::raw::reserve_name(&mut reserved, label)?;
         }
     }
-    cols.iter()
+    let variables = cols
+        .iter()
         .map(|&col| {
             let label = &r.labels()[col];
             let (name, unit) = if col == time {
@@ -918,7 +1030,11 @@ fn raw_variables(r: &Recording, cols: &[usize]) -> Result<Vec<RawVariable>> {
             };
             Ok(RawVariable { name, unit })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok(RawPlot {
+        analysis: RawAnalysis::Tran,
+        variables,
+    })
 }
 
 fn raw_counts(rows: &Range<u64>, width: usize) -> Result<(u64, u64)> {
@@ -935,23 +1051,36 @@ fn raw_counts(rows: &Range<u64>, width: usize) -> Result<(u64, u64)> {
 
 fn raw_header(
     w: &mut dyn Write,
-    variables: &[RawVariable],
+    plot: &RawPlot,
     r: &mut Recording,
     window: &Window,
     run: u64,
 ) -> Result<(Range<u64>, u64)> {
     // Check every final token, including generated sweep names, before
     // emitting any part of the header to a potentially non-seekable stream.
+    let variables = &plot.variables;
     for variable in variables {
         validate_raw_name(&variable.name)?;
     }
     // Only the run index validated by the reader contributes to the title.
     // Use the same selection for the header and the streamed binary rows.
-    let rows = window.sampled_rows(r, run)?;
-    let (count, bytes) = raw_counts(&rows, variables.len())?;
+    let rows = if plot.analysis == RawAnalysis::Tran {
+        window.sampled_rows(r, run)?
+    } else if window.start.is_none() && window.end.is_none() {
+        r.run_rows(run)?
+    } else {
+        summary::sweep_window(r, run, 0, window)?
+    };
+    let (flags, stride) = if plot.analysis == RawAnalysis::Ac {
+        ("complex", 2)
+    } else {
+        ("real", 1)
+    };
+    let (count, bytes) = raw_counts(&rows, variables.len() * stride)?;
     writeln!(
         w,
-        "Title: XWF2 run {run}\nPlotname: Transient Analysis\nFlags: real"
+        "Title: XWF2 run {run}\nPlotname: {}\nFlags: {flags}",
+        plot.analysis.names().0
     )?;
     writeln!(
         w,
@@ -1704,7 +1833,7 @@ mod tests {
         };
         let mut out = Output::default();
         for c in ('\0'..='\x1f').chain(['\x7f', ' ', '\u{a0}']) {
-            vars[1].name = format!("sweep_step{c}Binary:");
+            vars.variables[1].name = format!("sweep_step{c}Binary:");
             let err = raw_header(&mut out, &vars, &mut reader, &window, 0).unwrap_err();
             assert_eq!(
                 err.downcast_ref::<io::Error>().unwrap().kind(),

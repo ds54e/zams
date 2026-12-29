@@ -57,7 +57,7 @@ use crate::spectre::{
     sampling::Replay,
     statistics::{Trial, Variation},
 };
-pub(crate) use sources::{has_pattern, prefix as source_prefix, Sources};
+pub(crate) use sources::{has_pattern, is_voltage_port, prefix as source_prefix, Sources};
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::{global_node_devices, lexical_scopes, ReferenceHierarchy};
 mod instance;
@@ -9566,6 +9566,7 @@ impl<'a> Expansion<'a> {
         self.initial = devices.initial;
         self.startup.capacitors = devices.startup.capacitors;
         self.extra.append(&mut devices.extra);
+        self.rf.ports.append(&mut devices.rf.ports);
         self.rf
             .resistor_kelvin
             .append(&mut devices.rf.resistor_kelvin);

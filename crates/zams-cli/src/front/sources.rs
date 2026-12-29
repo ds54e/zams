@@ -548,16 +548,15 @@ pub(super) fn may_be_port(name: &str, args: &str) -> bool {
             .any(voltage_port_option)
 }
 
-// PORTNUM or Z0 identifies a voltage port. Noise options may precede
-// either one, but cannot turn an ordinary voltage source into a port.
-pub(super) fn voltage_port(
-    name: &str,
-    args: &str,
-    scope: &Scope,
-    key: DrawKey,
-) -> Result<Option<crate::rf::Port>> {
+// Mixed decks must decide which sources to leave with the native reader
+// before the instance parameters are bound. Exclude pins and DC/AC operands.
+pub(crate) fn is_voltage_port(name: &str, args: &str) -> bool {
+    may_be_port(name, args) && voltage_port_args(args).is_ok_and(|args| args.is_some())
+}
+
+fn voltage_port_args(args: &str) -> Result<Option<(&str, Vec<&str>)>> {
     let (_, rhs) = prefix(args)?;
-    let fields = comma_fields(rhs)?;
+    let mut fields = comma_fields(rhs)?;
     let option = |(i, s): (usize, &&str)| {
         voltage_port_option(s)
             && (i == 0
@@ -568,12 +567,27 @@ pub(super) fn voltage_port(
     let Some(start) = fields.iter().enumerate().position(option) else {
         return Ok(None);
     };
-    let mut rest = &fields[start..];
     if fields.len() == 1 {
         return Ok(None);
     }
-    let end = rest[0].as_ptr() as usize - args.as_ptr() as usize;
-    let source = Clauses::parse(name, &args[..end])?;
+    let end = fields[start].as_ptr() as usize - args.as_ptr() as usize;
+    fields.drain(..start);
+    Ok(Some((&args[..end], fields)))
+}
+
+// PORTNUM or Z0 identifies a voltage port. Noise options may precede
+// either one, but cannot turn an ordinary voltage source into a port.
+pub(super) fn voltage_port(
+    name: &str,
+    args: &str,
+    scope: &Scope,
+    key: DrawKey,
+) -> Result<Option<crate::rf::Port>> {
+    let Some((source, options)) = voltage_port_args(args)? else {
+        return Ok(None);
+    };
+    let mut rest = options.as_slice();
+    let source = Clauses::parse(name, source)?;
     if !source.transient.is_empty() || !source.modifiers.is_empty() {
         return Err(format!("{name}: expected DC and AC clauses before RF port parameters").into());
     }
@@ -861,7 +875,10 @@ impl Sources {
     }
 
     pub(crate) fn lower(&self, text: &str, top_level: bool) -> Result<Option<String>> {
-        let name = split(text).0;
+        let (name, args) = split(text);
+        if is_voltage_port(name, args) {
+            return Ok(None);
+        }
         let bias = (top_level && !self.steps.is_empty())
             .then(|| self.steps.get(&name.to_ascii_lowercase()))
             .flatten();

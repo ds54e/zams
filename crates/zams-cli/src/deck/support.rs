@@ -9,15 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use zams_api::support::{support, Element, Kind};
 use zams_solve::{Source, SourceLine, SpiceDeck, SpiceElement};
 
-fn lossy_ltra(deck: &SpiceDeck, line: &SpiceElement) -> bool {
-    let Some(card) = line.args.first().and_then(|name| deck.models.get(name)) else {
-        return false;
-    };
-    card.model_type == "ltra"
-        && card
-            .numeric
+fn ltra_lossy(deck: &SpiceDeck, line: &SpiceElement) -> Option<bool> {
+    let card = deck.models.get(line.args.first()?)?;
+    (card.model_type == "ltra").then(|| {
+        card.numeric
             .iter()
             .any(|(key, value)| matches!(key.as_str(), "r" | "g" | "rs" | "gd") && *value != 0.)
+    })
 }
 
 impl super::DeckPlan<'_> {
@@ -178,7 +176,7 @@ impl super::DeckPlan<'_> {
                 matches!(
                     (analysis, kind),
                     ("pz", 't' | 'o') | ("sens" | "pss" | "pac", 't') | ("trannoise", 'o')
-                )
+                ) || (kind == 'o' && forced && !hb && matches!(analysis, "pss" | "pac"))
             };
             let ac_sens = analysis == "sens"
                 && (deck.sens.as_ref().is_some_and(|s| s.sweep.is_some())
@@ -235,7 +233,15 @@ impl super::DeckPlan<'_> {
                     if e.kind == 'd' && analysis == "sens" && deck.uses_foundry_diode(e)? {
                         check(Kind::FoundryDiode, &e.name, e.location.as_ref())?;
                     }
-                    if check_line(e.kind) && (analysis != "trannoise" || lossy_ltra(deck, e)) {
+                    // A lossless LTRA stamps the same delayed line as a T card.
+                    // Lossy lines use the scattering model instead.
+                    if check_line(e.kind)
+                        && match (analysis, e.kind) {
+                            ("trannoise", 'o') => ltra_lossy(deck, e) == Some(true),
+                            ("pss" | "pac", 'o') => ltra_lossy(deck, e) == Some(false),
+                            _ => true,
+                        }
+                    {
                         check(Kind::TransmissionLine, &e.name, e.location.as_ref())?;
                     }
                     if check_switches && e.kind == 's' {
@@ -259,6 +265,13 @@ impl super::DeckPlan<'_> {
             }
             for (device, site) in extra {
                 match device {
+                    Extra::Behavior { name, expr, .. } if hb && expr.uses_time() => {
+                        return Err(crate::front::located_at(
+                            site.as_ref(),
+                            format!("{name}: harmonic balance requires time-invariant device laws"),
+                        )
+                        .into());
+                    }
                     Extra::CurrentSwitch {
                         name, hysteresis, ..
                     } if check_switches => {

@@ -1,7 +1,7 @@
-//! Lower extracted DSPF branches to named primitives for the adjoint solver.
+//! Lower extracted RC branches to named primitives for the adjoint solver.
 use crate::{
     cards::split,
-    rc::{DspfBranch, Network},
+    rc::{Network, SensBranch},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,14 +22,14 @@ pub(crate) struct SensRc {
 
 impl SensRc {
     pub fn from_network(path: &Path, network: &mut Network) -> Option<Self> {
-        let branches = network.take_dspf_branches()?;
+        let branches = network.take_sens_branches()?;
         let file: Arc<Path> = path.into();
         let mut rc = Self::default();
         for branch in branches {
             match branch {
                 // These are already solver paths, including escaped literal ports.
-                DspfBranch::Short(p, n) => rc.shorts.push((p.into(), n.into())),
-                DspfBranch::Named {
+                SensBranch::Short(p, n) => rc.shorts.push((p.into(), n.into())),
+                SensBranch::Named {
                     name,
                     line,
                     p,
@@ -45,8 +45,10 @@ impl SensRc {
                     }
                     let (p, n) = (p.spice, n.spice);
                     let kind = &name[..1];
+                    // Free-format SPEF can put several records on one line.
+                    let index = rc.lines.len();
                     rc.lines.push(SpiceLine {
-                        text: format!("{kind}__zams_dspf_{line} {p} {n} {value:e}"),
+                        text: format!("{kind}__zams_rc_{index} {p} {n} {value:e}"),
                         source: Some(SourceLine {
                             file: file.clone(),
                             line,

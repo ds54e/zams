@@ -33,6 +33,8 @@ for C and divide it by `m` for R and L.
 
 For SPICE and Spectre decks, DC sensitivities report the resistor value and MOS1 `kp` per copy. The derivative includes the effect of all parallel copies specified by `m=`.
 
+With `--parasitics`, `sens`, `noise --sens` and driven `hb --sens` include the extracted resistors and capacitors. DSPF rows use the device names. SPEF rows use the one-based `*D_NET` order and the local segment number. For example, `r_spef_2_7` is resistor 7 in the second net. Mirrored coupling records contribute one row, and ideal shorts have no parameter row.
+
 ## Compact device sensitivities
 
 For a DC amplifier or bandgap reference, run

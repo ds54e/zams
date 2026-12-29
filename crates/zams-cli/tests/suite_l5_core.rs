@@ -1,6 +1,26 @@
 #![allow(clippy::duplicate_mod, clippy::duplicated_attributes, dead_code)]
 //! Consolidated integration test suite `suite_l5_core` (CI Overhaul).
 
+// Compare the complete CSV, diagnostic inventory or binary payload. Wave
+// and compat have no CLI worker flag, but use the same Rayon budgets.
+fn deterministic_cli(dir: &std::path::Path, args: &[&str], exit: i32) -> Vec<u8> {
+    let run = |threads: &str| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zams"));
+        cmd.current_dir(dir)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(args);
+        if !matches!(args[0], "wave" | "compat") {
+            cmd.args(["--threads", threads]);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{args:?} {out:?}");
+        out.stdout
+    };
+    let one = run("1");
+    assert_eq!(one, run("4"), "{args:?}");
+    one
+}
+
 #[allow(dead_code)]
 #[path = "../../zams-solve/tests/support/osdi_dir.rs"]
 mod osdi_dir;

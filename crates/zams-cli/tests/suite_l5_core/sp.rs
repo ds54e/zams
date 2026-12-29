@@ -591,6 +591,52 @@ fn matched_lattice_filter_noise_and_touchstone_round_trip() {
 }
 
 #[test]
+fn issue_1964_mixed_spice_voltage_ports_match_p_cards_and_keep_ac_drive() {
+    let bench = Bench::new();
+    let deck = "simulator lang=spectre
+r1 (a b) resistor r=50
+simulator lang=spice
+V1 a 0 DC 0 AC 1 portnum 1 z0 50
+V2 b 0 DC 0 portnum 2 z0 50
+.sp lin 1 1meg 1meg";
+    let reference = deck
+        .replace("V1 a 0 DC 0 AC 1 portnum 1 z0 50", "P1 a 0 port=1 z0=50")
+        .replace("V2 b 0 DC 0 portnum 2 z0 50", "P2 b 0 port=2 z0=50");
+    let expected = success(bench.run("ref.scs", &reference, &[]));
+    close(cell(&expected, 0, "s11_re"), 1. / 3.);
+    close(cell(&expected, 0, "s21_re"), 2. / 3.);
+    for input in [
+        deck.to_owned(),
+        deck.replace("portnum ", "portnum=").replace("z0 ", "z0="),
+        deck.replace("r1 (a b)", "parameters ref=50\nr1 (a b)")
+            .replace("z0 50", "z0={ref}"),
+    ] {
+        fs::write(bench.0.join("port.scs"), &input).unwrap();
+        let actual = super::deterministic_cli(&bench.0, &["sp", "port.scs", "--format", "csv"], 0);
+        assert_eq!(actual, expected.as_bytes());
+        super::deterministic_cli(&bench.0, &["compat", "port.scs"], 0);
+        let ac = success(bench.analysis(
+            "ac",
+            "port.scs",
+            &input,
+            &["--probe", "v(b)", "--start", "1meg"],
+        ));
+        close(csv(&ac)[0][1], 1. / 3.);
+    }
+    // A pin named portnum still belongs to an ordinary source.
+    let plain = deck
+        .replace("(a b)", "(portnum b)")
+        .replace("V1 a 0 DC 0 AC 1 portnum 1 z0 50", "V1 portnum 0 DC 0 AC 1");
+    let ac = success(bench.analysis(
+        "ac",
+        "plain.scs",
+        &plain,
+        &["--probe", "v(b)", "--start", "1meg"],
+    ));
+    close(csv(&ac)[0][1], 0.5);
+}
+
+#[test]
 fn ngspice_voltage_ports_share_bias_grid_and_scattering_with_named_ports() {
     let bench = Bench::new();
     let deck = include_str!("../fixtures/issues/997/ports.sp");
