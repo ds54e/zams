@@ -386,6 +386,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn table_guards_share_the_input_and_keep_every_corner() {
+        use crate::expr::knots::SlopeGuards;
+
+        let points = (0..4000)
+            .map(|i| (f64::from(i), f64::from(i % 2)))
+            .collect();
+        let table = Table::new(points, false, 0.1).unwrap();
+        let expr = Expr::Table(table.into(), Box::new(Expr::Input(0)));
+        let mut guards = SlopeGuards::new(&expr);
+        assert_eq!(guards.inputs().count(), 1);
+        let bits: Vec<_> = guards.predicates().collect();
+        assert_eq!(bits.len(), 14); // 12,000 distinct centers and edges
+        let code = |x, rate| {
+            bits.iter()
+                .fold(0, |n, test| 2 * n + usize::from(test(0., &[x], &[rate])))
+        };
+        for i in 0..4000 {
+            let x = f64::from(i);
+            for edge in [x - 0.1, x, x + 0.1] {
+                assert_ne!(code(edge, -1.), code(edge, 1.));
+                assert_eq!(code(edge, -1.), code(edge.next_down(), 1.));
+                assert_eq!(code(edge, 1.), code(edge.next_up(), -1.));
+            }
+        }
+    }
+
+    #[test]
     fn pchip_exact_cubic_and_chain_rule() {
         // Secants 1 and 2 give shared tangent 1.5. On [0,1] the
         // interpolant is (3x² - x³)/2, including at the flat left clamp.

@@ -1604,6 +1604,17 @@ struct PhysicalResistor {
     resistance_row: Option<usize>,
     kelvin: f64,
 }
+
+fn difference_inputs(expr: &Expr, nodes: &[Node]) -> Option<(Node, Node)> {
+    let Expr::Op(op, a, b) = expr else {
+        return None;
+    };
+    match (op.as_str(), &**a, &**b) {
+        ("-", Expr::Input(p), Expr::Input(n)) => Some((nodes[*p], nodes[*n])),
+        _ => None,
+    }
+}
+
 // Voltage references are bound as pairs of local inputs. Keep each
 // pair together so a floating voltage can have a prescribed derivative
 // even if neither terminal has a known voltage relative to ground.
@@ -1612,15 +1623,15 @@ fn collect_voltage_ports(
     nodes: &[Node],
     ports: &mut Vec<(Node, Node)>,
 ) -> Option<()> {
+    if let Some(pair) = difference_inputs(expr, nodes) {
+        ports.push(pair);
+        *expr = Expr::Input(ports.len() - 1);
+        return Some(());
+    }
     match expr {
-        Expr::Op(op, a, b) => {
-            if let ("-", Expr::Input(p), Expr::Input(n)) = (op.as_str(), &**a, &**b) {
-                ports.push((nodes[*p], nodes[*n]));
-                *expr = Expr::Input(ports.len() - 1);
-            } else {
-                collect_voltage_ports(a, nodes, ports)?;
-                collect_voltage_ports(b, nodes, ports)?;
-            }
+        Expr::Op(_, a, b) => {
+            collect_voltage_ports(a, nodes, ports)?;
+            collect_voltage_ports(b, nodes, ports)?;
         }
         Expr::Neg(arg) | Expr::Table(_, arg) | Expr::Pwl(_, arg) | Expr::Integral(_, arg) => {
             collect_voltage_ports(arg, nodes, ports)?
@@ -1734,8 +1745,13 @@ fn bind_derivatives(
             }
             if name == "ddt" {
                 let row = nodes.len();
-                nodes.extend([b.aux_unknown(), b.aux_unknown()]);
-                derivatives.push((row, args.pop().unwrap()));
+                let arg = args.pop().unwrap();
+                let z = match difference_inputs(&arg, nodes) {
+                    Some((p, n)) => b.aux_difference(p, n),
+                    None => b.aux_unknown(),
+                };
+                nodes.extend([z, b.aux_unknown()]);
+                derivatives.push((row, arg));
                 *expr = Expr::Input(row + 1);
                 found = true;
             }

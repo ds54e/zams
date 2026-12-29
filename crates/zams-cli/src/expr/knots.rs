@@ -16,7 +16,7 @@ fn extrema(name: &str, args: &[Expr], out: &mut Vec<Expr>) -> Expr {
     Expr::Call(name.into(), vec![left, right])
 }
 
-type Curve = (std::sync::Arc<[(f64, f64)]>, Expr);
+type Curve = (std::sync::Arc<[f64]>, Expr);
 
 pub(crate) fn thresholds(expr: &Expr, out: &mut Vec<Expr>, rounding: &mut Vec<Expr>) {
     let mut curves = Vec::new();
@@ -25,7 +25,7 @@ pub(crate) fn thresholds(expr: &Expr, out: &mut Vec<Expr>, rounding: &mut Vec<Ex
         out.extend(
             points
                 .iter()
-                .map(|p| difference(input.clone(), Expr::Number(p.0))),
+                .map(|&x| difference(input.clone(), Expr::Number(x))),
         );
     }
 }
@@ -67,7 +67,7 @@ impl SlopeGuards {
                 match &bit {
                     None => above(0.),
                     Some((points, bit)) => {
-                        let interval = points.partition_point(|p| above(p.0));
+                        let interval = points.partition_point(|&x| above(x));
                         let gray = interval ^ (interval >> 1);
                         gray & (1 << bit) != 0
                     }
@@ -81,16 +81,16 @@ fn collect(expr: &Expr, out: &mut Vec<Expr>, rounding: &mut Vec<Expr>, curves: &
     match expr {
         Expr::Neg(a) => collect(a, out, rounding, curves),
         Expr::Pwl(points, input) => {
-            curves.push((points.clone(), *input.clone()));
+            curves.push((points.iter().map(|p| p.0).collect(), *input.clone()));
             collect(input, out, rounding, curves);
         }
-        Expr::Table(table, a) => {
-            out.extend(
-                table
-                    .knots()
-                    .map(|v| difference(*a.clone(), Expr::Number(v))),
-            );
-            collect(a, out, rounding, curves);
+        Expr::Table(table, input) => {
+            // TABLE emits each center before its smoothing edges. Keep all
+            // three, in crossing order, with one transition per abscissa.
+            let mut knots: Vec<_> = table.knots().collect();
+            sort_unique(&mut knots);
+            curves.push((knots.into(), *input.clone()));
+            collect(input, out, rounding, curves);
         }
         Expr::Op(op, a, b) => {
             if super::is_comparison(op) {
@@ -283,6 +283,38 @@ fn pwl_guards_find_the_first_knot_in_either_direction() -> crate::Result<()> {
             }
         }
         assert_eq!(end, start + rate * 0.5);
+    }
+    Ok(())
+}
+
+#[test]
+fn table_retests_shortened_steps_across_three_knots() -> crate::Result<()> {
+    use zams_solve::{Config, Simulator};
+
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("ramp.sp");
+    std::fs::write(
+        &path,
+        "TABLE ramp
+V1 a 0 PWL(0 0 4 4)
+E1 b 0 TABLE {v(a)} = (1.5,0) (6.5,1)
+R1 b 0 1k
+.tran 3 3
+.end
+",
+    )?;
+    let deck = crate::deck::load_transient_deck(&path, &Default::default())?;
+    let config = Config {
+        initial_step: 3.,
+        max_step: 3.,
+        adaptive: false,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(deck.circuit()?, config, vec![], true)?;
+    // The low Gray bit agrees at 0 and 3. Only re-testing it after the
+    // high bit cuts the trial to 1.5 finds the first smoothing edge at 1.
+    for expected in [1., 1.5, 2., 3.] {
+        assert_eq!(sim.step(3.)?.0.end, expected);
     }
     Ok(())
 }

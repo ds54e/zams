@@ -243,7 +243,7 @@ fn delay_roundoff(
     // A resistive ramp can track its instantaneous DC solution exactly.
     // Hold the state fixed and check for changing drives on both intervals.
     for &t in [t0, t1] {
-        let (r, _) = sim.circuit.frozen_dc_recapture(t, &sim.x, &Backend::Auto)?;
+        let r = sim.circuit.frozen_dc_residual(t, &sim.x)?;
         if r != residual {
             return Ok(false);
         }
@@ -260,7 +260,6 @@ fn settlement(
     let (residual, dc) = sim
         .circuit
         .frozen_dc_recapture(sim.time, &sim.x, &Backend::Auto)?;
-    let equilibrium_distance = max_abs(residual.iter().copied());
     let points = history.points.as_slice();
     let h1 = match points {
         [.., (t1, _), (t2, _)] => t2 - t1,
@@ -272,7 +271,7 @@ fn settlement(
     // opposite displacement currents at successive endpoints. Certify the
     // alternating component per branch, against the independently solved
     // DC value on *both* intervals. Retain all voltage and residual checks.
-    let mut ringing = BTreeSet::new();
+    let mut ringing = BTreeMap::new();
     if let (Some(bias), [.., (t0, a), (t1, b), (_, c)]) = (&dc, points) {
         if history.trap_steps >= 2 {
             let floor = current_floor * (h1.min(t1 - t0) / window).min(1.);
@@ -283,17 +282,31 @@ fn settlement(
                     && x.midpoint(y).abs() <= floor
                     && y.midpoint(z).abs() <= floor
                 {
-                    ringing.insert(i);
+                    ringing.insert(i, b[i].midpoint(c[i]));
                 }
             }
         }
     }
+    // Either state can certify equilibrium. Centering cancels displacement
+    // current at a clamped terminal, but can upset KCL when the branch
+    // already balances ripple arriving through several resistive paths.
+    let raw = max_abs(residual.iter().copied());
+    let equilibrium_distance = if ringing.is_empty() {
+        raw
+    } else {
+        let mut centered = sim.x.to_vec();
+        for (&i, &mean) in &ringing {
+            centered[i] = mean;
+        }
+        let restamped = sim.circuit.frozen_dc_residual(sim.time, &centered)?;
+        raw.min(max_abs(restamped.into_iter()))
+    };
     let split = |a: &[f64], b: &[f64]| {
         class_maxima(
             branches,
             a.iter().zip(b).enumerate().map(
                 |(i, (x, y))| {
-                    if ringing.contains(&i) {
+                    if ringing.contains_key(&i) {
                         0.
                     } else {
                         x - y
@@ -354,6 +367,51 @@ fn settlement(
         equilibrium_distance,
         g2_growth,
     })
+}
+
+#[test]
+fn actimes_centering_a_follower_cannot_increase_the_raw_residual() -> Result<()> {
+    let circuit = zams_solve::parse_netlist(
+        "V1 in 0 0
+E1 out 0 in 0 1
+Ra out a 250u
+Ca a 0 1p
+Rb out b 250u
+Cb b 0 1p",
+    )?;
+    let branches = circuit.branch_rows().map(|n| n.0).collect();
+    let follower = circuit.branch("e1").unwrap().0;
+    let loads = ["a", "b"].map(|name| circuit.node(name).unwrap().0);
+    let mut sim = Simulator::new(circuit, Default::default(), vec![], true)?;
+    let mut history = History {
+        trap_steps: 2,
+        keep: 3,
+        points: Vec::new(),
+    };
+    // At each Trap endpoint the follower balances both resistor currents.
+    // Centering it alone moves their sum (1.6 uA) onto the output KCL row.
+    for (t, ripple) in [(0., 2e-10), (1e-9, -2e-10), (2e-9, 2e-10)] {
+        sim.time = t;
+        let x = std::sync::Arc::make_mut(&mut sim.x);
+        for i in loads {
+            x[i] = ripple;
+        }
+        x[follower] = 2. * ripple / 250e-6;
+        history.push(t, x);
+    }
+    let raw = max_abs(
+        sim.circuit
+            .frozen_dc_residual(sim.time, &sim.x)?
+            .into_iter(),
+    );
+    let s = settlement(&sim, &branches, &history, 1e-9)?;
+    assert!((raw - 8e-7).abs() < 1e-18);
+    assert!(s.equilibrium_distance <= raw, "{s:?} vs {raw}");
+    assert_eq!(
+        check_actimes_settled(&[sim.time], 0., sim.time, &s).exit_code,
+        0
+    );
+    Ok(())
 }
 
 fn json_number(v: f64) -> String {

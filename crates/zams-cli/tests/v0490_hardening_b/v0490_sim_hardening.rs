@@ -650,3 +650,196 @@ fn issue_1311_trap_displacement_current_is_distinct_from_real_drift() {
         2
     );
 }
+
+// Compare the entire report, including the digest of every accepted binary
+// sample for waveform runs. Only the worker count may differ.
+fn sim_one_and_four(b: &Bench, args: &[&str], exit: i32) -> json::Json {
+    let run = |workers: &str| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .env("RAYON_NUM_THREADS", workers)
+            .args(["sim", "d.sp", "--json", "--threads", workers])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(exit), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let one = run("1");
+    assert_eq!(
+        one,
+        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+    );
+    json::parse(&one)
+}
+
+fn accepted_ab(b: &Bench) -> Vec<[f64; 3]> {
+    sim_one_and_four(
+        b,
+        &[
+            "--probe",
+            "v(a),v(b)",
+            "--wave-grid",
+            "accepted",
+            "--raw-out",
+            "w.raw",
+        ],
+        0,
+    );
+    let raw = b.read("w.raw");
+    let marker = b"Binary:\n";
+    let start = raw.windows(marker.len()).position(|v| v == marker).unwrap() + marker.len();
+    let (rows, rest) = raw[start..].as_chunks::<24>();
+    assert!(rest.is_empty());
+    rows.iter()
+        .map(|r| {
+            let (values, _) = r.as_chunks::<8>();
+            std::array::from_fn(|i| f64::from_le_bytes(values[i]))
+        })
+        .collect()
+}
+
+#[test]
+fn issue_1880_resting_varactors_keep_the_dc_divider_and_grow_the_step() {
+    let b = Bench::new();
+    let caps = "C1 a 0 C='1.95p*(1+0.1*v(a))'\nC2 a b C='0.65p*(1+0.1*v(a,b))'";
+    let ddt =
+        "B1 a 0 I='1.95p*(1+0.1*v(a))*ddt(v(a))'\nB2 a b I='0.65p*(1+0.1*v(a,b))*ddt(v(a,b))'";
+    // At 10 ohms the 0.49 mV difference inherits rounding from two ~1.3 V nodes.
+    for (r2, elements) in [(10960., caps), (10960., ddt), (10., caps), (10., ddt)] {
+        b.put(
+            "d.sp",
+            &format!(
+                "resting varactors
+V1 in 0 1.39
+R1 in a 1.81k
+R2 a b {r2}
+R3 b 0 26.39k
+{elements}
+C3 b 0 2.94p
+.tran 0.1n 0.1n
+.end
+"
+            ),
+        );
+        // A short stop bounds even a regression (formerly 6,671 steps).
+        let rows = accepted_ab(&b);
+        assert!(rows.len() < 64, "R2={r2}: {} samples", rows.len());
+        assert_eq!(rows.last().unwrap()[0], 1e-10);
+        let current = 1.39 / (1810. + r2 + 26390.);
+        for [_, a, b] in rows {
+            assert!((a - current * (r2 + 26390.)).abs() < 1e-12);
+            assert!((b - current * 26390.).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn issue_1880_resting_current_dependent_inductor_keeps_the_dc_bias() {
+    let b = Bench::new();
+    b.put(
+        "d.sp",
+        "resting nonlinear inductor
+V1 in 0 1.39
+R1 in a 1.81k
+L1 a b L='1u*(1+1000*i(L1))'
+R2 b 0 26.39k
+.tran 0.1n 0.1n
+.end
+",
+    );
+    let rows = accepted_ab(&b);
+    assert!(rows.len() < 64, "{} samples", rows.len());
+    assert_eq!(rows.last().unwrap()[0], 1e-10);
+    let bias = 1.39 * 26.39 / (1.81 + 26.39);
+    for [_, a, b] in rows {
+        assert!((a - bias).abs() < 1e-12 && (b - bias).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn issue_1881_voltage_table_tracks_linear_segments_in_both_directions() {
+    use std::fmt::Write;
+    let b = Bench::new();
+    for n in [41, 81] {
+        let mut deck = "measured curve\nV1 a 0 SIN(0 1 1meg)\nE1 b 0 TABLE {v(a)} =".to_owned();
+        let h = 4. / f64::from(n - 1);
+        for i in 0..n {
+            let x = -2. + h * f64::from(i);
+            write!(deck, " ({x:.6},{:.9})", x.tanh()).unwrap();
+        }
+        deck.push_str("\nR1 b 0 1k\n.tran 1n 2u\n.end\n");
+        b.put("d.sp", &deck);
+        let mut checked = 0;
+        for [_, x, v] in accepted_ab(&b) {
+            let lo = (x / h).floor() * h;
+            let u = (x - lo) / h;
+            // Leave the ten-percent rounded corners to the TABLE model.
+            if (0.1..=0.9).contains(&u) {
+                let y = |x: f64| (x.tanh() * 1e9).round() / 1e9;
+                let expected = (1. - u) * y(lo) + u * y(lo + h);
+                assert!(
+                    (v - expected).abs() < 1e-13,
+                    "{n} points at {x}: {v} vs {expected}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000);
+    }
+}
+
+#[test]
+fn issue_1884_frozen_buffer_residual_removes_only_trap_displacement_current() {
+    let b = Bench::new();
+    // Unity followers preserve the pin waveforms while leaving the branch
+    // ripple visible to settlement, outside independent-rail damping.
+    let buffer = "two-stage CMOS buffer
+.model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186
+.model mp pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+Vdd supply 0 1.8
+Edd dd 0 supply 0 1
+Vin src 0 PWL(0 0 10p 0 50p 1.8) AC 1
+Ein in 0 src 0 1
+Mp1 a in dd dd mp l=160n w=2.2u
+Mn1 a in 0 0 mn l=160n w=1.1u
+Mp2 out a dd dd mp l=160n w=8.8u
+Mn2 out a 0 0 mn l=160n w=4.4u
+Cout out 0 20f
+.tran 10p 20n
+.ac dec 1 1meg 1meg
+.end
+";
+    for deck in [
+        buffer.to_owned(),
+        buffer.replace(".tran", ".options reltol=1e-6\n.tran"),
+    ] {
+        b.put("d.sp", &deck);
+        let doc = sim_one_and_four(&b, &["--probe", "v(out)", "--actimes", "5n,19n"], 0);
+        let snaps = doc["summary"]["actimes"]["snapshots"].array();
+        assert_eq!(snaps.len(), 2);
+        for s in snaps {
+            assert_eq!(s["reason_code"].string(), "PASS");
+            assert!(s["settlement"]["equilibrium_distance"].number() < 1e-12);
+            let gain = s["ac"]["rows"].array()[0].at(1);
+            // Plain AC at the final 1.8 V bias.
+            assert!((gain / 2.515691830575389e-10 - 1.).abs() < 1e-9);
+        }
+    }
+    let moving = b.run(&["sim", "d.sp", "--probe", "v(out)", "--actimes", "30p"], 5);
+    assert!(str::from_utf8(&moving.stdout)
+        .unwrap()
+        .contains("ACTIMES_UNSETTLED"));
+
+    // The same ringing followers, plus a 100 ns pole. Only voltage drift
+    // exceeds its limit after centering the followers' branch currents.
+    let slow = "Vslow ramp 0 PWL(0 0 10p 0 50p 1u)\nRslow ramp slow 10meg\nCslow slow 0 10f";
+    b.put("d.sp", &buffer.replace(".tran", &format!("{slow}\n.tran")));
+    let doc = sim_one_and_four(&b, &["--probe", "v(out)", "--actimes", "5n"], 5);
+    let snapshot = &doc["summary"]["actimes"]["snapshots"].array()[0];
+    assert_eq!(snapshot["reason_code"].string(), "ACTIMES_UNSETTLED");
+    assert!(matches!(snapshot["ac"], json::Json::Null));
+    let s = &snapshot["settlement"];
+    assert!(s["dv"].number() > 1e-9);
+    assert!(s["di"].number() < 1e-12 && s["equilibrium_distance"].number() < 1e-12);
+}

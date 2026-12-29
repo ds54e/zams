@@ -3616,6 +3616,19 @@ impl Simulator {
             if delta.abs() <= floor {
                 return false;
             }
+            // On a private ddt row Q = -z and the unknown is dz/dt.
+            // Differencing a stationary argument amplifies its roundoff by
+            // 1/h. Cutting h again only makes that apparent reversal larger.
+            if c.has_behavioral_sources()
+                && c.auxiliary_rate_input(i).is_some_and(|j| {
+                    let scale = c.rate_input_scale(j, x).max(c.rate_input_scale(j, &self.x));
+                    q[i] == -x[j]
+                        && rate(i) == -x[i]
+                        && delta.abs() <= 64. * f64::EPSILON * scale / h
+                })
+            {
+                return false;
+            }
             if let Some(budget) = rc_budget.filter(|_| !c.diffusion_row(i)) {
                 if delta.abs() <= budget * state_tol {
                     return false;

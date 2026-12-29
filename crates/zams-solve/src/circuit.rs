@@ -1385,6 +1385,7 @@ pub struct CircuitBuilder {
     osdi_ic_nodes: BTreeMap<String, Node>,
     private_nodes: Vec<Node>,
     auxiliary_rows: Vec<Node>,
+    difference_inputs: BTreeMap<Node, [Node; 2]>,
     pub(crate) nodeset: BTreeMap<String, f64>,
     pub(crate) initial_conditions: Vec<(String, f64, Option<SourceLine>)>,
     capacitor_ic: Vec<CapacitorIc>,
@@ -1689,6 +1690,16 @@ impl CircuitBuilder {
         let node = self.branch();
         self.auxiliary_rows.push(node);
         node
+    }
+
+    /// Allocate a private argument z = x[p] - x[n] for a ddt stamp.
+    /// Retain the operands for roundoff when the difference is small.
+    pub fn aux_difference(&mut self, p: Node, n: Node) -> Node {
+        let z = self.aux_unknown();
+        if p != GROUND && n != GROUND && self.valid_port_pair(p, n) {
+            self.difference_inputs.insert(z, [p, n]);
+        }
+        z
     }
 
     fn branch(&mut self) -> Node {
@@ -4097,6 +4108,7 @@ impl CircuitBuilder {
                     )
                 }),
             has_behavioral_sources: !behavioral_sources.is_empty(),
+            difference_inputs: self.difference_inputs,
             aperiodic_behavioral_sources: behavioral_sources
                 .iter()
                 .copied()
@@ -4671,6 +4683,7 @@ struct DeviceLaws {
     flux_loops: BTreeMap<Node, FluxLoop>,
     die: thermal::Die,
     has_behavioral_sources: bool,
+    difference_inputs: BTreeMap<Node, [Node; 2]>,
     aperiodic_behavioral_sources: Vec<usize>,
     passive_rlc: bool,
     prediction_topology: bool,
@@ -18217,15 +18230,17 @@ impl Circuit {
         x: &[f64],
         backend: &Backend,
     ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
-        let terms = DcTerms {
-            waveform_bias: true,
-            ..DcTerms::CLEAN
-        };
         self.with_preserved_state(|c| {
-            let residual = c.dc_residual_with_terms(t, x, terms)?;
-            let equilibrium = c.dc_op_with_terms(t, x, backend, terms).ok();
+            let residual = c.dc_residual_with_terms(t, x, DcTerms::FROZEN)?;
+            let equilibrium = c.dc_op_with_terms(t, x, backend, DcTerms::FROZEN).ok();
             Ok((residual, equilibrium))
         })
+    }
+
+    /// Check a frozen snapshot against the same drives as recapture, without
+    /// solving for another operating point or advancing device history.
+    pub fn frozen_dc_residual(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
+        self.with_preserved_state(|c| c.dc_residual_with_terms(t, x, DcTerms::FROZEN))
     }
 
     /// True DC terminal residuals with independent sources at full strength.
@@ -20888,6 +20903,24 @@ impl Circuit {
         })
     }
 
+    // A private derivative equation stores its argument on a separate
+    // auxiliary unknown. Ordinary terminal charge and flux do not qualify.
+    pub(crate) fn auxiliary_rate_input(&self, i: usize) -> Option<usize> {
+        let &[(j, _)] = self.core.q.pat.row(i) else {
+            return None;
+        };
+        let auxiliary = |row| self.core.auxiliary_rows.binary_search(&Node(row)).is_ok();
+        (self.device_storage(i) && i != j && auxiliary(i) && auxiliary(j)).then_some(j)
+    }
+
+    pub(crate) fn rate_input_scale(&self, j: usize, x: &[f64]) -> f64 {
+        let mut scale = x[j].abs();
+        if let Some(&[p, n]) = self.core.difference_inputs.get(&Node(j)) {
+            scale = scale.max(x[p.0].abs()).max(x[n.0].abs());
+        }
+        scale
+    }
+
     fn deck_update(&self, x: &[f64], y: &[f64], w: &mut Workspace) -> bool {
         let [reltol, abstol, vntol] = self.core.tolerances;
         let matrix = &w.matrix;
@@ -20905,29 +20938,23 @@ impl Circuit {
                     return true;
                 }
                 // In a private ddt equation y - k*z = history, one ulp
-                // of z can move the rate by much more than VNTOL. Bound
+                // of either input can move the rate by more than VNTOL. Bound
                 // only the rate update. The unlimited restamp still checks
                 // every equation, including the KCL that consumes y.
-                let [(j, _)] = self.core.q.pat.row(i) else {
-                    return false;
-                };
-                let auxiliary = |row| self.core.auxiliary_rows.binary_search(&Node(row)).is_ok();
-                if w.mode.analysis != Analysis::Tran
-                    || !self.device_storage(i)
-                    || i == *j
-                    || !auxiliary(i)
-                    || !auxiliary(*j)
-                {
+                if w.mode.analysis != Analysis::Tran {
                     return false;
                 }
+                let Some(j) = self.auxiliary_rate_input(i) else {
+                    return false;
+                };
                 let mut unit = false;
                 let mut scale = 0.;
                 for (&(col, g), slot) in matrix.row(i).iter().zip(matrix.row_slots(i)) {
                     let g = coefficient(g, slot);
                     if col == i {
                         unit = g == 1.;
-                    } else if col == *j {
-                        scale = (g * x[col]).abs();
+                    } else if col == j {
+                        scale = g.abs() * self.rate_input_scale(j, x);
                     } else if g != 0. {
                         return false;
                     }
@@ -21862,6 +21889,10 @@ struct DcTerms {
     alpha: f64,
 }
 impl DcTerms {
+    const FROZEN: Self = Self {
+        waveform_bias: true,
+        ..Self::CLEAN
+    };
     const CLEAN: Self = Self {
         swept: None,
         swept2: None,
