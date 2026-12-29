@@ -1,6 +1,6 @@
 //! Static inventory of a preprocessed SystemVerilog design. No elaboration or
 //! execution of initial blocks is needed to identify literal memory inputs.
-use super::{boundary, inspect_module, instance_follows, range_bounds, sv_name, Result};
+use super::{boundary, inspect_module, instance_follows, sv_name, Ranges, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -52,7 +52,7 @@ impl Inventory {
         direction: &str,
         ty: &[&str],
         tail: &[&str],
-        parameters: &[&str],
+        ranges: &Ranges<'_>,
     ) -> Result<()> {
         let dir = match direction {
             "input" => Direction::Input,
@@ -76,7 +76,7 @@ impl Inventory {
         let unpacked = &tail[..boundary(tail, &["="])];
         let bounds = match (packed, unpacked) {
             ([], []) => None,
-            (dim, []) | ([], dim) => Some(range_bounds(dim, parameters).ok_or_else(|| {
+            (dim, []) | ([], dim) => Some(ranges.bounds(dim).ok_or_else(|| {
                 format!(
                     "COSIM-WIDTH: unresolved range {} on {}.{name}",
                     dim.join(""),

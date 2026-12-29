@@ -496,6 +496,49 @@ fn non_overlap_includes_initial_and_unfinished_intervals() {
 }
 
 #[test]
+fn non_overlap_starts_between_thresholds_at_time_zero_2033() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    b.put("dut.sv", "module dut(input a, b); endmodule\n");
+    let m = r#"{"schema_version":3,"structure":{"settings":{"low_ratio":0.3,"high_ratio":0.7},
+        "ports":{"a2d":[{"port":"a","node":"a"},{"port":"b","node":"b"}]}},
+        "checks":{"non_overlap":[{"name":"ph","a":"a","b":"b","non_overlap_ps":5}]}}"#;
+    // A reaches low at 101.4 ps. B reaches high later, but its departure
+    // from low is already visible at startup or 1/21 ps into the control.
+    for (start, departure, exit) in [
+        ("0.5 110p 0.5", 0., 1),
+        ("0.29 1p 0.5 110p 0.5", 1. / 21., 1),
+        // Resolving low first discards the initial transition.
+        ("0.5 1p 0 110p 0", 110.6, 0),
+    ] {
+        b.put(
+            "d.sp",
+            &format!(
+                "Two clock phases
+Vdd vdd 0 1
+Va a 0 PWL(0 1 100p 1 102p 0 300p 0 302p 1 400p 1 402p 0)
+Vb b 0 PWL(0 {start} 112p 1 200p 1 202p 0 450p 0 452p 1)
+.tran 1p 600p
+.end\n"
+            ),
+        );
+        let r = b.cosim(m, "icarus", &["--max-step", "1p", "--no-wave"], exit);
+        let gap = check(&r, "ph_physical_non_overlap_ab");
+        assert_eq!(
+            gap["status"].string(),
+            if exit == 1 { "FAIL" } else { "PASS" }
+        );
+        ps(&gap["value"], departure - 101.4);
+        assert_eq!(
+            check(&r, "ph_wire_non_overlap_ab")["status"].string(),
+            "PASS"
+        );
+    }
+}
+
+#[test]
 fn falling_runt_peak_is_volts_on_a_non_unit_rail() {
     if !installed("iverilog") {
         return;

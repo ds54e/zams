@@ -12,6 +12,7 @@ pub(super) mod readmem;
 mod sky130;
 use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
+use host::Ranges;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -590,8 +591,8 @@ fn range_bounds(dim: &[&str], header: &[&str]) -> Option<(i128, i128)> {
     })
 }
 
-fn range_width(dim: &[&str], header: &[&str]) -> Option<usize> {
-    let (left, right) = range_bounds(dim, header)?;
+fn range_width(dim: &[&str], ranges: &Ranges<'_>) -> Option<usize> {
+    let (left, right) = ranges.bounds(dim)?;
     usize::try_from(left.abs_diff(right)).ok()?.checked_add(1)
 }
 
@@ -606,9 +607,15 @@ fn check_labels((left, right): (i128, i128), width: usize) -> Result<()> {
 }
 
 impl PortRef<'_> {
-    // Check literal selects against the declaration, including ascending
+    // Check resolved selects against the declaration, including ascending
     // and shifted buses. Leave unresolved expressions to SV elaboration.
-    fn check_select(&self, kind: &[&str], params: &[&str], width: usize, top: &str) -> Result<()> {
+    fn check_select(
+        &self,
+        kind: &[&str],
+        ranges: &Ranges<'_>,
+        width: usize,
+        top: &str,
+    ) -> Result<()> {
         let ["[", expr @ .., "]"] = self.select else {
             return Ok(());
         };
@@ -620,7 +627,7 @@ impl PortRef<'_> {
             )
         };
         let (base, dim) = kind.split_at(boundary(kind, &["["]));
-        let Some((msb, lsb)) = range_bounds(dim, params) else {
+        let Some((msb, lsb)) = ranges.bounds(dim) else {
             return Ok(());
         };
         if expr.split(|&w| w == ":").any(oversized_index) {
@@ -642,7 +649,7 @@ impl PortRef<'_> {
             } else {
                 (end, start)
             }
-        } else if let Some(range) = range_bounds(self.select, params) {
+        } else if let Some(range) = ranges.bounds(self.select) {
             range
         } else if expr.is_empty() || expr.starts_with(&[":"]) || expr.ends_with(&[":"]) {
             return Err(invalid().into());
@@ -674,20 +681,20 @@ fn logic_kind(kind: &[&str]) -> bool {
 
 // Even when the element type or other dimensions are unknown, a
 // multi-bit final dimension alone rules out a scalar connection.
-fn packed_width(kind: &[&str], header: &[&str], scalar: bool) -> Option<usize> {
+fn packed_width(kind: &[&str], ranges: &Ranges<'_>, scalar: bool) -> Option<usize> {
     let open = kind.iter().rposition(|w| *w == "[")?;
     if !scalar && !logic_kind(&kind[..open]) {
         return None;
     }
-    range_width(&kind[open..], header)
+    range_width(&kind[open..], ranges)
 }
 
 // Do not confuse an overflowing literal span with an unknown parameter.
 // Each resolved packed dimension contributes to the total bit count.
-fn mapped_width(kind: &[&str], params: &[&str], scalar: bool) -> Result<Option<usize>> {
+fn mapped_width(kind: &[&str], ranges: &Ranges<'_>, scalar: bool) -> Result<Option<usize>> {
     let (base, mut dims) = kind.split_at(boundary(kind, &["["]));
     if dims.is_empty() || !logic_kind(base) {
-        return Ok(packed_width(kind, params, scalar));
+        return Ok(packed_width(kind, ranges, scalar));
     }
     let invalid = "COSIM-WIDTH: invalid or overflowing packed range";
     let mut bits = 1usize;
@@ -699,11 +706,9 @@ fn mapped_width(kind: &[&str], params: &[&str], scalar: bool) -> Result<Option<u
         if !range.contains(&":") || range.starts_with(&[":"]) || range.ends_with(&[":"]) {
             return Err(invalid.into());
         }
-        if let Some(width) = range_width(dim, params) {
+        if let Some(width) = range_width(dim, ranges) {
             bits = bits.checked_mul(width).ok_or(invalid)?;
-        } else if range_bounds(dim, params).is_some()
-            || range.split(|&w| w == ":").any(oversized_index)
-        {
+        } else if ranges.bounds(dim).is_some() || range.split(|&w| w == ":").any(oversized_index) {
             return Err(invalid.into());
         } else {
             known = false;
@@ -761,12 +766,11 @@ fn inspect_module<'a>(
         Ok(())
     };
     let mut checked = Checked::default();
-    let mut host_ranges = host::Ranges::new(words, top);
     let lower = &mut checked.lower;
     let mut found = BTreeSet::new();
     let mut rest = words;
     let mut validate_direction =
-        |name: &str, actual: &str, kind: Option<&[&str]>, params: &[&str]| -> Result<()> {
+        |name: &str, actual: &str, kind: Option<&[&str]>, ranges: &mut Ranges<'_>| -> Result<()> {
             let Some(&(mapping, expected, width)) = mapped.get(name) else {
                 return Ok(());
             };
@@ -779,10 +783,10 @@ fn inspect_module<'a>(
             let scalar = kind.is_some_and(logic_kind);
             let kind = kind.unwrap_or_default();
             if mapping == "host" && width > 1 && !scalar {
-                let bounds = host_ranges.resolve(params, name, kind, width)?;
+                let bounds = ranges.resolve(name, kind, width)?;
                 checked.ranges.insert(name.to_owned(), bounds);
             }
-            let bits = mapped_width(kind, params, width <= 1)?;
+            let bits = mapped_width(kind, ranges, width <= 1)?;
             if mapping == "acmi" {
                 // A scalar node and a singleton nodes array both carry one
                 // logic bit. norton_net preserves that distinction in its shape.
@@ -919,6 +923,7 @@ fn inspect_module<'a>(
             if leaf.is_some() && (!ansi || body != [";"] || ports.contains(&"=")) {
                 return Err(format!("expected an empty ANSI analog stub for {top}").into());
             }
+            let mut ranges = Ranges::new(words, top, parameters, &[]);
             let mut position = 0;
             let mut direction = "inout"; // Default direction of the first ANSI port.
             let mut kind = &[][..];
@@ -972,7 +977,7 @@ fn inspect_module<'a>(
                     let ic = kind.first() == Some(&"interconnect");
                     let dimension = tail.get(pos + 1..).unwrap_or_default();
                     if let Some(ports) = &mut inventory {
-                        ports.record(name, direction, kind, dimension, parameters)?;
+                        ports.record(name, direction, kind, dimension, &ranges)?;
                         continue;
                     }
                     let mapping = mapped.get(name).map(|m| m.0);
@@ -1002,7 +1007,7 @@ fn inspect_module<'a>(
                             return Err(format!("{}: {top}.{name}", super::map::INOUT).into());
                         }
                         if mapping == Some("acmi") {
-                            validate_direction(name, direction, Some(kind), parameters)?;
+                            validate_direction(name, direction, Some(kind), &mut ranges)?;
                         } else {
                             let decl = lower::wire(name, body, module, lower, &mut locals)?;
                             lower::replace(lower, port, decl);
@@ -1022,7 +1027,7 @@ fn inspect_module<'a>(
                             return Err(format!("COSIM-UDN-PORT: {top}.{name} requires matching inout norton_net or interconnect (scalar or [0:N-1])").into());
                         }
                         if inferred_udn {
-                            validate_direction(name, direction, Some(kind), parameters)?;
+                            validate_direction(name, direction, Some(kind), &mut ranges)?;
                         } else if portable || size > 0 {
                             let inputs = if portable {
                                 lower::norton_net(
@@ -1062,7 +1067,7 @@ fn inspect_module<'a>(
                             name,
                             if ic { "interconnect" } else { direction },
                             Some(kind),
-                            parameters,
+                            &mut ranges,
                         )?;
                         if lowered {
                             lower.push((port[0], format!("inout {} {}", kind.join(""), port[0])));
@@ -1102,6 +1107,7 @@ fn inspect_module<'a>(
         // Non-ANSI ports can split the direction and data declarations
         // (output y; real y;). Resolve both before choosing the adapter.
         let mut rest = if internal.is_empty() { &[][..] } else { rest };
+        let mut ranges = Ranges::new(words, top, parameters, rest);
         let mut directions = BTreeMap::new();
         let mut real_data = BTreeSet::new();
         let mut block_depth = 0usize;
@@ -1201,7 +1207,7 @@ fn inspect_module<'a>(
             for pin in externals {
                 let external = pin.external;
                 if let Some(&(_, _, width)) = mapped.get(external) {
-                    pin.check_select(kind, parameters, width, top)?;
+                    pin.check_select(kind, &ranges, width, top)?;
                 }
                 // Only a whole-net alias inherits its declared type.
                 let kind = if !pin.single || !pin.select.is_empty() {
@@ -1214,7 +1220,7 @@ fn inspect_module<'a>(
                 if let Some(ports) = &mut inventory {
                     let kind = kind
                         .ok_or_else(|| format!("unsupported port expression {top}.{external}"))?;
-                    ports.record(external, direction, kind, &[], parameters)?;
+                    ports.record(external, direction, kind, &[], &ranges)?;
                     continue;
                 }
                 let mapping = mapped[external].0;
@@ -1227,7 +1233,7 @@ fn inspect_module<'a>(
                     )
                     .into());
                 }
-                validate_direction(external, direction, kind, parameters)?;
+                validate_direction(external, direction, kind, &mut ranges)?;
             }
         }
         return Ok(checked);
@@ -1871,8 +1877,9 @@ mod tests {
     #[test]
     fn packed_ranges_fold_only_known_integer_defaults() {
         let params = tokens("#(parameter int unsigned N=8, M=1, parameter P=other(2,3))");
+        let ranges = Ranges::new(&[], "dut", &params, &[]);
         assert_eq!(
-            packed_width(&tokens("word_t [1:0]"), &params, true),
+            packed_width(&tokens("word_t [1:0]"), &ranges, true),
             Some(2)
         );
         for (kind, expected) in [
@@ -1890,7 +1897,7 @@ mod tests {
             ("[18446744073709551615:0]", None),
         ] {
             assert_eq!(
-                packed_width(&tokens(kind), &params, false),
+                packed_width(&tokens(kind), &ranges, false),
                 expected,
                 "{kind}"
             );
@@ -1900,7 +1907,8 @@ mod tests {
     #[test]
     fn packed_width_checks_the_span_of_large_indices() {
         let max = usize::MAX;
-        let width = |range: &str| packed_width(&tokens(range), &[], false);
+        let ranges = Ranges::new(&[], "dut", &[], &[]);
+        let width = |range: &str| packed_width(&tokens(range), &ranges, false);
         assert_eq!(width(&format!("[{max}:{max}]")), Some(1));
         assert_eq!(width(&format!("[{max}:1]")), Some(max));
         assert_eq!(width(&format!("[{max}:0]")), None);
@@ -1947,11 +1955,78 @@ mod tests {
         for ports in [
             "(output logic [N-1:0] a, b);",
             "(a,b); output [N-1:0] a, b;",
+            "(a,b); localparam W=N; output [W-1:0] a, b;",
         ] {
             let src = format!("module dut #(parameter N=4) {ports} endmodule");
             let err = check(&tokens(&src), "dut", &mapped, &BTreeMap::new()).unwrap_err();
             assert!(err.to_string().contains("dut.b is 4 bits, expected 3"));
         }
+    }
+
+    #[test]
+    fn non_ansi_body_parameters_size_host_and_output_ports() -> Result<()> {
+        let mapped = Mappings::from([("sel", ("host", "input", 4))]);
+        for decl in [
+            "#(parameter W=4) (input [1:W] sel, output [W-1:0] y);",
+            "(sel, y); parameter W=4; input [1:W] sel; output [W-1:0] y;",
+            "#(parameter N=2) (sel, y); localparam integer W=2*N;
+             input [1:W] sel; output [W-1:0] y;",
+        ] {
+            let src = format!(
+                "package p; parameter W=8; endpackage
+                 module dut import p::*; {decl}
+                    function integer f; localparam W=1; f=W; endfunction
+                    if (1) begin : g localparam X=0; localparam W=1; end
+                    assign y = sel;
+                 endmodule
+                 module other; parameter W=16; endmodule"
+            );
+            let words = tokens(&src);
+            let checked = check(&words, "dut", &mapped, &BTreeMap::new())?;
+            assert_eq!(checked.ranges["sel"], (1, 4), "{decl}");
+            let ports = inventory::extract(&words, Some("dut"))?.ports;
+            assert_eq!(ports["y"].bounds, Some((3, 0)), "{decl}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_ansi_body_imports_override_compilation_unit_imports() -> Result<()> {
+        for (package, body, expected) in [
+            ("", "import p::*;", (3, 0)),
+            ("package r; import p::*; endpackage", "", (7, 0)),
+        ] {
+            let src = format!(
+                "package p; parameter W=4; endpackage
+                 package q; parameter W=8; endpackage
+                 {package}
+                 import q::*;
+                 module dut(y); {body} output [W-1:0] y; endmodule"
+            );
+            let ports = inventory::extract(&tokens(&src), Some("dut"))?.ports;
+            assert_eq!(ports["y"].bounds, Some(expected), "{src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_ansi_select_checks_explicit_packed_bounds() -> Result<()> {
+        let mapped = Mappings::from([("y", ("d2a", "output", 1))]);
+        for src in [
+            "module dut(.y(b[3])); output integer b; endmodule",
+            "typedef logic [3:0] word_t; module dut(.y(b[3])); output word_t b; endmodule",
+        ] {
+            check(&tokens(src), "dut", &mapped, &BTreeMap::new())?;
+        }
+
+        // Match the select width so only the out-of-range index can fail.
+        let mapped = Mappings::from([("y", ("d2a", "output", 5))]);
+        let src = "module dut(.y(b[W:0])); parameter W=4; output [W-1:0] b; endmodule";
+        let err = check(&tokens(src), "dut", &mapped, &BTreeMap::new()).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("COSIM-WIDTH: invalid select [W:0]"));
+        Ok(())
     }
 
     #[test]

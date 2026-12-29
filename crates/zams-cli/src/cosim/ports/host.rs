@@ -9,6 +9,7 @@ use super::{
     sv_name, BTreeMap, Mappings, Result,
 };
 use crate::cosim::dtl::HostPort;
+use std::cell::OnceCell;
 
 pub(in crate::cosim) fn host_bounds(
     host: &[HostPort],
@@ -30,23 +31,42 @@ pub(in crate::cosim) fn host_bounds(
 pub(super) struct Ranges<'a> {
     words: Words<'a>,
     top: &'a str,
-    constants: Option<Constants>,
+    header: Words<'a>,
+    body: Words<'a>,
+    constants: OnceCell<Constants>,
     typedefs: Option<Types<'a>>,
 }
 
 impl<'a> Ranges<'a> {
-    pub(super) fn new(words: Words<'a>, top: &'a str) -> Self {
+    pub(super) fn new(words: Words<'a>, top: &'a str, header: Words<'a>, body: Words<'a>) -> Self {
         Self {
             words,
             top,
-            constants: None,
+            header,
+            body,
+            constants: OnceCell::new(),
             typedefs: None,
         }
     }
 
+    fn constants(&self) -> &Constants {
+        self.constants
+            .get_or_init(|| Constants::new(self.words, self.top, self.header, self.body))
+    }
+
+    // Static port checks need a single declared dimension. Only host
+    // connections may flatten multiple packed dimensions into one bus.
+    pub(super) fn bounds(&self, dim: &[&str]) -> Option<(i128, i128)> {
+        range_bounds(dim, self.header).or_else(|| {
+            if dim.is_empty() || self.body.is_empty() || dim.windows(2).any(|w| w == ["]", "["]) {
+                return None;
+            }
+            self.constants().bounds("", dim)
+        })
+    }
+
     pub(super) fn resolve(
         &mut self,
-        header: &[&str],
         name: &str,
         kind: &[&str],
         width: usize,
@@ -55,16 +75,11 @@ impl<'a> Ranges<'a> {
         let mismatch = || format!("COSIM-WIDTH: host width mismatch on {name}");
         let top = self.top;
         let unresolved = || format!("COSIM-WIDTH: unresolved range on host port {top}.{name}");
-        let mut bounds_for = |scope: &str, dim: &[&str]| {
-            self.constants
-                .get_or_insert_with(|| Constants::new(self.words, top, header))
-                .bounds(scope, dim)
-        };
         let bounds = if dims.is_empty() {
             (0, 0)
         } else {
-            range_bounds(dims, header)
-                .or_else(|| bounds_for("", dims))
+            range_bounds(dims, self.header)
+                .or_else(|| self.constants().bounds("", dims))
                 .ok_or_else(|| {
                     format!(
                         "COSIM-WIDTH: unresolved range {} on {top}.{name}",
@@ -95,17 +110,17 @@ impl<'a> Ranges<'a> {
         };
         // A packed array of vectors connects as one flat vector. Resolve
         // the element in its defining package, even for an imported alias.
-        let element = match types.get(&key) {
+        let element = match types.get(&key).cloned() {
             Some(SignalType::Logic) if count == bits => return Ok(bounds),
             Some(SignalType::Packed(dim, scope)) => {
-                let known = range_bounds(dim, &[]).or_else(|| bounds_for((*scope)?, dim));
+                let known = range_bounds(dim, &[]).or_else(|| self.constants().bounds(scope?, dim));
                 match known {
                     Some((left, right)) if !dims.is_empty() || (right == 0 && left >= 0) => {
                         Some(left.abs_diff(right).checked_add(1).ok_or_else(mismatch)?)
                     }
                     // For a hidden zero-based width, the harness checks
                     // the actual $bits after simulator elaboration.
-                    None if matches!(*dim, ["[", left @ .., ":", "0", "]"]
+                    None if matches!(dim, ["[", left @ .., ":", "0", "]"]
                         if !left.is_empty() && !left.contains(&"]") && !oversized_index(left)) =>
                     {
                         None
@@ -123,8 +138,8 @@ impl<'a> Ranges<'a> {
     }
 }
 
-// The top has no overrides. Only use defaults and imports visible in
-// its header and compilation unit, never body locals or sibling imports.
+// The top has no overrides. Body declarations are visible only to
+// non-ANSI port declarations in that same module.
 #[derive(Default)]
 struct Constants {
     values: BTreeMap<String, BTreeMap<String, Option<i128>>>,
@@ -132,7 +147,7 @@ struct Constants {
 }
 
 impl Constants {
-    fn new(words: &[&str], top: &str, header: &[&str]) -> Self {
+    fn new(words: &[&str], top: &str, header: &[&str], body: &[&str]) -> Self {
         let mut values = Self::default();
         for i in scope_tokens(words, true) {
             match &words[i..] {
@@ -145,12 +160,7 @@ impl Constants {
                 ["import", list @ ..] => values.import(0, list),
                 ["package", name, ";", rest @ ..] => {
                     let body = &rest[..boundary(rest, &["endpackage"])];
-                    for start in module_items(body) {
-                        let item = &body[start..];
-                        if matches!(item[0], "parameter" | "localparam") {
-                            values.declare(name, &item[..boundary(item, &[";"])]);
-                        }
-                    }
+                    values.declare_items(name, body);
                 }
                 _ => (),
             }
@@ -163,7 +173,21 @@ impl Constants {
         if let ["#", "(", params @ .., ")"] = rest {
             values.declare("", params);
         }
+        values.declare_items("", body);
         values
+    }
+
+    fn declare_items(&mut self, scope: &str, body: &[&str]) {
+        for start in module_items(body) {
+            match &body[start..] {
+                // Only module imports share the header's precedence.
+                ["import", list @ ..] if scope.is_empty() => self.import(1, list),
+                item @ ["parameter" | "localparam", ..] => {
+                    self.declare(scope, &item[..boundary(item, &[";"])]);
+                }
+                _ => (),
+            }
+        }
     }
 
     fn import(&mut self, level: usize, list: &[&str]) {

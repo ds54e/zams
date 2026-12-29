@@ -452,8 +452,14 @@ impl Check {
                 } else {
                     None
                 };
-                if self.kind == Kind::NonOverlap && s.logical_level() == Some(true) {
-                    self.physical.since[i] = Some(at);
+                if self.kind == Kind::NonOverlap {
+                    match s.logical_level() {
+                        Some(true) => self.physical.since[i] = Some(at),
+                        // Already past the near threshold. Only a subsequent
+                        // high arrival confirms the phase and uses this start.
+                        None => s.departure = Some(at),
+                        Some(false) => (),
+                    }
                 }
             }
             self.extrema.push((at, i, values[0] - values[1]));
