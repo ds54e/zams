@@ -2627,7 +2627,8 @@ impl Session {
         let top = flags.get("--top").ok_or("missing --top")?;
         map::identifier(top)?;
         let (project, include_args) = sv_project(flags, include_dirs, &backend)?;
-        let ports = ports::validate(&project, top, &self.map, &backend, &include_args)?;
+        let (ports, include_args) =
+            ports::validate(&project, top, &self.map, &backend, include_args)?;
         // Xezim and Verilator run real-sensitive processes on their first
         // settle. Icarus needs a delta to arm the DUT before changing the word.
         let early_real = matches!(
@@ -2703,9 +2704,7 @@ impl Session {
         } else {
             let backend = Backend::select(flags)?;
             let (project, args) = sv_project(flags, &[], &backend)?;
-            ports::inspect_sources(&project, &backend, &args, |_, words, _| {
-                memories(words, top)
-            })?;
+            ports::inspect_sources(&project, &backend, args, |_, words, _| memories(words, top))?;
             match backend {
                 Backend::Sv(DigitalBackend::Icarus(bin)) => {
                     inputs.insert(

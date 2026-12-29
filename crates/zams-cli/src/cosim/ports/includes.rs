@@ -3,10 +3,9 @@
 use super::{apply_edits, inventory, read_sv, tokens, BTreeMap, Path, PathBuf, Result};
 
 struct Headers<'a> {
-    dir: &'a Path,
     search: &'a [PathBuf],
-    copies: BTreeMap<PathBuf, PathBuf>,
-    pending: Vec<(PathBuf, PathBuf)>,
+    copies: BTreeMap<PathBuf, String>,
+    pending: Vec<(PathBuf, String)>,
 }
 
 impl Headers<'_> {
@@ -35,16 +34,14 @@ impl Headers<'_> {
             // Register before visiting children. Guarded cycles and shared
             // subtrees must point back to the same copy.
             let index = self.copies.len();
+            // With -grelative-include, Windows ivlpp treats even C:/... as
+            // relative to the including file. Keep every operand a basename.
             let copy = self.copies.entry(header.clone()).or_insert_with(|| {
-                let copy = self.dir.join(format!("header-{index}.svh"));
+                let copy = format!("__zams_header_{index}.svh");
                 self.pending.push((header, copy.clone()));
                 copy
             });
-            let path = crate::digital::sv_path(copy, true);
-            edits.push((
-                *operand,
-                crate::quoted(path.to_str().ok_or("non-UTF-8 SV include path")?),
-            ));
+            edits.push((*operand, crate::quoted(copy)));
         }
         (!edits.is_empty())
             .then(|| apply_edits(text, edits))
@@ -57,9 +54,8 @@ pub(super) fn pin(
     inputs: &mut [String],
     search: &[PathBuf],
     dir: &Path,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let mut headers = Headers {
-        dir,
         search,
         copies: BTreeMap::new(),
         pending: Vec::new(),
@@ -73,7 +69,39 @@ pub(super) fn pin(
     }
     while let Some((header, copy)) = headers.pending.pop() {
         let text = read_sv(&header)?;
-        std::fs::write(copy, headers.pin(&header, &text)?.unwrap_or(text))?;
+        std::fs::write(dir.join(copy), headers.pin(&header, &text)?.unwrap_or(text))?;
     }
-    Ok(())
+    Ok(headers.copies.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_includes_use_bare_filenames_at_every_depth() -> Result<()> {
+        let project = crate::Scratch::new()?;
+        let scratch = crate::Scratch::new()?;
+        let headers = project.0.join("shared headers");
+        std::fs::create_dir(&headers)?;
+        std::fs::write(headers.join("outer.svh"), "`include \"inner file.svh\"\n")?;
+        std::fs::write(headers.join("inner file.svh"), "`define WIDTH 4\n")?;
+        let mut files = [project.0.join("top.sv")];
+        let mut inputs = ["`include \"shared headers/outer.svh\"\n".to_owned()];
+        let names = pin(&mut files, &mut inputs, &[], &scratch.0)?;
+        assert_eq!(names.len(), 2);
+
+        let mut file = files[0].clone();
+        for index in 0..2 {
+            let text = read_sv(&file)?;
+            let operand = text.trim().strip_prefix("`include ").unwrap();
+            assert!(!operand.contains(['/', '\\', ':', ' ']), "{operand}");
+            let name = format!("__zams_header_{index}.svh");
+            assert_eq!(operand, crate::quoted(&name));
+            assert!(names.contains(&name));
+            file = scratch.0.join(name);
+        }
+        assert_eq!(read_sv(&file)?, "`define WIDTH 4\n");
+        Ok(())
+    }
 }

@@ -18,6 +18,7 @@ use hierarchy::check_ports;
 use host::Ranges;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -1483,6 +1484,11 @@ pub(super) struct Sky130 {
     pub masked: bool,
 }
 
+struct PinnedHeaders {
+    scratch: crate::Scratch,
+    names: Vec<String>,
+}
+
 pub(super) struct Validated {
     pub power: Option<power::PowerPorts>,
     pub sky130: Option<std::result::Result<Sky130, String>>,
@@ -1491,7 +1497,7 @@ pub(super) struct Validated {
     lowered: BTreeMap<usize, String>,
     sources: Vec<PathBuf>,
     // Pinned includes must remain available for every build of this design.
-    _headers: Option<crate::Scratch>,
+    headers: Option<PinnedHeaders>,
     pub dpi_timing: bool,
     pub real: BTreeSet<String>,
 }
@@ -1519,7 +1525,8 @@ pub(super) fn read_sources(sources: &[PathBuf]) -> std::io::Result<Vec<String>> 
 pub(super) struct SourceText<'a> {
     inputs: &'a [String],
     files: Vec<PathBuf>,
-    headers: Option<crate::Scratch>,
+    headers: Option<PinnedHeaders>,
+    include_args: Vec<OsString>,
 }
 
 impl Validated {
@@ -1532,6 +1539,13 @@ impl Validated {
         verilator: bool,
     ) -> Result<Vec<PathBuf>> {
         let mut files = self.sources.clone();
+        // A lowered DUT moves into a fresh directory. Keep the whole header
+        // tree next to it for preprocessors that search siblings first.
+        if let Some(headers) = &self.headers {
+            for name in &headers.names {
+                std::fs::copy(headers.scratch.0.join(name), dir.join(name))?;
+            }
+        }
         for (&index, text) in &self.lowered {
             files[index] = dir.join(format!("dut-{index}.sv"));
             std::fs::write(&files[index], text)?;
@@ -1553,7 +1567,7 @@ impl Validated {
 fn preprocess(
     files: &[PathBuf],
     backend: &Backend,
-    include_args: &[std::ffi::OsString],
+    include_args: &[OsString],
     dir: &Path,
 ) -> Result<String> {
     let preprocessed = dir.join("preprocessed.sv");
@@ -1618,7 +1632,7 @@ fn preprocess(
 pub(super) fn inspect_sources<T>(
     project: &super::filelist::FileList,
     backend: &Backend,
-    include_args: &[std::ffi::OsString],
+    mut include_args: Vec<OsString>,
     inspect: impl FnOnce(SourceText<'_>, &[&str], bool) -> Result<T>,
 ) -> Result<T> {
     let mut files = project.sources.clone();
@@ -1630,6 +1644,7 @@ pub(super) fn inspect_sources<T>(
                 inputs: &inputs,
                 files,
                 headers: None,
+                include_args,
             },
             &words,
             false,
@@ -1641,13 +1656,23 @@ pub(super) fn inspect_sources<T>(
             .windows(2)
             .any(|w| w[0] == "`" && matches!(w[1], "include" | "timescale"));
     let scratch = crate::Scratch::new()?;
-    includes::pin(&mut files, &mut inputs, &project.includes, &scratch.0)?;
-    let expanded = preprocess(&files, backend, include_args, &scratch.0)?;
+    let names = includes::pin(&mut files, &mut inputs, &project.includes, &scratch.0)?;
+    if !names.is_empty() && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
+        // Regenerate the Icarus -grelative-include prefix with the first -I.
+        // This keeps Xezim's -I pairs contiguous and Verilator's -Idir intact.
+        let prefix = usize::from(matches!(backend, Backend::Sv(DigitalBackend::Icarus(_))));
+        include_args.splice(
+            ..prefix,
+            backend.include_args(std::slice::from_ref(&scratch.0))?,
+        );
+    }
+    let expanded = preprocess(&files, backend, &include_args, &scratch.0)?;
     inspect(
         SourceText {
             inputs: &inputs,
             files,
-            headers: Some(scratch),
+            headers: (!names.is_empty()).then_some(PinnedHeaders { scratch, names }),
+            include_args,
         },
         &tokens(&expanded),
         confirm_scales,
@@ -1662,7 +1687,7 @@ pub(super) fn inspect_project<T>(
 ) -> Result<T> {
     let backend = Backend::select(flags)?;
     let (project, args) = super::sv_project(flags, includes, &backend)?;
-    inspect_sources(&project, &backend, &args, |_, words, _| inspect(words))
+    inspect_sources(&project, &backend, args, |_, words, _| inspect(words))
 }
 
 pub(super) fn top_port_list<'a>(words: &'a [&'a str], top: &str) -> Result<Option<&'a [&'a str]>> {
@@ -1717,8 +1742,8 @@ pub(super) fn validate(
     top: &str,
     map: &Map,
     backend: &Backend,
-    include_args: &[std::ffi::OsString],
-) -> Result<Validated> {
+    include_args: Vec<OsString>,
+) -> Result<(Validated, Vec<OsString>)> {
     inspect_sources(
         project,
         backend,
@@ -1737,8 +1762,8 @@ pub(super) fn validate(
             let mut validated =
                 validate_ports(source.inputs, words, confirm_scales, top, map, backend)?;
             validated.sources = source.files;
-            validated._headers = source.headers;
-            elaboration::check(backend, top, &validated, map, include_args, words)?;
+            validated.headers = source.headers;
+            elaboration::check(backend, top, &validated, map, &source.include_args, words)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
             if map.power_domains.iter().any(|d| d.requires_four_state())
                 && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
@@ -1790,7 +1815,7 @@ pub(super) fn validate(
                     return Err("Verilator DPI two-state inputs cannot represent x_policy=x. Assign zams_dpi::sense_four_state and consume sense_bval or use a four-state backend".into());
                 }
             }
-            Ok(validated)
+            Ok((validated, source.include_args))
         },
     )
 }
@@ -1965,7 +1990,7 @@ fn validate_ports(
     }
     Ok(Validated {
         sources: Vec::new(),
-        _headers: None,
+        headers: None,
         sky130: None,
         power: None,
         ranges,

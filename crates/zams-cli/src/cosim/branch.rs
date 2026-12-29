@@ -44,7 +44,7 @@ impl Peer {
             key.push_str(&file_digest(&bin)?);
             let (project, args) = sv_project(flags, includes, &backend)?;
             key.push_str(&format!("{args:?}"));
-            ports::inspect_sources(&project, &backend, &args, |_, words, _| {
+            ports::inspect_sources(&project, &backend, args, |_, words, _| {
                 for (i, w) in words.iter().enumerate() {
                     if matches!(*w, "$readmemh" | "$readmemb") {
                         stim::include_rom(&mut inputs, &words[i..])?;
