@@ -1,0 +1,18 @@
+module Imported (q: output logic<16>) {
+    import Cfg::*;
+    inst u: $sv::Bytes (a: 8'h2a, b: TRIM, y: q);
+}
+
+module Wrap::<N: u32> (q: output logic<16>) {
+    inst u: $sv::Bytes (a: 8'h2a, b: N, y: q);
+}
+
+module Generic (q: output logic<16>) {
+    inst wrap: Wrap::<27> (q);
+}
+
+// A sibling port named TRIM must leave Imported's constant alone.
+module Selected (bus: input logic<16>, lo: output logic<8>, TRIM: output logic<8>) {
+    inst slice: $sv::Sized (a: bus[7:0], y: lo);
+    inst fixed: $sv::Sized (a: Cfg::TRIM, y: TRIM);
+}

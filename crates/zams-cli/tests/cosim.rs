@@ -3711,8 +3711,7 @@ fn celox_derived_clock_and_data_driven_guard_in_cosim() {
     );
 }
 
-#[test]
-fn real_runner_sar_parity_and_cross_backend_restore() {
+fn real_runners() -> Vec<&'static str> {
     let mut peers = vec!["icarus"];
     if std::env::var("ZAMS_REQUIRE_VERYL").as_deref() == Ok("1") {
         peers.push("veryl");
@@ -3720,6 +3719,172 @@ fn real_runner_sar_parity_and_cross_backend_restore() {
     if std::env::var("ZAMS_REQUIRE_CELOX").as_deref() == Ok("1") {
         peers.extend(["celox-sv", "celox-veryl", "celox-mixed"]);
     }
+    peers
+}
+
+fn run_veryl(b: &Bench, peer: &str, threads: &str, args: &[&str]) -> Output {
+    let mut cmd = b.command(&["cosim", "dut.sp", "--top", "dut", "--connect", "map.json"]);
+    configure_real_runner(&mut cmd, peer, "core");
+    cmd.env("RAYON_NUM_THREADS", threads)
+        .args(["--threads", threads])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn veryl_unsupported_blocks_never_pass_cosim() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "checks\nVdd vdd 0 1\nVc c 0 PWL(0 0 4p 0 5p 1)\nRq q 0 1k\n.tran 1p 20p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "a2d":[{"port":"c","node":"c"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    b.put("mixed.f", "other.sv\n");
+    b.put(
+        "other.sv",
+        "module Other(input x, output y); assign y=x; endmodule",
+    );
+    let source = r#"module dut #(param DIV: u32 = 3,) (c: input logic, q: output logic) {
+        // embed (inline) sv{{{ in a comment }}}
+        always_comb { $assert(DIV == 3, "initial { final { embed (inline) sv"); }
+        BLOCK
+    }"#;
+    let rtl = |block: &str| source.replace("BLOCK", block);
+    let valid = rtl("assign q = c;");
+    b.put("checks.sv", r#"initial $error("ignored");"#);
+    for peer in real_runners() {
+        if !matches!(peer, "veryl" | "celox-veryl" | "celox-mixed") {
+            continue;
+        }
+        let process_error = |block| match (peer, block) {
+            ("veryl", _) => "testbench processes",
+            (_, "initial") => "unsupported Veryl initial block",
+            _ => "unsupported Veryl final block",
+        };
+        let inline = "unsupported Veryl embed (inline) sv block";
+        for threads in ["1", "4"] {
+            let run = |text: &str| {
+                b.put("core.veryl", text);
+                run_veryl(&b, peer, threads, &["--no-wave"])
+            };
+            success(run(&valid));
+            for (text, expected) in [
+                (
+                    rtl(r#"assign q = c; always_comb { $assert(false, "comb failed"); }"#),
+                    "comb failed",
+                ),
+                (
+                    rtl(
+                        r#"assign q = c; embed (inline) sv{{{ always @(posedge c) assert (0) else $error("bad"); }}}"#,
+                    ),
+                    inline,
+                ),
+                (
+                    rtl("embed /* comment */ ( inline ) sv{{{ assign q = c; }}}"),
+                    inline,
+                ),
+                (format!(r#"{valid} include (inline, "checks.sv");"#), inline),
+                (
+                    rtl(r#"assign q = c; initial { $assert(DIV % 2 == 0, "odd"); }"#),
+                    process_error("initial"),
+                ),
+                (
+                    rtl(r#"assign q = c; final { $assert(q == 0, "bad state"); }"#),
+                    process_error("final"),
+                ),
+            ] {
+                let out = run(&text);
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    out.status.code() == Some(4) && error.contains(expected),
+                    "{peer} {text}: {out:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn celox_mixed_pin_expressions_are_bit_exact_across_threads() {
+    if !real_runners().contains(&"celox-mixed") {
+        return;
+    }
+    let b = Bench::new();
+    let loads: String = (0..16).map(|i| format!("R{i} q{i} 0 1k\n")).collect();
+    b.put(
+        "dut.sp",
+        &format!("pins\nVdd vdd 0 1\nVc c 0 PWL(0 0 4p 0 5p 1)\n{loads}.tran 1p 20p\n.end\n"),
+    );
+    let nodes = (0..16)
+        .map(|i| format!(r#""q{i}""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    b.put(
+        "map.json",
+        &r#"{"schema_version":3,"structure":{"ports":{
+        "a2d":[{"port":"c","node":"c"}],"d2a":[{"port":"q","nodes":[NODES]}]}}}"#
+            .replace("NODES", &nodes),
+    );
+    b.put("mixed.f", "child.sv\n");
+    b.put(
+        "child.sv",
+        "module child(input logic [7:0] a, b, output logic [15:0] y);
+        assign y = {a, b}; endmodule",
+    );
+    for (pins, before, after) in [
+        ("a: {l, 4'ha}, b: v, y: q", 0x2a0f, 0x3a0f),
+        ("a: {h, l}, b: 8'h0f, y: q", 0xd20f, 0xc30f),
+        ("a: {h, l}, b: v, y: q", 0xd20f, 0xc30f),
+        ("a: ~v, b: v, y: q", 0xf00f, 0xf00f),
+        ("a: h + h, b: K, y: q", 0x1a0f, 0x180f),
+        ("a: v, b: h + h, y: q", 0x0f1a, 0x0f18),
+        ("a: ~l, b: P, y: q", 0xfd0e, 0xfc0e),
+        ("a: '1, b: v, y: q", 0xff0f, 0xff0f),
+        ("a: if c ? '1 : '0, b: v, y: q", 0x000f, 0xff0f),
+        ("a: s + s, b: s, y: q", 0xfafd, 0xf8fc),
+        ("a: hl >> 4, b: {l, h, l} >> 4, y: q", 0x0d2d, 0x0c3c),
+        ("a: l[c], b: v, y: q", 0x000f, 0x010f),
+        ("a: hl, b: v, y: q", 0xd20f, 0xc30f),
+    ] {
+        b.put(
+            "core.veryl",
+            &format!(
+                "module dut #(param P: logic<8> = 8'h0e,) (c: input logic, q: output logic<16>) {{
+            const K: logic<8> = 8'h0f;
+            var h: logic<4>; var l: logic<4>; var v: logic<8>; var hl: logic<8>;
+            let s: signed logic<4> = h;
+            assign h = {{3'b110, ~c}}; assign l = {{3'b001, c}};
+            assign v = 8'h0f; assign hl = {{h, l}};
+            inst u: $sv::child ({pins});
+        }}"
+            ),
+        );
+        let run = |threads| {
+            let stdout = success(run_veryl(&b, "celox-mixed", threads, &[]));
+            (stdout, b.bytes("cosim.events"), b.bytes("cosim.xwf2"))
+        };
+        assert!(run("1") == run("4"), "recording mismatch for {pins}");
+        let mut wave = b.wave("cosim.xwf2");
+        for i in 0..16 {
+            let bits = column(&mut wave, &format!("d(q[{i}])"));
+            assert_eq!(bits[0], f64::from((before >> i) & 1), "{pins} bit {i}");
+            assert_eq!(
+                *bits.last().unwrap(),
+                f64::from((after >> i) & 1),
+                "{pins} bit {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn real_runner_sar_parity_and_cross_backend_restore() {
+    let peers = real_runners();
     if peers.len() == 1 {
         return;
     }

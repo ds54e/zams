@@ -432,6 +432,141 @@ fn mixed_veryl_top_with_sv_child_and_sv_top_with_veryl_child() {
 }
 
 #[test]
+fn test_items_and_clock_domains_leave_rtl_intact() {
+    assert_eq!(
+        run_fixture(
+            "-s Domain ../../../../tests/fixtures/issues/1851/tests.veryl",
+            "step clk=0\nstep clk=1\n",
+        ),
+        "outputs q=0\noutputs q=1\n"
+    );
+}
+
+#[test]
+fn unsupported_veryl_blocks_stop_before_emitting_ports() {
+    let dir = std::env::temp_dir().join(format!("celox-veryl-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("dut.veryl");
+    let args = "--emit-ports -s Inline dut.veryl";
+    std::fs::write(
+        &source,
+        include_str!("../../../tests/fixtures/issues/1851/inline.veryl"),
+    )
+    .unwrap();
+    let rejected = invoke_in(&dir, args, "");
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("dut.veryl:4: unsupported Veryl embed")
+    );
+
+    let rom = r#"module Inline (i: input logic, q: output logic<8>) {
+        #[allow(initial_assign)]
+        var rom: logic<8>[2];
+        initial { $readmemh("data.hex", rom); }
+        assign q = rom[i];
+    }"#;
+    std::fs::write(dir.join("data.hex"), "0f\naa\n").unwrap();
+    std::fs::write(&source, rom).unwrap();
+    let run = invoke_in(
+        &dir,
+        "--standalone -s Inline dut.veryl",
+        "step i=1\nstep i=0\n",
+    );
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"outputs q=170\noutputs q=15\n");
+    for (block, reason) in [
+        (
+            r#"initial { $readmemh("data.hex", rom); $assert(false, "bad"); }"#,
+            "initial",
+        ),
+        (r#"initial { $display("ignored"); }"#, "initial"),
+        (r#"final { $assert(q == 0, "bad"); }"#, "final"),
+    ] {
+        std::fs::write(
+            &source,
+            rom.replace(r#"initial { $readmemh("data.hex", rom); }"#, block),
+        )
+        .unwrap();
+        let out = invoke_in(&dir, args, "");
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("unsupported Veryl {reason} block")),
+            "{out:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mixed_expressions_keep_each_named_connection_and_its_direction() {
+    let args = "--lang mixed -s Pins --sv-source child.sv pins.veryl";
+    // Child adds the two nibbles. Check both halves of a concatenated output.
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        assert_eq!(
+            run_fixture(&format!("--engine {engine} {args}"), "step x=1\nstep x=2\n"),
+            "outputs hi=1 lo=3\noutputs hi=2 lo=3\n"
+        );
+    }
+}
+
+#[test]
+fn mixed_open_output_and_generate_index_keep_later_pins_aligned() {
+    let args = "--lang mixed -s Open --sv-source child.sv pins.veryl";
+    assert_eq!(
+        run_fixture(args, "step x=1\nstep x=2\n"),
+        "outputs q=2\noutputs q=3\n"
+    );
+}
+
+#[test]
+fn mixed_imported_constant_keeps_the_following_output_aligned() {
+    let args = "-s Imported --sv-source child.sv cfg.veryl core.veryl";
+    assert_eq!(
+        run_fixture(args, "step\n"),
+        format!("outputs q={}\n", 0x2a0f)
+    );
+}
+
+#[test]
+fn mixed_generic_parameter_keeps_the_following_output_aligned() {
+    let args = "-s Generic --sv-source child.sv cfg.veryl core.veryl";
+    assert_eq!(
+        run_fixture(args, "step\n"),
+        format!("outputs q={}\n", 0x2a1b)
+    );
+}
+
+#[test]
+fn mixed_parameterized_inputs_accept_selects_and_qualified_constants() {
+    let args = "-s Selected --sv-source child.sv cfg.veryl core.veryl";
+    assert_eq!(
+        run_fixture(args, "step bus=258\nstep bus=511\n"),
+        "outputs lo=2 TRIM=15\noutputs lo=255 TRIM=15\n"
+    );
+}
+
+#[test]
+fn mixed_raw_pin_name_uses_the_sv_input_width() {
+    let args = "-s RawPin --sv-source child.sv pins.veryl";
+    assert_eq!(run_fixture(args, "step x=2\n"), "outputs q=253\n");
+}
+
+#[test]
+fn mixed_sizing_rejects_unresolved_sv_widths() {
+    let out = invoke(
+        "--lang mixed --emit-ports -s Unresolved --sv-source child.sv unresolved.veryl",
+        "",
+    );
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(
+        error.contains("Sized.a: cannot determine SV input width") && error.contains("~x"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn mixed_emit_ports_preserve_declaration_order_for_both_top_languages() {
     assert_eq!(
         run(&format!("--emit-ports {VERYL_TOP}"), ""),

@@ -2,6 +2,7 @@
 //! combinational settling and simultaneous edge dispatch.
 mod sources;
 mod v4;
+mod veryl;
 
 use celox::{
     AddrLookupError, DomainKind, Edge, EventHandle, PortTypeKind, RuntimeEvent, Severity,

@@ -1,0 +1,3 @@
+module Unresolved (x: input logic<4>, q: output logic<8>) {
+    inst u: $sv::Sized (a: ~x, y: q);
+}

@@ -213,7 +213,7 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         Language::Veryl => (paths.as_slice(), &[][..]),
         Language::Mixed => (paths.as_slice(), design.sv_sources.as_slice()),
     };
-    let veryl_texts = read_sources(veryl_paths)?;
+    let mut veryl_texts = read_sources(veryl_paths)?;
     if mixed {
         hash.update(&(veryl_texts.len() as u64).to_le_bytes());
     }
@@ -221,6 +221,15 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         field(&mut hash, text.as_bytes());
     }
     let sv_texts = sv_sources(design, sv_paths, &mut hash)?;
+    // Keep existing journals valid for unchanged designs, but never replay
+    // a journal made with the old, lossy pin connections.
+    let mut frontend = super::veryl::Frontend::new(&sv_texts);
+    for (text, path) in &mut veryl_texts {
+        if let Some(lowered) = frontend.prepare(text, path)? {
+            field(&mut hash, lowered.as_bytes());
+            *text = lowered;
+        }
+    }
     let id = hash.finalize().to_string();
 
     // The builder is consumed by each build. Reuse the exact hashed sources

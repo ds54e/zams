@@ -1,0 +1,18 @@
+module Pins (x: input logic<2>, hi: output logic<2>, lo: output logic<2>) {
+    let zams_pin_0: logic<2> = x;
+    inst u: $sv::Child (
+        total: {hi, lo},
+        rhs: (4'd2 - 4'd1),
+        lhs: {zams_pin_0, /* , ) */ 2'b10},
+    );
+}
+
+module Open (x: input logic<4>, q: output logic<4>) {
+    for i in 1..2 :g {
+        inst u: $sv::Pair (y: _, a: x, b: i, z: q);
+    }
+}
+
+module RawPin (x: input logic<4>, q: output logic<8>) {
+    inst u: $sv::Raw (y: q, r#in: ~x);
+}

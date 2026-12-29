@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use veryl_analyzer::ir::{Component, Declaration, Ir, Module, TypeKind, VarId, VarKind};
 use veryl_analyzer::{Analyzer, AnalyzerError, Context};
 use veryl_metadata::{ClockType, Metadata, ResetType};
+use veryl_parser::veryl_grammar_trait::{Attribute, EmbedDeclaration, IncludeDeclaration};
+use veryl_parser::veryl_token::VerylToken;
+use veryl_parser::veryl_walker::VerylWalker;
 use veryl_parser::{resource_table, Parser, ParserError};
 use veryl_simulator::ir::{build_ir, Event};
 use veryl_simulator::{Config, Simulator};
@@ -73,6 +76,42 @@ fn check(errors: Vec<AnalyzerError>) -> Result<()> {
     Ok(())
 }
 
+// Embedded SV has no declaration in the analyzer IR. Catch it while the
+// syntax tree still distinguishes declarations from comments and strings.
+#[derive(Default)]
+struct InlineSv {
+    line: Option<u32>,
+    test: bool,
+}
+
+impl VerylWalker for InlineSv {
+    // An embed can also carry its own test attribute inside an RTL module.
+    // Attributes apply only to the immediately following item.
+    fn attribute(&mut self, node: &Attribute) {
+        self.test |= node.identifier.text().to_string() == "test";
+    }
+
+    fn veryl_token(&mut self, _: &VerylToken) {
+        self.test = false;
+    }
+
+    fn embed_declaration(&mut self, node: &EmbedDeclaration) {
+        if !std::mem::take(&mut self.test)
+            && node.identifier.text().to_string() == "inline"
+            && node.identifier0.text().to_string() == "sv"
+        {
+            self.line.get_or_insert(node.embed.embed_token.token.line);
+        }
+    }
+
+    fn include_declaration(&mut self, node: &IncludeDeclaration) {
+        if !std::mem::take(&mut self.test) && node.identifier.text().to_string() == "inline" {
+            self.line
+                .get_or_insert(node.include.include_token.token.line);
+        }
+    }
+}
+
 fn analyze(
     analyzer: &Analyzer,
     project: &str,
@@ -82,7 +121,7 @@ fn analyze(
     let mut parsers = Vec::new();
     for file in files {
         let text = read(file, identity)?;
-        let parser = Parser::parse(&text, file).map_err(|e| {
+        let mut parser = Parser::parse(&text, file).map_err(|e| {
             let path = file.display();
             if let ParserError::SyntaxError(err) = &e {
                 let line = 1 + text
@@ -95,6 +134,20 @@ fn analyze(
                 format!("{path}: {e}")
             }
         })?;
+        // Test descriptions belong to the testbench, outside the RTL design.
+        parser
+            .veryl
+            .veryl_list
+            .retain(|item| !veryl_analyzer::attribute::has_test_attribute(&item.description_group));
+        let mut inline = InlineSv::default();
+        inline.veryl(&parser.veryl);
+        if let Some(line) = inline.line {
+            return Err(format!(
+                "{}:{line}: unsupported Veryl embed (inline) sv block",
+                file.display()
+            )
+            .into());
+        }
         check(analyzer.analyze_pass1(project, &parser.veryl))?;
         parsers.push(parser);
     }

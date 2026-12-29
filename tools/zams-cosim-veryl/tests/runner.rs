@@ -79,6 +79,27 @@ fn protocol_and_interleaved_ports() {
 }
 
 #[test]
+fn test_items_and_clock_domains_leave_rtl_intact() {
+    assert_eq!(
+        run_fixture(
+            "-s Domain ../../../../tests/fixtures/issues/1851/tests.veryl",
+            "step clk=0\nstep clk=1\n",
+        ),
+        "outputs q=0\noutputs q=1\n"
+    );
+}
+
+#[test]
+fn inline_sv_is_rejected_before_port_inference() {
+    let stdout = reject(
+        "--emit-ports -s Inline ../../../../tests/fixtures/issues/1851/inline.veryl",
+        "",
+        "inline.veryl:4: unsupported Veryl embed (inline) sv",
+    );
+    assert!(stdout.is_empty());
+}
+
+#[test]
 fn unsupported_ports_are_rejected_before_emitting_a_declaration() {
     assert_eq!(
         reject(

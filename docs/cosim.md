@@ -141,6 +141,13 @@ Veryl, Celox and `--digital-backend cmd` use V4 at all ticks regardless of
 Veryl also accepts a directory or `Veryl.toml`.
 See [controller limits](limits.md#external-digital-controllers).
 
+The Veryl and Celox runners skip test descriptions marked with `#[test(...)]`.
+Both reject inline SV in the RTL, whether written as `embed (inline) sv` or
+`include (inline, "checks.sv");`. Celox also rejects Veryl `final` blocks and
+`initial` blocks with statements other than direct `$readmemh` calls. Use
+`$assert` in `always_comb` for parameter checks and in `always_ff` for clocked
+checks. A failed assertion gives exit 4 in `cosim`.
+
 An immediate SV assertion that calls `$error` gives exit 4 in `cosim`.
 Verilator builds enable assertions. Celox sends DUT messages to stderr.
 For Icarus, Zams recognizes the simulator's error location and time/scope
@@ -308,6 +315,11 @@ zams mc --analysis cosim --runs 10 --netlist plant.sp --top Controller \
 ```
 
 In a Veryl top, instantiate an SV module with `inst child: $sv::Child(...);`.
+Named inputs accept Veryl expressions, including concatenations and literals.
+For example, `a: {hi, lo}, b: 8'h0f` connects two pins. Operators and fill
+literals use the SV input width as a minimum. If the width depends on an
+unresolved parameter or type, assign the expression to a Veryl signal of
+the intended width and connect that signal. Use `y: _` for an open output.
 In an SV top, use the bare module name for a loose `.veryl` file. For a
 Veryl project, use its emitted module name, usually `project_Module`.
 Celox honors the manifest's prefix settings and rejects external dependencies.

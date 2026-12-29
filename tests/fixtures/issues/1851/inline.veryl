@@ -1,0 +1,7 @@
+module Inline (clk: input clock, q: output logic) {
+    // embed (inline) sv in a comment must not trigger the diagnostic.
+    assign q = clk;
+    embed /* SV check */ (inline) sv{{{
+        always @(posedge clk) assert (0) else $error("check failed");
+    }}}
+}

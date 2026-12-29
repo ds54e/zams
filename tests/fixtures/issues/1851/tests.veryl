@@ -1,0 +1,18 @@
+#[test(checks)]
+embed (inline) sv{{{ initial $error("test only"); }}}
+
+#[test]
+module Bench {
+    initial { $assert(false, "test only"); }
+}
+
+embed (cocotb) py{{{
+    message = 'initial { }'
+    mask = 0xff // 2
+}}}
+
+module Domain (clk: input 'b clock, q: output 'b logic) {
+    #[test(local_checks)]
+    embed (inline) sv{{{ initial $error("local test"); }}}
+    assign q = clk;
+}
