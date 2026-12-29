@@ -10541,6 +10541,122 @@ load (p 0) resistor r=4"#,
 }
 
 #[test]
+fn issue_1992_gear_samples_the_limiter_at_the_interpolated_control_voltage() {
+    for source in ["B1 out 0 V=", "E2 out 0 VALUE="] {
+        let deck = Deck::new(&format!(
+            "limiter with an independent RC load
+Vin in 0 PWL(0 -1 10n 1 20n -1)
+E1 x 0 in 0 2
+{source}{{0.9+0.9*tanh(50*(v(x)+0.64))}}
+Rout out 0 1k
+R1 in c 1k
+C1 c 0 1p
+.tran 1n 20n"
+        ));
+        for method in [&[][..], &["--method", "gear"]] {
+            let args = [&["--probe", "v(out)"][..], method].concat();
+            let csv = output(deck.run("sim", &args));
+            assert_eq!(csv.lines().count(), 21);
+            for row in csv.lines().skip(1) {
+                let (time, value) = row.split_once(',').unwrap();
+                let x = 2. - 0.4 * (time.parse::<f64>().unwrap() * 1e9 - 10.).abs();
+                let value = value.parse::<f64>().unwrap();
+                assert!((0.0..=1.8).contains(&value), "{row}");
+                close(value, 0.9 + 0.9 * (50. * (x + 0.64)).tanh(), 1e-12);
+            }
+            output(deck.run("sim", &[&args[..], &["--wave-out", "out.zwf"]].concat()));
+            let hits = output(
+                Command::new(env!("CARGO_BIN_EXE_zams"))
+                    .current_dir(&deck.0)
+                    .args([
+                        "wave", "find", "out.zwf", "--probe", "v(out)", "--cross", "-0.1",
+                    ])
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(hits.trim(), "row,time_s,direction");
+        }
+    }
+}
+
+#[test]
+fn issue_1992_cascaded_limiters_use_resampled_controls_in_dependency_order() {
+    // Put the consumer first in both deck and probe order. Its control must
+    // also be resampled when it is absent from the requested columns.
+    let deck = Deck::new(
+        "cascaded limiters
+Vin in 0 PWL(0 -1 10n 1 20n -1)
+B2 out 0 V={tanh(2*v(x))}
+B1 x 0 V={0.9+0.9*tanh(50*(2*v(in)+0.64))}
+Rout out 0 1k
+R1 in c 1k
+C1 c 0 1p
+.tran 1n 20n",
+    );
+    for method in [&[][..], &["--method", "gear"]] {
+        let run = |probes| output(deck.run("sim", &[&["--probe", probes][..], method].concat()));
+        let both = run("v(out),v(x)");
+        let single = run("v(out)");
+        assert_eq!(both.lines().count(), 21);
+        assert_eq!(single.lines().count(), 21);
+        for (row, one) in both.lines().zip(single.lines()).skip(1) {
+            let (prefix, x) = row.rsplit_once(',').unwrap();
+            assert_eq!(prefix, one);
+            let out = one.split_once(',').unwrap().1.parse::<f64>().unwrap();
+            close(out, (2. * x.parse::<f64>().unwrap()).tanh(), 1e-12);
+        }
+    }
+}
+
+#[test]
+fn issue_1992_closed_loop_limiter_keeps_the_solved_output() {
+    let deck = Deck::new(
+        "closed-loop limiter
+Vin in 0 PWL(0 2 10u 1 20u 2 30u 1)
+B1 out 0 V={15*tanh(1e5*(v(in)-v(fb))/15)}
+R1 out fb 9k
+R2 fb 0 1k
+R3 out c 1k
+C1 c 0 1n
+.tran 0.1u 30u",
+    );
+    for method in [&[][..], &["--method", "gear"]] {
+        let csv = output(deck.run("sim", &[&["--probe", "v(out),v(fb)"][..], method].concat()));
+        assert_eq!(csv.lines().count(), 301);
+        for row in csv.lines().skip(1) {
+            let mut fields = row.split(',').skip(1).map(|s| s.parse::<f64>().unwrap());
+            let out = fields.next().unwrap();
+            let fb = fields.next().unwrap();
+            assert!((9.99..=15.01).contains(&out), "{method:?} {row}");
+            // Even when the law stays on the right rail, re-evaluating it
+            // at interpolated controls can violate the divider equation.
+            close(out, 10. * fb, 1e-8);
+        }
+    }
+}
+
+#[test]
+fn issue_1992_delayed_feedback_samples_the_launch_voltage() {
+    let deck = Deck::new(
+        "delayed feedback
+Vin in 0 PWL(0 0 1n 0 3n 2)
+E1 out 0 VALUE={tanh(100*v(in)+0.25*v(out))} TD=995p
+.tran 20p 2.5n",
+    );
+    // Until the second delay elapses after 1 ns the feedback tap is zero.
+    // At 2 ns the launch sees 5 mV on the input, inside the steep ramp.
+    for method in [&[][..], &["--method", "gear"]] {
+        let csv = output(deck.run("sim", &[&["--probe", "v(out)"][..], method].concat()));
+        assert_eq!(csv.lines().count(), 126);
+        for row in csv.lines().skip(1) {
+            let (time, v) = row.split_once(',').unwrap();
+            let input = (time.parse::<f64>().unwrap() * 1e9 - 1.995).max(0.);
+            close(v.parse().unwrap(), (100. * input).tanh(), 1e-10);
+        }
+    }
+}
+
+#[test]
 fn print_grid_preserves_behavioral_voltage_clamps() {
     let deck = Deck::new(
         "clamp\nB1 out 0 V=min(1,time/100n)\nB2 0 rev V=max(-1,-time/100n)\n\

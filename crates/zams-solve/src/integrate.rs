@@ -2192,7 +2192,7 @@ pub(crate) fn apply_assignments(
     min_step: f64,
     initial: bool,
 ) -> Result<bool> {
-    let mut changed = false;
+    let mut changed = initial && circuit.restore_initial_slots(assignments, min_step)?;
     for action in assignments {
         changed |= match action {
             Assignment::Event { model, event } => {
@@ -2654,6 +2654,7 @@ impl Simulator {
         circuit.reject_bjt_delay()?;
         circuit.clear_evolution();
         circuit = circuit.start_transient(config.uic)?;
+        let typed_start = guards.len();
         guards.extend(circuit.typed_guards().cloned());
         config.check_noise_horizon(0.)?;
         config.check_norton_slope(&circuit)?;
@@ -2718,14 +2719,43 @@ impl Simulator {
         } else {
             (circuit.initial(), Vec::new())
         };
+        let at_zero = |e: &crate::vams::Trigger| {
+            matches!(
+                e,
+                crate::vams::Trigger::Initial | crate::vams::Trigger::Timer { start: 0., .. }
+            )
+        };
         if config.uic {
+            // Run a charge model's time-zero handlers once, in source order,
+            // before sampling Q. Other models still see the projected state.
+            let mut initializers = Vec::new();
+            circuit.schedule_events(&mut initializers, |charge, e| charge && at_zero(e));
+            let mut above = guards[typed_start..]
+                .iter_mut()
+                .filter(|g| g.is_above() && circuit.charge_guard(g))
+                .peekable();
+            if !initializers.is_empty() || above.peek().is_some() {
+                let bias = circuit.uic_event_bias(&x, !followed.is_empty(), &config.backend);
+                // Keep the guard level so the first projection only delivers
+                // newly asserted edges, even when it changes the control.
+                for g in above {
+                    g.initialize(&bias);
+                    if g.initial_event().is_some() {
+                        initializers.extend_from_slice(g.actions());
+                    }
+                }
+                Circuit::order_events(&mut initializers);
+                apply_assignments(
+                    &mut circuit,
+                    &initializers,
+                    &bias,
+                    0.,
+                    config.min_step,
+                    true,
+                )?;
+            }
             circuit.seed_uic_devices(&mut x);
         }
-        let original = if followed.is_empty() {
-            None
-        } else {
-            circuit.native_snapshot()
-        };
         let mut initial_charge = Vec::new();
         // The three Meyer rate histories are voltage differences, not
         // independent conserved charges. Projecting each at t=0 would
@@ -2744,25 +2774,21 @@ impl Simulator {
             if dc {
                 x = circuit.initial_dc(&x, iter == 0, &config.backend)?;
             } else if !meyer_start {
-                // Sampling charge can itself reject the speculative bias.
                 // Keep the first successful charge fixed across switch events.
-                let mut project = |x: &[f64]| {
-                    if iter == 0 {
-                        initial_charge = circuit.initial_charge(x)?;
-                    }
-                    circuit.uic_jump(x, &initial_charge, &sources, &config.backend)
-                };
-                let jump = match project(&x) {
-                    Err(_) if iter == 0 && !followed.is_empty() => {
-                        // A consistent local bias can still leave the global
-                        // charge projection underdetermined (four-pin VBIC).
-                        circuit.native_restore(&original)?;
-                        x = circuit.initial();
-                        circuit.seed_uic_devices(&mut x);
+                let jump = if iter == 0 {
+                    let (jump, charge, retried) = circuit.initial_uic_jump(
+                        &x,
+                        !followed.is_empty(),
+                        &sources,
+                        &config.backend,
+                    )?;
+                    if retried {
                         uic_warnings.extend(followed.iter().map(|&i| (i, "uic jump failed with terminal bias, retrying from the declared initial state")));
-                        project(&x)?
                     }
-                    result => result?,
+                    initial_charge = charge;
+                    jump
+                } else {
+                    circuit.uic_jump(&x, &initial_charge, &sources, &config.backend)?
                 };
                 if jump.floating_group {
                     circuit.record_floating_jump(0.);
@@ -2775,20 +2801,16 @@ impl Simulator {
                 circuit.update_switches(&x)
             };
             let mut assignments = vec![];
-            for g in &mut guards {
-                let asserted = iter > 0 && g.initial_event().is_some();
+            for (i, g) in guards.iter_mut().enumerate() {
+                let asserted = (iter > 0 || i >= typed_start) && g.initial_event().is_some();
                 g.initialize(&x);
                 if !asserted && g.initial_event().is_some() {
                     assignments.extend_from_slice(g.actions());
                 }
             }
             if iter == 0 {
-                circuit.schedule_events(&mut assignments, |e| {
-                    matches!(
-                        e,
-                        crate::vams::Trigger::Initial
-                            | crate::vams::Trigger::Timer { start: 0., .. }
-                    )
+                circuit.schedule_events(&mut assignments, |charge, e| {
+                    at_zero(e) && !(config.uic && charge)
                 });
             }
             if !apply_assignments(&mut circuit, &assignments, &x, 0., config.min_step, true)?
@@ -8912,8 +8934,9 @@ impl Simulator {
     /// step and advance may stop at intermediate communication points.
     pub fn finish_transient(&mut self) -> Result<()> {
         let mut actions = vec![];
-        self.circuit
-            .schedule_events(&mut actions, |e| matches!(e, crate::vams::Trigger::Final));
+        self.circuit.schedule_events(&mut actions, |_, e| {
+            matches!(e, crate::vams::Trigger::Final)
+        });
         if !actions.is_empty() {
             let mut circuit = self.circuit.clone();
             apply_assignments(

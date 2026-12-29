@@ -11,6 +11,9 @@ pub use rng::VamsRng;
 use runtime::VamsRuntime;
 pub use runtime::{StatefulEventEvaluator, VamsEvent};
 
+// Epoch-based timer ticks and accumulated ramp ends can round differently.
+const EVENT_ULPS: u64 = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransitionId(pub(crate) usize);
 
@@ -241,21 +244,25 @@ impl Transition {
             self.points = vec![(0., target)];
         } else {
             let start = t + self.delay;
-            let interrupted = match self.interrupted {
-                Some(ramp) if ramp.time == t => Some(ramp),
-                _ => match self.points.as_slice() {
-                    [.., (begin, _), (end, _)] if *begin < start && start < *end => {
-                        Some(InterruptedRamp {
+            let (from, interrupted) = match (self.interrupted, self.points.as_slice()) {
+                (Some(ramp), _) if ramp.time == t => (ramp.from, Some(ramp)),
+                (_, [.., (begin, _), (end, _)]) if *begin < start && start < *end => {
+                    // A coincident tick completes the full swing. Use the exact
+                    // destination as the origin of the next ramp.
+                    if end.to_bits() - start.to_bits() <= EVENT_ULPS {
+                        (self.target, None)
+                    } else {
+                        let ramp = InterruptedRamp {
                             time: t,
                             from: self.value(start),
                             origin: self.origin,
                             target: self.target,
-                        })
+                        };
+                        (ramp.from, Some(ramp))
                     }
-                    _ => None,
-                },
+                }
+                _ => (self.value(start), None),
             };
-            let from = interrupted.map_or_else(|| self.value(start), |ramp| ramp.from);
             let changes_level = from.to_bits() != target.to_bits();
             let duration = if target >= from { self.rise } else { self.fall };
             let duration = if duration == 0. { min_step } else { duration };
@@ -385,6 +392,17 @@ pub(crate) fn cuts(p: crate::Quadratic, tol: f64, mut push: impl FnMut(f64)) {
 /// Immutable VM adapter. Persistent values live in the circuit's copy-on-write
 /// transition bank, alongside the transport ramps they control.
 pub trait EventEvaluator: std::fmt::Debug + Send + Sync {
+    /// Slot image before the first event when the initial voltage sources
+    /// include provisional values needed only for the first bias solve.
+    fn initial_slots(&self) -> Option<&[f64]> {
+        None
+    }
+
+    /// Output terminals of charges controlled by held slots or ramps.
+    fn charge_branches(&self) -> &[(Node, Node)] {
+        &[]
+    }
+
     fn fire(&self, event: usize, time: f64, x: &[f64], slots: &mut [f64]) -> Result<Vec<f64>>;
 }
 
@@ -427,6 +445,18 @@ pub(crate) struct EventBinding {
     slots: Vec<TransitionId>,
     ramps: Vec<TransitionId>,
     evaluator: Evaluator,
+    charge_nodes: Vec<(Node, TransitionId)>,
+}
+
+impl EventBinding {
+    pub(crate) fn bind_charge_nodes(&mut self, node: impl Fn(TransitionId) -> Option<Node>) {
+        self.charge_nodes = self
+            .slots
+            .iter()
+            .chain(&self.ramps)
+            .filter_map(|&id| Some((node(id)?, id)))
+            .collect();
+    }
 }
 
 impl crate::CircuitBuilder {
@@ -493,6 +523,7 @@ impl crate::CircuitBuilder {
             slots,
             ramps,
             evaluator,
+            charge_nodes: Vec::new(),
         });
         Ok(())
     }
@@ -524,15 +555,15 @@ impl crate::Circuit {
     // Reconstruct that boundary from the epochs, including on replay or at
     // an intervening stop. A stop just before the first tick consumes none.
     fn timer_cutoff(&self, t: f64) -> f64 {
-        const ULPS: u64 = 4;
         if t <= 0. {
             return t;
         }
-        let before = f64::from_bits(t.to_bits().saturating_sub(ULPS + 1));
+        let before = f64::from_bits(t.to_bits().saturating_sub(EVENT_ULPS + 1));
         let Some(first) = self.first_tick_after(before).filter(|&tick| tick <= t) else {
             return t;
         };
-        let mut through = f64::from_bits((first.to_bits() + ULPS).min(f64::INFINITY.to_bits()));
+        let mut through =
+            f64::from_bits((first.to_bits() + EVENT_ULPS).min(f64::INFINITY.to_bits()));
         // Never merge successive ticks of the same clock.
         for trigger in self.triggers() {
             if let Some(next) = trigger
@@ -553,28 +584,85 @@ impl crate::Circuit {
     pub(crate) fn schedule_timers(&self, actions: &mut Vec<Assignment>, start: f64, end: f64) {
         let after = self.timer_cutoff(start);
         let through = self.timer_cutoff(end);
-        self.schedule_events(actions, |e| {
+        self.schedule_events(actions, |_, e| {
             e.next_tick(after).is_some_and(|tick| tick <= through)
         });
+    }
+
+    pub(crate) fn charge_guard(&self, guard: &crate::SsE2l) -> bool {
+        guard.actions().iter().any(|a| {
+            matches!(a, Assignment::Event { model, .. } if !self.event_bindings[*model].charge_nodes.is_empty())
+        })
+    }
+
+    pub(crate) fn uic_event_branches(&self) -> impl Iterator<Item = (Node, Node)> + '_ {
+        self.event_bindings.iter().flat_map(|b| match &b.evaluator {
+            Evaluator::Plain(vm) => vm.charge_branches().iter().copied(),
+            Evaluator::Stateful(..) => [].iter().copied(),
+        })
+    }
+
+    pub(crate) fn seed_uic_event_nodes(&self, state: &mut [f64]) {
+        for b in self.event_bindings.iter() {
+            for &(node, id) in &b.charge_nodes {
+                state[node.0] = self.transitions[id.0].target;
+            }
+        }
     }
 
     pub(crate) fn schedule_events(
         &self,
         actions: &mut Vec<Assignment>,
-        due: impl Fn(&Trigger) -> bool,
+        due: impl Fn(bool, &Trigger) -> bool,
     ) {
         for (model, b) in self.event_bindings.iter().enumerate() {
             for (event, trigger) in b.triggers.iter().enumerate() {
-                if due(trigger) {
+                if due(!b.charge_nodes.is_empty(), trigger) {
                     actions.push(Assignment::Event { model, event });
                 }
             }
         }
+        Self::order_events(actions);
+    }
+
+    pub(crate) fn order_events(actions: &mut [Assignment]) {
         // Preserve source order for coincident timers, above and cross.
         actions.sort_by_key(|a| match *a {
             Assignment::Event { model, event } => (model, event),
             _ => (usize::MAX, 0),
         });
+    }
+
+    // Restore provisional DC seeds before any blocking assignments run.
+    // Only the first batch for this model contains an initial_step.
+    pub(crate) fn restore_initial_slots(
+        &mut self,
+        actions: &[Assignment],
+        min_step: f64,
+    ) -> Result<bool> {
+        let mut changed = false;
+        for action in actions {
+            let Assignment::Event { model, event } = *action else {
+                continue;
+            };
+            let b = &self.event_bindings[model];
+            if !matches!(b.triggers[event], Trigger::Initial) {
+                continue;
+            }
+            let Evaluator::Plain(vm) = &b.evaluator else {
+                continue;
+            };
+            if let Some(values) = vm.initial_slots() {
+                if values.len() != b.slots.len() {
+                    return Err(error("invalid initial VAMS slot count"));
+                }
+                let bank = Arc::make_mut(&mut self.transitions);
+                for (id, &value) in b.slots.iter().zip(values) {
+                    changed |= bank[id.0].drive(0., value, min_step, true, None)?;
+                }
+            }
+        }
+        Ok(changed)
     }
 
     pub(crate) fn fire_event(

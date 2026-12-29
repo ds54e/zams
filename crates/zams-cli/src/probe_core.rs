@@ -1,5 +1,5 @@
 //! Shared probe binding, transient sampling and scalar waveform operations.
-use crate::devices::{resistance::Resistances, VoltageDrive};
+use crate::devices::{resistance::Resistances, VoltageDrives};
 use crate::{
     deck::{LoadedDeck, Probe},
     scaled::Scaled,
@@ -454,11 +454,17 @@ impl<'a> PrintSample<'a> {
         ))
     }
 
-    pub(crate) fn node(&self, n: Node, drive: Option<(&VoltageDrive, &mut Vec<f64>)>) -> f64 {
+    pub(crate) fn sample_drives(&self, drives: &mut VoltageDrives) {
+        if let Self::Dense(step, u, time, _) = self {
+            drives.sample(step, *u, *time);
+        }
+    }
+
+    pub(crate) fn node(&self, n: Node, drive: Option<f64>) -> f64 {
         match self {
             Self::State(x) => zams_solve::voltage(x, n),
-            Self::Dense(step, u, time, pins) => match drive {
-                Some((law, inputs)) => law.sample(step, *u, *time, inputs),
+            Self::Dense(step, u, _, pins) => match drive {
+                Some(value) => value,
                 None if pins.get(n.0) == Some(&true) => step.bounded_node_at(n, *u),
                 None => step.node_at(n, *u),
             },

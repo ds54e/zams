@@ -1068,11 +1068,79 @@ pub(crate) struct VoltageDrive {
     delay: f64,
 }
 
-impl VoltageDrive {
-    pub fn sample(&self, step: &zams_solve::DenseStep, u: f64, time: f64, x: &mut Vec<f64>) -> f64 {
-        x.clear();
-        x.extend(self.nodes.iter().map(|&n| step.node_at(n, u)));
-        self.sign * self.expr.value(x, (time - self.delay).max(0.))
+pub(crate) struct VoltageDrives {
+    ordered: Vec<(Node, VoltageDrive)>,
+    inputs: Vec<f64>,
+    values: BTreeMap<Node, f64>,
+}
+
+impl VoltageDrives {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+
+    pub(crate) fn sample(&mut self, step: &zams_solve::DenseStep, u: f64, time: f64) {
+        for (output, drive) in &self.ordered {
+            // A retained control always precedes its consumer. Delay taps are
+            // private history nodes and therefore use the dense solution.
+            self.inputs.clear();
+            self.inputs.extend(drive.nodes.iter().map(|n| {
+                self.values
+                    .get(n)
+                    .copied()
+                    .unwrap_or_else(|| step.node_at(*n, u))
+            }));
+            let value = drive.sign * drive.expr.value(&self.inputs, (time - drive.delay).max(0.));
+            self.values.insert(*output, value);
+        }
+    }
+
+    pub(crate) fn get(&self, n: Node) -> Option<f64> {
+        self.values.get(&n).copied()
+    }
+}
+
+// Check the fully stamped circuit, including parasitics and other controlled
+// sources. The first two slots are ground and the KVL branch. Only resample
+// instantaneous laws whose controls are solved strictly before the output.
+pub(crate) fn retain_explicit_drives(
+    mut drives: BTreeMap<Node, VoltageDrive>,
+    circuit: &zams_solve::Circuit,
+    probes: impl Iterator<Item = Node>,
+) -> VoltageDrives {
+    let mut blocks = None;
+    let mut ordered = Vec::new();
+    if !drives.is_empty() {
+        let mut pending: Vec<_> = probes.collect();
+        while let Some(output) = pending.pop() {
+            let Some(drive) = drives.remove(&output) else {
+                continue;
+            };
+            let controls = &drive.nodes[2..];
+            if drive.delay == 0. && !controls.is_empty() {
+                let Some(order) =
+                    blocks.get_or_insert_with(|| circuit.transient_dependency_blocks().ok())
+                else {
+                    continue;
+                };
+                if controls
+                    .iter()
+                    .any(|input| order[input.0] >= order[output.0])
+                {
+                    continue;
+                }
+                pending.extend_from_slice(controls);
+            }
+            ordered.push((output, drive));
+        }
+    }
+    if let Some(Some(order)) = blocks {
+        ordered.sort_by_key(|(node, _)| order[node.0]);
+    }
+    VoltageDrives {
+        ordered,
+        inputs: Vec::new(),
+        values: BTreeMap::new(),
     }
 }
 
@@ -1548,7 +1616,9 @@ pub fn stamp(
                     };
                     derivative_guards(&expr, &nodes, b, law);
                 }
-                if transient && voltage_law && delay.is_none() && expr.is_continuous_expr() {
+                let continuous_voltage =
+                    transient && voltage_law && delay.is_none() && expr.is_continuous_expr();
+                if continuous_voltage {
                     let mut guards = crate::expr::knots::SlopeGuards::new(&expr);
                     let mut ports = Vec::new();
                     let bound = guards
@@ -1565,17 +1635,24 @@ pub fn stamp(
                 {
                     b.stepped_voltage(nodes[1])?;
                 }
+                // A history polynomial through a steep voltage law can overshoot
+                // either rail. Evaluate the law on the dense control voltages,
+                // as for delayed drives. Leave implicit outputs to the solver.
                 if derivatives.is_empty()
                     && voltage
                     && !dynamic
                     && (!delayed.is_empty()
-                        || (delay.is_none() && expr.uses_time() && expr.independent(true)))
+                        || (delay.is_none() && expr.uses_time() && expr.independent(true))
+                        || (continuous_voltage && !uses_current && !has_ddt))
                 {
                     if let Some(Observer::Drives(drives)) = &mut observer {
                         let (a, z) = (b.node(p), b.node(n));
-                        if a == GROUND || z == GROUND {
+                        let output = if a == GROUND { z } else { a };
+                        if (a == GROUND || z == GROUND)
+                            && (!delayed.is_empty() || !nodes.contains(&output))
+                        {
                             drives.insert(
-                                if a == GROUND { z } else { a },
+                                output,
                                 VoltageDrive {
                                     expr: expr.clone(),
                                     nodes: nodes.clone(),

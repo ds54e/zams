@@ -4,6 +4,8 @@ use std::{
     path::PathBuf,
     process::{Command, Output},
 };
+#[path = "../support/osdi_dir.rs"]
+mod osdi_dir;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
 
@@ -151,6 +153,406 @@ R3 w 0 1k
     assert_eq!(rows.last().unwrap()[3], 40.);
     for row in rows {
         assert_eq!(&row[1..3], &[5., 0.], "t={}", row[0]);
+    }
+}
+
+#[test]
+fn issue_1991_transition_finishes_at_the_next_periodic_tick() {
+    let b = Bench::new(
+        "module m(inout electrical out);
+        integer n;
+        analog begin
+          @(initial_step) n=0;
+          @(timer(1u,1u)) n=n+1;
+          V(out)<+transition(n,0,1u);
+        end endmodule",
+    );
+    b.write("bench.sp", "linear DAC\nR1 out 0 1k\n.tran 0.1u 20u\n.end");
+    let rows = b.rows("sim", &[]);
+    assert_eq!(rows.len(), 200);
+    for row in rows {
+        close(row[1], (row[0] / 1e-6 - 1.).max(0.), 1e-12);
+    }
+}
+
+#[test]
+fn issue_1993_uic_samples_charge_with_initialized_event_slots() {
+    for (initial, capacitance) in [("2p", "c"), ("1p", "(1p+c)"), ("(1+V(out))*1p", "c")] {
+        let b = Bench::new(&format!(
+            "module m(inout electrical out);
+            real c;
+            analog begin
+              @(initial_step) c={initial};
+              I(out)<+ddt({capacitance}*V(out));
+            end endmodule"
+        ));
+        b.write(
+            "bench.sp",
+            "discharge\nR1 out 0 1k\n.ic v(out)=1\n.tran 10p 2n uic\n.end",
+        );
+        let rows = b.accepted_rows("v(out)");
+        close(rows[0][1], 1., 1e-12);
+        close(rows.last().unwrap()[1], (-1_f64).exp(), 1e-5);
+    }
+}
+
+#[test]
+fn issue_1993_uic_zero_time_handlers_sample_the_clamped_bias_in_source_order() {
+    for handlers in [
+        "@(timer(0,1u)) c=2p;",
+        "@(initial_step) c=V(ctl)*4p;",
+        "@(timer(0,1u)) c=V(ctl)*4p;",
+        "@(timer(0,1u)) c=1p; @(initial_step) c=c+1p;",
+        "@(timer(0,1u)) c=1p; @(initial_step) c=c+V(out)*1p;",
+        "@(above(V(ctl)-0.3)) c=2p;",
+        "@(above(V(ctl)-0.3)) n=1; @(timer(0)) c=(1+n)*1p;",
+        "@(above(V(ctl)-0.3)) n=1; @(initial_step) c=(1+n)*1p;",
+        "@(initial_step) c=1p; @(above(V(ctl)-0.3)) c=c+1p;",
+        "@(timer(0)) c=2p; @(above(V(ctl)-0.5)) c=1p;",
+    ] {
+        let b = Bench::new(&format!(
+            "module m(inout electrical out,ctl);
+            real c;
+            integer n;
+            analog begin
+              {handlers}
+              I(out)<+ddt(c*V(out));
+            end endmodule"
+        ));
+        b.write(
+            "bench.sp",
+            "discharge
+Vref ref 0 1
+Ru ref ctl 1k
+Rd ctl 0 1k
+R1 out 0 1k
+.ic v(out)=1
+.tran 10p 2n uic
+.end",
+        );
+        let rows = b.accepted_rows("v(out),v(ctl)");
+        close(rows[0][2], 0.5, 1e-12);
+        close(rows[0][1], 1., 1e-12);
+        close(rows.last().unwrap()[1], (-1_f64).exp(), 1e-5);
+    }
+}
+
+#[test]
+fn issue_1993_uic_solves_the_divider_without_precharging_storage() {
+    let b = Bench::new(
+        "module m(inout electrical out,ctl);
+        real c;
+        analog begin
+          @(timer(0,1u)) c=V(ctl)*4p+V(out)*1p;
+          I(out)<+ddt(c*V(out));
+        end endmodule",
+    );
+    // Both start at zero without an IC. A current-fed capacitor has no DC path.
+    for (drive, expected) in [("R1 ref out 1k", 1. - (-1_f64).exp()), ("I1 0 out 1m", 1.)] {
+        b.write(
+            "bench.sp",
+            &format!(
+                "charge
+Vref ref 0 1
+Ru ref ctl 1k
+Rd ctl 0 1k
+{drive}
+.tran 10p 2n uic
+.end"
+            ),
+        );
+        let rows = b.accepted_rows("v(out),v(ctl)");
+        close(rows[0][2], 0.5, 1e-12);
+        close(rows[0][1], 0., 1e-12);
+        close(rows.last().unwrap()[1], expected, 1e-5);
+    }
+}
+
+#[test]
+fn issue_1993_uic_handlers_read_initial_storage_and_solve_algebraic_controls() {
+    let b = Bench::new(
+        "module m(inout electrical out,ctl);
+        real c;
+        analog begin
+          @(initial_step) c=(1+V(ctl))*1p;
+          I(out)<+ddt(c*V(out));
+        end endmodule",
+    );
+    // The resistor pulls ctl toward 1 V. The initial winding current or
+    // capacitor voltage sets the control sampled by the event at t=0.
+    for (storage, ctl) in [
+        ("Cc ctl 0 1p", 0.),
+        ("Cc ctl 0 1p IC=0.5", 0.5),
+        ("Vctl ctl 0 0.5\n.ic v(ctl)=0.5", 0.5),
+        ("Cc ctl 0 1p\n.ic v(ctl)=0.25", 0.25),
+        ("Cc ctl ref 1p IC=0.5", 1.5),
+        ("Cc ctl 0 1p IC=1\nCd ctl 0 1p", 0.5),
+        ("Lc ctl 0 1u", 1.),
+        ("Lc ctl 0 1u IC=0.5m", 0.5),
+    ] {
+        b.write(
+            "bench.sp",
+            &format!(
+                "charge
+Vref ref 0 1
+Ru ref ctl 1k
+{storage}
+R1 ref out 1k
+.tran 10p 2n uic
+.end"
+            ),
+        );
+        let rows = b.accepted_rows("v(out),v(ctl)");
+        close(rows[0][1], 0., 1e-12);
+        close(rows[0][2], ctl, 1e-12);
+        close(rows.last().unwrap()[1], 1. - (-2. / (1. + ctl)).exp(), 1e-5);
+    }
+}
+
+const RAIL_CHARGE: &str = "module m(inout electrical out,ref);
+    real c;
+    analog begin
+      @(timer(0,1u)) c=(2+V(out,ref))*1p;
+      I(out,ref)<+ddt(c*V(out,ref));
+    end endmodule";
+
+#[test]
+fn issue_1993_uic_holds_the_branch_difference_to_a_driven_rail() {
+    let b = Bench::new(RAIL_CHARGE);
+    for (ic, start, tau_ns) in [
+        ("", 1., 2.),
+        (".ic v(out)=0.5 v(ref)=0.25", 1.25, 2.25),
+        // The reversed parallel IC supplies 0.5 pC. The sampled 2.5 pF
+        // and the 1 pF linear capacitor share it in the main projection.
+        ("Cp ref out 1p ic=-0.5", 1. + 0.5 / 3.5, 3.5),
+    ] {
+        b.write(
+            "bench.sp",
+            &format!("rail\nVref ref 0 1\nR1 out 0 1k\n{ic}\n.tran 10p 2n uic\n.end"),
+        );
+        let rows = b.accepted_rows("v(out),v(ref)");
+        close(rows[0][1], start, 1e-12);
+        close(rows[0][2], 1., 1e-12);
+        close(
+            rows.last().unwrap()[1],
+            start * (-2_f64 / tau_ns).exp(),
+            1e-5,
+        );
+    }
+}
+
+#[test]
+fn issue_1993_uic_coupling_does_not_precharge_a_grounded_event_branch() {
+    let b = Bench::new(
+        "module m(inout electrical out);
+        real c;
+        analog begin
+          @(timer(0,1u)) c=(1+V(out))*1p;
+          I(out)<+ddt(c*V(out));
+        end endmodule",
+    );
+    b.write(
+        "bench.sp",
+        "coupling\nVref ref 0 1\nCx out ref 1f\nR1 out 0 1k\n.tran 10p 2n uic\n.end",
+    );
+    let rows = b.accepted_rows("v(out)");
+    // The event sees zero. The rail step then injects 1 fC into 1001 fF.
+    close(rows[0][1], 1. / 1001., 1e-12);
+    close(
+        rows.last().unwrap()[1],
+        (-2_f64 / 1.001).exp() / 1001.,
+        1e-7,
+    );
+}
+
+#[test]
+fn issue_1993_uic_floating_event_branch_keeps_supernode_kcl() {
+    let b = Bench::new(&RAIL_CHARGE.replace("2+V(out,ref)", "1.5+V(out)"));
+    b.write(
+        "bench.sp",
+        "floating\nVdd dd 0 1\nR1 out 0 1k\nR2 dd ref 1k\n.tran 10p 2n uic\n.end",
+    );
+    let rows = b.accepted_rows("v(out),v(ref)");
+    // Equal returns set both plates to 0.5 V. The 2 pF sees 2 kOhm.
+    close(rows[0][1], 0.5, 1e-12);
+    close(rows[0][2], 0.5, 1e-12);
+    close(rows.last().unwrap()[1], 0.5 * (-0.5_f64).exp(), 1e-5);
+}
+
+#[test]
+fn issue_1993_uic_samples_the_driven_gate_without_clamping_meyer_history() {
+    let b = Bench::new(
+        "module m(inout electrical out,g);
+        real c;
+        analog begin
+          @(timer(0,1u)) c=(1+V(g))*1p;
+          I(out)<+ddt(c*V(out));
+        end endmodule",
+    );
+    b.write(
+        "bench.sp",
+        "Meyer rate histories
+Vg g 0 1
+Vdd dd 0 1
+R2 dd d 1k
+.model nch nmos level=1 vto=0.45 kp=200u tox=4n
+M1 d g 0 0 nch w=1u l=1u
+R1 out 0 1k
+.ic v(out)=1
+.tran 10p 2n uic
+.end",
+    );
+    let rows = b.accepted_rows("v(out),v(g)");
+    close(rows.last().unwrap()[2], 1., 1e-12);
+    close(rows.last().unwrap()[1], (-1_f64).exp(), 1e-5);
+}
+
+#[test]
+fn issue_1993_uic_source_laws_override_algebraic_ic_during_sampling() {
+    let b = Bench::new(
+        "module m(inout electrical out,ref);
+        real c;
+        analog begin
+          @(timer(0,1u)) c=(1+V(ref))*1p;
+          I(out)<+ddt(c*V(out));
+        end endmodule",
+    );
+    for law in [
+        "Vref ref 0 1",
+        "Vdd dd 0 1\nRu dd mid 1k\nRd mid 0 1k\nE1 ref 0 mid 0 2",
+        "Vdd dd 0 1\nE1 ref 0 VALUE={2*v(dd)-1}",
+        // Here KCL at mid determines ref. If the extra hold makes the
+        // trial singular, the ordinary projection still supplies 1 V.
+        "G1 ref 0 mid 0 1m\nG2 mid 0 ref 0 1m\nI1 0 mid 1m",
+    ] {
+        b.write(
+            "bench.sp",
+            &format!(
+                "voltage law
+{law}
+R2 ref 0 1k
+R1 out 0 1k
+.ic v(out)=1 v(ref)=0
+.tran 10p 2n uic
+.end"
+            ),
+        );
+        let rows = b.accepted_rows("v(out),v(ref)");
+        close(rows[0][2], 1., 1e-12);
+        close(rows.last().unwrap()[1], (-1_f64).exp(), 1e-5);
+    }
+}
+
+#[test]
+fn issue_1993_uic_charge_handler_survives_the_four_pin_vbic_retry() {
+    let lib = osdi_dir::osdi_dir().join("osdi/vbic_1p3.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let b = Bench::new(RAIL_CHARGE);
+    let deck = include_str!("../../../zams-solve/tests/support/v0161/vbic4.sp")
+        .replace("pre_osdi osdi/vbic_1p3.osdi", "Vref ref 0 1\nR1 out 0 1k");
+    b.write("bench.sp", &deck);
+    let (output, log) =
+        b.ok(&[&["sim"], MODEL, PROBE, &["--osdi", lib.to_str().unwrap()]].concat());
+    // Only the main projection publishes the warning. The trial must
+    // still recover the full rail before the event samples V(out,ref).
+    assert_eq!(log.matches("uic jump failed with terminal bias").count(), 1);
+    close(csv(&output).last().unwrap()[1], (-0.15_f64).exp(), 1e-6);
+}
+
+#[test]
+fn issues_1992_1993_uic_and_resampled_limiter_are_byte_identical_at_one_and_four_workers() {
+    let b = Bench::new(RAIL_CHARGE);
+    b.write(
+        "bench.sp",
+        "limiter on a discharging event capacitor
+Vref ref 0 1
+R1 out 0 1k
+B1 limited 0 V={tanh(50*(v(out)-0.6))}
+R2 limited 0 1k
+.tran 10p 2n uic
+.end",
+    );
+    let run = |threads, file: &str| {
+        let options = [
+            "--method",
+            "gear",
+            "--threads",
+            threads,
+            "--probe",
+            "v(out),v(limited)",
+            "--wave-out",
+            file,
+        ];
+        b.ok(&[&["sim"], MODEL, &options].concat());
+        fs::read(b.0.join(file)).unwrap()
+    };
+    assert!(
+        run("1", "one.zwf") == run("4", "four.zwf"),
+        "print-grid waveform bytes differ"
+    );
+    let rows = csv(&b
+        .ok(&["wave", "query", "one.zwf", "--probe", "v(out),v(limited)"])
+        .0);
+    assert_eq!(rows.len(), 201);
+    close(rows.last().unwrap()[1], (-1_f64).exp(), 1e-4);
+    for row in rows {
+        close(row[2], (50. * (row[1] - 0.6)).tanh(), 1e-12);
+    }
+}
+
+#[test]
+fn issue_1993_provisional_initializers_can_read_slots_and_earlier_blocks() {
+    for init in [
+        "begin r=1k; m=n; end",
+        "r0=500; @(initial_step) r=2*r0; @(initial_step) m=n;",
+        // The provisional divide fails until the timer has run.
+        "r=1k; @(initial_step) m=1/n;",
+    ] {
+        let b = Bench::new(&format!(
+            "module m(inout electrical out,monitor);
+            real n,m,r0,r;
+            analog begin
+              @(timer(0,1u)) n=n+1;
+              @(initial_step) {init}
+              I(out)<+V(out)/r;
+              I(monitor)<+m*1m;
+            end endmodule"
+        ));
+        b.write(
+            "bench.sp",
+            "resistor\nI1 0 out 1m\nR1 monitor 0 1k\n.tran 10p 2n\n.end",
+        );
+        for row in b.accepted_rows("v(out),v(monitor)") {
+            close(row[1], 1., 1e-12);
+            close(row[2], -1., 1e-12);
+        }
+    }
+}
+
+#[test]
+fn issue_1993_initial_resistance_seeds_only_the_first_solve() {
+    // The timer sees r=0 before initial_step and can overwrite it. The
+    // stamped resistance must already be finite for the provisional solve.
+    for (timer, resistance) in [
+        ("n=0;", "r"),
+        ("r=2k;", "r"),
+        ("begin n=r; r=2k; end", "(r+n)"),
+    ] {
+        let b = Bench::new(&format!(
+            "module m(inout electrical out);
+            real r,n;
+            analog begin
+              @(timer(0,1u)) {timer}
+              @(initial_step) r=1k;
+              I(out)<+V(out)/{resistance};
+            end endmodule"
+        ));
+        b.write("bench.sp", "resistor\nI1 0 out 1m\n.tran 10p 2n\n.end");
+        for row in b.accepted_rows("v(out)") {
+            close(row[1], 1., 1e-12);
+        }
     }
 }
 
@@ -610,6 +1012,23 @@ end endmodule",
     }
     for row in b.rows("ac", &[]) {
         assert_eq!(row[3], 0.);
+    }
+
+    b.write(
+        "model.va",
+        "module m(inout electrical out);
+        integer x;
+        analog begin
+          @(timer(0)) x=2;
+          @(initial_step) x=x+1;
+          V(out)<+x;
+        end endmodule",
+    );
+    for row in b.rows("sim", &[]) {
+        assert_eq!(row[1], 3.);
+    }
+    for row in b.rows("dc", &[]) {
+        assert_eq!(row[1], 1.);
     }
 
     for (event, body) in [

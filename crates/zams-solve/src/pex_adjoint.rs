@@ -239,19 +239,9 @@ impl PexCircuit {
         let active = circuit.passive_linear_decomposition().active;
         // Limit the nonlinear laws to those with analytic AC curvature. An
         // arbitrary DeviceEval can otherwise fall back to a local stencil.
-        let mut analytic_devices = circuit.mos_models().count();
-        if active.diodes != 0 {
-            // Each standard junction with CJO or TT registers one extra
-            // charge law. Its zero-bias capacitance is strictly positive.
-            let mut zero = circuit.initial();
-            zero.fill(0.);
-            for i in 0..active.diodes {
-                if circuit.diode_bias(i, &zero).is_none() {
-                    return Err(error("unsupported diode model in PEX driver"));
-                }
-                analytic_devices += usize::from(circuit.diode_caps(i, &zero)?.c[0] > 0.);
-            }
-        }
+        let analytic_devices = circuit
+            .mos1_and_diode_stamp_count()
+            .ok_or_else(|| error("unsupported diode model in PEX driver"))?;
         if active.devices != analytic_devices
             || active.osdi_instances != 0
             || active.inductors != 0
@@ -895,6 +885,34 @@ mod tests {
     const VICTIM: &str = "top/core/data";
     const NEIGHBORS: [&str; 2] = ["top/clk", "top/core/reset"];
 
+    #[test]
+    fn issue_1994_meyer_and_junction_curvature_use_analytic_hooks() -> Result<()> {
+        use crate::{device::DiodeCharge, DeviceEval, LocalStamp};
+
+        let mut b = CircuitBuilder::new();
+        let d = b.node("d");
+        let g = b.node("g");
+        let mut mos = Mos1::new(MosType::Nmos, d, g, GROUND, GROUND);
+        mos.vth = 0.45;
+        let gate = mos.stamp_meyer(&mut b, 27., Default::default())?;
+        // At DC the rate rows vanish. The mixed drain voltage / drain
+        // rate partial is the slope of (2/3) * (1 - (u/(2u-Vds))^2).
+        let bias = [0.4, 0.9, 0., 0., 0., 0., 0.];
+        let mut partial = LocalStamp::default();
+        assert!(gate.ac_jacobian_partial(&bias, 0, &mut partial));
+        let slope = -4. / 3. * 0.45_f64.powi(2) / 0.5_f64.powi(3);
+        assert!((partial.jf[7 + 4] - slope).abs() < 1e-14);
+        assert!(gate.ac_jacobian_partial(&bias, 4, &mut partial));
+        assert!((partial.jf[7] - slope).abs() < 1e-14);
+
+        // For PB = 1 V and MJ = 1/2, dC/dV = C0 / (2 * (1-V)^(3/2)).
+        let junction =
+            DiodeCharge::mos_junction([GROUND, d], 1., 5e-15, 1., 0.5, 0.5, (300.15, 300.15))?;
+        let dc = junction.ac_charge_curvature(-bias[0]).unwrap();
+        assert!((dc - 2.5e-15 / 1.4_f64.powf(1.5)).abs() < 1e-29);
+        Ok(())
+    }
+
     fn config(workers: usize) -> Config {
         Config {
             method: Method::TrBdf2,
@@ -1033,13 +1051,17 @@ mod tests {
     // without annotations or sensitivity registration. Bracket the crossing
     // by bisection on the integrator's dense waveform, without adjoint seeds.
     fn forward(lanes: usize, edit: usize, scale: f64, ac: bool) -> Result<Measurements> {
+        forward_mesh(Mesh::new(lanes)?, edit, scale, ac)
+    }
+
+    fn forward_mesh(mesh: Mesh, edit: usize, scale: f64, ac: bool) -> Result<Measurements> {
         let Mesh {
             mut driver,
             drive,
             out,
             edges,
             ..
-        } = Mesh::new(lanes)?;
+        } = mesh;
         for (i, edge) in edges.iter().enumerate() {
             let (p, n) = edge.terminals;
             let factor = if i == edit { scale } else { 1. };
@@ -1193,6 +1215,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn issue_1994_meyer_and_junction_timing_matches_cold_transients() -> Result<()> {
+        // Add a second pull-down with both gate and drain storage. Perturb
+        // the first wire resistance and load capacitor in fresh forward solves.
+        let loaded = || -> Result<Mesh> {
+            let mut mesh = Mesh::new(2)?;
+            let b = &mut mesh.driver;
+            let mut m = Mos1::new(MosType::Nmos, mesh.drive, b.node("in"), GROUND, GROUND);
+            let gate = m.stamp_meyer(b, 27., Default::default())?;
+            b.register_diode_charge(crate::device::DiodeCharge::mos_junction(
+                [GROUND, mesh.drive],
+                1.,
+                5e-15,
+                1.,
+                0.5,
+                0.5,
+                (300.15, 300.15),
+            )?);
+            b.named_mos1_at("Mload", m, 27., Some(gate), 0, [1, 0]);
+            Ok(mesh)
+        };
+        let mesh = loaded()?;
+        let (drive, out) = (mesh.drive, mesh.out);
+        let edges = mesh.edges.clone();
+        let pex = mesh.build()?;
+        let run = |cfg: Config| -> Result<_> {
+            let timing = pex.transient(cfg.clone(), STOP, crossing(out), 32)?;
+            let delay = pex.delay(
+                cfg,
+                STOP,
+                &CrossingSpec::new(drive, 0.83, Falling),
+                &CrossingSpec::new(out, LEVEL, Falling),
+            )?;
+            Ok([timing, delay])
+        };
+        let serial = run(config(1))?;
+        let parallel = run(config(4))?;
+        for (one, four) in serial.iter().zip(&parallel) {
+            assert!(one.canonical_bytes() == four.canonical_bytes());
+        }
+        let [timing, delay] = serial;
+        let h = 1e-4;
+        for i in [0, 2] {
+            let lo = forward_mesh(loaded()?, i, 1. - h, false)?;
+            let hi = forward_mesh(loaded()?, i, 1. + h, false)?;
+            for (j, report) in [(0, &timing), (2, &delay)] {
+                let row = report
+                    .elements
+                    .iter()
+                    .find(|r| r.tag.element_name == edges[i].name)
+                    .unwrap();
+                // The perturbation is relative, so compare to p * dT/dp.
+                let fd = (hi[j] - lo[j]) / (2. * h);
+                assert!(
+                    (row.impact / fd - 1.).abs() < 1e-6,
+                    "{} {}: {} vs {fd}",
+                    METRICS[j],
+                    edges[i].name,
+                    row.impact
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

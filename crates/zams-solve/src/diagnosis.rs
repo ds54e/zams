@@ -554,6 +554,10 @@ impl Circuit {
     /// An ideal source can transfer impulse charge between its terminals.
     /// Only a path to ground can change the component's total charge.
     pub(crate) fn uic_sources(&self) -> Result<UicSources> {
+        self.uic_projection_sources(false)
+    }
+
+    pub(super) fn uic_projection_sources(&self, event_trial: bool) -> Result<UicSources> {
         let core = &self.core;
         if core.kvl.is_empty() || core.q.pat.nnz() == 0 {
             return Ok(UicSources::default());
@@ -561,14 +565,64 @@ impl Circuit {
         let ground = core.init.len();
         let mut sets = circuit_components::Components::new(ground + 1);
         let mut released = vec![false; ground];
-        for source in self.uic_voltages() {
-            let (p, n, _) = source?;
-            let [p, n] = [p, n].map(|node| core.representative(node).0.min(ground));
-            sets.join(p, n);
-            for i in [p, n] {
-                if i != ground && self.differential(i) {
-                    released[i] = true;
+        let mut holds = UicHolds::default();
+        let mut connect = |p, n, hold: bool| {
+            let [p, n] = [p, n].map(|node| core.representative(node));
+            let [a, b] = [p, n].map(|pin| pin.0.min(ground));
+            if hold {
+                // A source law or a preceding hold already determines this
+                // difference. Keep its KCL rows even if the .ic disagrees.
+                if sets.root(a) == sets.root(b) {
+                    return;
                 }
+                holds.branches.push((p, n));
+            }
+            sets.join(a, b);
+            for i in [a, b] {
+                if i != ground && (hold || self.differential(i)) {
+                    released[i] = true;
+                    if hold {
+                        holds.nodes.insert(i);
+                    }
+                }
+            }
+        };
+        if event_trial {
+            // Reserve the outputs of controlled and behavioral voltage laws
+            // too. Their controls need not be known until the Newton solve.
+            for law in core.kvl.iter().filter(|law| law.is_voltage_source) {
+                let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
+                connect(p, n, false);
+            }
+            let pair = |p: Node, n: Node| (p.min(n), p.max(n));
+            let overrides: BTreeSet<_> = core
+                .capacitor_ic
+                .iter()
+                .map(|ic| pair(ic.p, ic.n))
+                .collect();
+            for (p, n) in self.uic_event_branches() {
+                if !overrides.contains(&pair(p, n)) {
+                    connect(p, n, true);
+                }
+            }
+            for &pin in &core.ic_nodes {
+                if !self.differential(pin.0) {
+                    connect(pin, GROUND, true);
+                }
+            }
+            // The private Meyer rates are zero at a stationary bias.
+            // Holding those auxiliary unknowns replaces their Q targets
+            // without constraining any of the physical gate differences.
+            for gate in self.meyer_gates() {
+                for &rate in &gate.nodes[4..] {
+                    connect(rate, GROUND, true);
+                }
+            }
+            holds.floating = floating_caps(ground, &holds.branches);
+        } else {
+            for source in self.uic_voltages() {
+                let (p, n, _) = source?;
+                connect(p, n, false);
             }
         }
         let grounded = sets.root(ground);
@@ -593,6 +647,7 @@ impl Circuit {
             return Ok(UicSources::default());
         }
         Ok(UicSources {
+            holds,
             released,
             supernodes: floating.into_values().collect(),
         })

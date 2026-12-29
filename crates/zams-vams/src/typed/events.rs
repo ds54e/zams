@@ -248,6 +248,16 @@ pub struct EventProgram {
     action: Action,
 }
 
+impl EventProgram {
+    /// Only explicit assignments independent of terminal voltages can seed
+    /// the first bias solve. Earlier blocks may have written their inputs.
+    pub fn voltage_free_initializer(&self) -> bool {
+        matches!(self.trigger, Trigger::Initial)
+            && matches!(&self.action, Action::Write(body)
+                if !body.ops.iter().any(|(op, _)| matches!(op, Op::Voltage(..))))
+    }
+}
+
 impl std::fmt::Debug for EventProgram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut program = f.debug_tuple("EventProgram");
@@ -276,15 +286,9 @@ pub struct TransitionSite {
 
 impl TypedAnalogIr {
     pub fn samples_initial_voltage(&self) -> bool {
-        self.events.iter().any(|e| {
-            matches!(e.trigger, Trigger::Initial)
-                && match &e.action {
-                    Action::Write(body) => {
-                        body.ops.iter().any(|(op, _)| matches!(op, Op::Voltage(..)))
-                    }
-                    Action::Sample(_) => true,
-                }
-        })
+        self.events
+            .iter()
+            .any(|e| matches!(e.trigger, Trigger::Initial) && !e.voltage_free_initializer())
     }
     pub fn events(&self) -> &[EventProgram] {
         &self.events

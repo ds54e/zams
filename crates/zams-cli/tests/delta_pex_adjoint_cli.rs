@@ -312,6 +312,41 @@ Cc2 out:1 ag:1 0.9p
 ";
 
 #[test]
+fn issue_1994_mos1_gate_and_junction_charges_match_cold_ac_sensitivities() {
+    let c = Case::new();
+    for caps in ["tox=4n", "cbd=5f", "tox=4n cbd=5f cbs=4f cjsw=1n"] {
+        let deck = format!(
+            "MOS1 driver with extracted wire
+.model n nmos level=1 vto=0.45 kp=200u lambda=0.05 {caps}
+Vdd vdd 0 1.8
+Vin in 0 DC 0.9 AC 1
+Rl vdd x 3k
+M1 x in 0 0 n w=4u l=0.18u pd=2u ps=2u
+R1 x x:1 100
+C1 x:1 0 20f
+.end"
+        );
+        c.deck("driver.sp", &deck);
+        let doc = c.ranked(&[
+            "driver.sp",
+            "--pex-sens",
+            "--probe",
+            "v(x:1)",
+            "--freq",
+            "1g",
+        ]);
+        c.compare(
+            &doc["summary"],
+            &deck,
+            "v(x:1)",
+            Some("1g"),
+            &[("Rl", 3e3), ("R1", 100.), ("C1", 20e-15)],
+            1e-3,
+        );
+    }
+}
+
+#[test]
 fn nonlinear_pex_mesh_matches_cold_bias_and_ac_and_conserves_budgets() {
     let c = Case::new();
     c.deck("mesh.sp", MESH);

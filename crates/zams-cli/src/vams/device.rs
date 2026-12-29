@@ -47,7 +47,7 @@ impl TypedDevice {
         nodes: Vec<Node>,
         kelvin: f64,
     ) -> Result<Self, Diagnostic> {
-        Self::with_builder(ir, nodes, kelvin, None)
+        Self::with_builder(ir, nodes, kelvin, None, false)
     }
 
     /// Allocate private solver taps and integrator unknowns for this instance.
@@ -57,7 +57,17 @@ impl TypedDevice {
         nodes: Vec<Node>,
         kelvin: f64,
     ) -> Result<Self, Diagnostic> {
-        Self::with_builder(ir, nodes, kelvin, Some(builder))
+        Self::with_builder(ir, nodes, kelvin, Some(builder), true)
+    }
+
+    /// Static analyses freeze initial assignments without running timers.
+    pub fn bind_static(
+        builder: &mut CircuitBuilder,
+        ir: Arc<TypedAnalogIr>,
+        nodes: Vec<Node>,
+        kelvin: f64,
+    ) -> Result<Self, Diagnostic> {
+        Self::with_builder(ir, nodes, kelvin, Some(builder), false)
     }
 
     fn with_builder(
@@ -65,6 +75,7 @@ impl TypedDevice {
         mut nodes: Vec<Node>,
         kelvin: f64,
         mut builder: Option<&mut CircuitBuilder>,
+        transient: bool,
     ) -> Result<Self, Diagnostic> {
         if !kelvin.is_finite() || kelvin <= 0. {
             return Err(Diagnostic::error(
@@ -135,6 +146,11 @@ impl TypedDevice {
                 node
             }));
         }
+        let charge_inputs = if ir.has_branch_charge() {
+            ir.charge_inputs()
+        } else {
+            Vec::new()
+        };
         if ir.capabilities().bits() & (Capabilities::EVENTS | Capabilities::TRANSITION) != 0 {
             let b = builder.ok_or_else(|| {
                 Diagnostic::error(
@@ -143,7 +159,7 @@ impl TypedDevice {
                     "use TypedDevice::bind to allocate event slots",
                 )
             })?;
-            super::events::bind(b, &ir, &mut nodes, kelvin)?;
+            super::events::bind(b, &ir, &mut nodes, kelvin, transient, &charge_inputs)?;
         }
         let ground = nodes.len();
         if ir.uses_reference() || ir.integrator_sites().len() > 0 {
@@ -179,7 +195,7 @@ impl TypedDevice {
         }
         let mut charge_pattern = Vec::new();
         if ir.integrator_ics().any(|ic| ic.is_none()) || ir.has_branch_charge() {
-            charge_pattern = branch_pattern(&ir.charge_inputs());
+            charge_pattern = branch_pattern(&charge_inputs);
             for (i, ic) in ir.integrator_ics().enumerate() {
                 if ic.is_some() {
                     continue;

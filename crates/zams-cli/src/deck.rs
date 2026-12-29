@@ -1377,9 +1377,13 @@ impl LoadedDeck {
                 .options
                 .get("temp")
                 .map_or(Ok(27.), |value| crate::expr::scalar(value))?;
-            let mut device =
-                zams_cli::vams::TypedDevice::bind(b, ir.clone(), nodes, temp_c + 273.15)
-                    .map_err(|d| vams_diagnostic(path, d))?;
+            let bind = if self.transient_probes.is_some() {
+                zams_cli::vams::TypedDevice::bind
+            } else {
+                zams_cli::vams::TypedDevice::bind_static
+            };
+            let mut device = bind(b, ir.clone(), nodes, temp_c + 273.15)
+                .map_err(|d| vams_diagnostic(path, d))?;
             if legacy_fingerprint {
                 device.use_legacy_checkpoint_fingerprint();
             }

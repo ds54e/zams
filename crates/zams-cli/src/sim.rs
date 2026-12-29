@@ -2171,6 +2171,12 @@ fn run_with_output(
                     Ok((p, n))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let mut drives = crate::devices::retain_explicit_drives(
+                drives,
+                &circuit,
+                nodes.iter().flat_map(|&(p, n)| [p, n]),
+            );
+            let has_drives = !drives.is_empty();
             if point == 0 {
                 labels.extend(probes.iter().map(ToString::to_string));
                 if probes.is_empty() {
@@ -2571,11 +2577,6 @@ fn run_with_output(
                     csv_started = true;
                 }
             }
-            let mut drive_inputs = Vec::new();
-            let laws: Vec<_> = nodes
-                .iter()
-                .map(|(p, n)| (drives.get(p), drives.get(n)))
-                .collect();
             if let Some((writer, _, _)) = &mut recording {
                 writer.start_run();
             }
@@ -2872,15 +2873,14 @@ fn run_with_output(
                             }
                         }
                         row[coords.len()] = label;
-                        for (((value, &(p, n)), &(pos, neg)), law) in row[coords.len() + 1..]
+                        sample.sample_drives(&mut drives);
+                        let read = |node| sample.node(node, drives.get(node));
+                        for ((value, &(p, n)), law) in row[coords.len() + 1..]
                             .iter_mut()
                             .zip(&nodes)
-                            .zip(&laws)
                             .zip(&transforms)
                         {
-                            let a = sample.node(p, pos.map(|d| (d, &mut drive_inputs)));
-                            let b = sample.node(n, neg.map(|d| (d, &mut drive_inputs)));
-                            *value = law.value(a - b);
+                            *value = law.value(read(p) - read(n));
                         }
                         emit(row, SampleKind::Grid)?;
                         *last_sample = Some(label);
@@ -2925,7 +2925,7 @@ fn run_with_output(
                                 || !four.is_empty()
                                 || !jumps.is_empty()
                                 || !resistances.is_empty()
-                                || !drives.is_empty()
+                                || has_drives
                                 || !matches!(projection, Projection::Accepted),
                             verbose,
                         };

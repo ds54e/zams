@@ -12,9 +12,19 @@ struct Adapter {
     ir: Arc<TypedAnalogIr>,
     nodes: Vec<Node>,
     kelvin: f64,
+    initial_slots: Option<Vec<f64>>,
+    charge_branches: Vec<(Node, Node)>,
 }
 
 impl EventEvaluator for Adapter {
+    fn initial_slots(&self) -> Option<&[f64]> {
+        self.initial_slots.as_deref()
+    }
+
+    fn charge_branches(&self) -> &[(Node, Node)] {
+        &self.charge_branches
+    }
+
     fn fire(
         &self,
         event: usize,
@@ -39,24 +49,55 @@ pub(super) fn bind(
     ir: &Arc<TypedAnalogIr>,
     nodes: &mut Vec<Node>,
     kelvin: f64,
+    transient: bool,
+    charge_inputs: &[Vec<Option<usize>>],
 ) -> Result<(), Diagnostic> {
-    let adapter = Adapter {
+    let terminal = |i: Option<usize>| i.map_or(GROUND, |i| nodes[i]);
+    // Slots and ramps follow the electrical and integrator terminals. Keep
+    // both plates of each affected branch before the nodal stamps are summed.
+    let charge_branches = ir
+        .contributions()
+        .iter()
+        .zip(charge_inputs)
+        .filter(|(_, inputs)| inputs.iter().flatten().any(|&i| i >= nodes.len()))
+        .map(|(row, _)| (terminal(row.positive), terminal(row.negative)))
+        .collect();
+    let mut adapter = Adapter {
         ir: ir.clone(),
         nodes: nodes[..ir.nodes().len()].to_vec(),
         kelvin,
+        initial_slots: None,
+        charge_branches,
     };
     let mut triggers = vec![];
     let mut initial = vec![0.; ir.slot_count()];
     let diagnostic = |e: zams_solve::api::AmsError| {
         Diagnostic::error("VAMS-BIND001", Span::default(), e.to_string())
     };
-    let terminal = |i: Option<usize>| i.map_or(GROUND, |i| nodes[i]);
+    let mut freeze_initial = !ir.samples_initial_voltage();
     for (i, event) in ir.events().iter().enumerate() {
+        if transient
+            && matches!(
+                event.trigger,
+                Trigger::Timer { start: 0., .. } | Trigger::Crossing { above: true, .. }
+            )
+        {
+            freeze_initial = false;
+        }
         triggers.push(match event.trigger {
-            Trigger::Initial if !ir.samples_initial_voltage() => {
-                // Constant initial assignments can seed the very first DC solve.
-                ir.fire(i, 0., kelvin, &vec![0.; ir.nodes().len()], &mut initial)?;
-                SolverTrigger::Frozen
+            Trigger::Initial if event.voltage_free_initializer() => {
+                let voltages = vec![0.; ir.nodes().len()];
+                if freeze_initial {
+                    ir.fire(i, 0., kelvin, &voltages, &mut initial)?;
+                    SolverTrigger::Frozen
+                } else {
+                    // Seed V(out)/r even for blocks that read earlier writes.
+                    // A failed fire leaves the image intact. Only the replay
+                    // in source order has the real inputs and can report errors.
+                    adapter.initial_slots.get_or_insert_with(|| initial.clone());
+                    let _ = ir.fire(i, 0., kelvin, &voltages, &mut initial);
+                    SolverTrigger::Initial
+                }
             }
             Trigger::Initial => SolverTrigger::Initial,
             Trigger::Final => SolverTrigger::Final,

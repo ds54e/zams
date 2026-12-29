@@ -1437,6 +1437,11 @@ impl<'a> Run<'a> {
                 Ok((p, n, law))
             })
             .collect::<Result<Vec<_>>>()?;
+        let drives = crate::devices::retain_explicit_drives(
+            drives,
+            &circuit,
+            nodes.iter().flat_map(|&(p, n, _)| [p, n]),
+        );
         let (config, mut four) = transient_config(deck, &mut circuit, flags, stop)?;
         let resistances = deck.resistances(&circuit)?;
         let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
@@ -1481,9 +1486,8 @@ impl<'a> Run<'a> {
         let mut sampler = Sampler {
             resistances: &resistances,
             probes: &nodes,
-            drives: &drives,
+            drives,
             resample,
-            drive_inputs: Vec::new(),
             prefix_len: line.len(),
             line,
         };
@@ -1659,9 +1663,8 @@ fn inputs<'a>(deck: &LoadedDeck, extra: &'a [u8]) -> Result<PrefixInputs<'a>> {
 struct Sampler<'a> {
     resistances: &'a crate::devices::resistance::Resistances,
     probes: &'a [(Node, Node, raw::SampleLaw)],
-    drives: &'a BTreeMap<Node, crate::devices::VoltageDrive>,
+    drives: crate::devices::VoltageDrives,
     resample: bool,
-    drive_inputs: Vec<f64>,
     prefix_len: usize,
     line: String,
 }
@@ -1684,13 +1687,9 @@ impl Sampler<'_> {
         )?;
         self.line.truncate(self.prefix_len);
         append_csv_fields(&mut self.line, &[label]);
+        sample.sample_drives(&mut self.drives);
+        let read = |node| sample.node(node, self.drives.get(node));
         for &(p, n, law) in self.probes {
-            let mut read = |node| {
-                sample.node(
-                    node,
-                    self.drives.get(&node).map(|d| (d, &mut self.drive_inputs)),
-                )
-            };
             let value = law.value(read(p) - read(n));
             if !value.is_finite() {
                 return Err(format!("non-finite waveform at {label:e} s").into());

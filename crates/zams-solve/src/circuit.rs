@@ -4644,6 +4644,26 @@ impl CircuitBuilder {
                 .find(|&n| n != GROUND),
         };
         core.prepare_history_caps(&counts);
+        // A held VM value can enter Q even when its initial derivative is
+        // zero. Use the structural columns, and never seed a physical output.
+        if !self.event_bindings.is_empty() && core.q.pat.nnz() != 0 {
+            let mut input = vec![false; dim];
+            for slot in 0..core.q.pat.nnz() {
+                input[core.q.pat.column_at(slot)] = true;
+            }
+            for binding in &mut self.event_bindings {
+                binding.bind_charge_nodes(|id| {
+                    let row = self.transitions[id.0].branch;
+                    let i = core.kvl.binary_search_by_key(&row, |k| k.row).ok()?;
+                    let (_, _, p, n, _) = core.linear_branches[core.kvl[i].voltage_term];
+                    (n == GROUND
+                        && p != GROUND
+                        && input[p.0]
+                        && core.private_nodes.binary_search(&p).is_ok())
+                    .then_some(p)
+                });
+            }
+        }
         let core = Arc::new(core);
         let workspace = Workspace::new(
             &core,
@@ -15622,7 +15642,62 @@ impl Circuit {
         Ok(())
     }
 
+    // A speculative bias must not change native state or prevent a valid
+    // startup. Retry without the extra holds, using the ordinary UIC policy.
+    pub(crate) fn uic_event_bias(
+        &self,
+        state: &[f64],
+        followed: bool,
+        backend: &Backend,
+    ) -> Vec<f64> {
+        let project = |event_trial: bool| -> Result<Vec<f64>> {
+            let trial = self.worker_clone()?;
+            let mut seed = state.to_vec();
+            trial.seed_uic_devices(&mut seed);
+            if !event_trial && trial.has_meyer_gates() {
+                return Ok(seed);
+            }
+            let sources = trial.uic_projection_sources(event_trial)?;
+            let (jump, _, _) = trial.initial_uic_jump(&seed, followed, &sources, backend)?;
+            Ok(jump.x)
+        };
+        project(true)
+            .or_else(|_| project(false))
+            .unwrap_or_else(|_| state.to_vec())
+    }
+
+    // Sampling Q can itself reject a speculative OSDI terminal bias. Restore
+    // native state before retrying both Q and the jump from declared values.
+    pub(crate) fn initial_uic_jump(
+        &self,
+        seed: &[f64],
+        followed: bool,
+        sources: &UicSources,
+        backend: &Backend,
+    ) -> Result<(JumpSolution, Vec<f64>, bool)> {
+        let original = if followed {
+            self.native_snapshot()
+        } else {
+            None
+        };
+        let project = |x: &[f64], retried| {
+            let charge = self.initial_charge(x)?;
+            let jump = self.uic_jump(x, &charge, sources, backend)?;
+            Ok((jump, charge, retried))
+        };
+        match project(seed, false) {
+            Err(_) if followed => {
+                self.native_restore(&original)?;
+                let mut declared = self.initial();
+                self.seed_uic_devices(&mut declared);
+                project(&declared, true)
+            }
+            result => result,
+        }
+    }
+
     pub(crate) fn seed_uic_devices(&self, state: &mut [f64]) {
+        self.seed_uic_event_nodes(state);
         for dev in &self.core.devices {
             dev.0.seed_uic(state);
         }
@@ -15698,12 +15773,29 @@ impl Circuit {
         Ok((x, changed))
     }
 
-    pub(crate) fn has_meyer_gates(&self) -> bool {
+    fn meyer_gates(&self) -> impl Iterator<Item = &MeyerGate> {
         self.core
             .sens_devices
             .ordinary()
             .iter()
-            .any(|(_, d)| matches!(d, sens::Device::Mos1(_, Some(_), ..)))
+            .filter_map(|(_, d)| match d {
+                sens::Device::Mos1(_, Some(gate), ..) => Some(gate.as_ref()),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn has_meyer_gates(&self) -> bool {
+        self.meyer_gates().next().is_some()
+    }
+
+    /// Count registered nonlinear stamps, including charge laws shared by
+    /// the standard diode and MOS1 builders. Overlaps live on the channel.
+    pub(crate) fn mos1_and_diode_stamp_count(&self) -> Option<usize> {
+        let core = &self.core;
+        core.diode_instances
+            .iter()
+            .all(|d| matches!(d, DiodeInstance::Standard(_)))
+            .then(|| core.mos1_group.len() + self.meyer_gates().count() + core.diode_charge_count)
     }
 
     pub(crate) fn meyer_start(&self, x: &[f64]) -> Result<(Self, Vec<f64>)> {
@@ -15714,11 +15806,9 @@ impl Circuit {
         self.seed_uic_supplies(&mut guess, &mut vec![false; x.len()])?;
         let mut start = self.clone();
         let core = &mut Arc::make_mut(&mut start.core).laws;
-        for (_, d) in core.sens_devices.ordinary() {
-            if let sens::Device::Mos1(_, Some(gate), ..) = d {
-                core.devices[gate.index] = Device(Arc::new(gate.at_start(x)));
-                core.damping_devices.push(gate.index);
-            }
+        for gate in self.meyer_gates() {
+            core.devices[gate.index] = Device(Arc::new(gate.at_start(x)));
+            core.damping_devices.push(gate.index);
         }
         Ok((start, guess))
     }
@@ -17448,6 +17538,37 @@ impl Circuit {
 
     pub(crate) fn has_opaque_time_law(&self) -> bool {
         self.core.devices.iter().any(|d| !d.0.soa_time_resolved()) || !self.core.smooth.is_empty()
+    }
+
+    /// Structural dependency block of each transient unknown, in solve order.
+    /// Use declared flow and charge support so that a saturated device cannot
+    /// hide a feedback path by having zero gain at the current bias.
+    pub fn transient_dependency_blocks(&self) -> Result<Vec<usize>> {
+        let core = &self.core;
+        let mut pattern =
+            ContactStencils::new(core, &self.switches, &self.drivers).flow_pattern(core, None);
+        core.stamp_device_flow_pattern(&mut pattern);
+        pattern.add_scaled(&core.q.pat, 1.);
+        // A discrete switch changes its contact law outside Newton.
+        for s in self.switches.iter() {
+            if let Some((p, n)) = s.discrete_control() {
+                for row in [s.p, s.n] {
+                    stamp(&mut pattern, row, p, 1.);
+                    stamp(&mut pattern, row, n, 1.);
+                }
+            }
+        }
+        core.stamp_short_pattern(&mut pattern);
+        let mut blocks = vec![0; pattern.dim()];
+        for (id, block) in crate::sparse_lu::dc_blocks(&pattern)?
+            .into_iter()
+            .enumerate()
+        {
+            for (_, column) in block {
+                blocks[column] = id;
+            }
+        }
+        Ok(blocks)
     }
 
     /// The voltage across an independent source is fixed by its waveform
@@ -21713,6 +21834,13 @@ impl Circuit {
                     }
                 }
             }
+            if let Some(sources) = target.sources {
+                // The differentiated solve checks the trial voltage laws
+                // and the net current of each floating set of held plates.
+                for &i in &sources.holds.nodes {
+                    residual[i] = 0.;
+                }
+            }
         }
         all_rows(y.len(), workspace.workers, |i| {
             let (r, s) = (residual[i], scale[i]);
@@ -22314,8 +22442,45 @@ impl Circuit {
             for rows in &sources.supernodes {
                 equations.push(charge_equation(rows));
             }
+            // Until the event supplies its coefficient a charge can have
+            // zero slope. Hold the declared branch difference and its rate.
+            for &(p, neg) in &sources.holds.branches {
+                let row = |offset| {
+                    [(p, 1.), (neg, -1.)]
+                        .into_iter()
+                        .filter(|&(pin, _)| pin != GROUND)
+                        .map(|(pin, sign)| (offset + pin.0, sign))
+                        .collect()
+                };
+                let value = voltage(&self.core.init, p) - voltage(&self.core.init, neg);
+                equations.push((row(0), value, 0.));
+                equations.push((row(n), 0., 0.));
+            }
+            // A trial hold exchanges current only between its plates. Sum
+            // their KCL so the external circuit still sets the common mode.
+            for rows in &sources.holds.floating {
+                let mut row = BTreeMap::new();
+                for &i in rows {
+                    for &(j, v) in g.row(i) {
+                        *row.entry(j).or_default() += v;
+                    }
+                    for &(j, v) in q.row(i) {
+                        *row.entry(n + j).or_default() += v;
+                    }
+                }
+                let rhs = summed_kcl(rows, b, &[]) - summed_kcl(rows, &dq_dt, &[]);
+                equations.push((row, rhs, floor));
+            }
         }
         for i in 0..n {
+            if target.sources.is_some_and(|s| s.holds.nodes.contains(&i)) {
+                // Recovery is indexed by the original rows. Released plates
+                // never participate in a recovered charge component.
+                if let Some((_, positions)) = &mut recovery {
+                    positions.push(equations.len());
+                }
+                continue;
+            }
             // Use the same independent set of KCL rows as the ordinary
             // jump. Eliminating the terminal currents numerically would
             // round away the low parts of the external injections.
@@ -22919,8 +23084,17 @@ impl<'a> Equation<'a> {
         }
     }
 }
+// Temporary voltage constraints for time-zero charge handlers only.
+#[derive(Default)]
+struct UicHolds {
+    branches: Vec<(Node, Node)>,
+    nodes: std::collections::BTreeSet<usize>,
+    floating: Vec<Vec<usize>>,
+}
+
 #[derive(Default)]
 pub(crate) struct UicSources {
+    holds: UicHolds,
     // Differential rows whose individual charge may change by an impulse.
     released: Vec<bool>,
     // Ungrounded components still conserve the sum of their nodal charges.

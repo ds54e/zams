@@ -789,6 +789,9 @@ impl SsE2l {
             value: self.state,
         }
     }
+    pub(crate) fn is_above(&self) -> bool {
+        self.initial_above
+    }
     pub(crate) fn initial_event(&self) -> Option<Crossing> {
         (self.initial_above && self.state == Logic::High).then(|| self.publication(0.))
     }
