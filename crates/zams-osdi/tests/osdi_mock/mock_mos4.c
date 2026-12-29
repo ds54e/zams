@@ -117,6 +117,9 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *info) {
         i->g[drain*N+k]+=grad[k];i->g[source*N+k]-=grad[k];
     }
     if (i->rd>0) branch(i->f,i->g,0,4,(v[0]-v[4])/i->rd,1/i->rd);
+#ifdef GATE_LEAKAGE
+    branch(i->f,i->g,1,3,1e-9*(v[1]-v[3]),1e-9);
+#endif
     branch(i->q,i->c,1,4,0.002*(v[1]-v[4]),0.002);
     branch(i->q,i->c,1,2,0.003*(v[1]-v[2]),0.003);
 #ifdef ZERO_VSB_ERROR

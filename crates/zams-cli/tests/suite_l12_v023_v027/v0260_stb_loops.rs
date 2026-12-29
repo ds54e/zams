@@ -490,6 +490,224 @@ Cf d s 10p
     }
 }
 
+const BSIM4_INVERTER: &str = "BSIM4 inverter
+Vdd vdd 0 1.2
+Vin inp 0 0.6
+Rg inp g 1k
+Mp o g vdd vdd pm w=2u l=0.1u
+Mn o g 0 0 nm w=1u l=0.1u
+Cload o 0 10f
+.model nm nmos level=54 vth0=.5 k1=.53 k2=-.0186
+.model pm pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+.ac dec 20 1k 10g
+.end";
+
+#[test]
+fn parallel_bsim4_gates_share_the_drain_or_source_output() {
+    let reversed = BSIM4_INVERTER
+        .replace("Mp o g vdd", "Mp vdd g o")
+        .replace("Mn o g 0", "Mn 0 g o");
+    for deck in [BSIM4_INVERTER, &reversed] {
+        let r = Case::new(deck).identical(&["stb", "--loops"], 0);
+        assert!(r["summary"]["loops"].array().is_empty());
+        assert!(r["summary"]["not_analyzed"].array().is_empty());
+
+        let miller = deck.replace(".ac", "Mc o g o o nm w=10u l=1u\n.ac");
+        let r = Case::new(&miller).identical(&["stb", "--loops"], 5);
+        assert!(r["summary"]["loops"].array().is_empty());
+        let skipped = r["summary"]["not_analyzed"].array();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["device"].string(), "mc");
+        assert!(skipped[0]["reason"].string().contains("gate-drain"));
+    }
+}
+
+fn check_miller_loops(c: &Case, gate: &str, caps: &[&str]) {
+    let r = c.identical(&["stb", "--loops"], 0);
+    assert!(r["summary"]["not_analyzed"].array().is_empty());
+    let loops = r["summary"]["loops"].array();
+    assert_eq!(loops.len(), 2);
+    for device in [gate, "g1"] {
+        let l = loops
+            .iter()
+            .find(|l| l["break_pin"]["device"].string() == device)
+            .unwrap();
+        if device == gate {
+            assert_eq!(l["break_pin"]["terminal"].string(), "gate");
+            assert_eq!(l["break_pin"]["node"].string(), "g");
+        }
+        for &cap in caps {
+            assert!(l["members"].array().iter().any(|m| m.string() == cap));
+        }
+    }
+}
+
+#[test]
+fn closed_bsim4_pair_keeps_both_miller_loops() {
+    let deck = BSIM4_INVERTER.replace(
+        "Rg inp g 1k",
+        "G1 0 x o inp 1m
+R1 x 0 100k
+C1 x 0 10p
+E1 out 0 x 0 1
+R2 out g 1k
+Mc o g o o nm w=10u l=1u",
+    );
+    check_miller_loops(&Case::new(&deck), "mp", &["mc"]);
+}
+
+#[test]
+fn resistively_joined_mos_capacitor_reports_source_feedback() {
+    // Pin the gate to isolate the passive return between distinct D/S nets.
+    let deck = BSIM4_INVERTER.replace(".ac", "Mc o inp s o nm w=10u l=1u\nRtie o s 10\n.ac");
+    let r = Case::new(&deck).identical(&["stb", "--loops"], 5);
+    let skipped = r["summary"]["not_analyzed"].array();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["device"].string(), "mc");
+    assert!(skipped[0]["reason"]
+        .string()
+        .contains("source or emitter feedback"));
+}
+
+#[cfg(unix)]
+#[path = "../../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+#[cfg(unix)]
+fn compile_mock(c: &Case, name: &str, flags: &[&str]) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../zams-osdi/tests/osdi_mock/mock_{name}.c"));
+    native::compile(&source, &c.0.join(format!("{name}.osdi")), flags);
+}
+
+#[cfg(unix)]
+fn mock_mos4_case(deck: &str) -> Case {
+    let c = Case::new(deck);
+    compile_mock(&c, "mos4", &[]);
+    c
+}
+
+#[cfg(unix)]
+const OSDI_PAIR: &str = r#"op-amp driving a MOS pair
+pre_osdi "mos4.osdi"
+Vdd vdd 0 1.2
+Vin inp 0 0.6 ac 1
+G1 0 x inp out 1m
+R1 x 0 100k
+C1 x 0 10p
+E1 out 0 x 0 1
+R2 out g 1k
+Np o2 g vdd vdd nm w=2u l=0.1u
+Nn o2 g 0 0 nm w=1u l=0.1u
+C2 o2 0 10f
+.model nm mos4
+.ac dec 20 1k 10g
+.end"#;
+
+#[cfg(unix)]
+#[test]
+fn parallel_osdi_gates_only_disclose_external_returns() {
+    let deck = OSDI_PAIR;
+    let c = mock_mos4_case(deck);
+    let r = c.identical(&["stb", "--loops"], 0);
+    assert!(r["summary"]["not_analyzed"].array().is_empty());
+    let loops = r["summary"]["loops"].array();
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0]["break_pin"]["device"].string(), "g1");
+
+    // A MOS capacitor across the stage feeds the output back to the gate.
+    let miller = deck.replace(".ac", "Nc o2 g o2 o2 nm w=10u l=1u\n.ac");
+    std::fs::write(c.0.join("test.sp"), &miller).unwrap();
+    let r = c.identical(&["stb", "--loops"], 5);
+    let loops = r["summary"]["loops"].array();
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0]["break_pin"]["device"].string(), "g1");
+    let skipped = r["summary"]["not_analyzed"].array();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["device"].string(), "nc");
+    assert!(skipped[0]["reason"].string().contains("gate-drain"));
+
+    // With R2 between the gates, the passive return has a separate probe.
+    let offset = miller.replace("Nc o2 g", "Nc o2 out");
+    std::fs::write(c.0.join("test.sp"), offset).unwrap();
+    let r = c.identical(&["stb", "--loops"], 0);
+    assert_eq!(r["summary"]["loops"].array().len(), 2);
+    assert!(r["summary"]["not_analyzed"].array().is_empty());
+
+    for other in [
+        deck.replace(".ac", "Ebuf buf 0 g 0 1\nN3 o2 buf 0 0 nm w=1u l=0.1u\n.ac"),
+        deck.replace(".ac", "G3 o2 0 g 0 1u\n.ac"),
+        // R2 puts the two gates in one graph component but on different nets.
+        deck.replace("Np o2 g", "Np o2 out"),
+    ] {
+        std::fs::write(c.0.join("test.sp"), other).unwrap();
+        check_external_return(&c);
+    }
+}
+
+#[cfg(unix)]
+fn check_external_return(c: &Case) {
+    let r = c.identical(&["stb", "--loops"], 5);
+    assert_eq!(r["status"].string(), "INCONCLUSIVE");
+    let loops = r["summary"]["loops"].array();
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0]["break_pin"]["device"].string(), "g1");
+    let skipped = r["summary"]["not_analyzed"].array();
+    assert_eq!(skipped.len(), 2);
+    for (entry, name) in skipped.iter().zip(["np", "nn"]) {
+        assert_eq!(entry["device"].string(), name);
+        assert!(entry["reason"].string().contains("gate-drain"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn osdi_transconductor_on_pin_one_is_an_external_return() {
+    // Same control and output as G3, with no MOS terminal roles.
+    let deck = OSDI_PAIR.replace(
+        ".ac",
+        "pre_osdi vccs.osdi\n.model ext vccs\nN3 o2 g 0 0 ext\n.ac",
+    );
+    let c = mock_mos4_case(&deck);
+    compile_mock(&c, "vccs", &[]);
+    check_external_return(&c);
+}
+
+#[cfg(unix)]
+fn single_amplifier() -> String {
+    OSDI_PAIR
+        .replace("Np o2 g vdd vdd nm w=2u l=0.1u", "Rload vdd o2 1k")
+        .replace("Nn o2", "Ma o2")
+        .replace(".ac", "Nc o2 g o2 o2 nm w=10u l=1u\n.ac")
+}
+
+#[cfg(unix)]
+#[test]
+fn split_mos_capacitors_with_gate_leakage_keep_the_single_gate_probe() {
+    let deck = single_amplifier().replace(
+        "Nc o2 g o2 o2 nm w=10u l=1u",
+        "Nc o2 g o2 o2 nm w=5u l=1u\nNc2 o2 g o2 o2 nm w=5u l=1u",
+    );
+    let c = Case::new(&deck);
+    compile_mock(&c, "mos4", &["-DGATE_LEAKAGE"]);
+    check_miller_loops(&c, "ma", &["nc", "nc2"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn mos_miller_return_survives_the_outer_loop_cut() {
+    let single = single_amplifier();
+    let closed = single.replace("G1 0 x inp out 1m", "G1 0 x o2 inp 1m");
+    let pair = OSDI_PAIR
+        .replace(".ac", "Nc o2 g o2 o2 nm w=10u l=1u\n.ac")
+        .replace("G1 0 x inp out 1m", "G1 0 x o2 inp 1m");
+    let c = mock_mos4_case(&single);
+    for (deck, gate) in [(&single, "ma"), (&closed, "ma"), (&pair, "np")] {
+        std::fs::write(c.0.join("test.sp"), deck).unwrap();
+        check_miller_loops(&c, gate, &["nc"]);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn osdi_n_and_m_have_the_same_gate_loop() {
@@ -503,17 +721,7 @@ Rf out fb 10k
 C1 out 0 1p
 .ac dec 40 1 1G
 .end"#;
-    let c = Case::new(deck);
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../zams-osdi/tests/osdi_mock/mock_mos4.c");
-    assert!(std::process::Command::new("cc")
-        .current_dir(&c.0)
-        .args(["-shared", "-fPIC"])
-        .arg(source)
-        .args(["-lm", "-o", "mos4.osdi"])
-        .status()
-        .unwrap()
-        .success());
+    let c = mock_mos4_case(deck);
     let gain = || {
         let r = c.identical(&["stb", "--loops"], 0);
         let l = &r["summary"]["loops"].array()[0];

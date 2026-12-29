@@ -12,6 +12,8 @@ use zams_solve::{sparse_lu::CscPattern, FeedbackBias, Node, GROUND};
 struct Edge {
     from: usize,
     to: usize,
+    // Classify MOS edges as 'm' and other OSDI edges as 'n' regardless
+    // of the instance prefix used in the deck.
     kind: char,
     // Anonymous extraction links have no card in the deck to edit.
     device: Option<usize>,
@@ -21,6 +23,20 @@ struct Edge {
 impl Edge {
     fn control(self) -> Option<(usize, usize)> {
         self.device.zip(self.pin)
+    }
+
+    fn mos_gate(self) -> bool {
+        self.kind == 'm' && self.pin == Some(1)
+    }
+
+    // Both halves of an inverter share one control. Match actual nets
+    // as well as the component of the plate currently being checked.
+    fn parallel_mos(self, [d, g, s]: [Node; 3], plate: Node, original: &[usize]) -> bool {
+        d != s
+            && self.mos_gate()
+            && self.from == g.0
+            && (self.to == d.0 || self.to == s.0)
+            && original[self.to] == original[plate.0]
     }
 }
 
@@ -35,6 +51,7 @@ fn find_cuts(
     let mut mos1 = c.mos1_points(&bias.x);
     let mut channels = Vec::new();
     let mut gate_caps = Vec::new();
+    let mut tied_caps = BTreeMap::new();
     let live = |p: Node| p != GROUND && !bias.pinned[p.0];
     let mut edges = Vec::new();
     let mut link = |from: Node, to: Node, kind, device, pin| {
@@ -59,24 +76,32 @@ fn find_cuts(
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut check_gate_caps = |[d, g, s, _]: [Node; 4]| {
-            if d != s && live(g) && (live(d) || live(s)) {
+            if live(g) && (live(d) || live(s)) {
                 gate_caps.push((device, d, g, s));
+                if d == s {
+                    tied_caps.insert(device, (g.0, d.0));
+                }
             }
         };
         // Test the individual stamp before summation. A feedback resistor
         // can cancel the entire forward transconductance in the Jacobian.
+        let mut edge_kind = e.kind;
         let gm = match e.kind {
             'm' | 'n' if crate::deck::osdi_instance(deck, e) && device < deck.elements().len() => {
                 let i = native;
                 native += 1;
-                if let Some(pins) = c.osdi_mos_terminals(i) {
+                edge_kind = if let Some(pins) = c.osdi_mos_terminals(i) {
                     check_gate_caps(pins);
-                }
+                    'm'
+                } else {
+                    'n'
+                };
                 // Some descriptors expose no gm. Retain the structural edge
                 // and let the measured return ratio account for the model.
                 c.info_opvars(i, &bias.x, ["gm"])?[0]
             }
             'm' | 'n' if deck.builtin_bsim4_instance(e) => {
+                edge_kind = 'm';
                 if let Ok(pins) = nodes.as_slice().try_into() {
                     check_gate_caps(pins);
                 }
@@ -116,7 +141,8 @@ fn find_cuts(
                 quoted(reason)
             )
         };
-        let mut add = |i: usize, j: usize, pin| link(nodes[i], nodes[j], e.kind, Some(device), pin);
+        let mut add =
+            |i: usize, j: usize, pin| link(nodes[i], nodes[j], edge_kind, Some(device), pin);
         match e.kind {
             kind if multiport(kind) => {
                 // A line or transformer can carry a signal even when both
@@ -190,15 +216,21 @@ fn find_cuts(
             link(n, p, kind, None, None);
         }
     }
-    // A passive return from drain to source can close a common-gate
-    // loop even when the gate is AC ground. Exclude channel conductances
-    // themselves so a differential pair does not invent a return path.
-    let passive: Vec<_> = edges
-        .iter()
-        .copied()
-        .filter(|e| passive_link(e.kind))
-        .collect();
-    let passive_nets = components(&passive, bias.x.len());
+    // A single gate can be probed separately from the MOS capacitor.
+    // For parallel gates, check for an existing return before the capacitor
+    // itself joins the plates.
+    let mut deferred = Vec::new();
+    if !tied_caps.is_empty() {
+        retain_parallel_caps(&mut tied_caps, &edges);
+        deferred = edges
+            .extract_if(.., |e| {
+                e.kind == 'c'
+                    && e.device
+                        .and_then(|i| tied_caps.get(&i))
+                        .is_some_and(|&(_, plate)| e.from == plate || e.to == plate)
+            })
+            .collect();
+    }
     // A gate cut moves Cgd and Cgs with the device. Adding a bare
     // reverse edge would make its own gm look like an external loop.
     // Disclose only paths through other stages outside existing loops.
@@ -208,7 +240,7 @@ fn find_cuts(
         for e in &edges {
             let (from, to) = (original[e.from], original[e.to]);
             if from != to {
-                paths[from].push((to, e.device));
+                paths[from].push((to, e));
             }
         }
         for (device, d, g, s) in gate_caps {
@@ -219,16 +251,36 @@ fn find_cuts(
                     continue;
                 }
                 let (a, b) = (original[plate.0], original[g.0]);
-                if a != b && external_path(&paths, device, a, b) {
+                let local = |e: &Edge| {
+                    e.device == Some(device) || e.parallel_mos([d, g, s], plate, &original)
+                };
+                if a != b && external_path(&paths, a, b, local) {
                     skipped.push(format!(
                         r#"{{"device":{},"reason":"possible feedback through unmodeled gate-{terminal} capacitance"}}"#,
                         quoted(&devices[device].name)
                     ));
+                    tied_caps.remove(&device);
                     break;
                 }
             }
         }
     }
+    // Only disclosed capacitors can be omitted. The others already lie
+    // within an SCC, but may close a second loop after the first cut.
+    edges.extend(
+        deferred
+            .into_iter()
+            .filter(|e| e.device.is_some_and(|i| tied_caps.contains_key(&i))),
+    );
+    // A passive return from drain to source can close a common-gate
+    // loop even when the gate is AC ground. Exclude channel conductances
+    // themselves so a differential pair does not invent a return path.
+    let passive: Vec<_> = edges
+        .iter()
+        .copied()
+        .filter(|e| passive_link(e.kind))
+        .collect();
+    let passive_nets = components(&passive, bias.x.len());
     for (device, d, s) in channels {
         if d != s && d != GROUND && s != GROUND && passive_nets[d.0] == passive_nets[s.0] {
             skipped.push(format!(
@@ -252,17 +304,75 @@ fn find_cuts(
     Ok(cuts(edges, &original, &input_nets, devices, c))
 }
 
+fn retain_parallel_caps(tied_caps: &mut BTreeMap<usize, (usize, usize)>, edges: &[Edge]) {
+    // Exclude every tied capacitor before counting distinct gate drivers.
+    let mut controls = BTreeMap::<_, BTreeSet<_>>::new();
+    for e in edges.iter().filter(|e| e.mos_gate()) {
+        if let Some(device) = e.device.filter(|id| !tied_caps.contains_key(id)) {
+            controls.entry((e.from, e.to)).or_default().insert(device);
+        }
+    }
+    tied_caps.retain(|_, pins| controls.get(pins).is_some_and(|drivers| drivers.len() > 1));
+}
+
+#[test]
+fn tied_caps_never_count_as_parallel_drivers() {
+    let gate = |id| Edge {
+        from: 0,
+        to: 1,
+        kind: 'm',
+        device: Some(id),
+        pin: Some(1),
+    };
+    let caps = BTreeMap::from([(1, (0, 1)), (2, (0, 1))]);
+    let mut split = caps.clone();
+    // Even pin-1 leakage edges from both capacitors leave a single driver.
+    retain_parallel_caps(&mut split, &[gate(0), gate(1), gate(2)]);
+    assert!(split.is_empty());
+    let mut pair = caps.clone();
+    retain_parallel_caps(&mut pair, &[gate(0), gate(1), gate(2), gate(3)]);
+    assert_eq!(pair, caps);
+}
+
+#[test]
+fn parallel_mos_control_must_drive_the_checked_plate_component() {
+    let [d, g, s] = [Node(0), Node(1), Node(2)];
+    let source = Edge {
+        from: g.0,
+        to: s.0,
+        kind: 'm',
+        device: Some(1),
+        pin: Some(1),
+    };
+    let separate = [0, 1, 2];
+    assert!(source.parallel_mos([d, g, s], s, &separate));
+    assert!(!source.parallel_mos([d, g, s], d, &separate));
+    assert!(source.parallel_mos([d, g, s], d, &[0, 1, 0]));
+    assert!(!source.parallel_mos([s, g, s], s, &separate));
+    let capacitor = Edge {
+        kind: 'c',
+        pin: None,
+        ..source
+    };
+    assert!(!capacitor.parallel_mos([d, g, s], s, &separate));
+}
+
 // Tarjan emits sinks first. Visit components in descending order so each
 // is processed at most once and stop at the other plate.
-fn external_path(paths: &[Vec<(usize, Option<usize>)>], device: usize, a: usize, b: usize) -> bool {
+fn external_path(
+    paths: &[Vec<(usize, &Edge)>],
+    a: usize,
+    b: usize,
+    local: impl Fn(&Edge) -> bool,
+) -> bool {
     let target = a.min(b);
     let mut pending = BTreeSet::from([a.max(b)]);
     while let Some(node) = pending.pop_last() {
         if node == target {
             return true;
         }
-        for &(next, owner) in &paths[node] {
-            if next >= target && owner != Some(device) {
+        for &(next, edge) in &paths[node] {
+            if next >= target && !local(edge) {
                 pending.insert(next);
             }
         }
@@ -395,7 +505,7 @@ fn cuts(
     let n = input_nets.len();
     let mut result = Vec::new();
     let mut groups = original.to_vec();
-    let mos = |e: &Edge| matches!(e.kind, 'm' | 'n' | 'j');
+    let gate = |e: &Edge| matches!(e.kind, 'm' | 'j');
     // Prefer a gate sharing a VCVS input over the downstream buffered
     // gate, regardless of transistor order in the deck.
     let buffer_inputs: BTreeSet<_> = edges
@@ -403,7 +513,7 @@ fn cuts(
         .filter(|e| e.kind == 'e' && original[e.from] == original[e.to])
         .map(|e| e.from)
         .collect();
-    edges.sort_by_key(|e| !(mos(e) && buffer_inputs.contains(&e.from)));
+    edges.sort_by_key(|e| !(gate(e) && buffer_inputs.contains(&e.from)));
     // A control lies on a cycle iff its endpoints share an SCC.
     while let Some((edge, control)) = edges
         .iter()
@@ -428,7 +538,7 @@ fn cuts(
                 continue;
             }
             if other.from == edge.from
-                || (mos(&edge) && mos(other) && input_nets[other.from] == input_nets[edge.from])
+                || (gate(&edge) && gate(other) && input_nets[other.from] == input_nets[edge.from])
             {
                 parallel.insert(control);
             }
