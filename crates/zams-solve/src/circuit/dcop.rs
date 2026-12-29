@@ -200,12 +200,20 @@ impl DcopCache {
             clamp_ic: !c.dc_clamps().is_empty(),
             ..DcTerms::CLEAN
         };
-        if c.tight_initial_dc && c.core.tolerances[0] > 1e-4 {
+        let tolerances = c.initial_dc_tolerances();
+        let x = if tolerances != c.core.tolerances {
             let mut tightened = c.clone();
-            Arc::make_mut(&mut tightened.core).tolerances[0] = 1e-4;
-            return self.cold(&tightened, 0., backend, terms);
+            Arc::make_mut(&mut tightened.core).tolerances = tolerances;
+            self.cold(&tightened, 0., backend, terms)?
+        } else {
+            self.cold(c, 0., backend, terms)?
+        };
+        // This API returns the first bias only. Simulator validates the
+        // final bias after input drives, switches and initial VAMS assignments.
+        if c.drivers.is_empty() && c.switches.is_empty() && c.transitions.is_empty() {
+            c.check_initial_voltages(&x)?;
         }
-        self.cold(c, 0., backend, terms)
+        Ok(x)
     }
 
     fn cold(

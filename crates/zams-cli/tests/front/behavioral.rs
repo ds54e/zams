@@ -989,6 +989,286 @@ fn issue_1333_exponential_charging_current_has_one_rising_crossing() {
 }
 
 #[test]
+fn initial_condition_on_a_driven_output_preserves_kcl_and_checks_the_voltage() {
+    for law in [
+        "B1 out 0 V='v(in)'",
+        "B1 out 0 V='v(in)*v(in)'",
+        "E1 out 0 VALUE={v(in)}",
+        "E1 out 0 POLY(1) in 0 0 1",
+        "E1 out 0 TABLE {v(in)}=(0,0) (5,5)",
+        "Vs in s 0\nRs s 0 1k\nH1 out 0 Vs 1k",
+        "E1 out 0 in 0 1",
+    ] {
+        let src = format!(
+            "buffer\nVin in 0 PULSE(1 2 1u 1n 1n 5u 10u)\n{law}\n\
+             R1 out f 1k\nC1 f 0 1n\n.ic v(out)=1 v(f)=0\n.tran 5n 1u\n.end"
+        );
+        let deck = Deck::new(&src);
+        let run = |threads| output(deck.run("sim", &["--probe", "v(f)", "--threads", threads]));
+        let csv = run("1");
+        assert_eq!(csv, run("4"), "{law}");
+        let (_, v) = csv.lines().last().unwrap().split_once(',').unwrap();
+        close(v.parse().unwrap(), 1. - (-1_f64).exp(), 1e-6);
+
+        let bad =
+            Deck::new(&src.replace("v(out)=1", "v(out)=0.5")).run("sim", &["--probe", "v(f)"]);
+        let err = String::from_utf8_lossy(&bad.stderr);
+        assert_eq!(bad.status.code(), Some(4), "{law}: {err}");
+        assert!(
+            err.contains("ideal constraint conflict") && err.contains("initial condition out"),
+            "{law}: {err}"
+        );
+    }
+}
+
+#[test]
+fn floating_or_current_dependent_outputs_keep_their_initial_clamp() {
+    for (law, initial) in [
+        ("B1 out ret V='v(in)'\nRret ret 0 1k", 2.),
+        ("B1 out 0 V='v(in)+1000*i(B1)'", 0.5),
+    ] {
+        let deck = Deck::new(&format!(
+            "independent clamp\nVin in 0 1\n{law}\nC1 out 0 1n\n\
+             .ic v(out)={initial}\n.tran 1n 2n\n.end"
+        ));
+        let csv = output(deck.run("sim", &["--probe", "v(out)"]));
+        let (_, v) = csv.lines().last().unwrap().split_once(',').unwrap();
+        close(
+            v.parse().unwrap(),
+            1. + (initial - 1.) * (-0.002_f64).exp(),
+            1e-8,
+        );
+    }
+}
+
+// Both ends follow the same RC solution. Compare every accepted time and
+// both voltages bit for bit across worker counts, including the initial bias.
+fn check_rc_startup(
+    src: &str,
+    other: &str,
+    initial: f64,
+    target: f64,
+    resistance: f64,
+) -> Vec<u64> {
+    let deck = Deck::new(src);
+    let run = |threads| {
+        let path = format!("{threads}.zwf");
+        output(deck.run(
+            "sim",
+            &[
+                "--probe",
+                &format!("v(out),v({other})"),
+                "--threads",
+                threads,
+                "--wave-grid",
+                "accepted",
+                "--wave-out",
+                &path,
+            ],
+        ));
+        let file = std::fs::File::open(deck.0.join(path)).unwrap();
+        let mut reader = zams_cli::xwf2::Reader::open(file).unwrap();
+        let rows = reader.run_rows(0).unwrap();
+        let times = reader.samples(0, rows.clone()).unwrap();
+        let out = reader.samples(1, rows.clone()).unwrap();
+        let other = reader.samples(2, rows).unwrap();
+        assert_eq!(
+            (times[0], out[0], other[0]),
+            (0., initial, initial),
+            "{src}"
+        );
+        let tau = resistance * 1e-9;
+        close(times.last().unwrap() / tau.abs(), 0.002, 1e-16);
+        for (&t, (&a, &b)) in times.iter().zip(out.iter().zip(&other)) {
+            let expected = target + (initial - target) * (-t / tau).exp();
+            close(a, expected, 1e-8);
+            close(b, expected, 1e-8);
+        }
+        times
+            .into_iter()
+            .chain(out)
+            .chain(other)
+            .map(f64::to_bits)
+            .collect::<Vec<_>>()
+    };
+    let reference = run("1");
+    assert_eq!(reference, run("4"), "{src}");
+    reference
+}
+
+#[test]
+fn series_ammeter_feedback_keeps_the_output_clamp() {
+    // C dv/dt = -(v - target)/R. Keep the two samples at |t/RC| = .001, .002.
+    for (law, target, resistance, times) in [
+        ("B1 x 0 V='v(in)+1000*i(Vs)'", 1., 1e3, "1n 2n"),
+        ("H1 x 0 Vs 1k", 0., 1e3, "1n 2n"),
+        ("E1 x 0 VALUE={5-0.1*i(Vs)}", 5., -0.1, "100f 200f"),
+    ] {
+        // The extra load allocates x before out. Its current bypasses Vs,
+        // so the sensed RC dynamics must be unchanged.
+        for load in ["", "Rx x 0 1k\n"] {
+            let run = |ic| {
+                let src = format!(
+                    "series current feedback\n{load}Vin in 0 1\n{law}\nVs out x 0\nC1 out 0 1n\n\
+                     .ic {ic}\n.tran {times}\n.end"
+                );
+                check_rc_startup(&src, "x", 0.5, target, resistance)
+            };
+            let single = run("v(out)=0.5");
+            assert_eq!(single, run("v(x)=0.5 v(out)=0.5"), "{law} {load}");
+            assert_eq!(single, run("v(out)=0.5 v(x)=0.5"), "{law} {load}");
+        }
+    }
+}
+
+#[test]
+fn linear_buffer_keeps_the_independent_input_clamp_in_either_order() {
+    let buffer = "E1 out 0 in 0 1";
+    let rc = "R1 in 0 1k\nC1 in 0 1n";
+    let loaded = format!("Rload out 0 1k\n{buffer}");
+    for (first, last) in [(buffer, rc), (rc, buffer), (loaded.as_str(), rc)] {
+        let src = |ic| format!("buffer\n{first}\n{last}\n.ic {ic}\n.tran 1n 2n\n.end");
+        let run = |ic| check_rc_startup(&src(ic), "in", 1., 0., 1e3);
+        let single = run("v(in)=1");
+        assert_eq!(single, run("v(out)=1 v(in)=1"));
+        assert_eq!(single, run("v(in)=1 v(out)=1"));
+
+        // The deferred output must still participate in the conflict witness.
+        let bad = Deck::new(&src("v(out)=0.5 v(in)=1")).run("sim", &["--probe", "v(out)"]);
+        assert_eq!(bad.status.code(), Some(4));
+        let err = String::from_utf8_lossy(&bad.stderr);
+        for label in [
+            "ideal constraint conflict",
+            "initial condition in",
+            "initial condition out",
+        ] {
+            assert!(err.contains(label), "{err}");
+        }
+    }
+}
+
+#[test]
+fn deferred_ic_respects_the_newton_voltage_tolerances() {
+    for (law, initial, loose, tight) in [
+        // The two inputs differ by one ULP before amplification.
+        (
+            "1e5*(v(in)-0.3)",
+            0.,
+            "reltol=1e-4 vntol=1e-9",
+            "reltol=1e-4 vntol=1e-13",
+        ),
+        (
+            "v(in)",
+            0.30001,
+            "reltol=1e-4 vntol=1e-9",
+            "reltol=1e-6 vntol=1e-9",
+        ),
+    ] {
+        let run = |options| {
+            Deck::new(&format!(
+                "voltage tolerances\nVin in 0 0.30000000000000004\nB1 out 0 V='{law}'\n\
+                 R1 out 0 1k\n.ic v(out)={initial}\n.options {options}\n.tran 1n 2n\n.end"
+            ))
+            .run("sim", &["--probe", "v(out)"])
+        };
+        let csv = output(run(loose));
+        assert_ne!(last_value(&csv, 1), initial);
+        let bad = run(tight);
+        assert_eq!(bad.status.code(), Some(4), "{law}: {bad:?}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("initial condition out"));
+    }
+}
+
+#[test]
+fn series_inductor_keeps_both_dc_branch_currents_determined() {
+    let deck = Deck::new(
+        "inductor at DC\nVin in 0 1\nB1 x 0 V='v(in)'\nL1 x out 1u\nR1 out 0 1k\n\
+         .ic v(out)=1\n.tran 1n 2n\n.end",
+    );
+    let csv = output(deck.run("sim", &["--probe", "v(out),i(L1),i(B1)"]));
+    close(last_value(&csv, 1), 1., 1e-12);
+    close(last_value(&csv, 2), 1e-3, 1e-15);
+    close(last_value(&csv, 3), -1e-3, 1e-15);
+}
+
+#[test]
+fn typed_voltage_contribution_checks_ic_after_initial_step() {
+    let deck = Deck::new("");
+    for (law, expected, final_voltage) in [
+        ("@(initial_step) x=V(in); V(out)<+transition(x);", 1, 1.),
+        ("@(initial_step) x=V(in); V(out)<+x;", 1, 1.),
+        ("V(out)<+idt(V(in),0);", 0, 2e-9),
+    ] {
+        deck.write(
+            "driver.va",
+            &format!(
+                "module drive(inout electrical in,out); real x;
+                 analog begin {law} end endmodule"
+            ),
+        );
+        for initial in [1, 0] {
+            deck.write(
+                "test.sp",
+                &format!(
+                    "typed driver\nVin in 0 1\nR1 out 0 1k\n.ic v(out)={initial}\n.tran 1n 2n\n.end"
+                ),
+            );
+            let run = deck.run("sim", &["--typed-vams", "driver.va", "--probe", "v(out)"]);
+            if initial == expected {
+                close(last_value(&output(run), 1), final_voltage, 1e-15);
+            } else {
+                assert_eq!(run.status.code(), Some(4), "{law}");
+                let err = String::from_utf8_lossy(&run.stderr);
+                assert!(err.contains("initial condition out"), "{law}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn compiled_voltage_contribution_checks_grounded_and_biased_returns() {
+    let deck = Deck::new("");
+    deck.write(
+        "buffer.va",
+        r#"`include "disciplines.vams"
+module buffer(p,n,s); inout p,n,s; electrical p,n,s;
+  analog V(p,n) <+ V(s);
+endmodule
+"#,
+    );
+    super::compile_osdi_fixture(&deck, &deck.0.join("buffer.va"));
+    for (return_pin, expected) in [("0", 1.), ("ref", 1.25)] {
+        let run = |initial, threads| {
+            deck.write(
+                "test.sp",
+                &format!(
+                    "compiled voltage\nVin in 0 1\nVref ref 0 0.25\nN1 out {return_pin} in mbuf\n\
+                 .model mbuf buffer\nR1 out 0 1k\n.ic v(out)={initial}\n.tran 1n 2n\n.end"
+                ),
+            );
+            deck.run(
+                "sim",
+                &[
+                    "--osdi",
+                    "model.osdi",
+                    "--probe",
+                    "v(out)",
+                    "--threads",
+                    threads,
+                ],
+            )
+        };
+        let csv = output(run(expected, "1"));
+        assert_eq!(csv, output(run(expected, "4")));
+        close(last_value(&csv, 1), expected, 1e-12);
+        let bad = run(0.5, "1");
+        assert_eq!(bad.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("initial condition out"));
+    }
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(

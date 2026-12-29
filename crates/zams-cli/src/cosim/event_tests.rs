@@ -72,6 +72,69 @@ fn scripted_host_xezim() -> Result<()> {
 }
 
 #[test]
+fn early_real_open_does_not_authorize_drive_before_the_canary() -> Result<()> {
+    let dir = Scratch::new()?;
+    let source = dir.0.join("dut.sv");
+    let netlist = dir.0.join("analog.sp");
+    fs::write(
+        &source,
+        "import zams_norton_pkg::*; module dut(inout norton_net pad, input real xi);
+         assign pad = norton_thv(1, xi, 1000.0); endmodule",
+    )?;
+    fs::write(
+        &netlist,
+        "pad\nVdd vdd 0 1\nVx x 0 0.6\nRp pad vdd 1k\n.tran 1p 4p\n.end\n",
+    )?;
+    let decks = [(String::new(), load_deck(&netlist, &Flags::new())?)];
+    for backend in ["icarus", "verilator"] {
+        let flags = Flags::from([
+            ("--sync".into(), "sv".into()),
+            ("--top".into(), "dut".into()),
+            ("--sv".into(), source.display().to_string()),
+            ("--digital-backend".into(), backend.into()),
+        ]);
+        let map = Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{
+                "io_udn":[{"port":"pad","node":"pad"}],
+                "a2d_real":[{"port":"xi","node":"x"}]}}}"#,
+        )?;
+        let session = Session::new(&flags, map, 4. * PS, Clock::from_flags(&flags)?)?;
+        let design = session.inspect_sv(&flags, &[])?;
+        assert_eq!(design.early_real, backend == "verilator");
+
+        let peer = dir.0.join(backend);
+        let sensed = dir.0.join(format!("{backend}.sense"));
+        let offer = session.map.peer_offer(session.quantum);
+        let tag = offer.split_once(' ').unwrap().0;
+        executable::write(
+            &peer,
+            &format!(
+                r#"#!/bin/sh
+echo '{offer}'
+read -r digest || exit 1
+echo "{tag} $digest"
+echo '{SV_TAG} 0'
+read -r sense || exit 1
+echo "$sense" > '{}'
+echo '{SV_TAG} 0 0 0000000000000000 0000000000000000'
+"#,
+                sensed.display()
+            ),
+        )?;
+        let runner = backend::peer(Scratch::new()?, peer, "dut", vec![], session.stop_fs())?;
+        let trial = session.bind(&decks, &flags, false, 0)?;
+        let err = session.run(&runner, trial, None).unwrap_err().to_string();
+        assert!(
+            err.contains("missing norton_net runtime canary")
+                && err.contains("unexpected cosim frame"),
+            "{err}"
+        );
+        assert_eq!(sensed.exists(), backend == "verilator");
+    }
+    Ok(())
+}
+
+#[test]
 fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cosim/event_dut.sv");
     let mut peers = vec![("icarus", PathBuf::from("iverilog"))];

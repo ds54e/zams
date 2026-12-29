@@ -5574,6 +5574,48 @@ CG g 0 100f
 }
 
 #[test]
+fn stb_mismatch_skips_the_transmission_zero_of_a_lossless_series_lc() {
+    let b = Bench::new();
+    let deck = "regulator with lossless capacitor ESL
+.param rl=agauss(100,3,3)
+Vref ref 0 0 ac 0
+G1 0 e ref fb 1m
+Re e 0 1meg
+Ce e 0 1n
+Rg e g 1k
+Cg g 0 20p
+G2 0 out g 0 1m
+RL out 0 {rl}
+CO out c1 1u
+LO c1 0 1n
+Vpr out fb 0
+.stb Vpr dec 50 100 1g
+.end";
+    let run = |src: &str, threads: &str| {
+        success(b.analysis("stbmatch", "loop.sp", src, &["--threads", threads]))
+    };
+    let full = run(deck, "1");
+    assert_eq!(full, run(deck, "4"));
+    // Both physical crossings precede the 5.03 MHz transmission zero.
+    assert_eq!(full, run(&deck.replace("1g\n", "1meg\n"), "1"));
+    for band in [
+        "dec 50 1meg 10meg",
+        "lin 3 5032920.210448704 5032922.210448704",
+    ] {
+        let stop_band = run(&deck.replace("dec 50 100 1g", band), "1");
+        assert!(stop_band.contains("\"gain_margin_db\",,,"), "{stop_band}");
+    }
+    for (row, nominal, sigma) in [
+        (0, 4856.59949, 2.47626),
+        (1, 19.95030, 0.17915),
+        (2, 55.13807, 0.07912),
+    ] {
+        assert!((cell(&full, row, "nominal") - nominal).abs() < 1e-5);
+        assert!((cell(&full, row, "sigma") - sigma).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn stiff_stb_crossing_preserves_the_ideal_transconductor_margins() {
     // All current through the ideal transconductor must pass through Rint.
     // The series resistance changes conditioning but leaves T unchanged.

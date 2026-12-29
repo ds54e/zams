@@ -1,6 +1,50 @@
 use super::{column, Bench};
 
 #[test]
+fn verilator_primes_real_inputs_before_checking_pad_resolution() {
+    if !super::verilator::available() {
+        return;
+    }
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "pad divider\nVdd vdd 0 1\nRp pad vdd 1k\nVx x 0 0.6\n.tran 1p 100p\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+            "io_udn":[{"port":"pad","node":"pad"}],
+            "a2d_real":[{"port":"xi","node":"x"}]}}}"#,
+    );
+    for (net, drive) in [
+        ("norton_net", "norton_thv(1, xi, 1000.0)"),
+        ("EEnet", "ee_abs(1, xi, 1000.0, 0.0)"),
+    ] {
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ps/1fs\nimport zams_norton_pkg::*;\n\
+                 module sar(inout {net} pad, input real xi);\n\
+                 assign pad = {drive};\nendmodule\n"
+            ),
+        );
+        let run = |threads| {
+            b.recording(
+                "dut.sp",
+                "sar",
+                threads,
+                &["--digital-backend", "verilator", "--threads", threads],
+            );
+            let mut wave = b.wave(&format!("{threads}.xwf2"));
+            let v = column(&mut wave, "v(pad)");
+            assert!((v.last().unwrap() - 0.8).abs() < 1e-12, "{net}: {v:?}");
+            v.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+        };
+        assert_eq!(run("1"), run("4"));
+    }
+}
+
+#[test]
 fn icarus_parses_unused_norton_drivers_in_the_top_and_library_files() {
     let b = Bench::new();
     b.put(

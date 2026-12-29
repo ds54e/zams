@@ -1085,7 +1085,25 @@ impl TypedAnalogIr {
     /// Structural voltage and state dependencies of each branch charge, including the reference
     /// terminal (`None`). A zero slope at one bias does not remove a dependency.
     pub fn charge_inputs(&self) -> Vec<Vec<Option<usize>>> {
-        let mut inputs = vec![Vec::new(); self.contributions.len()];
+        self.register_inputs(self.contributions.iter().map(|row| row.q))
+    }
+
+    /// Structural dependencies of branch currents in contribution order,
+    /// followed by the residual of each integrator in site order.
+    pub fn current_inputs(&self) -> Vec<Vec<Option<usize>>> {
+        self.register_inputs(
+            self.contributions
+                .iter()
+                .map(|row| Some(row.f))
+                .chain(self.integrators.iter().map(|eq| Some(eq.residual))),
+        )
+    }
+
+    fn register_inputs(
+        &self,
+        registers: impl Iterator<Item = Option<usize>> + Clone,
+    ) -> Vec<Vec<Option<usize>>> {
+        let mut inputs = vec![Vec::new(); registers.clone().count()];
         let mut depends = vec![false; self.ops.len()];
         for col in (0..self.input_count()).map(Some).chain([None]) {
             for (i, &(op, _)) in self.ops.iter().enumerate() {
@@ -1110,8 +1128,8 @@ impl TypedAnalogIr {
                     | Op::PowSlope(_, a, b) => depends[a] || depends[b],
                 };
             }
-            for (cols, row) in inputs.iter_mut().zip(&self.contributions) {
-                if row.q.is_some_and(|q| depends[q]) {
+            for (cols, register) in inputs.iter_mut().zip(registers.clone()) {
+                if register.is_some_and(|r| depends[r]) {
                     cols.push(col);
                 }
             }

@@ -163,7 +163,7 @@ impl Circuit {
                 && a.return_ratio != Z::default()
                 && b.return_ratio != Z::default()
             {
-                if let Some(root) = a.crossing(b, |z| z.im / z.abs(), &mut sample)? {
+                if let Some(root) = a.crossing(b, StabilityPoint::phase_residual, &mut sample)? {
                     if root.return_ratio.re < 0. {
                         let p = at(root)?;
                         let k = p.d_t_d_omega / p.return_ratio;

@@ -97,7 +97,7 @@ pub(super) struct Leaf {
 impl Leaf {
     pub(super) fn find(core: &Core, pattern: &Matrix) -> (Vec<Self>, Vec<Self>) {
         if !core.shorts.is_empty()
-            || (!core.traits.osdi && core.devices.is_empty())
+            || (!core.traits.osdi && core.devices.is_empty() && core.diodes.is_empty())
             || core.linear_branches.is_empty()
         {
             return Default::default();

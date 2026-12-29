@@ -323,6 +323,24 @@ impl Circuit {
             .flatten()
     }
 
+    // A complete diagonal already matches every column, including every
+    // requested clamp. Additional stamps and contact merges preserve it.
+    fn structural_flow_pattern(&self, initial: bool) -> Option<Matrix> {
+        let core = &self.core;
+        if (0..core.g.dim()).all(|i| core.g.row(i).binary_search_by_key(&i, |e| e.0).is_ok()) {
+            return None;
+        }
+        let mut pat = ContactStencils::new(core, &self.switches, &self.drivers)
+            .flow_pattern(core, initial.then_some(self));
+        core.stamp_device_flow_pattern(&mut pat);
+        for &(keep, tie) in &core.shorts {
+            merge_row(&mut pat, keep, tie);
+            stamp(&mut pat, tie, tie, 1.);
+            stamp(&mut pat, tie, keep, -1.);
+        }
+        Some(pat)
+    }
+
     fn structural_witness(
         &self,
         analysis: ConstraintAnalysis,
@@ -335,28 +353,17 @@ impl Circuit {
             let w = self.workspace.lock().unwrap();
             CscPattern::from_matrix(&w.projection.matrix)
         } else {
-            let core = &self.core;
-            // Stamps only add support. Both a merged contact row and an
-            // active clamp replace their row with one containing its diagonal.
-            if (0..core.g.dim()).all(|i| core.g.row(i).binary_search_by_key(&i, |e| e.0).is_ok()) {
-                return Ok(None);
-            }
             let initial = analysis == ConstraintAnalysis::InitialDc;
-            let mut pat = ContactStencils::new(core, &self.switches, &self.drivers)
-                .flow_pattern(core, initial.then_some(self));
-            core.stamp_device_flow_pattern(&mut pat);
-            for &(keep, tie) in &core.shorts {
-                merge_row(&mut pat, keep, tie);
-                stamp(&mut pat, tie, tie, 1.);
-                stamp(&mut pat, tie, keep, -1.);
-            }
+            let Some(mut pat) = self.structural_flow_pattern(initial) else {
+                return Ok(None);
+            };
             if initial {
                 for &row in clamps {
                     pat.replace_row(row.0, vec![(row.0, 1.)]);
                 }
             }
             if analysis == ConstraintAnalysis::Transient {
-                pat.add_scaled(&core.q.pat, 1.);
+                pat.add_scaled(&self.core.q.pat, 1.);
             }
             CscPattern::from_matrix(&pat)
         }?;
@@ -592,10 +599,32 @@ impl Circuit {
     }
 
     pub(super) fn initial_dc_clamps(&self) -> Result<Option<Arc<[Node]>>> {
-        if self.core.ic_nodes.is_empty() || self.core.kvl.is_empty() {
+        let core = &self.core;
+        if core.ic_nodes.is_empty()
+            || (core.kvl.is_empty() && core.layouts.is_empty() && core.auxiliary_rows.is_empty())
+        {
             return Ok(None);
         }
-        let mut redundant = BTreeSet::new();
+        // A voltage clamp replaces KCL by its diagonal. A matching using
+        // that edge remains valid after replacement. Consider all voltages
+        // together before eliminating linear dependencies. Only the full
+        // pattern can tell which end of an ammeter needs its KCL row.
+        let mut deferred = BTreeSet::new();
+        if let Some(mut pattern) = self.structural_flow_pattern(true) {
+            let mut candidates = Vec::new();
+            for &Node(i) in &core.ic_nodes {
+                if core.current_rows[i] {
+                    pattern.replace_row(i, vec![(i, 1.)]);
+                } else {
+                    candidates.push(i);
+                }
+            }
+            // If even the union is singular, no clamp selection repairs it.
+            // Leave the requested rows in place for the ordinary diagnosis.
+            if let Some(rows) = crate::sparse_lu::match_with_diagonals(&mut pattern, &candidates)? {
+                deferred.extend(candidates.into_iter().filter(|&i| rows[i] != i).map(Node));
+            }
+        }
         if let Some(conflict) = self.check_constraints(
             0.,
             ConstraintAnalysis::InitialDc,
@@ -603,18 +632,43 @@ impl Circuit {
                 clamp_ic: true,
                 ..DcTerms::CLEAN
             },
-            &mut redundant,
+            Some(&mut deferred),
         ) {
             return Err(error(format!("{conflict} at t=0")));
         }
-        Ok((!redundant.is_empty()).then(|| {
-            self.core
-                .ic_nodes
+        Ok((!deferred.is_empty()).then(|| {
+            core.ic_nodes
                 .iter()
                 .copied()
-                .filter(|node| !redundant.contains(node))
+                .filter(|node| !deferred.contains(node))
                 .collect()
         }))
+    }
+
+    pub(crate) fn check_initial_voltages(&self, x: &[f64]) -> Result<()> {
+        if let Some(active) = &self.active_clamps {
+            let [reltol, _, vntol] = self.initial_dc_tolerances();
+            for &node in &self.core.ic_nodes {
+                let requested = self.core.init[node.0];
+                let actual = x[node.0];
+                let mismatch = requested - actual;
+                if mismatch.abs() > vntol + reltol * actual.abs().max(requested.abs())
+                    && !active.contains(&node)
+                {
+                    let name = self.constraint_node_name(node);
+                    let loc = self
+                        .core
+                        .origins
+                        .initial
+                        .get(&node)
+                        .map_or_else(String::new, |s| format!(" at {s}"));
+                    return Err(error(format!(
+                        "ideal constraint conflict (0 = {mismatch}): initial condition {name}{loc} requests {requested} V, driven to {actual} V at t=0"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn constraint_conflict(
@@ -623,7 +677,7 @@ impl Circuit {
         analysis: ConstraintAnalysis,
         terms: DcTerms,
     ) -> Option<IdealConflict> {
-        self.check_constraints(t, analysis, terms, &mut BTreeSet::new())
+        self.check_constraints(t, analysis, terms, None)
     }
 
     fn check_constraints(
@@ -631,7 +685,7 @@ impl Circuit {
         t: f64,
         analysis: ConstraintAnalysis,
         terms: DcTerms,
-        redundant: &mut BTreeSet<Node>,
+        startup: Option<&mut BTreeSet<Node>>,
     ) -> Option<IdealConflict> {
         #[cfg(test)]
         ANALYSES.with(|count| count.set(count.get() + 1));
@@ -672,6 +726,11 @@ impl Circuit {
                 terms.source_value(i, core, t, analysis != ConstraintAnalysis::Dc)
             });
             let transition = self.transition_index(k.row);
+            // The first bias precedes initial_step and guard assignments.
+            // Only a diagnostic of a specific state can use its live target.
+            if transition.is_some() && startup.is_some() {
+                continue;
+            }
             if let Some(i) = transition {
                 rhs += terms.alpha * self.transitions[i].value(t);
             }
@@ -730,8 +789,17 @@ impl Circuit {
                 rhs: core.init[row.0],
             });
         }
-        let (weights, contradiction) =
-            find_conflict(&rows, &line_voltage_rows, first_ic, redundant)?;
+        // Keep deferred rows for conflict witnesses, but never let one
+        // displace a structurally viable clamp from the linear basis.
+        if let Some(deferred) = startup.as_deref().filter(|set| !set.is_empty()) {
+            rows[first_ic..].sort_by_key(|ic| deferred.contains(&ic.row));
+        }
+        let (weights, contradiction) = find_conflict(
+            &rows,
+            &line_voltage_rows,
+            first_ic,
+            startup.unwrap_or(&mut BTreeSet::new()),
+        )?;
         let names = self.branch_names(weights.keys().map(|&i| rows[i].row));
         let mut terms = Vec::with_capacity(weights.len());
         for (i, weight) in weights {
@@ -963,6 +1031,99 @@ mod tests {
         assert_eq!(supplies, [drive]);
         assert_eq!(c.capacitive_drives(), [0]);
         assert!(c.capacitive_source_corner(1.));
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_ic_checks_the_settled_switch_bias() -> Result<()> {
+        for initial in [0.5, 0.75] {
+            let mut b = CircuitBuilder::new();
+            let rail = b.node("rail");
+            let sense = b.node("sense");
+            let out = b.node("out");
+            b.voltage(rail, GROUND, Source::Dc(1.));
+            b.resistor(rail, sense, 1e3);
+            b.switch(Switch {
+                p: sense,
+                n: GROUND,
+                control: Some((rail, GROUND)),
+                ron: 1e3,
+                roff: 3e3,
+                threshold: 0.5,
+                hysteresis: 0.,
+                on: false,
+            });
+            b.vcvs(out, GROUND, sense, GROUND, 1.);
+            b.spice_ic(out, initial);
+            let mut c = b.build()?;
+            let mut cache = crate::DcopCache::new();
+            let first = cache.initial_dc(&mut c, &Backend::Auto)?;
+            assert!((first[out.0] - 0.75).abs() < 1e-12);
+            cache.attach(&mut c);
+            let sim = crate::Simulator::new(c, crate::Config::default(), vec![], true);
+            if initial == 0.5 {
+                assert!((sim?.voltage(out) - 0.5).abs() < 1e-12);
+            } else {
+                assert!(sim
+                    .unwrap_err()
+                    .to_string()
+                    .contains("initial condition out"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_ic_waits_for_the_initial_logic_drive() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let rail = b.node("rail");
+        let pad = b.node("pad");
+        let out = b.node("out");
+        b.voltage(rail, GROUND, Source::Dc(1.));
+        b.resistor(pad, GROUND, 1e3);
+        let driver = b.l2e(SsL2e::new(
+            rail,
+            pad,
+            GROUND,
+            1e3,
+            crate::api::Coupling::Lumped,
+        ));
+        b.vcvs(out, GROUND, pad, GROUND, 1.);
+        b.spice_ic(out, 0.5);
+        let mut c = b.build()?;
+        let first = crate::DcopCache::new().initial_dc(&mut c, &Backend::Auto)?;
+        assert_eq!(first[out.0], 0.);
+        c.driver_mut(driver).drive(0., crate::Logic::High, 6, 6);
+        let sim = crate::Simulator::new(c, crate::Config::default(), vec![], true)?;
+        assert!((sim.voltage(out) - 0.5).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_ic_waits_for_an_initial_vams_guard() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let enable = b.node("enable");
+        let out = b.node("out");
+        b.voltage(enable, GROUND, Source::Dc(1.));
+        let drive = b.transition_voltage(out, GROUND, 0., 0., 0., 0.)?;
+        b.spice_ic(out, 1.);
+        let mut guard = crate::cross(
+            enable,
+            crate::Threshold::Absolute {
+                low: 0.5,
+                high: 0.5,
+            },
+            0,
+            0,
+            crate::api::AmsDriverHandle {
+                net: crate::api::AmsSignalId(0),
+                ordinal: 0,
+            },
+        )
+        .vams_event(crate::vams::EventKind::Above, 0.)?;
+        guard.drive_transition(drive, 1.)?;
+        let sim = crate::Simulator::new(b.build()?, crate::Config::default(), vec![guard], true)?;
+        assert_eq!(sim.voltage(out), 1.);
         Ok(())
     }
 

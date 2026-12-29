@@ -4007,6 +4007,43 @@ impl StabilityPoint {
         (mag - 1.) / mag.max(1.)
     }
 
+    fn phase_residual(z: Z) -> f64 {
+        // An exact zero ends the search. The negative-ray test excludes it.
+        if z == Z::default() {
+            0.
+        } else {
+            z.im / z.abs()
+        }
+    }
+
+    // At adjacent frequencies on opposite sides of a transmission zero
+    // the phasors approach the origin from opposite directions. Require
+    // collapse relative to the original bracket, not an absolute gain
+    // cutoff that would erase genuine high gain margins.
+    pub(super) fn brackets_zero(original: (Z, Z), relative_span: f64, a: Z, b: Z) -> bool {
+        let tol = f64::EPSILON.sqrt();
+        // One endpoint may already be the closest float to the zero.
+        // Cap the reference at unity so a unity bracket can never qualify.
+        let scale = original.0.abs().max(original.1.abs()).min(1.);
+        let magnitude = a.abs().max(b.abs());
+        if magnitude == 0. {
+            return true;
+        }
+        if magnitude > tol * scale {
+            return false;
+        }
+        // A balanced notch cancels two finite signals. At rounding level
+        // even the direction of their difference is unreliable. Use the
+        // original secant to estimate the gain change over a frequency ULP
+        // and check the directions before cancellation instead.
+        let resolution = f64::EPSILON * (original.1 - original.0).abs() / relative_span;
+        if magnitude <= 16. * resolution && (original.0 / original.1).re < 0. {
+            return true;
+        }
+        let ratio = a / b;
+        ratio.re < 0. && ratio.im.abs() <= tol * ratio.re.abs()
+    }
+
     // Count exact crossings only on arrival. Re-solve the bracket so a
     // coarse grid cannot turn interpolation across a pole into a margin.
     fn crossing(
@@ -4023,6 +4060,9 @@ impl StabilityPoint {
         if left == 0. || left.signum() == end.signum() {
             return Ok(None);
         }
+        let original = (self.return_ratio, right.return_ratio);
+        let relative_span = (right.frequency_hz - self.frequency_hz) / right.frequency_hz;
+        let zero = |a, b| Self::brackets_zero(original, relative_span, a, b);
         for _ in 0..80 {
             let hz = self.frequency_hz.midpoint(right.frequency_hz);
             if hz == self.frequency_hz || hz == right.frequency_hz {
@@ -4035,6 +4075,9 @@ impl StabilityPoint {
                 } else {
                     right
                 };
+                if zero(self.return_ratio, right.return_ratio) {
+                    return Ok(None);
+                }
                 if magnitude(best) <= f64::EPSILON.sqrt() {
                     return Ok(Some(best));
                 }
@@ -4043,7 +4086,7 @@ impl StabilityPoint {
             let point = sample(hz)?;
             let value = residual(point.return_ratio);
             if value.abs() <= 1e-12 {
-                return Ok(Some(point));
+                return Ok((!zero(point.return_ratio, point.return_ratio)).then_some(point));
             }
             if value.signum() == left.signum() {
                 self = point;
@@ -4151,7 +4194,7 @@ impl FrozenStability {
                     && a.return_ratio != Z::default()
                     && b.return_ratio != Z::default()
                 {
-                    if let Some(p) = a.crossing(b, |z| z.im / z.abs(), &mut sample)? {
+                    if let Some(p) = a.crossing(b, StabilityPoint::phase_residual, &mut sample)? {
                         if p.return_ratio.re < 0. {
                             let gm = -20. * p.return_ratio.abs().log10();
                             phase_crossing.get_or_insert((p.frequency_hz, gm));
@@ -6077,6 +6120,50 @@ mod tests {
         assert!((report.unity_gain_hz.unwrap() - 1.125).abs() <= f64::EPSILON);
         assert_eq!(report.stable, Some(true));
         assert!(sweep(0.1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_distinguishes_a_zero_from_a_small_negative_real_crossing() -> Result<()> {
+        let sweep = |law: fn(f64) -> Z| {
+            let point = |frequency_hz| StabilityPoint {
+                frequency_hz,
+                return_ratio: law(frequency_hz),
+            };
+            FrozenStability::measure(vec![point(1.), point(1.125)], Some(0), |hz| Ok(point(hz)))
+        };
+        // The zero is between adjacent floats. The phase jumps, but no
+        // negative real gain exists at the sign change.
+        let zero = sweep(|hz| Z::new(1., -1.) * (15. * (hz - 1.) - 1.))?;
+        assert!(zero.gain_margin_db.is_none());
+        for small in [
+            sweep(|hz| Z::new(-1e-12, 1e-12 * (hz - 1.0625)))?,
+            sweep(|hz| Z::new(-1e-12, hz - 1.0625))?,
+        ] {
+            assert_eq!(small.phase_crossing_hz, Some(1.0625));
+            assert_eq!(small.gain_margin_db, Some(240.));
+        }
+        assert!(sweep(|hz| Z::new(-1e-12, 1e-12_f64.copysign(hz - 1.0625))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_twin_t_notch_has_no_negative_real_crossing() -> Result<()> {
+        // The two T sections cancel at 1/(2 pi RC), about 159.155 kHz.
+        // The load changes the denominator but leaves that zero in place.
+        for (gain, load) in [(0.3, 2000), (0.3, 4500), (2., 10000)] {
+            let c = parse_netlist(&format!(
+                "E1 src 0 fb 0 {gain}\nR1 src r 1k\nR2 r out 1k\nC3 r 0 2n\n\
+                 C1 src c 1n\nC2 c out 1n\nR3 c 0 500\nRL out 0 {load}\nVpr out fb 0"
+            ))?;
+            let grid = [150e3, 165e3];
+            let frozen = c.stb_sweep_at_state(&grid, "vpr", (0., &c.initial()), 1)?;
+            assert!(frozen.points[0].return_ratio.im > 0.);
+            assert!(frozen.points[1].return_ratio.im < 0.);
+            assert!(frozen.gain_margin_db.is_none(), "{gain} {load}: {frozen:?}");
+            let nominal = c.stb_values(&grid, "vpr", &Backend::Auto)?;
+            assert!(nominal.gain_margin_db.is_none(), "{gain} {load}: {nominal:?}");
+        }
         Ok(())
     }
 

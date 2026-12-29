@@ -15019,6 +15019,14 @@ impl Circuit {
         self.tight_initial_dc = true;
     }
 
+    fn initial_dc_tolerances(&self) -> [f64; 3] {
+        let mut tolerances = self.core.tolerances;
+        if self.tight_initial_dc {
+            tolerances[0] = tolerances[0].min(1e-4);
+        }
+        tolerances
+    }
+
     pub(crate) fn initial_dc(
         &mut self,
         guess: &[f64],
@@ -15027,9 +15035,10 @@ impl Circuit {
     ) -> Result<Vec<f64>> {
         self.active_clamps = self.initial_dc_clamps()?;
         let transient = self.core.tolerances[0];
-        let tighten = self.tight_initial_dc && transient > 1e-4;
+        let initial = self.initial_dc_tolerances()[0];
+        let tighten = initial < transient;
         if tighten {
-            Arc::make_mut(&mut self.core).tolerances[0] = 1e-4;
+            Arc::make_mut(&mut self.core).tolerances[0] = initial;
         }
         let result = self.dc_op_with_terms(
             0.,

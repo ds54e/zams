@@ -275,14 +275,22 @@ impl StbMismatch {
             if self.gain_margin_db.is_none() {
                 let target = PI + TAU * ((phase.max(left) - PI) / TAU).floor();
                 if target >= left.min(phase) {
-                    let angle = |p: &StbMismatchPoint| wrap(p.phase() - target);
+                    let angle = |p: &StbMismatchPoint| {
+                        if p.return_ratio == Z::default() {
+                            0.
+                        } else {
+                            wrap(p.phase() - target)
+                        }
+                    };
                     if let Some(p) = crossing(
                         a,
                         b,
                         angle,
                         |p| (p.d_t_d_omega / p.return_ratio).im,
                         &mut sample,
-                    )? {
+                    )?
+                    .filter(|p| p.return_ratio.re < 0.)
+                    {
                         let k = p.d_t_d_omega / p.return_ratio;
                         if k.im != 0. {
                             self.phase_crossing_hz = Some(p.frequency_hz);
@@ -316,19 +324,31 @@ fn crossing(
         return Ok(None);
     }
     let (mut lo, mut hi) = (a.frequency_hz, b.frequency_hz);
+    let (mut left, mut right) = (a.return_ratio, b.return_ratio);
+    let relative_span = (hi - lo) / hi;
+    let original = (left, right);
+    let zero = |l, r| StabilityPoint::brackets_zero(original, relative_span, l, r);
     let mut p = if fa.abs() < fb.abs() { a } else { b }.clone();
     for _ in 0..80 {
         let f = residual(&p);
         if f.abs() <= 8. * f64::EPSILON {
-            return Ok(Some(p));
+            return Ok((!zero(p.return_ratio, p.return_ratio)).then_some(p));
         }
         if f.signum() == fa.signum() {
             lo = p.frequency_hz;
+            left = p.return_ratio;
         } else {
             hi = p.frequency_hz;
+            right = p.return_ratio;
+        }
+        if lo.next_up() >= hi {
+            if zero(left, right) {
+                return Ok(None);
+            }
+            break;
         }
         let hz = p.frequency_hz - f / (TAU * slope(&p));
-        if lo.next_up() >= hi || hz == p.frequency_hz {
+        if hz == p.frequency_hz && f.abs() <= 1e-10 {
             break;
         }
         p = sample(if lo < hz && hz < hi {

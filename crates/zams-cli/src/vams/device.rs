@@ -14,6 +14,7 @@ use zams_vams::{
 pub struct TypedDevice {
     ir: Arc<TypedAnalogIr>,
     nodes: Vec<Node>,
+    resist_pattern: Vec<bool>,
     charge_pattern: Vec<bool>,
     kelvin: f64,
     has_delay: bool,
@@ -149,9 +150,36 @@ impl TypedDevice {
             nodes.push(GROUND);
         }
         let m = nodes.len();
+        let branch_pattern = |inputs: &[Vec<Option<usize>>]| {
+            let mut pattern = vec![false; m * m];
+            for (row, cols) in ir.contributions().iter().zip(inputs) {
+                if row.positive != row.negative {
+                    for r in [row.positive, row.negative] {
+                        for c in cols {
+                            pattern[r.unwrap_or(ground) * m + c.unwrap_or(ground)] = true;
+                        }
+                    }
+                }
+            }
+            pattern
+        };
+        let currents = ir.current_inputs();
+        let (branches, integrators) = currents.split_at(ir.contributions().len());
+        let mut resist_pattern = branch_pattern(branches);
+        for (i, (cols, ic)) in integrators.iter().zip(ir.integrator_ics()).enumerate() {
+            let r = ir.nodes().len() + i;
+            // The transient residual is -u. With an explicit IC the DC
+            // residual is state - ic. Neither reads unrelated branch currents.
+            for col in cols {
+                resist_pattern[r * m + col.unwrap_or(ground)] = true;
+            }
+            if ic.is_some() {
+                resist_pattern[r * m + r] = true;
+            }
+        }
         let mut charge_pattern = Vec::new();
         if ir.integrator_ics().any(|ic| ic.is_none()) || ir.has_branch_charge() {
-            charge_pattern.resize(m * m, false);
+            charge_pattern = branch_pattern(&ir.charge_inputs());
             for (i, ic) in ir.integrator_ics().enumerate() {
                 if ic.is_some() {
                     continue;
@@ -160,19 +188,11 @@ impl TypedDevice {
                 charge_pattern[r * m + r] = true;
                 charge_pattern[ground * m + r] = true;
             }
-            for (row, inputs) in ir.contributions().iter().zip(ir.charge_inputs()) {
-                if row.positive != row.negative {
-                    for r in [row.positive, row.negative] {
-                        for c in &inputs {
-                            charge_pattern[r.unwrap_or(ground) * m + c.unwrap_or(ground)] = true;
-                        }
-                    }
-                }
-            }
         }
         Ok(Self {
             ir,
             nodes,
+            resist_pattern,
             charge_pattern,
             kelvin,
             has_delay,
@@ -298,6 +318,10 @@ impl DeviceEval for TypedDevice {
 
     fn has_nonlinear_charge(&self) -> bool {
         !self.charge_pattern.is_empty()
+    }
+
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        self.resist_pattern[row * self.nodes.len() + col]
     }
 
     fn charge_entry(&self, row: usize, col: usize) -> bool {

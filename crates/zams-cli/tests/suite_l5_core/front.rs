@@ -2077,6 +2077,26 @@ fn nodeset_selects_either_stable_solution_without_clamping_it() {
 }
 
 #[test]
+fn dc_reverse_biased_clamps_behind_a_wire_are_independent_of_card_order() {
+    for (wire, supply) in [("0.2", 1.0), ("1", 1.8), ("47", 3.3), ("1k", 2.5)] {
+        let rail = format!("Vdd vdd 0 {supply}");
+        let pad = format!("V1 a 0 AC 1\nC1 a w 1p\nR1 w out {wire}\nD1 0 out dx\nD2 out vdd dx");
+        for (first, last) in [(&rail, &pad), (&pad, &rail)] {
+            let deck = Deck::new(&format!(
+                "ESD clamps\n{first}\n{last}\n.model dx d(is=1e-15)\n.op\n.end"
+            ));
+            let run =
+                |threads| output(deck.run("dc", &["--probe", "v(out),v(w)", "--threads", threads]));
+            let csv = run("1");
+            assert_eq!(csv, run("4"));
+            let (out, w) = csv.lines().nth(1).unwrap().split_once(',').unwrap();
+            close(out.parse().unwrap(), supply / 2., 1e-12);
+            assert_eq!(out, w);
+        }
+    }
+}
+
+#[test]
 fn dc_grid_applies_temperature_to_diode_and_preserves_descending_range() {
     let d=Deck::new("temperature and parameter sweep\n.model dmod d(is=1p)\nI1 0 out {bias}\nD1 out 0 dmod\n.step lin param bias 3m 1m -1m\n.temp -40 80\n.end");
     let csv = output(d.run("dc", &["--probe", "v(out)"]));

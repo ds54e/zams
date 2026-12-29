@@ -365,6 +365,32 @@ pub(crate) fn match_columns(
     Ok(matched)
 }
 
+/// Find a perfect matching using as many of the optional diagonals as possible.
+/// Unit weights ignore numerical stamp values. Each preferred diagonal at
+/// least doubles the product. Favor earlier nodes on ties, as in linear IC
+/// elimination. Across k candidates the extra factor is at most
+/// (1 + 1/(2k))^k < 2, so the preference cannot cost a clamp.
+pub(crate) fn match_with_diagonals(
+    matrix: &mut Matrix,
+    optional: &[usize],
+) -> Result<Option<Vec<usize>>> {
+    if optional.is_empty() {
+        return Ok(None);
+    }
+    for &i in optional {
+        matrix.add(i, i, 1.);
+    }
+    let a = CscPattern::from_matrix(matrix)?.pattern;
+    let mut weights = vec![1.; a.row_idx.len()];
+    for &i in optional {
+        let column = a.column(i);
+        let offset = a.row_idx[column.clone()].binary_search(&i).unwrap();
+        let preference = (a.n - i) as f64 / a.n as f64 / optional.len() as f64;
+        weights[column.start + offset] = 2. + preference;
+    }
+    Ok(ordering::weighted(&a, &weights).map(|m| m.rows))
+}
+
 /// Matched (row, column) pairs in dependency-first order for nonlinear block solves.
 pub(crate) fn dc_blocks(matrix: &Matrix) -> Result<Vec<Vec<(usize, usize)>>> {
     let a = CscPattern::from_matrix(matrix)?.pattern;

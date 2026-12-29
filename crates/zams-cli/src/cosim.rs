@@ -3495,7 +3495,15 @@ fn exchange(
             return Err("invalid SV protocol frame header".into());
         };
         pending_blank = b"";
-        if need_canary {
+        // Verilator primes real inputs in the first idle eval. The resolver
+        // can only be checked after that eval settles, before the first DRIVE.
+        if need_canary
+            && !(frame == "0"
+                && !awaiting_drives
+                && ipc_exchanges == 0
+                && !runner.xezim
+                && map.design.get().is_some_and(|d| d.early_real))
+        {
             return Err("unexpected cosim frame".into());
         }
         let (time, drives) = frame

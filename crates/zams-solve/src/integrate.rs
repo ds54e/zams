@@ -2747,6 +2747,9 @@ impl Simulator {
                 return Err(error("switch or VAMS initialization did not settle"));
             }
         }
+        if dc {
+            circuit.check_initial_voltages(&x)?;
+        }
         let next_h = config.initial_step.min(config.max_step);
         // Certify against the converged physical DC solution, before
         // sampling Q or creating the first accepted controller history.
