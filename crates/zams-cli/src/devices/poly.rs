@@ -62,11 +62,18 @@ fn parse_controls<'a, T>(
     })
 }
 
+#[derive(PartialEq)]
+pub struct Polynomial {
+    controls: Vec<Expr>,
+    coefficients: Vec<f64>,
+    pub(super) scale: f64,
+}
+
 pub(super) fn expression(
     args: &str,
     node: impl Fn(&str) -> String,
     value: impl Fn(usize, &str) -> Result<f64>,
-) -> Result<Expr> {
+) -> Result<Polynomial> {
     build(
         parse(args)?,
         |[p, n]| Expr::Voltage(node(p), node(n)),
@@ -77,7 +84,7 @@ pub(super) fn current_expression(
     args: &str,
     branch: impl Fn(&str) -> String,
     value: impl Fn(usize, &str) -> Result<f64>,
-) -> Result<Expr> {
+) -> Result<Polynomial> {
     build(
         parse_controls(args, |fields| {
             fields
@@ -92,28 +99,73 @@ fn build<T>(
     card: Card<'_, T>,
     control: impl Fn(T) -> Expr,
     value: impl Fn(usize, &str) -> Result<f64>,
-) -> Result<Expr> {
-    let controls: Vec<_> = card.controls.into_iter().map(control).collect();
-    let mut powers = vec![0; controls.len()];
-    let mut terms = Vec::new();
-    for (index, field) in card.coefficients.into_iter().enumerate() {
-        let coefficient = value(index, field)?;
-        if coefficient != 0. {
-            let mut term = Expr::Number(coefficient);
-            for (x, &power) in controls.iter().zip(&powers) {
-                let factor = match power {
-                    0 => continue,
-                    1 => x.clone(),
-                    _ => op("^", x.clone(), Expr::Number(power as f64)),
-                };
-                term = op("*", term, factor);
-            }
-            terms.push(term);
+) -> Result<Polynomial> {
+    Ok(Polynomial {
+        controls: card.controls.into_iter().map(control).collect(),
+        coefficients: card
+            .coefficients
+            .into_iter()
+            .enumerate()
+            .map(|(i, field)| value(i, field))
+            .collect::<Result<_>>()?,
+        scale: 1.,
+    })
+}
+
+impl Polynomial {
+    pub(super) fn multiply(&mut self, m: f64, current: bool) -> Result<()> {
+        for input in &mut self.controls {
+            super::bind_per_copy_currents(input, m)?;
         }
-        next_powers(&mut powers);
+        if current {
+            self.scale *= m;
+        }
+        Ok(())
     }
-    let count = terms.len();
-    Ok(sum(&mut terms.into_iter(), count))
+
+    // The derivative w.r.t. Pk is the same monomial with a unit coefficient.
+    // Keep zero coefficients in the parameter list even when the law folds.
+    fn terms(&self, partial: bool) -> impl Iterator<Item = (usize, f64, Expr)> + '_ {
+        let mut powers = vec![0; self.controls.len()];
+        self.coefficients
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, &coefficient)| {
+                let term = (partial || coefficient != 0.).then(|| {
+                    let mut term = Expr::Number(if partial { self.scale } else { coefficient });
+                    for (x, &power) in self.controls.iter().zip(&powers) {
+                        let factor = match power {
+                            0 => continue,
+                            1 => x.clone(),
+                            _ => op("^", x.clone(), Expr::Number(power as f64)),
+                        };
+                        term = op("*", term, factor);
+                    }
+                    (index, coefficient, term)
+                });
+                next_powers(&mut powers);
+                term
+            })
+    }
+
+    pub(super) fn law(&self) -> Expr {
+        let terms: Vec<_> = self.terms(false).map(|(_, _, term)| term).collect();
+        let count = terms.len();
+        sum(&mut terms.into_iter(), count)
+    }
+
+    pub(super) fn parameters(&self, name: &str) -> Vec<(String, f64, Expr)> {
+        self.terms(true)
+            .map(|(i, value, term)| {
+                let label = if i == 1 && self.controls.len() == 1 && self.coefficients.len() == 2 {
+                    name.to_owned()
+                } else {
+                    format!("{name}.p{i}")
+                };
+                (label, value, term)
+            })
+            .collect()
+    }
 }
 
 fn op(symbol: &str, a: Expr, b: Expr) -> Expr {
@@ -146,6 +198,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_multipliers_reach_current_in_quadratic_partial() -> Result<()> {
+        let mut poly =
+            current_expression("1) v1 0 0 1", str::to_owned, |_, s| crate::expr::scalar(s))?;
+        poly.multiply(2., true)?;
+        poly.multiply(3., true)?;
+        let (_, _, mut partial) = poly.parameters("f1").pop().unwrap();
+        partial.bind(&mut |input| match input {
+            Expr::Current(_) => Ok(Expr::Input(0)),
+            _ => panic!("unexpected control {input:?}"),
+        })?;
+        // Six branches each carry -2 A. The summed partial is 6 * (-2)^2.
+        assert_eq!(partial.value(&[-12.], 0.), 24.);
+        Ok(())
+    }
+
+    #[test]
     fn graded_order_in_three_controls_and_exact_jacobian() {
         // 2xy + 3yz + 4x²z, with the final degree intentionally incomplete.
         let mut expr = expression(
@@ -153,7 +221,8 @@ mod tests {
             str::to_owned,
             |_, field| crate::expr::scalar(field),
         )
-        .unwrap();
+        .unwrap()
+        .law();
         expr.bind(&mut |e| match e {
             Expr::Voltage(p, n) if n == "0" => Ok(Expr::Input(
                 ["x", "y", "z"].iter().position(|&s| s == p).unwrap(),

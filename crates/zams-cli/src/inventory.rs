@@ -188,8 +188,12 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             } => (
                 name,
                 match kind {
-                    BehaviorKind::Current | BehaviorKind::Relay(_) => 'b',
-                    BehaviorKind::Voltage | BehaviorKind::Measurement => 'v',
+                    BehaviorKind::Current
+                    | BehaviorKind::Relay(_)
+                    | BehaviorKind::Poly { voltage: false, .. } => 'b',
+                    BehaviorKind::Voltage
+                    | BehaviorKind::Measurement
+                    | BehaviorKind::Poly { voltage: true, .. } => 'v',
                     BehaviorKind::Resistance { .. } => 'r',
                     BehaviorKind::Inductance | BehaviorKind::Flux => 'l',
                     BehaviorKind::Charge => 'c',

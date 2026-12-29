@@ -15313,6 +15313,109 @@ fn run_sensitivity_row(deck: &str, args: &[&str], name: &str) -> Vec<f64> {
 }
 
 #[test]
+fn poly_gains_match_linear_sources_in_dc_and_ac() {
+    for (name, control) in [("e1", "a 0"), ("g1", "a 0"), ("f1", "V1"), ("h1", "V1")] {
+        let deck = |law: &str| {
+            format!(
+                "gain stage
+V1 in 0 1 AC 1 30
+R1 in a 1k
+R2 a 0 3k
+{name} e 0 {law}
+R3 e b 1k
+R4 b 0 2k
+.end"
+            )
+        };
+        for args in [
+            &["--probe", "v(b)"][..],
+            &["--probe", "v(b)", "--start", "1k"],
+        ] {
+            let reference = run_sensitivity_row(&deck(&format!("{control} 2")), args, name);
+            let poly = run_sensitivity_row(&deck(&format!("POLY(1) {control} 0 2")), args, name);
+            assert_eq!(poly.len(), reference.len());
+            assert_eq!(poly[0], 2.);
+            if name == "e1" && args.len() == 2 {
+                close(poly[1], 0.5, 1e-14);
+            }
+            for (p, r) in poly.into_iter().zip(reference) {
+                close(p, r, 1e-12 * r.abs());
+            }
+        }
+    }
+}
+
+#[test]
+fn poly_coefficients_include_zero_terms_products_and_ac_bias() {
+    // At x=2, y=3 with unit AC on x, g = 1 + 2xy = 13 and dg/dx = 6.
+    // Squaring the output exercises both the direct AC and bias derivatives.
+    let deck = Deck::new(
+        "product
+Vx x 0 DC 2 AC 1
+Vy y 0 DC 3
+G1 0 g POLY(2) (x,0) (y,0) (1,0,0,0,2,0)
+R1 g 0 1
+B1 out 0 V=v(g)*v(g)
+.end",
+    );
+    let dc = output(deck.run("sens", &["--probe", "v(out)"]));
+    let ac = output(deck.run("sens", &["--probe", "v(out)", "--start", "1k"]));
+    let basis = [(1., 0.), (2., 1.), (3., 0.), (4., 4.), (6., 3.), (9., 0.)];
+    for (i, (term, slope)) in basis.into_iter().enumerate() {
+        let key = format!("g1.p{i}");
+        close(sensitivity_row(&dc, &key)[1], 26. * term, 1e-10);
+        close(
+            sensitivity_row(&ac, &key)[1],
+            12. * term + 26. * slope,
+            1e-10,
+        );
+    }
+}
+
+fn parallel_poly_stage(instances: &str) -> Deck {
+    Deck::new(&format!(
+        "parallel copies
+{instances}
+.subckt stage e f
+V1 in 0 DC 2 AC 1
+R1 in 0 1
+H1 e 0 POLY(1) V1 3 0
+F1 0 f POLY(1) V1 0 1 m=3
+.ends
+Rf f 0 1
+B1 out 0 V=v(e)*v(e)+v(f)
+.end"
+    ))
+}
+
+#[test]
+fn poly_zero_gain_and_parallel_copies_keep_card_derivatives() {
+    let deck = parallel_poly_stage("X1 e f stage m=2");
+    // Each V1 supplies 2 A. H1 imposes 3 V even with two copies.
+    // F1 sums six copies of the per-branch control current.
+    let dc = output(deck.run("sens", &["--probe", "v(out)"]));
+    let ac = output(deck.run("sens", &["--probe", "v(out)", "--start", "1k"]));
+    for (name, value) in [("x1.h1", 0.), ("x1.f1", 1.)] {
+        assert_eq!(sensitivity_row(&dc, name), [value, -12.]);
+        assert_eq!(sensitivity_row(&ac, name), [value, -6., 0.]);
+    }
+}
+
+#[test]
+fn poly_nested_copies_share_the_probe_current() {
+    let deck = parallel_poly_stage(
+        "X0 e f outer m=3
+.subckt outer e f
+X1 e f stage m=2
+.ends",
+    );
+    // H1 sees -2 A per copy. F1 sums three local copies in each of six stages.
+    let dc = output(deck.run("sens", &["--probe", "v(out)"]));
+    assert_eq!(sensitivity_row(&dc, "x0.x1.h1"), [0., -12.]);
+    assert_eq!(sensitivity_row(&dc, "x0.x1.f1"), [1., -36.]);
+}
+
+#[test]
 fn issue_1661_mixed_spice_gains_and_reactive_cards_match_spice() {
     let deck = Deck::new("");
     for (body, args) in [

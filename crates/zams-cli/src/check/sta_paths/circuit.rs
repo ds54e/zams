@@ -9,6 +9,8 @@ pub struct Design<'a> {
     pub dump: &'a Dump,
     pub fanin: BTreeMap<&'a str, Vec<&'a str>>,
     pub cell_driven: BTreeSet<&'a str>,
+    // None marks a multiply driven net.
+    pub drivers: BTreeMap<&'a str, Option<&'a input::Pin>>,
     pub rc: Extraction,
     pub power: Power,
     pub ports: BTreeMap<String, Vec<String>>,
@@ -215,6 +217,59 @@ impl Design<'_> {
                 && self.rc.inout_port(&pin.name))
     }
 
+    fn side_constant(&self, net: &str) -> Result<Option<bool>> {
+        match self.drivers.get(net) {
+            Some(Some(pin)) => self.constant(pin),
+            Some(None) | None => Ok(None),
+        }
+    }
+
+    fn constant(&self, pin: &input::Pin) -> Result<Option<bool>> {
+        if pin.constant.is_some()
+            || pin.cell.is_empty()
+            || pin.windows.iter().any(|w| w.as_slice() != [0.])
+        {
+            return Ok(pin.constant);
+        }
+        // A frozen observation may omit logic values. Missing arrival alone
+        // is not evidence of a tie. Require a single output and only rails
+        // on the other formals, then solve the actual driver at this corner.
+        let Some(formals) = self.ports.get(&pin.cell.to_ascii_lowercase()) else {
+            return Ok(None);
+        };
+        let Some((_, output)) = pin.name.rsplit_once('/') else {
+            return Ok(None);
+        };
+        if !formals.iter().any(|name| name.eq_ignore_ascii_case(output)) {
+            return Ok(None);
+        }
+        let supplies = self
+            .power
+            .bind(&pin.cell, formals, &[output], self.dump.vdd())?;
+        let mut nodes = Vec::new();
+        for formal in formals {
+            if formal.eq_ignore_ascii_case(output) {
+                nodes.push("out");
+            } else if let Some(node) = supplies.nodes.get(&formal.to_ascii_lowercase()) {
+                nodes.push(node.as_str());
+            } else {
+                return Ok(None);
+            }
+        }
+        let swing = supplies.signal(&pin.cell, output, true)?.volts;
+        let y = self
+            .bench
+            .op(&format!("Xtie {} {}\n", nodes.join(" "), pin.cell))?
+            / swing;
+        if y <= self.dump.threshold("slew_lower", false) {
+            Ok(Some(false))
+        } else if y >= self.dump.threshold("slew_upper", true) {
+            Ok(Some(true))
+        } else {
+            Err(format!("indeterminate tie output {}", pin.name).into())
+        }
+    }
+
     fn cell(&self, i: usize, a: &Point, b: &Point) -> Result<Cell> {
         let (inst, input, output) = a.cell_arc(b)?;
         let formals = self
@@ -261,7 +316,9 @@ impl Design<'_> {
                 if pin.driver {
                     Port::Node(format!("@unused{i}_{}", ports.len()))
                 } else {
-                    sides.push(pin.net.clone());
+                    if !sides.contains(&pin.net) {
+                        sides.push(pin.net.clone());
+                    }
                     Port::Side(pin.net.clone(), signal(formal, false)?.node)
                 }
             };
@@ -377,9 +434,6 @@ impl<'a> PathCircuit<'a> {
     fn check_sides(&self) -> Result<()> {
         let mut pending = Vec::new();
         for cell in self.stages.iter().filter_map(|s| s.cell.as_ref()) {
-            if cell.sides.len() > 12 {
-                return Err("unsupported side-input fanin or reconvergence".into());
-            }
             pending.extend(cell.sides.iter().map(String::as_str));
         }
         if pending.is_empty() {
@@ -408,7 +462,7 @@ impl<'a> PathCircuit<'a> {
                     format!("unsupported side-input fanin or reconvergence on {net}").into(),
                 );
             }
-            if self.neighbours.contains_key(net) {
+            if self.neighbours.contains_key(net) && self.design.side_constant(net)?.is_none() {
                 return Err(format!("unsupported side-input aggressor on {net}").into());
             }
         }
@@ -422,14 +476,24 @@ impl<'a> PathCircuit<'a> {
             let Some(cell) = &stage.cell else { continue };
             let a = &self.path.points[stage.start];
             let b = &self.path.points[stage.driver];
+            let mut fixed = Vector::new();
+            let mut free = Vec::new();
+            for net in &cell.sides {
+                if let Some(value) = self.design.side_constant(net)? {
+                    fixed.insert(net.clone(), value);
+                } else {
+                    free.push(net);
+                }
+            }
+            if free.len() > 12 {
+                return Err("unsupported side-input fanin or reconvergence".into());
+            }
             let mut valid = Vec::new();
-            for mask in 0..1usize << cell.sides.len() {
-                let local: Vector = cell
-                    .sides
-                    .iter()
-                    .enumerate()
-                    .map(|(i, k)| (k.clone(), mask & (1 << i) != 0))
-                    .collect();
+            for mask in 0..1usize << free.len() {
+                let mut local = fixed.clone();
+                for (i, &net) in free.iter().enumerate() {
+                    local.insert(net.clone(), mask & (1 << i) != 0);
+                }
                 // A flop needs sequential stimulus. Its Q transition is
                 // checked after the priming cycle in the full transient.
                 let mut ok = true;
@@ -784,6 +848,11 @@ impl<'a> PathCircuit<'a> {
                 .ok_or_else(|| format!("no aggressor driver for {net}"))?;
             if candidates.next().is_some() {
                 return Err("multiple aggressor drivers".into());
+            }
+            // A static rail supplies no switching edge. Keep its coupling
+            // capacitance grounded, just as in the quiet deck.
+            if self.design.constant(pin)?.is_some() {
+                continue;
             }
             let node = self.design.rc.terminal(&pin.name, net)?;
             nets.insert(net.clone());

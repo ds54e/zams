@@ -256,6 +256,8 @@ namespace eval m43 {
                 }
                 append windows ",\"related_launch_clocks\":\[[join $related ,]\]"
                 append windows ",\"clock_period\":$period"
+                set value [sta::pin_sim_logic_value $terminal($name)]
+                if {$value in {0 1}} {append windows ",\"constant\":$value"}
                 foreach rf {rise fall} {
                     append windows ",\"$rf\":[window $vertex($name) $rf $bounded]"
                 }

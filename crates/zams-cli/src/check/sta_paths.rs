@@ -147,6 +147,13 @@ fn prepare<'a>(
         launch: opts.stop / 4.,
         header,
     };
+    let mut drivers = BTreeMap::new();
+    for pin in d.pins.values().filter(|pin| pin.driver) {
+        drivers
+            .entry(pin.net.as_str())
+            .and_modify(|p| *p = None)
+            .or_insert(Some(pin));
+    }
     Ok(Design {
         dump: d,
         fanin: circuit::combinational_fanin(d)?,
@@ -157,6 +164,7 @@ fn prepare<'a>(
             .filter(|pin| pin.driver && !pin.cell.is_empty())
             .map(|pin| pin.net.as_str())
             .collect(),
+        drivers,
         rc,
         ports,
         bench,

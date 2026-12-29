@@ -647,9 +647,10 @@ fn terminals(deck: &LoadedDeck) -> Result<Vec<SpiceElement>> {
                 };
                 match kind {
                     BehaviorKind::Measurement => (' ', name.clone(), vec![]),
-                    BehaviorKind::Voltage | BehaviorKind::Current | BehaviorKind::Relay(_) => {
-                        ('b', name.clone(), vec![])
-                    }
+                    BehaviorKind::Voltage
+                    | BehaviorKind::Current
+                    | BehaviorKind::Relay(_)
+                    | BehaviorKind::Poly { .. } => ('b', name.clone(), vec![]),
                     BehaviorKind::Resistance { .. } => passive('r'),
                     BehaviorKind::Charge => passive('c'),
                     BehaviorKind::Inductance | BehaviorKind::Flux => passive('l'),

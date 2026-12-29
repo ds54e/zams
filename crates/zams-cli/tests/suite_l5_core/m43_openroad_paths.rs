@@ -153,6 +153,20 @@ json.dump(d,open("paths.json","w"))
         self.replace("top.spef", "2 u2:A u3:A 4", "2 u2:A 4");
         self.replace("top.spef", "2 u3:A u2:A 4", "2 u3:A 4");
     }
+    // Both T levels pass the input, but T=1 switches in a faster path.
+    fn switched_buffers(&self) {
+        self.replace(
+            "cells.lib",
+            "pin (A)",
+            "pin (T) { direction : input; capacitance : 0.001; }\n pin (A)",
+        );
+        self.replace("cells.sp", "Y VDD A VSS", "Y VDD A VSS T");
+        self.replace(
+            "cells.sp",
+            "R1 b Y 800",
+            "R1 b Y 800\nS1 b Y T VSS pass\n.model pass sw(ron=200 roff=1e12 vt=0.5 vh=0)",
+        );
+    }
 }
 fn first(r: &Json) -> &Json {
     &r["payload"]["paths"].array()[0]
@@ -1229,6 +1243,137 @@ fn fail_closed() {
     assert_eq!(r["payload"]["paths"].array().len(), 99);
     assert!(first(&r)["reason"].string().contains("minimum 100"));
     f.output(f.command().args(["--preset", "mx"]), 2);
+}
+
+#[test]
+fn resistor_chain_order_does_not_change_connectivity() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.dump("max");
+    let reference = delay(&f.check(0), "aligned");
+    let original = f.read("top.spef");
+    let segments = [
+        "1 u1:Y n:1 500",
+        "2 n:1 n:2 500",
+        "3 n:2 n:3 500",
+        "4 n:3 u2:A 500",
+    ];
+    let run = |order: &[usize], code| {
+        let wire = order
+            .iter()
+            .map(|&i| segments[i])
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.write("top.spef", &original.replace("1 u1:Y u2:A 2000", &wire));
+        f.edit("rehash('spef')");
+        f.check(code)
+    };
+    let forward = run(&[0, 1, 2, 3], 0);
+    let reverse = run(&[3, 2, 1, 0], 0);
+    near(delay(&forward, "aligned"), reference, 1e-15);
+    assert_eq!(delay(&forward, "aligned"), delay(&reverse, "aligned"));
+    assert!(first(&run(&[0, 2, 3], 5))["reason"]
+        .string()
+        .contains("disconnected SPEF terminals"));
+}
+
+#[test]
+fn gf180_wells_match_power_and_ground() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.dump("max");
+    let reference = delay(&f.check(0), "aligned");
+    f.replace("cells.sp", "Y VDD A VSS", "Y VDD vNw VPW A VSS");
+    // Both wells must be on the correct rail to preserve the transfer.
+    f.replace(
+        "cells.sp",
+        "E1 b VSS A VSS 1",
+        "E1 mid VPW A VSS 1\nE2 b mid vNw VDD 2",
+    );
+    f.edit("rehash('cells')");
+    near(delay(&f.check(0), "aligned"), reference, 1e-15);
+}
+
+#[test]
+fn tie_output_constrains_shared_side_input() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.replace("top.spef", "2 u2:A 4", "2 u2:A s:Z 4");
+    f.replace("top.v", "wire n;", "wire n,t; STRAP s(.Z(t));");
+    f.replace("top.v", "(.A(", "(.T(t),.A(");
+    f.replace(
+        "cells.lib",
+        "cell (BUF)",
+        r#"cell (STRAP) { pin (Z) { direction : output; function : "1"; } }
+ cell (BUF)"#,
+    );
+    f.switched_buffers();
+    f.write(
+        "cells.sp",
+        &(f.read("cells.sp") + ".subckt STRAP VDD z VSS\nRtie z VDD 10\n.ends\n"),
+    );
+    f.write(
+        "top.spef",
+        &(f.read("top.spef")
+            + r#"*D_NET t 5
+*CONN
+*I s:Z O
+*I u1:T I
+*I u2:T I
+*I u3:T I
+*CAP
+1 s:Z 1
+2 s:Z u2:A 4
+*RES
+1 s:Z u1:T 10
+2 s:Z u2:T 10
+3 s:Z u3:T 10
+*END
+"#),
+    );
+    f.dump("max");
+    f.edit("assert next(x for x in d['pins'] if x['pin']=='s/Z')['constant']==1");
+    let high = f.check(0);
+    assert!(matches!(first(&high)["vector"]["t"], Json::True));
+    assert!(first(&high)["aggressors"].array().is_empty());
+    // A frozen observation without a logic value can still use the
+    // rail-only driver's SPICE operating point.
+    f.edit("for pin in d['pins']: pin.pop('constant', None)");
+    assert_eq!(delay(&f.check(0), "aligned"), delay(&high, "aligned"));
+    f.replace("cells.lib", r#"function : "1""#, r#"function : "0""#);
+    f.replace("cells.sp", "Rtie z VDD", "Rtie z VSS");
+    f.dump("max");
+    let low = f.check(0);
+    assert!(matches!(first(&low)["vector"]["t"], Json::False));
+    assert!(delay(&low, "aligned") > delay(&high, "aligned") + 1e-12);
+    f.edit("d['mode']='min'\nfor pin in d['pins']: pin.pop('constant', None)");
+    assert_eq!(delay(&f.check(0), "aligned"), delay(&low, "aligned"));
+}
+
+#[test]
+fn multi_driver_side_input_tries_both_levels() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.switched_buffers();
+    // OpenSTA counts the inout port and u3/Y as drivers of z.
+    f.replace("top.v", "output z", "inout z");
+    f.replace("top.v", "u1(.A(", "u1(.T(z),.A(");
+    f.replace("top.v", "u2(.A(", "u2(.T(z),.A(");
+    f.replace("top.spef", "z O", "z B");
+    f.replace("top.spef", "*P z B", "*P z B\n*I u1:T I\n*I u2:T I");
+    f.replace(
+        "top.spef",
+        "1 u3:Y z 20",
+        "1 u3:Y z 20\n2 z u1:T 10\n3 z u2:T 10",
+    );
+    f.dump("max");
+    f.edit("assert sum(x['driver'] for x in d['pins'] if x['net']=='z') == 2");
+    let slow = f.check(0);
+    assert!(matches!(first(&slow)["vector"]["z"], Json::False));
+    f.dump("min");
+    let fast = f.check(0);
+    assert!(matches!(first(&fast)["vector"]["z"], Json::True));
+    assert!(delay(&slow, "aligned") > delay(&fast, "aligned") + 1e-12);
 }
 
 #[test]

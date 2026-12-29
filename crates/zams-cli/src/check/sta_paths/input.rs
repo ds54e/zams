@@ -74,6 +74,7 @@ pub struct Pin {
     pub cell: String,
     pub net: String,
     pub driver: bool,
+    pub constant: Option<bool>,
     pub cap: f64,
     pub activity: Activity,
     pub related_launch_clocks: Vec<String>,
@@ -168,6 +169,12 @@ impl Dump {
                 net: get(&p, "net")?.string()?.to_ascii_lowercase(),
                 cell: get(&p, "cell")?.string()?,
                 driver,
+                constant: match p.get("constant").copied() {
+                    None => None,
+                    Some("0") if driver => Some(false),
+                    Some("1") if driver => Some(true),
+                    _ => return Err(format!("invalid logic constant on {name}").into()),
+                },
                 cap: get(&p, "cap")?.nonnegative()?,
                 activity: match p.get("clock_period") {
                     Some(&"null") => Activity::Data,

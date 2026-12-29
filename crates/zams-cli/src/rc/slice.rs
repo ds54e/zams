@@ -74,7 +74,8 @@ impl Extraction {
         }
         let mut roots = network.resistor_roots(&[]);
         for i in 0..roots.len() {
-            find(&mut roots, i as u32);
+            // find halves the path. Store the representative for read-only lookups.
+            roots[i] = find(&mut roots, i as u32);
         }
         for &(a, b, _) in &network.capacitors {
             for id in [a, b] {

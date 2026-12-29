@@ -340,6 +340,9 @@ impl crate::complex::ScaledPower {
     }
 }
 
+/// Receives the name, nominal value, fixed-bias partial and local AC gradient.
+pub type BehavioralParameterSink<'a> = dyn FnMut(&str, f64, f64, &[f64]) + 'a;
+
 pub trait DeviceEval: Send + Sync {
     /// A time-independent, voltage-controlled charge or resistance law
     /// that can be stamped entirely on the AX Newton boundary.
@@ -373,6 +376,18 @@ pub trait DeviceEval: Send + Sync {
     /// at DC. The first two terminals stamp the law with opposite signs.
     fn behavioral_hessian(&self, _bias: &[f64]) -> Option<Vec<f64>> {
         None
+    }
+
+    /// For each named parameter of a scalar behavioral source, report its
+    /// nominal value and the partial of the law at fixed bias. For AC also
+    /// report the gradient of the partial in local node order. The first
+    /// two terminals stamp the law with opposite signs.
+    fn behavioral_parameters(
+        &self,
+        _bias: &[f64],
+        _ac: bool,
+        _add: &mut BehavioralParameterSink<'_>,
+    ) {
     }
 
     /// Check instance parameters before the builder samples the device at its initial bias.

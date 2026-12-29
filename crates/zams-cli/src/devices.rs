@@ -154,6 +154,10 @@ pub enum BehaviorKind {
     Measurement,
     Current,
     Relay(Box<Relay>),
+    Poly {
+        voltage: bool,
+        polynomial: Box<poly::Polynomial>,
+    },
     Charge,
     /// L(x) * dI/dt, stamped as a voltage law with an explicit derivative.
     Inductance,
@@ -434,6 +438,13 @@ fn affine_load(expr: &Expr, resistor: bool) -> bool {
     }
 }
 
+fn bind_per_copy_currents(expr: &mut Expr, m: f64) -> Result<()> {
+    expr.bind(&mut |input| match input {
+        Expr::Current(name) => Ok(Expr::per_copy_current(name.clone(), m)),
+        _ => Ok(input.clone()),
+    })
+}
+
 impl Extra {
     pub(super) fn bind_fixed_load(&mut self, voltage: impl Fn(&str) -> Option<f64>) -> Result<()> {
         let Self::Behavior {
@@ -449,7 +460,8 @@ impl Extra {
             BehaviorKind::Current
             | BehaviorKind::Charge
             | BehaviorKind::Inductance
-            | BehaviorKind::Flux => false,
+            | BehaviorKind::Flux
+            | BehaviorKind::Poly { voltage: false, .. } => false,
             BehaviorKind::Resistance { .. } => true,
             _ => return Ok(()),
         };
@@ -515,7 +527,7 @@ impl Extra {
     fn constant_voltage(&self) -> Option<f64> {
         match self {
             Self::Behavior {
-                kind: BehaviorKind::Voltage,
+                kind: BehaviorKind::Voltage | BehaviorKind::Poly { voltage: true, .. },
                 expr,
                 td: None,
                 ..
@@ -551,11 +563,20 @@ impl Extra {
     pub(crate) fn apply_multiplicity(&mut self, m: f64) -> Result<()> {
         match self {
             Self::Behavior { kind, expr, .. } => {
-                expr.bind(&mut |input| match input {
-                    Expr::Current(name) => Ok(Expr::per_copy_current(name.clone(), m)),
-                    _ => Ok(input.clone()),
-                })?;
-                if matches!(kind, BehaviorKind::Current | BehaviorKind::Charge) {
+                bind_per_copy_currents(expr, m)?;
+                if let BehaviorKind::Poly {
+                    voltage,
+                    polynomial,
+                } = kind
+                {
+                    polynomial.multiply(m, !*voltage)?;
+                }
+                if matches!(
+                    kind,
+                    BehaviorKind::Current
+                        | BehaviorKind::Charge
+                        | BehaviorKind::Poly { voltage: false, .. }
+                ) {
                     let law = std::mem::replace(expr, Expr::Number(0.));
                     *expr = Expr::Op("*".into(), Box::new(law), Box::new(Expr::Number(m)));
                 }
@@ -684,33 +705,36 @@ impl Extra {
             }
             Ok(m)
         };
-        // Local H copies impose the same voltage. Validate their count, but
-        // only apply_multiplicity adjusts H for a shared probe branch.
+        // Of the POLY cards only F and H parse a local M. H copies impose
+        // the same voltage, so only inherited copies adjust its probe.
         let m = multiplier
             .map(multiplier_value)
             .transpose()?
             .filter(|_| kind != b'h');
         let tail = law.trim();
-        if matches!(kind, b'f' | b'h') {
-            if let Some(args) = poly::arguments(tail) {
-                let mut expr = poly::current_expression(args, branch, coefficient)
-                    .map_err(|err| format!("{name} POLY: {err}"))?;
-                if let Some(m) = m {
-                    expr = Expr::Op("*".into(), Box::new(expr), Box::new(Expr::Number(m)));
-                }
-                return Ok(Self::Behavior {
-                    name: name.into(),
-                    p,
-                    n,
-                    kind: if kind == b'h' {
-                        BehaviorKind::Voltage
-                    } else {
-                        BehaviorKind::Current
-                    },
-                    expr,
-                    td,
-                });
+        if let Some(args) = poly::arguments(tail).filter(|_| kind != b'b') {
+            let mut polynomial = if matches!(kind, b'f' | b'h') {
+                poly::current_expression(args, branch, coefficient)
+            } else {
+                poly::expression(args, node, coefficient)
             }
+            .map_err(|err| format!("{name} POLY: {err}"))?;
+            let mut expr = polynomial.law();
+            if let Some(m) = m {
+                polynomial.scale = m;
+                expr = Expr::Op("*".into(), Box::new(expr), Box::new(Expr::Number(m)));
+            }
+            return Ok(Self::Behavior {
+                name: name.into(),
+                p,
+                n,
+                kind: BehaviorKind::Poly {
+                    voltage: matches!(kind, b'e' | b'h'),
+                    polynomial: Box::new(polynomial),
+                },
+                expr,
+                td,
+            });
         }
         let mut explicit_pins = None;
         let behavior = if matches!(kind, b'e' | b'g') {
@@ -734,22 +758,6 @@ impl Extra {
                     transfer: card
                         .transfer(coefficient)
                         .map_err(|e| laplace::at_element(name, e))?,
-                });
-            }
-            if let Some(args) = poly::arguments(tail) {
-                let expr = poly::expression(args, node, coefficient)
-                    .map_err(|err| format!("{name} POLY: {err}"))?;
-                return Ok(Self::Behavior {
-                    name: name.into(),
-                    p,
-                    n,
-                    kind: if kind == b'e' {
-                        BehaviorKind::Voltage
-                    } else {
-                        BehaviorKind::Current
-                    },
-                    expr,
-                    td,
                 });
             }
             if let Some((mode, rhs)) = eg_assignment(tail) {
@@ -1183,6 +1191,7 @@ pub fn stamp(
             n,
             kind:
                 BehaviorKind::Voltage
+                | BehaviorKind::Poly { voltage: true, .. }
                 | BehaviorKind::Inductance
                 | BehaviorKind::Flux
                 | BehaviorKind::Measurement,
@@ -1369,16 +1378,31 @@ pub fn stamp(
                 expr,
                 td,
             } => {
-                if e.constant_voltage().is_some() || e.linear_inductance().is_some() {
+                let mut parameters = match kind {
+                    BehaviorKind::Poly { polynomial, .. }
+                        if matches!(observer, Some(Observer::Sensitivity)) =>
+                    {
+                        polynomial.parameters(name)
+                    }
+                    _ => Vec::new(),
+                };
+                let folded = e.constant_voltage().is_some();
+                if (folded && parameters.is_empty()) || e.linear_inductance().is_some() {
                     continue;
                 }
-                let voltage = matches!(
+                let voltage_law = matches!(
                     kind,
-                    BehaviorKind::Voltage
-                        | BehaviorKind::Inductance
-                        | BehaviorKind::Flux
-                        | BehaviorKind::Measurement
+                    BehaviorKind::Voltage | BehaviorKind::Poly { voltage: true, .. }
                 );
+                let current_law = matches!(
+                    kind,
+                    BehaviorKind::Current | BehaviorKind::Poly { voltage: false, .. }
+                );
+                let voltage = voltage_law
+                    || matches!(
+                        kind,
+                        BehaviorKind::Inductance | BehaviorKind::Flux | BehaviorKind::Measurement
+                    );
                 let mut dynamic = matches!(kind, BehaviorKind::Charge | BehaviorKind::Flux);
                 let mut nodes = if voltage {
                     vec![GROUND, b.lookup_branch(name)?]
@@ -1386,11 +1410,7 @@ pub fn stamp(
                     vec![b.node_at(p, loc), b.node_at(n, loc)]
                 };
                 let delay = td.filter(|td| *td > 0.);
-                if transient
-                    && delay.is_none()
-                    && matches!(kind, BehaviorKind::Current)
-                    && expr.uses_time()
-                {
+                if transient && delay.is_none() && current_law && expr.uses_time() {
                     if let Some(points) = crate::expr::knots::stepped_current(expr) {
                         b.current(nodes[0], nodes[1], Source::Pwl(points));
                         continue;
@@ -1412,11 +1432,14 @@ pub fn stamp(
                     {
                         relay.sensitivity(name, &mut nodes, b)?
                     }
+                    // A folded constant is already on the voltage branch,
+                    // but its zero gain can still have a nonzero derivative.
+                    _ if folded => Expr::Number(0.),
                     _ => expr.clone(),
                 };
                 let mut delayed = BTreeMap::new();
                 let mut uses_current = false;
-                expr.bind(&mut |e| {
+                let mut bind = |e: &Expr| -> Result<Expr> {
                     let mut input = |id| {
                         let i = nodes.iter().position(|&n| n == id).unwrap_or_else(|| {
                             nodes.push(id);
@@ -1450,7 +1473,11 @@ pub fn stamp(
                     } else {
                         Ok(Expr::Op("-".into(), Box::new(input(p)), Box::new(input(n))))
                     }
-                })?;
+                };
+                expr.bind(&mut bind)?;
+                for (_, _, partial) in &mut parameters {
+                    partial.bind(&mut bind)?;
+                }
                 let mut fingerprint =
                     zams_solve::fnv1a(zams_solve::FNV_OFFSET, format!("B:{expr:?}").as_bytes());
                 expr.compile_pwl();
@@ -1509,11 +1536,7 @@ pub fn stamp(
                     &mut derivatives,
                     transient && delay.is_none(),
                 );
-                if transient
-                    && matches!(kind, BehaviorKind::Voltage)
-                    && delay.is_none()
-                    && expr.is_continuous_expr()
-                {
+                if transient && voltage_law && delay.is_none() && expr.is_continuous_expr() {
                     let mut guards = crate::expr::knots::SlopeGuards::new(&expr);
                     let mut ports = Vec::new();
                     let bound = guards
@@ -1524,7 +1547,7 @@ pub fn stamp(
                     }
                 }
                 if transient
-                    && matches!(kind, BehaviorKind::Voltage)
+                    && voltage_law
                     && delay.is_none()
                     && crate::expr::knots::discrete_levels(&expr)
                 {
@@ -1559,13 +1582,13 @@ pub fn stamp(
                     }
                     _ => None,
                 };
-                let storage = matches!(kind, BehaviorKind::Charge)
-                    || (matches!(kind, BehaviorKind::Current) && has_ddt);
+                let storage = matches!(kind, BehaviorKind::Charge) || (current_law && has_ddt);
                 let device = b.device(Box::new(Behavior {
                     ax_static_qr: ax_static_qr
                         && derivatives.is_empty()
                         && (dynamic || resistor.is_some()),
                     dynamic,
+                    parameters,
                     nonfinite,
                     derivatives,
                     label: match (resistor.is_none(), loc) {
@@ -1805,6 +1828,7 @@ fn bind_derivatives(
 struct Behavior {
     ax_static_qr: bool,
     dynamic: bool,
+    parameters: Vec<(String, f64, Expr)>,
     nonfinite: Option<Arc<AtomicBool>>,
     derivatives: Vec<(usize, Expr)>,
     label: String,
@@ -1911,6 +1935,22 @@ impl DeviceEval for Behavior {
 
     fn has_dc_discontinuity(&self) -> bool {
         !self.dynamic && self.resistor.is_none() && !self.expr.is_continuous_expr()
+    }
+
+    fn behavioral_parameters(
+        &self,
+        bias: &[f64],
+        ac: bool,
+        add: &mut zams_solve::BehavioralParameterSink<'_>,
+    ) {
+        let mut gradient = Vec::new();
+        for (name, value, partial) in &self.parameters {
+            if ac {
+                gradient.clear();
+                gradient.extend((0..bias.len()).map(|i| partial.eval(bias, 0., i).1));
+            }
+            add(name, *value, partial.value(bias, 0.), &gradient);
+        }
     }
 
     fn storage_error(&self, bias: &[f64]) -> Option<String> {
@@ -2489,6 +2529,7 @@ R1 out 0 1k
         let device = Behavior {
             ax_static_qr: false,
             dynamic: false,
+            parameters: Vec::new(),
             nonfinite: None,
             derivatives: vec![],
             label: "b1".into(),

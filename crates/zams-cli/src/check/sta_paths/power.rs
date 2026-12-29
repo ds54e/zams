@@ -250,8 +250,8 @@ impl Power {
             let well = match kind {
                 Some("nwell" | "deepnwell") => Some(true),
                 Some("pwell" | "deeppwell") => Some(false),
-                None if pin == "vpb" => Some(true),
-                None if pin == "vnb" => Some(false),
+                None if pin == "vpb" || pin == "vnw" => Some(true),
+                None if pin == "vnb" || pin == "vpw" => Some(false),
                 _ => None,
             };
             if let Some(positive) = well {

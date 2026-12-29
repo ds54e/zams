@@ -1305,6 +1305,29 @@ impl Circuit {
 
     fn sens_partials(&self, bias: &[f64], ac: bool) -> Result<Partials> {
         let mut parts = self.collect_partials(bias, ac, self.core.sens_devices.iter())?;
+        for device in &self.core.devices {
+            let dev = &device.0;
+            if dev.behavioral_source().is_none() {
+                continue;
+            }
+            let nodes = dev.nodes();
+            let &[p, n, ..] = nodes else { continue };
+            let local: Vec<_> = nodes.iter().map(|&n| voltage(bias, n)).collect();
+            let rows = (self.residual_row(p), self.residual_row(n));
+            dev.behavioral_parameters(&local, ac, &mut |name, value, partial, gradient| {
+                let j = parts.label(name, value);
+                // The DC term also drives the AC bias adjoint. Stamp it once,
+                // independently of the number of nonzero Jacobian columns.
+                parts.stamp(j, rows, (GROUND, GROUND), -partial, 0., 0.);
+                if ac {
+                    for (&node, &dg) in nodes.iter().zip(gradient) {
+                        if node != GROUND && dg != 0. {
+                            parts.stamp(j, rows, (node, GROUND), 0., dg, 0.);
+                        }
+                    }
+                }
+            });
+        }
         if !ac {
             self.transistor_partials(bias, &mut parts, |_| true)?;
         }
