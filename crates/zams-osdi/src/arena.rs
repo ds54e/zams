@@ -1730,7 +1730,8 @@ impl InstanceBuilder {
                         .ptr::<Data>(m.inst_bytes - size_of::<Data>())
                         .write(size.as_mut_ptr().cast());
                 }
-                HostSimParamTable::with_paras(
+                let handle = a.callback_handle();
+                let status = HostSimParamTable::with_paras(
                     gmin,
                     tnom,
                     a.configured_model.tolerances,
@@ -1743,7 +1744,7 @@ impl InstanceBuilder {
                                 (*out).flags = INIT_HIDDEN_STATE;
                             }
                             (m.setup_instance)(
-                                a.callback_handle(),
+                                handle,
                                 inst,
                                 model,
                                 temperature,
@@ -1753,7 +1754,9 @@ impl InstanceBuilder {
                             )
                         })
                     },
-                )?;
+                );
+                crate::limiter::check_log(handle)?;
+                status?;
                 if !size.is_empty() {
                     let shared = a.configured_model.intern_size(size);
                     a.storage
@@ -1891,7 +1894,8 @@ impl OsdiArena {
     fn setup_private_model(&mut self, key: &ModelKey) -> Result<()> {
         self.private_builder_model()?;
         let model = self.configured_model.storage.ptr(0);
-        HostSimParamTable::with_paras(
+        let handle = self.callback_handle();
+        let status = HostSimParamTable::with_paras(
             f64::from_bits(key.gmin),
             f64::from_bits(key.tnom),
             key.tolerances,
@@ -1899,10 +1903,12 @@ impl OsdiArena {
                 // SAFETY: The builder owns this model exclusively. Both parameter and status
                 // records live through the synchronous callback.
                 setup_status("model", 0, |out| unsafe {
-                    (self.model().setup_model)(self.callback_handle(), model, paras, out)
+                    (self.model().setup_model)(handle, model, paras, out)
                 })
             },
-        )?;
+        );
+        crate::limiter::check_log(handle)?;
+        status?;
         let model = Arc::get_mut(&mut self.configured_model).expect("private model");
         if let Some(set) = self.lib.set_bypass {
             let opts = model.bypass;
@@ -1935,7 +1941,7 @@ impl OsdiArena {
         if self.probing {
             crate::limiter::probe_handle()
         } else {
-            ptr::null_mut()
+            self.storage.ptr(0)
         }
     }
 
@@ -4513,6 +4519,7 @@ impl OsdiArena {
         let flags = mode.native_flags(flags);
         self.prepare_transitions(abstime);
         let (solve, prev_state, next_state) = self.prepare_buffers(false);
+        let handle = self.callback_handle();
         let m = &self.lib.models[self.id];
         let bound_step;
         let corner;
@@ -4537,14 +4544,10 @@ impl OsdiArena {
                         },
                         dt,
                     };
-                    (m.eval)(
-                        self.callback_handle(),
-                        inst,
-                        model,
-                        (&raw mut info).cast::<OsdiSimInfo>(),
-                    )
+                    (m.eval)(handle, inst, model, (&raw mut info).cast::<OsdiSimInfo>())
                 },
             );
+            crate::limiter::check_log(handle)?;
             Self::check_return(ret)?;
             corner = ret & RET_FLAG_STOP_STEP != 0
                 || m.events
@@ -5566,6 +5569,16 @@ mod setup_tests {
                 }],
             }
         );
+    }
+
+    #[test]
+    fn logged_fatal_aborts_setup_even_with_clean_status() {
+        for (scope, _) in STAGES {
+            assert_eq!(
+                setup_error(scope, "fatal"),
+                OsdiError::FatalMessage("setup aborted".into())
+            );
+        }
     }
 
     #[test]

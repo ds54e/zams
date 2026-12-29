@@ -318,6 +318,357 @@ fn issue_1967_positional_diode_area_replays_named_area_draws() {
 }
 
 #[test]
+fn issue_1903_logged_fatal_aborts_op_and_transient() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "fat",
+        r#"`include "disciplines.vams"
+module fat(p,n);
+ inout p,n; electrical p,n;
+ analog begin
+  if (V(p,n) > 0.5) $fatal(1,"overvoltage %g",V(p,n));
+  I(p,n) <+ V(p,n)*1m;
+ end
+endmodule"#,
+    ) {
+        return;
+    }
+    let deck = "voltage limit\n.model f fat\nV1 a 0 1\nR1 a b 100\nN1 b 0 f\n.op\n.print op v(b) i(v1)\n.end";
+    let args = ["op", "bench.sp", "--osdi", "fat.osdi"];
+    // Synthetic qualification biases exceed the limit even on this legal deck.
+    fs::write(f.0.join("bench.sp"), deck.replace("a 0 1", "a 0 0.1")).unwrap();
+    let (csv, log) = f.repeatable(&args);
+    assert!(!log.contains("overvoltage"), "{log}");
+    let (_, current) = csv.lines().nth(1).unwrap().split_once(',').unwrap();
+    assert!((current.parse::<f64>().unwrap() + 0.1 / 1100.).abs() < 1e-14);
+
+    for (analysis, cmd) in [
+        (deck.to_owned(), args.as_slice()),
+        (
+            deck.replace("a 0 1", "a 0 PULSE(0 1 1n 1n 1n 5n 10n)")
+                .replace(".op\n.print op", ".tran 1n 4n\n.print tran"),
+            &["sim", "bench.sp", "--osdi", "fat.osdi"],
+        ),
+    ] {
+        fs::write(f.0.join("bench.sp"), analysis).unwrap();
+        for workers in ["1", "4"] {
+            let run = f
+                .command(cmd)
+                .args(["--threads", workers, "--json"])
+                .output()
+                .unwrap();
+            let json = String::from_utf8(run.stdout).unwrap();
+            // The real bias fails at execution time, after qualification.
+            assert_eq!(run.status.code(), Some(4), "{json}");
+            assert!(json.contains(r#""status":"ERROR","exit_code":4"#), "{json}");
+            assert!(json.contains("OSDI fatal: overvoltage"), "{json}");
+            assert!(String::from_utf8_lossy(&run.stderr).contains("overvoltage"));
+        }
+    }
+}
+
+#[test]
+fn idle_integral_keeps_history_at_unit_backward_euler_coefficient() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "hold",
+        r#"`include "disciplines.vams"
+module hold(inp,rst,out);
+ inout inp,rst,out; electrical inp,rst,out;
+ analog V(out) <+ idt(V(inp), 0.25, V(rst)>0.5);
+endmodule"#,
+    ) {
+        return;
+    }
+    // A stopped ramp has F = 0 and dF + k*dQ = 1 at h = 1 s.
+    // Its unit diagonal comes from storage, so keep the nonzero IC.
+    let deck = "stopped integrator
+.model f hold
+Vin a 0 0
+Vr r 0 0
+N1 a r out f
+R2 out 0 1k
+.tran 1 32 0 1
+.end";
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let (csv, log) = f.repeatable(&[
+        "sim",
+        "bench.sp",
+        "--osdi",
+        "hold.osdi",
+        "--method",
+        "be",
+        "--profile",
+        "--probe",
+        "v(out)",
+    ]);
+    assert_eq!(log_field(&log, "dt_max=").parse::<f64>().unwrap(), 1.);
+    assert!(
+        log_field(&log, "dt_hit_max_step=")
+            .parse::<usize>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(csv.lines().count(), 33);
+    for row in csv.lines().skip(1) {
+        let (_, out) = row.split_once(',').unwrap();
+        assert_eq!(out.parse::<f64>().unwrap(), 0.25);
+    }
+}
+
+#[test]
+fn issue_1904_integrator_reset_preserves_rc_charge() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "rint",
+        r#"`include "disciplines.vams"
+module rint(inp,rst,out);
+ inout inp,rst,out; electrical inp,rst,out;
+ parameter real ic=0;
+ analog V(out) <+ idt(1e6*V(inp), ic, V(rst)>0.5);
+endmodule
+module rvolt(inp,rst,init,out);
+ inout inp,rst,init,out; electrical inp,rst,init,out;
+ analog V(out) <+ idt(1e6*V(inp), V(init), V(rst)>0.5);
+endmodule"#,
+    ) {
+        return;
+    }
+    for method in ["trap", "gear", "trbdf2", "be"] {
+        let run = |model: &str, reset: &str, supply: &str| {
+            let pins = if model == "rvolt" {
+                "a r init out"
+            } else {
+                "a r out"
+            };
+            let deck = format!(
+                "reset through RC
+.model f {model}
+Vin a 0 1
+Vr r 0 {reset}
+Vref ref 0 {supply}
+Rhi ref init 3k
+Rlo init 0 1k
+N1 {pins} f
+R2 out o2 1k
+C2 o2 0 10p
+.tran 10n 11u
+.end"
+            );
+            fs::write(f.0.join("bench.sp"), deck).unwrap();
+            let (csv, _) = f.repeatable(&[
+                "sim",
+                "bench.sp",
+                "--osdi",
+                "rint.osdi",
+                "--method",
+                method,
+                "--probe",
+                "v(out),v(o2),v(init)",
+            ]);
+            let wave = csv
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    let mut values = line.split(',').map(|s| s.parse::<f64>().unwrap());
+                    std::array::from_fn(|_| values.next().unwrap())
+                })
+                .collect::<Vec<[f64; 4]>>();
+            assert_eq!(wave.len(), 1100, "{model} {method}");
+            wave
+        };
+        let pulse = "PULSE(0 1 2u 10n 10n 1u 3u)";
+        let reference = run("rint ic=0.25", pulse, "1");
+        let divider = run("rvolt", pulse, "1");
+        for (&[t, out, load, init], &[_, expected, rc, _]) in divider.iter().zip(&reference) {
+            assert!((init - 0.25).abs() < 1e-12);
+            assert!(
+                (out - expected).abs() < 1e-8 && (load - rc).abs() < 1e-8,
+                "{method} {t}: {out} vs {expected}, RC {load} vs {rc}"
+            );
+        }
+        // Hold reset from t=0. A ramp on the divider also exercises the
+        // off-diagonal dF/dV(init) when the previous voltage is no longer exact.
+        for [t, out, load, init] in run("rvolt", "1", "1") {
+            assert!(
+                [out, load, init].iter().all(|v| (v - 0.25).abs() < 1e-10),
+                "{method} {t}: {out} {load} {init}"
+            );
+        }
+        for [t, out, _, init] in run("rvolt", "1", "PWL(0 1 1u 1 2u 2)") {
+            let expected = 0.25 * (t * 1e6).clamp(1., 2.);
+            assert!(
+                (init - expected).abs() < 1e-10 && (out - init).abs() < 1e-10,
+                "{method} {t}: {out} {init} vs {expected}"
+            );
+        }
+        for (ic, wave) in [(0., run("rint ic=0", pulse, "1")), (0.25, reference)] {
+            let at = |index: usize| {
+                let [_, out, load, _] = wave[index - 1];
+                (out, load)
+            };
+            // 1 V/us, held from 2.005 to 3.015 us. Five ns into reset the
+            // capacitor retains exp(-0.5) of the pre-reset 1.995 V excess.
+            // Repeat across three periods to catch stale device stamps.
+            for (index, expected) in [
+                (190, 1.9),
+                (250, 0.),
+                (400, 0.985),
+                (550, 0.),
+                (700, 0.985),
+                (850, 0.),
+                (1000, 0.985),
+            ] {
+                let v = at(index).0;
+                assert!(
+                    (v - ic - expected).abs() < 2e-3,
+                    "{method} {ic} {index} {v}"
+                );
+            }
+            let (out, load) = at(201);
+            assert!((out - ic).abs() < 1e-8, "{method} {ic} {out}");
+            assert!(
+                (load - ic - 1.995 * (-0.5_f64).exp()).abs() < 0.01,
+                "{method} {ic} {load}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1912_curved_psp_terminal_still_allows_smaller_steps() {
+    // Minimal noise transfer to select PSP qualification. At the first
+    // bias the true slope is 0.1 S. The ordinary and 16x secants both
+    // miss by more than 0.1%, but two smaller stencils resolve the slope.
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "curved",
+        r#"`include "disciplines.vams"
+module PSP103VA(DI, SI, NOII);
+ inout DI,SI,NOII; electrical DI,SI,NOII;
+ (* units = "" *) real cigid,sdint,sid;
+ analog begin
+   cigid=1e-4; sdint=1.; sid=1e-12;
+   I(NOII) <+ white_noise(1e-12, "igig");
+   I(DI,SI) <+ 1e-4*I(NOII) + 1e-6*tanh(1e5*(V(DI,SI)-0.025));
+ end
+endmodule"#,
+    ) {
+        return;
+    }
+    fs::write(
+        f.0.join("bench.sp"),
+        "curved terminal law
+.model f PSP103VA
+Vd d 0 0.025
+Vs s 0 0
+Vn n 0 0
+N1 d s n f
+.op
+.print op i(vd)
+.end",
+    )
+    .unwrap();
+    let (csv, _) = f.repeatable(&["op", "bench.sp", "--osdi", "curved.osdi"]);
+    assert_eq!(csv.lines().nth(1).unwrap().parse::<f64>().unwrap(), 0.);
+}
+
+#[test]
+fn issue_1912_psp103_cold_power_switch_matches_parallel_devices() {
+    let f = Fixture::new();
+    let lib = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    if !lib.is_file() {
+        eprintln!("optional PSP103 library unavailable");
+        return;
+    }
+    let current = |devices: &str, temp: i32| {
+        let deck = format!(
+            "power switch
+.model mn psp103va type=1
+Vd d 0 1.2
+Vg g 0 1.2
+Vs s 0 0
+Vb b 0 0
+{devices}
+.temp {temp}
+.op
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let (csv, _) = f.repeatable(&[
+            "dc",
+            "--netlist",
+            "bench.sp",
+            "--osdi",
+            lib.to_str().unwrap(),
+            "--probe",
+            "i(vd)",
+        ]);
+        csv.lines().nth(1).unwrap().parse::<f64>().unwrap()
+    };
+    for temp in [0, -40] {
+        let single = current("N1 d g s b mn w=10u l=0.1u m=4000", temp);
+        let parallel = current(
+            "N1 d g s b mn w=10u l=0.1u m=2000\nN2 d g s b mn w=10u l=0.1u m=2000",
+            temp,
+        );
+        assert!(
+            (single - parallel).abs() < 1e-8,
+            "{temp}: {single} {parallel}"
+        );
+        if temp == 0 {
+            assert!((single + 47.7238).abs() < 1e-4, "{single}");
+        }
+    }
+}
+
+#[test]
+fn issue_1914_coupled_amplifier_corner_is_independent_of_card_order() {
+    let f = Fixture::new();
+    let deck = "coupled amplifier
+RL out 0 10k
+Vin s 0 PULSE(0 10m 1u 0.1u 0.1u 2u 5u)
+C1 s b 1u
+R1 vcc b 47k
+R2 b 0 10k
+Vcc vcc 0 10
+Rc vcc c 2k
+Re e 0 1k
+Q1 c b e qn
+C2 c out 1u
+.model qn npn(bf=100)
+.tran 50n 20u
+.meas tran vo find v(out) at=2.5u
+.end";
+    for (net, expected) in [
+        (deck.to_owned(), -0.0160428),
+        (
+            deck.replace("PULSE(0 10m 1u 0.1u 0.1u 2u 5u)", "SIN(0 10m 100k)"),
+            -0.0160407,
+        ),
+        (
+            deck.replace("Q1 c b e qn", "M1 c b e 0 qn w=10u l=1u")
+                .replace("npn(bf=100)", "nmos(level=1 vto=0.5 kp=100u)"),
+            -0.0077795,
+        ),
+    ] {
+        let reordered = net
+            .replace("RL out 0 10k\n", "")
+            .replace(".model", "RL out 0 10k\n.model");
+        for input in [net, reordered] {
+            fs::write(f.0.join("bench.sp"), &input).unwrap();
+            let (_, log) = f.repeatable(&["sim", "bench.sp", "--probe", "v(out)"]);
+            // Compare at 2.5 us with the ngspice reference to within 2 uV.
+            let v = log_field(&log, "vo = ");
+            assert!(
+                (v.parse::<f64>().unwrap() - expected).abs() < 2e-6,
+                "{input}\n{v}"
+            );
+        }
+    }
+}
+
+#[test]
 fn issue_1130_only_circuit_biases_emit_model_messages() {
     let f = Fixture::new();
     if !f.compile_osdi(

@@ -4522,6 +4522,10 @@ impl CircuitBuilder {
             wave_rows: self.channels.iter().map(|c| c.waves.clone()).collect(),
             controlled_sources: self.controlled_sources,
             norton_ports: self.norton_ports,
+            implicit_rows: layouts
+                .iter()
+                .flat_map(osdi::BoundLayout::implicit_rows)
+                .collect(),
             layouts: layouts.into(),
             ic_nodes: self.ic_nodes,
             thermal,
@@ -4815,6 +4819,7 @@ struct Core {
     controlled_sources: usize,
     norton_ports: Vec<NortonPort>,
     layouts: Arc<[osdi::BoundLayout]>,
+    implicit_rows: Box<[usize]>,
     branches: BTreeMap<String, Node>,
     current_rows: Vec<bool>,
     switch_initial_on: Vec<bool>,
@@ -7169,6 +7174,11 @@ impl ReducedNewton {
         modal: Option<&ModalReduction>,
     ) -> std::result::Result<Self, &'static str> {
         let core = &circuit.core;
+        // A reduced private block has already combined dF and k*dQ.
+        // Leave switchable integrator constraints to full Newton.
+        if !core.implicit_rows.is_empty() {
+            return Err("implicit_storage");
+        }
         let ax_qr = modal.is_none() && circuit.ax_static_qr_active_with(true);
         if !ax_qr
             && (core.devices.len() != core.diode_charge_count + circuit.mos1_devices().count()
@@ -10451,6 +10461,7 @@ impl LimitedNrTelemetry {
 // seed stays live until its replacement has passed all convergence checks.
 #[derive(Default, Debug)]
 struct NewtonScratch {
+    clamped: Vec<bool>,
     limited_nr: LimitedNrTelemetry,
     dc_dense: DenseScratch,
     inconclusive: Vec<std::sync::atomic::AtomicU64>,
@@ -10491,6 +10502,11 @@ impl NewtonScratch {
             .max()
             .unwrap_or(0);
         Self {
+            clamped: if core.implicit_rows.is_empty() {
+                Vec::new()
+            } else {
+                vec![false; core.q.lin.dim()]
+            },
             flow: FlowScratch {
                 local: Vec::with_capacity(m),
                 out: LocalStamp::with_capacity(m),
@@ -12370,6 +12386,27 @@ impl Workspace {
             StampForm::Absolute
         };
         self.stamp_system(circuit, t, x, eq, arenas, form);
+        if matches!(eq, Equation::Transient(..)) && self.native_error.is_none() {
+            for &i in circuit.implicit_rows() {
+                let native = self.native.as_ref().unwrap();
+                if native.integral_clamped(i, x[i]) {
+                    // A reset replaces the entire private row with F = 0.
+                    // Copy dF directly, since subtracting k*dQ would lose
+                    // small derivatives of a voltage-dependent initial value.
+                    let mut rhs = -native.f[i];
+                    let slots = self.matrix.row_slots(i);
+                    let entries = self.matrix.entries_mut();
+                    for slot in slots {
+                        let (j, g) = &mut entries[slot];
+                        *g = native.jacobian_at_csr_slot(slot);
+                        if !delta {
+                            rhs += *g * x[*j];
+                        }
+                    }
+                    self.rhs[i] = rhs;
+                }
+            }
+        }
     }
 
     fn same_constant_devices(&self, circuit: &Circuit) -> bool {
@@ -12641,8 +12678,10 @@ impl Workspace {
         }
         // The residual above needs G alone. Match the direct CSC order on
         // shared slots. Shorted and floating rows project the static system first.
-        let seed_delta =
-            form == StampForm::Delta && self.shorts.is_empty() && self.floating.is_none();
+        let seed_delta = form == StampForm::Delta
+            && self.shorts.is_empty()
+            && self.floating.is_none()
+            && circuit.implicit_rows().is_empty();
         let seed_rc = seed_delta && osdi::seed_charge(devices.len(), self.native.as_deref());
         if let (true, Equation::Transient(k, _)) = (seed_rc, eq) {
             if let Err(e) = self.rc.stamp(entries, self.workers, |v, _, c| *v += k * c) {
@@ -16980,6 +17019,23 @@ impl Circuit {
     pub(crate) fn trap_storage(&self, i: usize) -> bool {
         self.has_charge_storage(i) || self.core.native_storage[i]
     }
+    pub(crate) fn implicit_rows(&self) -> &[usize] {
+        &self.core.implicit_rows
+    }
+
+    pub(crate) fn clamped_integrals(&self, t: f64, x: &[f64]) -> Result<Vec<usize>> {
+        let mut w = self.workspace.lock().unwrap();
+        w.invalidate_probe_jr();
+        let n = w.native.as_mut().unwrap();
+        n.eval(t, x, EvalMode::SAMPLE, self.core.gmin, true)?;
+        Ok(self
+            .implicit_rows()
+            .iter()
+            .copied()
+            .filter(|&i| n.integral_clamped(i, x[i]))
+            .collect())
+    }
+
     pub(crate) fn capacitance(&self, t: f64, x: &[f64]) -> Result<Matrix> {
         let mut w = self.workspace.lock().unwrap();
         let w = &mut *w;
@@ -20094,7 +20150,12 @@ impl Circuit {
                 shared,
             )?;
         }
-        let direct = fixed_sparse && matches!(eq, Equation::Transient(..)) && w.shorts.is_empty();
+        // Direct CSC and seeded native stamps can fold k*dQ into dF.
+        // Implicit rows need the separate tangents to recognize a reset.
+        let direct = fixed_sparse
+            && matches!(eq, Equation::Transient(..))
+            && w.shorts.is_empty()
+            && self.implicit_rows().is_empty();
         w.prepare_condense(self, direct);
         // Rapid motion can skip a configured TRAL trial. In that case
         // the native evaluator uses the ordinary inline bypass policy.
@@ -20733,6 +20794,7 @@ impl Circuit {
                         // radius. TRAL keeps ownership of its own endpoint.
                         let reuse = exact
                             && !used_bypass
+                            && self.core.implicit_rows.is_empty()
                             && matches!(eq, Equation::Transient(..))
                             && self.pure_osdi_transient()
                             && native.reuse_newton_residual(t, x, &y, self.core.gmin, pool);
@@ -20767,7 +20829,8 @@ impl Circuit {
                                         }
                                         .with_sources(eq.perturb()),
                                         self.core.gmin,
-                                        mode == JumpSolve::Refined,
+                                        mode == JumpSolve::Refined
+                                            || (transient && !self.core.implicit_rows.is_empty()),
                                         pool,
                                     )
                                     .map(|_| false)
@@ -21168,13 +21231,7 @@ impl Circuit {
             };
             let recycle_until = if transient {
                 limit - 3
-            } else if matches!(eq, Equation::Jump(..))
-                && (self.traits().osdi
-                    || self.traits().nl_charge
-                    // Dependent flux rows can lose a winding current
-                    // in the unscaled differentiated solve.
-                    || !self.core.ideal_turns.is_empty())
-            {
+            } else if matches!(eq, Equation::Jump(..)) {
                 limit + 20
             } else {
                 limit
@@ -21418,7 +21475,14 @@ impl Circuit {
             let q = &workspace.newton_scratch.charge;
             let residual = &workspace.newton_scratch.flow.r;
             let scale = &workspace.newton_scratch.flow.scale;
+            // Recheck the algebraic constraint at the unlimited solution.
+            for &i in self.implicit_rows() {
+                workspace.newton_scratch.clamped[i] = native.integral_clamped(i, y[i]);
+            }
             let row_balanced = |i: usize| {
+                if workspace.newton_scratch.clamped.get(i) == Some(&true) {
+                    return residual[i].abs() <= self.transient_residual_atol(i);
+                }
                 let (flow, stored) = if floating.is_some_and(|p| p.summed[i]) {
                     // The projected history contains only external current.
                     (workspace.newton_scratch.native_rows[i], 0.)
@@ -21530,14 +21594,17 @@ impl Circuit {
 
     fn small_update_in(&self, x: &[f64], y: &[f64], mode: JumpSolve) -> bool {
         x.iter().zip(y).enumerate().all(|(i, (a, b))| {
-            // Refined jumps can jitter at a gate by a few pV. Use the same
-            // fraction of VNTOL as native models, retaining full verification.
-            let atol =
-                if mode == JumpSolve::Refined && self.device_storage(i) && !self.source_branch(i) {
-                    (self.core.tolerances[2] / 1000.).max(1e-12)
-                } else {
-                    1e-12
-                };
+            // A floating pair of linear capacitor plates can jitter in
+            // common mode too. Only the refined jump uses a fraction of
+            // VNTOL, retaining full charge and differentiated KCL checks.
+            let atol = if mode == JumpSolve::Refined
+                && !self.source_branch(i)
+                && (self.device_storage(i) || self.differential(i))
+            {
+                (self.core.tolerances[2] / 1000.).max(1e-12)
+            } else {
+                1e-12
+            };
             (a - b).abs() < self.state_atol(i, atol) + 1e-10 * b.abs()
         })
     }

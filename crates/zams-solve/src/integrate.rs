@@ -7936,7 +7936,27 @@ impl Simulator {
             let voltage_step = self.adaptive_analog()
                 && self.circuit.voltage_steps(&first, &last).next().is_some()
                 && self.circuit.has_storage();
-            if voltage_step {
+            // Both asserting and releasing an idt reset change the equation.
+            // A clamped endpoint has zero rate. Confirm the change with the
+            // model tangents so a smooth zero crossing keeps its LTE test.
+            let c = &self.circuit;
+            let integral_reset = self.adaptive_analog()
+                && c.implicit_rows().iter().any(|&i| {
+                    let (a, b) = (self.accepted.qdot[i], -endpoint.flow[i]);
+                    let tol = c.flow_atol(i);
+                    (a.abs() <= tol || b.abs() <= tol)
+                        && (a != b || self.accepted.q[i] != endpoint.charge[i])
+                })
+                && {
+                    c.native_restore(&self.accepted.native)?;
+                    let before = c.clamped_integrals(self.time, &first)?;
+                    c.native_restore(&self.accepted.native)?;
+                    let after = c.clamped_integrals(end, &last)?;
+                    c.native_restore(&endpoint.native)?;
+                    before != after
+                };
+            let impulse = voltage_step || integral_reset;
+            if impulse {
                 let resolution = self.behavioral_step_resolution();
                 if h > resolution || !euler {
                     if h > resolution {
@@ -7952,7 +7972,7 @@ impl Simulator {
                 }
             }
             // Require Newton convergence on the short impulse step.
-            let waive_lte = (meyer_start || escaping || voltage_step) && euler;
+            let waive_lte = (meyer_start || escaping || impulse) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 self.stats.failures.record(end, h, Failure::Lte(top));
@@ -8394,7 +8414,10 @@ impl Simulator {
                 bound_step: endpoint.bound_step,
                 native: endpoint.native.take(),
                 tral,
-                truncation: charge_control.then(|| {
+                // An impulse retry can switch to Euler after charge_control
+                // was chosen. Only a trial that took a truncation sample
+                // has the device-local charges needed by the next stencil.
+                truncation: start_storage.is_some().then(|| {
                     endpoint
                         .native_truncation
                         .take()
@@ -8613,7 +8636,8 @@ impl Simulator {
                 || self.bdf_predictor()
                 || (self.config.adaptive && self.circuit.tap_histories().next().is_some());
             let corner = keep_previous
-                && (native_corner
+                && (integral_reset
+                    || native_corner
                     || charge_corner.is_some()
                     || merged_corner
                     || self.circuit.is_corner(end));

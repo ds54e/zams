@@ -53,6 +53,7 @@ pub enum OsdiError {
     EvalFailed {
         flags: u32,
     },
+    FatalMessage(String),
     LayoutMismatch(String),
     InvalidNodeIndex {
         index: usize,

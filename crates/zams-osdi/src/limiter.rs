@@ -2,8 +2,28 @@ use crate::abi::*;
 use crate::library::{invalid, name};
 use crate::{OsdiError, Result};
 use libloading::Library;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char};
 use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// Some compilers log $fatal and return without setting EVAL_RET_FLAG_FATAL.
+// The handle identifies one synchronous call. Never dereference a pointer
+// returned by the library, or serialize ordinary evaluations on the log lock.
+static FATALS: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn check_log(handle: Data) -> Result<()> {
+    if PENDING.load(Ordering::Acquire) {
+        let mut messages = FATALS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(message) = messages.remove(&handle.addr()) {
+            PENDING.store(!messages.is_empty(), Ordering::Release);
+            return Err(OsdiError::FatalMessage(message));
+        }
+    }
+    Ok(())
+}
 
 // OSDI returns the simulator's opaque eval handle to the logger. Tag only
 // synthetic biases, even when another arena is solving with the same DSO.
@@ -33,6 +53,14 @@ unsafe extern "C" fn log(_handle: Data, msg: *mut c_char, level: u32) {
     } else {
         ("", "")
     };
+    if level & LOG_LVL_MASK == LOG_LVL_FATAL && !_handle.is_null() {
+        let mut messages = FATALS.lock().unwrap_or_else(|e| e.into_inner());
+        messages
+            .entry(_handle.addr())
+            .or_insert_with(|| format!("{prefix}{msg}{suffix}").trim_end().to_owned());
+        PENDING.store(true, Ordering::Release);
+        return;
+    }
     // Direct stdout writes bypass Rust's per-test capture and can interrupt
     // another test's result. Keep I/O failures inside the native callback.
     if stderr {

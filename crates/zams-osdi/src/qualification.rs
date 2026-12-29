@@ -862,11 +862,46 @@ impl OsdiArena {
                         // cancellation even away from weak inversion.
                         let nqs_row =
                             nqs && self.scatter().slot_class.get(row) == Some(&SlotClass::Internal);
-                        if kind == 0 && fd.is_finite() && (step < limit || nqs_row) {
-                            cancelled.push((row, expected));
+                        // PSP103 also cancels internal currents before scaling
+                        // the terminal result by $mfactor. Shrinking the span
+                        // amplifies that noise. Verify the wider secant below
+                        // with the original absolute and relative tolerances.
+                        let psp_terminal = psp_transfer.is_some()
+                            && self.scatter().slot_class.get(row) == Some(&SlotClass::Terminal);
+                        if kind == 0 && fd.is_finite() && (step < limit || nqs_row || psp_terminal)
+                        {
+                            let retry = (psp_terminal && step >= limit).then_some(limit);
+                            cancelled.push((row, expected, retry));
                         } else {
                             min_step = Some(min_step.unwrap_or(0.).max(limit));
                         }
+                    }
+                }
+            }
+            if !cancelled.is_empty() {
+                // A small current change on top of a large junction
+                // current can require a wider span to resolve.
+                let (hi, lo) = (bias[col] + 16. * h, bias[col] - 16. * h);
+                sample(self, hi)?;
+                let upper = self.residual_with_ground(false).to_vec();
+                sample(self, lo)?;
+                let lower = self.residual_with_ground(false);
+                for (row, expected, retry) in cancelled {
+                    let (u, v) = (upper[row], lower[row]);
+                    if !derivative_matches(
+                        (u - v) / (hi - lo),
+                        expected,
+                        FLOORS[0],
+                        u.abs().max(v.abs()),
+                        hi - lo,
+                    ) {
+                        // Curvature can make the wider PSP terminal secant
+                        // worse. Retain the original full-column refinement
+                        // and its roundoff limit when shrinking was viable.
+                        let Some(limit) = retry else {
+                            return Err(mismatch.unwrap());
+                        };
+                        min_step = Some(min_step.unwrap_or(0.).max(limit));
                     }
                 }
             }
@@ -903,29 +938,6 @@ impl OsdiArena {
                         return Err(invalid(format!(
                             "{which} row {row} col {col}: stamped {expected:e}, refined FD {fd:e} at bias {bias:?}"
                         )));
-                    }
-                }
-            }
-            if let Some(error) = mismatch
-                && !cancelled.is_empty()
-            {
-                // A small current change on top of a large junction
-                // current can require a wider span to resolve.
-                let (hi, lo) = (bias[col] + 16. * h, bias[col] - 16. * h);
-                sample(self, hi)?;
-                let upper = self.residual_with_ground(false).to_vec();
-                sample(self, lo)?;
-                let lower = self.residual_with_ground(false);
-                for (row, expected) in cancelled {
-                    let (u, v) = (upper[row], lower[row]);
-                    if !derivative_matches(
-                        (u - v) / (hi - lo),
-                        expected,
-                        FLOORS[0],
-                        u.abs().max(v.abs()),
-                        hi - lo,
-                    ) {
-                        return Err(error);
                     }
                 }
             }

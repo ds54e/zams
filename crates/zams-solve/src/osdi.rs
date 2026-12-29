@@ -213,6 +213,7 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
     match e {
         zams_osdi::OsdiError::NoiseDensity(msg) => crate::api::AmsError::NoiseUnresolved(msg),
         zams_osdi::OsdiError::EvalFailed { .. } => error(format!("{FATAL_PREFIX} {e}")),
+        zams_osdi::OsdiError::FatalMessage(msg) => error(format!("{FATAL_PREFIX} {msg}")),
         _ => error(format!("OSDI: {e}")),
     }
 }
@@ -6866,6 +6867,10 @@ impl BoundLayout {
         self.implicit_storage().next().is_some()
     }
 
+    pub(super) fn implicit_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.implicit_storage().map(|slot| self.rows[slot])
+    }
+
     pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = (Node, Node, bool)> + '_ {
         let node = |slot| {
             if slot == abi::GROUND {
@@ -8037,7 +8042,11 @@ impl Instance {
             gauge: Gauge::new(&arena.purity_report().gauge_slots, l.local_names()),
             check_time: arena.stamp_may_depend_on_time(),
             same_as_previous: i > 0 && arena.same_pure_setup(&arenas[i - 1]),
-            eligible: arena.purity_report().time_independent
+            // An arbitrarily small control change can replace an implicit
+            // storage equation with its reset constraint. A nearby affine
+            // stamp from the other branch cannot certify this device.
+            eligible: !l.has_implicit_storage()
+                && arena.purity_report().time_independent
                 && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
                     || (arena.stateless_instance() && arena.purity_report().periodic_memoryless())),
             latency: Latency::Active,
@@ -9994,7 +10003,7 @@ impl Native {
             .iter()
             .peekable();
         for (i, d) in self.devices.iter_mut().enumerate() {
-            let anchor = image.and_then(|s| s.anchors[i].as_ref());
+            let anchor = image.filter(|_| d.eligible).and_then(|s| s.anchors[i].as_ref());
             d.limiter_bias = biases
                 .next_if(|(lane, _)| *lane == i)
                 .map(|(_, bias)| bias.clone());
@@ -10795,6 +10804,18 @@ impl Native {
     }
     pub(super) fn jacobian_at_csr_slot(&self, csr_slot: usize) -> f64 {
         self.jr[self.resist_csc[csr_slot]]
+    }
+
+    // OpenVAF changes the private idt row from Q = x to the algebraic
+    // constraint F = x - ic, Q = ic while reset is asserted. Check the
+    // tangent as well: a stopped ramp can also have x = Q and F = 0.
+    pub(super) fn integral_clamped(&self, i: usize, x: f64) -> bool {
+        let slot = self.jq.slot(i, i);
+        self.has_jacobian
+            && !self.combined_jacobian
+            && self.f[i] == x - self.q[i]
+            && self.jacobian_at_csr_slot(self.jq_slots[slot].2) == 1.
+            && self.jq_csc[self.charge_csc[slot]] == 0.
     }
     pub(super) fn defect_sample(
         &mut self,

@@ -1,9 +1,13 @@
 #define CUSTOM_DESCRIPTORS
 #include "mock_resistor.c"
 
+MOCK_EXPORT void (*osdi_log)(void *, char *, uint32_t);
+
 // Only explicit fault labels inject setup errors.
-static void report_errors(const char *label, OsdiInitInfo *out) {
-    if (!strcmp(label, "null")) {
+static void report_errors(void *h, const char *label, OsdiInitInfo *out) {
+    if (!strcmp(label, "fatal")) {
+        osdi_log(h, "setup aborted", LOG_LVL_FATAL);
+    } else if (!strcmp(label, "null")) {
         out->num_errors = 1;
         out->errors = NULL;
     } else if (!strcmp(label, "misaligned")) {
@@ -25,7 +29,7 @@ static void model_errors(void *h, void *m, OsdiSimParas *p, OsdiInitInfo *out) {
 #ifdef REQUIRED_R
     if (!((Model *)m)->r_given) ((Model *)m)->r = 0.;
 #endif
-    report_errors(((Model *)m)->label, out);
+    report_errors(h, ((Model *)m)->label, out);
 }
 
 static void instance_errors(void *h, void *i, void *m, double temp, uint32_t nt,
@@ -36,7 +40,7 @@ static void instance_errors(void *h, void *i, void *m, double temp, uint32_t nt,
 #endif
     Instance *inst = i;
     inst->collapsed = !strcmp(inst->label, "short");
-    report_errors(inst->label, out);
+    report_errors(h, inst->label, out);
 }
 
 MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = OSDI_VERSION_MINOR_CURR;
