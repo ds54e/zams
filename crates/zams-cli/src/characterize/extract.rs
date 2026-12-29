@@ -133,11 +133,11 @@ fn elaborate(cards: &Cards, s: &Spec) -> Result<LoadedDeck> {
     Ok(deck)
 }
 
-pub(super) fn require_dc_start(deck: &LoadedDeck) -> Result<()> {
+pub(super) fn require_dc_start(deck: &LoadedDeck, format: &str) -> Result<()> {
     if !deck.ic.is_empty() {
-        return Err(Exit::Input.error(
-            "Liberty characterization requires DC initialization. Remove .ic cards from the netlist",
-        ));
+        return Err(Exit::Input.error(format!(
+            "{format} characterization requires DC initialization. Remove .ic cards from the netlist"
+        )));
     }
     Ok(())
 }
@@ -157,7 +157,7 @@ pub(super) fn prepare(s: &Spec, mode: PowerMode) -> Result<(Vec<Extracted>, Opti
             }
         })?;
     if let Some(deck) = &deck {
-        require_dc_start(deck)?;
+        require_dc_start(deck, "Liberty")?;
     }
     Ok((cells, deck))
 }
@@ -285,7 +285,7 @@ fn analyze(
     signals: &[&str],
     deck: &LoadedDeck,
 ) -> Result<(Vec<String>, String, u64)> {
-    require_dc_start(deck).map_err(|e| def.topology(e))?;
+    require_dc_start(deck, "Liberty").map_err(|e| def.topology(e))?;
     if !deck.extra.is_empty()
         || !deck.typed.is_empty()
         || !deck.nports.is_empty()

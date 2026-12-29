@@ -255,19 +255,14 @@ impl Circuit {
         let (driven, initial, solves) =
             self.initial_envelope(f0, k, gain.value(0.), unsupported)?;
         let system = &driven.system;
-        let point = |harmonics| HarmonicBalance {
-            frequency_hz: f0,
-            harmonics,
-            fft_size: system.n,
-        };
         let mut grids = [
-            GridHistory::new(system, &initial, system.n)?,
-            GridHistory::new(system, &initial, 2 * system.n + 1)?,
+            GridHistory::new(system, &initial.harmonics, system.n)?,
+            GridHistory::new(system, &initial.harmonics, 2 * system.n + 1)?,
         ];
         let mut blocks = Blocks::new(&driven.jacobian.0, k + 1)?;
         let mut trace = EnvelopeTrace {
             times: vec![0.],
-            points: vec![point(initial)],
+            points: vec![initial],
             work: EnvelopeWork::default(),
         };
         let mut t = 0.;
@@ -343,11 +338,12 @@ impl Circuit {
                     }
                     let factor = stencil.step_factor(lte);
                     if lte <= 1. {
+                        let point = driven.envelope_point(self, f0, x)?;
                         for (grid, q) in grids.iter_mut().zip(charge) {
                             grid.commit(q);
                         }
                         trace.times.push(end);
-                        trace.points.push(point(x));
+                        trace.points.push(point);
                         trace.work.outer_steps += 1;
                         if value != 0. {
                             last_active = n + 1;

@@ -777,6 +777,8 @@ fn probe_circuit(deck: &mut LoadedDeck, cut: &Cut, name: &str) -> Result<Circuit
     let mut builder = builder?;
     let p = builder.node(&original);
     let n = builder.node(&port);
+    // The split terminal is only a probe contact. Keep the deck shunts at p.
+    builder.exclude_from_shunts(n);
     builder.named_voltage(name, p, n, zams_solve::Source::Dc(0.), Default::default())?;
     deck.finish_circuit(builder)
 }

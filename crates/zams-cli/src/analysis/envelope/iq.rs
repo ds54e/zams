@@ -148,6 +148,7 @@ pub(super) fn solve(
                 last_active.map(|(index, magnitude)| (&trace[index], magnitude)),
             )
             .map_err(|e| format!("IQ envelope step {i}: {e}"))?;
+        c.check_envelope_stability(&frame)?;
         fine_older = std::mem::replace(&mut fine_prev, charge);
         trace.push(frame);
     }

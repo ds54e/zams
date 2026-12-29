@@ -154,6 +154,9 @@ pub fn generate(s: &Spec, name: &str) -> Result<Report> {
         .as_ref()
         .map(|p| crate::deck::load_deck(p, &Default::default()))
         .transpose()?;
+    if let Some(deck) = &deck {
+        super::extract::require_dc_start(deck, "IBIS")?;
+    }
     let cell = Target {
         deck: deck.as_ref(),
         ..s.cells[0].into()

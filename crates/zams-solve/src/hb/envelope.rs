@@ -310,7 +310,45 @@ impl HbNewton for Step<'_> {
     }
 }
 
+impl DrivenSystem {
+    // Freeze slow time at each accepted state. The physical carrier
+    // Jacobians exclude the artificial damping of the BDF companion.
+    // Linear circuits keep the same poles as the checked initial point.
+    fn envelope_point(
+        &self,
+        c: &Circuit,
+        frequency_hz: f64,
+        harmonics: Spectrum,
+    ) -> Result<HarmonicBalance> {
+        if self.system.workers[0].traits().nonlinear() {
+            return self.checked_orbit(c, frequency_hz, harmonics);
+        }
+        Ok(HarmonicBalance {
+            frequency_hz,
+            harmonics,
+            fft_size: self.system.n,
+        })
+    }
+}
+
 impl Circuit {
+    /// Check fast-time Floquet stability of a lumped envelope point computed
+    /// by an external integrator, such as the complex I/Q solver.
+    pub fn check_envelope_stability(&self, point: &HarmonicBalance) -> Result<()> {
+        self.validate_lumped_envelope()?;
+        let k = point.harmonics.len().saturating_sub(1);
+        driven_grid(self.needs_fine_hb_grid(), point.frequency_hz, k, 1)?;
+        if point.harmonics[0].iter().any(|z| z.im != 0.)
+            || point
+                .harmonics
+                .iter()
+                .any(|row| row.len() != self.core.init.len() || row.iter().any(|z| !z.is_finite()))
+        {
+            return Err(error("invalid HB envelope coefficients"));
+        }
+        stability::driven(self, point, &self.worker_clone()?)
+    }
+
     /// RF circuit envelope on a uniform slow-time grid. Each entry of `gains`
     /// multiplies the SIN sources' carrier amplitudes, preserving their phases
     /// and DC offsets. Result `n` contains the normalized Fourier coefficients
@@ -358,14 +396,14 @@ impl Circuit {
         k: usize,
         gain: f64,
         unsupported: Option<&str>,
-    ) -> Result<(DrivenSystem, Spectrum, usize)> {
+    ) -> Result<(DrivenSystem, HarmonicBalance, usize)> {
         let (mut driven, seed) = self.driven_hb(f0, k, unsupported)?;
         let carrier = driven.system.drive[0].clone();
         for z in &mut driven.system.drive[0] {
             *z = *z * gain;
         }
         let (initial, solves) = driven.stationary_counted(seed)?;
-        let initial = driven.checked_orbit(self, f0, initial)?.harmonics;
+        let initial = driven.checked_orbit(self, f0, initial)?;
         driven.system.drive[0] = carrier;
         Ok((driven, initial, solves))
     }
@@ -393,18 +431,13 @@ impl Circuit {
         }
         let (driven, initial, solves) = self.initial_envelope(f0, k, gains[0], unsupported)?;
         let system = &driven.system;
-        let point = |harmonics| HarmonicBalance {
-            frequency_hz: f0,
-            harmonics,
-            fft_size: system.n,
-        };
-        let mut history = ChargeHistory::stationary(system, &initial, system.n)?;
+        let mut history = ChargeHistory::stationary(system, &initial.harmonics, system.n)?;
         // Linear laws cannot generate omitted harmonics. For nonlinear laws
         // maintain separate history sampled on the independent verification grid.
         let mut check = if system.workers[0].traits().nonlinear() {
             Some(ChargeHistory::stationary(
                 system,
-                &initial,
+                &initial.harmonics,
                 verification_size(system.n, self.needs_fine_hb_grid()),
             )?)
         } else {
@@ -415,7 +448,7 @@ impl Circuit {
         let mut fine = PhaseGrid::default();
         let needs_history = driven.devices.linear_rows.contains(&false);
         let mut points = Vec::with_capacity(gains.len());
-        points.push(point(initial));
+        points.push(initial);
         let mut last_active = 0;
         for (n, &gain) in gains.iter().enumerate().skip(1) {
             let step = Step {
@@ -441,7 +474,7 @@ impl Circuit {
                 // at x in phase order. Linear rows use spectral history only.
                 history.advance_reusing(&mut scratch.matvec.grid.charge);
             }
-            points.push(point(x));
+            points.push(driven.envelope_point(self, f0, x)?);
             if gain != 0. {
                 last_active = n;
             }

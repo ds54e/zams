@@ -1166,6 +1166,31 @@ fn liberty_rejects_node_ic_before_publishing_cell_or_macro() {
 }
 
 #[test]
+fn ibis_rejects_node_ic_before_replacing_a_valid_model() {
+    let dir = Dir::new();
+    let pad = include_str!("../fixtures/issues/1975/pad.sp");
+    let input = dir.0.join("pad.sp");
+    let spec = "netlist=\"pad.sp\"\nslews_ps=[40]\nvdd=1\nsettle_ps=1000\n\
+                bias_v=[-1.1,-0.5,0,0.25,0.5,0.75,1,1.5,2.2]";
+    fs::write(&input, pad.replace(".ic ", ".nodeset ")).unwrap();
+    let (prior, _) = dir.run(true, spec, 1, false);
+    // A DC-start transient into 50 ohms and 1 pF rises in 62.8 ps.
+    let ramp = prior.split_once("dV/dt_r ").unwrap().1;
+    let (_, times) = ramp.split_once('/').unwrap();
+    let rise = times.split_whitespace().next().unwrap();
+    assert!((rise.parse::<f64>().unwrap() * 1e12 - 62.8).abs() < 0.2);
+    fs::write(&input, pad).unwrap();
+    let result = dir.command(true, spec).output().unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        message.contains("IBIS characterization") && message.contains(".ic"),
+        "{message}"
+    );
+    assert_eq!(fs::read_to_string(dir.0.join("pad.ibs")).unwrap(), prior);
+}
+
+#[test]
 fn liberty_and_ibis_state_the_simulated_temperature() {
     let dir = Dir::new();
     let inv = include_str!("../../../../tests/fixtures/issues/1171/inv.sp");

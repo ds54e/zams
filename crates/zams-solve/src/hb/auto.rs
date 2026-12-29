@@ -312,8 +312,9 @@ impl Probe {
                 (log_lo + span * i as f64 / 80.).exp()
             };
             let right = sample(blocks, hi, &mut shape)?;
-            if left.im <= 0. && right.im >= 0. {
-                let (mut a, mut b) = (lo, hi);
+            if let Some((mut a, mut b)) = rising_bracket(lo, hi, left.im, right.im, |omega| {
+                Ok(sample(blocks, omega, &mut shape)?.im)
+            })? {
                 for _ in 0..55 {
                     let m = a + (b - a) * 0.5;
                     if m == a || m == b {
@@ -351,6 +352,44 @@ impl Probe {
         }
         Ok(seeds)
     }
+}
+
+// A crystal's series crossing and the rising parallel crossing can lie in
+// one scan interval. On a net drop with like-signed ends, look for a turn.
+// If the midpoint overshoots either end, follow the falling half containing
+// the series resonance until the rising zero is bracketed or the drop is
+// monotone at the sampled points. Keep the original brackets elsewhere.
+fn rising_bracket(
+    mut lo: f64,
+    mut hi: f64,
+    mut left: f64,
+    mut right: f64,
+    mut sample: impl FnMut(f64) -> Result<f64>,
+) -> Result<Option<(f64, f64)>> {
+    if left <= 0. && right >= 0. {
+        return Ok(Some((lo, hi)));
+    }
+    while left > right && (right > 0. || left < 0.) {
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            break;
+        }
+        let y = sample(mid)?;
+        if y <= 0. && right > 0. {
+            return Ok(Some((mid, hi)));
+        }
+        if left < 0. && y >= 0. {
+            return Ok(Some((lo, mid)));
+        }
+        if y > left {
+            (lo, left) = (mid, y);
+        } else if y < right {
+            (hi, right) = (mid, y);
+        } else {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 struct Seed {

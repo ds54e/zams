@@ -1367,6 +1367,7 @@ pub struct CircuitBuilder {
     pub(crate) gmin: Option<f64>,
     pub(crate) rshunt: Option<f64>,
     pub(crate) cshunt: Option<f64>,
+    shunt_exclusions: std::collections::BTreeSet<Node>,
     pub(crate) defw: Option<f64>,
     pub(crate) resistor_offsets_per_side: bool,
     pub(crate) itl1: Option<usize>,
@@ -1620,6 +1621,12 @@ impl CircuitBuilder {
         let node = self.branch();
         self.private_nodes.push(node);
         node
+    }
+
+    /// A named terminal introduced by instrumentation can share the original
+    /// node's RSHUNT and CSHUNT instead of receiving its own pair.
+    pub fn exclude_from_shunts(&mut self, node: Node) {
+        self.shunt_exclusions.insert(node);
     }
 
     /// Look up an existing voltage terminal without allocating an unknown.
@@ -3695,7 +3702,7 @@ impl CircuitBuilder {
             nodes.sort_unstable();
             nodes.dedup();
             for node in nodes {
-                if self.die.nodes.contains(&node) {
+                if self.die.nodes.contains(&node) || self.shunt_exclusions.contains(&node) {
                     continue;
                 }
                 if let Some(r) = self.rshunt {

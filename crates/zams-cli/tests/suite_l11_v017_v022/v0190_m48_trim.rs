@@ -101,6 +101,62 @@ fn oscillator_yield(b: &Bench, fund: &str, probe: &str, runs: usize) -> String {
 }
 
 #[test]
+fn wide_band_resolves_both_crystal_crossings_in_one_scan_step() {
+    let deck = "10 MHz Pierce oscillator
+.param k=400u c1={agauss(12p,2p,1)} c2={agauss(12p,2p,1)}
+Vdd vdd 0 1.8
+Rb vdd d 20k
+B1 d 0 i='{k}*pow(0.1*ln(1+exp((v(g)-0.5)/0.1)),2)'
+Rf d g 100k
+C1 g 0 {c1}
+C2 d 0 {c2}
+Lm g m1 10m
+Rm m1 m2 30
+Cm m2 d 25.33f
+C0 g d 2p
+.end";
+    let b = Bench::new(deck);
+    let common = [
+        "--autonomous",
+        "--fund",
+        "10meg",
+        "--probe",
+        "v(g,d)",
+        "--harmonics",
+        "31",
+        "--report",
+        "summary",
+    ];
+    let mut mc = vec!["mc", "--runs", "8", "--seed", "1"];
+    mc.extend(common);
+    let wide = b.ok(&mc);
+    assert_eq!(field(&wide, "osc_ok_count"), 8.);
+    assert_eq!(field(&wide, "yield"), 1.);
+    let mut narrow = mc.clone();
+    narrow.extend(["--band", "9.95meg,10.05meg"]);
+    close(
+        field(&wide, "f0_hz_mean"),
+        field(&b.ok(&narrow), "f0_hz_mean"),
+        1e-9,
+    );
+
+    let dead = Bench::new(&deck.replace("400u", "20u")).ok(&mc);
+    assert_eq!(field(&dead, "osc_no_start_count"), 8.);
+    assert_eq!(field(&dead, "yield"), 0.);
+
+    let nominal = Bench::new(&deck.replace("{agauss(12p,2p,1)}", "12p"));
+    // The wider interval needs more than one subdivision. Compare with
+    // the independent motional-arm solve (--resonator Lm,Rm,Cm).
+    for band in ["9meg,11meg", "8meg,12meg"] {
+        let mut hb = vec!["hb", "--band", band];
+        hb.extend(common);
+        let report = nominal.ok(&hb);
+        let (_, values) = report.split_once("\"v(g,d)\",").unwrap();
+        close(num(values, 0), 10.015946e6, 1e-6);
+    }
+}
+
+#[test]
 fn targeted_oscillator_search_recovers_differential_startup() {
     let b = Bench::new(include_str!(
         "../../../../tests/fixtures/issues/1216/pair.sp"

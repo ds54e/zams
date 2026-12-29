@@ -109,6 +109,64 @@ fn rejects_unstable_pump_before_conversion_or_envelope_steps() {
 }
 
 #[test]
+fn envelope_rejects_an_unstable_interior_point_before_reporting_metrics() {
+    // At 10 dBm the pumped 50 MHz tank crosses its 2/Q threshold
+    // around 16% drive. Both ends of the pulse are stable.
+    let deck = "parametric driver
+P1 in 0 z0=50 portnum=1
+P2 out 0 z0=50 portnum=2
+E1 p 0 in 0 1
+G1 0 out in 0 40m
+L1 t 0 100n
+C1 t 0 Q='101.32p*x*(1+0.2*v(p))'
+R1 t 0 1k
+B1 t 0 I='0.5m*v(t)*v(t)*v(t)'
+B2 0 out I='4m*v(t)*v(t)'
+.end";
+    let envelope = |mode: &[&str], modulation: &[&str]| {
+        let mut args = mode.to_vec();
+        args.extend([
+            "--pin-dbm",
+            "10",
+            "--fund",
+            "100meg",
+            "--harmonics",
+            "5",
+            "--dtau",
+            "20n",
+        ]);
+        args.extend(modulation);
+        run(deck, &args)
+    };
+    let rf = ["rf", "--engine", "envlp"];
+    let hb = ["hb", "--envelope", "--probe", "v(out)"];
+    let pulse = "0,0.05;40n,0.25;80n,0.05";
+    success(envelope(
+        &rf,
+        &["--points", "5", "--pwl", "0,0.05;40n,0.15;80n,0.05"],
+    ));
+    rejected(envelope(
+        &rf,
+        &[
+            "--points",
+            "5",
+            "--pwl",
+            pulse,
+            "--report",
+            "summary",
+            "--max-evm",
+            "1",
+        ],
+    ));
+    rejected(envelope(
+        &rf,
+        &["--adaptive", "--stop", "80n", "--pwl", pulse],
+    ));
+    rejected(envelope(&hb, &["--points", "5", "--pwl", pulse]));
+    rejected(envelope(&hb, &["--iq", "0.05,0;0,0.25;0.05,0"]));
+}
+
+#[test]
 fn qphb_rejects_the_weakly_injected_branch_before_spectrum_pac_and_pxf() {
     // Declaring a second frequency must not bypass the one active source.
     for extra in [

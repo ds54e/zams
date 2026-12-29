@@ -514,7 +514,7 @@ pub(super) fn generate(s: &Spec, m: &MacroSpec) -> Result<Report> {
         flags.insert("--temp".to_owned(), t.to_string());
     }
     let deck = crate::deck::load_deck(s.deck.as_ref().unwrap(), &flags)?;
-    super::extract::require_dc_start(&deck)?;
+    super::extract::require_dc_start(&deck, "Liberty")?;
     let temp = deck
         .options
         .get("temp")

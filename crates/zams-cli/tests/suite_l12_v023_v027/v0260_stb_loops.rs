@@ -79,6 +79,39 @@ Gtail tail 0 cm 0 100u
 ";
 
 #[test]
+fn loop_probe_preserves_deck_shunts_and_divider_bias() {
+    let divider = "buffer
+Vref ref 0 0.9
+G1 0 a ref fb 1m
+R1 a 0 100k
+C1 a 0 10p
+E1 out 0 a 0 1
+R2 out fb 1meg
+R3 fb 0 1meg
+C2 fb 0 10f
+.stb Vp dec 10 1k 10g";
+    let measure = |shunts: &str| {
+        let case = Case::new(&format!("{divider}\n{shunts}\n.end\n"));
+        let report = case.identical(&["stb", "--loops"], 0);
+        let loops = report["summary"]["loops"].array();
+        assert_eq!(loops.len(), 1);
+        ["dc_gain", "unity_gain_hz", "phase_margin_deg"].map(|key| loops[0][key].number())
+    };
+    for (kind, value) in [("r", "1e8"), ("c", "10f")] {
+        let options = measure(&format!(".options {kind}shunt={value}"));
+        let cards = ["a", "fb", "out", "ref"]
+            .map(|node| format!("{kind}s_{node} {node} 0 {value}"))
+            .join("\n");
+        for (got, expected) in options.into_iter().zip(measure(&cards)) {
+            assert!(
+                (got / expected - 1.).abs() < 1e-10,
+                "{kind}: {got} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn tian_matches_reversed_hand_probes_and_analytic_poles() {
     for (deck, stages) in [(AMP, 1.), (UNSTABLE, 3.)] {
         let c = Case::new(deck);
