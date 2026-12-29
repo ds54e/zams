@@ -3,6 +3,7 @@ use super::{Backend, Circuit, FrozenMatrix, Node, XfDrive, XfSource, ONE, SWEEP_
 use crate::{
     adjoint::{AdjointLu, AdjointPool},
     api::AmsError,
+    circuit::{circuit_components::Components, DiodeInstance, PreparedDevice},
     error,
     linear::{parallel_jobs, rank_threshold, Matrix},
     passive::eigen,
@@ -47,11 +48,38 @@ pub struct PoleZero {
     pub max_relative_error: Option<f64>,
 }
 
+// Each original KCL row contributes to its own equation and to the
+// selected cuts above it, in root-to-leaf order.
+type SummedRows = BTreeMap<Node, Vec<Node>>;
+
 struct Transfer {
     drives: Vec<XfDrive>,
     index: usize,
     output: Pair,
     selector: Vec<Z>,
+    summed_rows: SummedRows,
+    border: Option<Cuts>,
+}
+
+impl Transfer {
+    // Cancel common ancestors before projection. A differential current
+    // within a cut contributes exactly zero to that KCL equation.
+    fn terms<'a>(sums: &'a SummedRows, drive: &'a XfDrive) -> impl Iterator<Item = XfDrive> + 'a {
+        let path = |node: &'a Node| {
+            sums.get(node)
+                .map_or(std::slice::from_ref(node), Vec::as_slice)
+        };
+        let p = path(&drive.rows.0);
+        let m = path(&drive.rows.1);
+        let common = p.iter().zip(m).take_while(|(a, b)| a == b).count();
+        (common..p.len().max(m.len())).map(move |i| {
+            let at = |path: &[Node]| path.get(i).copied().unwrap_or(crate::GROUND);
+            XfDrive {
+                rows: (at(p), at(m)),
+                scale: drive.scale,
+            }
+        })
+    }
 }
 
 impl Circuit {
@@ -86,7 +114,7 @@ impl Circuit {
         }
         self.check_channels("pz")?;
         let selector = self.output_selector(output)?;
-        let excitation = if let Some(source) = input {
+        let mut excitation = if let Some(source) = input {
             let (sources, drives) = self.xf_drives();
             let index = source.index(&sources)?;
             if !drives[index].scale.is_finite() {
@@ -97,6 +125,8 @@ impl Circuit {
                 index,
                 output,
                 selector,
+                summed_rows: BTreeMap::new(),
+                border: None,
             })
         } else {
             None
@@ -106,11 +136,20 @@ impl Circuit {
                 "singular pole-zero pencil (zero transfer across identical output terminals)",
             ));
         }
+        self.reject_osdi_delay()?;
         let (matrix, rows) = self
-            .with_lti(&Backend::Auto, |circuit, bias, matrix| {
+            .with_sweep_state(|circuit| {
+                let bias = circuit.operating_point(None, None, &Backend::Auto)?;
+                let mut summed_rows = BTreeMap::new();
+                let matrix = FrozenMatrix::at_with(circuit, 0., &bias, |g, c, devices| {
+                    summed_rows = charge_cuts(circuit, g, c, devices, excitation.as_mut());
+                })?;
                 // Keep pencil errors separate from DC linearization failures.
                 let rows = pencil(&matrix).map(|rows| {
-                    let charges = reverse_charges(circuit, bias, &rows);
+                    let charges = reverse_charges(circuit, &bias, &rows, &summed_rows);
+                    if let Some(t) = &mut excitation {
+                        t.summed_rows = summed_rows;
+                    }
                     (rows, charges)
                 });
                 Ok((matrix, rows))
@@ -164,12 +203,31 @@ impl Circuit {
             let mut bordered = Vec::with_capacity(n + 1);
             bordered.extend_from_slice(&rows);
             let mut last = Row::default();
-            let drive = &transfer.drives[transfer.index];
-            let (p, m) = drive.rows;
-            if p != m && drive.scale != 0. {
-                for (row, value) in [(p, -drive.scale), (m, drive.scale)] {
-                    if row != crate::GROUND {
-                        bordered[row.0].g.insert(n, Entry::new(value));
+            let paths = if let Some(cuts) = &transfer.border {
+                let entries = |values: &[(usize, f64)]| {
+                    values
+                        .iter()
+                        .filter(|&&(_, v)| v != 0.)
+                        .map(|&(j, v)| (j, Entry::new(v)))
+                        .collect()
+                };
+                for (&i, [g, c]) in &cuts.rows {
+                    bordered[i] = Row {
+                        g: entries(g),
+                        c: entries(c),
+                    };
+                }
+                &cuts.paths
+            } else {
+                &transfer.summed_rows
+            };
+            for drive in Transfer::terms(paths, &transfer.drives[transfer.index]) {
+                let (p, m) = drive.rows;
+                if p != m && drive.scale != 0. {
+                    for (row, value) in [(p, -drive.scale), (m, drive.scale)] {
+                        if row != crate::GROUND {
+                            bordered[row.0].g.insert(n, Entry::new(value));
+                        }
                     }
                 }
             }
@@ -215,14 +273,37 @@ impl Circuit {
                 }
             });
             let grid = samples.map(|(hz, _)| hz);
-            // Independent XF solves on the original (undeflated) stamps. Reuse
-            // the operating point and symbolic analysis, including XF rounding.
+            // Independent XF solves on the undeflated stamps. At a cut
+            // the transfer can depend on the residual of nearly equal
+            // terminal currents. Refine against the full frequency stamp.
             let xf = matrix.parallel_sweep(&grid, workers, |hz, lu, work| {
-                let mut h = transfer.selector.clone();
-                lu.solve_transpose(&mut h, work);
+                let mut h = Vec::new();
+                let mut scratch;
+                let refined = if transfer.summed_rows.is_empty() {
+                    h.clone_from(&transfer.selector);
+                    lu.solve_transpose(&mut h, work);
+                    None
+                } else {
+                    scratch = super::NoiseAdjointScratch::new(transfer.selector.len());
+                    Some(scratch.solve_with_refinement(
+                        lu,
+                        matrix.noise_tails(hz),
+                        &transfer.selector,
+                        work,
+                        true,
+                    )?)
+                };
                 let mut reference = Z::default();
                 for (i, drive) in transfer.drives.iter().enumerate() {
-                    let gain = drive.project(&h);
+                    let gain = if let Some(adjoint) = refined {
+                        let mut sum = crate::complex::ComplexSum::default();
+                        for term in Transfer::terms(&transfer.summed_rows, drive) {
+                            sum.add(term.project_noise(adjoint));
+                        }
+                        sum.value()
+                    } else {
+                        drive.project(&h)
+                    };
                     if !gain.is_finite() {
                         return Err(error(format!("non-finite XF gain at {hz} Hz")));
                     }
@@ -423,6 +504,368 @@ fn below_xf_precision(value: f64, scale: f64) -> bool {
     value.abs() * XF_RELATIVE_TOLERANCE < f64::EPSILON * scale.abs()
 }
 
+// Each edge carries the derivatives of the charge entering its first
+// terminal and leaving its second. The voltage columns need not be the
+// endpoints (e.g. Vbc controls Qbe with TF and VAF).
+struct ChargeEdge {
+    rows: [usize; 2],
+    terms: Vec<(usize, f64)>,
+    weight: f64,
+    coupling: bool,
+}
+
+impl ChargeEdge {
+    fn across(&self, (p, n): Pair) -> bool {
+        match self.terms[..] {
+            [(j, _)] => (p.0 == j && n == crate::GROUND) || (n.0 == j && p == crate::GROUND),
+            [(i, a), (j, b)] => a == -b && ((p.0, n.0) == (i, j) || (n.0, p.0) == (i, j)),
+            _ => false,
+        }
+    }
+
+    fn other(&self, i: usize) -> usize {
+        if i == self.rows[0] {
+            self.rows[1]
+        } else {
+            self.rows[0]
+        }
+    }
+
+    fn stamp(&self, i: usize, sum: &mut RowSum) {
+        for &(j, v) in &self.terms {
+            sum.add(j, if i == self.rows[0] { v } else { -v });
+        }
+    }
+}
+
+// BJTs are registered in device order and share their node slices with
+// the device list. Match by identity even when several devices share pins.
+fn bjt_matcher(circuit: &Circuit) -> impl FnMut(&[Node]) -> bool + '_ {
+    let mut bjts = (0..circuit.core.bjts.len())
+        .map(|i| circuit.bjt_nodes(i))
+        .peekable();
+    move |nodes| bjts.next_if(|&pins| std::ptr::eq(pins, nodes)).is_some()
+}
+
+fn charge_edges(circuit: &Circuit, devices: &[PreparedDevice], ground: usize) -> Vec<ChargeEdge> {
+    let core = &circuit.core;
+    let mut edges = Vec::new();
+    let mut add = |rows: [Node; 2], nodes: &[Node], values: &[f64], plate| {
+        let rows = rows.map(|n| n.0.min(ground));
+        if rows[0] == rows[1] {
+            return;
+        }
+        let terms: Vec<_> = nodes
+            .iter()
+            .zip(values)
+            .filter(|&(&j, &v)| j != crate::GROUND && v != 0.)
+            .map(|(j, &v)| (j.0, v))
+            .collect();
+        let weight = terms.iter().map(|(_, v)| v.abs()).fold(0., f64::max);
+        if weight > 0. {
+            edges.push(ChargeEdge {
+                rows,
+                terms,
+                weight,
+                coupling: plate && !rows.contains(&ground),
+            });
+        }
+    };
+    for &(p, n, cap) in circuit.fixed_capacitors() {
+        add(
+            [p, n].map(|i| circuit.residual_row(i)),
+            &[p, n],
+            &[cap, -cap],
+            true,
+        );
+    }
+    // TT also stores the linear GMIN current, outside the device Jacobian.
+    let mut shunts = vec![0.; devices.len()];
+    for diode in &core.diode_instances {
+        match diode {
+            DiodeInstance::Standard(i) => {
+                let d = &core.diodes[*i];
+                if let Some(j) = d.charge_device {
+                    shunts[j] = d.gmin_cap;
+                }
+            }
+            DiodeInstance::Foundry {
+                junctions,
+                gmin_caps,
+                ..
+            } => {
+                for (j, &cap) in junctions.clone().zip(gmin_caps) {
+                    shunts[j] = cap;
+                }
+            }
+        }
+    }
+
+    let mut is_bjt = bjt_matcher(circuit);
+    for ((dev, data), shunt) in core.devices.iter().zip(devices).zip(shunts) {
+        let nodes = dev.0.nodes();
+        let bjt = is_bjt(nodes);
+        if !dev.0.has_nonlinear_charge() {
+            continue;
+        }
+        let rows = &data.rows;
+        let jq = &data.out.jq;
+        if let &[p, n] = rows.as_slice() {
+            let v = jq[0];
+            if *jq == [v, -v, -v, v] {
+                let cap = v + shunt;
+                add([p, n], nodes, &[cap, -cap], true);
+                continue;
+            }
+        }
+        let terminals = || jq.chunks_exact(nodes.len()).enumerate();
+        if bjt {
+            // Both diagonals can lose Cbc, to Cbe at B' or Cjs at C'.
+            // Only the intrinsic B'-C' junction contributes to dQc/dVb.
+            let cbc = -jq[1];
+            add([rows[0], rows[1]], &nodes[..2], &[cbc, -cbc], false);
+            for (k, row) in terminals().skip(2) {
+                // Qbe returns to B' even when Vbc controls it. Substrate
+                // and external base charges each have one opposite pin.
+                let other = if k == 2 || row[1] != 0. { 1 } else { 0 };
+                add([rows[k], rows[other]], nodes, row, false);
+            }
+            continue;
+        }
+        // For a conserving law omit one row by conservation. Auxiliary
+        // rate rows stand alone.
+        let anchor = if dev.0.charge_conserving_terminals() {
+            let norm = |r: &[f64]| r.iter().map(|v| v.abs()).fold(0., f64::max);
+            terminals()
+                .max_by(|a, b| norm(a.1).total_cmp(&norm(b.1)))
+                .map(|(k, _)| k)
+        } else {
+            None
+        };
+        let other = anchor.map_or(crate::GROUND, |k| rows[k]);
+        for (k, row) in terminals() {
+            if Some(k) != anchor {
+                add([rows[k], other], nodes, row, false);
+            }
+        }
+    }
+    edges
+}
+
+#[derive(Default)]
+struct RowSum(BTreeMap<usize, (f64, f64)>);
+
+impl RowSum {
+    fn add(&mut self, j: usize, value: f64) {
+        let (s, tail) = self.0.entry(j).or_default();
+        let (next, low) = crate::linear::two_sum(*s, value);
+        *s = next;
+        *tail += low;
+    }
+
+    fn finish(self) -> SparseRow {
+        self.0
+            .into_iter()
+            .map(|(j, (s, tail))| (j, s + tail))
+            .collect()
+    }
+
+    // Check both supports. Missing or extra storage in one column must
+    // never be hidden by a much larger diagonal in another column.
+    fn matches(mut self, row: &[(usize, f64)]) -> bool {
+        for &(j, value) in row {
+            let (s, tail) = self.0.remove(&j).unwrap_or_default();
+            let rebuilt = s + tail;
+            if !rebuilt.is_finite()
+                || !value.is_finite()
+                || (value - rebuilt).abs() > 16. * f64::EPSILON * value.abs().max(rebuilt.abs())
+            {
+                return false;
+            }
+        }
+        self.0.values().all(|(s, tail)| s + tail == 0.)
+    }
+}
+
+// Kruskal in descending order. Stable ties use the unordered endpoint
+// indices, then the original device and terminal order. No edge crossing
+// a tree edge's fundamental cut can be heavier than that tree edge.
+fn maximum_spanning_forest(mut order: Vec<&ChargeEdge>, ground: usize) -> Vec<Vec<(usize, f64)>> {
+    order.sort_by(|a, b| {
+        let endpoints = |[i, j]: [usize; 2]| (i.min(j), i.max(j));
+        b.weight
+            .total_cmp(&a.weight)
+            .then_with(|| endpoints(a.rows).cmp(&endpoints(b.rows)))
+    });
+    let mut sets = Components::new(ground + 1);
+    let mut tree = vec![Vec::new(); ground + 1];
+    for edge in order {
+        let [i, j] = edge.rows;
+        if sets.root(i) != sets.root(j) {
+            sets.join(i, j);
+            tree[i].push((j, edge.weight));
+            tree[j].push((i, edge.weight));
+        }
+    }
+    tree
+}
+
+type SparseRow = Vec<(usize, f64)>;
+
+#[derive(Default)]
+struct Cuts {
+    paths: SummedRows,
+    rows: BTreeMap<usize, [SparseRow; 2]>,
+}
+
+fn charge_cuts(
+    circuit: &Circuit,
+    g: &mut Matrix,
+    c: &mut Matrix,
+    devices: &[PreparedDevice],
+    transfer: Option<&mut Transfer>,
+) -> SummedRows {
+    if !circuit.core.traits.nl_charge || devices.is_empty() {
+        return SummedRows::new();
+    }
+    let edges = charge_edges(circuit, devices, c.dim());
+    if !edges.iter().any(|e| e.coupling) {
+        return SummedRows::new();
+    }
+    let system = forest_cuts(circuit, g, c, &edges, None);
+    if system.rows.is_empty() {
+        return system.paths;
+    }
+
+    // At a transmission zero the output differential is exactly zero.
+    // Charge proportional to it cannot anchor a cut in the bordered
+    // pencil. For example, an output shunt cannot change any zero.
+    // Both sets of row sums are unit triangular in their own tree order.
+    if let Some(t) = transfer {
+        if edges.iter().any(|e| e.across(t.output)) {
+            let mut border = forest_cuts(circuit, g, c, &edges, Some(t.output));
+            for &i in system.rows.keys() {
+                border
+                    .rows
+                    .entry(i)
+                    .or_insert_with(|| [g.row(i).to_vec(), c.row(i).to_vec()]);
+            }
+            t.border = Some(border);
+        }
+    }
+    for (i, [conductance, charge]) in system.rows {
+        g.replace_row(i, conductance);
+        c.replace_row(i, charge);
+    }
+    system.paths
+}
+
+fn forest_cuts(
+    circuit: &Circuit,
+    g: &Matrix,
+    c: &Matrix,
+    edges: &[ChargeEdge],
+    output: Option<Pair>,
+) -> Cuts {
+    let mut cuts = Cuts::default();
+    let ground = c.dim();
+    let active = |e: &ChargeEdge| !output.is_some_and(|pair| e.across(pair));
+    let tree = maximum_spanning_forest(edges.iter().filter(|e| active(e)).collect(), ground);
+    let mut incident = vec![Vec::new(); ground];
+    for edge in edges {
+        for &i in &edge.rows {
+            if i != ground {
+                incident[i].push(edge);
+            }
+        }
+    }
+
+    // Visit ground first. Each branch off ground is independent. A tree
+    // without ground starts at its lowest numbered node and also needs
+    // a total KCL equation (the cut of a zero-weight edge to ground).
+    let roots = tree[ground]
+        .iter()
+        .copied()
+        .chain((0..ground).map(|i| (i, 0.)));
+    let mut start = vec![usize::MAX; ground + 1];
+    let mut size = vec![1; ground + 1];
+    let mut order = Vec::new();
+    for (root, first_weight) in roots {
+        if start[root] != usize::MAX || tree[root].is_empty() {
+            continue;
+        }
+        let begin = order.len();
+        let mut stack = vec![(root, ground, first_weight)];
+        while let Some((i, parent, weight)) = stack.pop() {
+            start[i] = order.len();
+            order.push((i, parent, weight));
+            for &(j, w) in &tree[i] {
+                if j != parent {
+                    stack.push((j, i, w));
+                }
+            }
+        }
+        let branch = &order[begin..];
+        // Keep the existing intrinsic reverse-charge deflation in
+        // branches without a coupling capacitor. In a coupled branch
+        // every tree edge uses the same scale, including ground shunts.
+        let scale = branch.iter().map(|&(_, _, w)| w).fold(0., f64::max);
+        if !branch
+            .iter()
+            .any(|&(_, _, w)| w > 0. && below_xf_precision(w, scale))
+            || !branch
+                .iter()
+                .any(|&(i, _, _)| incident[i].iter().any(|e| e.coupling))
+        {
+            continue;
+        }
+
+        // Verify the decomposition before changing either matrix. If
+        // linear, native or device-specific storage is missing, keep the
+        // assembled equations for this entire branch.
+        if !branch.iter().all(|&(i, _, _)| {
+            let mut rebuilt = RowSum::default();
+            for edge in &incident[i] {
+                edge.stamp(i, &mut rebuilt);
+            }
+            !circuit.core.native_storage[i] && rebuilt.matches(c.row(i))
+        }) {
+            continue;
+        }
+        for &(i, parent, _) in branch.iter().rev() {
+            size[parent] += size[i];
+        }
+        // DFS makes the side away from ground a contiguous interval.
+        // Only crossing charges enter a small edge's new C row.
+        // Leave the large storage rows sparse.
+        for &(dst, _, weight) in branch {
+            if !below_xf_precision(weight, scale) {
+                if let Some(path) = cuts.paths.get_mut(&Node(dst)) {
+                    path.push(Node(dst));
+                }
+                continue;
+            }
+            let cut = start[dst]..start[dst] + size[dst];
+            let mut conductance = RowSum::default();
+            let mut charge = RowSum::default();
+            for &(i, _, _) in &order[cut.clone()] {
+                cuts.paths.entry(Node(i)).or_default().push(Node(dst));
+                for &(j, v) in g.row(i) {
+                    conductance.add(j, v);
+                }
+                for edge in &incident[i] {
+                    if !cut.contains(&start[edge.other(i)]) && active(edge) {
+                        edge.stamp(i, &mut charge);
+                    }
+                }
+            }
+            cuts.rows
+                .insert(dst, [conductance.finish(), charge.finish()]);
+        }
+    }
+    cuts
+}
+
 // In the homogeneous pencil an independent voltage source imposes Vp = Vn
 // even when an F or H source senses its branch current.
 fn storage_links(circuit: &Circuit) -> BTreeMap<Node, Vec<Node>> {
@@ -504,7 +947,12 @@ struct ReverseCharge {
 
 // Recovering Cbc from (Cbe + Cbc) - Cbe can give the two pencils
 // inconsistent ranks. Use device-local scales so independent caps survive.
-fn reverse_charges(circuit: &Circuit, bias: &[f64], rows: &[Row]) -> Vec<ReverseCharge> {
+fn reverse_charges(
+    circuit: &Circuit,
+    bias: &[f64],
+    rows: &[Row],
+    summed_rows: &SummedRows,
+) -> Vec<ReverseCharge> {
     let mut charges = Vec::new();
     let mut links = None;
     for bjt in &circuit.core.bjts {
@@ -513,6 +961,11 @@ fn reverse_charges(circuit: &Circuit, bias: &[f64], rows: &[Row]) -> Vec<Reverse
             continue;
         }
         let [base, emitter, collector] = [b, e, c].map(|n| circuit.residual_row(n));
+        // The summed equation already isolates the crossing junction.
+        // The four original terminal entries no longer describe its stamp.
+        if summed_rows.contains_key(&base) || summed_rows.contains_key(&collector) {
+            continue;
+        }
         if [base, emitter, collector].contains(&crate::GROUND)
             || base == emitter
             || base == collector
@@ -561,6 +1014,7 @@ impl ReverseCharge {
 
 // Leading coefficient of det(G+sC), including row and column permutations.
 // Tracking it through deflation leaves all three XF points independent.
+#[derive(Clone, Copy)]
 struct Leading {
     sign: f64,
     log_abs: f64,
@@ -787,6 +1241,65 @@ fn retain_diagonal_blocks(rows: &mut [Row], kind: Pencil) -> Result<()> {
     Ok(())
 }
 
+// Copy the remaining equations in pivot order, so the deflated
+// coefficient is triangular with its pivots on the diagonal.
+fn reduced_matrices(rows: &[Row], index: &Deflation, kind: Pencil) -> Result<(Matrix, Matrix)> {
+    let n = index.order.len();
+    let mut slot = vec![usize::MAX; rows.len()];
+    for (i, &j) in index.columns.iter().enumerate() {
+        slot[j] = i;
+    }
+    let mut g = Matrix::new(n);
+    let mut c = Matrix::new(n);
+    for (i, &id) in index.order.iter().enumerate() {
+        for (entries, matrix) in [(&rows[id].g, &mut g), (&rows[id].c, &mut c)] {
+            for (&j, v) in entries {
+                if slot[j] == usize::MAX {
+                    return Err(kind.singular());
+                }
+                matrix.add(i, slot[j], v.value);
+            }
+        }
+    }
+    Ok((g, c))
+}
+
+// In the bordered pencil use a floating row's charge divided by its
+// pivot as the voltage variable. For one plate this is Vp - Vn. At a
+// shared emitter it is a weighted sum of both junction voltages. These
+// column additions have unit determinant and preserve all storage pivots.
+fn isolate_plate_voltages(rows: &mut [Row], index: &mut Deflation) -> Result<()> {
+    for (&id, &j) in index.order.iter().zip(&index.columns) {
+        let c = &rows[id].c;
+        if c.len() < 2
+            || index
+                .order
+                .iter()
+                .any(|&i| i != id && rows[i].c.contains_key(&j))
+        {
+            continue;
+        }
+        // Test the common-voltage null within rounding, but use the
+        // actual ratios for the substitution.
+        let change: Entries = c
+            .iter()
+            .filter(|&(&k, _)| k != j)
+            .map(|(&k, &v)| (k, v.ratio(c[&j])))
+            .collect();
+        if (1. + change.values().map(|r| r.value).sum::<f64>()).abs() > 16. * f64::EPSILON {
+            continue;
+        }
+        rows[id].c.retain(|&k, _| k == j);
+        for &i in &index.order {
+            let g = &mut rows[i].g;
+            if let Some(&v) = g.get(&j) {
+                subtract(g, &change, v, i, &mut index.candidates)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>, Leading)> {
     // With at most one storage row the determinant is at most linear.
     // No modes can mix, so preserve the original pivot and gain rounding.
@@ -826,21 +1339,32 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
     if order > 2048 {
         return Err(error("pole-zero dense QR exceeds 2048 finite modes"));
     }
-    // Save det(C) while C is triangular. Reversing the pencil can mix
-    // a tiny Cbc into the much larger bypass capacitance.
-    let det_c = if matches!(kind, Pencil::Bordered) && order > 1 {
-        let mut det = Leading::one();
-        let (mut min, mut max) = (f64::INFINITY, 0_f64);
-        for (&i, j) in index.order.iter().zip(&index.columns) {
-            let value = rows[i].c[j].value;
-            min = min.min(value.abs());
-            max = max.max(value.abs());
-            det.multiply(value);
-        }
-        below_xf_precision(min, max).then_some(det)
-    } else {
-        None
+    // Save det(C) while C is triangular in both pencils. Reversing the
+    // pencil can mix a tiny junction into a much larger capacitor and
+    // lose the fast pole or zero even when the storage rank is correct.
+    let mut det = Leading::one();
+    let pivots = || {
+        index
+            .order
+            .iter()
+            .zip(&index.columns)
+            .map(|(&i, j)| rows[i].c[j].value)
     };
+    let mut max = 0_f64;
+    for value in pivots() {
+        max = max.max(value.abs());
+        det.multiply(value);
+    }
+    let small = pivots().any(|v| below_xf_precision(v, max));
+    let det_c = small.then_some(det);
+    if small && matches!(kind, Pencil::Bordered) {
+        isolate_plate_voltages(&mut rows, &mut index)?;
+    }
+    // Even one small pivot can put several poles beyond the accuracy
+    // of the inverse solve. Keep triangular C for the direct solve.
+    let forward = (small && matches!(kind, Pencil::System))
+        .then(|| reduced_matrices(&rows, &index, kind))
+        .transpose()?;
     // Infinity in C+tG corresponds to s=0. Deflate it algebraically too,
     // since QR can split a multiple origin root by O(sqrt(eps) * shift).
     for &id in &index.order {
@@ -848,38 +1372,20 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         std::mem::swap(&mut row.g, &mut row.c);
     }
     let reverse = deflate(&mut rows, &mut index, kind, 1.)?;
-    drop(index.candidates);
-    let (active, columns, mut slot) = (index.order, index.columns, index.slot);
-    let n = active.len();
+    let n = index.order.len();
     if n == 0 {
         return Ok((vec![Z::default(); order], lead));
     }
-    let mut g = Matrix::new(n);
-    let mut c = Matrix::new(n);
     let mut shift = f64::INFINITY;
-    slot.fill(usize::MAX);
-    for (i, &j) in columns.iter().enumerate() {
-        slot[j] = i;
-    }
-    let index = |j: usize| {
-        (slot[j] != usize::MAX)
-            .then_some(slot[j])
-            .ok_or_else(|| kind.singular())
-    };
-    for (i, id) in active.into_iter().enumerate() {
-        let row = &mut rows[id];
-        std::mem::swap(&mut row.g, &mut row.c);
-        for (&j, &v) in &row.g {
-            g.add(i, index(j)?, v.value);
-        }
-        for (&j, &v) in &row.c {
-            c.add(i, index(j)?, v.value);
-        }
-        if let Some((_, v)) = largest(&row.c) {
-            let diagonal = row.g.get(&columns[i]).ok_or_else(|| kind.singular())?;
+    for (&id, col) in index.order.iter().zip(&index.columns) {
+        let row = &rows[id];
+        if let Some((_, v)) = largest(&row.g) {
+            let diagonal = row.c.get(col).ok_or_else(|| kind.singular())?;
             shift = shift.min((diagonal.value / v.value).abs() * 0.125);
         }
     }
+    let (c, g) = reduced_matrices(&rows, &index, kind)?;
+    drop(index);
     drop(rows);
     // A very slow mode can be representable even when its time constant
     // overflows. Use the direct pencil before inverting the shift. All
@@ -903,7 +1409,7 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         .ok_or_else(|| error("no regular pole-zero shift"))?;
     let mut inverse = solve_eigenvalues(&lu, &c, workers)?;
     let determinants = det_c.map(|det| (det, reverse));
-    let fast = direct_fast_roots(&g, &c, sigma, &mut inverse, workers, determinants);
+    let fast = direct_fast_roots(&g, &c, sigma, &mut inverse, workers, determinants, forward)?;
     for value in &mut inverse {
         if *value == Z::default() {
             return Err(error("invalid pole-zero eigenvalue in shifted inverse"));
@@ -965,24 +1471,20 @@ fn direct_roots(g: &Matrix, c: &Matrix, workers: usize) -> Result<Vec<Z>> {
 // For m nonzero roots, their product is (-1)^m times the leading
 // coefficient of det(C+tG) divided by det(C). Divide out the known
 // roots, including conjugate pairs, retaining logs for large products.
-fn recover_fast_zero(
-    inverse: &[Z],
-    sigma: f64,
-    missing: usize,
+fn recover_fast_root(
+    known: impl Iterator<Item = Z>,
     (mut det_c, reverse): (Leading, Leading),
 ) -> Option<Z> {
-    let m = inverse.len();
+    let mut m = 1;
     let mut phase = ONE;
-    for (i, &mu) in inverse.iter().enumerate() {
-        if i != missing {
-            let root = Z::new(sigma, 0.) - ONE / mu;
-            let norm = root.abs();
-            if !norm.is_normal() {
-                return None;
-            }
-            det_c.multiply(norm);
-            phase = phase * Z::new(root.re / norm, root.im / norm);
+    for root in known {
+        let norm = root.abs();
+        if !norm.is_normal() {
+            return None;
         }
+        det_c.multiply(norm);
+        phase = phase * Z::new(root.re / norm, root.im / norm);
+        m += 1;
     }
     if phase.im.abs() > rank_threshold(m) {
         return None;
@@ -996,6 +1498,43 @@ fn recover_fast_zero(
     fast.is_normal().then_some(Z::new(fast, 0.))
 }
 
+// A single shift can miss poles on opposite sides of a wide gap.
+// Center each shift geometrically in a window of at most 12 decades:
+// even at its edges, μ·shift stays about 1e-6 or more from both 0
+// and 1. Stop when the determinant can supply the last real pole.
+fn gap_roots(
+    g: &Matrix,
+    c: &Matrix,
+    sigma: f64,
+    workers: usize,
+    (mut lower, upper): (f64, f64),
+    missing: usize,
+) -> Result<Vec<Z>> {
+    let mut pool = AdjointPool::new(1);
+    let mut roots = Vec::new();
+    let limit = f64::EPSILON.sqrt();
+    while lower > 0. && lower < upper && roots.len() + 1 < missing {
+        let end = (lower * 1e12).min(upper);
+        let shift = lower.sqrt() * end.sqrt();
+        let lu = pool.linearize(g, c, shift, &[])?;
+        for mu in solve_eigenvalues(&lu, c, workers)? {
+            let z = mu * shift;
+            if z.abs() <= limit || (z - ONE).abs() <= limit {
+                continue;
+            }
+            let s = Z::new(shift, 0.) - ONE / mu;
+            // Use the original shift for every (lower, end] test so a
+            // pole belongs to just one window, including at a boundary.
+            let r = (s - Z::new(sigma, 0.)).abs();
+            if lower < r && r <= end {
+                roots.push(s);
+            }
+        }
+        lower = end;
+    }
+    Ok(roots)
+}
+
 // Even balanced QR can lose small eigenvalues of (G + σC)^-1 C to
 // roundoff on the scale of the largest. These are the fastest modes.
 // Once more than half the significand is at risk, also solve -C^-1 G
@@ -1007,7 +1546,8 @@ fn direct_fast_roots(
     inverse: &mut Vec<Z>,
     workers: usize,
     determinants: Option<(Leading, Leading)>,
-) -> Vec<Z> {
+    forward: Option<(Matrix, Matrix)>,
+) -> Result<Vec<Z>> {
     let largest = |values: &[Z]| values.iter().map(|z| z.abs()).fold(0., f64::max);
     let max_inverse = largest(inverse);
     let mut unresolved = inverse
@@ -1015,30 +1555,78 @@ fn direct_fast_roots(
         .enumerate()
         .filter(|(_, z)| z.abs() < f64::EPSILON.sqrt() * max_inverse);
     let Some((missing, _)) = unresolved.next() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    // One missing zero is real. Avoid factoring the rounded C again.
-    if unresolved.next().is_none() {
-        if let Some(fast) = determinants.and_then(|d| recover_fast_zero(inverse, sigma, missing, d))
-        {
+    // Only the bordered pencil lacks a saved triangular C when a pivot
+    // is small. Recover a lone zero there without refactoring rounded C.
+    // For poles, first merge the two independently resolved groups.
+    let unshift = |&mu: &Z| Z::new(sigma, 0.) - ONE / mu;
+    if forward.is_none() && unresolved.next().is_none() {
+        let known = inverse
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != missing)
+            .map(|(_, mu)| unshift(mu));
+        if let Some(fast) = determinants.and_then(|d| recover_fast_root(known, d)) {
             inverse.remove(missing);
-            return vec![fast];
+            return Ok(vec![fast]);
         }
     }
-    let Ok(mut direct) = direct_roots(g, c, workers) else {
-        return Vec::new();
+    let (g, c) = forward.as_ref().map_or((g, c), |(g, c)| (g, c));
+    let mut direct = match direct_roots(g, c, workers) {
+        Ok(roots) => roots,
+        Err(_) if forward.is_none() => return Ok(Vec::new()),
+        Err(cause) => return Err(cause),
     };
     // Mapping μ back to s = σ - 1/μ amplifies absolute error by
     // |s - σ|². Split where the two estimated QR errors are equal.
-    let cutoff = largest(&direct).sqrt() / max_inverse.sqrt();
-    direct.retain(|&s| s != Z::default() && (s - Z::new(sigma, 0.)).abs() > cutoff);
-    let slow = |mu: &Z| mu.abs() >= cutoff.recip();
-    // Keep multiplicities intact if the two solves disagree at the cut.
-    if direct.len() + inverse.iter().filter(|z| slow(z)).count() != inverse.len() {
-        return Vec::new();
+    // At extreme scale separations the crossover can be below the
+    // roundoff floor of both solves. Reject unresolved values on each
+    // side so they cannot be counted a second time as physical modes.
+    let max_direct = largest(&direct);
+    let cutoff = max_direct.sqrt() / max_inverse.sqrt();
+    // Reserve half the significand for relative accuracy, including
+    // the dimension dependence of the QR roundoff bound.
+    let floor = if forward.is_some() {
+        rank_threshold(g.dim()).sqrt()
+    } else {
+        0.
+    };
+    let direct_min = cutoff.max(floor * max_direct);
+    let inverse_min = cutoff.recip().max(floor * max_inverse);
+    direct.retain(|&s| s != Z::default() && (s - Z::new(sigma, 0.)).abs() > direct_min);
+    let slow = |mu: &Z| mu.abs() >= inverse_min;
+    let slow_count = inverse.iter().filter(|z| slow(z)).count();
+    let needed = inverse.len() - slow_count;
+    if forward.is_some() {
+        if direct.len() + 1 < needed {
+            let gap = (inverse_min.recip(), direct_min);
+            let missing = needed - direct.len();
+            direct.extend(gap_roots(g, c, sigma, workers, gap, missing)?);
+        }
+        if direct.len() + 1 == needed {
+            let known = inverse
+                .iter()
+                .filter(|z| slow(z))
+                .map(unshift)
+                .chain(direct.iter().copied());
+            if let Some(root) = determinants.and_then(|d| recover_fast_root(known, d)) {
+                direct.push(root);
+            }
+        }
+        if direct.len() != needed {
+            return Err(error(format!(
+                "pole-zero pole count mismatch (expected {}, resolved {})",
+                inverse.len(),
+                slow_count + direct.len()
+            )));
+        }
+    } else if direct.len() != needed {
+        // Keep multiplicities intact if the two solves disagree at the cut.
+        return Ok(Vec::new());
     }
     inverse.retain(slow);
-    direct
+    Ok(direct)
 }
 
 #[cfg(test)]
@@ -1144,6 +1732,51 @@ mod tests {
             err.to_string().contains("invalid pole-zero eigenvalue"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn successive_windows_preserve_pole_multiplicities() -> Result<()> {
+        // Two distinct windows contribute poles before the product
+        // supplies the last one. The repeated pole belongs to just one.
+        let rates = [1., 1e12, 1e12, 1e24, 1e36, 1e48];
+        let mut rows = vec![Row::default(); rates.len()];
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.g.insert(i, Entry::new(1.));
+            row.c.insert(i, Entry::new(1. / rates[i]));
+        }
+        let (mut poles, _) = spectrum(rows, 1, Pencil::System)?;
+        sort_roots(&mut poles);
+        assert_eq!(poles.len(), rates.len());
+        for (pole, rate) in poles.iter().zip(rates.into_iter().rev()) {
+            assert!((*pole + Z::new(rate, 0.)).abs() < 1e-9 * rate, "{pole:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_forward_pole_count_is_an_error() {
+        let mut g = Matrix::new(3);
+        let mut c = Matrix::new(3);
+        let mut det = Leading::one();
+        for (i, cap) in [1., 1e-20, 1e-20].into_iter().enumerate() {
+            g.add(i, i, 1.);
+            c.add(i, i, cap);
+            det.multiply(cap);
+        }
+        // Simulate an inverse solve reporting a spurious second slow
+        // mode in addition to the two fast poles in the direct solve.
+        let mut inverse = vec![ONE, Z::new(1e-5, 0.), Z::default()];
+        let err = direct_fast_roots(
+            &g,
+            &c,
+            0.,
+            &mut inverse,
+            1,
+            Some((det, Leading::one())),
+            Some((g.clone(), c.clone())),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("pole count mismatch"), "{err}");
     }
 
     #[test]

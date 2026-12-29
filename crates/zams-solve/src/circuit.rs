@@ -14365,6 +14365,20 @@ impl Circuit {
         private_scale: Option<&mut [Option<f64>]>,
         ac_delays: Option<&mut Vec<(usize, usize, f64)>>,
     ) -> Result<(Matrix, Matrix)> {
+        self.bias_jacobians_with(t, x, analysis, private_scale, ac_delays, |_, _, _| {})
+    }
+
+    // Use the unassembled device derivatives while the workspace still
+    // holds the same linearization as the two global matrices.
+    fn bias_jacobians_with(
+        &self,
+        t: f64,
+        x: &[f64],
+        analysis: Analysis,
+        private_scale: Option<&mut [Option<f64>]>,
+        ac_delays: Option<&mut Vec<(usize, usize, f64)>>,
+        prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[PreparedDevice]),
+    ) -> Result<(Matrix, Matrix)> {
         if x.len() != self.core.init.len() {
             return Err(error("invalid bias dimension"));
         }
@@ -14422,19 +14436,19 @@ impl Circuit {
         // AC and transient stamps already contain the requested terminal
         // charge derivatives. DC flow uses a different device law.
         let prepared = (analysis != Analysis::Dc).then_some(w.prepared.as_slice());
-        Ok((
-            w.matrix.clone(),
-            dynamic_charge.unwrap_or_else(|| {
-                self.total_capacitance(
-                    t,
-                    x,
-                    w.native.as_ref(),
-                    prepared,
-                    &[],
-                    &mut w.newton_scratch.flow,
-                )
-            }),
-        ))
+        let mut g = w.matrix.clone();
+        let mut c = dynamic_charge.unwrap_or_else(|| {
+            self.total_capacitance(
+                t,
+                x,
+                w.native.as_ref(),
+                prepared,
+                &[],
+                &mut w.newton_scratch.flow,
+            )
+        });
+        prepare(&mut g, &mut c, prepared.unwrap_or_default());
+        Ok((g, c))
     }
     pub fn newton_timing(&self) -> NewtonTiming {
         let mut w = self.workspace.lock().unwrap();

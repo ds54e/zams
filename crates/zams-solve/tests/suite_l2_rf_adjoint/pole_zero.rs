@@ -420,6 +420,618 @@ fn compare_transfer(pz: &PoleZero, reference: &PoleZero) {
     assert!((pz.gain.unwrap() / reference.gain.unwrap() - 1.).abs() < 1e-9);
 }
 
+fn coupled_stage(
+    input: &str,
+    emitter: &str,
+    rc: usize,
+    model: &str,
+    load: &str,
+) -> Result<Circuit> {
+    parse_netlist(&format!(
+        "* common-emitter stage\n\
+         Vcc vcc 0 3\nVin in 0 DC 0 AC 1\nRs in a0 200\n{input}\n\
+         Rb1 vcc b 36k\nRb2 b 0 20k\nRc vcc c {rc}\nRe e 0 2k\n\
+         Q1 c b {emitter} qm\n.model qm npn {model}\n{load}\n.end"
+    ))
+}
+
+fn coupled_bjt(input: &str, emitter: &str, model: &str) -> Result<PoleZero> {
+    let c = coupled_stage(input, emitter, 590, model, "")?;
+    checked(&c, vin(), (c.node("c").unwrap(), GROUND))
+}
+
+#[test]
+fn coupling_capacitor_can_hide_reverse_charge_without_cbe() -> Result<()> {
+    // ngspice-47 at 1 kHz, p = -ω Im(H) / Re(H). Allow 1 ppm for bias,
+    // or 20 ppm with the emitter grounded and no degeneration.
+    for (input, emitter, pole, tolerance) in [
+        ("C1 a0 b 5n", "e", -16205.4982, 1e-6), // #1370
+        ("C1 a0 b 5n", "0", -154219.602, 2e-5),
+        ("C1 a0 c 5n", "e", -253164.558, 1e-6),
+        // Negative conductance at a0 makes the slow pole unstable.
+        ("C1 a0 b 5n\nG1 0 a0 a0 0 5.05m", "e", 25450.1183, 1e-6),
+    ] {
+        let reference = coupled_bjt(input, emitter, "tr=0")?;
+        assert_eq!(reference.poles.len(), 1);
+        assert_eq!(reference.zeros, [Z::default()]);
+        let p = reference.poles[0];
+        assert!(p.im == 0. && (p.re / pole - 1.).abs() < tolerance, "{p:?}");
+        for model in ["tr=470p", "tr=1n"] {
+            let pz = coupled_bjt(input, emitter, model)?;
+            // The tiny junction gives a real fast pole and zero. Below
+            // both, their ratio must recover the TR=0 midband gain.
+            assert_eq!(pz.poles.len(), 2);
+            let fast = pz.poles[0];
+            assert!(fast.im == 0. && fast.re < -p.re.abs());
+            compare(&pz.poles[1..], &reference.poles);
+            assert_eq!(pz.zeros.len(), 2);
+            assert!(pz.zeros.contains(&Z::default()));
+            let zero = pz.zeros.iter().find(|z| z.re != 0.).unwrap();
+            let gain = pz.gain.unwrap() * (zero.re / fast.re);
+            assert!((gain / reference.gain.unwrap() - 1.).abs() < 1e-9);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn coupled_bjt_keeps_resolvable_collector_capacitance() -> Result<()> {
+    // Even 1 aF changes the assembled base diagonal. Check the fast pole
+    // and feedforward zero against ngspice-47 to 1 ppm.
+    for (model, scale) in [("tr=470p cjc=1f", 1.), ("tr=470p cjc=1e-18", 1e3)] {
+        let pz = coupled_bjt("C1 a0 b 5n", "e", model)?;
+        assert_eq!(pz.poles.len(), 2);
+        assert_eq!(pz.zeros.len(), 2);
+        assert!((pz.poles[0].re / (-1.795374e12 * scale) - 1.).abs() < 1e-6);
+        assert!((pz.zeros[1].re / (6.913671e11 * scale) - 1.).abs() < 1e-6);
+    }
+    Ok(())
+}
+
+// At the fast pole, a resolved Cbe shorts b to e. Add those rows and
+// columns of G, or eliminate the emitter if there is no B-E storage.
+// Read J directly from the junction in either case.
+fn stage_admittance(c: &Circuit, pins: [&str; 3], index: usize) -> Result<([f64; 4], f64)> {
+    let [b, e, out] = pins.map(|s| c.node(s).unwrap());
+    let bias = c.dc(0., &Backend::Auto)?;
+    let cbc = -c.bjt_point(index, &bias)?.caps.c[1];
+    let (g, caps) = c.jacobians(0., &bias)?;
+    if caps.get(b.0, e.0) != 0. {
+        let y = |i: Node| g.get(i.0, b.0) + g.get(i.0, e.0);
+        let bc = g.get(b.0, out.0) + g.get(e.0, out.0);
+        return Ok(([y(b) + y(e), bc, y(out), g.get(out.0, out.0)], cbc));
+    }
+    let y =
+        |i: Node, j: Node| g.get(i.0, j.0) - g.get(i.0, e.0) * g.get(e.0, j.0) / g.get(e.0, e.0);
+    Ok(([y(b, b), y(b, out), y(out, b), y(out, out)], cbc))
+}
+
+// The numerator is s C1 (s Cbc - Ycb), and the quadratic denominator
+// never needs to recover Cbc by subtracting C1.
+fn check_coupled_stage(c: &Circuit, c1: f64) -> Result<()> {
+    let out = c.node("c").unwrap();
+    let ([bb, bc, cb, cc], cbc) = stage_admittance(c, ["b", "e", "c"], 0)?;
+    let rs = 200.;
+    let sum = bb + bc + cb + cc;
+    let det = bb * cc - bc * cb;
+    let a = c1 * cbc * (1. + rs * sum);
+    let b = c1 * (cc + rs * det) + cbc * sum;
+    let q = -0.5 * (b + (b * b - 4. * a * det).sqrt());
+    let pz = checked(c, vin(), (out, GROUND))?;
+    assert_eq!(pz.poles.len(), 2);
+    for (p, expected) in pz.poles.iter().zip([q / a, det / q]) {
+        assert!(
+            p.im == 0. && (p.re / expected - 1.).abs() < 1e-9,
+            "{p:?} vs {expected}"
+        );
+    }
+    compare(&pz.zeros, &[Z::default(), Z::new(cb / cbc, 0.)]);
+    assert!((pz.gain.unwrap() * (1. + rs * sum) - 1.).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn coupled_bjt_partial_rounding_sweep() -> Result<()> {
+    // At 5 nF, Cbc sweeps from below half an ulp to thousands of ulps.
+    for rc in (11500..=13500).step_by(100).chain([11810, 11920, 12160]) {
+        for tr in ["470p", "1n"] {
+            let c = coupled_stage("C1 a0 b 5n", "e", rc, &format!("tr={tr}"), "")?;
+            check_coupled_stage(&c, 5e-9)?;
+        }
+    }
+    Ok(())
+}
+
+// J is below half an ulp of 5 nF at 590 ohms and about 0.511 ulp
+// at 11920 ohms. At the fast poles the coupling capacitors and even
+// the 10 pF load are shorts to much better than the 1 ppb tolerance.
+const LOAD_RESISTANCES: [usize; 2] = [590, 11920];
+
+fn loaded_stage(load: &str, rc: usize) -> Result<Circuit> {
+    coupled_stage("C1 a0 b 5n", "e", rc, "tr=470p", load)
+}
+
+fn check_fast_poles(c: &Circuit, output: &str, slow: usize, expected: &[f64]) -> Result<()> {
+    let output = (c.node(output).unwrap(), GROUND);
+    let pz = checked(c, vin(), output)?;
+    assert_eq!(pz.poles.len(), slow + expected.len(), "{pz:?}");
+    assert!(pz.poles.iter().all(|p| p.re < 0.), "{pz:?}");
+    for (p, &fast) in pz.poles.iter().zip(expected) {
+        assert!(
+            (*p - Z::new(fast, 0.)).abs() < 1e-9 * fast.abs(),
+            "{p:?} vs {fast}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn coupled_bjt_grounded_load_keeps_input_island() -> Result<()> {
+    for rc in LOAD_RESISTANCES {
+        let c = loaded_stage("CL c 0 10p", rc)?;
+        let ([bb, ..], j) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+        // CL grounds the collector, so J sees the base and source in parallel.
+        check_fast_poles(&c, "c", 2, &[-(bb + 1. / 200.) / j])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn collector_substrate_charge_keeps_the_reverse_transit_pole() -> Result<()> {
+    let c = coupled_stage("C1 a0 b 5n", "e", 590, "tr=470p cjs=1p", "")?;
+    let ([bb, ..], j) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+    // At the J pole the substrate junction shorts the collector to ground.
+    check_fast_poles(&c, "c", 2, &[-(bb + 1. / 200.) / j])
+}
+
+#[test]
+fn coupled_bjt_output_coupling_keeps_both_islands() -> Result<()> {
+    for rc in LOAD_RESISTANCES {
+        let c = loaded_stage("C2 c out 5n\nRL out 0 10k", rc)?;
+        let ([bb, bc, cb, cc], j) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+        // det(Y + s J [1,-1;-1,1]) is linear in s.
+        let a = bb + 1. / 200.;
+        let d = cc + 1. / 10000.;
+        let fast = -(a * d - bc * cb) / (j * (a + bc + cb + d));
+        check_fast_poles(&c, "out", 2, &[fast])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn collector_coupling_keeps_reverse_charge_beside_base_emitter_storage() -> Result<()> {
+    let load = "C2 c out 5n\nRL out 0 10k";
+    for rc in LOAD_RESISTANCES {
+        for model in ["tf=300p", "cje=1p"] {
+            let stage =
+                |tr: &str| coupled_stage("C1 a0 b 5n", "e", rc, &format!("{model} {tr}"), load);
+            let c = stage("tr=470p")?;
+            let ([bb, bc, cb, cc], j) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+            // Short C1, C2 and Cbe for the J pole. At the other three
+            // poles J is negligible, so compare to the TR=0 pencil.
+            let a = bb + 1. / 200.;
+            let d = cc + 1. / 10000.;
+            let fast = -(a * d - bc * cb) / (j * (a + bc + cb + d));
+            let output = (c.node("out").unwrap(), GROUND);
+            let pz = checked(&c, vin(), output)?;
+            assert_eq!(pz.poles.len(), 4, "{pz:?}");
+            compare(&pz.poles[..1], &[Z::new(fast, 0.)]);
+            compare(
+                &pz.poles[1..],
+                &checked_poles(&stage("tr=0")?, output)?.poles,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn kilofarad_coupling_retains_both_intrinsic_junctions() -> Result<()> {
+    let stage = |model| coupled_stage("C1 a0 b 1k", "e", 590, model, "");
+    let c = stage("cje=1p tr=470p")?;
+    let ([bb, bc, cb, cc], j) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+    let a = bb + 1. / 200.;
+    let fast = -(a * cc - bc * cb) / (j * (a + bc + cb + cc));
+    let output = (c.node("c").unwrap(), GROUND);
+    let pz = checked(&c, vin(), output)?;
+    assert_eq!(pz.poles.len(), 3, "{pz:?}");
+    assert!(pz.poles.iter().all(|p| p.re < 0.), "{pz:?}");
+    compare(&pz.poles[..1], &[Z::new(fast, 0.)]);
+    compare(
+        &pz.poles[1..],
+        &checked_poles(&stage("cje=1p")?, output)?.poles,
+    );
+    Ok(())
+}
+
+#[test]
+fn coupled_bjt_island_enclosing_both_junctions_has_no_common_mode_pole() -> Result<()> {
+    for rc in LOAD_RESISTANCES {
+        let stage = |model| {
+            let c = coupled_stage("C1 a0 b 5n", "e", rc, model, "Cf b c 10p\nCbe b e 10p")?;
+            checked(&c, vin(), (c.node("c").unwrap(), GROUND))
+        };
+        // Cbc is in parallel with Cf, far below the 1 ppb tolerance.
+        let pz = stage("tf=300p tr=470p")?;
+        assert_eq!(pz.poles.len(), 3, "{pz:?}");
+        assert!(pz.poles.iter().all(|p| p.re < 0.), "{pz:?}");
+        compare_transfer(&pz, &stage("tf=300p")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn coupled_bjt_island_enclosing_only_base_emitter_keeps_collector_charge() -> Result<()> {
+    for rc in LOAD_RESISTANCES {
+        // Exercise both an explicit plate and diffusion or depletion
+        // alone. The reverse-charge retry must preserve the isolated J.
+        for (model, load) in [
+            ("tf=300p tr=470p", "Cbe b e 10p"),
+            ("tf=300p tr=470p", ""),
+            ("cje=1p tr=470p", ""),
+        ] {
+            let c = coupled_stage("C1 a0 b 5n", "e", rc, model, load)?;
+            let ([bb, bc, cb, cc], j) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+            let a = bb + 1. / 200.;
+            let fast = -(a * cc - bc * cb) / (j * (a + bc + cb + cc));
+            check_fast_poles(&c, "c", 2, &[fast])?;
+        }
+    }
+    Ok(())
+}
+
+// With the collectors shorted to the following bases, the conductance
+// rows are [a,bc,0], [cb,m,bc2], [0,cb2,d]. Expand the determinant
+// with junctions across adjacent nodes, then solve the quadratic.
+fn cascade_roots([a, bc, cb, m, bc2, cb2, d]: [f64; 7], [j1, j2]: [f64; 2]) -> [f64; 2] {
+    let q2 = j1 * j2 * (a + bc + cb + m + bc2 + cb2 + d);
+    let q1 = j1 * ((a + bc + cb + m) * d - bc2 * cb2) + j2 * (a * (m + bc2 + cb2 + d) - bc * cb);
+    let q0 = a * (m * d - bc2 * cb2) - bc * cb * d;
+    let q = -0.5 * (q1 + (q1 * q1 - 4. * q2 * q0).sqrt());
+    [q / q2, q0 / q]
+}
+
+#[test]
+fn coupled_bjt_cascade_keeps_both_fast_poles() -> Result<()> {
+    for (rc, rc2) in [(590, 590), (11920, 11920), (590, 11920), (11920, 590)] {
+        let load = format!(
+            "C2 c b2 5n\nRb3 vcc b2 36k\nRb4 b2 0 20k\n\
+             Rc2 vcc c2 {rc2}\nRe2 e2 0 2k\nQ2 c2 b2 e2 qm"
+        );
+        for (model, slow) in [
+            ("tr=470p", 2),
+            ("tf=300p tr=470p", 4),
+            ("cje=1p tr=470p", 4),
+        ] {
+            let c = coupled_stage("C1 a0 b 5n", "e", rc, model, &load)?;
+            let ([bb, bc, cb, cc], j1) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+            let ([bb2, bc2, cb2, cc2], j2) = stage_admittance(&c, ["b2", "e2", "c2"], 1)?;
+            if rc != rc2 {
+                assert_eq!(j1 + j2, j1.max(j2));
+            }
+            let y = [bb + 1. / 200., bc, cb, cc + bb2, bc2, cb2, cc2];
+            check_fast_poles(&c, "c2", slow, &cascade_roots(y, [j1, j2]))?;
+        }
+    }
+    Ok(())
+}
+
+// The next four tests use bisection of det(G+sC) with 85 decimal digits
+// as a reference. Stamp individual junctions at the DC solution before
+// adding any plates (Vb = 1.05081117110804 V, Ve = 0.323922496525502 V,
+// Vc = 2.90538897140328 V at 590 ohms).
+#[test]
+fn single_small_pivot_keeps_both_intrinsic_junctions() -> Result<()> {
+    for (input, middle, slow) in [
+        ("C1 a0 b 1m", -3.74255528263436e9, -0.0810274906308148),
+        ("C1 a0 b 10u", -3.74255532588754e9, -8.102748969437),
+    ] {
+        let c = coupled_stage(input, "e", 590, "cje=1p tr=470p", "")?;
+        check_fast_poles(&c, "c", 0, &[-9.87400035218042e51, middle, slow])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn middle_shift_keeps_all_six_cascade_poles() -> Result<()> {
+    // At 10 kΩ the second reverse-transit pole is over 15 decades
+    // above the B-E poles, all inside the gap between the two solves.
+    for (rc2, poles) in [
+        (
+            "590",
+            [
+                -2.24016070275147e52,
+                -5.79743252527685e51,
+                -3.74255532558622e9,
+                -3.21202375876633e9,
+                -785.453132049119,
+                -8.10274896944964,
+            ],
+        ),
+        (
+            "10k",
+            [
+                -1.26441347226580e52,
+                -3.34996725549871e25,
+                -3.74255532558624e9,
+                -3.21202361365641e9,
+                -785.453171121391,
+                -8.10274896944964,
+            ],
+        ),
+    ] {
+        let load = format!(
+            "C2 c b2 100n\nRb3 vcc b2 36k\nRb4 b2 0 20k\n\
+             Rc2 vcc c2 {rc2}\nRe2 e2 0 2k\nQ2 c2 b2 e2 qm"
+        );
+        let c = coupled_stage("C1 a0 b 10u", "e", 590, "cje=1p tr=470p", &load)?;
+        check_fast_poles(&c, "c2", 0, &poles)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn middle_shift_keeps_three_separated_transit_poles() -> Result<()> {
+    let load = "C2 c b2 5n\nRb3 vcc b2 36k\nRb4 b2 0 20k\n\
+                Rc2 vcc c2 5k\nRe2 e2 0 2k\nQ2 c2 b2 e2 qm\n\
+                C3 c2 b3 5n\nRb5 vcc b3 36k\nRb6 b3 0 20k\n\
+                Rc3 vcc c3 11920\nRe3 e3 0 2k\nQ3 c3 b3 e3 qm";
+    let c = coupled_stage("C1 a0 b 5n", "e", 590, "tr=470p", load)?;
+    // At the geometric mean of the two missing transit rates, one
+    // scaled eigenvalue is within 2e-10 of zero and the other of one.
+    let poles = [
+        -1.37361617826420e52,
+        -4.86104461557173e39,
+        -6.79661867358274e19,
+        -16205.4980488477,
+        -15709.0798435338,
+        -11667.5977765603,
+    ];
+    check_fast_poles(&c, "c3", 0, &poles)
+}
+
+#[test]
+fn middle_shift_keeps_both_bypassed_emitters_without_transit_charge() -> Result<()> {
+    let load = "C2 c b2 1k\nRb3 vcc b2 36k\nRb4 b2 0 20k\n\
+                Rc2 vcc c2 590\nRe2 e2 0 2k\nQ2 c2 b2 e2 qm\n\
+                Ce e 0 100u\nCe2 e2 0 100u";
+    let c = coupled_stage("C1 a0 b 1k", "e", 590, "cje=1p cjc=1p", load)?;
+    let poles = [
+        -7.84446398690475e9,
+        -2.29536618434744e9,
+        -2.73557311260896e8,
+        -66.8627724039001,
+        -65.5021100893588,
+        -8.10274901776509e-8,
+        -7.85453996894804e-8,
+    ];
+    check_fast_poles(&c, "c2", 0, &poles)
+}
+
+#[test]
+fn grounded_cascade_keeps_both_fast_poles() -> Result<()> {
+    let load = "C2 c b2 5n\nRb3 vcc b2 36k\nRb4 b2 0 20k\n\
+                Rc2 vcc c2 590\nRe2 e2 0 2k\nQ2 c2 b2 e2 qm\nCL c2 0 10p";
+    for (model, slow) in [
+        ("tr=470p", 3),
+        ("tf=300p tr=470p", 5),
+        ("cje=1p tr=470p", 5),
+    ] {
+        let c = coupled_stage("C1 a0 b 5n", "e", 11920, model, load)?;
+        let ([bb, bc, cb, cc], j1) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+        let ([bb2, ..], j2) = stage_admittance(&c, ["b2", "e2", "c2"], 1)?;
+        // CL shorts c2 to ground. J1 spans the two remaining nodes,
+        // and J2 shunts the second one to ground.
+        let a = bb + 1. / 200.;
+        let m = cc + bb2;
+        let q2 = j1 * j2;
+        let q1 = j1 * (a + bc + cb + m) + j2 * a;
+        let q0 = a * m - bc * cb;
+        let q = -0.5 * (q1 + (q1 * q1 - 4. * q2 * q0).sqrt());
+        check_fast_poles(&c, "c2", slow, &[q / q2, q0 / q])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn three_stage_cascade_keeps_each_junction_pole() -> Result<()> {
+    for (outer, middle) in [(590, 11920), (11920, 590)] {
+        let load = format!(
+            "C2 c b2 5n\nRb3 vcc b2 36k\nRb4 b2 0 20k\n\
+             Rc2 vcc c2 {middle}\nRe2 e2 0 2k\nQ2 c2 b2 e2 qm\n\
+             C3 c2 b3 5n\nRb5 vcc b3 36k\nRb6 b3 0 20k\n\
+             Rc3 vcc c3 {outer}\nRe3 e3 0 2k\nQ3 c3 b3 e3 qm"
+        );
+        let c = coupled_stage("C1 a0 b 5n", "e", outer, "tr=470p", &load)?;
+        let ([bb, bc, cb, cc], j1) = stage_admittance(&c, ["b", "e", "c"], 0)?;
+        let ([bb2, bc2, cb2, cc2], j2) = stage_admittance(&c, ["b2", "e2", "c2"], 1)?;
+        let ([bb3, bc3, cb3, d], j3) = stage_admittance(&c, ["b3", "e3", "c3"], 2)?;
+        let (a, m, n) = (bb + 1. / 200., cc + bb2, cc2 + bb3);
+        // The two scales differ by over 30 decades. At each scale short
+        // the larger junctions and open the smaller ones.
+        let fast = if j1 < j2 {
+            let y = [a, bc, cb, m + bc2 + cb2 + n, bc3, cb3, d];
+            let [p, q] = cascade_roots(y, [j1, j3]);
+            let left = m - bc * cb / a;
+            let right = n - bc3 * cb3 / d;
+            let r = -(left * right - bc2 * cb2) / (j2 * (left + bc2 + cb2 + right));
+            [p, q, r]
+        } else {
+            let left = a + bc + cb + m;
+            let right = n + bc3 + cb3 + d;
+            let k = bc2 * cb2;
+            let p = -(left * right - k) / (j2 * (left + bc2 + cb2 + right));
+            let l = a * m - bc * cb;
+            let r = n * d - bc3 * cb3;
+            let q2 = j1 * j3 * (left * right - k);
+            let q1 = j1 * (left * r - k * d) + j3 * (l * right - k * a);
+            let q0 = l * r - k * a * d;
+            let q = -0.5 * (q1 + (q1 * q1 - 4. * q2 * q0).sqrt());
+            [p, q / q2, q0 / q]
+        };
+        check_fast_poles(&c, "c3", 3, &fast)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_coupled_stages_keep_both_fast_poles() -> Result<()> {
+    let load = "Rc2 vcc c2 590\nRe2 e2 0 2k\nQ2 c2 c e2 qm";
+    let c = coupled_stage("C1 a0 b 5n", "e", 8000, "cje=1p tr=470p", load)?;
+    let bias = c.dc(0., &Backend::Auto)?;
+    let j1 = -c.bjt_point(0, &bias)?.caps.c[1];
+    let j2 = -c.bjt_point(1, &bias)?.caps.c[1];
+    let (g, _) = c.jacobians(0., &bias)?;
+    // Both B-E capacitors short at the fast poles. The first collector
+    // is the second base, so count its KCL equation just once.
+    let [b, e, m, e2, o] = ["b", "e", "c", "e2", "c2"].map(|s| c.node(s).unwrap().0);
+    let y = |i, j, k, l| g.get(i, k) + g.get(i, l) + g.get(j, k) + g.get(j, l);
+    let a = y(b, e, b, e) + 1. / 200.;
+    let bc = y(b, e, m, e2);
+    let cb = y(m, e2, b, e);
+    let mid = y(m, e2, m, e2);
+    let bc2 = g.get(m, o) + g.get(e2, o);
+    let cb2 = g.get(o, m) + g.get(o, e2);
+    let cc2 = g.get(o, o);
+    let y = [a, bc, cb, mid, bc2, cb2, cc2];
+    check_fast_poles(&c, "c2", 3, &cascade_roots(y, [j1, j2]))
+}
+
+#[test]
+fn darlington_shared_collector_keeps_one_reverse_charge_mode() -> Result<()> {
+    let load = "Re2 e2 0 2k\nQ2 c e e2 qm";
+    for rc in LOAD_RESISTANCES {
+        for model in ["cje=1p tr=470p", "tf=300p tr=470p"] {
+            let c = coupled_stage("C1 a0 b 5n", "e", rc, model, load)?;
+            let collector = c.node("c").unwrap();
+            let pz = checked(&c, vin(), (collector, GROUND))?;
+            // Shorting the first B-E capacitor puts J1 and J2 in parallel.
+            // Start with the second B-E capacitor shorted as well.
+            let bias = c.dc(0., &Backend::Auto)?;
+            let j1 = -c.bjt_point(0, &bias)?.caps.c[1];
+            let q2 = c.bjt_point(1, &bias)?;
+            let (j2, cbe2) = (-q2.caps.c[1], -q2.caps.c[6]);
+            let (g, _) = c.jacobians(0., &bias)?;
+            let island = ["b", "e", "e2"].map(|s| c.node(s).unwrap().0);
+            let (e2, col) = (island[2], collector.0);
+            let row = |i| island.iter().map(|&k| g.get(i, k)).sum::<f64>();
+            let column = |k| island.iter().map(|&i| g.get(i, k)).sum::<f64>();
+            let a = 1. / 200. + island.map(row).iter().sum::<f64>();
+            let (bc, cb, cc) = (column(col), row(col), g.get(col, col));
+            let pole = |[a, b, c, d]: [f64; 4]| -(a * d - b * c) / ((j1 + j2) * (a + b + c + d));
+            // With TF alone Cbe2 is just 0.32 aF. Eliminate Ve2 - Ve at
+            // the first estimate to include its 9 ppb correction at 11920 Ω.
+            let d = g.get(e2, e2) + pole([a, bc, cb, cc]) * cbe2;
+            let x = column(e2) / d;
+            let y = g.get(col, e2) / d;
+            let fast = pole([
+                a - x * row(e2),
+                bc - x * g.get(e2, col),
+                cb - y * row(e2),
+                cc - y * g.get(e2, col),
+            ]);
+            assert_eq!(pz.poles.len(), 4, "{pz:?}");
+            compare(&pz.poles[..1], &[Z::new(fast, 0.)]);
+            assert!(pz.poles.iter().all(|p| p.re < 0.), "{pz:?}");
+            assert_eq!(pz.zeros.len(), 4, "{pz:?}");
+            assert!(pz.zeros.contains(&Z::default()), "{pz:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn kilofarad_coupling_keeps_depletion_pole() -> Result<()> {
+    // The biased 20 fF junction contributes less than half an ulp to
+    // 1 kF. Its fast pole near -8.98e10 rad/s must survive with or without TR.
+    for model in ["cjc=20f", "tr=470p cjc=20f"] {
+        let c = coupled_stage("C1 a0 b 1k", "e", 590, model, "")?;
+        check_coupled_stage(&c, 1e3)?;
+    }
+    Ok(())
+}
+
+fn check_coupled_junction(plate: &str, device: &str) -> Result<()> {
+    let c = parse_netlist(&format!(
+        "Vin in 0 0 AC 1\nVcc cc 0 1\nRs in a 200\n{plate}\n\
+         Rb b 0 1k\nRc cc c 2k\n{device}"
+    ))?;
+    let (b, out) = (c.node("b").unwrap(), c.node("c").unwrap());
+    let (_, caps) = c.jacobians(0., &c.dc(0., &Backend::Auto)?)?;
+    let jb = -caps.get(out.0, b.0);
+    let jc = caps.get(out.0, out.0);
+    assert!(jb > 0. && jb < 2. * f64::EPSILON * 5e-6);
+    let pz = checked(&c, vin(), (b, GROUND))?;
+    assert_eq!(pz.poles.len(), 2);
+    // With a shorted to b, Qb = Jb Vb - Jc Vc sees Rs || Rb at b
+    // and Rc at c. TF with VAF gives Jb != Jc. At the slow pole the
+    // junction is open. Allow 10 ppb for the junction conductances.
+    let fast = -1. / (2000. * jc + 1000. / 6. * jb);
+    let slow = -1. / (1200. * 5e-6);
+    for (p, expected) in pz.poles.iter().zip([fast, slow]) {
+        assert!(p.im == 0. && (p.re / expected - 1.).abs() < 1e-8, "{p:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn coupled_cutoff_base_emitter_keeps_forward_transit_pole() -> Result<()> {
+    check_coupled_junction("C1 a b 5u", "Q1 cc b c x\n.model x npn(tf=1n)")
+}
+
+#[test]
+fn coupled_bjt_with_base_tied_to_emitter_keeps_reverse_transit_pole() -> Result<()> {
+    check_coupled_junction("C1 a b 5u", "Q1 c b b x\n.model x npn(tr=1n)")
+}
+
+#[test]
+fn coupled_reverse_biased_diode_keeps_transit_pole() -> Result<()> {
+    check_coupled_junction("C1 a b 5u", "D1 b c x\n.model x d(tt=1n)")
+}
+
+#[test]
+fn coupled_nonreciprocal_base_emitter_charge() -> Result<()> {
+    check_coupled_junction("C1 a b 5u", "Q1 cc b c x\n.model x npn(tf=1n vaf=50)")
+}
+
+#[test]
+fn diode_depletion_plate_keeps_small_transit_pole() -> Result<()> {
+    check_coupled_junction(
+        "D2 a b y\n.model y d(cjo=5u)",
+        "D1 b c x\n.model x d(tt=1n)",
+    )
+}
+
+#[test]
+fn summed_kcl_preserves_current_drives() -> Result<()> {
+    for terminals in ["a0 0", "a0 b", "a0 c"] {
+        let input = format!("C1 a0 b 5n\nI1 {terminals} 0 AC 1");
+        let c = coupled_stage(&input, "e", 590, "tr=470p", "")?;
+        let pz = checked(
+            &c,
+            XfSource::Current("I1".into()),
+            (c.node("c").unwrap(), GROUND),
+        )?;
+        assert_eq!(pz.poles.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn reverse_charge_alone_keeps_a_fast_unstable_pole() -> Result<()> {
+    let c = parse_netlist(
+        "Vin in 0 0 AC 1\nVcc vcc 0 3\nRb in b 200\nG1 vcc c c vcc 1m\n\
+         Q1 c b 0 qm\n.model qm npn tr=470p",
+    )?;
+    // Cbc sees 200 - 1000 ohms. Allow for GMIN and the off-state BJT.
+    let cbc = -c.bjt_point(0, &c.dc(0., &Backend::Auto)?)?.caps.c[1];
+    let pz = checked(&c, vin(), (c.node("c").unwrap(), GROUND))?;
+    assert_eq!(pz.poles.len(), 1);
+    let p = pz.poles[0];
+    assert!(p.im == 0. && (p.re * 800. * cbc - 1.).abs() < 1e-7, "{p:?}");
+    Ok(())
+}
+
 const PARALLEL: &str = "Q1 out b e x\nQ2 out b e x\nQ3 out b e x\nRe e 0 100";
 
 #[test]

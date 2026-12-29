@@ -4,7 +4,7 @@ use super::{terminal_bias, AcPoint, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
 use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
 use crate::linear::noise_stream::{NoiseStreamPlan, SWEEP_CHUNKS as NS_SWEEP_CHUNKS};
-use crate::linear::{parallel, two_sum, Backend, Csc};
+use crate::linear::{parallel, two_sum, Backend, Csc, Matrix};
 use crate::passive::Channel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, NoiseAdjointScratch, SparseLuBackend};
 use crate::{error, Complex64 as Z, PowerLaw, Result};
@@ -345,13 +345,24 @@ impl FrozenMatrix {
     // Linearize at an arbitrary instant and state, e.g. a frozen transient
     // snapshot. `new` is exactly `at(circuit, 0., bias)`.
     fn at(circuit: &Circuit, t: f64, bias: &[f64]) -> Result<Self> {
+        Self::at_with(circuit, t, bias, |_, _, _| {})
+    }
+
+    // Apply any KCL row operations before freezing both matrices in CSC order.
+    fn at_with(
+        circuit: &Circuit,
+        t: f64,
+        bias: &[f64],
+        prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
+    ) -> Result<Self> {
         let mut ac_delays = Vec::new();
-        let (g, c) = circuit.bias_jacobians(
+        let (g, c) = circuit.bias_jacobians_with(
             t,
             bias,
             super::Analysis::Ac,
             None,
             circuit.core.osdi_absdelay.then_some(&mut ac_delays),
+            prepare,
         )?;
         let csc = Csc::from(&g);
         let pattern = CscPattern {
