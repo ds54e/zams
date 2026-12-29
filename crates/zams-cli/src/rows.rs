@@ -19,6 +19,8 @@ pub(crate) struct RowAxis {
     pub dc_operating_points: bool,
     // An inline Spectre dc param= scan is one curve per independent corner.
     pub dc_parameter: bool,
+    // A Spectre temp row leaves a user-declared temper available to inner axes.
+    pub independent_temper: bool,
     // HSPICE .dc data=NAME supplies the entire sweep, one .op per row.
     pub standalone_dc_table: bool,
     pub swept_analyses: BTreeSet<String>,
@@ -56,6 +58,7 @@ impl RowAxis {
             dc_source: None,
             dc_operating_points: false,
             dc_parameter: false,
+            independent_temper: false,
             standalone_dc_table: false,
             swept_analyses: BTreeSet::new(),
         })

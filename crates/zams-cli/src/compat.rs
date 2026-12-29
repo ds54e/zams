@@ -25,6 +25,24 @@ Detect the dialect and check every sweep point without solving.
 Use trusted decks only. Native model libraries may be loaded.
 Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.";
 
+fn uses_temper(card: &str) -> bool {
+    let (cmd, args) = split(card);
+    if !args
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| word == "temper")
+    {
+        return false;
+    }
+    let declared = match cmd {
+        ".param" | ".params" => {
+            front::param_defs(args).is_ok_and(|defs| defs.contains_key("temper"))
+        }
+        ".step" => front::step_name(args) == Some("temper"),
+        _ => false,
+    };
+    declared || front::card_references(card, "temper")
+}
+
 fn dialect(path: &Path, src: &str) -> &'static str {
     let ext = path
         .extension()
@@ -62,7 +80,7 @@ fn dialect(path: &Path, src: &str) -> &'static str {
                 .any(|k| compact.contains(k))
             || cmd.starts_with('c') && compact.contains("q=");
         hs |= matches!(cmd, ".protect" | ".unprotect" | ".alter" | ".prot")
-            || args.contains("temper")
+            || uses_temper(&line)
             || (cmd == ".param" && args.contains('\''))
             || compact.contains("vol=")
             || compact.contains("cur=")
@@ -1063,10 +1081,7 @@ fn idioms(card: &str, spectre: bool, set: &mut BTreeSet<String>) {
     if split(args).0 == "dc" && fields.contains(&"param") {
         set.insert("dc param=".into());
     }
-    if args
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|k| k == "temper")
-    {
+    if uses_temper(&text) {
         set.insert("temper".into());
     }
     if !spectre {

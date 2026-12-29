@@ -1347,6 +1347,7 @@ impl Template {
             && (cards.statistics.is_some() || has_match || spice_extension)
             && lines.iter().any(|l| l.spice)
             && lines.iter().all(|l| l.spice || is_parameters(&l.text))
+            && !sweep::requires_temperature_replay(&lines, guarded)
         {
             cards.rows = rows;
             cards.mismatch = mismatch;
@@ -2018,11 +2019,6 @@ impl Template {
                     "param "
                 };
                 writeln!(suffix, ".step {prefix}{name} list {value:e}")?;
-            }
-            // Resolve aliases of temper against the row before evaluating
-            // parameters, just as the sampled hierarchy does.
-            if let Some(temp) = bindings.get("temp") {
-                writeln!(suffix, ".param temper={temp:e}")?;
             }
         }
         let point = |base: &SpiceTemplate, text: Option<&str>| -> Result<SpiceDeck> {

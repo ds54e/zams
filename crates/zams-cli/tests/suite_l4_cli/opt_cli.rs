@@ -155,6 +155,10 @@ fn study_commands_agree_on_spice_validation_and_divider_voltage() {
             ".subckt cell a b\nR1 a b 1k tc1=.005\n.option tnom=60\n.ends\nX1 in out cell",
             3000. / 3835.,
         ),
+        (".param temper=77\nR1 in out 1k tc1=5m", 3000. / 4250.),
+        (".param temper=77\n.temp {temper}\nR1 in out 1k tc1=5m", 3000. / 4250.),
+        (".param temper=77\n.options temp={temper}\nR1 in out 1k tc1=5m", 3000. / 4250.),
+        (".step param temper list 77\nR1 in out 1k tc1=5m", 3000. / 4250.),
     ] {
         let b = divider(upper);
         for cmd in commands {
@@ -242,6 +246,60 @@ fn commands_locate_duplicate_model_keys_in_spice_and_spectre() {
         ] {
             case.check_input_error(cmd, diagnostic);
         }
+    }
+}
+
+#[test]
+fn opt_rejects_temperature_aliases_of_swept_parameters() {
+    for (sweep, parameter) in [
+        (".step temp list 27", "temper"),
+        (".step param temper list 27", "temp"),
+        (".temp 27 77", "temper"),
+    ] {
+        let case = Case::new(&format!(
+            "* temperature\n.param temper=50\n{sweep}\nV1 out 0 {{temper}}\n.op"
+        ));
+        let mut args = format!("opt case.sp --param {parameter}=0:100 --objective v(out) --json");
+        if sweep.starts_with(".temp") {
+            args.push_str(" --mode minimax-pvt");
+        }
+        let report = case.run(&args.split_whitespace().collect::<Vec<_>>(), 2);
+        assert!(report.contains("cannot optimize"), "{report}");
+    }
+}
+
+#[test]
+fn temper_corners_change_minimax_feasibility_and_yield_nominal() {
+    let divider = |cards| {
+        Case::new(&format!(
+            "temperature corners\n.param ra=1k vs=1\nV1 in 0 {{vs}}\nR1 in out {{ra}}\n\
+             R2 out 0 1k tc1=5m\n{cards}\n.op\n.end"
+        ))
+    };
+    let run = |case: &Case, command: &str, threads, code| {
+        let args = format!("{command} --threads {threads} --json");
+        case.run(&args.split_whitespace().collect::<Vec<_>>(), code)
+    };
+    let corners = divider(".step param TeMpEr list 27 77");
+    let opt = "opt case.sp --mode minimax-pvt --param ra=999:1001 --budget 40 --objective";
+    let feasible = format!("{opt} v(out);v(out)<=0.58");
+    let serial = run(&corners, &feasible, 1, 0);
+    assert_eq!(serial, run(&corners, &feasible, 4, 0));
+    let report = parse(&serial);
+    let summary = &report["summary"];
+    let ra = summary["parameters"]["ra"].number();
+    assert_eq!(summary["corners"].array().len(), 2);
+    for (row, r2) in summary["corners"].array().iter().zip([1000., 1250.]) {
+        assert!((row["objective"].number() - r2 / (ra + r2)).abs() < 1e-14);
+    }
+    assert_eq!(summary["active_objective_corners"].at(0), 1.);
+    let infeasible = format!("{opt} v(out);v(out)<=0.52");
+    let hot = divider(".param temper=77");
+    let signoff =
+        "yield case.sp --node out --vary vs=10m --upper 0.54 --samples 512 --target-sigma 3";
+    for threads in [1, 4] {
+        assert!(run(&corners, &infeasible, threads, 4).contains("feasibility"));
+        assert!(run(&hot, signoff, threads, 4).contains("strictly safe nominal"));
     }
 }
 

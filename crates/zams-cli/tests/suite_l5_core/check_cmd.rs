@@ -1273,13 +1273,59 @@ M1 d g 0 0 bin rd=0
     }
 }
 
-#[test]
-fn osdi_audit_propagates_kelvin_to_eval_with_fixed_geometry() {
+fn temperature_dependent_mos() -> Fixture {
     let mos = MOS4.replace(
         "double beta=0.01*",
         "double beta=0.01*(i->temperature_k/300.)*",
     );
-    let dir = compile_thermal_mos(&mos);
+    compile_thermal_mos(&mos)
+}
+
+#[test]
+fn sibling_temperatures_reach_osdi_setup_on_a_shared_model() {
+    let dir = temperature_dependent_mos();
+    dir.write(
+        "siblings.sp",
+        "OSDI device temperatures
+pre_osdi mos.osdi
+.options temp=125
+.model bin mos4
+.subckt cell d tj=27
+.options temp={tj}
+M1 d d 0 0 bin rd=0
+.ends
+V1 d1 0 1.2
+V2 d2 0 1.2
+V3 d3 0 1.2
+X1 d1 cell tj=50
+X2 d2 cell tj=77
+M3 d3 d3 0 0 bin rd=0
+Rx z 0 1k dtemp=0
+.op",
+    );
+    let probes = "i(v1),i(v2),i(v3)";
+    let run = |threads| {
+        dir.invoke(
+            &["dc", "siblings.sp", "--probe", probes, "--threads", threads],
+            0,
+        )
+        .stdout
+    };
+    let csv = run("1");
+    assert_eq!(csv, run("4"));
+    let row = std::str::from_utf8(&csv).unwrap().lines().nth(1).unwrap();
+    assert_eq!(row.split(',').count(), 3);
+    // At 1.2 V the mock draws 3.2 mA at 300 K, proportional to kelvin.
+    for (current, temp) in row.split(',').zip([50., 77., 125.]) {
+        let expected = -0.0032 * (temp + 273.15) / 300.;
+        let actual = current.parse::<f64>().unwrap();
+        assert!((actual - expected).abs() < 1e-12, "{row}");
+    }
+}
+
+#[test]
+fn osdi_audit_propagates_kelvin_to_eval_with_fixed_geometry() {
+    let dir = temperature_dependent_mos();
     let doc = audit_fixed_mos(&dir, 0);
     assert_eq!(doc["status"].string(), "PASS");
     let summary = &doc["summary"];

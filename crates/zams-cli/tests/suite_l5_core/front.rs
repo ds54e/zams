@@ -3747,9 +3747,387 @@ D1 d 0 dm
         let sweep = run(".temp 27 85", probe, "1").replacen("temp,", "temper,", 1);
         for threads in ["1", "20"] {
             assert_eq!(run(".param temper=85", probe, threads), hot);
+            assert_eq!(run(".param temper=85\n.temp {temper}", probe, threads), hot);
+            assert_eq!(
+                run(
+                    ".param temper=85\n.if 1\n.options temp={temper}\n.endif",
+                    probe,
+                    threads
+                ),
+                hot
+            );
             assert_eq!(run(".step param temper list 27 85", probe, threads), sweep);
         }
+        let declared = run(".temp 77", probe, "1");
+        let implicit = run(".temp 27", probe, "1");
+        for cards in [
+            ".options temp=55\n.temp {temper}",
+            ".temp 55\n.temp {temper}",
+            ".options temp=55\n.options temp={temper}",
+        ] {
+            let selected = format!(".if 1\n{cards}\n.endif");
+            for threads in ["1", "4"] {
+                for binding in [
+                    format!(".param temper=77\n{selected}"),
+                    format!(".if 1\n.param temper=77\n{cards}\n.endif"),
+                ] {
+                    assert_eq!(run(&binding, probe, threads), declared, "{binding}");
+                }
+                assert_eq!(run(&selected, probe, threads), implicit, "{cards}");
+            }
+        }
     }
+}
+
+#[test]
+fn sibling_temperatures_bind_expressions_and_devices() {
+    let circuit = "* sibling temperatures
+.options temp=125
+.subckt cell a b tj=27
+.options temp={tj}
+I1 0 a 1m
+R1 a 0 {1k*(1+.01*(temper-27))}
+I2 0 b 1m
+R2 b 0 1k tc1=.01
+.ends
+X1 a1 b1 cell tj=50
+X2 a2 b2 cell tj=77
+.op";
+    for card in [".options temp={tj}", ".temp {tj}"] {
+        let deck = Deck::new(&circuit.replace(".options temp={tj}", card));
+        let run = |threads| {
+            output(deck.run(
+                "dc",
+                &["--probe", "v(a1),v(b1),v(a2),v(b2)", "--threads", threads],
+            ))
+        };
+        let csv = run("1");
+        assert_eq!(csv, "v(a1),v(b1),v(a2),v(b2)\n1.23,1.23,1.5,1.5\n");
+        assert_eq!(csv, run("4"));
+    }
+}
+
+#[test]
+fn specialized_temperature_follows_the_caller_into_a_root_level_cell() {
+    let deck = Deck::new(
+        "* caller overrides root temperature
+.options temp=125
+.subckt leaf a b
+V1 a 0 {temper}
+I1 0 b 1m
+R1 b 0 1k tc1=.01
+.ends
+.subckt cell a b tj=27
+.options temp={tj}
+Xleaf a b leaf
+.ends
+X1 a1 b1 cell tj=50
+X2 a2 b2 cell tj=77
+Rx z 0 1k dtemp=0
+.op",
+    );
+    for threads in ["1", "4"] {
+        assert_eq!(
+            output(deck.run(
+                "dc",
+                &["--probe", "v(a1),v(b1),v(a2),v(b2)", "--threads", threads]
+            )),
+            "v(a1),v(b1),v(a2),v(b2)\n50,1.23,77,1.5\n"
+        );
+    }
+}
+
+#[test]
+fn sibling_temperatures_match_explicit_bsim4_device_settings() {
+    let circuit = "* sibling built-in BSIM4 temperatures
+.options temp=125
+.model nm nmos level=54 vth0=.5 k1=.53 k2=-.0186
+.subckt cell b tj=27
+.options temp={tj}
+V1 b 0 1
+M1 b b 0 0 nm l=160n w=1.1u
+.ends
+X1 b1 cell tj=50
+X2 b2 cell tj=77
+Rx z 0 1k dtemp=0
+.op";
+    let run = |text, threads| {
+        output(Deck::new(text).run(
+            "dc",
+            &["--probe", "i(x1.v1),i(x2.v1)", "--threads", threads],
+        ))
+    };
+    let explicit = circuit
+        .replace(".options temp={tj}\n", "")
+        .replace("w=1.1u", "w=1.1u temp={tj}");
+    let expected = run(&explicit, "1");
+    let (a, b) = expected.lines().nth(1).unwrap().split_once(',').unwrap();
+    assert_ne!(a, b);
+    for threads in ["1", "4"] {
+        assert_eq!(run(circuit, threads), expected);
+    }
+}
+
+#[test]
+fn sibling_temperatures_match_native_semiconductor_stamps() -> zams_solve::Result<()> {
+    use zams_solve::{linear::Backend, parse_netlist};
+
+    for root in [".options temp=125", ""] {
+        let circuit = format!(
+            "* sibling temperatures
+{root}
+.model dm D(is=1e-14)
+.model nm nmos level=1 vto=0.4 kp=100u
+.subckt cell a b tj=27
+.options temp={{tj}}
+I1 0 a 1m
+D1 a 0 dm
+I2 0 b 100u
+M1 b b 0 0 nm l=1u w=10u
+.ends
+X1 a1 b1 cell tj=50
+X2 a2 b2 cell tj=77
+I0 0 a0 1m
+D0 a0 0 dm
+Rx z 0 1k dtemp=0
+.op"
+        );
+        // The native hierarchy stamps the original deck. DTEMP on Rx
+        // forces the CLI to specialize the same deck before reading it back.
+        let native = parse_netlist(&circuit)?;
+        let x = native.dc(0., &Backend::Auto)?;
+        let expected =
+            ["a0", "a1", "a2", "b1", "b2"].map(|name| x[native.node(name).unwrap().0].to_bits());
+        assert_ne!(expected[0], expected[1]);
+        assert_ne!(expected[0], expected[2]);
+        assert_ne!(expected[1], expected[2]);
+        assert_ne!(expected[3], expected[4]);
+
+        let deck = Deck::new(&circuit);
+        for threads in ["1", "4"] {
+            let csv = output(deck.run(
+                "dc",
+                &[
+                    "--probe",
+                    "v(a0),v(a1),v(a2),v(b1),v(b2)",
+                    "--threads",
+                    threads,
+                ],
+            ));
+            let actual: Vec<_> = csv
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .map(|v| v.parse::<f64>().unwrap().to_bits())
+                .collect();
+            assert_eq!(actual, expected, "{root}, threads={threads}: {csv}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inherited_temperature_and_device_overrides_reach_bjts_and_jfets() {
+    let run = |q, j| {
+        let deck = Deck::new(&format!(
+            "* device offsets follow the caller even across a local parameter
+.options temp=125
+.model qm npn(is=1f bf=79)
+.model jm njf(beta=1m vto=-2 tcv=2m)
+.subckt leaf c d
+.param temper=12
+I1 0 c 1m
+Q1 c c 0 qm {q}
+I2 0 d 1m
+J1 d 0 0 jm {j}
+.ends
+.subckt cell c d tj=27
+.options temp={{tj}}
+Xleaf c d leaf
+.ends
+X1 c d cell tj=50
+.op"
+        ));
+        output(deck.run("dc", &["--probe", "v(c),v(d)"]))
+    };
+    let expected = run("temp=57", "temp=45");
+    assert_eq!(run("dtemp=7", "dtemp=-5"), expected);
+    assert_eq!(run("temp=57 dtemp=1", "temp=45 dtemp=1"), expected);
+    assert_eq!(run("", ""), run("temp=50", "temp=50"));
+}
+
+#[test]
+fn stepped_temper_precedes_a_root_temperature_in_specialized_decks() {
+    let circuit = "temperature sweep
+.temp 55
+.step param temper list 27 125
+V1 a 0 {temper}
+I1 0 b 1m
+R1 b 0 1k tc1=.01
+Rx z 0 1k dtemp=0
+.op";
+    // A guarded card also exercises the preliminary temperature pass.
+    for text in [
+        circuit,
+        &circuit.replace(".temp 55", ".if 1\n.temp 55\n.endif"),
+    ] {
+        let deck = Deck::new(text);
+        for threads in ["1", "4"] {
+            assert_eq!(
+                output(deck.run("dc", &["--probe", "v(a),v(b)", "--threads", threads])),
+                "temper,v(a),v(b)\n27,27,1\n125,125,1.98\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn stepped_temper_precedes_a_lone_subcircuit_temperature() {
+    let circuit = "temperature sweep
+.step param temper list 27 77
+.subckt cell a
+.temp 55
+V1 a 0 {temper}
+.ends
+X1 a cell
+V2 b 0 {temper}
+I1 0 c 1m
+R1 c 0 1k tc1=.01
+Rx z 0 1k dtemp=0
+.op";
+    let run = |text| output(Deck::new(text).run("dc", &["--probe", "v(a),v(b),v(c)"]));
+    assert_eq!(
+        run(circuit),
+        "temper,v(a),v(b),v(c)\n27,55,27,1\n77,55,77,1.5\n"
+    );
+    let guarded = circuit.replace(
+        ".step param temper list 27 77",
+        ".if 1\n.param temper=77\n.endif",
+    );
+    assert_eq!(run(&guarded), "v(a),v(b),v(c)\n55,77,1.5\n");
+    assert_eq!(
+        run(&guarded.replace(".if 1", ".if 0")),
+        "v(a),v(b),v(c)\n55,55,1.28\n"
+    );
+}
+
+#[test]
+fn scoped_resistor_temperature_noise_matches_native_and_specialized_stamps() {
+    let circuit = "simulator lang=spectre
+setup options temp=125
+subckt cell (a b) tj=27
+simulator lang=spice
+.options temp={tj}
+R1 a b 1k tc1=.01
+simulator lang=spectre
+ends
+dut (in out) cell tj=77
+simulator lang=spice
+Vin in 0 dc 0 ac 1
+.noise v(out) Vin lin 1 1k 1k";
+    let run = |text, threads| output(Deck::new(text).run("noise", &["--threads", threads]));
+    let native = run(circuit, "1");
+    let psd: f64 = native
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Open-circuit Johnson noise is 4 k T R at the local 77 C and 1.5 kohm.
+    close(
+        psd / (4. * 1.380649e-23 * (77. + 273.15) * 1500.),
+        1.,
+        1e-14,
+    );
+    // A positional R goes to the native builder. R= is stamped by the CLI.
+    let specialized = circuit.replace("1k tc1", "R=1k dtemp=0 tc1");
+    let explicit = circuit
+        .replace("1k tc1", "R=1k temp=77 tc1")
+        .replace("tj=77", "tj=50");
+    for text in [circuit, &specialized, &explicit] {
+        for threads in ["1", "4"] {
+            assert_eq!(run(text, threads), native, "{text}");
+        }
+    }
+}
+
+#[test]
+fn guarded_temperature_card_is_not_a_global_parameter_collision() {
+    let deck = Deck::new(
+        "local temperature
+.options parhier=global temp=125
+.subckt cell a tj=27
+.if 1
+.options temp={tj}
+.endif
+V1 a 0 {temper}
+.ends
+X1 a cell tj=50
+.op",
+    );
+    assert_eq!(output(deck.run("dc", &["--probe", "v(a)"])), "v(a)\n50\n");
+}
+
+#[test]
+fn root_temperature_precedes_replayed_include_options() {
+    // The guard selects a grid operand before device elaboration. A later
+    // scalar .temp already has priority during this first selection.
+    for (before, after) in [(".temp 77", ""), ("", ".temp 77")] {
+        let deck = Deck::new(&format!(
+            "temperature precedence
+{before}
+.if 1
+.include nested.inc
+.endif
+.if temper == 77
+.param picked=1
+.else
+.param picked=0
+.endif
+{after}
+.step param x list {{picked}}
+V1 out 0 {{temper*x}}
+.op"
+        ));
+        deck.write("nested.inc", ".if 1\n.include hot.inc\n.endif");
+        deck.write("hot.inc", ".options temp=125");
+        assert_eq!(
+            output(deck.run("dc", &["--probe", "v(out)"])),
+            "x,v(out)\n1,77\n"
+        );
+    }
+}
+
+#[test]
+fn subcircuit_direct_temper_inherits_the_enclosing_temperature() {
+    let circuit = "inherited temperature
+.temp 125
+.subckt cell a
+.if 1
+.options temp={temper}
+.endif
+R1 a 0 {1k*(1+.01*(temper-27))}
+.ends
+X1 a cell
+I1 0 a 1m
+.op";
+    let run = |src: &str| {
+        let result = Deck::new(src).run("dc", &["--probe", "v(a)"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!stderr.contains("parameter temper collides"), "{stderr}");
+        output(result)
+    };
+    let prior = circuit.replace(".if 1", ".options temp=55\n.if 1");
+    let declared = circuit.replace(".temp 125", ".param temper=125");
+    for src in [circuit, &prior, &declared] {
+        assert_eq!(run(src), "v(a)\n1.98\n");
+    }
+    let stepped = circuit.replace(".temp 125", ".step param temper list 27 77 125");
+    assert_eq!(run(&stepped), "temper,v(a)\n27,1\n77,1.5\n125,1.98\n");
 }
 
 #[test]

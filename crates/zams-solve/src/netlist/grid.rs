@@ -22,6 +22,8 @@ pub struct SweepGrid {
     pub(super) source_steps: Vec<String>,
     points: usize,
     scalar_temperature: Option<String>,
+    // A user-defined Spectre parameter named temper has no temperature units.
+    independent_temper: bool,
 }
 impl Default for SweepGrid {
     fn default() -> Self {
@@ -31,10 +33,37 @@ impl Default for SweepGrid {
             source_steps: Vec::new(),
             points: 1,
             scalar_temperature: None,
+            independent_temper: false,
         }
     }
 }
 impl SweepGrid {
+    /// Keep a declared Spectre `temper` independent of the operating temperature.
+    pub fn with_independent_temper() -> Self {
+        Self {
+            independent_temper: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_temperature(&self, name: &str) -> bool {
+        name == "temp" || (name == "temper" && !self.independent_temper)
+    }
+
+    /// Match a normalized parameter name against the physical sweep axes.
+    pub fn sweeps(&self, name: &str) -> bool {
+        self.axes.iter().any(|(axis, _)| {
+            axis == name || (self.is_temperature(name) && self.is_temperature(axis))
+        })
+    }
+
+    pub(super) fn scalar_temperature(words: &[&str]) -> bool {
+        words.len() <= 1
+            || words
+                .iter()
+                .any(|s| matches!(*s, "+" | "-" | "*" | "/" | "^" | "**"))
+    }
+
     pub fn axes(&self) -> &[(String, Vec<f64>)] {
         &self.axes
     }
@@ -73,12 +102,7 @@ impl SweepGrid {
         } else {
             fields(&lower)?
         };
-        if temp
-            && (words.len() <= 1
-                || words
-                    .iter()
-                    .any(|s| matches!(*s, "+" | "-" | "*" | "/" | "^" | "**")))
-        {
+        if temp && Self::scalar_temperature(&words) {
             self.scalar_temperature = Some(args.to_owned());
             return Ok(false);
         }
@@ -163,12 +187,13 @@ impl SweepGrid {
         if !element && !identifier {
             return Err(error(format!("invalid sweep parameter {name}")));
         }
-        if self.axes.iter().any(|(k, _)| k == name) {
+        if self.sweeps(name) {
             return Err(error(format!("duplicate sweep axis {name}")));
         }
+        let temperature = self.is_temperature(name);
         if values
             .iter()
-            .any(|v| !v.is_finite() || (name == "temp" && *v <= -273.15))
+            .any(|v| !v.is_finite() || (temperature && *v <= -273.15))
         {
             return Err(error(format!("invalid {name} sweep value")));
         }
@@ -193,9 +218,13 @@ impl SweepGrid {
     /// taken from a list. Its expression may depend on the current .step point.
     pub fn bind_temperature(&self, defaults: &mut BTreeMap<String, String>) {
         if let Some(expr) = &self.scalar_temperature {
-            defaults
-                .entry("temp".into())
-                .or_insert_with(|| expr.clone());
+            if self.independent_temper {
+                defaults
+                    .entry("temp".into())
+                    .or_insert_with(|| expr.clone());
+            } else {
+                super::SpiceTemplate::bind_spice_temperature(defaults, expr.clone(), true);
+            }
         }
     }
 

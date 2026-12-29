@@ -1261,7 +1261,7 @@ impl LoadedDeck {
         }
         crate::devices::stamp(
             &self.coupled_windings,
-            &self.extra,
+            (&self.extra, &self.rf.resistor_kelvin),
             branch_switch,
             self.periodic_stb && !self.coupled_windings.is_empty(),
             default_roff,

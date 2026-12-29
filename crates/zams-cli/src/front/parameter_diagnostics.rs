@@ -78,6 +78,35 @@ fn temperature_sync_emits_only_the_bound_temperature() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn spectre_resistor_noise_uses_ambient_instead_of_declared_temper() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("temperature.scs");
+    std::fs::write(
+        &path,
+        "simulator lang=spectre
+parameters temper=50
+setup options temp=42
+simulator lang=spice
+R1 a 0 R=1k
+R2 a 0 R=1k dtemp=8
+R3 a 0 R={64 + 0*abs(v(a))}
+.op",
+    )?;
+    let cards = Cards::load(&path)?;
+    let (deck, extra, _, _, _, _, rf, ..) =
+        Template::new(&cards, 0)?.elaborate(0, &mut BTreeSet::new())?;
+    assert_eq!(deck.parameters["temper"], 50.);
+    assert!(extra
+        .iter()
+        .any(|(device, _)| { matches!(device, Extra::Resistor(name, _, 64.) if name == "r3") }));
+    assert_eq!(
+        rf.resistor_kelvin,
+        BTreeMap::from([("r2".into(), 50. + 273.15)])
+    );
+    Ok(())
+}
+
 fn elaborate(path: &Path) -> Result<SpiceDeck> {
     let cards = Cards::load(path)?;
     Ok(Template::new(&cards, 0)?

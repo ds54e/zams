@@ -186,13 +186,7 @@ fn bind_coordinates<'a>(
     values: impl IntoIterator<Item = (&'a String, f64)>,
 ) {
     for (key, value) in values {
-        let value = format!("{value:e}");
-        if key == "temp" {
-            // The sweep coordinate overrides the operating temperature,
-            // including any options supplied by the current alter.
-            bindings.insert("temper".into(), value.clone());
-        }
-        bindings.insert(key.clone(), value);
+        bindings.insert(key.clone(), format!("{value:e}"));
     }
 }
 
@@ -825,6 +819,13 @@ impl Branches {
                         if conditions.defaults.is_none() {
                             let mut defs = super::sweep::top_defaults(out)?;
                             defs.extend(conditions.bindings.clone());
+                            // Resolve the alias only after reading the declarations
+                            // in this branch. A Spectre parameter may shadow it.
+                            if conditions.bindings.contains_key("temp")
+                                && !sweep::declares_temper(out)
+                            {
+                                defs.insert("temper".into(), "temp".into());
+                            }
                             super::expression_temperatures(&mut defs, None);
                             conditions.defaults = Some(defs);
                         }

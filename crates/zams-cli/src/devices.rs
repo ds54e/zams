@@ -1092,7 +1092,7 @@ pub(crate) enum Observer<'a> {
 
 pub fn stamp(
     inductances: &BTreeMap<String, f64>,
-    extra: &[LocatedExtra],
+    (extra, resistor_kelvin): (&[LocatedExtra], &BTreeMap<String, f64>),
     branch_switch: bool,
     periodic_mutual: bool,
     default_roff: f64,
@@ -1206,7 +1206,11 @@ pub fn stamp(
                 if let Some(Observer::ResistorNoise(owners)) = &mut observer {
                     owners.insert(NoiseStamp::Resistor(b.resistor_count()), name.clone());
                 }
-                b.spice_resistor(p, n, *resistance);
+                if let Some(&kelvin) = resistor_kelvin.get(name) {
+                    b.spice_resistor_at(p, n, *resistance, kelvin)?;
+                } else {
+                    b.spice_resistor(p, n, *resistance);
+                }
             }
             Extra::Mos1(pins, instance, name, _) => {
                 let terminals = pins.each_ref().map(|n| b.node_at(n, loc));

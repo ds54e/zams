@@ -1548,6 +1548,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 return false;
             };
             cmd.eq_ignore_ascii_case(".subckt")
+                || cmd.eq_ignore_ascii_case(".step")
                 || (cmd.eq_ignore_ascii_case(".model")
                     && fields.nth(1).is_some_and(|ty| {
                         let kind = ty.split('(').next().unwrap_or_default();
@@ -1556,7 +1557,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         })
     {
         let deck = match template {
-            Some(template) => template.point(0)?,
+            Some(template) => hierarchy::single_point(template, &[], None)?,
             None => {
                 if let Some(builder) = flat_mos(input) {
                     return builder.build();
@@ -1614,7 +1615,9 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         } else if grouped
             || matches!(
                 cmd,
-                Some(".param" | ".params" | ".model" | ".nodeset" | ".options" | ".option")
+                Some(
+                    ".param" | ".params" | ".model" | ".nodeset" | ".options" | ".option" | ".temp"
+                )
             )
             || !s.contains(['(', ')', ',', '='])
         {
@@ -1640,6 +1643,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         line: i + 1,
     };
     let mut temperature = None;
+    let mut option_temperature = None;
     let mut counts = SpiceCounts::default();
     for (line, (s, _)) in lines.iter().enumerate() {
         let Some(&kind) = s.as_bytes().first() else {
@@ -1666,9 +1670,13 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             }
         }
         if cmd == ".temp" {
-            if let (Some(value), None) = (words.next(), words.next()) {
-                temperature = Some(value.to_owned());
+            let args = s[cmd.len()..].trim();
+            let fields = hierarchy::fields(args).map_err(|e| located(Some(&location(line)), e))?;
+            if !SweepGrid::scalar_temperature(&fields) {
+                let deck = hierarchy::parse_untitled(input)?;
+                return deck.check_output(deck.builtin_builder()?.build()?);
             }
+            temperature = Some((args.to_owned(), line));
         }
         if matches!(cmd, ".option" | ".options") {
             let location = location(line);
@@ -1678,7 +1686,11 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             while let Some((key, value)) = hierarchy::next_option(&mut rest).map_err(at)? {
                 unknown.record(&key, Some(&location));
                 if let Some(value) = value {
-                    options.insert(key, value);
+                    if key == "temp" {
+                        option_temperature = Some((value, line));
+                    } else {
+                        options.insert(key, value);
+                    }
                 }
             }
         }
@@ -1687,8 +1699,15 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
     }
     unknown.check()?;
-    if let Some(t) = temperature {
-        options.insert("temp".into(), t);
+    let expose_temp = temperature.is_some();
+    let temperature = temperature.or(option_temperature);
+    if temperature.is_some() || params.contains_key("temper") {
+        options.insert("temp".into(), "temper".into());
+    }
+    if let Some((t, line)) = temperature {
+        if SpiceTemplate::bind_spice_temperature(&mut params, t, expose_temp) {
+            origins.insert("temper".into(), location(line));
+        }
     }
     // Resolve once, including unused declarations, just as the hierarchical
     // reader does. Repeated device values can share the resulting bindings.
@@ -1791,9 +1810,8 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             || w[0].starts_with('*')
             || matches!(
                 w[0],
-                ".model" | ".param" | ".params" | ".option" | ".options"
+                ".model" | ".param" | ".params" | ".option" | ".options" | ".temp"
             )
-            || matches!(w.as_slice(), [".temp", _])
         {
             continue;
         }
@@ -2510,6 +2528,8 @@ pub struct SpiceDeck {
     osdi_tnom: BTreeMap<String, f64>,
     // Effective lexical defaults for elements, indexed by escaped instance path.
     scope_tnom: BTreeMap<String, f64>,
+    // Operating temperatures follow instance calls, independently of TNOM.
+    scope_temp: BTreeMap<String, f64>,
     pub libraries: Vec<PathBuf>,
     pub tran: Option<(f64, f64)>,
     /// Earliest requested transient output time, in seconds.
@@ -2894,6 +2914,7 @@ impl SpiceDeck {
             && self.model_bin_bounds == other.model_bin_bounds
             && self.osdi_tnom == other.osdi_tnom
             && self.scope_tnom == other.scope_tnom
+            && self.scope_temp == other.scope_temp
             && self.libraries == other.libraries
             && self.tran == other.tran
             && self.tran_start == other.tran_start
@@ -2942,8 +2963,11 @@ impl SpiceDeck {
             elements: vec![element.clone()],
             ..Self::default()
         };
-        if let Some((scope, &tnom)) = self.scope_temperature(&element.name) {
+        if let Some((scope, &tnom)) = Self::scope_temperature(&self.scope_tnom, &element.name) {
             local.scope_tnom.insert(scope.clone(), tnom);
+        }
+        if let Some((scope, &temp)) = Self::scope_temperature(&self.scope_temp, &element.name) {
+            local.scope_temp.insert(scope.clone(), temp);
         }
         if let Some((name, model)) = element
             .args
@@ -3231,15 +3255,22 @@ impl SpiceDeck {
         self.options.get(k).map_or(Ok(default), |v| number(v))
     }
 
-    fn scope_temperature(&self, name: &str) -> Option<(&String, &f64)> {
-        if self.scope_tnom.is_empty() {
+    fn scope_temperature<'a>(
+        scopes: &'a BTreeMap<String, f64>,
+        name: &str,
+    ) -> Option<(&'a String, &'a f64)> {
+        if scopes.is_empty() {
             return None;
         }
-        self.scope_tnom.get_key_value(&name[..=name.rfind('.')?])
+        scopes.get_key_value(&name[..=name.rfind('.')?])
     }
 
     fn instance_tnom(&self, name: &str, global: f64) -> f64 {
-        self.scope_temperature(name).map_or(global, |(_, &v)| v)
+        Self::scope_temperature(&self.scope_tnom, name).map_or(global, |(_, &v)| v)
+    }
+
+    fn ambient(&self, name: &str, global: f64) -> f64 {
+        Self::scope_temperature(&self.scope_temp, name).map_or(global, |(_, &v)| v)
     }
 
     /// Resolve a scalar C/L with instance parameters using the stamping law.
@@ -3260,7 +3291,7 @@ impl SpiceDeck {
             element.kind,
             pos,
             fields,
-            self.option("temp", 27.)?,
+            self.ambient(&element.name, self.option("temp", 27.)?),
             self.instance_tnom(&element.name, self.option("tnom", 27.)?),
             number,
         )
@@ -3285,7 +3316,10 @@ impl SpiceDeck {
             .ok_or_else(|| error("missing JFET model"))?;
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let params = instance_values(&args, &["area", "temp", "dtemp", "off", "vds", "vgs"])?;
-        let temp = instance_temperature(&params, self.option("temp", 27.)?)?;
+        let temp = instance_temperature(
+            &params,
+            self.ambient(&element.name, self.option("temp", 27.)?),
+        )?;
         // Only the local channel is sampled here. No circuit rows are stamped.
         let device = crate::device::jfet::Jfet::new(
             [GROUND; 3],
@@ -3340,7 +3374,10 @@ impl SpiceDeck {
         }
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let params = instance_values(&args, &["area", "temp", "dtemp", "off", "vds", "vgs"])?;
-        let temp = instance_temperature(&params, self.option("temp", 27.)?)?;
+        let temp = instance_temperature(
+            &params,
+            self.ambient(&element.name, self.option("temp", 27.)?),
+        )?;
         let jf = crate::device::jfet::Jfet::new(
             [Node(0), Node(1), Node(2)],
             card,
@@ -3525,6 +3562,7 @@ impl SpiceDeck {
         check_temperature(temp, "temperature")?;
         let gmin = apply_solver_options(&mut b, &self.options, number)?;
         b.temp_c = Some(temp);
+        b.circuit_temp_c = Some(temp);
         // Only an explicit option overrides native model defaults.
         b.tnom = self.options.get("tnom").map(|s| number(s)).transpose()?;
         let tnom = b.tnom.unwrap_or(27.);
@@ -3569,6 +3607,10 @@ impl SpiceDeck {
                 let polar = self.ac_polar(ordinal);
                 ordinal += 1;
                 let name = element.name;
+                // Some device laws read ambient directly from the builder.
+                // Always start from the deck value, even after a local stamp.
+                let temp = self.ambient(name, temp);
+                b.temp_c = Some(temp);
                 let loc = element.location;
                 let p = element.nodes[0];
                 let n = element.nodes[1];
@@ -3923,6 +3965,7 @@ impl SpiceDeck {
                 Ok(())
             },
         )?;
+        b.temp_c = Some(temp);
         // The caller can still add branches, including file-backed voltage
         // sources. Resolve controls once the builder has the entire circuit.
         b.branch_controls = branch_controls;

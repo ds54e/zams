@@ -2386,6 +2386,7 @@ V1 out 0 {{load}}
     for temperature in [
         ".option temp={bias}\n.options temp=41",
         ".temp 41",
+        ".param temper=41\n.temp 55\n.temp {temper}",
         ".if (bias >= 2)\n.option temp=41\n.endif",
     ] {
         assert_eq!(
@@ -2460,6 +2461,36 @@ V1 out 0 {load}
 fn mixed_language_inner_step_follows_temperature_to_the_row_parameter() {
     let deck = "simulator lang=spectre\nparameters bias=1\nsimulator lang=spice\n.step param load list {temper}\n.option temp={bias}\nsimulator lang=spectre\ns sweep param=bias values=[2 3] {\nop1 dc\n}";
     assert_dc_error(deck, 4, "inner sweep grid depends on row parameter bias");
+    let replaced = deck.replace(".option temp", ".temp 65\n.option temp");
+    assert_dc_error(
+        &replaced,
+        4,
+        "inner sweep grid depends on row parameter bias",
+    );
+}
+
+#[test]
+fn mixed_spectre_inner_grid_uses_the_last_temperature_in_source_order() {
+    for (cards, expected) in [
+        (".temp 65\n.options temp=55", 55),
+        (".options temp=55\n.temp 65", 65),
+        (
+            ".temp 65\nsimulator lang=spectre\nsetup options temp=55",
+            55,
+        ),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre\nparameters bias=1 x=1\nsimulator lang=spice\n\
+             .step param x list {{temper}}\nV1 out 0 {{x}}\nV2 t 0 {{temp}}\n{cards}\n\
+             simulator lang=spectre\ns sweep param=bias values=[2 3] {{\nop1 dc\n}}"
+        );
+        let row = format!("{expected},{expected},{expected}");
+        assert_eq!(
+            success(run("dc", &deck, &["--probe", "v(out),v(t)"])),
+            format!("bias,x,v(out),v(t)\n2,{row}\n3,{row}\n"),
+            "{cards}"
+        );
+    }
 }
 
 #[test]
@@ -3522,6 +3553,82 @@ upper (rail out) leg
 lower (out 0) resistor r=1k";
 
 #[test]
+fn mixed_statistics_deck_uses_the_last_temperature_in_source_order() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+statistics { process { vary bias dist=gauss std=0.1 } }
+simulator lang=spice
+.temp 65
+.options temp=55
+V1 out 0 {temper}
+I1 0 r 1m
+R1 r 0 1k tc1=.01
+.op";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out),v(r)"])),
+        "v(out),v(r)\n55,1.28\n"
+    );
+}
+
+#[test]
+fn mixed_statistics_temperature_order_is_local_to_each_cell() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+statistics { process { vary bias dist=gauss std=0.1 } }
+simulator lang=spice
+.subckt cell a b
+.temp 65
+.options temp=55
+V1 a 0 {temper}
+I1 0 b 1m
+R1 b 0 1k tc1=.01
+.ends
+X1 out r cell
+.op";
+    assert_eq!(
+        temperature_dc(deck, "v(out),v(r)"),
+        "v(out),v(r)\n55,1.28\n"
+    );
+}
+
+#[test]
+fn mixed_statistics_cell_temp_leaves_the_root_at_27() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+statistics { process { vary bias dist=gauss std=0.1 } }
+simulator lang=spice
+.subckt cell a
+.temp 55
+.ends
+X1 b cell
+I1 0 b 1m
+R1 b 0 1k tc1=.01
+.op";
+    let redundant = deck.replace(".temp 55", ".temp 55\n.options temp=55");
+    for text in [deck, &redundant] {
+        assert_eq!(temperature_dc(text, "v(b)"), "v(b)\n1\n", "{text}");
+    }
+}
+
+#[test]
+fn guarded_mixed_statistics_preserve_spice_process_draws() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+statistics { process { vary bias dist=gauss std=0.1 } }
+simulator lang=spice
+V1 out 0 {bias}
+.op";
+    let guarded = deck.replace(
+        "V1 out 0 {bias}",
+        ".if bias > 0\nV1 out 0 {bias}\n.else\nV1 out 0 0\n.endif",
+    );
+    let expected = mc(deck, "v(out)", "process", "8", "1");
+    for threads in ["1", "4"] {
+        assert_eq!(mc(&guarded, "v(out)", "process", "8", threads), expected);
+    }
+}
+
+#[test]
 fn statistics_width_uses_operating_temperature() {
     let deck = "simulator lang=spectre
 parameters bias=1
@@ -3934,6 +4041,303 @@ ends
 parameters(VDD=1)
 dut (out) stage";
     assert_dc_error(inherited, 2, "case-distinct Spectre parameters VDD and vdd");
+}
+
+#[test]
+fn mixed_spectre_subcircuit_temperatures_bind_expressions_and_resistors() {
+    let deck = "simulator lang=spectre
+parameters bias=1
+drive (out 0) vsource dc=max(bias,0)
+simulator lang=spice
+.options temp=125
+.subckt cell a b tj=27
+.options temp={tj}
+V1 a 0 {temper}
+I2 0 b 1m
+R2 b 0 R=1k tc1=.01 dtemp=0
+.ends
+X1 a1 b1 cell tj=50
+X2 a2 b2 cell tj=77
+.op";
+    // With a native cell header and no max(), only R= needs CLI replay.
+    let native_cell = deck
+        .replace("max(bias,0)", "bias")
+        .replace(
+            ".subckt cell a b tj=27",
+            "simulator lang=spectre\nsubckt cell (a b) tj=27\nsimulator lang=spice",
+        )
+        .replace(
+            ".ends",
+            "simulator lang=spectre\nends\nsimulator lang=spice",
+        );
+    for text in [
+        deck.to_owned(),
+        native_cell,
+        deck.replace(".options temp={tj}", ".temp {tj}"),
+    ] {
+        let solve = |threads| {
+            success(run(
+                "dc",
+                &text,
+                &["--probe", "v(a1),v(b1),v(a2),v(b2)", "--threads", threads],
+            ))
+        };
+        let serial = solve("1");
+        assert_eq!(serial, "v(a1),v(b1),v(a2),v(b2)\n50,1.23,77,1.5\n");
+        assert_eq!(serial, solve("4"));
+    }
+}
+
+#[test]
+fn mixed_spectre_temperature_include_binds_in_the_calling_cell() {
+    let dir = crate::test_dir::create("spectre-cell-temp");
+    let file = dir.join("setting.inc");
+    fs::write(&file, ".option temp={tj}").unwrap();
+    let deck = format!(
+        "simulator lang=spectre
+setup options temp=125
+subckt cell (a) tj=27
+simulator lang=spice
+.if tj > 27
+.include \"{}\"
+.endif
+simulator lang=spectre
+drive (a 0) vsource dc=max(temper,0)
+ends
+x1 (a1) cell tj=50
+x2 (a2) cell",
+        file.display()
+    );
+    let csv = success(run("dc", &deck, &["--probe", "v(a1),v(a2)"]));
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(csv, "v(a1),v(a2)\n50,125\n");
+}
+
+fn temperature_dc(deck: &str, probes: &str) -> String {
+    let solve = |threads| success(run("dc", deck, &["--probe", probes, "--threads", threads]));
+    let serial = solve("1");
+    assert_eq!(serial, solve("4"), "{deck}");
+    serial
+}
+
+#[test]
+fn mixed_temper_sweep_reselects_temp_guards() {
+    let deck = "simulator lang=spectre
+setup options temp=42
+simulator lang=spice
+.if temp > 50
+.param hot=1
+.else
+.param hot=0
+.endif
+simulator lang=spectre
+drive (out 0) vsource dc=max(hot,0)
+amb (t 0) vsource dc=temp
+simulator lang=spice
+.step param temper list 35 65
+.op";
+    for text in [
+        deck,
+        &deck.replace("max(hot,0)", "hot"),
+        &deck.replace(".param hot=1", ".options temp=7\n.param hot=1"),
+    ] {
+        assert_eq!(
+            temperature_dc(text, "v(out),v(t)"),
+            "temper,v(out),v(t)\n35,0,35\n65,1,65\n"
+        );
+    }
+    // The swept alias cannot select a declaration that disables that alias.
+    for name in ["temper", "temp"] {
+        let cycle = deck.replace(".param hot=1", &format!(".param hot=1 {name}=7"));
+        assert_dc_error(&cycle, 5, &format!("conditional {name} declaration"));
+    }
+    // An explicit temp sweep still overrides a selected temp declaration.
+    let explicit = deck
+        .replace("param temper list", "param temp list")
+        .replace(".param hot=1", ".param hot=1 temp=7");
+    assert_eq!(
+        temperature_dc(&explicit, "v(out),v(t)"),
+        "temp,v(out),v(t)\n35,0,35\n65,1,65\n"
+    );
+}
+
+#[test]
+fn mixed_temper_expression_uses_ambient_with_authored_temp() {
+    let deck = "simulator lang=spectre
+setup options temp=125
+parameters temp=7
+load (0 b) isource dc=1m
+simulator lang=spice
+R1 b 0 {1k*(1+.01*(temper-27))}
+.op";
+    let guarded = deck
+        .replace("R1 b", ".if temper > 100\nR1 b")
+        .replace(".op", ".else\nR2 b 0 2k\n.endif\n.op");
+    // Select the option during replay, after the initial defaults were bound.
+    let selected = guarded
+        .replace("setup options temp=125\n", "")
+        .replace(".if temper", ".if 1\n.options temp=125\n.endif\n.if temper");
+    for text in [deck, &guarded, &selected] {
+        assert_eq!(temperature_dc(text, "v(b)"), "v(b)\n1.98\n", "{text}");
+        // Make replay evaluate temper itself, as well as the SPICE resistor.
+        let replay = text.replace("load (", "sense (a 0) vsource dc=max(temper,0)\nload (");
+        assert_eq!(
+            temperature_dc(&replay, "v(a),v(b)"),
+            "v(a),v(b)\n125,1.98\n"
+        );
+    }
+    let default = deck.replace("setup options temp=125\n", "");
+    assert_eq!(temperature_dc(&default, "v(b)"), "v(b)\n1\n");
+    let replay = default.replace("dc=1m", "dc=max(1m,0)");
+    assert_eq!(temperature_dc(&replay, "v(b)"), "v(b)\n1\n");
+}
+
+#[test]
+fn mixed_temper_sweep_preserves_a_declared_temp() {
+    let deck = "simulator lang=spectre
+setup options temp=42
+parameters temp=7
+sense (t 0) vsource dc=temp
+load (0 b) isource dc=1m
+simulator lang=spice
+V1 a 0 {temper}
+R1 b 0 1k tc1=.01
+.step param temper list 27 125
+.op";
+    let replay = deck.replace("dc=temp", "dc=max(temp,0)");
+    let guarded = replay
+        .replace("V1 a", ".if temp == 7\nV1 a")
+        .replace("R1 b", ".else\nV1 a 0 0\n.endif\nR1 b");
+    for text in [deck, &replay, &guarded] {
+        assert_eq!(
+            temperature_dc(text, "v(t),v(a),v(b)"),
+            "temper,v(t),v(a),v(b)\n27,7,27,1\n125,7,125,1.98\n",
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn spectre_declared_temp_does_not_set_the_device_temperature() {
+    let deck = "simulator lang=spectre
+setup options temp=125
+parameters temp=7
+load (0 b) isource dc=1m
+simulator lang=spice
+R1 b 0 R=1k tc1=.01
+.op";
+    assert_eq!(temperature_dc(deck, "v(b)"), "v(b)\n1.98\n");
+    // max() forces full hierarchy replay. An option is allowed to read
+    // an authored parameter even when both use the same name.
+    for (settings, expected) in [
+        ("setup options temp=125\nparameters temp=7", "7,1.98"),
+        ("parameters temp=7\nsetup options temp=125", "7,1.98"),
+        ("parameters temp=50\nsetup options temp=temp", "50,1.23"),
+        (
+            "simulator lang=spice\n.if 1\n.param temp=7\n.endif\nsimulator lang=spectre\nsetup options temp=125",
+            "7,1.98",
+        ),
+        ("parameters temp=7", "7,1"),
+    ] {
+        let text = deck.replace(
+            "setup options temp=125\nparameters temp=7",
+            &format!("{settings}\nsense (t 0) vsource dc=max(temp,0)"),
+        );
+        assert_eq!(
+            temperature_dc(&text, "v(t),v(b)"),
+            format!("v(t),v(b)\n{expected}\n"),
+            "{settings}"
+        );
+    }
+}
+
+#[test]
+fn mixed_temperature_alias_follows_guards_and_replayed_includes() {
+    let dir = crate::test_dir::create("spectre-temper");
+    fs::write(dir.join("setting.scs"), "parameters temper=50").unwrap();
+    let include = format!(
+        "simulator lang=spectre\ninclude \"{}\"\nsimulator lang=spice",
+        dir.join("setting.scs").display()
+    );
+    for declaration in [".param temper=50", &include] {
+        let deck = format!(
+            "simulator lang=spectre
+setup options temp=42
+simulator lang=spice
+.if temp > 40
+{declaration}
+.endif
+simulator lang=spectre
+drive (out 0) vsource dc=max(temper,0)
+amb (t 0) vsource dc=temp"
+        );
+        let read = |s: &str| success(run("dc", s, &["--probe", "v(out),v(t)"]));
+        assert_eq!(read(&deck), "v(out),v(t)\n50,42\n");
+        assert_eq!(
+            read(&deck.replace("temp=42", "temp=35")),
+            "v(out),v(t)\n35,35\n"
+        );
+        let sweep = format!("{deck}\ncorners sweep param=temp values=[27 77] {{\n op1 dc\n}}");
+        assert_eq!(read(&sweep), "temp,v(out),v(t)\n27,27,27\n77,50,77\n");
+        let reverse = format!("{deck}\nsimulator lang=spice\n.step param temper list 35 65\n.op");
+        assert_eq!(read(&reverse), "temper,v(out),v(t)\n35,35,42\n65,65,42\n");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spectre_temperature_sweep_preserves_a_declared_temper() {
+    let circuit = "simulator lang=spectre
+parameters temper=50
+setup options temp=42
+load (0 r) isource dc=1m
+sense (r 0) resistor r=1k tc1=.01
+amb (t 0) vsource dc=temp";
+    for (sweep, expected) in [
+        (
+            "corners sweep param=temp values=[27 77] {\n op1 dc\n}",
+            "temp,v(out),v(t),v(r)\n27,50,27,1\n77,50,77,1.5\n",
+        ),
+        (
+            "simulator lang=spice\n.temp 27 77\n.op",
+            "temp,v(out),v(t),v(r)\n27,50,27,1\n77,50,77,1.5\n",
+        ),
+        (
+            "simulator lang=spice\n.temp 27 77\n.step param temper list 5 10\n.op",
+            "temp,temper,v(out),v(t),v(r)\n27,5,5,27,1\n27,10,10,27,1\n77,5,5,77,1.5\n77,10,10,77,1.5\n",
+        ),
+    ] {
+        // Check native lowering, hierarchy specialization and guard selection.
+        for source in [
+            "drive (out 0) vsource dc=temper",
+            "drive (out 0) vsource dc=max(temper,0)",
+            "if (temper < 60) { drive (out 0) vsource dc=temper }\nelse { drive (out 0) vsource dc=0 }",
+        ] {
+            let deck = format!("{circuit}\n{source}\n{sweep}");
+            assert_eq!(
+                success(run("dc", &deck, &["--probe", "v(out),v(t),v(r)"])),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn inner_steps_may_read_a_spectre_temper_during_a_temp_sweep() {
+    let circuit = "simulator lang=spectre
+parameters temper=50 x=1
+simulator lang=spice
+V1 out 0 {temper}
+V2 t 0 {temp}";
+    for (axes, expected) in [
+        (".step param x list {temper}\nsimulator lang=spectre\ns sweep param=temp values=[27 77] {\nop1 dc\n}",
+         "temp,x,v(out),v(t)\n27,50,50,27\n77,50,50,77\n"),
+        (".step temp list 27 77\n.step param x list 1\n.op",
+         "temp,x,v(out),v(t)\n27,1,50,27\n77,1,50,77\n"),
+    ] {
+        let deck = format!("{circuit}\n{axes}");
+        assert_eq!(success(run("dc", &deck, &["--probe", "v(out),v(t)"])), expected);
+    }
 }
 
 #[test]

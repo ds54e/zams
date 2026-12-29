@@ -7,6 +7,368 @@ use crate::{
 const VT: f64 = 1.380649e-23 / 1.602176634e-19 * 300.15;
 
 #[test]
+fn both_readers_bind_temper_before_parameters_and_device_stamps() -> Result<()> {
+    for (cards, expected) in [
+        ("", 27.),
+        (".param a=25 TeMpEr={a+100}", 125.),
+        (".options TEMP = 125", 125.),
+        (".param temper=77\n.option temp=125", 125.),
+        (".param temper=77\n.temp {temper}", 77.),
+        (".param temper=77\n.temp { (TeMpEr) }", 77.),
+        (".param temper=77\n.options temp={TeMpEr}", 77.),
+        (".param temper=77\n.temp 'temper'", 77.),
+        (".param temper=77\n.options temp=55\n.temp {temper}", 77.),
+        (".param temper=77\n.temp 55\n.temp {temper}", 77.),
+        (
+            ".param temper=77\n.options temp=55\n.options temp={temper}",
+            77.,
+        ),
+        (".options temp=55\n.temp {temper}", 27.),
+        (".temp 55\n.temp {temper}", 27.),
+        (".options temp=55\n.options temp={temper}", 27.),
+        // The last scalar .temp takes priority over options in either order.
+        (".param temper=77\n.temp 125\n.options temp=55", 125.),
+        (".options temp=55\n.temp 35\n.temp 125", 125.),
+        (".options temp=55\n.option temp=125", 125.),
+        (".step param temper list 125\n.temp 55", 125.),
+        (".param temper=77\n.step temp list 125", 125.),
+    ] {
+        let text = format!(
+            "* binding\n.param temp=7 reading={{temper+temp}} temper_sense=1 attemper=2\n\
+             I2 0 monitor 1\nR2 monitor 0 {{reading}}\n\
+             I1 0 temper 1m\nR1 temper 0 1k tc1=.01\n{cards}"
+        );
+        let deck = crate::parse_spice_str(&text, None)?;
+        assert_eq!(deck.options.contains_key("temp"), !cards.is_empty());
+        for circuit in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+            let x = circuit.dc(0., &Backend::Auto)?;
+            let reading = x[circuit.node("monitor").unwrap().0];
+            assert!((reading - (expected + 7.)).abs() < 1e-12, "{cards}");
+            let voltage = x[circuit.node("temper").unwrap().0];
+            assert!(
+                (voltage - (1. + 0.01 * (expected - 27.))).abs() < 1e-14,
+                "{cards}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn flat_mos_uses_declared_temper_for_expressions_and_model_scaling() -> Result<()> {
+    let deck = "* flat MOS temperature
+.param temper=77
+Vdd supply 0 1.8
+Vg g 0 1
+Vt t 0 {temper}
+.model nm nmos(level=1 vto=0.5 kp=200u)
+Rd supply d 1k
+M1 d g 0 0 nm w=10u l=1u";
+    // Keep this fixture in the fast path even if its grammar changes.
+    assert!(super::flat_mos(deck).is_some());
+    let solve = |text: &str| -> Result<_> {
+        let circuit = parse_netlist(text)?;
+        let x = circuit.dc(0., &Backend::Auto)?;
+        Ok((
+            x[circuit.node("t").unwrap().0],
+            x[circuit.node("d").unwrap().0],
+        ))
+    };
+    let (reading, drain) = solve(deck)?;
+    assert_eq!(reading, 77.);
+    assert_eq!(
+        drain,
+        solve(&deck.replace(".param temper=77", ".temp 77"))?.1
+    );
+    assert_ne!(
+        drain,
+        solve(&deck.replace(".param temper=77", ".temp 27"))?.1
+    );
+    Ok(())
+}
+
+#[test]
+fn parse_netlist_rejects_multiple_temperature_or_parameter_points() -> Result<()> {
+    for axes in [
+        ".temp 27 77",
+        ".step param temper list 27 77",
+        ".step param x list 1 2",
+    ] {
+        let text = format!("* multiple points\n{axes}\nV1 out 0 {{temper}}");
+        for input in [
+            text.clone(),
+            format!("simulator lang=spectre\nsimulator lang=spice\n{text}"),
+        ] {
+            let err = parse_netlist(&input).err().unwrap();
+            assert!(err.to_string().contains("multiple deck points"), "{err}");
+            assert!(err.to_string().contains("SpiceTemplate"), "{err}");
+        }
+        let template = crate::SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+        assert_eq!(template.grid().point_count(), 2);
+        for point in 0..2 {
+            let deck = template.point(point)?;
+            if template.grid().sweeps("x") {
+                assert_eq!(deck.parameters["x"], (point + 1) as f64);
+            }
+            let expected = if point == 1 && template.grid().sweeps("temp") {
+                77.
+            } else {
+                27.
+            };
+            assert_eq!(deck.elements()[0].args[0].parse::<f64>().unwrap(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn subcircuit_temperature_follows_calls_and_keeps_root_and_siblings_separate() -> Result<()> {
+    for card in [".options temp={tj}", ".temp {tj}"] {
+        let text = format!(
+            "* nested temperatures
+.subckt load a b
+I1 0 a 1m
+R1 a 0 {{1k*(1+.01*(temper-27))}}
+I2 0 b 1m
+R2 b 0 1k tc1=.01
+.ends
+.subckt cell a b tj=27
+Xload a b load
+{card}
+.ends
+X1 a1 b1 cell tj=50
+X2 a2 b2 cell tj=77
+X3 a3 b3 load
+.options temp=125"
+        );
+        let template = crate::SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+        for deck in [template.point(0)?, template.point_flat(0)?] {
+            assert_eq!(deck.options["temp"], "125");
+            let circuit = deck.builtin_builder()?.build()?;
+            let x = circuit.dc(0., &Backend::Auto)?;
+            let voltage = |name| x[circuit.node(name).unwrap().0];
+            for (a, b, expected) in [("a1", "b1", 1.23), ("a2", "b2", 1.5), ("a3", "b3", 1.98)] {
+                assert_eq!(voltage(a), voltage(b));
+                assert!((voltage(a) - expected).abs() < 1e-14);
+            }
+        }
+    }
+    let deck = crate::parse_spice_str(
+        "* default\nXset setter\n.subckt setter\n.temp 55\n.ends\n.param reading={temper}",
+        None,
+    )?;
+    assert_eq!(deck.parameters["reading"], 55.);
+    assert_eq!(deck.options["temp"], "55");
+    Ok(())
+}
+
+#[test]
+fn temperature_overrides_replace_either_sweep_spelling() -> Result<()> {
+    for (axis, name) in [
+        (".temp 27 77", "TeMpEr"),
+        (".step temper list 27 77", "temp"),
+    ] {
+        let text = format!(".param temper=50 reading={{temper+1}}\n{axis}");
+        let template = crate::SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+        for point in 0..2 {
+            let deck = template.point_with_parameters(point, &[(name, 125.)])?;
+            assert_eq!(deck.options["temp"], "125");
+            assert_eq!(deck.parameters["reading"], 126.);
+        }
+        assert_eq!(template.point(1)?.parameters["reading"], 78.);
+    }
+    Ok(())
+}
+
+#[test]
+fn temperature_errors_identify_the_card_and_dependency() {
+    for (name, card) in [
+        ("tj", ".temp {tj}"),
+        ("tj", ".options temp={tj}"),
+        ("atemp", ".temp {atemp}"),
+    ] {
+        let text = format!("* cycle\n.param temper=77 {name}={{temper}}\n{card}\nV1 out 0 1");
+        for err in [
+            crate::parse_spice_str(&text, None).unwrap_err(),
+            parse_netlist(&text).err().unwrap(),
+        ] {
+            let message = err.to_string();
+            assert!(
+                message.contains("circular .param") && message.contains(":3:"),
+                "{message}"
+            );
+        }
+    }
+    for card in [".options temp={77", ".options temp="] {
+        let text = format!("* bad options\nV1 out 0 1\n{card}");
+        let err = crate::parse_spice_str(&text, None).unwrap_err();
+        assert!(err.to_string().contains(":3:"), "{err}");
+    }
+}
+
+#[test]
+fn spectre_temperature_cycle_identifies_the_options_card() -> Result<()> {
+    let template = crate::SpiceTemplate::spectre(
+        "simulator lang=spectre\nparameters atemp=temper\nsetup options temp=atemp",
+        "cycle.scs".as_ref(),
+        ".".as_ref(),
+        &mut Default::default(),
+    )?
+    .unwrap();
+    let message = template.point(0).unwrap_err().to_string();
+    assert!(
+        message.contains("circular .param") && message.contains("cycle.scs:3:"),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_spectre_temper_error_identifies_only_the_parameter() -> Result<()> {
+    let template = crate::SpiceTemplate::spectre(
+        "simulator lang=spectre\nparameters temper=missing\nsetup options temp=40",
+        "independent.scs".as_ref(),
+        ".".as_ref(),
+        &mut Default::default(),
+    )?
+    .unwrap();
+    let message = template.point(0).unwrap_err().to_string();
+    assert!(
+        message.contains("independent.scs:2:") && message.contains("missing"),
+        "{message}"
+    );
+    assert!(!message.contains("operating temperature:"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn spectre_step_operands_cannot_capture_swept_temperature() -> Result<()> {
+    let template = |params: &str, axes: &str| {
+        let text = format!("simulator lang=spectre\n{params}\nsimulator lang=spice\n{axes}");
+        crate::SpiceTemplate::spectre(
+            &text,
+            "grid.scs".as_ref(),
+            ".".as_ref(),
+            &mut Default::default(),
+        )
+        .map(Option::unwrap)
+    };
+    for (params, axes) in [
+        ("", ".temp 27 77\n.step param x list {temp}"),
+        ("", ".step param x list {temper}\n.temp 27 77"),
+        (
+            "parameters temp=7 reading=temper+1\nsetup options temp=125",
+            ".step param x list {reading}\n.step param temper list 27 125",
+        ),
+        (
+            "parameters temp=7",
+            ".temp 27 77\n.step param x list {temp}",
+        ),
+        (
+            "parameters temper=50 reading=temp+1",
+            ".temp 27 77\n.step param x list {reading}",
+        ),
+    ] {
+        let err = template(params, axes).err().unwrap().to_string();
+        assert!(
+            err.contains(".step operands cannot depend on temp"),
+            "{err}"
+        );
+    }
+    let grid = template(
+        "parameters temp=7\nsetup options temp=125",
+        ".step param temper list 27 125\n.step param x list {temp}",
+    )?;
+    for (index, ambient) in [27., 125.].into_iter().enumerate() {
+        let deck = grid.point(index)?;
+        assert_eq!(deck.parameters["temp"], 7.);
+        assert_eq!(deck.parameters["x"], 7.);
+        assert_eq!(deck.parameters["temper"], ambient);
+        assert_eq!(deck.options["temp"], ambient.to_string());
+    }
+    let grid = template(
+        "parameters temper=50",
+        ".temp 27 77\n.step param x list {temper}",
+    )?;
+    assert_eq!(grid.point(1)?.parameters["x"], 50.);
+    Ok(())
+}
+
+#[test]
+fn spectre_declared_temper_is_independent_of_temperature() -> Result<()> {
+    let template = |cards: &str| {
+        let text = format!(
+            "simulator lang=spectre\nparameters temper=50 reading=temper+1\n\
+             setup options temp=40\nsimulator lang=spice\n{cards}"
+        );
+        crate::SpiceTemplate::spectre(
+            &text,
+            "example.scs".as_ref(),
+            ".".as_ref(),
+            &mut Default::default(),
+        )
+        .map(Option::unwrap)
+    };
+    let grid = template(".temp 27 77")?;
+    assert_eq!(grid.point(1)?.parameters["reading"], 51.);
+    let mut defaults = std::collections::BTreeMap::from([("temper".into(), "50".into())]);
+    template(".temp 65")?.grid().bind_temperature(&mut defaults);
+    assert_eq!(defaults["temper"], "50");
+    assert_eq!(defaults["temp"], "65");
+    let point = grid.point_with_parameters(0, &[("temper", -500.)])?;
+    assert_eq!(point.options["temp"], "27");
+    assert_eq!(point.parameters["reading"], -499.);
+    let step = ".step param temper list -500 10";
+    assert_eq!(template(step)?.point(1)?.options["temp"], "40");
+    // Mixed Spectre decks apply both forms in source order.
+    for (cards, expected) in [
+        (".temp 65\n.options temp=55", 55.),
+        (".options temp=55\n.temp 65", 65.),
+    ] {
+        let deck = template(cards)?.point(0)?;
+        assert_eq!(deck.parameters["temp"], expected);
+        assert_eq!(deck.options["temp"], expected.to_string());
+    }
+    let both = template(&format!(".temp 27 77\n{step}"))?;
+    assert_eq!(both.grid().point_count(), 4);
+    for (index, (temp, value)) in [(27., -500.), (27., 10.), (77., -500.), (77., 10.)]
+        .into_iter()
+        .enumerate()
+    {
+        let deck = both.point(index)?;
+        assert_eq!(deck.parameters["temp"], temp);
+        assert_eq!(deck.options["temp"], temp.to_string());
+        assert_eq!(deck.parameters["reading"], value + 1.);
+    }
+    Ok(())
+}
+
+#[test]
+fn temperature_rebinds_per_point_without_promoting_local_temper() -> Result<()> {
+    let text = ".param reading={temper+1}\n.step param offset list 0 50\n\
+                .options temp={27+offset}\nX1 a cell\n.subckt cell a\n\
+                .param temper=9\nV1 a 0 {temper}\n.ends";
+    let template = crate::SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
+    for (deck, temp) in [
+        (template.point(0)?, 27.),
+        (template.point(1)?, 77.),
+        (template.point_with_parameters(1, &[("temp", 125.)])?, 125.),
+    ] {
+        assert_eq!(deck.parameters["reading"], temp + 1.);
+        assert_eq!(deck.options["temp"], temp.to_string());
+        assert_eq!(deck.elements()[0].args, ["9"]);
+    }
+    let grid =
+        |cards: &str| crate::SpiceTemplate::from_stream(cards.lines().map(|line| (line, None)));
+    let sweep = grid(".step param temper list 27 77")?;
+    assert!(!sweep.point(0)?.parameters.contains_key("temp"));
+    assert_eq!(sweep.point(1)?.options["temp"], "77");
+    assert!(grid(".step param temper list 27 77\n.temp 25 85").is_err());
+    assert!(grid(".step param temper list 27 -273.15").is_err());
+    Ok(())
+}
+
+#[test]
 fn both_readers_accept_front_end_and_compatibility_options() -> Result<()> {
     // Include the CLI's configured options, bare flag and advisory names,
     // then the solver's bypass setting and inert SPICE compatibility options.

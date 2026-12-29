@@ -1611,6 +1611,88 @@ C1 b 0 2 tc2=.01
 }
 
 #[test]
+fn resistor_dtemp_selects_the_specialized_body() -> Result<()> {
+    let input = cards("Rx z 0 1k dtemp=0");
+    assert!(matches!(
+        Template::new(&input, 0)?.body,
+        Body::Specialized { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn ngspice_reference_rejects_subcircuit_temperature_directives() -> Result<()> {
+    for card in [".temp 65", ".option temp=65"] {
+        let input = cards(&format!(
+            ".options temp=125\n.subckt cell b\n{card}\nR1 b 0 1k tc1=.01\n.ends\nX1 b cell"
+        ));
+        let template = Template::new(&input, 0)?;
+        let error = template
+            .reference_lines(0, &input, &mut BTreeSet::new())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ngspice applies subcircuit temperature"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn default_temperature_binding_reads_27_celsius() {
+    let mut defs = Defs::new();
+    assert!(SpiceTemperature::default().bind(&mut defs, ".temp", "{temper}".into(), true));
+    assert_eq!(sweep_value("temper", &defs).unwrap(), 27.);
+}
+
+#[test]
+fn direct_temper_reads_the_selected_declaration_before_another_guard() -> Result<()> {
+    let deck = elaborate(
+        ".param temper=42
+.if 1
+.param temper={base+2} base=75
+.endif
+.options temp=55
+.if 1
+.temp {temper}
+.endif
+.if temper == 77
+.param reading={temper}
+.endif
+R1 a 0 {reading}",
+    )?;
+    assert_eq!(deck.options["temp"].parse::<f64>()?, 77.);
+    assert_eq!(deck.parameters["reading"], 77.);
+    Ok(())
+}
+
+#[test]
+fn selected_temper_declaration_respects_the_active_temperature_card() -> Result<()> {
+    for (card, later, expected) in [
+        (".temp 125", "", 125.),
+        (".options temp=55", "", 55.),
+        (".options temp={temper}", "", 77.),
+        (".options temp=55", "\n.options temp={temper}", 77.),
+    ] {
+        let deck = elaborate(&format!(
+            "{card}
+.if 1
+.param temper=77
+.endif{later}
+.if temper == {expected}
+.param reading={{temper}}
+.endif
+R1 a 0 {{reading}}"
+        ))?;
+        assert_eq!(deck.options["temp"].parse::<f64>()?, expected);
+        assert_eq!(deck.parameters["reading"], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn temperature_sweep_overrides_selected_temperature_directives() -> Result<()> {
     let input = cards(
         ".step temp list 20 50\n.if 1\n.option temp=90 tnom=20\n.endif\nR1 a 0 {temper} tc1=.1",

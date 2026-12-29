@@ -223,8 +223,12 @@ impl ScopedValues {
             }
             next = frame.parent.0.as_deref();
         }
-        // Match the CLI expression reader without adding a synthetic .param.
-        (name == "pi").then_some(std::f64::consts::PI)
+        // Implicit operands are not user declarations or device overrides.
+        match name {
+            "pi" => Some(std::f64::consts::PI),
+            "temper" => Some(27.),
+            _ => None,
+        }
     }
 
     /// The public deck exposes only the top-level parameters, once per point.
@@ -524,10 +528,26 @@ pub(super) fn value(s: &str, values: &ScopedValues) -> Result<f64> {
 pub(super) fn model_value(s: &str, values: &ScopedValues, tainted: &mut bool) -> Result<f64> {
     evaluate(s, tainted, |name, tainted| values.require(name, tainted))
 }
+
+#[derive(Default)]
+pub(super) struct TemperatureReads {
+    pub temp: bool,
+    pub temper: bool,
+}
+
+impl TemperatureReads {
+    fn record(&mut self, key: &str) {
+        self.temp |= key == "temp";
+        self.temper |= key == "temper";
+    }
+}
+
 struct Resolver<'a> {
     caller: &'a ScopedValues,
     defaults: &'a Definitions,
     overrides: &'a Definitions,
+    temperature_name: &'static str,
+    reads: &'a mut TemperatureReads,
     values: Values,
     tainted: BTreeSet<String>,
     origins: Option<&'a BTreeMap<String, super::SourceLine>>,
@@ -563,6 +583,7 @@ impl Resolver<'_> {
             let start = work.len();
             let mut tainted = false;
             let value = parse_partial(expr, true, &mut tainted, |key, tainted| {
+                self.reads.record(key);
                 if override_expr.is_some() && self.overrides.spectre_call {
                     return self.caller.require(key, tainted).map(Some);
                 }
@@ -614,6 +635,11 @@ impl Resolver<'_> {
                     {
                         write!(message, "{loc}: ").unwrap();
                     }
+                    // A hoisted .temp or .options temp expression can fail
+                    // before the original card is evaluated.
+                    if key == self.temperature_name && self.caller.0.is_none() {
+                        message.push_str("operating temperature: ");
+                    }
                 }
                 message.push_str(&reason);
                 error(message)
@@ -633,18 +659,26 @@ impl Resolver<'_> {
         Ok(())
     }
 }
-pub(super) fn definition_value(s: &str, defaults: &Definitions, tainted: &mut bool) -> Result<f64> {
+pub(super) fn definition_value(
+    s: &str,
+    defaults: &Definitions,
+    tainted: &mut bool,
+    reads: &mut TemperatureReads,
+) -> Result<f64> {
     let empty = ScopedValues::default();
     let overrides = Definitions::new();
     let mut resolver = Resolver {
         caller: &empty,
         defaults,
         overrides: &overrides,
+        temperature_name: "temper",
+        reads,
         values: Values::new(),
         tainted: BTreeSet::new(),
         origins: None,
     };
     evaluate(s, tainted, |name, tainted| {
+        resolver.reads.record(name);
         if !defaults.contains_key(name) {
             if let Some(value) = empty.lookup(name, tainted) {
                 return Ok(value);
@@ -664,7 +698,14 @@ pub(super) fn resolve(
     overrides: &Definitions,
     origins: &BTreeMap<String, super::SourceLine>,
 ) -> Result<ScopedValues> {
-    resolve_with_taint(caller, defaults, overrides, origins, BTreeSet::new())
+    resolve_with_taint(
+        caller,
+        defaults,
+        overrides,
+        origins,
+        BTreeSet::new(),
+        "temper",
+    )
 }
 
 pub(super) fn resolve_with_taint(
@@ -673,6 +714,7 @@ pub(super) fn resolve_with_taint(
     overrides: &Definitions,
     origins: &BTreeMap<String, super::SourceLine>,
     tainted: BTreeSet<String>,
+    temperature_name: &'static str,
 ) -> Result<ScopedValues> {
     for name in overrides.keys() {
         if let Some(rhs) = defaults.get(name) {
@@ -683,6 +725,8 @@ pub(super) fn resolve_with_taint(
         caller,
         defaults,
         overrides,
+        temperature_name,
+        reads: &mut TemperatureReads::default(),
         values: Values::new(),
         tainted,
         origins: Some(origins),
@@ -794,7 +838,8 @@ mod tests {
             defs.insert(format!("p{i}"), format!("1 ? p{} : 0", i + 1));
         }
         defs.insert("p10000".into(), "p0".into());
-        let err = definition_value("p0", &defs, &mut false).unwrap_err();
+        let err = definition_value("p0", &defs, &mut false, &mut TemperatureReads::default())
+            .unwrap_err();
         assert!(err.to_string().contains("circular .param dependency at p0"));
     }
 
@@ -886,7 +931,7 @@ mod tests {
         assert_eq!(value("a", &values)?, 1.);
         assert_eq!(value("p0", &values)?.to_bits(), (-0.0f64).to_bits());
         assert_eq!(
-            definition_value("p0", &defs, &mut false)?.to_bits(),
+            definition_value("p0", &defs, &mut false, &mut TemperatureReads::default())?.to_bits(),
             (-0.0f64).to_bits()
         );
         Ok(())

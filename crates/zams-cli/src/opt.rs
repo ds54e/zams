@@ -246,10 +246,10 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     let mut initial = Vec::new();
     for v in &variables {
         let name = &v.parameter;
-        if pvt && matches!(name.as_str(), "vdd" | "temp") {
+        if pvt && (name == "vdd" || template.grid().is_temperature(name)) {
             return Err(Exit::Usage.error(format!("cannot optimize PVT corner parameter {name}")));
         }
-        if template.grid().axes().iter().any(|(axis, _)| axis == name) {
+        if template.grid().sweeps(name) {
             return Err(Exit::Usage.error(format!("cannot optimize swept parameter {name}")));
         }
         let x = *base
@@ -331,17 +331,22 @@ fn load_template(path: &Path, corners: Option<&str>) -> Result<SpiceTemplate> {
     Ok(SpiceTemplate::from_lines(lines)?)
 }
 
+// The optimizer accepts SPICE decks. Keep the requested spelling for
+// diagnostics and reports, but count the two temperature names only once.
+fn axis_key(name: &str) -> &str {
+    if name == "temper" {
+        "temp"
+    } else {
+        name
+    }
+}
+
 // Use the deck's Cartesian iterator for both sources of corners. Check
 // names before creating .step cards, which could introduce an unused axis
 // for a misspelled parameter. Only finite numeric literals reach the cards.
 fn corner_axes(lines: &[SpiceLine], grid: &str) -> Result<Vec<SpiceLine>> {
     let template = SpiceTemplate::from_stream(lines.iter().map(|l| (&l.text, l.source.clone())))?;
-    let mut seen: BTreeSet<_> = template
-        .grid()
-        .axes()
-        .iter()
-        .map(|(k, _)| k.clone())
-        .collect();
+    let mut seen = BTreeSet::new();
     let mut axes = Vec::new();
     let mut first = Vec::new();
     for axis in grid.split(';') {
@@ -353,14 +358,14 @@ fn corner_axes(lines: &[SpiceLine], grid: &str) -> Result<Vec<SpiceLine>> {
         {
             return Err(bad());
         }
-        if !seen.insert(name.clone()) {
+        if template.grid().sweeps(&name) || !seen.insert(axis_key(&name).to_owned()) {
             return Err(Exit::Usage.error(format!("duplicate --corners axis {name}")));
         }
         let values = values
             .split(',')
             .map(|s| scalar(s.trim()).map_err(|_| bad()))
             .collect::<Result<Vec<_>>>()?;
-        if name == "temp" && values.iter().any(|&v| v <= -273.15) {
+        if template.grid().is_temperature(&name) && values.iter().any(|&v| v <= -273.15) {
             return Err(Exit::Usage.error("invalid --corners temperature"));
         }
         let list = values
@@ -394,7 +399,7 @@ fn variables(params: &[String]) -> Result<(Vec<PvtVariable>, Draws)> {
     for param in params {
         let (name, range) = param.split_once('=').ok_or_else(usage)?;
         let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() || !seen.insert(name.clone()) {
+        if name.is_empty() || !seen.insert(axis_key(&name).to_owned()) {
             return Err(Exit::Usage.error(format!("empty or repeated --param {name}")));
         }
         let mut values = range.split(':').map(|s| scalar(s.trim()));
@@ -660,16 +665,14 @@ impl Process {
         let mut mean = Vec::new();
         let mut axes = Vec::new();
         for name in names.split(',').map(|s| s.trim().to_ascii_lowercase()) {
-            if name.is_empty() || !seen.insert(name.clone()) {
+            if name.is_empty() || !seen.insert(axis_key(&name).to_owned()) {
                 return Err(format!("empty or repeated --process parameter {name}").into());
             }
-            if problem.variables.iter().any(|v| v.parameter == name)
-                || problem
-                    .template
-                    .grid()
-                    .axes()
-                    .iter()
-                    .any(|(axis, _)| axis == &name)
+            if problem
+                .variables
+                .iter()
+                .any(|v| axis_key(&v.parameter) == axis_key(&name))
+                || problem.template.grid().sweeps(&name)
             {
                 return Err(format!(
                     "--process parameter {name} must be distinct from design and sweep axes"
@@ -1245,12 +1248,7 @@ impl Problem {
         // counts and scales in the schematic and the extracted circuit.
         let mut variables = self.variables.clone();
         for v in &variables {
-            if template
-                .grid()
-                .axes()
-                .iter()
-                .any(|(axis, _)| axis == &v.parameter)
-            {
+            if template.grid().sweeps(&v.parameter) {
                 return Err(
                     Exit::Usage.error(format!("swept --low-deck parameter {}", v.parameter))
                 );
@@ -1964,6 +1962,7 @@ impl Problem {
                 .ok_or_else(|| Exit::Usage.error("PVT requires .param vdd"))?;
             let temp_c = deck.options.get("temp").map_or(Ok(27.), |s| scalar(s))?;
             point.remove("temp");
+            point.remove("temper");
             point.remove("vdd");
             corners.push(PvtCorner {
                 name: format!("corner[{i}]"),

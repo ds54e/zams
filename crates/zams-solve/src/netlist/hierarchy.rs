@@ -38,6 +38,10 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 struct Block {
     instances: BTreeMap<String, Option<SourceLine>>,
     formal_m: bool,
+    // A selected operating card, unlike a local .param temper, also
+    // supplies the physical temperature of devices in this instance.
+    temperature: Option<(String, Option<SourceLine>)>,
+    scalar_temperature: bool,
     local_tnom: Option<(String, Option<SourceLine>)>,
     geometry_scale: Option<(String, Option<SourceLine>)>,
     wnflag: Option<(String, Option<SourceLine>)>,
@@ -527,6 +531,14 @@ fn block(
                 params.append_locals(&mut inner.params);
                 inner.params = params;
                 inner.ports = names;
+                if let Some((expr, source)) = &inner.temperature {
+                    if SpiceTemplate::bind_spice_temperature(&mut inner.params, expr.clone(), false)
+                    {
+                        if let Some(source) = source {
+                            inner.origins.insert("temper".into(), source.clone());
+                        }
+                    }
+                }
                 body.children.insert(child, inner);
             }
             ".ends" => {
@@ -561,6 +573,18 @@ fn block(
                 }
                 globals.extend(names.into_iter().map(str::to_ascii_lowercase));
             }
+            ".temp" => {
+                let at = |e| super::located(card.source.as_ref(), e);
+                if super::SweepGrid::scalar_temperature(&fields(args).map_err(at)?) {
+                    body.scalar_temperature = true;
+                    body.temperature = Some((args.clone(), card.source.clone()));
+                } else if name.is_some() {
+                    return Err(at(error(
+                        "a .temp sweep requires the top level of the deck",
+                    )));
+                }
+                body.cards.push(card);
+            }
             ".option" | ".options" => {
                 // Temperature and binning options also apply to
                 // models and bin selections preceding the option card.
@@ -570,7 +594,8 @@ fn block(
                 while let Some((key, value)) = next_option(&mut rest).map_err(at)? {
                     unknown.record(&key, card.source.as_ref());
                     let slot = match key.as_str() {
-                        "tnom" if name.is_some() => &mut body.local_tnom,
+                        "temp" if spectre || !body.scalar_temperature => &mut body.temperature,
+                        "tnom" if name.is_some() || spectre => &mut body.local_tnom,
                         "scale" => &mut body.geometry_scale,
                         "wnflag" => &mut body.wnflag,
                         _ => continue,
@@ -655,6 +680,7 @@ fn terminal_name(name: &str, spectre: bool) -> &str {
 
 #[derive(Default)]
 struct Scope<'a> {
+    local_temp: Option<f64>,
     source_steps: Definitions,
     // Spectre terminal spelling survives lowering to SPICE device syntax.
     spectre: bool,
@@ -845,6 +871,8 @@ pub struct SpiceTemplate {
     unique_elements: std::sync::OnceLock<()>,
     // A SPICE .param temp shadows the expression alias, not the device setting.
     declared_temp: bool,
+    // Only a root SPICE declaration can supply an otherwise absent option.
+    declared_temper: bool,
 }
 impl SpiceTemplate {
     /// Identify the two legacy analysis forms accepted outside .control.
@@ -967,63 +995,129 @@ impl SpiceTemplate {
         Self::from_cards(cards, false)
     }
 
+    /// Bind an explicit SPICE temperature before resolving parameters. A
+    /// scalar .temp also exposes temp unless the deck declared its own.
+    /// An .options temp assignment only supplies the built-in temper.
+    /// Return whether the directive supplied a new definition for temper.
+    pub fn bind_spice_temperature(
+        defaults: &mut BTreeMap<String, String>,
+        expression: String,
+        expose_temp: bool,
+    ) -> bool {
+        if expose_temp {
+            defaults
+                .entry("temp".into())
+                .or_insert_with(|| "temper".into());
+        }
+        // A direct reference reads the existing declaration (or the implicit
+        // default). Leave actual expressions to the dependency cycle checker.
+        let mut operand = expression.trim();
+        while let Some(inner) = [('{', '}'), ('(', ')'), ('\'', '\'')]
+            .into_iter()
+            .find_map(|(open, close)| operand.strip_prefix(open)?.strip_suffix(close))
+        {
+            operand = inner.trim();
+        }
+        if operand.eq_ignore_ascii_case("temper") {
+            return false;
+        }
+        defaults.insert("temper".into(), expression);
+        true
+    }
+
     pub(super) fn from_cards(cards: Vec<Card>, spectre: bool) -> Result<Self> {
         let mut globals = BTreeSet::new();
         let mut root = block(&mut cards.into_iter(), None, &mut globals, 0, spectre)?;
         let declared_temp = !spectre && root.params.contains_key("temp");
-        // Spectre temperatures are also expression operands. Install
-        // expressions before resolving the dependency graph so that options
-        // may follow devices and sweep overrides still take precedence.
+        let declared_temper = root.params.contains_key("temper");
+        let mut grid = if spectre && declared_temper {
+            super::SweepGrid::with_independent_temper()
+        } else {
+            super::SweepGrid::default()
+        };
+        // Hoist the selected expression before evaluating grid operands.
+        // Its dependencies can still change with each point or override.
+        // In SPICE the last scalar .temp beats all options, in either order.
+        // Spectre uses the last setting in source order.
+        let temperature = root.temperature.take();
         if spectre {
-            let mut temperatures = BTreeMap::from([
-                ("temp".to_string(), "27".to_string()),
-                ("tnom".to_string(), "27".to_string()),
-            ]);
-            for card in &root.cards {
-                if matches!(card.cmd.as_str(), ".option" | ".options") {
-                    let words = fields(&card.args)?;
-                    let mut rest = words.as_slice();
-                    while let Some((key, value)) = next_option(&mut rest)? {
-                        if let (Some(slot), Some(expr)) = (temperatures.get_mut(&key), value) {
-                            *slot = expr;
-                        }
+            // Bind the option to temper directly. Only an unclaimed temp
+            // follows that binding. A declared temper is independent.
+            let ambient = if declared_temper { "temp" } else { "temper" };
+            let nominal = root.local_tnom.take();
+            for (name, setting) in [(ambient, temperature), ("tnom", nominal)] {
+                root.params.entry(name.into()).or_insert_with(|| {
+                    let Some((expr, source)) = setting else {
+                        return "27".into();
+                    };
+                    if let Some(source) = source {
+                        root.origins.insert(name.into(), source);
                     }
-                } else if card.cmd == ".temp" && fields(&card.args)?.len() == 1 {
-                    temperatures.insert("temp".into(), card.args.clone());
+                    expr
+                });
+            }
+            root.params
+                .entry("temp".into())
+                .or_insert_with(|| "temper".into());
+        } else if let Some((expr, source)) = temperature {
+            if Self::bind_spice_temperature(&mut root.params, expr, root.scalar_temperature) {
+                if let Some(source) = source {
+                    root.origins.insert("temper".into(), source);
                 }
             }
-            for (key, expr) in temperatures {
-                root.params.entry(key).or_insert(expr);
-            }
-            // Embedded SPICE reads the operating temperature through temper.
-            // Keep the alias live across .temp lists and sweep overrides.
-            root.params
-                .entry("temper".into())
-                .or_insert_with(|| "temp".into());
         }
-        let mut grid = super::SweepGrid::default();
         let mut ordinary = Vec::with_capacity(root.cards.len());
         let mut temperatures = Vec::new();
+        // An explicit Spectre temp axis also overrides a parameter named
+        // temp. A temper axis leaves that parameter alone.
+        let mut reads_temp = None;
+        let mut reads_temper = None;
         for card in root.cards {
             let at = |e| super::located(card.source.as_ref(), e);
+            let mut reads = super::expr::TemperatureReads::default();
             if grid
                 .take_card_with_taint(&card.cmd, &card.args, |s, tainted| {
-                    super::expr::definition_value(s, &root.params, tainted)
+                    super::expr::definition_value(s, &root.params, tainted, &mut reads)
                 })
                 .map_err(at)?
             {
+                if card.cmd == ".step" {
+                    if reads.temp && spectre {
+                        reads_temp.get_or_insert_with(|| card.source.clone());
+                    }
+                    if reads.temper {
+                        reads_temper.get_or_insert(card.source);
+                    }
+                }
                 continue;
             }
-            if card.cmd == ".temp" {
+            if !spectre && card.cmd == ".temp" {
                 temperatures.push(card);
             } else {
                 ordinary.push(card);
             }
         }
-        if !root.params.contains_key("temp") {
-            grid.bind_temperature(&mut root.params);
-            if let Some(source) = temperatures.last().and_then(|card| card.source.clone()) {
-                root.origins.insert("temp".into(), source);
+        // Grid operands are evaluated once, before any point coordinates
+        // exist. Check after reading all axes so card order cannot matter.
+        for (name, source, swept) in [
+            (
+                "temper",
+                reads_temper,
+                grid.is_temperature("temper") && grid.sweeps("temp"),
+            ),
+            (
+                "temp",
+                reads_temp,
+                grid.axes().iter().any(|(axis, _)| axis == "temp"),
+            ),
+        ] {
+            if let Some(source) = source.filter(|_| swept) {
+                return Err(super::located(
+                    source.as_ref(),
+                    error(format!(
+                        ".step operands cannot depend on {name} during a temperature sweep"
+                    )),
+                ));
             }
         }
         // A bare axis such as "vth" can also be a parameter when no
@@ -1033,7 +1127,7 @@ impl SpiceTemplate {
                 .iter()
                 .any(|card| card.cmd == *name && matches!(card.kind, None | Some(b'v' | b'i')))
         });
-        // Evaluate every option, then apply scalar .temp cards in source order.
+        // Apply the same precedence to device options as to expression bindings.
         ordinary.extend(temperatures);
         root.cards = ordinary;
         Ok(Self {
@@ -1043,6 +1137,7 @@ impl SpiceTemplate {
             grid,
             unique_elements: Default::default(),
             declared_temp,
+            declared_temper: !spectre && declared_temper,
         })
     }
 
@@ -1098,32 +1193,40 @@ impl SpiceTemplate {
         models: Option<ModelPool>,
     ) -> Result<SpiceDeck> {
         let (mut coordinates, mut tainted) = self.grid.coordinates_with_taint(index)?;
+        let aliases_temper = self.grid.is_temperature("temper");
+        let expose_temp = coordinates.contains_key("temp");
         for &(name, value) in values {
             let name = name.to_ascii_lowercase();
-            if !value.is_finite() || (name == "temp" && value <= -273.15) {
+            let temperature = self.grid.is_temperature(&name);
+            if !value.is_finite() || (temperature && value <= -273.15) {
                 return Err(error(format!("invalid value for {name}")));
             }
-            if name != "temp"
+            if !temperature
                 && !self.root.params.contains_key(&name)
                 && !coordinates.contains_key(&name)
             {
                 return Err(error(format!("unknown sweep parameter {name}")));
             }
+            // An explicit override replaces the entire axis, including its
+            // provenance, even when the grid used the other spelling.
+            if temperature && aliases_temper {
+                let other = if name == "temp" { "temper" } else { "temp" };
+                coordinates.remove(other);
+                tainted.remove(other);
+            }
             tainted.remove(&name);
             coordinates.insert(name, value);
         }
-        // A SPICE temper axis also changes the device operating temperature
-        // when the mixed reader installed the default alias.
-        if let Some(&t) = coordinates.get("temper") {
-            if self
-                .root
-                .params
-                .get("temper")
-                .is_some_and(|alias| alias == "temp")
-            {
-                if t <= -273.15 || coordinates.insert("temp".into(), t).is_some() {
-                    return Err(error("invalid or duplicate temperature sweep"));
+        // Defaults already resolve an implicit temp through temper. Only
+        // restore a missing temp if an override replaced that grid label.
+        if aliases_temper {
+            if let Some(&t) = coordinates.get("temp") {
+                coordinates.insert("temper".into(), t);
+                if tainted.contains("temp") {
+                    tainted.insert("temper".into());
                 }
+            } else if let Some(&t) = coordinates.get("temper").filter(|_| expose_temp) {
+                coordinates.insert("temp".into(), t);
                 if tainted.contains("temper") {
                     tainted.insert("temp".into());
                 }
@@ -1158,6 +1261,7 @@ impl SpiceTemplate {
                 &overrides,
                 &self.root.origins,
                 tainted,
+                if aliases_temper { "temper" } else { "temp" },
             )?,
             ..Default::default()
         };
@@ -1175,13 +1279,35 @@ impl SpiceTemplate {
             models,
             calls: 0,
             elements: 0,
+            subcircuit_temperatures: Vec::new(),
         };
         expansion.expand(&mut deck, &self.root, scope)?;
         if deck.expansion.is_empty() {
             deck.expansion = Default::default();
         }
-        if let Some(v) = coordinates.get("temp") {
+        if let Some(v) = coordinates
+            .get("temp")
+            .or_else(|| coordinates.get("temper").filter(|_| aliases_temper))
+        {
             deck.options.insert("temp".into(), v.to_string());
+        } else if self.declared_temper && !deck.options.contains_key("temp") {
+            let temp = deck.parameters["temper"];
+            super::check_temperature(temp, "temperature")?;
+            deck.options.insert("temp".into(), temp.to_string());
+        } else if let [temp] = expansion.subcircuit_temperatures.as_slice() {
+            // A lone instantiated .temp historically supplies the circuit
+            // default. Rebind once with an explicit point override so root
+            // expressions and stamps agree. Multiple settings stay local.
+            if !deck.options.contains_key("temp") && !self.root.params.contains_key("temper") {
+                let mut point = values.to_vec();
+                point.push(("temper", *temp));
+                return self.elaborate(
+                    index,
+                    compact,
+                    &point,
+                    expansion.models.map(|_| ModelPool::default()),
+                );
+            }
         }
         Ok(deck)
     }
@@ -1194,6 +1320,7 @@ struct Elaborator<'a> {
     models: Option<ModelPool>,
     calls: usize,
     elements: usize,
+    subcircuit_temperatures: Vec<f64>,
 }
 
 struct Call<'a> {
@@ -1231,6 +1358,19 @@ impl<'a> Elaborator<'a> {
         body: &'a Block,
         mut scope: Scope<'a>,
     ) -> Result<Call<'a>> {
+        if let Some((_, source)) = &body.temperature {
+            let temp = scope.num("temper")?;
+            super::check_temperature(temp, "subcircuit temperature")
+                .map_err(|e| super::located(source.as_ref(), e))?;
+            scope.local_temp = Some(temp);
+            if body.scalar_temperature {
+                self.subcircuit_temperatures.push(temp);
+            }
+        }
+        if let Some(temp) = scope.local_temp {
+            deck.scope_temp
+                .insert(deck.expansion.paths.qualify(scope.prefix, ""), temp);
+        }
         // A library subcircuit inherits the nominal temperature where it
         // was declared. A caller's local option applies only in its own scope.
         let local_tnom = match &body.local_tnom {
@@ -1527,6 +1667,7 @@ impl<'a> Elaborator<'a> {
                 deck.instance_cells
                     .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
                 let child = Scope {
+                    local_temp: scope.local_temp,
                     source_steps: Definitions::new(),
                     spectre: scope.spectre,
                     multiplier,
@@ -1932,13 +2073,15 @@ fn card(
     };
     match (cmd, w) {
         (".op", []) => deck.op = true,
+        (".temp", _) if scope.prefix != 0 => (),
         (".temp", fields) => {
             deck.options
                 .insert("temp".into(), numeric_text(&fields.join(" "), scope)?);
         }
         (".option" | ".options", mut w) => {
             while let Some((key, value)) = next_option(&mut w)? {
-                if matches!(key.as_str(), "tnom" | "scale" | "wnflag") && scope.prefix != 0 {
+                if matches!(key.as_str(), "temp" | "tnom" | "scale" | "wnflag") && scope.prefix != 0
+                {
                     continue;
                 }
                 let v = if let Some(v) = value {

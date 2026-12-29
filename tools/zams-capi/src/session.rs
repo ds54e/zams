@@ -164,10 +164,21 @@ fn parameter_name(name: &str, value: f64) -> Result<String, Error> {
         return Err(invalid("expected parameter identifier and finite value"));
     }
     let name = name.to_ascii_lowercase();
-    if name == "temp" && value <= -273.15 {
+    if matches!(name.as_str(), "temp" | "temper") && value <= -273.15 {
         return Err(invalid("invalid temperature"));
     }
     Ok(name)
+}
+
+// A session retains overrides between calls. Do not let map order decide
+// which spelling wins when the caller edits the same temperature twice.
+fn set_override(params: &mut BTreeMap<String, f64>, name: String, value: f64) {
+    match name.as_str() {
+        "temp" => params.remove("temper"),
+        "temper" => params.remove("temp"),
+        _ => None,
+    };
+    params.insert(name, value);
 }
 
 fn compare(kind: AnalysisKind, actual: &Columns, cold: &Columns) -> Result<(), Error> {
@@ -273,7 +284,6 @@ impl Session {
 
     fn solver_deck(mut lines: Vec<String>) -> Result<Parsed, Error> {
         let mut saves = vec![];
-        let mut has_temp = false;
         let mut has_noise = false;
         // Let the solver elaborate .trannoise expressions alongside ordinary
         // options, before applying the same checks as a typed noise call.
@@ -321,24 +331,11 @@ impl Session {
                     saves.extend(words.map(str::to_ascii_lowercase));
                     false
                 }
-                ".temp" => {
-                    has_temp = true;
-                    true
-                }
                 _ => true,
             }
         });
         if lines.is_empty() {
             return Err(Error::Parse("no SPICE cards after the title".into()));
-        }
-        if lines
-            .iter()
-            .any(|s| s.to_ascii_lowercase().contains("temper"))
-        {
-            if !has_temp {
-                lines.push(".temp 27".into());
-            }
-            lines.push(".param temper={temp}".into());
         }
         let template = SpiceTemplate::from_stream(lines.into_iter().map(|line| (line, None)))
             .map_err(|e| Error::Parse(e.to_string()))?;
@@ -400,7 +397,7 @@ impl Session {
                 }
             }
         }
-        self.params.insert(name, value);
+        set_override(&mut self.params, name, value);
         Ok(())
     }
 
@@ -409,7 +406,7 @@ impl Session {
         if !temp.is_finite() || temp <= -273.15 {
             return Err(invalid("invalid temperature"));
         }
-        self.params.insert("temp".into(), temp);
+        set_override(&mut self.params, "temp".into(), temp);
         Ok(())
     }
 
@@ -428,10 +425,11 @@ impl Session {
         let mut seen = BTreeSet::new();
         for &(name, value) in edits {
             let key = parameter_name(name, value)?;
-            if !seen.insert(key.clone()) {
+            let axis = if key == "temper" { "temp" } else { &key };
+            if !seen.insert(axis.to_owned()) {
                 return Err(invalid(format!("duplicate parameter {name}")));
             }
-            candidate.insert(key, value);
+            set_override(&mut candidate, key, value);
         }
         match &deck.parsed {
             Parsed::Batch(batch) => {
@@ -543,6 +541,113 @@ mod tests {
     fn sessions_can_move_between_threads() {
         fn send<T: Send>() {}
         send::<Session>();
+    }
+
+    #[test]
+    fn sibling_temperatures_bind_expressions_and_devices() -> Result<(), Error> {
+        let circuit = "* sibling temperatures
+.options temp=125
+.subckt cell a b tj=27
+.options temp={tj}
+I1 0 a 1m
+R1 a 0 {1k*(1+.01*(temper-27))}
+I2 0 b 1m
+R2 b 0 1k tc1=.01
+.ends
+X1 a1 b1 cell tj=50
+X2 a2 b2 cell tj=77
+.op
+.save v(a1) v(b1) v(a2) v(b2)
+.end";
+        for card in [".options temp={tj}", ".temp {tj}"] {
+            let mut session = Session::new(1)?;
+            session.source(&circuit.replace(".options temp={tj}", card), None)?;
+            let op = AnalysisKind::Op;
+            let one = session.eval(op, true)?;
+            compare(op, &one, &session.clone_with_workers(4)?.eval(op, true)?)?;
+            for (a, b, expected) in [(0, 1, 1.23), (2, 3, 1.5)] {
+                assert_eq!(one[a].1, one[b].1);
+                assert!((one[a].1[0] - expected).abs() < 1e-14, "{one:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn step_cannot_capture_a_swept_temperature() -> Result<(), Error> {
+        for axes in [
+            ".temp 27 77\n.step param x list {temper}",
+            ".step param x list {TeMpEr}\n.temp 27 77",
+            ".step param temper list 27 77\n.step param x list {reading}",
+        ] {
+            let mut session = Session::new(1)?;
+            let src = format!("axes\n.param reading={{temper+1}}\n{axes}\nV1 out 0 {{x}}\n.save v(out)\n.op\n.end");
+            let err = session.source(&src, None).unwrap_err();
+            assert!(matches!(err, Error::Parse(_)), "{err}");
+            assert!(
+                err.to_string().contains(".step") && err.to_string().contains("temper"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn successive_temperature_edits_replace_the_grid_and_each_other() -> Result<(), Error> {
+        let mut session = Session::new(1)?;
+        session.source(
+            "sweep\n.param temper=50\n.temp 27 77\nV1 out 0 {temper}\n.save v(out)\n.op\n.end",
+            None,
+        )?;
+        let read = |s: &Session| -> Result<Vec<f64>, Error> {
+            Ok(s.eval(AnalysisKind::Op, true)?.pop().unwrap().1)
+        };
+        assert_eq!(read(&session)?, [27., 77.]);
+        session.set_param("temper", 125.)?;
+        assert_eq!(read(&session)?, [125., 125.]);
+        session.set_temp(35.)?;
+        assert_eq!(read(&session)?, [35., 35.]);
+        session.patch_param("temper", 60.)?;
+        assert_eq!(read(&session)?, [60., 60.]);
+        for edits in [
+            [("temp", 35.), ("temper", 60.)],
+            [("TeMpEr", 60.), ("TEMP", 35.)],
+        ] {
+            assert!(matches!(
+                session.patch_params(&edits),
+                Err(Error::Invalid(message)) if message.contains("duplicate parameter")
+            ));
+            assert_eq!(read(&session)?, [60., 60.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_temperature_option_survives_node_names_and_expression_binding() -> Result<(), Error> {
+        for (node, resistor) in [
+            ("temper", "1k tc1=.01"),
+            ("temperature_out", "1k tc1=.01"),
+            ("out", "1k tc1=.01 ; temper appears only in this comment"),
+            ("out", "'1k*(1+.01*(temper-27))'"),
+        ] {
+            let mut session = Session::new(1)?;
+            session.source(
+                &format!(
+                    "divider\nV1 in 0 1\nR1 in {node} 1k\nR2 {node} 0 {resistor}\n\
+                     .options tnom=27 TEMP = 125\n.dc V1 1 1 1\n.save v({node})\n.end"
+                ),
+                None,
+            )?;
+            let dc = AnalysisKind::Dc;
+            let one = session.eval(dc, true)?;
+            let four = session.clone_with_workers(4)?.eval(dc, true)?;
+            compare(dc, &one, &four)?;
+            assert_eq!(one[1].0, format!("v({node})"));
+            assert!((one[1].1[0] - 1980. / 2980.).abs() < 1e-14);
+            session.set_temp(27.)?;
+            assert_eq!(session.eval(dc, true)?[1].1, [0.5]);
+        }
+        Ok(())
     }
 
     #[test]

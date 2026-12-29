@@ -638,7 +638,7 @@ fn resistance_zero_folding_preserves_unknown_branch_errors() -> Result<()> {
         let stamp = |builder: &mut zams_solve::CircuitBuilder| {
             crate::devices::stamp(
                 &BTreeMap::new(),
-                &extra,
+                (&extra, &BTreeMap::new()),
                 false,
                 false,
                 1e12,

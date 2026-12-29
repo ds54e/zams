@@ -317,8 +317,6 @@ pub(crate) struct Hierarchy {
     pub(crate) deferred_views: Option<Box<front::views::Config>>,
     pub(crate) lines: Vec<SpiceLine>,
     pub(super) behavior_names: BTreeMap<String, String>,
-    // These markers replay an explicit temperature after parameter binding.
-    temperature_cards: BTreeSet<usize>,
     cards: Vec<Line>,
     include_scopes: Option<Box<Declarations>>,
     sources: front::Sources,
@@ -337,10 +335,9 @@ impl Hierarchy {
     // devices stamped by the CLI. Sampling replays the other cards by index.
     pub(super) fn new(lines: &[Line], selected: Option<&BTreeSet<usize>>) -> Result<Self> {
         let declarations = super::structural::declarations(lines)?;
-        let (hierarchy, temperature_cards) =
-            Self::translate(lines, selected, 0, |index, master| {
-                declarations.cell(index, master)
-            })?;
+        let hierarchy = Self::translate(lines, selected, 0, |index, master| {
+            declarations.cell(index, master)
+        })?;
         Ok(Self {
             network: None,
             warnings: None,
@@ -353,7 +350,6 @@ impl Hierarchy {
                 .iter()
                 .any(Line::is_include)
                 .then(|| Box::new(declarations)),
-            temperature_cards,
             sources: Default::default(),
             cards: if selected.is_none() {
                 lines.to_vec()
@@ -368,30 +364,30 @@ impl Hierarchy {
         selected: Option<&BTreeSet<usize>>,
         offset: usize,
         cell: impl Fn(usize, &str) -> bool,
-    ) -> Result<(Vec<SpiceLine>, BTreeSet<usize>)> {
+    ) -> Result<Vec<SpiceLine>> {
         let mut guards = super::parameters::Guards::default();
         let check_selected = selected.is_none()
             && lines.iter().any(|line| {
                 guards.guarded(line) && !line.spice && super::is_parameters(&line.text)
             });
         let mut hierarchy = Vec::new();
-        let mut temperature_cards = BTreeSet::new();
+        let mut scope = super::sweep::ScopeDepth::default();
         for (local, line) in lines.iter().enumerate() {
             let index = offset + local;
             let (cmd, args) = split(&line.text);
-            // Options are otherwise opaque markers until after the draws.
-            // Bind both temperatures before lowering SPICE inductors in this scope.
-            if selected.is_none() {
-                let temp = super::sweep::operating_temperature(line)?;
-                if temp.is_some() || (line.spice && cmd.eq_ignore_ascii_case(".temp")) {
-                    temperature_cards.insert(index);
-                }
-                if let Some(temp) = temp {
+            let root = scope.top_level(line);
+            // Only the root aliases temper to temp. A local option binds
+            // both temper and the device ambient, including when replaying
+            // just the devices omitted from the native deck.
+            if !root || selected.is_none() {
+                if let Some(temp) = super::sweep::operating_temperature(line)? {
                     hierarchy.push(SpiceLine {
-                        text: format!(".param temper={temp}"),
+                        text: format!(".option temp={temp}"),
                         source: Some(line.origin.clone()),
                     });
                 }
+            }
+            if selected.is_none() {
                 if let Some(tnom) =
                     nominal_temperature(line).map_err(|e| super::located(Some(&line.origin), e))?
                 {
@@ -493,28 +489,29 @@ impl Hierarchy {
                 });
             }
         }
-        Ok((hierarchy, temperature_cards))
+        Ok(hierarchy)
     }
 }
 
 // Each expansion keeps the cards from selected files after the immutable
 // layout's indices. Other instances can reuse their syntax in this expansion.
 pub(crate) struct Replay<'a> {
+    // The selected root knows whether a temper coordinate is physical.
+    pub(crate) swept_temperature: Option<f64>,
     layout: &'a Hierarchy,
     included: Vec<Line>,
     // A selected include can introduce private cells and further guarded
     // includes. Keep the declaration table and enclosing directive by offset.
     scopes: BTreeMap<usize, (Declarations, usize)>,
-    temperatures: BTreeSet<usize>,
 }
 
 impl<'a> Replay<'a> {
     pub(crate) fn new(layout: &'a Hierarchy) -> Self {
         Self {
             layout,
+            swept_temperature: None,
             included: Vec::new(),
             scopes: BTreeMap::new(),
-            temperatures: BTreeSet::new(),
         }
     }
 
@@ -544,36 +541,29 @@ impl<'a> Replay<'a> {
             .include_scopes
             .as_ref()
             .ok_or("missing include scope")?;
-        let (hierarchy, temperatures) =
-            Hierarchy::translate(&lines, None, offset, |local, master| {
-                // Resolve forward declarations in this file first. A local model
-                // also shadows a cell from an enclosing file.
-                let mut table = &declarations;
-                let mut position = local;
-                let mut parent = index;
-                loop {
-                    if let Some(cell) = table.cell_binding(position, master) {
-                        return cell;
-                    }
-                    let Some((&start, (outer, site))) = self.scopes.range(..=parent).next_back()
-                    else {
-                        return root.cell(parent, master);
-                    };
-                    table = outer;
-                    position = parent - start;
-                    parent = *site;
+        let hierarchy = Hierarchy::translate(&lines, None, offset, |local, master| {
+            // Resolve forward declarations in this file first. A local model
+            // also shadows a cell from an enclosing file.
+            let mut table = &declarations;
+            let mut position = local;
+            let mut parent = index;
+            loop {
+                if let Some(cell) = table.cell_binding(position, master) {
+                    return cell;
                 }
-            })?;
+                let Some((&start, (outer, site))) = self.scopes.range(..=parent).next_back() else {
+                    return root.cell(parent, master);
+                };
+                table = outer;
+                position = parent - start;
+                parent = *site;
+            }
+        })?;
         if lines.iter().any(Line::is_include) {
             self.scopes.insert(offset, (declarations, index));
         }
-        self.temperatures.extend(temperatures);
         self.included.extend(lines);
         Ok(hierarchy)
-    }
-
-    pub(crate) fn temperature(&self, index: usize) -> bool {
-        self.layout.temperature_cards.contains(&index) || self.temperatures.contains(&index)
     }
 
     fn card(&self, index: usize) -> Result<&Line> {
@@ -771,16 +761,11 @@ impl Layout {
 
     pub(crate) fn sample(
         &self,
-        mut coordinates: BTreeMap<String, f64>,
+        coordinates: BTreeMap<String, f64>,
         key: DrawKey,
         trial: Option<&Trial>,
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Template> {
-        if let Some(&temp) = coordinates.get("temp") {
-            coordinates.insert("temper".into(), temp);
-        } else if let Some(&temp) = coordinates.get("temper") {
-            coordinates.insert("temp".into(), temp);
-        }
         let selected = match (&self.replay, trial) {
             (Some(replay), Some(trial)) => replay.expand_selected(
                 &self.directory,
@@ -815,7 +800,6 @@ impl Layout {
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Expanded> {
         let bound = !coordinates.is_empty();
-        let temperature = coordinates.get("temp").copied();
         // Let the native solver apply each source bias as a singleton step.
         // Only parameter coordinates may override lexical definitions here.
         let mut lines = Vec::new();
@@ -848,6 +832,7 @@ impl Layout {
         }
         let (expanded, replay, windings) =
             front::sample_hierarchy(&self.hierarchy, coordinates, key, trial, inputs)?;
+        let temperature = replay.swept_temperature;
         if let Some(t) = temperature {
             lines.push(Line {
                 spice: true,

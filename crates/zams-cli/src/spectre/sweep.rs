@@ -142,13 +142,24 @@ fn spice_passive(cmd: &str, args: &str, key: &str) -> Result<String> {
     Ok(text)
 }
 
+fn declares(line: &Line, name: &str) -> bool {
+    if line.spice {
+        let (cmd, args) = split(&line.text);
+        (cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".params"))
+            && crate::front::param_defs(args).is_ok_and(|defs| defs.contains_key(name))
+    } else {
+        super::is_parameters(&line.text)
+            && super::parameters::declaration(&line.text)
+                .is_ok_and(|defs| defs.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)))
+    }
+}
+
 // A local declaration shadows free references throughout its cell, including
 // references that precede the declaration.
 fn references(lines: &[Line], name: &str) -> bool {
     let mut scopes = Vec::new();
     let (mut local, mut used) = (false, false);
     for line in lines {
-        let (cmd, args) = split(&line.text);
         if line.closes_cell() {
             if let Some((parent, seen)) = scopes.pop() {
                 used = seen || (!local && used);
@@ -158,13 +169,11 @@ fn references(lines: &[Line], name: &str) -> bool {
         }
         if line.opens_cell() {
             scopes.push((local, used));
-            local = crate::front::header(args).is_ok_and(|(_, defs)| defs.contains_key(name));
+            local = crate::front::header(split(&line.text).1)
+                .is_ok_and(|(_, defs)| defs.contains_key(name));
             used = false;
-        } else if line.spice && cmd.eq_ignore_ascii_case(".param") {
-            local |= crate::front::param_defs(args).is_ok_and(|defs| defs.contains_key(name));
-        } else if !line.spice && super::is_parameters(&line.text) {
-            local |= super::parameters::declaration(&line.text)
-                .is_ok_and(|defs| defs.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)));
+        } else {
+            local |= declares(line, name);
         }
         used |= if line.spice {
             crate::front::card_references(&line.text, name)
@@ -300,13 +309,61 @@ pub(super) fn operating_temperature(line: &Line) -> Result<Option<String>> {
     super::temperature_option(args, "temp")
 }
 
+// Only unconditional declarations are known when planning the grid.
+// Guarded declarations and includes are resolved by hierarchy replay.
+pub(super) fn declares_temper(lines: &[Line]) -> bool {
+    let mut scope = ScopeDepth::default();
+    let mut guards = super::parameters::Guards::default();
+    lines
+        .iter()
+        .any(|line| scope.top_level(line) && !guards.guarded(line) && declares(line, "temper"))
+}
+
+// A guarded deck can still use plain SPICE if its selection does not
+// involve Spectre temperature aliases. An include can introduce either name.
+// Within each scope SPICE gives a scalar .temp priority over later options,
+// while a mixed deck takes the last setting in source order.
+pub(super) fn requires_temperature_replay(lines: &[Line], guarded: bool) -> bool {
+    let mut parents = Vec::new();
+    let mut scalar = false;
+    let mut root_temperature = false;
+    let mut cell_scalar = false;
+    for line in lines {
+        if line.opens_cell() {
+            parents.push(scalar);
+            scalar = false;
+        } else if line.closes_cell() {
+            scalar = parents.pop().unwrap_or_default();
+        } else if (parents.is_empty() && (declares(line, "temper") || declares(line, "temp")))
+            || (guarded && (line.is_include() || crate::expr::references_name(&line.text, "temp")))
+        {
+            return true;
+        } else if line.spice && operating_temperature(line).is_ok_and(|t| t.is_some()) {
+            let is_scalar = split(&line.text).0.eq_ignore_ascii_case(".temp");
+            if guarded || (scalar && !is_scalar) {
+                return true;
+            }
+            if parents.is_empty() {
+                root_temperature = true;
+            } else {
+                cell_scalar |= is_scalar;
+            }
+            scalar |= is_scalar;
+        }
+    }
+    // Only pure SPICE promotes a lone instantiated .temp to an unset root.
+    cell_scalar && !root_temperature
+}
+
 pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
     let mut defs = BTreeMap::new();
+    let mut operating = None;
     let mut nominal = None;
     let mut names = super::parameters::Spellings::default();
     let mut scope = ScopeDepth::default();
+    let mut guards = super::parameters::Guards::default();
     for line in lines {
-        if !scope.top_level(line) {
+        if !scope.top_level(line) || guards.guarded(line) {
             continue;
         }
         let (cmd, args) = split(&line.text);
@@ -326,7 +383,7 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
             ),
             _ => {
                 if let Some(temp) = operating_temperature(line)? {
-                    defs.insert("temper".into(), temp);
+                    operating = Some(temp);
                 }
                 if let Some(tnom) = super::sampling::nominal_temperature(line)
                     .map_err(|e| located(Some(&line.origin), e))?
@@ -335,6 +392,12 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
                 }
             }
         }
+    }
+    if defs.contains_key("temper") {
+        defs.entry("temp".into())
+            .or_insert_with(|| operating.unwrap_or_else(|| "27".into()));
+    } else if let Some(expr) = operating {
+        defs.insert("temper".into(), expr);
     }
     if let Some(expr) = nominal {
         defs.entry("tnom".into()).or_insert(expr);
@@ -857,8 +920,11 @@ pub(super) fn take(
     let mut tables = take_tables(lines, &defs)?;
     let sources = super::front::SweepSources::collect(lines)?;
     changed |= original_len != lines.len();
+    let independent_temper = declares_temper(lines);
     let mut selected = if let Some((p, at)) = dc {
-        Some(parameter_axis(p, &defs, None, &at).map_err(|e| located(Some(&at), e))?)
+        let mut axis = parameter_axis(p, &defs, None, &at).map_err(|e| located(Some(&at), e))?;
+        axis.independent_temper = independent_temper;
+        Some(axis)
     } else {
         None
     };
@@ -950,9 +1016,10 @@ pub(super) fn take(
     // innermost first, so reverse them to bind in declaration order.
     for sweep in ancestors.into_iter().rev() {
         let at = sweep.line.origin.clone();
-        let axis = sweep
+        let mut axis = sweep
             .bind(&defs, selected.as_ref(), &mut tables, &mut devices)
             .map_err(|e| located(Some(&at), e))?;
+        axis.independent_temper = independent_temper;
         if let Some(rows) = &mut selected {
             rows.nest(axis).map_err(|e| located(Some(&at), e))?;
         } else {
@@ -971,18 +1038,8 @@ pub(super) fn take(
     }
 
     if let Some(rows) = &selected {
-        // The native elaborator resolves every parameter again, including
-        // aliases used only in the sweep. Give it the same temper binding.
-        if defs.values().any(|expr| {
-            expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|name| name.eq_ignore_ascii_case("temper"))
-        }) {
-            let temp = defs.get("temper").map_or("27", String::as_str);
-            lines.push(Line::directive(
-                format!(".param temper={temp}"),
-                rows.origin.clone(),
-            ));
-        }
+        // The solver supplies the implicit temper alias. A synthetic .param
+        // here would shadow it as a user declaration on every row.
         // DC runs a standalone source curve in full at each SPICE corner.
         // OP keeps the source rows, so SPICE corners still interleave them.
         let grid = inner_grid(lines, &defs, Some(rows), false)?;
@@ -1031,7 +1088,9 @@ pub(super) fn inner_grid(
         .iter()
         .filter(|l| scope.top_level(l) && l.spice)
         .map(|l| (l.text.as_str(), Some(&l.origin)));
-    crate::front::GridPlan::read(defs, spice, Default::default())?
+    let independent_temper = rows.map_or_else(|| declares_temper(lines), |r| r.independent_temper);
+    let dialect = crate::front::GridDialect::Spectre { independent_temper };
+    crate::front::GridPlan::read(defs, spice, Default::default(), dialect)?
         .sweep_grid(rows, targets, structural)
 }
 

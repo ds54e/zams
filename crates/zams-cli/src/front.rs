@@ -2202,10 +2202,10 @@ enum Body<'a> {
     Spectre(&'a crate::spectre::Template),
     Native {
         template: SpiceTemplate,
-        prepared: PreparedLines,
-        measurements: Vec<&'a SpiceLine>,
-        four: Vec<&'a SpiceLine>,
-        soa: Vec<&'a SpiceLine>,
+        prepared: Box<PreparedLines>,
+        measurements: Box<[&'a SpiceLine]>,
+        four: Box<[&'a SpiceLine]>,
+        soa: Box<[&'a SpiceLine]>,
     },
     Specialized {
         // Some cards require solver-side processing even when ngspice
@@ -2283,9 +2283,9 @@ fn has_front_flag(cmd: &str, args: &str) -> bool {
     }
     if cmd.starts_with(['r', 'R']) {
         return args.contains('=')
-            && args.to_ascii_lowercase().contains("noisy")
             && comma_fields(args).is_ok_and(|fields| {
-                assignment_keys(&fields).any(|(_, k)| k.eq_ignore_ascii_case("noisy"))
+                assignment_keys(&fields)
+                    .any(|(_, k)| matches!(lowercase(k).as_ref(), "noisy" | "temp" | "dtemp"))
             });
     }
     let options = cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options");
@@ -3094,8 +3094,7 @@ impl<'a> Template<'a> {
                 || dc_list_args(&c, args).is_some()
                 || crate::rows::data_reference(&c, args)?.is_some()
                 || dialect_expression(args)
-                || (c.starts_with(['c', 'l']) && behavioral_resistance(args))
-                || (c.starts_with('r') && (behavioral_resistance(args) || (args.contains('=') && args.to_ascii_lowercase().contains("temp"))))
+                || (c.starts_with(['c', 'l', 'r']) && behavioral_resistance(args))
                 || (c == ".model"
                     && (args.contains(['{', '\''])
                         || model_parts(args).0.eq_ignore_ascii_case("w")
@@ -3247,10 +3246,10 @@ impl<'a> Template<'a> {
                     )
                 }
                 .map_err(analysis_cards::diagnostic)?,
-                prepared,
-                measurements,
-                four,
-                soa,
+                prepared: Box::new(prepared),
+                measurements: measurements.into_boxed_slice(),
+                four: four.into_boxed_slice(),
+                soa: soa.into_boxed_slice(),
             }
         };
         Self {
@@ -4731,6 +4730,9 @@ impl<'a> Template<'a> {
                 } else {
                     parse(out, data.root_params)?
                 };
+                // Keep the implicit value available to observers without
+                // turning it into an explicit option in the solver.
+                deck.parameters.entry("temper".into()).or_insert(27.);
                 deck.dc_origin = prepared.dc_origin.or(data.dc_origin.take());
                 // Bin declarations and lexical lookup went through the native
                 // reader. Restore their evaluated fields before model routing.
@@ -5037,17 +5039,13 @@ pub(super) fn spice_storage(cmd: &str, args: &str) -> bool {
 
 pub(super) fn spice_resistance(args: &str) -> bool {
     let value = split(split(args).1).1;
-    // Keep scalar R= assignments on the native resistor stamp, which
-    // records both the nominal and its temperature-adjusted derivative.
+    // Keep ordinary scalar R= assignments on the native stamp for
+    // sensitivities. Replay noise and temperature overrides as in SPICE.
     let assigned = value
         .split_once('=')
         .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("r"));
     behavioral_resistance(value)
-        || (assigned
-            && (dialect_expression(value)
-                || comma_fields(value).is_ok_and(|fields| {
-                    assignment_keys(&fields).any(|(_, k)| k.eq_ignore_ascii_case("noisy"))
-                })))
+        || (assigned && (dialect_expression(value) || has_front_flag("r", value)))
 }
 
 fn behavioral_resistance(expr: &str) -> bool {
@@ -5367,26 +5365,71 @@ pub(super) fn operating_temperature(cmd: &str, args: &str) -> Result<Option<Stri
     Ok(temperature_options(cmd, args)?.remove("temp"))
 }
 
-fn hoist_temperature(
-    defaults: &mut Cow<'_, Defs>,
-    cmd: &str,
-    args: &str,
-    top_level: bool,
-    explicit: &mut bool,
-) -> Result<(bool, Option<String>)> {
-    let mut options = temperature_options(cmd, args)?;
-    let card = cmd.eq_ignore_ascii_case(".temp");
-    let temp = options.remove("temp").filter(|_| card || !*explicit);
-    *explicit |= card;
-    let has_temp = temp.is_some();
-    if let Some(temp) = temp {
-        let defs = defaults.to_mut();
-        defs.insert("temper".into(), temp);
-        if top_level && cmd.eq_ignore_ascii_case(".temp") {
-            defs.entry("temp".into()).or_insert_with(|| "temper".into());
+#[derive(Clone)]
+struct SpiceTemperature {
+    declared: Option<String>,
+    fallback: f64,
+    card_binds_temper: bool,
+    explicit: bool,
+}
+
+impl Default for SpiceTemperature {
+    fn default() -> Self {
+        Self {
+            declared: None,
+            fallback: 27.,
+            card_binds_temper: false,
+            explicit: false,
         }
     }
-    Ok((has_temp, options.remove("tnom")))
+}
+
+impl SpiceTemperature {
+    fn new(defaults: &Defs, inherited: Option<&f64>) -> Self {
+        let mut state = Self {
+            declared: defaults.get("temper").cloned(),
+            ..Self::default()
+        };
+        if let Some(&temp) = inherited {
+            state.fallback = temp;
+        }
+        state
+    }
+
+    fn bind(&mut self, defs: &mut Defs, cmd: &str, expr: String, expose_temp: bool) -> bool {
+        let scalar = cmd.eq_ignore_ascii_case(".temp");
+        if self.explicit && !scalar {
+            return false;
+        }
+        self.explicit |= scalar;
+        // A direct reference reads the declaration or its enclosing binding.
+        // Keep the expression symbolic so it can still vary with the point.
+        self.card_binds_temper =
+            SpiceTemplate::bind_spice_temperature(defs, expr, expose_temp && scalar);
+        if !self.card_binds_temper {
+            defs.insert(
+                "temper".into(),
+                self.declared
+                    .clone()
+                    .unwrap_or_else(|| format!("{:e}", self.fallback)),
+            );
+        }
+        true
+    }
+
+    fn hoist(
+        &mut self,
+        defaults: &mut Cow<'_, Defs>,
+        cmd: &str,
+        args: &str,
+        top_level: bool,
+    ) -> Result<(bool, Option<String>)> {
+        let mut options = temperature_options(cmd, args)?;
+        let has_temp = options
+            .remove("temp")
+            .is_some_and(|temp| self.bind(defaults.to_mut(), cmd, temp, top_level));
+        Ok((has_temp, options.remove("tnom")))
+    }
 }
 
 // Keep expressions intact when separating control output settings from solver options.
@@ -5933,7 +5976,11 @@ impl<'a> ControlSelection<'a> {
 struct Selection<'a> {
     statistics: Option<&'a Trial<'a>>,
     discovering_alter: bool,
-    explicit_temperature: bool,
+    // At a Spectre root an option supplies temp only until a parameter does.
+    spectre_temp_alias: bool,
+    // On the second pass temp is borrowed from a temper sweep.
+    replaying_temper: bool,
+    temperature: SpiceTemperature,
     functions: Functions,
     alter_functions: BTreeSet<String>,
     control: crate::cards::ControlState,
@@ -5941,6 +5988,21 @@ struct Selection<'a> {
 }
 
 impl Selection<'_> {
+    fn declare(&mut self, scope: &mut Scope, params: &mut Parameters, mut incoming: Parameters) {
+        if incoming.defs.contains_key("temp") {
+            self.spectre_temp_alias = false;
+        }
+        if let Some(expr) = incoming.defs.get("temper") {
+            self.temperature.declared = Some(expr.clone());
+            // Save the declaration for a later direct reference without
+            // replacing the active card's value in subsequent guards.
+            if self.temperature.card_binds_temper {
+                incoming.retain(|name| name != "temper");
+            }
+        }
+        scope.declare(params, incoming);
+    }
+
     fn predicate(
         &mut self,
         args: &str,
@@ -6360,18 +6422,16 @@ impl<'a> Block<'a> {
             if crate::cards::is_include(cmd) {
                 return true;
             }
-            let temperature = match lowercase(cmd).as_ref() {
-                ".temp" => true,
-                ".option" | ".options" => args.to_ascii_lowercase().contains("temp"),
-                _ => false,
-            };
+            if deferred && cmd.eq_ignore_ascii_case(".temp") {
+                return true;
+            }
             // Even an unconditional temperature can depend on a parameter or
             // function selected after an earlier temperature-dependent guard.
-            temperature
-                && (deferred
-                    || (operating_temperature(cmd, args)
-                        .is_ok_and(|expr| expr.is_some_and(|s| s.parse::<f64>().is_err()))
-                        && self.has_deferred_parameters()))
+            operating_temperature(cmd, args).is_ok_and(|expr| {
+                expr.is_some_and(|s| {
+                    deferred || (s.parse::<f64>().is_err() && self.has_deferred_parameters())
+                })
+            })
         }) || self
             .children
             .values()
@@ -6384,10 +6444,7 @@ impl<'a> Block<'a> {
             cmd.starts_with(['x', 'X'])
                 || crate::cards::is_include(cmd)
                 || cmd.eq_ignore_ascii_case(".temp")
-                || ([".option", ".options"]
-                    .iter()
-                    .any(|c| cmd.eq_ignore_ascii_case(c))
-                    && args.to_ascii_lowercase().contains("temp"))
+                || operating_temperature(cmd, args).is_ok_and(|t| t.is_some())
         })
     }
     fn overlay(&mut self, overlay: Self) {
@@ -6780,7 +6837,7 @@ pub(super) fn sweep_value(s: &str, defs: &Defs) -> Result<f64> {
 fn check_row_parameter(rows: Option<&crate::rows::RowAxis>, key: &str) -> Result<()> {
     if rows.is_some_and(|r| {
         r.parameters()
-            .any(|c| c == key || (c == "temp" && key == "temper"))
+            .any(|c| c == key || (!r.independent_temper && c == "temp" && key == "temper"))
     }) {
         return Err(format!("inner sweep grid depends on row parameter {key}").into());
     }
@@ -6838,6 +6895,15 @@ impl GridTemperature {
         }
         Ok(())
     }
+}
+
+// Both spellings select the physical axis in SPICE. Spectre decides
+// whether temper is independent after selecting the root declarations.
+fn swept_spice_temperature(coordinates: &Env) -> Option<f64> {
+    coordinates
+        .get("temp")
+        .or_else(|| coordinates.get("temper"))
+        .copied()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6912,9 +6978,7 @@ pub(super) fn step_name(args: &str) -> Option<&str> {
 }
 
 pub(super) fn is_temperature_step(args: &str) -> bool {
-    step_header(args).is_some_and(|step| {
-        step.name.eq_ignore_ascii_case("temp") || step.name.eq_ignore_ascii_case("temper")
-    })
+    step_header(args).is_some_and(StepHeader::is_temperature)
 }
 
 pub(super) fn step_header(args: &str) -> Option<StepHeader<'_>> {
@@ -6953,6 +7017,10 @@ pub(super) fn step_header(args: &str) -> Option<StepHeader<'_>> {
 }
 
 impl StepHeader<'_> {
+    fn is_temperature(self) -> bool {
+        self.name.eq_ignore_ascii_case("temp") || self.name.eq_ignore_ascii_case("temper")
+    }
+
     // SweepGrid requests the logarithmic count before START and STOP.
     fn position(self, operand: usize) -> usize {
         match self.kind {
@@ -7179,7 +7247,7 @@ impl StepGrid {
             for (key, &value) in prefix {
                 if !self.source_steps.contains(key) {
                     params.insert(key.clone(), value);
-                    if key == "temp" {
+                    if key == "temp" && self.shape.is_temperature("temper") {
                         params.insert("temper".into(), value);
                     }
                 }
@@ -7281,7 +7349,10 @@ impl StepGrid {
                         .iter()
                         .map(|k| (k.clone(), coordinates[k]))
                         .collect();
-                    if let Some(&temp) = prefix.get("temp") {
+                    if let Some(&temp) = prefix
+                        .get("temp")
+                        .filter(|_| self.shape.is_temperature("temper"))
+                    {
                         prefix.insert("temper".into(), temp);
                     }
                     (Scope::point(prefix), key, trial)
@@ -7378,6 +7449,13 @@ pub(super) struct GridPlan<'a> {
     defs: Cow<'a, Defs>,
     axes: Vec<(&'a str, &'a str, Option<&'a SourceLine>)>,
     rng: DrawKey<'a>,
+    independent_temper: bool,
+    temperature: SpiceTemperature,
+}
+
+pub(super) enum GridDialect {
+    Spice,
+    Spectre { independent_temper: bool },
 }
 
 impl<'a> GridPlan<'a> {
@@ -7392,6 +7470,7 @@ impl<'a> GridPlan<'a> {
                 .into_iter()
                 .map(|l| (l.text.as_str(), l.source.as_ref())),
             key.named(""),
+            GridDialect::Spice,
         )
     }
 
@@ -7399,10 +7478,16 @@ impl<'a> GridPlan<'a> {
         defaults: &'a Defs,
         cards: impl Iterator<Item = (&'a str, Option<&'a SourceLine>)>,
         rng: DrawKey<'a>,
+        dialect: GridDialect,
     ) -> Result<Self> {
         let mut defs = Cow::Borrowed(defaults);
         let mut axes = Vec::new();
-        let mut explicit = false;
+        // Spectre's top_defaults already selected the last setting across
+        // both languages. Replaying only the SPICE cards would lose that order.
+        let (mut temperature, independent_temper) = match dialect {
+            GridDialect::Spice => (Some(SpiceTemperature::new(defaults, None)), false),
+            GridDialect::Spectre { independent_temper } => (None, independent_temper),
+        };
         for (text, at) in cards {
             let (cmd, args) = split(text);
             if cmd.eq_ignore_ascii_case(".step")
@@ -7410,12 +7495,21 @@ impl<'a> GridPlan<'a> {
                     && !scalar_temperature(args, rng).map_err(|e| located_at(at, e))?
             {
                 axes.push((cmd, args, at));
-            } else {
-                hoist_temperature(&mut defs, cmd, args, true, &mut explicit)
+            } else if let Some(temperature) = &mut temperature {
+                temperature
+                    .hoist(&mut defs, cmd, args, true)
                     .map_err(|e| located_at(at, e))?;
+            } else if cmd.eq_ignore_ascii_case(".temp") && !defs.contains_key("temp") {
+                defs.to_mut().insert("temp".into(), "temper".into());
             }
         }
-        Ok(Self { defs, axes, rng })
+        Ok(Self {
+            defs,
+            axes,
+            rng,
+            independent_temper,
+            temperature: temperature.unwrap_or_default(),
+        })
     }
 
     pub(super) fn sweep_grid(
@@ -7457,6 +7551,7 @@ impl<'a> GridPlan<'a> {
         };
         let mut includes = IncludeSites::new();
         let mut state = Selection {
+            temperature: self.temperature.clone(),
             grid: Some(GridGuards::for_prefix(root, &scope.overrides)),
             ..Default::default()
         };
@@ -7510,6 +7605,8 @@ impl<'a> GridPlan<'a> {
                 defs: Cow::Owned(defs),
                 axes: vec![(".step", args, at)],
                 rng: self.rng,
+                independent_temper: self.independent_temper,
+                temperature: self.temperature.clone(),
             };
             let grid = plan.sweep_grid(None, BTreeSet::new(), false)?;
             let (name, values) = &grid.shape.axes()[0];
@@ -7553,7 +7650,11 @@ impl<'a> GridPlan<'a> {
         };
         let mut shared: Option<StepGrid> = None;
         for row in 0..row_count.max(1) {
-            let mut grid = SweepGrid::default();
+            let mut grid = if self.independent_temper {
+                SweepGrid::with_independent_temper()
+            } else {
+                SweepGrid::default()
+            };
             let mut lists = BTreeMap::new();
             let mut statistical = false;
             // Use the first outer point to validate the grid and capture
@@ -7582,7 +7683,7 @@ impl<'a> GridPlan<'a> {
                     None
                 };
                 let temperature = cmd.eq_ignore_ascii_case(".temp")
-                    || step.is_some_and(|header| header.name.eq_ignore_ascii_case("temp"));
+                    || step.is_some_and(|s| grid.is_temperature(&lowercase(s.name)));
                 let mut defs = Cow::Borrowed(self.defs.as_ref());
                 let mut guards = GridGuards::default();
                 let mut constants = ScopedEnv::default();
@@ -7631,7 +7732,10 @@ impl<'a> GridPlan<'a> {
                                    guards: &GridGuards|
                  -> Result<Option<f64>> {
                     check_row_parameter(rows, k)?;
-                    let axis = if k == "temper" && outer.contains_key("temp") {
+                    let axis = if !self.independent_temper
+                        && k == "temper"
+                        && outer.contains_key("temp")
+                    {
                         "temp"
                     } else {
                         k
@@ -7837,7 +7941,7 @@ impl<'a> GridPlan<'a> {
                             .extend(rows.into_iter().flat_map(|r| r.parameters()).cloned());
                         list.inputs.extend(outer.keys().cloned());
                         list.defs = defs.into_owned();
-                        if list.inputs.contains("temp") {
+                        if !self.independent_temper && list.inputs.contains("temp") {
                             list.defs.insert("temper".into(), "temp".into());
                         }
                     }
@@ -8048,6 +8152,9 @@ struct Scope {
     // Undeclared SPICE arguments follow the caller through actual X calls,
     // including calls to a sibling definition in an enclosing scope.
     free_args: BTreeMap<String, Rc<std::cell::Cell<bool>>>,
+    // A physical setting follows calls even when a local parameter
+    // shadows the expression name temper.
+    local_temp: Option<f64>,
     tnom: f64,
     // The solver materializes an inherited local tnom on the model itself.
     local_tnom: bool,
@@ -9500,6 +9607,7 @@ struct Expansion<'a> {
     reference_instance: Option<(&'a str, &'a mut String)>,
     collecting_temperature: bool,
     explicit_temperature: bool,
+    subcircuit_temperatures: Vec<f64>,
     temperature: Option<f64>,
     grid_temperature: Option<(&'a TemperaturePlan, usize)>,
     selected_temperature: SelectedTemperature,
@@ -9628,6 +9736,12 @@ impl<'a> Expansion<'a> {
         let root = Block::read(&mut hierarchy.lines.iter(), None)?;
         let mut scope = Scope::point(deck.parameters.clone());
         scope.spectre = true;
+        // The native deck has already evaluated the physical option. Either
+        // temperature name in its parameters can be an independent declaration.
+        scope.local_temp = Some(match deck.options.get("temp") {
+            Some(temp) => crate::expr::scalar(temp)?,
+            None => 27.,
+        });
         if let Some(tnom) = deck.options.get("tnom") {
             scope.tnom = crate::expr::scalar(tnom)?;
         }
@@ -9636,11 +9750,6 @@ impl<'a> Expansion<'a> {
         let mut devices = Expansion {
             spectre_hierarchy: Some(Replay::new(hierarchy)),
             seed: self.seed,
-            temperature: deck
-                .options
-                .get("temp")
-                .map(|t| crate::expr::scalar(t))
-                .transpose()?,
             globals: global_nodes(&hierarchy.lines),
             ..Default::default()
         };
@@ -9697,7 +9806,7 @@ impl<'a> Expansion<'a> {
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         self.grid_temperature = Some((plan, row));
-        let selected = if let Some(&temp) = coordinates.get("temp") {
+        let selected = if let Some(temp) = swept_spice_temperature(coordinates) {
             SelectedTemperature {
                 operating: Some(temp),
                 temper: Some(temp),
@@ -9734,9 +9843,9 @@ impl<'a> Expansion<'a> {
         inputs: &mut BTreeSet<PathBuf>,
         list_bindings: Option<&mut ListBindings>,
     ) -> Result<SelectedTemperature> {
-        // The solver has one operating temperature. Walk selected declarations
-        // in instance order before evaluating any temperature-dependent devices.
-        let swept = coordinates.get("temp").copied();
+        // Resolve the circuit setting before evaluating device guards. A
+        // single instantiated .temp can supply an otherwise absent setting.
+        let swept = swept_spice_temperature(coordinates);
         let mut temperature = swept;
         let mut seen = BTreeSet::new();
         loop {
@@ -9757,6 +9866,14 @@ impl<'a> Expansion<'a> {
                 &mut Vec::new(),
             )?;
             inputs.append(&mut declarations.inputs);
+            if let Some(temp) = swept {
+                declarations.selected_temperature.operating = Some(temp);
+            } else if let [temp] = declarations.subcircuit_temperatures.as_slice() {
+                declarations
+                    .selected_temperature
+                    .operating
+                    .get_or_insert(*temp);
+            }
             let selected = declarations.selected_temperature.operating;
             if swept.is_some() || temperature == selected {
                 if let Some(bindings) = list_bindings {
@@ -9888,7 +10005,13 @@ impl<'a> Expansion<'a> {
         };
         // DTEMP affects only the device law. Model and instance expressions
         // (including references to temper) keep their original lexical scopes.
-        let ambient = lookup(&frames[0].scope.env, "temper")?;
+        // Spectre can declare an independent parameter named temper.
+        let root = frames[0].scope;
+        let circuit_temp = match root.local_temp {
+            Some(temp) => temp,
+            None => lookup(&root.env, "temper")?,
+        };
+        let ambient = scope.local_temp.unwrap_or(circuit_temp);
         let dtemp = if cmd.starts_with(['r', 'c']) || self.spectre_hierarchy.is_some() {
             take_passive_parameter(&mut fields, &["dtemp"])?
                 .map(|s| scope.value(&s, seed.named("dtemp")))
@@ -9912,7 +10035,7 @@ impl<'a> Expansion<'a> {
             None => ambient,
         };
         let offset = dtemp.unwrap_or_default();
-        if cmd.starts_with('r') && offset != 0. {
+        if cmd.starts_with('r') && temp != circuit_temp {
             self.rf
                 .resistor_kelvin
                 .insert(scope.name(&cmd), temp + 273.15);
@@ -9921,7 +10044,7 @@ impl<'a> Expansion<'a> {
         if try_model {
             let mut binding = Cow::Borrowed(frames);
             let mut local;
-            if dtemp.is_some() {
+            if dtemp.is_some() || scope.local_temp.is_some() {
                 // The passive binder reads ambient from the first frame and
                 // looks up declarations from the innermost frame outwards.
                 local = Scope::default();
@@ -10129,7 +10252,7 @@ impl<'a> Expansion<'a> {
             }
             let factor = factor / m / scope.multiplier;
             // A linear extra uses ambient temperature for thermal noise.
-            if dtemp.is_none()
+            if temp == circuit_temp
                 && resistance.independent(false)
                 && !self.passives.noise.contains_key(&scope.name(&cmd))
             {
@@ -10200,7 +10323,7 @@ impl<'a> Expansion<'a> {
             // Keep the nominal value and let ngspice apply the coefficients.
             // With global TNOM, DTEMP restores the local (TEMP - TNOM).
             let mut text = format!("{cmd} {} {x:e} tc1={tc1:e} tc2={tc2:e}", pins.join(" "));
-            let offset = frames[0].scope.tnom - scope.tnom + dtemp.unwrap_or(0.);
+            let offset = root.tnom - scope.tnom + offset;
             if offset != 0. {
                 write!(text, " dtemp={offset:e}")?;
             }
@@ -10471,6 +10594,7 @@ impl<'a> Expansion<'a> {
         let mut selected = files.then(IncludeSites::new);
         let mut state = Selection {
             statistics: selection.statistics,
+            temperature: selection.temperature.clone(),
             grid: selection.grid.clone(),
             discovering_alter: true,
             ..Default::default()
@@ -10522,6 +10646,15 @@ impl<'a> Expansion<'a> {
             }
         }
         let mut protected = Cow::Borrowed(&block.alter_params);
+        // Protect an explicit temp sweep, but let a selected .param temp
+        // invalidate the alias created by a temper sweep.
+        if self.spectre_hierarchy.is_some()
+            && scope.path.is_empty()
+            && scope.overrides.contains_key("temp")
+            && !state.replaying_temper
+        {
+            protected.to_mut().insert("temp".into());
+        }
         if block.changes.iter().any(|line| {
             let cmd = split(&line.text).0;
             cmd.eq_ignore_ascii_case(".param") || crate::cards::is_include(cmd)
@@ -10529,7 +10662,7 @@ impl<'a> Expansion<'a> {
             let overrides =
                 self.discover_alter(block, &scope.overrides, params, selected.is_some(), state)?;
             protected.to_mut().extend(overrides.defs.keys().cloned());
-            scope.declare(params, overrides);
+            state.declare(scope, params, overrides);
         }
         // Both direct and selected replacements are visible from the first
         // base guard. Replay the alternate cards last for ordinary edits.
@@ -10667,7 +10800,7 @@ impl<'a> Expansion<'a> {
                 }
             }
         }
-        scope.declare(params, parameters(forward));
+        state.declare(scope, params, parameters(forward));
         let mut out = Vec::new();
         let mut conditions = SpiceConditions::default();
         let seed = self.seed;
@@ -10797,22 +10930,33 @@ impl<'a> Expansion<'a> {
                         if let Some(grid) = &mut state.grid {
                             grid.params.retain(|k| !declarations.defs.contains_key(k));
                         }
-                        scope.declare(params, declarations);
+                        state.declare(scope, params, declarations);
                     }
                 } else {
-                    if let Some(temp) = operating_temperature(&cmd, args)
-                        .map_err(|e| located(line, e))?
-                        .filter(|_| cmd == ".temp" || !state.explicit_temperature)
+                    if let Some(temp) =
+                        operating_temperature(&cmd, args).map_err(|e| located(line, e))?
                     {
-                        state.explicit_temperature |= cmd == ".temp";
-                        let mut temperatures = Defs::from([("temper".into(), temp)]);
-                        if cmd == ".temp"
-                            && scope.path.is_empty()
-                            && !params.defs.contains_key("temp")
-                        {
-                            temperatures.insert("temp".into(), "temper".into());
+                        let mut temperatures = Defs::new();
+                        if self.spectre_hierarchy.is_some() && scope.path.is_empty() {
+                            if !scope.overrides.contains_key("temp") {
+                                if state.temperature.declared.is_none() {
+                                    temperatures.insert("temper".into(), temp.clone());
+                                }
+                                if state.spectre_temp_alias {
+                                    temperatures.insert("temp".into(), temp);
+                                }
+                            }
+                        } else {
+                            state.temperature.bind(
+                                &mut temperatures,
+                                &cmd,
+                                temp,
+                                scope.path.is_empty() && !params.defs.contains_key("temp"),
+                            );
                         }
-                        scope.declare(params, parameters(Parameters::at(temperatures, line)));
+                        if !temperatures.is_empty() {
+                            scope.declare(params, parameters(Parameters::at(temperatures, line)));
+                        }
                     }
                     out.push(line.clone());
                 }
@@ -10857,7 +11001,7 @@ impl<'a> Expansion<'a> {
             if let Some(grid) = &mut state.grid {
                 grid.params.retain(|k| !defaults.defs.contains_key(k));
             }
-            scope.declare(params, defaults);
+            state.declare(scope, params, defaults);
             if file.used_random_draw {
                 self.model_cache = None;
             }
@@ -10992,17 +11136,17 @@ impl<'a> Expansion<'a> {
                 definition.clone_from(&scope.definition);
             }
         }
-        let injected_temper = self.temperature.is_some()
+        // The root injects the settled temperature once. Descendants
+        // inherit it through their caller unless they bind a local card.
+        let point_temperature = self.temperature.filter(|_| outer.is_empty());
+        let injected_temper = point_temperature.is_some()
             && !scope.overrides.contains_key("temper")
             && !b.params.defs.contains_key("temper");
-        if let Some(temp) = self.temperature {
+        if let Some(temp) = point_temperature {
             scope.overrides.insert("temper".into(), temp);
             // Keep the physical coordinate for temper and the device options.
             // As with scalar .temp, only supply temp when the deck did not.
-            if outer.is_empty()
-                && b.params.defs.contains_key("temp")
-                && self.spectre_hierarchy.is_none()
-            {
+            if b.params.defs.contains_key("temp") && self.spectre_hierarchy.is_none() {
                 scope.overrides.remove("temp");
             }
         }
@@ -11039,7 +11183,6 @@ impl<'a> Expansion<'a> {
                         Some(true) => {
                             scope.overrides.insert(name, *value);
                         }
-                        None if name == "temper" && injected_temper => (),
                         None => {
                             let warning = format!(
                                 "{}: parameter {name} collides with global binding, using local value (set parhier explicitly)",
@@ -11079,8 +11222,10 @@ impl<'a> Expansion<'a> {
             defaults.to_mut().remove(name);
             scope.env.hide(name);
         }
+        let spectre_root = outer.is_empty() && self.spectre_hierarchy.is_some();
+        let mut spectre_ambient = None;
         let mut temperature_card = None;
-        let mut explicit = false;
+        let mut temperature = SpiceTemperature::new(&defaults, scope.env.inherited("temper"));
         let mut tnom = None;
         for line in Block::merge(b.grid_lines.clone(), b.grid_changes.clone()) {
             let (cmd, args) = split(&line.text);
@@ -11092,9 +11237,19 @@ impl<'a> Expansion<'a> {
             {
                 continue;
             }
-            let (has_temp, nominal) =
-                hoist_temperature(&mut defaults, cmd, args, outer.is_empty(), &mut explicit)
-                    .map_err(|e| located(line, e))?;
+            if spectre_root {
+                let mut options = temperature_options(cmd, args).map_err(|e| located(line, e))?;
+                if let Some(expr) = options.remove("temp") {
+                    spectre_ambient = Some((line, expr));
+                }
+                if let Some(expr) = options.remove("tnom") {
+                    tnom = Some((line, expr));
+                }
+                continue;
+            }
+            let (has_temp, nominal) = temperature
+                .hoist(&mut defaults, cmd, args, outer.is_empty())
+                .map_err(|e| located(line, e))?;
             if has_temp {
                 temperature_card = Some(line);
                 origins
@@ -11105,10 +11260,25 @@ impl<'a> Expansion<'a> {
                 tnom = Some((line, expr));
             }
         }
-        let spectre_root = outer.is_empty() && self.spectre_hierarchy.is_some();
         if spectre_root {
+            // Keep the option outside the parameter namespace. Its expression
+            // can itself depend on an authored temp.
+            let defs = defaults.to_mut();
+            let ambient = spectre_ambient
+                .as_ref()
+                .map_or("27", |(_, expr)| expr.as_str());
+            defs.entry("temp".into()).or_insert_with(|| ambient.into());
+            // A swept temp replaces the option. Otherwise an authored temp
+            // must not capture temper, even when selected by a later guard.
+            defs.entry("temper".into()).or_insert_with(|| {
+                if scope.overrides.contains_key("temp") {
+                    "temp".into()
+                } else {
+                    ambient.into()
+                }
+            });
             crate::spectre::expression_temperatures(
-                defaults.to_mut(),
+                defs,
                 tnom.as_ref().map(|(_, expr)| expr.as_str()),
             );
         }
@@ -11131,10 +11301,14 @@ impl<'a> Expansion<'a> {
                 origins: origins.into_owned(),
             };
             scope.apply_overrides();
-            // Replay earlier guards when selection changes a bare step's
-            // namespace. Rebind from the original coordinates each time:
-            // selecting one source can also deselect a different source.
-            let initial = deferred_source.then(|| {
+            // Replay guards when selection changes a bare step's namespace
+            // or establishes that a Spectre temper sweep controls temp.
+            let reverse_sweep = spectre_root
+                && !b.params.defs.contains_key("temp")
+                && !scope.overrides.contains_key("temp")
+                && scope.overrides.contains_key("temper")
+                && temperature.declared.is_none();
+            let initial = (deferred_source || reverse_sweep).then(|| {
                 (
                     defs.clone(),
                     scope.overrides.clone(),
@@ -11152,9 +11326,15 @@ impl<'a> Expansion<'a> {
                     .any(|line| crate::cards::is_include(split(&line.text).0));
             let mut sections;
             let mut block = loop {
-                let previous =
-                    deferred_source.then(|| scope.overrides.keys().cloned().collect::<Vec<_>>());
+                let previous = initial
+                    .as_ref()
+                    .map(|_| scope.overrides.keys().cloned().collect::<Vec<_>>());
+                // Keep the hoisted scalar's precedence while guards and
+                // deferred includes replay options in source order.
                 let mut state = Selection {
+                    temperature: temperature.clone(),
+                    spectre_temp_alias: spectre_root && !b.params.defs.contains_key("temp"),
+                    replaying_temper: reverse_sweep && scope.overrides.contains_key("temp"),
                     statistics: self.statistics,
                     ..Default::default()
                 };
@@ -11169,6 +11349,16 @@ impl<'a> Expansion<'a> {
                     (!provisional).then_some(&mut selected),
                     &mut state,
                 )?;
+                // Replay binds the selected temperature card again. Only an
+                // authored parameter should participate in parhier resolution.
+                if state.spectre_temp_alias {
+                    defs.defs.remove("temp");
+                    defs.origins.remove("temp");
+                }
+                if (!outer.is_empty() || spectre_root) && state.temperature.declared.is_none() {
+                    defs.defs.remove("temper");
+                    defs.origins.remove("temper");
+                }
                 if let (Some(bindings), Some(grid)) = (&mut self.list_bindings, state.grid) {
                     bindings.guards = grid;
                 }
@@ -11193,6 +11383,29 @@ impl<'a> Expansion<'a> {
                     break block;
                 };
                 let mut resolved = Scope::point(coordinates.clone());
+                // First select with the original option. When neither name
+                // is declared, replay guards with the temper coordinate
+                // visible as temp. A declaration on replay breaks the alias.
+                if reverse_sweep {
+                    if state.spectre_temp_alias && state.temperature.declared.is_none() {
+                        resolved
+                            .overrides
+                            .insert("temp".into(), coordinates["temper"]);
+                    } else if state.replaying_temper {
+                        let name = if state.spectre_temp_alias {
+                            "temper"
+                        } else {
+                            "temp"
+                        };
+                        return Err(located_at(
+                            defs.origins.get(name).and_then(Option::as_ref),
+                            format!(
+                                "conditional {name} declaration depends on its own sweep alias"
+                            ),
+                        )
+                        .into());
+                    }
+                }
                 // Selection collects .param declarations separately from
                 // device cards. Resolve passive collisions against both.
                 std::mem::swap(&mut block.params, &mut defs);
@@ -11285,7 +11498,22 @@ impl<'a> Expansion<'a> {
         }
         // Keep the implicit default out of the declarations carried through
         // selection so it cannot be mistaken for a user .param temper.
-        if outer.is_empty() && !defaults.contains_key("temper") {
+        let implicit_temper =
+            outer.is_empty() && !b.params.defs.contains_key("temper") && temperature_card.is_none();
+        if let Some(replay) = self.spectre_hierarchy.as_mut().filter(|_| outer.is_empty()) {
+            // A block without deferred declarations skips the selection loop.
+            // A temper sweep sets the ambient even when temp has its own value.
+            replay.swept_temperature = if implicit_temper {
+                swept_spice_temperature(&scope.overrides)
+            } else {
+                scope.overrides.get("temp").copied()
+            };
+            if !b.params.defs.contains_key("temp") {
+                if let Some(temp) = replay.swept_temperature {
+                    scope.overrides.insert("temp".into(), temp);
+                }
+            }
+        } else if implicit_temper {
             defaults.to_mut().insert("temper".into(), "27".into());
         }
         if let Some(name) = scope
@@ -11325,10 +11553,32 @@ impl<'a> Expansion<'a> {
         }
         scope.apply_overrides();
         if let Some(line) = temperature_card {
-            resolve("temper", &defaults, &mut scope.env, scope_key)
+            let temp = resolve("temper", &defaults, &mut scope.env, scope_key)
                 .and_then(check_temperature)
                 .map_err(|e| located(line, format!("{}: {e}", split(&line.text).0)))?;
+            if !outer.is_empty() {
+                if self.ngspice && !self.collecting_temperature {
+                    return Err(located(
+                        line,
+                        "ngspice applies subcircuit temperature directives globally",
+                    )
+                    .into());
+                }
+                scope.local_temp = Some(temp);
+                // The selected root includes guarded .param declarations.
+                // Only an unset root can inherit a lone subcircuit .temp.
+                if self.collecting_temperature
+                    && temperature.explicit
+                    && !outer[0].block.params.defs.contains_key("temper")
+                {
+                    self.subcircuit_temperatures.push(temp);
+                }
+            }
         }
+        // The native hierarchy binds a scoped option to both temper and the
+        // ambient used to stamp every device. A local .param alone only binds
+        // expressions. The circuit fallback has already been selected above.
+        let scoped_temperature = temperature_card.filter(|_| !outer.is_empty());
         let locals = defaults
             .keys()
             .chain(scope.overrides.keys())
@@ -11350,6 +11600,18 @@ impl<'a> Expansion<'a> {
                 }
             } else {
                 let x = x?;
+                if let Some(line) = scoped_temperature.filter(|_| k == "temper") {
+                    out.push(SpiceLine {
+                        text: format!(".option temp={x:e}"),
+                        source: line.source.clone(),
+                    });
+                    continue;
+                }
+                // Replaying the implicit default as a root declaration would
+                // turn it into an explicit device temperature on the second pass.
+                if k == "temper" && implicit_temper && !scope.overrides.contains_key(k) {
+                    continue;
+                }
                 // The native reader installs these from the replayed options.
                 // Emitting them as constants would freeze later overrides.
                 if spectre_root
@@ -11390,6 +11652,20 @@ impl<'a> Expansion<'a> {
                     source: None,
                 });
             }
+        }
+        if let Some(replay) = self
+            .spectre_hierarchy
+            .as_ref()
+            .filter(|_| outer.is_empty() && scope.local_temp.is_none())
+        {
+            scope.local_temp = Some(match (replay.swept_temperature, spectre_ambient) {
+                (Some(point), _) => check_temperature(point)?,
+                (None, Some((line, expr))) => scope
+                    .value(&expr, scope_key.named("temp"))
+                    .and_then(check_temperature)
+                    .map_err(|e| located(line, e))?,
+                (None, None) => 27.,
+            });
         }
         if outer.is_empty() && self.collecting_temperature {
             if let Some(bindings) = &mut self.list_bindings {
@@ -11448,12 +11724,10 @@ impl<'a> Expansion<'a> {
                     text: format!(".option temp={temp:e}"),
                     source: None,
                 });
-            } else if b.params.defs.contains_key("temper") || scope.overrides.contains_key("temper")
+            } else if !spectre_root
+                && (b.params.defs.contains_key("temper") || scope.overrides.contains_key("temper"))
             {
-                // A sampled temperature coordinate supplies its own .temp on replay.
-                if self.spectre_hierarchy.is_none() || !scope.overrides.contains_key("temp") {
-                    bound_temperature = scope.env.get("temper").copied();
-                }
+                bound_temperature = scope.env.get("temper").copied();
             }
         }
         if let Some((line, expr)) = tnom.filter(|_| !self.collecting_temperature) {
@@ -11743,7 +12017,7 @@ impl<'a> Expansion<'a> {
             if self.collecting_temperature && !c.starts_with('x') {
                 if let Some(expr) = temperature_options(&c, args)?
                     .get("temp")
-                    .filter(|_| c == ".temp" || !self.explicit_temperature)
+                    .filter(|_| outer.is_empty() && (c == ".temp" || !self.explicit_temperature))
                 {
                     self.explicit_temperature |= c == ".temp";
                     self.selected_temperature.operating = Some(
@@ -12087,9 +12361,6 @@ impl<'a> Expansion<'a> {
                 ".spectre_card" if self.spectre_hierarchy.is_some() => {
                     let layout = self.spectre_hierarchy.as_ref().unwrap();
                     let index = a.parse()?;
-                    if bound_temperature.is_some() && layout.temperature(index) {
-                        bound_temperature = None;
-                    }
                     let mut text = layout
                         .bind_card(index, &scope.env, &scope.path)
                         .map_err(|e| located(l, e))?;
@@ -12553,6 +12824,7 @@ impl<'a> Expansion<'a> {
                         deferred_args,
                         alter_targets,
                         free_args,
+                        local_temp: scope.local_temp,
                         tnom: nominal_scope.tnom,
                         local_tnom: nominal_scope.local_tnom,
                     };
@@ -12720,11 +12992,13 @@ impl<'a> Expansion<'a> {
                     self.extra.push((extra, l.source.clone()));
                 }
                 ".temp" => {
-                    bound_temperature = None;
-                    out.push(rendered(format!(
-                        ".temp {:e}",
-                        lookup(&scope.env, "temper")?
-                    )));
+                    if scoped_temperature.is_none() {
+                        bound_temperature = None;
+                        out.push(rendered(format!(
+                            ".temp {:e}",
+                            lookup(&scope.env, "temper")?
+                        )));
+                    }
                 }
                 ".trannoise" => {
                     if self.tran_noise {
@@ -12777,7 +13051,8 @@ impl<'a> Expansion<'a> {
                             write!(options_text, " scale={scale}")?;
                         }
                     }
-                    if options.contains_key("temp") {
+                    if options.contains_key("temp") && scoped_temperature.is_none() && !spectre_root
+                    {
                         bound_temperature = None;
                         write!(options_text, " temp={:e}", lookup(&scope.env, "temper")?)?;
                     }
@@ -12888,12 +13163,10 @@ impl<'a> Expansion<'a> {
                             .insert(scope.name(&c), scope.name(name));
                         out.push(rendered(text));
                     } else {
-                        let (pos, mut params) = instance::device_header(a)?;
-                        if let Some(i) = params.iter().position(|(key, _)| key == "dtemp") {
-                            if scope.value(&params[i].1, key.named("dtemp"))? != 0. {
-                                return Err(located(l, "unsupported nonzero BJT dtemp").into());
-                            }
-                            params.remove(i);
+                        let (pos, params) = instance::device_header(a)?;
+                        if params.iter().any(|(key, _)| key == "dtemp") {
+                            // The native reader applies DTEMP to the instance
+                            // ambient and gives an explicit TEMP precedence.
                             out.push(rendered(instance_text(&c, &pos, params, &scope.env, key)?));
                             continue;
                         }

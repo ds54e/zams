@@ -1386,6 +1386,9 @@ pub struct CircuitBuilder {
     arenas: Vec<zams_osdi::OsdiArena>,
     pub(crate) tnom: Option<f64>,
     pub(crate) temp_c: Option<f64>,
+    // During hierarchy expansion temp_c follows the current instance.
+    // Thermal noise defaults to the circuit temperature after expansion.
+    pub(crate) circuit_temp_c: Option<f64>,
     // Device registration returns an index. Report the first error at build.
     invalid_device: Option<crate::api::AmsError>,
     // Retain the original resistance until build knows the final matrix dimension.
@@ -2830,7 +2833,7 @@ impl CircuitBuilder {
     // Temperature is independent of the resistance law. Store only overrides
     // in the same index space as the electrical and KVL branch records.
     fn record_resistor_temperature(&mut self, kelvin: f64) {
-        if kelvin != self.temp_c.unwrap_or(27.) + 273.15 {
+        if kelvin != self.circuit_temp_c.or(self.temp_c).unwrap_or(27.) + 273.15 {
             self.resistor_temperatures
                 .insert(self.resistors.len(), kelvin);
         }
@@ -2840,6 +2843,13 @@ impl CircuitBuilder {
     /// Keep the passive builder API (and its thermal noise law) positive.
     pub fn spice_resistor(&mut self, p: Node, n: Node, r: f64) {
         self.resistor_at(p, n, r, self.temp_c.unwrap_or(27.) + 273.15);
+    }
+
+    /// Stamp a resolved SPICE resistance with its own thermal noise temperature.
+    pub fn spice_resistor_at(&mut self, p: Node, n: Node, r: f64, kelvin: f64) -> Result<()> {
+        crate::device::positive_parameter("resistor", "kelvin", kelvin)?;
+        self.resistor_at(p, n, r, kelvin);
+        Ok(())
     }
 
     pub(crate) fn resistor_at(&mut self, p: Node, n: Node, r: f64, kelvin: f64) {

@@ -224,7 +224,12 @@ pub(super) fn run(
             })
             .map_or(card, |(_, s)| s);
         let mut env = std::collections::BTreeMap::new();
-        let temperature = if body.to_ascii_lowercase().contains("temp") {
+        let references_temperature = |s: &str| {
+            ["temp", "temper"]
+                .iter()
+                .any(|name| crate::expr::references_name(s, name))
+        };
+        let temperature = if references_temperature(body) {
             run_temperature(&mut file, run)?
         } else {
             RunTemperature::Unspecified
@@ -234,9 +239,7 @@ pub(super) fn run(
             env.insert("temper".into(), temp);
         }
         let spec = Measure::parse(body, terminal_name, terminal_name, |s| {
-            if matches!(temperature, RunTemperature::Mixed)
-                && s.to_ascii_lowercase().contains("temp")
-            {
+            if matches!(temperature, RunTemperature::Mixed) && references_temperature(s) {
                 return Err(
                     "temper requires a common operating temperature across cosim islands".into(),
                 );

@@ -1076,15 +1076,11 @@ R1 out 0 1k
         "v(out)",
     );
     for (run, expected) in [("0", 0.25), ("1", 0.85)] {
-        let post = f.post(&[
-            "meas",
-            "a.xwf2",
-            "--run",
-            run,
-            "--meas",
-            "tran x find v(out) at={temper/100}",
-        ]);
-        assert!((post["measurements"]["x"].number() - expected).abs() < 1e-12);
+        for name in ["temper", "TEMP"] {
+            let card = format!("tran x find v(out) at={{{name}/100}}");
+            let post = f.post(&["meas", "a.xwf2", "--run", run, "--meas", &card]);
+            assert!((post["measurements"]["x"].number() - expected).abs() < 1e-12);
+        }
     }
     // An ordinary data column named temp is not a sweep coordinate.
     let mut w = f.writer("single", &["time_s", "temp", "v(out)"]);
