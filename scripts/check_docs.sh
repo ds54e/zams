@@ -531,16 +531,25 @@ indexed = set()
 for title, names in groups.items():
     expected = [f"docs/{name}.md" for name in names.split()]
     indexed.update(expected)
-    for rel in ("llms.txt", "README.md"):
-        section = prose[rel].partition(f"\n## {title}\n")[2].split("\n## ", 1)[0]
-        linked = [unquote(urlsplit(link.strip("<>")).path) for link in links_in(section)]
-        if linked != expected:
-            fail(f"{rel}: {title} should link directly to {expected}, found {linked}")
+    section = prose["llms.txt"].partition(f"\n## {title}\n")[2].split("\n## ", 1)[0]
+    linked = [unquote(urlsplit(link.strip("<>")).path) for link in links_in(section)]
+    if linked != expected:
+        fail(f"llms.txt: {title} should link directly to {expected}, found {linked}")
 if indexed != pages:
     fail(f"llms.txt: active page inventory mismatch: {sorted(pages ^ indexed)}")
 
-# G3. Keep the agent index small. The generated transcript has no size cap.
-for rel, cap in {"README.md": 130, "AGENTS.md": 30, "llms.txt": 80, provenance: 15}.items():
+# README.md is the human front door; llms.txt is the sole complete docs/ index.
+readme_links = [unquote(urlsplit(link.strip("<>")).path) for link in links_in(prose["README.md"])]
+if "llms.txt" not in readme_links:
+    fail("README.md must link to llms.txt for AI agents")
+readme_doc_links = [l for l in readme_links if l.startswith("docs/")]
+if len(readme_doc_links) > 10:
+    fail(f"README.md: {len(readme_doc_links)} docs/ links exceeds cap of 10 (keep full index in llms.txt)")
+if Path("README.md").stat().st_size > 4096:
+    fail(f"README.md: {Path('README.md').stat().st_size} bytes exceeds 4096 bytes")
+
+# G3. Keep the human front door and agent index small. The generated transcript has no size cap.
+for rel, cap in {"README.md": 60, "AGENTS.md": 30, "llms.txt": 80, provenance: 15}.items():
     if len(docs[rel].splitlines()) > cap:
         fail(f"{rel}: exceeds {cap} lines")
 for rel in sorted(pages | {"llms.txt"}):
@@ -548,7 +557,9 @@ for rel in sorted(pages | {"llms.txt"}):
     cap = {"llms.txt": 8192, history_page: 64 * 1024}.get(rel, 48 * 1024)
     if size > cap:
         fail(f"{rel}: {size} bytes exceeds {cap} bytes")
-    if rel != history_page and size > 32 * 1024:
+    if rel == "llms.txt" and size > 6144:
+        print(f"check_docs WARN: llms.txt: {size} bytes exceeds 6144 bytes", file=sys.stderr)
+    elif rel != "llms.txt" and rel != history_page and size > 32 * 1024:
         print(f"check_docs WARN: {rel}: {size} bytes exceeds 32 KiB", file=sys.stderr)
 raw_root = "https://raw.githubusercontent.com/ds54e/zams/"
 for page in ("README.md", "llms.txt", "docs/cli.md"):
@@ -911,17 +922,28 @@ def check_aws_run(label, run, previous, evidence, unified, version):
 
 def check_readme_benchmarks(aws, overview):
     summary = benchmark_section("README.md", "## Benchmarks")
+    full_rc_rows = [row for row in overview[1:] if row[0].startswith("Full-RC")]
+    readme_expected = [
+        "| Simulator | Time | Speedup | Max edge error |",
+        "| --- | ---: | ---: | ---: |",
+        f"| ngspice-47 | {full_rc_rows[0][2]} | 1× | Reference |",
+    ]
+    for row in full_rc_rows:
+        _, preset, _, zams_time, speedup = row[:5]
+        max_err = row[-2]
+        mode = "timing" if preset == "ax" else "fast"
+        readme_expected.append(f"| Zams `{preset}` ({mode}) | {zams_time} | **{speedup}** | {max_err} |")
+    if [line for line in summary.splitlines() if line.startswith("|")] != readme_expected:
+        fail(f"README.md: expected compact 3-row Full-RC SAR ADC table matching benchmarks.json: {readme_expected}")
     expected = ["| Case | ngspice-47 | Zams | Speedup |", "| --- | ---: | ---: | ---: |"]
     for extraction, preset, ng_time, zams_time, speedup, *_ in overview[1:]:
         mode = "signoff" if preset == "ax" else "fast"
         case = f"{extraction.partition(' PEX')[0]} (`{preset}` {mode})"
         expected.append(f"| {case} | {ng_time} | {zams_time} | **{speedup}** |")
-    if [line for line in summary.splitlines() if line.startswith("|")] != expected:
-        fail("README.md: expected four-column SAR ADC table matching benchmarks.json")
     release_summary = benchmark_section(notes, f"## Benchmarks (unchanged since v{sar_version})")
     release_rows = [line for line in release_summary.splitlines() if line.startswith("|")]
     if release_rows[:len(expected)] != expected:
-        fail(f"{notes}: expected four-column SAR ADC table matching README.md")
+        fail(f"{notes}: expected four-column SAR ADC table matching benchmarks.json")
     anchor = f"docs/benchmarks.md#v{sar_version.replace('.', '')}-sky130-11-bit-sar-adc"
     for page, section in (("README.md", summary), (notes, release_summary)):
         if f"Zams v{sar_version}" not in section:
