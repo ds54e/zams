@@ -330,17 +330,18 @@ fn branch_update_roundoff_is_local_to_incident_kcl_rows() -> Result<()> {
     x[drain.0] = 48.;
     x[gate.0] = 1.;
     let mut w = c.workspace.lock().unwrap();
-    w.stamp(&c, 0., &x, Equation::Dc(DcTerms::CLEAN));
+    let eq = Equation::Dc(DcTerms::CLEAN);
+    w.stamp(&c, 0., &x, eq);
     let mut y = x.clone();
     // 8 eps * (48 kA + 48 kA) is about 1.7e-10 A.
     y[supply.0] = 1e-10;
     assert!(!c.small_update(&x, &y));
-    assert!(c.deck_update(&x, &y, &mut w));
+    assert!(c.deck_update(&x, &y, &mut w, eq));
     y[supply.0] = 2e-10;
-    assert!(!c.deck_update(&x, &y, &mut w));
+    assert!(!c.deck_update(&x, &y, &mut w, eq));
     y[supply.0] = 0.;
     y[control.0] = 1e-10;
-    assert!(!c.deck_update(&x, &y, &mut w));
+    assert!(!c.deck_update(&x, &y, &mut w, eq));
     Ok(())
 }
 

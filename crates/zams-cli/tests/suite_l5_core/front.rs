@@ -14746,6 +14746,158 @@ fn measured_transient(deck: &Deck, method: &str, name: &str) -> f64 {
         .unwrap()
 }
 
+#[test]
+fn issue_2150_capacitor_current_monitor_follows_the_outgoing_ramp() {
+    for resistance in [1., 1.0001] {
+        let deck = Deck::new(&format!(
+            "Capacitor current monitor
+V1 in 0 PULSE(0 1.8 0.3n 0.1n 0.1n 1n 2n)
+C1 in a 1f
+R1 a 0 {resistance}k
+C2 a 0 12f
+B1 0 q I=ddt(12f*v(a))
+R2 q 0 1k
+.tran 10p 4n
+.meas tran q310 find v(q) at=0.31n
+.end"
+        ));
+        // The input ramp supplies 18 uA. The 12 fF plate takes 12/13
+        // of the initial current and decays with the R1 * 13 fF pole.
+        let expected = 18e-3 * (12. / 13.) * (-10e-12_f64 / (resistance * 13e-12)).exp();
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let tol = if method == "be" { 5e-5 } else { 1e-5 };
+            close(measured_transient(&deck, method, "q310"), expected, tol);
+        }
+    }
+}
+
+#[test]
+fn issue_2151_driven_gates_preserve_the_extracted_rc_loads() {
+    let deck = Deck::new(
+        "Coupled RC loads on an ideal supply
+.model nm nmos level=54 vth0=0.4 toxe=2.2n
+.model pm pmos level=54 vth0=-0.4 toxe=2.3n
+Vs vs 0 1.2
+Vi in 0 PULSE(0 1.2 0.1n 40p 40p 0.9n 2n)
+MP0 n0 in vs vs pm w=2u l=0.1u
+MP1 n1 n0 vs vs pm w=2u l=0.1u
+MP2 n2 in vs vs pm w=2u l=0.1u
+MP3 n3 n2 vs vs pm w=2u l=0.1u
+MP4 n4 n3 vs vs pm w=2u l=0.1u
+Rn4_0 n4_0 n4 21.9
+Rn4_1 n4_1 n4_0 262.1
+MN5 n5 n0 0 0 nm w=1u l=0.1u
+MN6 n6 n0 0 0 nm w=1u l=0.1u
+Rn6_0 n6_0 n6 11.44
+Cn6_0 n6_0 n5 9.157e-17
+Rn6_1 n6_1 n6_0 1.795
+Rn6_2 n6_2 n6_1 4.767
+Cn6_2 n6_2 n5 1.185e-16
+MP7 n7 n2 vs vs pm w=2u l=0.1u
+.tran 20p 0.3n
+.meas tran v7 find v(n7) at=0.28n
+.end",
+    );
+    // ngspice-47, with the same ideal supply.
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        close(measured_transient(&deck, method, "v7"), 1.32392, 0.0005);
+    }
+}
+
+#[test]
+fn issue_2152_diffusion_only_buck_with_esr_or_diode_probe() {
+    for (diode, load, expected) in [
+        ("D1 0 sw dm", "C1 out e 10u\nResr e 0 10m", 3.4398),
+        ("D1 0 k dm\nVm k sw 0", "C1 out 0 10u", 3.4619),
+    ] {
+        let deck = Deck::new(&format!(
+            "Buck with a diffusion-only diode
+Vin in 0 5
+Vg g 0 PULSE(0 1 0 10n 10n 0.5u 1u)
+.model sw SW(VT=0.5 VH=0.1 RON=0.1 ROFF=1meg)
+S1 in sw g 0 sw
+{diode}
+.model dm D(IS=1e-12 RS=20m TT=5n)
+L1 sw out 10u
+{load}
+RL out 0 5
+.tran 20n 40u
+.meas tran x AVG v(out) FROM=30u TO=40u
+.end"
+        ));
+        // Same ngspice-47 reference and first-order allowance as the bare buck.
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let tol = if method == "be" { 0.005 } else { 0.0005 };
+            close(measured_transient(&deck, method, "x"), expected, tol);
+        }
+    }
+}
+
+#[test]
+fn issue_2153_switching_windings_with_static_diodes() {
+    let circuit = |k: f64, rs: f64| {
+        format!(
+            "Flyback with a coupled secondary
+Vin in 0 12
+L1 in sw 20u
+L2 0 s 5u
+K1 L1 L2 {k}
+S1 sw 0 g 0 sm
+.model sm sw vt=2.5 vh=0.5 ron=50m roff=1meg
+Vg g 0 PULSE(0 5 0 10n 10n 2u 5u)
+D1 s out dm
+.model dm d is=1e-9 rs={rs}
+Co out 0 22u
+RL out 0 5"
+        )
+    };
+    let flyback = Deck::new(&format!(
+        "{}
+.tran 20n 200u
+.meas tran p avg v(out) from=150u to=200u
+.end",
+        circuit(0.98, 0.)
+    ));
+    // With the secondary blocking, Vs = -K * sqrt(L2/L1) * (12 - Vsw).
+    // Check both the dependent flux rows and the private anode behind RS.
+    for (k, rs) in [(1., 0.), (0.98, 0.05)] {
+        let deck = Deck::new(&format!(
+            "{}
+.tran 20n 30n
+.meas tran vs find v(s) at=20n
+.end",
+            circuit(k, rs)
+        ));
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            close(measured_transient(&deck, method, "vs"), -6. * k, 0.001);
+        }
+    }
+    let clamp = Deck::new(
+        "Low-side clamp with lead inductance
+Vbus bus 0 12
+S1 dr 0 g 0 sm
+.model sm sw vt=2.5 vh=0 ron=10m roff=10meg
+Vg g 0 PULSE(0 5 0.2u 5n 5n 1.7u 3.8u)
+Cd dr 0 300p
+Ld dr dx 16n
+L1 bus dx 6.4u
+D1 dx bus dm
+.model dm d is=1e-12
+.tran 60n 30u
+.meas tran p avg v(dr)
+.end",
+    );
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        // Flyback mean from ngspice-47.
+        let tol = if method == "be" { 0.015 } else { 0.001 };
+        close(measured_transient(&flyback, method, "p"), 3.771, tol);
+        // Independent 2 ps trapezoidal integration of the two winding
+        // currents and Cd, solving I(D1) = I(L1) + I(Ld) at each step.
+        // Halving the step from 10 ps to 5 ps moves the mean by 44 uV.
+        close(measured_transient(&clamp, method, "p"), 7.0585, 0.02);
+    }
+}
+
 // Read the first rise arc from the serialized one-point Liberty table (ns).
 fn liberty_rise_ps(deck: &Deck, spec: &str) -> f64 {
     deck.write("cell.toml", spec);

@@ -6801,7 +6801,7 @@ impl Simulator {
                             let scale = if c.source_branch(i) {
                                 scale.max(pulse_charge(i, first[i].abs().max(last[i].abs())) / h)
                             } else {
-                                scale
+                                scale.max(c.winding_voltage_atol(i, h.recip()))
                             };
                             let mut defect = (mid[i] - interpolated).abs();
                             if jump || native_pins.get(i) == Some(&true) {

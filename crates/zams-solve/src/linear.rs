@@ -5699,7 +5699,7 @@ fn solve_constraints(
         .is_some_and(|k| k.mode == JumpSolve::Refined)
     {
         // A successful unscaled elimination may still have discarded a
-        // femtofarad row. Use equilibrated pivots for all three solves.
+        // femtofarad row. Use equilibrated pivots for refinement too.
         let mut x = equilibrated_jump(original.clone(), col_rows, required.end, false)?;
         for _ in 0..2 {
             let correction = equilibrated_jump(residual(&x), incidence(), required.end, false)?;
@@ -5707,7 +5707,21 @@ fn solve_constraints(
                 *v += d;
             }
         }
-        if !verify || constraint_error(&original, &x) == 0. {
+        // Repeating the same pivots can keep discarding the same
+        // coupling charge. Try the alternate order on the residual,
+        // including on the tangent used to approach the final bias.
+        let mut err = constraint_error(&original, &x);
+        if err > 0. {
+            if let Ok(delta) = equilibrated_jump(residual(&x), incidence(), required.end, true) {
+                let y: Vec<_> = x.iter().zip(delta).map(|(v, d)| v + d).collect();
+                let next = constraint_error(&original, &y);
+                if next < err {
+                    x = y;
+                    err = next;
+                }
+            }
+        }
+        if !verify || err == 0. {
             return Ok(x);
         }
         (x, None, true)

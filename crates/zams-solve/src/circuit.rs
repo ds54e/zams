@@ -671,6 +671,7 @@ struct ChargeModel {
     // Only allocated when some branch history stencils are redundant.
     history_caps: Option<Vec<(Node, Node, f64)>>,
     has_diffusion: bool,
+    switched_diffusion: Vec<Node>,
     diffusion_rows: Vec<bool>,
     corners: Vec<(Node, Node, f64)>,
     lin: Matrix,
@@ -3518,11 +3519,11 @@ impl CircuitBuilder {
     // TT * GMIN left. At a switch edge its displacement current can
     // settle within a few time ulps. Apply the same charge resolution
     // to both junction plates and to the currents feeding that switch.
-    fn switched_diffusion_rows(&self) -> std::collections::BTreeSet<Node> {
+    fn switched_diffusion_rows(&self) -> (std::collections::BTreeSet<Node>, Vec<Node>) {
         use std::collections::BTreeSet;
         let mut rows = BTreeSet::new();
         if self.switches.is_empty() || !self.diodes.iter().any(|d| d.diffusion_only) {
-            return rows;
+            return (rows, Vec::new());
         }
         let switches = self
             .switches
@@ -3534,19 +3535,46 @@ impl CircuitBuilder {
             .flat_map(|(_, s)| [s.p, s.n])
             .filter(|&pin| pin != GROUND)
             .collect();
+        // A series current probe or low-ohm branch carries the same
+        // recovery pulse. Follow it from the switch, never through ground.
+        let probes = self.kvl.iter().filter_map(|law| {
+            let (_, _, p, n, _) = self.linear_branches[law.voltage_term];
+            matches!(self.sources[law.source?].2, Source::Dc(0.)).then_some((p, n, law.row))
+        });
+        let leads = self.resistor_branches.iter().map(|(&i, &row)| {
+            let (p, n, _) = self.resistors[i];
+            (p, n, row)
+        });
+        let mut links = BTreeMap::<Node, Vec<_>>::new();
+        for (p, n, row) in probes.chain(leads) {
+            for (pin, sw) in [(p, n), (n, p)] {
+                if pin != GROUND && switch_pins.contains(&sw) {
+                    links.entry(pin).or_default().push((sw, row));
+                }
+            }
+        }
         let mut junctions = BTreeSet::new();
         for d in self.diodes.iter().filter(|d| d.diffusion_only) {
             // Match on the external pins, before any series resistance.
             // Either pin of a switch-adjacent diode can carry the bias feed.
             let p = d.series_resistor.map_or(d.p, |i| self.resistors[i].0);
-            if switch_pins.contains(&p) || switch_pins.contains(&d.n) {
+            let mut switched = false;
+            for pin in [p, d.n] {
+                switched |= switch_pins.contains(&pin);
+                for &(sw, row) in links.get(&pin).into_iter().flatten() {
+                    switched = true;
+                    rows.insert(row);
+                    junctions.insert(sw);
+                }
+            }
+            if switched {
                 rows.extend([d.p, d.n]);
                 junctions.extend([p, d.n]);
             }
         }
         junctions.remove(&GROUND);
         if junctions.is_empty() {
-            return rows;
+            return (rows, Vec::new());
         }
         let mut supplies = BTreeSet::new();
         for (index, s) in switches {
@@ -3584,7 +3612,7 @@ impl CircuitBuilder {
             }
         }
         rows.remove(&GROUND);
-        rows
+        (rows, junctions.into_iter().collect())
     }
 
     fn assemble(mut self, live: Option<Circuit>) -> Result<Circuit> {
@@ -3785,7 +3813,7 @@ impl CircuitBuilder {
         {
             return Err(error("invalid circuit data"));
         }
-        let pulse_rows = self.switched_diffusion_rows();
+        let (pulse_rows, switched_diffusion) = self.switched_diffusion_rows();
         let mut breaks = Vec::new();
         let mut source_jumps = self.current_jumps;
         let mut pulse_resets = Vec::new();
@@ -3999,6 +4027,7 @@ impl CircuitBuilder {
             atol,
             shared_caps,
             has_diffusion: diffusion_rows.contains(&true),
+            switched_diffusion,
             diffusion_rows,
             corners,
         };
@@ -4590,6 +4619,7 @@ struct NumericalPlans {
     charge_branches: std::sync::OnceLock<Vec<bool>>,
     weak_floating_return: std::sync::OnceLock<bool>,
     rail_feeds: std::sync::OnceLock<BTreeMap<usize, Vec<(usize, f64)>>>,
+    diode_windings: std::sync::OnceLock<BTreeMap<Node, f64>>,
     diode_plates: std::sync::OnceLock<BTreeMap<usize, Vec<usize>>>,
     algebraic_osdi_pins: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
@@ -4785,6 +4815,18 @@ impl std::ops::DerefMut for Core {
 }
 
 impl Core {
+    // At a switch edge C/h can overwhelm even a low-ohm return. Sum
+    // the linear plates before adding C/h, leaving separate nonlinear
+    // charge groups on their ordinary transient equations. A fixed-charge
+    // jump still needs one static KCL equation for every floating group.
+    fn projection_groups(&self, transient: bool) -> impl Iterator<Item = &Vec<usize>> {
+        self.groups.iter().filter(move |group| {
+            !transient
+                || self.q.switched_diffusion.is_empty()
+                || group.iter().all(|&i| self.q.kind[i] == StorageKind::Linear)
+        })
+    }
+
     fn projects_transient(&self) -> bool {
         self.projects_floating_kcl()
             || (!self.ideal_turns.is_empty()
@@ -4802,6 +4844,9 @@ impl Core {
             return true;
         }
         *self.plans.weak_floating_return.get_or_init(|| {
+            if !self.q.switched_diffusion.is_empty() {
+                return self.projection_groups(true).next().is_some();
+            }
             if self
                 .groups
                 .iter()
@@ -10472,7 +10517,7 @@ impl InjectionTails {
 
     // Round the representative only after reducing both halves of every
     // injection. Differential rows still need their individual node sums.
-    fn project(&mut self, rhs: &mut [f64], groups: &[Vec<usize>]) {
+    fn project<'a>(&mut self, rhs: &mut [f64], groups: impl IntoIterator<Item = &'a Vec<usize>>) {
         for group in groups {
             rhs[group[0]] = summed_kcl(group, rhs, &self.0);
             self.0[group[0]] = 0.;
@@ -10528,7 +10573,7 @@ impl Projection {
             .map(|i| core.q.pat.row(i).is_empty().then_some(i))
             .collect();
         let mut summed = vec![false; n];
-        for group in &core.groups {
+        for group in core.projection_groups(transient) {
             summed[group[0]] = true;
             for &i in group {
                 dest[i] = Some(group[0]);
@@ -10667,7 +10712,7 @@ impl Projection {
             target[slot].1 += value;
         }
     }
-    fn project_kcl(&self, groups: &[Vec<usize>], rhs: &mut [f64], tails: &mut InjectionTails) {
+    fn project_kcl(&self, core: &Core, rhs: &mut [f64], tails: &mut InjectionTails) {
         // Fold external injections before rounding either KCL.
         for &(pin, d) in &self.terminals {
             let value = rhs[pin];
@@ -10675,7 +10720,7 @@ impl Projection {
             tails.add(rhs, Node(d), value);
             tails.add(rhs, Node(d), tail);
         }
-        tails.project(rhs, groups);
+        tails.project(rhs, core.projection_groups(true));
     }
     fn stamp(&mut self, g: &[(usize, f64)], rhs: &mut [f64], q: &[f64]) {
         self.stamp_matrix(g, 1.);
@@ -12608,7 +12653,7 @@ impl Workspace {
                 };
                 if let Some(floating) = self.floating.as_mut().filter(|_| c != 0.) {
                     floating.project_kcl(
-                        &circuit.core.groups,
+                        &circuit.core,
                         &mut self.rhs,
                         &mut self.injection_tails,
                     );
@@ -14334,7 +14379,7 @@ impl Circuit {
     // External injections survive once, without a trapezoidal weight.
     pub(crate) fn project_floating_history(&self, history: &mut [f64], current: &[f64]) {
         if !history.is_empty() && self.projects_floating_kcl() {
-            for group in &self.core.groups {
+            for group in self.core.projection_groups(true) {
                 history[group[0]] = if current.is_empty() {
                     0.
                 } else {
@@ -16386,6 +16431,54 @@ impl Circuit {
     }
     pub(crate) fn has_diodes(&self) -> bool {
         !self.core.diodes.is_empty()
+    }
+
+    // A current uncertainty of ABSTOL in a winding represents L * ABSTOL
+    // of flux. At a switch edge, differencing that flux over h can dominate
+    // the algebraic voltage at a nearly open diode. Keep the tightest bound
+    // at a shared pin. The flux and all stored voltages retain their own LTE.
+    fn diode_windings(&self) -> &BTreeMap<Node, f64> {
+        self.core.plans.diode_windings.get_or_init(|| {
+            let mut pins = BTreeMap::<Node, f64>::new();
+            if self.switches.is_empty() || !self.has_diodes() || !self.has_inductors() {
+                return pins;
+            }
+            let mut incident = BTreeMap::<Node, f64>::new();
+            for &(p, n, _, l) in &self.core.inductors {
+                for pin in [p, n] {
+                    if pin != GROUND && self.core.q.pat.row_is_empty(pin.0) {
+                        incident
+                            .entry(pin)
+                            .and_modify(|v| *v = v.min(l))
+                            .or_insert(l);
+                    }
+                }
+            }
+            for d in self.core.diodes.iter().filter(|d| d.charge_device.is_none()) {
+                let p = d.series_resistor.map_or(d.p, |r| self.core.resistors[r].0);
+                if let Some(&l) = incident.get(&p) {
+                    pins.insert(p, l);
+                    pins.insert(d.p, l);
+                }
+                if let Some(&l) = incident.get(&d.n) {
+                    pins.insert(d.n, l);
+                }
+            }
+            // An ammeter separates a recovery junction from the switch
+            // and leaves an algebraic copy of its voltage on the winding.
+            for &pin in &self.core.q.switched_diffusion {
+                if let Some(&l) = incident.get(&pin) {
+                    pins.insert(pin, l);
+                }
+            }
+            pins
+        })
+    }
+
+    pub(crate) fn winding_voltage_atol(&self, i: usize, k: f64) -> f64 {
+        self.diode_windings()
+            .get(&Node(i))
+            .map_or(0., |l| l * self.current_tolerance() * k)
     }
 
     // A diode's intrinsic KCL includes the current through its own RS.
@@ -19045,7 +19138,7 @@ impl Circuit {
             // physical plate currents for the next integration history.
             rows.clone_from(r);
             tails.finish(r);
-            projection.project_kcl(&self.core.groups, rows, tails);
+            projection.project_kcl(&self.core, rows, tails);
             for &(pin, d) in &projection.terminals {
                 let h = history.get(pin).copied().unwrap_or(0.);
                 rows[d] -= h;
@@ -19055,7 +19148,7 @@ impl Circuit {
             tails.project(r, &self.core.groups);
         }
         if projected {
-            for group in &self.core.groups {
+            for group in self.core.projection_groups(jump.is_none()) {
                 scale[group[0]] = group.iter().map(|&i| scale[i]).sum();
             }
         }
@@ -19776,7 +19869,15 @@ impl Circuit {
                 } else {
                     Vec::new()
                 };
-                let delta = nonlinear && source_jump.is_none();
+                // In a clamp, subtracting G*x can lose the difference of
+                // two winding currents before stamping the open diode.
+                // Retry a stalled jump in absolute coordinates. Keep the
+                // same unlimited balance and fixed-flux checks.
+                let absolute_jump = iter >= 8
+                    && matches!(eq, Equation::Jump(..))
+                    && !self.traits().osdi
+                    && !self.diode_windings().is_empty();
+                let delta = nonlinear && source_jump.is_none() && !absolute_jump;
                 if self.stateful() && matches!(tangent, Tangent::Retry) {
                     w.restore_chord(arenas.as_deref_mut().unwrap(), followup_image.as_ref())?;
                 }
@@ -20476,7 +20577,7 @@ impl Circuit {
                     iter >= 12
                         && norm.is_finite()
                         && trust_radius.is_none_or(|r| self.excursion_by(|i| y[i] - x[i]) <= r.radius())
-                        && self.deck_update(x, &y, w)
+                        && self.deck_update(x, &y, w, eq)
                         && (stalled || balanced_input(w))
                 } else {
                     prev_norm = None;
@@ -20511,7 +20612,7 @@ impl Circuit {
                         }
                         // A purely relative error is unreliable on nearly
                         // open diode rows. Use the full KCL test there too.
-                        _ if !plateau && self.core.devices.is_empty() && source_jump.is_none() => {
+                        _ if !plateau && self.core.devices.is_empty() && differentiated.is_none() => {
                             a.backward_error(&y, b) <= 1e-10
                         }
                         _ => (0..y.len()).all(|i| {
@@ -20693,7 +20794,11 @@ impl Circuit {
             let recycle_until = if transient {
                 limit - 3
             } else if matches!(eq, Equation::Jump(..))
-                && (self.traits().osdi || self.traits().nl_charge)
+                && (self.traits().osdi
+                    || self.traits().nl_charge
+                    // Dependent flux rows can lose a winding current
+                    // in the unscaled differentiated solve.
+                    || !self.core.ideal_turns.is_empty())
             {
                 limit + 20
             } else {
@@ -21080,7 +21185,7 @@ impl Circuit {
         scale
     }
 
-    fn deck_update(&self, x: &[f64], y: &[f64], w: &mut Workspace) -> bool {
+    fn deck_update(&self, x: &[f64], y: &[f64], w: &mut Workspace, eq: Equation) -> bool {
         let [reltol, abstol, vntol] = self.core.tolerances;
         let matrix = &w.matrix;
         let direct = w.direct_csc.then(|| {
@@ -21095,6 +21200,11 @@ impl Circuit {
                 let tolerance = self.state_atol(i, vntol) + relative;
                 if change <= tolerance {
                     return true;
+                }
+                if let Equation::Transient(k, _) = eq {
+                    if change <= self.winding_voltage_atol(i, k) {
+                        return true;
+                    }
                 }
                 // In a private ddt equation y - k*z = history, one ulp
                 // of either input can move the rate by more than VNTOL. Bound
@@ -21346,13 +21456,16 @@ impl Circuit {
             };
             let first = self.differentiated_trial(t, x, trial_target, workspace, verify);
             // A free common-mode rate can spoil rank on a floating plate
-            // even in an intermediate Newton tangent. At a linear corner,
-            // cancelling DC flux terms can also leave a spurious winding
+            // even in an intermediate Newton tangent. A private ddt input
+            // can mix a femtofarad coefficient with a unit rate. At a linear
+            // corner, cancelling DC flux terms can leave a spurious winding
             // voltage. Refine in scaled rate units and verify the original rows.
             let retry = || {
                 !self.core.groups.is_empty()
                     || (verify
-                        && (workspace.native.is_some() || self.is_purely_linear_for_lu_reuse()))
+                        && (workspace.native.is_some()
+                            || self.is_purely_linear_for_lu_reuse()
+                            || (!self.has_inductors() && self.traits().nl_charge)))
             };
             let mut trial = match first {
                 Err(e) if mode == JumpSolve::Strict && retry() => {
@@ -22274,6 +22387,14 @@ impl Circuit {
             // error in charge, including during reverse recovery.
             let tol = if d.diffusion_only && row != GROUND {
                 tol.max(self.core.q.atol[row.0] / h)
+            } else if d.charge_device.is_none()
+                && [d.p, d.n]
+                    .iter()
+                    .any(|pin| self.diode_windings().contains_key(pin))
+            {
+                // A static diode can commutate in less than a time ulp.
+                // Bound the transferred charge just as for reverse recovery.
+                tol.max(DEVICE_CHARGE_FLOOR / h)
             } else {
                 tol
             };
