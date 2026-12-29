@@ -345,7 +345,7 @@ fn ticer_parallel_blocks_preserve_reduction_and_replay_bytes() {
     };
     let serial = run("1", "one.dspf");
     let parallel = run("4", "four.dspf");
-    assert_eq!(serial.0, parallel.0);
+    assert_eq!(serial.0, parallel.0.replace("four.dspf", "one.dspf"));
     assert!(
         serial.1 == parallel.1,
         "TICER output changed with worker count"
