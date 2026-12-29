@@ -234,12 +234,11 @@ impl Mos1 {
         self.channel(b.u, b.vds)
     }
 
-    /// Drain-source path conductance at the intrinsic terminal voltages.
-    /// Use the channel secant even in saturation and its limit at zero Vds.
+    /// Intrinsic small-signal gds at fixed gate, active source and bulk.
+    /// The channel law excludes junctions and numerical shunts.
     pub fn channel_conductance(&self, pins: &[f64; 4]) -> f64 {
         let b = self.bias(pins);
-        let (id, _, gds) = self.channel(b.u, b.vds);
-        self.multiplier * if b.vds == 0. { gds } else { id / b.vds }
+        self.multiplier * self.channel(b.u, b.vds).2
     }
 
     fn white_power(&self, gm: f64) -> f64 {

@@ -82,6 +82,18 @@ impl Part<'_> {
     }
 }
 
+// Only a scalar line without DC shunt loss reduces to a series resistor.
+// The solver scales per-length R by the number of parallel copies.
+fn ltra_resistance(deck: &LoadedDeck, e: &SpiceElement) -> Option<f64> {
+    let card = deck.models.get(e.args.first()?)?;
+    let get = |key| card.numeric.iter().find(|(k, _)| k == key).map(|p| p.1);
+    if card.model_type != "ltra" || get("g").unwrap_or(0.) != 0. {
+        return None;
+    }
+    let r = get("r")? / e.multiplier * get("len")?;
+    (r.is_finite() && r > 0.).then_some(r)
+}
+
 pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
     let mut counts = BTreeMap::new();
     let mut models = c.into_iter().flat_map(Circuit::mos_models);
@@ -156,7 +168,11 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             loc: e.location.as_ref(),
             stamp,
             mos,
-            value: e.args.first().and_then(|s| crate::expr::scalar(s).ok()),
+            value: if e.kind == 'o' {
+                ltra_resistance(deck, e)
+            } else {
+                e.args.first().and_then(|s| crate::expr::scalar(s).ok())
+            },
             law: None,
         });
     }
@@ -311,6 +327,29 @@ impl Law {
 pub struct Sample {
     pub currents: Vec<f64>,
     pub conductance: Option<f64>,
+    // A terminal Jacobian can establish a passive drive even when the
+    // operating-point outputs required for current-path checks are incomplete.
+    pub missing_native_gds: bool,
+}
+
+// Only passive small-signal drive belongs in the conductance Laplacian.
+// Let each model supply its own subthreshold law at the actual bias.
+fn channel(gds: f64) -> Option<f64> {
+    gds.is_finite().then(|| gds.max(0.))
+}
+
+// Reduce the passive branch to its external pins. The assembled resistance
+// already accounts for parallel copies, geometry and temperature.
+fn series_channel(gds: f64, resistance: f64) -> Option<f64> {
+    let g = channel(gds)?;
+    if !resistance.is_finite() || resistance < 0. {
+        return None;
+    }
+    Some(if resistance == 0. || g == 0. {
+        g
+    } else {
+        (g.recip() + resistance).recip()
+    })
 }
 
 impl Sample {
@@ -335,27 +374,21 @@ impl Bsim4Probe<'_> {
         // Sample the resistive stamp, excluding displacement current. The solver
         // rejects four-pin replay if the model also needs private bias rows.
         let currents = probe.dc_residual(0., &pins).ok()?;
-        // Hold the active source, gate and bulk fixed. Subtract the source
-        // leakage at zero Vds so a junction current cannot drive the path.
+        // Differentiate the active source current with respect to the drain.
+        // This off-diagonal excludes body junctions, GMIN and gm + gmb.
         let (d, s) = if (pins[0] < pins[2]) == (self.kind == MosType::Nmos) {
             (2, 0)
         } else {
             (0, 2)
         };
-        let vds = pins[d] - pins[s];
-        let conductance = if vds.abs() > 1e-12 {
-            let mut zero = pins;
-            zero[d] = pins[s];
-            probe
-                .dc_residual(0., &zero)
-                .ok()
-                .map(|idle| (idle[s] - currents[s]) / vds)
-        } else {
-            probe.jacobians(0., &pins).ok().map(|(g, _)| -g.get(s, d))
-        };
+        let conductance = probe
+            .jacobians(0., &pins)
+            .ok()
+            .and_then(|(g, _)| channel(-g.get(s, d)));
         Some(Sample {
             currents,
             conductance,
+            ..Sample::default()
         })
     }
 }
@@ -364,8 +397,11 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
     let controlled: BTreeMap<_, _> = c.controlled_currents(x).collect();
     let mos = c.mos_terminal_flows(x);
     let channels: Vec<_> = c
-        .mos_models()
-        .map(|m| m.channel_conductance(&m.terminals.map(|node| voltage(x, node))))
+        .mos_models_with_series()
+        .map(|(m, r)| {
+            let g = m.channel_conductance(&m.terminals.map(|node| voltage(x, node)));
+            series_channel(g, r)
+        })
         .collect();
     let bjt = c.bipolar_flows(x);
     let read = |name: &str| c.node(name).map_or(0., |n| voltage(x, n));
@@ -387,14 +423,15 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
             let pair = |i: Option<f64>, g| Sample {
                 currents: i.map_or_else(Vec::new, |v| vec![v, -v]),
                 conductance: g,
+                ..Sample::default()
             };
             let index = match &p.stamp {
                 Stamp::Primitive(i) => *i,
-                Stamp::Jfet(channel) => {
+                Stamp::Jfet(probe) => {
                     let [d, g, s] = p.pins.as_slice() else {
                         return Sample::default();
                     };
-                    return pair(None, Some(channel([*d, *g, *s].map(read))));
+                    return pair(None, channel(probe([*d, *g, *s].map(read))));
                 }
                 Stamp::Osdi(i) => {
                     let [id, ids, ig, is, ib, gds] = c
@@ -406,7 +443,8 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                             .into_iter()
                             .map(|v| v.unwrap_or(f64::NAN))
                             .collect(),
-                        conductance: gds,
+                        conductance: c.osdi_channel_conductance(*i, x, t).ok().and_then(channel),
+                        missing_native_gds: !gds.is_some_and(f64::is_finite),
                     };
                 }
                 Stamp::Bsim4(probe) => {
@@ -419,24 +457,20 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
             match p.kind {
                 'm' => Sample {
                     currents: mos.get(index).cloned().unwrap_or_default(),
-                    conductance: channels.get(index).copied(),
+                    conductance: channels.get(index).copied().flatten(),
+                    ..Sample::default()
                 },
-                'q' => {
-                    let currents = bjt.get(index).cloned().unwrap_or_default();
-                    let [d, _, s, ..] = p.pins.as_slice() else {
-                        return Sample::default();
-                    };
-                    let v = read(d) - read(s);
-                    let conductance = if v.abs() > 1e-12 {
-                        currents.first().map(|i| (i / v).abs())
-                    } else {
-                        c.bjt_point(index, x).ok().map(|p| p.gds)
-                    };
-                    Sample {
-                        currents,
-                        conductance,
-                    }
-                }
+                'q' => Sample {
+                    currents: bjt.get(index).cloned().unwrap_or_default(),
+                    conductance: c.bjt_point(index, x).ok().and_then(|p| {
+                        // The collector row keeps physical pin order. In
+                        // inverse operation gds includes the active gain.
+                        let forward = channel(p.gds)?;
+                        let reverse = channel(p.gds + p.gm)?;
+                        series_channel(forward.min(reverse), c.bjt_series_resistance(index)?)
+                    }),
+                    ..Sample::default()
+                },
                 'r' => {
                     let g = value().map(f64::recip);
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
@@ -445,9 +479,17 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     let g = c.switch_conductance(index);
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
                 }
-                'd' => c
-                    .diode_bias(index, x)
-                    .map_or_else(|| pair(None, None), |(i, g)| pair(Some(i), Some(g))),
+                'd' => c.diode_bias(index, x).map_or_else(
+                    || pair(None, None),
+                    |(i, g)| {
+                        let drive = c
+                            .diode_series_resistance(index)
+                            .and_then(|r| series_channel(g, r))
+                            .filter(|_| i.is_finite())
+                            .map(|g| if i > 0. { g } else { 0. });
+                        pair(Some(i), drive)
+                    },
+                ),
                 'i' => pair(c.source_bias(p.name, t, tran).or_else(value), None),
                 'b' => pair(value(), None),
                 'g' => pair(controlled.get(p.name).copied(), p.value),

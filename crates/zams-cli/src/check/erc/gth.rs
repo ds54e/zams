@@ -1,0 +1,449 @@
+//! Equivalent DC driving-point conductance to the common clamped reference.
+//! The symmetric graph includes only non-negative branch conductances. Active
+//! gm + gmb feedback and charge transfer require separate circuit review.
+use super::{driven, link, through, uncertain_current, Circuit, Graph, Part};
+use crate::inventory::Sample;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+// Bound dense work per connected component *after* removing the reference.
+// The Rayleigh bounds and disconnected islands have no size limit.
+const MAX_MESH: usize = 256;
+
+pub(super) enum Verdict {
+    Pass,
+    Fail,
+    Unknown(Option<usize>),
+}
+
+pub(super) struct Witness {
+    pub value: f64,
+    pub detail: String,
+}
+
+struct Branch {
+    a: usize,
+    b: usize,
+    part: usize,
+    g: Option<f64>,
+}
+
+pub(super) struct Network<'a> {
+    ids: BTreeMap<&'a str, usize>,
+    names: Vec<&'a str>,
+    low: Bound,
+    high: Option<Bound>,
+    limit: f64,
+}
+
+impl<'a> Network<'a> {
+    pub fn new(c: &'a Circuit, parts: &[Part<'a>], samples: &[Sample], minimum: f64) -> Self {
+        let mut names = vec!["0"];
+        let mut ids = BTreeMap::from([("0", 0), ("gnd", 0)]);
+        let mut id = |name| {
+            *ids.entry(name).or_insert_with(|| {
+                names.push(name);
+                names.len() - 1
+            })
+        };
+        for (name, _) in c.named_nodes() {
+            id(name);
+        }
+        for p in parts {
+            for &pin in &p.pins {
+                id(pin);
+            }
+        }
+        let mut branches = Vec::new();
+        let mut connect = |part, a, b, g: Option<f64>| {
+            let (a, b) = (ids[a], ids[b]);
+            if a != b && g.is_none_or(|value| value > 0.) {
+                branches.push(Branch { a, b, part, g });
+            }
+        };
+        let mut lines = Vec::new();
+        for (i, (p, s)) in parts.iter().zip(samples).enumerate() {
+            let &[a, b, ..] = p.pins.as_slice() else {
+                continue;
+            };
+            // Only explicit ideal ties may have infinite conductance.
+            let g = s.conductance.filter(|g| g.is_finite());
+            match p.kind {
+                'v' | 'e' | 'h' | 'l' => connect(i, a, b, Some(f64::INFINITY)),
+                'r' if p.value == Some(0.) && p.osdi().is_none() => {
+                    connect(i, a, b, Some(f64::INFINITY))
+                }
+                't' | 'o' => {
+                    if let Some((u, v)) = through(p) {
+                        let g = if p.kind == 't' {
+                            Some(f64::INFINITY)
+                        } else {
+                            p.value.map(f64::recip).filter(|g| g.is_finite())
+                        };
+                        connect(i, u, v, g);
+                    } else {
+                        lines.push((i, p));
+                    }
+                }
+                'm' | 'q' | 'j' if p.pins.len() >= 3 => connect(i, a, p.pins[2], g),
+                'r' | 's' | 'w' | 'd' | 'n' if p.osdi().is_some() && p.pins.len() > 2 => {
+                    // Unknown terminal roles. Short all possible pins only
+                    // in the optimistic network.
+                    for &pin in &p.pins[1..] {
+                        connect(i, a, pin, None);
+                    }
+                }
+                'r' | 's' | 'w' | 'd' | 'n' => connect(i, a, b, g),
+                'g' if p.value.is_some() => connect(i, a, b, g),
+                'b' if uncertain_current(p) => connect(i, a, b, None),
+                // Capacitors and independent current sources supply no DC drive.
+                _ => (),
+            }
+        }
+        if !lines.is_empty() {
+            // A differential ideal line with three clamped terminals also
+            // clamps the fourth. Other four-port couplings need bounds.
+            let mut ties = Graph::new();
+            for edge in &branches {
+                if edge.g == Some(f64::INFINITY) {
+                    link(&mut ties, names[edge.a], names[edge.b]);
+                }
+            }
+            let unresolved: Vec<_> = lines
+                .iter()
+                .map(|&(_, p)| p)
+                .filter(|p| p.kind == 't')
+                .collect();
+            let clamped = driven(&ties, &unresolved);
+            for (i, p) in lines {
+                let fixed = p.kind == 't' && p.pins.iter().all(|n| clamped.contains(n));
+                for &pin in &p.pins {
+                    let a = ids[pin];
+                    let b = if fixed { 0 } else { ids[p.pins[0]] };
+                    if a != b {
+                        branches.push(Branch {
+                            a,
+                            b,
+                            part: i,
+                            g: fixed.then_some(f64::INFINITY),
+                        });
+                    }
+                }
+            }
+        }
+        let low = Bound::new(names.len(), &branches, false);
+        let high = branches
+            .iter()
+            .any(|e| e.g.is_none())
+            .then(|| Bound::new(names.len(), &branches, true));
+        Self {
+            ids,
+            names,
+            low,
+            high,
+            limit: minimum * (1. - 1e-9),
+        }
+    }
+
+    pub fn verdict(&self, name: &str) -> Verdict {
+        let i = self.ids[name];
+        let low = self.low.passes(i, self.limit);
+        if low == Some(true) {
+            return Verdict::Pass;
+        }
+        let missing = self.low.missing(i);
+        let upper = self.high.as_ref().filter(|_| missing.is_some());
+        if upper.map_or(low, |bound| bound.passes(i, self.limit)) == Some(false) {
+            Verdict::Fail
+        } else {
+            Verdict::Unknown(missing)
+        }
+    }
+
+    pub fn witness(&self, name: &str, parts: &[Part]) -> Witness {
+        let mut i = self.ids[name];
+        let upper = self.high.as_ref().filter(|_| self.low.missing(i).is_some());
+        let bound = upper.unwrap_or(&self.low);
+        // Refine a bounded failure for reporting when the mesh fits.
+        let exact = bound.exact(i);
+        let value = exact.unwrap_or_else(|| bound.upper_bound(i));
+        let relation = if upper.is_some() || exact.is_none() {
+            "<="
+        } else {
+            "="
+        };
+        let mut detail = format!("G_th {relation} {value:e} S, strongest path");
+        if upper.is_some() {
+            detail.push_str(" (uncertain branches shorted)");
+        }
+        let r = bound.distance[i];
+        if r.is_finite() {
+            let _ = write!(detail, " ({r:e} ohm) {name}");
+            while let Some((next, part)) = bound.next[i] {
+                let _ = write!(detail, " -[{}]-> {}", parts[part].name, self.names[next]);
+                i = next;
+            }
+        } else {
+            detail.push_str(" absent");
+        }
+        Witness { value, detail }
+    }
+}
+
+#[derive(Default)]
+struct Vertex {
+    edges: Vec<(usize, f64)>,
+    component: usize,
+    slot: usize,
+    missing: Option<usize>,
+}
+
+#[derive(Default)]
+struct Component {
+    nodes: Vec<usize>,
+    shunt: f64,
+    missing: Option<usize>,
+    conductances: OnceCell<Option<Vec<f64>>>,
+}
+
+struct Bound {
+    distance: Vec<f64>,
+    next: Vec<Option<(usize, usize)>>,
+    group: Vec<usize>,
+    vertices: Vec<Vertex>,
+    components: Vec<Component>,
+}
+
+impl Bound {
+    fn new(n: usize, branches: &[Branch], optimistic: bool) -> Self {
+        let mut graph = vec![vec![]; n];
+        for &Branch { a, b, part, g } in branches {
+            let g = g.unwrap_or(if optimistic { f64::INFINITY } else { 0. });
+            if g > 0. {
+                graph[a].push((b, g, part));
+                graph[b].push((a, g, part));
+            }
+        }
+
+        // Dijkstra on individual physical branches, including zero-cost ties.
+        // Positive IEEE bit patterns have the same ordering as their values.
+        let mut distance = vec![f64::INFINITY; n];
+        let mut next = vec![None; n];
+        distance[0] = 0.;
+        // Keep at most one queue entry per vertex even for parallel edges.
+        let mut queue = BTreeSet::from([(0_u64, 0)]);
+        while let Some((bits, a)) = queue.pop_first() {
+            let r = f64::from_bits(bits);
+            for &(b, g, part) in &graph[a] {
+                let candidate = r + g.recip();
+                if candidate < distance[b] {
+                    queue.remove(&(distance[b].to_bits(), b));
+                    distance[b] = candidate;
+                    next[b] = Some((a, part));
+                    queue.insert((candidate.to_bits(), b));
+                }
+            }
+        }
+
+        // Contract ideal ties before forming incident sums or eliminating.
+        // Group zero contains all rails and ground-referenced drives.
+        let mut group = vec![usize::MAX; n];
+        let mut vertices = Vec::new();
+        for root in 0..n {
+            if group[root] != usize::MAX {
+                continue;
+            }
+            let id = vertices.len();
+            vertices.push(Vertex::default());
+            group[root] = id;
+            let mut stack = vec![root];
+            while let Some(a) = stack.pop() {
+                for &(b, g, _) in &graph[a] {
+                    if g.is_infinite() && group[b] == usize::MAX {
+                        group[b] = id;
+                        stack.push(b);
+                    }
+                }
+            }
+        }
+        for &Branch { a, b, part, g } in branches {
+            let (a, b) = (group[a], group[b]);
+            if a == b {
+                continue;
+            }
+            if let Some(g) = g {
+                vertices[a].edges.push((b, g));
+                vertices[b].edges.push((a, g));
+            } else {
+                vertices[a].missing.get_or_insert(part);
+                vertices[b].missing.get_or_insert(part);
+            }
+        }
+
+        let mut components = vec![Component::default()];
+        for root in 1..vertices.len() {
+            if vertices[root].component != 0 {
+                continue;
+            }
+            let mut component = Component::default();
+            let mut stack = vec![root];
+            while let Some(a) = stack.pop() {
+                let v = &mut vertices[a];
+                if v.component != 0 {
+                    continue;
+                }
+                v.component = components.len();
+                v.slot = component.nodes.len();
+                component.nodes.push(a);
+                component.missing = component.missing.or(v.missing);
+                for &(b, g) in &v.edges {
+                    if b == 0 {
+                        component.shunt += g;
+                    } else {
+                        stack.push(b);
+                    }
+                }
+            }
+            components.push(component);
+        }
+        Self {
+            distance,
+            next,
+            group,
+            vertices,
+            components,
+        }
+    }
+
+    fn component(&self, i: usize) -> &Component {
+        &self.components[self.vertices[self.group[i]].component]
+    }
+
+    fn missing(&self, i: usize) -> Option<usize> {
+        self.component(i).missing
+    }
+
+    // Short either the neighbors to ground or all free nodes in the
+    // component to one another. Each gives a Rayleigh upper bound.
+    fn upper_bound(&self, i: usize) -> f64 {
+        self.vertices[self.group[i]]
+            .edges
+            .iter()
+            .map(|&(_, g)| g)
+            .sum::<f64>()
+            .min(self.component(i).shunt)
+    }
+
+    fn passes(&self, i: usize, limit: f64) -> Option<bool> {
+        // Keeping only the least-resistance path gives a lower bound.
+        if self.group[i] != 0 && self.upper_bound(i) < limit {
+            Some(false)
+        } else if self.distance[i].recip() >= limit {
+            Some(true)
+        } else {
+            self.exact(i).map(|g| g >= limit)
+        }
+    }
+
+    fn exact(&self, i: usize) -> Option<f64> {
+        if self.distance[i].is_infinite() {
+            return Some(0.);
+        }
+        let component = self.component(i);
+        let values = component.conductances.get_or_init(|| {
+            let n = component.nodes.len();
+            if n > MAX_MESH {
+                return None;
+            }
+            // The final column holds the shunt to the common reference.
+            let mut g = vec![vec![0.; n + 1]; n];
+            for (row, &a) in component.nodes.iter().enumerate() {
+                for &(b, value) in &self.vertices[a].edges {
+                    let col = if b == 0 { n } else { self.vertices[b].slot };
+                    g[row][col] += value;
+                }
+            }
+            star_mesh(g)
+        });
+        Some(values.as_ref()?[self.vertices[self.group[i]].slot])
+    }
+}
+
+// Positive GTH elimination. Rebuild each pivot from the surviving branches,
+// including ground. Updating a diagonal by subtraction can erase a pS shunt
+// beside a kS contact. Only the upper triangle is needed for the mesh.
+fn star_mesh(mut g: Vec<Vec<f64>>) -> Option<Vec<f64>> {
+    let n = g.len();
+    for k in 0..n {
+        let pivot: f64 = g[k][k + 1..].iter().sum();
+        if !(pivot > 0. && pivot.is_finite()) {
+            return None;
+        }
+        for i in k + 1..n {
+            let a = g[k][i];
+            if a == 0. {
+                continue;
+            }
+            for j in i + 1..=n {
+                let b = g[k][j];
+                g[i][j] += a.min(b) * (a.max(b) / pivot);
+            }
+            g[k][i] = a / pivot;
+        }
+        g[k][k] = pivot.recip();
+    }
+
+    // Undo each elimination by the block inverse identity. With weights
+    // w_i = g_ki / pivot and remaining inverse Z, column k is Z w and
+    // Z_kk = 1/pivot + w' Z w. This shares one solve across all targets.
+    let mut z = vec![vec![0.; n]; n];
+    for k in (0..n).rev() {
+        for i in k + 1..n {
+            let value = (k + 1..n).map(|j| z[i][j] * g[k][j]).sum();
+            z[i][k] = value;
+            z[k][i] = value;
+        }
+        z[k][k] = g[k][k] + (k + 1..n).map(|i| g[k][i] * z[i][k]).sum::<f64>();
+    }
+    (0..n)
+        .map(|i| {
+            let value = z[i][i].recip();
+            value.is_finite().then_some(value)
+        })
+        .collect()
+}
+
+#[test]
+fn erc_highz_brackets_unidentified_osdi_pins_and_nonfinite_samples() {
+    let c = zams_solve::CircuitBuilder::new().build().unwrap();
+    let mut part = Part {
+        name: "device",
+        kind: 'n',
+        pins: vec!["0", "a", "o"],
+        loc: None,
+        stamp: crate::inventory::Stamp::Osdi(0),
+        value: None,
+        mos: None,
+        law: None,
+    };
+    let mut sample = Sample {
+        conductance: Some(1.),
+        ..Sample::default()
+    };
+    let uncertain = |p: &Part, s: &Sample| {
+        let net = Network::new(&c, std::slice::from_ref(p), std::slice::from_ref(s), 1e-3);
+        assert!(matches!(net.verdict("o"), Verdict::Unknown(Some(0))));
+    };
+    for kind in ['n', 'r', 'd', 's', 'w'] {
+        part.kind = kind;
+        uncertain(&part, &sample);
+    }
+    part.pins = vec!["0", "o"];
+    for g in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        sample.conductance = Some(g);
+        uncertain(&part, &sample);
+    }
+}

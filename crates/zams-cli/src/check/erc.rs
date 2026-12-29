@@ -1,4 +1,6 @@
 //! Electrical rule checks over elaborated devices and accepted transient steps.
+mod gth;
+
 use crate::{
     deck,
     inventory::{self, Part, Stamp},
@@ -84,6 +86,17 @@ impl Report {
         time: f64,
         measure: (f64, [f64; 2], &'static str),
     ) {
+        self.violation(rule, object, loc, time, measure, None);
+    }
+    fn violation(
+        &mut self,
+        rule: usize,
+        object: &str,
+        loc: Option<&SourceLine>,
+        time: f64,
+        measure: (f64, [f64; 2], &'static str),
+        witness: Option<(&gth::Witness, f64)>,
+    ) {
         let Some(check) = self.rules.get_mut(&rule) else {
             return;
         };
@@ -105,10 +118,13 @@ impl Report {
         hit.max = max.is_finite().then_some(max);
         hit.margin = Some((value - min).min(max - value));
         hit.unit = Some(unit);
-        let msg = format!(
-            "{} on {object} at {time:e} s ({value:e} {unit})",
-            RULES[rule]
-        );
+        let detail = if let Some((w, dwell)) = witness {
+            hit.dwell = Some(dwell);
+            format!("{}, duration {dwell:e} s", w.detail)
+        } else {
+            format!("{value:e} {unit}")
+        };
+        let msg = format!("{} on {object} at {time:e} s ({detail})", RULES[rule]);
         outcome::report().diagnostic_at(
             RULES[rule],
             "error",
@@ -653,15 +669,17 @@ fn uncertain_current(p: &Part) -> bool {
     p.kind == 'b' && p.law.is_some_and(|e| !e.independent(true))
 }
 
-// At DC an ideal line imposes V(a,b) = V(c,d). Cancel common
-// terminals before adding a wire. Joining each port to its own return
-// would give even an open-ended line a spurious path to ground.
+// At DC a series line imposes V(a,b) - V(c,d) = I R. Cancel common
+// terminals before adding the branch (R = 0 for an ideal line).
 fn through<'a>(p: &Part<'a>) -> Option<(&'a str, &'a str)> {
-    match (p.kind, p.pins.as_slice()) {
-        ('t', &[a, b, c, d]) if b == d => Some((a, c)),
-        ('t', &[a, b, c, d]) if a == c => Some((b, d)),
-        ('t', &[a, b, c, d]) if a == b => Some((c, d)),
-        ('t', &[a, b, c, d]) if c == d => Some((a, b)),
+    if p.kind == 'o' && p.value.is_none() {
+        return None;
+    }
+    match *p.pins.as_slice() {
+        [a, b, c, d] if b == d => Some((a, c)),
+        [a, b, c, d] if a == c => Some((b, d)),
+        [a, b, c, d] if a == b => Some((c, d)),
+        [a, b, c, d] if c == d => Some((a, b)),
         _ => None,
     }
 }
@@ -816,9 +834,19 @@ struct Transition {
     inferred_from: Option<(zams_solve::Node, f64)>,
 }
 
+struct Active<'a> {
+    keys: BTreeSet<(usize, String)>,
+    network: Option<gth::Network<'a>>,
+}
+
+struct Interval {
+    start: f64,
+    witness: Option<gth::Witness>,
+}
+
 #[derive(Default)]
 struct Monitor {
-    since: BTreeMap<(usize, String), f64>,
+    since: BTreeMap<(usize, String), Interval>,
     transitions: BTreeMap<String, Transition>,
     series: BTreeMap<String, zams_solve::Node>,
     distributed: BTreeSet<zams_solve::Node>,
@@ -990,7 +1018,7 @@ impl Monitor {
                     *v = step.node_at(zams_solve::Node(i), mid);
                 }
                 let state = Self::active(parts, c, &bias, step.time_at(mid), l, out, &self.series);
-                if state.contains(key) == entering {
+                if state.keys.contains(key) == entering {
                     hi = mid
                 } else {
                     lo = mid
@@ -998,108 +1026,115 @@ impl Monitor {
             }
             step.time_at(hi)
         };
-        let duration = |key: &(usize, String), start: f64, end: f64, out: &mut Report| {
-            if end - start >= l.t {
-                let loc = if key.0 == HIGHZ {
-                    origin(parts, &key.1)
+        let duration = |key: &(usize, String), interval: &Interval, end: f64, out: &mut Report| {
+            let start = interval.start;
+            let dwell = end - start;
+            if dwell >= l.t {
+                if let Some(w) = &interval.witness {
+                    out.violation(
+                        HIGHZ,
+                        &key.1,
+                        origin(parts, &key.1),
+                        start,
+                        (w.value, [l.g, f64::INFINITY], "S"),
+                        Some((w, dwell)),
+                    );
                 } else {
-                    parts.iter().find(|p| p.name == key.1).and_then(|p| p.loc)
-                };
-                out.fail(key.0, &key.1, loc, start, (end - start, [0., l.t], "s"));
+                    let loc = parts.iter().find(|p| p.name == key.1).and_then(|p| p.loc);
+                    out.fail(key.0, &key.1, loc, start, (dwell, [0., l.t], "s"));
+                }
             }
         };
-        self.since.retain(|key, start| {
-            if active.contains(key) {
+        self.since.retain(|key, interval| {
+            if active.keys.contains(key) {
                 return true;
             }
-            duration(key, *start, crossing(key, false, out), out);
+            duration(key, interval, crossing(key, false, out), out);
             false
         });
-        for key in active {
-            let start = *self
-                .since
-                .entry(key.clone())
-                .or_insert_with(|| crossing(&key, true, out));
-            duration(&key, start, t, out);
+        for key in active.keys {
+            let interval = self.since.entry(key.clone()).or_insert_with(|| Interval {
+                start: crossing(&key, true, out),
+                // Keep the first accepted failing bias even if the duration
+                // becomes binding on a step that leaves the high-Z interval.
+                witness: active
+                    .network
+                    .as_ref()
+                    .filter(|_| key.0 == HIGHZ)
+                    .map(|net| net.witness(&key.1, parts)),
+            });
+            duration(&key, interval, t, out);
         }
         Ok(())
     }
 
-    fn active(
-        parts: &[Part],
-        c: &Circuit,
+    fn active<'a>(
+        parts: &[Part<'a>],
+        c: &'a Circuit,
         x: &[f64],
         t: f64,
         l: &Limits,
         out: &mut Report,
         series: &BTreeMap<String, zams_solve::Node>,
-    ) -> BTreeSet<(usize, String)> {
-        let mut uncertain = vec![];
-        let mut missing = vec![];
+    ) -> Active<'a> {
+        let samples = inventory::sample(parts, c, x, t, true);
+        let network = (out.rules.contains_key(&HIGHZ) || out.rules.contains_key(&FLOAT_PATH))
+            .then(|| gth::Network::new(c, parts, &samples, l.g));
+        let mut keys = BTreeSet::new();
+        if let Some(net) = network.as_ref().filter(|_| out.rules.contains_key(&HIGHZ)) {
+            for (name, _) in c.named_nodes().filter(|(name, _)| l.selected(name)) {
+                match net.verdict(name) {
+                    gth::Verdict::Pass => (),
+                    gth::Verdict::Fail => {
+                        keys.insert((HIGHZ, name.to_owned()));
+                    }
+                    gth::Verdict::Unknown(Some(i)) => {
+                        out.missing(HIGHZ, &parts[i], "terminal conductance")
+                    }
+                    gth::Verdict::Unknown(None) => out.unknown(
+                        HIGHZ,
+                        &format!("Cannot resolve G_th for {name} within the mesh limit"),
+                    ),
+                }
+            }
+        }
+        if !out.rules.contains_key(&PATH) && !out.rules.contains_key(&FLOAT_PATH) {
+            return Active { keys, network };
+        }
         let mut rails = BTreeSet::from(["0"]);
-        let mut conducting = Graph::new();
         let mut forward = Graph::new();
         let mut reverse = Graph::new();
         let mut paths = vec![];
-        for (p, mut s) in parts.iter().zip(inventory::sample(parts, c, x, t, true)) {
-            if p.pins.len() < 2 {
-                continue;
-            }
-            if matches!(p.kind, 't' | 'o') {
-                if let Some((a, b)) = through(p) {
-                    link(&mut conducting, a, b);
-                } else {
-                    missing.push(p);
-                }
+        for (p, mut s) in parts.iter().zip(samples) {
+            if p.pins.len() < 2 || matches!(p.kind, 't' | 'o' | 'c') {
                 continue;
             }
             if p.kind == 'n' && p.osdi().is_some() && p.pins.len() > 2 {
-                uncertain.extend(p.pins.iter().copied());
-                for i in HIGHZ..=FLOAT_PATH {
+                for i in PATH..=FLOAT_PATH {
                     out.missing(i, p, "terminal identity");
                 }
-                continue;
-            }
-            let a = p.pins[0];
-            let b = if matches!(p.kind, 'm' | 'q' | 'j') && p.pins.len() > 2 {
-                p.pins[2]
-            } else {
-                p.pins[1]
-            };
-            if p.kind == 'c' {
-                // Displacement current cannot establish a DC path.
                 continue;
             }
             if let Some(&row) = series.get(p.name) {
                 let i = voltage(x, row);
                 s.currents.clear();
                 s.currents.extend([i, -i]);
-                if p.value == Some(0.) {
-                    s.conductance = Some(f64::INFINITY);
-                }
             }
             if matches!(p.kind, 'v' | 'e' | 'h') {
-                link(&mut conducting, a, b);
+                let (a, b) = (p.pins[0], p.pins[1]);
                 if a == "0" || b == "0" {
                     // Ground-referenced drives are path endpoints. A series
                     // source, including a zero-volt sensor, is a path edge.
                     rails.extend([a, b]);
                     continue;
                 }
-            } else if !matches!(p.stamp, Stamp::Primitive(_) | Stamp::Jfet(_))
-                && s.conductance.is_none_or(|g| !g.is_finite())
+            } else if s.missing_native_gds
+                || matches!(p.stamp, Stamp::Bsim4(_)) && s.conductance.is_none()
             {
-                uncertain.extend(p.pins.iter().copied());
-                for i in HIGHZ..=FLOAT_PATH {
+                for i in PATH..=FLOAT_PATH {
                     out.missing(i, p, "terminal conductance");
                 }
                 continue;
-            } else if (matches!(p.kind, 'm' | 'q' | 'd' | 'j') || uncertain_current(p))
-                && s.conductance.is_none_or(|g| !g.is_finite())
-            {
-                missing.push(p);
-            } else if s.conductance.is_some_and(|g| g > l.g) {
-                link(&mut conducting, a, b);
             }
 
             // Positive terminal currents enter the element. Match each to
@@ -1142,31 +1177,6 @@ impl Monitor {
                 }
             }
         }
-        let driven_nodes = driven(&conducting, &missing);
-        // An unknown incremental conductance is not proof of high impedance.
-        // Keep a known drive or an unrelated --node selection conclusive.
-        if !missing.is_empty() {
-            let selected = l.node.as_deref().map(|n| reach(&conducting, [n]));
-            for p in missing {
-                for (i, &n) in p.pins.iter().enumerate() {
-                    // An unknown D-S conductance cannot drive the gate.
-                    if (p.kind == 'j' && i == 1) || driven_nodes.contains(n) {
-                        continue;
-                    }
-                    if selected.as_ref().is_none_or(|nodes| nodes.contains(n)) {
-                        out.missing(HIGHZ, p, "terminal conductance");
-                    }
-                    uncertain.push(n);
-                }
-            }
-        }
-        let uncertain = reach(&conducting, uncertain);
-        let mut active = BTreeSet::new();
-        for (name, _) in c.named_nodes() {
-            if l.selected(name) && !uncertain.contains(name) && !driven_nodes.contains(name) {
-                active.insert((HIGHZ, name.to_owned()));
-            }
-        }
         // Require both a supplying and a sinking rail. A charging load alone
         // does not form a static path between two supplies.
         let volts = |s: &str| c.node(s).map_or(0., |n| voltage(x, n));
@@ -1178,6 +1188,9 @@ impl Monitor {
                 rails.extend([from, to]);
             }
         }
+        let gate_drive = network
+            .as_ref()
+            .filter(|_| out.rules.contains_key(&FLOAT_PATH));
         for &source in &rails {
             let downstream = reach(&forward, [source]);
             let upstream = reach(
@@ -1186,18 +1199,24 @@ impl Monitor {
             );
             for &(a, b, p) in &paths {
                 if downstream.contains(a) && upstream.contains(b) {
-                    active.insert((PATH, p.name.to_owned()));
-                    if p.kind == 'm' && !driven_nodes.contains(p.pins[1]) {
-                        if uncertain.contains(p.pins[1]) {
-                            out.missing(FLOAT_PATH, p, "known gate conductance");
-                        } else {
-                            active.insert((FLOAT_PATH, p.name.to_owned()));
+                    if out.rules.contains_key(&PATH) {
+                        keys.insert((PATH, p.name.to_owned()));
+                    }
+                    if let Some(net) = gate_drive.filter(|_| p.kind == 'm') {
+                        match net.verdict(p.pins[1]) {
+                            gth::Verdict::Pass => (),
+                            gth::Verdict::Fail => {
+                                keys.insert((FLOAT_PATH, p.name.to_owned()));
+                            }
+                            gth::Verdict::Unknown(_) => {
+                                out.missing(FLOAT_PATH, p, "known gate conductance")
+                            }
                         }
                     }
                 }
             }
         }
-        active
+        Active { keys, network }
     }
 
     fn finish_slew(

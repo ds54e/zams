@@ -8,12 +8,11 @@ use crate::{
 use std::fs;
 
 fn check(b: &Bench, args: &[&str], exit: i32) -> String {
-    let output = b
-        .command(&["check"])
-        .args(args)
-        .arg("--json")
-        .output()
-        .unwrap();
+    let mut command = b.command(&["check"]);
+    if let Some(pair) = args.windows(2).find(|a| a[0] == "--threads") {
+        command.env("RAYON_NUM_THREADS", pair[1]);
+    }
+    let output = command.args(args).arg("--json").output().unwrap();
     assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let doc = json::parse(&text);
@@ -48,6 +47,188 @@ fn hits(doc: &Json) -> Vec<&str> {
         .collect();
     assert_eq!(doc["summary"]["violations"].number(), names.len() as f64);
     names
+}
+
+fn highz(body: &str, limit: &str, exit: i32) -> Json {
+    let b = Bench::new();
+    b.deck(&format!("Vdd dd 0 1\n{body}\n.tran 100p 2n"));
+    erc(&b, "dyn_highz", &["--node", "o", "--g-min", limit], exit)
+}
+
+fn check_gth(d: &Json, expected: f64) {
+    assert_eq!(hits(d), ["o"]);
+    let hit = &d["checks"].array()[1];
+    let actual = hit["value"].number();
+    assert_eq!(hit["unit"].string(), "S");
+    assert!((actual - expected).abs() <= 1e-12 * expected, "{hit:?}");
+    assert!(hit["dwell_s"].number() >= 1e-9);
+    for term in ["G_th", "strongest path"] {
+        assert!(hit["reason"].string().contains(term));
+    }
+}
+
+#[test]
+fn erc_highz_series_resistance_and_shortest_path_witness() {
+    // Every edge exceeds 1 mS, but the chain gives only 5/6 mS.
+    let chain = "R1 o a 400\nR2 a b 400\nR3 b dd 400";
+    let d = highz(chain, "1m", 1);
+    check_gth(&d, 1. / 1200.);
+    let reason = d["checks"].array()[1]["reason"].string();
+    assert!(
+        reason.contains("o -[r1]-> a -[r2]-> b -[r3]-> dd"),
+        "{reason}"
+    );
+    // The strongest individual path is now the direct 1.1 kOhm branch.
+    let d = highz(&format!("{chain}\nR4 o 0 1100"), "2m", 1);
+    check_gth(&d, 1. / 1200. + 1. / 1100.);
+    assert!(d["checks"].array()[1]["reason"]
+        .string()
+        .contains("o -[r4]-> 0"));
+}
+
+#[test]
+fn erc_highz_ltra_has_finite_dc_series_resistance() {
+    let line = ".model cable ltra(len=2 r=1k l=250n c=100p)";
+    let body = format!("O1 o 0 dd 0 cable\n{line}");
+    check_gth(&highz(&body, "1m", 1), 0.5e-3);
+    highz(&body, "0.5m", 0);
+    // Neither a shared nor a separate return lets O1 clamp x for T1.
+    for drive in ["O1 dd 0 x 0 cable", "Vr r 0 0\nO1 dd 0 x r cable"] {
+        let cascade = format!("{drive}\n{line}\nT1 x 0 o dd z0=50 td=1n");
+        highz(&cascade, "1m", 5);
+    }
+}
+
+#[test]
+fn erc_highz_parallel_paths_ties_and_threshold_guard() {
+    highz("Ra o dd 2k\nRb o 0 2k", "1m", 0);
+    // Neither individual two-resistor path can certify this drive.
+    highz("Ra o a 1k\nRb a dd 1k\nRc o b 1k\nRd b 0 1k", "1m", 0);
+    highz("Voffset o a .1\nL1 a b 1n\nR1 b 0 1k", "1m", 0);
+    highz("Rwire o a 0\nR1 a dd 1k", "1m", 0);
+    highz("R1 o dd 1000.0000005", "1m", 0);
+    highz("R1 o dd 1000.000002", "1m", 1);
+    highz("C1 o 0 1p\nR1 o 0 1t", "0", 0);
+}
+
+#[test]
+fn erc_highz_unbalanced_bridge_has_exact_driving_point_conductance() {
+    // With a 1 V test source, a = 4/7 V and b = 3/7 V. The sum of
+    // incident conductances is 1.5 mS and the best path is 1/3 mS.
+    let bridge = "R1 o a 1k\nR2 a 0 2k\nR3 o b 2k\nR4 b 0 1k\nR5 a b 1k";
+    highz(bridge, "710u", 0);
+    check_gth(&highz(bridge, "720u", 1), 5e-3 / 7.);
+}
+
+#[test]
+fn erc_highz_picosiemens_survive_a_kilosiemens_contact() {
+    let body = "Rcontact o a 1m\nR1 a 0 1t\nR2 o 0 2t\nC1 o 0 1p";
+    highz(body, "1.49p", 0);
+    check_gth(&highz(body, "1.51p", 1), 1. / (1e12 + 1e-3) + 0.5e-12);
+}
+
+#[test]
+fn erc_highz_uses_channel_tangents_in_saturation_and_subthreshold() {
+    // Saturation Id/Vds greatly exceeds lambda * beta * Vov^2 / 2.
+    for pins in ["o g 0", "0 g o"] {
+        let body = format!(
+            "Vg g 0 .8\nR1 dd o 1k\nM1 {pins} 0 mn w=1u l=1u
+.model mn nmos level=1 vto=.4 kp=1m lambda=.1"
+        );
+        check_gth(&highz(&body, "1.04m", 1), 1.008e-3);
+    }
+    for (pins, options) in [("o b 0", ""), ("0 b o", ""), ("o b 0", ".option gmin=1m")] {
+        let body = format!(
+            "Vb b 0 .6\nR1 dd o 1k\nQ1 {pins} np\n.model np npn(is=1e-14 bf=100)\n{options}"
+        );
+        highz(&body, "1.01m", 1);
+    }
+    // BSIM4 has finite subthreshold gds even though Vgs < Vth0.
+    let weak = "Vg g 0 .35\nM1 o g 0 0 mn w=10u l=1u\nC1 o 0 1p
+.model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186";
+    highz(weak, "1n", 0);
+    highz(weak, "1m", 1);
+}
+
+#[test]
+fn erc_highz_includes_device_access_resistance() {
+    // Zero Vds gives a 60 mS intrinsic channel between two 1 kOhm contacts.
+    let mos = "M1 o dd 0 0 mn w=1u l=1u\nC1 o 0 1p
+.model mn nmos level=1 vto=.4 kp=.1 rd=1k rs=1k";
+    check_gth(&highz(mos, "1m", 1), 1. / (2000. + 1. / 0.06));
+    let diode = "D1 dd o dm\n.model dm d(is=1e-14 rs=2k)\nR1 o 0 1k";
+    highz(diode, "1.4m", 0);
+    highz(diode, "1.5m", 1);
+    // Both junctions conduct. The two contacts still limit the C-E
+    // contribution to less than 0.5 mS beside the 1 mS pull-down.
+    let bjt = "Vb b 0 .8\nR1 o 0 1k\nQ1 o b 0 np
+.model np npn(is=1e-14 bf=100 rc=1k re=1k)";
+    highz(bjt, "1.4m", 0);
+    highz(bjt, "1.5m", 1);
+}
+
+#[test]
+fn erc_highz_duration_tracks_the_conductance_crossing() {
+    // At zero Vds, 1 uS + beta * (Vgs - Vth) reaches 101 uS at 0.5 V.
+    for (rise, exit) in [("1.998n", 0), ("2.002n", 1)] {
+        let body = format!(
+            "Vg g 0 pwl(0 0 {rise} 1)\nR1 o 0 1meg\nM1 o g 0 0 mn w=1u l=1u
+.model mn nmos level=1 vto=.4 kp=1m"
+        );
+        highz(&body, "101u", exit);
+    }
+}
+
+#[test]
+fn erc_highz_excludes_numerical_leakage_and_storage() {
+    let body = ".option gmin=1m\nR1 o 0 10meg\nC1 o dd 1p\nM1 o 0 0 0 mn w=1u l=1u
+.model mn nmos level=1 vto=.4 kp=1m";
+    check_gth(&highz(body, "1u", 1), 1e-7);
+    highz(
+        "S1 o 0 dd 0 sw\n.model sw sw(ron=1k roff=1g vt=.5)",
+        "1m",
+        0,
+    );
+    highz("D1 dd o dm\n.model dm d(is=1e-14)\nR1 o 0 1k", "2m", 0);
+}
+
+#[test]
+fn erc_highz_brackets_unknown_conductance_at_both_rayleigh_limits() {
+    // Opening B1 leaves 250 uS. Shorting it adds at most 500 uS.
+    let body = "B1 x 0 i=v(x)*1m\nR1 o x 2k\nR2 o 0 4k";
+    highz(body, "250u", 0);
+    let unknown = highz(body, "750u", 5);
+    assert_eq!(unknown["diagnostics"].array()[0]["object"].string(), "b1");
+    assert!(hits(&unknown).is_empty());
+    let fail = highz(body, "800u", 1);
+    check_gth(&fail, 750e-6);
+    assert!(fail["checks"].array()[1]["reason"]
+        .string()
+        .contains("G_th <="));
+}
+
+#[test]
+fn erc_highz_large_components_still_use_both_screens() {
+    let mut chain = String::from("R0 o a0 1k\n");
+    for i in 1..300 {
+        chain.push_str(&format!("R{i} a{} a{i} 1k\n", i - 1));
+    }
+    let loaded = format!("{chain}R300 a299 0 1k");
+    highz(&loaded, "1u", 0);
+    highz(&loaded, "2m", 1);
+    let unknown = highz(&loaded, "0.5m", 5);
+    assert!(unknown["checks"].array()[0]["reason"]
+        .string()
+        .contains("mesh limit"));
+    // Shorting the whole free component leaves only the two leakage paths.
+    let leaky =
+        format!("{chain}Soff a299 0 0 dd sw\n.model sw sw(ron=10 roff=1g vt=.5)\nRleak a200 dd 2g");
+    let failed = highz(&leaky, "2n", 1);
+    check_gth(&failed, 1.5e-9);
+    assert!(failed["checks"].array()[1]["reason"]
+        .string()
+        .contains("G_th <="));
+    highz(&leaky, "1.25n", 5);
 }
 
 const STATIC: &str = "floating_gate,level_shifter,bulk_diode";

@@ -325,6 +325,72 @@ fn all_rules_and_static_priority() {
     }
 }
 
+#[path = "../../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+fn osdi_highz(f: &Fixture, limit: &str, exit: i32) -> Json {
+    f.deterministic(
+        &[
+            "check",
+            "--erc",
+            "test.sp",
+            "--rules",
+            "dyn_highz",
+            "--node",
+            "o",
+            "--g-min",
+            limit,
+            "--osdi",
+            "./mos.osdi",
+        ],
+        exit,
+    )
+}
+
+#[test]
+fn dyn_highz_prefers_osdi_pin_stamp_and_falls_back_to_native_gds() {
+    // Export intrinsic gds in place of ids. Small RD makes the private AC
+    // block singular in this fixture. RD=2 also invalidates the fallback.
+    let source = include_str!("../../../zams-osdi/tests/osdi_mock/mock_mos4.c")
+        .replace("\"ids\"", "\"gds\"")
+        .replace(
+            "return limited ?",
+            "i->op=i->rd==2 ? NAN : gds;
+            if (i->rd<=2 && (info->flags & ANALYSIS_AC)) i->g[4*N+4]=0;
+            return limited ?",
+        );
+    let deck = |rd| {
+        format!("native\n.model mod mos4\nVg g 0 1\nM1 o g 0 0 mod rd={rd}\nC1 o 0 1p\n.tran 100p 2n\n.end")
+    };
+    let f = Fixture::new(&deck("2k"));
+    let src = f.0.join("channel.c");
+    std::fs::write(&src, source).unwrap();
+    native::compile(&src, &f.0.join("mos.osdi"), &[]);
+    let fail = osdi_highz(&f, "1m", 1);
+    let g = fail["checks"].array()[1]["value"].number();
+    assert!((g - 0.006 / 13.).abs() < 1e-15, "{g}");
+    std::fs::write(f.0.join("test.sp"), deck("1")).unwrap();
+    osdi_highz(&f, "6m", 0);
+    osdi_highz(&f, "6.01m", 1);
+    std::fs::write(f.0.join("test.sp"), deck("2")).unwrap();
+    osdi_highz(&f, "1m", 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn dyn_highz_samples_osdi_channel_without_a_native_gds_output() {
+    // The mock has an ids output and a D/G/S/B Jacobian. At Vds = 0,
+    // beta * (Vgs - Vth) is 6 mS in either terminal orientation.
+    for pins in ["o g 0", "0 g o"] {
+        let f = wave_a::native(&format!(
+            "native\n.model mod mos4\nVg g 0 1\nM1 {pins} 0 mod\nC1 o 0 1p\n.tran 100p 2n\n.end"
+        ));
+        for (limit, exit) in [("6m", 0), ("6.01m", 1)] {
+            osdi_highz(&f, limit, exit);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn missing_native_quantity_identifies_the_device() {

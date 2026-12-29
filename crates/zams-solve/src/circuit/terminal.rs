@@ -618,7 +618,12 @@ impl Circuit {
         })
     }
 
-    fn osdi_pin_stamp(&self, index: usize, x: &[f64]) -> Result<zams_osdi::PinStamp> {
+    fn with_osdi_bias<T>(
+        &self,
+        index: usize,
+        x: &[f64],
+        sample: impl FnOnce(&mut zams_osdi::OsdiArena, &[f64]) -> zams_osdi::Result<T>,
+    ) -> Result<T> {
         if x.len() != self.core.init.len() {
             return Err(error("OSDI bias dimension"));
         }
@@ -643,13 +648,47 @@ impl Circuit {
         if local.iter().any(|v| !v.is_finite()) {
             return Err(error("non-finite OSDI bias"));
         }
-        a.pin_stamp(&local).map_err(native_error)
+        sample(a, &local).map_err(native_error)
+    }
+
+    fn osdi_pin_stamp(&self, index: usize, x: &[f64]) -> Result<zams_osdi::PinStamp> {
+        self.with_osdi_bias(index, x, zams_osdi::OsdiArena::pin_stamp)
+    }
+
+    /// External D-S conductance at a frozen bias, including parallel copies.
+    /// Prefer the reduced pin stamp because native gds can exclude RD/RS.
+    pub fn osdi_channel_conductance(&self, index: usize, x: &[f64], time: f64) -> Result<f64> {
+        let transfers = self
+            .with_osdi_bias(index, x, |a, v| a.pin_stamp_at(v, time, 0.))
+            .and_then(|s| {
+                let g = Self::osdi_mos_g(&s)?;
+                Ok((-g[2 * s.pins.len()], -g[2]))
+            });
+        if let Ok((sd, ds)) = transfers {
+            // Only the weaker transfer excludes gm + gmb in both
+            // orientations. Check both before min can hide a NaN.
+            if sd.is_finite() && ds.is_finite() {
+                return Ok(sd.min(ds));
+            }
+        }
+        let gds = self
+            .with_osdi_bias(index, x, |a, v| a.channel_gds(v, time))?
+            .ok_or_else(|| error("missing OSDI channel conductance"))?
+            * self.osdi_opvar_scale(index)?;
+        gds.is_finite()
+            .then_some(gds)
+            .ok_or_else(|| error("non-finite OSDI channel conductance"))
     }
 
     /// The external drain row in physical pin order includes all parallel
     /// copies, even when the descriptor exports per-copy operating variables.
     pub fn osdi_mos_admittance(&self, index: usize, x: &[f64]) -> Result<(TerminalCaps, f64, f64)> {
         let s = self.osdi_pin_stamp(index, x)?;
+        let g = Self::osdi_mos_g(&s)?;
+        Ok((Self::osdi_pin_caps(s)?, g[1], g[0]))
+    }
+
+    fn osdi_mos_g(s: &zams_osdi::PinStamp) -> Result<Vec<f64>> {
         if !s
             .pins
             .iter()
@@ -662,8 +701,7 @@ impl Circuit {
         // The same left and right responses used for C give the Schur
         // complement when applied to G. Tied terminals remain distinct.
         let ext: Vec<_> = (0..s.pins.len()).collect();
-        let g = reduce(&s.g, s.g.clone(), &ext)?;
-        Ok((Self::osdi_pin_caps(s)?, g[1], g[0]))
+        reduce(&s.g, s.g.clone(), &ext)
     }
 
     pub fn osdi_caps(&self, index: usize, x: &[f64]) -> Result<TerminalCaps> {

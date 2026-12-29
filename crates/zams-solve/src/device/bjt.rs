@@ -393,6 +393,9 @@ impl Bjt {
         let [c, b, e] = self.external;
         [c, b, e, 3]
     }
+    pub(crate) fn ce_series_resistance(&self) -> f64 {
+        (self.model.rc + self.model.re) / self.multiplier
+    }
     pub(crate) fn polarity(&self) -> f64 {
         self.kind.sign()
     }

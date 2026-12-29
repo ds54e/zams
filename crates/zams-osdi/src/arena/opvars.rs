@@ -261,6 +261,26 @@ pub struct PinStamp {
 
 impl OsdiArena {
     pub fn pin_stamp(&mut self, bias: &[f64]) -> Result<PinStamp> {
+        self.pin_stamp_at(bias, 0., self.gmin)
+    }
+
+    /// Sample a model's own channel derivative without the simulator shunt.
+    /// A descriptor without this output needs a separate terminal probe.
+    pub fn channel_gds(&mut self, bias: &[f64], time: f64) -> Result<Option<f64>> {
+        if !self.model().outputs.contains_key("gds") {
+            return Ok(None);
+        }
+        let image = self.snapshot();
+        let result = (|| {
+            self.eval_with_gmin(bias, time, ANALYSIS_DC | ANALYSIS_STATIC, 0.)?;
+            self.get_opvar("gds").map(Some)
+        })();
+        self.restore(&image)?;
+        result
+    }
+
+    /// Keep terminal ties separate at the requested bias, time and shunt.
+    pub fn pin_stamp_at(&mut self, bias: &[f64], time: f64, gmin: f64) -> Result<PinStamp> {
         use crate::SlotClass;
         let count = self.scatter.terminals.len().min(self.model().terminals);
         let mut ports: Vec<_> = (0..count)
@@ -303,7 +323,7 @@ impl OsdiArena {
                     n += 1;
                 }
             }
-            let ac = a.eval(v, 0., ANALYSIS_AC)?;
+            let ac = a.eval_with_gmin(v, time, ANALYSIS_AC, gmin)?;
             let mut g = vec![0.; n * n];
             let mut c = vec![0.; n * n];
             for (k, &(row, col)) in ac.scatter.jacobian.iter().enumerate() {

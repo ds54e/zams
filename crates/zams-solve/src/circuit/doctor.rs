@@ -236,6 +236,20 @@ impl Circuit {
     pub fn mos_models(&self) -> impl Iterator<Item = &Mos1> {
         self.mos1_devices()
     }
+    /// Intrinsic models with the total stamped D/S access resistance in ohms.
+    pub fn mos_models_with_series(&self) -> impl Iterator<Item = (&Mos1, f64)> {
+        self.core
+            .sens_devices
+            .ordinary()
+            .iter()
+            .filter_map(|(_, device)| {
+                let sens::Device::Mos1(m, _, parts) = device else {
+                    return None;
+                };
+                let r = parts.series.clone().map(|i| self.core.resistors[i].2).sum();
+                Some((m.as_ref(), r))
+            })
+    }
     pub fn mos_terminal_flows(&self, x: &[f64]) -> Vec<Vec<f64>> {
         self.mos1_devices()
             .map(|m| terminal::stamp(m, x).f)
@@ -250,6 +264,21 @@ impl Circuit {
                 m.external_pins().map(|i| stamp.f[i]).to_vec()
             })
             .collect()
+    }
+    /// Total collector and emitter access resistance after area and M scaling.
+    pub fn bjt_series_resistance(&self, index: usize) -> Option<f64> {
+        Some(self.core.bjts.get(index)?.ce_series_resistance())
+    }
+    /// Stamped anode access resistance for the junction sampled by diode_bias.
+    pub fn diode_series_resistance(&self, index: usize) -> Option<f64> {
+        let DiodeInstance::Standard(i) = self.core.diode_instances.get(index)? else {
+            return None;
+        };
+        Some(
+            self.core.diodes[*i]
+                .series_resistor
+                .map_or(0., |r| self.core.resistors[r].2),
+        )
     }
     pub fn diode_bias(&self, index: usize, x: &[f64]) -> Option<(f64, f64)> {
         let DiodeInstance::Standard(i) = self.core.diode_instances.get(index)? else {

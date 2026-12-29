@@ -64,7 +64,15 @@ The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--
        zams check --erc DECK [--rules LIST] [--threads N] [--json] [--osdi PATH]
   --rules LIST  Comma-separated floating_gate,level_shifter,bulk_diode,dyn_highz,
                 dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default all).
-  --g-min S     Minimum path conductance (1n). --i-min A sets the current limit (1m).
+  --g-min S     Minimum equivalent DC conductance G_th to clamped drives (1n).
+                dyn_highz fails below g_min * (1 - 1e-9) for at least --t-min.
+                Uses passive branches and small-signal gds, excluding GMIN and
+                capacitors. Ideal voltage sources and inductors are DC shorts.
+                Waive nodes relying on active gm + gmb feedback or charge transfer
+                (source followers, switched-capacitor virtual grounds).
+                Exact elimination covers up to 256 free nodes per component.
+                Unresolved conductance bounds are INCONCLUSIVE (exit 5).
+  --i-min A     Current limit (1m).
   --t-min SEC   Minimum duration (1n). The solver takes steps at most half this long.
   --cap-min F --cap-max F      Node capacitance limits (0 to 1n).
   --slew-min SEC --slew-max SEC  10–90% transition limits (0 to 10n).

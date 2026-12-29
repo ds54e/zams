@@ -238,13 +238,11 @@ impl Jfet {
 
     // Measure only the channel. The gate junctions and numerical shunts
     // are not part of the drain-to-source drive.
-    pub(crate) fn channel_conductance(&self, bias: [f64; 3]) -> f64 {
-        let c = self.channel_law(&bias);
-        if c.v == 0. {
-            self.m * c.gd
-        } else {
-            self.m * c.gain * (c.shape / c.v).abs()
+    pub(crate) fn channel_conductance(&self, mut bias: [f64; 3]) -> f64 {
+        if self.sign * (bias[0] - bias[2]) < 0. {
+            bias.swap(0, 2);
         }
+        self.m * self.channel_law(&bias).gd
     }
 
     #[inline]
