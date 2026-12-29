@@ -37,8 +37,26 @@ impl IeOverrides {
         self.rz.is_some()
     }
 
-    pub fn sets_receiver_delay(&self) -> bool {
-        self.tx.is_some() || self.tx_x.is_some()
+    // Test presence before inheritance, including overrides equal to a default.
+    pub fn driver_setting(&self) -> Option<&'static str> {
+        self.rhi
+            .map(|_| "rhi")
+            .or(self.rlo.map(|_| "rlo"))
+            .or(self.rz.map(|_| "rz"))
+            .or(self.r_off.map(|_| "r_off"))
+            .or(self.tr.map(|_| "tr_ps"))
+            .or(self.rise.map(|_| "trise_ps"))
+            .or(self.fall.map(|_| "tfall_ps"))
+    }
+
+    pub fn receiver_setting(&self) -> Option<&'static str> {
+        self.tx
+            .map(|_| "tx_ps")
+            .or(self.tx_x.map(|_| "tx_x_ps"))
+            .or(self.low.map(|_| "low_ratio"))
+            .or(self.high.map(|_| "high_ratio"))
+            .or(self.span.map(|_| "min_span_v"))
+            .or(self.policy.map(|_| "x_policy"))
     }
 
     pub fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {

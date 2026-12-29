@@ -86,6 +86,46 @@ impl Bench {
         let paths = ["--wave", &wave, "--event-log", &events];
         self.cosim_top(deck, top, &[options, &paths].concat())
     }
+    fn deterministic_recording(&self, args: &[&str]) -> String {
+        self.compare_recordings(
+            &["--sv", "dut.sv", "--digital-backend", "icarus"],
+            args,
+            &["4"],
+        )
+    }
+
+    // Compare every recorded float at 0 ULP, plus the events, trajectory
+    // hash and scalar probes. Keep the final recording for the assertions.
+    fn compare_recordings(&self, sources: &[&str], args: &[&str], workers: &[&str]) -> String {
+        let run = |n: &str| {
+            let args = [
+                &["cosim", "dut.sp", "--top", "sar", "--connect", "map.json"][..],
+                sources,
+                args,
+                &["--threads", n],
+            ]
+            .concat();
+            let out = self
+                .command(&args)
+                .env("RAYON_NUM_THREADS", n)
+                .output()
+                .unwrap();
+            (
+                expect_code(out, 0),
+                self.bytes("cosim.events"),
+                self.bytes("cosim.xwf2"),
+            )
+        };
+        let reference = run("1");
+        for n in workers {
+            assert!(
+                reference == run(n),
+                "recording mismatch with {n} threads: {args:?}"
+            );
+        }
+        reference.0
+    }
+
     fn bytes(&self, file: &str) -> Vec<u8> {
         fs::read(self.0.join(file)).unwrap()
     }
@@ -159,33 +199,8 @@ mod boundary {
         repeat_project(b, &["--sv", "dut.sv"], args)
     }
 
-    // Compare every recorded float at 0 ULP, plus the events, trajectory
-    // hash and scalar probes. Keep the final recording for the assertions.
     fn repeat_project(b: &Bench, sources: &[&str], args: &[&str]) -> String {
-        let run = |n| {
-            let out = b.run(
-                &[
-                    &["cosim", "dut.sp", "--top", "sar", "--connect", "map.json"][..],
-                    sources,
-                    args,
-                    &["--threads", n],
-                ]
-                .concat(),
-            );
-            (
-                expect_code(out, 0),
-                b.bytes("cosim.events"),
-                b.bytes("cosim.xwf2"),
-            )
-        };
-        let reference = run("1");
-        for n in ["4", "8"] {
-            assert!(
-                reference == run(n),
-                "recording mismatch with {n} threads: {args:?}"
-            );
-        }
-        reference.0
+        b.compare_recordings(sources, args, &["4", "8"])
     }
 
     fn scalar(stdout: &str, name: &str) -> f64 {

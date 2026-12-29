@@ -3,11 +3,34 @@ use super::*;
 use std::collections::VecDeque;
 use zams_solve::CommittedSegment;
 
+// A single temp coordinate has the same meaning as in a sim recording.
+// Keep distinct island temperatures separate when no run-wide value exists.
+pub(super) fn temperatures(
+    decks: &[(&str, &LoadedDeck, zams_solve::Config)],
+) -> Result<Vec<(String, f64)>> {
+    let temps = decks
+        .iter()
+        .map(|(_, deck, _)| deck.wave_temperature())
+        .collect::<Result<Vec<_>>>()?;
+    let Some(&temp) = temps.iter().flatten().next() else {
+        return Ok(vec![]);
+    };
+    if temps.iter().all(|t| t.unwrap_or(27.) == temp) {
+        return Ok(vec![("temp".into(), temp)]);
+    }
+    Ok(decks
+        .iter()
+        .zip(temps)
+        .map(|((name, _, _), t)| (format!("temp({name})"), t.unwrap_or(27.)))
+        .collect())
+}
+
 struct Sample {
     at: PhysTime,
     time: f64,
     row_at: PhysTime,
     voltages: Vec<f64>,
+    settled: Vec<(usize, f64)>,
 }
 
 // At worst the first island queues every grid point until the others arrive.
@@ -64,7 +87,7 @@ impl Circuit<'_> {
             let mut scratch = None;
             result = wave.revise_samples(
                 rows,
-                1..1 + self.voltages.len(),
+                self.voltage_columns(),
                 |index, values| {
                     let at = PhysTime::at(SvTick(index * period));
                     fill_voltages(&segment, at, true, &columns, values);
@@ -89,6 +112,8 @@ impl Circuit<'_> {
         uniform: Option<u64>,
     ) -> Result<Option<Vec<f64>>> {
         let quantum = self.quantum;
+        let voltage_columns = self.voltage_columns();
+        let time_column = self.wave_temperatures.len();
         let mut observe = |group: usize, segment: &CommittedSegment<'_>| -> Result<()> {
             for meter in &mut self.rnm.meters {
                 meter.sample(group, segment, events)?;
@@ -109,12 +134,14 @@ impl Circuit<'_> {
         for (column, &(_, (group, node))) in self.voltages.iter().enumerate() {
             columns[group].push((column, node));
         }
-        let sense_offset = 1 + count + self.drives.len();
+        let sense_offset = voltage_columns.end + self.drives.len();
         let mut changes = events.iter().peekable();
-        let mut advance = |row: &mut [f64], row_at| -> Result<()> {
+        let mut advance = |row: &mut [f64], row_at, settled: bool| -> Result<()> {
             // Coincident publications belong to the settled row, even when
             // earlier fractional crossings were delivered in the same OPEN.
-            while let Some(event) = changes.next_if(|e| e.at <= row_at && e.at < end) {
+            while let Some(event) =
+                changes.next_if(|e| e.at < row_at || (settled && e.at == row_at))
+            {
                 if self.power.isolated(event.slot as usize) {
                     continue; // Only the effective value at OPEN reaches the peer.
                 }
@@ -132,10 +159,17 @@ impl Circuit<'_> {
             }
             Ok(())
         };
-        let mut emit = |time, row_at, values: &[f64]| -> Result<()> {
-            advance(&mut row, row_at)?;
-            row[0] = time;
-            row[1..1 + count].copy_from_slice(values);
+        let mut emit = |time, row_at, values: &[f64], settled: &[(usize, f64)]| -> Result<()> {
+            row[time_column] = time;
+            row[voltage_columns.clone()].copy_from_slice(values);
+            if !settled.is_empty() {
+                advance(&mut row, row_at, false)?;
+                wave.row(&row)?;
+                for &(col, value) in settled {
+                    row[voltage_columns.start + col] = value;
+                }
+            }
+            advance(&mut row, row_at, true)?;
             Ok(wave.row(&row)?)
         };
 
@@ -148,26 +182,43 @@ impl Circuit<'_> {
         let mut first = 0;
         let mut next_row = vec![0; groups];
         let mut values = vec![0.; count];
+        let mut settled = Vec::new();
         let visit = |group: usize, segment: CommittedSegment<'_>| -> Result<()> {
             observe(group, &segment)?;
-            let fill = |at, values: &mut [f64]| {
-                fill_voltages(&segment, at, at != end, &columns[group], values);
+            // Merge coincident island jumps into one pair. Other islands use
+            // the same interpolated values on both sides. The exchange itself
+            // is paired by record() after the digital latches settle.
+            let right = segment.right_limit.filter(|x| {
+                uniform.is_none() && segment.end < end && !std::ptr::eq(*x, &*segment.step.last)
+            });
+            let fill = |at, values: &mut [f64], settled: &mut Vec<(usize, f64)>| {
+                fill_voltages(&segment, at, uniform.is_some(), &columns[group], values);
+                if let Some(x) = right.filter(|_| at == segment.end) {
+                    for &(col, [p, n]) in &columns[group] {
+                        let value = zams_solve::voltage(x, p) - zams_solve::voltage(x, n);
+                        if value != values[col] {
+                            settled.push((col, value));
+                        }
+                    }
+                }
             };
             // Segments arrive in end-time order. All pending observations fit
             // in this group's current segment or were already filled by it.
             for sample in pending.range_mut(next_row[group] - first..) {
-                fill(sample.at, &mut sample.voltages);
+                fill(sample.at, &mut sample.voltages, &mut sample.settled);
             }
             let mut add = |at, time, row_at| -> Result<()> {
-                fill(at, &mut values);
+                settled.clear();
+                fill(at, &mut values, &mut settled);
                 if groups == 1 {
-                    return emit(time, row_at, &values);
+                    return emit(time, row_at, &values, &settled);
                 }
                 pending.push_back(Sample {
                     at,
                     time,
                     row_at,
                     voltages: values.clone(),
+                    settled: std::mem::take(&mut settled),
                 });
                 Ok(())
             };
@@ -190,13 +241,18 @@ impl Circuit<'_> {
             } else {
                 // The final segments arrive together in group order. Retain
                 // each island's incoming polynomial, including clipped steps.
-                fill(end, &mut values);
+                fill_voltages(&segment, end, false, &columns[group], &mut values);
             }
             next_row[group] = first + pending.len();
             let complete = *next_row.iter().min().unwrap();
             while first < complete {
                 let sample = pending.pop_front().unwrap();
-                emit(sample.time, sample.row_at, &sample.voltages)?;
+                emit(
+                    sample.time,
+                    sample.row_at,
+                    &sample.voltages,
+                    &sample.settled,
+                )?;
                 first += 1;
             }
             Ok(())
@@ -208,8 +264,8 @@ impl Circuit<'_> {
         if uniform.is_some() {
             return Ok(None);
         }
-        advance(&mut row, end)?;
-        row[1..1 + count].copy_from_slice(&values);
+        advance(&mut row, end, false)?;
+        row[voltage_columns].copy_from_slice(&values);
         Ok(Some(row))
     }
 }

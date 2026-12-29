@@ -728,6 +728,9 @@ impl Pin {
             .into());
         }
         if kind == Crossing::E2R {
+            if let Some(key) = binding.settings.params.driver_setting() {
+                return Err(format!("a2d_real port {name}: {key} requires a driver").into());
+            }
             map.a2d_real.push(
                 SenseFields {
                     port: Some(name),

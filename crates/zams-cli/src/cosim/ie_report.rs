@@ -687,9 +687,9 @@ mod tests {
             path("map.json"),
             r#"{"schema_version":3,"structure":{
             "domains":{"top.io":{"vdd":"io\"dd","vss":"ret"},"top.core":{"vdd":"vc","vss":"0"}},
-            "rules":{"rx":{"domain":"top.io","rhi":75}},"ports":{
+            "rules":{"rx":{"domain":"top.io","rhi":65,"tx_ps":1}},"ports":{
             "d2a":[{"port":"d","nodes":["b\\0","b\n1"]}],
-            "a2d":[{"port":"s","node":"n","rule":"rx","rhi":65},
+            "a2d":[{"port":"s","node":"n","rule":"rx","tx_ps":2},
                    {"port":"f","node":"p","instance":"fixed","vss":"ret"}],
             "io":[{"out":"o","oe":"en","in":"i","node":"pad","instance":"top.io.pad"}]
         }}}"#,
@@ -736,6 +736,10 @@ mod tests {
             assert_eq!(row["node"], node);
             assert_eq!(row["vss"], ss);
             assert_eq!(row["rhi"], rhi);
+            if port == "s" {
+                assert_eq!(row["tx_s"], "2e-12");
+                assert!(line.contains(" tx_s=2e-12 "), "{line}");
+            }
             assert_eq!(row["trise_s"], "2e-12");
             let rails = if dd.is_empty() {
                 assert!(!row.contains_key("vdd"));
@@ -937,10 +941,10 @@ mod tests {
         fs::write(
             &file,
             r#"{"schema_version":3,"structure":{
-            "rules":{"diff":{"rhi":80,"vdd":"avdd","vss":"agnd","ref_node":"neg",
+            "rules":{"diff":{"rhi":60,"vdd":"avdd","vss":"agnd","ref_node":"neg",
                              "vdiff_low":-0.1,"vdiff_high":0.1,"tx_ps":2}},"settings":{
             "rhi":100,"rlo":75,"low_ratio":0.2,"high_ratio":0.8},"ports":{
-            "a2d":[{"port":"cmp","node":"pos","rule":"diff","rhi":60,"vdiff_high":0.25}]
+            "a2d":[{"port":"cmp","node":"pos","rule":"diff","vdiff_high":0.25}]
         }}}"#,
         )?;
         let path = file.to_string_lossy().into_owned();
@@ -971,6 +975,7 @@ mod tests {
             assert_eq!(row["ref_node"], "neg");
             assert_eq!(row["vdiff_low"], "-0.1");
             assert_eq!(row["vdiff_high"], "0.25");
+            assert_eq!(row["rhi"], "60");
             assert_eq!(row["tx_s"], "2e-12");
         }
         Ok(())

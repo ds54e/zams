@@ -289,22 +289,8 @@ fn adaptive_drive_edge_matches_deck_measurements_and_survives_restore() {
     };
     edge("v(ck)");
     edge("d(ck)");
-    for (name, spec, expected) in [
-        ("t1", "when v(ck)=0.5 rise=1", 1e-6),
-        ("a", "avg v(ck)", 500. / 1001.),
-    ] {
-        let card = format!(".meas tran {name} {spec}");
-        let output = success(b.run(&["wave", "meas", wave, "--meas", &card]));
-        let value = super::json::parse(&output)["measurements"][name].number();
-        let live = report
-            .lines()
-            .find_map(|s| s.strip_prefix(&format!("{name} = ")))
-            .unwrap()
-            .parse::<f64>()
-            .unwrap();
-        assert!((value - expected).abs() <= 1e-12 * expected, "{output}");
-        assert!((value - live).abs() <= 1e-12 * expected, "{report}");
-    }
+    check_measurement(&b, &report, "t1", "when v(ck)=0.5 rise=1", 1e-6);
+    check_measurement(&b, &report, "a", "avg v(ck)", 500. / 1001.);
     let saved = b.bytes(wave);
     run(&["--restore", "cut"]);
     assert_eq!(b.bytes(wave), saved);
@@ -436,4 +422,175 @@ Rbad vdd 0 r='{law}'
             );
         }
     }
+}
+
+fn check_measurement(b: &Bench, report: &str, name: &str, spec: &str, expected: f64) {
+    let card = format!(".meas tran {name} {spec}");
+    let out = success(b.run(&["wave", "meas", "cosim.xwf2", "--meas", &card]));
+    let replay = super::json::parse(&out)["measurements"][name].number();
+    let live = report
+        .lines()
+        .find_map(|s| s.strip_prefix(&format!("{name} = ")))
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!(
+        (live - replay).abs() <= 1e-12 * expected,
+        "{card}: live {live} vs replay {replay}"
+    );
+    for value in [live, replay] {
+        assert!(
+            (value - expected).abs() <= 1e-12 * expected,
+            "{card}: {value} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn issue_1932_adaptive_records_both_limits_of_internal_switch_and_source_steps() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input logic c); endmodule");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"v"},
+        "ports":{"a2d":[{"port":"c","node":"k"}]}}}"#,
+    );
+    b.put(
+        "dut.sp",
+        "internal jumps away from DUT crossings
+V1 a 0 PWL(0 0 500n 0 500n 1 1u 1)
+R1 a 0 1k
+V2 c 0 PWL(0 0 1u 1)
+Vv v 0 1
+S1 v o c 0 sm
+Ro o 0 1k
+.model sm sw vt=0.7 vh=0 ron=1 roff=1meg
+Vk k 0 PULSE(0 1 100n 1n 1n 300n 2u)
+Rk k 0 1k
+.save v(a) v(o)
+.tran 100n 1u
+.meas tran sw WHEN v(o)=0.5 RISE=1
+.meas tran av AVG v(o)
+.meas tran st WHEN v(a)=0.5 RISE=1
+.end",
+    );
+    let report = b.deterministic_recording(&["--vcd-out", "mesh.vcd"]);
+    check_measurement(&b, &report, "sw", "when v(o)=0.5 rise=1", 700e-9);
+    check_measurement(&b, &report, "st", "when v(a)=0.5 rise=1", 500e-9);
+    check_measurement(&b, &report, "av", "avg v(o)", (0.7 + 0.3 * 1000.) / 1001.);
+    let mut wave = b.wave("cosim.xwf2");
+    let times = column(&mut wave, "time_s");
+    for (signal, at) in [("v(a)", 500e-9), ("v(o)", 700e-9)] {
+        let i = times.iter().position(|t| (t - at).abs() < 1e-18).unwrap();
+        assert_eq!(times[i], times[i + 1]);
+        assert!(times[i - 1] < times[i] && times[i + 1] < times[i + 2]);
+        let v = column(&mut wave, signal);
+        assert!(v[i] < 0.01 && v[i + 1] > 0.99);
+    }
+}
+
+#[test]
+fn issue_1933_wave_meas_uses_the_effective_cosim_temperature() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input logic c); endmodule");
+    b.put("map.json", r#"{"schema_version":3,"structure":{"settings":{"vdd":"a"},"sample_ps":10000,
+        "ports":{"a2d":[{"port":"c","node":"a","vdiff_low":0.4,"vdiff_high":0.6,"ref_node":"0"}]}}}"#);
+    let spec = "when v(a)={temper/100}";
+    for (setting, args, temp) in [
+        (".temp 60", &[][..], Some(60.)),
+        (".options temp=60", &["--wave-grid", "uniform"], Some(60.)),
+        ("", &["--temp", "60"], Some(60.)),
+        (".temp 60", &["--temp", "85"], Some(85.)),
+        ("", &[], None),
+    ] {
+        b.put(
+            "dut.sp",
+            &format!(
+                "temperature-dependent trip
+V1 a 0 PWL(0 0 1u 1)
+R1 a 0 1k
+.tran 10n 1u
+.meas tran trip {spec}
+{setting}
+.end"
+            ),
+        );
+        let report = b.deterministic_recording(args);
+        check_measurement(&b, &report, "trip", spec, temp.unwrap_or(27.) * 1e-8);
+        let mut wave = b.wave("cosim.xwf2");
+        assert_eq!(wave.time_column().unwrap(), usize::from(temp.is_some()));
+        if let Some(t) = temp {
+            assert!(column(&mut wave, "temp").iter().all(|&x| x == t));
+        }
+    }
+}
+
+#[test]
+fn coincident_fractional_island_jumps_survive_temperature_and_checkpoint_replay() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(input a, b); endmodule");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"islands":{"left":"dut.sp","right":"other.sp"},
+        "ports":{"a2d":[{"port":"a","island":"left","node":"a"},
+                        {"port":"b","island":"right","node":"vdd"}]}}}"#,
+    );
+    for (path, step, temp) in [("dut.sp", "1p", 60), ("other.sp", "2p", 85)] {
+        b.put(
+            path,
+            &format!(
+                "island
+Vdd vdd 0 1
+Va a 0 PWL(0 0 4.5p 0 4.5p 1 10p 1)
+Ra a 0 1k
+.save v(a)
+.temp {temp}
+.tran {step} 10p
+.end"
+            ),
+        );
+    }
+    let run = |extra: &[&str]| {
+        success(b.cosim(
+            "dut.sp",
+            &[&["--digital-backend", "icarus"][..], extra].concat(),
+        ))
+    };
+    run(&["--vcd-out", "islands.vcd", "--save-at", "10", "state"]);
+    let mut wave = b.wave("cosim.xwf2");
+    let times = column(&mut wave, "time_s");
+    let pairs: Vec<_> = times
+        .windows(2)
+        .enumerate()
+        .filter(|(_, t)| t[0] == t[1])
+        .collect();
+    assert_eq!(pairs.len(), 1, "{times:?}");
+    let (i, pair) = pairs[0];
+    assert!((pair[0] - 4.5e-12).abs() < 1e-24);
+    assert_eq!(column(&mut wave, "d(a)")[i..=i + 1], [0., 1.]);
+    for (island, temp) in [("left", 60.), ("right", 85.)] {
+        assert_eq!(
+            column(&mut wave, &format!("v({island}.a)"))[i..=i + 1],
+            [0., 1.]
+        );
+        assert!(column(&mut wave, &format!("temp({island})"))
+            .iter()
+            .all(|&t| t == temp));
+    }
+    let out = b.run(&[
+        "wave",
+        "meas",
+        "cosim.xwf2",
+        "--meas",
+        ".meas tran trip when v(left.a)={temper/100}",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("common operating temperature"),
+        "{out:?}"
+    );
+    drop(wave);
+    let saved = b.bytes("cosim.xwf2");
+    run(&["--restore", "state"]);
+    assert!(b.bytes("cosim.xwf2") == saved);
 }

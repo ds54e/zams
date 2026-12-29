@@ -678,7 +678,7 @@ impl<'a> Signals<'a> {
     ) -> Result<Self> {
         let mut selected = vec![false; labels.len()];
         for &col in cols {
-            selected[col] = col != time;
+            selected[col] = col > time;
         }
         let mut signals = Self {
             pulses: Default::default(),
@@ -690,7 +690,7 @@ impl<'a> Signals<'a> {
             read: vec![time],
             voltages: Vec::new(),
         };
-        for (col, label) in labels.iter().enumerate().filter(|(col, _)| *col != time) {
+        for (col, label) in labels.iter().enumerate().skip(time + 1) {
             let Some((kind, pin)) = label
                 .strip_suffix(')')
                 .and_then(|s| s.split_once('('))
@@ -855,9 +855,9 @@ pub(super) fn export_with_layout(
             let at = sample_time(sec, quantum)?;
             let before_edge = batch[0].get(i + 1) == Some(&sec);
             if (!after_edge && previous.map_or(at != PhysTime(0), |p| at <= p))
-                || (before_edge && (after_edge || at.0 == 0 || !at.0.is_multiple_of(ONE_TICK)))
+                || (before_edge && (after_edge || at.0 == 0))
             {
-                return Err("cosim row times must start at zero and increase except for paired exchange samples".into());
+                return Err("cosim row times must start at zero and increase except for paired jump samples".into());
             }
             after_edge = before_edge;
             // Before consuming intervening edges, anchor the last flat voltage

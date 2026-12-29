@@ -156,23 +156,39 @@ fn selected_run(count: u64, run: Option<u64>) -> Result<u64> {
     }
 }
 
+enum RunTemperature {
+    Unspecified,
+    Fixed(f64),
+    Mixed,
+}
+
 // Measurement operands must be bound before we know the probe projection.
 // Only a temp coordinate preceding time_s supplies an operating temperature.
-fn run_temperature(file: &mut File, run: Option<u64>) -> Result<Option<f64>> {
-    let mut axes = zams_cli::xwf2::Reader::open_projected(file, &["temp".into(), "time_s".into()])?;
+fn run_temperature(file: &mut File, run: Option<u64>) -> Result<RunTemperature> {
+    let mut axes = zams_cli::xwf2::Reader::open_filtered_by(
+        file,
+        |label| matches!(label, "time_s" | "temp") || label.starts_with("temp("),
+        std::convert::identity,
+    )?;
     let run = selected_run(axes.run_count(), run)?;
-    let Some(col) = axes.labels()[..axes.time_column()?]
-        .iter()
-        .position(|l| l == "temp")
-    else {
-        return Ok(None);
+    let coordinates = &axes.labels()[..axes.time_column()?];
+    let Some(col) = coordinates.iter().position(|l| l == "temp") else {
+        return Ok(if coordinates.is_empty() {
+            RunTemperature::Unspecified
+        } else {
+            RunTemperature::Mixed
+        });
     };
     let rows = axes.run_rows(run)?;
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(RunTemperature::Unspecified);
     }
     let temp = axes.samples(col, rows.start..rows.start + 1)?[0];
-    Ok(temp.is_finite().then_some(temp))
+    Ok(if temp.is_finite() {
+        RunTemperature::Fixed(temp)
+    } else {
+        RunTemperature::Unspecified
+    })
 }
 
 pub(super) fn run(
@@ -201,13 +217,23 @@ pub(super) fn run(
             })
             .map_or(card, |(_, s)| s);
         let mut env = std::collections::BTreeMap::new();
-        if body.to_ascii_lowercase().contains("temp") {
-            if let Some(temp) = run_temperature(&mut file, run)? {
-                env.insert("temp".into(), temp);
-                env.insert("temper".into(), temp);
-            }
+        let temperature = if body.to_ascii_lowercase().contains("temp") {
+            run_temperature(&mut file, run)?
+        } else {
+            RunTemperature::Unspecified
+        };
+        if let RunTemperature::Fixed(temp) = temperature {
+            env.insert("temp".into(), temp);
+            env.insert("temper".into(), temp);
         }
         let spec = Measure::parse(body, terminal_name, terminal_name, |s| {
+            if matches!(temperature, RunTemperature::Mixed)
+                && s.to_ascii_lowercase().contains("temp")
+            {
+                return Err(
+                    "temper requires a common operating temperature across cosim islands".into(),
+                );
+            }
             crate::front::measurement_value(s, &env, None, crate::expr::measurement_scalar)
         })?;
         if spec.analysis != "tran" {

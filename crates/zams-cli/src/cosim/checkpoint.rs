@@ -13,7 +13,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
 };
-use zams_api::{PhysTime, SvTick, ONE_TICK};
+use zams_api::{PhysTime, SvTick};
 use zams_cli::xwf2;
 use zams_solve::{
     fnv1a, incremental_cache::DigitalCheckpointEnvelope, BridgeCheckpoint, Logic, FNV_OFFSET,
@@ -780,15 +780,20 @@ impl Replay {
         // --no-wave permits a different voltage probe list. Time and the
         // digital/RNM columns still describe the same sealed circuit.
         let schema = circuit.schema();
-        let pins = &schema[1 + circuit.voltages.len()..];
-        let Some([time, probes @ ..]) = reader.labels().strip_suffix(pins) else {
+        let time_col = circuit.wave_temperatures.len();
+        let pins = &schema[circuit.voltage_columns().end..];
+        let Some(probes) = reader
+            .labels()
+            .strip_prefix(&schema[..=time_col])
+            .and_then(|labels| labels.strip_suffix(pins))
+        else {
             return Err("checkpoint wave schema mismatch".into());
         };
-        let logic = 1 + probes.len()..1 + probes.len() + circuit.labels.len();
-        if time != "time_s"
-            || probes
-                .iter()
-                .any(|s| !s.starts_with("v(") || !s.ends_with(')'))
+        let first = time_col + 1 + probes.len();
+        let logic = first..first + circuit.labels.len();
+        if probes
+            .iter()
+            .any(|s| !s.starts_with("v(") || !s.ends_with(')'))
             || (circuit.recording && reader.labels() != schema)
             || reader.run_count() != 1
             || reader.run_rows(0)? != (0..reader.rows())
@@ -822,6 +827,11 @@ impl Replay {
                     *value = col[i];
                 }
                 if row.iter().any(|v| !v.is_finite())
+                    || circuit
+                        .wave_temperatures
+                        .iter()
+                        .zip(&row)
+                        .any(|((_, t), v)| t != v)
                     || row[logic.clone()]
                         .iter()
                         .any(|v| !matches!(v, 0. | 1. | 2. | 3.))
@@ -835,20 +845,21 @@ impl Replay {
                     None if index + 1 == rows => Some(tick),
                     None => None,
                 };
-                // Only a nonzero adaptive exchange can have a left/settled pair.
-                let repeated = row[0] == previous;
+                // Analog jumps can have a left/settled pair between ticks.
+                let time = row[time_col];
+                let repeated = time == previous;
                 if repeated {
-                    let at = crate::wave::vcd::sample_time(row[0], circuit.quantum)?;
-                    if uniform.is_some() || paired || at.0 == 0 || !at.0.is_multiple_of(ONE_TICK) {
+                    let at = crate::wave::vcd::sample_time(time, circuit.quantum)?;
+                    if uniform.is_some() || paired || at.0 == 0 {
                         return Err("invalid checkpoint wave sample pair".into());
                     }
                 }
-                if row[0] < previous
-                    || expected_tick.is_some_and(|t| row[0] != t as f64 * circuit.quantum.seconds())
+                if time < previous
+                    || expected_tick.is_some_and(|t| time != t as f64 * circuit.quantum.seconds())
                 {
                     return Err("checkpoint wave time differs from recording grid".into());
                 }
-                previous = row[0];
+                previous = time;
                 paired = repeated;
                 if circuit.recording {
                     wave.row(&row)?;

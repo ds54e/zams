@@ -310,6 +310,84 @@ fn issue_1003_receiver_delay_is_invalid_on_outputs_but_can_be_inherited() {
 }
 
 #[test]
+fn issue_1930_pin_overrides_require_the_matching_direction() {
+    let b = Bench::new();
+    b.put("dut.sp", "pins\nVdd vdd 0 1\nR1 q 0 1k\n.tran 1p 10p\n.end");
+    b.put(
+        "dut.sv",
+        "module sar(input a, output q); assign q=a; endmodule",
+    );
+    let map = r#"{"schema_version":3,"structure":{
+        "settings":{"vdd":"vdd","tr_ps":0,"min_span_v":0.1},
+        "rules":{"shared":{"rz":1000,"x_policy":"snap"}},
+        "ports":{"a2d":[{"port":"a","node":"vdd","rule":"shared"}],
+                 "d2a":[{"port":"q","node":"q","rule":"shared"}]}}}"#;
+    let report = ["cosim", "--ie-report", "--connect", "map.json"];
+    for (direction, pin, field, value) in [
+        ("a2d", "a", "rz", "1000"),
+        ("a2d", "a", "rz", r#""inf""#),
+        ("a2d", "a", "rhi", "50"),
+        ("a2d", "a", "rlo", "50"),
+        ("a2d", "a", "r_on", "50"),
+        ("a2d", "a", "r_off", "1000"),
+        ("a2d", "a", "tr_ps", "0"),
+        ("a2d", "a", "trise_ps", "50"),
+        ("a2d", "a", "tfall_ps", "50"),
+        ("a2d", "a", "t_rise", "0"),
+        ("a2d", "a", "t_fall", "0"),
+        ("d2a", "q", "low_ratio", "0.1"),
+        ("d2a", "q", "high_ratio", "0.99"),
+        ("d2a", "q", "min_span_v", "0"),
+        ("d2a", "q", "x_policy", r#""x""#),
+    ] {
+        let port = format!(r#""port":"{pin}""#);
+        b.put(
+            "map.json",
+            &map.replace(&port, &format!(r#"{port},"{field}":{value}"#)),
+        );
+        for out in [b.run(&report), b.cosim("dut.sp", &["--no-wave"])] {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(3), "{err}");
+            assert!(
+                err.contains(&format!("{direction} port {pin}: {field} requires")),
+                "{err}"
+            );
+        }
+    }
+    b.put("map.json", map);
+    success(b.run(&report));
+    b.deterministic_recording(&[]);
+}
+
+#[test]
+fn issue_1930_inferred_inputs_and_outputs_use_the_same_pin_checks() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "module sar(input logic a, output logic q, input real r); endmodule",
+    );
+    for (pin, setting) in [("a", "rz"), ("q", "min_span_v"), ("r", "r_on")] {
+        b.put("map.json", &format!(r#"{{"schema_version":4,"structure":{{"ports":{{"acmi":[{{"port":"{pin}","node":"n","{setting}":1}}]}}}}}}"#));
+        let out = b.run(&[
+            "cosim",
+            "--ie-report",
+            "--connect",
+            "map.json",
+            "--sv",
+            "dut.sv",
+            "--top",
+            "sar",
+        ]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{err}");
+        assert!(
+            err.contains(&format!("port {pin}: {setting} requires")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn v060_ie_report_rejects_invalid_inherited_thresholds_before_output() {
     let b = Bench::new();
     b.put(

@@ -187,6 +187,15 @@ struct Parameters {
 }
 
 impl Parameters {
+    fn driver_setting(&self) -> Option<&'static str> {
+        self.ie
+            .driver_setting()
+            .or(self.on.map(|_| "r_on"))
+            .or(self.off.map(|_| "r_off"))
+            .or(self.rise.map(|_| "t_rise"))
+            .or(self.fall.map(|_| "t_fall"))
+    }
+
     fn apply(&self, e: &mut Electrical, extended_ie: bool) -> Result<()> {
         if let Some(r) = self.on {
             e.ie.model.rhi = r;
@@ -1534,15 +1543,18 @@ impl Map {
             map.d2a_real.push(drive);
             map.a2d_real.push(sense);
         }
-        // Check pin-local overrides before appending bidirectional pads,
-        // whose shared binding also configures their receiver.
+        // Check only pin-local overrides, after ACMI direction inference and
+        // before splitting pads whose binding configures both directions.
         for port in &map.d2a {
-            if port.binding.settings.params.ie.sets_receiver_delay() {
-                return Err(format!(
-                    "d2a port {}: tx_ps and tx_x_ps require an a2d receiver",
-                    port.name
-                )
-                .into());
+            if let Some(key) = port.binding.settings.params.ie.receiver_setting() {
+                return Err(
+                    format!("d2a port {}: {key} requires an a2d receiver", port.name).into(),
+                );
+            }
+        }
+        for port in &map.a2d {
+            if let Some(key) = port.binding.settings.params.driver_setting() {
+                return Err(format!("a2d port {}: {key} requires a d2a driver", port.name).into());
             }
         }
         for pin in split {

@@ -670,6 +670,7 @@ struct Circuit<'a> {
     slot_groups: Vec<usize>,
     cross_island_rollbacks: u64,
     noisy: bool,
+    wave_temperatures: Vec<(String, f64)>,
     voltages: Vec<(String, (usize, [Node; 2]))>,
     labels: Vec<String>,
     transfers: Vec<map::Transfer>,
@@ -696,6 +697,7 @@ impl<'a> Circuit<'a> {
         flags: &Flags,
     ) -> Result<Self> {
         let mut island_report = Vec::new();
+        let wave_temperatures = recording::temperatures(&decks)?;
         let mut groups = decks
             .iter()
             .enumerate()
@@ -1144,6 +1146,7 @@ impl<'a> Circuit<'a> {
             slot_groups,
             cross_island_rollbacks: 0,
             noisy,
+            wave_temperatures,
             voltages,
             host,
             labels,
@@ -1183,11 +1186,26 @@ impl<'a> Circuit<'a> {
     }
 
     fn schema(&self) -> Vec<String> {
-        std::iter::once("time_s".into())
+        self.wave_temperatures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .chain(std::iter::once("time_s".into()))
             .chain(self.voltages.iter().map(|(name, _)| format!("v({name})")))
             .chain(self.labels.iter().map(|name| format!("d({name})")))
             .chain(self.rnm.columns())
             .collect()
+    }
+
+    fn voltage_columns(&self) -> std::ops::Range<usize> {
+        let start = self.wave_temperatures.len() + 1;
+        start..start + self.voltages.len()
+    }
+
+    fn wave_row(&self, time: f64) -> Vec<f64> {
+        let mut row = Vec::with_capacity(self.voltage_columns().end + self.labels.len());
+        row.extend(self.wave_temperatures.iter().map(|&(_, temp)| temp));
+        row.push(time);
+        row
     }
 
     fn observe(&mut self, events: &[AmsBoundaryEvent], log: &mut EventLog) -> Result<()> {
@@ -1237,7 +1255,8 @@ impl<'a> Circuit<'a> {
         {
             return Ok(None);
         }
-        let mut row = vec![0.; 1 + self.voltages.len()];
+        let mut row = self.wave_row(0.);
+        row.resize(self.voltage_columns().end, 0.);
         row.extend(self.drives.iter().map(|v| logic_number(v.unwrap())));
         row.extend(self.inputs().map(logic_number));
         for value in self.rnm.values() {
@@ -1548,7 +1567,7 @@ impl<'a> Circuit<'a> {
             Mode::Event => wave_seconds(tick.0, self.quantum)?,
             Mode::Sampled => tick.0 as f64 * self.quantum.seconds(),
         };
-        let mut row = vec![time];
+        let mut row = self.wave_row(time);
         for &(_, (group, [p, n])) in &self.voltages {
             let solver = self.bridge.solver();
             row.push(
@@ -1567,8 +1586,9 @@ impl<'a> Circuit<'a> {
         }
         // Preserve both sides of a step at the same time. A capacitive pad
         // can stay continuous while its digital driver changes immediately.
-        if let Some(mut left) = before.filter(|left| left[1..] != row[1..]) {
-            left[0] = time;
+        let signals = self.voltage_columns().start;
+        if let Some(mut left) = before.filter(|left| left[signals..] != row[signals..]) {
+            left[self.wave_temperatures.len()] = time;
             wave.row(&left)?;
         }
         wave.row(&row)?;
