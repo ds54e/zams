@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Build outside the Zams workspace. The upstream repository has no Cargo.lock.
 set -euo pipefail
-pin="$(cd "$(dirname "$0")" && pwd)/PIN.json"
+tools="$(cd "$(dirname "$0")" && pwd)"
+pin="$tools/PIN.json"
 commit=$(jq -er .commit "$pin")
 version=$(jq -er .version "$pin")
 src="${RUNNER_TEMP:?}/xezim-src"
-mkdir "$src"
-git init -q "$src"
+checkout_pin() {
+  local dir=$1 repo=$2 rev=$3
+  mkdir "$dir"
+  git init -q "$dir"
+  git -C "$dir" fetch --depth=1 "https://github.com/aionhw/$repo.git" "$rev"
+  git -C "$dir" checkout --detach FETCH_HEAD
+  test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+}
+checkout_pin "$src" xezim "$commit"
 cd "$src"
-git fetch --depth=1 https://github.com/aionhw/xezim.git "$commit"
-git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "$commit"
 python3 - "$pin" <<'PY'
 import json, pathlib, sys, tomllib
 
@@ -25,10 +30,17 @@ for name in ("xezim-core", "sv-parser"):
         sys.exit(f"Unexpected {name} pin")
 PY
 
+# Keep the patched elaborator private to this build, including its parser.
+core="$RUNNER_TEMP/xezim-core"
+checkout_pin "$core" xezim-core "$(jq -er '."xezim-core".commit' "$pin")"
+git -C "$core" apply --index "$tools/xezim-core.patch"
+git apply --index "$tools/xezim.patch"
+scripts/use-local-core.sh "$core"
+
 # Suppress upstream's optional UVM checkout for its integration tests.
 export XEZIM_UVM_DIR
 XEZIM_UVM_DIR=$(mktemp -d "$RUNNER_TEMP/empty-uvm.XXXXXXXX")
-export CARGO_TARGET_DIR="$src/target"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$src/target}"
 # Upstream .cargo/config.toml sets CC=clang, AR=llvm-ar, and clang-linker.sh.
 # Fall back to standard system cc/c++/ar/ranlib when llvm-ar or clang is absent.
 cargo_args=()
@@ -48,6 +60,6 @@ if ! command -v llvm-ar >/dev/null 2>&1 \
   )
 fi
 cargo +1.100.0 build --release --bin xezim "${cargo_args[@]}"
-strip -o "$RUNNER_TEMP/zams-xezim" target/release/xezim
+strip -o "$RUNNER_TEMP/zams-xezim" "$CARGO_TARGET_DIR/release/xezim"
 banner=$("$RUNNER_TEMP/zams-xezim" -V)
 test "${banner%%$'\n'*}" = "xezim version $version"

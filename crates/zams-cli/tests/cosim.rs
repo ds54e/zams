@@ -21,6 +21,9 @@ mod verilator;
 #[path = "support/xezim.rs"]
 mod xezim;
 
+#[path = "cosim/xezim_rtl.rs"]
+mod xezim_rtl;
+
 struct Bench(PathBuf);
 impl Bench {
     fn new() -> Self {
@@ -203,7 +206,7 @@ mod boundary {
         b.compare_recordings(sources, args, &["4", "8"])
     }
 
-    fn scalar(stdout: &str, name: &str) -> f64 {
+    pub(super) fn scalar(stdout: &str, name: &str) -> f64 {
         stdout
             .lines()
             .find_map(|s| s.strip_prefix(&format!("{name} = ")))

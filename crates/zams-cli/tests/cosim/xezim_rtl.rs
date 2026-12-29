@@ -1,0 +1,184 @@
+// Exercise the companion through the digital/analog boundary. Each case must
+// also reproduce its scalar probes, events and entire waveform at 4 threads.
+use super::{boundary::scalar, xezim, Bench};
+use std::path::Path;
+
+fn run(b: &Bench, exe: &Path, probes: &str) -> String {
+    b.compare_recordings(
+        &[
+            "--sv",
+            "dut.sv",
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            exe.to_str().unwrap(),
+        ],
+        &["--probe", probes],
+        &["4"],
+    )
+}
+
+#[test]
+fn open_drain_overrides_pull_through_pass_switch() {
+    let Some(exe) = xezim::binary() else { return };
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "open drain\nVa a 0 PWL(0 1 2n 1 2.01n 0)\nRq q 0 10k\n.tran 10p 4n\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":1.0},"ports":{
+        "a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    for (switch, expected) in [
+        ("tran(x, b);", 0.),
+        ("tranif1(x, b, 1'b1);", 0.),
+        ("tranif0(b, x, 1'b0); pullup(x);", 0.),
+        ("tranif0(b, x, a);", 0.),
+        ("tranif1(x, b, a);", 1.), // disconnect as the drain turns on
+        ("tran(x, b); assign b = 1'b1;", 2.), // equal strengths still conflict
+    ] {
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ps/1ps
+                module sar(input wire a, output wire q);
+                    wire x, b;
+                    pullup(b);
+                    assign x = a ? 1'bz : 1'b0;
+                    {switch}
+                    assign q = b;
+                endmodule"
+            ),
+        );
+        let out = run(&b, &exe, "d(q),v(q)");
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        let levels: Vec<_> = log
+            .lines()
+            .filter_map(|s| s.split_once("\td2a\tq\t").map(|(_, v)| v))
+            .collect();
+        assert_eq!(levels.first(), Some(&"1"), "{switch}\n{log}");
+        assert_eq!(scalar(&out, "d(q)"), expected, "{switch}");
+        if expected == 0. {
+            assert_eq!(levels, ["1", "0"], "{switch}\n{log}");
+            assert_eq!(scalar(&out, "v(q)"), 0., "{switch}");
+        }
+    }
+}
+
+fn check_byte(exe: &Path, body: &str, expected: u8) {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "eight loads and a clock
+Vdd vdd 0 1
+Vck ck 0 PULSE(0 1 10p 1p 1p 9p 20p)
+R0 q0 0 1k
+R1 q1 0 1k
+R2 q2 0 1k
+R3 q3 0 1k
+R4 q4 0 1k
+R5 q5 0 1k
+R6 q6 0 1k
+R7 q7 0 1k
+.tran 1p 45p
+.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
+        "a2d":[{"port":"clk","node":"ck"}],
+        "d2a":[{"port":"q","nodes":["q0","q1","q2","q3","q4","q5","q6","q7"]}]}}}"#,
+    );
+    b.put(
+        "dut.sv",
+        &format!(
+            "`timescale 1ps/1ps
+            module sar(input logic clk, output logic [7:0] q);
+                {body}
+            endmodule"
+        ),
+    );
+    let probes: Vec<_> = (0..8).map(|i| format!("d(q[{i}])")).collect();
+    let out = run(&b, exe, &probes.join(","));
+    for (i, probe) in probes.iter().enumerate() {
+        assert_eq!(
+            scalar(&out, probe),
+            f64::from(expected >> i & 1),
+            "{probe} in {body}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn signed_array_elements_keep_their_declared_sign() {
+    let Some(exe) = xezim::binary() else { return };
+    for (expr, expected) in [("c[1]", 0xfd), ("c[1] >>> 1", 0xfe), ("c[1] * 2", 0xfa)] {
+        check_byte(
+            &exe,
+            &format!("logic signed [3:0] a = -3, c [2]; assign c[1] = a; assign q = {expr};"),
+            expected,
+        );
+    }
+    check_byte(
+        &exe,
+        "logic signed [4:0] a = -3, p [2];
+         logic signed [7:0] acc;
+         always_comb for (int i = 0; i < 2; i++) p[i] = a;
+         always_comb begin acc = 0; for (int i = 0; i < 2; i++) acc += p[i]; end
+         assign q = acc;",
+        0xfa,
+    );
+    check_byte(
+        &exe,
+        "logic [3:0] c [2]; assign c[1] = 4'hd; assign q = c[1];",
+        0x0d,
+    );
+}
+
+#[test]
+fn slice_shift_count_uses_declared_loop_width() {
+    let Some(exe) = xezim::binary() else { return };
+    for (process, op) in [("always_comb", "="), ("always_ff @(posedge clk)", "<=")] {
+        check_byte(
+            &exe,
+            &format!(
+                "logic [1:0] p = 3;
+                 logic [15:0] w = 16'h0F48;
+                 {process} for (int i = 0; i < 4; i++) q[2*i +: 2] {op} w >> (i + p);"
+            ),
+            0x61,
+        );
+    }
+    // Only the explicitly narrow counter makes the count wrap at four.
+    for (counter, expected) in [("int", 0x08), ("logic [1:0]", 0x48)] {
+        check_byte(
+            &exe,
+            &format!(
+                "logic [1:0] p = 3;
+                 logic [7:0] b = 8'h81;
+                 always_comb for ({counter} i = 0; i < 2; i++) q[4*i +: 4] = b << (i * p + p);"
+            ),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn logical_shift_uses_full_signed_expression_width_before_truncation() {
+    let Some(exe) = xezim::binary() else { return };
+    for (stmt, expected) in [
+        ("always_ff @(posedge clk) q <= c + (e >> 1);", 0xfc),
+        ("always_comb q = (e >> 1) | c;", 0xfc),
+        ("assign q = c + (e >> 1);", 0xfc),
+        ("always_comb q = e >> 1;", 0x7c),
+        ("always_comb q = $unsigned(c) + (e >> 1);", 0x1c),
+    ] {
+        check_byte(
+            &exe,
+            &format!("logic signed [15:0] c = 0; logic signed [5:0] e = -7; {stmt}"),
+            expected,
+        );
+    }
+}
