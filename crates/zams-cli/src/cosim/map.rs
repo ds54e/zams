@@ -1477,16 +1477,17 @@ impl Map {
                 if !domains.is_empty() && e.mapped != [true; 2] {
                     let owner =
                         cards.owner_of(drive.island.as_deref(), &drive.node, &map.islands)?;
-                    let (_, domain) = cards.auto_domain(
+                    if let Some((_, domain)) = cards.auto_domain(
                         name,
                         binding.instance.as_deref(),
                         &e,
                         owner,
                         &map.islands,
-                    )?;
-                    let mut base = Electrical::default();
-                    domain.apply(&mut base)?;
-                    e = cards.settings(&binding, name, base)?;
+                    )? {
+                        let mut base = Electrical::default();
+                        domain.apply(&mut base)?;
+                        e = cards.settings(&binding, name, base)?;
+                    }
                 }
                 let [dd, ss] = e.rails;
                 if pad.is_none() && !domains.is_empty() {

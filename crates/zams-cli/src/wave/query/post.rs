@@ -3,11 +3,12 @@
 //! omits the internal stages used for online quadratic interpolation.
 use super::{column, find_column, Flags, Recording, Window};
 use crate::{
-    measure::{Measure, Sample},
+    measure::{Measure, Operand, Sample},
     number, quoted, Result,
 };
 use std::io::Write as _;
 use std::{fs::File, io, ops::Range, path::Path};
+use zams_cli::crossing_contract::ArcKind;
 use zams_cli::xwf2::TreeSpan;
 
 mod adc;
@@ -142,6 +143,12 @@ impl Input {
                 let (a, b) = (lo - nhi, hi - nlo);
                 if a.is_nan() || b.is_nan() {
                     (f64::NEG_INFINITY, f64::INFINITY)
+                } else if incoming && self.1.is_some() {
+                    // A differential trigger can arrive within the roundoff
+                    // of either terminal. Keep those blocks for measurement.
+                    let scale = lo.abs().max(hi.abs()).max(nlo.abs()).max(nhi.abs());
+                    let band = ArcKind::Tran.roundoff(scale);
+                    (a - band, b + band)
                 } else {
                     (a, b)
                 }
@@ -396,7 +403,7 @@ struct Segments<'a> {
     rows: Range<u64>,
     inputs: [Input; 3],
     measure: Option<(&'a Measure, Input)>,
-    block: Vec<(Input, Vec<f64>)>,
+    block: Vec<(Input, Vec<f64>, Vec<f64>)>,
     previous: Option<Sample>,
     next: u64,
     keep_incoming_slope: bool,
@@ -417,9 +424,10 @@ impl Segments<'_> {
     // Keep one copy of each requested signal for this block. A differential
     // can overwrite its positive terminal unless another input needs it raw.
     fn load(&mut self, r: &mut Recording, rows: &Range<u64>, input: Input) -> io::Result<usize> {
-        if let Some(i) = self.block.iter().position(|(key, _)| *key == input) {
+        if let Some(i) = self.block.iter().position(|(key, ..)| *key == input) {
             return Ok(i);
         }
+        let mut scales = Vec::new();
         let values = match input {
             Input(None, None) => Vec::new(),
             Input(Some(c), None) => r.samples(c, rows.clone())?,
@@ -437,12 +445,19 @@ impl Segments<'_> {
                     Some(p) => r.samples(p, rows.clone())?,
                 };
                 let i = self.load(r, rows, Input(Some(n), None))?;
+                if self.measure.is_some() {
+                    scales = values
+                        .iter()
+                        .zip(&self.block[i].1)
+                        .map(|(p, n)| p.abs().max(n.abs()))
+                        .collect();
+                }
                 Input::subtract(&mut values, &self.block[i].1)?;
                 values
             }
         };
         let i = self.block.len();
-        self.block.push((input, values));
+        self.block.push((input, values, scales));
         Ok(i)
     }
 
@@ -466,14 +481,21 @@ impl Segments<'_> {
         let [time, a, b] = self.inputs.map(|input| self.load(r, &rows, input));
         let measure = self.measure;
         let rhs = self.load(r, &rows, measure.map(|(_, rhs)| rhs).unwrap_or_default())?;
-        let [time, mut a, mut b, mut rhs] =
-            [time?, a?, b?, rhs].map(|i| self.block[i].1.iter().copied());
+        let time = self.block[time?].1.iter().copied();
+        let [mut a, mut b, mut rhs] = [a?, b?, rhs].map(|i| {
+            let (_, values, scales) = &self.block[i];
+            let mut scales = scales.iter().copied();
+            values.iter().map(move |&value| Operand {
+                value,
+                scale: scales.next().unwrap_or(0.),
+            })
+        });
         // The clock is always recorded. Empty probe slices supply ground
         // without allocating or streaming a block of zeros.
         let mut samples = time.map(move |t| {
-            let (a, b) = (a.next().unwrap_or(0.), b.next().unwrap_or(0.));
-            let values = measure.map_or([a, b], |(m, _)| {
-                m.project(t, [a, b, rhs.next().unwrap_or(0.)])
+            let (a, b) = (a.next().unwrap_or_default(), b.next().unwrap_or_default());
+            let values = measure.map_or([a.value, b.value], |(m, _)| {
+                m.project_operands(t, [a, b, rhs.next().unwrap_or_default()])
             });
             (t, values)
         });
@@ -560,6 +582,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_2138_differential_replay_preserves_infinite_block_bounds() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("bounds.zwf");
+        let mut writer = Writer::new(
+            File::create(&path)?,
+            &["time_s".into(), "v(p)".into(), "v(n)".into()],
+        )?;
+        writer.row(&[0., 2., 1.])?;
+        writer.row(&[1., f64::INFINITY, 1.])?;
+        writer.finish()?;
+        let mut r = Recording::open(File::open(path)?)?;
+        let block = r.next_matching_block(&mut (0..2), |r, span| {
+            let diff = |p, n| Input(Some(p), Some(n));
+            assert_eq!(diff(1, 2).bounds(r, span, true)?, Some((1., f64::INFINITY)));
+            assert_eq!(
+                diff(2, 1).bounds(r, span, true)?,
+                Some((f64::NEG_INFINITY, -1.))
+            );
+            Ok(true)
+        })?;
+        assert_eq!(block, Some(0..2));
+        Ok(())
     }
 
     #[test]

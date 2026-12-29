@@ -113,6 +113,8 @@ fn wide_logic_and_binary64_edges_preserve_low_bits() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].array()[2].string(), "bus");
     assert_eq!(rows[1].array()[2].string(), "in");
+    assert_eq!(rows[1].array()[3].string(), "1");
+    assert_eq!(rows[1].array()[4].string(), "1.0000000000000002");
 }
 
 #[test]

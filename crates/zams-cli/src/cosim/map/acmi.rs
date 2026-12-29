@@ -181,12 +181,16 @@ impl Cards<'_> {
                     None => self.owner_of(port.island(), node, islands)?,
                 };
                 if let std::collections::btree_map::Entry::Vacant(entry) = by_owner.entry(owner) {
-                    let (name, domain) =
-                        self.auto_domain(&port.name, port.instance(), &e, owner, islands)?;
-                    let mut selected = base.clone();
-                    selected.domain = Some(name.clone());
-                    domain.apply(&mut selected)?;
-                    let selected = self.settings(&port.binding, &port.name, selected)?;
+                    let selected =
+                        match self.auto_domain(&port.name, port.instance(), &e, owner, islands)? {
+                            Some((name, domain)) => {
+                                let mut selected = base.clone();
+                                selected.domain = Some(name.clone());
+                                domain.apply(&mut selected)?;
+                                self.settings(&port.binding, &port.name, selected)?
+                            }
+                            None => e.clone(),
+                        };
                     entry.insert(selected);
                 }
                 bits.push(owner);
@@ -229,6 +233,8 @@ impl Cards<'_> {
         Ok((e, owners))
     }
 
+    /// Unscoped domains must match the pin's explicit rails, even when only
+    /// one domain is declared.
     pub(super) fn auto_domain(
         &self,
         port_name: &str,
@@ -236,7 +242,7 @@ impl Cards<'_> {
         e: &Electrical,
         island: Option<&str>,
         islands: &BTreeMap<String, String>,
-    ) -> Result<(&String, &Domain)> {
+    ) -> Result<Option<(&String, &Domain)>> {
         let scope = instance.unwrap_or(self.scope);
         // Use the pin's local namespace for *both* declared and mapped rails.
         // A dotted rail may be a real hierarchical node, even if its first
@@ -245,7 +251,11 @@ impl Cards<'_> {
         let context = names.iter().position(|&name| Some(name) == island);
         let probed = context.is_some() && self.decks.values().all(|d| d.has_node.is_some());
         let identity = |rail: &str| -> Result<Option<(String, String)>> {
-            let (owner, local) = if probed {
+            // Numeric supplies have no node to probe. Compare their voltage
+            // separately before inheriting any domain settings.
+            let (owner, local) = if rail.is_empty() {
+                (island.unwrap_or(""), rail)
+            } else if probed {
                 let probe =
                     |i: usize, local: &str| self.decks[names[i]].has_node.as_ref().unwrap()(local);
                 let (i, local) =
@@ -276,15 +286,12 @@ impl Cards<'_> {
         let keys = parents
             .chain(scope.rsplit('.'))
             .chain(island.filter(|s| !s.is_empty()));
-        for (name, domain) in keys
-            .filter_map(|key| self.domains.get_key_value(key))
-            .chain(self.domains.iter().filter(|_| self.domains.len() == 1))
-        {
+        for (name, domain) in keys.filter_map(|key| self.domains.get_key_value(key)) {
             let pair = &domain.rails;
             if (e.mapped[0] || domain.volts.is_some() || identity(&pair[0])?.is_some())
                 && (e.mapped[1] || identity(&pair[1])?.is_some())
             {
-                return Ok((name, domain));
+                return Ok(Some((name, domain)));
             }
         }
 
@@ -292,6 +299,7 @@ impl Cards<'_> {
         // order chooses a stable spelling among aliases of the same rails.
         let mapped = [identity(&e.rails[0])?, identity(&e.rails[1])?];
         let mut candidate = None;
+        let mut all_remote = true;
         let error = |problem: &str| {
             format!(
                 "{problem} vsup=auto for port {} (instance {scope}): select a domain from {:?} or specify vdd and vss",
@@ -301,7 +309,17 @@ impl Cards<'_> {
         for (name, domain) in self.domains {
             let pair = &domain.rails;
             let rails = [identity(&pair[0])?, identity(&pair[1])?];
-            if (0..2).any(|i| rails[i].is_none() || (e.mapped[i] && rails[i] != mapped[i])) {
+            if rails[0].is_none()
+                && qualified_rail(&pair[0], islands).is_some_and(|(owner, _)| Some(owner) != island)
+            {
+                continue;
+            }
+            all_remote = false;
+            if (0..2).any(|i| rails[i].is_none() || (e.mapped[i] && rails[i] != mapped[i]))
+                || (e.mapped[0]
+                    && e.rails[0].is_empty()
+                    && e.supply != domain.volts.map(Supply::Volts))
+            {
                 continue;
             }
             let mut params = Electrical::default();
@@ -315,8 +333,13 @@ impl Cards<'_> {
                 candidate = Some(((name, domain), key));
             }
         }
+        // Keep a powered pin's own defaults only if every declaration
+        // belongs to another island. A local conflict still needs a choice.
+        if all_remote && e.mapped[0] && mapped[0].is_some() {
+            return Ok(None);
+        }
         candidate
-            .map(|(pair, _)| pair)
+            .map(|(pair, _)| Some(pair))
             .ok_or_else(|| error("no compatible domain for").into())
     }
 }
@@ -941,6 +964,119 @@ mod tests {
         }}}"#;
         let map = Map::elaborate(src, Path::new("."), Some("{}"), &Flags::new(), &[])?;
         assert_eq!(map.a2d[0].electrical.rails, ["Dd", "GND"]);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2118_unscoped_domain_cannot_override_a_different_local_rail() -> Result<()> {
+        let src = r#"{"schema_version":3,"structure":{
+            "islands":{"die":"die.sp"},
+            "domains":{"weak":{"vdd":"die.core","r_on":5000}},
+            "ports":{"d2a":[{"port":"p","node":"die.n","vdd":"io"}]}}}"#;
+        let elaborate = |s| Map::elaborate(s, Path::new("."), Some("{}"), &Flags::new(), &[]);
+        let err = elaborate(src).err().expect("conflicting local supplies");
+        assert!(err
+            .to_string()
+            .contains("no compatible domain for vsup=auto for port p"));
+        let explicit = src.replace(r#""vdd":"io""#, r#""vdd":"io","vss":"0""#);
+        let map = elaborate(&explicit)?;
+        assert_eq!(map.d2a[0].electrical.ie.model.rhi, 50.);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2118_auto_distinguishes_numeric_and_named_supplies() -> Result<()> {
+        let src = r#"{"schema_version":3,"structure":{
+            "domains":{"core":{"vdd":"vdd"},"io":{"vdd":3.3}},
+            "ports":{"d2a":[{"port":"p","node":"n"}]}}}"#;
+        let elaborate = |s| {
+            Map::elaborate_with(s, Path::new("."), None, None, &Flags::new(), &[], |_, _| {
+                let deck = DeckBinding {
+                    config: None,
+                    projects: vec![],
+                    has_node: Some(Box::new(|n| Ok(matches!(n, "n" | "vdd" | "0")))),
+                };
+                Ok(BTreeMap::from([(String::new(), deck)]))
+            })
+        };
+        let err = elaborate(src).err().expect("two distinct supplies");
+        assert!(err.to_string().contains("ambiguous vsup=auto for port p"));
+        let named = src.replace(r#""node":"n""#, r#""node":"n","vdd":"vdd""#);
+        assert_eq!(
+            elaborate(&named)?.d2a[0].electrical.domain.as_deref(),
+            Some("core")
+        );
+        let numeric = src.replace(r#""node":"n""#, r#""node":"n","domain":"io""#);
+        assert_eq!(
+            elaborate(&numeric)?.d2a[0].electrical.supply,
+            Some(Supply::Volts(3.3))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2118_remote_domains_leave_a_powered_island_alone() -> Result<()> {
+        let src = r#"{"schema_version":3,"structure":{
+            "islands":{"die":"die.sp","pad":"pad.sp"},
+            "domains":{"core":{"vdd":"die.core","r_on":5000},"io":{"vdd":"die.io","r_on":1000}},
+            "ports":{"d2a":[{"port":"p","node":"pad.n","vdd":"dd"}]}}}"#;
+        let elaborate = |s: &str| Map::elaborate(s, Path::new("."), Some("{}"), &Flags::new(), &[]);
+        let map = elaborate(src)?;
+        let pin = &map.d2a[0].electrical;
+        assert_eq!(pin.rails, ["dd", "0"]);
+        assert_eq!(pin.ie.model.rhi, 50.);
+        assert!(pin.domain.is_none());
+        for invalid in [
+            src.replace(r#","vdd":"dd""#, ""),
+            src.replace("die.io", "pad.io"),
+        ] {
+            let err = elaborate(&invalid)
+                .err()
+                .expect("missing or conflicting local supply");
+            assert!(err
+                .to_string()
+                .contains("no compatible domain for vsup=auto for port p"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2118_numeric_pin_rejects_driver_defaults_from_a_different_voltage() -> Result<()> {
+        let src = r#"{"schema_version":3,"structure":{
+            "domains":{"weak":{"vdd":1.0,"r_on":5000}},
+            "ports":{"d2a":[{"port":"p","node":"n","vdd":3.3}]}}}"#;
+        let map = Map::elaborate(src, Path::new("."), Some("{}"), &Flags::new(), &[])?;
+        let pin = &map.d2a[0].electrical;
+        assert_eq!(pin.supply, Some(Supply::Volts(3.3)));
+        assert_eq!(pin.ie.model.rhi, 50.);
+        assert!(pin.domain.is_none());
+
+        // Fixed logic pins skip inference. Call the shared fallback directly
+        // too, since an electrical pad can still need a return node.
+        let domains = BTreeMap::from([(
+            "weak".into(),
+            Domain {
+                rails: [String::new(), "0".into()],
+                volts: Some(1.),
+                params: Parameters::default(),
+            },
+        )]);
+        let cards = Cards {
+            domains: &domains,
+            scope: "dut",
+            config: None,
+            decks: &BTreeMap::new(),
+            modules: &BTreeMap::new(),
+            defaults: &Settings::default(),
+            rules: &BTreeMap::new(),
+            extended_ie: true,
+        };
+        let select = |e| cards.auto_domain("p", None, e, None, &map.islands);
+        let err = select(pin).err().expect("different numeric supplies");
+        assert!(err.to_string().contains("no compatible domain"));
+        let mut matching = pin.clone();
+        matching.set_vdd("", Some(1.));
+        assert_eq!(select(&matching)?.unwrap().0, "weak");
         Ok(())
     }
 

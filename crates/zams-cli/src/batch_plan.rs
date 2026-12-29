@@ -425,7 +425,7 @@ struct FourierBatch {
 impl FourierBatch {
     fn prepare(&mut self, steps: &[AnalysisPlan], lines: &[SpiceLine]) -> Result<()> {
         let mut first = BTreeMap::new();
-        for step in steps {
+        for step in steps.iter().filter(|s| s.analysis == Analysis::Four) {
             let Some(window) = step.window else { continue };
             let text = &lines[step.index].text;
             // A Monte Carlo trial has its own circuit, even at the same point.
@@ -897,19 +897,15 @@ impl BatchPlan {
                             })?,
                     );
                 }
-                Analysis::Op
-                | Analysis::Ac
-                | Analysis::Dc
-                | Analysis::Tf
-                | Analysis::Noise
-                | Analysis::Sp
-                | Analysis::Sens
-                | Analysis::Stb
-                | Analysis::Xf
-                | Analysis::Hb
-                | Analysis::Pss
-                | Analysis::Pnoise
-                | Analysis::Hbxf => (),
+                _ => {
+                    // All bias solves need the same waveform defaults at t=0
+                    // as the standalone readers, even for small-signal analyses.
+                    step.window = declared.iter().rev().find_map(|&(kind, index)| {
+                        (kind == Analysis::Tran
+                            && schedule.group(index) == schedule.group(step.index))
+                        .then_some(index)
+                    });
+                }
             }
         }
         Self::bind_outputs(&cards, opts, &mut steps, &sites)?;
@@ -1197,6 +1193,8 @@ impl BatchPlan {
                 }
                 let (before, count) = cards::take_scalar_option(&line.text, "monte")
                     .map_err(|e| crate::front::located(line, e))?;
+                let bias_window =
+                    declared == Analysis::Tran && !matches!(kind, Analysis::Tran | Analysis::Four);
                 if let Some(count) = count {
                     let n = count
                         .parse::<u64>()
@@ -1205,7 +1203,7 @@ impl BatchPlan {
                         .ok_or_else(|| {
                             crate::front::located(line, "expected monte=N, N positive")
                         })?;
-                    if monte.replace(n).is_some() {
+                    if !bias_window && monte.replace(n).is_some() {
                         return Err(crate::front::located(line, "duplicate monte").into());
                     }
                     let mut body = before.trim();
@@ -1217,6 +1215,13 @@ impl BatchPlan {
                     } else {
                         body.into()
                     };
+                }
+                if bias_window {
+                    // Borrow timing only. UIC belongs to transient startup.
+                    let args = crate::front::Startup::default()
+                        .spice(cards::split(&line.text).1, line.source.as_ref())
+                        .map_err(|e| crate::front::located(line, e))?;
+                    line.text = format!(".tran {args}");
                 }
             }
             if monte.is_some() && declarations > 1 {

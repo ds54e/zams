@@ -737,6 +737,64 @@ Rs solo 0 1k
 }
 
 #[test]
+fn issue_2118_single_domain_only_loads_its_own_island() {
+    let b = Bench::new();
+    b.put(
+        "core.sp",
+        "core\nVdd vdd 0 1\nRn n 0 10k\n.tran 10p 1n\n.end",
+    );
+    b.put("io.sp", "io\nVdd vdd 0 3.3\nRn n 0 10k\n.tran 10p 1n\n.end");
+    b.put(
+        "dut.sv",
+        "module dut(output c, p); assign c=1; assign p=1; endmodule",
+    );
+    let map = r#"{"schema_version":3,"structure":{
+        "islands":{"core":"core.sp","io":"io.sp"},
+        "domains":{"weak":{"vdd":"core.vdd","r_on":5000}},
+        "settings":{"vdd":"vdd"},
+        "ports":{"d2a":[{"port":"c","node":"core.n"},{"port":"p","node":"io.n"}]}}}"#;
+    b.put("map.json", map);
+    let run = |n: &str| {
+        b.command(&[
+            "cosim",
+            "dut.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "map.json",
+            "--digital-backend",
+            "icarus",
+            "--threads",
+            n,
+            "--probe",
+            "v(core.n),v(io.n)",
+        ])
+        .env("RAYON_NUM_THREADS", n)
+        .output()
+        .unwrap()
+    };
+    let serial = success(run("1"));
+    let wave = b.bytes("cosim.xwf2");
+    assert_eq!(serial, success(run("4")));
+    assert!(wave == b.bytes("cosim.xwf2"));
+    let mut trace = b.wave("cosim.xwf2");
+    for (node, supply, resistance) in [("v(core.n)", 1., 5000.), ("v(io.n)", 3.3, 50.)] {
+        let expected = supply * 10000. / (10000. + resistance);
+        assert!(
+            (column(&mut trace, node)[0] - expected).abs() < 1e-12,
+            "{serial}"
+        );
+    }
+
+    // Without an explicit local supply, auto selection still has to fail.
+    b.put("map.json", &map.replace(r#""settings":{"vdd":"vdd"},"#, ""));
+    let out = run("1");
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("no compatible domain for vsup=auto for port p"));
+}
+
+#[test]
 fn unqualified_domain_and_rule_rails_resolve_in_their_own_islands() {
     let b = Bench::new();
     b.put("core.sp", "core\nVdd vc 0 1\nVout out 0 0.9\n.tran 1p 10p");

@@ -1,8 +1,8 @@
 //! Streaming measurements over transient endpoints and DC/AC sweep points.
 pub(super) mod checkpoint;
 use crate::probe_core::{
-    dense_difference, interpolate, intersection, phase_near, ArcKind, Component, Direction,
-    Reduction, Signal, SignalArc, Window,
+    interpolate, intersection, phase_near, ArcKind, Component, Direction, Reduction, Signal,
+    SignalArc, Window,
 };
 use crate::{
     analysis::op::Signals,
@@ -94,6 +94,37 @@ struct WhenRhs {
     text: String,
 }
 
+// Keep the scale of a voltage subtraction until its trigger level is
+// known. Only trigger samples are snapped, never the measured output.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Operand {
+    pub value: f64,
+    pub scale: f64,
+}
+
+impl Operand {
+    pub(crate) fn sample(law: SampleLaw, p: f64, n: f64) -> Self {
+        Self {
+            value: law.value(p - n),
+            scale: if matches!(law, SampleLaw::Difference) {
+                p.abs().max(n.abs())
+            } else {
+                0.
+            },
+        }
+    }
+
+    fn trigger(self, level: f64, kind: ArcKind) -> f64 {
+        if self.scale > self.value.abs().max(level.abs())
+            && (self.value - level).abs() <= kind.roundoff(self.scale)
+        {
+            level
+        } else {
+            self.value
+        }
+    }
+}
+
 impl WhenRhs {
     fn parse(
         text: &str,
@@ -136,6 +167,23 @@ impl WhenRhs {
             expr,
             text: text.into(),
         })
+    }
+
+    fn comparison(&self, t: f64, lhs: Operand, other: Operand, kind: ArcKind) -> [f64; 2] {
+        let inputs = [lhs.value, other.value];
+        let target = self.expr.value(&inputs, t);
+        // Cancellation can occur in the probe or in the expression itself.
+        // A replayed single-ended probe has only its value for scale.
+        let slope = self.expr.eval(&inputs, t, 1).1;
+        let rhs_band = kind.roundoff(other.scale.max(other.value.abs())) * slope.abs();
+        let x = if kind.level_equal(lhs.value, target)
+            || (rhs_band.is_finite() && (lhs.value - target).abs() <= rhs_band)
+        {
+            target
+        } else {
+            lhs.trigger(target, kind)
+        };
+        [x, target]
     }
 }
 
@@ -426,7 +474,7 @@ impl Measure {
         &self,
         axis: &[f64],
         outer: &[f64],
-        mut read: impl FnMut(&str, bool) -> Result<Vec<f64>>,
+        mut read: impl FnMut(&str, bool) -> Result<Vec<Operand>>,
         mut emit: impl FnMut(Option<f64>, MeasOutcome),
     ) -> Result<()> {
         if !outer.is_empty() && outer.len() != axis.len() {
@@ -451,7 +499,7 @@ impl Measure {
             let mut inputs = vec![0.; columns.len()];
             for (i, curve) in curves.enumerate() {
                 for (value, column) in inputs.iter_mut().zip(&columns) {
-                    *value = column[i];
+                    *value = column[i].value;
                 }
                 let x = expr.value(&inputs, 0.);
                 let outcome = if x.is_finite() {
@@ -484,11 +532,11 @@ impl Measure {
                 acc = self.accumulator();
             }
             let probes = columns.each_ref().map(|column| match column.as_slice() {
-                [] => 0.,
+                [] => Operand::default(),
                 [v] => *v,
                 v => v[i],
             });
-            acc.record(t, self.project(t, probes));
+            acc.record(t, self.project_operands(t, probes));
         }
         emit(outer.last().copied(), acc.finish().into());
         Ok(())
@@ -832,15 +880,38 @@ impl Measure {
         }
     }
 
-    // Reduce a moving trigger to a zero crossing before streaming the
-    // output and trigger through the ordinary two-channel interpolator.
-    // Halving both operands keeps opposite finite extremes representable.
-    pub(crate) fn project(&self, t: f64, [out, lhs, other]: [f64; 3]) -> [f64; 2] {
-        let Some(rhs) = self.output_condition() else {
-            return [out, lhs];
-        };
-        let target = rhs.expr.value(&[lhs, other], t);
-        [out, lhs * 0.5 - target * 0.5]
+    fn arc_kind(&self) -> ArcKind {
+        match self.analysis.as_str() {
+            "tran" => ArcKind::Tran,
+            "dc" => ArcKind::Dc,
+            _ => ArcKind::Ordinary,
+        }
+    }
+
+    pub(crate) fn project_operands(&self, t: f64, [a, b, c]: [Operand; 3]) -> [f64; 2] {
+        let kind = self.arc_kind();
+        match &self.kind {
+            Kind::When(_, Some(rhs)) => rhs.comparison(t, a, b, kind),
+            Kind::When(edge, None) => [a.trigger(edge.level, kind), b.value],
+            Kind::Delay(first, last) => {
+                let trigger = |edge: &Trigger, sample: Operand| match edge {
+                    Trigger::At(_) => sample.value,
+                    Trigger::Crossing(e) => sample.trigger(e.level, kind),
+                };
+                [trigger(first, a), trigger(last, b)]
+            }
+            Kind::FindWhen(_, edge, rhs) | Kind::DerivWhen(_, edge, rhs) => {
+                let trigger = if let Some(rhs) = rhs {
+                    // Halving both operands keeps opposite finite extremes representable.
+                    let [lhs, target] = rhs.comparison(t, b, c, kind);
+                    lhs * 0.5 - target * 0.5
+                } else {
+                    b.trigger(edge.level, kind)
+                };
+                [a.value, trigger]
+            }
+            _ => [a.value, b.value],
+        }
     }
 
     pub(crate) fn rail(name: &str, node: &str, reference: &str, branch: &str) -> [Self; 3] {
@@ -1365,12 +1436,9 @@ impl Reading<'_> {
         // Split a moving trigger at extrema of the difference, which can
         // fall between extrema of the individual probes.
         let [first, stage, last] = [0., step.middle, 1.].map(|u| {
-            self.accumulator.spec.project(
-                interpolate(step.start, step.end, u),
-                self.nodes.map(|(BoundSignal(p, n, law), _)| {
-                    law.value(dense_difference(step, (p, n), u))
-                }),
-            )
+            self.values(interpolate(step.start, step.end, u), |node| {
+                step.node_at(node, u)
+            })
         });
         std::array::from_fn(|i| Quadratic::through(first[i], stage[i], last[i], step.middle))
     }
@@ -1409,10 +1477,10 @@ impl Reading<'_> {
         let nodes = self.nodes;
         let spec = self.accumulator.spec;
         let signals = |u, t| {
-            spec.project(
+            spec.project_operands(
                 t,
                 nodes.map(|(BoundSignal(p, n, law), _)| {
-                    law.value(dense_difference(step, (p, n), u))
+                    Operand::sample(law, step.node_at(p, u), step.node_at(n, u))
                 }),
             )
         };
@@ -1487,14 +1555,16 @@ impl Reading<'_> {
         at: zams_api::PhysTime,
         time: f64,
     ) -> Result<()> {
-        let mut values = [0.; 3];
+        let mut values = [Operand::default(); 3];
         // Transient measurements use real-valued node and branch differences.
         for (value, (BoundSignal(p, n, law), _)) in values.iter_mut().zip(self.nodes) {
-            *value = law.value(
-                bridge.group_voltage_at(group, at, p)? - bridge.group_voltage_at(group, at, n)?,
+            *value = Operand::sample(
+                law,
+                bridge.group_voltage_at(group, at, p)?,
+                bridge.group_voltage_at(group, at, n)?,
             );
         }
-        let values = self.accumulator.spec.project(time, values);
+        let values = self.accumulator.spec.project_operands(time, values);
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
             // Sealed endpoint samples carry no area, including post-event jumps.
             self.accumulator.prev = Some((time, values));
@@ -1596,7 +1666,7 @@ impl Reading<'_> {
 
     pub(crate) fn state_values(&self, c: &Circuit, t: f64, x: &[f64]) -> Result<[f64; 2]> {
         let spec = self.accumulator.spec;
-        let mut inputs = self.nodes.map(|(signal, _)| signal.voltage(x));
+        let mut inputs = self.operands(|n| zams_solve::voltage(x, n));
         if let Some(opvars) = &self.opvars {
             let mut values = [0.; 3];
             let time = if spec.analysis == "tran" { t } else { 0. };
@@ -1605,18 +1675,21 @@ impl Reading<'_> {
                 .sample_at(c, x, time, &mut values[..opvars.slots.len()])
                 .map_err(|e| crate::front::located_at(spec.origin.as_ref(), e))?;
             for (&slot, value) in opvars.slots.iter().zip(values) {
-                inputs[slot] = value;
+                inputs[slot] = Operand { value, scale: 0. };
             }
         }
-        Ok(spec.project(t, inputs))
+        Ok(spec.project_operands(t, inputs))
+    }
+
+    fn operands(&self, read: impl Fn(Node) -> f64) -> [Operand; 3] {
+        self.nodes
+            .map(|(BoundSignal(p, n, law), _)| Operand::sample(law, read(p), read(n)))
     }
 
     pub(crate) fn values(&self, t: f64, read: impl Fn(Node) -> f64) -> [f64; 2] {
-        self.accumulator.spec.project(
-            t,
-            self.nodes
-                .map(|(BoundSignal(p, n, law), _)| law.value(read(p) - read(n))),
-        )
+        self.accumulator
+            .spec
+            .project_operands(t, self.operands(read))
     }
     pub fn ac_values(&self, read: impl Fn(Node) -> (f64, f64)) -> [Option<f64>; 2] {
         [self.nodes[0], self.nodes[1]].map(|(signal, c)| {
@@ -1792,7 +1865,7 @@ impl Accumulator<'_> {
         let mut next = y;
         self.record_arcs(std::array::from_fn(|i| {
             let mut arc = SignalArc {
-                kind: ArcKind::Ordinary,
+                kind: self.spec.arc_kind(),
                 t0,
                 t,
                 x: x[i],
@@ -1800,11 +1873,10 @@ impl Accumulator<'_> {
                 defined: [left[i], right[i]],
                 curvature: 0.,
             };
-            if self.spec.analysis == "tran" {
-                arc.kind = ArcKind::Tran;
-            } else if self.spec.analysis == "dc" {
-                arc.kind = ArcKind::Dc;
-            } else if arc.defined() && signals[i].is_some_and(|s| s.component == Component::Phase) {
+            if matches!(arc.kind, ArcKind::Ordinary)
+                && arc.defined()
+                && signals[i].is_some_and(|s| s.component == Component::Phase)
+            {
                 // Carry the short arc across the entire trace, including
                 // edge thresholds. An undefined phasor starts a new chain.
                 let turns = (arc.x / 360.).trunc();
@@ -1976,9 +2048,8 @@ impl Accumulator<'_> {
                 if self.result.is_some() && e.count.is_some() {
                     return;
                 }
-                let trigger = if let Some(rhs) = rhs {
-                    let a = rhs.expr.value(&[x, arcs[1].x], t0);
-                    let b = rhs.expr.value(&[y, arcs[1].y], t);
+                let trigger = if rhs.is_some() {
+                    let (a, b) = (arcs[1].x, arcs[1].y);
                     let (mut left, mut right) = (x - a, y - b);
                     if left.is_infinite() || right.is_infinite() {
                         // Opposite finite terminals can overflow the residual.
@@ -2807,6 +2878,22 @@ R1 x 0 1k
             transient_value(&format!("deriv v(a) at={}", base + 2.), &adjacent)?,
             -1.
         );
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2138_expression_thresholds_never_prune_replay_blocks() -> Result<()> {
+        for op in ["when", "find v(c) when", "deriv v(c) when"] {
+            let spec = Measure::parse(
+                &format!("tran m {op} v(a)='100*v(b,ref)' rise=1"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            assert!(spec.accumulator().may_contribute(|_| -> Result<_> {
+                panic!("raw bounds cannot exclude a crossing of a scaled threshold")
+            })?);
+        }
         Ok(())
     }
 

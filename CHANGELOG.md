@@ -2,6 +2,12 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+**Co-simulation compatibility.** With `vsup=auto`, a pin whose explicit rail conflicts with the only unscoped domain in its island now reports “no compatible domain”. An unscoped numeric supply and a named rail can also make automatic selection ambiguous. Select the domain by name or specify both `vdd` and `vss` on the pin.
+
+**Checkpoint compatibility.** Zams rejects older checkpoints that contain crossings with expression thresholds or differential triggers. Restart those simulations from the beginning to rebuild the crossing counts.
+
+**Waveform event output.** `wave query --events` now prints decimal values for `a2d_real` and `d2a_real` rows in CSV and JSON. Update readers that expect hexadecimal words. The event files still store the original bits.
+
 ## 0.62.0 (2026-12-29)
 
 This release hardens transient, periodic, harmonic balance, loop-gain and mixed-signal cosimulation accuracy across edge cases while keeping 0-ULP thread determinism, and streamlines the human README and AI documentation entry point. See the [release notes](.github/release-notes/v0.62.0.md) for solver changes and verification details.

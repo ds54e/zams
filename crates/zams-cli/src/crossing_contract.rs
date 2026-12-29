@@ -20,21 +20,39 @@ pub enum ArcKind {
 }
 
 impl ArcKind {
+    fn level_steps(self) -> u64 {
+        match self {
+            Self::Ordinary => 0,
+            Self::Dc => 4,
+            Self::Tran => 16,
+        }
+    }
+
+    /// Roundoff in a difference follows the spacing of its operands,
+    /// even when the result is close to zero.
+    pub fn roundoff(self, scale: f64) -> f64 {
+        // Infinite extrema already force replay to examine the block.
+        if !scale.is_finite() {
+            return 0.;
+        }
+        let spacing = if scale == f64::MAX {
+            scale - scale.next_down()
+        } else {
+            scale.next_up() - scale
+        };
+        self.level_steps() as f64 * spacing
+    }
+
     // The initial bias and the first transient solve can differ by ten
     // representable steps at the same time (#1485). Use a small ULP band
     // around the level, never an absolute voltage or minimum elapsed time.
     pub fn level_equal(self, value: f64, level: f64) -> bool {
-        let steps = match self {
-            Self::Ordinary => 0,
-            Self::Dc => 4,
-            Self::Tran => 16,
-        };
         value == level
             || (value.is_finite()
                 && level.is_finite()
                 && value != 0.
                 && level != 0.
-                && value.to_bits().abs_diff(level.to_bits()) <= steps)
+                && value.to_bits().abs_diff(level.to_bits()) <= self.level_steps())
     }
 
     /// Count arrival at a plateau, never departure or chatter within it.

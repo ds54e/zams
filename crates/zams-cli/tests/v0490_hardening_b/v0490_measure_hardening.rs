@@ -21,6 +21,20 @@ fn check_parity(serial: &str, parallel: &str) -> Json {
     report
 }
 
+fn run_at_both_thread_counts(b: &Bench, args: &[&str]) -> Json {
+    let run = |n: &str| {
+        let out = b
+            .command(args)
+            .args(["--threads", n, "--json"])
+            .env("RAYON_NUM_THREADS", n)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    check_parity(&run("1"), &run("4"))
+}
+
 fn waveform(rows: &[[f64; 3]]) -> Bench {
     waveform_with("v(b)", rows)
 }
@@ -56,6 +70,348 @@ fn check_wave(b: &Bench, op: &str, expected: Option<f64>) {
         assert!(matches!(value, Json::Null), "{card}: {doc:?}");
         assert_eq!(doc["status"].string(), "INCONCLUSIVE");
     }
+}
+
+#[test]
+fn issue_2130_pulse_bias_uses_the_deck_print_step() {
+    let b = Bench::new();
+    for (source, bias) in [
+        ("PULSE(0 1 -5n)", 0.125),
+        ("PULSE(0 1 -5n 0 0 50n 100n)", 0.125),
+        ("PULSE(0 1 -5n 20n 20n 50n 100n)", 0.125),
+        ("DC 0.8 PULSE(0 1 -5n)", 0.4),
+    ] {
+        b.deck(&format!(
+            "V1 a 0 {source}
+R1 a b 1k
+R2 b 0 1k
+V2 c 0 0
+R3 c 0 1k
+.op
+.dc V2 0 1 0.5
+.param dt=20n
+.tran {{dt}} 200n
+.meas dc bias find v(b) at=0.5
+.meas tran start find v(b) at=0"
+        ));
+        let batch = run_at_both_thread_counts(&b, &["case.sp"]);
+        let runs = batch["runs"].array();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[1]["measurements"]["bias"].number(), bias, "{source}");
+        assert_eq!(runs[2]["measurements"]["start"].number(), 0.125);
+        for (i, args) in [
+            (0, &["op", "case.sp"][..]),
+            (1, &["dc", "case.sp", "--probe", "v(b)"][..]),
+        ] {
+            let single = run_at_both_thread_counts(&b, args);
+            for run in [&runs[i], &single["runs"].array()[0]] {
+                let table = &run["table"];
+                let col = table["columns"]
+                    .array()
+                    .iter()
+                    .position(|c| c["name"].string() == "v(b)")
+                    .unwrap();
+                for row in table["rows"].array() {
+                    assert_eq!(row.at(col), bias, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_2130_small_signal_analyses_share_the_diode_bias() {
+    let b = Bench::new();
+    let solve = |dc: &str| {
+        b.deck(&format!(
+            "V1 a 0 {dc} PULSE(0 1 -5n) AC 1
+R1 a b 1k
+D1 b 0 dm
+.model dm d(is=1e-8)
+P1 b 0 z0=1meg
+.sp lin 2 1k 2k 0
+.op
+.ac lin 2 1k 2k
+.tf v(b) V1
+.noise V(b) V1 lin 2 1k 2k
+.tran 20n 200n
+.save v(b)"
+        ));
+        let batch = run_at_both_thread_counts(&b, &["case.sp", "-o", "bias.csv"]);
+        let runs = batch["runs"].array();
+        let gain = runs[2]["table"]["rows"].array()[0].at(1);
+        assert_eq!(gain, runs[3]["results"]["gain"].number());
+        let ac = run_at_both_thread_counts(&b, &["ac", "case.sp", "--probe", "v(b)"]);
+        assert_eq!(
+            gain,
+            ac["runs"].array()[0]["table"]["rows"].array()[0].at(1)
+        );
+        // The batch JSON omits the SP matrix. Compare every CSV column.
+        let csv = b.text("bias.csv");
+        assert!(csv.contains("real(s_1_1)") && csv.contains("output_psd"));
+        csv
+    };
+    assert_eq!(solve(""), solve("DC 0.25"));
+}
+
+#[test]
+fn issue_2130_periodic_analyses_use_the_same_pulse_edges_as_standalone() {
+    let b = Bench::new();
+    let deck = |card: &str| {
+        b.deck(&format!(
+            "V1 a 0 PULSE(0 1 -5n 0 0 50n 100n)
+R1 a b 1k
+R2 b 0 1k
+{card}
+.tran 20n 200n
+.save v(b)"
+        ));
+    };
+    // Standalone PSS uses shooting. Integrate its piecewise linear waveform
+    // over a full period to compare with the zero harmonic of batch PSS.
+    deck("");
+    run_at_both_thread_counts(
+        &b,
+        &[
+            "pss",
+            "case.sp",
+            "--period",
+            "100n",
+            "--probe",
+            "v(b)",
+            "-o",
+            "cycle.json",
+        ],
+    );
+    let cycle = json::parse(&b.text("cycle.json"));
+    let samples = cycle["runs"].array()[0]["table"]["rows"].array();
+    let mean: f64 = samples
+        .windows(2)
+        .map(|w| (w[1].at(0) - w[0].at(0)) * (w[0].at(1) + w[1].at(1)) * 0.5 / 100e-9)
+        .sum();
+    // The 20 ns default rise and fall add 20 ns to the 50 ns plateau.
+    assert!((mean - 0.35).abs() < 1e-14);
+
+    deck(".hb 10meg 5");
+    let hb = run_at_both_thread_counts(&b, &["hb", "case.sp", "--probe", "v(b)"]);
+    let reference = hb["runs"].array()[0]["table"]["rows"].array();
+    assert_eq!(reference.len(), 6);
+    // Solve separately so the second analysis cannot reuse the first orbit.
+    for (analysis, card) in [("pss", ".pss fund=10meg harms=5"), ("hb", ".hb 10meg 5")] {
+        deck(card);
+        let batch = run_at_both_thread_counts(&b, &["case.sp"]);
+        let run = &batch["runs"].array()[0];
+        assert_eq!(run["analysis"].string(), analysis);
+        let rows = run["table"]["rows"].array();
+        assert_eq!(rows.len(), reference.len());
+        assert!((rows[0].at(4) - mean).abs() < 1e-14, "{analysis}: {rows:?}");
+        for (row, want) in rows.iter().zip(reference) {
+            for col in 1..=6 {
+                assert_eq!(
+                    row.at(col).to_bits(),
+                    want.at(col).to_bits(),
+                    "{analysis}: {row:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_2130_borrowing_timing_keeps_uic_and_trials_local() {
+    let b = Bench::new();
+    for (option, trials) in [("", 1), (" monte=2", 2)] {
+        b.deck(&format!(
+            "V1 a 0 PULSE(0 1 -5n)
+R1 a b 1k
+R2 b 0 1k
+V2 c 0 0
+R3 c 0 1k
+.op
+.dc V2 0 1 0.5{option}
+.tran 20n 200n uic monte=3
+.meas dc bias find v(b) at=0.5
+.save v(b)"
+        ));
+        let batch = run_at_both_thread_counts(&b, &["case.sp"]);
+        let runs = batch["runs"].array();
+        assert_eq!(runs.len(), 1 + trials + 3);
+        assert_eq!(runs[0]["analysis"].string(), "op");
+        assert_eq!(runs[0]["table"]["rows"].array()[0].at(0), 0.125);
+        for (i, run) in runs[1..=trials].iter().enumerate() {
+            assert_eq!(run["analysis"].string(), "dc");
+            assert_eq!(run["measurements"]["bias"].number(), 0.125);
+            if trials > 1 {
+                assert_eq!(run["coordinates"]["monte"].number(), i as f64);
+            }
+        }
+        for (i, run) in runs[1 + trials..].iter().enumerate() {
+            assert_eq!(run["analysis"].string(), "tran");
+            assert_eq!(run["coordinates"]["monte"].number(), i as f64);
+        }
+    }
+}
+
+#[test]
+fn issue_2138_ac_when_requires_a_scalar_threshold() {
+    let b = Bench::new();
+    let deck = |probe, target| {
+        b.deck(&format!(
+            "V1 b 0 DC 0 AC 1
+R1 b a 1k
+C1 a 0 1u
+.ac lin 2 1 1k
+.meas ac f when {probe}='{target}'"
+        ))
+    };
+    // Only DC and transient WHEN expressions can depend on another probe.
+    for (probe, target, diagnostic) in [
+        (
+            "vdb(a)",
+            "vdb(b)-3",
+            "invalid function vdb or argument count",
+        ),
+        ("v(a)", "v(b)*0.5", "expected constant expression"),
+    ] {
+        deck(probe, target);
+        let out = b.run(&["case.sp"], false);
+        assert_eq!(out.status.code(), Some(3));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(diagnostic), "{err}");
+    }
+    let crossing = |target| {
+        deck("vdb(a)", target);
+        let report = run_at_both_thread_counts(&b, &["case.sp"]);
+        report["runs"].array()[0]["measurements"]["f"].number()
+    };
+    assert_eq!(crossing("0-3"), crossing("-3"));
+}
+
+#[test]
+fn issue_2138_dc_counts_arrivals_after_terminal_cancellation() {
+    let b = Bench::new();
+    // The sense voltage starts on the level, rises back to it at k=2 and
+    // falls back at k=4. The common mode must not add an initial crossing.
+    b.deck(
+        "V1 k 0 0
+Vbus bus 0 12
+Vx x 0 51m
+Vy y 0 50e-18
+B1 s bus v='50m-10m*v(k)*(v(k)-2)*(v(k)-4)'
+R1 s bus 1k
+.dc V1 0 4 1
+.meas dc fixed when v(s,bus)=50m fall=1
+.meas dc moving when v(x)='v(s,bus)+1m' rise=1
+.meas dc offset when v(x)='v(s)-12+1m' rise=1
+.meas dc scaled when v(y)='1e-15*v(s,bus)' rise=1
+.meas dc found find v(k) when v(x)='v(s,bus)+1m' rise=1
+.meas dc span trig v(s,bus) val=50m rise=1 targ v(s,bus) val=50m fall=1",
+    );
+    for args in [&["case.sp"][..], &["dc", "case.sp", "--probe", "v(k)"][..]] {
+        let doc = run_at_both_thread_counts(&b, args);
+        let values = &doc["runs"].array()[0]["measurements"];
+        for name in ["fixed", "moving", "offset", "scaled", "found"] {
+            assert_eq!(values[name].number(), 4., "{values:?}");
+        }
+        assert_eq!(values["span"].number(), 2.);
+    }
+}
+
+#[test]
+fn issue_2138_control_keeps_terminal_scales_for_late_limits_and_dc_vectors() {
+    let b = Bench::new();
+    b.deck(
+        "V1 k 0 SIN(0 1 1meg)
+Vbus bus 0 12
+Vx x 0 51m
+B1 s bus v='50m-10m*v(k)*(v(k)-2)*(v(k)-4)'
+R1 s bus 1k
+.dc V1 0 4 1
+.tran 10n 3u
+.control
+run
+let lev = 0.05
+meas tran late when v(s,bus)=lev fall=1
+meas tran direct when v(s,bus)=50m fall=1
+setplot dc1
+meas dc fixed when v(s,bus)=50m fall=1
+meas dc moving when v(x)='v(s,bus)+1m' rise=1
+.endc",
+    );
+    let doc = run_at_both_thread_counts(&b, &["case.sp"]);
+    let runs = doc["runs"].array();
+    let dc = &runs[0]["measurements"];
+    assert_eq!(dc["fixed"].number(), 4.);
+    assert_eq!(dc["moving"].number(), 4.);
+    let tran = &runs[1]["measurements"];
+    let direct = tran["direct"].number();
+    assert!((direct - 1e-6).abs() < 1e-10);
+    assert_eq!(tran["late"].number().to_bits(), direct.to_bits());
+}
+
+#[test]
+fn issue_2138_sense_crossings_are_independent_of_common_mode() {
+    let b = Bench::new();
+    for supply in [0, 12] {
+        b.deck(&format!(
+            "Vbus bus 0 {supply}
+Vi s bus SIN(50m -25m 1meg)
+Vx x 0 51m
+R1 s bus 1k
+.tran 10n 3u
+.meas tran f1 when v(s,bus)=50m fall=1
+.meas tran moving when v(x)='v(s,bus)+1m' rise=1
+.meas tran offset when v(x)='v(s)-{supply}+1m' rise=1
+.meas tran td trig v(s,bus) val=50m rise=1 targ v(s,bus) val=50m fall=1"
+        ));
+        let doc = run_at_both_thread_counts(
+            &b,
+            &[
+                "sim",
+                "case.sp",
+                "--probe",
+                "v(s),v(bus),v(x)",
+                "--wave-grid",
+                "accepted",
+                "--wave-out",
+                "grid.zwf",
+            ],
+        );
+        let values = &doc["runs"].array()[0]["measurements"];
+        assert!((values["f1"].number() - 1e-6).abs() < 1e-12, "{values:?}");
+        assert!((values["td"].number() - 5e-7).abs() < 1e-12, "{values:?}");
+        check_wave(&b, "when v(s,bus)=50m fall=1", Some(values["f1"].number()));
+        let moving = values["moving"].number();
+        assert!((moving - 1e-6).abs() < 1e-12, "{values:?}");
+        check_wave(&b, "when v(x)='v(s,bus)+1m' rise=1", Some(moving));
+        let offset = values["offset"].number();
+        assert_eq!(offset.to_bits(), moving.to_bits(), "{values:?}");
+        check_wave(
+            &b,
+            &format!("when v(x)='v(s)-{supply}+1m' rise=1"),
+            Some(offset),
+        );
+    }
+}
+
+#[test]
+fn issue_2138_moving_threshold_retains_resolvable_early_crossings() {
+    let level = 0.4_f64;
+    let offset = |steps: u64| f64::from_bits(level.to_bits() + steps);
+    let below = f64::from_bits(level.to_bits() - 17);
+    let dt = 2_f64.powi(-72);
+    let b = waveform(&[
+        [0., level, level],
+        [0., level, offset(16)],
+        [dt, offset(17), level],
+        [2. * dt, below, level],
+        [3. * dt, offset(17), level],
+    ]);
+    for op in ["when v(a)=v(b) rise=1", "when v(a,b)=0 rise=1"] {
+        check_wave(&b, op, Some(2.5 * dt));
+    }
+    check_wave(&b, "find v(a) when v(a)=v(b) rise=1", Some(level));
+    check_wave(&b, "when v(a)=v(b) rise=2", None);
 }
 
 #[test]
@@ -290,6 +646,7 @@ fn pruning_cannot_discard_infinite_bounds_in_a_later_recording_block() {
     let b = waveform(&rows);
     check_wave(&b, "min v(a)", None);
     check_wave(&b, "when v(a)=0 rise=last", None);
+    check_wave(&b, "when v(a,b)=0 rise=last", None);
     check_wave(&b, "min v(a) to=24999", Some(-1.));
 }
 

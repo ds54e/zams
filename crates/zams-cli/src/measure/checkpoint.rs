@@ -13,7 +13,17 @@ fn average(kind: &Kind) -> bool {
 }
 
 fn version(readings: &[Reading]) -> &'static [u8] {
-    if readings.iter().any(|r| average(&r.accumulator.spec.kind)) {
+    if readings.iter().any(|r| match &r.accumulator.spec.kind {
+        Kind::When(e, rhs) | Kind::FindWhen(_, e, rhs) | Kind::DerivWhen(_, e, rhs) => {
+            rhs.is_some() || e.probe.negative.is_some()
+        }
+        Kind::Delay(a, b) => [a, b].iter().any(|t| t.probe().is_some_and(|p| p.negative.is_some())),
+        _ => false,
+    }) {
+        // Older WHEN state stored the unevaluated RHS probe. Neither that
+        // state nor differential edge counts can recover terminal roundoff.
+        b"ZAMSMEAS7"
+    } else if readings.iter().any(|r| average(&r.accumulator.spec.kind)) {
         // The accumulated area alone cannot recover the range of segment means.
         b"ZAMSMEAS6"
     } else if readings.iter().any(|r| {
@@ -213,6 +223,39 @@ mod tests {
     use super::*;
     use crate::measure::Measure;
     use zams_solve::CircuitBuilder;
+
+    #[test]
+    fn issue_2138_restart_requires_projected_expression_thresholds() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        let a = builder.node("a");
+        builder.node("b");
+        let circuit = builder.build()?;
+        let spec = Measure::parse(
+            "tran m when v(a)='v(b)+1' rise=1",
+            str::to_owned,
+            str::to_owned,
+            crate::expr::scalar,
+        )?;
+        let mut original = [spec.start(&circuit)?];
+        original[0].sample(0., |n| if n == a { 0.5 } else { 0. });
+        let image = encode(&original)?;
+        let mut resumed = [spec.start(&circuit)?];
+        let mut legacy = image.clone();
+        for version in b'2'..=b'6' {
+            legacy[VERSION.len() - 1] = version;
+            let err = restore(&mut resumed, &legacy).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("incompatible checkpoint .meas version"));
+        }
+        restore(&mut resumed, &image)?;
+        for rows in [&mut original, &mut resumed] {
+            rows[0].sample(2., |n| if n == a { 1.5 } else { 0. });
+            assert_eq!(rows[0].finish()?.1, 1.);
+        }
+        assert_eq!(encode(&original)?, encode(&resumed)?);
+        Ok(())
+    }
 
     #[test]
     fn restart_retains_crossing_offsets_and_scaled_window_sums() -> Result<()> {

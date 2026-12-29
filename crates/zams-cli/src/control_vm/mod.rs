@@ -4,7 +4,7 @@ mod expr;
 mod flow;
 mod output;
 use super::*;
-use crate::measure::MeasOutcome;
+use crate::measure::{MeasOutcome, Operand};
 use expr::Vector;
 pub(crate) use expr::{check_expression, check_vector_list, saved_vector};
 pub(crate) use flow::{alter_args, alter_path, DeviceEdits};
@@ -57,7 +57,7 @@ struct Data {
 struct Accepted {
     start: f64,
     times: Vec<f64>,
-    columns: BTreeMap<String, (raw::BoundSignal, Vec<f64>)>,
+    columns: BTreeMap<String, (raw::BoundSignal, Vec<Operand>)>,
 }
 
 fn native_tran(text: &str, value: impl Fn(&str) -> Result<f64>) -> Result<measure::Measure> {
@@ -125,8 +125,8 @@ impl Accepted {
         spec.default_tran_start(self.start);
         let mut reading = spec.accumulator();
         for (i, &time) in self.times.iter().enumerate() {
-            let probes = columns.map(|col| col.map_or(0., |v| v[i]));
-            reading.record(time, spec.project(time, probes));
+            let probes = columns.map(|col| col.map_or(Operand::default(), |v| v[i]));
+            reading.record(time, spec.project_operands(time, probes));
         }
         Some(match reading.finish() {
             Ok((_, x)) => MeasOutcome::Resolved(x),
@@ -560,19 +560,26 @@ impl State {
         if trace.columns.is_empty() {
             return Ok(());
         }
+        let sample = |&raw::BoundSignal(p, n, law): &_| {
+            Operand::sample(
+                law,
+                zams_solve::voltage(state, p),
+                zams_solve::voltage(state, n),
+            )
+        };
         // Adjacent steps share an endpoint. Keep both sides of actual jumps.
         if trace.times.last() == Some(&time)
             && trace
                 .columns
                 .values()
-                .all(|(probe, values)| values.last() == Some(&probe.voltage(state)))
+                .all(|(probe, values)| values.last() == Some(&sample(probe)))
         {
             return Ok(());
         }
         self.budget.reserve(0, trace.columns.len() + 1, 0)?;
         trace.times.push(time);
         for (probe, values) in trace.columns.values_mut() {
-            values.push(probe.voltage(state));
+            values.push(sample(probe));
         }
         Ok(())
     }
@@ -1187,14 +1194,28 @@ impl State {
             |key, phase| {
                 let v = self.eval(key)?;
                 v.check_scale(&p.scale)?;
+                // A saved difference can stand alone. When the plot also
+                // has both terminals, retain their scale for crossing tests.
+                let terminals = key
+                    .strip_prefix("v(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| s.split_once(','))
+                    .and_then(|(a, b)| {
+                        let node = |n: &str| p.vars.get(&format!("v({})", n.trim()));
+                        Some((node(a)?, node(b)?))
+                    })
+                    .filter(|(a, b)| a.data.len() == v.data.len() && b.data.len() == v.data.len());
                 Ok(v.data
                     .iter()
-                    .map(|z| {
-                        if phase && self.phase_radians() {
+                    .enumerate()
+                    .map(|(i, z)| Operand {
+                        value: if phase && self.phase_radians() {
                             z.re.to_degrees()
                         } else {
                             z.re
-                        }
+                        },
+                        scale: terminals
+                            .map_or(0., |(a, b)| a.data[i].re.abs().max(b.data[i].re.abs())),
                     })
                     .collect())
             },

@@ -230,16 +230,21 @@ pub(super) fn query(mut args: impl Iterator<Item = String>) -> Result<()> {
         {
             continue;
         }
+        // Boundary events carry the type in their direction. Observations
+        // prefix the same binary64 word with 'r'. Keep raw history above.
+        let reals = if source.ends_with("_real") || value.starts_with('r') {
+            let decode =
+                |s: &str| crate::cosim::rnm::hex64(s.trim_start_matches('r')).map(f64::from_bits);
+            Some((
+                (!old.is_empty()).then(|| decode(&old)).transpose()?,
+                decode(&value)?,
+            ))
+        } else {
+            None
+        };
         if edge != "any" {
-            let order = if source.ends_with("_real") || value.starts_with('r') {
-                let real = |s: &str| {
-                    u64::from_str_radix(s.trim_start_matches('r'), 16)
-                        .ok()
-                        .map(f64::from_bits)
-                };
-                real(&old)
-                    .zip(real(&value))
-                    .and_then(|(a, b)| a.partial_cmp(&b))
+            let order = if let Some((a, b)) = reals {
+                a.and_then(|a| a.partial_cmp(&b))
             } else if !old.is_empty()
                 && old
                     .bytes()
@@ -266,16 +271,10 @@ pub(super) fn query(mut args: impl Iterator<Item = String>) -> Result<()> {
                 continue;
             }
         }
-        // Keep typed binary64 words for validation and comparison. Render
-        // observed reals as round-trippable decimals in both query formats.
-        let display = |word: String| -> Result<String> {
-            if let Some(hex) = word.strip_prefix('r').filter(|_| source == "observe") {
-                Ok(f64::from_bits(crate::cosim::rnm::hex64(hex)?).to_string())
-            } else {
-                Ok(word)
-            }
+        let (old, value) = match reals {
+            Some((a, b)) => (a.map(|v| v.to_string()).unwrap_or_default(), b.to_string()),
+            None => (old, value),
         };
-        let (old, value) = (display(old)?, display(value)?);
         let field = if name.contains([',', '"']) {
             format!("\"{}\"", name.replace('"', "\"\""))
         } else {
