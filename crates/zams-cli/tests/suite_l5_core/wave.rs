@@ -678,6 +678,55 @@ fn aligned_diff_on_accepted_rc_grids_discriminates_five_picoseconds() {
 }
 
 #[test]
+fn issue_1892_aligned_diff_accepts_absent_steps_only_in_sweep_columns() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("alter.sp"),
+        "step in one case\n.param k=1\nV1 x 0 PULSE(0 {k} 1n 1n 1n 5n 20n)\n\
+         R1 x y 1k\nC1 y 0 1p\n.tran 0.1n 10n\n.alter\n.step param k list 2 3\n.end\n",
+    )
+    .unwrap();
+    for (threads, file) in [("1", "one.zwf"), ("4", "four.zwf")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(["alter.sp", "--threads", threads, "-o", file])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(
+        fs::read(f.0.join("one.zwf")).unwrap(),
+        fs::read(f.0.join("four.zwf")).unwrap()
+    );
+    for flags in [&["--align"][..], &["--ttol", "1p"]] {
+        let report = f.diff_json(&[&["one.zwf", "four.zwf"][..], flags].concat(), 0);
+        let probes = report["probes"].array();
+        assert!(probes.iter().any(|p| p["probe"].string() == "k"));
+        assert!(probes.iter().all(|p| p["mismatches"].number() == 0.));
+    }
+
+    for (name, steps) in [
+        ("blank", [f64::NAN; 2]),
+        ("set", [2.; 2]),
+        ("partial", [f64::NAN, 2.]),
+    ] {
+        let mut w = f.writer(name, &["alter", "k", "time_s", "v(x)"]);
+        w.row(&[0., steps[0], 0., 0.]).unwrap();
+        w.row(&[0., steps[1], 1., 1.]).unwrap();
+        w.finish().unwrap();
+    }
+    let report = f.diff_json(&["blank", "set", "--ttol", "1"], 1);
+    assert_eq!(report["probes"].array()[1]["mismatches"].number(), 2.);
+    f.trace("bad", &[[0., f64::NAN], [1., f64::NAN]]);
+    for file in ["partial", "bad"] {
+        let out = f.run(&["diff", file, file, "--align"]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("non-finite sample"));
+    }
+}
+
+#[test]
 fn aligned_diff_interpolates_clipped_union_and_searches_continuous_windows() {
     let f = Fixture::new();
     f.trace("a", &[[0., 0.], [2., 2.], [4., 4.]]);

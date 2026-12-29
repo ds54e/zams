@@ -792,10 +792,15 @@ impl<'i> Reader<'i> {
                     previous = None;
                 }
                 _ if spice && cmd.eq_ignore_ascii_case("pre_osdi") => {
-                    self.flat.lines.push(Line {
-                        text: crate::cards::pre_osdi(dir, args),
-                        ..line
-                    });
+                    // Compile the resolved cards. Replaying the original text
+                    // would pass the whole operand list to the single-path reader.
+                    self.flat.translated = true;
+                    for text in crate::cards::pre_osdi(dir, args).map_err(at)? {
+                        self.flat.lines.push(Line {
+                            text,
+                            ..line.clone()
+                        });
+                    }
                     previous = None;
                 }
                 _ => {

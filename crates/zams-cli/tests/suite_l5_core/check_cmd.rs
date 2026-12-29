@@ -280,6 +280,68 @@ fn golden_device_currents_round_trip_and_use_ampere_limits() {
 }
 
 #[test]
+fn issue_1898_golden_csv_checks_device_columns_in_their_own_units() {
+    let dir = Fixture::new();
+    let deck = "devices\nV1 in 0 DC 1 PULSE(1 2 1n 1n 1n 5n 20n)\nR1 in out 1k\nR2 out 0 1k\n\
+                M1 out in 0 0 mm w=10u l=1u\n.model mm nmos level=1 vto=0.5 kp=100u\n";
+    for (command, analysis, card, devices, unit) in [
+        ("dc", "dc", ".dc V1 0 2 1", "@m1[gm] @m1[vgs] @m1[vth]", "S"),
+        ("sim", "tran", ".tran 1n 10n", "@r1[p]", "W"),
+    ] {
+        dir.write(
+            "device.sp",
+            &format!("{deck}.save {devices} @r1[resistance] v(out) @r1[i]\n{card}\n.end\n"),
+        );
+        let csv = String::from_utf8(dir.invoke(&[command, "device.sp"], 0).stdout).unwrap();
+        let header = csv.lines().next().unwrap();
+        let probe = header.split_once(',').unwrap().1;
+        // The first signal is bare, even for DC where the number of sweep axes varies.
+        assert!(probe.starts_with('@'), "{header}");
+        dir.write("gold.csv", &csv);
+        let args = [
+            "--analysis",
+            analysis,
+            "--netlist",
+            "device.sp",
+            "--golden-csv",
+            "gold.csv",
+        ];
+        let text = dir.check(
+            &[&args[..], &["--determinism-threads", "1,4", "--json"]].concat(),
+            0,
+        );
+        let report = json::parse(&text);
+        let case = &report["summary"]["cases"].array()[0];
+        assert_eq!(case["status"].string(), "PASS");
+        assert!(matches!(case["determinism_0_ulp"], Json::True));
+        for key in [unit, "ohm", "V", "A"] {
+            assert_eq!(case["max_error_by_unit"][key].number(), 0.);
+        }
+
+        // A changed device sample must fail even when every voltage and current agrees.
+        let mut lines = csv.lines();
+        lines.next();
+        let mut row: Vec<_> = lines.next().unwrap().split(',').collect();
+        row[1] = "1";
+        dir.write(
+            "gold.csv",
+            &format!(
+                "{header}\n{}\n{}\n",
+                row.join(","),
+                lines.collect::<Vec<_>>().join("\n")
+            ),
+        );
+        let out = dir.invoke(&[&["check", "--probe", probe][..], &args].concat(), 1);
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            error.contains(probe.split(',').next().unwrap())
+                && error.contains(&format!(" {unit} exceeds")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn golden_columns_align_by_name_and_report_the_largest_error() {
     let dir = Fixture::new();
     dir.write(

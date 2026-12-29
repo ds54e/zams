@@ -428,7 +428,7 @@ fn validate(cases: &[Case]) -> Result<()> {
             }
             let mut unique = BTreeSet::new();
             for label in deck::probe::list(selection) {
-                if !unique.insert(check_probe(label)?.to_string()) {
+                if !unique.insert(deck::Probe::waveform(label)?.to_string()) {
                     return Err(format!("duplicate probe {label:?}").into());
                 }
             }
@@ -463,16 +463,6 @@ fn thread_counts(flags: &BTreeMap<String, String>) -> Result<Vec<usize>> {
         counts.push(1);
     }
     Ok(counts)
-}
-
-fn check_probe(label: &str) -> Result<deck::Probe> {
-    let probe = deck::Probe::waveform(label)?;
-    if let deck::Probe::Device(name) = &probe {
-        if !name.starts_with("i(") {
-            return Err("expected a voltage or current probe".into());
-        }
-    }
-    Ok(probe)
 }
 
 // Signal names occupy one CSV record. Decode quoted commas and doubled
@@ -535,7 +525,7 @@ impl Header {
             // sweep names. The last coordinate before the probes varies fastest.
             Analysis::Dc => axes
                 .iter()
-                .take_while(|s| !s.starts_with("v(") && !s.starts_with("i("))
+                .take_while(|s| !s.starts_with("v(") && !s.starts_with("i(") && !s.starts_with('@'))
                 .count()
                 .checked_sub(1),
             Analysis::Ac | Analysis::Noise => axes
@@ -597,6 +587,7 @@ impl Header {
 enum Metric {
     Voltage,
     Current,
+    Exact(&'static str),
     Magnitude,
     Db,
     Phase,
@@ -607,6 +598,26 @@ const CURRENT_FLOOR: f64 = 1e-9;
 const CURRENT_REL: f64 = 0.01;
 
 impl Metric {
+    fn waveform(label: &str) -> Result<Self> {
+        let observable = raw::Observable::parse(label)?;
+        Ok(match (observable.kind(), observable) {
+            (raw::RawType::Voltage, _) => Self::Voltage,
+            (raw::RawType::Current, _) => Self::Current,
+            // No tolerance is defined for other device quantities. Compare
+            // the round-trippable values exactly in their own units.
+            (raw::RawType::Conductance, _) => Self::Exact("S"),
+            (raw::RawType::Capacitance, _) => Self::Exact("F"),
+            (_, raw::Observable::Device { param, .. }) => Self::Exact(match param.as_str() {
+                "p" | "power" => "W",
+                "r" | "resistance" | "rout" => "ohm",
+                "g" | "conductance" => "S",
+                "ft" => "Hz",
+                _ => "device",
+            }),
+            _ => return Err(format!("unsupported waveform column {label}").into()),
+        })
+    }
+
     fn error(self, actual: f64, reference: f64) -> Result<f64> {
         let error = match self {
             Self::Magnitude if actual == reference => 0.,
@@ -625,6 +636,7 @@ impl Metric {
     fn limit(self, reference: f64, checks: &Checks) -> (f64, &'static str) {
         match self {
             Self::Voltage => (checks.max_abs_v.unwrap_or(MAX_ABS_V), "V"),
+            Self::Exact(unit) => (0., unit),
             Self::Current => {
                 let limit = (CURRENT_REL * reference.abs()).max(CURRENT_FLOOR);
                 (limit.min(checks.max_abs_a.unwrap_or(limit)), "A")
@@ -655,13 +667,7 @@ fn channels(actual: &Header, reference: &Header, analysis: Analysis) -> Result<V
         .iter()
         .map(|name| {
             let (label, metric) = match analysis {
-                Analysis::Tran | Analysis::Dc => (
-                    name.as_str(),
-                    match check_probe(name)? {
-                        deck::Probe::Voltage(_) => Metric::Voltage,
-                        deck::Probe::Current(_) | deck::Probe::Device(_) => Metric::Current,
-                    },
-                ),
+                Analysis::Tran | Analysis::Dc => (name.as_str(), Metric::waveform(name)?),
                 Analysis::Noise if matches!(name.as_str(), "output_psd" | "input_psd") => {
                     (name.as_str(), Metric::Noise)
                 }
@@ -1345,7 +1351,7 @@ impl<'a> Run<'a> {
         let preset = flags.get("--preset").map_or("cx", String::as_str);
         let mx = preset == "mx";
         let probes = deck::probe::list(&flags["--probe"])
-            .map(check_probe)
+            .map(deck::Probe::waveform)
             .collect::<Result<Vec<_>>>()?;
         let (cards, parasitics) =
             deck::load_inputs(Path::new(&flags["--netlist"]), flags, false, Some("tran"))?;

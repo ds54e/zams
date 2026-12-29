@@ -3736,6 +3736,58 @@ fn compile_resistor(d: &Deck) {
 
 #[cfg(unix)]
 #[test]
+fn issue_1913_pre_osdi_loads_each_library_relative_to_the_declaring_file() {
+    let d = Deck::new("");
+    let models = d.0.join("model kits");
+    fs::create_dir(&models).unwrap();
+    compile_resistor(&d);
+    fs::rename(d.0.join("fixture.osdi"), models.join("load.osdi")).unwrap();
+    compile_mock_mos(&models.join("mos model.osdi"));
+    let circuit = ".model load resistor r=1k\n.model channel mos4\nV1 d 0 1\n\
+                   N1 d 0 load\nN2 d d 0 0 channel\n";
+    for (header, preload) in [
+        (
+            "title",
+            ".control\npre_osdi load.osdi \"mos model.osdi\"\nop\nprint i(v1)\n.endc",
+        ),
+        ("title", "pre_osdi 'load.osdi' mos\\ model.osdi\n.op"),
+        (
+            "simulator lang=spice",
+            "PRE_OSDI load.osdi 'mos model.osdi'\n.op",
+        ),
+    ] {
+        d.write(
+            "model kits/load.sp",
+            &format!("{header}\n{circuit}{preload}\n.end\n"),
+        );
+        let [one, four] = ["1", "4"].map(|threads| {
+            let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&d.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .args(["model kits/load.sp", "--json", "--threads", threads])
+                .output()
+                .unwrap();
+            let report = json::parse(&output(run));
+            report["runs"].array()[0]["table"]["rows"].array()[0].array()[1].number()
+        });
+        assert_eq!(one.to_bits(), four.to_bits());
+        close(one, -2.8e-3, 1e-15);
+    }
+}
+
+#[test]
+fn issue_1913_pre_osdi_rejects_empty_and_unterminated_operands_at_the_card() {
+    for args in ["", "a.osdi ''", "a.osdi \"missing"] {
+        let d = Deck::new(&format!("title\npre_osdi {args}\nV1 d 0 1\n.end\n"));
+        let out = d.run("op", &[]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("test.sp:2: pre_osdi"), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn osdi_integer_model_expression_preserves_near_integer_ratio() {
     let d = Deck::new(
         "integer scale

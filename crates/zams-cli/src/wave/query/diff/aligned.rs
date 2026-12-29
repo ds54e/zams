@@ -65,15 +65,20 @@ struct Sweep<'a> {
 }
 
 impl<'a> Sweep<'a> {
-    fn new(axis: &'a Axis, values: &'a [f64]) -> Result<Self> {
+    fn new(axis: &'a Axis, values: &'a [f64], coordinate: bool) -> Result<Option<Self>> {
+        // A step declared in only some .alter cases is absent for the
+        // entire run in the other cases. Only columns before time_s are axes.
+        if coordinate && values.iter().all(|v| v.is_nan()) {
+            return Ok(None);
+        }
         if values.iter().any(|v| !v.is_finite()) {
             return Err("non-finite sample in aligned waveform".into());
         }
-        Ok(Self {
+        Ok(Some(Self {
             times: &axis.times,
             values,
             ..Self::default()
-        })
+        }))
     }
 
     // i is the first knot at or after t. Exchanging the axes of a linear
@@ -188,8 +193,19 @@ pub(super) fn compare(
         for (c, d, errors) in &mut *pairs {
             let values_a = left.samples(*c, x.rows.clone())?;
             let values_b = right.samples(*d, y.rows.clone())?;
-            let mut a = Sweep::new(&x, &values_a)?;
-            let mut b = Sweep::new(&y, &values_b)?;
+            let a = Sweep::new(&x, &values_a, *c < left.time_column()?)?;
+            let b = Sweep::new(&y, &values_b, *d < right.time_column()?)?;
+            let (mut a, mut b) = match (a, b) {
+                (Some(a), Some(b)) => (a, b),
+                (None, None) => continue,
+                _ => {
+                    // A missing coordinate cannot match a finite one at any time.
+                    for &t in &grid {
+                        errors.observe([(values_a[0], values_b[0])], t, options.atol, options.rtol);
+                    }
+                    continue;
+                }
+            };
             let (mut low, mut high) = (f64::MAX, f64::MIN);
             for &t in &grid {
                 let (u, v) = (a.sample(t), b.sample(t));

@@ -309,9 +309,46 @@ pub(crate) fn deck_path(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn pre_osdi(dir: &Path, args: &str) -> String {
-    let path = dir.join(args.trim_matches(['\'', '"']));
-    format!("pre_osdi {}", path.display())
+// Lower each operand to one opaque path before include confinement and
+// model loading. The declaring directory can itself contain whitespace.
+pub(crate) fn pre_osdi(dir: &Path, args: &str) -> Result<Vec<String>> {
+    let mut cards = Vec::new();
+    let mut chars = args.chars().peekable();
+    while let Some(first) = chars.peek() {
+        if first.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut name = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match c {
+                // Preserve Windows separators and ordinary literal backslashes.
+                '\\' => {
+                    let escaped = chars.next_if(|&next| match quote {
+                        Some(q) => next == q,
+                        None => next.is_whitespace() || matches!(next, '\'' | '"'),
+                    });
+                    name.push(escaped.unwrap_or(c));
+                }
+                c if quote == Some(c) => quote = None,
+                '\'' | '"' if quote.is_none() => quote = Some(c),
+                c if quote.is_none() && c.is_whitespace() => break,
+                _ => name.push(c),
+            }
+        }
+        if quote.is_some() {
+            return Err("pre_osdi: unterminated quoted file path".into());
+        }
+        if name.is_empty() {
+            return Err("pre_osdi: empty file path".into());
+        }
+        cards.push(format!("pre_osdi {}", dir.join(name).display()));
+    }
+    if cards.is_empty() {
+        return Err("pre_osdi requires at least one library path".into());
+    }
+    Ok(cards)
 }
 
 pub(crate) fn nport_path(token: &str, origin: &SourceLine) -> Result<PathBuf> {
@@ -2996,7 +3033,9 @@ impl ParsedCards {
                     self.lines.push(line);
                 }
                 _ if cmd.eq_ignore_ascii_case("pre_osdi") => {
-                    self.lines.push(card(pre_osdi(dir, args)))
+                    let libraries =
+                        pre_osdi(dir, args).map_err(|e| format!("{}: {e}", source()))?;
+                    self.lines.extend(libraries.into_iter().map(card));
                 }
                 // Xschem wraps user code in a larger netlist. A user .end
                 // inside that block can precede generated libraries and globals.

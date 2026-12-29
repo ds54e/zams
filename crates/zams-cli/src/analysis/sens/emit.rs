@@ -527,5 +527,10 @@ pub(super) fn write(
             return Err(output_error(&dest, e));
         }
     }
+    // Nothing is published until the whole set survives the rollback above.
+    for file in FILES {
+        let dest = dir.join(file);
+        outcome::artifact(&dest, &dest, true).map_err(|e| output_error(&dest, e))?;
+    }
     Ok(())
 }

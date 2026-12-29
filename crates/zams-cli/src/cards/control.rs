@@ -456,10 +456,12 @@ impl ControlBlock {
             }
             "four" | "meas" | "measure" => format!(".{cmd} {args}"),
             "fourier" => format!(".four {args}"),
-            "pre_osdi" => format!(
-                "pre_osdi {}",
-                dir.join(args.trim_matches(['\'', '"'])).display()
-            ),
+            "pre_osdi" => {
+                for card in super::pre_osdi(dir, args).map_err(|e| format!("{origin}: {e}"))? {
+                    self.cards.push((card, origin.clone()));
+                }
+                return Ok(());
+            }
             // Default output and listing settings have no effect in batch mode.
             "write" | "set" if args.is_empty() => return Ok(()),
             "save" | "write" | "wrdata" | "set" | "quit" => {

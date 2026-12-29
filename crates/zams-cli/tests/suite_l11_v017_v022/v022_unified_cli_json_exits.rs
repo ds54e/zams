@@ -1948,6 +1948,66 @@ fn issue_1000_raw_artifacts_follow_successful_publication() {
 }
 
 #[test]
+fn issue_1899_json_lists_each_published_raw_deck_manifest_and_reduction() {
+    let publish = |threads| {
+        let b = Case::new();
+        b.write(
+            "rc.sp",
+            "* rc\nV1 in 0 AC 1 SIN(0 1 1meg)\nR1 in out 1k\nC1 out 0 1p\n.tran 0.1u 10u\n.end",
+        );
+        b.write(
+            "port.sp",
+            "* port\nP1 a 0 port=1 z0=50 dc=0\nR1 a b 1k\nC1 b 0 1p\n.end",
+        );
+        b.write(
+            "net.sp",
+            "* rc\nR1 a x 1k\nR2 x b 1k\nC1 x 0 1p\nC2 a 0 1p\nR3 b 0 1meg\n.end",
+        );
+        fs::create_dir(b.0.join("ex")).unwrap();
+        let mut files = Vec::new();
+        let mut check = |command: &str, paths: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&b.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .args(command.split_whitespace())
+                .args(["--threads", threads, "--json"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{command} {out:?}");
+            b.artifacts(&parse(std::str::from_utf8(&out.stdout).unwrap()), paths);
+            files.extend(paths.iter().map(|path| fs::read(b.0.join(path)).unwrap()));
+        };
+        check(
+            "hb rc.sp --fund 1meg --probe v(out) --raw-out hb.raw",
+            &["hb.raw"],
+        );
+        check(
+            "sp port.sp --start 1meg --stop 1g --points 3 --raw-out sp.raw",
+            &["sp.raw"],
+        );
+        let sens = "sens rc.sp --probe tran(v(out)) --emit-ngspice ex";
+        check(
+            sens,
+            &[
+                "ex/01_nominal.sp",
+                "ex/02_top1_plus.sp",
+                "ex/03_top1_minus.sp",
+                "ex/04_top2_plus.sp",
+                "ex/manifest.json",
+            ],
+        );
+        check(
+            "pdk rc --netlist net.sp --ports a,b --reduce red.dspf",
+            &["red.dspf"],
+        );
+        // A no-clobber failure must not claim the previous files.
+        b.artifacts(&b.doc(&sens.split_whitespace().collect::<Vec<_>>(), 6), &[]);
+        files
+    };
+    assert_eq!(publish("1"), publish("4"));
+}
+
+#[test]
 fn issue_1000_info_and_rc_artifacts_exclude_their_own_report_hash() {
     let b = Case::issue("1000");
     for kind in ["oppoint", "captab"] {

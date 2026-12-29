@@ -847,7 +847,7 @@ fn write_phase_noise(output: RawOutput<'_>, samples: Vec<[f64; 3]>) -> Result<()
         .collect();
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
     let plot = raw::pnoise_plot("Zams periodic phase noise", output.encoding, &rows);
-    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
+    output.publish(|path| raw::write_raw_plots_atomic(path, &[plot]))
 }
 
 pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags, out: impl std::io::Write) -> Result<()> {
@@ -942,7 +942,7 @@ fn write_spectrum(
     let label = label.replace(' ', "");
     let probes = [label.as_str()];
     let plot = raw::hb_plot("Zams harmonic balance", output.encoding, &probes, &rows);
-    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
+    output.publish(|path| raw::write_raw_plots_atomic(path, &[plot]))
 }
 
 fn spectrum(

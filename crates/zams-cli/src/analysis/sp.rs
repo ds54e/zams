@@ -561,7 +561,7 @@ pub(super) fn run(
             .collect();
         let rows: Vec<_> = samples.iter().map(Vec::as_slice).collect();
         let plot = raw::sp_plot("Zams S parameters", file.encoding, n, &rows);
-        raw::write_raw_plots_atomic(file.path, &[plot]).map_err(crate::outcome::output)?;
+        file.publish(|path| raw::write_raw_plots_atomic(path, &[plot]))?;
     }
     Ok(())
 }

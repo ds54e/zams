@@ -780,6 +780,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     out.flush()?;
     drop(out);
     zams_cli::publish::replace_regular(&stage, &dest).map_err(crate::outcome::output)?;
+    crate::outcome::artifact(&dest, &dest, true).map_err(crate::outcome::output)?;
     if reduced.eliminated == 0 {
         let _ = writeln!(
             std::io::stderr(),
