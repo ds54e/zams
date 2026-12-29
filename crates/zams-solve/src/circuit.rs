@@ -11023,9 +11023,10 @@ struct PreparedDevice {
     jf: Vec<Option<usize>>,
     // Reactive rows are already mapped to their supernode representatives.
     rows: Vec<Node>,
+    floating_rows: Option<Box<[Node]>>,
     jq: Vec<Option<usize>>,
     jump_jq: Vec<Option<usize>>,
-    jump_rows: Vec<Node>,
+    jump_rows: Box<[Node]>,
 }
 impl PreparedDevice {
     fn new(
@@ -11037,16 +11038,21 @@ impl PreparedDevice {
     ) -> Self {
         let nodes = dev.nodes();
         let rows: Vec<_> = nodes.iter().map(|&n| core.representative(n)).collect();
-        let jump_rows: Vec<_> = rows
-            .iter()
-            .map(|&n| {
-                if n != GROUND && proj.differential.binary_search(&n.0).is_ok() {
-                    n
-                } else {
-                    GROUND
-                }
-            })
-            .collect();
+        // A jump sums every floating group. A transient can sum just the
+        // linear plates and still need both rows of a switched junction.
+        let projected_rows = |p: &Projection| -> Box<[Node]> {
+            rows.iter()
+                .map(|&n| {
+                    if n != GROUND && p.differential.binary_search(&n.0).is_ok() {
+                        n
+                    } else {
+                        GROUND
+                    }
+                })
+                .collect()
+        };
+        let jump_rows = projected_rows(proj);
+        let floating_rows = floating.map(projected_rows);
         let slots = |rows: &[Node], matrix: &Matrix| {
             rows.iter()
                 .flat_map(|&i| {
@@ -11066,12 +11072,11 @@ impl PreparedDevice {
                 })
             })
             .collect();
-        // A floating transient and a jump both omit charge on the
-        // summed KCL rows. Keep the unmasked rows for pole-zero analysis.
-        let jq = match floating {
-            Some(p) => slots(&jump_rows, &p.matrix),
-            None => slots(&rows, a),
-        };
+        // Keep the unmasked rows for pole-zero analysis.
+        let jq = slots(
+            floating_rows.as_deref().unwrap_or(&rows),
+            floating.map_or(a, |p| &p.matrix),
+        );
         Self {
             flags: Default::default(),
             local: Vec::with_capacity(nodes.len()),
@@ -11080,8 +11085,12 @@ impl PreparedDevice {
             jq,
             jump_jq,
             rows,
+            floating_rows,
             jump_rows,
         }
+    }
+    fn transient_rows(&self) -> &[Node] {
+        self.floating_rows.as_deref().unwrap_or(&self.rows)
     }
     // A small bank of purely resistive MOS devices can scatter each
     // fixed-size stamp immediately. Retain the terminal currents for
@@ -12996,7 +13005,7 @@ impl Workspace {
                     for (dev, d) in devices.iter().zip(&self.prepared) {
                         if dev.0.has_nonlinear_charge() {
                             d.scatter(
-                                if floating_stage { &d.jump_rows } else { &d.rows },
+                                d.transient_rows(),
                                 &d.jq,
                                 &d.out.q,
                                 delta,
@@ -13033,7 +13042,7 @@ impl Workspace {
                                 let stamp = &self.prepared[i];
                                 let (_, current, g) = d.tangent(voltage(x, d.p) - voltage(x, d.n));
                                 stamp.scatter(
-                                    &stamp.jump_rows,
+                                    stamp.transient_rows(),
                                     &stamp.jq,
                                     &[current, -current],
                                     delta,
@@ -23783,6 +23792,37 @@ mod reduced_stage_tests {
         let diode = c.diode_bias(0, &x).unwrap().0 + 1e6 * c.charges(&x)?[s.0];
         assert!(diode > 1e-4);
         assert!((x[vs.0] + diode).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn floating_load_keeps_both_switched_diffusion_rows() -> Result<()> {
+        let c = crate::parse_netlist(
+            "Vin in 0 5
+S1 in sw in 0 sm
+.model sm SW(VT=0.5 VH=0.1 RON=0.1 ROFF=1meg)
+D1 0 sw dm
+.model dm D(IS=1e-12 RS=20m TT=5n)
+L1 sw out 10u
+C1 out e 10u
+Resr e 0 10m
+RL out 0 5",
+        )?;
+        let d = &c.core.diodes[0];
+        let (p, n) = (d.p.0, d.n.0);
+        let mut x = c.initial();
+        x[n] = -0.55;
+        let mut w = c.workspace.lock().unwrap();
+        w.stamp(&c, 0., &x, Equation::Transient(0., &[]));
+        let g = -w.matrix.get(p, n);
+        assert!(g > 1e-3);
+        // Q = TT * I, so a backward Euler step of length TT doubles
+        // both off-diagonal conductances. Only the load KCL is summed.
+        w.stamp(&c, 0., &x, Equation::Transient(1. / 5e-9, &[]));
+        let a = &w.floating.as_ref().unwrap().matrix;
+        for (i, j) in [(p, n), (n, p)] {
+            assert!((a.get(i, j) + 2. * g).abs() < 1e-12 * g);
+        }
         Ok(())
     }
 

@@ -95,7 +95,7 @@ fn issue_1341_mandatory_assertions_grade_corner_extraction_and_replay() {
     check_replay(&f, "v(out)", 1, "FAIL", Some(row["reason"].string()));
 
     let unknown = deck
-        .replace("max=0.5", "max=2")
+        .replace("v(b) max=0.5", "v(x) max=2")
         .replace(".end", "Bopaque x 0 v=exp(-1e24*(time-0.345n)^2)\n.end");
     let f = Fixture::new(&unknown);
     let doc = parse(&corner(&f, "v(out)", &args, 5));

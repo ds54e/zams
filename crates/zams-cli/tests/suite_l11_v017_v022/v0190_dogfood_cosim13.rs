@@ -723,7 +723,7 @@ fn check_distinguishes_violation_from_unknown_815() {
 R1 a 0 1k
 Bopaque x 0 v=exp(-1e24*(time-2.345n)^2)
 .tran 100p 10n
-.assert v(a) 2",
+.assert v(x) 2",
     );
     let result = unknown.check(DIRECT, "INCONCLUSIVE", 5);
     assert!(matches!(

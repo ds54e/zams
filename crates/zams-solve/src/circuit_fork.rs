@@ -73,6 +73,7 @@ impl Workspace {
                     out: LocalStamp::with_capacity(d.rows.len()),
                     jf: d.jf.clone(),
                     rows: d.rows.clone(),
+                    floating_rows: d.floating_rows.clone(),
                     jq: d.jq.clone(),
                     jump_jq: d.jump_jq.clone(),
                     jump_rows: d.jump_rows.clone(),
