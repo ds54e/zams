@@ -337,6 +337,21 @@ fn butterfly_write_fold_and_read_current() {
 }
 
 #[test]
+fn sram_uses_deck_spelling_for_dotted_storage_nodes() {
+    let deck = SRAM.replace(" q ", " q.1 ");
+    let read = |nodes| {
+        let report = json::parse(&run(
+            "sram",
+            &deck,
+            &["--param", "vs", "--nodes", nodes],
+            "1",
+        ));
+        metric(&report, "snm_read")["value"].number()
+    };
+    assert_eq!(read("vdd,Q.1,qb,wl,bl,blb"), read("vdd,q%2e1,qb,wl,bl,blb"));
+}
+
+#[test]
 fn symmetric_cell_keeps_both_active_lobes() {
     let deck = SRAM
         .replace("p2 w=115n l=51n", "p w=110n l=50n")

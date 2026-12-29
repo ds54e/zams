@@ -232,6 +232,137 @@ simulator lang=spice
 }
 
 #[test]
+fn ldo_with_a_milliohm_supply_wire_reaches_regulation_and_dropout() {
+    let circuit = "PMOS LDO
+.param vin=2.05
+Vin in 0 {vin}
+Vref ref 0 1.2
+Iload out 0 5m
+Mt t bias 0 0 nm w=20u l=1u
+Mb bias bias 0 0 nm w=20u l=1u
+Ib in bias 20u
+M1 x fb t 0 nm w=50u l=1u
+M2 g ref t 0 nm w=50u l=1u
+M3 x x in in pm w=20u l=1u
+M4 g x in in pm w=20u l=1u
+Mp o2 g ins in pm w=2000u l=0.5u
+Vpr o2 out 0
+R1 out fb 50k
+R2 fb 0 100k
+Co out 0 100n
+Rs in 0 1meg
+Rb in ins 1m
+.model nm nmos level=1 vto=0.4 kp=200u lambda=0.05
+.model pm pmos level=1 vto=-0.4 kp=80u lambda=0.08
+.op
+.end";
+    let deck = Deck::new(circuit);
+    for vin in ["2.047", "2.05", "2.054"] {
+        deck.write("test.sp", &circuit.replace("2.05", vin));
+        let csv = output(deck.run("op", &["--threads", "1"]));
+        let mut lines = csv.lines();
+        let i = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|s| s == "v(out)")
+            .unwrap();
+        let v = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .nth(i)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // ngspice-47 at 2.05 V, within 1 uV across this supply interval.
+        close(v, 1.799731, 1e-6);
+    }
+    deck.write("test.sp", &circuit.replace("2.05", "2.5"));
+    let result = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&deck.0)
+        .args([
+            "fom",
+            "ldo",
+            "test.sp",
+            "--param",
+            "R1",
+            "--dropout",
+            "1.7,1.6,2.5",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let report = json::parse(&output(result));
+    let dropout = report["summary"]["metrics"]
+        .array()
+        .iter()
+        .find(|m| m["name"].string() == "dropout_v")
+        .unwrap();
+    close(dropout["value"].number(), 0.025476, 1e-6);
+}
+
+#[test]
+fn dotted_pad_ground_and_erc_filter_bind_the_same_nodes_as_probes() {
+    let deck = Deck::new(
+        "wire
+V1 vdd.1 0 1
+Rs vdd.1 vdd1 1
+Ib load vs.1 1m
+Rr vs.1 0 2
+Cd load 0 1p
+.tran 1n 10n
+.end",
+    );
+    deck.write(
+        "wire.spef",
+        "*SPEF
+*R_UNIT 1 OHM
+*C_UNIT 1 FF
+*D_NET vdd1 0
+*RES
+1 vdd1 load 10 W=2u L=40u layer=M1
+*END",
+    );
+    deck.write(
+        "limits.toml",
+        "[M1]\navg=\"1 mA/um\"\nrms=\"2 mA/um\"\npeak=\"5 mA/um\"\n",
+    );
+    for (pad, ground) in [("VDD.1", "vs.1"), ("vdd%2e1", "vs%2e1")] {
+        let report = json::parse(&output(deck.run(
+            "emir",
+            &[
+                "--spef",
+                "wire.spef",
+                "--limits",
+                "limits.toml",
+                "--pad",
+                pad,
+                "--ground",
+                ground,
+                "--json",
+            ],
+        )));
+        close(report["summary"]["ground_bounce_v"].number(), 0.002, 1e-12);
+        close(
+            report["summary"]["segments"].array()[0]["v_drop_v"].number(),
+            0.011,
+            1e-12,
+        );
+    }
+    // A validated but unbound filter would silently skip this violation.
+    deck.write(
+        "test.sp",
+        "weak node\nV1 dd 0 1\nRweak dd vs.1 2g\nC1 vs.1 0 1p\n.tran 100p 3n\n.end",
+    );
+    for name in ["VS.1", "vs%2e1"] {
+        let result = deck.run("check", &["--erc", "--rules", "dyn_highz", "--node", name]);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("FAIL dyn_highz"));
+    }
+}
+
+#[test]
 fn mx_exact_caps_keeps_eligible_couplings_only_when_requested() {
     let deck = Deck::new(
         "MX coupling between two unprobed drain nodes
@@ -4299,6 +4430,51 @@ fn hierarchical_diode_noise_matches_flat_devices() {
     let expected = noise(&flat, "v(tap)");
     assert!(expected > 0.);
     close(noise(&d, "v(x1.tap%2ev)") / expected, 1., 1e-6);
+}
+
+#[test]
+fn inverter_wire_preserves_charge_at_input_corners_and_reports_overshoot() {
+    for wire in ["10u", "100u", "1m"] {
+        let circuit = format!(
+            "two inverters
+Vdd vdd 0 1.8
+V1 in 0 PULSE(0 1.8 5n 0.5n 0.5n 20n 50n)
+MN1 x in 0 0 nm w=4u l=0.5u
+MP1 x in vdd vdd pm w=10u l=0.5u
+MN2 z x 0 0 nm w=4u l=0.5u
+MP2 z x vdd vdd pm w=10u l=0.5u
+Rw z n {wire}
+Cz n 0 50f
+.model nm nmos level=1 vto=0.5 kp=200u tox=10n cgso=0.2n cgdo=0.2n
+.model pm pmos level=1 vto=-0.5 kp=80u tox=10n cgso=0.2n cgdo=0.2n
+.tran 0.1n 60n
+.meas tran m max v(z)
+.end"
+        );
+        let deck = Deck::new(&circuit);
+        // Compare both methods to the ngspice-47 peak at 2 ps.
+        // The limit check refines the peak during replay.
+        for method in ["be", "trbdf2"] {
+            let report = json::parse(&output(deck.run("sim", &["--method", method, "--json"])));
+            close(
+                report["runs"].array()[0]["measurements"]["m"].number(),
+                1.87436,
+                0.002,
+            );
+        }
+        let soa = deck.run("soa", &["--probe", "v(z)", "--limit", "1.5", "--json"]);
+        deck.write(
+            "test.sp",
+            &circuit.replace(".end", ".assert v(z) 1.5\n.end"),
+        );
+        for result in [soa, deck.run("sim", &["--json"])] {
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            let report = json::parse(&output(result));
+            let check = &report["checks"].array()[0];
+            assert_eq!(check["status"].string(), "FAIL");
+            close(check["value"].number(), 1.87436, 0.0002);
+        }
+    }
 }
 
 #[test]

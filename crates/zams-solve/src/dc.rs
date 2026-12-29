@@ -3218,6 +3218,20 @@ impl<'a> DcSearch<'a> {
                 watchdog: Watchdog::Wide,
                 ..terms
             });
+            // In a high-gain feedback loop even the smallest Gmin step
+            // can require a temporary increase in the residual. Retry
+            // from the last accepted bias with device limiting alone.
+            // Keep the merit search for the final unshunted solve.
+            if !terms.can_cutback
+                && terms.g > GMIN_RELEASE
+                && terms.alpha == 1.
+                && result.as_ref().is_err_and(|e| !is_fatal_osdi_error(e))
+            {
+                result = solve(DcTerms {
+                    watchdog: Watchdog::Disabled,
+                    ..terms
+                });
+            }
         }
         match result {
             Ok((y, iterations)) => {

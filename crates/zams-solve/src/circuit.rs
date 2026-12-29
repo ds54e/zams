@@ -21656,7 +21656,19 @@ impl Circuit {
                 }
             }
         }
-        let cx = q.product(x);
+        let mut cx = q.product(x);
+        // The Meyer partition affects the flow, but each private rate
+        // row stores exactly -C*(Vg - Vpin). Its linearization has zero
+        // offset. Subtracting separately rounded products here can move
+        // a clamped voltage by an ulp on every Newton iteration, enough
+        // to upset KCL through a low resistance at a source corner.
+        for (_, device) in self.core.sens_devices.ordinary() {
+            if let sens::Device::Mos1(_, Some(gate), ..) = device {
+                for row in &gate.nodes[4..] {
+                    cx[row.0] = qx[row.0];
+                }
+            }
+        }
         let mut dg = Matrix::new(n);
         for (p, n, s) in &self.core.sources {
             tails.add(&mut db, *p, s.slope(t));

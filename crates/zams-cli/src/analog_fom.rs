@@ -776,8 +776,8 @@ impl<'a> Cell<'a> {
         let labels = opt
             .get("--nodes", roles)
             .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect::<Vec<_>>();
+            .map(|s| deck.node_name(s.trim()).map(str::to_ascii_lowercase))
+            .collect::<Result<Vec<_>>>()?;
         let mut unique = BTreeSet::new();
         if labels.len() != roles.split(',').count()
             || labels

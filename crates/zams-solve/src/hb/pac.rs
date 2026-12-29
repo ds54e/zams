@@ -598,6 +598,58 @@ fn check_bins(peak: f64, ac: f64, bins: impl Iterator<Item = (Z, Z)>) -> Option<
     })
 }
 
+// Subtraction of nearly equal terminal voltages can lose digits before
+// the device derivative is evaluated. Estimate that entry's broadband
+// floor from the median above K on the radix-two grid. The independent
+// odd grid also accumulates a direct DFT. Cap the allowance by both the
+// retained AC signal and the peak of this entry.
+fn ac_roundoff(
+    peak: f64,
+    coarse: &[Z],
+    dft_terms: usize,
+    bins: impl Iterator<Item = (Z, Z)>,
+) -> Option<f64> {
+    let n = coarse.len();
+    let mut tail: Vec<_> = coarse[n / 4..=n / 2].iter().map(|z| z.abs()).collect();
+    let mid = tail.len() / 2;
+    let median = *tail.select_nth_unstable_by(mid, f64::total_cmp).1;
+    let retained = bins.skip(1).map(|(a, _)| a.abs()).fold(0., f64::max);
+    let dft = 2. * dft_terms as f64 * f64::EPSILON * peak;
+    median.is_finite().then_some(
+        (dft + 8. * median)
+            .min(super::VERIFY_RTOL * retained)
+            .min(1e-10 * peak),
+    )
+}
+
+// Use the lower median so even at K=1 a single folded tone cannot set it.
+fn discrepancy(bins: impl Iterator<Item = (Z, Z)>) -> f64 {
+    let mut differences: Vec<_> = bins.skip(1).map(|(a, b)| (a - b).abs()).collect();
+    let mid = (differences.len() - 1) / 2;
+    *differences.select_nth_unstable_by(mid, f64::total_cmp).1
+}
+
+pub(super) fn unresolved_tangent(
+    peak: f64,
+    knee: bool,
+    coarse: &[Z],
+    bins: impl Iterator<Item = (Z, Z)> + Clone,
+) -> Option<usize> {
+    let h = unresolved(peak, knee, bins.clone())?;
+    if h != 0 && !knee {
+        let n = super::tangent::verification_count(coarse.len());
+        if let Some(ac) = ac_roundoff(peak, coarse, n, bins.clone()) {
+            // The tangent keeps its original grids. Require both noise
+            // estimates to cover the disagreement on every AC bin.
+            let spread = discrepancy(bins.clone());
+            if spread.is_finite() && check_bins(peak, ac.min(8. * spread), bins).is_none() {
+                return None;
+            }
+        }
+    }
+    Some(h)
+}
+
 // Some(h) requests a new grid pair. Only None certifies the coefficients.
 fn checked_spectrum(
     fine: &mut [Z],
@@ -617,45 +669,22 @@ fn checked_spectrum(
         .iter()
         .map(|bin| (fine[bin.fine], coarse[bin.coarse] * bin.derotate));
     if let Some(h) = unresolved(peak, knee, coefficients.clone()) {
-        // Compact-model derivatives can lose digits to cancellation at
-        // each phase. On the uniform single-tone grids, estimate that
-        // entry's broadband floor from the median above K on the full
-        // FFT. An isolated folded tone cannot set the median. Bound the
-        // allowance by the retained AC signal and keep DC independent.
         let n = coarse.len();
         if h != 0
             && !knee
             && n.is_power_of_two()
             && fine.len() == super::tangent::verification_count(n)
         {
-            let mut tail: Vec<_> = coarse[n / 4..=n / 2].iter().map(|z| z.abs()).collect();
-            let mid = tail.len() / 2;
-            let median = *tail.select_nth_unstable_by(mid, f64::total_cmp).1;
-            let retained = coefficients
-                .clone()
-                .skip(1)
-                .map(|(a, _)| a.abs())
-                .fold(0., f64::max);
-            // The independent odd grid uses a direct complex sum. Its
-            // accumulation error is absent from the radix-two estimate.
             // Refinement must not increase the original DFT allowance.
             let base = super::tangent::verification_count(layout.knees.grid(bins.len() / 2));
-            let dft = 2. * fine.len().min(base) as f64 * f64::EPSILON * peak;
-            let ac = (dft + 8. * median)
-                .min(super::VERIFY_RTOL * retained)
-                .min(1e-10 * peak);
-            if median.is_finite() {
+            if let Some(ac) = ac_roundoff(peak, coarse, fine.len().min(base), coefficients.clone())
+            {
                 if check_bins(peak, ac, coefficients.clone()).is_none() {
                     return Ok(None);
                 }
                 // A large FFT tail alone can be real signal. Require the
-                // *differences* to be broadband too. Use the lower median
-                // so even at K=1 a single folded tone cannot set it. This
-                // only requests new samples, never accepts these bins.
-                tail.clear();
-                tail.extend(coefficients.clone().skip(1).map(|(a, b)| (a - b).abs()));
-                let mid = (tail.len() - 1) / 2;
-                let spread = *tail.select_nth_unstable_by(mid, f64::total_cmp).1;
+                // differences to be broadband too before requesting new samples.
+                let spread = discrepancy(coefficients.clone());
                 let retry = (8. * spread).min(1e-8 * peak);
                 if spread.is_finite() && check_bins(peak, retry, coefficients).is_none() {
                     return Ok(Some(h));

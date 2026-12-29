@@ -698,10 +698,12 @@ fn analyze(
         return Err("no resistor records".into());
     }
     let pad = c
-        .node(flags.get("--pad").ok_or("missing --pad")?)
+        .probe_node(deck.node_name(flags.get("--pad").ok_or("missing --pad")?)?)
         .ok_or("unknown pad")?;
     let ground = match flags.get("--ground") {
-        Some(n) => c.node(n).ok_or("unknown ground probe")?,
+        Some(n) => c
+            .probe_node(deck.node_name(n)?)
+            .ok_or("unknown ground probe")?,
         None => GROUND,
     };
     let edges: Vec<_> = records

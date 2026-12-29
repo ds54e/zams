@@ -41,6 +41,54 @@ fn default_fundamental_node_differential_and_branch() {
 }
 
 #[test]
+fn diode_detector_sensitivity_is_independent_of_reference_voltage() {
+    let b = Bench::new();
+    let run = |bias, k, mismatch| {
+        let (cmd, resistance, flags) = if mismatch {
+            (
+                "hbmatch",
+                "{agauss(100,3,3)}",
+                ["--probe", "v(b,lo)", "--harmonic", "1"],
+            )
+        } else {
+            ("hb", "100", ["--sens", "v(b,lo)", "--sens-harmonics", "1"])
+        };
+        let deck = format!(
+            "detector
+Vlo lo 0 {bias}
+V1 a lo sin(0.7 5m 1meg) ac 1
+R1 a b {resistance}
+C1 b lo 100p
+D1 b lo dm
+.model dm d is=1e-14 rs=5
+.end"
+        );
+        let mut args = vec!["--fund", "1meg", "--harmonics", k, "--format", "json"];
+        args.extend(flags);
+        let table = json::parse(&success(b.analysis(cmd, "detector.sp", &deck, &args)));
+        let row = table["rows"]
+            .array()
+            .iter()
+            .find(|r| r.array()[3].string().starts_with("r1"))
+            .unwrap();
+        // The mismatch draw has a standard deviation of one ohm.
+        let i = if mismatch { 6 } else { 7 };
+        [row.at(i), row.at(i + 1)]
+    };
+    let reference = run(0, "15", false);
+    // Central difference of the plain HB Fourier coefficient at 100 +/- 0.1 ohm.
+    close(reference[0], -8.2677e-8);
+    close(reference[1], 2.245303e-6);
+    for (bias, k) in [(5, "7"), (12, "15"), (48, "31")] {
+        for mismatch in [false, true] {
+            for (d, expected) in run(bias, k, mismatch).into_iter().zip(reference) {
+                assert!((d / expected - 1.).abs() < 1e-7, "{bias} V, K={k}: {d}");
+            }
+        }
+    }
+}
+
+#[test]
 fn zero_bin_keeps_complex_derivative_and_repeated_rows_in_order() {
     let b = Bench::new();
     let run = |fmt| {

@@ -350,7 +350,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         cap: [number("--cap-min", 0.)?, number("--cap-max", 1e-9)?],
         slew: [number("--slew-min", 0.)?, number("--slew-max", 1e-8)?],
         vdd: number("--vdd", 0.)?,
-        node: f.get("--node").map(|v| v.to_ascii_lowercase()),
+        node: None,
     };
     if l.t * 0.5 == 0.
         || l.cap[1] < l.cap[0]
@@ -377,11 +377,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if c.initial().is_empty() {
         return Err("ERC requires circuit elements".into());
     }
-    if l.node
-        .as_ref()
-        .is_some_and(|s| c.node(s).is_none_or(|node| node == zams_solve::GROUND))
-    {
-        return Err("unknown ERC node".into());
+    if let Some(name) = f.get("--node") {
+        let name = deck.node_name(name)?.to_ascii_lowercase();
+        if c.node(&name).is_none_or(|node| node == zams_solve::GROUND) {
+            return Err("unknown ERC node".into());
+        }
+        l.node = Some(name);
     }
     c.set_osdi_workers(workers);
     let wires = extracted_wires(&deck)?;

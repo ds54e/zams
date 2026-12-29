@@ -432,7 +432,9 @@ fn check_jacobians(
                     .iter()
                     .enumerate()
                     .map(|(h, &rotation)| (b[h] * rotation, a[h]));
-                if let Some(h) = pac::unresolved(peak, charge && knees.contains(row, col), bins) {
+                if let Some(h) =
+                    pac::unresolved_tangent(peak, charge && knees.contains(row, col), &a, bins)
+                {
                     let kind = if charge { "charge" } else { "flow" };
                     return Err(error(format!(
                         "unresolved HB tangent {kind} Jacobian harmonic {h} at ({row}, {col}) for K={k}, {}",
