@@ -49,6 +49,24 @@ impl History {
     }
 }
 impl Channel {
+    pub(crate) fn is_segmented(&self) -> bool {
+        self.state.model.segmented().is_some()
+    }
+
+    // Bound temporary storage before packing a possibly long flight. Each
+    // live cell and each queued launch takes at least one word on disk.
+    pub(crate) fn encode_portable(&self, w: &mut Encoder, limit: usize) -> Result<()> {
+        let rows = self.state.input.range.len()
+            + self.state.core.range.len()
+            + self.corners.len()
+            + self.jumps.len();
+        if rows >= limit.saturating_sub(w.0.len()) / 8 {
+            return Err(error("line history exceeds portable checkpoint limit"));
+        }
+        self.encode(w);
+        Ok(())
+    }
+
     pub(crate) fn use_legacy_model(&mut self, version: LegacyLines, dc: bool) -> Result<()> {
         // HalfDelay modifies the source-band-refined baseline. The older
         // schemes always start from the as-built model, even when there is
@@ -245,6 +263,54 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segmented_checkpoint_rebuilds_echo_settings_from_the_active_model() -> Result<()> {
+        use crate::{Config, Method, Simulator};
+        let circuit = || {
+            crate::parse_netlist(
+                "V1 a 0 1\nO1 a 0 b 0 lm\n.model lm ltra(r=5 l=250n c=100p g=0 len=0.1)\nR2 b 0 50",
+            )
+        };
+        let config = Config {
+            method: Method::BackwardEuler,
+            ..Default::default()
+        };
+        let live = Simulator::new(circuit()?, config.clone(), vec![], true)?;
+        let source = &live.circuit.channels[0];
+        let line = source.state.model.segmented().unwrap();
+        let mut disk = Vec::new();
+        live.save_analog(&mut disk)?;
+        let portable = live.checkpoint(&[])?;
+        for on_disk in [false, true] {
+            let mut dest = Simulator::new(circuit()?, config.clone(), vec![], true)?;
+            let channel = &mut Arc::make_mut(&mut dest.circuit.channels)[0];
+            channel.set_echo_tolerance(
+                [1e-4, 1e-12, 1e-6],
+                &Config {
+                    atol: 0.,
+                    ..config.clone()
+                },
+            );
+            assert!(channel.echo_tol[1] > 0.);
+            channel.echo_gain = 0.;
+            if on_disk {
+                dest.restart_analog(&disk[..])?;
+            } else {
+                dest.resume(&portable)?;
+            }
+            let restored = &dest.circuit.channels[0];
+            let model = restored.state.model.segmented().unwrap();
+            assert_eq!(model.td, line.td);
+            assert_eq!(model.taps, line.taps);
+            assert_eq!(
+                restored.echo_tol.map(f64::to_bits),
+                source.echo_tol.map(f64::to_bits)
+            );
+            assert_eq!(restored.echo_gain.to_bits(), source.echo_gain.to_bits());
+        }
+        Ok(())
+    }
 
     #[test]
     fn channel_rejects_nonfinite_modes_waves_and_history() -> Result<()> {

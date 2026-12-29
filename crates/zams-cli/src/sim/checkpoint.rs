@@ -138,6 +138,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tline_mid_echo_checkpoint_replays_the_uninterrupted_trajectory() -> Result<()> {
+        use zams_solve::Method;
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/issues/1589");
+        for name in ["w.sp", "o.sp"] {
+            let deck = crate::deck::load_transient_deck(&fixtures.join(name), &Default::default())?;
+            let stop = deck.tran.unwrap().1;
+            for method in [
+                Method::SpiceTrap,
+                Method::Gear2,
+                Method::TrBdf2,
+                Method::BackwardEuler,
+            ] {
+                let mut config = deck.transient_config()?;
+                config.method = method;
+                let mut live = Simulator::new(deck.circuit()?, config.clone(), vec![], true)?;
+                // Save at a natural accepted endpoint without forcing a stop at 8 ns.
+                while live.time < 8e-9 {
+                    live.step(stop)?;
+                }
+                assert!(live.time < 8.2e-9);
+                let portable = live.checkpoint(&[])?;
+                let mut disk = Vec::new();
+                live.save_analog(&mut disk)?;
+                live.advance(stop)?;
+                let expected = live.trajectory_digest().unwrap();
+
+                let mut branch = Simulator::new(deck.circuit()?, config.clone(), vec![], true)?;
+                branch.resume(&portable)?;
+                let (restart, _) =
+                    Simulator::from_analog_checkpoint(deck.circuit()?, config, true, &disk[..])?;
+                for (path, mut replay) in [("portable", branch), ("disk", restart)] {
+                    assert_eq!(replay.time, portable.time());
+                    assert_eq!(replay.trajectory_hash, portable.trajectory_hash());
+                    replay.advance(stop)?;
+                    assert_eq!(
+                        replay.trajectory_digest(),
+                        Some(expected),
+                        "{name} {method:?} {path}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restart_binds_jfet_ic_to_the_intrinsic_junctions() -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("jfet.sp");

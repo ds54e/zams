@@ -1841,20 +1841,30 @@ fn line_measurements<const N: usize>(
     deck: &str,
     method: &str,
     names: [&str; N],
-) -> ([f64; N], String) {
+) -> ([f64; N], String, usize) {
     let bench = Bench::new();
+    fs::write(bench.0.join("line.sp"), deck).unwrap();
     let run = |threads| {
         let mut args = vec!["--profile", "--threads", threads, "--probe", "v(b)"];
         if method != "trap" {
             args.extend(["--method", method]);
         }
-        let out = bench.analysis("sim", "line.sp", deck, &args);
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&bench.0)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(["sim", "line.sp"])
+            .args(args)
+            .output()
+            .unwrap();
         let log = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.success(), "{method} {deck}\n{log}");
-        let hash = log
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix("trajectory_hash="))
-            .unwrap();
+        let field = |key| {
+            log.split_whitespace()
+                .find_map(|word| word.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{log}"))
+        };
+        let hash = u64::from_str_radix(field("trajectory_hash="), 16).unwrap();
+        let steps = field("accepted=").parse::<usize>().unwrap();
         let values = names.map(|name| {
             let prefix = format!("{name} = ");
             log.lines()
@@ -1864,13 +1874,74 @@ fn line_measurements<const N: usize>(
                 .unwrap()
                 .to_bits()
         });
-        (u64::from_str_radix(hash, 16).unwrap(), values, out.stdout)
+        ((hash, values, steps), out.stdout)
     };
-    let (hash, values, wave) = run("1");
-    let (parallel, other, trace) = run("4");
-    assert_eq!((hash, values), (parallel, other), "{method} {deck}");
+    let (serial, wave) = run("1");
+    let (parallel, trace) = run("4");
+    assert_eq!(serial, parallel, "{method} {deck}");
     assert!(wave == trace, "{method} {deck}");
-    (values.map(f64::from_bits), String::from_utf8(wave).unwrap())
+    let (_, values, steps) = serial;
+    (
+        values.map(f64::from_bits),
+        String::from_utf8(wave).unwrap(),
+        steps,
+    )
+}
+
+#[test]
+fn tline_switch_steps_survive_cascaded_reflections() {
+    // #1589. Check both sides of the coincident arrivals at 22.7 ns
+    // against the reflection lattice (100 ps ticks). ngspice-47 with
+    // TMAX=10 ps and 5 ps gives 1.08395 V at 29 ns.
+    let deck = "two ideal lines, clocked switch at the driver
+V1 in 0 1
+R1 in n1 10
+S0 n1 0 c 0 sm
+T1 n1 0 n2 0 z0=75 td=0.7n
+T3 n2 0 b 0 z0=50 td=1.3n
+R3 b 0 1k
+Vc c 0 PULSE(0 1 5n 1n 1n 9n 40n)
+.model sm sw vt=0.5 vh=0 ron=20 roff=1meg
+.tran 0.1n 30n
+.meas tran before FIND v(b) AT=22.65n
+.meas tran after FIND v(b) AT=22.75n
+.meas tran v29 FIND v(b) AT=29n
+.end";
+    for method in ["trap", "gear", "trbdf2", "be"] {
+        let (values, _, _) = line_measurements(deck, method, ["before", "after", "v29"]);
+        for (v, expected) in values
+            .into_iter()
+            .zip([1.086273875, 1.101054506, 1.083946876])
+        {
+            assert!((v - expected).abs() < 1e-6, "{method} {values:?}");
+        }
+    }
+}
+
+#[test]
+fn tline_switch_steps_resolve_weak_lossy_echoes() {
+    // #1589. A 0.5 ohm line drives 50 || 20 ohms after the switch closes.
+    let dc = 1. / (1. + 300.5 * (1. / 50. + 1. / 20.));
+    for deck in [
+        include_str!("../../../../tests/fixtures/issues/1589/w.sp"),
+        include_str!("../../../../tests/fixtures/issues/1589/o.sp"),
+    ] {
+        // Both reflection coefficients exceed 0.95 in magnitude.
+        let strong = deck.replace("n1 300", "n1 2k").replace("ron=20", "ron=1");
+        for method in ["trap", "gear", "trbdf2", "be"] {
+            let (values, _, steps) = line_measurements(deck, method, ["v7", "v9", "v29"]);
+            // ngspice-47 LTRA with TMAX=10, 5 and 2 ps agrees at 7 and 9 ns.
+            for (v, expected) in values.into_iter().zip([0.0383423, 0.0442970, dc]) {
+                assert!((v - expected).abs() < 1e-6, "{method} {deck} {values:?}");
+            }
+            // TR-BDF2 takes about 1200 steps here and 2200 on the strong line.
+            assert!(steps < 2000, "{method} {deck} {steps} steps");
+            let ([v], _, steps) = line_measurements(&strong, method, ["v29"]);
+            // The strong line is still ringing at 29 ns (ngspice-47, TMAX=5 ps).
+            assert!((v - 0.000444343).abs() < 1e-6, "{method} {strong} {v}");
+            assert!(steps < 3000, "{method} {strong} {steps} steps");
+        }
+    }
 }
 
 #[test]
@@ -1891,7 +1962,7 @@ R2 b 0 200
 .end";
     let windows = ["pp1", "pp2", "pp3", "pp4"];
     for method in ["trap", "gear", "be", "trbdf2"] {
-        let (pp, trace) = line_measurements(deck, method, windows);
+        let (pp, trace, _) = line_measurements(deck, method, windows);
         assert!(pp.windows(2).all(|w| w[1] > w[0]), "{method} {pp:?}");
         // Backward Euler has appreciable first-order damping over 4 us.
         // Require growth for all methods and check the second-order envelope.
@@ -1920,7 +1991,7 @@ R2 b 0 200
         "O1 a 0 b 0 lm\n.model lm ltra r=1e-3 g=0 l=250n c=100p len=1.42",
     );
     for method in ["trap", "gear"] {
-        let (pp, _) = line_measurements(&lossy, method, windows);
+        let (pp, _, _) = line_measurements(&lossy, method, windows);
         for (v, reference) in pp.iter().zip([2.57858, 2.91541, 3.48303, 4.62292]) {
             assert!((v / reference - 1.).abs() < 0.02, "{method} {pp:?}");
         }
@@ -1958,7 +2029,7 @@ Rb b 0 50
 .end"
         );
         for method in ["trap", "gear", "be", "trbdf2"] {
-            let (v, _) = line_measurements(&deck, method, ["v1", "v2"]);
+            let (v, _, _) = line_measurements(&deck, method, ["v1", "v2"]);
             // Allow 0.02% of the swing for launch and receiver interpolation.
             for (sample, expected) in v.iter().zip(reference) {
                 assert!((sample - expected).abs() < 1e-4, "{method} {line} {v:?}");
@@ -1982,7 +2053,7 @@ Rb b 0 50
 .end";
     let reference = 0.5 * (std::f64::consts::TAU * 100e6 * (2e-9 - 32e-12)).sin();
     for method in ["trap", "gear"] {
-        let ([v], _) = line_measurements(deck, method, ["v1"]);
+        let ([v], _, _) = line_measurements(deck, method, ["v1"]);
         assert!((v - reference).abs() < 1e-5, "{method} {v}");
     }
 }

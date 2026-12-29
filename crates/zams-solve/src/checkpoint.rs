@@ -30,6 +30,9 @@ pub struct PortableCheckpoint {
     bound_step: f64,
     truncation: Option<Arc<[f64]>>,
     tral: Option<Arc<[u8]>>,
+    // Store only live waves and launch queues. The destination supplies
+    // the segmented model, bound by the static parameter fingerprint.
+    channel_history: Option<Arc<[u8]>>,
     controller: Controller,
     transitions: Arc<[Transition]>,
     drivers: Arc<[SsL2e]>,
@@ -52,6 +55,7 @@ pub(crate) struct CheckedState {
     controller: Controller,
     evolution: Option<Arc<crate::circuit::ModalLayout>>,
     tral: Option<crate::TralImage>,
+    channels: Arc<[crate::passive::Channel]>,
 }
 
 impl PortableCheckpoint {
@@ -191,6 +195,7 @@ impl PortableCheckpoint {
             + self.limiter_states.as_deref().map_or(0, slice)
             + self.truncation.as_deref().map_or(0, slice)
             + self.tral.as_deref().map_or(0, slice)
+            + self.channel_history.as_deref().map_or(0, slice)
             + c.noise_cell.as_ref().map_or(0, |cell| {
                 slice(&cell.current) + slice(&cell.banks) + slice(&cell.fitted)
             })
@@ -239,7 +244,15 @@ impl PortableCheckpoint {
             .as_deref()
             .map(|bytes| crate::TralImage::unpack(circuit, bytes))
             .transpose()?;
-        self.checked_state(circuit, guards, tral)
+        let mut state = self.checked_state(circuit, guards, tral)?;
+        if let Some(history) = &self.channel_history {
+            let mut r = crate::disk_io::Decoder(history);
+            state.channels = self.decode_channels(circuit, config, &mut r, true)?;
+            if !r.0.is_empty() {
+                return Err(crate::disk_io::invalid());
+            }
+        }
+        Ok(state)
     }
 
     fn checked_state(
@@ -267,6 +280,7 @@ impl PortableCheckpoint {
             controller,
             evolution,
             tral,
+            channels: circuit.channels.clone(),
         })
     }
 
@@ -279,6 +293,7 @@ impl PortableCheckpoint {
         state: CheckedState,
     ) -> Simulator {
         circuit.evolution = state.evolution;
+        circuit.channels = state.channels;
         circuit.floating_jump = self.floating_jump;
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.set_reduced_fallbacks(self.reduced_fallbacks);
@@ -337,7 +352,7 @@ fn portable_history(circuit: &Circuit) -> Result<()> {
     if circuit.stateful() {
         return Err(error("native model requires an arena-local state snapshot"));
     }
-    if circuit.has_delay_history() {
+    if !circuit.line_history.is_empty() || circuit.channels.iter().any(|c| !c.is_segmented()) {
         return Err(error(
             "portable checkpoint cannot store delay histories; use a simulator snapshot",
         ));
@@ -610,6 +625,13 @@ impl Simulator {
         }
         let (mut cp, tral) = self.capture_checkpoint(path_word)?;
         cp.tral = tral.as_ref().map(crate::TralImage::pack);
+        if !self.circuit.channels.is_empty() {
+            let mut w = crate::disk_io::Encoder(Vec::new());
+            for channel in self.circuit.channels.iter() {
+                channel.encode_portable(&mut w, LIMIT)?;
+            }
+            cp.channel_history = Some(w.0.into());
+        }
         let bytes = cp.size_bytes();
         if bytes >= LIMIT {
             // A live Vec can have substantial spare capacity. Copy just
@@ -681,6 +703,7 @@ impl Simulator {
             qdot: a.qdot.clone(),
             truncation: a.truncation.clone(),
             tral: None,
+            channel_history: None,
             controller,
             transitions: self.circuit.transitions.clone(),
             drivers: self.circuit.drivers.storage().clone(),

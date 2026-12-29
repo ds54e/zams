@@ -103,6 +103,26 @@ impl Decoder<'_> {
     }
 }
 
+impl PortableCheckpoint {
+    pub(super) fn decode_channels(
+        &self,
+        circuit: &Circuit,
+        config: &Config,
+        r: &mut Decoder<'_>,
+        launch_events: bool,
+    ) -> Result<Arc<[crate::passive::Channel]>> {
+        let mut channels = circuit.channels.clone();
+        if !channels.is_empty() {
+            let tolerances = circuit.newton_tolerances();
+            for channel in Arc::make_mut(&mut channels) {
+                channel.decode(r, self.time, launch_events)?;
+                channel.set_echo_tolerance(tolerances, config);
+            }
+        }
+        Ok(channels)
+    }
+}
+
 impl Simulator {
     /// Eight-byte prefix shared by analog disk images and nested bridge checkpoints.
     pub const ANALOG_CHECKPOINT_MAGIC: &'static [u8; 8] = b"ZAMSCKP\0";
@@ -606,9 +626,7 @@ impl Simulator {
         cp.q = r.finite_floats(n)?;
         cp.qdot = r.finite_floats(n)?;
         cp.truncation = r.flag()?.then(|| r.finite_floats(storage)).transpose()?;
-        for channel in Arc::make_mut(&mut circuit.channels) {
-            channel.decode(&mut r, cp.time, launch_events)?;
-        }
+        circuit.channels = cp.decode_channels(&circuit, &self.config, &mut r, launch_events)?;
         let tral = r
             .flag()?
             .then(|| self.circuit.decode_tral(&mut r))

@@ -2759,7 +2759,9 @@ impl Simulator {
         }
         let x: Arc<[f64]> = x.into();
         if !circuit.channels.is_empty() {
+            let tolerances = circuit.newton_tolerances();
             for channel in Arc::make_mut(&mut circuit.channels) {
+                channel.set_echo_tolerance(tolerances, &config);
                 channel.initialize(dc, &x);
             }
         }

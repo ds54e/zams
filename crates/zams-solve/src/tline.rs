@@ -366,11 +366,12 @@ impl LineHistory {
     }
 
     fn delayed_before(&self, time: f64, td: f64, line: Option<&Self>, cutoff: f64) -> [f64; 2] {
-        match self.bracket(|s| s.time + td <= time) {
+        // Distinct launches can round to one arrival. Approach the first
+        // launch from the left and leave the last one on the right.
+        let incoming = self.last.is_some_and(|s| s.time < time);
+        match self.bracket(|s| s.time + td < time || (!incoming && s.time + td == time)) {
             (None, hi) => hi.map_or([0.; 2], |s| s.left),
-            (Some(lo), _) if time == lo.time + td && self.last.is_some_and(|s| s.time < time) => {
-                lo.left
-            }
+            (_, Some(hi)) if time == hi.time + td => hi.left,
             (Some(lo), Some(hi)) => {
                 let h = hi.time - lo.time;
                 let u = ((time - (lo.time + td)) / h).clamp(0., 1.);
@@ -403,9 +404,25 @@ impl LineHistory {
         self.delayed(time, td, None)[0]
     }
     fn jump_arrives(&self, t: f64, td: f64) -> bool {
-        self.bracket(|s| s.time + td < t)
-            .1
-            .is_some_and(|s| s.time + td == t && s.left != s.right)
+        let Some(first) = self.bracket(|s| s.time + td < t).1 else {
+            return false;
+        };
+        if first.time + td != t {
+            return false;
+        }
+        let last = self.bracket(|s| s.time + td <= t).0.unwrap();
+        // A moving wave can have different outer limits even when every
+        // launch is smooth. Only an actual, uncancelled jump needs a restart.
+        first.left != last.right
+            && (first.left != first.right
+                || last.left != last.right
+                || self.samples.read(|s| {
+                    let start = s.partition_point(|p| p.time <= first.time);
+                    s[start..]
+                        .iter()
+                        .take_while(|p| p.time < last.time)
+                        .any(|p| p.left != p.right)
+                }))
     }
     // Reordering a long sequence of flights can accumulate several times
     // the rounding error of a single sum. Retire only pending smooth copies
@@ -669,11 +686,6 @@ impl Circuit {
     // A disk image can restore a historical realization with a different
     // propagation bound than the one built for a fresh simulation.
     pub(crate) fn refresh_line_bound(&mut self) {
-        if !self.channels.is_empty() {
-            for channel in Arc::make_mut(&mut self.channels) {
-                channel.set_echo_tolerance(self.core.tolerances);
-            }
-        }
         let mut bound = self
             .core
             .delays()
@@ -1174,6 +1186,51 @@ mod tests {
         assert!(!Arc::ptr_eq(&window.log, &snapshot.log));
         snapshot.read(|s| assert_eq!(s, [3, 4, 5]));
         window.read(|s| assert_eq!(s, [5, 6]));
+    }
+
+    #[test]
+    fn coincident_launches_use_the_outer_jump_limits() {
+        // Adding TD rounds both launches to 2, even if only the second
+        // carries a jump. There is no time to observe the middle level.
+        let td = 1.;
+        let second = 1_f64.next_up();
+        let arrival = 1. + td;
+        assert_eq!(second + td, arrival);
+        for middle in [0., 1., 2.] {
+            let mut h = LineHistory::default();
+            for (time, value) in [(1., 0.), (1., middle), (second, middle), (second, 2.)] {
+                h.accept(time, [value, 0.], td, [0.; 3], Corners::default());
+            }
+            assert_eq!(h.next_break(second), Some(arrival));
+            assert!(h.jump_arrives(arrival, td));
+            assert_eq!(h.tap_value(arrival, td), 0.);
+            h.accept(arrival, [2., 0.], td, [0.; 3], Corners::default());
+            assert!(h.jump_arrives(arrival, td));
+            assert_eq!(h.tap_value(arrival, td), 2.);
+        }
+    }
+
+    #[test]
+    fn coincident_smooth_launches_do_not_restart_a_moving_wave() {
+        let td = 3.;
+        let middle = 1_f64.next_up();
+        let last = middle.next_up();
+        let arrival = 1. + td;
+        assert_eq!(last + td, arrival);
+        for jump in [false, true] {
+            let mut h = LineHistory::default();
+            let mut launch = |time, v| h.accept(time, [v, 0.], td, [0.; 3], Corners::default());
+            launch(1., 0.);
+            launch(middle, 1.);
+            assert!(!h.jump_arrives(arrival, td));
+            if jump {
+                h.accept(middle, [2., 0.], td, [0.; 3], Corners::default());
+            }
+            h.accept(last, [3., 0.], td, [0.; 3], Corners::default());
+            assert_eq!(h.jump_arrives(arrival, td), jump);
+            h.accept(arrival, [3., 0.], td, [0.; 3], Corners::default());
+            assert_eq!(h.jump_arrives(arrival, td), jump);
+        }
     }
 
     #[test]

@@ -1735,20 +1735,33 @@ impl Channel {
         Ok(())
     }
 
-    pub(crate) fn set_echo_tolerance(&mut self, [rel, _, volt]: [f64; 3]) {
+    pub(crate) fn set_echo_tolerance(&mut self, [rel, _, volt]: [f64; 3], config: &crate::Config) {
         let model = &self.state.model;
         if let Some(line) = &model.rlgc {
             // The incident unknown is either a voltage or a power wave.
-            self.echo_tol = [rel, volt * (self.energy_divisor / line.reference).sqrt()];
+            let scale = (self.energy_divisor / line.reference).sqrt();
+            // Embedded stages check interpolation at the receiving nodes.
+            // Reflections can nearly cancel there, so the launch magnitude
+            // cannot supply a relative tolerance. Keep both the echo and
+            // its next full flight when they exceed the absolute floor.
+            self.echo_tol = if model.segmented().is_some()
+                && config.adaptive
+                && matches!(
+                    config.method,
+                    crate::Method::BackwardEuler | crate::Method::TrBdf2
+                ) {
+                [0., volt.min(config.atol.max(1e-12)) * scale]
+            } else {
+                [rel, volt * scale]
+            };
         }
-        if let Some(s) = model.segmented() {
-            self.echo_gain = s
-                .taps
+        self.echo_gain = model.segmented().map_or(1., |s| {
+            s.taps
                 .iter()
                 .filter(|&&(delay, _, _)| delay != 0. && delay != s.td)
                 .map(|&(_, r, t)| r.abs() + t.abs())
-                .fold(0., f64::max);
-        }
+                .fold(0., f64::max)
+        });
     }
 
     fn resolved_jump(&self, left: &[f64], right: &[f64], gain: f64) -> bool {
