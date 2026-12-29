@@ -463,9 +463,6 @@ fn inspect_deck(
         }
         deck.set_dc_start()?;
     }
-    if live {
-        deck.check_passive_resistors(|_| true)?;
-    }
     if flags.contains_key("--cmin")
         && (analysis != ConstraintAnalysis::Transient || deck.tran.is_none())
     {

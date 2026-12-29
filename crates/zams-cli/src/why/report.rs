@@ -322,12 +322,12 @@ impl Report {
                 self.add(loc, node, if category == "nonfinite" { 65 } else { 97 });
             }
             if lower.contains("invalid device parameter")
-                && matches!(element.kind, 'r' | 'l' | 'c')
+                && matches!(element.kind, 'l' | 'c')
                 && element
                     .args
                     .first()
                     .and_then(|v| crate::expr::scalar(v).ok())
-                    .is_some_and(|x| x < 0. || (x == 0. && element.kind != 'c'))
+                    .is_some_and(|x| x < 0. || (x == 0. && element.kind == 'l'))
             {
                 self.add(loc, &element.name, 99);
             }

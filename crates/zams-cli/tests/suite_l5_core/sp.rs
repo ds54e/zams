@@ -25,8 +25,11 @@ impl Bench {
     }
     fn analysis(&self, analysis: &str, file: &str, deck: &str, args: &[&str]) -> Output {
         fs::write(self.0.join(file), deck).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&self.0)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+        if let Some(pair) = args.windows(2).find(|pair| pair[0] == "--threads") {
+            cmd.env("RAYON_NUM_THREADS", pair[1]);
+        }
+        cmd.current_dir(&self.0)
             .args(analysis_command::args(analysis))
             .args(["--netlist", file])
             .args(args)
@@ -112,6 +115,41 @@ Rload out 0 50
 .op";
     let result = success(bench.analysis("dc", "pad.sp", deck, &["--probe", "v(out)"]));
     close(cell(&result, 0, "v(out)"), 0.5);
+}
+
+#[test]
+fn cascaded_nport_and_w_terminals_appear_in_default_and_save_all_outputs() {
+    let b = Bench::new();
+    // Two 20-ohm series networks or two 1-ohm lines, terminated in 50 ohms.
+    let s = "0.1666666667 0 0.8333333333 0 0.8333333333 0 0.1666666667 0";
+    fs::write(
+        b.0.join("ser.s2p"),
+        format!("# HZ S RI R 50\n0 {s}\n1e9 {s}\n1e11 {s}\n"),
+    )
+    .unwrap();
+    let nport = "Y1 a 0 b 0 nport file=\"ser.s2p\"\nY2 b 0 c 0 nport file=\"ser.s2p\"";
+    let lines = "W1 a 0 b 0 RLGCMODEL=ln N=1 L=0.2
+W2 b 0 c 0 RLGCMODEL=ln N=1 L=0.2
+.model ln W MODELTYPE=RLGC N=1 Lo=350n Co=140p Ro=5 Go=0 Rs=0 Gd=0";
+    for (channel, expected) in [(nport, 70. / 90.), (lines, 51. / 52.)] {
+        for (cmd, cards, header) in [
+            ("op", ".op", "v(a),v(b),v(c),i(v1)"),
+            ("op", ".save all\n.op", "v(a),v(b),v(c),i(v1)"),
+            ("op", ".save v(b)\n.op", "v(b)"),
+            (
+                "sim",
+                ".save all\n.tran 1n 1n",
+                "time_s,v(a),v(b),v(c),i(v1)",
+            ),
+        ] {
+            let deck = format!("cascade\nV1 a 0 1\n{channel}\nR1 c 0 50\n{cards}\n.end\n");
+            let run = |n| success(b.analysis(cmd, "cascade.sp", &deck, &["--threads", n]));
+            let one = run("1");
+            assert_eq!(one, run("4"));
+            assert_eq!(one.lines().next(), Some(header));
+            assert!((cell(&one, 0, "v(b)") - expected).abs() < 1e-10, "{one}");
+        }
+    }
 }
 
 #[test]

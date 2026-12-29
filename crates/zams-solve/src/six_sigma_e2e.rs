@@ -297,7 +297,12 @@ fn changes(base: &SpiceDeck, point: &SpiceDeck) -> Result<BTreeMap<String, (f64,
                 continue;
             }
             let probe = match a.kind {
-                'r' | 'c' | 'v' | 'i' if a.args.len() == 1 => a.name.clone(),
+                // A positional resistance or model may precede key/value pairs.
+                // The resistor adjoint already differentiates the card value.
+                'r' if (a.args.len() - i) % 2 == 1 && (i == 0 || a.args[i - 1] == "r") => {
+                    a.name.clone()
+                }
+                'c' | 'v' | 'i' if a.args.len() == 1 => a.name.clone(),
                 'v' | 'i' if i == 1 && a.args.len() == 2 && a.args[0] == "dc" => a.name.clone(),
                 'm' if i >= 2
                     && i.is_multiple_of(2)

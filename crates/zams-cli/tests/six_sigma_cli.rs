@@ -34,7 +34,11 @@ fn run_with_files(
     for (name, contents) in files {
         fs::write(dir.join(name), contents).unwrap();
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+    if let Some(pair) = args.windows(2).find(|pair| pair[0] == "--threads") {
+        cmd.env("RAYON_NUM_THREADS", pair[1]);
+    }
+    let output = cmd
         .current_dir(&dir)
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .args([command, "cell.sp"])
@@ -121,6 +125,53 @@ fn yield_help_distinguishes_the_two_probability_intervals() {
         "ci_low and ci_high",
     ] {
         assert!(help.contains(label), "{help}");
+    }
+}
+
+#[test]
+fn resistor_spread_uses_the_card_value_before_temperature_scaling() {
+    let estimate = |value, threads, code| {
+        let deck = format!(
+            "divider\n.param r=1k\nV1 in 0 3\nR1 in out {value}\nR2 out 0 2k\n.temp 100\n.end\n"
+        );
+        run(
+            &deck,
+            "yield",
+            &[
+                "--node",
+                "out",
+                "--vary",
+                "r=150",
+                "--lower",
+                "1.4",
+                "--target-sigma",
+                "5",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            code,
+        )
+    };
+    for (card, factor) in [
+        ("{r} tc1=2m", 1.146),
+        ("{r} tc1=0", 1.),
+        ("{r} dtemp=0", 1.),
+        ("r={r}", 1.),
+        ("tc1=2m r={r} dtemp=5", 1.156),
+    ] {
+        let one = estimate(card, "1", 0);
+        assert_eq!(one, estimate(card, "4", 0), "{card}");
+        let s = &json::parse(&one)["summary"];
+        let limit = (3. / 1.4 - 1.) * 2000. / factor;
+        let beta = (limit - 1000.) / 150.;
+        assert!((s["nominal_value"].number() - 6000. / (2000. + 1000. * factor)).abs() < 1e-12);
+        assert!((s["beta_form"].number() - beta).abs() < 1e-7, "{one}");
+        assert!((s["sigma_equiv"].number() - beta).abs() < 0.01, "{one}");
+    }
+    for card in ["1k dtemp={r}", "{r} tc1={r}", "r={2*r}"] {
+        let refusal = estimate(card, "1", 3);
+        assert!(!refusal.contains("\"p_fail\""), "{refusal}");
     }
 }
 

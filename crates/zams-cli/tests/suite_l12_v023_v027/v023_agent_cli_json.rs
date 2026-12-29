@@ -285,8 +285,8 @@ const FAULTS: [(&str, &str, usize, &str); 41] = [
         3,
         ".ic",
     ),
-    ("Rgood b 0 1k\nRbad b 0 -1", "invalid_passive", 3, "rbad"),
-    ("Rzero a 0 0", "invalid_passive", 2, "rzero"),
+    ("Ractive b 0 -1\nLbad b 0 0", "invalid_passive", 3, "lbad"),
+    ("Rzero a 0 0\nI1 0 x 1u\nC1 x 0 1p", "floating_node", 4, "x"),
     ("Lbad a 0 -1m", "invalid_passive", 2, "lbad"),
     ("Lzero a 0 0", "invalid_passive", 2, "lzero"),
     ("R1 a 0 1k\nCbad a 0 -1n", "invalid_passive", 3, "cbad"),
@@ -339,6 +339,37 @@ fn forty_seeded_faults_zero_false_pass_and_located_top_three() {
         FAULTS.len()
     );
     assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[test]
+fn live_diagnostics_accept_jumpers_and_active_resistors_and_locate_floating_nodes() {
+    let f = Fixture::new();
+    for r in ["0", "-100"] {
+        for fault in ["", "I1 0 x 1u\nC1 x 0 1p\n"] {
+            let deck = format!("divider\nV1 a 0 1\nR1 a b {r}\nR2 b 0 1k\n{fault}.op\n.end\n");
+            fs::write(f.0.join("dut.sp"), &deck).unwrap();
+            let code = if fault.is_empty() { 0 } else { 4 };
+            for mode in ["--live", "convergence"] {
+                let check = |threads| {
+                    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+                    cmd.current_dir(&f.0)
+                        .env("RAYON_NUM_THREADS", threads)
+                        .args(["why", mode, "dut.sp"]);
+                    if mode == "convergence" {
+                        cmd.args(["--threads", threads]);
+                    }
+                    let out = cmd.output().unwrap();
+                    assert_eq!(out.status.code(), Some(code), "{deck} {out:?}");
+                    if code == 4 {
+                        let error = String::from_utf8_lossy(&out.stderr);
+                        assert!(error.contains("no DC path to ground at x"), "{error}");
+                    }
+                    (out.stdout, out.stderr)
+                };
+                assert_eq!(check("1"), check("4"), "{deck} {mode}");
+            }
+        }
+    }
 }
 
 #[test]

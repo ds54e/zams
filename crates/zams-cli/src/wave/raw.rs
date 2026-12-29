@@ -69,6 +69,12 @@ pub(crate) fn defaults(deck: &LoadedDeck, c: &Circuit) -> Vec<Probe> {
     for e in deck.elements() {
         pins.extend(&e.nodes);
     }
+    for line in &deck.rf.lines {
+        pins.extend(&line.pins);
+    }
+    for port in &deck.nports {
+        pins.extend(port.terminals().1);
+    }
     for (device, _) in &deck.extra {
         use crate::devices::Extra::*;
         match device {

@@ -424,7 +424,11 @@ fn fail_closed() {
     assert_eq!(r["payload"]["paths"].array().len(), 99);
     assert!(first(&r)["reason"].string().contains("minimum 100"));
     f.output(f.command().args(["--preset", "mx"]), 2);
+}
 
+#[test]
+fn side_inputs_match_spice_formals_case_insensitively() {
+    let Some(f) = Fixture::new() else { return };
     // Non-positional formal mapping and a genuine side input. Only
     // B=0 passes the two DC operating points of this subcircuit.
     f.ground();
@@ -436,7 +440,7 @@ fn fail_closed() {
         "pin (B) { direction : input; capacitance : 0.001; }\n pin (A)",
     );
     f.replace("cells.sp", "Y VDD A VSS", "Y VDD B A VSS");
-    f.replace("cells.sp", "E1 b VSS A VSS 0.1", "E1 mid VSS A B 1");
+    f.replace("cells.sp", "E1 b VSS A VSS 1", "E1 mid VSS A B 1");
     f.replace("cells.sp", "R1 b Y", "R1 mid Y");
     f.replace("top.spef", "*PORTS", "*PORTS\nside I");
     f.write(
@@ -458,9 +462,28 @@ fn fail_closed() {
 "#),
     );
     f.dump("max");
-    assert!(matches!(first(&f.check(0))["vector"]["side"], Json::False));
+    let upper = f.check(0);
+    assert!(matches!(first(&upper)["vector"]["side"], Json::False));
+    f.replace("cells.sp", "Y VDD B A VSS", "y vdd b a vss");
+    f.edit("rehash('cells')");
+    let check = |threads| {
+        f.output(
+            f.command().env("RAYON_NUM_THREADS", threads).args([
+                "--min-paths",
+                "1",
+                "--threads",
+                threads,
+            ]),
+            0,
+        )
+    };
+    let one = check("1");
+    assert_eq!(one, check("4"));
+    let lower = json::parse(&one);
+    assert!(matches!(first(&lower)["vector"]["side"], Json::False));
+    assert_eq!(delay(&upper, "aligned"), delay(&lower, "aligned"));
     f.replace("top.spef", "u1:B", "absent:B");
-    f.edit("rehash('spef')");
+    f.edit("rehash('cells')\nrehash('spef')");
     assert!(first(&f.check(5))["reason"]
         .string()
         .contains("unmatched SPEF"));

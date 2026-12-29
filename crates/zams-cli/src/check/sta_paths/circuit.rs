@@ -146,12 +146,15 @@ impl Design<'_> {
             ) {
                 "@gnd".into()
             } else {
-                let key = format!("{inst}/{formal}");
-                let pin = self
+                // Preserve the STA instance path and fold only the SPICE pin.
+                let prefix = format!("{inst}/");
+                let (_, pin) = self
                     .dump
                     .pins
-                    .get(&key)
-                    .ok_or_else(|| format!("unmapped formal {key}"))?;
+                    .range(prefix.clone()..)
+                    .take_while(|(name, _)| name.starts_with(&prefix))
+                    .find(|(name, _)| name[prefix.len()..].eq_ignore_ascii_case(formal))
+                    .ok_or_else(|| format!("unmapped formal {prefix}{formal}"))?;
                 if pin.driver {
                     format!("@unused{i}_{}", ports.len())
                 } else {
