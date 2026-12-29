@@ -447,33 +447,49 @@ struct HbDevices {
     nonlinear_inputs: Vec<usize>,
 }
 
+// A behavioral output may inject a constant current even when no
+// voltage derivative is present. Its other terminals are controls.
+fn stamps_terminal(d: &dyn crate::DeviceEval, i: usize) -> bool {
+    i < 2 && d.behavioral_source().is_some()
+        || (0..d.nodes().len()).any(|j| {
+            d.has_nonlinear_resist() && d.resist_entry(i, j)
+                || d.has_nonlinear_charge() && d.charge_entry(i, j)
+        })
+}
+
 impl HbDevices {
     fn new(circuit: &Circuit) -> Self {
         let mut linear_rows = vec![true; circuit.core.init.len()];
         let mut nonlinear_inputs = Vec::new();
-        let mut mark_terminal = |node: crate::Node| {
+        let mut mark_terminal = |node: crate::Node, stamps: bool| {
             if let Some(linear) = linear_rows.get_mut(circuit.residual_row(node).0) {
-                *linear = false;
+                *linear &= !stamps;
             }
             if node != GROUND {
                 nonlinear_inputs.push(node.0);
             }
         };
         for diode in &circuit.core.diodes {
-            mark_terminal(diode.p);
-            mark_terminal(diode.n);
+            mark_terminal(diode.p, true);
+            mark_terminal(diode.n, true);
         }
-        for device in &circuit.core.devices {
-            if device.0.has_nonlinear_resist() || device.0.has_nonlinear_charge() {
-                for &node in device.0.nodes() {
-                    mark_terminal(node);
+        for (index, device) in circuit.core.devices.iter().enumerate() {
+            let d = &*device.0;
+            if d.has_nonlinear_resist() || d.has_nonlinear_charge() {
+                // An insulated gate can control the channel without stamping
+                // its own KCL. Keep it as an input even when its row is linear.
+                // External models can inject current independent of all
+                // voltages, even on a structurally empty Jacobian row.
+                let external = circuit.core.external_devices.binary_search(&index).is_ok();
+                for (i, &node) in d.nodes().iter().enumerate() {
+                    mark_terminal(node, external || stamps_terminal(d, i));
                 }
             }
         }
         if let Some(native) = &circuit.workspace.lock().unwrap().native {
             for arena in &native.pool.lock().unwrap().devices {
                 for &row in &arena.scatter().local_to_external {
-                    mark_terminal(crate::Node(row as usize));
+                    mark_terminal(crate::Node(row as usize), true);
                 }
             }
         }
@@ -494,25 +510,57 @@ impl HbDevices {
         waves: &[Vec<WaveTerm>],
         driven: impl Fn(usize) -> bool,
     ) -> Vec<usize> {
-        let mut open = Vec::new();
-        for (row, &linear) in self.linear_rows.iter().enumerate() {
-            if !linear || circuit.source_branch(row) || !c.row(row).is_empty() {
-                continue;
-            }
-            // Frozen sparsity can include a stored zero on the diagonal.
-            let mut terms = g.row(row).iter().filter(|&&(_, v)| v != 0.);
-            if let Some(&(col, gain)) = terms.next() {
-                if gain.abs() == 1.
-                    && circuit.source_branch(col)
-                    && terms.next().is_none()
-                    && !driven(row)
-                    && !waves.iter().flatten().any(|&(i, ..)| i == row)
-                {
-                    open.push(col);
+        self.single_currents(circuit, g, |row| {
+            driven(row)
+                || c.row(row).iter().any(|&(_, v)| v != 0.)
+                || waves.iter().flatten().any(|&(i, ..)| i == row)
+        })
+    }
+
+    fn single_currents(
+        &self,
+        circuit: &Circuit,
+        g: &Matrix,
+        excluded: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let kcl = (0..g.dim()).filter(|&row| self.linear_rows[row] && !circuit.source_branch(row));
+        implied_zeros(
+            g,
+            kcl,
+            Vec::new(),
+            |col, gain| gain.abs() == 1. && circuit.source_branch(col),
+            excluded,
+        )
+    }
+}
+
+// Propagate homogeneous constraints through series branches and
+// cascaded voltage sources. Ignore stored zeros in frozen sparsity.
+fn implied_zeros(
+    g: &Matrix,
+    rows: impl Iterator<Item = usize> + Clone,
+    mut zeros: Vec<usize>,
+    eligible: impl Fn(usize, f64) -> bool,
+    excluded: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut fixed = vec![false; g.dim()];
+    for &i in &zeros {
+        fixed[i] = true;
+    }
+    loop {
+        let before = zeros.len();
+        for row in rows.clone() {
+            let mut terms = g.row(row).iter().filter(|&&(i, v)| !fixed[i] && v != 0.);
+            if let Some(&(i, gain)) = terms.next() {
+                if eligible(i, gain) && terms.next().is_none() && !excluded(row) {
+                    zeros.push(i);
+                    fixed[i] = true;
                 }
             }
         }
-        open
+        if zeros.len() == before {
+            return zeros;
+        }
     }
 }
 
@@ -1546,6 +1594,19 @@ struct Evaluation {
 }
 
 impl System {
+    // The mean of dQ/dt is zero. A branch ending at a capacitor
+    // can therefore have exactly zero DC current and still carry AC.
+    fn dc_open_currents(&self, devices: &HbDevices) -> Vec<usize> {
+        let circuit = &self.workers[0];
+        devices.single_currents(circuit, &circuit.core.g, |row| {
+            self.dc_drive[row] != 0.
+                || self.waves[0].iter().any(|&(i, ..)| i == row)
+                || self
+                    .load
+                    .is_some_and(|load| load.kcl.contains(&super::Node(row)))
+        })
+    }
+
     // Staged Newton projections include only the currently retained bins.
     fn drives(&self, len: usize) -> impl Iterator<Item = (usize, &[Z])> {
         (self.drive_bin..len)
@@ -1802,6 +1863,66 @@ impl DrivenSystem {
         Ok(())
     }
 
+    // A cut-off device can leave roundoff throughout its passive load.
+    // Follow KCL and KVL dependencies up to ideal DC rails, whose other
+    // loads can draw AC current without changing the rail voltage.
+    fn quiet_terminal(&self, x: &[Vec<Z>], j: usize) -> bool {
+        let system = &self.system;
+        let c = &system.workers[0];
+        if c.source_branch(j) {
+            return false;
+        }
+        let limit = f64::EPSILON * x[0][j].re.abs();
+        let rails = self.dc_rails();
+        let mut seen = vec![false; c.core.g.dim()];
+        let mut pending = vec![j];
+        seen[j] = true;
+        while let Some(i) = pending.pop() {
+            let node = super::Node(i);
+            if c.residual_row(node) != node
+                || system.drive.iter().any(|b| b[i] != Z::default())
+                || system.load.is_some_and(|load| load.kcl.contains(&node))
+                || system
+                    .waves
+                    .iter()
+                    .flatten()
+                    .any(|&(row, col, _)| row == i || col == i)
+            {
+                return false;
+            }
+            // Compare voltages against the original terminal's resolution,
+            // including at intermediate nodes with little or no DC bias.
+            if !c.source_branch(i) && 2. * x[1..].iter().map(|b| b[i].abs()).sum::<f64>() >= limit {
+                return false;
+            }
+            if rails.contains(&i) {
+                continue;
+            }
+            for &(col, value) in c.core.g.row(i).iter().chain(c.core.q.lin.row(i)) {
+                if value != 0. && !seen[col] {
+                    seen[col] = true;
+                    pending.push(col);
+                }
+            }
+        }
+        // A fixed rail voltage says nothing about the AC current that
+        // another element can sense in its supply branch.
+        if c.core
+            .kvl
+            .iter()
+            .any(|law| seen[law.row.0] && c.branch_used_by_other_element(law))
+        {
+            return false;
+        }
+        !c.core.devices.iter().any(|d| {
+            !d.0.is_time_invariant()
+                && d.0
+                    .nodes()
+                    .iter()
+                    .any(|&node| node != GROUND && seen[node.0])
+        })
+    }
+
     fn verify_grid(&self, x: &[Vec<Z>], n: usize, check: &mut Verification) -> Result<()> {
         let mut grid = PhaseGrid::default();
         let samples = self
@@ -1817,7 +1938,7 @@ impl DrivenSystem {
         });
         let fine_constant = inputs
             .clone()
-            .find(|&j| states.iter().all(|s| s[j] == states[0][j]));
+            .find(|&j| states.iter().all(|s| s[j] == states[0][j]) && !self.quiet_terminal(x, j));
         grid.states.clear();
         let mut e = self
             .system
@@ -1843,7 +1964,7 @@ impl DrivenSystem {
         let coarse_constant = inputs.find(|&j| {
             bins.resize(self.system.n, Z::default());
             synthesize_row(x, j, &mut bins);
-            bins.iter().all(|s| s.re == bins[0].re)
+            bins.iter().all(|s| s.re == bins[0].re) && !self.quiet_terminal(x, j)
         });
         if let Some(j) = coarse_constant.or(fine_constant) {
             return Err(error(format!(
@@ -1924,6 +2045,10 @@ trait HbNewton {
         Vec::new()
     }
 
+    fn dc_open_currents(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
     fn newton_sample(
         &self,
         x: &[Vec<Z>],
@@ -1995,9 +2120,11 @@ trait HbNewton {
         // ideal DC supply requires zero voltage only outside the DC bin.
         // Keep both the seed and damped corrections in the constraint space.
         let open = self.open_currents();
+        let dc_open = self.dc_open_currents();
         let rails = self.dc_rails();
         let project = |x: &mut [Vec<Z>]| {
             let changed = project_zeros(x, &open);
+            let changed = project_zeros(&mut x[..1], &dc_open) || changed;
             project_zeros(&mut x[1..], &rails) || changed
         };
         project(&mut x);
@@ -2087,7 +2214,29 @@ impl HbNewton for DrivenSystem {
     type Gain = f64;
 
     fn dc_rails(&self) -> Vec<usize> {
-        dc_rails(&self.system.workers[0], &self.system.drive)
+        let circuit = &self.system.workers[0];
+        let rails = dc_rails(circuit, &self.system.drive);
+        if !circuit.core.kvl.iter().any(|k| k.control_term.is_some()) {
+            return rails;
+        }
+        // A homogeneous linear KVL with just one remaining voltage
+        // unknown fixes it to zero AC as well (e.g. a buffered reference).
+        implied_zeros(
+            &self.jacobian.0,
+            circuit.core.kvl.iter().map(|k| k.row.0),
+            rails,
+            |i, _| !circuit.source_branch(i),
+            |row| {
+                !self.devices.linear_rows[row]
+                    || self.system.drive.iter().any(|b| b[row] != Z::default())
+                    || self.jacobian.1.row(row).iter().any(|&(_, v)| v != 0.)
+                    || self.system.waves.iter().flatten().any(|&(i, ..)| i == row)
+            },
+        )
+    }
+
+    fn dc_open_currents(&self) -> Vec<usize> {
+        self.system.dc_open_currents(&self.devices)
     }
 
     fn open_currents(&self) -> Vec<usize> {

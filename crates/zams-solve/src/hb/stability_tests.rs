@@ -2,6 +2,88 @@ use super::*;
 use crate::{linear::Matrix, AnalyticWaveform, CircuitBuilder, Source, GROUND};
 use std::cell::Cell;
 
+#[test]
+fn series_ammeter_preserves_lna_floquet_multipliers() -> Result<()> {
+    // The forced CLI reports the orbit but not its multipliers. Compare
+    // the same LNA on a common mesh so the integration error cancels.
+    let run = |branch: &str, threads| -> Result<_> {
+        let c = crate::parse_netlist(&format!(
+            "Vin in 0 SIN(0 0.02 1g)
+             Rs1 in p1 50
+             Vdd vdd 0 1.8
+             Vb vb 0 0.8
+             Rb vb g 5k
+             C1 p1 g 100p
+             M1 d g s 0 nm w=100u l=0.5u
+             Rs s 0 5
+             RL vdd d 100
+             C2 d p2 100p
+             Rl2 p2 0 50
+             {branch}
+             .model nm nmos level=1 vto=0.5 kp=200u lambda=0.05 cbd=20f cbs=20f"
+        ))?;
+        c.set_osdi_workers(threads);
+        let hb = c.harmonic_balance(1e9, 5)?;
+        let samples = super::super::synthesize(&hb.harmonics, 256)
+            .iter()
+            .map(|x| c.transient_jacobians(0., x))
+            .collect::<Result<Vec<_>>>()?;
+        let plan = FloatingPlan::build(&c, &samples);
+        let projected = plan.project(&samples)?;
+        let rows = charge_rows(&projected);
+        let (mut roots, _) = multipliers(&projected, &rows, 1e9, &[], None, false, threads)
+            .map_err(Failure::into_error)?;
+        roots.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
+        Ok(roots)
+    };
+    let reference = run("Cx d 0 0.2p", 1)?;
+    // The slowest mode belongs to the input coupling network. Dropping
+    // Cx from the pencil must be observable in the next multiplier.
+    let unloaded = run("", 1)?;
+    assert!((reference[1] - unloaded[1]).abs() > 1e-6);
+    for branch in ["Vx d x 0\nCx x 0 0.2p", "Vx x d 0\nCx x 0 0.2p"] {
+        let roots = run(branch, 1)?;
+        let parallel = run(branch, 4)?;
+        assert_eq!(roots.len(), reference.len());
+        assert_eq!(parallel.len(), roots.len());
+        for ((&mu, &expected), other) in roots.iter().zip(&reference).zip(parallel) {
+            assert!((mu - expected).abs() < 1e-10, "{mu:?} vs {expected:?}");
+            assert_eq!(mu.re.to_bits(), other.re.to_bits());
+            assert_eq!(mu.im.to_bits(), other.im.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ammeter_keeps_the_floating_gate_charge_constraint_algebraic() -> Result<()> {
+    // No DC path to g. Evaluate at a specified gate bias instead of
+    // asking the DC solver to choose the floating island's charge.
+    let c = crate::parse_netlist(
+        "Vin drive 0 sin(0 0.02 1g)
+         Rin drive in 50
+         Cin in g 100p
+         M1 d g s s nm w=20u l=2u
+         Rd d 0 1k
+         Rs s 0 10
+         Vx g x 0
+         Cx x 0 0.2p
+         .model nm nmos level=1 vto=0.7 kp=100u tox=20n",
+    )?;
+    let [g, x, d] = ["g", "x", "d"].map(|name| c.node(name).unwrap().0);
+    let mut bias = vec![0.; c.initial().len()];
+    bias[g] = 1.3;
+    bias[x] = bias[g];
+    bias[d] = 1.8;
+    let mut pencil = c.transient_jacobians(0., &bias)?;
+    let plan = FloatingPlan::build(&c, std::slice::from_ref(&pencil));
+    assert!(plan.eliminations.iter().any(|group| group.hub == g));
+    plan.apply_one(&mut pencil)?;
+    assert!(pencil.1.row(g).is_empty());
+    assert_eq!(pencil.1.get(x, x), 0.2e-12);
+    Ok(())
+}
+
 // The compact netlist reader uses Ward–Dutton charge even for TOX cards.
 // Stamp the separate Meyer rate equations used by the CLI.
 fn meyer_nmos(b: &mut CircuitBuilder, name: &str, drain: Node, gate: Node) -> Result<()> {

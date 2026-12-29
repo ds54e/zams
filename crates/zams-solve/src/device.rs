@@ -401,6 +401,13 @@ pub trait DeviceEval: Send + Sync {
     fn has_constant_jacobian(&self) -> bool {
         false
     }
+    /// Identify an incremental shunt g0 ± f(u) at a free node, where
+    /// every control u has prescribed voltage. Return the node, whether
+    /// f is added, and an identity for f including its control connections.
+    /// Equal identities must give identical modulation at every bias.
+    fn shunt_modulation(&self, _pinned: &[bool]) -> Option<(Node, bool, String)> {
+        None
+    }
     /// Known base frequencies in Hz and whether they account for all explicit
     /// time dependence. A partial list can still constrain the transient mesh.
     fn forcing_tones(&self) -> (&[f64], bool) {

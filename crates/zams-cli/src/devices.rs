@@ -1830,6 +1830,41 @@ impl DeviceEval for Behavior {
             && self.derivatives.iter().all(|(_, arg)| affine_law(arg))
     }
 
+    fn shunt_modulation(&self, pinned: &[bool]) -> Option<(Node, bool, String)> {
+        if self.resistor.is_some() || self.has_nonlinear_charge() || self.time_delay.is_some() {
+            return None;
+        }
+        let fixed = |v: Node| v == GROUND || pinned[v.0];
+        let (p, n) = (self.nodes[0], self.nodes[1]);
+        let out = match (fixed(p), fixed(n)) {
+            (true, false) => n,
+            (false, true) => p,
+            _ => return None,
+        };
+        // Require the complete law I = V(p,n) * (g0 ± f(u)).
+        // Rebind voltage pairs before comparing the two controls: local
+        // indices differ when one device also has a grounded terminal.
+        let Expr::Op(op, drop, slope) = &self.expr else {
+            return None;
+        };
+        if op != "*" || difference_inputs(drop, &self.nodes)? != (p, n) {
+            return None;
+        }
+        let Expr::Op(sign, base, term) = &**slope else {
+            return None;
+        };
+        if !matches!(sign.as_str(), "+" | "-") || base.constant_value().is_err() {
+            return None;
+        }
+        let mut law = term.as_ref().clone();
+        let mut ports = Vec::new();
+        collect_voltage_ports(&mut law, &self.nodes, &mut ports)?;
+        ports
+            .iter()
+            .all(|&(a, b)| fixed(a) && fixed(b))
+            .then(|| (out, sign == "+", format!("{ports:?}:{law:?}")))
+    }
+
     fn resist_entry(&self, row: usize, col: usize) -> bool {
         // Only the two output equations receive current. Controls are
         // read-only. An output terminal is also a control only if the

@@ -313,6 +313,285 @@ mod rf_periodic {
         line.split(',').map(|s| s.parse().unwrap()).collect()
     }
 
+    // Compare the entire CSV, including signed zeros and all retained harmonics.
+    fn periodic_csv(deck: &str, probe: &str, args: &[&str]) -> String {
+        let bench = Bench::new();
+        bench.write("stage.sp", deck);
+        let args = [args, &["--netlist", "stage.sp", "--probe", probe]].concat();
+        String::from_utf8(bench.one_and_four(&args, 0).stdout).unwrap()
+    }
+
+    fn fundamental(csv: &str) -> (f64, f64) {
+        let fields = numbers(csv.lines().nth(2).unwrap().split_once(',').unwrap().1);
+        assert_eq!(fields[1], 1.);
+        (fields[0], fields[3])
+    }
+
+    #[test]
+    fn hb_constant_rail_and_steered_pair_keep_the_signal() {
+        let stage = "PMOS stage
+.model pm pmos level=1 vto=-0.5 kp=100u rs=0.1
+Vref ref 0 0.9
+E1 vdd 0 ref 0 2
+Vin g 0 dc 1 sin(1 0.05 200meg)
+M1 o g vdd vdd pm w=10u l=0.5u
+RL o 0 3k
+CL o 0 200f
+.end";
+        let args = ["hb", "--fund", "200meg", "--harmonics", "9"];
+        let (_, peak) = fundamental(&periodic_csv(stage, "v(o)", &args));
+        // Last-period .four from a 100 ns transient with a 5 ps step.
+        assert!((peak - 0.071855876).abs() < 1e-7);
+        // The same constraint must transmit an actual sub-ulp AC drive.
+        let bench = Bench::new();
+        bench.write(
+            "weak.sp",
+            &stage.replace("0 0.9", "0 sin(0.9 1e-20 200meg)"),
+        );
+        let args = [&args[..], &["--netlist", "weak.sp", "--probe", "v(o)"]].concat();
+        let err = bench.one_and_four(&args, 4).stderr;
+        assert!(String::from_utf8_lossy(&err).contains("retained AC rounds"));
+
+        // A tiny explicit-time current at a resistor-biased base is
+        // still a drive, even when it rounds away on both grids.
+        bench.write(
+            "weak.sp",
+            "Explicit-time bias current
+Vcc vcc 0 SIN(2 0.05 200meg)
+Vb ref 0 0.8
+Rb ref b 1k
+B1 0 b I='1e-20*sin(2*pi*200meg*time)'
+Q1 vcc b o q
+Re o 0 1k
+.model q npn(is=1e-16 bf=100 vaf=50)
+.end",
+        );
+        let err = bench.one_and_four(&args, 3).stderr;
+        assert!(String::from_utf8_lossy(&err).contains("time-invariant device laws"));
+
+        let pair = "Steered pair
+V1 b1 0 SIN(2.3 0.05 1meg) AC 0.05
+Vcc vcc 0 5
+V2 b2 0 1.3
+Q1 out b1 t qn
+Q2 o2 b2 t qn
+R1 vcc out 2k
+R2 vcc o2 2k
+I1 t 0 0.8m
+R3 out m 1k
+C3 m 0 100p
+.model qn NPN(is=1e-16 bf=100 vaf=50)
+.end";
+        let args = ["hb", "--fund", "1meg", "--harmonics", "9"];
+        for deck in [
+            pair.to_owned(),
+            pair.replace("Vcc vcc 0 5", "Vref ref 0 2.5\nE1 vcc 0 ref 0 2"),
+            pair.replace("R2 vcc o2 2k", "R2 vcc o2 2k\nR4 o2 m2 1k\nC4 m2 0 100p"),
+            pair.replace("R2 vcc o2 2k", "L2 vcc o2 1u"),
+        ] {
+            for bias in ["1.1", "1.3", "1.4"] {
+                let csv = periodic_csv(&deck.replace("1.3", bias), "v(out)", &args);
+                assert!((fundamental(&csv).1 - 8.309e-6).abs() < 1e-9);
+            }
+        }
+
+        // Vcc is fixed, but F1 feeds its AC load current back into o2.
+        bench.write("weak.sp", &pair.replace(".end", "F1 0 o2 Vcc 1e-14\n.end"));
+        let args = [&args[..], &["--netlist", "weak.sp", "--probe", "v(out)"]].concat();
+        let err = bench.one_and_four(&args, 4).stderr;
+        assert!(String::from_utf8_lossy(&err).contains("retained AC rounds"));
+    }
+
+    #[test]
+    fn hb_zero_current_branches_preserve_driven_and_free_orbits() {
+        let follower = "Emitter follower
+Vcc vcc 0 2
+Vin in 0 sin(.8 .1 1g)
+Rs in b 50
+Q1 vcc b o q
+Re o 0 1k
+Ce o 0 .1p
+@branch
+.model q npn(is=1e-16 bf=100 vaf=50 cje=50f cjc=20f tf=5p)
+.end";
+        let gate = "Unloaded gate
+Vg in 0 sin(0.7 10m 100meg)
+@branch
+M1 d g 0 0 nm w=10u l=1u
+Rd vdd d 5k
+Vdd vdd 0 1.8
+.model nm nmos level=1 vto=0.5 kp=300u lambda=0.1
+.end";
+        let tank = "LC oscillator
+Vdd vdd 0 1.2
+L1 op vdd 100n
+C1 op 0 25p
+R1 op vdd 1k
+B1 op vdd i='-2m*v(op,vdd)+1m*pow(v(op,vdd),3)'
+@branch
+.end";
+        // The two supply networks see no AC. At an insulated gate the
+        // series inductor and a 1 ohm link both have zero voltage drop.
+        for (deck, branch, replacement, probe, freq, order, peak) in [
+            (
+                follower,
+                "Resr vcc d 0.1\nCdec d 0 1n",
+                "",
+                "v(o)",
+                "1g",
+                "9",
+                0.07315156,
+            ),
+            (
+                gate,
+                "Lg in g 8n",
+                "Rg in g 1",
+                "v(d)",
+                "100meg",
+                "7",
+                0.03336446,
+            ),
+            (
+                tank,
+                "Rz vdd z1 10\nLz z1 z2 1n\nCz z2 0 10p",
+                "",
+                "v(op)",
+                "100meg",
+                "9",
+                1.15473662,
+            ),
+        ] {
+            let mut args = vec!["hb", "--fund", freq, "--harmonics", order];
+            if deck == tank {
+                args.push("--autonomous");
+            }
+            let control = deck.replace("@branch", replacement);
+            let deck = deck.replace("@branch", branch);
+            let (hz, amp) = fundamental(&periodic_csv(&deck, probe, &args));
+            let (ref_hz, ref_amp) = fundamental(&periodic_csv(&control, probe, &args));
+            assert!((amp - peak).abs() < 1e-7 && (amp - ref_amp).abs() < 1e-9);
+            assert!((hz - ref_hz).abs() < 1e-8 * ref_hz);
+        }
+    }
+
+    #[test]
+    fn hb_and_pss_certify_constant_charge_blocks_in_mixed_decks() {
+        let stage = "Common source
+Vd vdd 0 5
+V1 in 0 SIN(1.3 0.2 1meg)
+R1 in g 1k
+M1 out g 0 0 nm w=20u l=2u
+Rd vdd out 5k
+.model nm nmos(level=1 vto=0.7 kp=100u tox=20n)
+.tran 1n 1u
+.end";
+        let pss = ["pss", "--period", "1u"];
+        let hb = ["hb", "--fund", "1meg", "--harmonics", "9"];
+        for extra in [
+            "Vy y 0 1\nB1 ref 0 V=v(y)*v(y)",
+            "J1 vdd 0 s nj\nRs s 0 1k\n.model nj njf vto=-2 beta=1m",
+        ] {
+            let deck = stage.replace(".tran", &format!("{extra}\n.tran"));
+            let csv = periodic_csv(&deck, "v(out)", &hb);
+            assert!((fundamental(&csv).1 - 0.6).abs() < 1e-7);
+            periodic_csv(&deck, "v(out)", &pss);
+        }
+        // A flat sample of an arbitrary feedback law still cannot
+        // establish decay, even in a deck with an intrinsic gate pole.
+        let bench = Bench::new();
+        bench.write(
+            "load.sp",
+            &stage.replace(
+                ".tran",
+                "Cz z 0 1p\nBz z 0 I=if(v(in)>2,-v(z),v(z)/1k)\n.tran",
+            ),
+        );
+        let args = [&hb[..], &["--netlist", "load.sp", "--probe", "v(out)"]].concat();
+        let err = bench.one_and_four(&args, 5).stderr;
+        assert!(String::from_utf8_lossy(&err).contains("StabilityUndecidable"));
+
+        // The shunts cancel at out, but F1 can feed the individual
+        // supply current back into that same charge equation.
+        let shunts = "Balanced conductances
+V1 in 0 1
+Vclk clk 0 SIN(0 0.1 1meg)
+G1 in out value={v(in,out)*(1m+if(v(clk)>2,2m,0))}
+G2 out 0 value={v(out)*(1m-if(v(clk)>2,2m,0))}
+C1 out 0 1n
+.end";
+        periodic_csv(shunts, "v(out)", &hb);
+        bench.write("load.sp", &shunts.replace(".end", "F1 out 0 V1 1\n.end"));
+        let err = bench.one_and_four(&args, 5).stderr;
+        assert!(String::from_utf8_lossy(&err).contains("StabilityUndecidable"));
+
+        for load in ["J1 out 0 0 nj", "R1 out 0 r='5k*(1+0.1*v(out))'"] {
+            let deck = format!(
+                "Quiet bias
+Vck ck 0 sin(0 0.5 1meg)
+Rck ck 0 1k
+I1 0 out 0.1m
+C1 out 0 100p
+{load}
+.model nj njf vto=-2 beta=1m lambda=0.01
+.tran 5n 1u
+.end"
+            );
+            let csv = periodic_csv(&deck, "v(out)", &pss);
+            let bias = numbers(csv.lines().nth(1).unwrap())[1];
+            assert!(
+                bias > 0.
+                    && csv
+                        .lines()
+                        .skip(1)
+                        .all(|s| (numbers(s)[1] - bias).abs() < 1e-8)
+            );
+        }
+        let buck = "Complementary switched conductances
+Vin in 0 5
+Vclk clk 0 pulse(0 1 100n 20n 20n .4u 1u)
+G1 in sw value={v(in,sw)*(1e-6+(20-1e-6)*min(max((v(clk)-0.3)/0.4,0),1))}
+G2 sw 0 value={v(sw)*(20-(20-1e-6)*min(max((v(clk)-0.3)/0.4,0),1))}
+L1 sw out 10u
+C1 out 0 10u
+R1 out 0 2
+.tran 5n 200u
+.end";
+        let csv = periodic_csv(buck, "v(out)", &pss);
+        assert!(csv
+            .lines()
+            .skip(1)
+            .all(|s| (1.9..2.2).contains(&numbers(s)[1])));
+    }
+
+    #[test]
+    fn hb_and_pss_keep_the_drain_pole_across_a_series_ammeter() {
+        let lna = "Common source LNA
+Vin in 0 SIN(0 0.02 1g)
+Rs1 in p1 50
+Vdd vdd 0 1.8
+Vb vb 0 0.8
+Rb vb g 5k
+C1 p1 g 100p
+M1 d g s 0 nm w=100u l=0.5u
+Rs s 0 5
+RL vdd d 100
+C2 d p2 100p
+Rl2 p2 0 50
+Vx d x 0
+Cx x 0 0.2p
+.model nm nmos level=1 vto=0.5 kp=200u lambda=0.05 cbd=20f cbs=20f
+.tran 5p 1n
+.end";
+        for branch in ["Vx d x 0\nCx x 0", "Cx d 0", "Vx x d 0\nCx x 0"] {
+            let deck = lna.replace("Vx d x 0\nCx x 0", branch);
+            let hb = ["hb", "--fund", "1g", "--harmonics", "5"];
+            let csv = periodic_csv(&deck, "v(p2)", &hb);
+            assert!((fundamental(&csv).1 - 0.00776641).abs() < 1e-8);
+            periodic_csv(&deck, "v(p2)", &["pss", "--period", "1n"]);
+            periodic_csv(&deck, "v(p2)", &["pss", "--poincare", "--period", "1n"]);
+        }
+    }
+
     fn rf<'a>(engine: &'a str, f2: &'a str) -> [&'a str; 17] {
         [
             "rf",

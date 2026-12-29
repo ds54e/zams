@@ -415,6 +415,7 @@ struct OscillatorWorkspace {
 
 struct Oscillator {
     system: System,
+    dc_open: Vec<usize>,
     seed: Seed,
     probe: Probe,
     band: (f64, f64),
@@ -564,6 +565,7 @@ impl Oscillator {
         } = workspace;
         resize_rows(column, x.len(), x[0].len());
         project_zeros(&mut x, &self.zeros);
+        project_zeros(&mut x[..1], &self.dc_open);
         let mut guard = NewtonGuard::default();
         let mut predicted = None;
         loop {
@@ -593,6 +595,7 @@ impl Oscillator {
             self.solve_step(blocks, stage, &e.jacobians, column, &e.residual, scratch)
                 .map_err(|e| guard.linear_failure(e))?;
             project_zeros(&mut scratch.matvec.input, &self.zeros);
+            project_zeros(&mut scratch.matvec.input[..1], &self.dc_open);
             scratch.matvec.grid.spare.jacobians = e.jacobians;
             let mut residual = e.residual;
             // A full step usually wins. Its F and Q are identical in both
@@ -1243,6 +1246,7 @@ impl Circuit {
             waves: vec![vec![]; k + 1],
         };
         let mut oscillator = Oscillator {
+            dc_open: system.dc_open_currents(&HbDevices::new(&system.workers[0])),
             system,
             seed,
             probe,
@@ -2209,6 +2213,7 @@ mod tests {
         orbit[1] = vec![Z::new(0.5, 0.), Z::new(0., 0.5)];
         let n = collocation_size(3)?;
         let mut oscillator = Oscillator {
+            dc_open: Vec::new(),
             system: System {
                 drive_bin: 1,
                 load: None,

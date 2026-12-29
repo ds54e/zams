@@ -1884,9 +1884,9 @@ impl Circuit {
                 (0..g.dim()).any(|i| g.row(i) != g0.row(i) || c.row(i) != c0.row(i))
             };
             let driven = shooting_driven_blocks(self, steps, &initial_samples[0])?;
-            if !initial_samples.iter().any(differs)
-                && (driven.as_ref().is_none_or(|d| d.rows.is_empty()) || intrinsic_devices(self))
-            {
+            let mask = variation_mask(self, driven);
+            let mask = mask.as_ref();
+            if !initial_samples.iter().any(differs) && mask.is_none() {
                 return assess_constant_forced(
                     self,
                     initial_samples.into_iter().next().unwrap(),
@@ -1901,7 +1901,6 @@ impl Circuit {
             let n = rows.len();
             let f0 = period.recip();
             let workers = self.workspace.lock().unwrap().workers;
-            let mask = driven.as_ref().filter(|_| !intrinsic_devices(self));
             if n > 16 {
                 let template = initial_samples[0].clone();
                 let sample = |m: usize| -> Result<Vec<Jacobian>> {
@@ -2457,6 +2456,7 @@ impl FloatingGroup<'_> {
 pub(super) struct FloatingPlan<'c> {
     eliminations: Vec<FloatingGroup<'c>>,
     flux: super::drive::FluxRows,
+    meters: Vec<(usize, usize)>,
     unresolved_shunt: bool,
 }
 
@@ -2466,8 +2466,30 @@ impl<'c> FloatingPlan<'c> {
         let mut plan = Self {
             eliminations: Vec::new(),
             flux: c.loop_flux_rows(samples.first().map_or(linear, |j| &j.1)),
+            meters: Vec::new(),
             unresolved_shunt: false,
         };
+        // An independent voltage source imposes identical voltage
+        // perturbations on its two plates. A shunt behind an unobserved
+        // ammeter contributes to the same state as the device charge.
+        if c.core.shorts.is_empty() {
+            for (law, _) in c.startup_voltage_sources() {
+                let (_, _, a, b, _) = c.core.linear_branches[law.voltage_term];
+                if a == GROUND || b == GROUND || a == b {
+                    continue;
+                }
+                for (p, q) in [(a.0, b.0), (b.0, a.0)] {
+                    if c.device_storage(p)
+                        && !c.device_storage(q)
+                        && linear.get(q, q) != 0.
+                        && linear.row(q).iter().all(|&(j, v)| j == q || v == 0.)
+                        && !c.branch_used_by_other_element(law)
+                    {
+                        plan.meters.push((p, q));
+                    }
+                }
+            }
+        }
         let floating = floating_charge(c, samples);
         if floating.is_empty() {
             return plan;
@@ -2518,6 +2540,15 @@ impl<'c> FloatingPlan<'c> {
                 plan.eliminations.push(group);
             }
         }
+        // The summed KCL also contains each plate's meter current. Folding
+        // just the two original rows would miss that term or restore a
+        // derivative on the algebraic hub. Keep such meters explicit.
+        plan.meters.retain(|&(p, q)| {
+            !plan
+                .eliminations
+                .iter()
+                .any(|group| group.rows.contains(&p) || group.rows.contains(&q))
+        });
         plan
     }
 
@@ -2526,7 +2557,11 @@ impl<'c> FloatingPlan<'c> {
         samples: &'a [Jacobian],
     ) -> Result<std::borrow::Cow<'a, [Jacobian]>> {
         let mut projected = std::borrow::Cow::Borrowed(samples);
-        if self.unresolved_shunt || !self.eliminations.is_empty() || !self.flux.is_empty() {
+        if self.unresolved_shunt
+            || !self.eliminations.is_empty()
+            || !self.flux.is_empty()
+            || !self.meters.is_empty()
+        {
             self.apply_all(projected.to_mut())?;
         }
         Ok(projected)
@@ -2558,6 +2593,14 @@ impl<'c> FloatingPlan<'c> {
                 }
             }
             j.1.replace_row(row, Vec::new());
+        }
+        // Substitute I' = I ± dQ_q/dt in the two KCLs. Keep the
+        // original column to avoid adding a tiny shunt to a large plate.
+        for &(p, q) in &self.meters {
+            for (col, value) in j.1.row(q).to_vec() {
+                j.1.add(p, col, value);
+            }
+            j.1.replace_row(q, Vec::new());
         }
         Ok(())
     }
@@ -2929,9 +2972,8 @@ fn assess_driven(
     };
     if ports.is_empty() && charge_rows(&fine).len() <= 16 {
         let shunts = c.capacitor_shunts();
-        // Intrinsic diode/MOS/BJT stamps can be constant at working precision
-        // (e.g. cutoff). Keep the variation requirement for arbitrary laws.
-        let mask = driven.as_ref().filter(|_| !intrinsic_devices(c));
+        let mask = variation_mask(c, driven);
+        let mask = mask.as_ref();
         let mut history = mask.and_then(|_| SampledDrive::new(c, &fine, &[]));
         let substeps = ringing_substeps(&fine, orbit.frequency_hz);
         let mut previous = log_radius(
@@ -3203,10 +3245,42 @@ fn shooting_driven_blocks(
     (g, cap): &Jacobian,
 ) -> Result<Option<DrivenSlots>> {
     let mut ac = vec![false; g.dim()];
+    let mut driven = vec![false; g.dim()];
     if let Some(&(_, x0)) = steps.first() {
         for &(_, x) in steps.iter().skip(1) {
-            for (driven, (&v, &v0)) in ac.iter_mut().zip(x.iter().zip(x0)) {
-                *driven |= v != v0;
+            for (i, (&v, &v0)) in x.iter().zip(x0).enumerate() {
+                ac[i] |= v != v0;
+                driven[i] |= (v - v0).abs() > 64. * f64::EPSILON * v0.abs();
+            }
+        }
+    }
+    // A DC island can jitter by a few ulps between shooting steps.
+    // Ignore this only in components without an independent drive,
+    // a time-dependent law or any resolved motion.
+    if ac != driven && c.core.layouts.is_empty() && c.core.smooth.is_empty() {
+        for &(p, n, ref source) in &c.core.sources {
+            if !matches!(source, crate::Source::Dc(_)) {
+                for pin in [p, n] {
+                    if pin != GROUND {
+                        driven[pin.0] = true;
+                    }
+                }
+            }
+        }
+        for d in &c.core.devices {
+            if !d.0.is_time_invariant() {
+                for &pin in d.0.nodes() {
+                    if pin != GROUND {
+                        driven[pin.0] = true;
+                    }
+                }
+            }
+        }
+        for group in c.connected_components(&[])?.components {
+            if !group.iter().any(|n| driven[n.0]) {
+                for n in group {
+                    ac[n.0] = false;
+                }
             }
         }
     }
@@ -3333,6 +3407,57 @@ fn intrinsic_devices(c: &Circuit) -> bool {
             .filter(|d| !d.0.has_constant_jacobian())
             .count()
             == intrinsic_device_count(c)
+}
+
+// Only arbitrary feedback laws need to demonstrate modulation on the
+// mesh. A compact model can stay in a constant partition (e.g. cutoff).
+// Keep the full graph for elimination, but seed the variation requirement
+// only at equations that an unverified law can actually stamp.
+fn variation_mask(c: &Circuit, driven: Option<DrivenSlots>) -> Option<DrivenSlots> {
+    let mut slots = driven.filter(|s| !s.rows.is_empty())?;
+    let core = &c.core;
+    // A JFET can also have a constant partition. Limit this exception to
+    // variation checks, leaving sampled feedback and wave proofs unchanged.
+    if !core.layouts.is_empty()
+        || core.devices.len()
+            != intrinsic_device_count(c) + core.jfets.len() + core.external_devices.len()
+    {
+        return Some(slots);
+    }
+    if core.external_devices.is_empty() {
+        return None;
+    }
+    let mut required = vec![false; slots.dependents.len()];
+    // pinned_supplies excludes branches used by other elements. A sensed
+    // supply current would expose the individual shunt modulation.
+    let pinned = c.pinned_supplies(required.len());
+    let mut modulation = BTreeMap::new();
+    for &index in &core.external_devices {
+        let d = &*core.devices[index].0;
+        if d.has_constant_jacobian() {
+            continue;
+        }
+        if let Some((out, add, law)) = d.shunt_modulation(&pinned) {
+            *modulation.entry((out, law)).or_insert(0isize) += if add { 1 } else { -1 };
+            continue;
+        }
+        for (i, &pin) in d.nodes().iter().enumerate() {
+            let row = c.residual_row(pin);
+            if row != GROUND && super::stamps_terminal(d, i) {
+                required[row.0] = true;
+            }
+        }
+    }
+    // Complementary shunts on one node have constant total conductance.
+    // The pinned control columns still participate in the sampled pencil.
+    for ((out, _), balance) in modulation {
+        let row = c.residual_row(out);
+        if balance != 0 && row != GROUND {
+            required[row.0] = true;
+        }
+    }
+    slots.rows.retain(|&row| required[row]);
+    (!slots.rows.is_empty()).then_some(slots)
 }
 
 // The behavioral adapter identifies its complete bound expression by the

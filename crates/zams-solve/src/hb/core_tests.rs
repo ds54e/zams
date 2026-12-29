@@ -94,6 +94,83 @@ fn pmos_ideal_supply_has_zero_ac_but_carries_signal_current() -> Result<()> {
 }
 
 #[test]
+fn implied_zeros_propagate_back_through_open_branches_and_buffered_rails() -> Result<()> {
+    // Both chains are listed in the opposite order to propagation. The
+    // gate fixes I(Lg) first, and E1 fixes the control voltage of E2.
+    let c = crate::parse_netlist(
+        "Vg in 0 sin(0.7 10m 100meg)
+         Vm in a 0
+         Lg a g 8n
+         E2 vdd 0 mid 0 2
+         E1 mid 0 ref 0 1
+         Vref ref 0 0.9
+         M1 d g 0 0 nm w=10u l=1u
+         Rd vdd d 5k
+         .model nm nmos level=1 vto=0.5 kp=300u lambda=0.1",
+    )?;
+    let (driven, _) = c.driven_hb(1e8, 7, None)?;
+    let currents = ["vm", "lg"].map(|name| c.branch(name).unwrap().0);
+    let rails = ["mid", "vdd"].map(|name| c.node(name).unwrap().0);
+    for open in [driven.open_currents(), driven.dc_open_currents()] {
+        assert!(currents.iter().all(|i| open.contains(i)));
+    }
+    let fixed = driven.dc_rails();
+    assert!(rails.iter().all(|i| fixed.contains(i)));
+    let run = |threads| -> Result<_> {
+        c.set_osdi_workers(threads);
+        let hb = c.harmonic_balance(1e8, 7)?;
+        for (h, band) in hb.harmonics.iter().enumerate() {
+            assert!(currents.iter().all(|&i| band[i] == Z::default()));
+            assert!(h == 0 || rails.iter().all(|&i| band[i] == Z::default()));
+        }
+        let peak = 2. * hb.harmonics[1][c.node("d").unwrap().0].abs();
+        assert!((peak - 0.03336446).abs() < 1e-7);
+        Ok(hb
+            .harmonics
+            .into_iter()
+            .flatten()
+            .map(bits)
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn quiet_terminal_rejects_remote_drives_waves_and_loads() -> Result<()> {
+    let c = crate::parse_netlist(
+        "Vin in 0 sin(0 1 1meg)
+         Rin in 0 1k
+         Vcc vcc 0 1
+         L2 vcc m 1u
+         R2 m b 1k
+         D1 0 b dm
+         .model dm d(is=1e-16)",
+    )?;
+    let (mut driven, mut x) = c.driven_hb(1e6, 3, None)?;
+    let b = c.node("b").unwrap();
+    let m = c.node("m").unwrap();
+    let l = c.branch("l2").unwrap().0;
+    x[1][b.0].re = 1e-20;
+    x[1][m.0].re = 1e-20;
+    assert!(driven.quiet_terminal(&x, b.0));
+    x[1][m.0].re = 1e-15;
+    assert!(!driven.quiet_terminal(&x, b.0));
+    x[1][m.0].re = 1e-20;
+    driven.system.drive[0][l].re = 1e-20;
+    assert!(!driven.quiet_terminal(&x, b.0));
+    driven.system.drive[0][l].re = 0.;
+    driven.system.waves[1].push((l, m.0, Z::new(1., 0.)));
+    assert!(!driven.quiet_terminal(&x, b.0));
+    driven.system.waves[1].clear();
+    for pin in [b, m] {
+        driven.system.load = Some(load_pull::Boundary::new(&c, [pin, GROUND], 50.)?);
+        assert!(!driven.quiet_terminal(&x, b.0));
+    }
+    Ok(())
+}
+
+#[test]
 fn open_branch_has_zero_current_at_every_harmonic() -> Result<()> {
     let circuit = |stub: &str| {
         crate::parse_netlist(&format!(
