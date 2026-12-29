@@ -48,6 +48,7 @@ impl Objective {
 
 pub type DesignObjective<'a> = dyn FnMut(&[f64]) -> Result<Objective> + 'a;
 pub type Margin<'a> = dyn Fn(&[f64], &[f64]) -> Result<LimitState> + Sync + 'a;
+pub type Margins<'a> = dyn Fn(&[f64], &[f64]) -> Result<Vec<LimitState>> + Sync + 'a;
 
 pub enum OptimizeTarget<'a> {
     Minimize(&'a mut DesignObjective<'a>),
@@ -59,6 +60,15 @@ pub enum OptimizeTarget<'a> {
         dimension: usize,
         config: &'a MppConfig,
         limit_state: &'a Margin<'a>,
+    },
+    /// Maximize the minimum beta over limits returned in a fixed order.
+    /// Share axis probes and, through six draws, all signed corners.
+    /// Violated probes bound each limit's distance even in cutoff.
+    /// Above six draws an unresolved flat limit is an error.
+    SixSigmaLimits {
+        dimension: usize,
+        config: &'a MppConfig,
+        limit_states: &'a Margins<'a>,
     },
 }
 
@@ -147,7 +157,7 @@ pub struct OptimizationReport {
     pub converged: bool,
     /// Attempted designs, including backtracks and infeasible nominal MPP probes.
     pub evaluations: usize,
-    /// Includes nominal probes rejected before a beta could be computed.
+    /// Includes all probes of designs rejected before beta could be computed.
     pub circuit_evaluations: usize,
     pub trace: Vec<Trial>,
     /// Decreasing |p_i * derivative_i|, taking the worst active MPP per axis.
@@ -210,7 +220,8 @@ struct Search<'a, 'b> {
     target: OptimizeTarget<'a>,
     bounds: &'b [[f64; 2]],
     trace: Vec<Trial>,
-    infeasible_probes: usize,
+    rejected_designs: usize,
+    rejected_probes: usize,
     budget: usize,
     stalled: bool,
 }
@@ -221,14 +232,15 @@ impl<'a, 'b> Search<'a, 'b> {
             target,
             bounds,
             trace: Vec::new(),
-            infeasible_probes: 0,
+            rejected_designs: 0,
+            rejected_probes: 0,
             budget,
             stalled: false,
         }
     }
 
     fn evaluations(&self) -> usize {
-        self.trace.len() + self.infeasible_probes
+        self.trace.len() + self.rejected_designs
     }
 
     // Record a completed objective before any model update can fail.
@@ -246,32 +258,45 @@ impl<'a, 'b> Search<'a, 'b> {
                 let f = evaluate(&design)?;
                 (f.value, f.gradient, None, 1)
             }
-            OptimizeTarget::SixSigmaBeta {
-                dimension,
-                config,
-                limit_state,
-            } => {
+            target => {
+                let single;
+                let (dimension, config, states): (_, _, &Margins<'_>) = match target {
+                    OptimizeTarget::SixSigmaBeta {
+                        dimension,
+                        config,
+                        limit_state,
+                    } => {
+                        single = |u: &[f64], p: &[f64]| Ok(vec![limit_state(u, p)?]);
+                        (*dimension, *config, &single)
+                    }
+                    OptimizeTarget::SixSigmaLimits {
+                        dimension,
+                        config,
+                        limit_states,
+                    } => (*dimension, *config, *limit_states),
+                    OptimizeTarget::Minimize(_) => unreachable!(),
+                };
                 let calls = AtomicUsize::new(0);
-                let report = danskin_mpp::evaluate_with_grad_and_culprits(
-                    &design,
-                    *dimension,
-                    config,
-                    |u, p| {
-                        let state = limit_state(u, p)?;
-                        calls.fetch_add(1, Ordering::Relaxed);
-                        Ok(state)
-                    },
-                );
+                let report = danskin_mpp::evaluate_limits(&design, dimension, config, |u, p| {
+                    // Count a failed outer corner as well as its inward retry.
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    states(u, p)
+                });
                 let calls = calls.into_inner();
-                // Danskin validates the nominal margin and its derivatives
-                // before issuing this specific error. Propagate all others.
+                // A failed nominal check or a trial with no measured
+                // boundary supplies no beta for the GP or SQP derivative.
+                // Keep the last measured design and charge every probe.
                 let report = match report {
                     Err(e)
                         if stage != Stage::Initial
-                            && calls == 1
-                            && e == error("MPP search requires a strictly safe nominal design") =>
+                            && ((calls == 1
+                                && e == error(
+                                    "MPP search requires a strictly safe nominal design",
+                                ))
+                                || e == error(danskin_mpp::NO_MPP_BOUNDARY)) =>
                     {
-                        self.infeasible_probes += 1;
+                        self.rejected_designs += 1;
+                        self.rejected_probes += calls;
                         return Ok(None);
                     }
                     result => result?,
@@ -296,7 +321,11 @@ impl<'a, 'b> Search<'a, 'b> {
                             })
                     }
                     MppRegime::SingularCurvatureFallback { min_factor } => {
-                        return Err(error(format!("singular Breitung factor {min_factor}")))
+                        // No design gradient is available, so the caller won't
+                        // receive the report's sampling recommendation.
+                        return Err(error(format!(
+                            "singular Breitung factor {min_factor}. Check yield with importance sampling."
+                        )));
                     }
                 };
                 (report.beta, gradient, Some(report), calls)
@@ -399,7 +428,7 @@ impl DesignOptimizer {
             converged: !search.stalled && best.kkt_residual <= local.tolerance,
             best,
             evaluations,
-            circuit_evaluations: search.infeasible_probes
+            circuit_evaluations: search.rejected_probes
                 + trace.iter().map(|t| t.circuit_evaluations).sum::<usize>(),
             trace,
             culprits,
@@ -1374,6 +1403,34 @@ C4 out 0 50f",
     }
 
     #[test]
+    fn a_flat_trial_backtracks_and_counts_every_probe() -> Result<()> {
+        let calls = AtomicUsize::new(0);
+        let run = local_only().optimize_with_budget(
+            &[0.],
+            &[[0., 1.]],
+            OptimizeTarget::SixSigmaLimits {
+                dimension: 1,
+                config: &MppConfig::default(),
+                limit_states: &|u, p| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let slope = if p[0] < 0.2 { 1. } else { 0. };
+                    Ok(vec![LimitState {
+                        g: 5. + p[0] - slope * u[0],
+                        grad_u: vec![-slope],
+                        grad_p: vec![1.],
+                    }])
+                },
+            },
+            3,
+        )?;
+        assert_eq!(run.evaluations, 3);
+        assert_eq!(run.trace.len(), 2);
+        assert_eq!(run.best.objective, 5.125);
+        assert_eq!(run.circuit_evaluations, calls.into_inner());
+        Ok(())
+    }
+
+    #[test]
     fn near_tie_guides_the_step_but_cannot_certify_stationarity() -> Result<()> {
         let run = local_only().optimize(
             &[0.50000005, 1.],
@@ -1409,7 +1466,11 @@ C4 out 0 50f",
                 },
             )
             .unwrap_err();
-        assert!(failure.to_string().contains("Breitung"), "{failure}");
+        let message = failure.to_string();
+        assert!(
+            message.contains("Breitung") && message.contains("importance sampling"),
+            "{message}"
+        );
     }
 
     #[test]

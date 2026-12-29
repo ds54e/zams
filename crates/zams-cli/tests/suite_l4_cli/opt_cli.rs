@@ -903,6 +903,717 @@ fn six_sigma_uses_dc_margin_adjoints() {
     assert!(s["circuit_evaluations"].number() > s["evaluations"].number());
 }
 
+// Assert bit-for-bit repeatability of all reported values, including the
+// chosen design, evaluation counts and digest, for each limit set.
+fn sigma_report<const N: usize>(
+    case: &Case,
+    params: [&str; N],
+    limits: &str,
+    method: &str,
+    target: &str,
+    code: i32,
+) -> Json {
+    let mut args = vec!["opt", "case.sp", "--method", method, "--objective", limits];
+    for param in params {
+        args.extend(["--param", param]);
+    }
+    args.extend(["--sigma", target, "--threads"]);
+    let run = |threads| case.run(&[&args[..], &[threads, "--json"]].concat(), code);
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    let report = parse(&raw);
+    let warnings: Vec<_> = report["diagnostics"]
+        .array()
+        .iter()
+        .filter(|d| d["severity"].string() == "warning" && d["code"].string().contains("MPP"))
+        .map(|d| format!("warning: {}", d["message"].string()))
+        .collect();
+    if !warnings.is_empty() {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&case.0)
+            .args(args)
+            .arg("1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for warning in warnings {
+            assert_eq!(
+                stderr.lines().filter(|&s| s == warning).count(),
+                1,
+                "{stderr}"
+            );
+        }
+    }
+    report
+}
+
+fn sigma_failure(case: &Case, params: [&str; 2], limits: &str, method: &str) -> f64 {
+    let report = sigma_report(case, params, limits, method, "6", 1);
+    assert_eq!(report["status"].string(), "FAIL");
+    let summary = &report["summary"];
+    let beta = summary["responses"]["beta"].number();
+    assert_eq!(summary["constraint_margins"]["beta>=6"].number(), beta - 6.);
+    beta
+}
+
+const INDEPENDENT_BIASES: [&str; 2] = ["va=0.999:1.001:0.05", "vb=0.499:0.501:0.01"];
+
+#[test]
+fn six_sigma_retries_when_every_boundary_is_beyond_the_search_cap() {
+    let case = Case::new("* distant voltage floor\n.param va=1\nVa out 0 {va}\n.end\n");
+    for target in ["3", "6"] {
+        let report = sigma_report(
+            &case,
+            ["va=0.999:1.001:5m"],
+            "v(out)>=0.5",
+            "sqp",
+            target,
+            0,
+        );
+        assert_eq!(report["status"].string(), "PASS");
+        let s = &report["summary"];
+        assert!((s["initial_objective"].number() - 100.).abs() < 1e-10);
+        assert!((s["responses"]["beta"].number() - 100.2).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn six_sigma_warns_when_more_than_six_draws_skip_corner_probes() {
+    let case = Case::new(
+        "* independent biases
+.param a=1 b=1 c=1 d=1 e=1 f=1 g=1
+Va out 0 {a}
+Vb b 0 {b}
+Vc c 0 {c}
+Vd d 0 {d}
+Ve e 0 {e}
+Vf f 0 {f}
+Vg g 0 {g}
+.end
+",
+    );
+    let params = [
+        "a=0.99:1.01:0.05",
+        "b=0.99:1.01:0.05",
+        "c=0.99:1.01:0.05",
+        "d=0.99:1.01:0.05",
+        "e=0.99:1.01:0.05",
+        "f=0.99:1.01:0.05",
+        "g=0.99:1.01:0.05",
+    ];
+    let report = sigma_report(&case, params, "v(out)>=0.5", "sqp", "6", 0);
+    let warnings = report["diagnostics"].array();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["code"].string(), "MPP_CORNERS_SKIPPED");
+    assert_eq!(warnings[0]["severity"].string(), "warning");
+}
+
+#[test]
+fn six_sigma_finds_the_diode_boundary_in_both_limit_orders() {
+    let case = Case::new(
+        "* independent voltage and diode current
+.param va=1 vb=0.5
+.temp 27
+Va out 0 {va}
+Vb in 0 {vb}
+Vm in d 0
+D1 d 0 junction
+.model junction D(is=1e-15 n=1)
+.end
+",
+    );
+    // Invert the Shockley law at 27 C. Allow 1e-5 sigma for shunt
+    // conductance. The voltage floor is 6.5 sigma from nominal.
+    let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+    let initial = (vt * (1.167e-6_f64 / 1e-15).ln_1p() - 0.5) / 0.01;
+    for limits in ["v(out)>=0.675;i(vm)<=1.167u", "i(vm)<=1.167u;v(out)>=0.675"] {
+        let report = sigma_report(&case, INDEPENDENT_BIASES, limits, "sqp", "6", 1);
+        assert_eq!(report["status"].string(), "FAIL");
+        let s = &report["summary"];
+        assert!((s["initial_objective"].number() - initial).abs() < 1e-5);
+        // Only the diode bias can improve the worst beta, by 0.1 sigma.
+        assert_eq!(s["parameters"]["va"].number(), 1.);
+        assert_eq!(s["parameters"]["vb"].number(), 0.499);
+        assert!((s["responses"]["beta"].number() - (initial + 0.1)).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn six_sigma_finds_a_correlated_diode_limit_between_axis_starts() {
+    // At nominal and all four axis starts, tangent selection favors the
+    // voltage floor. The nearest failure instead moves both supplies.
+    let case = Case::new(
+        "* diode bias is vb - 0.6 * va
+.param va=1 vb=0.9
+.temp 27
+Va out 0 {va}
+Vb in 0 {vb}
+Eshift drive in out 0 -0.6
+Vm drive m 0
+Rlim m d 1k
+D1 d 0 junction
+.model junction D(is=1e-15 n=1)
+.end
+",
+    );
+    let params = ["va=0.999:1.001:0.05", "vb=0.899:0.901:0.03"];
+    // Include the resistor drop at 1.6 uA. Each draw contributes 30 mV
+    // to the bias spread. Allow 1e-5 sigma for shunt conductance.
+    let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+    let boundary = vt * (1.6e-6_f64 / 1e-15).ln_1p() + 1.6e-3;
+    let expected = (boundary - (0.899 - 0.6 * 1.001)) / 0.03_f64.hypot(0.03);
+    for limits in ["v(out)>=0.675;i(vm)<=1.6u", "i(vm)<=1.6u;v(out)>=0.675"] {
+        let beta = sigma_failure(&case, params, limits, "sqp");
+        assert!((beta - expected).abs() < 1e-5, "{beta}");
+    }
+}
+
+#[test]
+fn six_sigma_checks_cutoff_current_away_from_nominal() {
+    let deck = "* level 1 MOS with independent gate bias
+.param va=1 vb=0.5
+Va out 0 {va}
+Vb gate 0 {vb}
+Vdd supply 0 1
+Vm supply d 0
+M1 d gate 0 0 n1 W=10u L=1u
+.model n1 NMOS(level=1 vto=0.53 kp=100u)
+.end
+";
+    let case = Case::new(deck);
+    // Reverse the bias and move turn-on to -7 sigma, beyond the default
+    // six-sigma starts. The -8 sigma probe reaches 50 nA.
+    let reverse = Case::new(
+        &deck
+            .replace("Vb gate 0", "Vb supply gate")
+            .replace("vto=0.53", "vto=0.57"),
+    );
+    // At nominal the last device is on, but its -6 sigma seed is in cutoff.
+    let on = Case::new(&deck.replace("vto=0.53", "vto=0.47"));
+    // In saturation Id = 0.5 mA/V² * (Vgs - Vto)². Bias adjustment
+    // gains 0.1 sigma. For the loose 1 uA bound the voltage floor wins.
+    for (case, limits, target, code, expected) in [
+        (&case, "v(out)>=0.675;i(vm)<=200n", "6", 1, 5.1),
+        (&case, "i(vm)<=1u;v(out)>=0.675", "6", 0, 6.52),
+        (
+            &reverse,
+            "v(out)>=0.575;i(vm)<=20n",
+            "8",
+            1,
+            7.1 + 0.4_f64.sqrt(),
+        ),
+        (&on, "v(out)>=0.675;i(vm)<=3.2u", "6", 1, 5.1),
+    ] {
+        let report = sigma_report(case, INDEPENDENT_BIASES, limits, "dbo", target, code);
+        let beta = report["summary"]["responses"]["beta"].number();
+        assert!((beta - expected).abs() < 1e-4, "{limits}: {beta}");
+        if limits.contains("3.2u") {
+            assert!(report["diagnostics"]
+                .array()
+                .iter()
+                .any(|d| d["code"].string() == "FLAT_MPP_START"));
+        }
+    }
+}
+
+#[test]
+fn six_sigma_follows_a_single_current_limit_beyond_the_start_radius() {
+    let case = Case::new(
+        "* cutoff MOS
+.param vb=0.5
+Vb gate 0 {vb}
+Vdd supply 0 1
+Vm supply d 0
+M1 d gate 0 0 n1 W=10u L=1u
+.model n1 NMOS(level=1 vto=0.53 kp=100u)
+.end
+",
+    );
+    // The 200 nA boundary is at Vg = 0.55 V. At the lower bound even
+    // the +6 sigma start is below turn-on, but +12 is conducting.
+    let report = sigma_report(&case, ["vb=0.46:0.501:0.01"], "i(vm)<=200n", "sqp", "6", 0);
+    let s = &report["summary"];
+    assert!((s["initial_objective"].number() - 5.).abs() < 1e-4, "{s:?}");
+    assert!((s["responses"]["beta"].number() - 9.).abs() < 1e-4, "{s:?}");
+    assert_eq!(s["parameters"]["vb"].number(), 0.46);
+    assert!(report["diagnostics"].array().is_empty(), "{report:?}");
+}
+
+#[test]
+fn six_sigma_recovers_the_nearer_boundary_from_a_violated_cutoff_probe() {
+    let case = Case::new(
+        "* M1 turning on cuts M2 off
+.param va=1 vb=0.5
+Va a 0 {va}
+Vb b 0 {vb}
+Rl a g2 1meg
+M1 g2 b 0 0 n1 W=10u L=1u
+Vdd supply 0 1
+Vm supply d 0
+M2 d g2 0 0 n2 W=10u L=1u
+.model n1 NMOS(level=1 vto=0.53 kp=100u)
+.model n2 NMOS(level=1 vto=0.6 kp=100u)
+.end
+",
+    );
+    // At vb + 6 sigma, M2 is off and has no slope. Its 1.25 uA boundary
+    // is g2 = 0.65 V. Minimize x² + y² on x = (y - 3)² - 7 for y > 3
+    // (3.1 and 7.02 at the best biases). Allow 1e-4 sigma for shunts.
+    let report = sigma_report(&case, INDEPENDENT_BIASES, "i(vm)>=1.25u", "dbo", "6", 1);
+    assert_eq!(report["status"].string(), "FAIL");
+    let s = &report["summary"];
+    assert!(
+        (s["initial_objective"].number() - 5.53928016).abs() < 1e-4,
+        "{s:?}"
+    );
+    assert!(
+        (s["responses"]["beta"].number() - 5.64125876).abs() < 1e-4,
+        "{s:?}"
+    );
+}
+
+#[test]
+fn six_sigma_checks_the_crossing_on_a_leaky_violated_corner_ray() {
+    let deck = "* M1 turns on only off axis, cutting M2 off
+.param va=1 vb=0.5
+Va a 0 {va}
+Vb b 0 {vb}
+Eg g1 b a 0 0.2
+Rl a g2 10meg
+M1 g2 g1 0 0 n1 W=10u L=1u
+Vdd supply 0 1
+Vm supply d 0
+M2 d g2 0 0 n2 W=1u L=1u
+Rleak d a 10meg
+.model n1 NMOS(level=1 vto=0.7605 kp=100u)
+.model n2 NMOS(level=1 vto=0.6 kp=100u)
+.end
+";
+    let narrow = Case::new(deck);
+    let wide = Case::new(&deck.replace("n2 W=1u", "n2 W=10u"));
+    // Axis starts find the low-va boundary at about 7 sigma. With M1 on,
+    // minimize x² + y² subject to g2 = a - 0.5*(x+y-6.05)² and
+    // 50u*(W/L)*(g2-0.6)² + (1-a)/10meg = Imin, where a = va + 0.05*x.
+    // At the best biases (0.999, 0.499) replace 6.05 by 6.17.
+    // For the wider M2 the leaky corner projection stalls at the cap.
+    // At some DBO trial designs the positive axes also step into cutoff.
+    for (case, limit, initial, best) in [
+        (&narrow, "i(vm)>=160n", 4.99552795, 5.08176015),
+        (&wide, "i(vm)>=1.25u", 5.00207585, 5.08831622),
+    ] {
+        for method in ["sqp", "dbo"] {
+            let report = sigma_report(case, INDEPENDENT_BIASES, limit, method, "6", 1);
+            assert_eq!(report["status"].string(), "FAIL");
+            let s = &report["summary"];
+            assert!(
+                (s["initial_objective"].number() - initial).abs() < 1e-4,
+                "{s:?}"
+            );
+            assert!(
+                (s["responses"]["beta"].number() - best).abs() < 1e-4,
+                "{s:?}"
+            );
+        }
+    }
+}
+
+const OFF_AXIS_CUTOFF: &str = "* cutoff gate bias is vb + 0.2 * va
+.param va=1 vb=0.3
+Va out 0 {va}
+Vb bias 0 {vb}
+Eg gate bias out 0 0.2
+Vdd supply 0 1
+Vm supply d 0
+M1 d gate 0 0 n1 W=10u L=1u
+.model n1 NMOS(level=1 vto=0.565 kp=100u)
+.end
+";
+const OFF_AXIS_BIASES: [&str; 2] = ["va=0.999:1.001:0.05", "vb=0.299:0.301:0.01"];
+
+#[test]
+fn six_sigma_finds_off_axis_cutoff_current_in_both_limit_orders() {
+    let case = Case::new(OFF_AXIS_CUTOFF);
+    // Each axis reaches only 0.56 V. The (+6,+6) corner violates both
+    // current bounds, but only 100 nA is reachable within six sigma.
+    for (limits, current, code) in [
+        ("v(out)>=0.675;i(vm)<=100n", 100e-9, 1),
+        ("i(vm)<=100n;v(out)>=0.675", 100e-9, 1),
+        ("v(out)>=0.675;i(vm)<=250n", 250e-9, 0),
+        ("i(vm)<=250n;v(out)>=0.675", 250e-9, 0),
+    ] {
+        let report = sigma_report(&case, OFF_AXIS_BIASES, limits, "dbo", "6", code);
+        assert_eq!(
+            report["status"].string(),
+            if code == 1 { "FAIL" } else { "PASS" }
+        );
+        let s = &report["summary"];
+        let gate = 0.565 + (current / 0.5e-3_f64).sqrt();
+        let spread = 0.01_f64.hypot(0.01);
+        // Allow 1e-5 sigma for the drain shunt conductance.
+        assert!((s["initial_objective"].number() - (gate - 0.5) / spread).abs() < 1e-5);
+        let expected = (gate - (0.299 + 0.2 * 0.999)) / spread;
+        let beta = s["responses"]["beta"].number();
+        assert!((beta - expected).abs() < 1e-5, "{limits}: {beta}");
+    }
+}
+
+#[test]
+fn six_sigma_rejects_the_far_side_of_a_crowbar_peak() {
+    let case = Case::new(&OFF_AXIS_CUTOFF.replace(
+        "Vm supply d 0",
+        "Vm supply s 0
+M2 d gate s s p1 W=10u L=1u
+.model p1 PMOS(level=1 vto=-0.375 kp=100u)",
+    ));
+    // The (+6,+6) corner projects to the falling side of the current peak.
+    // M1 first reaches 100 nA at gate = 0.565 + sqrt(100n / 0.5m).
+    // At the best biases the mean is 0.4988 V and sigma is sqrt(2) * 10 mV.
+    for limits in ["v(out)>=0.675;i(vm)<=100n", "i(vm)<=100n;v(out)>=0.675"] {
+        let beta = sigma_failure(&case, OFF_AXIS_BIASES, limits, "dbo");
+        assert!((beta - 5.68104689).abs() < 1e-5, "{limits}: {beta}");
+    }
+}
+
+fn crowbar_deck() -> String {
+    OFF_AXIS_CUTOFF.replace(
+        "Vm supply d 0",
+        "Vm supply s 0
+M2 d gate s s p1 W=10u L=1u
+.model p1 PMOS(level=1 vto=-0.385 kp=100u)",
+    )
+}
+
+#[test]
+fn six_sigma_probes_the_crowbar_peak_inside_a_safe_corner() {
+    // At (+6,+6) the PMOS has already switched off. Along that direction
+    // at six sigma both devices conduct and the 100 nA limit fails.
+    let deck = crowbar_deck();
+    let leaky = deck.replace(".end", "Rleak s out 10meg\n.end");
+    let initial = (0.565 + (100e-9 / 0.5e-3_f64).sqrt() - 0.5) / 0.01_f64.hypot(0.01);
+    // With leakage, minimize x² + y² on y = 6.5 - x + sqrt(2 + 0.1x)
+    // at nominal and y = 6.62 - x + sqrt(1.998 + 0.1x) at the best biases.
+    for (deck, initial, best) in [
+        (&deck, initial, 5.68104689),
+        (&leaky, 5.69144378, 5.77721333),
+    ] {
+        let case = Case::new(deck);
+        for limits in ["v(out)>=0.675;i(vm)<=100n", "i(vm)<=100n;v(out)>=0.675"] {
+            let report = sigma_report(&case, OFF_AXIS_BIASES, limits, "dbo", "6", 1);
+            assert_eq!(report["status"].string(), "FAIL");
+            assert!(report["diagnostics"]
+                .array()
+                .iter()
+                .all(|d| d["code"].string() != "UNSEARCHED_MPP_LIMIT"));
+            let s = &report["summary"];
+            assert!(
+                (s["initial_objective"].number() - initial).abs() < 1e-5,
+                "{s:?}"
+            );
+            assert!(
+                (s["responses"]["beta"].number() - best).abs() < 1e-5,
+                "{s:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn six_sigma_follows_a_safe_leaky_sphere_probe_with_an_unrelated_draw() {
+    let case = Case::new(
+        &crowbar_deck().replace(".end", "Rleak s out 10meg\n.param vc=1\nVc c 0 {vc}\n.end"),
+    );
+    let [va, vb] = OFF_AXIS_BIASES;
+    let params = [va, vb, "vc=0.999:1.001:0.05"];
+    // The third draw leaves the two-draw MPP unchanged. It reduces the
+    // sphere probe's gate excursion to 6 * sqrt(2/3) sigma, where the
+    // current is still safe but already rising faster than leakage alone.
+    for limits in ["v(out)>=0.675;i(vm)<=100n", "i(vm)<=100n;v(out)>=0.675"] {
+        let report = sigma_report(&case, params, limits, "dbo", "6", 1);
+        assert_eq!(report["status"].string(), "FAIL");
+        let s = &report["summary"];
+        assert!(
+            (s["initial_objective"].number() - 5.69144378).abs() < 1e-5,
+            "{s:?}"
+        );
+        assert!(
+            (s["responses"]["beta"].number() - 5.77721333).abs() < 1e-5,
+            "{s:?}"
+        );
+    }
+}
+
+#[test]
+fn six_sigma_one_draw_sees_the_crowbar_only_at_the_voltage_projection() {
+    // At nominal and ±6 one transistor is off. Only the voltage limit's
+    // projection to +4.25 sigma sees both conduct, at a gate bias of 0.585 V.
+    let case = Case::new(&crowbar_deck());
+    let crossing = (0.565 + (100e-9 / 0.5e-3_f64).sqrt() - 0.5) / 0.02;
+    for (current, initial, unsearched) in [("100n", crossing, false), ("1u", 4.25, true)] {
+        let limits = format!("v(out)<=1.425;i(vm)<={current}");
+        let report = sigma_report(&case, ["va=0.999:1.001:0.1"], &limits, "sqp", "6", 1);
+        assert_eq!(report["status"].string(), "FAIL");
+        let s = &report["summary"];
+        assert!((s["initial_objective"].number() - initial).abs() < 1e-5);
+        // Lowering va by 1 mV moves either crossing out by 0.01 sigma.
+        assert!((s["responses"]["beta"].number() - (initial + 0.01)).abs() < 1e-5);
+        assert_eq!(
+            report["diagnostics"]
+                .array()
+                .iter()
+                .any(|d| d["code"].string() == "UNSEARCHED_MPP_LIMIT"),
+            unsearched
+        );
+    }
+}
+
+#[test]
+fn six_sigma_warns_when_the_crowbar_peak_stays_below_the_limit() {
+    // The peak is 0.5 mA/V² * (25 mV)² = 312.5 nA. Its slope at the
+    // sphere probe starts a search, but there is no 1 uA crossing.
+    let case = Case::new(&crowbar_deck());
+    for (limits, code) in [("v(out)>=0.675;i(vm)<=1u", 0), ("i(vm)<=1u", 5)] {
+        let report = sigma_report(&case, OFF_AXIS_BIASES, limits, "dbo", "6", code);
+        assert!(report["diagnostics"].array().iter().any(|d| {
+            d["code"].string() == "UNSEARCHED_MPP_LIMIT"
+                && d["message"].string().contains("i(vm)<=1u")
+        }));
+        if code == 0 {
+            assert_eq!(report["status"].string(), "PASS");
+            assert!((report["summary"]["responses"]["beta"].number() - 6.52).abs() < 1e-10);
+        } else {
+            assert_eq!(report["status"].string(), "INCONCLUSIVE");
+        }
+    }
+}
+
+#[test]
+fn six_sigma_warns_when_a_safe_peak_stalls_but_leakage_has_a_boundary() {
+    // At 5 megohms leakage reaches 350 nA at -35 sigma. The sphere
+    // projection stalls at the safe crowbar peak, leaving the voltage
+    // floor as the closest boundary.
+    let case = Case::new(&crowbar_deck().replace(".end", "Rleak s out 5meg\n.end"));
+    let report = sigma_report(
+        &case,
+        OFF_AXIS_BIASES,
+        "v(out)>=0.675;i(vm)<=350n",
+        "dbo",
+        "6",
+        0,
+    );
+    assert_eq!(report["status"].string(), "PASS");
+    assert!((report["summary"]["responses"]["beta"].number() - 6.52).abs() < 1e-10);
+    let diagnostics = report["diagnostics"].array();
+    assert!(diagnostics
+        .iter()
+        .any(|d| d["code"].string() == "STALLED_MPP_PROBE"));
+    assert!(diagnostics
+        .iter()
+        .all(|d| d["code"].string() != "UNSEARCHED_MPP_LIMIT"));
+}
+
+#[test]
+fn six_sigma_checks_violated_corners_even_with_a_nominal_leakage_slope() {
+    let case = Case::new(&OFF_AXIS_CUTOFF.replace(".end", "Rleak d out 10meg\n.end"));
+    // The resistor alone projects to -20 sigma on va. With M1 on at the
+    // best biases, minimize x² + y² on y = 6.62 - x + sqrt(1.998 + 0.1x).
+    for limits in ["v(out)>=0.675;i(vm)<=100n", "i(vm)<=100n;v(out)>=0.675"] {
+        let beta = sigma_failure(&case, OFF_AXIS_BIASES, limits, "dbo");
+        assert!((beta - 5.77721333).abs() < 1e-5, "{limits}: {beta}");
+    }
+}
+
+#[test]
+fn six_sigma_accepts_a_constant_safe_limit() {
+    let case = Case::new(
+        "* fixed rail with varying loads
+.param va=1 vb=0.5
+Va out 0 {va}
+Vb bias 0 {vb}
+Vref fixed 0 1
+Ra fixed out 1k
+Rb fixed bias 2k
+.end
+",
+    );
+    let report = sigma_report(
+        &case,
+        INDEPENDENT_BIASES,
+        "v(fixed)<=1.01;v(out)>=0.675",
+        "sqp",
+        "6",
+        0,
+    );
+    assert_eq!(report["status"].string(), "PASS");
+    let beta = report["summary"]["responses"]["beta"].number();
+    assert!((beta - 6.52).abs() < 1e-10, "{beta}");
+}
+
+#[test]
+fn six_sigma_names_each_unsearched_limit_including_a_fixed_diode_bias() {
+    // The variable load changes the work needed for the joint Newton
+    // solve. The separate diode bias is independent of both draws.
+    let case = Case::new(
+        "* independent fixed diode bias and variable diode load
+.param va=1 vb=0.5
+Va out 0 {va}
+Vb in 0 {vb}
+Vref rail 0 1
+Rbias rail fixed 10k
+D1 fixed 0 junction
+Rload out load 1k
+D2 load 0 junction
+.model junction D(is=1e-15 n=1)
+.end
+",
+    );
+    let flat = "v(fixed)<=0.70;v(rail)>=0.99";
+    let check = |report: &Json| {
+        let warnings: Vec<_> = report["diagnostics"]
+            .array()
+            .iter()
+            .filter(|d| d["code"].string() == "UNSEARCHED_MPP_LIMIT")
+            .collect();
+        assert_eq!(warnings.len(), 2, "{report:?}");
+        for (warning, name) in warnings.iter().zip(flat.split(';')) {
+            assert_eq!(warning["severity"].string(), "warning");
+            assert!(warning["message"].string().contains(name), "{warning:?}");
+        }
+    };
+    let report = sigma_report(
+        &case,
+        INDEPENDENT_BIASES,
+        &format!("{flat};v(out)>=0.675"),
+        "sqp",
+        "6",
+        0,
+    );
+    check(&report);
+    assert!((report["summary"]["responses"]["beta"].number() - 6.52).abs() < 1e-10);
+    // Without a measured boundary there is no beta to publish.
+    let report = sigma_report(&case, INDEPENDENT_BIASES, flat, "sqp", "6", 5);
+    assert_eq!(report["status"].string(), "INCONCLUSIVE");
+    check(&report);
+}
+
+#[test]
+fn six_sigma_reports_an_unresolved_violated_probe_identically_across_workers() {
+    // At -5.5 sigma the channel current and its slope both vanish.
+    // With no shunt or junction leakage the -6 probe is exactly on the
+    // zero-current plateau, with no regular MPP at its edge.
+    let case = Case::new(
+        "* cutoff at 5.5 sigma
+.options gmin=0
+.param vb=0.5
+Vb b 0 {vb}
+Vdd supply 0 1
+Vm supply d 0
+M1 d b 0 0 n1 W=10u L=1u
+.model n1 NMOS(level=1 vto=0.445 kp=100u is=0)
+.end
+",
+    );
+    let report = sigma_report(&case, ["vb=0.499:0.501:0.01"], "i(vm)>=0", "sqp", "6", 4);
+    assert_eq!(report["status"].string(), "ERROR");
+    assert_eq!(report["exit_code"].number(), 4.);
+    assert_eq!(report["provenance"]["thread_scope"].string(), "circuit");
+    let diagnostics = report["diagnostics"].array();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"].string(), "EXECUTION");
+    assert_eq!(diagnostics[0]["severity"].string(), "error");
+    let message = diagnostics[0]["message"].string();
+    // The rejected trial at cutoff is closer than the original -6 seed.
+    // Both distances should locate the edge within the MPP tolerance.
+    let (probe, crossing) = message
+        .strip_prefix("no converged MPP for limit 1 within the violated probe at ")
+        .and_then(|s| s.strip_suffix(" sigma)"))
+        .and_then(|s| s.split_once(" sigma (ray crossing at "))
+        .unwrap_or_else(|| panic!("{message}"));
+    for radius in [probe, crossing] {
+        assert!(
+            (radius.parse::<f64>().unwrap() - 5.5).abs() <= 1e-10,
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn six_sigma_rejects_a_violated_varying_limit_alongside_a_safe_one() {
+    let case = Case::new(
+        "* independent varying voltages
+.param va=1 vb=0.5
+Va out 0 {va}
+Vb bias 0 {vb}
+.end
+",
+    );
+    for limits in ["v(out)>=0.675;v(bias)<=0.49", "v(bias)<=0.49;v(out)>=0.675"] {
+        let report = sigma_report(&case, INDEPENDENT_BIASES, limits, "sqp", "6", 4);
+        let message = report["diagnostics"].array()[0]["message"].string();
+        assert!(
+            message.contains("strictly safe nominal design"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn six_sigma_compares_voltage_and_current_in_standard_deviations() {
+    let stack = "* stacked supplies
+.param va=1 vb=1
+V1 a 0 {va}
+V2 out a {vb}
+R1 out m 1k
+Vm m 0 0
+.end
+";
+    let case = Case::new(stack);
+    let params = ["va=0.999:1.001:0.05", "vb=0.999:1.001:0.05"];
+    let beta = |limits| sigma_failure(&case, params, limits, "dbo");
+    let lower = beta("v(out)>=1.64645");
+    let expected = (2.002 - 1.64645) / 0.05_f64.hypot(0.05);
+    assert!((lower - expected).abs() < 1e-10);
+    for limits in [
+        "v(out)>=1.64645;i(vm)<=2.565685m",
+        "i(vm)<=2.565685m;v(out)>=1.64645",
+        "v(out)>=1.64645;v(out)<=2.565685",
+    ] {
+        assert!((beta(limits) - lower).abs() < 1e-10, "{limits}");
+    }
+
+    // With a milliohm load the current now has the larger numerical margin.
+    let low_r = Case::new(&stack.replace("1k", "1m"));
+    let current = sigma_failure(&low_r, params, "v(out)<=2.565685;i(vm)>=1646.45", "dbo");
+    assert!((current - expected).abs() < 1e-10);
+}
+
+#[test]
+fn six_sigma_compares_transient_timing_slack_and_gain() {
+    // At 1 mA, v(out) measures transimpedance in kOhm. The ramp crosses
+    // v(out) at v(out) * 1 ns/V, so v(slack) reads 1 ns minus that crossing
+    // time at 1 V/s. The gain floor is nearer than the timing deadline.
+    let case = Case::new(
+        "* gain and timing
+.param ra=500 rb=500
+Iin 0 out 1m
+R1 out mid {ra}
+R2 mid 0 {rb}
+Vclk ramp 0 PWL(0 0 2n 2)
+Eslack slack 0 ramp out 1n
+.tran 100p 1n
+.end
+",
+    );
+    let beta = sigma_failure(
+        &case,
+        ["ra=499:501:50", "rb=499:501:50"],
+        "v(out)>=0.64645;v(slack)>=-565.685p",
+        "sqp",
+    );
+    let expected = (1002. - 646.45) / 50_f64.hypot(50.);
+    assert!((beta - expected).abs() < 1e-10);
+}
+
 #[test]
 fn sigma_and_pvt_bound_actual_design_evaluations() {
     for (deck, args, budgets) in [

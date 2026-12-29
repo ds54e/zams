@@ -17,7 +17,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zams_api::AmsError;
 use zams_cli::pdk_install::{hex, sha256_bytes};
-use zams_solve::adjoint::danskin_mpp::{LimitState, MppConfig};
+use zams_solve::adjoint::danskin_mpp::{
+    LimitState, MppConfig, MAX_CORNER_DIMENSION, NO_MPP_BOUNDARY,
+};
 use zams_solve::adjoint::{AdjointTape, TransientObjective, TransientParameter};
 use zams_solve::linear::Backend;
 use zams_solve::mf_adjoint_opt as mf;
@@ -436,6 +438,15 @@ struct Limit {
 impl Limit {
     fn margin(&self, y: &[f64]) -> f64 {
         self.sign * (y[self.probe] - self.bound)
+    }
+
+    fn sigma_state(&self, y: &[f64], dy: &[Vec<f64>], draws: &Draws) -> LimitState {
+        let row = &dy[self.probe];
+        LimitState {
+            g: self.margin(y),
+            grad_p: row.iter().map(|d| self.sign * d).collect(),
+            grad_u: draws.iter().map(|&(i, s)| self.sign * row[i] * s).collect(),
+        }
     }
 }
 
@@ -1880,45 +1891,95 @@ impl Problem {
         draws: &Draws,
         target: f64,
     ) -> Result<Solution> {
+        if outcome::json() {
+            circuit_scope(&mut outcome::report());
+        }
+        let warn = |code: &str, message: &str| {
+            if outcome::json() {
+                outcome::report().diagnostic(code, "warning", message);
+            } else if outcome::active() {
+                eprintln!("warning: {message}");
+            }
+        };
+        if draws.len() > MAX_CORNER_DIMENSION {
+            warn(
+                "MPP_CORNERS_SKIPPED",
+                &format!(
+                    "Skipped MPP corner probes for {} random parameters (maximum {MAX_CORNER_DIMENSION}). Axis probes may miss joint failures.",
+                    draws.len()
+                ),
+            );
+        }
         let config = MppConfig {
+            start_radius: target,
             workers: optimizer.global.workers,
             ..Default::default()
         };
-        let limit_state = |u: &[f64], unit: &[f64]| {
+        let limit_states = |u: &[f64], unit: &[f64]| {
             let mut x = self.physical(unit);
             for (&z, &(i, s)) in u.iter().zip(draws) {
                 x[i] += s * z;
             }
             let (y, dy) = self.measure(&x)?;
-            let limit = self
+            Ok(self
                 .spec
                 .limits
                 .iter()
-                .min_by(|a, b| a.margin(&y).total_cmp(&b.margin(&y)))
-                .unwrap();
-            let g: Vec<_> = dy[limit.probe].iter().map(|d| limit.sign * d).collect();
-            Ok(LimitState {
-                g: limit.margin(&y),
-                grad_p: self.scaled(&g),
-                grad_u: draws.iter().map(|(i, s)| g[*i] * s).collect(),
-            })
+                .map(|limit| {
+                    let mut state = limit.sigma_state(&y, &dy, draws);
+                    state.grad_p = self.scaled(&state.grad_p);
+                    state
+                })
+                .collect())
         };
-        let r = optimizer.optimize_with_budget(
+        let warn_unsearched = |limit: &Limit| {
+            warn(
+                "UNSEARCHED_MPP_LIMIT",
+                &format!(
+                    "No failure boundary found for {}. All evaluated points were safe. Check yield with importance sampling.",
+                    limit.label
+                ),
+            );
+        };
+        let r = match optimizer.optimize_with_budget(
             initial,
             &vec![[0., 1.]; initial.len()],
-            OptimizeTarget::SixSigmaBeta {
+            OptimizeTarget::SixSigmaLimits {
                 dimension: draws.len(),
                 config: &config,
-                limit_state: &limit_state,
+                limit_states: &limit_states,
             },
             budget,
-        )?;
-        if r.best.mpp.as_ref().is_some_and(|m| m.recommend_mfis) && outcome::active() {
-            outcome::report().diagnostic(
-                "MULTI_MPP",
-                "warning",
-                "Competing failure modes. Check yield with importance sampling.",
-            );
+        ) {
+            Err(AmsError::ProtocolViolation(message)) if message == NO_MPP_BOUNDARY => {
+                for limit in &self.spec.limits {
+                    warn_unsearched(limit);
+                }
+                return Err(Exit::Inconclusive.error("No failure boundary found for any limit"));
+            }
+            result => result?,
+        };
+        if let Some(mpp) = &r.best.mpp {
+            for &i in &mpp.unsearched_limits {
+                warn_unsearched(&self.spec.limits[i]);
+            }
+            if !mpp.subgradient_bundle.is_empty() {
+                warn(
+                    "MULTI_MPP",
+                    "Competing failure modes. Check yield with importance sampling.",
+                );
+            } else if mpp.skipped_flat_start {
+                warn(
+                    "FLAT_MPP_START",
+                    "A flat slope prevented an MPP start. Check yield with importance sampling.",
+                );
+            }
+            if mpp.stalled_probe {
+                warn(
+                    "STALLED_MPP_PROBE",
+                    "An MPP search from a safe corner or sphere probe stalled. Check yield with importance sampling.",
+                );
+            }
         }
         Ok(Solution {
             x: self.physical(&r.best.design),
@@ -2153,6 +2214,59 @@ impl Solution {
         }
         Ok(())
     }
+}
+
+#[test]
+fn sigma_state_scales_each_limit_and_its_tangent_in_draw_space() -> Result<()> {
+    // The middle design parameter is not random. The two independent
+    // contributions to the timing spread are 3 ps and 4 ps, giving 5 ps.
+    let spec = Spec::parse("v(delay)<=80p;v(gain)>=10", true)?;
+    let draws = vec![(0, 0.5), (2, 2.)];
+    let dy = [vec![6e-12, 5e-12, 2e-12], vec![0., 100., 1.]];
+    let y = [60e-12, 20.];
+    let gain = spec.limits[1].sigma_state(&y, &dy, &draws);
+    assert_eq!(gain.g, 10.);
+    assert_eq!(gain.grad_u, [0., 2.]);
+    assert_eq!(gain.grad_p, [0., 100., 1.]);
+
+    let delay = spec.limits[0].sigma_state(&y, &dy, &draws);
+    let sigma = delay.grad_u[0].hypot(delay.grad_u[1]);
+    assert!((delay.g / sigma - 4.).abs() < 1e-12);
+    assert!((delay.grad_u[0] / sigma + 0.6).abs() < 1e-12);
+    assert!((delay.grad_u[1] / sigma + 0.8).abs() < 1e-12);
+    assert!((delay.grad_p[1] / sigma + 1.).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn sigma_state_only_skips_strictly_safe_flat_limits() -> Result<()> {
+    let spec = Spec::parse("v(out)>=1;i(vm)<=1m", true)?;
+    let draws = vec![(0, 0.125)];
+    let dy = [vec![1.], vec![0.]];
+    let run = |current: f64| {
+        DesignOptimizer::default().optimize_with_budget(
+            &[1.625],
+            &[[1., 2.]],
+            OptimizeTarget::SixSigmaLimits {
+                dimension: 1,
+                config: &MppConfig::default(),
+                limit_states: &|u, p| {
+                    let y = [p[0] + draws[0].1 * u[0], current];
+                    Ok(spec
+                        .limits
+                        .iter()
+                        .map(|l| l.sigma_state(&y, &dy, &draws))
+                        .collect())
+                },
+            },
+            1,
+        )
+    };
+    assert_eq!(run(0.)?.best.objective, 5.);
+    for current in [0.001, 0.002, f64::NAN] {
+        assert!(run(current).is_err());
+    }
+    Ok(())
 }
 
 #[test]
