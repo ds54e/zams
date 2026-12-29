@@ -152,6 +152,74 @@ fn level_shifter() {
         |v: &str| format!("{m}\nVlow l 0 {v}\nMdriver n 0 l l m w=1u l=1u\nRpass n gate 1k");
     oracle("level_shifter", &drive(".699"), &drive(".701"), m, &[]);
 }
+
+#[test]
+fn level_shifter_follows_metered_and_buffered_mux_rails() {
+    let mux = "V33 hi 0 3.3
+V12 lo 0 1.2
+Von on 0 1
+Voff off 0 0
+S1 measured local on 0 sw
+S2 lo local off 0 sw
+.model sw sw vt=0.5 vh=0 ron=10 roff=1g
+Vsig in 0 1.2
+MP out in local local p w=4u l=1u
+.model p pmos level=1 vto=-0.6 kp=50u
+Rload out 0 10k";
+    let violation = |deck: &str| {
+        let d = check("level_shifter", deck, &[], 1);
+        let hit = &d["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "mp");
+        assert_eq!(hit["value"].number().to_bits(), (3.3_f64 - 1.2).to_bits());
+    };
+    for link in [
+        "Vam hi measured 0",
+        "Vam measured hi DC 0",
+        ".param sense=0\nVam hi measured {sense}",
+        "Vam1 mid hi 0\nVam2 mid measured 0",
+        "Ebuf measured 0 hi 0 1",
+        "Rshunt hi measured 1m",
+    ] {
+        violation(&format!("{mux}\n{link}"));
+    }
+    // The grounded gate source starts at zero but has a known 1.2 V high.
+    let pulse = mux.replace("Vsig in 0 1.2", "Vsig in 0 PULSE(0 1.2 1n 1p 1p 3n 10n)");
+    violation(&format!("{pulse}\nVam hi measured 0"));
+    let single = mux.replace("S2 lo local off 0 sw", "");
+    violation(&format!("{single}\nVam hi measured 0"));
+    // Neither a DC offset nor a zero-starting waveform is a short.
+    for link in [
+        "Vam hi measured 2.1",
+        "Vam hi measured DC 0 PULSE(0 2.1 1n 1p 1p 3n 10n)",
+        "Ebuf measured 0 hi 0 0.8",
+        "Hbuf measured 0 V33 10",
+        "Ebuf measured 0 hi 0 1 TD=1n",
+        "Bbuf measured 0 V=v(hi)*0.9",
+        "Ebuf measured 0 VALUE={v(hi)*0.9}",
+        "Ebuf measured 0 LAPLACE hi 0 1 / 1,1n",
+    ] {
+        for circuit in [mux, &single] {
+            check("level_shifter", &format!("{circuit}\n{link}"), &[], 5);
+        }
+    }
+
+    // An unresolved leg cannot erase an independent 3.3 V violation.
+    let other = "Ebuf measured 0 hi 0 0.8";
+    check(
+        "level_shifter",
+        &format!("{mux}\n{other}\nS3 hi local on 0 sw"),
+        &[],
+        1,
+    );
+    // The negative output is ground. It must not taint unrelated branches.
+    check(
+        "level_shifter",
+        &format!("{mux}\nEother x 0 hi 0 0.8\nRtie measured 0 1k"),
+        &[],
+        0,
+    );
+}
+
 #[test]
 fn bulk_diode() {
     let m = ".model m nmos(level=1 vto=.4)\nMbad vdd vdd 0 b m w=1u l=1u";

@@ -1,12 +1,15 @@
 use super::*;
 use crate::rc::slice::Extraction;
+use clock::Clock;
 use input::{Dump, Point, TimingPath};
 use measure::{Bench, Probe, Trial};
+use power::{Power, Rail};
 
 pub struct Design<'a> {
     pub dump: &'a Dump,
     pub fanin: BTreeMap<&'a str, Vec<&'a str>>,
     pub rc: Extraction,
+    pub power: Power,
     pub ports: BTreeMap<String, Vec<String>>,
     pub bench: Bench,
 }
@@ -78,11 +81,19 @@ pub fn subckts(text: &str) -> Result<BTreeMap<String, Vec<String>>> {
 }
 
 type Vector = BTreeMap<String, bool>;
+enum Port {
+    Input,
+    Output,
+    Node(String),
+    Side(String, String),
+}
 struct Cell {
     name: String,
-    ports: Vec<String>,
+    ports: Vec<Port>,
+    input: Rail,
+    output: Rail,
     sides: Vec<String>,
-    data: bool,
+    data: Option<Rail>,
     index: usize,
 }
 impl Cell {
@@ -90,15 +101,12 @@ impl Cell {
         let nodes = self
             .ports
             .iter()
-            .map(|port| match port.as_str() {
-                "@in" => input,
-                "@out" => output,
-                "@data" => "data",
-                "@vdd" => "vdd",
-                "@gnd" => "0",
-                _ if port.starts_with("@unused") => port,
-                _ if vector[port] => "vdd",
-                _ => "0",
+            .map(|port| match port {
+                Port::Input => input,
+                Port::Output => output,
+                Port::Node(node) => node,
+                Port::Side(net, high) if vector[net] => high,
+                Port::Side(..) => "0",
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -106,10 +114,11 @@ impl Cell {
     }
 }
 
-struct Aggressor {
-    net: String,
+struct Aggressor<'a> {
+    pin: &'a input::Pin,
+    victims: &'a BTreeSet<String>,
     node: String,
-    windows: Vec<Window>,
+    swing: f64,
 }
 const SCAN_RESOLUTION: f64 = 0.25e-12;
 struct Window {
@@ -121,14 +130,23 @@ struct Window {
     // interval belongs to one victim stage.
     victim: Option<usize>,
     seeds: Vec<f64>,
+    clock: Option<Clock>,
 }
 impl Window {
     fn json(&self, net: &str, offset: f64) -> String {
         let edge = if self.rise { "rise" } else { "fall" };
+        let period = self.clock.as_ref().map_or_else(String::new, |c| {
+            format!(
+                r#","clock_period":{:e},"estimated":{}"#,
+                c.period, c.estimated
+            )
+        });
         format!(
-            r#"{{"net":{},"edge":"{edge}","window":"{}","min":{:e},"max":{:e},"offset":{offset:e}}}"#,
+            r#"{{"net":{},"edge":"{edge}","window":"{}","min":{:e},"max":{:e},"offset":{offset:e}{period}}}"#,
             q(net),
-            if self.victim.is_some() {
+            if self.clock.is_some() {
+                "periodic"
+            } else if self.victim.is_some() {
                 "unbounded"
             } else {
                 "bounded"
@@ -148,6 +166,7 @@ struct Stage {
 pub struct PathCircuit<'a> {
     pub design: &'a Design<'a>,
     pub path: &'a TimingPath,
+    launch_swing: f64,
     stages: Vec<Stage>,
     nets: BTreeSet<String>,
     neighbours: BTreeMap<String, BTreeSet<String>>,
@@ -169,6 +188,21 @@ impl Design<'_> {
         Ok(seen)
     }
 
+    fn aggressor_swing(&self, pin: &input::Pin) -> Result<f64> {
+        let nominal = self.dump.vdd();
+        let unresolved = || format!("unresolved aggressor supply for {}", pin.name);
+        let Some(formals) = self.ports.get(&pin.cell.to_ascii_lowercase()) else {
+            return if self.power.multi_rail(nominal) {
+                Err(unresolved().into())
+            } else {
+                Ok(nominal)
+            };
+        };
+        let (_, output) = pin.name.rsplit_once('/').ok_or_else(unresolved)?;
+        let supplies = self.power.bind(&pin.cell, formals, &[output], nominal)?;
+        Ok(supplies.signal(&pin.cell, output, true)?.volts)
+    }
+
     fn cell(&self, i: usize, a: &Point, b: &Point) -> Result<Cell> {
         let (inst, input, output) = a.cell_arc(b)?;
         let formals = self
@@ -176,31 +210,32 @@ impl Design<'_> {
             .get(&a.cell.to_ascii_lowercase())
             .ok_or_else(|| format!("no SPICE subckt for {}", a.cell))?;
         let data = self.dump.launch_data.get(&a.cell);
+        if input.eq_ignore_ascii_case(output)
+            || data.is_some_and(|pin| {
+                pin.eq_ignore_ascii_case(input) || pin.eq_ignore_ascii_case(output)
+            })
+        {
+            return Err("overlapping cell pin roles".into());
+        }
+        let mut signals = vec![input, output];
+        signals.extend(data.map(String::as_str));
+        let supplies = self
+            .power
+            .bind(&a.cell, formals, &signals, self.dump.vdd())?;
+        let signal = |pin, output| supplies.signal(&a.cell, pin, output);
         let mut sides = Vec::new();
         let mut ports = Vec::new();
-        let mut seen = BTreeSet::new();
         for formal in formals {
             let lower = formal.to_ascii_lowercase();
-            if !seen.insert(lower.clone()) {
-                return Err("duplicate formal port".into());
-            }
             let role = if formal.eq_ignore_ascii_case(input) {
-                "@in".into()
+                Port::Input
             } else if formal.eq_ignore_ascii_case(output) {
-                "@out".into()
+                Port::Output
             } else if data.is_some_and(|d| d.eq_ignore_ascii_case(formal)) {
                 // D is sampled before launch, even when its cone feeds back from Q.
-                "@data".into()
-            } else if matches!(
-                lower.as_str(),
-                "vdd" | "vcc" | "vpwr" | "vpb" | "vdd!" | "vddio" | "vddcore"
-            ) {
-                "@vdd".into()
-            } else if matches!(
-                lower.as_str(),
-                "vss" | "gnd" | "vgnd" | "vnb" | "vss!" | "vssio"
-            ) {
-                "@gnd".into()
+                Port::Node("data".into())
+            } else if let Some(node) = supplies.nodes.get(&lower) {
+                Port::Node(node.clone())
             } else {
                 // Preserve the STA instance path and fold only the SPICE pin.
                 let prefix = format!("{inst}/");
@@ -212,27 +247,24 @@ impl Design<'_> {
                     .find(|(name, _)| name[prefix.len()..].eq_ignore_ascii_case(formal))
                     .ok_or_else(|| format!("unmapped formal {prefix}{formal}"))?;
                 if pin.driver {
-                    format!("@unused{i}_{}", ports.len())
+                    Port::Node(format!("@unused{i}_{}", ports.len()))
                 } else {
                     sides.push(pin.net.clone());
-                    pin.net.clone()
+                    Port::Side(pin.net.clone(), signal(formal, false)?.node)
                 }
             };
             ports.push(role);
-        }
-        for required in ["@in", "@out"].into_iter().chain(data.map(|_| "@data")) {
-            if !ports.iter().any(|p| p == required) {
-                return Err(format!("missing formal {required}").into());
-            }
         }
         if data.is_some() && i != 0 {
             return Err("sequential cell inside data path".into());
         }
         Ok(Cell {
             name: a.cell.clone(),
+            input: signal(input, false)?,
+            output: signal(output, true)?,
             ports,
             sides,
-            data: data.is_some(),
+            data: data.map(|pin| signal(pin, false)).transpose()?,
             index: i,
         })
     }
@@ -262,7 +294,7 @@ impl<'a> PathCircuit<'a> {
             probes.push(Probe {
                 node,
                 rise: p.rise,
-                level: d.threshold(kind, p.rise) * d.vdd(),
+                level: d.threshold(kind, p.rise),
             });
         }
         let mut stages = Vec::new();
@@ -294,12 +326,35 @@ impl<'a> PathCircuit<'a> {
             });
             start = end;
         }
-        if !pts[0].cell.is_empty() && !stages[0].cell.as_ref().is_some_and(|c| c.data) {
+        if !pts[0].cell.is_empty() && !stages[0].cell.as_ref().is_some_and(|c| c.data.is_some()) {
             return Err("launch flop needs launch_data mapping".into());
+        }
+        // Each interconnect carries its driver's swing to both probes,
+        // including a primary output with no cell of its own.
+        let launch_swing = stages
+            .iter()
+            .find_map(|s| s.cell.as_ref())
+            .map_or(d.vdd(), |c| c.input.volts);
+        let mut swing = launch_swing;
+        if stages[0].cell.is_some() {
+            probes[0].level *= swing;
+        }
+        for stage in &stages {
+            if let Some(cell) = &stage.cell {
+                if cell.input.volts != swing {
+                    return Err(
+                        format!("inconsistent supply domain at {}", pts[stage.start].pin).into(),
+                    );
+                }
+                swing = cell.output.volts;
+            }
+            probes[stage.driver].level *= swing;
+            probes[stage.end].level *= swing;
         }
         Ok(Self {
             design,
             path,
+            launch_swing,
             stages,
             neighbours: design.rc.neighbours(&nets),
             nets,
@@ -350,7 +405,6 @@ impl<'a> PathCircuit<'a> {
 
     fn vectors(&self) -> Result<Vec<Vector>> {
         self.check_sides()?;
-        let d = self.design.dump;
         let mut vectors = vec![Vector::new()];
         for stage in &self.stages {
             let Some(cell) = &stage.cell else { continue };
@@ -367,11 +421,15 @@ impl<'a> PathCircuit<'a> {
                 // A flop needs sequential stimulus. Its Q transition is
                 // checked after the priming cycle in the full transient.
                 let mut ok = true;
-                if !cell.data {
+                if cell.data.is_none() {
                     for after in [false, true] {
-                        let input = if a.rise == after { "vdd" } else { "0" };
+                        let input = if a.rise == after {
+                            &cell.input.node
+                        } else {
+                            "0"
+                        };
                         let y = self.design.bench.op(&cell.stamp(input, "out", &local))?;
-                        let high = y > d.threshold("output", b.rise) * d.vdd();
+                        let high = y > self.probes[stage.driver].level;
                         ok &= high == (b.rise == after);
                     }
                 }
@@ -399,21 +457,24 @@ impl<'a> PathCircuit<'a> {
         Ok(vectors)
     }
 
-    fn ramp_lead(&self, rise: bool, width: f64) -> f64 {
-        let threshold = self.design.dump.threshold("input", rise);
-        width * if rise { threshold } else { 1. - threshold }
-    }
-
-    fn source(&self, node: &str, rise: bool, width: f64, at: f64, prime: bool) -> Result<String> {
+    fn source(
+        &self,
+        node: &str,
+        rise: bool,
+        width: f64,
+        at: f64,
+        prime: bool,
+        swing: f64,
+    ) -> Result<String> {
         let d = self.design.dump;
         if width <= 0. || !width.is_finite() {
             return Err("missing STA slew".into());
         }
-        let t = at - self.ramp_lead(rise, width);
+        let t = at - clock::lead(d, rise, width);
         if t <= 0. || t + width >= self.design.bench.stop {
             return Err("transition outside transient".into());
         }
-        let (a, b) = if rise { (0., d.vdd()) } else { (d.vdd(), 0.) };
+        let (a, b) = if rise { (0., swing) } else { (swing, 0.) };
         let cycle = if prime {
             if 5. * width >= t {
                 return Err("insufficient priming time".into());
@@ -437,17 +498,28 @@ impl<'a> PathCircuit<'a> {
     fn drive(&self, stage: &Stage) -> Result<String> {
         let p = &self.path.points[stage.start];
         let launch = self.design.bench.launch;
-        let prime = stage.cell.as_ref().is_some_and(|c| c.data);
+        let data = stage.cell.as_ref().and_then(|c| c.data.as_ref());
         let width = self.design.dump.ramp(p.slew, p.rise);
-        let mut cards =
-            self.source(&self.probes[stage.start].node, p.rise, width, launch, prime)?;
-        if prime {
+        let swing = stage
+            .cell
+            .as_ref()
+            .map_or(self.launch_swing, |cell| cell.input.volts);
+        let mut cards = self.source(
+            &self.probes[stage.start].node,
+            p.rise,
+            width,
+            launch,
+            data.is_some(),
+            swing,
+        )?;
+        if let Some(data) = data {
             cards += &self.source(
                 "data",
                 self.path.points[stage.driver].rise,
                 width,
                 launch * 0.66,
                 false,
+                data.volts,
             )?;
         }
         Ok(cards)
@@ -516,6 +588,7 @@ impl<'a> PathCircuit<'a> {
         pin: &input::Pin,
         victims: &BTreeSet<String>,
         quiet: &Trial,
+        elapsed: f64,
     ) -> Result<Vec<Window>> {
         let d = self.design.dump;
         let mut transitions = Vec::new();
@@ -535,22 +608,49 @@ impl<'a> PathCircuit<'a> {
         }
         let mut windows = Vec::new();
         for rise in edges {
-            let window = &pin.windows[usize::from(rise)];
+            let window = pin.windows[usize::from(rise)].as_slice();
             let width = d.ramp(*window.first().ok_or("missing aggressor slew")?, rise);
-            match window.as_slice() {
+            let clock = Clock::from_pin(d, pin, rise)?;
+            // A dump can contain paths launched by different clocks. Keep
+            // the slew but discard bounds belonging to another launch.
+            let window = if matches!(pin.activity, input::Activity::Data)
+                && !pin.related_launch_clocks.contains(&self.path.launch_clock)
+            {
+                &window[..1]
+            } else {
+                window
+            };
+            match window {
                 [_, a, b] if a <= b => {
-                    let lo = *a - self.path.window_origin;
-                    let hi = *b - self.path.window_origin;
+                    let mut lo = *a - self.path.window_origin;
+                    let mut hi = *b - self.path.window_origin;
+                    let mut seeds: Vec<_> =
+                        transitions.iter().flat_map(|&(_, times)| times).collect();
+                    if let Some(c) = &clock {
+                        // Choose one repetition for reporting, then fold each
+                        // victim into that repetition before clamping its seed.
+                        let mid = lo.midpoint(hi) - elapsed;
+                        let shift = ((seeds[0] - mid) / c.period).round() * c.period - elapsed;
+                        lo += shift;
+                        hi += shift;
+                        if !(lo.is_finite() && hi.is_finite()) {
+                            return Err("invalid clock phase".into());
+                        }
+                        for t in &mut seeds {
+                            *t -= ((*t - lo.midpoint(hi)) / c.period).round() * c.period;
+                        }
+                    }
+                    for t in &mut seeds {
+                        *t = t.clamp(lo, hi);
+                    }
                     windows.push(Window {
                         rise,
                         width,
                         lo,
                         hi,
                         victim: None,
-                        seeds: transitions
-                            .iter()
-                            .flat_map(|&(_, times)| times.map(|t| t.clamp(lo, hi)))
-                            .collect(),
+                        clock,
+                        seeds,
                     });
                 }
                 [_] => {
@@ -559,7 +659,7 @@ impl<'a> PathCircuit<'a> {
                     // the quiet receiver crossing. A later glitch can change
                     // setup timing, so this is an artificial limit. Reject
                     // peaks at the cut-off and excursions beyond the window.
-                    let lead = (self.ramp_lead(rise, width) - SCAN_RESOLUTION).max(0.);
+                    let lead = (clock::lead(d, rise, width) - SCAN_RESOLUTION).max(0.);
                     for &(i, [driver, receiver]) in &transitions {
                         windows.push(Window {
                             rise,
@@ -568,6 +668,7 @@ impl<'a> PathCircuit<'a> {
                             hi: (driver + span).max(receiver + lead),
                             victim: Some(i),
                             seeds: vec![driver, receiver],
+                            clock: None,
                         });
                     }
                 }
@@ -652,9 +753,8 @@ impl<'a> PathCircuit<'a> {
         Ok(())
     }
 
-    pub fn aligned(&self, v: &Vector, quiet: &Trial) -> Result<(Trial, String)> {
+    pub fn aligned(&self, v: &Vector, quiet: &Trial) -> Result<(Trial, String, bool)> {
         let d = self.design.dump;
-        let bench = &self.design.bench;
         let mut nets = self.nets.clone();
         let mut drivers = Vec::new();
         for (net, victims) in &self.neighbours {
@@ -671,47 +771,112 @@ impl<'a> PathCircuit<'a> {
                 return Err("multiple aggressor drivers".into());
             }
             let node = self.design.rc.terminal(&pin.name, net)?;
-            let windows = self.windows(pin, victims, quiet)?;
             nets.insert(net.clone());
+            let swing = self.design.aggressor_swing(pin)?;
             drivers.push(Aggressor {
-                net: net.clone(),
+                pin,
                 node,
-                windows,
+                swing,
+                victims,
             });
         }
         let mut cards = self.drive(&self.stages[0])? + &self.wires(&nets, false)?;
         for s in &self.stages {
             cards += &self.stamp(s, v);
         }
-        let simulate = |selected: &[(&Window, f64)]| -> Result<Trial> {
-            let mut text = cards.clone();
-            for (driver, &(window, offset)) in drivers.iter().zip(selected) {
-                text += &self.source(
-                    &driver.node,
-                    window.rise,
-                    window.width,
-                    bench.launch + offset,
-                    false,
-                )?;
+        let count = clock::phase_count(self.path, drivers.iter().map(|d| d.pin))?;
+        let mut best = self.align_phase(&drivers, &cards, quiet, 0.)?;
+        for i in 1..count {
+            let elapsed = f64::from(i) * self.path.launch_period;
+            let trial = self.align_phase(&drivers, &cards, quiet, elapsed)?;
+            if self.better(trial.0.delay(), best.0.delay()) {
+                best = trial;
             }
-            bench.run(&text, &self.probes)
-        };
-        let mut selected: Vec<_> = drivers
+        }
+        Ok(best)
+    }
+
+    fn align_phase(
+        &self,
+        drivers: &[Aggressor<'_>],
+        cards: &str,
+        quiet: &Trial,
+        elapsed: f64,
+    ) -> Result<(Trial, String, bool)> {
+        let d = self.design.dump;
+        let bench = &self.design.bench;
+        let windows = drivers
             .iter()
-            .map(|d| {
-                let window = &d.windows[0];
+            .map(|driver| self.windows(driver.pin, driver.victims, quiet, elapsed))
+            .collect::<Result<Vec<_>>>()?;
+        let launch = &self.path.points[0];
+        let deadline = bench.launch + (self.path.required - launch.arrival);
+        // Even a ramp already in the deck can cause a later re-crossing.
+        if d.setup && bench.stop < deadline && windows.iter().flatten().any(|w| w.clock.is_some()) {
+            return Err(
+                "setup with a periodic aggressor requires --stop to cover the required time".into(),
+            );
+        }
+        let simulate = |selected: &[(&Window, f64)]| -> Result<Trial> {
+            let mut until = if d.setup {
+                bench.stop
+            } else {
+                *quiet.times.last().unwrap()
+            };
+            loop {
+                let mut text = cards.to_owned();
+                let mut next = f64::INFINITY;
+                for (driver, &(w, offset)) in drivers.iter().zip(selected) {
+                    let at = bench.launch + offset;
+                    if let Some(clock) = &w.clock {
+                        let fraction = if w.hi > w.lo {
+                            (offset - w.lo) / (w.hi - w.lo)
+                        } else {
+                            0.
+                        };
+                        next = next.min(clock.stamp(
+                            &mut text,
+                            &driver.node,
+                            d,
+                            (w.rise, at, w.width, driver.swing),
+                            fraction,
+                            until,
+                        )?);
+                    } else {
+                        text +=
+                            &self.source(&driver.node, w.rise, w.width, at, false, driver.swing)?;
+                    }
+                }
+                if next == f64::INFINITY {
+                    return bench.run(&text, &self.probes);
+                }
+                // Clock feedthrough before the launch ramp is not a data
+                // crossing. Use the same lower bound in both simulators.
+                let after =
+                    bench.launch - clock::lead(d, launch.rise, d.ramp(launch.slew, launch.rise));
+                let trial = bench.run_after(&text, &self.probes, after)?;
+                until = *trial.times.last().unwrap();
+                if next > until {
+                    return Ok(trial);
+                }
+            }
+        };
+        let mut selected: Vec<_> = windows
+            .iter()
+            .map(|choices| {
+                let window = &choices[0];
                 (window, window.seeds[0])
             })
             .collect();
         let mut best = simulate(&selected)?;
-        for (i, driver) in drivers.iter().enumerate() {
+        for (i, choices) in windows.iter().enumerate() {
             let mut winner = selected[i];
-            for window in &driver.windows {
+            for window in choices {
                 let (trial, offset) = self.scan(window, |at| {
                     selected[i] = (window, at);
                     simulate(&selected)
                 })?;
-                self.check_window(&driver.net, window, Some(offset), &trial)?;
+                self.check_window(&drivers[i].pin.net, window, Some(offset), &trial)?;
                 if self.better(trial.delay(), best.delay()) {
                     best = trial;
                     winner = (window, offset);
@@ -721,18 +886,21 @@ impl<'a> PathCircuit<'a> {
         }
         // Later selections can move a crossing out of an earlier search,
         // even when the response inside that window was flat.
-        for driver in &drivers {
-            for window in &driver.windows {
-                self.check_window(&driver.net, window, None, &best)?;
+        for (driver, choices) in drivers.iter().zip(&windows) {
+            for window in choices {
+                self.check_window(&driver.pin.net, window, None, &best)?;
             }
         }
+        let estimated = selected
+            .iter()
+            .any(|(w, _)| w.clock.as_ref().is_some_and(|c| c.estimated));
         let report = drivers
             .iter()
             .zip(selected)
-            .map(|(driver, (window, at))| window.json(&driver.net, at))
+            .map(|(driver, (window, at))| window.json(&driver.pin.net, at))
             .collect::<Vec<_>>()
             .join(",");
-        Ok((best, report))
+        Ok((best, report, estimated))
     }
 
     pub fn attribution(&self, vector: &Vector, quiet: &Trial, aligned: &Trial) -> Result<String> {

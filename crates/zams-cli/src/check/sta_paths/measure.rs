@@ -78,6 +78,7 @@ pub struct Bench {
 pub struct Trial {
     pub times: Vec<f64>,
     pub deck: String,
+    after: f64,
 }
 impl Trial {
     pub fn delay(&self) -> f64 {
@@ -109,6 +110,10 @@ impl Bench {
         format!(".tran {:e} {:e} 0 {step:e}\n.end\n", self.step, self.stop)
     }
     pub fn run(&self, cards: &str, probes: &[Probe]) -> Result<Trial> {
+        self.run_after(cards, probes, self.launch * 0.75)
+    }
+
+    pub fn run_after(&self, cards: &str, probes: &[Probe], after: f64) -> Result<Trial> {
         let file = self.scratch.0.join("path.sp");
         let save: BTreeSet<_> = probes.iter().map(|p| format!("v({})", p.node)).collect();
         let text = format!(
@@ -128,7 +133,7 @@ impl Bench {
         let r = deck.resistances(&c)?;
         let mut solver = sim::start_transient(&deck, c, config, &r)?;
         let jumps = sim::prepare_transient(&mut solver, &deck, &r)?;
-        let mut crossings = Crossings::new(probes, self.launch * 0.75);
+        let mut crossings = Crossings::new(probes, after);
         crossings.observe(0., |i| solver.voltage(nodes[i]))?;
         sim::advance(
             &mut solver,
@@ -144,10 +149,11 @@ impl Bench {
         Ok(Trial {
             times: crossings.finish(self.stop)?,
             deck: text,
+            after,
         })
     }
 
-    fn reference(&self, text: &str, probes: &[Probe]) -> Result<f64> {
+    fn reference(&self, text: &str, probes: &[Probe], after: f64) -> Result<f64> {
         let dir = &self.scratch.0.join("ngspice");
         fs::write(dir.join("reference.sp"), text)?;
         let raw = dir.join("reference.raw");
@@ -226,7 +232,7 @@ impl Bench {
                     .ok_or("missing ngspice vector")
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut crossings = Crossings::new(probes, self.launch * 0.75);
+        let mut crossings = Crossings::new(probes, after);
         for row in data.chunks_exact(width * 8) {
             let read = |i: usize| f64::from_ne_bytes(row[i * 8..i * 8 + 8].try_into().unwrap());
             crossings.observe(read(0), |i| read(cols[i]))?;
@@ -236,12 +242,13 @@ impl Bench {
     }
     pub fn gate(&self, trial: &Trial, probes: &[Probe]) -> Result<(Status, String)> {
         let z = trial.delay();
-        let ng = self.reference(&trial.deck, probes)?;
+        let ng = self.reference(&trial.deck, probes, trial.after)?;
         let half = self.reference(
             &trial
                 .deck
                 .replace(&self.tran(self.step), &self.tran(self.step / 2.)),
             probes,
+            trial.after,
         )?;
         let tol = (0.02 * ng).max(5e-12);
         let status = if (ng - half).abs() > tol / 2. {

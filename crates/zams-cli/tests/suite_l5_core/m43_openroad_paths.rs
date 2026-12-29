@@ -9,10 +9,13 @@ mod test_dir;
 use json::Json;
 use std::{fs, path::PathBuf, process::Command};
 
-struct Fixture(PathBuf);
+struct Fixture {
+    dir: PathBuf,
+    stop: &'static str,
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        fs::remove_dir_all(&self.dir).unwrap();
     }
 }
 impl Fixture {
@@ -23,19 +26,22 @@ impl Fixture {
                 return None;
             }
         }
-        let f = Self(test_dir::create("m43"));
+        let f = Self {
+            dir: test_dir::create("m43"),
+            stop: "1e-9",
+        };
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/m43");
         for file in fs::read_dir(src).unwrap() {
             let file = file.unwrap();
-            fs::copy(file.path(), f.0.join(file.file_name())).unwrap();
+            fs::copy(file.path(), f.dir.join(file.file_name())).unwrap();
         }
         Some(f)
     }
     fn read(&self, name: &str) -> String {
-        fs::read_to_string(self.0.join(name)).unwrap()
+        fs::read_to_string(self.dir.join(name)).unwrap()
     }
     fn write(&self, name: &str, data: &str) {
-        fs::write(self.0.join(name), data).unwrap();
+        fs::write(self.dir.join(name), data).unwrap();
     }
     fn replace(&self, name: &str, old: &str, new: &str) {
         let s = self.read(name);
@@ -46,7 +52,7 @@ impl Fixture {
         self.write("run.tcl", script);
         let out = Command::new("sta")
             .args(["-exit", "run.tcl"])
-            .current_dir(&self.0)
+            .current_dir(&self.dir)
             .output()
             .unwrap();
         let log = format!(
@@ -86,14 +92,14 @@ json.dump(d,open("paths.json","w"))
         );
         assert!(Command::new("python3")
             .args(["-c", &script])
-            .current_dir(&self.0)
+            .current_dir(&self.dir)
             .status()
             .unwrap()
             .success());
     }
     fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_zams"));
-        c.current_dir(&self.0)
+        c.current_dir(&self.dir)
             .env_remove("ZAMS_OSDI_DIR")
             .env_remove("XEZIM_AMS_OSDI_DIR")
             .args([
@@ -101,7 +107,7 @@ json.dump(d,open("paths.json","w"))
                 "--sta-paths",
                 "paths.json",
                 "--stop",
-                "1e-9",
+                self.stop,
                 "--sdf",
                 "out.sdf",
             ]);
@@ -126,6 +132,22 @@ json.dump(d,open("paths.json","w"))
             r["payload"]["paths"].array().len() as f64
         );
         r
+    }
+    fn deterministic(&self, code: i32) -> Json {
+        let run = |n: &str| {
+            self.output(
+                self.command()
+                    .args(["--min-paths", "1", "--threads", n])
+                    .env("RAYON_NUM_THREADS", n),
+                code,
+            )
+        };
+        let serial = run("1");
+        let sdf = self.read("out.sdf");
+        fs::remove_file(self.dir.join("out.sdf")).unwrap();
+        assert_eq!(serial, run("4"));
+        assert_eq!(sdf, self.read("out.sdf"));
+        json::parse(&serial)
     }
     fn ground(&self) {
         self.replace("top.spef", "2 u2:A u3:A 4", "2 u2:A 4");
@@ -189,6 +211,447 @@ fn ideal_input_edges_drive_both_the_path_and_its_neighbour() {
             );
         }
         assert!(delay(&report, "aligned") > delay(&report, "quiet"));
+    }
+}
+
+#[test]
+fn separate_io_and_core_supplies_set_the_endpoint_threshold() {
+    let Some(f) = Fixture::new() else { return };
+    f.write(
+        "top.v",
+        "module top(input a,output y); LSHL u1(.A(a),.Y(y)); endmodule\n",
+    );
+    f.write(
+        "top.sdc",
+        "create_clock -name v -period 2
+set_input_delay -clock v 0 [get_ports a]
+set_input_transition 0.04 [get_ports a]
+set_output_delay -clock v 1.965 [get_ports y]
+set_load 0.014 [get_ports y]
+",
+    );
+    let spef = f.read("top.spef");
+    f.write(
+        "top.spef",
+        &(spef.split_once("*PORTS").unwrap().0.to_owned()
+            + "*PORTS
+a I
+y O
+*D_NET a 1
+*CONN
+*P a I
+*I u1:A I
+*CAP
+1 u1:A 1
+*RES
+1 a u1:A 1
+*END
+*D_NET y 1
+*CONN
+*I u1:Y O
+*P y O
+*CAP
+1 y 1
+*RES
+1 u1:Y y 1
+*END
+"),
+    );
+    f.write(
+        "models.lib",
+        ".lib tt
+.model n nmos(level=1 vto=0.35 kp=300u lambda=0.05 tox=3n cgso=0.3n cgdo=0.3n)
+.model p pmos(level=1 vto=-0.35 kp=100u lambda=0.05 tox=3n cgso=0.3n cgdo=0.3n)
+.endl tt
+",
+    );
+    f.write(
+        "cells.sp",
+        ".subckt LSHL A Y VDDIO VDDCORE VSS
+MP1 n1 A VDDIO VDDIO p w=2u l=0.35u
+MN1 n1 A VSS VSS n w=1u l=0.35u
+MP2 Y n1 VDDCORE VDDCORE p w=4u l=0.13u
+MN2 Y n1 VSS VSS n w=2u l=0.13u
+.ends
+",
+    );
+    f.replace("cells.lib", "BUF", "LSHL");
+    // Make the rising path critical. Whole-circuit ngspice measures from
+    // half the IO swing to 0.6 V, with 14 fF external plus 1 fF wire load.
+    f.replace("cells.lib", "0.0123456789", "0.0143456789");
+    f.replace(
+        "cells.lib",
+        "nom_voltage : 1;",
+        r#"nom_voltage : 3.3;
+    /* voltage_map (vddcore, 3.3); */
+    voltage_map ("VDDIO", 3.3); voltage_map (vddcore, 1.2);"#,
+    );
+    let liberty = f.read("cells.lib");
+    for (vio, expected) in [("3.3", 46.09e-12), ("1.2", 82.26e-12)] {
+        f.write("cells.lib", &liberty.replace("3.3", vio));
+        f.dump("max");
+        let r = f.deterministic(0);
+        for case in ["quiet", "aligned"] {
+            near(delay(&r, case), expected, 0.1e-12);
+            near(first(&r)[case]["ngspice_delay"].number(), expected, 0.1e-12);
+        }
+        assert!(matches!(first(&r)["timing_met"], Json::False));
+    }
+    // The primary stimulus also follows the map when nominal is the core voltage.
+    f.write(
+        "cells.lib",
+        &liberty.replace("nom_voltage : 3.3", "nom_voltage : 1.2"),
+    );
+    f.edit("rehash('liberty')");
+    near(delay(&f.check(0), "aligned"), 46.09e-12, 0.1e-12);
+    f.replace("cells.lib", "voltage_map (vddcore, 1.2);", "");
+    f.edit("rehash('liberty')");
+    assert!(first(&f.check(5))["reason"]
+        .string()
+        .contains("voltage_map"));
+
+    // Explicit pin associations override the default direction. The
+    // subcircuit still sees 3.3 V at its first supply and 1.2 V at its second.
+    f.write("cells.lib", &liberty);
+    f.replace(
+        "cells.lib",
+        "area : 1;",
+        r#"area : 1;
+    pg_pin (VDDCORE) { voltage_name : "VDDIO"; pg_type : primary_power; }
+    pg_pin (VDDIO) { voltage_name : vddcore; pg_type : primary_power; }"#,
+    );
+    f.replace(
+        "cells.lib",
+        "pin (A) {",
+        "pin (A) { related_power_pin : VDDCORE;",
+    );
+    f.replace(
+        "cells.lib",
+        "pin (Y) {",
+        "pin (Y) { related_power_pin : VDDIO;",
+    );
+    f.write(
+        "cells.sp",
+        &f.read("cells.sp")
+            .replace("VDDIO", "tmp")
+            .replace("VDDCORE", "VDDIO")
+            .replace("tmp", "VDDCORE"),
+    );
+    f.edit("rehash('liberty'); rehash('cells'); d['corner']['nom_voltage']=3.3");
+    near(delay(&f.check(0), "aligned"), 46.09e-12, 0.1e-12);
+}
+
+#[test]
+fn coupled_data_and_clock_drivers_use_their_own_output_rail() {
+    let Some(f) = Fixture::new() else { return };
+    // Move the coupling from the primary input to the IO buffer's output.
+    f.replace("top.v", "BUF u3", "IOBUF u3");
+    f.replace("top.spef", "u2:A u3:A 4", "u2:A u3:Y 4");
+    f.replace("top.spef", "ag 6", "ag 2");
+    f.replace("top.spef", "2 u3:A u2:A 4\n", "");
+    f.replace("top.spef", "z 1\n*CONN", "z 5\n*CONN");
+    f.replace("top.spef", "1 z 1", "1 z 1\n2 u3:Y u2:A 4");
+    let lib = f.read("cells.lib");
+    let (header, buf) = lib
+        .trim_end()
+        .strip_suffix('}')
+        .unwrap()
+        .split_once("cell (BUF)")
+        .unwrap();
+    let io = buf.replace("pin (Y) {", "pin (Y) { related_power_pin : VDDIO;");
+    let lib = format!(
+        "{header} voltage_map(VDD, 1.2); voltage_map(VDDIO, 3.3);
+cell (BUF){buf} cell (IOBUF){io}}}"
+    );
+    let cells = f.read("cells.sp");
+    f.write(
+        "cells.sp",
+        &(cells.clone() + &cells.replace("BUF", "IOBUF").replace("VDD", "VDDIO")),
+    );
+    let sdc = f.read("top.sdc");
+    // Keep the setup deadline inside the 1 ns transient.
+    let common = sdc
+        .split_once("set_input_delay -min")
+        .unwrap()
+        .0
+        .replace("0.2 [get_ports y]", "1.3 [get_ports y]");
+    for command in [
+        "set_input_delay -clock v 0.13 [get_ports ag]",
+        "create_clock -name io -period 1 -waveform {0.13 0.63} [get_ports ag]\nset_clock_transition 0.02 [get_clocks io]",
+    ] {
+        f.write("top.sdc", &format!("{common}{command}\nset_input_transition 0.02 [get_ports ag]\n"));
+        let lib = lib.replace("nom_voltage : 1;", "nom_voltage : 1.2;");
+        f.write("cells.lib", &lib);
+        f.dump("max");
+        let io = f.deterministic(0);
+        // Changing nominal alone leaves both waveforms unchanged. Lowering
+        // just the IO rail reduces coupling while preserving the quiet path.
+        f.write("cells.lib", &lib.replace("nom_voltage : 1.2", "nom_voltage : 3.3"));
+        f.edit("rehash('liberty'); d['corner']['nom_voltage']=3.3");
+        near(delay(&io, "aligned"), delay(&f.check(0), "aligned"), 1e-15);
+        f.write("cells.lib", &lib.replace("VDDIO, 3.3", "VDDIO, 1.2"));
+        f.edit("rehash('liberty')");
+        let core = f.check(0);
+        near(delay(&io, "quiet"), delay(&core, "quiet"), 1e-15);
+        // Independent ngspice PWL on u3/Y, centered at +18.93 ps with
+        // a 35.39 ps ramp and a single 4 fF coupling capacitor.
+        near(delay(&io, "aligned"), 108.49e-12, 0.1e-12);
+        near(delay(&core, "aligned"), 89.80e-12, 0.1e-12);
+        f.write("cells.lib", &lib.replace("voltage_map(VDD, 1.2);", ""));
+        f.edit("rehash('liberty')");
+        let unmapped = f.check(5);
+        assert!(first(&unmapped)["reason"].string().contains("voltage_map"));
+        assert!(!f.read("out.sdf").contains("IOPATH"));
+    }
+    f.write(
+        "cells.lib",
+        &lib.replace("nom_voltage : 1;", "nom_voltage : 1.2;"),
+    );
+    f.replace("cells.sp", "VDDIO", "VPWR");
+    f.edit("rehash('liberty'); rehash('cells')");
+    assert!(matches!(first(&f.check(5))["timing_met"], Json::Null));
+    assert!(!f.read("out.sdf").contains("IOPATH"));
+}
+
+fn periodic_fixture() -> Option<Fixture> {
+    let f = Fixture::new()?;
+    f.write(
+        "top.sdc",
+        "create_clock -name v -period 2
+set_input_delay -clock v 0.96 [get_ports a]
+set_input_transition 0.02 [get_ports a]
+set_output_delay -clock v 0.94 [get_ports y]
+create_clock -name toggling -period 0.5 [get_ports ag]
+set_clock_transition 0.02 [get_clocks toggling]
+set_input_transition 0.02 [get_ports ag]
+",
+    );
+    f.replace("top.spef", "n 19", "n 25");
+    f.replace("top.spef", "ag 6", "ag 22");
+    f.replace("top.spef", "1 u2:A 15", "1 u2:A 5");
+    f.replace("top.spef", "2 u2:A u3:A 4", "2 u2:A u3:A 20");
+    f.replace("top.spef", "2 u3:A u2:A 4", "2 u3:A u2:A 20");
+    Some(f)
+}
+
+#[test]
+fn setup_checks_clock_feedthrough_after_the_first_endpoint_crossing() {
+    let Some(mut f) = periodic_fixture() else {
+        return;
+    };
+    f.dump("max");
+    // In a standalone PWL deck, the endpoint crosses at +122.04 ps.
+    // The edge at +540 ps pulls the intermediate net back to 0.587 V
+    // and it crosses the 0.5 V threshold again at +568.78 ps.
+    let r = f.deterministic(5);
+    assert!(
+        first(&r)["aligned"]["reason"]
+            .string()
+            .contains("ambiguous crossing"),
+        "{r:?}"
+    );
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+    assert!(!f.read("out.sdf").contains("IOPATH"));
+
+    // Both runs stop before the +640 ps deadline. The second includes
+    // the start of the +540 ps ramp but misses the re-crossing it causes.
+    f.edit("p['required'] = 1.6e-9");
+    for stop in ["6e-10", "7.1e-10"] {
+        f.stop = stop;
+        let short = f.deterministic(5);
+        assert!(first(&short)["aligned"]["reason"]
+            .string()
+            .contains("--stop"));
+        assert!(matches!(first(&short)["timing_met"], Json::Null));
+        assert!(!f.read("out.sdf").contains("IOPATH"));
+    }
+}
+
+#[test]
+fn clock_with_no_edge_in_transient_holds_its_initial_level() {
+    let Some(f) = periodic_fixture() else { return };
+    f.replace("top.sdc", "-period 2", "-period 10");
+    f.replace("top.sdc", "-period 0.5", "-period 10");
+    f.replace("top.sdc", "0.94", "8.5");
+    f.dump("max");
+    // At a 0.96 ns arrival the 10 ns clock stays high for the entire
+    // transient. Both simulators receive the same one-point PWL(0 1).
+    let r = f.deterministic(0);
+    assert_eq!(
+        first(&r)["aggressors"].array()[0]["window"].string(),
+        "periodic"
+    );
+    assert_eq!(first(&r)["aligned"]["status"].string(), "PASS");
+    assert!(matches!(first(&r)["timing_met"], Json::True));
+}
+
+#[test]
+fn clock_alignment_covers_successive_launches_and_rejects_async_groups() {
+    let Some(mut f) = periodic_fixture() else {
+        return;
+    };
+    f.replace("top.sdc", "-period 0.5", "-period 0.6");
+    f.dump("max");
+    // The +240 ps edge gives a second crossing in the full transient.
+    assert!(first(&f.check(5))["aligned"]["reason"]
+        .string()
+        .contains("ambiguous crossing"));
+
+    // End before that edge to isolate the launch-phase search. The second
+    // launch sees +40 ps and the third sees -160 ps.
+    f.stop = "2.8e-10";
+    let r = f.deterministic(0);
+    near(
+        first(&r)["aggressors"].array()[0]["offset"].number(),
+        40e-12,
+        1e-15,
+    );
+    near(delay(&r, "aligned"), 123.48e-12, 0.2e-12);
+    assert!(matches!(first(&r)["timing_met"], Json::False));
+    for edit in [
+        "del p['launch_period']",
+        "del ag['related_launch_clocks']",
+        "p['launch_period']=1.23456789e-9",
+    ] {
+        f.edit(edit);
+        assert!(matches!(first(&f.check(5))["timing_met"], Json::Null));
+        assert!(!f.read("out.sdf").contains("IOPATH"));
+    }
+    f.write(
+        "top.sdc",
+        &(f.read("top.sdc") + "set_clock_groups -asynchronous -group v -group toggling\n"),
+    );
+    f.dump("max");
+    let r = f.check(5);
+    assert!(first(&r)["aligned"]["reason"]
+        .string()
+        .contains("clock relation"));
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+}
+
+#[test]
+fn any_clock_group_separation_precludes_periodic_alignment() {
+    let Some(mut f) = periodic_fixture() else {
+        return;
+    };
+    f.stop = "6e-10";
+    let sdc = f.read("top.sdc") + "create_clock -name other -period 3\n";
+    for groups in [
+        "set_clock_groups -asynchronous -group v -group {toggling other}
+set_clock_groups -asynchronous -group toggling -group {v other}
+set_clock_groups -asynchronous -group other -group {v toggling}",
+        "set_clock_groups -asynchronous -allow_paths -group v -group toggling",
+        "set_clock_groups -asynchronous -group toggling",
+    ] {
+        f.write("top.sdc", &format!("{sdc}{groups}\n"));
+        f.dump("max");
+        f.edit("assert 'v' not in ag['related_launch_clocks']");
+        let r = f.deterministic(5);
+        assert!(first(&r)["aligned"]["reason"]
+            .string()
+            .contains("clock relation"));
+        assert!(matches!(first(&r)["timing_met"], Json::Null));
+        assert!(!f.read("out.sdf").contains("IOPATH"));
+    }
+    // Grouping the two clocks together is sufficient only in the absence
+    // of another command separating them.
+    f.write(
+        "top.sdc",
+        &(sdc + "set_clock_groups -asynchronous -group other -group {v toggling}\n"),
+    );
+    f.dump("max");
+    f.edit("assert 'v' in ag['related_launch_clocks']");
+    assert_eq!(first(&f.check(0))["aligned"]["status"].string(), "PASS");
+}
+
+#[test]
+fn periodic_clock_replays_through_the_data_transition() {
+    let Some(mut f) = periodic_fixture() else {
+        return;
+    };
+    // Keep the first transition isolated from the later re-crossing
+    // exercised in setup_checks_clock_feedthrough_after_the_first_endpoint_crossing.
+    f.stop = "6e-10";
+    f.dump("max");
+    let r = f.deterministic(0);
+    let driver = &first(&r)["aggressors"].array()[0];
+    assert_eq!(driver["window"].string(), "periodic");
+    near(driver["clock_period"].number(), 500e-12, 1e-15);
+    near(driver["offset"].number(), 40e-12, 1e-15);
+    // Standalone ngspice with a 500 ps PULSE and the M43 buffer's 1 fF
+    // input. At a 150 ps launch the prior falling edge precedes time zero.
+    near(delay(&r, "quiet"), 63.35e-12, 0.1e-12);
+    near(delay(&r, "aligned"), 123.48e-12, 0.2e-12);
+    near(
+        first(&r)["aligned"]["ngspice_delay"].number(),
+        123.48e-12,
+        0.2e-12,
+    );
+    assert!(matches!(first(&r)["timing_met"], Json::False));
+
+    // A shifted time origin and an asymmetric clock still place the
+    // relevant rising edge at +40 ps, independent of the falling phase.
+    f.edit("ag['fall'][1:] = [200e-12, 200e-12]; p['window_origin'] += 500e-12");
+    let shifted = f.check(0);
+    near(
+        first(&shifted)["aggressors"].array()[0]["offset"].number(),
+        40e-12,
+        1e-15,
+    );
+    assert!(matches!(first(&shifted)["timing_met"], Json::False));
+
+    f.edit("del ag['clock_period']");
+    let missing = f.check(5);
+    assert!(first(&missing)["reason"].string().contains("clock period"));
+    assert!(matches!(first(&missing)["timing_met"], Json::Null));
+    near(delay(&missing, "aligned"), 123.48e-12, 0.2e-12);
+    assert!(!f.read("out.sdf").contains("IOPATH"));
+    f.edit("ag['clock_period'] = 0");
+    assert_eq!(
+        first(&f.check(5))["aligned"]["status"].string(),
+        "INCONCLUSIVE"
+    );
+
+    // The reported buffer has no input capacitance. The complete circuit
+    // with the periodic clock measures 121.63 ps in standalone ngspice.
+    f.replace("cells.sp", "C2 A VSS 1f", "");
+    f.replace("cells.lib", "capacitance : 0.001;", "capacitance : 0;");
+    f.dump("max");
+    let unloaded = f.deterministic(0);
+    near(delay(&unloaded, "aligned"), 121.63e-12, 0.1e-12);
+    assert!(matches!(first(&unloaded)["timing_met"], Json::False));
+}
+
+#[test]
+fn data_bounds_apply_only_to_paths_in_the_same_launch_domain() {
+    let Some(f) = Fixture::new() else { return };
+    let sdc = f.read("top.sdc")
+        + "create_clock -name other -period 3\nset_input_delay -clock other 0.15 [get_ports ag]\n";
+    f.write("top.sdc", &sdc);
+    f.dump("max");
+    f.edit("assert len(ag['rise']) == len(ag['fall']) == 1");
+    let single = f.check(0);
+    assert_eq!(
+        first(&single)["aggressors"].array()[0]["window"].string(),
+        "unbounded"
+    );
+
+    // Both clocks now launch a path. Each exported data window is valid
+    // for just one clock, and the two paths are each other's aggressors.
+    let sdc = sdc
+        + "set_clock_groups -asynchronous -group v -group other\n"
+        + "set_output_delay -clock other 0.2 [get_ports z]\n";
+    f.write("top.sdc", &sdc);
+    f.dump("max");
+    f.edit("assert len(ag['rise']) == len(ag['fall']) == 3");
+    let both = f.check(0);
+    let paths = both["payload"]["paths"].array();
+    assert_eq!(paths.len(), 2);
+    for path in paths {
+        assert_eq!(
+            path["aggressors"].array()[0]["window"].string(),
+            "unbounded"
+        );
     }
 }
 
@@ -271,7 +734,7 @@ Cy y 0 35f
             );
             let out = Command::new("ngspice")
                 .args(["-n", "-b", "scan.sp"])
-                .current_dir(&f.0)
+                .current_dir(&f.dir)
                 .output()
                 .unwrap();
             let log = String::from_utf8(out.stdout).unwrap();
@@ -325,8 +788,11 @@ fn unbounded_aggressor_reaches_slow_wire_receiver() {
         assert!(ag["min"].number() < at && at < ag["max"].number(), "{ag:?}");
         assert!(matches!(first(&free)["timing_met"], Json::False));
         // A known feasible offset on the same wire bounds the worst delay.
+        // The false path has no exported clock, so bind the injected bounds
+        // to the launch that defines their time origin.
         f.edit(&format!(
-            "{required}\nfor edge in ['rise','fall']: ag[edge][1:] = [p['window_origin'] + 280e-12] * 2"
+            "{required}\nag['related_launch_clocks'] = [p['launch_clock']]\n\
+             for edge in ['rise','fall']: ag[edge][1:] = [p['window_origin'] + 280e-12] * 2"
         ));
         let control = f.check(0);
         assert!(sign * (delay(&free, "aligned") - delay(&control, "aligned")) >= 0.);
@@ -356,7 +822,10 @@ fn unbounded_aggressor_reaches_slow_wire_receiver() {
 
     // Just beyond that cut-off the receiver crosses twice in the
     // requested direction. Neither crossing may certify setup timing.
-    f.edit("for edge in ['rise','fall']: ag[edge][1:] = [p['window_origin'] + 320e-12] * 2");
+    f.edit(
+        "ag['related_launch_clocks'] = [p['launch_clock']]\n\
+         for edge in ['rise','fall']: ag[edge][1:] = [p['window_origin'] + 320e-12] * 2",
+    );
     let r = f.check(5);
     assert!(matches!(first(&r)["timing_met"], Json::Null));
     assert!(first(&r)["aligned"]["reason"]
@@ -399,7 +868,10 @@ fn shared_aggressor_must_clear_the_losing_victims_search_limit() {
     f.dump("max");
 
     // Pin the rising edge near the late peak to verify the early edge wins.
-    f.edit("ag['rise'][1:] = [p['window_origin'] + 344e-12] * 2");
+    f.edit(
+        "ag['related_launch_clocks'] = [p['launch_clock']]\n\
+         ag['rise'][1:] = [p['window_origin'] + 344e-12] * 2",
+    );
     let control = f.check(0);
     let winner = &first(&control)["aggressors"].array()[0];
     assert_eq!(winner["edge"].string(), "fall");
@@ -617,8 +1089,8 @@ fn gate_ignores_sta() {
         .output()
         .unwrap();
     f.write("ngspice",&format!("#!/bin/sh\nsed -i '/^R__zams_parasitic_/s/ 2e3$/ 3e3/' reference.sp\nexec '{}' \"$@\"\n",String::from_utf8(real.stdout).unwrap().trim()));
-    fs::set_permissions(f.0.join("ngspice"), fs::Permissions::from_mode(0o755)).unwrap();
-    let env = format!("{}:{}", f.0.display(), std::env::var("PATH").unwrap());
+    fs::set_permissions(f.dir.join("ngspice"), fs::Permissions::from_mode(0o755)).unwrap();
+    let env = format!("{}:{}", f.dir.display(), std::env::var("PATH").unwrap());
     let run = |code| {
         json::parse(&f.output(
             f.command().args(["--min-paths", "1"]).env("PATH", &env),

@@ -1,8 +1,10 @@
 //! Sign off a frozen set of externally selected paths against standalone ngspice.
 use std::io::{self, Write as _};
 mod circuit;
+mod clock;
 mod input;
 mod measure;
+mod power;
 mod sdf;
 use crate::{
     compile::file_digest,
@@ -94,7 +96,7 @@ fn prepare<'a>(
     d: &'a Dump,
     hashes: &mut BTreeMap<String, String>,
 ) -> Result<Design<'a>> {
-    d.validate(opts.min)?;
+    let power = d.validate(opts.min)?;
     let terminals: BTreeMap<_, _> = d
         .pins
         .values()
@@ -132,9 +134,10 @@ fn prepare<'a>(
     let models = d.files["models"].canonicalize()?;
     let cells = d.files["cells"].canonicalize()?;
     let ports = circuit::subckts(&read_regular_string(&cells)?)?;
-    let header = format!("OpenSTA path\n.lib \"{}\" {}\n.include \"{}\"\n.temp {}\n.option reltol=1e-5\nVrail vdd 0 {}\n",
+    let mut header = format!("OpenSTA path\n.lib \"{}\" {}\n.include \"{}\"\n.temp {}\n.option reltol=1e-5\nVrail vdd 0 {}\n",
         models.display(), d.section, cells.display(), d.corner["nom_temperature"], d.vdd()
     );
+    power.stamp(&mut header)?;
     let bench = Bench {
         scratch,
         flags,
@@ -147,6 +150,7 @@ fn prepare<'a>(
     Ok(Design {
         dump: d,
         fanin: circuit::combinational_fanin(d)?,
+        power,
         rc,
         ports,
         bench,
@@ -201,7 +205,7 @@ fn evaluate(
         path.required,
         object(&vector, bool::to_string)
     );
-    let (aligned, drivers) = match circuit.aligned(&vector, &quiet) {
+    let (aligned, drivers, estimated) = match circuit.aligned(&vector, &quiet) {
         Ok(pair) => pair,
         Err(e) => {
             write!(
@@ -215,14 +219,27 @@ fn evaluate(
     let (aligned_status, ajson) = gate(&aligned);
     let mut status = combine(qs, aligned_status);
     let aligned_slack = slack(design.dump.setup, path.required, launch + aligned.delay());
+    let timing_met = if estimated {
+        status = combine(status, Status::Inconclusive);
+        "null"
+    } else if aligned_slack >= 0. {
+        "true"
+    } else {
+        "false"
+    };
     write!(
         fields,
         r#","aligned":{ajson},"aligned_gap":{:e},"slack":{aligned_slack:e},"timing_met":{},"aggressors":[{drivers}]"#,
         aligned.delay() - sta,
-        aligned_slack >= 0.
+        timing_met
     )?;
     match circuit.attribution(&vector, &quiet, &aligned) {
-        Ok(stages) => write!(fields, r#","stages":[{stages}]"#)?,
+        Ok(stages) => {
+            write!(fields, r#","stages":[{stages}]"#)?;
+            if estimated {
+                fields.push_str(r#","reason":"Missing clock period. Diagnostic assumes 50% duty cycle. Repeat OpenSTA extraction.""#);
+            }
+        }
         Err(e) => {
             status = combine(status, Status::Inconclusive);
             write!(fields, r#","reason":{}"#, q(&design.bench.reason(e)))?;

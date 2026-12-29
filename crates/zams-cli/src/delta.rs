@@ -3,7 +3,7 @@ mod delta_sens;
 
 use crate::{
     analysis::Table,
-    cards::{Cards, SaveSet},
+    cards::{self, Cards, SaveSet},
     deck::Probe,
     json_number, outcome, quoted, quoted_list, Exit, Result,
 };
@@ -104,11 +104,40 @@ fn load(path: &Path) -> Result<(String, SaveSet)> {
             "delta requires a single SPICE analysis point",
         ));
     }
+    let lines = cards.spice_lines()?;
+    // The CLI has already lowered control options and analyses into cards.
+    // Select the same transient as sim before discarding its ordering markers.
+    let runs = cards::take_control_runs(lines.iter().enumerate().filter_map(|(i, line)| {
+        let command = if line.text.eq_ignore_ascii_case(cards::RUN) {
+            cards::RUN
+        } else if cards::split(&line.text).0.eq_ignore_ascii_case(".tran") {
+            ".tran"
+        } else {
+            return None;
+        };
+        let site = line.source.as_ref()?;
+        cards
+            .control_sites
+            .contains(&(site.file.clone(), site.line))
+            .then_some((i, command))
+    }));
+    if runs.len() > 1 || cards.control.present && cards.defer_controls {
+        return Err(outcome::input(
+            "delta requires a single unconditional .control transient",
+        ));
+    }
+    let keep = (!runs.is_empty())
+        .then(|| cards::control_mask(lines.iter().map(|line| line.text.as_str()), &runs, 0));
     let mut text = cards.title.clone();
-    for line in cards.spice_lines()? {
-        // sim evaluates measurements after solving the circuit.
-        let (cmd, _) = crate::cards::split(&line.text);
-        if cmd.eq_ignore_ascii_case(".meas") || cmd.eq_ignore_ascii_case(".measure") {
+    for (i, line) in lines.iter().enumerate() {
+        // A .control marker would switch the netlist reader into command
+        // mode and swallow the following .temp, .option and .tran cards.
+        let (cmd, _) = cards::split(&line.text);
+        if cmd.eq_ignore_ascii_case(".control")
+            || keep.as_ref().is_some_and(|mask| !mask[i])
+            || cmd.eq_ignore_ascii_case(".meas")
+            || cmd.eq_ignore_ascii_case(".measure")
+        {
             continue;
         }
         text.push('\n');

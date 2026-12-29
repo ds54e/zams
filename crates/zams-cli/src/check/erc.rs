@@ -3,6 +3,7 @@ mod gth;
 
 use crate::{
     deck,
+    devices::{Control, Extra},
     inventory::{self, Part, Stamp},
     outcome::{self, Check, Exit, Located},
     Result,
@@ -499,7 +500,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     ] {
         outcome::field(k, crate::json_number(Some(v)));
     }
-    static_checks(&parts, &c, &rails, domains, &mut report);
+    static_checks(&parts, &deck, &c, &rails, domains, &mut report);
     let dynamic = report.rules.keys().any(|&i| i >= HIGHZ);
     let need_bias = parts.iter().any(|p| {
         p.kind == 'm'
@@ -706,15 +707,83 @@ fn driven<'a>(graph: &Graph<'a>, unresolved: &[&Part<'a>]) -> BTreeSet<&'a str> 
     }
 }
 
+// A zero-volt meter preserves the high level in either direction. Check
+// the bound source card, since a waveform can also have zero initial bias.
+// A unity buffer copies a level only from its control to its output.
+fn source_links<'a>(
+    deck: &'a deck::LoadedDeck,
+    parts: &[Part<'a>],
+    links: &mut Vec<(&'a str, &'a str)>,
+    unknown: &mut BTreeSet<&'a str>,
+) {
+    let mut resolved = BTreeSet::new();
+    for e in deck.elements() {
+        match (e.kind, e.nodes.as_slice()) {
+            ('v', [a, b]) if a != "0" && b != "0" => {
+                let dc = match e.args.as_slice() {
+                    [v] => crate::expr::scalar(v).ok(),
+                    [keyword, v] if keyword == "dc" => crate::expr::scalar(v).ok(),
+                    _ => None,
+                };
+                if dc == Some(0.) {
+                    links.extend([(a.as_str(), b.as_str()), (b.as_str(), a.as_str())]);
+                    resolved.insert(e.name.as_str());
+                }
+            }
+            ('e', [out, n, input, reference])
+                if n == reference
+                    && matches!(e.args.as_slice(), [v] if crate::expr::scalar(v).ok() == Some(1.)) =>
+            {
+                links.push((input, out));
+                resolved.insert(e.name.as_str());
+            }
+            _ => (),
+        }
+    }
+    for (device, _) in &deck.extra {
+        if let Extra::Linear {
+            name,
+            p,
+            n,
+            voltage: true,
+            gain,
+            control:
+                Control::Voltage {
+                    p: input,
+                    n: reference,
+                    td: None,
+                },
+        } = device
+        {
+            if n == reference && *gain == 1. {
+                links.push((input, p));
+                resolved.insert(name);
+            }
+        }
+    }
+    // Inventory includes behavioral, delayed, Laplace and current-controlled
+    // voltage sources. Only the first two terminals are outputs. The caller
+    // removes fixed references (including ground) before propagating.
+    for p in parts {
+        if matches!(p.kind, 'v' | 'e' | 'h') && !resolved.contains(p.name) {
+            unknown.extend(p.pins.iter().take(2).copied());
+        }
+    }
+}
+
 fn static_checks<'a>(
     parts: &[Part<'a>],
+    deck: &'a deck::LoadedDeck,
     c: &Circuit,
     rails: &BTreeMap<&str, f64>,
     mut domains: BTreeMap<&'a str, f64>,
     out: &mut Report,
 ) {
     let mut graph = Graph::new();
-    let mut drivers = vec![];
+    let mut drivers = Vec::new();
+    let mut unknown = BTreeSet::new();
+    source_links(deck, parts, &mut drivers, &mut unknown);
+    unknown.retain(|node| !rails.contains_key(node));
     let mut unresolved = Vec::new();
     for p in parts {
         if p.osdi().is_some() {
@@ -776,8 +845,16 @@ fn static_checks<'a>(
     loop {
         let mut changed = false;
         for &(a, b) in &drivers {
+            if rails.contains_key(b) {
+                continue;
+            }
+            // A second, lower supply cannot establish the domain when
+            // another source of unknown swing also reaches this node.
+            if unknown.contains(a) {
+                changed |= unknown.insert(b);
+            }
             if let Some(&v) = domains.get(a) {
-                if !rails.contains_key(b) && v > domains.get(b).copied().unwrap_or(0.) {
+                if v > domains.get(b).copied().unwrap_or(0.) {
                     domains.insert(b, v);
                     changed = true;
                 }
@@ -805,27 +882,33 @@ fn static_checks<'a>(
         if gate == "0" || model.kind != MosType::Pmos {
             continue;
         }
-        match (domains.get(gate), domains.get(p.pins[2])) {
-            (Some(&driver), Some(&receiver)) => {
-                let drop = receiver - driver;
-                if driver <= 0. || drop <= 0. {
-                    continue;
-                }
-                let Some(threshold) = model.threshold else {
-                    out.missing(LEVEL, p, "PMOS threshold");
-                    continue;
-                };
-                if drop > threshold {
-                    out.fail(
-                        LEVEL,
-                        p.name,
-                        p.loc,
-                        0.,
-                        (drop, [f64::NEG_INFINITY, threshold], "V"),
-                    );
-                }
+        let source = p.pins[2];
+        let (Some(&driver), Some(&receiver)) = (domains.get(gate), domains.get(source)) else {
+            out.missing(LEVEL, p, "resolved supply domain");
+            continue;
+        };
+        // A known receiver rail is a lower bound on its highest supply.
+        // Another leg can only increase the drop, unless the gate itself
+        // has an unresolved driver.
+        if !unknown.contains(gate) && driver > 0. && receiver > driver {
+            let Some(threshold) = model.threshold else {
+                out.missing(LEVEL, p, "PMOS threshold");
+                continue;
+            };
+            let drop = receiver - driver;
+            if drop > threshold {
+                out.fail(
+                    LEVEL,
+                    p.name,
+                    p.loc,
+                    0.,
+                    (drop, [f64::NEG_INFINITY, threshold], "V"),
+                );
+                continue;
             }
-            _ => out.missing(LEVEL, p, "resolved supply domain"),
+        }
+        if unknown.contains(gate) || unknown.contains(source) {
+            out.missing(LEVEL, p, "resolved supply domain");
         }
     }
     bulk_checks(parts, 0., |s| rails.get(s).copied(), out);

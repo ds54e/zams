@@ -83,11 +83,11 @@ impl Fixture {
         Self(dir)
     }
     pub fn run(&self, args: &[&str], exit: i32) -> String {
-        let r = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+        if let [.., "--threads", n, "--json"] = args {
+            command.env("RAYON_NUM_THREADS", n);
+        }
+        let r = command.args(args).current_dir(&self.0).output().unwrap();
         let err = String::from_utf8_lossy(&r.stderr);
         let out = String::from_utf8(r.stdout).unwrap();
         assert_eq!(r.status.code(), Some(exit), "{args:?} {err} {out}");

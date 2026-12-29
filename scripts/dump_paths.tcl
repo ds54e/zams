@@ -33,10 +33,80 @@ namespace eval m43 {
         }
         return $lib
     }
-    proc window {vertex rf} {
+    # Arrival bounds are relative to the data source's launch clock. Inspect
+    # all contributing clocks, even those hidden by the min/max envelopes.
+    # Only use the clock names from this report, never the printed times.
+    proc data_clock {pin scene} {
+        sta::redirect_string_begin
+        sta::report_arrival_wrt_clks $pin $scene 0 6
+        set report [sta::redirect_string_end]
+        set clock ""
+        foreach line [split [string trim $report] \n] {
+            if {![regexp {^\((.+) [\^v]\) } $line _ name]} {return ""}
+            if {$clock ne "" && $clock ne $name} {return ""}
+            set clock $name
+        }
+        return $clock
+    }
+
+    # same_clk_group only reports common membership. Another command may
+    # separate the same pair, even when -allow_paths keeps timing enabled.
+    # Read OpenSTA's resolved groups without evaluating the generated SDC.
+    proc clock_groups {} {
+        set channel [file tempfile tmp]
+        close $channel
+        try {
+            write_sdc -no_timestamp $tmp
+            set sdc [string map [list "\\\n" " "] [readtext $tmp]]
+        } finally {
+            file delete $tmp
+        }
+        set commands {}
+        foreach line [split $sdc \n] {
+            if {![string match "set_clock_groups *" $line]} {continue}
+            # OpenSTA 3.1.0 writes either [get_clocks {name}] or a list
+            # of these queries. Keep braced names intact, including buses.
+            regsub {\s-comment \{.*$} $line {} line
+            regsub -all {\[get_clocks (\{[^{}]+\})\]} $line {\1} line
+            set pattern {\s-group (?:({[^{}]+})|\[list ((?:{[^{}]+}\s*)+)\])}
+            set count 0
+            set membership {}
+            foreach {match single multiple} [regexp -all -inline $pattern $line] {
+                incr count
+                foreach name "$single$multiple" {
+                    dict lappend membership $name $count
+                }
+            }
+            if {!$count || $count != [regexp -all {\s-group\s} $line]} {
+                error "unrecognized OpenSTA clock groups: $line"
+            }
+            lappend commands [list $count $membership]
+        }
+        return $commands
+    }
+
+    proc related_clocks {commands a b} {
+        if {$a eq $b} {return 1}
+        foreach command $commands {
+            lassign $command count membership
+            # A single group separates its members from all other clocks.
+            # With multiple groups, clocks omitted entirely are unconstrained.
+            set in_a [dict exists $membership $a]
+            set in_b [dict exists $membership $b]
+            if {$count == 1 && $in_a != $in_b} {return 0}
+            if {$in_a && $in_b} {
+                set indices [dict get $membership $a]
+                if {[llength $indices] != 1 || $indices ne [dict get $membership $b]} {return 0}
+            }
+        }
+        return 1
+    }
+
+    proc window {vertex rf bounded} {
         # A fast aggressor injects more coupling current even on a setup
         # path. Only the path points themselves use the path's slew mode.
         set slew [$vertex slew $rf min]
+        if {!$bounded} {return "\[$slew\]"}
         set times {}
         foreach mm {min max} {
             set p [sta::vertex_worst_arrival_path_rf $vertex $rf $mm]
@@ -94,6 +164,7 @@ namespace eval m43 {
         read_verilog [dict get $files verilog]
         link_design $top
         read_sdc [dict get $files sdc]
+        set groups [clock_groups]
         read_spef [dict get $files spef]
         report_parasitic_annotation > $out.annotation
         set annotation [readtext $out.annotation]
@@ -103,6 +174,7 @@ namespace eval m43 {
         }
 
         set paths {}
+        set launches {}
         set pins {}
         set scene [sta::cmd_scene]
         foreach n [get_nets *] {
@@ -121,6 +193,7 @@ namespace eval m43 {
                 set id($name) "\"pin\":[quote $name],\"cell\":[quote $cell],\"net\":[quote $net]"
                 set network($name) $n
                 set vertex($name) [lindex [$pin vertices] 0]
+                set terminal($name) $pin
                 set driver($name) [$pin is_driver]
                 set register($name) [dict exists $launch_data $cell]
                 set capacitance($name) $cap
@@ -144,14 +217,47 @@ namespace eval m43 {
             }
             if {[info exists seen($name)]} {continue}
             set seen($name) 1
-            lappend paths "{\"endpoint\":[quote $name],\"window_origin\":$origin,\"required\":[$end data_required_time],\"points\":\[[join $points ,]\]}"
+            set launch ""
+            set period 0
+            set clk [get_property $end startpoint_clock]
+            if {$clk ni {NULL ""}} {
+                set launch [get_name $clk]
+                set period [$clk period]
+                dict set launches $launch 1
+            }
+            lappend paths "{\"endpoint\":[quote $name],\"launch_clock\":[quote $launch],\"launch_period\":$period,\"window_origin\":$origin,\"required\":[$end data_required_time],\"points\":\[[join $points ,]\]}"
             if {[llength $paths] >= $count} {break}
         }
         foreach name [lsort [array names id]] {
             set windows ""
             if {$driver($name)} {
+                # Only a clock pin guarantees both transitions every cycle.
+                # A faster data source may switch again, but its arrival
+                # window alone does not specify the switching pattern.
+                set period null
+                set related {}
+                set bounded 1
+                if {[sta::is_clock $terminal($name)]} {
+                    set clocks [get_property $terminal($name) clocks]
+                    set period 0
+                    if {[llength $clocks] == 1} {
+                        set clk [lindex $clocks 0]
+                        set period [$clk period]
+                        foreach launch [dict keys $launches] {
+                            if {[related_clocks $groups $launch [get_name $clk]]} {
+                                lappend related [quote $launch]
+                            }
+                        }
+                    }
+                } else {
+                    set data [data_clock $terminal($name) $scene]
+                    set bounded [dict exists $launches $data]
+                    if {$bounded} {lappend related [quote $data]}
+                }
+                append windows ",\"related_launch_clocks\":\[[join $related ,]\]"
+                append windows ",\"clock_period\":$period"
                 foreach rf {rise fall} {
-                    append windows ",\"$rf\":[window $vertex($name) $rf]"
+                    append windows ",\"$rf\":[window $vertex($name) $rf $bounded]"
                 }
             }
             lappend pins "{$id($name),\"driver\":$driver($name),\"cap\":$capacitance($name)$windows}"

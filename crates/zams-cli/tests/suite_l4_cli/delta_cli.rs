@@ -31,11 +31,11 @@ impl Case {
     }
 
     fn run(&self, args: &[&str], exit: i32) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+        if let [.., "--threads", n @ ("1" | "4"), "--json"] = args {
+            command.env("RAYON_NUM_THREADS", n);
+        }
+        let out = command.current_dir(&self.0).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(exit), "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()
     }
@@ -227,6 +227,50 @@ fn changing_only_output_cards_reuses_the_entire_trajectory() {
     assert_eq!(s["endpoints"]["v(rail,0)"].number(), 0.4);
     let cold = cold_spice_netlist(BASE.split_once(".print").unwrap().0).unwrap();
     assert_eq!(s["trajectory_sha256"].string(), cold.trajectory_sha256());
+}
+
+#[test]
+fn control_options_and_window_reach_both_delta_inputs() {
+    let base = "divider
+V1 in 0 1
+R1 in out 1k tc1=5m
+R2 out 0 1k
+C1 out 0 1p
+.tran 10p 0.5n
+.print tran v(out)
+.end
+";
+    let case = Case::new(base);
+    let control =
+        |command: &str| base.replace(".end", &format!(".control\n{command}\n.endc\n.end"));
+    for (setting, expected) in [("temp=125", 1. / 2.49), ("rshunt=1k", 1. / 3.)] {
+        let edited = control(&format!("option {setting}\nrun"));
+        let result = case.delta(&edited);
+        let summary = &result["summary"];
+        assert_eq!(summary["mode"].string(), "cold_fallback");
+        assert!(matches!(summary["certified"], Json::False));
+        assert!((summary["endpoints"]["v(out)"].number() - expected).abs() < 1e-12);
+        let card = case.delta(&base.replace(".end", &format!(".options {setting}\n.end")));
+        assert_eq!(
+            summary["trajectory_sha256"].string(),
+            card["summary"]["trajectory_sha256"].string()
+        );
+        let reverse = Case::new(&edited).delta(base);
+        assert!(matches!(reverse["summary"]["certified"], Json::False));
+    }
+    let window = control("tran 10p 5n");
+    for edited in [
+        window.clone(),
+        window.replace(".tran 10p 0.5n\n", ""),
+        window.to_ascii_uppercase(),
+    ] {
+        let result = case.delta(&edited);
+        assert_eq!(result["summary"]["tstop_s"].number(), 5e-9);
+    }
+    fs::write(case.0.join("edited.sp"), control("run\ntran 10p 5n")).unwrap();
+    assert!(case
+        .run(&["delta", "base.sp", "edited.sp", "--json"], 3)
+        .contains(".control"));
 }
 
 #[test]

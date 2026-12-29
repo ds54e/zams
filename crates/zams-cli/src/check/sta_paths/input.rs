@@ -64,12 +64,19 @@ fn liberty_without_comments(text: &str) -> Result<String> {
     Ok(out)
 }
 
+pub enum Activity {
+    Data,
+    Clock(f64),
+    Unknown,
+}
 pub struct Pin {
     pub name: String,
     pub cell: String,
     pub net: String,
     pub driver: bool,
     pub cap: f64,
+    pub activity: Activity,
+    pub related_launch_clocks: Vec<String>,
     pub windows: [Vec<f64>; 2],
 }
 pub struct Point {
@@ -95,6 +102,8 @@ pub struct TimingPath {
     pub endpoint: String,
     pub required: f64,
     pub window_origin: f64,
+    pub launch_clock: String,
+    pub launch_period: f64,
     pub points: Vec<Point>,
 }
 pub struct Dump {
@@ -160,6 +169,16 @@ impl Dump {
                 cell: get(&p, "cell")?.string()?,
                 driver,
                 cap: get(&p, "cap")?.nonnegative()?,
+                activity: match p.get("clock_period") {
+                    Some(&"null") => Activity::Data,
+                    Some(_) => Activity::Clock(get(&p, "clock_period")?.finite()?),
+                    None => Activity::Unknown,
+                },
+                related_launch_clocks: if p.contains_key("related_launch_clocks") {
+                    get(&p, "related_launch_clocks")?.array(|j| j.string())?
+                } else {
+                    Vec::new()
+                },
                 windows: [window("fall")?, window("rise")?],
             };
             if pins.insert(name, pin).is_some() {
@@ -188,6 +207,16 @@ impl Dump {
             Ok(TimingPath {
                 endpoint: get(&p, "endpoint")?.string()?,
                 window_origin: get(&p, "window_origin")?.finite()?,
+                launch_clock: if p.contains_key("launch_clock") {
+                    get(&p, "launch_clock")?.string()?
+                } else {
+                    String::new()
+                },
+                launch_period: if p.contains_key("launch_period") {
+                    get(&p, "launch_period")?.finite()?
+                } else {
+                    0.
+                },
                 required: get(&p, "required")?.finite()?,
                 points,
             })
@@ -206,7 +235,7 @@ impl Dump {
         })
     }
 
-    pub fn validate(&self, min: usize) -> Result<()> {
+    pub fn validate(&self, min: usize) -> Result<power::Power> {
         let distinct: BTreeSet<_> = self.paths.iter().map(|p| &p.endpoint).collect();
         if distinct.len() < min {
             return Err(
@@ -284,7 +313,7 @@ impl Dump {
         {
             return Err("invalid model section".into());
         }
-        Ok(())
+        power::Power::parse(&lib)
     }
     pub fn vdd(&self) -> f64 {
         self.corner["nom_voltage"]
