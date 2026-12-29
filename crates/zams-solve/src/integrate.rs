@@ -6137,8 +6137,21 @@ impl Simulator {
                     + self.config.rtol * first[i].abs().max(last[i].abs());
                 (LteKind::Algebraic, i, (sample - chord).abs() / tol)
             });
+            // Trap and Gear have no independently solved interior stage.
+            // Their charge stencil cannot see curvature arriving by delay.
+            let arrival =
+                if c.has_delay_history() && matches!(method, Method::SpiceTrap | Method::Gear2) {
+                    // At equal spacing the BDF2 derivative error is h² y'''/3
+                    // versus h² y'''/12 for Trap. Resolve the forcing accordingly.
+                    let weight = if method == Method::Gear2 { 4. } else { 1. };
+                    c.arrival_error(t, end, self.config.atol, self.config.rtol)
+                        .map(|(i, score)| (LteKind::Algebraic, i, weight * score))
+                } else {
+                    None
+                };
             let ports = ports
                 .chain(launches)
+                .chain(arrival)
                 .chain(junctions)
                 .chain(native)
                 .chain(outputs)

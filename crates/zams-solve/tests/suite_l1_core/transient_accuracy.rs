@@ -93,6 +93,41 @@ fn gear_ac_coupled_varactor_recovers_after_the_edge() -> Result<()> {
 }
 
 #[test]
+fn cold_line_resolves_the_returning_capacitor_wave() -> Result<()> {
+    // #1358 uic20.sp. The load charges with tau = (50 || 200) * 2 pF.
+    // Its exponential returns after reflection at the 25 ohm source.
+    check_transient_methods(
+        "5 V switched on into 25 ohm, a 10 ns line and 2 pF || 200 ohm
+V1 in 0 5
+R1 in a 25
+T1 a 0 b 0 Z0=50 TD=10n
+C2 b 0 2p
+R2 b 0 200
+.tran 20n 200n uic
+.end",
+        |sim| {
+            let b = sim.circuit.node("b").unwrap();
+            let mut peak = 0_f64;
+            while sim.time < 200e-9 {
+                let step = sim.step(200e-9)?.0;
+                let v = sim.voltage(b);
+                peak = peak.max(v);
+                if (30e-9..31e-9).contains(&step.end) {
+                    // First return with reflection coefficient -1/3,
+                    // convolved with the same pole. Peak at x = 5/8.
+                    let x = (step.end - 30e-9) / 80e-12;
+                    let expected = 64. / 15. + (16. / 15. + 128. / 45. * x) * (-x).exp();
+                    check_output(sim, v, expected, 0.01, 0.015);
+                }
+            }
+            // 0.5 ps grid: 5.78915 V with Trap and 5.78973 V with ngspice-47.
+            check_output(sim, peak, 5.789, 0.005, 0.01);
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn matched_line_preserves_both_ramp_current_limits() -> Result<()> {
     // At 50 ns the repeated flight lands just before the PWL corner.
     // At 10 ns it lands just after. Neither should perturb C*dV/dt.

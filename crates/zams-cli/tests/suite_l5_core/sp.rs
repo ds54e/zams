@@ -1835,6 +1835,158 @@ fn hb_ip3_rejects_drifting_intercepts_within_the_slope_tolerance() {
     );
 }
 
+// Run the original .tran and .meas cards without forcing stops at the
+// measurement times. Compare both the accepted trajectory and the readout.
+fn line_measurements<const N: usize>(
+    deck: &str,
+    method: &str,
+    names: [&str; N],
+) -> ([f64; N], String) {
+    let bench = Bench::new();
+    let run = |threads| {
+        let mut args = vec!["--profile", "--threads", threads, "--probe", "v(b)"];
+        if method != "trap" {
+            args.extend(["--method", method]);
+        }
+        let out = bench.analysis("sim", "line.sp", deck, &args);
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{method} {deck}\n{log}");
+        let hash = log
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("trajectory_hash="))
+            .unwrap();
+        let values = names.map(|name| {
+            let prefix = format!("{name} = ");
+            log.lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("{log}"))
+                .parse::<f64>()
+                .unwrap()
+                .to_bits()
+        });
+        (u64::from_str_radix(hash, 16).unwrap(), values, out.stdout)
+    };
+    let (hash, values, wave) = run("1");
+    let (parallel, other, trace) = run("4");
+    assert_eq!((hash, values), (parallel, other), "{method} {deck}");
+    assert!(wave == trace, "{method} {deck}");
+    (values.map(f64::from_bits), String::from_utf8(wave).unwrap())
+}
+
+#[test]
+fn tline_feedback_oscillation_grows_on_the_default_mesh() {
+    // #1358. Zams Trap and ngspice-47 with TMAX=10 ps agree to 10 uV.
+    // In ngspice the pole is a -100 VCVS, 1k / 1n RC and unity buffer.
+    let deck = "feedback loop, gain 100, pole 1 us, 7.1 ns line
+E1 x 0 LAPLACE b 0 -100 / 1 1e-06
+Vp x y PULSE(0 1 1n 1n 1n 1 2)
+R1 y a 10
+T1 a 0 b 0 Z0=50 TD=7.1e-09
+R2 b 0 200
+.tran 5n 4u
+.meas tran pp1 PP v(b) FROM=0.3u TO=0.6u
+.meas tran pp2 PP v(b) FROM=1u TO=1.3u
+.meas tran pp3 PP v(b) FROM=2u TO=2.3u
+.meas tran pp4 PP v(b) FROM=3.6u TO=3.9u
+.end";
+    let windows = ["pp1", "pp2", "pp3", "pp4"];
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        let (pp, trace) = line_measurements(deck, method, windows);
+        assert!(pp.windows(2).all(|w| w[1] > w[0]), "{method} {pp:?}");
+        // Backward Euler has appreciable first-order damping over 4 us.
+        // Require growth for all methods and check the second-order envelope.
+        if method == "be" {
+            assert!(pp[3] > 3., "{method} {pp:?}");
+            continue;
+        }
+        for (v, reference) in pp.iter().zip([2.58140, 2.92239, 3.49796, 4.65668]) {
+            assert!((v / reference - 1.).abs() < 0.02, "{method} {pp:?}");
+        }
+        // Check phase too, at fixed 5 ns print points in the same windows.
+        for (ns, reference) in [
+            (420, 0.37448),
+            (1170, 0.02142),
+            (2210, 1.49838),
+            (3760, -2.02691),
+        ] {
+            let v = cell(&trace, ns / 5 - 1, "v(b)");
+            assert!((v - reference).abs() < 0.04, "{method} at {ns} ns: {v}");
+        }
+    }
+    // The same flight with distributed loss uses the passive channel's
+    // launch history. Compare to its own 10 ps reference.
+    let lossy = deck.replace(
+        "T1 a 0 b 0 Z0=50 TD=7.1e-09",
+        "O1 a 0 b 0 lm\n.model lm ltra r=1e-3 g=0 l=250n c=100p len=1.42",
+    );
+    for method in ["trap", "gear"] {
+        let (pp, _) = line_measurements(&lossy, method, windows);
+        for (v, reference) in pp.iter().zip([2.57858, 2.91541, 3.48303, 4.62292]) {
+            assert!((v / reference - 1.).abs() < 0.02, "{method} {pp:?}");
+        }
+    }
+}
+
+#[test]
+fn tline_smooth_arrivals_resolve_both_exponential_edges() {
+    let t = "Rs s a 50\nT1 a 0 b 0 Z0=50 TD=500n";
+    let o = "Rs s a 50\nO1 a 0 b 0 lm\n.model lm ltra r=0 g=0 l=250n c=100p len=100";
+    let w = "Rs s a 50\nW1 N=1 a 0 b 0 RLGCMODEL=wire L=100
+.model wire W MODELTYPE=RLGC N=1 Ro=1e-3 Lo=250n Co=100p";
+    let e = "E1 b 0 s 0 0.5 TD=500n";
+    let lossy = o.replace("r=0", "r=1e-3");
+    // Sample each edge one time constant after arrival. Use the exact
+    // matched response and the 25 ps Trap and Gear grid for 0.1 ohm loss.
+    let decay = (-1_f64).exp();
+    let matched = [0.5 * (1. - decay), 0.5 * decay];
+    let attenuated = [0.315730, 0.1837595];
+    for (line, reference) in [
+        (t, matched),
+        (o, matched),
+        (e, matched),
+        (&lossy, attenuated),
+        (w, attenuated),
+    ] {
+        let deck = format!(
+            "EXP edge through a matched 500 ns line
+Vs s 0 EXP(0 1 10n 1n 60n 2n)
+{line}
+Rb b 0 50
+.tran 20n 1u
+.meas tran v1 FIND v(b) AT=511n
+.meas tran v2 FIND v(b) AT=562n
+.end"
+        );
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let (v, _) = line_measurements(&deck, method, ["v1", "v2"]);
+            // Allow 0.02% of the swing for launch and receiver interpolation.
+            for (sample, expected) in v.iter().zip(reference) {
+                assert!((sample - expected).abs() < 1e-4, "{method} {line} {v:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tline_short_flight_can_retry_with_the_newest_launch() {
+    // The accepted endpoint can supply a third sample for interpolation
+    // at the receiver. This must not create a jump at the start of a retry.
+    let deck = "short flight on a nonuniform mesh
+Vs s 0 SIN(0 1 100meg)
+Rs s a 50
+T1 a 0 b 0 Z0=50 TD=32p
+Rb b 0 50
+.options reltol=1e-5
+.tran 0.56n 5n
+.meas tran v1 FIND v(b) AT=2n
+.end";
+    let reference = 0.5 * (std::f64::consts::TAU * 100e6 * (2e-9 - 32e-12)).sin();
+    for method in ["trap", "gear"] {
+        let ([v], _) = line_measurements(deck, method, ["v1"]);
+        assert!((v - reference).abs() < 1e-5, "{method} {v}");
+    }
+}
+
 const PAIR: &str = "W1 N=2 a b 0 c d 0 RLGCMODEL=pair L=0.1
 .model pair W MODELTYPE=RLGC N=2
 + Lo=250n 40n 250n Co=100p -10p 100p";

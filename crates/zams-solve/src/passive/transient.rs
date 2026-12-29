@@ -623,6 +623,24 @@ impl WaveState {
         self.commit(&trial, incident)
     }
 
+    fn transport_sample(&self, input: &Window<'_>, k: usize, end: f64, delay: f64) -> [f64; 2] {
+        if k == input.ends().len() {
+            return [self.last_input[0], self.last_input[1]];
+        }
+        let cell = input.cell(k);
+        let start = if k == 0 { 0. } else { input.ends()[k - 1] };
+        let u = ((end - (start + delay)) / (cell.end - start)).clamp(0., 1.);
+        std::array::from_fn(|j| {
+            if cell.end + delay <= end {
+                cell.values[j]
+            } else if self.model.rlgc.is_some() {
+                input.launch(k, j, u)
+            } else {
+                cell.values[j + 2] + u * (cell.values[j] - cell.values[j + 2])
+            }
+        })
+    }
+
     fn transport_trial(
         &self,
         taps: &[super::segmented::WaveTap],
@@ -665,25 +683,8 @@ impl WaveState {
             } else {
                 // Compare arrivals before subtracting times. Each interval
                 // stores its end-left and start-right launch, including jumps.
-                let ends = input.ends();
-                let right = end == self.time;
-                let k = input.arrival_cell(limit, delay, right);
-                if k < ends.len() {
-                    let cell = input.cell(k);
-                    let start = if k == 0 { 0. } else { ends[k - 1] };
-                    let u = ((end - (start + delay)) / (cell.end - start)).clamp(0., 1.);
-                    for (j, b) in bias.iter_mut().enumerate() {
-                        *b = if cell.end + delay <= end {
-                            cell.values[j]
-                        } else if self.model.rlgc.is_some() {
-                            input.launch(k, j, u)
-                        } else {
-                            cell.values[j + 2] + u * (cell.values[j] - cell.values[j + 2])
-                        };
-                    }
-                } else {
-                    bias.copy_from_slice(&self.last_input);
-                }
+                let k = input.arrival_cell(limit, delay, end == self.time);
+                bias = self.transport_sample(&input, k, end, delay);
             }
             for j in 0..2 {
                 output.bias[j] += r * bias[j] + t * bias[1 - j];
@@ -1520,6 +1521,57 @@ impl Channel {
     }
     pub fn supplied_energy(&self) -> f64 {
         self.state.supplied_energy() / self.energy_divisor
+    }
+
+    // Test the full flight on its own launch mesh. Secondary taps have
+    // separate jump tolerances: a suppressed echo is a discontinuity that
+    // subdividing the trial cannot resolve.
+    pub(crate) fn check_arrivals(
+        &self,
+        mid: f64,
+        end: f64,
+        check: &mut impl FnMut(Node, f64, f64, f64),
+    ) {
+        let state = &self.state;
+        let Some((td, taps)) = state.model.transport_taps() else {
+            return;
+        };
+        if state.time < td || end - state.time <= arrival_roundoff(end) {
+            return;
+        }
+        let input = state.input.read();
+        let k = input.arrival_cell(state.time, td, true);
+        // With a jump in flight the secondary echo landings already split
+        // the mesh. Only refine steps skipping a whole launch cell there.
+        // On a smooth flight even two adjacent cells can show curvature.
+        let echoes = !self.jumps.is_empty() && state.model.segmented().is_some();
+        if input
+            .ends()
+            .get(k + usize::from(echoes))
+            .is_none_or(|&t| t + td >= end)
+        {
+            return;
+        }
+        let Some(&(_, r, t)) = taps
+            .get(taps.partition_point(|tap| tap.0 < td))
+            .filter(|tap| tap.0 == td)
+        else {
+            return;
+        };
+        let scale = state
+            .model
+            .rlgc
+            .as_ref()
+            .map_or(1., |line| (line.reference / self.energy_divisor).sqrt());
+        let sample =
+            |time| state.transport_sample(&input, input.arrival_cell(time, td, false), time, td);
+        let a = state.transport_sample(&input, k, state.time, td);
+        let b = sample(mid);
+        let c = sample(end);
+        for i in 0..2 {
+            let wave = |v: [f64; 2]| scale * (r * v[i] + t * v[1 - i]);
+            check(self.waves[i], wave(a), wave(b), wave(c));
+        }
     }
 
     // A projected delay stores cell means. When both probes see the same

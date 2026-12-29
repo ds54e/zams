@@ -362,6 +362,10 @@ impl LineHistory {
     // Integrate up to a discontinuity on its left; once that endpoint is
     // accepted, the charge-conserving jump at the same time sees its right limit.
     fn delayed(&self, time: f64, td: f64, line: Option<&Self>) -> [f64; 2] {
+        self.delayed_before(time, td, line, time)
+    }
+
+    fn delayed_before(&self, time: f64, td: f64, line: Option<&Self>, cutoff: f64) -> [f64; 2] {
         match self.bracket(|s| s.time + td <= time) {
             (None, hi) => hi.map_or([0.; 2], |s| s.left),
             (Some(lo), _) if time == lo.time + td && self.last.is_some_and(|s| s.time < time) => {
@@ -378,7 +382,7 @@ impl LineHistory {
                 let next = line
                     .filter(|l| hi.left == hi.right && !l.corner(hi.time + td))
                     .and_then(|_| self.bracket(|s| s.time <= hi.time).1)
-                    .filter(|p| p.time < time && p.time - hi.time >= h / 8.);
+                    .filter(|p| p.time < cutoff && p.time - hi.time >= h / 8.);
                 std::array::from_fn(|k| {
                     let delta = hi.left[k] - lo.right[k];
                     let chord = lo.right[k] + u * delta;
@@ -709,6 +713,58 @@ impl Circuit {
             .iter()
             .zip(&self.line_history[self.core.tlines.len()..])
     }
+
+    // Breakpoints carry discontinuities and slope changes. A smooth launch
+    // can still traverse many accepted cells in one step at the receiver.
+    // Sample the prescribed wave itself, including on a multistep restart.
+    pub(crate) fn arrival_error(
+        &self,
+        start: f64,
+        end: f64,
+        atol: f64,
+        rtol: f64,
+    ) -> Option<(usize, f64)> {
+        let mid = start + 0.5 * (end - start);
+        if mid <= start || mid >= end {
+            return None;
+        }
+        let fraction = (mid - start) / (end - start);
+        let mut worst = None;
+        let mut check = |row: Node, a: f64, b: f64, c: f64| {
+            let chord = a + fraction * (c - a);
+            let tol = atol + rtol * a.abs().max(c.abs());
+            let score = (b - chord).abs() / tol;
+            if score.is_nan() || score > worst.map_or(0., |(_, v)| v) {
+                worst = Some((row.0, score));
+            }
+        };
+        for (line, hist) in self.core.tlines.iter().zip(self.line_history.iter()) {
+            let td = line.spec.td;
+            // Internal loss cells share the cascade's ramp bound. Controlling
+            // every microscopic reflection separately multiplies that work.
+            if !line.internal && end > td {
+                // Use the same accepted stencil throughout the trial. The
+                // launch at start can supply a new quadratic coefficient
+                // even as the trial length tends to zero.
+                let [a, b, c] =
+                    [start, mid, end].map(|t| hist.delayed_before(t, td, Some(hist), end));
+                for i in 0..2 {
+                    check(line.currents[1 - i], a[i], b[i], c[i]);
+                }
+            }
+        }
+        for (tap, hist) in self.tap_histories() {
+            if end > tap.td {
+                let [a, b, c] = [start, mid, end].map(|t| hist.tap_value(t, tap.td));
+                check(tap.y, a, b, c);
+            }
+        }
+        for channel in self.channels.iter() {
+            channel.check_arrivals(mid, end, &mut check);
+        }
+        worst
+    }
+
     pub(crate) fn initialize_lines(&mut self, dc: bool, x: &[f64]) {
         let source_corner = !self.core.delay_taps.is_empty() && self.source_corner(0.);
         for (i, ((td, wave), history)) in self
