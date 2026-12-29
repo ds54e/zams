@@ -243,6 +243,7 @@ pub struct Outcome {
     pub threads: Option<usize>,
     pub body: Vec<u8>,
     pub sim_csv: bool,
+    pub no_clobber: bool,
     pub json_files: Vec<std::path::PathBuf>,
     pub csv_files: Vec<std::path::PathBuf>,
 }

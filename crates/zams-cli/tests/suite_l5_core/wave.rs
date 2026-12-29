@@ -947,9 +947,20 @@ impl Fixture {
     }
 
     fn record_grid(&self, deck: &str, probes: &str, grid: &str) -> json::Json {
+        self.record_with_threads(deck, probes, grid, "1")
+    }
+
+    fn record_with_threads(
+        &self,
+        deck: &str,
+        probes: &str,
+        grid: &str,
+        threads: &str,
+    ) -> json::Json {
         fs::write(self.0.join("a.sp"), deck).unwrap();
         let sim = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
+            .env("RAYON_NUM_THREADS", threads)
             .args([
                 "sim",
                 "--netlist",
@@ -958,6 +969,8 @@ impl Fixture {
                 probes,
                 "--wave-out",
                 "a.xwf2",
+                "--threads",
+                threads,
                 "--wave-grid",
                 grid,
                 "--json-out",
@@ -1346,6 +1359,137 @@ R1 out 0 1k
         let run = f.run(&[&args[..], extra].concat());
         assert!(!run.status.success() && run.stdout.is_empty());
         assert!(String::from_utf8_lossy(&run.stderr).contains("zero fundamental"));
+    }
+}
+
+#[test]
+fn four_distinguishes_accepted_grid_leakage_from_a_weak_tone() {
+    let f = Fixture::new();
+    for tone in ["0", "1n", "1u"] {
+        let deck = format!(
+            "doubler
+V1 a 0 SIN(0 1 10k)
+V2 c 0 SIN(0 {tone} 10k)
+B1 b 0 V=v(a)*v(a)+v(c)
+R1 b 0 1k
+.tran 1u 500u
+.four 10k v(b)
+.end"
+        );
+        let run = |threads: &str| {
+            let sim = f.record_with_threads(&deck, "v(b)", "accepted", threads);
+            let out = f.run(&[
+                "four",
+                "a.xwf2",
+                "--probe",
+                "v(b)",
+                "--fundamental",
+                "10k",
+                "--harmonics",
+                "2",
+            ]);
+            if tone == "0" {
+                let four = &sim["runs"].array()[0]["four"].array()[0];
+                assert!(matches!(four["thd_percent"], json::Json::Null));
+            }
+            if tone != "1u" {
+                assert_eq!(out.status.code(), Some(3), "{out:?}");
+                assert!(out.stdout.is_empty());
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(err.contains("undefined THD"), "{err}");
+                if tone == "1n" {
+                    assert!(err.contains("interpolation error"), "{err}");
+                }
+            } else {
+                assert!(out.status.success(), "{out:?}");
+                let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+                assert!((doc["harmonics"].array()[1]["amplitude"].number() - 1e-6).abs() < 1e-11);
+                assert!((doc["thd_percent"].number() / 5e7 - 1.).abs() < 1e-5);
+            }
+            (
+                out.stdout,
+                out.stderr,
+                fs::read(f.0.join("a.xwf2")).unwrap(),
+            )
+        };
+        assert_eq!(run("1"), run("4"));
+    }
+}
+
+#[test]
+fn four_keeps_sharp_edges_next_to_long_plateaus() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)"]);
+    for i in 0..=100 {
+        let t = f64::from(i) / 100.;
+        let y = f64::from(i > 0 && i <= 50);
+        w.row(&[t, y]).unwrap();
+        if i == 0 || i == 50 {
+            w.row(&[t + 1e-8, 1. - y]).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    let doc = f.post(&["four", "wave", "--probe", "v(out)", "--fundamental", "1"]);
+    assert!(
+        (doc["harmonics"].array()[1]["amplitude"].number() - std::f64::consts::FRAC_2_PI).abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn four_keeps_a_coarsely_sampled_trapezoid() {
+    let f = Fixture::new();
+    f.trace(
+        "wave",
+        &[[0., 0.], [0.1, 1.], [0.5, 1.], [0.6, 0.], [1., 0.]],
+    );
+    let doc = f.post(&[
+        "four",
+        "wave",
+        "--probe",
+        "v(x)",
+        "--fundamental",
+        "1",
+        "--harmonics",
+        "1",
+    ]);
+    // Ramps of width 0.1 attenuate the square wave by sinc(pi / 10).
+    let z = std::f64::consts::PI / 10.;
+    let expected = std::f64::consts::FRAC_2_PI * z.sin() / z;
+    assert!((doc["harmonics"].array()[1]["amplitude"].number() - expected).abs() < 1e-12);
+}
+
+#[test]
+fn four_keeps_a_weak_tone_when_the_window_starts_just_before_a_sample() {
+    let f = Fixture::new();
+    let mut w = f.writer("wave", &["time_s", "v(out)", "v(sine)"]);
+    for i in 0..=200 {
+        let t = f64::from(i) / 100.;
+        let phase = std::f64::consts::TAU * t;
+        let tone = 1e-6 * phase.sin();
+        w.row(&[
+            t,
+            0.5 - 0.5 * (2. * phase).cos() + tone,
+            0.5 * (2. * phase).sin() + tone,
+        ])
+        .unwrap();
+    }
+    w.finish().unwrap();
+    for (probe, hz) in [
+        ("v(out)", "1"),
+        ("v(out)", "0.999999999"),
+        ("v(out)", "1.000000001"),
+        // The sine changes curvature across the leading chord. Keep the
+        // frequency offsets small enough to isolate the window boundary.
+        ("v(sine)", "1"),
+        ("v(sine)", "0.999999999999"),
+        ("v(sine)", "1.000000000001"),
+    ] {
+        let doc = f.post(&["four", "wave", "--probe", probe, "--fundamental", hz]);
+        // Linear interpolation on this grid attenuates the second harmonic
+        // by about 0.13% and the fundamental by about 0.03%.
+        assert!((doc["harmonics"].array()[1]["amplitude"].number() - 1e-6).abs() < 5e-10);
+        assert!((doc["thd_percent"].number() / 5e7 - 1.).abs() < 0.002);
     }
 }
 

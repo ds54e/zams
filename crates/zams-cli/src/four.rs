@@ -495,9 +495,17 @@ impl Spectrum {
         Ok(spectrum)
     }
     pub fn require_thd(&self) -> Result<()> {
-        if self.thd.is_nan() {
+        self.require_carrier_above(0.)
+    }
+    pub(crate) fn require_carrier_above(&self, floor: f64) -> Result<()> {
+        if self.thd.is_nan() || self.bins[1].abs() <= floor {
+            let reason = if floor > 0. {
+                "zero fundamental or excessive interpolation error. Try a finer or uniform grid"
+            } else {
+                "zero fundamental or below numerical resolution"
+            };
             return Err(format!(
-                "undefined THD for {} at {} Hz: zero fundamental or below numerical resolution",
+                "undefined THD for {} at {} Hz: {reason}",
                 self.label, self.hz
             )
             .into());

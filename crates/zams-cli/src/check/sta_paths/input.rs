@@ -290,6 +290,11 @@ impl Dump {
         self.corner[&format!("{kind}_threshold_pct_{edge}")] / 100.
     }
     pub fn ramp(&self, slew: f64, rise: bool) -> f64 {
+        // OpenSTA reports an ideal input edge as zero. Give both SPICE
+        // solvers distinct PWL knots while keeping the threshold crossing fixed.
+        if slew == 0. {
+            return 1e-15;
+        }
         slew * self.corner["slew_derate_from_library"]
             / (self.threshold("slew_upper", rise) - self.threshold("slew_lower", rise))
     }

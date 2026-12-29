@@ -351,6 +351,20 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
             result.push(arg)
         }
     }
+    if !files.is_empty() && outcome::report().no_clobber {
+        for path in &files {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(outcome::output(e)),
+                Ok(_) => {
+                    return Err(outcome::output(format!(
+                        "--no-clobber: existing or conflicting -o path {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
     if !files.is_empty() && conflicts(&result, None, |p| files.contains(p)) {
         outcome::report().json_files.clear();
         return Err("output would overwrite input".into());
@@ -852,12 +866,19 @@ fn publish(command: &str, text: &str) -> Result<()> {
         }
         Ok(())
     }
-    let (csv_files, json_files) = {
+    let (csv_files, json_files, no_clobber) = {
         let mut r = outcome::report();
         (
             std::mem::take(&mut r.csv_files),
             std::mem::take(&mut r.json_files),
+            r.no_clobber,
         )
+    };
+    let stage = |path: &Path| -> Result<Destination> {
+        recheck(path)?;
+        let mut dest = Destination::new(path.to_owned())?;
+        dest.no_clobber = no_clobber;
+        Ok(dest)
     };
     let mut staged = vec![];
     let exit = outcome::report().exit;
@@ -868,8 +889,7 @@ fn publish(command: &str, text: &str) -> Result<()> {
     {
         let data = csv(text)?;
         for path in csv_files {
-            recheck(&path)?;
-            let mut dest = Destination::new(path.clone())?;
+            let mut dest = stage(&path)?;
             dest.file.write_all(data.as_bytes())?;
             dest.file.flush()?;
             outcome::artifact(&path, &dest.stage.0.join("plots.raw"), complete)?;
@@ -883,8 +903,7 @@ fn publish(command: &str, text: &str) -> Result<()> {
         let op_info = command == "op"
             && object(text).is_ok_and(|fields| fields.get("schema") == Some(&r#""zams.info/1""#));
         for path in json_files {
-            recheck(&path)?;
-            let mut dest = Destination::new(path.clone())?;
+            let mut dest = stage(&path)?;
             writeln!(dest.file, "{doc}")?;
             if op_info {
                 dest.file.flush()?;

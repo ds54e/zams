@@ -33,7 +33,7 @@ impl Bench {
         fs::read(self.0.join(name)).unwrap()
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         for key in [
             "ZAMS_DIGITAL_BIN",
@@ -45,11 +45,12 @@ impl Bench {
         ] {
             cmd.env_remove(key);
         }
-        cmd.current_dir(&self.0)
-            .arg("cosim")
-            .args(args)
-            .output()
-            .unwrap()
+        cmd.current_dir(&self.0).arg("cosim").args(args);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn success(&self, args: &[&str]) -> String {
@@ -99,6 +100,52 @@ fn identical_rerun_replaces_each_file_atomically() {
     );
     assert!(!b.run(&args).status.success());
     assert_eq!(FILES.map(|name| b.read(name)), before);
+}
+
+#[test]
+fn no_clobber_protects_results_and_sweep_tables_before_recording() {
+    let b = Bench::new();
+    for (mode, file) in [
+        ("--no-wave", "report.json"),
+        ("--sweep", "table.csv"),
+        ("--sweep", "table.json"),
+    ] {
+        let args = [INPUTS, &[mode, "--no-clobber", "-o", file]].concat();
+        b.put(file, "GOLDEN");
+        let out = b.run(&args);
+        assert_eq!(out.status.code(), Some(6), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--no-clobber") && err.contains(file), "{err}");
+        assert_eq!(b.read(file), b"GOLDEN");
+        let fresh = |threads: &str| {
+            fs::remove_file(b.0.join(file)).unwrap();
+            let out = b
+                .command(&args)
+                .args(["--threads", threads])
+                .env("RAYON_NUM_THREADS", threads)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let result = String::from_utf8(b.read(file)).unwrap();
+            assert!(result.contains("committed_trajectory_hash"));
+            result.replacen(r#""threads":4}"#, r#""threads":1}"#, 1)
+        };
+        assert_eq!(fresh("1"), fresh("4"));
+    }
+    b.put("report.json", "GOLDEN");
+    b.reject(
+        &[INPUTS, &["--out", "report.json", "--no-clobber"]].concat(),
+        "--no-clobber",
+    );
+    assert_eq!(b.read("report.json"), b"GOLDEN");
+    assert!(!b.0.join("cosim.xwf2").exists());
+    assert!(!b.0.join("cosim.events").exists());
+    // Even usage errors can trigger publication of a JSON error report.
+    b.reject(
+        &["--json", "--json", "--no-clobber", "-o", "report.json"],
+        "--no-clobber",
+    );
+    assert_eq!(b.read("report.json"), b"GOLDEN");
 }
 
 #[test]
@@ -361,6 +408,26 @@ fn sub_ps_headers_and_mixed_output_policies() {
         ]
         .concat(),
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn no_clobber_rejects_dangling_result_links_before_recording() {
+    let b = Bench::new();
+    for file in ["report.json", "table.csv"] {
+        let link = b.0.join(file);
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        let out = b.run(&[INPUTS, &["--sweep", "--no-clobber", "-o", file]].concat());
+        assert_eq!(out.status.code(), Some(6), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(file),
+            "{out:?}"
+        );
+        assert_eq!(fs::read_link(link).unwrap(), PathBuf::from("missing"));
+        assert!(!b.0.join("missing").exists());
+        assert!(!b.0.join("cosim.xwf2").exists());
+        assert!(!b.0.join("cosim.events").exists());
+    }
 }
 
 #[cfg(unix)]

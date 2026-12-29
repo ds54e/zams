@@ -1094,12 +1094,6 @@ impl State {
     ) -> Result<Option<(String, Vector)>> {
         let p = &self.plots[&self.current];
         let kind = report.runs[p.run].analysis;
-        let mode = if matches!(kind, "op" | "noise") {
-            "dc"
-        } else {
-            kind
-        };
-        let text = format!("{mode} {body}");
         let scalar = |s: &str| {
             // A PARAM depending on a missing result is itself unresolved.
             // Keep this local to the plot without creating a printable vector.
@@ -1109,7 +1103,7 @@ impl State {
                 self.scalar(s)
             }
         };
-        let mut spec = measure::Measure::control(&text, scalar)?;
+        let mut spec = measure::Measure::control(kind, body, scalar)?;
         if self.phase_radians() {
             spec.phase_radians()
         }
@@ -1138,7 +1132,7 @@ impl State {
         };
         let live = p.tran_measures.get(body);
         let replay = if live.is_none() && !p.accepted.columns.is_empty() {
-            native_tran(&text, scalar)
+            native_tran(&format!("{} {body}", spec.analysis), scalar)
                 .ok()
                 .and_then(|spec| p.accepted.replay(spec))
         } else {

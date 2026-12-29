@@ -164,6 +164,13 @@ impl Declarations {
             let (cmd, args) = split(text);
             let args = args.to_ascii_lowercase();
             let located = |e: Box<dyn std::error::Error>| format!("{origin}: .control {text}: {e}");
+            let expression = |s: &str| {
+                // String substitutions depend on loop and plot state.
+                if s.contains('$') {
+                    return Ok(());
+                }
+                crate::batch_plan::check_expression(s, |key| check(unqualify(key), &bindings))
+            };
             match cmd.to_ascii_lowercase().as_str() {
                 "foreach" => {
                     strings.insert(split(&args).0.to_owned());
@@ -181,6 +188,7 @@ impl Declarations {
                 }
                 "alter" => {
                     let (target, _, rhs) = crate::batch_plan::alter_args(&args).map_err(located)?;
+                    expression(rhs).map_err(located)?;
                     if let Some(key) = rhs.trim().strip_prefix('$') {
                         if !key.is_empty()
                             && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -204,13 +212,7 @@ impl Declarations {
                     let (name, rhs) = args
                         .split_once('=')
                         .ok_or_else(|| located("expected let NAME = expression".into()))?;
-                    // Runtime string substitutions depend on loop and plot state.
-                    if !rhs.contains('$') {
-                        crate::batch_plan::check_expression(rhs, |key| {
-                            check(unqualify(key), &bindings)
-                        })
-                        .map_err(located)?;
-                    }
+                    expression(rhs).map_err(located)?;
                     let name = name.split_once('[').map_or(name, |(base, _)| base);
                     bindings.insert(unqualify(name.trim()).to_owned());
                 }
@@ -229,7 +231,23 @@ impl Declarations {
                     }
                 }
                 "meas" | "measure" => {
-                    bindings.insert(split(split(&args).1).0.to_owned());
+                    let (analysis, body) = split(&args);
+                    if !args.contains('$') {
+                        // Use the VM grammar, including vector expressions and
+                        // results from earlier commands. Scalar limits have no
+                        // value yet, so use the same placeholder for all of them.
+                        let spec = crate::measure::Measure::control(analysis, body, |s| {
+                            expression(s)?;
+                            Ok(0.)
+                        })
+                        .map_err(located)?;
+                        for signal in spec.signals().into_iter().flatten() {
+                            if let Probe::Voltage(key) = &signal.probe {
+                                expression(key).map_err(located)?;
+                            }
+                        }
+                    }
+                    bindings.insert(split(body).0.to_owned());
                 }
                 _ => (),
             }

@@ -113,6 +113,7 @@ impl Vector {
                 x
             }
         };
+        // Keep vector functions here and below in sync with check_call for compat.
         match name {
             "+" => return Ok(self),
             "length" => return Ok(Self::scalar(self.data.len() as f64)),
@@ -462,6 +463,22 @@ enum Context<'a> {
     Check(&'a dyn Fn(&str) -> Result<()>),
 }
 
+// Check the call without evaluating it. In particular, deriv needs a real
+// scale and vector(n) must not allocate a user-sized array during compat.
+fn check_call(name: &str, arity: usize) -> Result<()> {
+    match (name, arity) {
+        // One argument reduces a vector. Further arguments fold elementwise.
+        ("min" | "max", 1..) | ("if" | "limit", 3) => Ok(()),
+        (_, 2) if core::binary(name).is_some() => Ok(()),
+        (_, 1) if core::unary(name).is_some() => Ok(()),
+        ("length" | "deriv" | "unitvec" | "vector" | "avg", 1) => Ok(()),
+        ("mean" | "sum" | "minimum" | "maximum", 1) => Ok(()),
+        ("conj" | "real" | "re" | "imag" | "im" | "mag" | "magnitude", 1) => Ok(()),
+        ("db" | "db20" | "cph" | "ph" | "phase" | "arg", 1) => Ok(()),
+        _ => Err(format!("unknown function {name} with {arity} argument(s)").into()),
+    }
+}
+
 struct Parser<'a> {
     context: Context<'a>,
     s: &'a str,
@@ -624,8 +641,13 @@ impl Parser<'_> {
         }
         let first = self.expr(0, active)?;
         let result = if !active {
+            let mut arity = 1;
             while core::take(&mut self.s, ",") {
                 self.expr(0, active)?;
+                arity += 1;
+            }
+            if matches!(self.context, Context::Check(_)) {
+                check_call(name, arity)?;
             }
             Vector::scalar(0.)
         } else if !core::take(&mut self.s, ",") {
@@ -647,6 +669,35 @@ impl Parser<'_> {
         self.expect(")")?;
         Ok(result)
     }
+}
+
+#[test]
+fn checked_control_calls_match_evaluation() -> Result<()> {
+    let state = State::new(false, &[]);
+    let check = |s: &str| check_expression(s, |_| Ok(()));
+    for (s, expected) in [
+        ("min(vector(4))", 0.),
+        ("max(vector(4))", 3.),
+        ("min(5,2,4)", 2.),
+        ("max(5,2,4)", 5.),
+    ] {
+        check(s)?;
+        assert_eq!(state.scalar(s)?, expected, "{s}");
+    }
+    let unary = "length deriv avg mean sum minimum maximum conj real re imag im
+                 mag magnitude db db20 cph ph phase arg log";
+    for name in unary.split_whitespace() {
+        let s = format!("{name}(unitvec(3))");
+        check(&s)?;
+        state.eval(&s)?;
+    }
+    let invalid = "min() max() minimum(1,2) maximum(1,2) vecmax(1) integ(1)
+                   pow(1) sin(1,2) if(1,2) limit(1,2,3,4)";
+    for s in invalid.split_whitespace() {
+        assert!(check(s).is_err(), "checked {s}");
+        assert!(state.eval(s).is_err(), "evaluated {s}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -672,6 +723,7 @@ fn shared_scalar_expression_parity() -> Result<()> {
         1e-325T 1g 1MeGOhm 1k 1M 3mil 1e-319mil 1.5uF 3n 3000pS 1F
         1ampere+2e-3k-1V -0mil .25E+2mV";
     for text in cases.split_whitespace().chain([ln_e.as_str()]) {
+        check_expression(text, |_| Ok(()))?;
         // Strip CLI units and convert mils, keeping native solver scales intact.
         let literal = crate::expr::normalize_literals(text, true)?;
         let deck = zams_solve::parse_spice_str(&format!("parity\n.param x={{{literal}}}"), None)?;

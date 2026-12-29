@@ -499,6 +499,8 @@ fn main() -> ExitCode {
             .find(|a| *a != "--json")
             .map_or("zams", String::as_str)
     };
+    // Error reports can be published even when command parsing fails.
+    outcome::report().no_clobber = command == "cosim" && args.iter().any(|a| a == "--no-clobber");
     // Taking the writer transfers the stream permanently, even if RPC
     // unwinds. Until that point it remains available for usage errors.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

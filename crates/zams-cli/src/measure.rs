@@ -542,7 +542,11 @@ impl Measure {
     /// The VM resolves operands against a completed plot, including vectors
     /// that do not correspond to circuit unknowns. Keep the same grammar,
     /// interpolation, windows and crossing counters as native measurements.
-    pub(crate) fn control(s: &str, value: impl Fn(&str) -> Result<f64>) -> Result<Self> {
+    pub(crate) fn control(
+        analysis: &str,
+        body: &str,
+        value: impl Fn(&str) -> Result<f64>,
+    ) -> Result<Self> {
         // Only a call spanning the entire operand carries its component.
         // Accept db(v(out)), but keep vdb(out)*v(in) as ordinary arithmetic.
         fn single_call(operand: &str) -> Option<&str> {
@@ -555,8 +559,12 @@ impl Measure {
             (depth == 0).then_some(function)
         }
 
+        let mode = match analysis {
+            "op" | "noise" => "dc",
+            _ => analysis,
+        };
         Self::parse_operands(
-            s,
+            &format!("{mode} {body}"),
             |_, _| move |_, _, s| value(s),
             |operand, analysis| {
                 let name = operand.to_ascii_lowercase();

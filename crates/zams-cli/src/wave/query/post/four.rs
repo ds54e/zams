@@ -160,6 +160,92 @@ pub(in crate::wave::query) fn spectral_delta(
     Ok(Some(peak))
 }
 
+// Estimate the fundamental introduced by linear interpolation of a curved
+// signal. For local quadratic coefficient q the chord error at distance u
+// from its right end is q*u*(h-u). Integrate over the part inside the window,
+// using the midpoint phase and the factor of two for a one-sided amplitude.
+#[derive(Clone, Copy)]
+struct Chord {
+    h: f64,
+    delta: f64,
+    weight: Z,
+    start: f64,
+}
+
+impl Chord {
+    fn new(h: f64, width: f64, delta: f64, phase: Z, start: f64) -> Self {
+        Self {
+            h,
+            delta,
+            weight: phase * (width * width * (h - 2. * width / 3.)),
+            start,
+        }
+    }
+
+    fn fit(self, next: Self, gap: f64) -> Option<f64> {
+        // For a quadratic each secant gives the derivative at its midpoint.
+        // The wraparound gap is negative when the first chord overlaps the last.
+        let q = (next.delta / next.h - self.delta / self.h) / (self.h + next.h + 2. * gap);
+        // For adjacent equal steps the bow is at most 25% of the larger change.
+        // Allow some jitter, but reject fast edges next to long plateaus.
+        let h = self.h.max(next.h);
+        let bow = 0.25 * q.abs() * h * h;
+        if !q.is_finite() || bow > 0.3 * self.delta.abs().max(next.delta.abs()) {
+            return None;
+        }
+        Some(q)
+    }
+
+    fn leakage(self, left: Option<f64>, right: Option<f64>) -> Z {
+        // At a jump or a rejected fit the other end carries the full weight.
+        let q = match (left, right) {
+            (Some(a), Some(b)) => 0.5 * a + 0.5 * b,
+            (Some(q), None) | (None, Some(q)) => q,
+            (None, None) => return Z::default(),
+        };
+        self.weight * q
+    }
+}
+
+#[derive(Default)]
+struct Leakage {
+    sum: Z,
+    first: Option<(Chord, Option<f64>)>,
+    previous: Option<Chord>,
+    left: Option<f64>,
+}
+
+impl Leakage {
+    fn push(&mut self, next: Option<Chord>) {
+        let fit = self.previous.zip(next).and_then(|(a, b)| a.fit(b, 0.));
+        if let Some(prev) = self.previous {
+            // Defer the first chord whose midpoint lies in the window so a
+            // slightly clipped chord still gets curvature from both ends.
+            if self.first.is_none() && prev.start >= -0.5 * prev.h {
+                self.first = Some((prev, fit));
+            } else {
+                self.sum += prev.leakage(self.left, fit);
+            }
+        }
+        self.previous = next;
+        self.left = fit;
+    }
+
+    fn finish(mut self) -> Z {
+        let closing = match (self.previous, self.first) {
+            (Some(last), Some((first, _))) => last.fit(first, first.start),
+            _ => None,
+        };
+        if let Some((first, right)) = self.first {
+            self.sum += first.leakage(closing, right);
+        }
+        if let Some(last) = self.previous {
+            self.sum += last.leakage(self.left, closing);
+        }
+        self.sum
+    }
+}
+
 pub(super) fn report(
     r: &mut Recording,
     rows: Range<u64>,
@@ -196,6 +282,7 @@ pub(super) fn report(
     let mut offset = None;
     let (mut minimum, mut maximum) = (0_f64, 0_f64);
     let mut compensation = Z::default();
+    let mut leakage = Leakage::default();
     let mut segments = Segments::new(rows, inputs);
     while let Some(block) = segments.next_block(r, |r, span| {
         if !prune {
@@ -206,7 +293,12 @@ pub(super) fn report(
     })? {
         for ((t0, x), (t, y)) in block {
             let inside = overlap(t);
-            if inside <= 0. || t == t0 {
+            if inside <= 0. {
+                continue;
+            }
+            if t == t0 {
+                // A recorded jump has no smooth curvature across it.
+                leakage.push(None);
                 continue;
             }
             // Interpolating the window boundary does not add a recorded sample.
@@ -248,6 +340,13 @@ pub(super) fn report(
                 let integral = Z::new((0.5 * a + 0.5 * b) * sinc, (0.5 * b - 0.5 * a) * deriv);
                 let term = Z::new(c, s) * integral * width;
                 if k == 1 {
+                    leakage.push(Some(Chord::new(
+                        interval / period,
+                        width,
+                        y[0] - x[0],
+                        Z::new(c, s),
+                        left / period,
+                    )));
                     // THD divides by this bin. Preserve cancellation over long windows.
                     let corrected = term - compensation;
                     let next = *bin + corrected;
@@ -271,6 +370,9 @@ pub(super) fn report(
         bins,
         (maximum - minimum).min(f64::MAX),
     )?;
+    // A carrier within a factor of two of the estimated interpolation
+    // error is not resolved well enough to divide by it.
+    spectrum.require_carrier_above(2. * leakage.finish().abs())?;
     let mut out = io::BufWriter::new(crate::outcome::stdout());
     write!(
         out,
@@ -294,6 +396,22 @@ pub(super) fn report(
 mod tests {
     use super::*;
     use std::{f64::consts::TAU, fs::File};
+
+    #[test]
+    fn a_jump_or_rejected_fit_leaves_the_other_fit_at_full_weight() {
+        let phase = Z::new(1., 0.);
+        let flat = Chord::new(0.25, 0.25, 0., phase, 0.);
+        let rise = Chord::new(0.25, 0.25, 1., phase, 0.25);
+        let fast = Chord::new(1e-8, 1e-8, 1., phase, 0.5);
+        for edge in [None, Some(fast)] {
+            let mut leakage = Leakage::default();
+            for chord in [Some(flat), Some(rise), edge, None] {
+                leakage.push(chord);
+            }
+            // Both intervals use the sole valid divided difference, 4 / 0.5.
+            assert_eq!(leakage.finish(), (flat.weight + rise.weight) * 8.);
+        }
+    }
 
     #[test]
     fn sky130_sar_fft_256_wave_bins_match_direct_dft() -> Result<()> {

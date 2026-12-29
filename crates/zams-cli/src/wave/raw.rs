@@ -23,6 +23,7 @@ pub(crate) fn validate_flags(flags: &BTreeMap<String, String>) -> Result<()> {
 pub(crate) struct Destination {
     pub file: BufWriter<File>,
     pub stage: Scratch,
+    pub no_clobber: bool,
     path: PathBuf,
     prefix_len: u64,
 }
@@ -48,6 +49,7 @@ impl Destination {
         Ok(Self {
             file: BufWriter::with_capacity(super::WRITE_BUFFER_BYTES, file),
             stage,
+            no_clobber: false,
             path,
             prefix_len,
         })
@@ -55,7 +57,14 @@ impl Destination {
 
     pub(crate) fn commit(self) -> Result<()> {
         drop(self.file);
-        Ok(fs::rename(self.stage.0.join("plots.raw"), self.path)?)
+        let staged = self.stage.0.join("plots.raw");
+        if self.no_clobber {
+            zams_cli::publish::create_no_clobber(&staged, &self.path)
+                .map_err(|e| format!("--no-clobber: {}: {e}", self.path.display()))?;
+        } else {
+            fs::rename(staged, self.path)?;
+        }
+        Ok(())
     }
 
     pub fn publish_prefix(mut outputs: Vec<Self>, complete: bool) -> Result<()> {

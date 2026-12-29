@@ -753,6 +753,80 @@ fn m44_assertions_require_tran_in_standalone_op_and_dc() {
 }
 
 #[test]
+fn compat_checks_control_functions_alter_values_and_measurements() {
+    let b = Bench::new();
+    let write = |program: &str| {
+        b.write(
+            "test.sp",
+            &format!("control\nVg g 0 0.5\nRg g 0 1k\n.control\n{program}\n.endc\n.end"),
+        );
+    };
+    for (line, reason) in [
+        ("let x=integ(v(g))", "unknown function integ"),
+        ("let y=vecmax(v(g))", "unknown function vecmax"),
+        ("let y=max(0,unknown(v(g),1))", "unknown function unknown"),
+        ("alter vg dc 0.9", "unknown vector dc"),
+        (
+            "alter @vg[pulse] = [ 0 2 1n 0.1n 0.1n 5n 10n ]",
+            "expected expression",
+        ),
+        ("meas tran q max v(otu)", "unknown vector v(otu)"),
+        (
+            "meas tran q find v(g) when v(otu)=0",
+            "unknown vector v(otu)",
+        ),
+        ("measure tran q maximum v(g)", "unsupported .meas"),
+    ] {
+        write(&format!("tran 10p 5n\n{line}"));
+        let (code, report, err) = b.run(&["compat", "test.sp"]);
+        assert_eq!(code, 3, "{line}: {report} {err}");
+        assert!(
+            report.contains("test.sp:6:") && report.contains(reason),
+            "{report}"
+        );
+    }
+    write(
+        "alter vg dc=0.9\ntran 10p 5n\nlet y=maximum(v(g))\nmeas tran q max v(g)\n\
+           let z=q+y\nmeas tran r max abs(v(g)) from=1n to=2n\nprint z",
+    );
+    b.ok(&["compat", "test.sp"]);
+    let run = |threads: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(["test.sp", "--threads", threads])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    assert_eq!(run("1"), run("4"));
+}
+
+#[test]
+fn compat_accepts_control_trigger_and_target_counts_with_delays() {
+    let b = Bench::new();
+    b.write(
+        "test.sp",
+        "crossing counts
+Vg g 0 PULSE(0 1 1n 0.1n 0.1n 1.9n 4n)
+Rg g 0 1k
+.control
+tran 10p 12n
+let half=(min(v(g))+max(v(g)))/2
+meas tran width trig v(g) val=half rise=2 td=4n targ v(g) val=half fall=2 td=4n
+measure tran span trig v(g) val=half cross=2 td=4n targ v(g) val=half cross=3 td=6n
+.endc
+.end",
+    );
+    b.ok(&["compat", "test.sp"]);
+    let out = b.ok(&["test.sp"]);
+    // The width spans 9.05 to 11.05 ns. The earlier CROSS starts at 7.05 ns.
+    assert!(out.contains(".meas width = 2.00000000e-9"), "{out}");
+    assert!(out.contains(".meas span = 4.00000000e-9"), "{out}");
+}
+
+#[test]
 fn m44_compat_dry_checks_control_flow_and_required_analyses() {
     let b = Bench::new();
     for bad in [

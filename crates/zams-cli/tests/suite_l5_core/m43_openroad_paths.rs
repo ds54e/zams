@@ -135,6 +135,56 @@ fn near(a: f64, b: f64, eps: f64) {
 }
 
 #[test]
+fn ideal_input_edges_drive_both_the_path_and_its_neighbour() {
+    let Some(f) = Fixture::new() else { return };
+    let sdc = f.read("top.sdc");
+    for port in ["a", "ag"] {
+        f.write("top.sdc", &sdc);
+        f.replace(
+            "top.sdc",
+            &format!("set_input_transition 0.02 [get_ports {port}]"),
+            "",
+        );
+        f.dump("max");
+        if port == "ag" {
+            // A late ideal aggressor drives u2/A back across the threshold.
+            // Preserve that real ambiguity, then restrict the window to
+            // offsets before the first crossing.
+            let report = f.check(5);
+            assert_eq!(first(&report)["quiet"]["status"].string(), "PASS");
+            assert!(first(&report)["aligned"]["reason"]
+                .string()
+                .contains("ambiguous crossing"));
+            f.replace("top.sdc", "0.22", "0.15");
+            f.dump("max");
+        }
+        let run = |threads: &str| {
+            f.output(
+                f.command().env("RAYON_NUM_THREADS", threads).args([
+                    "--min-paths",
+                    "1",
+                    "--threads",
+                    threads,
+                ]),
+                0,
+            )
+        };
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        let report = json::parse(&serial);
+        for case in ["quiet", "aligned"] {
+            assert_eq!(first(&report)[case]["status"].string(), "PASS");
+            near(
+                delay(&report, case),
+                first(&report)[case]["ngspice_delay"].number(),
+                0.1e-12,
+            );
+        }
+        assert!(delay(&report, "aligned") > delay(&report, "quiet"));
+    }
+}
+
+#[test]
 fn coupling_alignment() {
     let Some(f) = Fixture::new() else { return };
     for mode in ["max", "min"] {
