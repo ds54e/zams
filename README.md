@@ -37,9 +37,9 @@ Both presets match 5/5 ngspice ADC codes. See [docs/benchmarks.md](docs/benchmar
 
 ## Status & Links
 
-<a id="release-scope"></a>Zams v0.61.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases; pin the version for automation. See the [release notes](.github/release-notes/v0.61.0.md) and [changelog](CHANGELOG.md).
+<a id="release-scope"></a>Zams v0.62.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases; pin the version for automation. See the [release notes](.github/release-notes/v0.62.0.md) and [changelog](CHANGELOG.md).
 
-- <a id="guides"></a>**AI agents & full technical docs:** start with [llms.txt](llms.txt) (or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.61.0/llms.txt)) for the complete `docs/` index and invocation rules.
+- <a id="guides"></a>**AI agents & full technical docs:** start with [llms.txt](llms.txt) (or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.62.0/llms.txt)) for the complete `docs/` index and invocation rules.
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md) to report bugs or run local checks.
 
 Licensed under [Apache-2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

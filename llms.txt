@@ -1,8 +1,8 @@
-# Zams 0.61.0
+# Zams 0.62.0
 
 Run `zams <cmd> --help` first (and nested help such as `zams mismatch dc --help`). Offline, read matching `=== zams ...` sections in [docs/cli-help.txt](docs/cli-help.txt).
-Expect `zams 0.61.0` from `zams --version`. Run `zams demo` for a zero-file smoke check.
-Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.61.0/ and follow links relative to each source file.
+Expect `zams 0.62.0` from `zams --version`. Run `zams demo` for a zero-file smoke check.
+Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.62.0/ and follow links relative to each source file.
 
 ## Guides
 

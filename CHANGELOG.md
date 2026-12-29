@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.62.0 (2026-12-29)
+
+This release hardens transient, periodic, harmonic balance, loop-gain and mixed-signal cosimulation accuracy across edge cases while keeping 0-ULP thread determinism, and streamlines the human README and AI documentation entry point. See the [release notes](.github/release-notes/v0.62.0.md) for solver changes and verification details.
+
+- **Transient and transmission lines.** Preserved switch steps across cascaded and lossy `T`/`W`/`O` lines with mid-echo checkpoint parity, resolved smooth delayed waves in adaptive Trap and Gear, enforced ideal transformer voltage ratios, preserved diode anode lead currents during turnoff and smoothed the MOS1 reverse clamp.
+- **RF, harmonic balance and loop gain.** Fixed driven HB open-resistor constraints, absolute row tolerances and ideal supply rails; aligned forced PSS periods and fast ringing Floquet checks; and separated parallel MOS gates from Miller feedback in `stb --loops`.
+- **Monte Carlo, DC and OSDI.** Preserved `.nodeset` bias through built-in BSIM4 DC limiting, replayed SPICE hierarchy draws per Spectre Monte Carlo trial, bisected accepted transient steps for noise verification and refined OSDI Jacobian probes for small physical units.
+- **Mixed-signal cosimulation and docs.** Kept uniform cosim samples bit-exact across idle wakeups, accepted zero-based packed typedefs on host inputs, checkpointed VAMS instance RNGs with ordered `$strobe` output, and streamlined `README.md` and `llms.txt`.
+
 ## 0.61.0 (2026-12-28)
 
 This release speeds up sparse LU, cold DC recovery and OSDI device assembly on large extracted circuits while adding a deterministic 3D RC+CC PEX benchmark harness. See the [release notes](.github/release-notes/v0.61.0.md) for solver changes and limits.
