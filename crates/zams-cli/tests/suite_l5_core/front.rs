@@ -123,6 +123,37 @@ fn deterministic_rows(deck: &Deck, analysis: &str, probe: &str) -> Vec<Vec<f64>>
 }
 
 #[test]
+fn issue_2002_meyer_gate_keeps_the_disabled_pad_dc_solution() {
+    let src = "Disabled pad forced above VDD
+.model n nmos level=1 vto=0.4 kp=200u tox=4n
+.model p pmos level=1 vto=-0.4 kp=90u tox=4n
+mi1 enb en 0 0 n w=2u l=0.1u
+mi2 enb en vdd vdd p w=4u l=0.1u
+mp2 up en vdd vdd p w=4u l=0.1u
+mp4 p1 enb vdd vdd p w=8u l=0.1u
+mpo y up vdd vdd p w=160u l=0.1u
+Vdd vdd 0 1.5
+Ve en 0 0
+Vpad y 0 3.0";
+    let deck = Deck::new(src);
+    let op = |threads| output(deck.run("op", &["--threads", threads]));
+    let serial = op("1");
+    assert_eq!(serial, op("4"));
+    deck.write("test.sp", &src.replace(" tox=4n", ""));
+    assert_eq!(serial, op("1"));
+    let mut lines = serial.lines();
+    let names = lines.next().unwrap();
+    let values = lines.next().unwrap();
+    let read = |name| {
+        let i = names.split(',').position(|s| s == name).unwrap();
+        values.split(',').nth(i).unwrap().parse::<f64>().unwrap()
+    };
+    close(read("v(up)"), 1.5, 1e-9);
+    close(read("v(p1)"), 1.5, 1e-9);
+    close(read("i(vpad)") / -1.5357e11, 1., 1e-5);
+}
+
+#[test]
 fn issue_2074_k_card_binds_ngspice_and_short_winding_paths() {
     let src = "coupled coils
 .subckt coil a b

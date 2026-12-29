@@ -89,6 +89,12 @@ type WaveTerm = (usize, usize, Z);
 type Spectrum = Vec<Vec<Z>>;
 type Jacobian = (Matrix, Matrix);
 
+// Retry exhausted iterations only. Singular and non-finite systems keep
+// their original diagnostics.
+fn gmres_exhausted(err: &crate::api::AmsError) -> bool {
+    matches!(err, crate::api::AmsError::ProtocolViolation(s) if s == "periodic GMRES failed to converge")
+}
+
 /// Input failures detected before a harmonic balance solve starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HbInputDiagnostic {

@@ -100,6 +100,58 @@ fn fundamental(csv: &str) -> [f64; 3] {
 }
 
 #[test]
+fn issue_2001_pierce_high_q_full_hb_and_mc() {
+    let deck = "10 MHz Pierce
+.param lx=20m cx=12.665f
+Vdd vdd 0 1.8
+Rb vdd d 20k
+B1 d 0 i='400u*pow(0.1*ln(1+exp((v(g)-0.5)/0.1)),2)'
+Rf d g 100k
+C1 g 0 12p
+C2 d 0 12p
+Lm g m1 {lx}
+Rm m1 m2 30
+Cm m2 d {cx}
+C0 g d 2p";
+    let args = [
+        "--autonomous",
+        "--probe",
+        "v(g,d)",
+        "--fund",
+        "10meg",
+        "--band",
+        "9.95meg,10.05meg",
+        "--harmonics",
+        "31",
+    ];
+    // Independent clamped-arm solutions. These exercise the final slope
+    // check, the timing adjoint and the amplitude ladder, respectively.
+    for (l, c, reference) in [
+        ("lx=20m", "cx=12.665f", 10_008_005.237),
+        ("lx=30m", "cx=8.4433f", 10_005_376.733),
+        ("lx=40m", "cx=6.3325f", 10_004_032.622),
+    ] {
+        let solve = |threads| {
+            let flags = [&args[..], &["--set", l, "--set", c, "--threads", threads]].concat();
+            success(run(deck, &flags))
+        };
+        let orbit = solve("1");
+        assert_eq!(orbit, solve("4"));
+        let [hz, peak, phase] = fundamental(&orbit);
+        assert!((hz - reference).abs() < 0.1, "{hz}");
+        assert!((peak - 2.1).abs() < 0.01, "{peak}");
+        assert_eq!(phase, 0.);
+    }
+    let flags = [&args[..], &["--runs", "2", "--seed", "1", "--threads", "1"]].concat();
+    let trials = success(analysis("mc", deck, &flags));
+    assert_eq!(trials.lines().count(), 3);
+    for row in trials.lines().skip(1) {
+        let hz: f64 = row.split(',').nth(2).unwrap().parse().unwrap();
+        assert!((hz - 10_008_005.237).abs() < 0.1, "{row}");
+    }
+}
+
+#[test]
 fn crystal_clamped_arm_matches_full_hb_and_scales_to_q_1e7() {
     for q in [1e4, 1e5, 1e6, 1e7] {
         // SF=2 leaves a marginal DC mode. SF=3 damps it and doubles

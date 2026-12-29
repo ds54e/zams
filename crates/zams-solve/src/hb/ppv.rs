@@ -491,7 +491,8 @@ impl Circuit {
         // Preserve the established rounding of small high-Q reference
         // problems. Unresolved pairs also need the assembled pencil.
         let deflate = matches!(mesh, stability::AutonomousMesh::UnresolvedPair);
-        if deflate && order > 2048 {
+        const MAX_ASSEMBLED_ORDER: usize = 2048;
+        if deflate && order > MAX_ASSEMBLED_ORDER {
             return Err(error(
                 "autonomous transverse Floquet deflation exceeds order limit",
             ));
@@ -503,8 +504,8 @@ impl Circuit {
         } else {
             None
         };
-        let (v1, mu) = if order <= 128 || deflate {
-            let matrix = bordered_transpose(&e.jacobians, &b[..=k], border, omega);
+        let assembled = |jacs: &[Jacobian]| -> Result<_> {
+            let matrix = bordered_transpose(jacs, &b[..=k], border, omega);
             let mut rhs = vec![0.; matrix.dim()];
             *rhs.last_mut().unwrap() = 1.;
             let (mut w, _) =
@@ -522,9 +523,30 @@ impl Circuit {
             for z in v1.iter_mut().skip(1).flatten() {
                 *z = *z * 0.5;
             }
-            (v1, mu)
+            Ok((v1, mu))
+        };
+        let (v1, mu) = if order <= 128 || deflate {
+            assembled(&e.jacobians)?
         } else {
-            iterative_adjoint(&system, std::mem::take(&mut e.jacobians), &b[..=k], border)?
+            match iterative_adjoint(&system, std::mem::take(&mut e.jacobians), &b[..=k], border) {
+                Err(err) if order <= MAX_ASSEMBLED_ORDER && gmres_exhausted(&err) => {
+                    // A narrow resonance can also stall the adjoint. The
+                    // iterative solve subtracted the mean stamps in place.
+                    // Recover the original pencil only on this bounded retry.
+                    let mut samples = system.phase_samples(
+                        x,
+                        0.,
+                        SampleMode::Newton,
+                        n,
+                        &mut PhaseGrid::default(),
+                    )?;
+                    if let Some(plan) = &conversion {
+                        plan.resample(&mut samples.jacobians);
+                    }
+                    assembled(&samples.jacobians)?
+                }
+                result => result?,
+            }
         };
         if !mu.is_finite() || mu.abs() > 1e-9 {
             return Err(error(format!(

@@ -520,6 +520,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     ]
     .iter()
     .any(|k| flags.contains_key(*k))
+        || (auto && flags.contains_key("--harmonics"))
     {
         if flags.get("--engine").is_some_and(|s| s == "hb") {
             return Err(

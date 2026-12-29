@@ -418,6 +418,45 @@ struct Oscillator {
     seed: Seed,
     probe: Probe,
     band: (f64, f64),
+    zeros: Vec<usize>,
+}
+
+// A homogeneous linear row with just one remaining term and nonzero G
+// fixes that unknown to zero at DC and at every harmonic. Propagate these
+// constraints through e.g. a grounded test source and its RC filter.
+// The probe injects into both test rows during the amplitude ladder.
+fn fixed_zeros(
+    circuit: &Circuit,
+    probe: Probe,
+    (g, c): &Jacobian,
+    drive: &[f64],
+    pattern: &CscPattern,
+) -> Vec<usize> {
+    let linear = HbDevices::new(circuit).linear_rows;
+    let mut fixed = vec![false; g.dim()];
+    let eligible =
+        |&i: &usize| linear[i] && drive[i] == 0. && i != probe.row && i != probe.return_row().0;
+    let mut pending: Vec<_> = (0..g.dim()).filter(eligible).collect();
+    let mut zeros = Vec::new();
+    while let Some(i) = pending.pop() {
+        let mut terms = g.row(i).iter().filter(|&&(j, v)| v != 0. && !fixed[j]);
+        let Some(&(j, _)) = terms.next() else {
+            continue;
+        };
+        if j == probe.p
+            || terms.next().is_some()
+            || c.row(i)
+                .iter()
+                .any(|&(k, v)| v != 0. && k != j && !fixed[k])
+        {
+            continue;
+        }
+        fixed[j] = true;
+        zeros.push(j);
+        let rows = &pattern.row_idx[pattern.col_ptr[j]..pattern.col_ptr[j + 1]];
+        pending.extend(rows.iter().copied().filter(eligible));
+    }
+    zeros
 }
 
 fn truncated(e: &crate::api::AmsError) -> bool {
@@ -524,6 +563,7 @@ impl Oscillator {
             physical,
         } = workspace;
         resize_rows(column, x.len(), x[0].len());
+        project_zeros(&mut x, &self.zeros);
         let mut guard = NewtonGuard::default();
         let mut predicted = None;
         loop {
@@ -550,8 +590,9 @@ impl Oscillator {
             scratch.precondition_newton(blocks, &e.residual);
             guard.begin(&scratch.rhs)?;
             blocks.linear_solves += 1;
-            self.solve_step(blocks, stage, &e.jacobians, column, scratch)
+            self.solve_step(blocks, stage, &e.jacobians, column, &e.residual, scratch)
                 .map_err(|e| guard.linear_failure(e))?;
+            project_zeros(&mut scratch.matvec.input, &self.zeros);
             scratch.matvec.grid.spare.jacobians = e.jacobians;
             let mut residual = e.residual;
             // A full step usually wins. Its F and Q are identical in both
@@ -616,8 +657,8 @@ impl Oscillator {
         self.system
             .product_into(&direction, &jacobians, &mut scratch.matvec.grid, &mut rhs);
         self.transform(&mut rhs[1], stage, 0.);
-        scratch.precondition(blocks, rhs);
-        self.solve_step(blocks, stage, &jacobians, column, scratch)?;
+        scratch.precondition_newton(blocks, &rhs);
+        self.solve_step(blocks, stage, &jacobians, column, &rhs, scratch)?;
         let slope = scratch.matvec.input[1][p].re;
         if !slope.is_finite() || slope <= 0. {
             return Err(error("unresolved or unstable Kurokawa conductance slope"));
@@ -627,8 +668,8 @@ impl Oscillator {
         // to B = seed.slope. All other harmonic voltages respond freely.
         direction[1][p] = Z::default();
         direction[1][self.probe.row] = Z::new(0., 1.);
-        scratch.precondition(blocks, direction);
-        self.solve_step(blocks, stage, &jacobians, column, scratch)?;
+        scratch.precondition_newton(blocks, &direction);
+        self.solve_step(blocks, stage, &jacobians, column, &direction, scratch)?;
         let db_deta = self.seed.slope / scratch.matvec.input[1][p].im;
         if !db_deta.is_finite() || db_deta <= 0. {
             return Err(error("unresolved or unstable Kurokawa susceptance slope"));
@@ -642,11 +683,10 @@ impl Oscillator {
         stage: Stage,
         jacobians: &[Jacobian],
         column: &[Vec<Z>],
+        rhs: &[Vec<Z>],
         scratch: &mut HbGmresScratch,
     ) -> Result<()> {
-        // A high-Q motional branch loses significant digits in G + jωC.
-        // Use inexact Newton corrections and test the full nonlinear residual.
-        scratch.solve(blocks, 1e-6, 32, |v, grid, r| {
+        let multiply = |v: &mut Spectrum, grid: &mut PhaseGrid, r: &mut Spectrum| {
             let slot = v[1][self.probe.p];
             let (dv, di) = match stage {
                 Stage::Ladder { half } => (0., half * slot.re),
@@ -658,7 +698,29 @@ impl Oscillator {
                 *r += *q * slot.im;
             }
             self.transform(&mut r[1], stage, di);
-        })
+        };
+        match scratch.solve(blocks, 1e-6, 32, multiply) {
+            Err(e) if gmres_exhausted(&e) => {
+                // A high-Q motional branch amplifies cancellation in the
+                // recomputed product M^-1 Jv. Retry J M^-1 y = b so GMRES
+                // checks the original equations at the same tolerance.
+                let mut work = Vec::new();
+                let mut product = Spectrum::new();
+                let mut inverse = |v: &[f64], x: &mut Spectrum| {
+                    unpack_into(v, blocks.pattern.n, x);
+                    blocks.solve_into(x, &mut work);
+                };
+                let x = &mut scratch.matvec.input;
+                let y = gmres(&pack(rhs), 1e-14, 1e-6, |v, out| {
+                    inverse(v, x);
+                    multiply(x, &mut scratch.matvec.grid, &mut product);
+                    pack_into(&product, out);
+                })?;
+                inverse(&y, x);
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn orbit(
@@ -1169,6 +1231,7 @@ impl Circuit {
             return Err(err);
         };
         let seed = seeds.swap_remove(index);
+        let zeros = fixed_zeros(&circuit, probe, &jac, &dc_drive, &blocks.pattern);
         let system = System {
             drive_bin: 1,
             load: None,
@@ -1184,6 +1247,7 @@ impl Circuit {
             seed,
             probe,
             band,
+            zeros,
         };
         let half = 0.5 * options.initial_amplitude;
         let orbit = match oscillator.orbit(dc.clone(), first, half, &mut blocks) {
@@ -2163,6 +2227,7 @@ mod tests {
             },
             probe,
             band: (0.9, 1.1),
+            zeros: vec![],
         };
         let mut workspace = OscillatorWorkspace::default();
         let stage = Stage::Free {

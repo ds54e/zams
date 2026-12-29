@@ -477,6 +477,11 @@ pub trait DeviceEval: Send + Sync {
     fn resist_entry(&self, _row: usize, _col: usize) -> bool {
         true
     }
+    /// Dependencies for the DC block solve after imposing any independent
+    /// algebraic constraints on private device variables.
+    fn dc_block_entry(&self, row: usize, col: usize) -> bool {
+        self.resist_entry(row, col)
+    }
     /// Structural support over all biases. Override for sparse terminal charge laws.
     fn charge_entry(&self, _row: usize, _col: usize) -> bool {
         self.has_nonlinear_charge()

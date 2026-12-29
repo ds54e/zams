@@ -12,6 +12,59 @@ fn diagnostic(text: &str, name: &str) -> f64 {
 }
 
 #[test]
+fn issue_1999_autonomous_shooting_rejects_harmonic_order() {
+    let bench = Bench::new();
+    let deck = lc_tank(100.);
+    for (command, options) in [
+        ("pss", &["--autonomous"][..]),
+        ("pnoise", &["--autonomous", "--frequency", "10k"]),
+        ("osc", &[]),
+    ] {
+        for order in ["banana", "-3", "0", "9"] {
+            let args = [options, &["--probe", "v(tank)", "--harmonics", order]].concat();
+            let out = bench.analysis(command, "tank.sp", &deck, &args);
+            assert_eq!(out.status.code(), Some(2), "{command} {args:?} {out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains("harmonic balance options require --engine hb"));
+        }
+    }
+}
+
+#[test]
+fn issue_2000_zero_bias_control_retains_the_lc_orbit_and_pxf() {
+    let bench = Bench::new();
+    let run = |control: &str, extra: &[&str]| {
+        let deck = format!(
+            "LC with supply disturbance
+Vdd vdd 0 1.2
+{control}
+Es vddi vdd nf 0 1
+L1 op vddi 100n
+C1 op 0 25p
+R1 op vddi 1k
+B1 op vddi i='-2m*v(op,vddi)+1m*pow(v(op,vddi),3)'
+.hb auto 100meg 9 v(op)"
+        );
+        success(bench.analysis("hb", "lc.sp", &deck, extra))
+    };
+    let filter = "Vtest nt 0 0\nRf nt nf 100k\nCf nf 0 1p";
+    let reference = run("Vtest nf 0 0", &[]);
+    let hz = cell(&reference, 1, "fundamental_hz");
+    let peak = cell(&reference, 1, "amplitude");
+    for control in [filter, "Rx nf 0 1k"] {
+        let orbit = run(control, &["--threads", "1"]);
+        assert_eq!(orbit, run(control, &["--threads", "4"]));
+        assert!((cell(&orbit, 1, "fundamental_hz") / hz - 1.).abs() < 1e-10);
+        assert!((cell(&orbit, 1, "amplitude") / peak - 1.).abs() < 1e-10);
+    }
+    let pxf = run(filter, &["--pxf", "100k,10meg", "--source", "Vtest"]);
+    for row in 0..2 {
+        assert!((cell(&pxf, row, "f0_hz") / hz - 1.).abs() < 1e-10);
+    }
+}
+
+#[test]
 fn wien_bridge_accepts_the_ideal_gain_output_as_phase_reference() {
     let bench = Bench::new();
     let run = |gain: &str, probe, threads| {

@@ -11539,7 +11539,7 @@ impl Core {
         for dev in &self.devices {
             for (r, &i) in dev.0.nodes().iter().enumerate() {
                 for (c, &j) in dev.0.nodes().iter().enumerate() {
-                    if dev.0.resist_entry(r, c) {
+                    if dev.0.dc_block_entry(r, c) {
                         stamp(pattern, i, j, 1.);
                     }
                 }

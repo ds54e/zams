@@ -818,6 +818,12 @@ impl DeviceEval for MeyerGate {
     fn charge_conserving_terminals(&self) -> bool {
         false
     }
+    fn dc_block_entry(&self, row: usize, col: usize) -> bool {
+        // Each private rate satisfies F_k = x_k = 0 at DC. Once those
+        // singleton blocks are solved, fraction(V) * x_k cannot couple
+        // the terminal voltages, even across a conducting body diode.
+        col >= 4 && (row < 4 || row == col)
+    }
     fn charge_entry(&self, row: usize, col: usize) -> bool {
         row >= 4 && (col == 1 || col == [0, 2, 3][row - 4])
     }
