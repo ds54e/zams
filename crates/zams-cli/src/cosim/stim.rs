@@ -47,7 +47,38 @@ pub(super) fn veryl_top(flags: &Flags, top: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn host_bounds(host: &[HostPort]) -> Result<Bounds> {
+fn host_bounds(host: &[HostPort], words: &[&str], top: Option<&str>) -> Result<Bounds> {
+    let inventory = ports::inventory::extract(words, top)?;
+    let mut typedefs = BTreeMap::new();
+    let mut bounds = Bounds::new();
+    for port in host.iter().filter(|p| p.init.len() > 1) {
+        let unresolved = || {
+            format!(
+                "COSIM-WIDTH: unresolved range on host port {}.{}",
+                inventory.top, port.name
+            )
+        };
+        let decl = inventory.ports.get(&port.name).ok_or_else(unresolved)?;
+        let (left, right) = if let Some(range) = decl.bounds {
+            range
+        } else {
+            // Hidden typedefs use [width-1:0]. Do not silently relabel
+            // an ascending or shifted bus, or treat a scalar as a bus.
+            if typedefs.is_empty() {
+                typedefs = ports::zero_based_typedef_ports(words, &inventory.top)?;
+            }
+            let left = typedefs.get(port.name.as_str()).ok_or_else(unresolved)?;
+            (left.unwrap_or((port.init.len() - 1) as i128), 0)
+        };
+        if left.abs_diff(right) != (port.init.len() - 1) as u128 {
+            return Err(format!("COSIM-WIDTH: host width mismatch on {}", port.name).into());
+        }
+        bounds.insert(port.name.clone(), (left, right));
+    }
+    Ok(bounds)
+}
+
+fn load_host_bounds(host: &[HostPort]) -> Result<Bounds> {
     // Include directories are consumed separately by the command parser.
     // MC bypasses standalone stimulus validation and takes named SV inputs.
     let args = crate::env_compat::arguments()?;
@@ -76,27 +107,6 @@ fn host_bounds(host: &[HostPort]) -> Result<Bounds> {
         })
         .collect::<Vec<_>>();
     let top = flags.get("--top").map(String::as_str);
-    let inspect = |words: &[&str]| -> Result<Bounds> {
-        let inventory = ports::inventory::extract(words, top)?;
-        let mut bounds = Bounds::new();
-        for port in host.iter().filter(|p| p.init.len() > 1) {
-            let (left, right) = inventory
-                .ports
-                .get(&port.name)
-                .and_then(|p| p.bounds)
-                .ok_or_else(|| {
-                    format!(
-                        "COSIM-WIDTH: unresolved range on host port {}.{}",
-                        inventory.top, port.name
-                    )
-                })?;
-            if left.abs_diff(right) != (port.init.len() - 1) as u128 {
-                return Err(format!("COSIM-WIDTH: host width mismatch on {}", port.name).into());
-            }
-            bounds.insert(port.name.clone(), (left, right));
-        }
-        Ok(bounds)
-    };
     if controller::requested(flags) {
         // The controller interface carries widths only.
         let inputs = sv_files(flags, &includes)?
@@ -113,12 +123,12 @@ fn host_bounds(host: &[HostPort]) -> Result<Bounds> {
                 return Ok(Bounds::new());
             }
         }
-        inspect(&words)
+        host_bounds(host, &words, top)
     } else {
         let backend = Backend::select(flags)?;
         let (project, args) = sv_project(flags, &includes, &backend)?;
         ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
-            inspect(words)
+            host_bounds(host, words, top)
         })
     }
 }
@@ -157,7 +167,7 @@ impl Host {
     pub fn new(ports: &[HostPort], labels: &mut Vec<String>) -> Self {
         let ranges = if ports.iter().any(|p| p.init.len() > 1) {
             HOST_BOUNDS
-                .get_or_init(|| host_bounds(ports).map_err(|e| e.to_string()))
+                .get_or_init(|| load_host_bounds(ports).map_err(|e| e.to_string()))
                 .as_ref()
                 .ok()
         } else {
@@ -449,6 +459,41 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_bounds_distinguish_typedefs_from_unknown_ranges() -> Result<()> {
+        let host = [HostPort {
+            name: "sel".into(),
+            init: vec![Logic::Low, Logic::High],
+        }];
+        let inspect = |decl: &str| {
+            let src = format!(
+                "package p; parameter W=2; typedef logic [1:0] sel_t;
+                 typedef logic [W-1:0] word_t; typedef logic [2:0] wide_t; endpackage
+                 typedef logic [0:1] sel_t;
+                 module dut {decl}; endmodule"
+            );
+            host_bounds(&host, &ports::tokens(&src), Some("dut"))
+        };
+        assert_eq!(inspect("(input p::sel_t sel)")?["sel"], (1, 0));
+        assert_eq!(inspect("(sel); input p::sel_t sel")?["sel"], (1, 0));
+        assert_eq!(inspect("(input p::word_t sel)")?["sel"], (1, 0));
+        assert_eq!(inspect("import p::*; (input sel_t sel)")?["sel"], (1, 0));
+        assert_eq!(inspect("(input wire [4:5] sel)")?["sel"], (4, 5));
+        for decl in [
+            "(input sel_t sel)",
+            "(input p::wide_t sel)",
+            "(input wire [W-1:0] sel)",
+            "(input wire [2:0] sel)",
+            "(input wire sel)",
+            "(input p::sel_t other)",
+        ] {
+            let err = inspect(decl).unwrap_err();
+            assert!(err.to_string().contains("COSIM-WIDTH"), "{decl}: {err}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn private_grants_are_verified_before_publication() {
         let host = Host {

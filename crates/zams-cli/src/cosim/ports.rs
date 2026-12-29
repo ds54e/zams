@@ -11,6 +11,7 @@ pub(super) mod readmem;
 mod sky130;
 use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
+pub(super) use hierarchy::zero_based_typedef_ports;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},

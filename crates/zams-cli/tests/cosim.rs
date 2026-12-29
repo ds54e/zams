@@ -397,6 +397,64 @@ R1 n1 0 10k
     }
 
     #[test]
+    fn package_typedef_host_drives_the_declared_bits() {
+        let b = Bench::new();
+        b.put(
+            "dut.sp",
+            "host\nVdd vdd 0 1\nV0 a0 0 0\nV1 a1 0 1\nR0 qa 0 1k\nR1 qb 0 1k\n.tran 10p 1n\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
+            "host":[{"port":"sel","width":2,"init":"10"}],
+            "a2d":[{"port":"a","nodes":["a0","a1"]}],
+            "d2a":[{"port":"qa","node":"qa"},{"port":"qb","node":"qb"}]}}}"#,
+        );
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1fs
+            package p; typedef logic [1:0] sel_t; endpackage
+            module sar(input wire [1:0] a, input p::sel_t sel, output wire qa, qb);
+                assign qa = sel[0] ^ a[0];
+                assign qb = sel[1] & a[1];
+            endmodule",
+        );
+        let out = success(b.cosim(
+            "dut.sp",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--no-wave",
+                "--probe",
+                "v(qa),v(qb),d(sel[0]),d(sel[1])",
+            ],
+        ));
+        assert_eq!(scalar(&out, "d(sel[0])"), 0.);
+        assert_eq!(scalar(&out, "d(sel[1])"), 1.);
+        assert_eq!(scalar(&out, "v(qa)"), 0.);
+        assert!((scalar(&out, "v(qb)") - 1000. / 1050.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn host_rejects_unresolved_and_mismatched_explicit_ranges() {
+        let b = host_bench();
+        for (range, reason) in [
+            ("W-1:0", "COSIM-WIDTH: unresolved range [W-1:0] on sar.sel"),
+            ("2:0", "COSIM-WIDTH: host width mismatch on sel"),
+        ] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "module sar(input wire [{range}] sel, output a,b);
+                     localparam W=2;
+                     assign a=sel[1]; assign b=sel[0]; endmodule"
+                ),
+            );
+            reject(&b, &["--digital-backend", "icarus"], reason);
+        }
+    }
+
+    #[test]
     fn host_probes_waves_and_stimulus_use_declared_indices() {
         let b = host_bench();
         for (left, right) in [(0, 1), (5, 4)] {

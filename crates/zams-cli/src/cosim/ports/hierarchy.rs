@@ -273,6 +273,7 @@ fn child_in_body<'a>(
 #[derive(Clone)]
 enum SignalType<'a> {
     Logic,
+    Packed(Words<'a>),
     Real,
     Array,
     Aggregate(Rc<BTreeMap<&'a str, SignalType<'a>>>),
@@ -285,6 +286,9 @@ fn data_type<'a>(prefix: Words<'a>, types: &Types<'a>) -> Option<SignalType<'a>>
     let mut kind = None;
     for (i, &word) in prefix.iter().enumerate() {
         match word {
+            "[" if super::logic_kind(&prefix[..i]) => {
+                return Some(SignalType::Packed(&prefix[i..]));
+            }
             "[" | "=" => break,
             "struct" | "union" => {
                 let tail = &prefix[i..];
@@ -427,6 +431,32 @@ fn unit_types(words: Words<'_>) -> Types<'_> {
         }
     }
     types
+}
+
+// Keep known left bounds for width checks. A package constant may hide
+// the width of a [size-1:0] typedef until the simulator elaborates it.
+pub(in crate::cosim) fn zero_based_typedef_ports<'a>(
+    words: Words<'a>,
+    top: &str,
+) -> Result<BTreeMap<&'a str, Option<i128>>> {
+    let (imports, ports, body) = module_parts(definition(&modules(words), top)?)?;
+    let mut types = unit_types(words);
+    add_types(declarations(imports), &mut types);
+    let inputs = declarations(body).filter(|item| item.starts_with(&["input"]));
+    Ok(std::iter::once(ports)
+        .chain(inputs)
+        .flat_map(|item| signals(item, &types))
+        .filter_map(|(name, ty)| {
+            let SignalType::Packed(dim @ ["[", left @ .., ":", "0", "]"]) = ty else {
+                return None;
+            };
+            if left.is_empty() || left.contains(&"]") || super::oversized_index(left) {
+                return None;
+            }
+            let msb = super::range_bounds(dim, &[]).map(|(i, _)| i);
+            msb.is_none_or(|i| i >= 0).then_some((name, msb))
+        })
+        .collect())
 }
 
 fn named_block<'a>(body: Words<'a>, name: &str) -> Result<Option<Words<'a>>> {
