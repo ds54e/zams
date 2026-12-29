@@ -2038,6 +2038,43 @@ impl Circuit {
         Ok(Some(x))
     }
 
+    // Settle discrete controls while the hints still hold. The released
+    // solution of an open feedback loop can be in a different basin, and a
+    // self-controlled switch may never change state after release.
+    pub(super) fn seed_nodeset_switches(
+        &mut self,
+        t: f64,
+        backend: &Backend,
+        terms: DcTerms,
+    ) -> Result<()> {
+        if !terms.cold_init
+            || self.core.nodeset.is_empty()
+            || !self.has_discrete_switches()
+            || self.nodeset_clamps().is_empty()
+        {
+            return Ok(());
+        }
+        let Some(mut seed) = self.cold_dc_seed(t, &self.core.init, terms)? else {
+            return Ok(());
+        };
+        // A conflicting hint is optional. Only adopt a settled switch word,
+        // never the clamped voltages or a partial sequence of transitions.
+        let mut trial = self.clone();
+        let stop = AtomicBool::new(false);
+        for _ in 0..32 {
+            let search = DcSearch::new(&trial, t, backend, terms, &stop);
+            let Some(x) = search.nodeset_trial(&seed)? else {
+                break;
+            };
+            if !trial.update_switches(&x) {
+                self.switches = trial.switches;
+                break;
+            }
+            seed = x;
+        }
+        Ok(())
+    }
+
     pub(super) fn dc_op_with_terms(
         &self,
         t: f64,
@@ -2172,21 +2209,8 @@ impl Circuit {
         // conflicting with an ideal source can make this trial singular.
         if terms.cold_init && self.traits().nonlinear() && !self.nodeset_clamps().is_empty() {
             let seed = cold.as_deref().unwrap_or(guess);
-            let held = DcTerms {
-                clamp_nodeset: true,
-                ..terms
-            };
-            // A saturated device can have zero output conductance at the
-            // first tangent. Retain the hints throughout Gmin recovery.
-            let trial = match self.dc_newton(t, seed, backend, held, stop) {
-                Err(e) if !is_fatal_osdi_error(&e) => search.warm_start(seed, held),
-                result => result,
-            };
-            self.native_restore(history)?;
-            match trial {
-                Ok(x) => cold = Some(x),
-                Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                Err(_) => (),
+            if let Some(x) = search.nodeset_trial(seed)? {
+                cold = Some(x);
             }
         }
         let guess = cold.as_deref().unwrap_or(guess);
@@ -3329,6 +3353,28 @@ impl<'a> DcSearch<'a> {
                 check_stop(self.stop)?;
                 Ok(None)
             }
+        }
+    }
+
+    fn nodeset_trial(&self, seed: &[f64]) -> Result<Option<Vec<f64>>> {
+        let held = DcTerms {
+            clamp_nodeset: true,
+            ..self.terms
+        };
+        // A saturated device can have zero output conductance at the
+        // first tangent. Retain the hints throughout Gmin recovery.
+        let trial = match self
+            .circuit
+            .dc_newton(self.t, seed, self.backend, held, self.stop)
+        {
+            Err(e) if !is_fatal_osdi_error(&e) => self.warm_start(seed, held),
+            result => result,
+        };
+        self.circuit.native_restore(&self.history)?;
+        match trial {
+            Ok(x) => Ok(Some(x)),
+            Err(e) if is_fatal_osdi_error(&e) => Err(e),
+            Err(_) => Ok(None),
         }
     }
 

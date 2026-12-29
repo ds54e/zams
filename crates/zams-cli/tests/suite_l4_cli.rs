@@ -606,6 +606,182 @@ I0 a 0 PWL(0 0 1n 100u 50n 100u 51n 0)
     }
 
     #[test]
+    fn switch_settling_preserves_then_releases_nodesets_1971() {
+        let bench = Bench::new();
+        let latch = "Clocked latch in hold
+Vdd vdd 0 1.8
+Vck ck 0 1.8
+Vckb ckb 0 0
+Vd d 0 1.8
+S1 d a ckb 0 sw
+S2 fb a ck 0 sw
+M1 qb a 0 0 nm w=1u l=0.2u
+M2 qb a vdd vdd pm w=2u l=0.2u
+M3 fb qb 0 0 nm w=1u l=0.2u
+M4 fb qb vdd vdd pm w=2u l=0.2u
+.model nm nmos(level=1 vto=0.5 kp=200u lambda=0.05)
+.model pm pmos(level=1 vto=-0.5 kp=80u lambda=0.05)
+.model sw sw(vt=0.9 vh=0.1 ron=100 roff=1g)
+.nodeset v(a)=0
+.tran 1n 20n
+.end";
+        let high = latch
+            .replace("Vd d 0 1.8", "Vd d 0 0")
+            .replace("v(a)=0", "v(a)=1.8 v(fb)=1.8 v(qb)=0");
+        for (deck, a) in [(latch, 0.), (high.as_str(), 1.8)] {
+            bench.write("hold.sp", deck);
+            for mode in ["dc", "sim"] {
+                let out =
+                    bench.one_and_four(&[mode, "--netlist", "hold.sp", "--probe", "v(a),v(qb)"], 0);
+                let csv = std::str::from_utf8(&out.stdout).unwrap();
+                assert!(csv.lines().count() > 1);
+                for row in csv.lines().skip(1) {
+                    let values = numbers(row);
+                    let [va, vb] = values[values.len() - 2..] else {
+                        panic!("{row}")
+                    };
+                    assert!(
+                        (va - a).abs() < 2e-6 && (vb - (1.8 - a)).abs() < 2e-6,
+                        "{row}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_noise_requires_resolved_diffusion_1972() {
+        let bench = Bench::new();
+        let deck = "Filtered switch control
+Vdd vdd 0 5
+R1 vdd x 10k
+C1 x 0 100n
+Rf x xf 100
+Cf xf 0 100p
+S1 x 0 xf 0 sw
+.model sw sw(ron=1k roff=1g vt=2.5 vh=1)
+.tran 1u 20m uic
+.end";
+        bench.write("relax.sp", deck);
+        let pss = [
+            "pss",
+            "--autonomous",
+            "--poincare",
+            "--netlist",
+            "relax.sp",
+            "--period",
+            "1m",
+            "--start",
+            "10m",
+        ];
+        let noise = [&pss[..], &["--pnoise", "--frequency", "1"]].concat();
+        // Both meshes resolve the period, but neither resolves the 10 ns pole.
+        bench.one_and_four(&pss, 0);
+        // At 1 us both meshes miss similar amounts of noise. At 100 ns
+        // the two integrated diffusion coefficients disagree directly.
+        for step in ["1u", "100n"] {
+            bench.write("relax.sp", &deck.replace("1u", step));
+            let out = bench.one_and_four(&noise, 4);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("diffusion") && err.contains("step") && !err.contains("STABLE"),
+                "{err}"
+            );
+        }
+        // Increasing R preserves kT/C and brings the pole within the mesh.
+        bench.write("relax.sp", &deck.replace("xf 100\n", "xf 10k\n"));
+        let out = bench.one_and_four(&noise, 0);
+        let row = numbers(
+            std::str::from_utf8(&out.stdout)
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap(),
+        );
+        assert!((row[3] / 2.74e-14 - 1.).abs() < 0.02, "{row:?}");
+    }
+
+    #[test]
+    fn adaptive_envelope_checks_between_carrier_samples_1973() {
+        let bench = Bench::new();
+        for (phase, threshold, k) in [(30, "0.997", "3"), (10, "0.997", "3"), (26, "0.9998", "7")] {
+            let deck = format!(
+                "Peak limiter
+V1 in 0 SIN(0 1 1meg 0 0 {phase})
+R1 in 0 1k
+B1 0 o I='1m*v(in)-5m*max(0,v(in)-{threshold})/(1-{threshold})'
+R2 o 0 1k
+C2 o 0 1p
+.tran 0.2n 10u 0 0.2n
+.end"
+            );
+            bench.write("clip.sp", &deck);
+            let args = [
+                "rf",
+                "--engine",
+                "envlp",
+                "--netlist",
+                "clip.sp",
+                "--probe",
+                "v(o)",
+                "--fund",
+                "1meg",
+                "--harmonics",
+                k,
+                "--pwl",
+                "0,0.4;10u,1;40u,1",
+                "--adaptive",
+                "--stop",
+                "40u",
+            ];
+            let out = bench.one_and_four(&args, 3);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("harmonic truncation"), "{err}");
+        }
+    }
+
+    #[test]
+    fn autonomous_shooting_cannot_damp_a_growing_resonance_1974() {
+        let bench = Bench::new();
+        let deck = "10 MHz oscillator coupled to a 600 MHz tank
+L1 x 0 0.253303u
+C1 x 0 1n
+B1 x 0 I='-1m*v(x)+0.33333m*v(x)**3'
+Cc x z 1p
+Lz z 0 0.7036n
+Cz z 0 100p
+Bz z 0 I='-2m*v(z)+2m*v(z)**3'
+Ik 0 x PWL(0 0 1n 10m 2n 0)
+.tran 1n 20u
+.end";
+        let args = [
+            "pss",
+            "--autonomous",
+            "--netlist",
+            "tank.sp",
+            "--period",
+            "100n",
+            "--probe",
+            "v(x)",
+        ];
+        bench.write("tank.sp", deck);
+        for extra in [&[][..], &["--pnoise", "--frequency", "1k"]] {
+            let out = bench.one_and_four(&[&args[..], extra].concat(), 4);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("transverse Floquet") && err.contains("step"),
+                "{err}"
+            );
+        }
+        // Same resonance and step, but the parasitic conductance now dissipates energy.
+        bench.write(
+            "tank.sp",
+            &deck.replace("Bz z 0 I='-2m*v(z)+2m*v(z)**3'", "Rz z 0 500"),
+        );
+        bench.one_and_four(&args, 0);
+    }
+
+    #[test]
     fn oscillator_mesh_checks_gain_and_diffusion_1923() {
         let bench = Bench::new();
         let verify = |axis, probe, period, quantity: &str| {

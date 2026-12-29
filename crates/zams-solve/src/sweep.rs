@@ -1030,6 +1030,7 @@ impl Circuit {
             Some(seed) => self.predicted_bias(seed, backend, terms)?,
             None => None,
         };
+        self.seed_nodeset_switches(0., backend, terms)?;
         let mut x = match predicted {
             Some(x) => x,
             None => self.dc_op_with_scratch(0., guess, backend, terms, prev_bias, scratch)?,

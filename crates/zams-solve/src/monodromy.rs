@@ -1391,6 +1391,7 @@ pub struct AutonomousOrbit {
     pub closure_error: f64,
     samples: Vec<(f64, Arc<[f64]>)>,
     fine: Shot,
+    damping: f64,
     weights: std::sync::OnceLock<Result<PhaseWeights>>,
     workers: usize,
     phase_bands: std::sync::OnceLock<shooting_noise::PhaseBands>,
@@ -1674,7 +1675,7 @@ impl Shot {
         Ok(dx)
     }
 
-    fn check_transverse_stability(&self, probe: Node) -> Result<f64> {
+    fn check_transverse_stability(&self, probe: Node, damping: f64) -> Result<f64> {
         // Differentiate the return map on x[probe] = v_cross. Adjusting the
         // period by -T * column[probe] / period_column[probe] returns each
         // perturbation to the section and removes the neutral phase direction.
@@ -1710,7 +1711,13 @@ impl Shot {
         {
             return Err(error("autonomous shooting requires a stable cycle with all transverse Floquet multipliers inside the unit circle"));
         }
-        Ok(values.iter().map(|mu| mu.abs()).fold(0., f64::max))
+        let radius = values.iter().map(|mu| mu.abs()).fold(0., f64::max);
+        if radius >= 1. - damping {
+            return Err(crate::api::AmsError::FloquetUnresolved(format!(
+                "autonomous transverse Floquet stability unresolved: mesh damping {damping:e} can hide growth at radius {radius:e}, reduce the .tran maximum step"
+            )));
+        }
+        Ok(radius)
     }
 
     // Transpose the same equilibrated border used by correction. With D =
@@ -1963,6 +1970,20 @@ impl AutonomousOrbit {
         if closure_error > 1. {
             return Err(error("autonomous one-period replay did not close"));
         }
+        // The probe waveform can converge while TR-BDF2 damps a fast
+        // transverse resonance on both meshes. Bound loss on the verified
+        // orbit while native device state is still isolated. Unresolved
+        // local growth leaves no margin for a stability claim.
+        let damping = super::events::mesh_damping(fine.steps.iter().map(|s| {
+            (
+                &circuit,
+                s.end,
+                s.end - s.start,
+                s.state.clone(),
+                Method::TrBdf2,
+            )
+        }))?
+        .unwrap_or(1.);
         Ok(Self {
             period: fine.period,
             coarse_period,
@@ -1971,6 +1992,7 @@ impl AutonomousOrbit {
             closure_error,
             samples,
             fine,
+            damping,
             weights: Default::default(),
             workers: sim.config.osdi_workers.clamp(1, 256),
             phase_bands: Default::default(),
@@ -1982,7 +2004,9 @@ impl AutonomousOrbit {
     /// Require decay on the rising section of the refined shooting mesh.
     /// The phase direction is free and does not count as a growing mode.
     pub fn require_stable(&self) -> Result<()> {
-        self.fine.check_transverse_stability(self.probe).map(|_| ())
+        self.fine
+            .check_transverse_stability(self.probe, self.damping)
+            .map(|_| ())
     }
 
     // Reverse chronological order matches the quadrature sweep. The cache
@@ -2007,7 +2031,8 @@ impl AutonomousOrbit {
         self.weights
             .get_or_init(|| {
                 let shot = &self.fine;
-                let transverse_radius = shot.check_transverse_stability(self.probe)?;
+                let transverse_radius =
+                    shot.check_transverse_stability(self.probe, self.damping)?;
                 let mut bar = shot.phase_adjoint(self.probe)?;
                 let normalization = bar
                     .iter()

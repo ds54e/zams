@@ -194,13 +194,13 @@ impl CellTape {
     pub(crate) fn visit_timing_intervals(
         &self,
         intervals: &[HybridInterval],
-        mut visit: impl FnMut(&Circuit, f64, &[f64], &HybridInterval) -> crate::Result<()>,
+        mut visit: impl FnMut(&Circuit, f64, &[f64], &HybridInterval, bool) -> crate::Result<()>,
     ) -> Result<()> {
         let mut intervals = intervals.iter();
         for segment in &self.segments {
             let c = &segment.circuit;
             c.require_white_declarations("hybrid phase diffusion", true)?;
-            for step in &segment.steps {
+            for (i, step) in segment.steps.iter().enumerate() {
                 if let Some(g) = &step.guard {
                     let p = &step.end;
                     let sources = c.periodic_model_noise(p.t, &p.x, false)?;
@@ -210,7 +210,7 @@ impl CellTape {
                     .next()
                     .ok_or_else(|| error("missing hybrid PPV interval"))?;
                 let bias = step.middle().unwrap_or(&step.end);
-                visit(c, bias.t, &bias.x, interval)?;
+                visit(c, bias.t, &bias.x, interval, i == 0)?;
             }
         }
         Ok(())

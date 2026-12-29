@@ -179,6 +179,35 @@ fn circuit_invalidate_parameters_temperature_topology_and_solver_controls() -> R
 }
 
 #[test]
+fn switched_nodeset_seeds_only_the_cold_point_1971() -> Result<()> {
+    let mut c = parse_netlist(
+        "Vdd vdd 0 5
+S1 vdd q q 0 sw
+Rl q 0 1k
+.model sw sw(vt=2.5 vh=0.5 ron=10 roff=1g)
+.nodeset v(q)=5",
+    )?;
+    let q = c.node("q").unwrap().0;
+    let backend = Backend::Auto;
+    let mut cache = DcopCache::new();
+    // Fixed-position DC must leave the switch open. Settling the cached
+    // OP must close it, then release the hint to the resistor divider.
+    let low = cache.dc(&c, 0., &backend)?[q];
+    assert!(low < 1e-5);
+    let sweep = c.dc_sweep_values("Vdd", &[5., 0., 5.], &backend)?;
+    let mut startup = c.clone();
+    let high = cache.operating_point(&mut c, None, &backend)?[q];
+    assert!((high - 5. * 1000. / 1010.).abs() < 1e-9);
+    assert_eq!(c.switch_state_snapshot(), [true]);
+    assert_eq!(cache.initial_dc(&mut startup, &backend)?[q], high);
+    assert_eq!(startup.switch_state_snapshot(), [true]);
+    assert_eq!(sweep[0].x[q], high);
+    assert_eq!(sweep[1].x[q], 0.);
+    assert_eq!(sweep[2].x[q], low);
+    Ok(())
+}
+
+#[test]
 fn circuit_named_bias_time_corner_and_switch_changes() -> Result<()> {
     let mut cache = DcopCache::default();
     let mut c = parse_netlist(DIODE)?;

@@ -62,10 +62,13 @@ pub(super) fn run(
     let period = orbit.period;
     let f0 = period.recip();
     let c_th = orbit.threshold_variance(&sources)? / period;
+    let timing = pnoise
+        .then(|| orbit.timing_noise(&sources))
+        .transpose()
+        .map_err(crate::outcome::execution)?;
     eprintln!("STABLE period_s={period:.15e} f0_hz={f0:.15e} border_error={:.15e} threshold_diffusion_s={c_th:.15e}",orbit.border_error);
     let mut table = crate::analysis::Table::for_flags(flags)?;
-    if pnoise {
-        let (diffusion, sigma_dt) = orbit.timing_noise(&sources)?;
+    if let Some((diffusion, sigma_dt)) = timing {
         table.columns(
             "offset_hz,l_dbc_per_hz,f0_hz,diffusion_s,sigma_dT_s,threshold_diffusion_s"
                 .split(',')

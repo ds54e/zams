@@ -75,7 +75,7 @@ impl PeriodicOrbit {
         cfg: Shooting,
         section: Section,
         strobe: bool,
-    ) -> Result<(EventOrbit, Option<CellTape>)> {
+    ) -> Result<(EventOrbit, Option<[CellTape; 2]>)> {
         if 0.5 * sim.config.max_step < sim.config.min_step
             || !cfg.period.is_finite()
             || cfg.period <= 0.
@@ -153,16 +153,26 @@ impl PeriodicOrbit {
                 refined_multipliers,
                 newton_iterations: iterations,
             },
-            b,
+            a.zip(b).map(|(coarse, fine)| [coarse, fine]),
         ))
     }
 }
 
-fn oscillatory_damping(orbit: &PeriodicOrbit) -> Result<Option<f64>> {
+fn oscillatory_damping(orbit: &PeriodicOrbit) -> crate::Result<Option<f64>> {
+    mesh_damping(
+        orbit
+            .tape
+            .dense_steps()
+            .map(|(c, s)| (c, s.end, s.end - s.start, s.last, s.method)),
+    )
+}
+
+pub(super) fn mesh_damping<'a>(
+    steps: impl Iterator<Item = (&'a crate::Circuit, f64, f64, Arc<[f64]>, Method)>,
+) -> crate::Result<Option<f64>> {
     let mut previous = None;
     let mut damping = 0.;
-    for (c, s) in orbit.tape.dense_steps() {
-        let h = s.end - s.start;
+    for (c, end, h, state, method) in steps {
         // A linear segment has the same pencil until the next jump.
         let omega = match previous {
             Some((last, width, omega))
@@ -171,7 +181,7 @@ fn oscillatory_damping(orbit: &PeriodicOrbit) -> Result<Option<f64>> {
                 omega
             }
             _ => {
-                let Some(omega) = c.resolved_growth_frequency(s.end, &s.last, h)? else {
+                let Some(omega) = c.resolved_growth_frequency(end, &state, h)? else {
                     return Ok(None);
                 };
                 previous = Some((c as *const _, h, omega));
@@ -183,7 +193,7 @@ fn oscillatory_damping(orbit: &PeriodicOrbit) -> Result<Option<f64>> {
         // BE has |R(iq)| = 1/sqrt(1+q²). TR-BDF2 has
         // 1-|R(iq)|² = d⁴/(1+d²)², d = gamma*q/2.
         let q = omega * h;
-        damping += if s.method == Method::BackwardEuler {
+        damping += if method == Method::BackwardEuler {
             0.5 * q * q
         } else {
             (0.5 * crate::GAMMA * q).powi(4)

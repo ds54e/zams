@@ -155,6 +155,7 @@ impl Step<'_> {
         end: f64,
         smooth_steps: usize,
         gain: &Source,
+        verify_n: usize,
         blocks: &mut Blocks,
     ) -> Result<Defect> {
         let n = times.len() - 1;
@@ -179,7 +180,7 @@ impl Step<'_> {
                 fraction: half / h,
                 charge: [
                     charge_samples(system, &x, system.n)?,
-                    charge_samples(system, &x, 2 * system.n + 1)?,
+                    charge_samples(system, &x, verify_n)?,
                 ],
             });
         }
@@ -208,7 +209,7 @@ impl Circuit {
     /// limited to 2x. Set `max_step` to resolve any smooth modulation.
     /// The trace retains at most 100,000 frames within a 256 MiB storage budget.
     /// Each accepted point passes a charge LTE test and a harmonic residual
-    /// check on an independent grid with `2 * fft_size + 1` carrier phases.
+    /// check on an independent grid, as in the fixed-step envelope.
     pub fn hb_envelope_adaptive(
         &self,
         f0: f64,
@@ -255,9 +256,16 @@ impl Circuit {
         let (driven, initial, solves) =
             self.initial_envelope(f0, k, gain.value(0.), unsupported)?;
         let system = &driven.system;
+        // Use the same phases for the midpoint LTE stencil, accepted
+        // history and residual. Linear laws only need the charge LTE grid.
+        let verify_n = if system.workers[0].traits().nonlinear() {
+            verification_size(system.n, self.needs_fine_hb_grid())
+        } else {
+            2 * system.n + 1
+        };
         let mut grids = [
             GridHistory::new(system, &initial.harmonics, system.n)?,
-            GridHistory::new(system, &initial.harmonics, 2 * system.n + 1)?,
+            GridHistory::new(system, &initial.harmonics, verify_n)?,
         ];
         let mut blocks = Blocks::new(&driven.jacobian.0, k + 1)?;
         let mut trace = EnvelopeTrace {
@@ -318,8 +326,14 @@ impl Circuit {
             let trial = step
                 .newton(previous.clone(), value, &mut blocks)
                 .and_then(|x| {
-                    let stencil =
-                        step.defect_stencil(&trace.times, end, smooth_steps, gain, &mut blocks)?;
+                    let stencil = step.defect_stencil(
+                        &trace.times,
+                        end,
+                        smooth_steps,
+                        gain,
+                        verify_n,
+                        &mut blocks,
+                    )?;
                     Ok((x, stencil))
                 });
             let shrink = match trial {

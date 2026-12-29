@@ -15139,17 +15139,15 @@ impl Circuit {
         if tighten {
             Arc::make_mut(&mut self.core).tolerances[0] = initial;
         }
-        let result = self.dc_op_with_terms(
-            0.,
-            guess,
-            backend,
-            DcTerms {
-                cold_init,
-                clamp_ic: !self.dc_clamps().is_empty(),
-                waveform_bias: true,
-                ..DcTerms::CLEAN
-            },
-        );
+        let terms = DcTerms {
+            cold_init,
+            clamp_ic: !self.dc_clamps().is_empty(),
+            waveform_bias: true,
+            ..DcTerms::CLEAN
+        };
+        let result = self
+            .seed_nodeset_switches(0., backend, terms)
+            .and_then(|()| self.dc_op_with_terms(0., guess, backend, terms));
         if tighten {
             Arc::make_mut(&mut self.core).tolerances[0] = transient;
         }
@@ -18427,6 +18425,7 @@ impl Circuit {
         if terms.cold_init && swept.is_some() && self.traits().osdi {
             *self = self.worker_without_probes(&[])?;
         }
+        self.seed_nodeset_switches(t, backend, terms)?;
         self.with_dc_scratch(|c, scratch| {
             let mut x = c.dc_op_with_scratch(
                 t,
@@ -18444,6 +18443,10 @@ impl Circuit {
             for _ in 0..32 {
                 if !switches.update(c, &x) {
                     return Ok(x);
+                }
+                // The first bias was a continuation seed, not the settled OP.
+                if let Some(cache) = &mut c.dcop_cache {
+                    cache.clear();
                 }
                 let next = c.dc_op_with_scratch(t, &x, backend, terms, None, scratch)?;
                 c.recycle_solution(x);

@@ -52,7 +52,9 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     let (builder, mut typed) = deck.assemble(true, None, observer)?;
     let circuit = deck.finish_circuit(builder)?;
     let (orbit, probe) = options.shoot_circuit(&deck, circuit.clone())?;
-    let response = circuit.shooting_phase_response(&orbit)?;
+    let response = circuit
+        .shooting_phase_response(&orbit)
+        .map_err(crate::outcome::execution)?;
     if flicker {
         table.phase_spectrum(orbit.period.recip(), &offsets, |df| {
             if let Some(r) = &response {

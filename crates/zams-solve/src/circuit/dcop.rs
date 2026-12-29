@@ -1,6 +1,6 @@
 //! Reuse cold operating points, never continuation seeds or solver workspaces.
 use super::{Arc, Backend, Circuit, DcTerms, Matrix, ReducedPreset};
-use crate::{disk_io::Encoder, error, Result, SparseLuMode};
+use crate::{disk_io::Encoder, Result, SparseLuMode};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Key {
@@ -141,7 +141,7 @@ impl DcopCache {
 
     /// As [Circuit::dc], with the current switch positions held fixed.
     pub fn dc(&mut self, c: &Circuit, t: f64, backend: &Backend) -> Result<Vec<f64>> {
-        self.cold(c, t, backend, DcTerms::CLEAN)
+        self.cold_worker(c)?.dc(t, backend)
     }
 
     /// Cold OP or a cold point of a named DC sweep, including switch settling.
@@ -151,24 +151,11 @@ impl DcopCache {
         bias: Option<(&str, f64)>,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
-        let swept = bias
-            .map(|(name, v)| c.sweep_source(name)?.swept(v))
-            .transpose()?;
-        let terms = DcTerms {
-            swept,
-            ..DcTerms::CLEAN
-        };
-        let mut x = self.cold(c, 0., backend, terms)?;
-        let mut switches = super::SwitchSettlement::new(true);
-        for _ in 0..32 {
-            if !switches.update(c, &x) {
-                return Ok(x);
-            }
-            // This bias is a continuation seed, not the settled OP.
-            self.clear();
-            x = c.dc_op_with_terms(0., &x, backend, terms)?;
-        }
-        Err(error("DC operating point switch state did not settle"))
+        let mut worker = self.cold_worker(c)?;
+        let x = worker.operating_point(None, bias, backend)?;
+        c.finish_input_edit();
+        c.switches = worker.switches;
+        Ok(x)
     }
 
     /// Settle a private copy as for AC, noise, stability and port sweeps.
@@ -195,20 +182,11 @@ impl DcopCache {
     /// First DC solve for a transient, before switch or guard events. An
     /// explicit DC source value can differ from the waveform at time zero.
     pub fn initial_dc(&mut self, c: &mut Circuit, backend: &Backend) -> Result<Vec<f64>> {
-        c.active_clamps = c.initial_dc_clamps()?;
-        let terms = DcTerms {
-            waveform_bias: true,
-            clamp_ic: !c.dc_clamps().is_empty(),
-            ..DcTerms::CLEAN
-        };
-        let tolerances = c.initial_dc_tolerances();
-        let x = if tolerances != c.core.tolerances {
-            let mut tightened = c.clone();
-            Arc::make_mut(&mut tightened.core).tolerances = tolerances;
-            self.cold(&tightened, 0., backend, terms)?
-        } else {
-            self.cold(c, 0., backend, terms)?
-        };
+        let mut worker = self.cold_worker(c)?;
+        let x = worker.initial_dc(&c.core.init, true, backend)?;
+        c.finish_input_edit();
+        c.switches = worker.switches;
+        c.active_clamps = worker.active_clamps;
         // This API returns the first bias only. Simulator validates the
         // final bias after input drives, switches and initial VAMS assignments.
         if c.drivers.is_empty() && c.switches.is_empty() && c.transitions.is_empty() {
@@ -217,23 +195,16 @@ impl DcopCache {
         Ok(x)
     }
 
-    fn cold(
-        &mut self,
-        c: &Circuit,
-        t: f64,
-        backend: &Backend,
-        mut terms: DcTerms,
-    ) -> Result<Vec<f64>> {
-        terms.cold_init = true;
-        // Use the same lookup as implicit solves, even if the caller
-        // already attached a cache. The shallow copy shares the workspace.
+    // Share ordinary initialization and switch settling, including the
+    // nodeset trial. Keep the cache attachment local to this solve.
+    fn cold_worker(&self, c: &Circuit) -> Result<Circuit> {
         let mut copy = if c.run_inputs.is_some() {
             c.analysis_start()?
         } else {
             c.clone()
         };
         self.attach(&mut copy);
-        copy.dc_op_with_terms(t, &c.core.init, backend, terms)
+        Ok(copy)
     }
 
     pub(super) fn get_or_solve(
