@@ -2389,6 +2389,7 @@ fn needs_expansion(cards: &Cards) -> bool {
                 || (cmd.eq_ignore_ascii_case(".model") && {
                     let (kind, fields) = model_parts(args);
                     passive::model_kind(kind).is_some()
+                        || diode::needs_lowering(kind, fields)
                         || has_model_level(fields)
                         || zams_osdi::mos::is_bsim3(kind)
                 })
@@ -3251,6 +3252,7 @@ impl<'a> Template<'a> {
                 || (c == ".model"
                     && (args.contains(['{', '\''])
                         || model_parts(args).0.eq_ignore_ascii_case("w")
+                        || diode::needs_lowering(model_parts(args).0, model_parts(args).1)
                         || has_model_level(model_parts(args).1)
                         || zams_osdi::mos::is_bsim3(model_parts(args).0)
                         || passive::model_kind(model_parts(args).0).is_some()
@@ -9783,7 +9785,9 @@ fn native_model(
         local_tnom = None;
     }
     let named_bsim3 = zams_osdi::mos::is_bsim3(kind);
+    let compat_diode = diode::needs_lowering(kind, params);
     if local_tnom.is_none()
+        && !compat_diode
         && !named_bsim3
         && !has_model_level(params)
         && !dialect_expression(params)
@@ -9799,6 +9803,21 @@ fn native_model(
             local_tnom = None;
         }
         let expr = expr.join(" ");
+        if compat_diode && diode::current_limit(name) {
+            // ngspice-47 does not apply these HSPICE reliability limits.
+            value(&expr, env, key.named(&name.to_ascii_lowercase()))?;
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: {}",
+                located(
+                    line,
+                    format!(
+                        ".model {model}: ignoring unsupported diode limit {name} as in ngspice"
+                    )
+                )
+            );
+            return Ok(());
+        }
         write!(text, " {name}=")?;
         if (mos || named_bsim3) && name.eq_ignore_ascii_case("version") {
             // LEVEL can follow VERSION and can itself be an expression.

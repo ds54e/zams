@@ -274,8 +274,9 @@ impl OsdiBundleManifest {
             }
         }
         let kit = if cards {
-            let k = [Kit::Sky130, Kit::Gf180, Kit::Sg13]
+            let k = Kit::ALL
                 .into_iter()
+                .filter(|k| k.spec().archive().is_some())
                 .find(|k| kit.as_deref() == Some(k.name()))
                 .ok_or("missing or invalid card kit")?;
             let expected = k.index().unwrap();
@@ -286,7 +287,12 @@ impl OsdiBundleManifest {
                     format!("missing or unexpected index for {k}: expected {expected}").into(),
                 );
             }
-            actual.insert(k.engine().filename().trim_end_matches(".osdi"));
+            actual.extend(
+                k.spec()
+                    .required
+                    .iter()
+                    .map(|e| e.filename().trim_end_matches(".osdi")),
+            );
             Some(k)
         } else {
             if kit.is_some() || index.is_some() {
@@ -300,10 +306,13 @@ impl OsdiBundleManifest {
                 .iter()
                 .map(|s| s.strip_suffix(".osdi").unwrap_or(s))
                 .collect::<BTreeSet<_>>();
-            // SG13G2 may also declare its optional HBT engine.
-            let vbic = VBIC.trim_end_matches(".osdi");
-            if kit == Some(Kit::Sg13) && declared.contains(vbic) {
-                actual.insert(vbic);
+            if let Some(kit) = kit {
+                for engine in kit.spec().optional {
+                    let name = engine.filename().trim_end_matches(".osdi");
+                    if declared.contains(name) {
+                        actual.insert(name);
+                    }
+                }
             }
             if declared != actual || engines.len() != actual.len() || engines.is_empty() {
                 return Err("declared engines do not match entries or kit dependencies".into());
@@ -1021,7 +1030,13 @@ fn install(
                 }
                 store.local_cache = Some(dest.join("pdk"));
             }
-            let engine = store.require_engine(kit)?;
+            let hashes = kit
+                .spec()
+                .required
+                .iter()
+                .map(|&engine| store.require_provider(kit, engine).map(|file| file.digest))
+                .collect::<Result<Vec<_>>>()?
+                .join(",");
             // Cards are data only. Do not probe a library or switch the host generation.
             let stage = Stage::new(&store.install_cache(kit)?)?;
             let tree = stage.0.join("cards");
@@ -1029,7 +1044,7 @@ fn install(
             if let Some(cache) = cache {
                 cache_archive(&archive, cache, &digest)?;
             }
-            return crate::pdk_cards::publish(&store, kit, &engine.digest, &tree);
+            return crate::pdk_cards::publish(&store, kit, &hashes, &tree);
         }
         if let Some(release) = signed {
             for entry in &manifest.entries {
@@ -1426,59 +1441,8 @@ impl Engine {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kit {
-    Bsim4Ecl,
-    Sky130,
-    Gf180,
-    Sg13,
-    Vbic,
-    Asap7,
-}
-
-impl Kit {
-    // Provider priority for engines shared by multiple kits.
-    pub const ALL: [Self; 6] = [
-        Self::Bsim4Ecl,
-        Self::Sky130,
-        Self::Gf180,
-        Self::Sg13,
-        Self::Vbic,
-        Self::Asap7,
-    ];
-    pub const SKY_INDEX: &str = "models/sky130.lib.spice";
-    pub const GF_INDEX: &str = "sm141064.ngspice";
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Bsim4Ecl => "bsim4-ecl",
-            Self::Sky130 => "sky130",
-            Self::Gf180 => "gf180mcu",
-            Self::Sg13 => "sg13g2",
-            Self::Vbic => "vbic",
-            Self::Asap7 => "asap7",
-        }
-    }
-
-    pub fn engine(self) -> Engine {
-        match self {
-            Self::Sg13 => Engine::Psp103,
-            Self::Vbic => Engine::Vbic,
-            Self::Asap7 => Engine::BsimCmg,
-            Self::Bsim4Ecl | Self::Gf180 | Self::Sky130 => Engine::Bsim4,
-        }
-    }
-
-    pub fn index(self) -> Option<&'static str> {
-        match self {
-            Self::Sg13 => Some("cornerMOSlv.lib"),
-            Self::Asap7 => Some("asap7.lib"),
-            Self::Gf180 => Some(Self::GF_INDEX),
-            Self::Sky130 => Some(Self::SKY_INDEX),
-            Self::Bsim4Ecl | Self::Vbic => None,
-        }
-    }
-}
+mod kits;
+pub use kits::{Entry, Kit, KitSpec, Pin, Provenance, Source, KITS};
 
 impl std::fmt::Display for Kit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1514,7 +1478,11 @@ pub fn check_corners(cards: &Path, kit: Kit) -> Result<()> {
         ))
     }
 
-    let index = kit.index().ok_or("kit has no index")?;
+    if matches!(kit.spec().entry, Some(Entry::Include(_))) {
+        return kit.spec().verify_snapshot(cards);
+    }
+    kit.spec().license.verify_if_present(cards)?;
+    let index = kit.installed_index(cards)?;
     let text = fs::read_to_string(cards.join(index))?;
     let mut names = BTreeSet::new();
     let mut open = None;
@@ -1575,6 +1543,23 @@ pub struct Receipt {
     pub cards: Option<String>,
 }
 
+// Single-engine receipts retain the original two fields. Multi-engine kits
+// publish all required hashes in registry order with the same atomic rename.
+fn check_engines(kit: Kit, hashes: &str) -> Result<()> {
+    let mut digests = hashes.split(',');
+    for engine in kit.spec().required {
+        check_digest(
+            digests
+                .next()
+                .ok_or_else(|| format!("missing digest for {}", engine.filename()))?,
+        )?;
+    }
+    if digests.next().is_some() {
+        return Err(format!("extra engine digest for {kit}").into());
+    }
+    Ok(())
+}
+
 impl Receipt {
     pub fn read(base: &Path, kit: Kit) -> Result<Option<Self>> {
         let file = base.join(kit.name());
@@ -1586,7 +1571,9 @@ impl Receipt {
         let (digest, cards) = text
             .trim()
             .split_once(' ')
-            .filter(|(d, c)| check_digest(d).is_ok() && (*c == "-" || check_digest(c).is_ok()))
+            .filter(|(d, c)| {
+                check_engines(kit, d).is_ok() && (*c == "-" || check_digest(c).is_ok())
+            })
             .ok_or_else(|| format!("invalid PDK receipt {}", file.display()))?;
         Ok(Some(Self {
             digest: digest.into(),
@@ -1729,7 +1716,7 @@ impl ModelStore {
     }
 
     pub fn publish_kit(&self, kit: Kit, digest: &str, cards: Option<String>) -> Result<()> {
-        check_digest(digest)?;
+        check_engines(kit, digest)?;
         if let Some(key) = &cards {
             check_digest(key)?;
         }
@@ -1791,12 +1778,17 @@ impl ModelStore {
             .find(|e| e.name == engine.filename())
     }
     pub fn require_engine(&self, kit: Kit) -> Result<EngineFile> {
-        let file = self.engine(kit.engine())?.ok_or_else(|| {
-            format!(
-                "MODEL_UNAVAILABLE: {kit} requires {}",
-                kit.engine().filename()
-            )
-        })?;
+        let primary = self.require_provider(kit, kit.engine())?;
+        for &engine in &kit.spec().required[1..] {
+            self.require_provider(kit, engine)?;
+        }
+        Ok(primary)
+    }
+
+    pub fn require_provider(&self, kit: Kit, engine: Engine) -> Result<EngineFile> {
+        let file = self
+            .engine(engine)?
+            .ok_or_else(|| format!("MODEL_UNAVAILABLE: {kit} requires {}", engine.filename()))?;
         if sha256_file(&file.path)? != file.digest {
             return Err(format!("PDK SHA-256 mismatch for {}", file.path.display()).into());
         }
@@ -1814,15 +1806,19 @@ impl ModelStore {
         }
         let base = self.cache()?;
         // Keep the same engine precedence for the loader and doctor.
-        for kit in Kit::ALL.into_iter().filter(|kit| kit.engine() == engine) {
-            if let Some(record) = Receipt::read(&base, kit)? {
-                let path = base.join(&record.digest).join(engine.filename());
-                require_dir(&base.join(&record.digest))?;
+        for spec in KITS {
+            let Some(slot) = spec.required.iter().position(|&e| e == engine) else {
+                continue;
+            };
+            if let Some(record) = Receipt::read(&base, spec.kit)? {
+                let digest = record.digest.split(',').nth(slot).unwrap();
+                let path = base.join(digest).join(engine.filename());
+                require_dir(&base.join(digest))?;
                 require_file(&path)?;
-                check_sidecar(&path, &record.digest)?;
+                check_sidecar(&path, digest)?;
                 return Ok(Some(EngineFile {
                     path,
-                    digest: record.digest,
+                    digest: digest.to_owned(),
                 }));
             }
         }

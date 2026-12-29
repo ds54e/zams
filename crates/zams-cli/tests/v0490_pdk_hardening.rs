@@ -394,6 +394,14 @@ fn card_archives_check_corners_and_contain_includes_before_publication() {
             assert_eq!(sha256_file(&installed).unwrap(), hash);
             assert_eq!(fs::read_to_string(installed).unwrap(), src);
             assert!(receipt.is_file());
+            let mut profile = install.to_vec();
+            profile.insert(2, "WaferSpace");
+            let out = b.run(&profile, true);
+            let notice = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                notice.contains("generic gf180mcu archive for WaferSpace"),
+                "{notice}"
+            );
         } else {
             let error = b.error(&install);
             assert!(error.contains(why), "{error}");
@@ -729,4 +737,137 @@ fn rc_certificate_has_sorted_summary_and_identical_bytes_at_one_and_four_threads
         result
     };
     assert_eq!(export("1"), export("4"));
+}
+
+#[test]
+fn pdk_layout_profiles_share_receipts_and_check_supplied_licenses() {
+    let b = Bench::new();
+    flat(&b);
+    fs::write(b.0.join("flat/bsim3v32.osdi"), "uninstalled").unwrap();
+    for (profile, kit, name) in [
+        ("sky130B", Kit::Sky130, "sky130B.lib.spice"),
+        ("GF180MCU-D", Kit::Gf180, "sm141064.ngspice"),
+        ("WaferSpace", Kit::Gf180, "waferspace.lib"),
+    ] {
+        let variant = b.0.join("flat").join(profile);
+        let dir = variant.join("libs.tech/ngspice");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(name), ".lib tt\n.include tt.inc\n.endl tt").unwrap();
+        fs::write(dir.join("tt.inc"), ".param r=2k").unwrap();
+        let install = ["pdk", "install", profile, "--from", "flat"];
+        let out = b.run(&install, true);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        if kit == Kit::Sky130 {
+            assert!(
+                stderr.contains("does not install optional bsim3v32.osdi"),
+                "{stderr}"
+            );
+        }
+        let source = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("Installed {profile} model cards from ")))
+            .unwrap();
+        assert!(Path::new(source).ends_with(dir.join(name).strip_prefix(&b.0).unwrap()));
+        let cache = b.0.join(CACHE);
+        assert!(!cache.join(profile).exists());
+        let receipt = cache.join(kit.name());
+        let saved = fs::read(&receipt).unwrap();
+        for alias in [kit.name(), profile, name] {
+            b.deck(&format!(
+                ".lib {alias} tt\nV1 in 0 3\nR1 in out {{r}}\nR2 out 0 1k\n.dc V1 0 3 1"
+            ));
+            let csv = b.ok(&["dc", "case.sp", "--probe", "v(out)"]);
+            assert_eq!(csv.lines().last(), Some("3,1"));
+        }
+        fs::write(variant.join("LICENSE"), "changed").unwrap();
+        let error = b.error(&install);
+        let license = Path::new("flat").join(profile).join("LICENSE");
+        assert!(
+            error.contains(&format!("{}: SHA-256 mismatch", license.display())),
+            "{error}"
+        );
+        assert_eq!(fs::read(&receipt).unwrap(), saved);
+    }
+}
+
+#[test]
+fn tr1um_never_trusts_checkout_manifests_or_a_changed_license() {
+    let b = Bench::new();
+    let src = b.0.join("checkout");
+    fs::create_dir(&src).unwrap();
+    let args = ["pdk", "install", "tr1um", "--from", "checkout"];
+    let receipt = b.0.join(CACHE).join("tr1um");
+    let license = src.join("LICENSE");
+    fs::write(&license, "replacement license").unwrap();
+    let digest = sha256_file(&license).unwrap();
+    fs::write(src.join("SHA256SUMS.txt"), format!("{digest}  LICENSE\n")).unwrap();
+    fs::write(src.join("pdk_manifest.json"), "invalid manifest").unwrap();
+    let error = b.error(&args);
+    assert!(
+        error.contains(&format!(
+            "{}: SHA-256 mismatch",
+            Path::new("checkout").join("LICENSE").display()
+        )),
+        "{error}"
+    );
+    assert!(!receipt.exists());
+    fs::remove_file(license).unwrap();
+    assert!(b.error(&args).contains("LICENSE"));
+    assert!(!receipt.exists());
+    for flag in ["--sha256", "--url", "--manifest", "--from-archive"] {
+        let out = b.run(&["pdk", "install", "tr1um", flag, &digest], false);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+}
+
+#[test]
+fn tr1um_diode_dialect_warns_on_limits_but_still_checks_parameters() {
+    let b = Bench::new();
+    let args = ["dc", "case.sp", "--probe", "i(v1)", "--threads", "1"];
+    b.deck(".model ordinary Diode \\\n* is=5e-6\n.model junction D imax=2 imelt=4 is=1e-17\nD1 a 0 ordinary\nD2 a 0 junction\nV1 a 0 0.5");
+    let output = b.run(&args, true);
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostics.contains("placeholder diode ordinary uses default D parameters"),
+        "{diagnostics}"
+    );
+    for name in ["imax", "imelt"] {
+        assert!(
+            diagnostics.contains(&format!("unsupported diode limit {name}")),
+            "{diagnostics}"
+        );
+    }
+    let text = String::from_utf8(output.stdout).unwrap();
+    let i = text
+        .lines()
+        .last()
+        .unwrap()
+        .rsplit(',')
+        .next()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!((-2.5e-6..-2.4e-6).contains(&i), "{text}");
+    b.deck(".model bad D imax=2 imelt=4 other=9\nD1 a 0 bad\nV1 a 0 0.5");
+    assert!(b
+        .error(&args)
+        .contains("unknown diode model parameter other"));
+}
+
+#[cfg(unix)]
+#[test]
+fn pdk_build_is_explicit_and_passes_literal_arguments_and_failures() {
+    let b = Bench::new();
+    let builder = b.0.join("tools/osdi-bsim3/build.sh");
+    fs::create_dir_all(builder.parent().unwrap()).unwrap();
+    fs::write(&builder, "printf '%s\\n' \"$@\" > args\n").unwrap();
+    b.ok(&["pdk", "build", "--help"]);
+    b.error(&["pdk", "install", "tr1um", "--from", "missing"]);
+    b.error(&["pdk", "build", "unknown"]);
+    assert!(!b.0.join("args").exists());
+    b.ok(&["pdk", "build", "bsim3", "--", "a b", "$(false)", "--output"]);
+    assert_eq!(b.text("args"), "a b\n$(false)\n--output\n");
+    fs::write(b.0.join("other script.sh"), "exit 7\n").unwrap();
+    let out = b.run(&["pdk", "build", "--builder", "other script.sh"], false);
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
 }

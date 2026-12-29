@@ -602,9 +602,13 @@ HoldTime, TransferTime and Temperature (kelvin for sampling noise).";
 
 pub const INSTALL: &str =
     "Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
+       zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
+TR-1um uses .include tr1um (shuttle-unverified), bsim3v3 and bsim3v32.
+Without --from, tr1um fetches pinned OpenSUSI cards and LICENSE using curl.
+SKY130B selects sky130. GF180MCU-D and WaferSpace select gf180mcu.
 Use a trusted digest. Host archives probe engines. Portable card archives load no code.
 Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.";

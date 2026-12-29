@@ -1,6 +1,17 @@
 //! Adapt geometric D cards to the solver's separate bottom and sidewall junctions.
 use super::*;
 
+pub(super) fn current_limit(key: &str) -> bool {
+    key.eq_ignore_ascii_case("imax") || key.eq_ignore_ascii_case("imelt")
+}
+
+pub(super) fn needs_lowering(kind: &str, params: &str) -> bool {
+    kind.eq_ignore_ascii_case("d")
+        && params
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(current_limit)
+}
+
 fn candidate(args: &str) -> bool {
     let (kind, params) = model_parts(args);
     kind.eq_ignore_ascii_case("d")

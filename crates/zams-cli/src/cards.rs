@@ -1204,6 +1204,23 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
             }
             if matches!(cmd.as_ref(), ".noise" | ".sens") {
                 normalize_frequency_units(&mut line.text);
+            } else if cmd == ".model" && args.ends_with('\\') {
+                // IP62 leaves a continuation marker before commented-out
+                // fields. Only this empty continuation denotes a default D.
+                // A plain "diode" can be an explicit OSDI descriptor.
+                let (name, body) = split(args);
+                let (kind, fields) = split(body);
+                if kind.eq_ignore_ascii_case("diode") && fields == "\\" {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "warning: {}",
+                        crate::front::located(
+                            line,
+                            format!("placeholder diode {name} uses default D parameters")
+                        )
+                    );
+                    line.text = format!(".model {name} d");
+                }
             }
         }
         crate::front::analysis_cards::compat_options(line)?;
@@ -2756,9 +2773,9 @@ impl<'a> Include<'a> {
         let dir = origin.file.parent().unwrap();
         let (mut path, searched) =
             pdk_path::search(dir, file, &paths.dirs).map_err(|e| format!("{origin}: {e}"))?;
-        if section.is_some() && !path.try_exists()? {
-            if let Some(installed) =
-                crate::pdk::library(file).map_err(|e| format!("{origin}: {e}"))?
+        if !path.try_exists()? {
+            if let Some(installed) = crate::pdk::library(file, section.is_some())
+                .map_err(|e| format!("{origin}: {e}"))?
             {
                 path = installed;
             }

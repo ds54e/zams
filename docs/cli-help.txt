@@ -1770,16 +1770,20 @@ blank in CSV and null in JSON. Query JSON contains columns and rows, with null f
 nonfinite samples.
 
 === zams pdk --help (exit=0) ===
-Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]
+Usage: zams pdk install|build|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]
        zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
        zams pdk check-bin --netlist FILE --instance NAME [OPTIONS]
        zams pdk rc --netlist FILE.dspf|FILE.spef [OPTIONS]
        zams pdk inspect --osdi FILE [--format csv|json | --json]
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
+       zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
+TR-1um uses .include tr1um (shuttle-unverified), bsim3v3 and bsim3v32.
+Without --from, tr1um fetches pinned OpenSUSI cards and LICENSE using curl.
+SKY130B selects sky130. GF180MCU-D and WaferSpace select gf180mcu.
 Use a trusted digest. Host archives probe engines. Portable card archives load no code.
 Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.
 
@@ -2024,12 +2028,22 @@ See docs/cosim.md for electrical parameters and worked examples.
 
 === zams pdk install --help (exit=0) ===
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
+       zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
+TR-1um uses .include tr1um (shuttle-unverified), bsim3v3 and bsim3v32.
+Without --from, tr1um fetches pinned OpenSUSI cards and LICENSE using curl.
+SKY130B selects sky130. GF180MCU-D and WaferSpace select gf180mcu.
 Use a trusted digest. Host archives probe engines. Portable card archives load no code.
 Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.
+
+=== zams pdk build --help (exit=0) ===
+Usage: zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
+Run a trusted Bash builder for bsim3v3 and bsim3v32 from the current directory.
+The default is tools/osdi-bsim3/build.sh. Arguments after -- go to the builder.
+This explicit step is separate from installation. Cargo never runs the builder.
 
 === zams pdk compile --help (exit=0) ===
 Usage: zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
@@ -2041,10 +2055,14 @@ Print the OSDI path. Its directory also contains model.va, ams.toml, model.osdi.
 
 === zams pdk doctor --help (exit=0) ===
 Usage: zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
        zams pdk inspect --osdi FILE [--format csv|json | --json]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
+TR-1um uses .include tr1um (shuttle-unverified), bsim3v3 and bsim3v32.
+Without --from, tr1um fetches pinned OpenSUSI cards and LICENSE using curl.
+SKY130B selects sky130. GF180MCU-D and WaferSpace select gf180mcu.
 
 Inspect loads trusted native libraries and lists their operating-point outputs
 in descriptor order. Repeat --osdi to inspect multiple libraries.

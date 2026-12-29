@@ -8,7 +8,8 @@ use std::io::{Read, Write};
 // v14 strips inline comments after a quote closes on a continuation.
 // v15 consumes SPICE headers and detects switches to Spectre in includes.
 // v16 excludes trees with stripped nested .ends mismatches or misfolded continuations.
-const SCHEMA: &[u8] = b"zams-spice-cards-v16";
+// v17 recognizes IP62 placeholder diodes and installed PDK includes.
+const SCHEMA: &[u8] = b"zams-spice-cards-v17";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]

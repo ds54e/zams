@@ -98,7 +98,7 @@ fn cli_help_lists_all_public_modes() {
     for (command, modes) in [
         ("check", "scope si"),
         ("mismatch", "dc ac tran stb hb"),
-        ("pdk", "install rollback compile check-bin rc doctor inspect"),
+        ("pdk", "install build rollback compile check-bin rc doctor inspect"),
         ("sp", "step"),
         ("study", "run sim pss mc corner branches pmic rfic center power-fsm trim sram faults equiv report replay"),
         ("wave", "summary query diff zoom find eye meas four fft linearity soa import export"),

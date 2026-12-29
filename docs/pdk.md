@@ -151,7 +151,66 @@ exactly 64 hex digits.
 
 Archive engines and foundry model cards are separate. Packaged BSIM4 must export `ZAMS_OSDI_EVAL_BATCH_V1`. The Berkeley adapter batches BSIM4 evaluations by default.
 
+### Local bundles
+
 Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_party/osdi` beside the executable or at the checkout root for a local Cargo build. Supply a full bundle for cards. Named objects live under `$ZAMS_CACHE_DIR/pdk` or `$XDG_CACHE_HOME/zams/osdi/pdk`, normally `~/.cache/zams/osdi/pdk`. Use absolute paths for `ZAMS_OSDI_DIR`, `ZAMS_CACHE_DIR`, `ZAMS_SKY130_MODELS` and `ZAMS_OPENVAF_BIN`. Remove a stale override when selecting an installed archive.
+
+### OpenSUSI TR-1um
+
+The [TR-1um snapshot](https://github.com/OpenSUSI/TR-1um/tree/79d27a16af76cb7105583babac93e848db430d0b)
+uses the IP62 model set. Zams labels it `shuttle-unverified`. The snapshot
+has no measured silicon correlation data. PMOS, NMOS and MNE use BSIM3
+3.3 (`bsim3v3.osdi`). MPE uses 3.2
+(`bsim3v32.osdi`). Doctor checks both, and simulation loads the revisions
+used by the instantiated devices.
+
+Install a trusted host archive with both engines or point the OSDI
+directory above at both files and their `.osdi.sha256` sidecars.
+Run `zams pdk install tr1um` to fetch the pinned files with curl, or
+`zams pdk install tr1um --from /path/to/TR-1um` for an offline checkout.
+The [compiled registry](../crates/zams-cli/src/pdk_install/kits.rs) fixes
+the revision and SHA-256 of every file, including the Apache-2.0 LICENSE
+and ngspice startup file. The checkout supplies data only. The installer
+ignores local manifests and never executes the startup file. Use
+`.include tr1um` in the deck, then instantiate a device such as
+`Xn out in 0 0 NMOS w=10u l=2u`. Zams accepts the mismatched closing
+name on the upstream PMOS subcircuit. As in ngspice-47, Zams reports
+and ignores the unsupported diode limits `imax` and `imelt`. The IP62
+`DNO` placeholder has only commented-out parameters. Zams warns and
+uses the default D model for this empty `Diode \` continuation.
+
+To run a trusted external builder explicitly, use
+`zams pdk build bsim3 --builder /path/to/build.sh -- ARGS`.
+Replace `ARGS` with the builder's own arguments or omit `-- ARGS`.
+Without `--builder`, run from a trusted checkout containing
+`tools/osdi-bsim3/build.sh`. Cargo and kit installation never invoke it.
+Supply the results as prebuilt engines with checksum sidecars.
+
+### Local layout profiles
+
+Point `DIR` at the variant or its parent. If Zams finds both SKY130A and
+SKY130B trees or index files, specify `zams pdk install sky130A --from DIR`
+or `zams pdk install sky130B --from DIR`. Both use the `sky130` receipt.
+For example, `.lib sky130B tt` and `.lib sky130 tt` select the same
+installed model tree. Installing another profile replaces that selection.
+For open_pdks, include the whole variant so relative paths between
+`libs.tech` and `libs.ref` work. For SKY130 cards that use BSIM3 3.2,
+supply `bsim3v32.osdi` through a host archive or `--osdi`. Installing
+SKY130 from a directory skips this optional engine.
+
+`gf180mcuD`, `GF180MCU-D` and `WaferSpace` select `gf180mcu`. A WaferSpace
+request prefers `WaferSpace/gf180mcuD` over a sibling `gf180mcuD`.
+It also accepts a standalone `gf180mcuD` tree. A `gf180mcuD` request
+rejects WaferSpace trees and indices. Within a tree, an exact profile
+index takes priority over a generic index, then a compatible one.
+Archives supply generic cards. Use `--from DIR` to select a profile.
+For an IHP checkout, `sg13g2` also searches
+`ihp-sg13g2/libs.tech/ngspice/models`.
+
+The installer prints the selected index path to stderr. Local SKY130,
+GF180MCU and SG13G2 cards have no pinned upstream digest. Zams checks
+the `LICENSE` in the model directory, a named variant or the IHP checkout
+root against the registry and accepts trees without one.
 
 ### Offline checksum sidecars
 
@@ -166,6 +225,7 @@ Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_part
 | SKY130 | `.lib sky130 tt` | `bsim4_ecl.osdi` for 1.8 V, LVT, HVT and 5 V MOS. The broad tree also includes bipolar, poly resistor and MIM cards. Use `.options scale=1u` for dimensions given in micrometres |
 | GF180MCU | `.lib gf180mcu typical` | `bsim4_ecl.osdi` for binned 3.3 V MOS |
 | IHP SG13G2 | `.lib sg13g2 mos_tt` | `psp103.osdi`, PSP103VA. Check channel `ids` versus terminal `ide` |
+| OpenSUSI TR-1um | `.include tr1um` | BSIM3 3.3 and 3.2, shuttle-unverified |
 | ISHI-kai OpenRule1um | External NMOS/PMOS cards with `LEVEL=8` | Supply `bsim3v3.osdi` separately. [Illustrative inverter](../examples/xschem/openrule1um_bsim3v3_inv.spice) |
 
 For the GF180MCU typical corner, set `.param fnoicor=0` before the

@@ -158,6 +158,12 @@ fn resolve(root: &Path, parent: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn copy_tree(root: &Path, index: &str, cards: &Path, kit: Kit) -> Result<()> {
+    let canonical = if index.starts_with("libs.tech/ngspice/") {
+        kit.open_pdks_index()
+    } else {
+        kit.index()
+    };
+    let canonical = Path::new(canonical.ok_or("kit has no index")?);
     let mut pending = vec![resolve(root, Path::new(""), index)?];
     let mut seen = BTreeSet::new();
     while let Some(rel) = pending.pop() {
@@ -166,11 +172,17 @@ pub fn copy_tree(root: &Path, index: &str, cards: &Path, kit: Kit) -> Result<()>
         }
         let path = root.join(&rel);
         let text = fs::read_to_string(&path)?;
-        let dest = cards.join(if rel == Path::new(index) {
-            Path::new(kit.index().ok_or("kit has no index")?)
+        let dest = if rel == Path::new(index) {
+            cards.join(canonical)
+        } else if Path::new(index).parent() == Some(Path::new("")) {
+            // Moving a flat index into models/ also moves its include closure.
+            cards.join(canonical.parent().unwrap()).join(&rel)
         } else {
-            &rel
-        });
+            cards.join(&rel)
+        };
+        if dest.exists() {
+            return Err(format!("PDK index alias collides with {}", rel.display()).into());
+        }
         fs::create_dir_all(dest.parent().unwrap())?;
         fs::write(dest, &text)?;
         for (i, line) in file_directives(&text) {

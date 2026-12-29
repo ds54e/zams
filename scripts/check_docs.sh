@@ -582,7 +582,7 @@ if (not help_text.startswith(help_header) or topics["--version"] != f"zams {ver}
 # another command (or a mention in a different mode) is not sufficient.
 nested = {
     "ac": "--xf --pz", "dc": "--gm-id --tf", "pss": "--pac --pnoise", "sim": "--soa",
-    "mismatch": "dc ac tran stb hb", "pdk": "install compile doctor rc check-bin inspect",
+    "mismatch": "dc ac tran stb hb", "pdk": "install build compile doctor rc check-bin inspect",
     "study": "sim mc pss corner rfic equiv branches trim sram faults", "wave": "fft four zoom",
     "why": "pex",
 }

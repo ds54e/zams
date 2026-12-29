@@ -1,4 +1,4 @@
-//! Offline PDK installation. A kit receipt is the last file replaced on update.
+//! Named PDK installation. A kit receipt is the last file replaced on update.
 use crate::compile::tool_path;
 use crate::deck::LibraryRequest;
 use crate::{compile, env_compat, quoted, Result, Scratch, SpiceDeck};
@@ -11,15 +11,20 @@ use std::{
 };
 use zams_cli::pdk_cards;
 use zams_cli::pdk_install::{
-    self, check_dir_path, check_sidecar, regular_file, Engine, EngineFile, Kit, ModelStore,
+    self, check_dir_path, check_sidecar, regular_file, Engine, EngineFile, Entry, Kit, ModelStore,
+    Source,
 };
 use zams_osdi::OsdiLibrary;
 
 const HELP: &str = "Usage: zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
        zams pdk inspect --osdi FILE [--format csv|json | --json]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
+TR-1um uses .include tr1um (shuttle-unverified), bsim3v3 and bsim3v32.
+Without --from, tr1um fetches pinned OpenSUSI cards and LICENSE using curl.
+SKY130B selects sky130. GF180MCU-D and WaferSpace select gf180mcu.
 
 Inspect loads trusted native libraries and lists their operating-point outputs
 in descriptor order. Repeat --osdi to inspect multiple libraries.
@@ -32,6 +37,7 @@ Use .lib asap7 tt, ss or ff for ASAP7 (predictive, not silicon-correlated).
 Standalone SKY130 and GF180MCU cards can reuse an installed bsim4-ecl engine.
 Explicit --osdi and pre_osdi libraries take precedence.";
 
+#[cfg(test)]
 const GF_INDEX: &str = Kit::GF_INDEX;
 #[cfg(test)]
 const STAGE: &str = include_str!("../pdk/stage.py");
@@ -46,13 +52,9 @@ fn python_bin() -> &'static str {
     }
 }
 
-pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
-    let kit = match file.to_ascii_lowercase().as_str() {
-        "sg13g2" | "cornermoslv.lib" => Kit::Sg13,
-        "asap7" | "asap7.lib" => Kit::Asap7,
-        "sky130" | "sky130.lib.spice" => Kit::Sky130,
-        "gf180mcu" | "gf180mcu.lib.spice" | "gf180mcu.lib" | GF_INDEX => Kit::Gf180,
-        _ => return Ok(None),
+pub(super) fn library(file: &str, section: bool) -> Result<Option<PathBuf>> {
+    let Some(kit) = Kit::library(file, section) else {
+        return Ok(None);
     };
     if kit == Kit::Asap7 {
         let _ = writeln!(
@@ -61,20 +63,17 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
         );
     }
     let store = ModelStore::open(None)?;
-    if store.declared_missing(kit.engine()) {
-        return Err(format!(
-            "MODEL_UNAVAILABLE: {kit} requires {}",
-            kit.engine().filename()
-        )
-        .into());
-    }
-    let Some((cards, index)) = store.cards(kit)?.zip(kit.index()) else {
+    require_declared(&store, kit)?;
+    let Some(cards) = store.cards(kit)? else {
         return Err(format!(
             "cannot open include {file}: run zams pdk install {kit} --from DIR with model cards"
         )
         .into());
     };
-    let index = cards.join(index);
+    if matches!(kit.spec().source, Source::Github(_)) {
+        kit.spec().verify_snapshot(&cards)?;
+    }
+    let index = cards.join(kit.installed_index(&cards)?);
     check_dir_path(cards.parent().unwrap(), index.parent().unwrap())?;
     regular_file(&index)?;
     Ok(Some(index))
@@ -238,91 +237,241 @@ fn load_engine(path: &Path, engine: Engine, digest: &str) -> Result<std::sync::A
     Ok(lib.clone())
 }
 
-fn check_descriptor(path: &Path, kit: Kit, digest: &str) -> Result<()> {
-    let lib = load_engine(path, kit.engine(), digest)?;
-    warn_if_stale(path, &lib);
+fn require_declared(store: &ModelStore, kit: Kit) -> Result<()> {
+    for &engine in kit.spec().required {
+        if store.declared_missing(engine) {
+            return Err(format!("MODEL_UNAVAILABLE: {kit} requires {}", engine.filename()).into());
+        }
+    }
     Ok(())
 }
 
-fn stage_gf180(root: &Path, cards: &Path) -> Result<bool> {
-    let dirs = [
-        "pdk_models/gf180mcu-models/models/ngspice",
-        "pdk_models/gf180mcu-models/models",
-        "pdk_models/gf180mcu-models",
-        "gf180mcu/models",
-        "libs.tech/ngspice",
-        "models/ngspice",
-        "models",
-        "",
-    ];
-    for dir in dirs {
-        let src = root.join(dir);
-        check_dir_path(root, &src)?;
-        for name in [GF_INDEX, "gf180mcu.lib.spice", "gf180mcu.lib"] {
-            let index = src.join(name);
-            if !regular_file(&index)? {
-                continue;
-            }
-            pdk_cards::copy_tree(&src, name, cards, Kit::Gf180)?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
+// Map spelling aliases to the same profile for both directory and index names.
+fn layout_variant(kit: Kit, name: &str) -> Option<&'static str> {
+    let alias = kit
+        .spec()
+        .aliases
+        .iter()
+        .find(|a| a.eq_ignore_ascii_case(name))?;
+    Some(match *alias {
+        "gf180mcu-D" => "gf180mcuD",
+        "wafer.space" => "WaferSpace",
+        other => other,
+    })
 }
 
-fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
-    let Some(index) = kit.index() else {
-        return Ok(false);
-    };
-    let dirs: &[&str] = match kit {
-        Kit::Gf180 => return stage_gf180(root, cards),
-        Kit::Sg13 => &[
-            "pdk_models/ihp-sg13g2-models/models",
-            "ihp_sg13g2/models",
-            "models",
-            "",
-        ],
-        Kit::Sky130 => &["pdk_models/sky130-models", ""],
-        Kit::Asap7 => {
-            check_dir_path(root, &root.join("asap7"))?;
-            if !root.join("asap7").is_dir() {
-                return Ok(false);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LayoutRank {
+    Exact,
+    Generic,
+    Compatible,
+}
+
+// WaferSpace also ships ordinary MCU-D trees and indices. The reverse
+// would silently select a different profile for an explicit MCU-D request.
+fn layout_rank(wanted: Option<&str>, found: Option<&str>) -> Option<LayoutRank> {
+    match (wanted, found) {
+        (None, _) | (_, None) => Some(LayoutRank::Generic),
+        (Some(w), Some(f)) if w == f => Some(LayoutRank::Exact),
+        (Some("WaferSpace"), Some("gf180mcuD")) => Some(LayoutRank::Compatible),
+        _ => None,
+    }
+}
+
+fn layout_indices(
+    kit: Kit,
+    index: &str,
+    aliases: &[&str],
+    wanted: Option<&str>,
+) -> Vec<(LayoutRank, PathBuf, Option<&'static str>)> {
+    let parent = Path::new(index).parent().unwrap();
+    let mut indices = vec![(LayoutRank::Generic, PathBuf::from(index), None)];
+    let mut add_aliases = |dir: &Path| {
+        for &name in aliases {
+            let variant = name
+                .split_once(".lib")
+                .and_then(|(stem, _)| layout_variant(kit, stem));
+            let Some(rank) = layout_rank(wanted, variant) else {
+                continue;
+            };
+            let path = dir.join(name);
+            if path != Path::new(index) {
+                indices.push((rank, path, variant));
             }
-            fs::create_dir(cards)?;
-            for row in include_str!("../pdk/asap7.sha256").lines() {
-                let Some((digest, file)) = row.split_once("  ") else {
-                    continue;
-                };
-                if file.starts_with("asap7/") {
-                    let dest = cards.join(Path::new(file).file_name().unwrap());
-                    regular_file(&root.join(file))?;
-                    fs::copy(root.join(file), &dest)?;
-                    if pdk_install::sha256_file(&dest)? != digest {
-                        return Err(format!("{file}: SHA-256 mismatch").into());
-                    }
-                }
-            }
-            let mut text = String::from("* ASAP7 is predictive, not silicon-correlated\n");
-            for corner in ["tt", "ss", "ff"] {
-                text += &format!(
-                    ".lib {corner}\n.include 7nm_{}_160803.pm\n.endl {corner}\n",
-                    corner.to_ascii_uppercase()
-                );
-            }
-            fs::write(cards.join(index), text)?;
-            return Ok(true);
         }
-        _ => return Ok(false),
     };
-    for dir in dirs {
-        let src = root.join(dir);
-        check_dir_path(root, src.join(index).parent().unwrap())?;
-        if regular_file(&src.join(index))? {
-            pdk_cards::copy_tree(&src, index, cards, kit)?;
-            return Ok(true);
+    add_aliases(parent);
+    if !parent.as_os_str().is_empty() {
+        add_aliases(Path::new(""));
+    }
+    indices.sort_by_key(|entry| entry.0);
+    indices
+}
+
+struct Layout {
+    tree: PathBuf,
+    variant: Option<&'static str>,
+    dir: &'static str,
+    index: PathBuf,
+}
+
+impl Layout {
+    fn stage(self, root: &Path, cards: &Path, kit: Kit) -> Result<PathBuf> {
+        let src = self.tree.join(self.dir);
+        let index = src.join(&self.index);
+        let license = kit.spec().license;
+        // A project containing models/ may have its own, unrelated license.
+        // Check the model directory and recognized kit roots only.
+        let models = index.parent().unwrap();
+        license.verify_if_present(models)?;
+        if models != src && src != self.tree {
+            license.verify_if_present(&src)?;
+        }
+        if self.variant.is_some() && self.tree != models {
+            license.verify_if_present(&self.tree)?;
+        }
+        if kit == Kit::Sg13 && self.tree == root.join("ihp-sg13g2") {
+            license.verify_if_present(root)?;
+        }
+        let name = self
+            .index
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if self.dir == "libs.tech/ngspice" {
+            check_dir_path(&self.tree, &self.tree.join("libs.ref"))?;
+            if self.tree.join("libs.ref").is_dir() {
+                pdk_cards::copy_tree(&self.tree, &format!("{}/{name}", self.dir), cards, kit)?;
+                return Ok(index);
+            }
+        }
+        pdk_cards::copy_tree(&src, &name, cards, kit)?;
+        Ok(index)
+    }
+}
+
+// Choose the tree and index together before copying any part of the include closure.
+fn stage_layout(root: &Path, cards: &Path, kit: Kit, requested: &str) -> Result<Option<PathBuf>> {
+    let Source::Archive {
+        directories,
+        profiles,
+    } = kit.spec().source
+    else {
+        return Ok(None);
+    };
+    let Some(Entry::Lib(index, aliases)) = kit.spec().entry else {
+        return Ok(None);
+    };
+    let wanted = layout_variant(kit, requested);
+    let root = std::path::absolute(root)?;
+    let root_variant = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| layout_variant(kit, n));
+    if let Some(other) = root_variant.filter(|&v| layout_rank(wanted, Some(v)).is_none()) {
+        return Err(format!(
+            "{} is a {other} tree, requested {requested}",
+            root.display()
+        )
+        .into());
+    }
+    let mut trees = vec![(LayoutRank::Generic, "", root_variant)];
+    for &profile in profiles {
+        let variant = layout_variant(kit, profile.split('/').next().unwrap());
+        if let Some(rank) = layout_rank(wanted, variant) {
+            trees.push((rank, profile, variant));
         }
     }
-    Ok(false)
+    trees.sort_by_key(|entry| entry.0);
+
+    let parent = Path::new(index).parent().unwrap();
+    let indices = layout_indices(kit, index, aliases, wanted);
+
+    let check_sky = kit == Kit::Sky130 && wanted.is_none();
+    let mut variants = BTreeSet::new();
+    let mut selected = None;
+    for (_, profile, variant) in trees {
+        let tree = root.join(profile);
+        if !profile.is_empty() {
+            check_dir_path(&root, &tree)?;
+            if !tree.is_dir() {
+                continue;
+            }
+        }
+        // Search all directories in this tree before relaxing the index rank.
+        for candidates in indices.chunk_by(|a, b| a.0 == b.0) {
+            for &dir in directories {
+                let src = tree.join(dir);
+                check_dir_path(&tree, &src.join(parent))?;
+                for (_, candidate, index_variant) in candidates {
+                    if !regular_file(&src.join(candidate))? {
+                        continue;
+                    }
+                    if check_sky {
+                        variants.extend(variant);
+                        variants.extend(*index_variant);
+                        if variants.len() > 1 {
+                            return Err(format!(
+                                "ambiguous sky130 models in {}: specify sky130A or sky130B",
+                                root.display()
+                            )
+                            .into());
+                        }
+                    }
+                    let layout = Layout {
+                        tree: tree.clone(),
+                        variant,
+                        dir,
+                        index: candidate.clone(),
+                    };
+                    if !check_sky {
+                        return layout.stage(&root, cards, kit).map(Some);
+                    }
+                    selected.get_or_insert(layout);
+                }
+            }
+        }
+    }
+    if selected.is_none() && wanted.is_some() {
+        return Err(format!("missing {requested} model cards in {}", root.display()).into());
+    }
+    selected
+        .map(|layout| layout.stage(&root, cards, kit))
+        .transpose()
+}
+
+fn stage_cards(root: &Path, cards: &Path, kit: Kit, requested: &str) -> Result<Option<PathBuf>> {
+    let Some(index) = kit.index() else {
+        return Ok(None);
+    };
+    if kit == Kit::Asap7 {
+        let src = root.join("asap7");
+        check_dir_path(root, &src)?;
+        if !src.is_dir() {
+            return Ok(None);
+        }
+        fs::create_dir(cards)?;
+        let spec = kit.spec();
+        for pin in spec.pins() {
+            let path = src.join(pin.path);
+            check_dir_path(&src, path.parent().unwrap())?;
+            if !regular_file(&path)? {
+                return Err(format!("missing {}", path.display()).into());
+            }
+            let dest = cards.join(path.file_name().unwrap());
+            pin.copy_verified(&path, &dest)?;
+        }
+        let mut text = String::from("* ASAP7 is predictive, not silicon-correlated\n");
+        for corner in ["tt", "ss", "ff"] {
+            text += &format!(
+                ".lib {corner}\n.include 7nm_{}_160803.pm\n.endl {corner}\n",
+                corner.to_ascii_uppercase()
+            );
+        }
+        fs::write(cards.join(index), text)?;
+        return Ok(Some(src));
+    }
+    stage_layout(root, cards, kit, requested)
 }
 
 // Legacy, flat bundles must provide a checksum. Check every supplied pin.
@@ -390,12 +539,9 @@ fn prebuilt(root: &Path, name: &str) -> Result<Option<EngineFile>> {
     Ok(Some(EngineFile { path, digest }))
 }
 
-fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
-    let store = ModelStore::open(source)?;
-    let name = kit.engine().filename();
-    if store.declared_missing(kit.engine()) {
-        return Err(format!("MODEL_UNAVAILABLE: {kit} requires {name}").into());
-    }
+fn install(kit: Kit, requested: &str, source: Option<&Path>) -> Result<PathBuf> {
+    let snapshot = matches!(kit.spec().source, Source::Github(_));
+    let store = ModelStore::open(if snapshot { None } else { source })?;
     let root = store.bundle();
     let base = store.install_cache(kit)?;
     fs::create_dir_all(&base)?;
@@ -411,7 +557,19 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
     let scratch = Scratch::in_dir(&base)?;
     let stage = &scratch.0;
     let cards = stage.join("cards");
-    let has_cards = stage_cards(root, &cards, kit)?;
+    if matches!(kit.spec().source, Source::Engine) {
+        for pin in kit.spec().pins() {
+            pin.verify_if_present(root)?;
+        }
+    }
+    let card_source = if snapshot {
+        kit.spec().stage_snapshot(source, &cards)?;
+        None
+    } else {
+        stage_cards(root, &cards, kit, requested)?
+    };
+    let has_cards = snapshot || card_source.is_some();
+    require_declared(&store, kit)?;
     if has_cards {
         pdk_install::check_corners(&cards, kit)?;
     }
@@ -421,28 +579,84 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
             format!("missing {kit} model cards: supply --from DIR or --from-archive FILE").into(),
         );
     }
-    let engine = if store.is_archive() {
-        store.require_engine(kit)?
-    } else if let Some(engine) = prebuilt(root, name)? {
-        engine
-    } else if has_cards || source.is_none() {
-        ModelStore::open(None)?.require_engine(kit)?
+    let mut digests = Vec::new();
+    let mut primary = None;
+    for &provider in kit.spec().required {
+        let name = provider.filename();
+        let engine = if store.is_archive() {
+            store.require_provider(kit, provider)?
+        } else if let Some(engine) = prebuilt(root, name)? {
+            engine
+        } else if has_cards || source.is_none() {
+            ModelStore::open(None)?.require_provider(kit, provider)?
+        } else {
+            return Err(format!(
+                "MODEL_UNAVAILABLE: missing prebuilt {name} in {}",
+                root.display()
+            )
+            .into());
+        };
+        let path = cache_engine(&base, stage, provider, &engine)?;
+        primary.get_or_insert(path);
+        digests.push(engine.digest);
+    }
+    let digest = digests.join(",");
+    if has_cards {
+        pdk_cards::publish(&store, kit, &digest, &cards)?;
+        if let Some(path) = card_source {
+            writeln!(
+                std::io::stderr(),
+                "Installed {requested} model cards from {}",
+                path.display()
+            )?;
+        }
     } else {
-        return Err(format!(
-            "MODEL_UNAVAILABLE: missing prebuilt {name} in {}",
-            root.display()
-        )
-        .into());
-    };
-    let object = stage.join("object");
+        store.publish_kit(kit, &digest, None)?;
+    }
+    if !store.is_archive() {
+        for &provider in kit.spec().optional {
+            let name = provider.filename();
+            if !root.join("osdi").join(name).is_file() && !root.join(name).is_file() {
+                continue;
+            }
+            let Some(other) = pdk_install::KITS
+                .iter()
+                .find(|k| k.required == [provider] && k.entry.is_none())
+            else {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: {kit} does not install optional {name}. Supply it with --osdi or a host archive."
+                );
+                continue;
+            };
+            if let Err(e) = install(other.kit, other.name, source) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: skipping optional {}: {e}",
+                    other.name.to_ascii_uppercase()
+                );
+            }
+        }
+    }
+    Ok(primary.unwrap())
+}
+
+fn cache_engine(
+    base: &Path,
+    stage: &Path,
+    provider: Engine,
+    engine: &EngineFile,
+) -> Result<PathBuf> {
+    let name = provider.filename();
+    let object = stage.join(name);
     fs::create_dir(&object)?;
     let path = object.join(name);
     fs::copy(&engine.path, &path)?;
     fs::write(path.with_added_extension("sha256"), &engine.digest)?;
     let digest = checked_digest(&path)?;
-    check_descriptor(&path, kit, &digest)?;
+    warn_if_stale(&path, load_engine(&path, provider, &digest)?.as_ref());
     let dest = base.join(&digest);
-    check_dir_path(&base, &dest)?;
+    check_dir_path(base, &dest)?;
     let installed_path = dest.join(name);
     if let Err(e) = fs::rename(&object, &dest) {
         if !dest.symlink_metadata()?.is_dir() {
@@ -456,40 +670,23 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
         }
     }
     verify(&installed_path, &digest)?;
-    if has_cards {
-        pdk_cards::publish(&store, kit, &digest, &cards)?;
-    } else {
-        store.publish_kit(kit, &digest, None)?;
-    }
-    if kit == Kit::Sg13
-        && !store.is_archive()
-        && [root.join("osdi"), root.to_owned()]
-            .iter()
-            .any(|d| d.join(Engine::Vbic.filename()).is_file())
-    {
-        if let Err(e) = install(Kit::Vbic, source) {
-            let _ = writeln!(std::io::stderr(), "warning: skipping optional VBIC: {e}");
-        }
-    }
     Ok(installed_path)
 }
 
-fn named_install(kit: Kit, args: &[&str]) -> Result<PathBuf> {
+fn named_install(kit: Kit, requested: &str, args: &[&str]) -> Result<PathBuf> {
     if let ["--from", dir] = args {
         if dir.is_empty() || dir.starts_with('-') {
             return Err(HELP.into());
         }
-        return install(kit, Some(Path::new(dir))).map_err(crate::outcome::input);
+        return install(kit, requested, Some(Path::new(dir))).map_err(crate::outcome::input);
     }
-    let filename = format!("zams-pdk-{kit}.tar.gz");
-    let pin = include_str!("../pdk/archives.lock")
-        .lines()
-        .filter_map(|s| s.split_once(' '))
-        .find(|(_, file)| *file == filename)
-        .map(|p| p.0);
-    let Some(digest) = pin else {
+    let Some(pdk_install::Pin {
+        path: filename,
+        sha256: digest,
+    }) = kit.spec().archive()
+    else {
         return match args {
-            [] => install(kit, None).map_err(crate::outcome::input),
+            [] => install(kit, requested, None).map_err(crate::outcome::input),
             _ => Err(HELP.into()),
         };
     };
@@ -504,14 +701,9 @@ fn named_install(kit: Kit, args: &[&str]) -> Result<PathBuf> {
         }
         let dest = dest.map(Path::new);
         let store = ModelStore::open(dest).map_err(crate::outcome::input)?;
-        if store.declared_missing(kit.engine()) {
-            return Err(crate::outcome::input(format!(
-                "MODEL_UNAVAILABLE: {kit} requires {}",
-                kit.engine().filename()
-            )));
-        }
-        let local = store.bundle().join(&filename);
-        let adjacent = std::env::current_exe()?.with_file_name(&filename);
+        require_declared(&store, kit).map_err(crate::outcome::input)?;
+        let local = store.bundle().join(filename);
+        let adjacent = std::env::current_exe()?.with_file_name(filename);
         if let Some(file) = [local, adjacent].into_iter().find(|p| p.is_file()) {
             path = file.to_string_lossy().into_owned();
             flags.extend(["--from-archive", &path]);
@@ -525,7 +717,7 @@ fn named_install(kit: Kit, args: &[&str]) -> Result<PathBuf> {
                 "missing {filename}: supply --from-archive FILE"
             )));
         } else {
-            return install(kit, None).map_err(crate::outcome::input);
+            return install(kit, requested, None).map_err(crate::outcome::input);
         }
     }
     if !args
@@ -535,6 +727,12 @@ fn named_install(kit: Kit, args: &[&str]) -> Result<PathBuf> {
         flags.extend(["--sha256", digest]);
     }
     let run = pdk_install::prepare_kit_install(&flags, Some(kit))?;
+    if layout_variant(kit, requested).is_some() {
+        writeln!(
+            std::io::stderr(),
+            "Using the generic {kit} archive for {requested}. Use --from DIR to select a local profile."
+        )?;
+    }
     run().map_err(crate::outcome::input)
 }
 
@@ -604,10 +802,10 @@ struct KitState<'a> {
 impl<'a> KitState<'a> {
     fn inspect(store: &ModelStore, kit: Kit, engine: &'a ComponentState<CheckedEngine>) -> Self {
         let cards = store.cards(kit).and_then(|cards| {
-            let Some((cards, index)) = cards.zip(kit.index()) else {
+            let Some(cards) = cards else {
                 return Ok(None);
             };
-            let index = cards.join(index);
+            let index = cards.join(kit.installed_index(&cards)?);
             if !index.is_file() {
                 return Err(format!("missing {}", index.display()).into());
             }
@@ -860,13 +1058,38 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
         }
     }
     for kit in Kit::ALL {
-        let state = KitState::inspect(&store, kit, &engines[&kit.engine()]);
+        let spec = kit.spec();
+        let missing = spec.required.iter().find(|e| !engines[e].ready());
+        let provider = spec
+            .required
+            .iter()
+            .find(|e| matches!(engines[e], ComponentState::Invalid(_)))
+            .or(missing)
+            .copied()
+            .unwrap_or_else(|| kit.engine());
+        let state = KitState::inspect(&store, kit, &engines[&provider]);
         let ready = state.ready(kit);
-        let status = state.status(kit);
+        let mut status = state.status(kit);
+        if let Some(engine) = missing.filter(|_| spec.required.len() > 1) {
+            status += &format!(", requires {}", engine.filename());
+        }
         let mut fields = format!(
             r#","engine_ready":{},"cards_ready":{}"#,
             state.engine.ready(),
             state.cards.ready()
+        );
+        let list = |engines: &[Engine]| {
+            engines
+                .iter()
+                .map(|e| quoted(e.filename()))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        fields += &format!(
+            r#","provenance":"{}","required":[{}],"optional":[{}]"#,
+            spec.provenance.label(),
+            list(spec.required),
+            list(spec.optional)
         );
         if kit == Kit::Asap7 {
             fields +=
@@ -908,7 +1131,17 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
             quoted(&status)
         ));
         if !json {
-            writeln!(crate::outcome::stdout(), "{kit} ({descriptor}) {status}")?;
+            let descriptors = spec
+                .required
+                .iter()
+                .map(|e| e.descriptor())
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(
+                crate::outcome::stdout(),
+                "{kit} ({descriptors}) {status} [{}]",
+                spec.provenance.label()
+            )?;
         }
     }
     if json {
@@ -934,10 +1167,51 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+const BUILD_HELP: &str = "Usage: zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
+Run a trusted Bash builder for bsim3v3 and bsim3v32 from the current directory.
+The default is tools/osdi-bsim3/build.sh. Arguments after -- go to the builder.
+This explicit step is separate from installation. Cargo never runs the builder.";
+
+fn build(args: &[&str]) -> Result<()> {
+    let (flags, pass) = args
+        .iter()
+        .position(|&s| s == "--")
+        .map_or((args, &[][..]), |i| (&args[..i], &args[i + 1..]));
+    let flags = match flags {
+        ["bsim3" | "tr1um", rest @ ..] => rest,
+        _ => flags,
+    };
+    let script = match flags {
+        [] => "tools/osdi-bsim3/build.sh",
+        ["--builder", file] if !file.is_empty() && !file.starts_with('-') => file,
+        _ => return Err(BUILD_HELP.into()),
+    };
+    let path = Path::new(script);
+    if !regular_file(path).map_err(crate::outcome::input)? {
+        return Err(crate::outcome::input(format!(
+            "missing {script}: supply a trusted OSDI build script with --builder FILE"
+        )));
+    }
+    crate::outcome::phase(crate::Exit::Exec);
+    let status = Command::new("bash")
+        .arg("--")
+        .arg(path)
+        .args(pass)
+        .status()?;
+    if !status.success() {
+        return Err(crate::outcome::execution(format!(
+            "{script} failed ({status})"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
         [] => return Err("missing pdk command (see pdk --help)".into()),
+        ["build", "--help" | "-h"] => writeln!(crate::outcome::stdout(), "{BUILD_HELP}")?,
+        ["build", rest @ ..] => return build(rest),
         ["inspect", "--help" | "-h"] => writeln!(
             std::io::stdout(),
             "Usage: zams pdk inspect --osdi FILE [--format csv|json | --json]
@@ -986,15 +1260,18 @@ Repeat --osdi to list operating-point outputs from multiple trusted libraries."
             )?;
         }
         ["install", name, rest @ ..] => {
-            let kit = Kit::ALL
-                .into_iter()
-                .find(|kit| kit.name() == *name)
-                .ok_or(HELP)?;
+            let kit = Kit::named(name).ok_or(HELP)?;
             writeln!(
                 crate::outcome::stdout(),
                 "{}",
-                tool_path(&named_install(kit, rest)?).display()
+                tool_path(&named_install(kit, name, rest)?).display()
             )?;
+            if kit == Kit::Tr1um {
+                writeln!(
+                    std::io::stderr(),
+                    "TR-1um (shuttle-unverified), use .include tr1um"
+                )?;
+            }
             if kit == Kit::Asap7 {
                 writeln!(crate::outcome::stdout(), "ASAP7 is predictive, not silicon-correlated. Version 107 cards, verify equation version against the DSO.")?;
             }
@@ -1309,6 +1586,353 @@ M2 d g 0 0 pch
         })
     }
 
+    fn write_card(path: &Path, value: u8) -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, format!(".lib tt\n.param v={value}\n.endl tt\n"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn gf180_waferspace_prefers_its_nested_tree_to_plain_mcu_d() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("checkout");
+        let mcu = root.join("gf180mcuD");
+        let wafer = root.join("WaferSpace");
+        let nested_mcu = wafer.join("gf180mcuD");
+        let plain = mcu.join(GF_INDEX);
+        let nested = nested_mcu.join("models/gf180mcuD.lib.spice");
+        write_card(&plain, 1)?;
+        write_card(&nested, 2)?;
+        for (i, (from, requested, expected)) in [
+            (&root, "WAFERSPACE", &nested),
+            (&root, "gf180mcuD", &plain),
+            (&mcu, "WaferSpace", &plain),
+            (&wafer, "WaferSpace", &nested),
+            (&nested_mcu, "wafer.space", &nested),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cards = dir.0.join(i.to_string());
+            let source = stage_cards(from, &cards, Kit::Gf180, requested)?;
+            assert_eq!(source.as_ref(), Some(expected));
+            assert_eq!(fs::read(cards.join(GF_INDEX))?, fs::read(expected)?);
+        }
+        let standard = nested_mcu.join(GF_INDEX);
+        write_card(&standard, 4)?;
+        assert_eq!(
+            stage_cards(&root, &dir.0.join("standard"), Kit::Gf180, "WaferSpace")?,
+            Some(standard)
+        );
+        // Even a matching child must not override a mismatched explicit root.
+        write_card(&wafer.join(GF_INDEX), 3)?;
+        let cards = dir.0.join("rejected");
+        let err = stage_cards(&wafer, &cards, Kit::Gf180, "gf180mcuD").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("is a WaferSpace tree, requested gf180mcuD"));
+        assert!(!cards.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn gf180_flat_indices_respect_profile_spelling_aliases() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("checkout");
+        let d = root.join("models/gf180mcuD.lib.spice");
+        let wafer = root.join("WaferSpace.lib.spice");
+        write_card(&d, 1)?;
+        let generic = root.join(GF_INDEX);
+        write_card(&generic, 3)?;
+        let cards = dir.0.join("generic");
+        assert_eq!(
+            stage_cards(&root, &cards, Kit::Gf180, "WaferSpace")?,
+            Some(generic)
+        );
+        write_card(&wafer, 2)?;
+        for (requested, expected) in [("wafer.space", wafer), ("GF180MCU-D", d)] {
+            let cards = dir.0.join(requested);
+            stage_cards(&root, &cards, Kit::Gf180, requested)?;
+            assert_eq!(fs::read(cards.join(GF_INDEX))?, fs::read(expected)?);
+        }
+        let only_wafer = dir.0.join("flat");
+        write_card(&only_wafer.join("models/waferspace.lib"), 4)?;
+        let cards = dir.0.join("rejected");
+        let err = stage_cards(&only_wafer, &cards, Kit::Gf180, "gf180mcu-D").unwrap_err();
+        assert!(err.to_string().contains("missing gf180mcu-D model cards"));
+        assert!(!cards.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sky130_explicit_profile_selects_only_its_own_index() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("checkout");
+        let a = root.join("models/sky130A.lib.spice");
+        let b = root.join("models/sky130B.lib.spice");
+        write_card(&a, 1)?;
+        let missing = dir.0.join("missing");
+        let err = stage_cards(&root, &missing, Kit::Sky130, "sky130B").unwrap_err();
+        assert!(err.to_string().contains("sky130B"));
+        assert!(!missing.exists());
+        write_card(&b, 2)?;
+        write_card(&root.join(SKY_INDEX), 3)?;
+        for (requested, expected) in [("SKY130B", b), ("sky130a", a)] {
+            let cards = dir.0.join(requested);
+            let source = stage_cards(&root, &cards, Kit::Sky130, requested)?;
+            assert_eq!(source.as_ref(), Some(&expected));
+            assert_eq!(fs::read(cards.join(SKY_INDEX))?, fs::read(expected)?);
+        }
+        let exact = root.join("libs.tech/ngspice/sky130B.lib.spice");
+        fs::create_dir_all(exact.parent().unwrap())?;
+        fs::rename(root.join("models/sky130B.lib.spice"), &exact)?;
+        let cards = dir.0.join("other");
+        assert_eq!(
+            stage_cards(&root, &cards, Kit::Sky130, "sky130B")?,
+            Some(exact)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sky130_rejects_a_different_variant_as_the_fallback_root() -> Result<()> {
+        let dir = Scratch::new()?;
+        let a = dir.0.join("sky130A");
+        let b = dir.0.join("sky130B");
+        write_card(&a.join(SKY_INDEX), 1)?;
+        write_card(&b.join(SKY_INDEX), 2)?;
+        let cards = dir.0.join("cards");
+        let err = stage_cards(&a, &cards, Kit::Sky130, "sky130B").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("sky130A") && msg.contains("sky130B"), "{msg}");
+        assert!(!cards.exists());
+        stage_cards(&b, &cards, Kit::Sky130, "sky130B")?;
+        assert_eq!(
+            fs::read(cards.join(SKY_INDEX))?,
+            fs::read(b.join(SKY_INDEX))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sky130_requires_a_profile_for_ambiguous_trees_or_indices() -> Result<()> {
+        let dir = Scratch::new()?;
+        for (i, (a, b)) in [
+            (
+                "sky130A/models/sky130.lib.spice",
+                "sky130B/models/sky130.lib.spice",
+            ),
+            ("models/sky130A.lib.spice", "models/sky130B.lib.spice"),
+            (
+                "sky130A/models/sky130.lib.spice",
+                "libs.tech/ngspice/sky130B.lib.spice",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = dir.0.join(i.to_string());
+            write_card(&root.join(a), 1)?;
+            write_card(&root.join(b), 2)?;
+            let cards = dir.0.join("cards");
+            let err = stage_cards(&root, &cards, Kit::Sky130, "sky130").unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("ambiguous") && msg.contains("sky130A") && msg.contains("sky130B"),
+                "{msg}"
+            );
+            assert!(!cards.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sg13g2_stages_ihp_checkout_ngspice_models() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("checkout");
+        let src = root.join("ihp-sg13g2/libs.tech/ngspice/models/cornerMOSlv.lib");
+        write_card(&src, 1)?;
+        for requested in ["sg13g2", "ihp-sg13g2"] {
+            let cards = dir.0.join(requested);
+            let source = stage_cards(&root, &cards, Kit::Sg13, requested)?;
+            assert_eq!(source.as_ref(), Some(&src));
+            assert_eq!(fs::read(cards.join("cornerMOSlv.lib"))?, fs::read(&src)?);
+        }
+        let license = root.join("LICENSE");
+        fs::write(&license, "changed")?;
+        let err = stage_cards(&root, &dir.0.join("bad"), Kit::Sg13, "sg13g2").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("{}: SHA-256 mismatch", license.display())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gf180_and_sky130_ignore_an_unrelated_project_license_above_models() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("project");
+        write_card(&root.join("models").join(GF_INDEX), 1)?;
+        write_card(&root.join(SKY_INDEX), 2)?;
+        fs::write(root.join("LICENSE"), "unrelated project")?;
+        for kit in [Kit::Gf180, Kit::Sky130] {
+            let cards = dir.0.join(kit.name());
+            assert!(stage_cards(&root, &cards, kit, kit.name())?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn asap7_pin_mismatch_names_the_source_file() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("checkout");
+        let source = root.join("asap7/LICENSE");
+        fs::create_dir_all(source.parent().unwrap())?;
+        fs::write(&source, "changed")?;
+        let err = stage_cards(&root, &dir.0.join("cards"), Kit::Asap7, "asap7").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("{}: SHA-256 mismatch", source.display())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sky130b_and_gf180_layout_profiles_keep_relative_includes() -> Result<()> {
+        let dir = Scratch::new()?;
+        for (i, (kit, profile, alias, index)) in [
+            (
+                Kit::Sky130,
+                "sky130B",
+                "SKY130B",
+                "libs.tech/ngspice/sky130.lib.spice",
+            ),
+            (Kit::Sky130, "sky130B", "sky130", "models/sky130B.lib.spice"),
+            (
+                Kit::Gf180,
+                "gf180mcuD",
+                "gf180mcu",
+                "libs.tech/ngspice/sm141064.ngspice",
+            ),
+            (
+                Kit::Gf180,
+                "GF180MCU-D",
+                "gf180mcu-D",
+                "models/gf180mcuD.lib.spice",
+            ),
+            (
+                Kit::Gf180,
+                "WaferSpace",
+                "waferspace",
+                "libs.tech/ngspice/gf180mcu.lib.spice",
+            ),
+            (Kit::Gf180, "waferspace", "GF180MCU", "waferspace.lib"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = dir.0.join(format!("checkout-{i}"));
+            let input = root.join(profile).join(index);
+            let cards = dir.0.join(format!("cards-{i}"));
+            fs::create_dir_all(input.parent().unwrap())?;
+            fs::write(&input, ".lib tt\n.inc common.inc\n.endl tt\n")?;
+            fs::write(input.with_file_name("common.inc"), ".param v=1")?;
+            assert_eq!(Kit::named(alias), Some(kit));
+            assert_eq!(Kit::library(profile, true), Some(kit));
+            assert_eq!(
+                Kit::library(input.file_name().unwrap().to_str().unwrap(), true),
+                Some(kit)
+            );
+            assert!(stage_cards(&root, &cards, kit, alias)?.is_some());
+            pdk_install::check_corners(&cards, kit)?;
+            let canonical = cards.join(kit.index().unwrap());
+            assert_eq!(fs::read(&input)?, fs::read(&canonical)?);
+            assert_eq!(
+                fs::read_to_string(canonical.with_file_name("common.inc"))?,
+                ".param v=1"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sky130b_preserves_open_pdks_sibling_libraries_and_confines_parents() -> Result<()> {
+        let dir = Scratch::new()?;
+        let root = dir.0.join("sky130B");
+        let models = root.join("libs.tech/ngspice");
+        let cards = dir.0.join("installed");
+        fs::create_dir_all(models.join("corners"))?;
+        fs::create_dir_all(root.join("libs.ref"))?;
+        fs::write(
+            models.join("sky130.lib.spice"),
+            ".lib tt\n.inc corners/tt.spice\n.endl tt",
+        )?;
+        let corner = models.join("corners/tt.spice");
+        fs::write(&corner, ".include ../../../libs.ref/device.inc")?;
+        fs::write(root.join("libs.ref/device.inc"), ".param v=1")?;
+        let kit = Kit::Sky130;
+        assert!(stage_cards(&dir.0, &cards, kit, "sky130B")?.is_some());
+        pdk_install::check_corners(&cards, kit)?;
+        assert_eq!(
+            kit.installed_index(&cards)?,
+            "libs.tech/ngspice/sky130.lib.spice"
+        );
+        assert_eq!(
+            fs::read_to_string(cards.join("libs.ref/device.inc"))?,
+            ".param v=1"
+        );
+        fs::write(corner, ".include ../../../../outside.inc")?;
+        fs::write(dir.0.join("outside.inc"), "")?;
+        let err = stage_cards(&dir.0, &dir.0.join("other"), kit, "sky130B").unwrap_err();
+        assert!(err.to_string().contains("escapes root"));
+        Ok(())
+    }
+
+    #[test]
+    fn tr1um_requires_both_engines_and_publishes_one_receipt() -> Result<()> {
+        with_flat_store(|_| {
+            let store = ModelStore::open(None)?;
+            let kit = Kit::Tr1um;
+            let base = store.install_cache(kit)?;
+            fs::create_dir_all(&base)?;
+            let mut hashes = Vec::new();
+            for engine in [Engine::Bsim3, Engine::Bsim3v32] {
+                let name = engine.filename();
+                let digest = compile::digest(name.as_bytes())?;
+                let dir = base.join(&digest);
+                fs::create_dir(&dir)?;
+                fs::write(dir.join(name), name)?;
+                fs::write(dir.join(name).with_added_extension("sha256"), &digest)?;
+                hashes.push(digest);
+            }
+            let receipt = base.join(kit.name());
+            assert!(store.publish_kit(kit, &hashes[0], None).is_err());
+            assert!(!receipt.exists());
+            let both = hashes.join(",");
+            store.publish_kit(kit, &both, None)?;
+            for &engine in kit.spec().required {
+                let got = store.require_provider(kit, engine)?;
+                assert_eq!(fs::read_to_string(got.path)?, engine.filename());
+            }
+            assert!(store
+                .publish_kit(kit, &format!("{both},bad"), None)
+                .is_err());
+            assert_eq!(fs::read_to_string(&receipt)?, format!("{both} -\n"));
+            let cards = base.join("cards");
+            let index = kit.index().unwrap();
+            fs::create_dir_all(cards.join(index).parent().unwrap())?;
+            fs::write(cards.join(index), "* test index\n")?;
+            let key = pdk_cards::fingerprint(&cards)?;
+            let installed = pdk_cards::publish(&store, kit, &both, &cards)?;
+            assert_eq!(fs::read_to_string(&receipt)?, format!("{both} {key}\n"));
+            assert_eq!(store.cards(kit)?.as_ref(), Some(&installed));
+            assert_eq!(fs::read_to_string(installed.join(index))?, "* test index\n");
+            fs::write(receipt, format!("{} -\n", hashes[0]))?;
+            assert!(store.engine(Engine::Bsim3).is_err());
+            Ok(())
+        })
+    }
+
     #[test]
     fn gf180_staging_follows_continued_file_operands_without_rewriting_cards() -> Result<()> {
         let dir = Scratch::new()?;
@@ -1345,14 +1969,14 @@ M2 d g 0 0 pch
             let src = root.join(sub);
             let cards = dir.0.join(format!("cards {id}"));
             fs::create_dir_all(&src)?;
-            assert!(!stage_gf180(&root, &cards)?);
+            assert!(stage_cards(&root, &cards, Kit::Gf180, "gf180mcu")?.is_none());
             fs::write(
                 src.join(index),
                 ".lib typical\n.include design.ngspice\n.endl",
             )?;
             fs::write(src.join("design.ngspice"), ".param value=1")?;
             fs::write(src.join("extra.osdi"), "unused")?;
-            assert!(stage_gf180(&root, &cards)?);
+            assert!(stage_cards(&root, &cards, Kit::Gf180, "gf180mcu")?.is_some());
             assert_eq!(
                 fs::read(cards.join(Kit::Gf180.index().unwrap()))?,
                 fs::read(src.join(index))?
