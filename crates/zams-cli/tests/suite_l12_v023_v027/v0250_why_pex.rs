@@ -99,6 +99,47 @@ fn ac_settling_and_vco() {
     assert!(report["summary"]["m_full"].number() < 50.3e6);
     assert_eq!(report["summary"]["verdict"].string(), "EXPLAINED");
 }
+
+#[test]
+fn issue_1935_f0_uses_transient_rows_only_for_shooting() {
+    let c = Case::new(
+        &include_str!("../analysis/leeson_rlc.sp")
+            .replace("C1 tank 0 200p", "C1 tank 0 {ctank}")
+            .replace(
+                ".tran 200p 400n",
+                ".data osc ctank\n200p\n.enddata\n.tran 200p 400n sweep data=osc",
+            ),
+    );
+    c.write("x.dspf", "*|NET tank 0\nCc tank 0 1p");
+    let check = |extra: &[&str]| {
+        let report = run(&c, "f0 > 50.3meg", extra, 0);
+        let s = &report["summary"];
+        assert!(s["m_sch"].number() > 50.3e6);
+        assert!(s["m_full"].number() < 50.3e6);
+        assert_eq!(s["verdict"].string(), "EXPLAINED");
+    };
+    check(&["--probe", "v(tank)", "--engine", "shooting"]);
+
+    // The autonomous HB grid is independent of the two transient points.
+    c.write(
+        "d.sp",
+        "Autonomous oscillator
+L1 tank 0 50n
+.param ctank=200p
+C1 tank 0 {ctank}
+Rloss tank 0 1meg
+Blimit tank 0 I=-2u*v(tank)+1.3333333333333333u*v(tank)*v(tank)*v(tank)
+.hb auto 50meg 15 v(tank)
+.data osc ctank
+1p
+2p
+.enddata
+.tran 200p 400n sweep data=osc
+.end",
+    );
+    check(&[]);
+}
+
 #[test]
 fn no_crossing_has_no_invented_metric() {
     let c = Case::new(&DECK.replace("4n", "1.05n"));
@@ -385,4 +426,288 @@ R2 out R2:1 10",
         run(&c, "early < 0.01", &[], 0)["summary"]["m_full"].number(),
         0.
     );
+}
+
+#[test]
+fn issue_1934_lumped_pin_couplings_rank_by_declared_net() {
+    let c = Case::new(
+        "quiet victim
+Va a 0 DC 0 AC 1
+Vb b 0 DC 0 AC 1
+Ra1 a 0 1k
+Ra2 a 0 1k
+Rb b 0 1k
+Rvic vic 0 1k
+.ac lin 1 1meg 1meg
+.meas ac g find vm(vic) at=1meg
+.end",
+    );
+    c.write(
+        "x.spef",
+        "*SPEF
+*DELIMITER :
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*D_NET vic 20
+*CONN
+*I Rvic:1 I
+*CAP
+1 vic Ra1:1 6
+2 Ra2:1 vic 6
+3 vic Rb:1 8
+*END
+*D_NET a 12
+*CONN
+*I Ra1:1 I
+*I Ra2:1 I
+*CAP
+1 Ra1:1 vic 6
+2 Ra2:1 vic 6
+*END
+*D_NET b 8
+*CONN
+*I Rb:1 I
+*CAP
+1 Rb:1 vic 8
+*END",
+    );
+    let args = ["d.sp", "--parasitics", "x.spef", "--spec", "g<0.01"];
+    let pex = [&["why", "pex"][..], &args].concat();
+    let report = c.run(&pex, 0);
+    let summary = &report["summary"];
+    let gain = |pf: f64| {
+        let x = std::f64::consts::TAU * 1e-3 * pf;
+        x / (1. + x * x).sqrt()
+    };
+    assert!((summary["m_full"].number() - gain(20.)).abs() < 1e-12);
+    let nets = summary["nets"].array();
+    assert_eq!(nets.len(), 3);
+    for (row, name, left) in [(1, "a", 8.), (2, "b", 12.)] {
+        assert_eq!(nets[row]["nets"].array()[0].string(), name);
+        assert!((nets[row]["loo"].number() - (gain(20.) - gain(left))).abs() < 1e-12);
+    }
+    c.run(&[&pex[..], &["--pair", "vic,a"]].concat(), 0);
+    for report in [
+        c.run(&[&["why"][..], &args].concat(), 1),
+        c.run(&[&["sens", "--spef"][..], &args].concat(), 1),
+    ] {
+        let partners: Vec<_> = report["summary"]["culprits"]
+            .array()
+            .iter()
+            .map(|wire| wire["aggressor_net"].string())
+            .collect();
+        assert_eq!(partners, ["b", "a", "a"]);
+    }
+}
+
+#[test]
+fn issue_1935_power_and_pex_ignore_noise_rows() {
+    let deck = "supply
+.param rload=100
+Vin vdd 0 DC 1 AC 1
+R1 vdd out 100
+Rl out 0 {rload}
+C1 out 0 10p
+.data char rload
+100k
+.enddata
+.noise v(out) Vin lin 1 1k 1k sweep data=char
+.tran 1n 100n
+.meas tran vend find v(out) at=100n
+.end";
+    let c = Case::new(deck);
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.3
+*|NET vdd 0
+*|P (vdd I)
+*|I (R1:1 R1 1 B)
+Rw1 vdd R1:1 1 W=1u layer=M1",
+    );
+    c.write(
+        "m.toml",
+        "[M1]\navg = \"2 mA/um\"\nrms = \"2 mA/um\"\npeak = \"2 mA/um\"\n",
+    );
+    c.write(
+        "p.json",
+        r#"{"schema":"zams.pmic/1","tests":[{"kind":"psrr","name":"supply",
+        "netlist":"d.sp","source":"Vin","probe":"v(out)","frequencies":[1000]}]}"#,
+    );
+    let emir = [
+        "emir",
+        "--netlist",
+        "d.sp",
+        "--parasitics",
+        "x.dspf",
+        "--pad",
+        "vdd",
+        "--limits",
+        "m.toml",
+    ];
+    let pmic = c.run(&["pmic", "p.json"], 0);
+    assert!((pmic["checks"].array()[0]["value"].number() - 6.0206).abs() < 1e-5);
+    // The inactive noise grid must not require its table's parameters either.
+    c.write(
+        "d.sp",
+        &deck
+            .replace("char rload", "char freq")
+            .replace("1k 1k", "{freq} {freq}"),
+    );
+    c.run(&emir, 1);
+    run(&c, "vend > 0.9", &[], 0);
+    for (tran, load, code) in [("", 100., 1), (" sweep data=light", 1000., 0)] {
+        c.write(
+            "d.sp",
+            &deck
+                .replace("100n\n.meas", &format!("100n{tran}\n.meas"))
+                .replace(".tran", ".data light rload\n1k\n.enddata\n.tran"),
+        );
+        let power = c.run(&emir, code);
+        let current = power["summary"]["segments"].array()[0]["i_avg_a"].number();
+        assert!((current - 1. / (101. + load)).abs() < 1e-12);
+        let pex = run(&c, "vend > 0.9", &[], 0);
+        let s = &pex["summary"];
+        assert!((s["m_full"].number() - load / (101. + load)).abs() < 1e-10);
+        assert_eq!(
+            s["verdict"].string(),
+            if code == 1 {
+                "EXPLAINED"
+            } else {
+                "NO_VIOLATION"
+            }
+        );
+    }
+    // At bias the DC corner alone overloads the wire. An explicit transient
+    // with no table must still use the light default load.
+    let bias = deck
+        .split_once(".tran")
+        .unwrap()
+        .0
+        .replace("rload=100", "rload=1k");
+    for (analysis, load, code) in [
+        ("", 100., 1),
+        (".tran 1n 100n", 1000., 0),
+        (".if (0)\n.tran 1n 100n\n.endif", 100., 1),
+        (".if (1)\n.tran 1n 100n\n.endif", 1000., 0),
+    ] {
+        c.write(
+            "d.sp",
+            &format!("{bias}.data heavy rload\n100\n.enddata\n.dc data=heavy\n{analysis}\n.end"),
+        );
+        let report = c.run(&emir, code);
+        let current = report["summary"]["segments"].array()[0]["i_avg_a"].number();
+        assert!((current - 1. / (101. + load)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn issue_1936_wire_sensitivity_uses_the_objectives_table() {
+    let deck = "divider
+.param rl=1k
+V1 in 0 DC 1 AC 1
+R1 in out 1k
+R2 out x {rl}
+R3 x 0 1
+C1 out 0 1p
+.data tt rl
+3k
+.enddata
+.ac lin 1 1meg 1meg sweep data=tt
+.meas ac gg find vm(out) at=1meg
+.end";
+    let c = Case::new(deck);
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.3
+*|NET out 1f
+*|I (R1:2 R1 2 B)
+*|I (R2:1 R2 1 B)
+Rw1 R1:2 out 100
+Rw2 out R2:1 10
+C1 out 0 1f",
+    );
+    let sens = [
+        "sens",
+        "d.sp",
+        "--spef",
+        "--parasitics",
+        "x.dspf",
+        "--probe",
+        "v(out)",
+    ];
+    let ac = [&sens[..], &["--start", "1meg"]].concat();
+    let why = ["why", "d.sp", "--parasitics", "x.dspf", "--spec", "gg<0.6"];
+    let readout = |report: &Json| {
+        let s = &report["summary"];
+        let wire = s["culprits"]
+            .array()
+            .iter()
+            .find(|r| r["segment"].string() == "Rw1")
+            .unwrap();
+        (s["value"].number(), wire["sensitivity"].number())
+    };
+    let mut reference = None;
+    for input in [
+        deck.replace("rl=1k", "rl=3k").replace(" sweep data=tt", ""),
+        deck.to_owned(),
+        deck.replace(".param rl=1k\n", ""),
+        deck.replace(
+            ".ac",
+            ".data other rl\n4k\n5k\n.enddata\n.dc data=other\n.ac",
+        ),
+    ] {
+        c.write("d.sp", &input);
+        let pex = run(&c, "gg<0.6", &[], 0);
+        assert!((pex["summary"]["m_full"].number() - 0.73242).abs() < 1e-5);
+        for report in [c.run(&why, 1), c.run(&ac, 0), c.run(&sens, 0)] {
+            let pair = readout(&report);
+            assert!((pair.0 - 0.73242).abs() < 1e-5);
+            assert!((pair.1 + 1.7817e-4).abs() < 1e-8);
+            assert_eq!(pair, *reference.get_or_insert(pair));
+        }
+    }
+    c.write("d.sp", &deck.replace("3k\n", "3k\n4k\n"));
+    c.run(&why, 2);
+    c.run(&ac, 2);
+    c.write("d.sp", &deck.replace(".ac", ".sens v(out) DC\n.ac"));
+    let dc = c.run(&sens, 0);
+    assert!((dc["summary"]["value"].number() - 1011. / 2111.).abs() < 1e-12);
+    // The named FIND wins over .sens even when only elaboration sees it.
+    let scoped = deck.replace(
+        ".meas ac gg find vm(out) at=1meg",
+        ".sens v(out) dc\n.subckt tap p\n.meas ac gg find vm(p) at=1meg\n.ends\nX1 out tap",
+    );
+    for input in [scoped.clone(), scoped.replace(".param rl=1k\n", "")] {
+        c.write("d.sp", &input);
+        let report = c.run(
+            &[
+                "why",
+                "d.sp",
+                "--parasitics",
+                "x.dspf",
+                "--spec",
+                "x1.gg<0.6",
+            ],
+            1,
+        );
+        assert_eq!(readout(&report), reference.unwrap());
+    }
+    let divider = deck
+        .split_once(".ac")
+        .unwrap()
+        .0
+        .replace(".param rl=1k\n", "");
+    for card in [
+        "",
+        ".param rl=1k",
+        ".sens v(out) dc",
+        ".if (rl > 2k)\n.sens v(out) dc\n.endif",
+    ] {
+        c.write("d.sp", &format!("{divider}{card}\n.dc data=tt\n.end"));
+        let dc = c.run(&sens, 0);
+        assert!((dc["summary"]["value"].number() - 3011. / 4111.).abs() < 1e-12);
+        let pex = run(&c, "v(out)>0.9", &[], 0);
+        assert!((pex["summary"]["m_full"].number() - 3011. / 4111.).abs() < 1e-12);
+        assert!((pex["summary"]["m_sch"].number() - 3001. / 4001.).abs() < 1e-12);
+    }
 }

@@ -1,3 +1,5 @@
+mod real_mux;
+
 use super::Celox;
 use celox::Simulator;
 use celox_sv_syntax::{lex, Options, Preprocessor, SourceMap};
@@ -220,7 +222,8 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
     for (text, _) in &veryl_texts {
         field(&mut hash, text.as_bytes());
     }
-    let sv_texts = sv_sources(design, sv_paths, &mut hash)?;
+    let mut sv_texts = sv_sources(design, sv_paths, &mut hash)?;
+    real_mux::guard(&mut sv_texts, &mut hash)?;
     // Keep existing journals valid for unchanged designs, but never replay
     // a journal made with the old, lossy pin connections.
     let mut frontend = super::veryl::Frontend::new(&sv_texts);

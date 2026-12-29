@@ -182,8 +182,11 @@ impl WireMap {
         // Preserve protected separators in the report. Decoding them as
         // plain hierarchy separators would merge distinct extraction names.
         let owner = |id: u32| {
+            // Explicit physical owners take precedence across shorts. A
+            // lumped *I pin, however, was already moved to its net root.
             owners[id as usize]
                 .as_deref()
+                .or_else(|| owners[canonical(id) as usize].as_deref())
                 .unwrap_or_else(|| names[id as usize].split(delimiter).next().unwrap())
         };
         for p in self.records.iter_mut().chain(&mut self.dspf_shorts) {

@@ -1458,7 +1458,7 @@ pub(super) fn load_forced_deck(
         "pac" => Some("pac"),
         _ => None,
     };
-    single_point(cards, flags, parasitics)
+    single_point(&cards, flags, parasitics)
 }
 
 pub(super) fn load_transient_deck(
@@ -1475,14 +1475,14 @@ pub(crate) fn load_single_deck(
     analysis: Option<&str>,
 ) -> Result<LoadedDeck> {
     let (cards, parasitics) = load_inputs(path, flags, meters, analysis)?;
-    single_point(cards, flags, parasitics)
+    single_point(&cards, flags, parasitics)
 }
-fn single_point(
-    cards: crate::cards::Cards,
+pub(super) fn single_point(
+    cards: &crate::cards::Cards,
     flags: &BTreeMap<String, String>,
     parasitics: Option<Arc<crate::rc::Network>>,
 ) -> Result<LoadedDeck> {
-    let plan = DeckPlan::new(&cards, flags, parasitics)?;
+    let plan = DeckPlan::new(cards, flags, parasitics)?;
     if plan.template.point_count() != 1 {
         return Err("this command requires a single deck point".into());
     }
@@ -1547,13 +1547,11 @@ pub(super) fn load_waveform_inputs(
 /// EM/IR and PEX choose between bias and waveform after reading the deck.
 /// Spectre can lower sources during that read, before a metric is selected.
 pub(super) fn load_mixed_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {
-    load_inputs_with(
-        path,
-        flags,
-        false,
-        None,
-        InputMode::Sources(SourceMode::Both),
-    )
+    load_inputs_with(path, flags, false, None, InputMode::Wire)
+}
+
+pub(super) fn load_wire_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {
+    load_inputs_with(path, flags, false, Some("sens"), InputMode::Wire)
 }
 
 pub(crate) fn load_cosim_inputs(
@@ -1573,6 +1571,7 @@ pub(crate) fn load_cosim_inputs(
 
 enum InputMode<'a> {
     Standard,
+    Wire,
     Sources(SourceMode),
     Cosim {
         island: Option<&'a str>,
@@ -1642,6 +1641,19 @@ fn load_inputs_with(
                 source_override,
             )?;
             cards.pending_overrides = pending_overrides;
+            return Ok(cards);
+        }
+        if matches!(mode, InputMode::Wire) {
+            let mut cards = crate::cards::Cards {
+                stream_rc: sens_rc.is_none(),
+                sens_rc,
+                analysis: analysis.map(str::to_owned),
+                source_override: analysis.is_none().then_some(SourceMode::Both),
+                pending_overrides,
+                pending_tables: Some(Default::default()),
+                ..Default::default()
+            };
+            crate::cards::Cards::load_root(&mut cards, path, analysis, None)?;
             return Ok(cards);
         }
         if flags.contains_key("--erc")
@@ -2826,7 +2838,7 @@ V2 y 0 DC 7 PWL FILE=\"wave.txt\"
         )?;
         let flags = BTreeMap::new();
         let (cards, network) = load_mixed_inputs(&file, &flags)?;
-        let deck = single_point(cards, &flags, network)?;
+        let deck = single_point(&cards, &flags, network)?;
         let circuit = deck.circuit()?;
         let x = circuit.node("x").unwrap();
         let y = circuit.node("y").unwrap();

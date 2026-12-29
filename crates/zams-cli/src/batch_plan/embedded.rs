@@ -207,6 +207,7 @@ impl Deck {
             cosim_config: None,
             draw_island: String::new(),
             rows: None,
+            pending_tables: None,
             alter_analysis: None,
             alter_case: None,
             op_sweep_cases: Default::default(),

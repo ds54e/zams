@@ -630,6 +630,22 @@ fn analyze(
     // Bind both clauses once. The audit and AMG continuity checks read
     // the same explicit bias that the wire circuit uses for its DC solve.
     let mut inputs = crate::deck::load_mixed_inputs(path, flags)?;
+    if let Some(tables) = &inputs.0.pending_tables {
+        let analysis = if tables.tran {
+            "tran"
+        } else if tables.deferred_tran {
+            // A conditional or included transient can be inactive. Resolve
+            // it at nominal bias before deciding whether DC owns the row.
+            crate::rows::Tables::discover(&mut inputs.0, &[".dc"], |cards| {
+                let plan = crate::deck::DeckPlan::new(cards, flags, inputs.1.clone())?;
+                let deck = plan.nominal_point(0, &plan.models)?;
+                Ok(if deck.tran.is_some() { "tran" } else { "dc" })
+            })?
+        } else {
+            "dc"
+        };
+        inputs.0.select_table(analysis)?;
+    }
     let deck = nominal_power_point(&mut inputs, flags)?;
     let input = |key: &str| flags.get(key).map(|s| crate::number(key, s)).transpose();
     let rth = input("--rth-wire")?;

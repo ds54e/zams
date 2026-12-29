@@ -11,6 +11,7 @@ use crate::{
     outcome::{self, Check},
     quoted,
     rc::{Network, Selection},
+    rows::Tables,
     Exit,
 };
 use std::{
@@ -158,14 +159,17 @@ impl Metric {
         {
             return Ok((&m.analysis, name));
         }
-        Ok(match name {
+        Self::builtin(name).ok_or_else(|| format!("unknown --spec metric {name}").into())
+    }
+    fn builtin(name: &str) -> Option<(&'static str, &str)> {
+        Some(match name {
             "ugbw" | "unity_gain_hz" => ("stb", "unity_gain_hz"),
             "pm" | "phase_margin_deg" => ("stb", "phase_margin_deg"),
             "gm" | "gain_margin_db" => ("stb", "gain_margin_db"),
             "settling" | "settling_time" => ("settling", name),
             "f0" | "f_0" | "f0_hz" => ("oscillator", name),
             _ if name.starts_with("v(") => ("op", name),
-            _ => return Err(format!("unknown --spec metric {name}").into()),
+            _ => return None,
         })
     }
     fn evaluate(
@@ -185,10 +189,7 @@ impl Metric {
         match analysis {
             "settling" => return campaign::study::settling(deck, flags),
             "oscillator" => {
-                if flags.get("--engine").is_some_and(|s| s == "hb")
-                    || deck.rf.hb_autonomous
-                    || flags.contains_key("--fund")
-                {
+                if use_hb(flags, deck.rf.hb_autonomous) {
                     hb::period_estimate(&mut options)?;
                     return Ok(hb::autonomous::solve(
                         deck,
@@ -292,6 +293,33 @@ fn masked(a: f64, b: f64, tol: f64) -> bool {
     let small = tol.max(0.01 * a.abs().max(b.abs()));
     (a.abs() <= small) != (b.abs() <= small) || a * b < 0.
 }
+fn use_hb(flags: &Flags, autonomous: bool) -> bool {
+    autonomous || flags.get("--engine").is_some_and(|s| s == "hb") || flags.contains_key("--fund")
+}
+
+// Bind known metrics up front. Scoped and conditional measurements need
+// elaboration, which may itself require a parameter from the selected row.
+pub(crate) fn select_metric_table(
+    cards: &mut Cards,
+    flags: &Flags,
+    discover: impl Fn(&Cards) -> Result<String>,
+) -> Result<()> {
+    if let Some(tables) = &cards.pending_tables {
+        let name = flags.get("--spec").map(|s| Tables::metric_name(s));
+        let kind = tables
+            .measure_analysis(name.as_deref())
+            .or_else(|| Metric::builtin(name.as_deref()?).map(|(kind, _)| kind));
+        let analysis = match kind {
+            // Shooting starts from .tran. Autonomous HB has no data= grid.
+            Some("oscillator") if use_hb(flags, tables.hb_autonomous) => "hb".into(),
+            Some(kind) => kind.to_owned(),
+            None => Tables::discover(cards, &[".dc", ".ac", ".tran"], discover)?,
+        };
+        cards.select_table(&analysis)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn plan<'a>(
     cards: &'a Cards,
     flags: &'a Flags,
@@ -374,8 +402,9 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         let plan = plan(cards, &flags, net)?;
         plan.point(0, &plan.models)
     };
-    // The active .meas can be scoped or conditional. Discover it before
-    // solving, then bind the same sources for every counterfactual.
+    select_metric_table(&mut cards, &flags, |cards| {
+        Ok(metric.resolve(&build(cards, None)?)?.0.to_owned())
+    })?;
     let mut schematic = build(&cards, None)?;
     let (analysis, _) = metric.resolve(&schematic)?;
     if matches!(analysis, "op" | "dc" | "ac" | "stb") {

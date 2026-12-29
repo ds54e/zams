@@ -191,6 +191,108 @@ fn why_pex_eco_identical_files_are_exactly_zero() {
     assert!(s["segments"].array().is_empty());
 }
 
+fn divider_extractions(c: &Case) {
+    for (file, resistance) in [("old.spef", 1000), ("new.spef", 2000)] {
+        c.write(
+            file,
+            &format!("*SPEF\n*R_UNIT 1 OHM\n*D_NET out 0\n*CONN\n*P out O\n*I Rload:1 I\n*RES\n1 out Rload:1 {resistance}\n*END"),
+        );
+    }
+}
+
+#[test]
+fn issue_1935_why_pex_eco_uses_dc_rows_for_both_endpoints_and_replay() {
+    let deck = "divider
+Vin in 0 1
+Rfeed in out 1k
+Rload out 0 {rl}
+.data tt rl
+3k
+.enddata
+.dc data=tt
+.data other rl
+1k
+2k
+.enddata
+.tran 1n 10n sweep data=other
+.end";
+    let c = Case::new(deck);
+    divider_extractions(&c);
+    for input in [deck.to_owned(), deck.replace("Vin", ".param rl=1k\nVin")] {
+        c.write("d.sp", &input);
+        let report = c.run(&[ECO, &["--spec", "v(out)>0.9"]].concat(), 0);
+        let summary = &report["summary"];
+        assert!((summary["old_metric"].number() - 4. / 5.).abs() < 1e-14);
+        for field in ["new_metric", "replay_all_metric"] {
+            assert!((summary[field].number() - 5. / 6.).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn issue_1935_why_pex_and_eco_discover_conditional_and_scoped_measurements() {
+    let c = Case::new("");
+    divider_extractions(&c);
+    for (card, spec) in [
+        (
+            ".if (rl > 2k)\n.meas ac gain find vm(out) at=1k\n.endif",
+            "gain>0.7",
+        ),
+        (
+            ".subckt tap p\n.meas ac gain find vm(p) at=1k\n.ends\nX1 out tap",
+            "x1.gain>0.7",
+        ),
+    ] {
+        c.write(
+            "d.sp",
+            &format!(
+                "divider
+Vin in 0 DC 1 AC 1
+Rfeed in out 1k
+Rload out 0 {{rl}}
+.data noisegrid freq
+1k
+.enddata
+.noise v(out) Vin lin 1 {{freq}} {{freq}} sweep data=noisegrid
+.data other rl
+1k
+2k
+.enddata
+.dc data=other
+.data tt rl
+3k
+.enddata
+.ac lin 1 1k 1k sweep data=tt
+{card}
+.end"
+            ),
+        );
+        let report = c.run(
+            &[
+                "why",
+                "pex",
+                "d.sp",
+                "--parasitics",
+                "old.spef",
+                "--spec",
+                spec,
+            ],
+            0,
+        );
+        let s = &report["summary"];
+        assert!((s["m_sch"].number() - 0.75).abs() < 1e-14);
+        assert!((s["m_full"].number() - 0.8).abs() < 1e-14);
+        for args in [ECO.to_vec(), [ECO, &["--spec", spec]].concat()] {
+            let report = c.run(&args, 0);
+            let s = &report["summary"];
+            assert!((s["old_metric"].number() - 0.8).abs() < 1e-14);
+            for field in ["new_metric", "replay_all_metric"] {
+                assert!((s[field].number() - 5. / 6.).abs() < 1e-14);
+            }
+        }
+    }
+}
+
 #[test]
 fn why_pex_eco_keeps_a_pin_rebinding_out_of_the_last_resistor_delta() {
     let c = Case::new("divider\nVin in 0 1\nRfeed in out 1k\nRload out 0 1k\n.end");

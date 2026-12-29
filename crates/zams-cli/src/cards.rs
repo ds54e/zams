@@ -165,6 +165,7 @@ pub struct Cards {
     /// Stable local draw namespace for a named analog island.
     pub(crate) draw_island: String,
     pub rows: Option<crate::rows::RowAxis>,
+    pub(crate) pending_tables: Option<Box<crate::rows::Tables>>,
     pub analysis: Option<String>,
     // A batch analysis absent from the base runs only where declared.
     pub(crate) alter_analysis: Option<Analysis>,
@@ -1694,7 +1695,27 @@ fn spice_batch_card<'a>(
     values.is_empty().then_some(card)
 }
 
+// Use the same SPICE card for an up-front analysis and a metric selected
+// after reading the deck. Source bias is a separate choice.
+fn table_analysis(analysis: &str) -> &str {
+    match analysis {
+        "sens" | "dcmatch" | "op" => "dc",
+        "acmatch" | "ac-sens" => "ac",
+        "hbmatch" => "hb",
+        "settling" | "oscillator" => "tran",
+        _ => analysis,
+    }
+}
+
 impl Cards {
+    pub(crate) fn select_table(&mut self, analysis: &str) -> Result<()> {
+        if let Some(tables) = self.pending_tables.take() {
+            self.full_lines.take();
+            self.rows = tables.select(&mut self.lines, Some(table_analysis(analysis)))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn source_mode(&self) -> SourceMode {
         if let Some(mode) = self.source_override {
             return mode;
@@ -2018,16 +2039,16 @@ impl Cards {
         normalize_spice_cards(cards)?;
         // Batch selects rows after isolating each analysis. The initial
         // transient reader must retain data references on other analyses.
+        let defer_tables = cards.pending_tables.take().is_some();
         if !cards.invocation.sequential && cards.spectre.is_empty() && cards.rows.is_none() {
-            let spice_analysis = analysis.map(|k| match k {
-                "sens" | "dcmatch" | "op" => "dc",
-                "acmatch" | "ac-sens" => "ac",
-                "hbmatch" => "hb",
-                _ => k,
-            });
             // None selects all references. Keep the requested analysis even
             // when it cannot own a .data sweep, so it inherits no other rows.
-            cards.rows = crate::rows::hspice(&mut cards.lines, spice_analysis)?;
+            if defer_tables {
+                let tables = crate::rows::read_hspice(&mut cards.lines, None)?;
+                cards.pending_tables = (!tables.is_empty()).then(|| Box::new(tables));
+            } else {
+                cards.rows = crate::rows::hspice(&mut cards.lines, analysis.map(table_analysis))?;
+            }
         }
         // A conditional can disable the instance that owns a source, even if
         // the file card itself is outside the lexical .if block.

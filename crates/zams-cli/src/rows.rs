@@ -168,14 +168,162 @@ pub(crate) fn data_reference<'a>(
     }
 }
 
-// Resolve references after collecting declarations so a table can follow its analysis.
+// A wire objective can depend on the elaborated .sens or .meas card.
+// Keep grids visible for discovery without binding unrelated parameters.
+#[derive(Default)]
+pub(crate) struct Tables {
+    axes: BTreeMap<String, RowAxis>,
+    references: Vec<(String, String, SourceLine)>,
+    standalone_dc: bool,
+    measures: BTreeMap<String, String>,
+    pub tran: bool,
+    pub deferred_tran: bool,
+    pub hb_autonomous: bool,
+    ac_grid: bool,
+    sens_ac: Option<bool>,
+}
+
+impl Tables {
+    pub fn is_empty(&self) -> bool {
+        self.references.is_empty()
+    }
+
+    pub fn metric_name(spec: &str) -> String {
+        let name = spec.split_once(['<', '>']).map_or(spec, |(name, _)| name);
+        name.trim().to_ascii_lowercase()
+    }
+
+    pub fn measure_analysis(&self, name: Option<&str>) -> Option<&str> {
+        if let Some(name) = name {
+            return self.measures.get(name).map(String::as_str);
+        }
+        // ECO accepts an implicit measurement when there is exactly one.
+        if self.measures.len() == 1 {
+            return self.measures.values().next().map(String::as_str);
+        }
+        None
+    }
+
+    // Match wire::objective before binding parameters. A named FIND
+    // selects AC, otherwise .sens takes precedence over the .ac grid.
+    pub fn wire_analysis(&self, probe: Option<&str>) -> Option<&'static str> {
+        let name = probe.map(Self::metric_name);
+        let measure = (name.is_some() || self.sens_ac.is_none())
+            && self.measure_analysis(name.as_deref()).is_some();
+        // A bare name can refer to an instance's FIND. Only elaboration
+        // can distinguish that from an unknown objective.
+        if !measure && name.is_some_and(|s| !s.contains('(')) {
+            None
+        } else if measure || self.sens_ac.unwrap_or(self.ac_grid) {
+            Some("ac")
+        } else {
+            Some("dc")
+        }
+    }
+
+    // A conditional analysis can only be resolved on an elaborated
+    // point. If that point needs a table-only parameter, accept a candidate
+    // row only if the resulting objective actually selects its analysis.
+    pub fn discover<T: AsRef<str>>(
+        cards: &mut crate::cards::Cards,
+        analyses: &[&str],
+        discover: impl Fn(&crate::cards::Cards) -> Result<T>,
+    ) -> Result<T> {
+        // Even a trial elaboration must not require table-only parameters
+        // from grids that cannot supply this objective.
+        let tables = cards.pending_tables.as_mut().unwrap();
+        tables.retain_grids(&mut cards.lines, |cmd| analyses.contains(&cmd));
+        cards.full_lines.take();
+        let error = match discover(cards) {
+            Ok(kind) => return Ok(kind),
+            Err(error) => error,
+        };
+        let mut tables = cards.pending_tables.take().unwrap();
+        let mut result = Err(error);
+        for (cmd, name, _) in &tables.references {
+            let Some(axis) = tables.axes.remove(name) else {
+                continue;
+            };
+            cards.rows = Some(axis);
+            let candidate = discover(cards);
+            tables.axes.insert(name.clone(), cards.rows.take().unwrap());
+            if candidate
+                .as_ref()
+                .is_ok_and(|kind| kind.as_ref() == &cmd[1..])
+            {
+                result = candidate;
+                break;
+            }
+        }
+        cards.pending_tables = Some(tables);
+        result
+    }
+
+    fn retain_grids(&mut self, lines: &mut Vec<SpiceLine>, keep: impl Fn(&str) -> bool) {
+        let mut inactive = BTreeSet::new();
+        self.references.retain(|(cmd, _, at)| {
+            let active = keep(cmd);
+            if !active {
+                inactive.insert((at.file.clone(), at.line));
+            }
+            active
+        });
+        if !inactive.is_empty() {
+            lines.retain(|line| {
+                line.source
+                    .as_ref()
+                    .is_none_or(|at| !inactive.contains(&(at.file.clone(), at.line)))
+            });
+        }
+    }
+
+    pub fn select(
+        mut self,
+        lines: &mut Vec<SpiceLine>,
+        analysis: Option<&str>,
+    ) -> Result<Option<RowAxis>> {
+        let mut selected = None;
+        let mut swept = BTreeSet::new();
+        if let Some(kind) = analysis {
+            self.retain_grids(lines, |cmd| kind == &cmd[1..]);
+        }
+        for (cmd, name, at) in self.references {
+            if selected.as_ref().is_some_and(|(prev, _)| prev != &name) {
+                return Err(format!("{at}: conflicting data sweeps").into());
+            }
+            selected = Some((name, at));
+            swept.insert(cmd);
+        }
+        let Some((name, at)) = selected else {
+            return Ok(None);
+        };
+        let mut axis = self
+            .axes
+            .remove(&name)
+            .ok_or_else(|| format!("{at}: unknown .data table {name}"))?;
+        axis.standalone_dc_table = self.standalone_dc && swept.contains(".dc");
+        if axis.standalone_dc_table {
+            swept.insert(".op".into());
+        }
+        axis.swept_analyses = swept;
+        Ok(Some(axis))
+    }
+}
+
 pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Option<RowAxis>> {
+    // Unrelated analysis cards are discarded during the read.
+    read_hspice(lines, analysis)?.select(lines, None)
+}
+
+// Resolve references after collecting declarations so a table can follow its analysis.
+pub(crate) fn read_hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Tables> {
+    let mut tables = Tables::default();
     if !lines.iter().any(|l| {
         let (cmd, args) = split(&l.text);
         cmd.eq_ignore_ascii_case(".data")
             || is_analysis(cmd) && args.to_ascii_lowercase().contains("data")
     }) {
-        return Ok(None);
+        return Ok(tables);
     }
     // XF inherits the AC grid, including its row axis, unless the deck
     // supplies an XF grid of its own. A CLI frequency override keeps rows.
@@ -189,10 +337,6 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
     } else {
         analysis
     };
-    let mut tables = BTreeMap::new();
-    let mut selected = None;
-    let mut standalone_dc_table = false;
-    let mut swept_analyses = BTreeSet::new();
     let mut ordinary = Vec::with_capacity(lines.len());
     let mut cards = std::mem::take(lines).into_iter();
     let mut subckts = 0usize;
@@ -210,6 +354,33 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
             _ => (),
         }
         let top_level = subckts == 0 && conditions == 0 && !alter;
+        if subckts == 0 && (crate::cards::is_include(&cmd) || !top_level && cmd == ".tran") {
+            tables.deferred_tran = true;
+        }
+        if top_level && analysis.is_none() {
+            match cmd.as_str() {
+                ".tran" => tables.tran = true,
+                ".hb" => tables.hb_autonomous = split(args).0.eq_ignore_ascii_case("auto"),
+                ".ac" => tables.ac_grid = true,
+                ".sens" => {
+                    // .sens V(p[,n]) or I(branch), optionally followed by
+                    // DC or AC and its grid. Leave validation to the parser.
+                    tables.sens_ac = args.split_once(')').map(|(_, tail)| {
+                        split(tail.trim_start_matches([',', ' ', '\t']))
+                            .0
+                            .eq_ignore_ascii_case("ac")
+                    });
+                }
+                ".meas" | ".measure" => {
+                    let (kind, fields) = split(args);
+                    tables.measures.insert(
+                        split(fields).0.to_ascii_lowercase(),
+                        kind.to_ascii_lowercase(),
+                    );
+                }
+                _ => (),
+            }
+        }
         if cmd == ".data" {
             let at = line
                 .source
@@ -272,12 +443,21 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
                     row.source.as_ref().unwrap_or(at),
                 )?;
             }
-            if axis.rows.is_empty() || tables.insert(name.to_ascii_lowercase(), axis).is_some() {
+            if axis.rows.is_empty()
+                || tables
+                    .axes
+                    .insert(name.to_ascii_lowercase(), axis)
+                    .is_some()
+            {
                 return Err(format!("{at}: empty or duplicate .data table {name}").into());
             }
             continue;
         }
-        if alter && subckts == 0 && swept_analyses.contains(&cmd) {
+        if alter
+            && subckts == 0
+            && (tables.standalone_dc && cmd == ".op"
+                || tables.references.iter().any(|(swept, _, _)| swept == &cmd))
+        {
             if conditions == 0 {
                 return Err(alter_replacement(&line));
             }
@@ -300,12 +480,9 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
                 ordinary.push(line);
                 continue;
             }
-            let key = name.to_ascii_lowercase();
-            if selected.as_ref().is_some_and(|(prev, _)| prev != &key) {
-                return Err(format!("{at}: conflicting data sweeps").into());
-            }
-            swept_analyses.insert(cmd.clone());
-            selected = Some((key, at.clone()));
+            tables
+                .references
+                .push((cmd.clone(), name.to_ascii_lowercase(), at.clone()));
             let args = before.trim_end();
             let args = match args.split_whitespace().next_back() {
                 Some(last) if last.eq_ignore_ascii_case("sweep") => {
@@ -314,8 +491,7 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
                 _ => args,
             };
             line.text = if cmd == ".dc" && args.is_empty() {
-                standalone_dc_table = true;
-                swept_analyses.insert(".op".into());
+                tables.standalone_dc = true;
                 ".op".into()
             } else {
                 format!("{cmd} {args}")
@@ -324,16 +500,7 @@ pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Opti
         ordinary.push(line);
     }
     *lines = ordinary;
-    selected
-        .map(|(name, at)| {
-            let mut axis = tables
-                .remove(&name)
-                .ok_or_else(|| format!("{at}: unknown .data table {name}"))?;
-            axis.standalone_dc_table = standalone_dc_table;
-            axis.swept_analyses = swept_analyses;
-            Ok(axis)
-        })
-        .transpose()
+    Ok(tables)
 }
 
 pub(super) fn alter_replacement(line: &SpiceLine) -> Box<dyn std::error::Error> {

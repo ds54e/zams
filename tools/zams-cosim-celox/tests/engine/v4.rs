@@ -503,3 +503,261 @@ fn split_captures_preserve_four_state_logic_across_input_delivery() {
         ],
     );
 }
+
+#[test]
+fn issue_1929_unknown_real_condition_zeroes_the_whole_expression() {
+    use PortValue::Real;
+    let mut steps = Vec::new();
+    for (tick, value, mask, truth) in [
+        (0, 0, 1, None),
+        (1, 1, 1, None),
+        (2, 0, 0, Some(false)),
+        (3, 1, 0, Some(true)),
+        (4, 2, 1, Some(true)),
+    ] {
+        let inputs = vec![logic(2, value, mask), Real(0.9), Real(0.8)];
+        let mut outputs = match truth {
+            None => vec![Real(0.), Real(2.), Real(0.6), Real(0.8), logic(4, 14, 6)],
+            Some(true) => vec![Real(0.9), Real(3.), Real(0.6), Real(0.9), logic(4, 12, 0)],
+            Some(false) => vec![Real(0.8), Real(0.5), Real(0.6), Real(0.8), logic(4, 10, 0)],
+        };
+        outputs.push(logic(2, value >> 1, 0));
+        steps.push((tick, inputs, outputs));
+    }
+    // Distinct signals with equal values also retain their common value.
+    steps.push((
+        5,
+        vec![logic(2, 1, 1), Real(0.7), Real(0.7)],
+        vec![
+            Real(0.7),
+            Real(2.),
+            Real(0.6),
+            Real(0.7),
+            logic(4, 14, 6),
+            logic(2, 0, 0),
+        ],
+    ));
+    steps.push((
+        6,
+        vec![logic(2, 2, 0), Real(0.7), Real(0.8)],
+        vec![
+            Real(0.7),
+            Real(3.),
+            Real(0.6),
+            Real(0.7),
+            logic(4, 12, 0),
+            logic(2, 2, 0),
+        ],
+    ));
+    exchange("-s RealMux boundary.sv", OFFER, steps);
+}
+
+#[test]
+fn issue_1929_nested_real_muxes_compare_guarded_values() {
+    use PortValue::Real;
+    let mut steps = Vec::new();
+    for (tick, value, mask, cm, chain) in [
+        (0, 3, 3, 0.75, 0.0), // xx
+        (1, 1, 0, 0.75, 0.75),
+        (2, 2, 0, 0.25, 0.75),
+        (3, 3, 0, 1.25, 0.75),
+        (4, 3, 1, 0.75, 0.75), // 1x
+        (5, 3, 2, 0.0, 0.75),  // x1
+    ] {
+        steps.push((
+            tick,
+            vec![logic(2, value, mask), Real(0.75), Real(0.5)],
+            vec![Real(cm), Real(chain)],
+        ));
+    }
+    exchange("-s NestedRealMux boundary.sv", OFFER, steps);
+}
+
+#[test]
+fn issue_1929_imported_fields_type_parameters_and_enum_defaults() {
+    use PortValue::Real;
+    let mut steps = Vec::new();
+    for (tick, value, mask, voltage, mode) in
+        [(0, 1, 1, 0., 1), (1, 0, 0, 0.8, 1), (2, 1, 0, 0.9, 0)]
+    {
+        steps.push((
+            tick,
+            vec![logic(1, value, mask), Real(0.9), Real(0.8)],
+            vec![Real(voltage), Real(voltage), logic(1, mode, mask)],
+        ));
+    }
+    exchange("-s RealTypes boundary.sv", OFFER, steps);
+}
+
+#[test]
+fn issue_1929_enum_specialization_and_cast_defaults_preserve_enum_type() {
+    let mut steps = Vec::new();
+    for (tick, value, mask) in [(0, 1, 1), (1, 0, 0), (2, 1, 0)] {
+        let bit = logic(1, value, mask);
+        steps.push((tick, vec![bit.clone()], vec![bit.clone(), bit]));
+    }
+    exchange("-s EnumTypes boundary.sv", OFFER, steps);
+}
+
+#[test]
+fn issue_1929_instance_overrides_and_dimensions_remain_constant() {
+    use PortValue::Real;
+    exchange(
+        "-s MuxConstants boundary.sv",
+        OFFER,
+        vec![
+            (0, vec![logic(1, 1, 1), Real(0.75)], vec![Real(0.)]),
+            (1, vec![logic(1, 0, 0), Real(0.75)], vec![Real(0.75)]),
+            (2, vec![logic(1, 1, 0), Real(0.75)], vec![Real(1.5)]),
+        ],
+    );
+}
+
+#[test]
+fn issue_1929_selector_advances_once_per_rising_edge() {
+    use PortValue::Real;
+    let mut steps = Vec::new();
+    for (tick, clk, rst, count, y) in [
+        (0, 1, 1, 0, 0.0),
+        (1, 0, 0, 0, 0.0),
+        (2, 1, 0, 1, 0.5),
+        (3, 0, 0, 1, 0.5),
+        (4, 1, 0, 2, -0.5),
+    ] {
+        steps.push((
+            tick,
+            vec![logic(1, clk, 0), logic(1, rst, 0)],
+            vec![logic(4, count, 0), Real(y)],
+        ));
+    }
+    exchange("-s MuxAdvance boundary.sv", OFFER, steps);
+}
+
+#[test]
+fn issue_1929_digital_bus_preserves_precision_unknowns_and_high_impedance() {
+    use PortValue::Real;
+    let wide = logic(64, 0x0020_0000_0000_0001, 0);
+    let unknown = logic(64, 0x81, 0x80);
+    let released = logic(64, 0, u64::MAX);
+    let mut steps = Vec::new();
+    for (tick, sel, y, pad) in [
+        (0, 1, wide.clone(), released),
+        (1, 0, unknown.clone(), wide.clone()),
+    ] {
+        let inputs = vec![
+            logic(1, sel, 0),
+            logic(1, tick, 0),
+            wide.clone(),
+            unknown.clone(),
+            Real(0.5),
+            Real(1.),
+        ];
+        steps.push((tick, inputs, vec![y, pad, Real(0.75)]));
+    }
+    exchange("-s Bus boundary.sv", OFFER, steps);
+}
+
+#[test]
+fn issue_1929_same_field_name_selects_real_or_bitwise_merge_by_receiver() {
+    use PortValue::Real;
+    let high = 0x0020_0000_0000_0000;
+    let mut steps = Vec::new();
+    for (tick, sel, mask, voltage) in [(0, 1, 1, 0.), (1, 1, 0, 0.75), (2, 0, 0, 0.5)] {
+        let inputs = vec![
+            logic(1, sel, mask),
+            Real(0.75),
+            Real(0.5),
+            logic(64, high | 1, 0),
+            logic(64, high, 0),
+        ];
+        steps.push((
+            tick,
+            inputs,
+            vec![Real(voltage), logic(64, high | sel, mask)],
+        ));
+    }
+    exchange("-s StructBus boundary.sv", OFFER, steps);
+}
+
+#[test]
+fn issue_1929_parameter_arithmetic_keeps_the_assignment_width() {
+    exchange(
+        "-s AddSub boundary.sv",
+        FOUR,
+        vec![
+            (
+                0,
+                vec![logic(1, 0, 0), logic(8, 0xff, 0), logic(8, 1, 0)],
+                vec![logic(9, 0x100, 0)],
+            ),
+            (
+                1,
+                vec![logic(1, 1, 0), logic(8, 0, 0), logic(8, 1, 0)],
+                vec![logic(9, 0x1ff, 0)],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn issue_1929_whole_packed_arrays_keep_every_element() {
+    let a = logic(32, 0x1234_5678, 0);
+    let b = logic(32, 0x89ab_cdef, 0x8000_0000);
+    exchange(
+        "-s ArrayMux boundary.sv",
+        FOUR,
+        vec![
+            (
+                0,
+                vec![logic(1, 0, 0), a.clone(), b.clone()],
+                vec![b.clone()],
+            ),
+            (1, vec![logic(1, 1, 0), a.clone(), b], vec![a]),
+        ],
+    );
+}
+
+#[test]
+fn issue_1929_vector_and_packed_struct_specializations_merge_bitwise() {
+    let mut steps = Vec::new();
+    for (tick, sel, mask, value, merged) in [
+        (0, 1, 1, 0xae, 0x06),
+        (1, 0, 0, 0xaa, 0),
+        (2, 1, 0, 0xac, 0),
+    ] {
+        let y = logic(8, value, merged);
+        steps.push((
+            tick,
+            vec![logic(1, sel, mask), logic(8, 0xac, 0), logic(8, 0xaa, 0)],
+            vec![y.clone(), y],
+        ));
+    }
+    exchange("-s PackedTypes boundary.sv", FOUR, steps);
+}
+
+#[test]
+fn issue_1929_pure_function_arm_uses_real_unknown_semantics() {
+    use PortValue::Real;
+    exchange(
+        "-s MuxGain boundary.sv",
+        OFFER,
+        vec![
+            (
+                0,
+                vec![logic(1, 1, 1), Real(0.75)],
+                vec![Real(0.), Real(0.)],
+            ),
+            (
+                1,
+                vec![logic(1, 1, 0), Real(0.75)],
+                vec![Real(1.5), Real(1.5)],
+            ),
+            (
+                2,
+                vec![logic(1, 0, 0), Real(0.75)],
+                vec![Real(0.), Real(1.)],
+            ),
+            (3, vec![logic(1, 1, 1), Real(0.5)], vec![Real(0.), Real(1.)]),
+        ],
+    );
+}

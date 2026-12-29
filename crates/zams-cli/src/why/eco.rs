@@ -6,7 +6,7 @@ mod report;
 
 use super::{Flags, LoadedDeck, Result};
 use crate::{
-    analysis::pex::{plan, MetricValue},
+    analysis::pex::{plan, select_metric_table, MetricValue},
     deck::load_mixed_inputs,
     outcome, parse_flags_with_inputs,
     rc::Network,
@@ -68,6 +68,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let (mut new_cards, new_rc) = load("--new-spef", new_path)?;
     let old = Layout::new(&old_rc)?;
     let new = Layout::new(&new_rc)?;
+    select_metric_table(&mut old_cards, &flags, |cards| {
+        let before = plan(cards, &flags, Some(old_rc.clone()))?;
+        let host = before.point(0, &before.models)?;
+        Ok(Metric::select(&host, &flags)?.analysis)
+    })?;
     let (metric, edits) = {
         let before = plan(&old_cards, &flags, Some(old_rc.clone()))?;
         let host = before.point(0, &before.models)?;
@@ -76,7 +81,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             diff::changes(&old, &new, &host)?,
         )
     };
-    // Use the selected measurement's bias for both endpoints and every edit.
+    // Use the old host's measurement for both endpoints and every edit.
+    new_cards.select_table(&metric.analysis)?;
     for cards in [&mut old_cards, &mut new_cards] {
         cards.source_override = None;
         cards.analysis = Some(metric.analysis.clone());

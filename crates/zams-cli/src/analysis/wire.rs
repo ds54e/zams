@@ -441,8 +441,32 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     if fmax.is_some_and(|hz| hz <= 0.) {
         return Err("--rc-fmax requires a positive band edge".into());
     }
-    // Both DC and small-signal wire objectives use the source's DC bias.
-    let mut deck = crate::deck::load_single_deck(&path, &flags, false, Some("sens"))?;
+    // Both objectives use the DC source bias. Select the table separately,
+    // before checking the point count or differentiating the circuit.
+    let (mut cards, rc) = crate::deck::load_wire_inputs(&path, &flags)?;
+    if let Some(tables) = &cards.pending_tables {
+        let known = if lti::sweep_override(&flags) {
+            Some("ac")
+        } else if !cards.has_deferred_cards() {
+            let probe = flags.get("--probe").or_else(|| flags.get("--spec"));
+            tables.wire_analysis(probe.map(String::as_str))
+        } else {
+            None
+        };
+        let analysis = match known {
+            Some(kind) => kind,
+            None => crate::rows::Tables::discover(&mut cards, &[".dc", ".ac"], |cards| {
+                let nominal = crate::deck::single_point(cards, &flags, rc.clone())?;
+                Ok(if objective(&nominal, &flags)?.frequencies.is_empty() {
+                    "dc"
+                } else {
+                    "ac"
+                })
+            })?,
+        };
+        cards.select_table(analysis)?;
+    }
+    let mut deck = crate::deck::single_point(&cards, &flags, rc)?;
     crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let obj = objective(&deck, &flags)?;
     let mut rc = deck.parasitics.take().ok_or("missing wire extraction")?;
