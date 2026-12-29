@@ -243,7 +243,11 @@ fn validate_outputs(
     })?;
     for device in devices {
         let name = point.element_name(&device)?;
-        if !point.element_names().any(|n| n == name) {
+        // The OP index includes ngspice's type-prefixed device names.
+        // Extra branch devices can also be present outside that index.
+        if crate::analysis::op::DeviceIndex::get(point, circuit, name).is_none()
+            && !point.element_names().any(|n| n == name)
+        {
             return Err(format!("unknown probe device {device}").into());
         }
     }

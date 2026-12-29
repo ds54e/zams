@@ -638,6 +638,8 @@ type Settings = Vec<(String, Option<String>)>;
 // A single option command can mix display precision and solver settings.
 // Consume complete assignments so an output flag cannot mask a state change.
 fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(String, Settings)> {
+    use super::vocabulary::{spice, Disposition, Scope};
+
     let mut settings = Vec::new();
     let fields = crate::front::comma_fields(args)?;
     let mut solver = Vec::new();
@@ -669,11 +671,7 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
             ("temp" | "curplot", [_, "=", v]) if set && invocation.sequential => {
                 settings.push((key.into_owned(), Some((*v).to_owned())));
             }
-            ("sqrnoise", [_]) if invocation.sequential => settings.push((key.into_owned(), None)),
-            (name, [flag])
-                if super::vocabulary::spice(name, super::vocabulary::Scope::Option)
-                    == Some(super::vocabulary::Disposition::BareFlag) =>
-            {
+            (name, [flag]) if spice(name, Scope::Option) == Some(Disposition::BareFlag) => {
                 solver.push(*flag)
             }
             ("filetype", [_, "=", kind]) => {
@@ -688,9 +686,14 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
             }
             (
                 "wr_singlescale" | "wr_vecnames" | "noaskquit" | "appendwrite" | "nopage"
-                | "nomoremode",
-                [_],
-            ) => settings.push((key.into_owned(), None)),
+                | "nomoremode" | "sqrnoise",
+                _,
+            ) => {
+                if setting.len() != 1 || (key == "sqrnoise" && !invocation.sequential) {
+                    return Err(format!("unsupported option {key}").into());
+                }
+                settings.push((key.into_owned(), None));
+            }
             ("method", [_, "=", method])
                 if !matches!(
                     lowercase(method).as_ref(),
@@ -709,6 +712,17 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
                     return Err(format!("missing {key} option value").into());
                 }
                 solver.extend_from_slice(setting);
+            }
+            // Only the sequential VM has script variables. Keep malformed
+            // settings and unknown bare flags out of its string namespace.
+            (name, [_, "=", value])
+                if set
+                    && invocation.sequential
+                    && super::probe_identifier(name)
+                    && spice(name, Scope::Option).is_none()
+                    && !matches!(name, "units" | "measdgt") =>
+            {
+                settings.push((key.into_owned(), Some((*value).to_owned())));
             }
             _ => return Err(format!("unsupported option {key}").into()),
         }

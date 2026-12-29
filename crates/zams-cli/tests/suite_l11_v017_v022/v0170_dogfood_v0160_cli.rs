@@ -43,6 +43,30 @@ impl Case {
         String::from_utf8(self.run(args, 0).stdout).unwrap()
     }
 
+    // Compare the full precision output and any exported samples byte for byte.
+    fn at_one_and_four_threads(&self, args: &[&str], file: Option<&str>) -> String {
+        let run = |threads: &str| {
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&self.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .args(args)
+                .args(["--threads", threads])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+            (
+                out.stdout,
+                file.map(|name| fs::read(self.0.join(name)).unwrap()),
+            )
+        };
+        let one = run("1");
+        if let Some(name) = file {
+            fs::remove_file(self.0.join(name)).unwrap();
+        }
+        assert_eq!(one, run("4"));
+        String::from_utf8(one.0).unwrap()
+    }
+
     fn record(&self) {
         self.ok(&["sim", "--netlist", "dut.sp", "--wave-out", "trace.zwf"]);
     }
@@ -766,4 +790,193 @@ run
             assert!(String::from_utf8_lossy(&out.stderr).contains("missing/out.raw"));
         }
     }
+}
+
+#[test]
+fn issue_1901_tf_open_port_survives_print_write_and_let() {
+    let deck = "Common source
+Vdd dd 0 3
+Vin g 0 1
+Rd dd d 10k
+M1 d g 0 0 nm W=10u L=1u
+.model nm nmos level=1 vto=0.7 kp=100u lambda=0.02
+.control
+tf v(d) vin
+print all
+print rin
+let r=rin
+print r
+set filetype=ascii
+write tf.raw
+echo continued
+.endc
+.end";
+    let c = Case::new(deck);
+    let text = c.at_one_and_four_threads(&["dut.sp"], Some("tf.raw"));
+    assert_eq!(text.lines().filter(|s| *s == "rin = inf").count(), 2);
+    assert!(text.contains("r = inf\ncontinued\n"), "{text}");
+    let raw = c.read("tf.raw");
+    let (header, row) = raw.split_once("Values:\n").unwrap();
+    assert!(
+        header.contains("\t1\trin\tnotype") && header.contains("\t3\tr\tnotype"),
+        "{raw}"
+    );
+    let values: Vec<f64> = row
+        .split_whitespace()
+        .skip(1)
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(values.len(), 4);
+    assert!(values[0].is_finite() && values[2].is_finite());
+    assert_eq!([values[1], values[3]], [f64::INFINITY; 2]);
+
+    for command in ["let bad=rin-rin", "print gain/0", "write bad.raw gain/0"] {
+        c.write("bad.sp", &deck.replace("print all", command));
+        let bad = c.run(&["bad.sp"], 3);
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("non-finite control expression"));
+        assert!(!c.0.join("bad.raw").exists());
+    }
+}
+
+#[test]
+fn issue_1902_control_set_accepts_literal_assignments_and_validates_options() {
+    let deck = "User variables
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+set k = 3
+set corner = corner_tt
+op
+echo k=$k corner=$corner
+let scaled=$k*v(out)
+set k=4
+set result = $&scaled
+echo k=$k scaled=$result
+.endc
+.end";
+    let c = Case::new(deck);
+    c.ok(&["compat", "dut.sp"]);
+    let text = c.at_one_and_four_threads(&["dut.sp"], None);
+    assert!(
+        text.contains("k=3 corner=corner_tt\nk=4 scaled=1.5\n"),
+        "{text}"
+    );
+    for bad in [
+        "set k =",
+        "set k",
+        "set k=3 filetype=bad",
+        "set units=bad",
+        "option k=3",
+    ] {
+        c.write("bad.sp", &deck.replace("set k = 3", bad));
+        let out = c.run(&["bad.sp"], 3);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(bad),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_1908_compat_uses_saved_device_and_branch_aliases() {
+    let circuit = "Hierarchical probes
+.model nm nmos(level=1 vto=0.5 kp=100u)
+V1 g 0 1.5
+X1 g cell
+.subckt cell g
+M1 d g 0 0 nm w=10u l=1u
+Vd d 0 1
+.ends";
+    let c = Case::new(&format!("{circuit}\n.save @m.x1.m1[id]\n.op\n.end"));
+    c.ok(&["compat", "dut.sp"]);
+    c.at_one_and_four_threads(&["dut.sp", "-o", "id.csv"], Some("id.csv"));
+    let csv = c.read("id.csv");
+    let id: f64 = csv.lines().nth(1).unwrap().parse().unwrap();
+    assert!((id - 0.0005).abs() < 2e-12);
+
+    let script = format!(
+        "{circuit}
+.control
+op
+let a=i(v.x1.vd)
+wrdata currents.txt op1.i(v.x1.vd) v.x1.vd#branch a
+.endc
+.end"
+    );
+    c.write("dut.sp", &script);
+    c.ok(&["compat", "dut.sp"]);
+    assert!(!c.0.join("currents.txt").exists());
+    c.at_one_and_four_threads(&["dut.sp"], Some("currents.txt"));
+    let data = c.read("currents.txt");
+    let values: Vec<f64> = data
+        .split_whitespace()
+        .skip(1)
+        .step_by(2)
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(values, [-id; 3]);
+    for bad in [
+        format!("{circuit}\n.save @q.x1.m1[id]\n.op\n.end"),
+        script.replace("a=i(v.x1.vd)", "a=i(i.x1.vd)"),
+        script.replace(".control", ".save v(g)\n.control"),
+    ] {
+        c.write("bad.sp", &bad);
+        c.run(&["compat", "bad.sp"], 3);
+    }
+}
+
+#[test]
+fn issue_1909_op_alter_aligns_added_and_removed_signals_by_name() {
+    let deck = "Independent load cases
+V1 in 0 2
+R1 in out 1k
+R2 out 0 3k
+.op
+.alter
+Rb out x 1k
+R3 x 0 1k
+.alter
+V2 y 0 1
+R3 y 0 1k
+.end";
+    let c = Case::new(deck);
+    c.ok(&["dut.sp", "-o", "direct.csv"]);
+    let csv = c.at_one_and_four_threads(&["op", "dut.sp"], None);
+    assert_eq!(csv, c.read("direct.csv"));
+    assert!(csv.starts_with("alter,v(in),v(out),i(v1),v(x),v(y),i(v2)\n0,2,1.5,-0.0005,,,\n"));
+    c.ok(&["op", "dut.sp", "-o", "op.csv"]);
+    assert_eq!(csv, c.read("op.csv"));
+
+    let doc = json::parse(&c.ok(&["op", "dut.sp", "--json"]));
+    let table = &doc["runs"].array()[0]["table"];
+    let rows = table["rows"].array();
+    assert_eq!(rows.len(), 3);
+    assert!((rows[1].at(2) - 12. / 11.).abs() < 1e-14);
+    assert!((rows[1].at(4) - 6. / 11.).abs() < 1e-14);
+    assert_eq!(rows[2].at(6), -0.001);
+    for (row, line) in rows.iter().zip(csv.lines().skip(1)) {
+        assert_eq!(row.array().len(), 7);
+        for (value, field) in row.array().iter().zip(line.split(',')) {
+            if field.is_empty() {
+                assert!(matches!(value, json::Json::Null));
+            } else {
+                assert_eq!(
+                    value.number().to_bits(),
+                    field.parse::<f64>().unwrap().to_bits()
+                );
+            }
+        }
+    }
+
+    c.write("dut.sp", &deck.replace(".op", ".op\n.save v(out)"));
+    assert_eq!(
+        c.ok(&["op", "dut.sp"]),
+        "alter,v(out)\n0,1.5\n1,1.090909090909091\n2,1.5\n"
+    );
+    c.write(
+        "dut.sp",
+        "Ground only\nR1 0 0 1k\n.op\n.alter\nV2 y 0 1\n.end",
+    );
+    assert_eq!(c.ok(&["op", "dut.sp"]), "alter,v(y),i(v2)\n0,,\n1,1,0\n");
 }

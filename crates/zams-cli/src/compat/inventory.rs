@@ -674,14 +674,11 @@ fn check_vector(
         }
         _ => false,
     };
-    let branch = key.strip_suffix("#branch").unwrap_or(key);
     if builtin
         || bindings.contains(key)
         || deck.parameters.contains_key(key)
         || deck.measures.iter().any(|m| m.name == key)
-        || signals.contains(key)
-        || signals.contains(&format!("v({key})"))
-        || signals.contains(&format!("i({branch})"))
+        || crate::batch_plan::saved_vector(key, |name| signals.get(name)).is_some()
     {
         return Ok(());
     }

@@ -1045,10 +1045,13 @@ pub(crate) fn write_raw(
     Ok(())
 }
 
-// The coordinate prefix ends in a separator. Without any signal columns
-// that would leave a dangling comma, which is not valid JSON.
-fn trim_empty_prefix(table: &mut Table) {
-    if table.columns.is_empty() && table.prefix.ends_with(',') {
+fn prepare_probe_rows(table: &mut Table, deck: &LoadedDeck, command: &str) {
+    // An alter can add or remove nodes and branches. Defer formatting
+    // numeric OP rows until the sweep has the union of their probe names.
+    if command == "op" && deck.coordinates.contains_key("alter") {
+        table.waveform_rows = Some(Vec::new());
+    } else if table.columns.is_empty() && table.prefix.ends_with(',') {
+        // No signal columns follow the coordinate separator.
         table.prefix.pop();
     }
 }
@@ -1095,7 +1098,7 @@ pub(super) fn table(
             &labels.iter().map(String::as_str).collect::<Vec<_>>(),
         )?;
         table.columns(axes.chain(signals.names.iter().cloned()))?;
-        trim_empty_prefix(table);
+        prepare_probe_rows(table, deck, command);
         let mut values = vec![0.; signals.names.len()];
         return biases(deck, c, specs, bias, table, |table, c, x, coordinates| {
             signals.sample(c, x, &mut values)?;
@@ -1126,7 +1129,7 @@ pub(super) fn table(
         let probes = deck.default_probes(&c);
         let nodes = deck.resolve_probes(&probes, &c)?;
         table.columns(axes.chain(probes.iter().map(ToString::to_string)))?;
-        trim_empty_prefix(table);
+        prepare_probe_rows(table, deck, command);
         return biases(deck, c, specs, bias, table, |table, _, x, coordinates| {
             let values = nodes.iter().map(|&n| zams_solve::voltage(x, n));
             if values.clone().any(|v| !v.is_finite()) {

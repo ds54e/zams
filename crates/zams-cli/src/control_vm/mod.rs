@@ -6,7 +6,7 @@ mod output;
 use super::*;
 use crate::measure::MeasOutcome;
 use expr::Vector;
-pub(crate) use expr::{check_expression, check_vector_list};
+pub(crate) use expr::{check_expression, check_vector_list, saved_vector};
 pub(crate) use flow::{alter_args, alter_path, DeviceEdits};
 pub(super) use output::RawSchema;
 use std::rc::Rc;
@@ -214,6 +214,8 @@ impl Data {
                 data: vec![],
                 complex: false,
                 scale: None,
+                open_resistance: matches!(plot.analysis, RawAnalysis::Tf)
+                    && matches!(key.as_str(), "rin" | "rout"),
             };
             for row in plot.rows() {
                 v.data.push(match row[i + axes] {
@@ -848,6 +850,7 @@ impl State {
             };
             *target.data.get_mut(i).ok_or("invalid vector index")? = *value;
             target.complex |= v.complex;
+            target.open_resistance |= v.open_resistance;
         } else {
             p.samples += v.data.len();
             p.unresolved.remove(key);
@@ -1452,11 +1455,10 @@ fn check_delimiters(text: &str) -> Result<()> {
 }
 
 fn check_finite(value: &Vector) -> Result<()> {
-    if value
-        .data
-        .iter()
-        .any(|z| !z.re.is_finite() || !z.im.is_finite())
-    {
+    if value.data.iter().any(|z| {
+        let open = value.open_resistance && z.re == f64::INFINITY && z.im == 0.;
+        !open && (!z.re.is_finite() || !z.im.is_finite())
+    }) {
         return Err("non-finite control expression".into());
     }
     Ok(())

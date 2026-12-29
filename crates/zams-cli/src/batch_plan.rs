@@ -24,7 +24,8 @@ mod control_vm;
 #[cfg(feature = "embedded")]
 pub mod embedded;
 pub(crate) use control_vm::{
-    alter_args, alter_path, check_expression, check_vector_list, select_control, DeviceEdits,
+    alter_args, alter_path, check_expression, check_vector_list, saved_vector, select_control,
+    DeviceEdits,
 };
 
 pub(crate) use crate::cli_support::deck_name;

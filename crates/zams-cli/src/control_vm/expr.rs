@@ -8,6 +8,9 @@ pub(super) struct Vector {
     pub data: Vec<Z>,
     pub complex: bool,
     pub scale: Option<Rc<Scale>>,
+    // Copies of open TF ports retain their infinity. Arithmetic creates
+    // a new result, which must pass the usual finiteness check.
+    pub open_resistance: bool,
 }
 
 fn real(x: f64) -> Z {
@@ -23,6 +26,7 @@ impl Vector {
             data: values.into_iter().map(real).collect(),
             complex: false,
             scale: None,
+            open_resistance: false,
         }
     }
     pub fn number(&self) -> Result<f64> {
@@ -89,9 +93,11 @@ impl Vector {
             data,
             complex,
             scale,
+            open_resistance: false,
         })
     }
     fn unary(mut self, name: &str, units: Units) -> Result<Self> {
+        self.open_resistance = false;
         let name = if name == "log" { "ln" } else { name };
         let phase = |x: f64| {
             if units == Units::Radians {
@@ -293,6 +299,30 @@ impl std::fmt::Display for UnknownVector {
 }
 impl std::error::Error for UnknownVector {}
 
+// The VM and compat must resolve aliases against the same saved names.
+// Prefer literal matches, including names with a device-type prefix.
+pub(crate) fn saved_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    get(key)
+        .or_else(|| get(&format!("v({key})")))
+        .or_else(|| {
+            get(&format!(
+                "i({})",
+                key.strip_suffix("#branch").unwrap_or(key)
+            ))
+        })
+        .or_else(|| {
+            let source = key
+                .strip_prefix("i(")
+                .and_then(|s| s.strip_suffix(')'))
+                .or_else(|| key.strip_suffix("#branch"))?;
+            let path = super::alter_path(source);
+            if path == source {
+                return None;
+            }
+            get(&format!("i({path})"))
+        })
+}
+
 impl State {
     pub(super) fn lookup(&self, name: &str) -> Result<Vector> {
         let (plot, key) = name
@@ -300,30 +330,8 @@ impl State {
             .filter(|(p, _)| self.plots.contains_key(*p))
             .unwrap_or((&self.current, name));
         let p = &self.plots[plot];
-        if let Some(v) = p
-            .vars
-            .get(key)
-            .or_else(|| p.vars.get(&format!("v({key})")))
-            .or_else(|| {
-                p.vars.get(&format!(
-                    "i({})",
-                    key.strip_suffix("#branch").unwrap_or(key)
-                ))
-            })
-            .or_else(|| {
-                // ngspice prefixes a hierarchical source with its type.
-                // Prefer a literal vector and only alias a saved current.
-                let source = key
-                    .strip_prefix("i(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .or_else(|| key.strip_suffix("#branch"))?;
-                let path = super::alter_path(source);
-                if path == source {
-                    return None;
-                }
-                p.vars.get(&format!("i({path})"))
-            })
-            .or_else(|| self.plots["const"].vars.get(key))
+        if let Some(v) =
+            saved_vector(key, |name| p.vars.get(name)).or_else(|| self.plots["const"].vars.get(key))
         {
             return Ok(v.clone());
         }
@@ -333,6 +341,7 @@ impl State {
                 data: vec![Z::new(0., 1.)],
                 complex: true,
                 scale: None,
+                open_resistance: false,
             }),
             "v(0)" | "v(gnd)" => Ok(Vector::scalar(0.)),
             _ if p.params.contains_key(key) => Ok(Vector::scalar(p.params[key])),

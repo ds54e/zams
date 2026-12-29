@@ -306,10 +306,20 @@ impl Output {
             err.write_all(after)?;
             return Err(code.error(error));
         }
+        // A device table with text fields cannot join a numeric probe table.
+        if (table.waveform_rows.is_some() && !self.rows.is_empty())
+            || (!table.rows.is_empty() && !self.waveform_rows.is_empty())
+        {
+            return Err("inconsistent sweep output columns".into());
+        }
         if let Some(values) = table.waveform_rows {
-            if table.columns.is_empty()
-                || values.is_empty()
-                || !values.len().is_multiple_of(table.columns.len())
+            // A ground-only OP case still contributes one coordinate row.
+            let empty_op =
+                table.requests.is_empty() && table.columns.is_empty() && values.is_empty();
+            if !empty_op
+                && (table.columns.is_empty()
+                    || values.is_empty()
+                    || !values.len().is_multiple_of(table.columns.len()))
             {
                 return Err("empty or incomplete waveform rows".into());
             }
@@ -460,11 +470,18 @@ impl Output {
                 ..Default::default()
             };
             let mut row = vec![None; width];
-            for fields in plot.values.chunks_exact(plot.positions.len()) {
-                for (&index, &value) in plot.positions.iter().zip(fields) {
-                    row[index] = value;
+            if plot.positions.is_empty() {
+                if width == 0 {
+                    table.prefix.pop();
                 }
-                table.numeric_row(row.iter().copied());
+                table.numeric_row(row);
+            } else {
+                for fields in plot.values.chunks_exact(plot.positions.len()) {
+                    for (&index, &value) in plot.positions.iter().zip(fields) {
+                        row[index] = value;
+                    }
+                    table.numeric_row(row.iter().copied());
+                }
             }
             if json && i != 0 {
                 out.write_all(b",")?;
