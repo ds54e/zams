@@ -99,35 +99,9 @@ fn m46_shared_draws_bit_identical_across_seven_analyses() {
         "a.sv",
         "`timescale 1ps/1ps\nmodule driver(output wire d); assign d=1'b0; endmodule\n",
     );
-    f.write(
-        "map.json",
-        r#"{"schema_version":3,"structure":{"sample_ps":100,"ports":{"d2a":[{"port":"d","node":"pad"}]}}}"#,
-    );
     f.write("project.f", "-f child.f\n");
     f.write("child.f", "a.sv\n");
-    // A two-tick V4 peer keeps this gate runnable without a system HDL compiler.
-    #[cfg(unix)]
-    let backend = {
-        use std::os::unix::fs::PermissionsExt;
-        f.write(
-            "peer",
-            r#"#!/bin/sh
-set -eu
-if [ "$1" = "--protocol" ]; then echo ZAMS_COSIM_RUNNER_V4; exit 0; fi
-echo 'ZAMS_COSIM_RUNNER_V4 07 1000 0 d:O:L:1:0000000000000000'
-read -r digest
-echo "$digest"
-for tick in 0000000000000000 0000000000000064; do
-    read -r senses
-    echo "ZAMS_COSIM_RUNNER_V4 44${tick}000000014c0000000100000000000000000000000000000000"
-done
-"#,
-        );
-        fs::set_permissions(f.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
-        r#","digital_backend":"cmd","digital_bin":"peer""#
-    };
-    #[cfg(not(unix))]
-    let backend = "";
+    let backend = sampled_driver(&f);
     let names = ["dc", "ac", "stb", "noise", "tran", "pss", "cosim"];
     let tests=names.map(|name|{
         let deck=if name=="stb"{"stb.sp"}else{"a.sp"};
@@ -454,6 +428,158 @@ endmodule
     f.write("driver.sv", sv.replace("parameter ROM", "string ROM"));
     let out = f.check(&resume, 3);
     assert!(String::from_utf8_lossy(&out.stderr).contains("$readmemh"));
+}
+
+fn sampled_driver(f: &Case) -> &'static str {
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"sample_ps":100,"ports":{"d2a":[{"port":"d","node":"pad"}]}}}"#,
+    );
+    // A two-tick V4 peer keeps this gate runnable without a system HDL compiler.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.write(
+            "peer",
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "--protocol" ]; then echo ZAMS_COSIM_RUNNER_V4; exit 0; fi
+echo 'ZAMS_COSIM_RUNNER_V4 07 1000 0 d:O:L:1:0000000000000000'
+read -r digest
+echo "$digest"
+for tick in 0000000000000000 0000000000000064; do
+    read -r senses
+    echo "ZAMS_COSIM_RUNNER_V4 44${tick}000000014c0000000100000000000000000000000000000000"
+done
+"#,
+        );
+        fs::set_permissions(f.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
+        r#","digital_backend":"cmd","digital_bin":"peer""#
+    }
+    #[cfg(not(unix))]
+    {
+        ""
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn study_controller_rejects_unexpanded_memory_overrides_before_resume() {
+    let f = Case::new();
+    let backend = sampled_driver(&f);
+    f.write("a.sp", DECK);
+    f.write("rom.hex", "0\n");
+    let study = manifest(
+        &format!(
+            r#"{{"name":"pad","netlist":"a.sp","analysis":{{"kind":"cosim","top":"driver",
+            "sv":"driver.sv","connect":"map.json","mode":"sampled"{backend}}},"capture":["v(pad)"]}}"#
+        ),
+        r#"{"name":"low","test":"pad","calc":"v(pad)","max":0.1}"#,
+        1,
+    );
+    let sv = r#"module rom #(parameter W=1, parameter INIT="") (output wire d);
+  reg [W-1:0] mem[0:0];
+  initial if (INIT != "") $readmemh(INIT, mem);
+  assign d = mem[0];
+endmodule
+module driver(output wire d);
+  rom #(`ROM_CFG) u (.d(d));
+endmodule
+"#;
+    let cfg = r#".W(1), .INIT("rom.hex")"#;
+    f.write("driver.sv", sv.replace("`ROM_CFG", cfg));
+    f.run(&study, "out", 0);
+    let before = f.ledgers("out", "pad");
+
+    f.write("driver.sv", format!("`define ROM_CFG {cfg}\n{sv}"));
+    f.write("rom.hex", "1\n");
+    let out = f.check(
+        &["study", "run", "study.json", "--out", "out", "--resume"],
+        3,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("statically resolved $readmemh"));
+    assert_eq!(f.ledgers("out", "pad"), before);
+}
+
+#[test]
+fn study_resume_tracks_overridden_and_guarded_memory_files() {
+    let f = Case::new();
+    f.write(
+        "d.sp",
+        "rom
+.subckt cell in
+R1 in 0 1meg
+.ends
+Xdut a cell
+Vck ck 0 PULSE(0 1 0.5n 20p 20p 0.48n 1n)
+Va a 0 PWL(0 0 5n 1)
+Vdd vdd 0 1
+R0 q 0 1k
+.tran 10p 5n
+.end\n",
+    );
+    f.write(
+        "m.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
+            "d2a":[{"port":"q","node":"q"}],
+            "a2d":[{"port":"ck","node":"ck"},{"port":"a","node":"a"}]}}}"#,
+    );
+    let child = r#"`timescale 1ps/1fs
+module rom #(parameter FILE="none.hex") (input logic ck, output logic q);
+  reg [0:0] mem[0:7]; reg [2:0] i;
+  initial begin q=0; i=0; $readmemh(FILE,mem); end
+  always @(posedge ck) begin i<=i+1; q<=mem[i]; end
+endmodule
+module dut (input logic ck, input logic a, output logic q);
+  rom #(.FILE("rom.hex")) u_rom (.ck(ck),.q(q));
+endmodule
+"#;
+    let guard = r#"`timescale 1ps/1fs
+module dut #(parameter INIT="") (input logic ck, input logic a, output logic q);
+  reg [0:0] mem[0:7]; reg [2:0] i; integer k;
+  initial begin
+    q=0; i=0;
+    for (k=0;k<8;k=k+1) mem[k]=1;
+    if (INIT != "") $readmemh(INIT,mem);
+  end
+  always @(posedge ck) begin i<=i+1; q<=mem[i]; end
+endmodule
+"#;
+    let literal = child
+        .replace(r#" #(parameter FILE="none.hex")"#, "")
+        .replace("readmemh(FILE,", r#"readmemh("rom.hex","#)
+        .replace(r#" #(.FILE("rom.hex"))"#, "");
+    for (name, sv) in [("guard", guard), ("child", child), ("literal", &literal)] {
+        f.write(&format!("{name}.sv"), sv);
+        let study = manifest(
+            &format!(
+                r#"{{"name":"t","netlist":"d.sp","analysis":{{"kind":"cosim","top":"dut",
+            "connect":"m.json","sv":"{name}.sv","digital_backend":"icarus"}},"capture":["v(q)"]}}"#
+            ),
+            r#"{"name":"hi","test":"t","calc":"v(q)","min":0.9}"#,
+            2,
+        );
+        if name != "guard" {
+            f.write("rom.hex", "1\n".repeat(8));
+        }
+        f.run(&study, name, 0);
+        let resume = ["study", "run", "study.json", "--out", name, "--resume"];
+        let unchanged = f.check(&resume, 0);
+        assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
+
+        f.write("rom.hex", "0\n".repeat(8));
+        if name == "guard" {
+            let unchanged = f.check(&resume, 0);
+            assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
+        } else {
+            f.check(&["study", "report", name], 3);
+            let changed = f.check(&resume, 1);
+            assert!(String::from_utf8_lossy(&changed.stderr).contains("solved_chunks=1"));
+            let cold = format!("{name}-cold");
+            let fresh = f.check(&["study", "run", "study.json", "--out", &cold], 1);
+            assert_eq!(changed.stdout, fresh.stdout);
+        }
+    }
 }
 
 #[test]

@@ -7,6 +7,7 @@ mod legacy;
 pub(super) use electrical::electrical;
 mod lower;
 mod power;
+pub(super) mod readmem;
 mod sky130;
 use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
@@ -1368,7 +1369,7 @@ pub(super) struct Validated {
 }
 
 // Includes and macros can supply the module itself or change port directions.
-fn needs_preprocessing(words: &[&str]) -> bool {
+pub(super) fn needs_preprocessing(words: &[&str]) -> bool {
     words.windows(2).any(|w| {
         w[0] == "`"
             && !matches!(
@@ -1383,7 +1384,7 @@ fn needs_preprocessing(words: &[&str]) -> bool {
     })
 }
 
-fn read_sources(sources: &[PathBuf]) -> std::io::Result<Vec<String>> {
+pub(super) fn read_sources(sources: &[PathBuf]) -> std::io::Result<Vec<String>> {
     sources.iter().map(|path| read_sv(path)).collect()
 }
 

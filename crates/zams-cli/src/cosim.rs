@@ -2601,43 +2601,7 @@ impl Session {
 
     /// Bind the actual peer toolchain as well as the ordered HDL project.
     pub(crate) fn study_inputs(&self, flags: &Flags) -> Result<Vec<PathBuf>> {
-        use ports::inventory::literal_path;
         use zams_cli::cosim_config::reader::Json;
-
-        // The harness instantiates the top without parameter overrides. Accept
-        // only an unambiguous string constant there. A child parameter can be
-        // overridden positionally, so its default alone is never sufficient.
-        fn parameter(words: &[&str], top: &str, name: &str) -> Option<PathBuf> {
-            let mut module = None;
-            let mut value = None;
-            for (i, &word) in words.iter().enumerate() {
-                match word {
-                    "module" => module = words.get(i + 1).copied(),
-                    "endmodule" => module = None,
-                    _ => (),
-                }
-                if word.strip_prefix('\\').unwrap_or(word) != name {
-                    continue;
-                }
-                if module != Some(top) {
-                    return None;
-                }
-                match &words[..i] {
-                    [.., "$readmemh" | "$readmemb", "("] => continue,
-                    [.., "parameter" | "localparam"]
-                    | [.., "parameter" | "localparam", "string"]
-                        if value.is_none() =>
-                    {
-                        let ["=", literal, ";" | "," | ")", ..] = &words[i + 1..] else {
-                            return None;
-                        };
-                        value = Some(literal_path(literal)?);
-                    }
-                    _ => return None,
-                }
-            }
-            value
-        }
 
         let controller = self.map.controller.as_ref();
         let manifest = controller.and_then(|c| c.veryl_manifest());
@@ -2671,18 +2635,9 @@ impl Session {
 
         // Unlike map paths, the simulator opens memory files in its working
         // directory. Inspect active tokens, including preprocessed headers.
-        let mut memories = |words: &[&str]| -> Result<()> {
-            for (i, &task) in words.iter().enumerate() {
-                if !matches!(task, "$readmemh" | "$readmemb") {
-                    continue;
-                }
-                let path = match &words[i + 1..] {
-                    ["(", arg, ",", ..] => {
-                        literal_path(arg).or_else(|| parameter(words, flags.get("--top")?, arg))
-                    }
-                    _ => None,
-                }
-                .ok_or_else(|| format!("study requires a statically resolved {task} file path"))?;
+        let top = flags.get("--top").map(String::as_str);
+        let mut memories = |words: &[&str], top: Option<&str>| -> Result<()> {
+            for (task, path) in ports::readmem::study_memories(words, top)? {
                 let path = std::env::current_dir()?.join(path);
                 if !path.is_file() {
                     return Err(format!("missing {task} file: {}", path.display()).into());
@@ -2692,15 +2647,18 @@ impl Session {
             Ok(())
         };
         let program = if let Some(ctrl) = controller {
-            for path in sv_files(flags, &[])?.sources {
-                memories(&ports::tokens(&read_sv(&path)?))?;
-            }
+            let texts = ports::read_sources(&sv_files(flags, &[])?.sources)?;
+            let words: Vec<_> = texts.iter().flat_map(|src| ports::tokens(src)).collect();
+            // The controller receives raw sources. An unexpanded macro can
+            // override a filename even when its guarded default is empty.
+            let top = top.filter(|_| !ports::needs_preprocessing(&words));
+            memories(&words, top)?;
             ctrl.program.clone()
         } else {
             let backend = Backend::select(flags)?;
             let (project, args) = sv_project(flags, &[], &backend)?;
             ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
-                memories(words)
+                memories(words, top)
             })?;
             match backend {
                 Backend::Sv(DigitalBackend::Icarus(bin)) => {
