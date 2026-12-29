@@ -242,11 +242,6 @@ pub fn check_bin_boundary(
         BinAxis::Width => sample(length, v),
     };
     let (a, b) = (at(lo)?, at(hi)?);
-    if a.charges.is_empty() || a.charges.len() != b.charges.len() {
-        return Err(invalid(
-            "bin probe requires matching terminal charge vectors",
-        ));
-    }
     let compare = |a: f64, b: f64, floor: f64, quantity: &str| {
         if !a.is_finite()
             || !b.is_finite()
@@ -260,6 +255,9 @@ pub fn check_bin_boundary(
         }
     };
     compare(a.gm, b.gm, tolerance.gm_abs, "gm")?;
+    if a.charges.is_empty() || a.charges.len() != b.charges.len() {
+        return Err(invalid("bin probe requires matching charge vectors"));
+    }
     for (i, (q1, q2)) in a.charges.into_iter().zip(b.charges).enumerate() {
         compare(q1, q2, tolerance.charge_abs, &format!("charge[{i}]"))?;
     }

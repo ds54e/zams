@@ -3,6 +3,44 @@ use super::*;
 use std::collections::VecDeque;
 use zams_solve::CommittedSegment;
 
+/// The waveform covers the intersection of the islands' output windows.
+/// TSTART may fall between exchanges, or even between whole wire ticks.
+#[derive(Clone, Copy)]
+pub(super) struct Start {
+    pub at: PhysTime,
+    pub time: f64,
+}
+
+impl Start {
+    pub fn new<'a>(decks: impl Iterator<Item = &'a LoadedDeck>, quantum: Tick) -> Result<Self> {
+        let time = decks.map(|d| d.tran_start).fold(0., f64::max);
+        let at = crate::wave::vcd::sample_time(time, quantum)?;
+        Ok(Self { at, time })
+    }
+
+    // Keep the absolute sample_ps grid after the initial (possibly partial)
+    // interval. The same row numbering is used for repairs and checkpoints.
+    fn periods(at: PhysTime, period: u64) -> u64 {
+        (at.0 >> 64) as u64 / period
+    }
+
+    pub fn rows_through(self, at: PhysTime, period: u64) -> u64 {
+        if at < self.at {
+            return 0;
+        }
+        1 + Self::periods(at, period) - Self::periods(self.at, period)
+    }
+
+    pub fn grid_at(self, index: u64, period: u64) -> PhysTime {
+        if index == 0 {
+            self.at
+        } else {
+            let tick = (Self::periods(self.at, period) + index).saturating_mul(period);
+            PhysTime::at(SvTick(tick))
+        }
+    }
+}
+
 // A single temp coordinate has the same meaning as in a sim recording.
 // Keep distinct island temperatures separate when no run-wide value exists.
 pub(super) fn temperatures(
@@ -70,7 +108,7 @@ impl Circuit<'_> {
         let mut result = Ok(());
         let solver = self.bridge.solver();
         solver.visit_replaced_prefix(|group, segment| {
-            let after = |at: PhysTime| (at.0 >> 64) as u64 / period + 1;
+            let after = |at| self.wave_start.rows_through(at, period);
             let rows = after(segment.start)..after(segment.end);
             if rows.is_empty() || result.is_err() {
                 return;
@@ -89,7 +127,7 @@ impl Circuit<'_> {
                 rows,
                 self.voltage_columns(),
                 |index, values| {
-                    let at = PhysTime::at(SvTick(index * period));
+                    let at = self.wave_start.grid_at(index, period);
                     fill_voltages(&segment, at, true, &columns, values);
                 },
                 || {
@@ -173,10 +211,9 @@ impl Circuit<'_> {
             Ok(wave.row(&row)?)
         };
 
-        let start = self.sealed.0;
-        let mut grid =
-            uniform.map(|period| (period, (start - start % period).saturating_add(period)));
+        let start = self.wave_start;
         let mut last_at = PhysTime::at(self.sealed);
+        let mut grid = uniform.map(|period| (period, start.rows_through(last_at, period)));
         let mut pending = VecDeque::<Sample>::new();
         // Absolute row numbers prevent rescanning the backlog of a slower island.
         let mut first = 0;
@@ -222,26 +259,38 @@ impl Circuit<'_> {
                 });
                 Ok(())
             };
-            if let Some((period, next)) = &mut grid {
-                while *next < tick.0 {
-                    let at = PhysTime::at(SvTick(*next));
-                    if at > segment.end {
+            // Insert the window boundary from the committed polynomial.
+            // A coincident exchange is handled by record() after settlement.
+            if let Some((period, index)) = &mut grid {
+                loop {
+                    let at = start.grid_at(*index, *period);
+                    if at >= end || at > segment.end {
                         break;
                     }
-                    add(at, wave_seconds(*next, self.quantum)?, at)?;
-                    *next = next.saturating_add(*period);
-                }
-            } else if segment.end < end {
-                let time = segment.end.diff_sec(PhysTime(0), self.quantum.seconds());
-                let row_at = crate::wave::vcd::sample_time(time, self.quantum)?;
-                if last_at < row_at && row_at < end {
-                    add(segment.end, time, row_at)?;
-                    last_at = row_at;
+                    let time = if *index == 0 {
+                        start.time
+                    } else {
+                        wave_seconds((at.0 >> 64) as u64, self.quantum)?
+                    };
+                    add(at, time, at)?;
+                    *index += 1;
                 }
             } else {
-                // The final segments arrive together in group order. Retain
-                // each island's incoming polynomial, including clipped steps.
-                fill_voltages(&segment, end, false, &columns[group], &mut values);
+                if last_at < start.at && start.at <= segment.end && start.at < end {
+                    add(start.at, start.time, start.at)?;
+                    last_at = start.at;
+                }
+                if segment.end == end {
+                    // Retain each island's incoming polynomial, including clipped steps.
+                    fill_voltages(&segment, end, false, &columns[group], &mut values);
+                } else if segment.end > start.at {
+                    let time = segment.end.diff_sec(PhysTime(0), self.quantum.seconds());
+                    let row_at = crate::wave::vcd::sample_time(time, self.quantum)?;
+                    if last_at < row_at && row_at < end && time > start.time {
+                        add(segment.end, time, row_at)?;
+                        last_at = row_at;
+                    }
+                }
             }
             next_row[group] = first + pending.len();
             let complete = *next_row.iter().min().unwrap();

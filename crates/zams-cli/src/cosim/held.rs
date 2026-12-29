@@ -58,10 +58,8 @@ pub(super) fn advance(
             None
         };
         c.seal(tick)?;
-        if session.adaptive || tick.0.is_multiple_of(session.period) || tick == session.stop {
-            if let Some(writer) = wave.as_deref_mut() {
-                c.record(writer, session.mode, before)?;
-            }
+        if let Some(writer) = wave.as_deref_mut() {
+            c.record(writer, session, before)?;
         }
     }
     Ok(())

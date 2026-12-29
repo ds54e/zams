@@ -94,6 +94,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     // Only M instances use .options scale. N instances take SI parameters.
     let mos = instance.rsplit('.').next().unwrap().starts_with(['m', 'M']);
     let mut temperature = None;
+    let mut internal_rows = Vec::new();
     let mut sample = |l: f64, w: f64| -> Result<BinSample> {
         let mut scale = 1.;
         let deck = loop {
@@ -157,13 +158,25 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 ).into());
             }
         }
-        Ok(deck
-            .builder()?
-            .bin_sample(index, &bias, drain, gate, &charges)?)
+        let builder = deck.builder()?;
+        if flags.contains_key("--charges") {
+            return Ok(builder.bin_sample(index, &bias, drain, gate, &charges)?);
+        }
+        let internal = builder.bin_internal_charge_nodes(index)?;
+        let mut rows = charges.clone();
+        rows.extend(internal.iter().map(String::as_str));
+        let sample = builder.bin_sample(index, &bias, drain, gate, &rows)?;
+        internal_rows.push(internal);
+        Ok(sample)
     };
     check_bin_boundary(axis, length, width, step, tolerance, |l, w| {
         sample(l, w).map_err(|e| OsdiError::InvalidDescriptor(e.to_string()))
     })?;
+    // Equal vector lengths alone cannot establish correspondence if two
+    // different private nodes collapse on opposite sides of the boundary.
+    if internal_rows.first() != internal_rows.last() {
+        return Err("bin probe requires matching internal charge rows".into());
+    }
     writeln!(crate::outcome::stdout(), "instance={instance} axis={axis:?} length_m={length:e} width_m={width:e} step_m={step:e} passed=true")?;
     Ok(())
 }

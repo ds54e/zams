@@ -174,6 +174,9 @@ pub(super) fn identity(
     if deck.measures.iter().any(|m| m.analysis == "tran") {
         key.push_str("dense-measurements=1\n");
     }
+    if deck.tran_start > 0. {
+        key.push_str(&format!("wave-start={:016x}\n", deck.tran_start.to_bits()));
+    }
     // Include effective power settings, including overrides from --set.
     for (name, value) in super::power::parameters(deck) {
         key.push_str(&format!("power:{name}={:016x}\n", value.to_bits()));
@@ -801,11 +804,13 @@ impl Replay {
             return Err("checkpoint wave schema mismatch".into());
         }
         let rows = reader.rows();
-        if rows == 0
-            || (uniform.is_none() && rows == 1 && tick != 0)
+        let window = circuit.wave_start;
+        let cut = PhysTime::at(SvTick(tick));
+        if (rows == 0) != (cut < window.at)
+            || (uniform.is_none() && rows == 1 && cut != window.at)
             || uniform.is_some_and(|(period, stop)| {
                 let terminal_row = tick == stop.0 && !tick.is_multiple_of(period);
-                rows - 1 != tick / period + u64::from(terminal_row)
+                rows != window.rows_through(cut, period) + u64::from(terminal_row)
             })
         {
             return Err("checkpoint wave prefix length differs from cut".into());
@@ -839,10 +844,13 @@ impl Replay {
                     return Err("invalid checkpoint wave sample".into());
                 }
                 let index = start + i as u64;
-                let expected_tick = match uniform {
-                    Some((period, _)) => Some(index.saturating_mul(period).min(tick)),
-                    None if index == 0 => Some(0),
-                    None if index + 1 == rows => Some(tick),
+                let expected_time = match uniform {
+                    _ if index == 0 || cut == window.at => Some(window.time),
+                    Some((period, _)) => {
+                        let at = window.grid_at(index, period).min(cut);
+                        Some((at.0 >> 64) as f64 * circuit.quantum.seconds())
+                    }
+                    None if index + 1 == rows => Some(tick as f64 * circuit.quantum.seconds()),
                     None => None,
                 };
                 // Analog jumps can have a left/settled pair between ticks.
@@ -854,9 +862,7 @@ impl Replay {
                         return Err("invalid checkpoint wave sample pair".into());
                     }
                 }
-                if time < previous
-                    || expected_tick.is_some_and(|t| time != t as f64 * circuit.quantum.seconds())
-                {
+                if time < previous || expected_time.is_some_and(|t| time != t) {
                     return Err("checkpoint wave time differs from recording grid".into());
                 }
                 previous = time;
@@ -869,7 +875,11 @@ impl Replay {
         }
         // The last uniform sample may precede an off-grid cut. Otherwise
         // record() and host_state() captured the very same latches.
-        if uniform.is_none_or(|(period, stop)| tick == stop.0 || tick.is_multiple_of(period)) {
+        if rows != 0
+            && (cut == window.at
+                || uniform
+                    .is_none_or(|(period, stop)| tick == stop.0 || tick.is_multiple_of(period)))
+        {
             let bits = circuit
                 .drives
                 .iter()

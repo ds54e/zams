@@ -14972,6 +14972,57 @@ fn issue_1259_raw_osdi_outputs_use_the_print_time() {
 
 #[cfg(unix)]
 #[test]
+fn issue_1986_check_bin_includes_internal_charge_by_default() {
+    let deck = Deck::new("");
+    compile_mock_mos(&deck.0.join("mos.osdi"));
+    let check = |extra: &[&str]| {
+        let args = [
+            "--instance",
+            "M1",
+            "--axis",
+            "w",
+            "--length",
+            "1u",
+            "--width",
+            "1u",
+            "--step",
+            "0.1n",
+            "--bias",
+            "d=0.8,g=0.8,s=0,b=0",
+        ];
+        deck.run("check-bin", &[&args[..], extra].concat())
+    };
+    // At fixed saturation current, doubling rd doubles Qdi. The change
+    // in the total gate charge stays below the default relative tolerance.
+    for rd in [1, 2] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "charge behind the drain resistance
+pre_osdi mos.osdi
+.model bin mos4
+.if (w<1u)
+M1 d g 0 0 bin rd=1
+.else
+M1 d g 0 0 bin rd={rd}
+.endif
+.end"
+            ),
+        );
+        assert!(output(check(&["--charges", "d,g,s,b"])).contains("passed=true"));
+        let run = check(&[]);
+        if rd == 1 {
+            assert!(output(run).contains("passed=true"));
+        } else {
+            assert_eq!(run.status.code(), Some(3), "{run:?}");
+            assert!(String::from_utf8_lossy(&run.stderr).contains("charge[4]"));
+            assert_eq!(run.stderr, check(&["--charges", "d,g,s,b,di"]).stderr);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn issue_1263_check_bin_includes_internal_drain_response() {
     let deck = Deck::new("");
     compile_mock_mos(&deck.0.join("mos.osdi"));

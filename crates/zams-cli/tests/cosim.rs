@@ -2870,6 +2870,99 @@ fn profile_ms(profile: &str) -> f64 {
 mod pmic;
 
 #[test]
+fn issue_1984_recording_starts_at_tran_start_on_every_grid() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(output q); assign q = 1'b0; endmodule");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"sample_ps":100,"settings":{"vdd":1},"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    for (start, first) in [("1.5n", 1.5e-9), ("1550.5p", 1550.5e-12)] {
+        b.put(
+            "dut.sp",
+            &format!(
+                "supply after startup
+V1 in 0 PWL(0 0 1n 1)
+R1 in 0 1k
+Rq q 0 1k
+.save v(in)
+.tran 250p 2n {start} 10p
+.meas tran low min v(in)
+.meas tran mean avg v(in)
+.end"
+            ),
+        );
+        for options in [&[][..], &["--wave-grid", "uniform"], &["--mode", "sampled"]] {
+            let args = [&["--digital-backend", "icarus"][..], options].concat();
+            success(b.cosim("dut.sp", &args));
+            let mut wave = b.wave("cosim.xwf2");
+            let times = column(&mut wave, "time_s");
+            assert!((times[0] - first).abs() < 1e-23, "{options:?} {times:?}");
+            assert_eq!(times.last(), Some(&2e-9));
+            assert!(column(&mut wave, "v(in)").iter().all(|&v| v == 1.));
+            if !options.is_empty() {
+                assert_eq!(times.len(), 6);
+                assert_eq!(times[1], 1600. * 1e-12);
+            }
+            for measure in ["min", "avg"] {
+                let spec = format!(".meas tran result {measure} v(in)");
+                let report = success(b.run(&["wave", "meas", "cosim.xwf2", "--meas", &spec]));
+                assert!(
+                    report.contains(r#""result":1.00000000000000000e0"#),
+                    "{report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1984_replay_before_and_after_a_fractional_wave_start() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(output reg q=0);
+initial begin #20 q=1; #54 q=0; end
+endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"sample_ps":10,"settings":{"vdd":1},"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    b.put(
+        "dut.sp",
+        "record after startup
+V1 in 0 PWL(0 0 100p 1)
+R1 in 0 1k
+Rq q 0 1k
+.save v(in)
+.tran 10p 105p 32.5p 1p
+.end",
+    );
+    for (flag, value) in [
+        ("--wave-grid", "adaptive"),
+        ("--wave-grid", "uniform"),
+        ("--mode", "sampled"),
+    ] {
+        let run = |extra: &[&str]| {
+            let args = [&["--digital-backend", "icarus", flag, value][..], extra].concat();
+            success(b.cosim("dut.sp", &args));
+            [b.bytes("cosim.xwf2"), b.bytes("cosim.events")]
+        };
+        let reference = run(&[]);
+        let mut wave = b.wave("cosim.xwf2");
+        assert!((column(&mut wave, "v(in)")[0] - 0.325).abs() < 1e-14);
+        assert_eq!(column(&mut wave, "d(q)")[0], 1.);
+        for cut in ["20", "74"] {
+            let image = format!("{value}-{cut}.ckpt");
+            assert!(reference == run(&["--save-at", cut, &image]));
+            assert!(reference == run(&["--restore", &image]));
+        }
+    }
+}
+
+#[test]
 fn mode_selects_the_recording_grid() {
     let b = Bench::new();
     inverter(&b);

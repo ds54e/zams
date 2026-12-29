@@ -1554,6 +1554,24 @@ impl CircuitBuilder {
         Ok(())
     }
 
+    /// One descriptor name per private electrical row. Series resistances
+    /// can move all of a terminal's charge onto these rows. Collapsed rows
+    /// already contribute to the charge of their representative.
+    pub fn bin_internal_charge_nodes(&self, instance: usize) -> Result<Vec<String>> {
+        let arena = self
+            .arenas
+            .get(instance)
+            .ok_or_else(|| error("unknown geometry probe instance"))?;
+        let mut names: Vec<_> = arena
+            .active_node_names()
+            .into_iter()
+            .zip(&arena.scatter().slot_class)
+            .filter_map(|(name, class)| (*class == SlotClass::Internal).then_some(name))
+            .collect();
+        names.sort_unstable();
+        Ok(names)
+    }
+
     /// Evaluate a configured geometry bin at a common descriptor-node bias.
     /// Rebuild with independent external terminals so deck ground and ties do
     /// not discard individual charge rows. Omitted terminals default to zero.

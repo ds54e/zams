@@ -674,6 +674,7 @@ struct Circuit<'a> {
     slot_groups: Vec<usize>,
     cross_island_rollbacks: u64,
     noisy: bool,
+    wave_start: recording::Start,
     wave_temperatures: Vec<(String, f64)>,
     voltages: Vec<(String, (usize, [Node; 2]))>,
     labels: Vec<String>,
@@ -701,6 +702,7 @@ impl<'a> Circuit<'a> {
         flags: &Flags,
     ) -> Result<Self> {
         let mut island_report = Vec::new();
+        let wave_start = recording::Start::new(decks.iter().map(|(_, deck, _)| *deck), quantum)?;
         let wave_temperatures = recording::temperatures(&decks)?;
         let mut groups = decks
             .iter()
@@ -1100,6 +1102,7 @@ impl<'a> Circuit<'a> {
         }
         if !rnm.meters.is_empty()
             || mode == Mode::Event
+            || wave_start.time > 0.
             || scalars.active()
             || resistances.iter().any(|r| !r.is_empty())
         {
@@ -1150,6 +1153,7 @@ impl<'a> Circuit<'a> {
             slot_groups,
             cross_island_rollbacks: 0,
             noisy,
+            wave_start,
             wave_temperatures,
             voltages,
             host,
@@ -1254,7 +1258,8 @@ impl<'a> Circuit<'a> {
         if self.sealed == tick
             || (!self.needs_dense()
                 && uniform.is_some_and(|p| {
-                    (self.sealed.0 - self.sealed.0 % p).saturating_add(p) >= tick.0
+                    let next = self.wave_start.rows_through(PhysTime::at(self.sealed), p);
+                    self.wave_start.grid_at(next, p) >= PhysTime::at(tick)
                 }))
         {
             return Ok(None);
@@ -1566,14 +1571,24 @@ impl<'a> Circuit<'a> {
     fn record(
         &self,
         wave: &mut xwf2::Writer<File>,
-        mode: Mode,
+        session: &Session,
         before: Option<Vec<f64>>,
     ) -> Result<()> {
         let tick = self.sealed;
         let at = PhysTime::at(tick);
-        let time = match mode {
-            Mode::Event => wave_seconds(tick.0, self.quantum)?,
-            Mode::Sampled => tick.0 as f64 * self.quantum.seconds(),
+        if at < self.wave_start.at {
+            return Ok(());
+        }
+        let time = if at == self.wave_start.at {
+            self.wave_start.time
+        } else {
+            if !session.adaptive && !tick.0.is_multiple_of(session.period) && tick != session.stop {
+                return Ok(());
+            }
+            match session.mode {
+                Mode::Event => wave_seconds(tick.0, self.quantum)?,
+                Mode::Sampled => tick.0 as f64 * self.quantum.seconds(),
+            }
         };
         let mut row = self.wave_row(time);
         for &(_, (group, [p, n])) in &self.voltages {
@@ -2287,7 +2302,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     session.snapshots = snapshots.into();
     check_columns(&session.scalar_labels(&decks, &flags))?;
     if files.is_some() {
-        session.check_wave_grid()?;
+        session.check_wave_grid(&decks)?;
     }
     let mut recording = CliRecording::new(&flags, save, profile, &session, files)?;
     let incremental = flags.contains_key("--incremental");
@@ -2557,14 +2572,16 @@ impl Session {
         Ok(())
     }
 
-    fn check_wave_grid(&self) -> Result<()> {
+    fn check_wave_grid(&self, decks: &[(String, LoadedDeck)]) -> Result<()> {
         if !self.adaptive {
-            // Startup plus the grid through the stop, including a final partial period.
-            let rows = 1 + self.stop.0.div_ceil(self.period);
+            let start = recording::Start::new(decks.iter().map(|(_, deck)| deck), self.quantum)?;
+            let rows = start.rows_through(PhysTime::at(self.stop), self.period)
+                + u64::from(!self.stop.0.is_multiple_of(self.period));
             if rows > 10_000_000 {
                 let min_ps = self
                     .stop
                     .0
+                    .saturating_sub((start.at.0 >> 64) as u64)
                     .div_ceil(9_999_999)
                     .div_ceil(self.quantum.per_ps());
                 return Err(format!(
@@ -3667,10 +3684,8 @@ fn exchange(
                 if let Some(drift) = drift {
                     drift.capture(&mut circuit)?;
                 }
-                if adaptive || tick.is_multiple_of(period) || tick == stop.0 {
-                    if let Some(wave) = &mut wave {
-                        circuit.record(wave, mode, before)?;
-                    }
+                if let Some(wave) = &mut wave {
+                    circuit.record(wave, session, before)?;
                 }
                 result.deliver_next
             };

@@ -1,0 +1,49 @@
+diff --git a/src/compiler/simulator/file_io.rs b/src/compiler/simulator/file_io.rs
+index b965d6d..3a60e25 100644
+--- a/src/compiler/simulator/file_io.rs
++++ b/src/compiler/simulator/file_io.rs
+@@ -8,4 +8,21 @@ use std::io::{self, Read};
+ const BAD_FILE_DESCRIPTOR: (i32, &str) = (9, "Bad file descriptor");
+
++/// §21.4: yield data spans separated by comments. Consume the entire
++/// comment before looking for another opener, even across line breaks.
++fn memory_data(mut text: &str) -> impl Iterator<Item = &str> {
++    std::iter::from_fn(move || {
++        if text.is_empty() {
++            return None;
++        }
++        let Some(i) = text.as_bytes().windows(2).position(|w| matches!(w, b"//" | b"/*")) else {
++            return Some(std::mem::take(&mut text));
++        };
++        let (data, comment) = text.split_at(i);
++        let end = if comment.starts_with("//") { "\n" } else { "*/" };
++        text = comment[2..].split_once(end).map_or("", |(_, rest)| rest);
++        Some(data)
++    })
++}
++
+ /// §21.3.7: the error code and the description `$ferror` reports. The text is
+ /// the C library's description (`No such file or directory`), without the
+@@ -1601,10 +1618,6 @@ impl Simulator {
+         };
+         let mut assoc_changed = false;
+-        for raw_line in content.lines() {
+-            let line = raw_line.split("//").next().unwrap_or("").trim();
+-            if line.is_empty() {
+-                continue;
+-            }
+-            for raw_tok in line.split_whitespace() {
++        for data in memory_data(&content) {
++            for raw_tok in data.split_whitespace() {
+                 if let Some(rest) = raw_tok.strip_prefix('@') {
+                     let addr_hex = rest.trim_start_matches("0x").trim_start_matches("0X");
+@@ -2047,7 +2060,6 @@ impl Simulator {
+         let mut loaded = 0usize;
+         let mut next_addr = Some(start);
+-        for raw_line in content.lines() {
+-            let line = raw_line.split("//").next().unwrap_or("").trim();
+-            for raw_tok in line.split_whitespace() {
++        for data in memory_data(&content) {
++            for raw_tok in data.split_whitespace() {
+                 if let Some(rest) = raw_tok.strip_prefix('@') {
+                     let addr_hex = rest.trim_start_matches("0x").trim_start_matches("0X");

@@ -35,6 +35,8 @@ core="$RUNNER_TEMP/xezim-core"
 checkout_pin "$core" xezim-core "$(jq -er '."xezim-core".commit' "$pin")"
 git -C "$core" apply --index "$tools/xezim-core.patch"
 git apply --index "$tools/xezim.patch"
+# Keep both the flat and multidimensional memory readers on the same lexer.
+git apply --index "$tools/readmem-comments.patch"
 scripts/use-local-core.sh "$core"
 
 # Suppress upstream's optional UVM checkout for its integration tests.
@@ -63,3 +65,20 @@ cargo +1.100.0 build --release --bin xezim "${cargo_args[@]}"
 strip -o "$RUNNER_TEMP/zams-xezim" "$CARGO_TARGET_DIR/release/xezim"
 banner=$("$RUNNER_TEMP/zams-xezim" -V)
 test "${banner%%$'\n'*}" = "xezim version $version"
+
+# Check the actual companion. Comments separate adjacent data words and
+# addresses in a comment must not redirect the next write.
+cd "$(mktemp -d "$RUNNER_TEMP/readmem.XXXXXXXX")"
+printf '/* 00 //\n @1 ff */@0 05/* @0 0 */07 // /*\n' > trim.hex
+cat > readmem.sv <<'SV'
+module readmem;
+  logic [7:0] trim [0:1];
+  logic [7:0] matrix [0:0][0:1];
+  initial begin
+    $readmemh("trim.hex", trim);
+    $readmemh("trim.hex", matrix);
+    $display("trim = %h %h, matrix = %h %h", trim[0], trim[1], matrix[0][0], matrix[0][1]);
+  end
+endmodule
+SV
+"$RUNNER_TEMP/zams-xezim" -s readmem readmem.sv | grep -Fx 'trim = 05 07, matrix = 05 07'

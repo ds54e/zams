@@ -2253,6 +2253,7 @@ fn settle_events(
         config.check_noise_declarations(circuit)?;
     }
     let mut exact_seed = None;
+    let mut previous = seed.x_minus.clone();
     let mut project = !matches!(kind, JumpKind::CellStart(_));
     let mut hold_noise = matches!(kind, JumpKind::HoldCurrent(..));
     let (mut cell, knees) = match kind {
@@ -2320,6 +2321,13 @@ fn settle_events(
         }
         let mut assignments = vec![];
         guards.try_update_memory(|g| {
+            // The outgoing dense interval can establish a crossing whose
+            // root rounds to the left endpoint. Its voltage may still be on
+            // the old side. Only a change to the guard input during settling
+            // can reverse that decision at the same instant.
+            if !g.actions().is_empty() && g.same_sample(&previous, &x) {
+                return Ok(());
+            }
             if let Some(edge) = g.jump(t, &x) {
                 assignments.extend_from_slice(g.actions());
                 events.extend(g, [edge]);
@@ -2335,6 +2343,7 @@ fn settle_events(
             }
             return Ok((Accepted::sample(circuit, t, x)?, cell));
         }
+        previous = x;
         project = true;
         hold_noise = false;
     }

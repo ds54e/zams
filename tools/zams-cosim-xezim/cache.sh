@@ -4,7 +4,7 @@
 set -euo pipefail
 tools=tools/zams-cosim-xezim
 commit=$(jq -er .commit "$tools/PIN.json")
-inputs=$(sha256sum "$tools"/{PIN.json,build.sh,xezim.patch,xezim-core.patch} | sha256sum | cut -d' ' -f1)
+inputs=$(sha256sum "$tools"/{PIN.json,build.sh,xezim.patch,xezim-core.patch,readmem-comments.patch} | sha256sum | cut -d' ' -f1)
 key="zams-xezim-$RUNNER_OS-$RUNNER_ARCH-$commit-$inputs"
 if [[ ${1:-} == --key ]]; then
   echo "$key"

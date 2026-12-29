@@ -167,7 +167,7 @@ pub(super) fn run(
         Ok(files)
     };
     if recording.files.is_none() {
-        session.check_wave_grid()?;
+        session.check_wave_grid(decks)?;
         recording.files = Some(private()?);
     }
     let runner = session.prepare_sv(flags, includes)?;

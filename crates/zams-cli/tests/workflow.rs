@@ -6458,6 +6458,63 @@ fn typed_vams_reports_operator_and_contribution_errors_before_deck_binding() {
 }
 
 #[test]
+fn issue_1985_typed_cross_fires_once_at_an_unrelated_pulse_corner() {
+    let f = Fixture::new();
+    for (source, feedback) in [
+        ("V1 clk 0", ""),
+        ("Rs c0 clk 50\nV1 c0 0", "I(clk) <+ -1u * (n >= 64);"),
+    ] {
+        fs::write(
+            f.0.join("load.vams"),
+            format!(
+                "module por(inout electrical clk, cnt, ready);
+integer n;
+analog begin
+  @(initial_step) n = 0;
+  @(cross(V(clk) - 0.5, 1)) n = n + 1;
+  V(cnt) <+ n;
+  V(ready) <+ n >= 64;
+  {feedback}
+end
+endmodule"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "Count rising edges
+{source} PULSE(0 1 1n 0.5n 0.5n 4.5n 10n)
+R1 cnt 0 1k
+R3 ready 0 1k
+V2 x 0 PULSE(0 1 1.25n 0.5n 0.5n 4.5n 10n)
+R2 x 0 1k
+.tran 0.1n 1u
+.meas tran nedge find v(cnt) at=1u
+.meas tran tready when v(ready)=0.5 rise=1
+.meas tran n5n find v(cnt) at=5n
+.meas tran n15n find v(cnt) at=15n
+.end"
+            ),
+        )
+        .unwrap();
+        let (_, report) = f.repeatable(&[
+            "sim",
+            "bench.sp",
+            "--typed-vams",
+            "load.vams",
+            "--probe",
+            "v(cnt),v(ready)",
+        ]);
+        let value = |key| log_field(&report, key).parse::<f64>().unwrap();
+        assert_eq!(value("n5n = "), 1.);
+        assert_eq!(value("n15n = "), 2.);
+        assert_eq!(value("nedge = "), 100.);
+        assert!((value("tready = ") - 631.25e-9).abs() < 1e-15);
+    }
+}
+
+#[test]
 fn typed_vams_nested_aliases_and_stateful_operators_are_thread_independent() {
     let f = Fixture::new();
     fs::write(

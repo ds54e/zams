@@ -7,13 +7,15 @@ Veryl and Celox while Xezim's native build and stdin handling need fixes
 for `-fPIC` and `$fscanf`.
 
 [PIN.json](PIN.json) records the Xezim source commit and the shared
-xezim-core revision for both Rust dependencies. The build applies two
+xezim-core revision for both Rust dependencies. The build applies three
 local patches to those checkouts. [xezim-core.patch](xezim-core.patch)
 preserves driver strengths through bidirectional switches (#2088).
 [xezim.patch](xezim.patch) preserves signed array elements, loop index
 widths and the full expression width around shifts (#2101–#2103).
-Both patches contribute to the runner cache key. The modified checkout
-accounts for the `-dirty` suffix on the Git revision in `zams-xezim -V`.
+The [memory comment patch](readmem-comments.patch) handles comments in both
+memory readers. All three patches contribute to the runner cache key.
+The modified checkout accounts for the `-dirty` suffix on the Git revision
+in `zams-xezim -V`.
 A stock 0.11.8 binary lacks these corrections.
 
 The Linux build requires Git, jq, Python 3.11+, rustup, binutils and
@@ -27,7 +29,8 @@ tools/zams-cosim-xezim/build.sh
 ```
 
 The script checks both pins and builds in `$RUNNER_TEMP/xezim-src`
-against `$RUNNER_TEMP/xezim-core`. Run the boundary regressions with
+against `$RUNNER_TEMP/xezim-core`. It checks `$readmemh` on flat and
+multidimensional arrays. Run the boundary regressions with
 `XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --locked -p zams-cli --test cosim xezim_rtl::`.
 Select `--digital-backend xezim --digital-bin PATH` to pin a build.
 See [backend selection](../../docs/cosim.md#choose-a-digital-backend) and [Norton limits](../../docs/cosim.md#systemverilog-electrical-nets-with-xezim) for VPI and portable lowering.
