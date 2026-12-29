@@ -369,7 +369,7 @@ impl Bsim4Probe<'_> {
     fn sample(&self, pins: [f64; 4]) -> Option<Sample> {
         let probe = self
             .local
-            .get_or_init(|| self.deck.mos_probe(self.element).ok())
+            .get_or_init(|| self.deck.bsim4_probe(self.element).ok())
             .as_ref()?;
         // Sample the resistive stamp, excluding displacement current. The solver
         // rejects four-pin replay if the model also needs private bias rows.

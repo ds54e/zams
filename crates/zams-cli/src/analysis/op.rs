@@ -228,87 +228,38 @@ pub(super) fn region(drive: f64, overdrive: f64, margin: f64) -> f64 {
 }
 
 struct MosProbe {
-    local: Circuit,
-    pins: [Node; 4],
-    sign: f64,
-    threshold: f64,
-    gamma: f64,
-    phi: f64,
+    device: zams_solve::Mos1Probe,
     fields: Vec<(usize, String)>,
 }
 
 impl MosProbe {
-    fn new(
-        deck: &LoadedDeck,
-        c: &Circuit,
-        name: &str,
-        card: Option<&zams_solve::SpiceElement>,
-    ) -> Result<Self> {
-        let mos = c.mos1_instance(name).ok_or("missing MOS1 instance")?;
-        let local = if let Some(e) = card {
-            deck.mos_probe(e)?
-        } else {
-            // Spectre extras have no SPICE card. The assembled model already
-            // includes geometry, multiplicity and temperature. Separate tied
-            // terminals so their currents remain individually observable.
-            let mut b = zams_solve::CircuitBuilder::new();
-            let mut local = mos.clone();
-            local.terminals = ["d", "g", "s", "b"].map(|pin| b.node(pin));
-            b.named_mos1(name, local);
-            b.build()?
-        };
+    fn sample(&self, x: &[f64], out: &mut [f64]) -> Result<()> {
+        let sample = self.device.sample(x)?;
+        let point = &sample.point;
+        let currents = sample.currents;
+        let mos = self.device.model();
+        let [d, g, s, b] = mos.terminals.map(|p| voltage(x, p));
         let sign = if mos.kind == zams_solve::MosType::Pmos {
             -1.
         } else {
             1.
         };
-        Ok(Self {
-            local,
-            pins: mos.terminals,
-            sign,
-            threshold: mos.vth,
-            gamma: mos.gamma,
-            phi: mos.phi,
-            fields: vec![],
-        })
-    }
-    fn sample(&self, x: &[f64], out: &mut [f64]) -> Result<()> {
-        let pins = self.pins.map(|p| voltage(x, p));
-        let [d, g, s, b] = pins;
-        let currents = self.local.dc_residual(0., &pins)?;
-        let (jr, jq) = self.local.ac_jacobians(0., &pins)?;
-        // Use the active drain row for reverse-mode gm and gds.
-        let (drain, source) = if self.sign * (d - s) < 0. {
-            (2, d)
-        } else {
-            (0, s)
-        };
-        let source = self.sign * source;
-        let drive = self.sign * g - source;
-        let vbs = self.sign * b - source;
-        let root = self.phi.sqrt();
-        let body = if vbs <= 0. {
-            (self.phi - vbs).sqrt()
-        } else {
-            (root - 0.5 * vbs / root).max(0.)
-        };
-        let vt = self.threshold + self.gamma * (body - root);
-        let overdrive = drive - vt;
+        let overdrive = point.vov.ok_or("missing MOS1 overdrive")?;
         for (i, key) in &self.fields {
             out[*i] = match key.as_str() {
-                "id" | "ids" => self.sign * currents[0],
-                "ig" => self.sign * currents[1],
-                "is" => self.sign * currents[2],
-                "ib" => self.sign * currents[3],
-                "gm" => jr.get(drain, 1),
-                "gds" => jr.get(drain, drain),
-                "cgg" => jq.get(1, 1),
-                "vgs" => self.sign * (g - s),
-                "vds" => self.sign * (d - s),
-                "vbs" => self.sign * (b - s),
-                "vth" => self.sign * vt,
-                "vdsat" => self.sign * overdrive.max(0.),
-                "region" => region(drive, overdrive, (d - s).abs() - overdrive),
+                "id" | "ids" => sign * currents[0],
+                "ig" => sign * currents[1],
+                "is" => sign * currents[2],
+                "ib" => sign * currents[3],
+                "gm" => sample.channel_gm,
+                "gds" => sample.channel_gds,
+                "cgg" => point.caps.cgg()?,
+                "vgs" => sign * (g - s),
+                "vds" => sign * (d - s),
+                "vbs" => sign * (b - s),
+                "vth" => sign * sample.vth,
+                "vdsat" => sign * overdrive.max(0.),
+                "region" => region(point.drive, overdrive, point.headroom),
                 _ => return Err(format!("unknown MOS1 opvar {key}").into()),
             };
         }
@@ -616,7 +567,7 @@ impl Signals {
             match DeviceIndex::get(deck, c, key) {
                 Some(DeviceSlot::SpectreMos1(i)) => {
                     let name = deck.extra[i].0.mos1_name().ok_or("missing Spectre MOS1")?;
-                    return self.bind_mos1(deck, c, name, None, param, &observable);
+                    return self.bind_mos1(c, name, param, &observable);
                 }
                 Some(DeviceSlot::Element(i, None)) if deck.elements()[i].kind == 'm' => {
                     let e = &deck.elements()[i];
@@ -625,7 +576,7 @@ impl Signals {
                             format!("BSIM4 device probe {label} requires bsim4_ecl.osdi").into(),
                         );
                     }
-                    return self.bind_mos1(deck, c, &e.name, Some(e), param, &observable);
+                    return self.bind_mos1(c, &e.name, param, &observable);
                 }
                 Some(DeviceSlot::Element(i, Some(index))) => {
                     let e = &deck.elements()[i];
@@ -648,16 +599,17 @@ impl Signals {
 
     fn bind_mos1(
         &mut self,
-        deck: &LoadedDeck,
         c: &Circuit,
         name: &str,
-        card: Option<&zams_solve::SpiceElement>,
         param: &str,
         observable: &Observable,
     ) -> Result<()> {
         use std::collections::btree_map::Entry;
         let probe = match self.mos1.entry(name.to_owned()) {
-            Entry::Vacant(slot) => slot.insert(MosProbe::new(deck, c, name, card)?),
+            Entry::Vacant(slot) => slot.insert(MosProbe {
+                device: c.mos1_probe(name).ok_or("missing MOS1 instance")?,
+                fields: vec![],
+            }),
             Entry::Occupied(slot) => slot.into_mut(),
         };
         probe.fields.push((self.names.len(), param.to_owned()));

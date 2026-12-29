@@ -2,6 +2,8 @@
 mod osdi_dir;
 #[path = "../support/variation.rs"]
 mod support;
+#[path = "../../../zams-solve/tests/support/tier2.rs"]
+mod tier2;
 use support::{
     json::{parse, Json},
     Fixture,
@@ -53,27 +55,58 @@ fn numbers(bytes: &[u8]) -> Vec<f64> {
         .map(f64::from_le_bytes)
         .collect()
 }
+fn threaded(f: &Fixture, threads: &str, args: &[&str]) -> String {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&f.0)
+        .env("RAYON_NUM_THREADS", threads)
+        .args(args)
+        .args(["--threads", threads])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?} {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn checked_output(f: &Fixture, args: &[&str]) -> String {
+    let serial = threaded(f, "1", args);
+    assert_eq!(serial, threaded(f, "4", args));
+    serial
+}
+
+fn csv_row(output: &str) -> Vec<f64> {
+    output
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect()
+}
+
 fn export(f: &Fixture, file: &str, t: &str, instance: &str) {
-    f.run(
+    export_lengths(f, file, t, instance, "len=1u,500n");
+}
+
+fn export_lengths(f: &Fixture, file: &str, t: &str, instance: &str, lengths: &str) {
+    threaded(
+        f,
+        t,
         &[
             "dc",
             "--gm-id",
             "--netlist",
             "test.sp",
             "--set",
-            "len=1u,500n",
+            lengths,
             "--set",
             "body=0.2,0",
             "--instance",
             instance,
             "--lut-axes",
             "L=len,VGS=VG,VDS=VD,VSB=body",
-            "--threads",
-            t,
             "-o",
             file,
         ],
-        0,
     );
 }
 
@@ -84,10 +117,270 @@ fn numpy_grid(deck: &str) -> (f64, Vec<f64>) {
 fn instance_grid(deck: &str, instance: &str) -> (f64, Vec<f64>) {
     let f = Fixture::new(deck);
     export(&f, "grid.npy", "1", instance);
+    read_grid(&f)
+}
+
+fn read_grid(f: &Fixture) -> (f64, Vec<f64>) {
     let meta = parse(&String::from_utf8(f.bytes("grid.axes.json")).unwrap());
     let np = f.bytes("grid.npy");
     let start = 10 + u16::from_le_bytes([np[8], np[9]]) as usize;
     (meta["W"].number(), numbers(&np[start..]))
+}
+
+fn checked_grid(f: &Fixture, instance: &str, lengths: &str) -> Vec<f64> {
+    export_lengths(f, "serial.npy", "1", instance, lengths);
+    export_lengths(f, "grid.npy", "4", instance, lengths);
+    assert_eq!(f.bytes("serial.npy"), f.bytes("grid.npy"));
+    assert_eq!(f.bytes("serial.axes.json"), f.bytes("grid.axes.json"));
+    let (_, values) = read_grid(f);
+    assert_eq!(values.len(), 16 * 9);
+    for row in values.as_chunks::<9>().0 {
+        assert_eq!(row[8], row[1] / (std::f64::consts::TAU * row[3]));
+    }
+    values
+}
+
+// A unit gate excitation measures both the conductance and capacitance
+// seen by the voltage source, including any external node shunts.
+fn gate_input(f: &Fixture) -> (f64, f64) {
+    let ac = checked_output(f, &["ac", "test.sp", "--probe", "i(vg)", "--start", "1meg"]);
+    let row = csv_row(&ac);
+    (-row[1], -row[2] / (std::f64::consts::TAU * row[0]))
+}
+
+fn model_available(lib: &std::path::Path) -> bool {
+    if lib.is_file() {
+        return true;
+    }
+    assert!(!tier2::required(), "missing {}", lib.display());
+    eprintln!("skipping optional model {}", lib.display());
+    false
+}
+
+#[test]
+fn gm_id_psp103_counts_overlap_fringe_and_copies_once() {
+    for (library, model) in [
+        ("psp103", "psp103va"),
+        ("psp103_nqs", "pspnqs103va swnqs=1"),
+    ] {
+        let lib = osdi_dir::osdi_dir().join(format!("osdi/{library}.osdi"));
+        if !model_available(&lib) {
+            continue;
+        }
+        let f = Fixture::new(&format!(
+            r#"PSP103 overlap
+pre_osdi "{}"
+.param len=0.13u body=0
+VD d 0 0.3
+VG g 0 0.45 AC 1
+VB 0 b {{body}}
+.model dut {model} lov=20n cfrw=3e-16
+N1 d g 0 b dut w=4u l={{len}} m=2
+.dc VG 0.45 0.85 0.4 VD 0.3 0.9 0.6
+.end"#,
+            lib.display()
+        ));
+        let grid = checked_grid(&f, "n1", "len=0.13u,0.5u");
+        let op = parse(&checked_output(&f, &["op", "test.sp", "--info", "oppoint"]));
+        let row = &op["rows"].array()[0];
+        assert!((grid[3] / row["cgg_F"].number() - 1.).abs() < 1e-10);
+        assert!((grid[8] / row["ft"].number() - 1.).abs() < 1e-10);
+        assert!((grid[3] / gate_input(&f).1 - 1.).abs() < 1e-8);
+        assert!(String::from_utf8(f.bytes("grid.axes.json"))
+            .unwrap()
+            .contains("CGG overlap: included"));
+        eprintln!("checked LUT, oppoint and AC for {}", lib.display());
+    }
+}
+
+#[test]
+fn mos1_pin_currents_include_bulk_diodes_once_and_gds_is_channel_only() {
+    // ngspice-47 at 27 C. At VD=60 mV both junctions conduct.
+    for (vd, id, is, ib, gds) in [
+        (
+            1.,
+            1.0500000041e-4,
+            -2.237196295587072e-4,
+            1.1871962914870724e-4,
+            5e-6,
+        ),
+        (
+            0.06,
+            1.0957695013941312e-5,
+            -1.413473095587072e-4,
+            1.303896145447659e-4,
+            3.54184e-4,
+        ),
+    ] {
+        for caps in ["", "cbd=3p cbs=4p"] {
+            let f = Fixture::new(&format!(
+                "MOS1 forward bulk
+VD d 0 {vd}
+VG g 0 0.9
+VB b 0 0.6
+M1 d g 0 b dut w=4u l=1u
+.model dut nmos(level=1 vto=0.4 kp=200u lambda=0.05 is=1e-14 {caps})
+.save @m1[id] @m1[is] @m1[ib] @m1[gds] i(vd) i(vb)
+.op
+.end"
+            ));
+            let row = csv_row(&checked_output(&f, &["op", "test.sp"]));
+            for (got, reference) in row.iter().zip([id, is, ib, gds]) {
+                assert!((got / reference - 1.).abs() < 1e-10, "{row:?}");
+            }
+            assert!((row[0] + row[4]).abs() < 1e-15);
+            assert!((row[2] + row[5]).abs() < 1e-15);
+            assert!((row[0] + row[1] + row[2]).abs() < 1e-15);
+        }
+    }
+}
+
+const MEYER: &str = "Meyer gate
+.param len=1u body=0.2
+VG g 0 0.45 AC 1
+VD d 0 0.3
+VB 0 b {body}
+M1 d g 0 b n1 w=4u l={len}
+.model n1 nmos(level=1 vto=0.4 kp=200u gamma=0.4 phi=0.7 lambda=0.05 tox=5n cgso=0.3n cgdo=0.3n)
+.save @m1[cgg]
+.dc VG 0.45 0.85 0.4 VD 0.3 0.9 0.6
+.end";
+
+#[test]
+fn gm_id_mos1_tox_and_saved_cgg_match_meyer_ac() {
+    let f = Fixture::new(MEYER);
+    let grid = checked_grid(&f, "m1", "len=1u,2u");
+    // ngspice-47, -Im(I(VG))/(2πf) at 1 MHz. L varies fastest.
+    for (slot, ff) in [
+        (8, 20.81676693),
+        (2, 27.72305453),
+        (10, 26.84361868),
+        (6, 20.81676693),
+    ] {
+        assert!((grid[9 * slot + 3] * 1e15 - ff).abs() < 1e-7);
+    }
+    for (slot, row) in grid.as_chunks::<9>().0.iter().enumerate() {
+        let oxide = 3.9 * 8.854214871e-12 / 5e-9 * 4e-6 * [1e-6, 2e-6][slot % 2];
+        assert!(row[3] <= oxide + 2.4e-15);
+    }
+    let saved = checked_output(&f, &["op", "test.sp"]);
+    assert!((csv_row(&saved)[0] / gate_input(&f).1 - 1.).abs() < 1e-8);
+}
+
+#[test]
+fn gm_id_mos1_series_lut_and_oppoint_match_terminal_ac() {
+    let series = MEYER
+        .replace("tox=5n", "tox=5n rd=400 rs=400")
+        .replace("0.45 AC", "0.85 AC")
+        .replace("VG 0.45 0.85 0.4", "VG 0.85 0.95 0.1");
+    let f = Fixture::new(&series);
+    let grid = checked_grid(&f, "m1", "len=1u,2u");
+    // L=1 um, VGS=.85, VDS=.3, VSB=.2 (last, slowest axis).
+    let row = &grid[8 * 9..];
+    let op = parse(&checked_output(&f, &["op", "test.sp", "--info", "oppoint"]));
+    let info = &op["rows"].array()[0];
+    let saved = checked_output(&f, &["op", "test.sp"]);
+    assert!((csv_row(&saved)[0] / gate_input(&f).1 - 1.).abs() < 1e-8);
+    let ac = |source| {
+        csv_row(&checked_output(
+            &f,
+            &[
+                "ac",
+                "test.sp",
+                "--source",
+                source,
+                "--probe",
+                "i(vd),i(vg)",
+                "--start",
+                "1k",
+            ],
+        ))
+    };
+    let gate = ac("vg");
+    let drain = ac("vd");
+    let ft = gate[0] * gate[3] / gate[7];
+    let cgg = -gate[6] / (std::f64::consts::TAU * gate[0]);
+    for (field, col, expected) in [
+        ("gm", 1, -gate[1]),
+        ("gds", 2, -drain[1]),
+        ("cgg_F", 3, cgg),
+        ("ft", 8, ft),
+    ] {
+        for value in [row[col], info[field].number()] {
+            assert!(
+                (value / expected - 1.).abs() < 1e-8,
+                "{field}: {value} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gm_id_mos1_multiplier_doubles_terminal_derivatives_and_preserves_ft() {
+    // GMIN is a single shunt per junction, independent of the copy count.
+    let deck = MEYER.replace("level=1", "level=1 gmin=0");
+    let grid = |deck| checked_grid(&Fixture::new(deck), "m1", "len=1u,2u");
+    let single = grid(&deck);
+    let parallel = grid(&deck.replace("w=4u", "w=4u m=2"));
+    for (a, b) in single
+        .as_chunks::<9>()
+        .0
+        .iter()
+        .zip(parallel.as_chunks::<9>().0)
+    {
+        for field in [1, 2, 3] {
+            assert_eq!(b[field], 2. * a[field]);
+        }
+        assert_eq!(b[8], a[8]);
+    }
+}
+
+#[test]
+fn gm_id_mos1_shunts_stay_out_of_saved_and_exported_device_values() {
+    let sample = |options: &str| {
+        let f = Fixture::new(&format!(
+            "node shunts
+.param len=2u body=0
+VD d 0 1.5
+VG g 0 1.2 AC 1
+VB 0 b {{body}}
+M1 d g 0 b nm w=20u l={{len}}
+.model nm nmos(level=1 vto=0.5 kp=200u lambda=0.02 tox=10n)
+{options}
+.save @m1[cgg] @m1[gds] @m1[ig] @m1[id]
+.dc VG 1.2 1.3 0.1 VD 1.5 1.6 0.1
+.end"
+        ));
+        let saved = checked_output(&f, &["op", "test.sp"]);
+        let grid = checked_grid(&f, "m1", "len=2u,3u");
+        let (g, c) = gate_input(&f);
+        assert_eq!(g, if options.contains("rshunt") { 1e-6 } else { 0. });
+        let shunt = if options.contains("cshunt") {
+            1e-12
+        } else {
+            0.
+        };
+        assert!((c - grid[3] - shunt).abs() < 1e-26);
+        (saved, grid)
+    };
+    let baseline = sample("");
+    let saved = csv_row(&baseline.0);
+    let grid = &baseline.1;
+    // Only the terminal derivative includes the drain junction's GMIN.
+    assert_eq!(
+        [saved[0], saved[1] + 1e-12, saved[2], saved[3]],
+        [grid[3], grid[2], 0., grid[0]]
+    );
+    assert!((grid[3] * 1e15 - 92.08383466).abs() < 1e-7);
+    assert!((grid[2] * 1e6 - 9.8).abs() < 2e-6);
+    assert!((grid[0] * 1e6 - 504.7).abs() < 2e-6);
+    for options in [
+        ".options cshunt=1p",
+        ".options rshunt=1meg",
+        ".options cshunt=1p rshunt=1meg",
+    ] {
+        assert_eq!(sample(options), baseline, "{options}");
+    }
 }
 
 #[test]
@@ -146,13 +439,9 @@ fn lut_includes_nested_and_inherited_copies_in_width() {
         let lib = root.join(format!("{model}.osdi"));
         let load = if model == "mos1" {
             String::new()
-        } else if lib.is_file() {
+        } else if model_available(&lib) {
             format!("pre_osdi \"{}\"", lib.display())
         } else {
-            assert_ne!(
-                std::env::var("ZAMS_REQUIRE_PDK_BUNDLES").as_deref(),
-                Ok("1")
-            );
             continue;
         };
         let grid = |device: &str, instance| {
@@ -222,13 +511,7 @@ fn native_luts_preserve_polarity_and_scale_parallel_devices() {
         ("bsimsoi", "70"),
     ] {
         let lib = root.join(format!("{model}.osdi"));
-        if !lib.is_file() {
-            assert_ne!(
-                std::env::var("ZAMS_REQUIRE_PDK_BUNDLES").as_deref(),
-                Ok("1"),
-                "missing {}",
-                lib.display()
-            );
+        if !model_available(&lib) {
             continue;
         }
         for (kind, body, sweep) in [

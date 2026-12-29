@@ -217,7 +217,7 @@ impl Mos1 {
     }
 
     // Current and transconductance of a single channel, excluding junctions.
-    fn channel(&self, u: f64, vds: f64) -> (f64, f64, f64) {
+    pub(crate) fn channel(&self, u: f64, vds: f64) -> (f64, f64, f64) {
         if u <= 0. {
             return (0., 0., 0.);
         }
@@ -1057,13 +1057,13 @@ impl DeviceEval for Mos1 {
 }
 
 #[derive(Clone, Copy)]
-struct Bias {
-    d: usize,
+pub(crate) struct Bias {
+    pub(crate) d: usize,
     s: usize,
-    vds: f64,
-    von: f64,
+    pub(crate) vds: f64,
+    pub(crate) von: f64,
     body: f64,
-    u: f64,
+    pub(crate) u: f64,
 }
 
 // Keep contiguous vectors across the arithmetic boundary. Interleaving
@@ -1089,7 +1089,7 @@ impl Mos1 {
         (b.d, b.von + b.u, b.u, b.vds)
     }
     #[inline]
-    fn bias(&self, x: &[f64]) -> Bias {
+    pub(crate) fn bias(&self, x: &[f64]) -> Bias {
         let sign = self.sign();
         let vds = sign * (x[0] - x[2]);
         let (d, s) = if vds < 0. { (2, 0) } else { (0, 2) };

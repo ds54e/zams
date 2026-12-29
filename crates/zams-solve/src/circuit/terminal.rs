@@ -23,6 +23,19 @@ pub struct TerminalCaps {
 }
 
 impl TerminalCaps {
+    /// Total gate capacitance at fixed external drain, source and bulk voltages.
+    pub fn cgg(&self) -> Result<f64> {
+        let gate = self
+            .pins
+            .iter()
+            .position(|pin| pin == "g")
+            .ok_or_else(|| error("missing gate terminal"))?;
+        self.c
+            .get(gate * self.pins.len() + gate)
+            .copied()
+            .ok_or_else(|| error("missing gate capacitance"))
+    }
+
     fn pair(nodes: [Node; 2], value: f64) -> Result<Self> {
         Self::new(
             ["p", "n"].map(String::from).into(),
@@ -224,6 +237,21 @@ fn reduce(g: &[f64], mut c: Vec<f64>, ext: &[usize]) -> Result<Vec<f64>> {
         for (i, row) in a.chunks_exact_mut(m).enumerate() {
             let d = row.iter().map(|x| x.abs()).fold(0., f64::max);
             if d == 0. {
+                // Unused PSP103 NQS integrators have only s*Cii*xi = 0.
+                // At every nonzero frequency xi is exactly zero. Require
+                // an undriven row in both matrices before holding it fixed.
+                let k = internal[i];
+                let charge = &c[k * n..(k + 1) * n];
+                if row.iter().all(|&v| v == 0.)
+                    && r[i * p..(i + 1) * p].iter().all(|&v| v == 0.)
+                    && charge[k].is_finite()
+                    && charge[k] != 0.
+                    && charge.iter().enumerate().all(|(j, &v)| j == k || v == 0.)
+                {
+                    row[i] = 1.;
+                    scales[i] = 1.;
+                    continue;
+                }
                 return Err(singular);
             }
             scales[i] = d;
@@ -271,6 +299,44 @@ pub struct DevicePoint {
     pub drive: f64,
     pub vov: Option<f64>,
     pub headroom: f64,
+}
+
+/// A named MOS1 bound to the same channel, gate and junctions as the AC solve.
+pub struct Mos1Probe {
+    core: Arc<Core>,
+    model: Arc<Mos1>,
+    gate: Option<Arc<MeyerGate>>,
+    parts: sens::Mos1Stamps,
+}
+
+/// Keep the intrinsic channel derivatives used by SPICE saves separate
+/// from the external admittance used for gain and transition frequency.
+pub struct Mos1Sample {
+    pub point: DevicePoint,
+    /// DC currents into the physical D/G/S/B pins, including bulk diodes.
+    pub currents: [f64; 4],
+    pub channel_gm: f64,
+    pub channel_gds: f64,
+    pub vth: f64,
+}
+
+impl Mos1Probe {
+    pub fn model(&self) -> &Mos1 {
+        &self.model
+    }
+
+    /// Return the small-signal point and DC pin currents in physical D/G/S/B
+    /// order, before tied pins or other devices contribute to the node sums.
+    pub fn sample(&self, x: &[f64]) -> Result<Mos1Sample> {
+        let mut scratch = AcScratch::default();
+        self.core.mos1_point(
+            &self.model,
+            self.gate.as_deref(),
+            &self.parts,
+            x,
+            &mut scratch,
+        )
+    }
 }
 
 pub(super) fn stamp(dev: &dyn DeviceEval, x: &[f64]) -> LocalStamp {
@@ -458,6 +524,24 @@ impl Circuit {
         )
     }
 
+    pub fn mos1_probe(&self, name: &str) -> Option<Mos1Probe> {
+        self.core
+            .sens_devices
+            .ordinary()
+            .iter()
+            .find_map(|(key, device)| {
+                let sens::Device::Mos1(model, gate, parts) = device else {
+                    return None;
+                };
+                key.eq_ignore_ascii_case(name).then(|| Mos1Probe {
+                    core: self.core.clone(),
+                    model: model.clone(),
+                    gate: gate.clone(),
+                    parts: parts.clone(),
+                })
+            })
+    }
+
     /// Includes anonymous front-end instances in assembly order. Their
     /// sensitivity labels need not match the public hierarchy paths.
     pub fn mos1_points<'a>(
@@ -473,10 +557,16 @@ impl Circuit {
                 let sens::Device::Mos1(m, gate, parts) = device else {
                     return None;
                 };
-                Some(self.mos1_point(m, gate.as_deref(), parts, x, &mut scratch))
+                Some(
+                    self.core
+                        .mos1_point(m, gate.as_deref(), parts, x, &mut scratch)
+                        .map(|sample| sample.point),
+                )
             })
     }
+}
 
+impl Core {
     fn mos1_point(
         &self,
         m: &Mos1,
@@ -484,16 +574,19 @@ impl Circuit {
         parts: &sens::Mos1Stamps,
         x: &[f64],
         scratch: &mut AcScratch,
-    ) -> Result<DevicePoint> {
-        if x.len() != self.core.init.len() {
+    ) -> Result<Mos1Sample> {
+        if x.len() != self.init.len() {
             return Err(error("MOS1 bias dimension"));
         }
         check_bias(x, &m.terminals)?;
         scratch.sample(m, x, 0.);
-        let (d, drive, u, vds) = m.op_bias(&scratch.local);
+        let bias = m.bias(&scratch.local);
+        let d = bias.d;
+        let (_, gm, gds) = m.channel(bias.u, bias.vds);
         let channel = &mut scratch.out;
-        let gm = channel.jf[4 * d + 1];
-        let gds = channel.jf[4 * d + d];
+        // Mos1::resist already stamps both bulk diode currents and GMIN.
+        // The separate bottom and sidewall junctions carry depletion charge.
+        let mut currents: [f64; 4] = std::array::from_fn(|i| channel.f[i]);
         let n = 4 + parts.series.len() + if gate.is_some() { 3 } else { 0 };
         let mut g = Vec::new();
         if n != 4 {
@@ -502,7 +595,7 @@ impl Circuit {
         let mut ext = [0, 1, 2, 3];
         let mut nodes = m.terminals;
         for (offset, index) in parts.series.clone().enumerate() {
-            let (outer, inner, res) = self.core.resistors[index];
+            let (outer, inner, res) = self.resistors[index];
             check_bias(x, &[outer])?;
             let i = if inner == nodes[0] { 0 } else { 2 };
             let j = n - 1 - offset;
@@ -541,19 +634,31 @@ impl Circuit {
             add(stamp(gate, x), &[0, 1, 2, 3, 4, 5, 6]);
         }
         for i in 0..parts.junctions {
-            let dev = &self.core.devices[parts.channel - parts.junctions + i].0;
+            let dev = &self.devices[parts.channel - parts.junctions + i].0;
             let pin = if i < parts.drain_junctions { 0 } else { 2 };
             let order = if m.kind == crate::MosType::Pmos {
                 [pin, 3]
             } else {
                 [3, pin]
             };
-            add(stamp(dev.as_ref(), x), &order);
+            let junction = stamp(dev.as_ref(), x);
+            for (&pin, &current) in order.iter().zip(&junction.f) {
+                currents[pin] += current;
+            }
+            add(junction, &order);
         }
         let law = if gate.is_some() || m.xqc > 0.5 {
             CapLaw::Meyer
         } else {
             CapLaw::Charge
+        };
+        // Use the active drain row of the same external G + sC as AC.
+        // Meyer rate equations alone do not change the DC conductance.
+        let (terminal_gm, terminal_gds) = if parts.series.is_empty() {
+            (g[d * n + 1], g[d * n + d])
+        } else {
+            let reduced = reduce(g, g.clone(), &ext)?;
+            (reduced[d * 4 + 1], reduced[d * 4 + d])
         };
         let caps = TerminalCaps::new(
             ["d", "g", "s", "b"].map(String::from).into(),
@@ -563,17 +668,26 @@ impl Circuit {
             c,
             &ext,
         )?;
-        Ok(DevicePoint {
+        let point = DevicePoint {
             caps,
-            gm,
-            gds,
+            gm: terminal_gm,
+            gds: terminal_gds,
             reversed: d == 2,
-            drive,
-            vov: Some(u),
-            headroom: vds - u.max(0.),
+            drive: bias.von + bias.u,
+            vov: Some(bias.u),
+            headroom: bias.vds - bias.u.max(0.),
+        };
+        Ok(Mos1Sample {
+            point,
+            currents,
+            channel_gm: m.multiplier * gm,
+            channel_gds: m.multiplier * gds,
+            vth: bias.von,
         })
     }
+}
 
+impl Circuit {
     pub fn bjt_point(&self, index: usize, x: &[f64]) -> Result<DevicePoint> {
         if x.len() != self.core.init.len() {
             return Err(error("BJT bias dimension"));
@@ -728,6 +842,17 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_undriven_integrals_have_zero_ac_response() -> Result<()> {
+        let g = [0., 1., 0., 0.];
+        let c = vec![2., 3., 0., 1.];
+        assert_eq!(reduce(&g, c.clone(), &[0])?, [2.]);
+        assert!(reduce(&[0., 1., 1., 0.], c, &[0]).is_err());
+        assert!(reduce(&g, vec![2., 3., 1., 1.], &[0]).is_err());
+        assert!(reduce(&[0., 1., 0., f64::NAN], vec![2., 3., 0., 1.], &[0]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn terminal_indices_and_large_private_block() -> Result<()> {
         assert!(reduce(&[], vec![], &[])?.is_empty());

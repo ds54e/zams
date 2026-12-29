@@ -43,7 +43,7 @@ pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunct
 mod capacitance;
 #[path = "circuit/terminal.rs"]
 mod terminal;
-pub use terminal::{CapLaw, DevicePoint, Reduction, TerminalCaps};
+pub use terminal::{CapLaw, DevicePoint, Mos1Probe, Mos1Sample, Reduction, TerminalCaps};
 #[path = "circuit_components.rs"]
 mod circuit_components;
 pub use circuit_components::{

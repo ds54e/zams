@@ -154,11 +154,11 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
                 });
             value.map(crate::expr::scalar).transpose()
         };
-        let (m, small_signal_scale) = if let Some(k) = index {
-            (c.osdi_width_multiplier(k)?, c.osdi_opvar_scale(k)?)
+        let (m, small_signal_scale, mos1) = if let Some(k) = index {
+            (c.osdi_width_multiplier(k)?, c.osdi_opvar_scale(k)?, None)
         } else {
-            let mos = c.mos1_instance(&e.name).ok_or("missing MOS1 instance")?;
-            (mos.multiplier, 1.)
+            let mos = c.mos1_probe(&e.name).ok_or("missing MOS1 instance")?;
+            (mos.model().multiplier, 1., Some(mos))
         };
         let w = attr("w")?.ok_or("LUT requires explicit instance width")? * 1e6 * m;
         let model = index
@@ -184,7 +184,8 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
             lut.width = w;
             lut.nf = nf;
             let overlap = match family {
-                None => "included (MOS1 gate charge Jacobian)",
+                None => "included (MOS1 terminal capacitance)",
+                Some(op::ModelFamily::Psp103) => "included (PSP103 terminal capacitance)",
                 Some(op::ModelFamily::Bsim4Ecl) => "included (BSIM4 gate capacitance)",
                 Some(_) => "model dependent (native CGG)",
             };
@@ -222,6 +223,8 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         let mut keys = ["id", "gm", "gds", "cgg", "vth", "vdsat"];
         let (vt_sign, sat_sign) = match family {
             Some(op::ModelFamily::Psp103) => {
+                // Native cgg is intrinsic. Use the AC gate diagonal below.
+                keys[3] = "";
                 keys[5] = "vdss";
                 (1., 1.)
             }
@@ -229,17 +232,6 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
             _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimsoi_va")) => (1., 1.),
             _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimbulk")) => (polarity, 1.),
             _ => (polarity, polarity),
-        };
-        let signals = if index.is_none() {
-            let labels = keys.map(|k| format!("@{}[{k}]", e.name));
-            Some(op::Signals::bind(
-                &deck,
-                &c,
-                &[],
-                &labels.each_ref().map(String::as_str),
-            )?)
-        } else {
-            None
         };
         nested_dc(
             &deck,
@@ -266,22 +258,45 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
                             .binary_search_by(|v| v.total_cmp(&value))
                             .map_err(|_| "changed LUT axis")?;
                 }
-                let mut values = [0.; 6];
-                if let Some(k) = index {
+                let [id, gm, gds, cgg, vt, vdsat] = if let Some(k) = index {
                     // Request the physical drain current. PSP's ide refers
                     // to the active drain of a single copy in reverse mode.
-                    for (v, opt) in values.iter_mut().zip(c.dc_opvars(k, &p.x, keys)?) {
+                    let mut fields = c.dc_opvars(k, &p.x, keys)?;
+                    // The terminal stamp includes overlaps, fringing and all
+                    // parallel copies. Only descriptor outputs need scaling.
+                    fields[3] = if family == Some(op::ModelFamily::Psp103) {
+                        Some(c.osdi_caps(k, &p.x)?.cgg()?)
+                    } else {
+                        fields[3].map(|v| small_signal_scale * v)
+                    };
+                    let mut values = [0.; 6];
+                    for (v, opt) in values.iter_mut().zip(fields) {
                         *v = opt.ok_or("missing MOS operating point field")?
                     }
+                    let [id, gm, gds, cgg, vt, vdsat] = values;
+                    [
+                        id,
+                        small_signal_scale * gm,
+                        small_signal_scale * gds,
+                        cgg,
+                        vt_sign * vt,
+                        sat_sign * vdsat,
+                    ]
                 } else {
-                    signals.as_ref().unwrap().sample(&c, &p.x, &mut values)?
-                }
-                let [id, gm, gds, cgg, vt, vdsat] = values;
-                // MOS1 probes already normalize ID. Native models report signed ID.
-                let id = if index.is_some() { polarity * id } else { id };
-                let [gm, gds, cgg] = [gm, gds, cgg].map(|v| small_signal_scale * v);
-                let vt = vt_sign * vt;
-                let vdsat = sat_sign * vdsat;
+                    // Like oppoint, refer all three small-signal quantities to
+                    // the outer pins. SPICE saves report intrinsic gm and gds.
+                    let mos = mos1.as_ref().unwrap().sample(&p.x)?;
+                    let point = mos.point;
+                    [
+                        mos.currents[0],
+                        point.gm,
+                        point.gds,
+                        point.caps.cgg()?,
+                        mos.vth,
+                        point.vov.ok_or("missing MOS1 overdrive")?.max(0.),
+                    ]
+                };
+                let id = polarity * id;
                 let row = [id, gm, gds, cgg, vt, vt, vdsat, id / w, gm / (TAU * cgg)];
                 if !lut.data[slot][0].is_nan() || row.iter().any(|v| !v.is_finite()) {
                     return Err("duplicate or nonfinite LUT sample".into());

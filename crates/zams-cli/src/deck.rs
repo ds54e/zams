@@ -1092,14 +1092,14 @@ impl LoadedDeck {
 
     // Reuse the solver's temperature, geometry and junction laws on four
     // independent pins, even when source and body are tied in the deck.
-    pub fn mos_probe(&self, e: &zams_solve::SpiceElement) -> Result<Circuit> {
+    pub fn bsim4_probe(&self, e: &zams_solve::SpiceElement) -> Result<Circuit> {
         let (model, args) = e.args.split_first().ok_or_else(|| {
             crate::front::located_at(
                 e.location.as_ref(),
                 format!("{}: missing MOS model", e.name),
             )
         })?;
-        let mut intrinsic = self.models.get(model).cloned().ok_or_else(|| {
+        let intrinsic = self.models.get(model).cloned().ok_or_else(|| {
             crate::front::located_at(
                 e.location.as_ref(),
                 format!("{}: unknown MOS model {model}", e.name),
@@ -1111,12 +1111,10 @@ impl LoadedDeck {
         );
         let mut base = zams_solve::parse_spice_str(&line, None)?;
         base.options.clone_from(&self.options);
-        if intrinsic.is_mos1() {
-            // The MOS1 probe samples the already solved internal D/S voltages.
-            intrinsic
-                .numeric
-                .retain(|(key, _)| !matches!(key.as_str(), "rd" | "rs" | "rsh"));
-        } else if let Some(tnom) = self.probe_tnom.get(model) {
+        // Keep the circuit's node shunts out of the four-pin device replay.
+        base.options.remove("rshunt");
+        base.options.remove("cshunt");
+        if let Some(tnom) = self.probe_tnom.get(model) {
             // An explicit model TNOM still takes precedence over this default.
             base.options.insert("tnom".into(), tnom.to_string());
         }
@@ -2681,6 +2679,31 @@ V2 y 0 DC 7 PWL FILE=\"wave.txt\"
         let sim = zams_solve::Simulator::new(circuit, deck.transient_config()?, vec![], true)?;
         assert_eq!(sim.time, 0.);
         assert_eq!([sim.voltage(x), sim.voltage(y)], [-2., -3.]);
+
+    #[test]
+    fn bsim4_probe_excludes_node_shunts() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("probe.sp");
+        let sample = |options: &str| -> Result<_> {
+            std::fs::write(
+                &file,
+                format!(
+                    "BSIM4 inventory\n{options}
+.model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186
+M1 d g s b mn l=160n w=1.1u
+.end"
+                ),
+            )?;
+            let deck = load_single_deck(&file, &BTreeMap::new(), false, Some("op"))?;
+            let probe = deck.bsim4_probe(&deck.elements()[0])?;
+            let pins = [1.5, 1.2, 0.1, 0.];
+            let currents = probe.dc_residual(0., &pins)?;
+            let (g, c) = probe.ac_jacobians(0., &pins)?;
+            Ok((currents, g.get(0, 0), c.get(1, 1)))
+        };
+        let baseline = sample("")?;
+        assert!(baseline.0[0] > 0. && baseline.2 > 0.);
+        assert_eq!(sample(".options rshunt=1meg cshunt=1p")?, baseline);
         Ok(())
     }
 
