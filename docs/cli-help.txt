@@ -141,6 +141,7 @@ With .option savecurrents, named branch currents supplement default or requested
   .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
   --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
                        Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
+                       White-only runs omit BJT and JFET model flicker.
                        Sources include diode KF, typed flicker_noise, pinned PSP103 (swgeo=1),
                        BSIM4 FNOIMOD=0 or 1 and fitted OSDI tables. TNOIMOD=2 requires
                        2 pi fmax tau <= 0.1. Use gate noise only through fmax/10.
@@ -443,7 +444,13 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
                        noise=on noisetemp_k=290. A port setting overrides .options portnoise.
   --rs OHM|NAME        With --sens, use a fixed resistance or track a named resistor or
                        port. Ordinary V and I inputs default to 50 ohms at circuit
-                       temperature. RF inputs default to their Z0 at 290 K. Noise figure
+                       temperature. A fixed reference adds source noise to the noise
+                       factor unless matching noisy resistance is in series with V
+                       (one or both legs) or across I. A named noiseless resistor
+                       sets the reference and adds its thermal noise to the factor.
+                       Output PSD includes only deck noise. See summary.noise_reference
+                       in JSON for the source noise selection (added or in_deck).
+                       RF inputs default to their Z0 at 290 K. Noise figure
                        excludes the source port and the first other port across the
                        output nodes. Other terminations contribute to DUT noise.
                        Omit --group-by, --modal-cert and RAW output. Use --format json
@@ -1312,6 +1319,7 @@ session.load_deck and sim.run. Replies are flushed after each line.
 Usage: zams mc --netlist FILE [OPTIONS]
 Sample independent realizations of the deck parameters.
   --analysis op|dc|tran|ac|stb|hb|cosim  Default op solves one bias without sweeping.
+                       Use --analysis dc for .meas dc on a deck with a .dc sweep.
   --uic                 Skip DC initialization for --analysis tran, as in sim.
 DC (OP or one .dc axis) and tran report final probes and/or all matching .meas cards. AC reports the
 final probe magnitude and/or .meas ac. STB uses the deck injection probe and reports the first

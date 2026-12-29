@@ -2470,10 +2470,11 @@ impl Circuit {
     pub(crate) fn transient_device_noise(
         &self,
         bias: &[f64],
-        mut flicker: Option<&mut Vec<(Node, Node, PowerLaw)>>,
+        mut flicker: crate::noise::Flicker<'_>,
     ) -> Result<Vec<(Node, Node, f64)>> {
+        use crate::noise::Flicker;
         let mut sources = Vec::new();
-        if let Some(laws) = &mut flicker {
+        if let Flicker::Collect(laws) = &mut flicker {
             for i in flicker_resistors(&self.core.resistor_models) {
                 let (p, n, _) = self.resistor_noise(i);
                 laws.push((p, n, self.resistor_flicker(i, bias)));
@@ -2493,12 +2494,12 @@ impl Circuit {
         }
         for device in &self.core.devices {
             let local = terminal_bias(device.0.as_ref(), bias);
-            if let Some(laws) = &mut flicker {
-                laws.extend(device.flicker_sources(&local, bias.len())?);
-            } else {
-                device
+            match &mut flicker {
+                Flicker::Collect(laws) => laws.extend(device.flicker_sources(&local, bias.len())?),
+                Flicker::OmitModel if device.0.model_flicker() => {}
+                _ => device
                     .require_white(&local, bias.len(), "transient white noise")
-                    .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?;
+                    .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?,
             }
             let white = device
                 .white_sources(&local, bias.len())
@@ -2538,7 +2539,7 @@ impl Circuit {
         t: f64,
         x: &[f64],
         device_sources: &[(Node, Node, f64)],
-        mut flicker: Option<&mut crate::noise::ClockSources>,
+        mut clock: Option<&mut crate::noise::ClockSources>,
         history: &mut [f64],
         draw: impl Fn(u64, f64) -> f64,
     ) -> Result<f64> {
@@ -2601,22 +2602,20 @@ impl Circuit {
             let mut arenas = native.pool.lock().unwrap();
             // Evaluate in independent arenas, then scatter in netlist order
             // so workers cannot change the order of floating-point additions.
-            arenas.sample_white_noise(native.workers, x, t, flicker.as_ref().map(|c| c.band))?;
+            arenas.sample_white_noise(native.workers, x, t, clock.as_ref().map(|c| c.band))?;
             let Arenas { devices, noise, .. } = &mut *arenas;
             let samples = noise
                 .iter_mut()
                 .flat_map(|slot| slot.get_mut().unwrap().samples.drain(..));
             for (i, (arena, sample)) in devices.iter_mut().zip(samples).enumerate() {
-                if let Some(clock) = flicker.as_mut() {
-                    if let Some(pair) = sample.drain_gate {
-                        clock.pairs.push((i, pair));
-                    }
-                    clock.tables.extend(sample.tables);
+                if let (Some(clock), Some(pair)) = (clock.as_mut(), sample.drain_gate) {
+                    clock.pairs.push((i, pair));
                 }
+                let flicker = clock.as_mut().filter(|c| c.flicker);
                 if let Some(clock) = flicker
-                    .as_mut()
                     .filter(|_| arena.noise_capability() == zams_osdi::NoiseCapability::Colored)
                 {
+                    clock.tables.extend(sample.tables);
                     if let Some(channel) = sample.bsim4_channel {
                         clock.laws.push(Self::bsim4_flicker(channel));
                     } else if Self::supports_psp_flicker(&self.core.recipes[i].0, arena)? {

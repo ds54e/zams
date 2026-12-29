@@ -171,6 +171,121 @@ fn noise_figure_and_output_psd_match_rebiased_amplifier() {
 }
 
 #[test]
+fn ordinary_voltage_source_adds_reference_noise_only_to_the_noise_factor() {
+    for r in [10., 100.] {
+        let deck = format!(
+            "series loss
+.temp 16.85
+V1 in 0 DC 0 AC 1
+R1 in out {r}
+R2 out 0 1meg
+.noise v(out) V1 lin 5 1k 5k"
+        );
+        let f = Fixture::new(&deck);
+        let run = |threads, options: &[&str]| {
+            let base = [
+                "noise",
+                "test.sp",
+                "--sens",
+                "--threads",
+                threads,
+                "--format",
+                "json",
+            ];
+            f.run(&[base.as_slice(), options].concat(), 0)
+        };
+        let serial = run("1", &[]);
+        assert_eq!(serial, run("4", &[]));
+        assert_eq!(serial, run("4", &["--rs", "50"]));
+        // The load's current noise adds 4 k T R1²/R2 referred to the input.
+        let rin = r + r * r / 1e6;
+        let nf = 10. * (1_f64 + rin / 50.).log10();
+        let slope = (10. / std::f64::consts::LN_10) * (1. + 2. * r / 1e6) / (50. + rin);
+        let result = parse(&serial);
+        for row in result["rows"].array() {
+            near(
+                row.at(1),
+                4. * 1.380649e-23 * 290. * r / (1. + r / 1e6),
+                1e-12,
+            );
+            near(row.at(2), nf, 1e-12);
+            if row.array()[4].string() == "r1" {
+                near(row.at(7), slope, 1e-12);
+            }
+        }
+        let explicit = Fixture::new(&deck.replace("R1 in", "Rfeed in s 50\nR1 s"));
+        let total = r + 50.;
+        let expected = 10. * ((total + total * total / 1e6) / 50.).log10();
+        for flags in [&["--sens"][..], &["--sens", "--rs", "Rfeed"]] {
+            near(
+                sweep(&explicit, "noise", flags)["rows"].array()[0].at(2),
+                expected,
+                1e-12,
+            );
+        }
+    }
+}
+
+#[test]
+fn noise_adjoint_counts_balanced_and_shunt_loaded_source_resistance_once() {
+    for (drive, output) in [
+        ("V1 p n AC 1\nRs1 p g 25\nRs2 h n 25\nGcm h 0 h 0 1m", "g,h"),
+        ("V1 in 0 AC 1\nCpad in 0 1p\nRs in g 50", "g"),
+        ("V1 0 in AC 1\nRpad 0 in 1k\nRs g in 50", "g"),
+    ] {
+        let f = Fixture::new(&format!(
+            "physical source resistance\n{drive}\n.noise v({output}) V1 lin 5 1k 5k"
+        ));
+        let result = adjoint(&f, "noise", &[]);
+        let reference = &result["summary"]["noise_reference"].array()[0];
+        assert_eq!(reference["source_noise"].string(), "in_deck");
+        let rows = result["rows"].array();
+        assert!(!rows.is_empty());
+        for row in rows {
+            near(row.at(1), 4. * 1.380649e-23 * 300.15 * 50., 1e-12);
+            assert!(row.at(2).abs() < 1e-12, "{row:?}");
+            if row.array()[4].string().starts_with("rs") {
+                near(row.at(7), 10. / (std::f64::consts::LN_10 * 50.), 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn noise_adjoint_adds_reference_for_a_named_noiseless_resistor() {
+    let f = Fixture::new(
+        "silent reference
+V1 in 0 AC 1
+Rs in out 50 noisy=0
+.noise v(out) V1 lin 3 1k 3k",
+    );
+    for flags in [&[][..], &["--rs", "Rs"]] {
+        let result = adjoint(&f, "noise", flags);
+        let reference = &result["summary"]["noise_reference"].array()[0];
+        assert_eq!(reference["source_noise"].string(), "added");
+        for row in result["rows"].array() {
+            assert_eq!([row.at(1), row.at(2), row.at(6), row.at(7)], [0.; 4]);
+        }
+    }
+}
+
+#[test]
+fn noise_adjoint_keeps_a_sensed_shunt_in_the_circuit() {
+    let f = Fixture::new(
+        "sensed input current
+V1 in 0 AC 1
+Cpad in 0 1p
+Rs in g 50
+Fmirror sense 0 V1 1
+Rload sense 0 1k
+.noise v(g) V1 lin 1 1k 1k",
+    );
+    let result = sweep(&f, "noise", &["--sens"]);
+    let reference = &result["summary"]["noise_reference"].array()[0];
+    assert_eq!(reference["source_noise"].string(), "added");
+}
+
+#[test]
 fn ordinary_source_with_rf_load_counts_the_source_resistor_once() {
     for (drive, source, sign) in [
         ("Vin in 0 ac 1\nRs in out 50", "Vin", 1.),
@@ -283,9 +398,14 @@ fn norton_drive_distinguishes_fixed_and_tracking_noise_reference() {
             .unwrap()
     };
     let row = &fixed["rows"].array()[resistor(&fixed)];
-    near(row.at(2), 10. * (50_f64 / 75.).log10(), 1e-12);
+    // The 75-ohm shunt is DUT noise relative to the fixed 50-ohm input.
+    near(row.at(2), 10. * (1. + 50_f64 / 75.).log10(), 1e-12);
     near(row.at(6), 4. * 1.380649e-23 * 300.15, 1e-12);
-    near(row.at(7), -10. / (std::f64::consts::LN_10 * 75.), 1e-12);
+    near(
+        row.at(7),
+        -10. * 50. / (std::f64::consts::LN_10 * 75. * 125.),
+        1e-12,
+    );
     let row = &tracked["rows"].array()[resistor(&tracked)];
     assert!(row.at(2).abs() < 1e-12 && row.at(7).abs() < 1e-12);
 }

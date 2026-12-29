@@ -860,7 +860,7 @@ impl Parameters {
                 }
             }
         }
-        let sources = c.transient_device_noise(x, None)?;
+        let sources = c.transient_device_noise(x, crate::noise::Flicker::RequireWhite)?;
         if sources.len() != self.channels.len() {
             return Err(error("unsupported white noise source set"));
         }

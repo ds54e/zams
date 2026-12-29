@@ -1035,7 +1035,7 @@ impl<'a> Circuit<'a> {
                 };
             }
             noisy |= config.noise_fmax.is_some();
-            deck.validate_noise_config(&circuit, &config, flags)?;
+            deck.validate_noise_config(&circuit, &config)?;
             let checks = deck.resistances(&circuit)?;
             prepared.push((circuit, config, group.guards, checks));
         }
@@ -4157,6 +4157,32 @@ mod tests {
     use super::*;
 
     const SAR_MAP: &str = r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"d","strobe":"dv"}}},"report":{"adc_spectrum":{"samples":256,"bin":31}}}"#;
+
+    #[test]
+    fn trannoise_cosim_resolves_flicker_from_flags_and_cards() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("rc.sp");
+        for (card, flag, expected) in [
+            ("", false, false),
+            ("", true, true),
+            (" flicker=no", false, false),
+            (" flicker=yes", false, true),
+        ] {
+            fs::write(
+                &path,
+                format!("RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 1n 8n\n.trannoise fmax=500meg{card}"),
+            )?;
+            let mut flags = Flags::new();
+            if flag {
+                flags.insert("--noise-flicker".into(), String::new());
+            }
+            let deck = crate::deck::load_cosim_deck(&path, &flags)?;
+            let config = configure(&deck, &flags, 8e-9)?;
+            assert_eq!(config.noise_fmax, Some(500e6));
+            assert_eq!(config.noise_flicker, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn embedded_ie_follows_the_analog_island_without_external_config() -> Result<()> {

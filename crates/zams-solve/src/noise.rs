@@ -183,8 +183,15 @@ impl Bank {
     }
 }
 
+pub(crate) enum Flicker<'a> {
+    RequireWhite,
+    OmitModel,
+    Collect(&'a mut Vec<(crate::Node, crate::Node, crate::PowerLaw)>),
+}
+
 pub(crate) struct ClockSources {
     pub band: (f64, f64),
+    pub flicker: bool,
     pub laws: Vec<(crate::Node, crate::Node, crate::PowerLaw)>,
     pub pairs: Vec<(usize, zams_osdi::DrainGate)>,
     pub tables: Vec<(u32, u32, Vec<f64>)>,
@@ -320,18 +327,24 @@ impl NoiseCell {
         x: &[f64],
         held: Option<&Self>,
     ) -> crate::Result<Self> {
-        Self::freeze_band(circuit, seed, (fmax, None, &[]), scale, time, x, held)
+        let config = crate::Config {
+            noise_scale: scale,
+            ..Default::default()
+        };
+        Self::freeze_band(circuit, seed, fmax, &config, time, x, held)
     }
 
     pub fn freeze_band(
         circuit: &crate::Circuit,
         seed: u64,
-        (fmax, stop, names): (f64, Option<f64>, &[String]),
-        scale: f64,
+        fmax: f64,
+        config: &crate::Config,
         time: f64,
         x: &[f64],
         held: Option<&Self>,
     ) -> crate::Result<Self> {
+        let scale = config.noise_scale;
+        let stop = config.noise_stop;
         let width = Self::width(fmax)?;
         // Match the transient horizon before converting to a counter or
         // replaying the OU history from cell zero.
@@ -362,13 +375,19 @@ impl NoiseCell {
             .map_or(seed, |cell| cell.draw_seed);
         let key = mix(draw_seed ^ mix(index));
         let mut laws = Vec::new();
-        let sources = circuit.transient_device_noise(x, Some(&mut laws))?;
+        let flicker = if config.noise_flicker {
+            Flicker::Collect(&mut laws)
+        } else {
+            Flicker::OmitModel
+        };
+        let sources = circuit.transient_device_noise(x, flicker)?;
         let mut current = vec![0.; x.len()];
         // One-sided PSD S gives Var[i] = S/(2*delta) = S*fmax.
         let amplitude = fmax.sqrt();
         let low = stop.map_or(0., f64::recip).max(fmax * 1e-9).min(fmax);
         let mut clock = ClockSources {
             band: (low, fmax),
+            flicker: config.noise_flicker,
             laws,
             pairs: vec![],
             tables: vec![],
@@ -377,6 +396,7 @@ impl NoiseCell {
             time,
             x,
             &sources,
+            // Correlated drain/gate thermal noise also needs the clock.
             Some(&mut clock),
             &mut current,
             |source, psd| (psd.sqrt() * amplitude) * normal(mix(key ^ mix(source))) * scale,
@@ -399,7 +419,7 @@ impl NoiseCell {
             }
         };
         for (i, pair) in clock.pairs {
-            let name = names.get(i).map_or("OSDI", String::as_str);
+            let name = config.noise_names.get(i).map_or("OSDI", String::as_str);
             if std::f64::consts::TAU * fmax * pair.tau > 0.1 {
                 return Err(unresolved(format!(
                     "TNOIMOD=2 instance {name} [{i}] tau={} s: lower fmax (2π fmax tau > 0.1)",

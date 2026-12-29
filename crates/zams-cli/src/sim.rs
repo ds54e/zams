@@ -86,6 +86,7 @@ With .option savecurrents, named branch currents supplement default or requested
   .trannoise fmax=HZ|auto [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
   --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
                        Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
+                       White-only runs omit BJT and JFET model flicker.
                        Sources include diode KF, typed flicker_noise, pinned PSP103 (swgeo=1),
                        BSIM4 FNOIMOD=0 or 1 and fitted OSDI tables. TNOIMOD=2 requires
                        2 pi fmax tau <= 0.1. Use gate noise only through fmax/10.
@@ -2225,7 +2226,7 @@ fn run_with_output(
             config.sparse_lu_mode = sparse_lu_mode;
             config.ordering_policy = ordering_policy;
             let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
-            let flicker = deck.flicker_enabled(&flags)?;
+            let flicker = config.noise_flicker;
             if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
                 let kind = if flicker { "white + flicker" } else { "white" };
                 writeln!(

@@ -85,6 +85,38 @@ fn fitted_sources_keep_state_across_restart() {
     }
 }
 #[test]
+fn white_clock_preserves_correlated_drain_gate_thermal_noise() {
+    let Some(root) = zams_cli::env_compat::OSDI_DIR.get() else {
+        return;
+    };
+    let lib = std::path::PathBuf::from(root).join("osdi/bsim4_ecl.osdi");
+    let b = Bench::new();
+    b.write("a.sp", include_str!("../v0300/bsim.sp"));
+    let flags = [
+        "sim",
+        "a.sp",
+        "--osdi",
+        lib.to_str().unwrap(),
+        "--probe",
+        "i(vg)",
+        "--noise-fmax",
+        "100meg",
+    ];
+    // With KF=0, enabling flicker must leave the entire gate trace
+    // unchanged. The TNOIMOD=2 thermal pair still drives the gate.
+    let white = b.run(&[&flags[..], &["--threads", "1"]].concat(), 0);
+    assert!(white
+        .lines()
+        .skip(1)
+        .any(|line| { line.split_once(',').unwrap().1.parse::<f64>().unwrap() != 0. }));
+    for threads in ["1", "4"] {
+        let args = [&flags[..], &["--threads", threads]].concat();
+        assert_eq!(white, b.run(&args, 0));
+        assert_eq!(white, b.run(&[&args[..], &["--noise-flicker"]].concat(), 0));
+    }
+}
+
+#[test]
 fn coherent_gate_has_band_guard() {
     let Some(root) = zams_cli::env_compat::OSDI_DIR.get() else {
         return;

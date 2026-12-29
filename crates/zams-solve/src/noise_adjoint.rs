@@ -36,8 +36,11 @@ pub enum SourceResistance<'a> {
     /// Effective resistance and temperature of this flattened SPICE resistor,
     /// or the series impedance of a named RF input at the 290 K reference.
     /// Its derivative includes the explicit reference term in the noise figure.
+    /// A noiseless resistor sets the reference but supplies no deck noise.
     Resistor(&'a str),
     /// Fixed reference in ohms at the circuit temperature (290 K for RF ports).
+    /// An ordinary drive supplies the reference noise externally unless
+    /// a matching series (voltage) or shunt (current) resistor supplies it.
     Fixed(f64),
 }
 
@@ -79,6 +82,9 @@ pub struct NoiseAdjointPoint {
 
 #[derive(Debug)]
 pub struct NoiseAdjoint {
+    /// True if the source contribution was added separately to the noise
+    /// factor. Otherwise the deck already includes the reference noise.
+    pub reference_added: bool,
     /// Flattened names and nominal values. MOS1 VTO uses the signed
     /// `.vth0` convention of [Circuit::ac_sensitivity].
     pub parameters: Vec<(String, f64)>,
@@ -143,8 +149,13 @@ impl Circuit {
         let drive = self.drive_rows(options.source)?;
         self.with_sweep_state(|c| {
             let bias = c.operating_point(None, None, backend)?;
-            let (model, reference) = Model::new(c, &bias, output, options)?;
-            let ac = Admittance::new(c.ac_jacobians(0., &bias)?)?;
+            let (model, mut reference) = Model::new(c, &bias, output, options)?;
+            let jac = c.ac_jacobians(0., &bias)?;
+            if let SourceResistance::Fixed(r) = options.resistance {
+                reference.external = reference.input_port.is_some()
+                    || !c.has_source_resistor(drive, &selector, r, &jac);
+            }
+            let ac = Admittance::new(jac)?;
             let dc = c
                 .traits()
                 .nonlinear()
@@ -166,12 +177,92 @@ impl Circuit {
             })?;
             let (vn_rms, d_vn_rms) = integrate(&points, options.quadrature)?;
             Ok(NoiseAdjoint {
+                reference_added: reference.external,
                 parameters: model.parameters,
                 points,
                 vn_rms,
                 d_vn_rms,
             })
         })
+    }
+
+    // Identify an already modeled reference once per bias, independently
+    // of element spelling, frequency and the measured noise level.
+    fn has_source_resistor(
+        &self,
+        drive: Pair,
+        selector: &[f64],
+        r: f64,
+        (g, cap): &(Matrix, Matrix),
+    ) -> bool {
+        let noisy = |i: usize| {
+            self.core
+                .resistor_temperatures
+                .get(&i)
+                .is_none_or(|&t| t == self.core.temperature)
+                && self.resistor_noise(i).2 > 0.
+        };
+        let (row, other) = drive;
+        let Some(pins) = self.voltage_source_pins(row.0) else {
+            // A Norton reference drives the same two KCL rows.
+            return self
+                .core
+                .resistors
+                .iter()
+                .enumerate()
+                .any(|(i, &(p, n, value))| {
+                    value == r && noisy(i) && [drive, (other, row)].contains(&rows(self, (p, n)))
+                });
+        };
+        let leg = |pin: Node, opposite: Node| {
+            if pin == GROUND || selector[pin.0] != 0. {
+                return None;
+            }
+            // An ideal grounded drive fixes the pin voltage. A shunt at
+            // that pin can affect only its branch current, unless sensed.
+            let ignore_shunts = opposite == GROUND
+                && (0..g.dim())
+                    .all(|j| j == pin.0 || (g.get(j, row.0) == 0. && cap.get(j, row.0) == 0.));
+            let mut attached =
+                self.core
+                    .resistors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(p, n, value))| {
+                        let (p, n) = rows(self, (p, n));
+                        let end = if p == pin {
+                            n
+                        } else if n == pin {
+                            p
+                        } else {
+                            return None;
+                        };
+                        (end != opposite).then_some((i, end, value))
+                    });
+            let (i, end, value) = attached.next()?;
+            if !noisy(i) || attached.next().is_some() {
+                return None;
+            }
+            // Aside from the drive and this resistor, no equation may
+            // sense the shared pin. Check both DC and reactive stamps.
+            let branch = self.core.resistor_branches.get(&i);
+            let isolated = (0..g.dim()).all(|j| {
+                if j == row.0 || (ignore_shunts && j == pin.0) {
+                    return true;
+                }
+                let expected = match branch {
+                    Some(branch) if j == branch.0 => 1.,
+                    None if j == pin.0 || j == end.0 => value.recip(),
+                    _ => 0.,
+                };
+                cap.get(j, pin.0) == 0. && g.get(j, pin.0).abs() == expected
+            });
+            isolated.then_some(value)
+        };
+        let [p, n] = pins;
+        let a = leg(p, n);
+        let b = leg(n, p);
+        a == Some(r) || b == Some(r) || a.zip(b).is_some_and(|(x, y)| x + y == r)
     }
 }
 
@@ -280,6 +371,8 @@ fn complex(x: &[f64]) -> Vec<Z> {
 #[derive(Clone, Copy)]
 struct Reference {
     density: f64,
+    // Whether the source's thermal noise is absent from the DUT sum.
+    external: bool,
     // KVL row of the selected RF source, even when its noise is disabled.
     input_port: Option<Node>,
     // Column and logarithmic derivative of the thermal input PSD.
@@ -629,6 +722,7 @@ impl<'a> Model<'a> {
                 .find(|p| p.name.eq_ignore_ascii_case(name))
         };
         let mut input_port = port(options.source).map(|p| p.row);
+        let mut noiseless = false;
         let (r, kelvin, column) = match options.resistance {
             SourceResistance::Fixed(r) => {
                 let temperature = if input_port.is_some() {
@@ -654,6 +748,7 @@ impl<'a> Model<'a> {
                     .iter()
                     .find(|&&(_, j, _)| self.parameters[j].0.eq_ignore_ascii_case(name))
                     .ok_or_else(|| error(format!("unknown noise reference resistor {name}")))?;
+                noiseless = c.resistor_noise(i).2 == 0.;
                 let temperature = c
                     .core
                     .resistor_temperatures
@@ -680,6 +775,7 @@ impl<'a> Model<'a> {
         let sign = if norton { -1. } else { 1. };
         Ok(Reference {
             density,
+            external: input_port.is_some() || noiseless,
             input_port,
             slope: column.map(|j| (j, sign / self.parameters[j].1)),
         })
@@ -840,14 +936,15 @@ impl<'a> Model<'a> {
                 grad.direct[j] += power / self.parameters[j].1;
             }
         }
-        if !dut.is_finite() || (reference.input_port.is_none() && dut <= 0.) {
+        if !dut.is_finite() || (!reference.external && dut <= 0.) {
             return Err(error(format!("undefined noise figure at {hz} Hz")));
         }
         let input_psd = crate::complex::ScaledPower::from(dut).ratio(gain.power());
-        // For an open-circuit RF drive, 4 k T0 Z0 |H|² is k T0 G_T
-        // expressed as load voltage PSD. The source supplies the unity term.
+        // For an external reference, F = 1 + S_dut / (|H|² S_ref).
+        // Include the same unity term in the logarithmic derivative, but
+        // keep the reported output PSD and its derivatives deck-only.
         let ratio = input_psd / reference.density;
-        let (nf_db, norm) = if reference.input_port.is_some() {
+        let (nf_db, norm) = if reference.external {
             let reference_psd = gain.power().weighted(reference.density).value();
             (
                 (10. / std::f64::consts::LN_10) * ratio.ln_1p(),
@@ -1048,9 +1145,13 @@ D1 drain 0 detector
     // Independent full re-elaboration and DC solve on each side. Only
     // noise_sweep supplies the two port spectra. Integrate their values
     // directly, without calling the derivative quadrature.
-    fn oracle(c: Circuit, source: &str, reference: f64) -> Result<Measurements> {
+    fn oracle(
+        c: Circuit,
+        options: NoiseAdjointOptions<'_>,
+        reference: f64,
+    ) -> Result<Measurements> {
         let output = (c.node("out").unwrap(), GROUND);
-        let points = c.noise_sweep(&GRID, output, source, &BACKEND)?;
+        let points = c.noise_sweep(&GRID, output, options.source, &BACKEND)?;
         let mut variance = [0.; 3];
         for pair in points.windows(2) {
             let (f, g) = (pair[0].frequency_hz, pair[1].frequency_hz);
@@ -1062,9 +1163,20 @@ D1 drain 0 detector
             variance[1] += 0.5 * (g - f) * (a + b);
             variance[2] += 0.5 * span * (f * a + g * b);
         }
+        // The fixed reference in the Norton test is external. All other
+        // fixtures track the actual source resistor in the deck.
+        let source_noise = match options.resistance {
+            SourceResistance::Fixed(_) => reference,
+            SourceResistance::Resistor(_) => 0.,
+        };
         let spots = points
             .iter()
-            .map(|pt| (pt.output_psd, 10. * (pt.input_psd / reference).log10()))
+            .map(|pt| {
+                (
+                    pt.output_psd,
+                    10. * ((pt.input_psd + source_noise) / reference).log10(),
+                )
+            })
             .collect();
         Ok(Measurements {
             rms: variance.map(f64::sqrt),
@@ -1091,7 +1203,7 @@ D1 drain 0 detector
         let output = (c.node("out").unwrap(), GROUND);
         let table = c.noise_adjoint(&GRID, output, options, &BACKEND)?;
         assert_eq!(table.points.len(), GRID.len());
-        let measure = |p| oracle(build(p)?, options.source, reference(p));
+        let measure = |p| oracle(build(p)?, options, reference(p));
         let nominal = measure(values)?;
         let rms = [
             (table.vn_rms, table.d_vn_rms.clone()),

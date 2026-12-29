@@ -134,7 +134,7 @@ impl LoadedDeck {
     ) -> Result<Config> {
         let mut config = self.transient_noise_settings(flags, stop)?;
         config.spd_ldlt = circuit.sparse_rc_candidate();
-        self.validate_noise_config(circuit, &config, flags)?;
+        self.validate_noise_config(circuit, &config)?;
         Ok(config)
     }
 
@@ -142,18 +142,16 @@ impl LoadedDeck {
         &self,
         circuit: &zams_solve::Circuit,
         config: &Config,
-        flags: &Map,
     ) -> Result<()> {
         if config.noise_fmax.is_none() {
             return Ok(());
         }
-        if self.flicker_enabled(flags)? {
+        if config.noise_flicker {
             // Simulator checks the actual device hooks and pinned PSP103
             // descriptors when initializing the clocked noise bank.
             crate::periodic::noise::validate_models(self)?;
         } else {
-            // Clocked noise includes all declared diode KF sources. Reject
-            // them before starting the bank, even with zero noise scale.
+            // Preserve declaration checks even with zero noise scale.
             crate::periodic::noise::validate_white_models(self)?;
             crate::periodic::noise::validate_native(self, circuit, true)?;
             self.check_transient_noise()?;
@@ -228,6 +226,7 @@ impl LoadedDeck {
         }
         config.white_noise_seed = Some(seed.unwrap_or(0));
         config.noise_fmax = Some(fmax);
+        config.noise_flicker = self.flicker_enabled(flags)?;
         config.noise_stop = Some(stop);
         config.noise_names = self
             .elements()

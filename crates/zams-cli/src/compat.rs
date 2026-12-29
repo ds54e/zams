@@ -399,14 +399,8 @@ impl ControlChecks {
             result = if has_fmax {
                 retry.noise_config(circuit, &flags, duration)
             } else {
-                // The placeholder fmax is only for checking settings. Parse
-                // flicker separately without enabling device validation.
-                retry
-                    .transient_noise_settings(&flags, duration)
-                    .and_then(|config| {
-                        retry.flicker_enabled(&flags)?;
-                        Ok(config)
-                    })
+                // The placeholder fmax is only for checking settings.
+                retry.transient_noise_settings(&flags, duration)
             };
         }
         unlocated

@@ -421,13 +421,13 @@ impl Output {
                 crate::outcome::field("groups", format!("[{summaries}]"));
             }
         }
-        // Standalone AC --format json writes the complete table directly,
+        // Standalone --format json writes the complete table directly,
         // bypassing the result/2 envelope that normally carries summaries.
-        let mut ac_recycling = None;
+        let mut standalone = Vec::new();
         for (key, values) in self.summaries {
             let rows = format!("[{}]", values.join(","));
-            if key == "ac_recycling" && !crate::outcome::json() {
-                ac_recycling = Some(rows);
+            if matches!(key, "ac_recycling" | "noise_reference") && !crate::outcome::json() {
+                standalone.push(format!(r#""{key}":{rows}"#));
             } else {
                 crate::outcome::field(key, rows);
             }
@@ -496,8 +496,8 @@ impl Output {
         }
         if json {
             out.write_all(b"]")?;
-            if let Some(stats) = ac_recycling {
-                write!(out, r#","summary":{{"ac_recycling":{stats}}}"#)?;
+            if !standalone.is_empty() {
+                write!(out, r#","summary":{{{}}}"#, standalone.join(","))?;
             }
             if self.stable_orbit {
                 out.write_all(br#","stability":"STABLE","reason_code":null"#)?;

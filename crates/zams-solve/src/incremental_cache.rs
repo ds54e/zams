@@ -257,6 +257,7 @@ fn encode_config(c: &Config, w: &mut Encoder) {
         c.reduced_step_control,
         c.observe_trajectory_hash,
         c.keep_noise_clock,
+        c.noise_flicker,
         c.step_ladder,
         c.adaptive,
     ] {

@@ -106,6 +106,20 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
         assert!(!b.0.join("mismatch.xwf2").exists());
     }
 
+    let changed = run(
+        &b,
+        "flicker",
+        &[
+            &flags[..],
+            &["--noise-flicker", "--restore", "image", "--threads", "1"],
+        ]
+        .concat(),
+    );
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr)
+        .contains("checkpoint format or configuration mismatch"));
+    assert!(!b.0.join("flicker.xwf2").exists());
+
     let other_seed = success(run(
         &b,
         "other-seed",

@@ -220,6 +220,9 @@ pub struct Config {
     /// The clock supports white noise and power laws with 0 <= exponent < 2.
     /// None selects the white-only SpiceTrap Wiener increments.
     pub noise_fmax: Option<f64>,
+    /// Include power-law sources on the noise clock. Direct solver calls
+    /// retain the full spectrum by default. The CLI opts in explicitly.
+    pub noise_flicker: bool,
     /// Stop time for the lower edge of fitted OSDI noise spectra.
     pub noise_stop: Option<f64>,
     /// Flattened native instance names for noise diagnostics.
@@ -268,6 +271,7 @@ impl Default for Config {
             observe_trajectory_hash: true,
             white_noise_seed: None,
             noise_fmax: None,
+            noise_flicker: true,
             noise_stop: None,
             noise_names: Arc::default(),
             noise_scale: 1.,
@@ -2297,15 +2301,7 @@ fn settle_events(
             seed.x_minus.clone()
         };
         if let Some((rng, fmax)) = clock.filter(|_| !hold_noise) {
-            let frozen = NoiseCell::freeze_band(
-                circuit,
-                rng,
-                (fmax, config.noise_stop, &config.noise_names),
-                config.noise_scale,
-                t,
-                &x,
-                cell.as_ref(),
-            )?;
+            let frozen = NoiseCell::freeze_band(circuit, rng, fmax, config, t, &x, cell.as_ref())?;
             if circuit.has_algebraic_constraints() {
                 let jump = circuit.jump_with_current(
                     t,
@@ -7090,8 +7086,8 @@ impl Simulator {
             self.controller.noise_cell = Some(NoiseCell::freeze_band(
                 &self.circuit,
                 seed,
-                (fmax, self.config.noise_stop, &self.config.noise_names),
-                self.config.noise_scale,
+                fmax,
+                &self.config,
                 self.time,
                 &self.x,
                 self.controller.noise_cell.as_ref(),
@@ -7123,7 +7119,8 @@ impl Simulator {
             Ok(Vec::new())
         } else {
             self.controller.noise_cell = None;
-            self.circuit.transient_device_noise(&self.x, None)
+            self.circuit
+                .transient_device_noise(&self.x, crate::noise::Flicker::RequireWhite)
         }
     }
 

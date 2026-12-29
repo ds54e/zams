@@ -605,6 +605,24 @@ pub(super) fn run(
                 let sweep = c
                     .noise_adjoint(&freqs, output, options, &Backend::Auto)
                     .map_err(noise_error)?;
+                if table.json {
+                    let reference = if sweep.reference_added {
+                        "added"
+                    } else {
+                        "in_deck"
+                    };
+                    table.summaries.push((
+                        "noise_reference",
+                        format!(r#"{{"point":{},"source_noise":"{reference}"}}"#, table.run),
+                    ));
+                } else {
+                    let action = if sweep.reference_added {
+                        "added to the noise factor"
+                    } else {
+                        "found in the deck"
+                    };
+                    writeln!(table.diagnostics, "Source reference noise {action}.")?;
+                }
                 let labels = table.rf_parameter_fields(deck, &sweep.parameters)?;
                 table.columns(
                     [

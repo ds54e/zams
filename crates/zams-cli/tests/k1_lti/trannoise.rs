@@ -543,6 +543,116 @@ fn flicker_suite(case: &str) {
 }
 
 #[test]
+fn white_transient_omits_transistor_flicker_and_replays_every_sample() {
+    let bench = Bench::new("transistor-kf");
+    for (stage, kf) in [
+        ("R1 vcc out 5k\nJ1 out g 0 jm\nRg g 0 1k\n.model jm njf(vto=-2 beta=1e-4 kf=1e-11)", "1e-11"),
+        ("Rc vcc out 1k\nVb bb 0 0.7\nRb bb b 1k\nQ1 out b 0 qm\n.model qm npn(is=1e-15 bf=100 kf=1e-10)", "1e-10"),
+    ] {
+        let deck = format!("transistor stage\nVc vcc 0 5\n{stage}\nC1 out 0 1p\n.tran 1n 32n 0 1n");
+        let run = |body: &str, flags: &[&str]| {
+            let trace = |threads| {
+                success(bench.output(body, "sim", &[PROBE, flags, &["--threads", threads]].concat()))
+            };
+            let serial = trace("1");
+            assert_eq!(serial, trace("4"));
+            serial
+        };
+        let white = run(&deck.replace(kf, "0"), &["--noise-fmax", "500meg"]);
+        let colored = run(&deck, &["--noise-fmax", "500meg", "--noise-flicker"]);
+        assert_ne!(white, colored);
+        assert_eq!(run(&deck, &["--noise-fmax", "500meg"]), white);
+        let card = format!("{deck}\n.trannoise fmax=500meg");
+        assert_eq!(run(&card, &[]), white);
+        assert_eq!(run(&format!("{card} flicker=no"), &[]), white);
+        assert_eq!(run(&format!("{card} flicker=yes"), &[]), colored);
+    }
+}
+
+#[test]
+fn flicker_requires_a_noise_clock_before_simulation() {
+    let bench = Bench::new("flicker-no-clock");
+    for (card, args) in [
+        ("", &["--noise-flicker"][..]),
+        (".trannoise flicker=yes", &[]),
+    ] {
+        let out = bench.output(&format!("{RC}\n{card}"), "sim", &[PROBE, args].concat());
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("require a noise fmax"));
+    }
+}
+
+#[test]
+fn resistor_model_flicker_requires_explicit_selection() {
+    let bench = Bench::new("film-kf");
+    let deck = "biased film
+Ibias 0 out 1m
+R1 out 0 film
+.model film r(res=1k kf=1e-14 af=1)
+.tran 1n 32n
+.trannoise fmax=500meg";
+    let run = |body: &str| bench.output(body, "sim", PROBE);
+    for mode in ["", " flicker=no", " flicker=no scale=0"] {
+        let out = run(&format!("{deck}{mode}"));
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("resistor model kf="));
+    }
+    let white = deck.replace("kf=1e-14", "kf=0");
+    assert_eq!(
+        success(run(&white)),
+        success(run(&format!("{white} flicker=yes")))
+    );
+    assert_ne!(
+        success(run(&white)),
+        success(run(&format!("{deck} flicker=yes")))
+    );
+}
+
+#[test]
+fn bjt_flicker_spectrum_matches_small_signal_noise() {
+    let bench = Bench::new("bjt-kf-spectrum");
+    let stage = "common emitter
+Vc vcc 0 5
+Rc vcc out 1k
+Vb bb 0 0.7 AC 1
+Rb bb b 1k
+Q1 out b 0 qm
+.model qm npn(is=1e-15 bf=100 kf=1e-12)";
+    // Sample at the hold edges. Compare one-sided Hann periodograms to
+    // .noise at the same DFT bins, well below the clock cutoff.
+    let dt = 1e-6;
+    let rows = deterministic_trace(
+        &bench,
+        &format!("{stage}\n.trannoise fmax=500k seed=31 flicker=yes"),
+        &[],
+        dt,
+    );
+    let hz = |k: usize| k as f64 / (WINDOW_LEN as f64 * dt);
+    let grid = format!(
+        ".noise v(out) Vb lin {} {} {}",
+        BINS.len(),
+        hz(BINS.start),
+        hz(BINS.end - 1)
+    );
+    let expected = bench.cli(&format!("{stage}\n{grid}"), "noise", &[]);
+    assert_eq!(expected.len(), BINS.len());
+    let ratio = BINS
+        .zip(&expected)
+        .map(|(k, point)| {
+            assert_eq!(point[0], hz(k));
+            bin_psd(&rows, dt, k) / point[1]
+        })
+        .sum::<f64>()
+        / BINS.len() as f64;
+    assert!(
+        (ratio - 1.).abs() < 5. * psd_relative_sigma(),
+        "BJT PSD ratio {ratio}"
+    );
+}
+
+#[test]
 fn white_transient_rejects_compact_and_foundry_diode_kf_before_output() {
     let b = Bench::new("diode-kf");
     for instance in ["D1 out 0 jd", "D1 out 0 jd area=2"] {

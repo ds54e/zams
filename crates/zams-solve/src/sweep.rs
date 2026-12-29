@@ -393,6 +393,13 @@ fn checked_grid(
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GridKind {
+    Ac,
+    FixedFrequency,
+    Parameter,
+}
+
 impl AcSweep {
     fn invalid(&self, reason: &str) -> crate::api::AmsError {
         error(format!(
@@ -401,7 +408,7 @@ impl AcSweep {
         ))
     }
 
-    fn validate_range(&self) -> Result<()> {
+    fn validate_range(&self, allow_descending: bool) -> Result<()> {
         let (start, stop) = (self.start, self.stop);
         let reason = if self.points == 0 {
             "expected a positive point count"
@@ -415,7 +422,7 @@ impl AcSweep {
             "linear start frequency must be nonnegative"
         } else if stop <= 0. {
             "stop frequency must be positive"
-        } else if stop < start {
+        } else if stop < start && !allow_descending {
             "stop frequency is below start frequency"
         } else {
             return Ok(());
@@ -424,7 +431,7 @@ impl AcSweep {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        self.validate_range()?;
+        self.validate_range(false)?;
         if self.start.is_subnormal() {
             return Err(self.invalid("start frequency is subnormal"));
         }
@@ -457,28 +464,34 @@ impl AcSweep {
     /// Stream the same AC grid as [`Self::frequencies`] without allocating it.
     pub fn frequency_iter(&self) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
         self.validate()?;
-        // ngspice-47 acan.c only redistributes DEC intervals for bands
-        // spanning at least one decade. Narrower bands may have just one point.
-        self.samples(self.scale == AcScale::Dec && self.stop / 10. >= self.start)
+        self.samples(GridKind::Ac)
     }
 
     /// Noise and S-parameter sweeps keep the nominal logarithmic density.
     pub fn fixed_frequencies(&self) -> Result<Vec<f64>> {
         self.validate()?;
-        collect_grid(self.samples(false)?)
+        collect_grid(self.samples(GridKind::FixedFrequency)?)
     }
 
     /// Parameter sweeps retain fixed logarithmic density even across partial
-    /// decades. Unlike frequencies, parameter values can be subnormal.
+    /// decades. Logarithmic parameters may descend and can be subnormal.
     pub fn parameter_values(&self) -> Result<Vec<f64>> {
-        self.validate_range()?;
-        collect_grid(self.samples(false)?)
+        collect_grid(self.parameter_iter()?)
+    }
+
+    pub(crate) fn parameter_iter(&self) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
+        self.validate_range(self.scale != AcScale::Lin)?;
+        self.samples(GridKind::Parameter)
     }
 
     fn samples(
         &self,
-        include_stop: bool,
+        kind: GridKind,
     ) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
+        // ngspice-47 acan.c only redistributes DEC intervals for bands
+        // spanning at least one decade. Narrower bands may have just one point.
+        let include_stop = kind == GridKind::Ac && self.scale == AcScale::Dec && self.stop / 10. >= self.start;
+        let ascending = self.start <= self.stop;
         let log_base = match self.scale {
             AcScale::Dec => std::f64::consts::LN_10,
             AcScale::Oct => std::f64::consts::LN_2,
@@ -489,16 +502,18 @@ impl AcSweep {
         } else if self.scale == AcScale::Lin {
             (self.points - 1, true, 0.)
         } else {
-            let relative = (self.stop - self.start) / self.start;
+            let low = self.start.min(self.stop);
+            let high = self.start.max(self.stop);
+            let relative = (high - low) / low;
             let range = if relative.is_finite() {
                 relative.ln_1p()
             } else {
-                self.stop.ln() - self.start.ln()
+                high.ln() - low.ln()
             };
             let (n, aligned) = log_intervals(range / log_base * self.points as f64)?;
             (n, aligned, range)
         };
-        Ok(checked_grid(n + 1, true, move |k| {
+        Ok(checked_grid(n + 1, ascending, move |k| {
             if k == 0 {
                 return self.start;
             }
@@ -508,24 +523,36 @@ impl AcSweep {
             if k == n && (aligned || include_stop) {
                 return self.stop;
             }
-            // Whole octaves are exact binary scalings. Keep the multiplier
-            // finite even when a tiny start spans more than 1023 octaves.
+            let steps = k as f64 / self.points as f64;
+            let steps = if ascending { steps } else { -steps };
+            // Whole octaves scale in binary. Split extreme distances so the
+            // multiplier itself cannot overflow or underflow.
             if self.scale == AcScale::Oct {
-                let mut octaves = k as f64 / self.points as f64;
+                let mut octaves = steps;
                 let mut value = self.start;
-                while octaves > 1023. {
-                    value *= 2_f64.powi(1023);
-                    octaves -= 1023.;
+                while octaves.abs() > 1022. {
+                    let chunk = 1022_f64.copysign(octaves);
+                    value *= chunk.exp2();
+                    octaves -= chunk;
                 }
                 return value * octaves.exp2();
+            }
+            if kind == GridKind::Parameter && self.scale == AcScale::Dec && k.is_multiple_of(self.points) {
+                // Shift the shortest decimal representation and round only
+                // once. Even 1e-6 * 10 can change a later ceil() or floor().
+                let start = format!("{:e}", self.start);
+                let (mantissa, power) = start.split_once('e').unwrap();
+                let decades = (k / self.points) as i32;
+                let power = power.parse::<i32>().unwrap() + if ascending { decades } else { -decades };
+                return format!("{mantissa}e{power}").parse::<f64>().unwrap();
             }
             let exponent = if include_stop && !aligned {
                 log_range * (k as f64 / n as f64)
             } else {
-                log_base * (k as f64 / self.points as f64)
+                log_base * steps
             };
             let ratio = exponent.exp();
-            if ratio.is_finite() {
+            if ratio.is_normal() {
                 self.start * ratio
             } else {
                 (self.start.ln() + exponent).exp()

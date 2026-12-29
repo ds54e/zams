@@ -185,6 +185,9 @@ pub(super) fn identity(
             config.white_noise_seed.unwrap_or_default(),
             config.noise_scale.to_bits()
         ));
+        if !config.noise_flicker {
+            key.push_str("noise_flicker=0\n");
+        }
     }
     for hash in files {
         key.push_str(&hash);

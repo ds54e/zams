@@ -1934,6 +1934,48 @@ fn dc_grid_applies_temperature_to_diode_and_preserves_descending_range() {
 }
 
 #[test]
+fn decade_steps_keep_integer_bank_sizes() {
+    let deck = Deck::new("");
+    for (scale, bounds, expected) in [
+        ("dec", "1 1000", &[1., 10., 100., 1000.][..]),
+        ("dec", "1u 1m", &[1e-6, 1e-5, 1e-4, 1e-3]),
+        (
+            "dec",
+            "1e-5 1k",
+            &[1e-5, 1e-4, 1e-3, 1e-2, 0.1, 1., 10., 100., 1000.],
+        ),
+        ("dec", "1000 1", &[1000., 100., 10., 1.]),
+        ("dec", "1m 1u", &[1e-3, 1e-4, 1e-5, 1e-6]),
+        ("oct", "1 8", &[1., 2., 4., 8.]),
+        ("oct", "8 1", &[8., 4., 2., 1.]),
+    ] {
+        for density in [1, 3, 10] {
+            deck.write(
+                "test.sp",
+                &format!(
+                    "resistor bank
+.param n=1
+V1 in 0 1
+Rbank in 0 {{1k/ceil(n)}}
+.step {scale} param n {bounds} {density}
+.op"
+                ),
+            );
+            let run = |threads| output(deck.run("dc", &["--probe", "i(v1)", "--threads", threads]));
+            let csv = run("1");
+            assert_eq!(csv, run("4"));
+            let rows: Vec<_> = csv.lines().skip(1).collect();
+            assert_eq!(rows.len(), (expected.len() - 1) * density + 1, "{csv}");
+            for (&n, row) in expected.iter().zip(rows.iter().step_by(density)) {
+                let (value, current) = row.split_once(',').unwrap();
+                assert_eq!(value.parse::<f64>().unwrap(), n, "{csv}");
+                assert_eq!(current.parse::<f64>().unwrap(), -n.ceil() / 1000., "{csv}");
+            }
+        }
+    }
+}
+
+#[test]
 fn step_list_and_divider_use_the_same_conditional_parameter_alias() {
     // #431: unit depends on the selected base through a separate declaration.
     let deck = Deck::new(
@@ -9644,6 +9686,89 @@ fn check_bin_checks_elaborated_instance_geometry_on_both_axes() {
         let bad = run("l=1u w=2u");
         assert!(!bad.status.success() && bad.stdout.is_empty());
         assert!(String::from_utf8_lossy(&bad.stderr).contains("instance m1 geometry"));
+    }
+}
+
+#[test]
+fn mc_op_refuses_dc_sweep_measurements_before_grading_yield() {
+    let deck = Deck::new("");
+    let body = "sampled resistance
+.param r=gauss(1k,0.01,1)
+I1 0 b DC 1m
+R1 b 0 {r}";
+    let measures = ".meas dc vmax MAX v(b)\n.meas dc at0 FIND v(b) AT=0";
+    let limit = ["--spec", "vmax < 1.5", "--min-yield", "99"];
+    let run = |threads, args: &[&str]| {
+        let base = ["--runs", "20", "--seed", "1", "--threads", threads];
+        deck.run("mc", &[base.as_slice(), args].concat())
+    };
+    for axis in ["0 2m 1m", "list 0 1m 2m"] {
+        deck.write("test.sp", &format!("{body}\n.dc I1 {axis}\n{measures}"));
+        for threads in ["1", "4"] {
+            for args in [&[][..], &limit, &["--analysis", "op"]] {
+                let result = run(threads, args);
+                assert_eq!(result.status.code(), Some(3), "{result:?}");
+                assert!(result.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&result.stderr).contains("--analysis dc"));
+            }
+            let result = run(threads, &[&["--analysis", "dc"][..], &limit].concat());
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+        }
+        let dc = |threads| output(run(threads, &["--analysis", "dc"]));
+        let table = dc("1");
+        assert_eq!(table, dc("4"));
+        assert_eq!(table.lines().count(), 21);
+        for row in table.lines().skip(1) {
+            let fields: Vec<_> = row.split(',').collect();
+            assert_eq!(fields[1], "ok");
+            assert!(fields[2].parse::<f64>().unwrap() > 1.5);
+            assert_eq!(fields[3], "0");
+        }
+    }
+    // Both unswept measurements and probe-only OP on a sweep deck remain valid.
+    deck.write("test.sp", &format!("{body}\n{measures}"));
+    assert!(output(run("1", &[])).contains(",ok,"));
+    deck.write("test.sp", &format!("{body}\n.dc I1 0 2m 1m"));
+    assert!(output(run("1", &["--probe", "v(b)"])).starts_with("run,v(b)\n"));
+}
+
+#[test]
+fn mc_op_rejects_swept_measurement_first_activated_by_a_draw() {
+    let deck = Deck::new(
+        "conditional measurement
+.param draw=agauss(0,1,1)
+V1 b 0 1
+R1 b 0 1k
+.dc V1 0 2 1
+.if draw > 0
+.meas dc vmax MAX v(b)
+.endif",
+    );
+    let run = |threads, runs| {
+        deck.run(
+            "mc",
+            &[
+                "--analysis",
+                "op",
+                "--probe",
+                "v(b)",
+                "--runs",
+                runs,
+                "--seed",
+                "1",
+                "--threads",
+                threads,
+            ],
+        )
+    };
+    // The nominal deck and run zero have no measurement. A later worker
+    // must reject the entire request without publishing the earlier rows.
+    assert_eq!(output(run("1", "1")), "run,v(b)\n0,1\n");
+    for threads in ["1", "4"] {
+        let result = run(threads, "4");
+        assert_eq!(result.status.code(), Some(3), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--analysis dc"));
     }
 }
 

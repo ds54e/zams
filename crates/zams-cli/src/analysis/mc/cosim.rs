@@ -197,7 +197,7 @@ impl Batch<'_> {
                             match worker.session.bind(&decks, self.flags, false, run) {
                                 Ok(trial) => worker.session.run(&worker.runner, trial, None),
                                 Err(e) if e.is::<boundary::TrialCircuitError>() => Err(e),
-                                Err(e) => return Err(format!("MC run {run}: {e}")),
+                                Err(e) => return Err(format!("MC run {run}: {e}").into()),
                             }
                         }
                         Err(e) => Err(e),
@@ -219,8 +219,8 @@ impl Batch<'_> {
                             )
                         }
                         #[cfg(unix)]
-                        Err(e) if e.is::<boundary::PeerStartError>() => return Err(e.to_string()),
-                        Err(e) if e.is::<PeerStartError>() => return Err(e.to_string()),
+                        Err(e) if e.is::<boundary::PeerStartError>() => return Err(e),
+                        Err(e) if e.is::<PeerStartError>() => return Err(e),
                         // Digital peer and readout errors are local to this trial.
                         // Analog solver errors also determine the command status.
                         Err(e)

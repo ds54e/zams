@@ -447,7 +447,7 @@ impl Spool {
         table: &mut Table,
         metrics: &mut Vec<String>,
         resample: bool,
-        solve: impl Fn(std::ops::Range<u64>, &mut Writer<'_>) -> std::result::Result<(), String> + Sync,
+        solve: impl Fn(std::ops::Range<u64>, &mut Writer<'_>) -> Result<()> + Sync,
     ) -> Result<Batches> {
         // Conditional cards may be absent from the nominal deck. Reserve
         // their slots before dispatch so RAW and summary use the same columns.
@@ -466,11 +466,7 @@ impl Spool {
             .ok_or("MC trial index overflow")?;
         let batches = trial_batches(runs, self.workers, |trials| {
             let path = self.directory.0.join(format!("{point}-{}", trials.start));
-            let file = |p| {
-                File::create(p)
-                    .map(BufWriter::new)
-                    .map_err(|e| e.to_string())
-            };
+            let file = |p| File::create(p).map(BufWriter::new);
             let mut writer = Writer {
                 autonomous: self.autonomous,
                 table,
@@ -506,12 +502,12 @@ impl Spool {
             )?;
             let samples = match writer.report {
                 Report::Rows(mut rows) => {
-                    rows.flush().map_err(|e| e.to_string())?;
+                    rows.flush()?;
                     None
                 }
                 Report::Summary(samples) => Some(samples),
             };
-            writer.diagnostics.flush().map_err(|e| e.to_string())?;
+            writer.diagnostics.flush()?;
             Ok((
                 path,
                 writer.counters,
@@ -967,6 +963,25 @@ pub(super) fn run(
     if analysis == "dc" {
         request.dc_grid(plan, point, &[])?;
     }
+    // An unswept OP can supply .meas dc at its singleton coordinate. Once
+    // the deck declares an axis, only a DC run can supply that curve.
+    let check_op = |die: &LoadedDeck| -> Result<()> {
+        if analysis == "op"
+            && request.has_measures(die)
+            && (die.dc.is_some()
+                || die.dc_list.is_some()
+                || die.dc2.is_some()
+                || plan.template.dc_curve(point)?.is_some()
+                || plan.template.dc_row(point)?.is_some()
+                || plan.template.parameter_curve(point, true)?.is_some())
+        {
+            return Err(crate::outcome::input(
+                "MC op cannot evaluate .meas dc on a sweep. Use --analysis dc.",
+            ));
+        }
+        Ok(())
+    };
+    check_op(&deck)?;
     // Preserve the compact probe-only OP rows for both spellings of OP.
     let compact = analysis == "op" && !request.has_measures(&deck);
     if !compact {
@@ -1096,6 +1111,8 @@ pub(super) fn run(
                     Ok((sample, c, bias)) => {
                         let die = sample.as_ref().unwrap_or(&deck);
                         if !fixed {
+                            // Conditional cards may first appear on a draw.
+                            check_op(die)?;
                             batch.trial_columns(i, &request.labels(die))?;
                         }
                         // Sampled branches can remove a measurement node or
@@ -1121,7 +1138,7 @@ pub(super) fn run(
                                 batch.binding_error = true;
                                 Err(TrialInputError(e).into())
                             }
-                            Err(e) => return Err(format!("MC run {i}: {e}")),
+                            Err(e) => return Err(format!("MC run {i}: {e}").into()),
                         };
                         if !plan.resample_params && !dc_limits {
                             reusable = sample;
@@ -1155,7 +1172,7 @@ pub(super) fn run(
 pub(super) fn trial_batches<T: Send>(
     runs: u64,
     budget: usize,
-    solve: impl Fn(std::ops::Range<u64>) -> std::result::Result<T, String> + Sync,
+    solve: impl Fn(std::ops::Range<u64>) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     if runs == 0 {
         return Ok(Vec::new());
@@ -1170,11 +1187,20 @@ pub(super) fn trial_batches<T: Send>(
         let mut handles = Vec::new();
         for worker in 1..workers {
             let work = &work;
-            handles.push(std::thread::Builder::new().spawn_scoped(scope, move || work(worker))?);
+            // The boxed CLI error need not be Send. Carry its exit kind
+            // alongside the diagnostic across the worker boundary.
+            handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                work(worker).map_err(|e| (crate::outcome::classify(e.as_ref()), e.to_string()))
+            })?);
         }
         let mut batches = vec![work(0)?];
         for handle in handles {
-            batches.push(handle.join().map_err(|_| "MC worker panicked")??);
+            batches.push(
+                handle
+                    .join()
+                    .map_err(|_| "MC worker panicked")?
+                    .map_err(|(exit, message)| exit.error(message))?,
+            );
         }
         Ok(batches)
     })

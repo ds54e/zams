@@ -268,6 +268,23 @@ V1 out 0 {start+n*scale}",
 }
 
 #[test]
+fn nested_sweep_accepts_descending_logarithmic_parameters() -> Result<()> {
+    for (axis, values) in [
+        ("dec param x 10 1 1", &[10., 1.][..]),
+        ("oct param x 8 1 1", &[8., 4., 2., 1.]),
+    ] {
+        let deck = cards(&format!(".step param z list 2 1\n.step {axis}\nV1 out 0 1"));
+        let template = Template::new(&deck, 0)?;
+        assert_eq!(template.point_count(), 2 * values.len());
+        for i in 0..template.point_count() {
+            let point = template.elaborate(i, &mut BTreeSet::new())?.0;
+            assert_eq!(point.parameters["x"], values[i % values.len()]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_steps_report_empty_ranges_at_the_offending_axis() {
     for (args, reason) in [
         ("PARAM,x,LIST,", "empty LIST"),
@@ -275,8 +292,8 @@ fn nested_steps_report_empty_ranges_at_the_offending_axis() {
         ("param x 1 3 -1", "increment"),
         ("lin param x 3 1 1", "increment"),
         ("lin param x 1 3 0", "increment"),
-        ("dec param x 10 1 1", "stop"),
-        ("oct param x 8 1 1", "stop"),
+        ("dec param x 10 0 1", "stop"),
+        ("oct param x 8 -1 1", "stop"),
         ("dec param x 0 10 1", "start"),
         ("dec param x", "positive integer count"),
         ("dec param x 1 10 0", "positive"),
@@ -314,7 +331,7 @@ fn assert_step_error(args: &str, reasons: &[&str]) {
 fn step_dec_and_oct_require_positive_bounds_and_counts() {
     for (scale, unit) in [("dec", "decade"), ("OCT", "octave")] {
         for (range, reason) in [
-            ("10 1 1", ["start", "stop"]),
+            ("10 1 1000000", ["point limit", "1000000"]),
             ("0 10 1", ["start", "positive"]),
             ("-1 10 1", ["start", "positive"]),
             ("1 {zero} 1", ["stop", "positive"]),
@@ -349,6 +366,8 @@ fn step_list_requires_a_value() {
 fn step_ranges_and_lists_preserve_point_order() -> Result<()> {
     for (args, expected) in [
         ("dec param x 1 100 1", [1., 10., 100.]),
+        ("dec param x 1e-3 9e-6 1", [1e-3, 1e-4, 1e-5]),
+        ("oct param x 10 2 1", [10., 5., 2.5]),
         ("oct param x 1 4 1", [1., 2., 4.]),
         ("lin param x -1 1 1", [-1., 0., 1.]),
         ("lin param x 1 -1 -1", [1., 0., -1.]),

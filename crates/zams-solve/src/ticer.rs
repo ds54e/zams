@@ -1208,7 +1208,7 @@ mod grounded_tee {
         let c = b.build()?;
         let x = c.initial();
         let mut laws = Vec::new();
-        c.transient_device_noise(&x, Some(&mut laws))?;
+        c.transient_device_noise(&x, crate::noise::Flicker::Collect(&mut laws))?;
         // Even at zero bias the active resistor keeps its place in the bank.
         assert_eq!(laws.iter().map(|l| l.0).collect::<Vec<_>>(), [a, d]);
         let white = std::cell::RefCell::new(Vec::new());

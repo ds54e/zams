@@ -427,6 +427,9 @@ fn finish_key(
     }
     if let Some(fmax) = config.noise_fmax {
         params.words(&[u64::from_le_bytes(*b"NOISECLK"), fmax.to_bits()]);
+        if !config.noise_flicker {
+            params.word(u64::from_le_bytes(*b"WHITECLK"));
+        }
         if config.noise_scale == 0. && config.noise_seed().is_some() {
             params.word(u64::from_le_bytes(*b"QUIETCLK"));
         }

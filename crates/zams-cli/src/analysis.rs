@@ -179,7 +179,13 @@ const NOISE_HELP: &str =
                        noise=on noisetemp_k=290. A port setting overrides .options portnoise.
   --rs OHM|NAME        With --sens, use a fixed resistance or track a named resistor or
                        port. Ordinary V and I inputs default to 50 ohms at circuit
-                       temperature. RF inputs default to their Z0 at 290 K. Noise figure
+                       temperature. A fixed reference adds source noise to the noise
+                       factor unless matching noisy resistance is in series with V
+                       (one or both legs) or across I. A named noiseless resistor
+                       sets the reference and adds its thermal noise to the factor.
+                       Output PSD includes only deck noise. See summary.noise_reference
+                       in JSON for the source noise selection (added or in_deck).
+                       RF inputs default to their Z0 at 290 K. Noise figure
                        excludes the source port and the first other port across the
                        output nodes. Other terminations contribute to DUT noise.
                        Omit --group-by, --modal-cert and RAW output. Use --format json
@@ -237,6 +243,7 @@ Positive DC gain denotes negative feedback. Each crossing is reported on the fir
 its frequency, with phase margin in degrees or gain margin in dB. Empty margins indicate no crossing.";
 const MC_HELP: &str = "Sample independent realizations of the deck parameters.
   --analysis op|dc|tran|ac|stb|hb|cosim  Default op solves one bias without sweeping.
+                       Use --analysis dc for .meas dc on a deck with a .dc sweep.
   --uic                 Skip DC initialization for --analysis tran, as in sim.
 DC (OP or one .dc axis) and tran report final probes and/or all matching .meas cards. AC reports the
 final probe magnitude and/or .meas ac. STB uses the deck injection probe and reports the first

@@ -481,35 +481,16 @@ impl Blocks {
 }
 
 fn density_grid(scale: &str, density: f64, start: f64, stop: f64) -> Result<Vec<f64>> {
-    // AcSweep uses the absolute log span for the interval count and snaps
-    // aligned stops. Reuse its ascending grid for sizing and validation.
+    // Validate the frequency budget in ascending order, then anchor the
+    // parameter grid at the requested start, even for partial decades.
     let sweep = crate::rf::sweep(scale, density, start.min(stop), start.max(stop))?;
     crate::limits::frequency(sweep)?;
-    let mut values = sweep.parameter_values()?;
-    if start <= stop {
-        return Ok(values);
+    Ok(zams_solve::AcSweep {
+        start,
+        stop,
+        ..sweep
     }
-    // Reversing a partial decade/octave would anchor it to the wrong end.
-    let last = values.len() - 1;
-    let aligned = values[last] == start;
-    let base: f64 = if scale == "dec" { 10. } else { 2. };
-    values[0] = start;
-    for i in 1..=last {
-        let exponent = -(i as f64 / density);
-        let ratio = base.powf(exponent);
-        values[i] = if i == last && aligned {
-            stop
-        } else if ratio.is_normal() {
-            start * ratio
-        } else {
-            // The ratio alone may underflow even when the product is normal.
-            (start.ln() + base.ln() * exponent).exp()
-        };
-        if values[i] <= 0. || values[i] >= values[i - 1] {
-            return Err("unrepresentable sweep increment".into());
-        }
-    }
-    Ok(values)
+    .parameter_values()?)
 }
 
 fn scalar_axis(

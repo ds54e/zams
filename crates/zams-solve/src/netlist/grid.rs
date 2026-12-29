@@ -131,22 +131,9 @@ impl SweepGrid {
                         stop: number(stop, &mut range_tainted)?,
                         points: count as usize,
                     };
-                    // Use the same log span as AcSweep, including subnormal
-                    // parameters and ranges whose ratio overflows.
-                    let relative = (sweep.stop - sweep.start) / sweep.start;
-                    let range = if relative.is_finite() {
-                        relative.ln_1p()
-                    } else {
-                        sweep.stop.ln() - sweep.start.ln()
-                    };
-                    let base = if scale == "dec" {
-                        std::f64::consts::LN_10
-                    } else {
-                        std::f64::consts::LN_2
-                    };
-                    let span = range / base * count;
-                    check_axis(((span + 4. * f64::EPSILON * span) as usize).saturating_add(1))?;
-                    sweep.parameter_values()?
+                    let samples = sweep.parameter_iter()?;
+                    check_axis(samples.len())?;
+                    samples.collect::<Result<Vec<_>>>()?
                 }
                 [start, stop, step] => {
                     let sweep = DcSweep {

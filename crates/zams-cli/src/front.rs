@@ -2533,7 +2533,7 @@ pub(super) fn validate_bjt_noise(deck: &zams_solve::SpiceDeck) -> Result<()> {
                 return Err(located_at(
                     e.location.as_ref(),
                     format!(
-                        "{}: unsupported periodic or transient BJT flicker noise (kf, af)",
+                        "{}: unsupported periodic BJT flicker noise (kf, af)",
                         e.name
                     ),
                 )
@@ -4745,8 +4745,6 @@ impl<'a> Template<'a> {
             _ => SeriesBranchMode::Standard,
         };
         if matches!(self.cards.analysis.as_deref(), Some("pnoise" | "hbnoise"))
-            || (self.cards.analysis.as_deref() == Some("tran")
-                && deck.options.contains_key("trannoise_fmax"))
             || (self.cards.analysis.as_deref() == Some("hb")
                 && ["hbnoise", "pnoise"].iter().any(|key| {
                     data.rf
@@ -6916,9 +6914,6 @@ impl StepHeader<'_> {
             }
             (StepKind::Logarithmic(_), 2) if value <= 0. => Err("START must be positive".into()),
             (StepKind::Logarithmic(_), 3) if value <= 0. => Err("STOP must be positive".into()),
-            (StepKind::Logarithmic(_), 3) if value < previous => {
-                Err("STOP must be greater than or equal to START".into())
-            }
             (StepKind::Linear, 3) if value == 0. => Err("expected a nonzero increment".into()),
             // take_card allocates a range as soon as the last operand returns.
             (StepKind::Linear, 3) => crate::limits::sweep(
@@ -6932,7 +6927,12 @@ impl StepHeader<'_> {
                 } else {
                     std::f64::consts::LN_2
                 };
-                let size = crate::limits::logarithmic(previous, value, first, base);
+                let size = crate::limits::logarithmic(
+                    previous.min(value),
+                    previous.max(value),
+                    first,
+                    base,
+                );
                 crate::limits::sweep("sweep", prior, prefix.saturating_mul(size))
             }
             _ => Ok(()),
