@@ -58,14 +58,63 @@ fn instance_ie_card_must_reach_a_boundary_pin() {
             "map.json",
             &pin.replace(r#""port":"q""#, r#""port":"q","instance":"X1.pad""#),
         );
-        let out = success(run());
-        let pad: f64 = out
-            .lines()
-            .find_map(|s| s.strip_prefix("v(n) = "))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!((pad - 1.2 / 11.).abs() < 1e-12, "{config} {pad}");
+        assert_load_voltage(&success(run()), config);
+    }
+}
+
+fn assert_load_voltage(out: &str, case: &str) {
+    let pad: f64 = out
+        .lines()
+        .find_map(|s| s.strip_prefix("v(n) = "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((pad - 1.2 / 11.).abs() < 1e-12, "{case} {pad}");
+}
+
+#[test]
+fn ieee_design_matches_embedded_ie_card_to_relative_and_qualified_pins() {
+    let b = Bench::new();
+    b.put("dut.sv", "module dut(output q); assign q=1; endmodule");
+    b.put(
+        "c.cfg",
+        "config c; design work.chip; default liblist spice; endconfig",
+    );
+    b.put(
+        "d.scs",
+        "simulator lang=spectre
+subckt load a
+Rl a 0 resistor r=100
+ends load
+Vdd vdd 0 vsource dc=1.2
+X1 n load
+tr tran stop=50p
+amsd {
+ ie rhi=50
+ ie scope=chip.X1 rhi=1000
+}",
+    );
+    let run = |instance: &str| {
+        let map = r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
+            "d2a":[{"port":"q","node":"n","instance":"X1"}]}}}"#;
+        b.put("map.json", &map.replace("X1", instance));
+        b.cosim_top(
+            "d.scs",
+            "dut",
+            &["--config", "c.cfg", "--no-wave", "--probe", "v(n)"],
+        )
+    };
+    for instance in ["X1", "X1.pad", "chip.X1"] {
+        assert_load_voltage(&success(run(instance)), instance);
+    }
+    for instance in ["X10", "top.X1"] {
+        let out = run(instance);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{instance} {out:?}");
+        assert!(
+            err.contains(r#"instance IE card "chip.X1" matches no boundary pins"#),
+            "{instance} {err}"
+        );
     }
 }
 

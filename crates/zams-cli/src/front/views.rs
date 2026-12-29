@@ -117,6 +117,15 @@ impl Config {
         path.strip_prefix(self.root())?.strip_prefix('.')
     }
 
+    /// Compare IE scopes relative to the design, with the root as the empty path.
+    pub(crate) fn relative_scope<'a>(&self, path: &'a str) -> &'a str {
+        if path == self.root() {
+            ""
+        } else {
+            self.relative(path).unwrap_or(path)
+        }
+    }
+
     fn lookup<'a, T>(
         &self,
         map: &'a BTreeMap<String, T>,

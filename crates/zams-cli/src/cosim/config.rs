@@ -2,23 +2,13 @@
 use super::{Config, Map, Result, Source};
 use std::collections::BTreeMap;
 
-// JSON and amsd accept both design-qualified and relative instance paths.
-// The design root itself supplies defaults to every scoped pin.
-fn relative(path: &str) -> &str {
-    if path == "top" {
-        ""
-    } else {
-        path.strip_prefix("top.").unwrap_or(path)
-    }
-}
-
 pub(super) fn check_ie_scopes(map: &Map, config: &Config) -> Result<()> {
     // The wildcard is stored separately as default_ie. Keep the original
     // spelling of each explicit card for diagnostics.
     let mut unmatched: BTreeMap<_, _> = config
         .ie_cards
         .keys()
-        .map(|name| (relative(name), name))
+        .map(|name| (config.relative_scope(name), name))
         .collect();
     let logic = map.d2a.iter().chain(&map.a2d).filter_map(|p| p.instance());
     // Inferred real voltage drivers can also inherit their resistance.
@@ -31,10 +21,10 @@ pub(super) fn check_ie_scopes(map: &Map, config: &Config) -> Result<()> {
         if unmatched.is_empty() {
             return Ok(());
         }
+        // The design root supplies defaults to every scoped pin.
         unmatched.remove("");
-        for path in
-            std::iter::successors(Some(relative(scope)), |p| p.rsplit_once('.').map(|x| x.0))
-        {
+        let relative = config.relative_scope(scope);
+        for path in std::iter::successors(Some(relative), |p| p.rsplit_once('.').map(|x| x.0)) {
             unmatched.remove(path);
         }
     }
@@ -45,4 +35,33 @@ pub(super) fn check_ie_scopes(map: &Map, config: &Config) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front::views;
+
+    #[test]
+    fn design_root_and_relative_card_reach_qualified_pins() -> Result<()> {
+        let config = views::parse("config c; design work.chip; default liblist spice; endconfig")?
+            .with_embedded("amsd { ie scope=chip rhi=80; ie scope=X1 rhi=1000 }")?;
+        let check = |instance: &str| {
+            let src = r#"{"schema_version":3,"structure":{"ports":{"a2d":[
+                {"port":"sense","node":"n","instance":"X1"}
+            ]}}}"#;
+            let map = Map::parse(&src.replace("X1", instance))?;
+            check_ie_scopes(&map, &config)
+        };
+        check("X1.pad")?;
+        check("chip.X1.pad")?;
+        for instance in ["chip2.X1", "chip.chip.X1"] {
+            let err = check(instance).unwrap_err().to_string();
+            assert!(
+                err.contains(r#"IE card "X1" matches no boundary pins"#),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
 }
