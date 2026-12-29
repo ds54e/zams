@@ -159,10 +159,13 @@ impl Plan {
         let min = key.starts_with("min_");
         let limit = self.limits.get(key).copied();
         let value = v.is_finite().then_some(v);
+        // Zero transfer gives +infinity dB, which meets every finite minimum.
+        // Keep the JSON value and margin null without losing the verdict.
+        let infinite_psrr = key == "min_db" && v == f64::INFINITY;
         let mut check = Check::new(
             format!("{}.{}", self.test.name, key),
             "pmic",
-            if value.is_none() {
+            if value.is_none() && !infinite_psrr {
                 Exit::Inconclusive
             } else if limit.is_some_and(|x| if min { v < x } else { v > x }) {
                 Exit::Fail
@@ -171,6 +174,9 @@ impl Plan {
             },
         );
         check.binding = limit.is_some();
+        if infinite_psrr {
+            check.reason = Some("infinite PSRR (zero gain)".into());
+        }
         check.unit = Some(unit);
         check.t_s = at;
         check.value = value;
@@ -470,13 +476,18 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
     }
     for check in checks {
         if !outcome::json() {
+            let reading = check.reason.clone().unwrap_or_else(|| {
+                format!(
+                    "{} {}",
+                    crate::json_number(check.value),
+                    check.unit.unwrap_or("")
+                )
+            });
             writeln!(
                 outcome::stdout(),
-                "{} {} {} {}{}",
+                "{} {} {reading}{}",
                 check.exit.status(true),
                 check.name,
-                crate::json_number(check.value),
-                check.unit.unwrap_or(""),
                 if check.binding { "" } else { " (report only)" }
             )?;
         }

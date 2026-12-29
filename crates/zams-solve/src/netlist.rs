@@ -3485,6 +3485,7 @@ impl SpiceDeck {
     ) -> Result<CircuitBuilder> {
         let mut b = CircuitBuilder::new();
         b.series_branch_mode = self.series_branch_mode;
+        b.tran_stop = self.tran.map(|(_, stop)| stop);
         let branch_switch = self
             .options
             .get("switch")

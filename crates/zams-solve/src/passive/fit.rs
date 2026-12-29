@@ -14,6 +14,7 @@ const DELAY_TOL: f64 = 1e-12;
 // r = rho/(1+rho²) * (1+r²-t²). Fit this identity across the training
 // band so half-wave reflection nulls carry no weight.
 fn lossless_line(hz: &[f64], data: &[C]) -> Option<PassiveModel> {
+    const LINE_TOL: f64 = 1e-8;
     let pairs = data.as_chunks::<4>().0;
     let one = C::new(1., 0.);
     let (mut cross, mut power) = (0., 0.);
@@ -23,8 +24,11 @@ fn lossless_line(hz: &[f64], data: &[C]) -> Option<PassiveModel> {
         power += x.norm2();
     }
     let a = 2. * cross / power;
-    // Let the ordinary matched-flight fit handle vanishing reflections.
-    if !(1e-8..1.).contains(&a.abs()) {
+    // At |a| = 1 the identity also holds for a lumped shunt (t = 1+r)
+    // or series element (t = 1-r). Inverting it amplifies rounding into
+    // a fictitious flight of order sqrt(1-|a|). Leave both unresolved
+    // mismatches and vanishing reflections to the ordinary rational fit.
+    if !(LINE_TOL..1. - LINE_TOL).contains(&a.abs()) {
         return None;
     }
     let rho = a / (1. + (1. - a * a).sqrt());
@@ -61,7 +65,7 @@ fn lossless_line(hz: &[f64], data: &[C]) -> Option<PassiveModel> {
     hz.iter()
         .flat_map(|&f| model.scattering(f))
         .zip(data)
-        .all(|(fit, &sample)| (fit - sample).abs() <= 1e-8)
+        .all(|(fit, &sample)| (fit - sample).abs() <= LINE_TOL)
         .then_some(model)
 }
 

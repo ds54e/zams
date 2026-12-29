@@ -28,11 +28,11 @@ impl Case {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+        if let Some(pair) = args.windows(2).find(|p| p[0] == "--threads") {
+            command.env("RAYON_NUM_THREADS", pair[1]);
+        }
+        let out = command.current_dir(&self.0).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
         assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
         String::from_utf8(out.stdout).unwrap()
@@ -224,6 +224,126 @@ fn switching_converter(case: &Case, load: f64) -> f64 {
     assert!((0. ..1.).contains(&s["efficiency"].number()));
     assert!(s["v_ripple_pp"].number() > 0.);
     s["v_out"].number()
+}
+
+#[test]
+fn pmic_psrr_distinguishes_zero_gain_from_small_gain_and_invalid_inputs() {
+    let deck = "Independent reference
+Vin in 0 DC 3.3 AC 1
+Vg g 0 2
+M1 in g o 0 n w=100u l=1u
+.model n nmos level=1 vto=0.5 kp=100u
+RL o 0 1k
+.end";
+    let case = Case::new(deck);
+    let plan = r#"{"schema":"zams.pmic/1","tests":[{"name":"bias","kind":"psrr",
+        "netlist":"test.sp","source":"Vin","probe":"v(o)","frequencies":[1000],
+        "limits":{"min_db":200}}]}"#;
+    fs::write(case.0.join("plan.json"), plan).unwrap();
+    let run = |code| {
+        let report = |n| {
+            case.run(
+                &["study", "pmic", "plan.json", "--json", "--threads", n],
+                code,
+            )
+        };
+        let one = report("1");
+        assert_eq!(
+            one,
+            report("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+        );
+        json::parse(&one)
+    };
+    for source in [
+        deck.to_owned(),
+        deck.replace("M1 in g o 0 n w=100u l=1u", "E1 o 0 g 0 1"),
+    ] {
+        fs::write(case.0.join("test.sp"), source).unwrap();
+        let doc = run(0);
+        let check = &doc["checks"].array()[0];
+        assert_eq!(doc["status"].string(), "PASS");
+        assert_eq!(check["status"].string(), "PASS");
+        assert_eq!(check["min"].number(), 200.);
+        assert!(matches!(check["value"], Json::Null));
+        assert!(matches!(check["margin"], Json::Null));
+        assert!(check["reason"].string().contains("zero gain"));
+        let text = case.run(&["study", "pmic", "plan.json"], 0);
+        assert!(
+            text.contains("infinite PSRR") && !text.contains("null"),
+            "{text}"
+        );
+    }
+    fs::write(
+        case.0.join("test.sp"),
+        deck.replace("kp=100u", "kp=100u lambda=1e-9"),
+    )
+    .unwrap();
+    let doc = run(1);
+    let check = &doc["checks"].array()[0];
+    assert_eq!(check["status"].string(), "FAIL");
+    assert!((check["value"].number() - 194.546).abs() < 0.001);
+    for invalid in [
+        plan.replace("Vin", "Vbad"),
+        plan.replace("v(o)", "v(missing)"),
+    ] {
+        fs::write(case.0.join("plan.json"), invalid).unwrap();
+        assert_eq!(run(3)["status"].string(), "ERROR");
+    }
+}
+
+#[test]
+fn pmic_spectre_relay_ranking_matches_closed_resistance_fd() {
+    let buck = |hi: f64, lo: f64| {
+        format!(
+            "// synchronous buck
+simulator lang=spectre
+Vin (in 0) vsource dc=5
+Vg (g 0) vsource type=pulse val0=0 val1=5 rise=20n fall=20n width=380n period=1u
+Vb (b 0) vsource type=pulse val0=5 val1=0 rise=20n fall=20n width=380n period=1u
+Shi (in sw g 0) relay vt1=2 vt2=3 ropen=1M rclosed={hi}
+Slo (sw 0 b 0) relay vt1=2 vt2=3 ropen=1M rclosed={lo}
+L1 (sw o) inductor l=2u
+C1 (o 0) capacitor c=1u
+Rload (o 0) resistor r=2
+tr tran start=16u stop=20u step=2n maxstep=2n"
+        )
+    };
+    let case = Case::new(&buck(0.2, 0.2));
+    let doc = case.nominal(&["pmic", "--sens", "test.sp"]);
+    let rows = doc["summary"]["sensitivities"].array();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[2]["parameter"].string(), "slo.rclosed");
+    let selected = case.nominal(&["pmic", "--sens", "test.sp", "--param", "Slo.rclosed"]);
+    let single = selected["summary"]["sensitivities"].array();
+    assert_eq!(single.len(), 1);
+    assert_eq!(
+        single[0]["sensitivity"].number(),
+        rows[2]["sensitivity"].number()
+    );
+    for (name, reference) in [("shi.rclosed", -0.038), ("slo.rclosed", -0.120)] {
+        let row = rows
+            .iter()
+            .find(|r| r["parameter"].string() == name)
+            .unwrap();
+        assert_eq!(row["nominal"].number(), 0.2);
+        let derivative = row["sensitivity"].number();
+        assert!((derivative - reference).abs() < 0.002, "{row:?}");
+        let efficiency = |r| {
+            let deck = if name == "shi.rclosed" {
+                buck(r, 0.2)
+            } else {
+                buck(0.2, r)
+            };
+            fs::write(case.0.join("test.sp"), deck).unwrap();
+            let report = case.run(&["pmic", "--sens", "test.sp", "--param", "L1", "--json"], 0);
+            json::parse(&report)["summary"]["efficiency"].number()
+        };
+        let fd = (efficiency(0.2002) - efficiency(0.1998)) / 0.0004;
+        assert!(
+            (derivative / fd - 1.).abs() < 1e-3,
+            "{name}: {derivative} vs {fd}"
+        );
+    }
 }
 
 #[test]

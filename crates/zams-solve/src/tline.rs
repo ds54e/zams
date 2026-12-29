@@ -653,10 +653,14 @@ impl Core {
 
 impl Circuit {
     fn line_ramp(&self) -> f64 {
+        let stop = self.core.channel_stop;
         let mut ramp = f64::INFINITY;
         for (_, _, source) in &self.core.sources {
             let edge = match source {
                 Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => {
+                    // Keep the far endpoint of a ramp spanning the stop.
+                    let end = points.partition_point(|&(t, _)| t < stop);
+                    let points = &points[..(end + 1).min(points.len())];
                     // Dense samples of a smooth drive are not separate
                     // full-scale transitions. Use swing / maximum slew.
                     let (lo, hi) = points
@@ -674,7 +678,7 @@ impl Circuit {
                     }
                     (hi - lo) / slew
                 }
-                _ => source.min_edge_time_before(f64::INFINITY),
+                _ => source.min_edge_time_before(stop),
             };
             if edge > 0. {
                 ramp = ramp.min(edge);
@@ -701,12 +705,14 @@ impl Circuit {
             }
             // Fits can have poles far above the source spectrum. For a
             // ramp use the first null of its rectangular derivative.
+            let stop = self.core.channel_stop;
             let hz = self
                 .analytic_sources()
-                .map(crate::AnalyticWaveform::transient_bandwidth)
+                .map(|w| w.transient_bandwidth(stop))
                 .chain(self.transitions.iter().map(|tr| tr.bandwidth()))
                 .fold(self.device_tone_frequency().max(ramp.recip()), f64::max);
-            let jump = !self.core.source_jumps.is_empty() || !self.core.pulse_resets.is_empty();
+            let jump = self.core.source_jumps.first().is_some_and(|&t| t <= stop)
+                || self.next_pulse_reset(0.).is_some_and(|t| t <= stop);
             for channel in self.channels.iter() {
                 bound = bound.min(channel.modal_step_limit(hz, jump, self.core.tolerances[0]));
             }

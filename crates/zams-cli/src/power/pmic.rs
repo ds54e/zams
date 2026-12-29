@@ -1,4 +1,5 @@
 use super::*;
+use crate::devices::{BehaviorKind, Extra};
 use zams_solve::pmic_adjoint::{pmic_adjoint, PmicWindow, RippleExtrema};
 use zams_solve::{Method, Simulator};
 
@@ -8,12 +9,13 @@ Without --sens, run the same checks as zams study pmic.
 With --sens, differentiate a smooth converter from DC on a fixed .tran mesh.
   --source Vin --load Rload   Supply voltage source and load resistor (defaults shown)
   --start T --stop T          Window in seconds (defaults to .tran start and stop)
-  --param NAME,...            Flattened R/L/C or smooth switch axis such as Shi.ron
-                              Repeat to select more. Defaults to all R/L/C and S.ron.
+  --param NAME,...            Flattened R/L/C, smooth switch or Spectre relay axis
+                              Repeat to select more. Defaults to all R/L/C, S.ron
+                              and relay.rclosed. Finite relay.ropen is selectable.
   --metric NAME               Rank efficiency (default), v_out or v_ripple_pp
   --set NAME=VALUE --temp C   Override a deck parameter or temperature
   --threads auto|N            Workers for parameter derivatives (1..256, default 1)
-Use positive passive values, negative VH and finite source edges. No UIC or jumps.
+Use positive passives, negative VH for S switches and finite edges. No UIC or jumps.
 Efficiency is mean load power divided by mean delivered input power. v_out is
 the signed mean load voltage. Ripple uses accepted endpoints and averages exact
 ties. Rank by |p dmetric/dp|. Normalized is p dmetric/dp / metric, null at zero.";
@@ -45,6 +47,16 @@ pub(super) fn run(
             's' => Some(format!("{}.ron", e.name)),
             _ => None,
         }));
+        for (extra, _) in &deck.extra {
+            if let Extra::Behavior {
+                name,
+                kind: BehaviorKind::Relay(_),
+                ..
+            } = extra
+            {
+                params.push(format!("{name}.rclosed"));
+            }
+        }
     }
     let names = params.iter().map(String::as_str).collect::<Vec<_>>();
     let mut config = deck.transient_config()?;
@@ -57,7 +69,7 @@ pub(super) fn run(
     config.initial_step = config.max_step;
     config.osdi_workers = workers;
     crate::limits::transient(config.max_step, stop)?;
-    let circuit = deck.circuit()?;
+    let circuit = deck.sensitivity_circuit()?;
     if !deck.resistances(&circuit)?.is_empty() {
         return Err("pmic --sens does not support behavioral resistance".into());
     }

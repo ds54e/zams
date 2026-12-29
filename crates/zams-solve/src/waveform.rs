@@ -416,11 +416,15 @@ impl AnalyticWaveform {
         (initial != pulsed && (up != down || rise != fall)).then_some([(up, rise), (down, fall)])
     }
 
-    pub(crate) fn transient_bandwidth(&self) -> f64 {
+    pub(crate) fn transient_bandwidth(&self, stop: f64) -> f64 {
+        if self.delays[0] >= stop {
+            return 0.;
+        }
         match self.shape {
-            Shape::Exp { .. } => self
-                .exp_edges()
-                .map_or(0., |[(_, rise), (_, fall)]| (TAU * rise.min(fall)).recip()),
+            Shape::Exp { .. } => self.exp_edges().map_or(0., |[(_, rise), (end, fall)]| {
+                let tau = if end < stop { rise.min(fall) } else { rise };
+                (TAU * tau).recip()
+            }),
             Shape::Sin {
                 amplitude,
                 tone,
@@ -1067,7 +1071,7 @@ mod tests {
             assert_eq!(wave.repeats(0., 1.), constant);
             assert_eq!(wave.exp_edges().is_none(), constant);
             assert_eq!(
-                wave.transient_bandwidth(),
+                wave.transient_bandwidth(10.),
                 if constant { 0. } else { (TAU * fall).recip() }
             );
         }

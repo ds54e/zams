@@ -1353,6 +1353,7 @@ pub struct CircuitBuilder {
     tlines: Vec<Line>,
     delay_taps: Vec<DelayTap>,
     channels: Vec<crate::passive::Channel>,
+    pub(crate) tran_stop: Option<f64>,
     pub(crate) lumped_channels: Vec<crate::passive::Channel>,
     pub(crate) lumped_states: usize,
     controlled_sources: usize,
@@ -4320,6 +4321,12 @@ impl CircuitBuilder {
             plans: Default::default(),
             env,
             affine_probe_limits: circuit_probe::affine_probe_limits(inputs),
+            // A measured channel only needs to resolve sources driving it
+            // during this .tran. Unbounded simulations keep the full waveform.
+            channel_stop: self
+                .tran_stop
+                .filter(|_| self.channels.iter().any(|c| c.measured_through().is_some()))
+                .unwrap_or(f64::INFINITY),
             line_bound: self
                 .tlines
                 .iter()
@@ -4609,6 +4616,7 @@ struct Core {
     affine_probe_limits: Option<(f64, f64)>,
     tlines: Vec<Line>,
     delay_taps: Vec<DelayTap>,
+    channel_stop: f64,
     line_bound: f64,
     wave_rows: Vec<Arc<[Node]>>,
     lumped_channels: Vec<crate::passive::Channel>,
@@ -16517,11 +16525,12 @@ impl Circuit {
                 .any(|r| r.next_break(t.next_down()) == Some(t))
     }
     fn analytic_sources(&self) -> impl Iterator<Item = &crate::AnalyticWaveform> {
+        let stop = self.core.channel_stop;
         self.core
             .sources
             .iter()
-            .filter_map(|(_, _, source)| match source {
-                Source::Analytic(wave) => Some(wave),
+            .filter_map(move |(_, _, source)| match source {
+                Source::Analytic(wave) if wave.breaks()[0] < stop => Some(wave),
                 _ => None,
             })
     }
@@ -17391,19 +17400,31 @@ impl Circuit {
 
     /// Shortest positive interval between corners on a piecewise-linear source.
     pub fn min_source_interval(&self) -> f64 {
+        self.min_source_interval_before(f64::INFINITY)
+    }
+
+    fn min_source_interval_before(&self, stop: f64) -> f64 {
         self.core
             .sources
             .iter()
             .map(|(_, _, source)| match source {
                 Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => points
                     .windows(2)
+                    .take_while(|w| w[0].0 < stop)
                     .map(|w| w[1].0 - w[0].0)
                     .filter(|width| *width > 0.)
                     .fold(f64::INFINITY, f64::min),
-                Source::Pulse(p) => [p.rise, p.width, p.fall, p.period - p.active_duration()]
-                    .into_iter()
-                    .filter(|width| *width > 0.)
-                    .fold(f64::INFINITY, f64::min),
+                Source::Pulse(p) => [
+                    (0., p.rise),
+                    (p.rise, p.width),
+                    (p.rise + p.width, p.fall),
+                    (p.active_duration(), p.period - p.active_duration()),
+                ]
+                .into_iter()
+                .filter_map(|(start, width)| {
+                    (p.delay + start < stop && width > 0.).then_some(width)
+                })
+                .fold(f64::INFINITY, f64::min),
                 _ => f64::INFINITY,
             })
             .fold(f64::INFINITY, f64::min)
@@ -17439,6 +17460,7 @@ impl Circuit {
             }
         }
         if prepare_band && self.channels.iter().any(|c| c.fit_band_hz().is_some()) {
+            let stop = self.core.channel_stop;
             // Engineering bandwidth of a linear ramp (0.35 / rise time).
             // Ignore constant PWL intervals, including short plateaus.
             let mut hz = self
@@ -17454,17 +17476,17 @@ impl Circuit {
             let mut pulse_band = 0_f64;
             for (_, _, source) in &self.core.sources {
                 let rate = match source {
-                    Source::Pulse(p) if p.lo != p.hi => {
+                    Source::Pulse(p) if p.lo != p.hi && p.delay < stop => {
                         // Even a triangular pulse has a third harmonic. Keep it
                         // inside the verified band of the segmented line so it
                         // cannot coincide with the first Bragg reflection.
                         pulse_band = pulse_band.max(3. / p.period);
                         p.period.recip()
                     }
-                    Source::Analytic(w) => w.transient_bandwidth(),
+                    Source::Analytic(w) => w.transient_bandwidth(stop),
                     _ => 0.,
                 };
-                hz = hz.max(rate).max(0.35 / source.min_edge_time_before(f64::INFINITY));
+                hz = hz.max(rate).max(0.35 / source.min_edge_time_before(stop));
             }
             for channel in Arc::make_mut(&mut self.channels) {
                 channel.prepare_band(hz, pulse_band)?;
@@ -17490,7 +17512,7 @@ impl Circuit {
         // resolve the shortest driven pulse at the external ports, on
         // every subsequent reflection and on fixed as well as adaptive grids.
         let delay_limit = if self.channels.iter().any(|c| c.needs_delay_resolution()) {
-            self.min_source_interval() / 16.
+            self.min_source_interval_before(self.core.channel_stop) / 16.
         } else {
             f64::INFINITY
         };

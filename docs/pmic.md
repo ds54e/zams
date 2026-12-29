@@ -40,11 +40,15 @@ zams pmic --sens --netlist crates/zams-cli/examples/pmic_ldo.sp --metric v_out \
 The solver starts at DC and uses fixed TR-BDF2 steps by default. An explicit
 integration method and maximum step in the deck take precedence. Choose a step
 that resolves each switching edge. Halve it to check convergence of input power
-and ripple. Both switching examples use 2 ns. Use positive passives, smooth
-switches with negative `VH` and continuous drive waveforms. The adjoint holds
+and ripple. Both switching examples use 2 ns. Use positive passives, negative
+`VH` for SPICE `S` switches and continuous drive waveforms. The adjoint holds
 the accepted mesh fixed. Run decks with mandatory `.assert` checks through
 `zams sim --soa` separately. Both sensitivity commands reject these checks and
 startup overrides.
+
+The default ranking includes R, L, C and the on-resistance of each switch
+(`ron` for SPICE `S`, `rclosed` for Spectre `relay`). Use `--param Slo.rclosed`
+to select a single relay contact. A finite `ropen` can also be selected.
 
 `summary.efficiency` is mean load power divided by mean power delivered by
 the selected voltage source. `v_out` is the mean voltage in load pin order.
@@ -149,6 +153,8 @@ bind the following metrics. Without a limit the measurement is reported.
 | `soa` | `devices` array with `name`, `voltage` and/or `current` | Per-device `max_v`, `max_i`, `max_w` |
 
 PSRR is −20 log10 of the output magnitude for a unit supply perturbation.
+Exactly zero gain gives infinite PSRR and passes any finite `min_db`.
+JSON reports null for the value and margin and explains the zero gain in `reason`.
 Settling uses the last band entry and requires the final 10% of the
 observation window to be in regulation. Startup drop measures the largest
 decline from any earlier high. Foldback uses absolute current immediately

@@ -10,6 +10,130 @@ use zams_solve::{
     Complex64 as C,
 };
 
+// Compare the accepted times and voltages bit for bit, including the step
+// count. A measurement alone can hide a pathological step limit.
+fn nport_transient(dir: &std::path::Path, deck: &str, expected: f64) -> Vec<u8> {
+    fs::write(dir.join("test.sp"), deck).unwrap();
+    let run = |threads: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(dir)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(["sim", "test.sp", "--probe", "v(b)", "--threads", threads])
+            .args(["--wave-grid", "accepted", "--wave-out", "out.zwf"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{deck}\n{log}");
+        let level: f64 = log
+            .trim()
+            .strip_prefix("level = ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((level - expected).abs() < 1e-6, "{deck}\n{log}");
+        let wave = fs::read(dir.join("out.zwf")).unwrap();
+        let reader = zams_cli::xwf2::Reader::open(std::io::Cursor::new(&wave)).unwrap();
+        assert!(
+            reader.rows() < 10_000,
+            "{} samples for {deck}",
+            reader.rows()
+        );
+        wave
+    };
+    let one = run("1");
+    assert!(one == run("4"), "thread-dependent waveform for {deck}");
+    one
+}
+
+#[test]
+fn rounded_shunt_capacitor_has_no_spurious_flight_time() {
+    let dir = test_dir::create("nport-shunt");
+    let circuit = r#"200 fF shunt
+V1 s 0 PULSE(0 1 200p 200p 200p 2n 10n)
+Rs s a 50
+Y1 a 0 b 0 nport file="c.s2p"
+Rl b 0 50"#;
+    for (digits, points) in [(9, 201), (10, 201), (8, 201), (12, 201), (9, 101)] {
+        let mut file = String::from("# Hz S RI R 50\n");
+        for k in 0..points {
+            let f = 2e10 * k as f64 / (points - 1) as f64;
+            let x = C::new(0., std::f64::consts::TAU * f * 200e-15 * 25.);
+            let one = C::new(1., 0.);
+            let r = (x * -1.) / (one + x);
+            let t = one / (one + x);
+            write!(file, "{f}").unwrap();
+            for v in [r, t, t, r] {
+                write!(file, " {:.*e} {:.*e}", digits - 1, v.re, digits - 1, v.im).unwrap();
+            }
+            file.push('\n');
+        }
+        fs::write(dir.join("c.s2p"), file).unwrap();
+        // Check a short prefix first so a regression fails before the long run.
+        for (tran, at, expected) in [("10f 10f", "10f", 0.), ("10p 5n", "2n", 0.5)] {
+            let deck = format!("{circuit}\n.tran {tran}\n.meas tran level find v(b) at={at}\n.end");
+            nport_transient(&dir, &deck, expected);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nport_bandwidth_and_step_limits_use_only_edges_in_the_transient() {
+    let dir = test_dir::create("nport-window");
+    let mut file = String::from("# Hz S RI R 50\n");
+    for k in 0..=100 {
+        let f = 1e8 * k as f64;
+        let y = C::new(1. / 50., std::f64::consts::TAU * f * 1e-12);
+        let one = C::new(1., 0.);
+        let g = (one - y * 50.) / (one + y * 50.);
+        writeln!(file, "{f} {:.11e} {:.11e}", g.re, g.im).unwrap();
+    }
+    fs::write(dir.join("rc.s1p"), file).unwrap();
+    let deck = |source: &str| {
+        format!(
+            r#"50 ohms in parallel with 1 pF
+V1 s 0 {source}
+Rs s b 50
+Y1 b 0 nport file="rc.s1p"
+.tran 10n 1u
+.meas tran level find v(b) at=500n
+.end"#
+        )
+    };
+    let run = |source| nport_transient(&dir, &deck(source), 0.5);
+    let cut = run("PWL(0 0 1n 0 101n 1)");
+    assert!(cut == run("PWL(0 0 1n 0 101n 1 2u 1 2.00001u 0)"));
+    assert!(cut == run("PWL(0 0 1n 0 101n 1 1u 1 1.00001u 0)"));
+    let pulse = run("PULSE(0 1 1n 100n 100n 5u 6u)");
+    assert!(pulse == run("PULSE(0 1 1n 100n 100n 5u 5u)"));
+    assert!(pulse == run("PULSE(0 1 1n 100n 1p 5u 6u)"));
+    nport_transient(&dir, &deck("PULSE(0 1 2u 1p 1p 5p 10p)"), 0.);
+    run("EXP(0 1 1n 10n 2u 1p)");
+    // Keep the run short even if the measurement mesh resolves the late tone.
+    let delayed = deck("SIN(0 1 100g 2u)")
+        .replace("10n 1u", "10p 1n")
+        .replace("500n", "500p");
+    nport_transient(&dir, &delayed, 0.);
+    // A fast ramp beginning before tstop still counts even if it ends later.
+    for source in [
+        "PWL(0 0 999.995n 0 1000.005n 1)",
+        "PULSE(0 1 1n 100n 1p 100n 2u)",
+        "EXP(0 1 1n 10n 200n 1p)",
+        "SIN(0 1 100g 1n)",
+    ] {
+        fs::write(dir.join("test.sp"), deck(source)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(["sim", "test.sp"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("source bandwidth exceeds Touchstone fmax"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn parallel_tank_round_trip_is_causal_on_linear_grids() {
     let dir = test_dir::create("parallel-tank");
