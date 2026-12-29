@@ -93,6 +93,42 @@ R1 o1 0 1k"
 }
 
 #[test]
+fn issue_2060_switch_opening_preserves_the_input_power_measurement() {
+    // The threshold crossings are 510 ns apart. Include off-state leakage.
+    let expected = 24. * 24. * (0.255 / 6.11 + 0.745 / 1_000_006.01);
+    for readout in [
+        ".meas tran p avg par('-v(in0)*i(Vin)')",
+        "Bx x 0 V={-24*i(Vin)}\n.meas tran p avg v(x)",
+    ] {
+        let deck = Deck::new(&format!(
+            "Switched load behind 10 milliohms
+Vin in0 0 24
+Rin in0 in 10m
+S1 in sw g 0 sm
+RL sw 0 6
+Vg g 0 PULSE(0 5 1u 10n 10n 0.5u 2u)
+.model sm sw vt=2.5 vh=0 ron=0.1 roff=1meg
+.tran 20n 11u
+{readout} from=1u to=11u
+.end"
+        ));
+        let run = |threads| {
+            let out = deck.run("sim", &["--threads", threads]);
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{log}");
+            log.lines()
+                .find_map(|s| s.strip_prefix("p = "))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let watts = run("1");
+        assert_eq!(watts.to_bits(), run("4").to_bits());
+        close(watts, expected, 1e-8);
+    }
+}
+
+#[test]
 fn signed_power_is_consistent_across_live_sources() {
     let deck = Deck::new(
         "signed power

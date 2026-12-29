@@ -1692,15 +1692,21 @@ impl Shot {
         }
         let mut work = StepWorkspace::default();
         let mut column = vec![0.; n];
-        let values = crate::floquet::projected_values(n - 1, n - 1, 24, |v| {
-            column[..p].copy_from_slice(&v[..p]);
+        // Arnoldi mixes voltages and ddt states that can differ by a factor
+        // of omega. Apply D^-1 P D with the same component scales as the
+        // shooting correction. A full projection already uses unmixed axes.
+        const KRYLOV: usize = 24;
+        let scale = |i: usize| if n - 1 > KRYLOV { self.scale[i] } else { 1. };
+        let section = || (0..n).filter(|&i| i != p);
+        let values = crate::floquet::projected_values(n - 1, n - 1, KRYLOV, |v| {
             column[p] = 0.;
-            column[p + 1..].copy_from_slice(&v[p..]);
+            for (i, &x) in section().zip(v) {
+                column[i] = x * scale(i);
+            }
             apply_steps(&self.steps, &mut column, false, &mut work);
             let dt = column[p] / speed;
-            Ok((0..n)
-                .filter(|&i| i != p)
-                .map(|i| (-dt).mul_add(self.period_column[i], column[i]))
+            Ok(section()
+                .map(|i| (-dt).mul_add(self.period_column[i], column[i]) / scale(i))
                 .collect())
         })
         .map_err(|e| error(e.to_string()))?;

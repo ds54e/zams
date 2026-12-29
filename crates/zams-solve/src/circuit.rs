@@ -4087,6 +4087,7 @@ impl CircuitBuilder {
         }
         let mut native_storage = vec![false; dim];
         let mut implicit_storage = Vec::new();
+        let mut native_voltage_rows = Vec::new();
         let mut storage_rows: Vec<_> = (0..dim)
             .map(|i| q.kind[i] == StorageKind::Device || !q.pat.row(i).is_empty())
             .collect();
@@ -4134,6 +4135,13 @@ impl CircuitBuilder {
                     thermal[row as usize] |= is_thermal;
                     if class != SlotClass::Flow {
                         dc_voltage_rows.push(row as usize);
+                    } else if arena.is_voltage_residual(slot) {
+                        // Newton checks assembled rows. The integration
+                        // history also checks device-local slots. Allocate
+                        // the mask only for models with a voltage law.
+                        native_voltage_rows.resize(storage_rows.len(), false);
+                        native_voltage_rows[row as usize] = true;
+                        native_voltage_rows[start + slot] = true;
                     }
                 }
             }
@@ -4298,6 +4306,7 @@ impl CircuitBuilder {
                 || core.thermal != thermal
                 || core.storage_rows != storage_rows
                 || core.native_storage != native_storage
+                || core.native_voltage_rows != native_voltage_rows
                 || core.dc_voltage_rows != laws.dc_voltage_rows
                 || core.traits != traits
                 || core.ic_nodes != self.ic_nodes
@@ -4419,6 +4428,7 @@ impl CircuitBuilder {
             storage_rows,
             native_storage,
             implicit_storage,
+            native_voltage_rows,
             auxiliary_rows: self.auxiliary_rows,
             nonlinear_voltage_rows,
             diode_supplies,
@@ -4713,6 +4723,7 @@ struct Core {
     storage_rows: Vec<bool>,
     native_storage: Vec<bool>,
     implicit_storage: Vec<(usize, [f64; 2])>,
+    native_voltage_rows: Vec<bool>,
     auxiliary_rows: Vec<Node>,
     nonlinear_voltage_rows: Vec<usize>,
     diode_supplies: Vec<usize>,
@@ -7515,7 +7526,7 @@ impl ReducedNewton {
             let scale = if circuit.source_branch(i) {
                 vntol
             } else {
-                circuit.residual_atol(i, abstol)
+                circuit.transient_residual_atol(i)
             };
             match residual_scales.last_mut() {
                 Some((end, last)) if *last == scale => *end = row + 1,
@@ -9680,7 +9691,7 @@ impl Circuit {
             history,
             linear_prefix: assemble_charge.then_some(reduced.linear_prefix),
             k,
-            atol: abstol.min(THERMAL_F_ATOL),
+            atol: abstol.min(THERMAL_F_ATOL).min(self.core.tolerances[2]),
             reltol,
             inconclusive: &scratch.inconclusive,
             injections: &mut scratch.injections,
@@ -9722,7 +9733,7 @@ impl Circuit {
                 flow.scale[i],
                 builtin[i] + native.map_or(0., |n| n.q[i]),
                 history[i],
-                self.residual_atol(i, abstol),
+                self.transient_residual_atol(i),
             );
             if !finite {
                 return true;
@@ -14188,6 +14199,15 @@ impl Circuit {
             electrical
         }
     }
+    // A native V contribution solves for a current, but the constraint
+    // on that row is in volts. Keep DC's separate strict residual budget.
+    fn transient_residual_atol(&self, row: usize) -> f64 {
+        if self.core.native_voltage_rows.get(row) == Some(&true) {
+            self.core.tolerances[2]
+        } else {
+            self.residual_atol(row, self.current_tolerance())
+        }
+    }
     pub(crate) fn flow_atol(&self, row: usize) -> f64 {
         // Inductor branches are allocated in row order. Their flux rate
         // is a voltage, even though the state used in dQ/dx is a current.
@@ -14199,7 +14219,7 @@ impl Circuit {
         {
             self.core.flux_rate_atol
         } else {
-            self.residual_atol(row, self.current_tolerance())
+            self.transient_residual_atol(row)
         }
     }
     /// Built-in charge scales with its actual magnitude. Flux and native
@@ -20583,7 +20603,7 @@ impl Circuit {
                 let plateau = if iter >= 11
                     && builtin
                     && !w.limited
-                    && (transient || (!small && matches!(eq, Equation::Dc(_))))
+                    && (transient || (!small && matches!(eq, Equation::Dc(_) | Equation::Jump(..))))
                 {
                     let norm = x
                         .iter()
@@ -20600,11 +20620,16 @@ impl Circuit {
                         Equation::Dc(p) => {
                             self.dc_converged(t, x, p, w, dc::ResidualCheck::Standard)
                         }
+                        // Across a switch edge, roundoff in a low-resistance
+                        // feed can jitter a dependent voltage. Require a real
+                        // stall and verify KCL and charge at y below.
+                        Equation::Jump(..) => false,
                         _ => true,
                     };
                     iter >= 12
                         && norm.is_finite()
-                        && trust_radius.is_none_or(|r| self.excursion_by(|i| y[i] - x[i]) <= r.radius())
+                        && trust_radius
+                            .is_none_or(|r| self.excursion_by(|i| y[i] - x[i]) <= r.radius())
                         && self.deck_update(x, &y, w, eq)
                         && (stalled || balanced_input(w))
                 } else {
@@ -21022,7 +21047,7 @@ impl Circuit {
         let native = workspace.native.as_ref().unwrap();
         let differential = &workspace.projection.differential;
         let _balance = crate::profiling::NewtonMisc::Balance.enter();
-        let [reltol, abstol, _] = self.core.tolerances;
+        let [reltol, _, _] = self.core.tolerances;
         let scratch = &mut workspace.newton_scratch;
         let recovery_capacitance = match eq {
             Equation::Jump(target, _) if mode == JumpSolve::Refined => Some(
@@ -21088,7 +21113,7 @@ impl Circuit {
                 if !r.is_finite() || !s.is_finite() {
                     return false;
                 }
-                let tolerance = self.residual_atol(i, abstol) + reltol * s + roundoff;
+                let tolerance = self.transient_residual_atol(i) + reltol * s + roundoff;
                 if r.abs() <= tolerance {
                     return true;
                 }
@@ -21141,7 +21166,7 @@ impl Circuit {
             workspace.workers,
             |start, rows| {
                 for (i, a) in rows.iter_mut().enumerate() {
-                    *a = self.residual_atol(start + i, abstol);
+                    *a = self.transient_residual_atol(start + i);
                 }
             },
         )?;

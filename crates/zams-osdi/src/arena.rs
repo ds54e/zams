@@ -1999,6 +1999,17 @@ impl OsdiArena {
                         == JACOBIAN_ENTRY_RESIST
             })
     }
+    /// Only a flow slot made entirely of voltage equations takes a voltage
+    /// residual tolerance. Noise drives and switched V/I laws can also be flows.
+    pub fn is_voltage_residual(&self, slot: usize) -> bool {
+        let m = self.model();
+        self.scatter.local_is_flow.get(slot) == Some(&true)
+            && self.scatter.node_mapping.iter().enumerate().all(|(i, &s)| {
+                s as usize != slot
+                    || (m.node_class[i] == crate::SlotClass::Flow
+                        && m.flow_residual[i] == FlowResidual::Voltage)
+            })
+    }
     /// Descriptor rows with a reactive residual, including charge that depends only on time.
     pub fn reactive_residuals(&self) -> impl Iterator<Item = bool> + '_ {
         self.model()

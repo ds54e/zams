@@ -1,21 +1,12 @@
-//! Split an unresolved phase/amplitude pair in the continuous HB pencil.
+//! Split an unresolved phase/transverse pair in the continuous HB pencil.
 use super::*;
 use crate::linear::SparseFactor;
-
-fn transpose(a: &Matrix) -> Matrix {
-    let mut t = Matrix::new(a.dim());
-    for i in 0..a.dim() {
-        for &(j, v) in a.row(i) {
-            t.add(j, i, v);
-        }
-    }
-    t
-}
 
 // Independently reduce J+sC to a two-quadrature port. Clamp its real and
 // imaginary parts in turn. The returned port currents give Y(0), and the
 // currents after backsolving -C x give Y'(0). One root is free phase, so
 // the slow amplitude exponent is -tr(Y'(0)^-1 Y(0)) to first order.
+// The transposed pencil gives Y^T with the same trace estimate.
 fn port_rate(j: &Matrix, c: &Matrix, port: [usize; 2]) -> Result<f64> {
     let n = j.dim();
     let mut clamp = Matrix::new(n);
@@ -52,34 +43,21 @@ fn port_rate(j: &Matrix, c: &Matrix, port: [usize; 2]) -> Result<f64> {
 }
 
 pub(super) fn certify(
-    jacs: &[Jacobian],
-    x: &[Vec<Z>],
-    ppv: &[Vec<Z>],
-    b: &[Vec<Z>],
+    j: &Matrix,
+    c: &Matrix,
+    dim: usize,
+    phase_slot: usize,
     f0: f64,
 ) -> Result<(f64, f64)> {
-    let k = x.len() - 1;
-    let dim = x[0].len();
-    let mut j = transpose(&harmonic_transpose(jacs, k, TAU * f0, false));
-    let ct = harmonic_transpose(jacs, k, 0., true);
-    let c = transpose(&ct);
+    // Work with the same bordered transpose as the timing adjoint.
+    // Each nonzero left mode satisfies b^T v = 0 since b = C x' and
+    // J x' = 0. This avoids the large phase shift of the right mode
+    // when a slow bias perturbation changes the oscillator frequency.
     let size = j.dim() - 1;
-    let (slot, _) = phase_border(x)?;
-    let p = slot % dim;
-    let expected = port_rate(&j, &c, [dim + p, 2 * dim + p])?;
-    // The packed left vector has double weight on non-DC harmonics.
-    let mut left = pack(ppv);
-    for a in &mut left[dim..] {
-        *a *= 2.;
-    }
-    left.push(0.);
-    let row = ct.product(&left);
-    for (i, value) in pack(b).into_iter().enumerate() {
-        j.add(i, size, value);
-        j.add(size, i, row[i]);
-    }
-    let mut lu = SparseFactor::analyze(&j)?;
-    lu.factor(&j)?;
+    let p = phase_slot % dim;
+    let expected = port_rate(j, c, [dim + p, 2 * dim + p])?;
+    let mut lu = SparseFactor::analyze(j)?;
+    lu.factor(j)?;
     let mut work = vec![0.; size + 1];
     let mut inverse = |v: &[f64]| {
         let mut rhs = c.product(v);
@@ -94,18 +72,13 @@ pub(super) fn certify(
         .map_err(|e| error(e.to_string()))?;
     let root = roots[0];
     let lambda = root.re.recip();
-    if !(lambda.is_finite()
-        && lambda < 0.
-        && root.im.abs() <= 1e-6 * root.re.abs()
-        && (expected / lambda - 1.).abs() <= 0.02)
-    {
+    if !(lambda.is_finite() && lambda < 0. && root.im.abs() <= 1e-6 * root.re.abs()) {
         return Err(error(format!(
             "unresolved exponent {lambda:e}, port estimate {expected:e}"
         )));
     }
-    // Recover the isolated eigenvector and test the original pencil,
-    // including the physical phase row omitted by the constrained solve.
-    let mut v = pack(x);
+    // Start densely since the orbit itself need not excite a bias pole.
+    let mut v: Vec<_> = (1..=size).map(|i| (i as f64).cos()).collect();
     let norm = |a: &[f64]| a.iter().fold(0_f64, |r, x| r.hypot(*x));
     for _ in 0..8 {
         v = inverse(&v);
@@ -114,14 +87,24 @@ pub(super) fn certify(
             *a /= scale;
         }
     }
+    // A one-way bias network has a left mode supported entirely at DC.
+    // If the port estimate cannot confirm the mode, require the DC part
+    // alone to satisfy every harmonic of the original pencil.
+    let amplitude = (expected / lambda - 1.).abs() <= 0.02;
+    if !amplitude {
+        v[dim..].fill(0.);
+    }
+    // Drop the border reaction to test every physical equation of the
+    // unbordered pencil, including the one at the phase slot.
     v.push(0.);
     let mut residual = j.product(&v);
     let cv = c.product(&v);
     for (r, q) in residual.iter_mut().zip(&cv) {
         *r += lambda * q;
     }
-    let defect = norm(&residual[..size]) / norm(&cv);
-    if !defect.is_finite() || defect > 1e-3 * lambda.abs() {
+    let charge = norm(&cv);
+    let defect = norm(&residual[..size]) / charge;
+    if !charge.is_finite() || !defect.is_finite() || defect > 1e-3 * lambda.abs() {
         return Err(error(format!(
             "eigen-residual {defect:e} for exponent {lambda:e}"
         )));
@@ -155,11 +138,15 @@ fn deflation_rejects_hidden_growth_and_isolated_charge() {
         let bins = |v, i| [vec![Z::default(); 3], vec![v, i, Z::default()]];
         let x = bins(Z::new(0.5, 0.), Z::new(0., -0.25));
         let b = bins(Z::new(0., 0.25), Z::new(0.5, 0.));
-        let ppv = bins(Z::new(0., 1.), Z::new(0.5, 0.));
-        certify(&jacs, &x, &ppv, &b, f0)
+        let border = phase_border(&x)?;
+        let j = bordered_transpose(&jacs, &b, border, TAU * f0);
+        let c = harmonic_transpose(&jacs, 1, 0., true);
+        certify(&j, &c, 3, border.0, f0)
     };
     let (_, gap) = certify_mode(-1.).unwrap();
     assert!((gap / -(-1e-7 / f0).exp_m1() - 1.).abs() < 1e-6);
+    let (_, gap) = certify_mode(-1e-8 * f0).unwrap();
+    assert!((gap / -(-1e-8_f64).exp_m1() - 1.).abs() < 1e-6);
     let err = certify_mode(1e-8 * f0).unwrap_err().to_string();
     assert!(err.contains("unresolved exponent"), "{err}");
     let err = certify_mode(0.).unwrap_err().to_string();

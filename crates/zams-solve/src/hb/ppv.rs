@@ -504,12 +504,12 @@ impl Circuit {
         } else {
             None
         };
-        let assembled = |jacs: &[Jacobian]| -> Result<_> {
-            let matrix = bordered_transpose(jacs, &b[..=k], border, omega);
+        let assemble = |jacs: &[Jacobian]| bordered_transpose(jacs, &b[..=k], border, omega);
+        let solve_assembled = |matrix: &Matrix| -> Result<_> {
             let mut rhs = vec![0.; matrix.dim()];
             *rhs.last_mut().unwrap() = 1.;
             let (mut w, _) =
-                crate::linear::solve(&matrix, &rhs, &Backend::Sparse).map_err(|e| {
+                crate::linear::solve(matrix, &rhs, &Backend::Sparse).map_err(|e| {
                     if deflate {
                         error(format!("undecidable transverse Floquet phase border: {e}"))
                     } else {
@@ -525,8 +525,9 @@ impl Circuit {
             }
             Ok((v1, mu))
         };
-        let (v1, mu) = if order <= 128 || deflate {
-            assembled(&e.jacobians)?
+        let assembled = (order <= 128 || deflate).then(|| assemble(&e.jacobians));
+        let (v1, mu) = if let Some(matrix) = &assembled {
+            solve_assembled(matrix)?
         } else {
             match iterative_adjoint(&system, std::mem::take(&mut e.jacobians), &b[..=k], border) {
                 Err(err) if order <= MAX_ASSEMBLED_ORDER && gmres_exhausted(&err) => {
@@ -543,7 +544,7 @@ impl Circuit {
                     if let Some(plan) = &conversion {
                         plan.resample(&mut samples.jacobians);
                     }
-                    assembled(&samples.jacobians)?
+                    solve_assembled(&assemble(&samples.jacobians))?
                 }
                 result => result?,
             }
@@ -567,7 +568,9 @@ impl Circuit {
         let (transverse_radius, transverse_margin) = match mesh {
             stability::AutonomousMesh::Resolved(r) => (r, 1. - r),
             stability::AutonomousMesh::UnresolvedPair => {
-                deflated::certify(&e.jacobians, x, &v1, &b[..=k], orbit.frequency_hz)
+                let j = assembled.as_ref().unwrap();
+                let c = harmonic_transpose(&e.jacobians, k, 0., true);
+                deflated::certify(j, &c, dim, border.0, orbit.frequency_hz)
                     .map_err(|e| error(format!("autonomous transverse Floquet deflation: {e}")))?
             }
         };

@@ -40,13 +40,18 @@ static uint32_t stamp(void *h, void *inst, void *model, OsdiSimInfo *s) {
     branch(i->q, i->c, 0, 1, -1.4e-12*root, 1e-12/root);
     if (m->scale == 2) i->c[0] += 1e-9;
     if (m->scale == 3) i->f[0] = NAN;
-#elif defined(VOLTAGE) || defined(COMPARATOR)
-    // V(p) <+ scale*tanh(10*V(n)), with branch current in slot 2.
+#elif defined(VOLTAGE) || defined(COMPARATOR) || defined(FEEDBACK)
+    // Voltage contribution at p, with branch current in slot 2.
     branch(i->f, i->g, 0, 1, -i->op, -m->scale/m->r);
-    double y = tanh(10.*v[1]);
     i->f[0] = v[2]; i->g[2] = 1.;
+#ifdef FEEDBACK
+    i->f[2] = v[0]-m->scale*(v[1]-v[0]);
+    i->g[2*N] = 1.+m->scale; i->g[2*N+1] = -m->scale;
+#else
+    double y = tanh(10.*v[1]);
     i->f[2] = v[0]-m->scale*y;
     i->g[2*N] = 1.; i->g[2*N+1] = -10.*m->scale*(1.-y*y);
+#endif
     i->f[3] = v[3]; i->g[3*N+3] = 1.;
 #elif defined(POLE) || defined(TRANSFER)
     branch(i->f, i->g, 0, 1, -i->op, -m->scale/m->r);
@@ -101,16 +106,25 @@ MOCK_INIT(descriptor_init) {
 #ifdef HV
     d.name = "hisimhv_va";
     params[1].name[0] = "vds_max";
-#elif defined(VOLTAGE) || defined(COMPARATOR)
-#ifdef COMPARATOR
+#elif defined(VOLTAGE) || defined(COMPARATOR) || defined(FEEDBACK)
+#if defined(COMPARATOR) || defined(FEEDBACK)
     // A charge-free voltage contribution has no reactive residual slots.
     for (int k=0; k<N; ++k) nodes[k].react_residual_off = X;
 #endif
     nodes[2].is_flow = true;
     nodes[2].units = "A";
     nodes[2].residual_units = "V";
-    for (int k=0; k<NN; ++k)
-        if (k != 2*N+1) jac[k].flags |= JACOBIAN_ENTRY_RESIST_CONST;
+#ifdef FEEDBACK
+    // The other flow equation constrains current to zero.
+    nodes[3].is_flow = true;
+    nodes[3].units = nodes[3].residual_units = "A";
+#endif
+    for (int k=0; k<NN; ++k) {
+#ifndef FEEDBACK
+        if (k == 2*N+1) continue;
+#endif
+        jac[k].flags |= JACOBIAN_ENTRY_RESIST_CONST;
+    }
 #else
 #ifdef JUNCTION
     int entries[] = {0, 1, 2, 3};
@@ -372,6 +386,64 @@ fn displacement_and_flux_jacobians_match_at_one_and_four_threads() -> Result<()>
         Ok(bits)
     };
     assert_eq!(run(1)?, run(4)?);
+    Ok(())
+}
+
+#[test]
+fn issue_2064_osdi_buffer_uses_voltage_tolerance_for_its_branch_equation() -> Result<()> {
+    use crate::{Config, Method, Simulator};
+    let mut b = reactive_fixture("-DFEEDBACK")?;
+    let [input, out] = ["in", "out"].map(|name| b.node(name));
+    b.voltage(input, GROUND, Source::Dc(2.5));
+    b.resistor(out, GROUND, 1e3);
+    let gain = 1e5;
+    b.add_osdi_instance(
+        "reactive",
+        &[("scale".into(), gain)],
+        &[],
+        &[],
+        &[out, input],
+        27.,
+    )?;
+    let local = b.arenas[0].scatter().node_mapping[2] as usize;
+    let c = b.build()?;
+    let branch = c.osdi_node(0, "y").unwrap();
+    let [_, abstol, vntol] = c.newton_tolerances();
+    // Rounding the closed-loop voltage to f64 leaves a residual of about
+    // 8.56e-12 V in the high-gain equation.
+    let expected = 2.5 * gain / (gain + 1.);
+    let residual = (expected - gain * (2.5 - expected)).abs();
+    assert!(abstol < residual && residual < vntol);
+    assert_eq!(c.flow_atol(branch.0), vntol);
+    assert_eq!(c.flow_atol(c.initial().len() + local), vntol);
+    assert_eq!(c.flow_atol(c.osdi_node(0, "z").unwrap().0), abstol);
+    assert_eq!(c.flow_atol(out.0), abstol);
+    for method in [
+        Method::SpiceTrap,
+        Method::Gear2,
+        Method::BackwardEuler,
+        Method::TrBdf2,
+    ] {
+        let run = |osdi_workers| -> Result<_> {
+            let cfg = Config {
+                method,
+                osdi_workers,
+                initial_step: 5e-9,
+                max_step: 5e-9,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, cfg, vec![], true)?;
+            let dc = sim.voltage(out);
+            assert!((dc - expected).abs() < 1e-14);
+            while sim.time < 1e-6 {
+                sim.step(1e-6)?;
+            }
+            assert_eq!(sim.stats.rejection_reasons.newton, 0);
+            assert!((sim.voltage(out) - dc).abs() < 1e-14);
+            Ok((sim.trajectory_hash, sim.voltage(out).to_bits()))
+        };
+        assert_eq!(run(1)?, run(4)?);
+    }
     Ok(())
 }
 

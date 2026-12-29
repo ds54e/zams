@@ -204,6 +204,104 @@ fn plain_autonomous_readouts_reject_unstable_cycles() {
     }
 }
 
+fn lc_readout(bench: &Bench, analysis: &str, deck: &str, args: &[&str]) -> (String, String) {
+    let run = |threads| {
+        let args = [args, &["--probe", "v(op)", "--threads", threads]].concat();
+        bench.analysis(analysis, "lc.sp", deck, &args)
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    let log = String::from_utf8_lossy(&serial.stderr).into_owned();
+    (success(serial), log)
+}
+
+#[test]
+fn issue_2052_shooting_scales_derivatives_beyond_the_full_projection() {
+    let bench = Bench::new();
+    let deck = |cap: &str, sections| {
+        let mut src = format!(
+            "LC oscillator
+Vdd vdd 0 1.2
+L1 vdd op 2n
+{cap}
+R1 op vdd 250
+B1 op vdd I='-5m*tanh(2*v(op,vdd))'
+Ik op 0 PWL(0 0 20p 1m 100p 1m 120p 0)
+"
+        );
+        // Loading an ideal supply changes the dimension but leaves the tank alone.
+        let mut prev = "vdd".to_string();
+        for i in 1..=sections {
+            src.push_str(&format!("Rz{i} {prev} z{i} 1\nCz{i} z{i} 0 .2p\n"));
+            prev = format!("z{i}");
+        }
+        format!("{src}Rg {prev} 0 5k\n.tran 4p 40n\n.end")
+    };
+    let hz = |src: &str| diagnostic(&lc_readout(&bench, "osc", src, &[]).1, "f0_hz");
+    let cap = "C1 op 0 C='1p*(1+0.2*tanh(v(op)-1.2))'";
+    let charge = deck("C1 op 0 Q='1p*(v(op)+0.2*log(cosh(v(op)-1.2)))'", 25);
+    let reference = hz(&charge);
+    assert!((reference - 3.5667e9).abs() < 2e4);
+    for n in [20, 25] {
+        assert!((hz(&deck(cap, n)) / reference - 1.).abs() < 1e-6);
+    }
+    let ddt = hz(&deck("B2 op 0 I='1p*ddt(v(op))'", 25));
+    assert!((ddt / hz(&deck("C1 op 0 1p", 25)) - 1.).abs() < 1e-10);
+    let noise = |src: &str| {
+        let args = ["--autonomous", "--frequency", "1meg", "--top-k", "0"];
+        let (csv, _) = lc_readout(&bench, "pnoise", src, &args);
+        cell(&csv, 0, "l_dbc_per_hz")
+    };
+    let large = deck(cap, 25);
+    assert!((noise(&large) - noise(&charge)).abs() < 0.01);
+
+    // A hidden growing mode must still be detected after scaling.
+    let unstable = large.replace(".end", "Cu u 0 1p\nGu u 0 u 0 -100u\n.end");
+    let out = bench.analysis("osc", "unstable.sp", &unstable, &["--probe", "v(op)"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("transverse Floquet"));
+}
+
+#[test]
+fn issue_2053_hb_separates_the_tuning_pole_from_tank_damping() {
+    let bench = Bench::new();
+    let args = ["--autonomous", "--fund", "3.5g", "--harmonics", "25"];
+    for (cap, tau) in [("16n", 0.016), ("22n", 0.022), ("1u", 1.)] {
+        let deck = format!(
+            "VCO with a slow tuning line
+Vdd vdd 0 1.2
+L1 vdd op 2n
+R1 op vdd 250
+B1 op vdd I='-5m*tanh(2*v(op,vdd))'
+C1 op vdd Q='1p*v(op,vdd)*(1+0.2*(v(bg)-0.6))'
+Vb bias 0 0.6
+Rw bias bg 1meg
+Cw bg 0 {cap}
+Ik op 0 PWL(0 0 20p 1m 100p 1m 120p 0)
+.tran 4p 40n
+.end"
+        );
+        let noise = [&args[..], &["--pnoise", "1meg"]].concat();
+        let (csv, log) = lc_readout(&bench, "hb", &deck, &noise);
+        assert!((cell(&csv, 0, "l_dbc_per_hz") + 127.34).abs() < 0.01);
+        // The offset warning reports the slowest decay rate in Hz.
+        let rate: f64 = log
+            .split_once("decay rate (")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((TAU * rate * tau - 1.).abs() < 1e-5, "{log}");
+        if cap == "22n" {
+            let (plain, _) = lc_readout(&bench, "hb", &deck, &args);
+            assert_eq!(cell(&plain, 1, "fundamental_hz"), cell(&csv, 0, "f0_hz"));
+        }
+    }
+}
+
 fn shooting(bench: &Bench, deck: &str, probe: &str) -> (f64, f64, usize) {
     let result = bench.analysis("pss", "osc.sp", deck, &["--autonomous", "--probe", probe]);
     let diagnostics = String::from_utf8_lossy(&result.stderr).into_owned();
