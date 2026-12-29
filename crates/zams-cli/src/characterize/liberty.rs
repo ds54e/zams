@@ -516,6 +516,16 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage], mode: PowerMode) -> 
     };
     let internal = mode.internal(s, j, &t, leak, energy_swing)?;
     check_point(delay, transition, internal)?;
+    // A settled output can hide a charging internal node. Estimate the
+    // energy of another half settling interval at the mean excess rail
+    // power of the last tenth. Use the hidden-arc 3% tolerance and the
+    // clock boundary's absolute floor for nearly cancelling energies.
+    let residual = 5. * (t.tail_energy - final_state.rail * (0.1 * s.settle)).abs();
+    if !residual.is_finite() || residual > (0.03 * internal.abs()).max(1e-17) {
+        return Err(crate::Exit::Inconclusive.error(format!(
+            "unsettled power measurement, increase settle_ps (rail energy tail {residual:e} J)"
+        )));
+    }
     let audit = if s.audit {
         let raw = [
             j.slew,

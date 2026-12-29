@@ -646,9 +646,9 @@ pub(super) fn run(
         if !paths.insert(path.clone()) {
             return Err(format!("duplicate output {}", path.display()).into());
         }
-        output
-            .raw
-            .push(raw::Destination::new(path).map_err(crate::outcome::output)?);
+        output.raw.push(
+            raw::Destination::with_append(path, request.append).map_err(crate::outcome::output)?,
+        );
     }
     let axes = if matches!(command, "mc" | "dcmatch") {
         plan.template.scalar_axes()

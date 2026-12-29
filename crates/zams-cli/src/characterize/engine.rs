@@ -67,6 +67,7 @@ pub struct Trace {
     pub output: Wave,
     pub current: Wave,
     pub energy: f64,
+    pub tail_energy: f64,
     pub initial_power: f64,
     pub charge: [f64; 2],
 }
@@ -219,7 +220,10 @@ impl<'a> Bench<'a> {
             _ => None,
         };
         let meter = c.branch("vmeter").filter(|_| direct_load.is_none());
-        let [_, energy, _] = Measure::rail_window("rail", "vdd", "0", "vrail", measure_from, stop);
+        let energy = |from| {
+            let [_, e, _] = Measure::rail_window("rail", "vdd", "0", "vrail", from, stop);
+            e
+        };
         let charge = |a, b| {
             let [q, _, _] = Measure::rail_window(
                 "gate",
@@ -231,7 +235,12 @@ impl<'a> Bench<'a> {
             );
             q
         };
-        let specs = [energy, charge(measure_from, mid), charge(mid, stop)];
+        let specs = [
+            energy(measure_from),
+            charge(measure_from, mid),
+            charge(mid, stop),
+            energy(stop - 0.1 * self.spec.settle),
+        ];
         let mut readings = specs
             .iter()
             .map(|m| m.start(&c))
@@ -287,6 +296,7 @@ impl<'a> Bench<'a> {
             current,
             initial_power,
             energy: readings[0].finish()?.1,
+            tail_energy: readings[3].finish()?.1,
             charge: [readings[1].finish()?.1, readings[2].finish()?.1],
         })
     }

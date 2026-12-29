@@ -5896,6 +5896,63 @@ fn ngspice_verification_resolves_scalar_temperature_in_sim_and_pvt() {
 }
 
 #[test]
+fn issue_2097_single_analysis_writes_append_existing_files_and_honor_unset() {
+    for (command, analysis, columns) in [
+        ("sim", "tran 1u 2u", 4),
+        ("ac", "ac dec 1 1k 10k", 6),
+        ("dc", "dc V1 0 1 0.5", 4),
+    ] {
+        let f = Fixture::new();
+        let deck = format!(
+            "append then reset the output format
+V1 in 0 DC 1 AC 1
+R1 in o 1k
+C1 o 0 1n
+.control
+set filetype=ascii wr_vecnames wr_singlescale appendwrite
+{analysis}
+wrdata log.txt v(in) v(o)
+write log.raw v(o)
+unset appendwrite
+UnSeT WR_VECNAMES wr_singlescale filetype
+wrdata last.txt v(in) v(o)
+write last.raw v(o)
+.endc
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let run = |threads| {
+            f.success(&[command, "bench.sp", "--threads", threads]);
+            ["log.txt", "log.raw", "last.txt", "last.raw"].map(|p| fs::read(f.0.join(p)).unwrap())
+        };
+        let first = run("1");
+        let second = run("4");
+        for i in 0..2 {
+            assert_eq!(second[i], first[i].repeat(2), "{command}");
+        }
+        assert_eq!(second[2..], first[2..], "{command}");
+        let header = std::str::from_utf8(&first[0])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(header.split_whitespace().count(), columns - 1);
+        assert!(header.contains("v(in)"));
+        assert!(std::str::from_utf8(&first[1])
+            .unwrap()
+            .contains("\nValues:\n"));
+        let row = std::str::from_utf8(&first[2])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(row.split_whitespace().count(), columns);
+        assert!(row.split_whitespace().all(|v| v.parse::<f64>().is_ok()));
+        assert!(first[3].windows(9).any(|s| s == b"\nBinary:\n"));
+    }
+}
+
+#[test]
 fn control_tran_measurements_use_the_preceding_run() {
     for header in ["two transients", "simulator lang=spice"] {
         let f = Fixture::new();
@@ -6560,6 +6617,103 @@ E2 outn 0 LAPLACE vn 0 {g} / 1
         (row.at(14) - 1.5 / 1_f64.hypot(0.5)).abs() < 1e-9,
         "{report}"
     );
+}
+
+#[test]
+fn issue_2093_mismatch_and_transient_sens_check_behavioral_resistance() {
+    let f = Fixture::new();
+    let check = |args: &[&str], source: &str, analysis: &str, law: &str, valid: bool| {
+        let rs = if args[0] == "sens" {
+            "1k"
+        } else {
+            "agauss(1k,10,1)"
+        };
+        let deck = format!(
+            "behavioral divider
+.param rs={rs}
+V1 in 0 {source}
+R1 in out {{rs}}
+R2 out 0 r='{law}'
+C1 out 0 1n
+{analysis}
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        if valid {
+            let (out, _) = f.repeatable(args);
+            assert!(!out.is_empty());
+            if args[0] == "dcmatch" {
+                assert_eq!(out.lines().nth(1).unwrap().split(',').nth(1), Some("0.25"));
+            }
+        } else {
+            let run = f.command(args).args(["--threads", "4"]).output().unwrap();
+            assert_eq!(run.status.code(), Some(4), "{args:?} {run:?}");
+            let err = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                err.contains("r2: behavioral resistance must be finite and positive"),
+                "{args:?} {err}"
+            );
+        }
+    };
+    let law = "2k*(1-v(in))";
+    let dc = ["dcmatch", "bench.sp", "--probe", "v(out)"];
+    for (volts, valid) in [("0.5", true), ("2", false)] {
+        let source = format!("DC {volts} AC 1");
+        check(&dc, &source, ".op", law, valid);
+        check(
+            &["acmatch", "bench.sp", "--probe", "v(out)"],
+            &source,
+            ".ac lin 1 1k 1k",
+            law,
+            valid,
+        );
+        check(
+            &["stbmatch", "bench.sp"],
+            &source,
+            "Vp p n 0\nG1 p 0 n 0 0.1\nR3 p out 10k\nC2 p 0 1n\n.stb Vp dec 20 100 1g",
+            law,
+            valid,
+        );
+        for args in [
+            &["tranmatch", "bench.sp", "--probe", "v(out)"][..],
+            &[
+                "tranmatch",
+                "bench.sp",
+                "--probe",
+                "v(out)",
+                "--threshold",
+                "0.1",
+            ],
+            &[
+                "sens",
+                "bench.sp",
+                "--analysis",
+                "tran",
+                "--probe",
+                "v(out)",
+            ],
+        ] {
+            check(
+                args,
+                &format!("PWL(0 0 10u {volts})"),
+                ".tran 10n 10u",
+                law,
+                valid,
+            );
+            if !valid {
+                // Both endpoints of the run are valid, only interior samples fail.
+                check(
+                    args,
+                    "PWL(0 0 5u 2 10u 0)",
+                    ".tran 10n 10u",
+                    "if(v(in)>1,-2k,2k)",
+                    false,
+                );
+            }
+        }
+    }
+    check(&dc, "1", ".op", law, false);
+    check(&dc, "0.5", ".dc V1 0.5 2 1.5", law, false);
 }
 
 #[test]

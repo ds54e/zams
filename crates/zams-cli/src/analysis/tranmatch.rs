@@ -1,7 +1,7 @@
 //! Crossing times and delays on the nominal TR-BDF2 mesh.
 use super::{dcmatch::Readout, *};
 use crate::devices::{BehaviorKind, Extra, LocatedExtra};
-use zams_solve::adjoint::{AdjointTape, CrossingDirection, CrossingSpec, TimingSensitivity};
+use zams_solve::adjoint::{CrossingDirection, CrossingSpec, TimingSensitivity};
 use zams_solve::Node;
 
 pub(super) const HELP: &str = "Project mismatch on the nominal TR-BDF2 mesh of a .tran deck.
@@ -68,8 +68,8 @@ pub(super) fn measure(
     workers: usize,
 ) -> Result<TimingSensitivity> {
     let (target, trigger) = crossings(deck, &c, readout.probe, readout.flags)?;
-    let (mut sim, _, stop) = start(deck, c, workers)?;
-    let tape = AdjointTape::record(&mut sim, stop)?;
+    let (mut sim, resistances, stop) = start(deck, c, workers)?;
+    let tape = resistances.record(&mut sim, stop)?;
     Ok(match trigger {
         Some(t) => tape.delay_gradient(&t, &target, parameters, workers)?,
         None => tape.crossing_gradient(&target, parameters, workers)?,
@@ -171,7 +171,9 @@ pub(super) fn start(
     config.osdi_workers = workers;
     let resistances = deck.resistances(&c)?;
     // As in sim, the waveform at t=0 supplies the transient operating point.
-    let mut sim = resistances.start(c, config, vec![])?;
+    let mut sim = resistances
+        .start(c, config, vec![])
+        .map_err(crate::outcome::execution)?;
     if winding.is_some() {
         // A forced inductor current can have a nonzero slope at t=0+. Starting
         // TR from the DC voltage instead doubles L di/dt at the first stage.

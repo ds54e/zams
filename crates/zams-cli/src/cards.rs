@@ -11,7 +11,7 @@ use crate::{
     front::{bins, parameters, psp},
     Result,
 };
-pub(crate) use control::{ControlBlock, ControlState, Directive};
+pub(crate) use control::{ControlBlock, ControlState, Directive, Output as ControlOutput};
 use std::io::Write as _;
 use std::{
     borrow::Cow,

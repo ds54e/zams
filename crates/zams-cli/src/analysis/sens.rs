@@ -5,7 +5,7 @@ use super::{circuit, hb, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
 use crate::devices::Extra;
 use std::collections::BTreeMap;
 use zams_solve::{
-    adjoint::{AdjointTape, TransientObjective, TransientParameter},
+    adjoint::{TransientObjective, TransientParameter},
     checkpoint_sens::{
         checkpointed_transient_sensitivity_with_mos1, CheckpointSchedule, Mos1Instance,
     },
@@ -613,11 +613,12 @@ fn transient(
         || c.transient_mos1_names().next().is_some()
         || export.is_some()
         || c.check_checkpointed_adjoint().is_ok();
-    let mut sim = deck
-        .resistances(&c)?
+    let resistances = deck.resistances(&c)?;
+    let mut sim = resistances
         .start(c, config, vec![])
         .map_err(crate::outcome::execution)?;
     let (mut gradients, used, counters) = if terminal {
+        resistances.check_implicit_tran(&mut sim, stop)?;
         let result = axes
             .terminal(&mut sim, stop, output, request.schedule, screening)
             .map_err(crate::outcome::execution)?;
@@ -630,7 +631,7 @@ fn transient(
             }),
         )
     } else {
-        let tape = AdjointTape::record(&mut sim, stop).map_err(crate::outcome::execution)?;
+        let tape = resistances.record(&mut sim, stop)?;
         let (_, gradients) = tape
             .objective_gradient(TransientObjective::Terminal(output), &axes.params, workers)
             .map_err(crate::outcome::execution)?;
@@ -728,7 +729,7 @@ C2 out 0 0.6p
         deck.resistances(&c)?.start(c.clone(), fixed, vec![])
     };
     let mut reference = start(1)?;
-    let tape = AdjointTape::record(&mut reference, stop)?;
+    let tape = zams_solve::adjoint::AdjointTape::record(&mut reference, stop)?;
     let (voltage, full) =
         tape.objective_gradient(TransientObjective::Terminal(output), &axes.params, 1)?;
     assert_eq!(full.len(), 5);

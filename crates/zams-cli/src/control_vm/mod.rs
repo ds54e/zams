@@ -70,6 +70,24 @@ fn native_tran(text: &str, value: impl Fn(&str) -> Result<f64>) -> Result<measur
 }
 
 impl Accepted {
+    // Edge counts bypass the scalar evaluator and parse as positive
+    // integers. Bind their probes even if the loop has not started yet
+    // or a variable still holds a previous iteration's value.
+    fn template(body: &str) -> Result<String> {
+        let mut fields = crate::front::tokens(body)?;
+        let mut count = false;
+        for field in &mut fields {
+            if *field == "=" {
+                continue;
+            }
+            if count && field.contains('$') {
+                *field = "1";
+            }
+            count = matches!(cards::lowercase(field).as_ref(), "rise" | "fall" | "cross");
+        }
+        Ok(fields.join(" "))
+    }
+
     fn bind(&mut self, text: &str, deck: &LoadedDeck, c: &Circuit) {
         // A placeholder lets the measurement grammar identify probes even
         // before a loop variable or an earlier measurement has a value. A
@@ -510,8 +528,9 @@ impl State {
             // Only literal limits are immutable. Even an existing deck
             // parameter can be shadowed by a let before the command runs.
             if body.contains('$') {
-                let expanded = self.expand(body).ok();
-                let text = format!("tran {}", expanded.as_ref().unwrap_or(body));
+                let template = Accepted::template(body)?;
+                let expanded = self.expand(&template).unwrap_or(template);
+                let text = format!("tran {expanded}");
                 self.accepted.bind(&text, deck, c);
                 continue;
             }
@@ -683,9 +702,9 @@ impl State {
         }
         let dest = Destination {
             kind: FileKind::Raw,
-            append: false,
             request: Request {
                 file: PathBuf::new(),
+                append: false,
                 format: Format::Raw(false),
                 vectors,
                 target: Target::Analysis,
@@ -1368,6 +1387,7 @@ impl State {
                         "sqrnoise" => self.square = false,
                         "wr_vecnames" => self.wr.names = false,
                         "wr_singlescale" => self.wr.single = false,
+                        "numdgt" => self.wr.precision = raw::Wrdata::default().precision,
                         "temp" => self.temp = None,
                         other => {
                             self.strings.remove(other);

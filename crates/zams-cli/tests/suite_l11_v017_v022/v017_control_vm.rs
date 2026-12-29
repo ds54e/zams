@@ -1747,6 +1747,35 @@ fn issue_959_late_tran_windows_use_accepted_steps_without_changing_the_print_gri
 }
 
 #[test]
+fn issue_2095_variable_crossing_counts_use_accepted_steps() {
+    let deck = "pulse width on a coarse print grid
+V1 in 0 PULSE(0 1 0.123u 10n 10n 50n 1u)
+R1 in out 1k
+C1 out 0 10p
+.control
+tran 45n 4u
+foreach n 1 2 3
+  meas tran w_$n trig v(out) val=0.5 rise=$n targ v(out) val=0.5 fall=$n
+end
+let k=2
+meas tran width trig v(out) val=0.5 rise=$&k targ v(out) val=0.5 fall=$&k
+meas tran edge when v(in)=0.5 cross = $&k
+print length(v(out))
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "length(v(out))"), [90.]);
+        for name in ["w_1", "w_2", "w_3", "width"] {
+            let width = printed(out, &format!(".meas {name}"))[0];
+            assert!((width - 59.967e-9).abs() < 1e-12, "{out}");
+        }
+        assert_eq!(printed(out, ".meas edge"), [188e-9]);
+    });
+    let err = Bench::new().fail(&deck.replace("let k=2", "let k=0"));
+    assert!(err.contains("positive crossing count"), "{err}");
+}
+
+#[test]
 fn late_find_when_replays_both_trigger_signals_between_print_samples() {
     // All print samples miss the pulse. At the rising crossing the two
     // trigger voltages are 0.75 V and 0.25 V and the output is twice Vin.

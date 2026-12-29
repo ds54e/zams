@@ -159,6 +159,7 @@ impl Request<'_> {
         let mut config = deck.transient_config()?;
         config.osdi_workers = self.workers;
         let axes = keys.map(|_| transient_parameters(deck, &c)).transpose()?;
+        let resistances = deck.resistances(&c)?;
         let mut sim = if deck.uic {
             if keys.is_some() {
                 return Err("UIC requires paired forward solves".into());
@@ -166,15 +167,15 @@ impl Request<'_> {
             zams_solve::Simulator::new(c, config, vec![], false)
                 .map_err(crate::outcome::execution)?
         } else {
-            deck.resistances(&c)?
+            resistances
                 .start(c, config, vec![])
                 .map_err(crate::outcome::execution)?
         };
         if let Some(axes) = axes {
-            let recording = AdjointTape::record(&mut sim, stop);
+            let recording = resistances.record(&mut sim, stop);
             work.accepted += sim.stats.accepted;
             work.rejected += sim.stats.rejected;
-            let tape = recording.map_err(crate::outcome::execution)?;
+            let tape = recording?;
             let mut names = Vec::new();
             let mut params = Vec::new();
             for (name, param) in axes.labels.into_iter().zip(axes.params) {
@@ -204,8 +205,14 @@ impl Request<'_> {
                 .collect();
         }
         let mut hits = vec![None; objectives.len()];
+        resistances
+            .check(sim.time, &sim.x)
+            .map_err(crate::outcome::execution)?;
         while sim.time < stop {
             let (step, _) = sim.step(stop)?;
+            resistances
+                .check_endpoint(&sim, &step)
+                .map_err(crate::outcome::execution)?;
             for (&obj, hit) in objectives.iter().zip(&mut hits) {
                 if hit.is_some() {
                     continue;

@@ -24,19 +24,32 @@ pub(crate) struct Destination {
     pub file: BufWriter<File>,
     pub stage: Scratch,
     path: PathBuf,
+    prefix_len: u64,
 }
 
 impl Destination {
     pub fn new(path: PathBuf) -> Result<Self> {
+        Self::with_append(path, false)
+    }
+
+    pub fn with_append(path: PathBuf, append: bool) -> Result<Self> {
         if path.exists() && !path.is_file() {
             return Err(format!("--raw-out requires a file: {}", path.display()).into());
         }
         let stage = Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
-        let file = File::create(stage.0.join("plots.raw"))?;
+        let mut file = File::create(stage.0.join("plots.raw"))?;
+        // Stage the old bytes once, before any sweep points. The RAW encoder
+        // can still seek back and patch the point count of each new plot.
+        let prefix_len = if append && path.try_exists()? {
+            io::copy(&mut File::open(&path)?, &mut file)?
+        } else {
+            0
+        };
         Ok(Self {
             file: BufWriter::with_capacity(super::WRITE_BUFFER_BYTES, file),
             stage,
             path,
+            prefix_len,
         })
     }
 
@@ -50,7 +63,7 @@ impl Destination {
         // entire batch before replacing even the first destination.
         for output in &mut outputs {
             output.file.flush()?;
-            if output.file.get_ref().metadata()?.len() == 0 {
+            if output.file.get_ref().metadata()?.len() <= output.prefix_len {
                 return Err(format!("no plot for output {}", output.path.display()).into());
             }
         }
@@ -1322,6 +1335,7 @@ pub(crate) enum Target {
 #[derive(Clone)]
 pub(crate) struct Request {
     pub file: PathBuf,
+    pub append: bool,
     pub format: Format,
     pub vectors: Vec<String>,
     pub target: Target,

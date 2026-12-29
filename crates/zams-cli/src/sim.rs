@@ -1911,7 +1911,9 @@ fn run_with_output(
         .transpose()?;
     let mut raw = requests
         .iter()
-        .map(|request| raw::Destination::new(dest(output_path(&request.file)?)?))
+        .map(|request| {
+            raw::Destination::with_append(dest(output_path(&request.file)?)?, request.append)
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut destination = if let Some(output) = flags.get("--wave-out") {
         let path = dest(publish::regular_output_path(Path::new(output))?)?;

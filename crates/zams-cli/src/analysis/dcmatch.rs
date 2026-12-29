@@ -992,6 +992,7 @@ pub(super) fn run(
             if let Some(grid) = &frequencies {
                 let c = shifted.circuit()?;
                 let output = shifted.resolve_pair(readout.probe, &c)?;
+                shifted.resistances(&c)?.check_implicit_dc(&c)?;
                 return acmatch::outputs(&c, output, grid, ratio.as_ref());
             }
             // Reuse the compiled side, with independent continuation for each perturbation.
@@ -1008,7 +1009,7 @@ pub(super) fn run(
                                 seed: &mut previous,
                             };
                             let bias = shifted.source_bias(source, value);
-                            let x = point.settle(Some(bias))?;
+                            let x = point.settle(&shifted, Some(bias))?;
                             Ok(Complex64::new(voltage_difference(x, (p, n)), 0.))
                         })
                         .collect::<Result<_>>()?;
@@ -1202,6 +1203,7 @@ pub(super) fn run(
         return hbmatch::report(deck, &c, readout.probe, grid, draws, table);
     }
     if let Some(grid) = frequencies {
+        deck.resistances(&c)?.check_implicit_dc(&c)?;
         // With no analytic axes the CLI uses ordinary sweeps directly.
         if draws.parameters.is_empty() {
             c.check_ac_sensitivity_devices()?;
@@ -1279,7 +1281,7 @@ impl ScalarPoint<'_> {
             return Ok(());
         }
         let continuing = self.seed.solution.is_some();
-        self.settle(None)?;
+        self.settle(deck, None)?;
         if continuing && nonlinear {
             // The adjoint solves a private OP without a guess argument. Give
             // it the accepted branch as voltage hints. Nodesets are released
@@ -1295,13 +1297,13 @@ impl ScalarPoint<'_> {
         Ok(())
     }
 
-    fn settle(&mut self, bias: Option<(&str, f64)>) -> Result<&[f64]> {
+    fn settle(&mut self, deck: &LoadedDeck, bias: Option<(&str, f64)>) -> Result<&[f64]> {
         if self.seed.solution.is_some() {
             self.circuit.seed_switch_state(&self.seed.switches)?;
         }
-        let x = self
-            .circuit
-            .operating_point(self.seed.solution.as_deref(), bias, &Backend::Auto)
+        let x = deck
+            .resistances(&self.circuit)?
+            .operating_point(&mut self.circuit, 0., self.seed.solution.as_deref(), bias)
             .map_err(crate::outcome::execution)?;
         self.seed.switches = self.circuit.switch_state_snapshot();
         Ok(self.seed.solution.insert(x))
@@ -1309,7 +1311,7 @@ impl ScalarPoint<'_> {
 
     fn operating_value(&mut self, deck: &LoadedDeck, probe: &str) -> Result<f64> {
         let (p, n) = deck.resolve_pair(probe, &self.circuit)?;
-        let x = self.settle(None)?;
+        let x = self.settle(deck, None)?;
         Ok(voltage_difference(x, (p, n)))
     }
 }
@@ -1361,7 +1363,6 @@ fn transient_measure(
     draws: Option<&Projection>,
     workers: usize,
 ) -> Result<(f64, Option<zams_solve::DcMismatchProjection>)> {
-    use zams_solve::adjoint::AdjointTape;
     let flags = readout.flags;
     let draws = draws.filter(|d| !d.parameters.is_empty());
     if flags.contains_key("--threshold") {
@@ -1383,10 +1384,12 @@ fn transient_measure(
     let target = tranmatch::voltage_probe(deck, &c, readout.probe)?;
     let (mut sim, resistances, stop) = tranmatch::start(deck, c, workers)?;
     let Some(draws) = draws else {
-        resistances.advance(&mut sim, stop)?;
+        resistances
+            .advance(&mut sim, stop)
+            .map_err(crate::outcome::execution)?;
         return Ok((voltage_difference(&sim.x, target), None));
     };
-    let tape = AdjointTape::record(&mut sim, stop)?;
+    let tape = resistances.record(&mut sim, stop)?;
     let (p, n) = target;
     let value = voltage_difference(&sim.x, (p, n));
     let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
@@ -1422,6 +1425,11 @@ fn scalar_report(
         (bias.operating_value(deck, readout.probe)?, None)
     } else {
         let c = bias.circuit;
+        // A continued sweep already checked the selected branch in settle.
+        // Otherwise the adjoint solves its own operating point.
+        if bias.seed.solution.is_none() {
+            deck.resistances(&c)?.check_implicit_dc(&c)?;
+        }
         let result = c
             .dc_mismatch_projected(
                 deck.resolve_pair(readout.probe, &c)?,

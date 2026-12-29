@@ -12,6 +12,7 @@ pub(crate) enum Output {
     Write { file: String, vectors: Vec<String> },
     Wrdata { file: String, vectors: Vec<String> },
     Set(Vec<(String, Option<String>)>),
+    Unset(Vec<String>),
     Quit,
 }
 
@@ -464,7 +465,7 @@ impl ControlBlock {
             }
             // Default output and listing settings have no effect in batch mode.
             "write" | "set" if args.is_empty() => return Ok(()),
-            "save" | "write" | "wrdata" | "set" | "quit" => {
+            "save" | "write" | "wrdata" | "set" | "unset" | "quit" => {
                 let output = output_directive(&cmd, args, invocation).map_err(|e| {
                     format!("{origin}: unsupported .control command: {cmd} {args} ({e})")
                 })?;
@@ -498,7 +499,7 @@ impl ControlBlock {
             }
             // Historical display-only commands in xschem batch decks.
             "plot" | "iplot" | "gnuplot" | "hardcopy" | "echo" | "display" | "remzerovec"
-            | "acct" | "rusage" | "listing" | "unset" => return Ok(()),
+            | "acct" | "rusage" | "listing" => return Ok(()),
             "option" | "options" => {
                 let (mut settings, _) = solver_settings(args, false, invocation).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")
@@ -572,6 +573,11 @@ fn output_directive(cmd: &str, args: &str, invocation: Invocation) -> Result<Out
     match cmd {
         "quit" if matches!(args, "" | "0") => Ok(Output::Quit),
         "quit" => Err("expected quit or quit 0".into()),
+        "unset" => Ok(Output::Unset(
+            args.split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect(),
+        )),
         "set" => {
             let (solver, settings) = solver_settings(args, true, invocation)?;
             if !solver.is_empty() || settings.is_empty() {

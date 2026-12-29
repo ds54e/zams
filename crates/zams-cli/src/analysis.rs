@@ -1287,6 +1287,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         if let Some(path) = flags.get("--raw-out") {
             requests.push(raw::Request {
                 file: path.into(),
+                append: false,
                 format: raw::Format::Raw(flags.contains_key("--raw-ascii")),
                 vectors: Vec::new(),
                 target: raw::Target::Op,

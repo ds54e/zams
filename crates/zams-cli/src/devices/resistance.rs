@@ -9,7 +9,10 @@ use crate::{
     Result,
 };
 use std::collections::BTreeSet;
-use zams_solve::{linear::Backend, Circuit, HarmonicBalance, Node, Quadratic, GROUND};
+use zams_solve::{
+    adjoint::AdjointTape, linear::Backend, Circuit, HarmonicBalance, Node, Quadratic, Simulator,
+    GROUND,
+};
 
 pub(super) fn positive(name: &str, r: f64) -> zams_solve::Result<()> {
     if r.is_finite() && r > 0. {
@@ -383,6 +386,24 @@ impl Resistances {
             for (time, state) in samples {
                 self.check(time, state)?;
             }
+        }
+        Ok(())
+    }
+
+    pub fn record(&self, sim: &mut Simulator, stop: f64) -> Result<AdjointTape> {
+        let tape = AdjointTape::record(sim, stop).map_err(crate::outcome::execution)?;
+        self.check_orbit(tape.samples())
+            .map_err(crate::outcome::execution)?;
+        Ok(tape)
+    }
+
+    // Bounded-memory adjoints discard the forward samples. Validate the
+    // same trajectory from the startup snapshot before handing it over.
+    pub fn check_implicit_tran(&self, sim: &mut Simulator, stop: f64) -> Result<()> {
+        if !self.is_empty() {
+            let start = sim.snapshot()?;
+            self.advance(sim, stop).map_err(crate::outcome::execution)?;
+            sim.restore(&start)?;
         }
         Ok(())
     }

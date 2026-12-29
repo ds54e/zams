@@ -426,6 +426,58 @@ fn characterize_power_rejects_invalid_inputs_before_publication() {
 }
 
 #[test]
+fn issue_2082_switching_energy_requires_a_settled_rail_even_after_output_settles() {
+    let dir = Case::new();
+    // Y = A or D. The weak PMOS charges the slow copy D long after Y rises.
+    fs::write(
+        dir.0.join("sbuf.sp"),
+        "* Slow internal node
+.subckt SBUF a y vdd vss
+MP1 n1 a vdd vdd p w=2u l=0.1u
+MN1 n1 a vss vss n w=1u l=0.1u
+MP2 d n1 vdd vdd p w=0.2u l=2u
+MN2 d n1 vss vss n w=2u l=0.1u
+Cd d vss 20f
+MP3 s a vdd vdd p w=8u l=0.1u
+MP4 m d s vdd p w=8u l=0.1u
+MN3 m a vss vss n w=2u l=0.1u
+MN4 m d vss vss n w=2u l=0.1u
+MP5 y m vdd vdd p w=4u l=0.1u
+MN5 y m vss vss n w=2u l=0.1u
+C1 n1 vss 1f
+C2 a vss 1f
+C3 m vss 2f
+C4 s vss 1f
+.ends
+.model n nmos level=1 vto=0.3 kp=300u lambda=0.1
+.model p pmos level=1 vto=-0.3 kp=120u lambda=0.1
+",
+    )
+    .unwrap();
+    let spec = "subckt=\"SBUF\"\nnetlist=\"sbuf.sp\"\nvdd=1\nslews_ps=[20]\nloads_ff=[5]";
+    let path = dir.0.join("cell.lib");
+    fs::write(&path, "prior library").unwrap();
+    for args in [&[][..], &["--power"]] {
+        let run = dir.command(spec).args(args).output().unwrap();
+        assert_eq!(run.status.code(), Some(5), "{run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stdout).contains("increase settle_ps")
+                || String::from_utf8_lossy(&run.stderr).contains("increase settle_ps"),
+            "{run:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "prior library");
+    }
+    // Independent 30 ns transient draws 25.64 fC at 1 V, including the 5 fF load.
+    let (lib, _) = dir.run(&format!("{spec}\nsettle_ps=30000"), &[]);
+    let rise = lib
+        .split_once("rise_power (energy) { values (\"")
+        .unwrap()
+        .1;
+    let pj = rise.split_once('"').unwrap().0.parse::<f64>().unwrap();
+    close(pj * 1e3, 20.64, 1e-3);
+}
+
+#[test]
 fn characterize_power_excludes_input_shunt_and_scales_leakage_only() {
     let dir = Case::new();
     fs::write(

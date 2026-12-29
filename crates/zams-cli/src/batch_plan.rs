@@ -403,7 +403,6 @@ impl Analysis {
 struct Destination {
     kind: FileKind,
     request: Request,
-    append: bool,
 }
 
 struct AnalysisPlan {
@@ -995,7 +994,7 @@ impl BatchPlan {
                         // A redirect changes the filename, retaining deck vector
                         // selection and encoding for each requested plot.
                         write.request.file = file.clone();
-                        write.append = index != 0
+                        write.request.append = index != 0
                             || steps[index].writes.iter().any(|d| d.kind == FileKind::Raw);
                     }
                     FileKind::Raw
@@ -1004,7 +1003,6 @@ impl BatchPlan {
             steps[index].writes.push(Destination {
                 kind,
                 request: write.request,
-                append: write.append,
             });
         }
         for (kind, file) in output
@@ -1023,11 +1021,11 @@ impl BatchPlan {
                     kind,
                     request: Request {
                         file: file.clone(),
+                        append: i != 0,
                         vectors: vec![],
                         format: Format::Raw(opts.ascii),
                         target: Target::Analysis,
                     },
-                    append: i != 0,
                 });
             }
         }
@@ -2479,7 +2477,7 @@ impl Plot {
         Ok(Self {
             file: req.file.clone(),
             kind: dest.kind,
-            append: dest.append || point > 0,
+            append: req.append || point > 0,
             title: raw::plot_title(run, deck),
             analysis,
             dc_label: match analysis {
@@ -2641,24 +2639,19 @@ fn publish(
             return Err("conflicting text and waveform destinations".into());
         }
         recheck(&path)?;
-        let mut dest = raw::Destination::new(path.clone())?;
-        if data.append && path.exists() {
-            std::io::copy(&mut fs::File::open(&path)?, &mut dest.file)?;
-        }
+        let mut dest = raw::Destination::with_append(path.clone(), data.append)?;
         dest.file.write_all(&data.bytes)?;
         staged.push((path, dest));
     }
     for (path, mut group) in files {
         let kind = group[0].kind;
         recheck(&path)?;
-        let mut dest = raw::Destination::new(path.clone())?;
+        let append = group[0].append && matches!(kind, FileKind::Raw | FileKind::Data);
+        let mut dest = raw::Destination::with_append(path.clone(), append)?;
         let out = &mut dest.file;
         match kind {
-            FileKind::Raw => stage_raw(&path, &mut group, &mut dest)?,
+            FileKind::Raw => stage_raw(&mut group, &mut dest)?,
             FileKind::Data => {
-                if group[0].append && path.exists() {
-                    std::io::copy(&mut fs::File::open(&path)?, out)?;
-                }
                 for plot in group {
                     out.write_all(&plot.wrdata()?)?;
                 }
@@ -2857,10 +2850,7 @@ pub(crate) fn publish_staged(
     result
 }
 
-fn stage_raw(path: &Path, group: &mut [&mut Plot], dest: &mut raw::Destination) -> Result<()> {
-    if group[0].append && path.exists() {
-        std::io::copy(&mut fs::File::open(path)?, &mut dest.file)?;
-    }
+fn stage_raw(group: &mut [&mut Plot], dest: &mut raw::Destination) -> Result<()> {
     // The shared RAW encoder publishes to a path. Keep that path private
     // until the whole batch (including text and JSON) has been staged.
     let tail = dest.stage.0.join("tail.raw");

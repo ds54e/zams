@@ -283,10 +283,11 @@ impl Request {
             .map(TransientParameter::Osdi)
             .collect();
         let config = transient_config(deck, workers, false)?;
-        let mut sim = deck
-            .resistances(&c)?
+        let resistances = deck.resistances(&c)?;
+        let mut sim = resistances
             .start(c, config, vec![])
             .map_err(crate::outcome::execution)?;
+        resistances.check_implicit_tran(&mut sim, stop)?;
         let result = osdi_adjoint::transient_sensitivity(
             &mut sim,
             stop,

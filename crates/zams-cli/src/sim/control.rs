@@ -1,5 +1,5 @@
 //! Bind the front end's ordered .control requests to waveform destinations.
-use crate::cards::{self, Cards, ControlBlock, ControlState};
+use crate::cards::{self, Cards, ControlBlock, ControlOutput, ControlState};
 use crate::wave::raw::{Format, Request, Target, Wrdata};
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,9 +34,8 @@ pub(crate) fn check_bindings(
     Ok(())
 }
 
-// ControlState exposes order, origin and equality, but not a nameable Output
-// type. Recover the operands at those sites only. Use L3's own command folding
-// so quotes, comments and continuations have identical meaning on cache hits.
+// Recover the active analysis and revalidate output sites on cache hits.
+// Use the card reader's command folding for quotes, comments and continuations.
 struct Command {
     text: String,
     analysis: Option<(String, cards::IncludeSite)>,
@@ -222,7 +221,6 @@ fn mixed_destinations(cards: &Cards, root: &Path, paths: &mut Vec<PathBuf>) -> R
 
 pub(crate) struct BatchWrite {
     pub analysis: Option<cards::IncludeSite>,
-    pub append: bool,
     pub request: Request,
 }
 
@@ -246,6 +244,7 @@ fn collect(
     if let Some(path) = flags.get("--raw-out") {
         outputs.requests.push(Request {
             file: path.into(),
+            append: false,
             format: Format::Raw(flags.contains_key("--raw-ascii")),
             vectors: Vec::new(),
             target: Target::Analysis,
@@ -312,35 +311,40 @@ fn collect(
         if !matches!(replay.outputs.as_slice(), [(_, _, parsed)] if parsed == output) {
             return Err(format!("{origin}: .control output changed after parsing").into());
         }
-        let (cmd, args) = cards::split(text);
-        match cards::lowercase(cmd).as_ref() {
-            "quit" => break,
-            "set" if !overridden => {
-                let fields = crate::front::comma_fields(args)?;
-                let mut fields = fields.iter().copied().peekable();
-                while let Some(key) = fields.next() {
-                    let value = if fields.next_if_eq(&"=").is_some() {
-                        fields.next()
-                    } else {
-                        None
-                    };
-                    match cards::lowercase(key).as_ref() {
-                        "filetype" => {
-                            ascii = value.is_some_and(|v| v.eq_ignore_ascii_case("ascii"))
-                        }
+        match output {
+            ControlOutput::Quit => break,
+            ControlOutput::Set(settings) if !overridden => {
+                for (key, value) in settings {
+                    match key.as_str() {
+                        "filetype" => ascii = value.as_deref() == Some("ascii"),
                         "appendwrite" => append = true,
                         "wr_vecnames" => data.names = true,
                         "wr_singlescale" => data.single = true,
                         "numdgt" => {
-                            data.precision =
-                                value.ok_or("missing numdgt")?.parse::<usize>()?.min(32)
+                            data.precision = value
+                                .as_deref()
+                                .ok_or("missing numdgt")?
+                                .parse::<usize>()?
+                                .min(32)
                         }
                         _ => {}
                     }
                 }
             }
-            "write" | "wrdata" => {
-                let (file, rest) = cards::file_arg(args)?;
+            ControlOutput::Unset(keys) if !overridden => {
+                for key in keys {
+                    match key.as_str() {
+                        "filetype" => ascii = false,
+                        "appendwrite" => append = false,
+                        "wr_vecnames" => data.names = false,
+                        "wr_singlescale" => data.single = false,
+                        "numdgt" => data.precision = Wrdata::default().precision,
+                        _ => {}
+                    }
+                }
+            }
+            ControlOutput::Write { file, vectors } | ControlOutput::Wrdata { file, vectors } => {
+                let cmd = cards::split(text).0;
                 if overridden {
                     outputs.declared.push(
                         destination(&root, file, &cards.inputs, true)
@@ -348,11 +352,7 @@ fn collect(
                     );
                     continue;
                 }
-                let mut vectors = Vec::new();
-                for group in crate::deck::probe::list(rest) {
-                    vectors.extend(crate::front::tokens(group)?.into_iter().map(String::from));
-                }
-                let format = if cmd.eq_ignore_ascii_case("write") {
+                let format = if matches!(output, ControlOutput::Write { .. }) {
                     Format::Raw(ascii)
                 } else {
                     Format::Data(data)
@@ -363,11 +363,11 @@ fn collect(
                         .map_err(|e| format!("{origin}: .control {cmd} {file}: {e}"))?;
                     writes.push(BatchWrite {
                         analysis: active.map(|(_, site)| site.clone()),
-                        append,
                         request: Request {
                             file,
+                            append,
                             format,
-                            vectors,
+                            vectors: vectors.clone(),
                             target: Target::Analysis,
                         },
                     });
@@ -403,8 +403,9 @@ fn collect(
                 outputs.requests.push(Request {
                     file: destination(&root, file, &cards.inputs, false)
                         .map_err(|e| format!("{origin}: .control {cmd} {file}: {e}"))?,
+                    append,
                     format,
-                    vectors,
+                    vectors: vectors.clone(),
                     target,
                 });
             }
