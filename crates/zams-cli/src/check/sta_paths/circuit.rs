@@ -8,6 +8,7 @@ use power::{Power, Rail};
 pub struct Design<'a> {
     pub dump: &'a Dump,
     pub fanin: BTreeMap<&'a str, Vec<&'a str>>,
+    pub cell_driven: BTreeSet<&'a str>,
     pub rc: Extraction,
     pub power: Power,
     pub ports: BTreeMap<String, Vec<String>>,
@@ -203,6 +204,17 @@ impl Design<'_> {
         Ok(supplies.signal(&pin.cell, output, true)?.volts)
     }
 
+    // OpenSTA marks an inout pad as a potential driver in both directions.
+    // Keep a launching pad active. At the endpoint or on a cell-driven
+    // neighbour it contributes its external load like an output port.
+    fn drives(&self, pin: &input::Pin, path: &TimingPath) -> bool {
+        pin.driver
+            && !(pin.cell.is_empty()
+                && pin.name != path.points[0].pin
+                && (pin.name == path.endpoint || self.cell_driven.contains(pin.net.as_str()))
+                && self.rc.inout_port(&pin.name))
+    }
+
     fn cell(&self, i: usize, a: &Point, b: &Point) -> Result<Cell> {
         let (inst, input, output) = a.cell_arc(b)?;
         let formals = self
@@ -301,11 +313,11 @@ impl<'a> PathCircuit<'a> {
         let mut nets = BTreeSet::new();
         let mut start = 0;
         while start + 1 < pts.len() {
-            let driver = start + usize::from(!d.pins[&pts[start].pin].driver);
+            let driver = start + usize::from(!design.drives(&d.pins[&pts[start].pin], path));
             let end = driver + 1;
             if end >= pts.len()
-                || !d.pins[&pts[driver].pin].driver
-                || d.pins[&pts[end].pin].driver
+                || !design.drives(&d.pins[&pts[driver].pin], path)
+                || design.drives(&d.pins[&pts[end].pin], path)
                 || pts[driver].net != pts[end].net
                 || pts[driver].rise != pts[end].rise
                 || !nets.insert(pts[driver].net.clone())
@@ -527,7 +539,7 @@ impl<'a> PathCircuit<'a> {
     fn wires(&self, nets: &BTreeSet<String>, isolated: bool) -> Result<String> {
         let mut cards = self.design.rc.spice(nets)?;
         for (i, pin) in self.design.dump.pins.values().enumerate() {
-            if !nets.contains(&pin.net) || pin.driver || pin.cap == 0. {
+            if !nets.contains(&pin.net) || pin.cap == 0. || self.design.drives(pin, self.path) {
                 continue;
             }
             // Inputs of instantiated receivers already have transistor charge.
@@ -763,7 +775,10 @@ impl<'a> PathCircuit<'a> {
             if net == &self.path.points[0].net {
                 return Err(format!("unsupported launch clock aggressor on {net}").into());
             }
-            let mut candidates = d.pins.values().filter(|p| p.driver && &p.net == net);
+            let mut candidates = d
+                .pins
+                .values()
+                .filter(|p| &p.net == net && self.design.drives(p, self.path));
             let pin = candidates
                 .next()
                 .ok_or_else(|| format!("no aggressor driver for {net}"))?;

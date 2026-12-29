@@ -593,12 +593,20 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             .transient
             .as_ref()
             .ok_or_else(|| error("missing .tran"))?;
-        let mut config = config.clone();
-        // The adjoint differentiates on the accepted grid. With nonlinear
-        // charge, tiny changes in the draw can perturb successive LTE
-        // proposals enough to swamp the HL-RF residual. Round proposals
-        // to the adaptive ladder in both the search and the sample.
-        config.step_ladder = circuit.nonlinear_nodal_charge();
+        let config = if circuit.traits().nonlinear()
+            && circuit.min_source_edge_time_before(*stop).is_finite()
+        {
+            // At a switching edge, relaxing the deck ceiling or rounding LTE
+            // proposals to a ladder can move the terminal voltage and introduce
+            // jumps as the draw changes. Use sim's controller for both sweeps.
+            self.base.transient_config()?
+        } else {
+            // With smooth drives and nonlinear charge, small changes in the
+            // adaptive history can swamp the HL-RF residual.
+            let mut config = config.clone();
+            config.step_ladder = circuit.nonlinear_nodal_charge();
+            config
+        };
         let mut sim = Simulator::new(circuit, config, vec![], true)?;
         if let Some(schedule) = schedule {
             let result = checkpointed_objective_sensitivity(

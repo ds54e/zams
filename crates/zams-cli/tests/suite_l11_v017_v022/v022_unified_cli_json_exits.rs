@@ -1189,6 +1189,74 @@ R1 x 0 1k
 .end";
 
 #[test]
+fn transient_commands_distinguish_solve_failures_from_input_errors() {
+    let b = Case::new();
+    let deck = "* floating y
+.param r=1k
+V1 in 0 PULSE(0 1 1n 1n 1n 5n 10n)
+R1 in out {r}
+Rload out 0 1k
+C1 out y 1p
+C2 y 0 1p
+.tran 0.1n 10n
+.end";
+    let commands = [
+        &["delta", "d.sp", "d.sp"][..],
+        &[
+            "fork", "campaign", "d.sp", "--at", "2n", "--branch", "r=2k", "--probe", "v(out)",
+        ],
+        &[
+            "eye",
+            "d.sp",
+            "--probe",
+            "v(out)",
+            "--ui",
+            "1n",
+            "--bits",
+            "0101010101",
+            "--threshold",
+            "0.25",
+        ],
+        &["pmic", "--sens", "d.sp", "--start", "5n"],
+    ];
+    b.write("d.sp", deck);
+    for args in commands {
+        b.error(args, EXECUTION, "singular");
+    }
+    // Fail during integration after a successful DC startup.
+    let bad_step = deck.replace(
+        "C2 y 0 1p",
+        "Ry y 0 1meg\nB1 x 0 V={ln(0.5-v(in))}\nR2 x 0 1k",
+    );
+    b.write("d.sp", &bad_step);
+    b.error(commands[2], EXECUTION, "transient failure");
+    b.error(
+        &[commands[3], &["--source", "V1"]].concat(),
+        EXECUTION,
+        "transient failure",
+    );
+    // A parameter name resembling a diagnostic must still be an input error.
+    b.write("d.sp", &deck.replace(".end", "Ry y 0 1meg\n.end"));
+    b.error(
+        &[
+            "fork",
+            "campaign",
+            "d.sp",
+            "--at",
+            "2n",
+            "--branch",
+            "singular=2k",
+        ],
+        INPUT,
+        "unknown sweep parameter",
+    );
+    b.write("d.sp", &deck.replace(".tran 0.1n 10n\n", ""));
+    for args in commands {
+        b.error(args, INPUT, ".tran");
+    }
+}
+
+#[test]
 fn issue_1290_emir_distinguishes_invalid_inputs_from_dc_and_transient_failures() {
     let b = Case::new();
     b.write("wire.dspf", "Rwire a b 0.1 W=1u layer=M1\n");

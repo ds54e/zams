@@ -55,7 +55,7 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     outcome::phase(Exit::Input);
     let (base, _) = load(base)?;
     let (edited, saves) = load(edited)?;
-    let run = run_netlist_delta(&base, &edited, None, cfg).map_err(outcome::input)?;
+    let run = run_netlist_delta(&base, &edited, None, cfg).map_err(outcome::transient_error)?;
     let waves = probes(&edited, saves, &run.trajectory)?;
     outcome::phase(Exit::Output);
     report(&mut out, &run, &waves)

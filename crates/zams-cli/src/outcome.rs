@@ -114,6 +114,35 @@ pub fn input_source(e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error>
 pub fn input(e: impl ToString) -> Box<dyn std::error::Error> {
     Exit::Input.error(e)
 }
+
+// Some transient APIs both validate the deck or measurement and solve it.
+// Only recognize solver diagnostics at those boundaries. A name supplied
+// by the caller can itself contain words such as "singular".
+pub fn transient_error(e: zams_api::AmsError) -> Box<dyn std::error::Error> {
+    use zams_api::AmsError;
+    match &e {
+        AmsError::ProtocolViolation(message)
+            if message.contains("\ntransient failure postmortem ")
+                || [
+                    "singular ",
+                    "structurally singular matrix ",
+                    "DC portfolio exhausted",
+                    "Newton iteration limit",
+                    "DC residual exceeds tolerance",
+                    "DC line search exhausted",
+                    "ill-conditioned dense matrix",
+                    "non-finite sparse factor entry",
+                ]
+                .iter()
+                .any(|prefix| message.starts_with(prefix)) =>
+        {
+            execution(e)
+        }
+        AmsError::NoiseUnresolved(_) | AmsError::CrossingUnresolved(_) => e.into(),
+        _ => input(e),
+    }
+}
+
 pub fn execution(e: impl ToString) -> Box<dyn std::error::Error> {
     Exit::Exec.error(e)
 }

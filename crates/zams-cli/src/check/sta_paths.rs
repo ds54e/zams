@@ -151,6 +151,12 @@ fn prepare<'a>(
         dump: d,
         fanin: circuit::combinational_fanin(d)?,
         power,
+        cell_driven: d
+            .pins
+            .values()
+            .filter(|pin| pin.driver && !pin.cell.is_empty())
+            .map(|pin| pin.net.as_str())
+            .collect(),
         rc,
         ports,
         bench,

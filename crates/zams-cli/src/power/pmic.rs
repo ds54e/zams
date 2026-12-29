@@ -73,8 +73,8 @@ pub(super) fn run(
     if !deck.resistances(&circuit)?.is_empty() {
         return Err("pmic --sens does not support behavioral resistance".into());
     }
-    let mut sim = Simulator::new(circuit, config, vec![], true)?;
-    let result = pmic_adjoint(&mut sim, stop, window, &names)?;
+    let mut sim = Simulator::new(circuit, config, vec![], true).map_err(outcome::execution)?;
+    let result = pmic_adjoint(&mut sim, stop, window, &names).map_err(outcome::transient_error)?;
     let m = result.metrics;
     let tied = matches!(result.ripple, RippleExtrema::TieBundle { .. });
     let rows = result

@@ -101,6 +101,14 @@ impl Extraction {
         })
     }
 
+    pub fn inout_port(&self, pin: &str) -> bool {
+        // Direction belongs to the original port, even across a SPEF short.
+        self.network
+            .names
+            .get(&pin.to_ascii_lowercase())
+            .is_some_and(|id| self.network.inout_ports.contains(id))
+    }
+
     pub fn terminal(&self, pin: &str, net: &str) -> Result<String> {
         let id = *self
             .pins

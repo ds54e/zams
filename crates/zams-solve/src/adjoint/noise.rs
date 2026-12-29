@@ -24,19 +24,22 @@ pub struct TransientNoise {
 
 impl AdjointTape {
     /// Re-record from the same initial state, bisecting every accepted step.
-    /// The simulator must be restored to the start of this tape. LTE control
-    /// and source breakpoints can still shorten either half.
+    /// Refine further before a sharp decrease in step size so that the
+    /// reverse sweep also resolves the approach to a switching edge.
+    /// Restore the simulator to the start of this tape before calling.
     pub fn refine_noise(self, sim: &mut Simulator) -> Result<Self> {
         if sim.time != self.biases[0].t {
             return Err(error("noise refinement requires the original start time"));
         }
         let mut stops = Vec::with_capacity(2 * self.steps.len());
         let mut start = sim.time;
-        for step in &self.steps {
+        for (i, step) in self.steps.iter().enumerate() {
             // Only accepted endpoints define the mesh. The interior TR-BDF2
             // stage is neither a separate step nor the midpoint.
             let end = self.biases[step.endpoint].t;
-            for stop in [start.midpoint(end), end] {
+            let next_h = self.steps.get(i + 1).map_or(f64::INFINITY, |s| s.h);
+            let mut stop = start.midpoint(end);
+            loop {
                 let h = stop - start;
                 let stage = start + GAMMA * h;
                 if h < sim.config.min_step || !(start < stage && stage < stop) {
@@ -46,6 +49,18 @@ impl AdjointTape {
                 }
                 stops.push(stop);
                 start = stop;
+                if stop == end {
+                    break;
+                }
+                // The adjoint travels backwards. A short edge or strobe step
+                // can follow a long, settled interval whose last RC time
+                // constant dominates the noise. Limit backward step growth
+                // to 2x by bisecting the remaining tail towards that boundary.
+                stop = if end - start > next_h {
+                    start.midpoint(end)
+                } else {
+                    end
+                };
             }
         }
         // Keep only the schedule while recording the larger tape.

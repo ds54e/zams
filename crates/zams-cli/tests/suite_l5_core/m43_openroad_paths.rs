@@ -656,6 +656,43 @@ fn data_bounds_apply_only_to_paths_in_the_same_launch_domain() {
 }
 
 #[test]
+fn inout_endpoint_and_cell_driven_neighbour_keep_their_loads() {
+    let Some(f) = Fixture::new() else { return };
+    // Couple to u3's output and give both pads nonzero external loads.
+    f.replace("top.spef", "2 u2:A u3:A 4", "2 u2:A z 4");
+    f.replace("top.spef", "*D_NET ag 6", "*D_NET ag 2");
+    f.replace("top.spef", "2 u3:A u2:A 4\n", "");
+    f.replace("top.spef", "*D_NET z 1", "*D_NET z 5");
+    f.replace("top.spef", "1 z 1", "1 z 1\n2 z u2:A 4");
+    f.write(
+        "top.sdc",
+        &(f.read("top.sdc") + "\nset_load 0.007 [get_ports z]\n"),
+    );
+    f.dump("max");
+    let control = f.check(0);
+    for port in ["y", "z"] {
+        f.replace("top.v", &format!("output {port}"), &format!("inout {port}"));
+        f.replace("top.spef", &format!("{port} O"), &format!("{port} B"));
+        f.dump("max");
+        let result = f.check(0);
+        for mode in ["quiet", "aligned"] {
+            assert_eq!(delay(&control, mode), delay(&result, mode));
+        }
+    }
+    // A real second driver must still fail closed.
+    f.replace("top.spef", "z B", "z I");
+    f.edit("rehash('spef')");
+    assert!(first(&f.check(5))["aligned"]["reason"]
+        .string()
+        .contains("multiple aggressor drivers"));
+    f.replace("top.spef", "y B", "y I");
+    f.edit("rehash('spef')");
+    assert!(first(&f.check(5))["reason"]
+        .string()
+        .contains("invalid driver/receiver sequence"));
+}
+
+#[test]
 fn coupling_alignment() {
     let Some(f) = Fixture::new() else { return };
     for mode in ["max", "min"] {

@@ -375,12 +375,12 @@ fn campaign(deck: &Deck, opts: &Options<'_>) -> Result<Report> {
             ..Default::default()
         })
         .collect();
-    let campaign =
-        ForkWatchCampaign::from_spice(&deck.text, level.at, &[]).map_err(outcome::input)?;
+    let campaign = ForkWatchCampaign::from_spice(&deck.text, level.at, &[])
+        .map_err(outcome::transient_error)?;
     let probe = opts.probe(|name| campaign.node(name).ok())?;
     let result = campaign
         .run(&cases, Watch::Disabled, opts.workers)
-        .map_err(outcome::input)?;
+        .map_err(outcome::transient_error)?;
     outcome::phase(Exit::Exec);
     let mut runs = Vec::new();
     for (i, wave) in result.full_trajectories()?.iter().enumerate() {

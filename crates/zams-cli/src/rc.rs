@@ -153,6 +153,7 @@ pub struct Network {
     // Wire imports move sites with live IDs into the provenance index.
     coordinates: HashMap<String, [f64; 2]>,
     ports: BTreeSet<u32>,
+    inout_ports: BTreeSet<u32>,
     hierarchical_owners: BTreeSet<String>,
     formal_ports: Option<Vec<u32>>,
     dspf_ground: Option<String>,
@@ -2111,11 +2112,11 @@ fn spef_value(token: &str, scale: f64, resistance: bool) -> Result<f64> {
     parse(typ)
 }
 
-fn spef_direction(direction: Option<&str>) -> Result<()> {
-    if direction.is_some_and(|d| matches!(d, "I" | "O" | "B" | "i" | "o" | "b")) {
-        Ok(())
-    } else {
-        Err("expected SPEF pin direction I, O or B".into())
+fn spef_bidirectional(direction: Option<&str>) -> Result<bool> {
+    match direction {
+        Some("B" | "b") => Ok(true),
+        Some("I" | "i" | "O" | "o") => Ok(false),
+        _ => Err("expected SPEF pin direction I, O or B".into()),
     }
 }
 
@@ -2442,7 +2443,15 @@ impl Spef {
                     map.port_owners
                         .push((node, self.owner.clone(), fields[0].1));
                 }
-                spef_direction(w.next())?;
+                let bidirectional = spef_bidirectional(w.next())?;
+                if cmd == "*P" {
+                    // Local connection metadata takes precedence over *PORTS.
+                    if bidirectional {
+                        net.inout_ports.insert(node);
+                    } else {
+                        net.inout_ports.remove(&node);
+                    }
+                }
                 if w.next().is_some() {
                     return Err(format!("unexpected SPEF {cmd} fields").into());
                 }
@@ -2462,7 +2471,9 @@ impl Spef {
             }
             _ if self.section == Section::Ports && !spef_keyword(cmd) => {
                 let id = net.id(self.name(cmd, scratch)?)?;
-                spef_direction(w.next())?;
+                if spef_bidirectional(w.next())? {
+                    net.inout_ports.insert(id);
+                }
                 if !net.ports.insert(id) {
                     return Err(format!("duplicate SPEF port {cmd}").into());
                 }

@@ -347,6 +347,69 @@ Rload out 0 1k
 }
 
 #[test]
+fn transient_inverter_mpp_matches_the_simulated_resistance_limit() {
+    let deck = "* resistor-loaded inverter
+.param r=10k
+Vdd vdd 0 1.8
+V1 in 0 PULSE(0 1.8 1n .1n .1n 20n 40n)
+R1 vdd out {r}
+M1 out in 0 0 nm w=2u l=.5u
+.model nm nmos(level=1 vto=.5 kp=200u cgso=.3n cgdo=.3n cj=1m)
+C1 out 0 6f
+.tran .1n 21.5n
+.end";
+    let simulate = |u: f64| {
+        let point = deck.replace("r=10k", &format!("r={}", 10000. + 400. * u));
+        let wave = run(&point, "sim", &["--probe", "v(out)"], 0);
+        wave.lines()
+            .last()
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse::<f64>()
+            .unwrap()
+    };
+    for limit in ["1.7915", "1.7910", "1.7905", "1.7900", "1.7895", "1.7890"] {
+        let estimate = |threads| {
+            run(
+                deck,
+                "yield",
+                &[
+                    "--analysis",
+                    "tran",
+                    "--node",
+                    "out",
+                    "--vary",
+                    "r=400",
+                    "--lower",
+                    limit,
+                    "--samples",
+                    "256",
+                    "--target-sigma",
+                    "0.2",
+                    "--threads",
+                    threads,
+                    "--json",
+                ],
+                0,
+            )
+        };
+        let report = estimate("4");
+        if limit == "1.7905" {
+            assert_eq!(report, estimate("1"));
+        }
+        let beta = json::parse(&report)["summary"]["beta_form"].number();
+        let lower = limit.parse::<f64>().unwrap();
+        // The voltage falls monotonically. Bracket the root within 0.01 sigma.
+        assert!(
+            simulate(beta - 0.01) > lower && simulate(beta + 0.01) < lower,
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn transient_rectifier_finds_the_load_limit_with_and_without_junction_charge() {
     let charged = "Half-wave rectifier
 .param r=1k

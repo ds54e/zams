@@ -86,6 +86,85 @@ V9 v9 0 SIN(0 1 1meg)
 }
 
 #[test]
+fn sampled_rc_noise_resolves_the_tail_before_a_short_final_step() {
+    // Five 100 RC steps followed by half an RC. Simple bisection changes
+    // sigma by only 0.86% while missing 19% of the equilibrium RMS.
+    let b = Bench::new();
+    b.write(
+        "tail.sp",
+        "* hold\nR1 hold 0 1k\nC1 hold 0 1p\n.tran 100n 1u\n.end",
+    );
+    for threads in ["1", "4"] {
+        let s = b.run(
+            &[
+                "noise",
+                "tail.sp",
+                "--probe",
+                "v(hold)",
+                "--sample-phase",
+                "500.5n",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            5,
+        );
+        assert!(s.contains("mesh differs by more than 2%"), "{s}");
+    }
+}
+
+#[test]
+fn sampled_bsim4_noise_rejects_false_mesh_agreement() {
+    let Some(root) = zams_cli::env_compat::OSDI_DIR.get() else {
+        return;
+    };
+    let lib = std::path::PathBuf::from(root).join("osdi/bsim4_ecl.osdi");
+    let b = Bench::new();
+    let deck = "* NMOS sampler
+Vin in 0 0.3
+Vg g 0 PULSE(0 1.2 10n 1n 1n 400n 1u)
+M1 in g hold 0 mn w=10u l=0.2u
+Ch hold 0 1p
+.model mn nmos level=54 version=4.8 vth0=0.4 toxe=2.2n u0=0.04 vsat=1e5 k1=0.4 cgso=0.02n cgdo=0.02n cgbo=0 rdsw=100 cjs=1m cjsws=0.1n cjswgs=0.1n
+.tran 20n 1.9u
+.end";
+    b.write("hold.sp", deck);
+    let run = |threads, code| {
+        b.run(
+            &[
+                "noise",
+                "hold.sp",
+                "--probe",
+                "v(hold)",
+                "--sample-phase",
+                "1.8u",
+                "--osdi",
+                lib.to_str().unwrap(),
+                "--threads",
+                threads,
+                "--json",
+            ],
+            code,
+        )
+    };
+    for threads in ["1", "4"] {
+        let unresolved = run(threads, 5);
+        assert!(
+            unresolved.contains("mesh") && !unresolved.contains("sigma_v"),
+            "{unresolved}"
+        );
+    }
+    b.write("hold.sp", &deck.replace("1.9u", "1.9u 0 0.1n"));
+    let one = run("1", 0);
+    let four = run("4", 0);
+    let ktc = (1.380649e-23_f64 * 300.15 / 1e-12).sqrt();
+    assert!((value(&one, "sigma_v") / ktc - 1.).abs() < 0.025, "{one}");
+    for key in ["sigma_v", "mesh_change", "variance", "nominal"] {
+        assert_eq!(value(&one, key).to_bits(), value(&four, key).to_bits());
+    }
+}
+
+#[test]
 fn finite_tracking_time_ktc() {
     let b = Bench::new();
     for c in [100e-15_f64, 1e-12] {

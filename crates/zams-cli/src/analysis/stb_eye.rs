@@ -1,6 +1,6 @@
 //! Ranked card derivatives on the same deck points as the other analyses.
 use super::{lti, required, scalar, Backend, Flags, LoadedDeck, Probe, Result, Table};
-use crate::devices::Extra;
+use crate::{devices::Extra, outcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use zams_solve::adjoint::TransientParameter;
@@ -239,7 +239,7 @@ fn check_eye_mesh(
             if sim.time >= end {
                 break;
             }
-            let (step, _) = sim.step(end)?;
+            let (step, _) = sim.step(end).map_err(outcome::execution)?;
             sim.recycle_step(step);
         }
         let fits = sim.time >= end;
@@ -345,7 +345,10 @@ pub(super) fn eye(
     config.max_step = deck.tran_max_step().unwrap_or(stop / 50.);
     config.initial_step = (0.01 * config.max_step).max(config.min_step);
     config.osdi_workers = workers;
-    let mut sim = deck.resistances(&circuit)?.start(circuit, config, vec![])?;
+    let mut sim = deck
+        .resistances(&circuit)?
+        .start(circuit, config, vec![])
+        .map_err(outcome::execution)?;
     check_eye_mesh(&mut sim, end, table, !cards.is_empty())?;
     let labels = [
         "eye_height_v",
@@ -361,10 +364,13 @@ pub(super) fn eye(
         }
         return table.numeric(
             labels.map(String::from),
-            &[spec.values(&mut sim, MAX_STEPS)?],
+            &[spec
+                .values(&mut sim, MAX_STEPS)
+                .map_err(outcome::transient_error)?],
         );
     }
-    let report = eye_adjoint(&mut sim, &spec, &params, workers)?;
+    let report =
+        eye_adjoint(&mut sim, &spec, &params, workers).map_err(outcome::transient_error)?;
     let metrics = [
         &report.eye_height,
         &report.eye_width,
