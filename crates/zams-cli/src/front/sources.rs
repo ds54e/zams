@@ -918,6 +918,13 @@ impl Sources {
             return Ok(None);
         }
         let stepped = bias.is_some();
+        // A port's trailing options can be positional. Separate them before
+        // replacing the bias, or PORTNUM and Z0 would be part of the old DC value.
+        let (args, port) = if stepped && may_be_port(name, args) {
+            voltage_port_args(args)?.unwrap_or((args, Vec::new()))
+        } else {
+            (args, Vec::new())
+        };
         let Clauses {
             pins,
             dc,
@@ -1008,6 +1015,7 @@ impl Sources {
                 .chain(pwl_options.iter().filter(|_| use_waveform))
                 .chain(&ac)
                 .chain(&modifiers)
+                .chain(&port)
                 .copied()
                 .collect::<Vec<_>>()
                 .join(" ")

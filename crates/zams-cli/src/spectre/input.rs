@@ -235,6 +235,8 @@ impl Selection<'_> {
                         if self.found {
                             return Err(error(format!("duplicate section {args}")));
                         }
+                        // A SPICE .lib can select a headerless native section.
+                        *spice = false;
                         self.found = true;
                     }
                     self.section = Some((args.into(), origin.clone()));
@@ -748,6 +750,10 @@ impl<'i> Reader<'i> {
                 "simulator" => {
                     spice = match fields(args).map_err(at)?.as_slice() {
                         ["lang", "=", "spectre"] => false,
+                        ["lang", "=", "spectre", "insensitive", "=", "yes" | "no"] => {
+                            self.flat.translated = true;
+                            false
+                        }
                         ["lang", "=", "spice"] => true,
                         _ => return Err(at(error(format!("unsupported simulator {args}")))),
                     };

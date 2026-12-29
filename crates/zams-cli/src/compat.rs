@@ -59,26 +59,42 @@ fn dialect(path: &Path, src: &str) -> &'static str {
             .lines()
             .next()
             .is_some_and(|s| s.to_ascii_lowercase().contains("hspice"));
+    let mut previous = "";
+    let mut in_control = false;
     for raw in src.lines() {
-        let line = physical_card(raw, None).to_ascii_lowercase();
+        let card = physical_card(raw, None);
+        if card.is_empty() || card.starts_with('*') {
+            continue;
+        }
+        let command = split(card).0;
+        if in_control {
+            in_control = !command.eq_ignore_ascii_case(".endc");
+            continue;
+        }
+        if command.eq_ignore_ascii_case(".control") {
+            in_control = true;
+            previous = "";
+            continue;
+        }
+        // Continuations inherit the card that owns the assignment.
+        let line = if let Some(tail) = card.strip_prefix('+') {
+            format!("{previous} {tail}").to_ascii_lowercase()
+        } else {
+            previous = command;
+            card.to_ascii_lowercase()
+        };
         let (cmd, args) = split(&line);
         if cmd == ".end" {
             break;
-        }
-        if cmd.is_empty() || cmd.starts_with('*') {
-            continue;
         }
         let compact = args.split_whitespace().collect::<String>();
         if cmd == "simulator" && compact == "lang=spectre" {
             return "spectre";
         }
-        lt |= cmd == ".step" && args.starts_with("param")
-            || cmd.starts_with("bv")
-            || cmd.starts_with("bi")
-            || ["plotwinsize=", "rser=", "rpar=", "cpar=", "flux="]
-                .iter()
-                .any(|k| compact.contains(k))
-            || cmd.starts_with('c') && compact.contains("q=");
+        // Instance names, .step param and capacitor Q= laws are ordinary SPICE.
+        lt |= crate::cards::parasitics::candidate(&line)
+            || matches!(cmd, ".option" | ".options") && compact.contains("plotwinsize=")
+            || cmd.starts_with('l') && compact.contains("flux=");
         hs |= matches!(cmd, ".protect" | ".unprotect" | ".alter" | ".prot")
             || uses_temper(&line)
             || (cmd == ".param" && args.contains('\''))

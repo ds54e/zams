@@ -104,9 +104,30 @@ pub(super) fn rebuild_dc(
     Ok(Some(dc))
 }
 
+// An alter supplies a normalized Spectre expression, a sweep its row key.
+// Both replace only the nominal operand of the original SPICE card.
+pub(super) fn spice_device_value(
+    text: &str,
+    param: &str,
+    value: &str,
+    mode: SourceMode,
+) -> Result<String> {
+    let (cmd, args) = split(text);
+    if param.eq_ignore_ascii_case("dc") {
+        if let Some(card) = crate::front::Sources::lower_swept_dc(text, value, mode)? {
+            return Ok(card);
+        }
+    } else if cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L'])
+        && cmd[..1].eq_ignore_ascii_case(param)
+    {
+        return spice_passive(cmd, args, value);
+    }
+    Err(format!("unsupported parameter {param} for SPICE device {cmd}").into())
+}
+
 // Keep the nominal operand separate from TC, IC and parallel copies. These
 // modifiers must be applied to every stepped value in the ordinary binder.
-fn spice_passive(cmd: &str, args: &str, key: &str) -> Result<String> {
+fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
     let fields = crate::front::comma_fields(args)?;
     let pins = if fields.first().is_some_and(|s| s.starts_with('(')) {
         1
@@ -123,7 +144,13 @@ fn spice_passive(cmd: &str, args: &str, key: &str) -> Result<String> {
     {
         return Err(format!("cannot .step table value of {cmd}").into());
     }
-    let mut text = format!("{cmd} {} {{{key}}}", pins.join(" "));
+    let mut text = format!("{cmd} {} {{{operand}}}", pins.join(" "));
+    // A spaced expression is one nominal value. Otherwise keep positional
+    // operands after the value (e.g. the model in "R1 a b 1k rmod").
+    if value.len() > 1 && crate::expr::Expr::check_syntax(&value.join(" ")).is_err() {
+        text.push(' ');
+        text.push_str(&value[1..].join(" "));
+    }
     let mut assigned = false;
     crate::front::parameters::visit_assignments(options, |name, rhs| {
         if name.eq_ignore_ascii_case(&cmd[..1]) {
@@ -1117,14 +1144,11 @@ fn bind_device(
             continue;
         }
         if line.spice {
-            // List sweeps bind the bias before elaboration, like a SPICE .step.
-            if param.eq_ignore_ascii_case("dc") && split(&line.text).0.eq_ignore_ascii_case(name) {
-                if let Some(text) = crate::front::Sources::lower_swept_dc(&line.text, key, mode)
-                    .map_err(|e| located(Some(&line.origin), e))?
-                {
-                    line.text = text;
-                    found = true;
-                }
+            let cmd = split(&line.text).0;
+            if !cmd.starts_with('.') && cmd.eq_ignore_ascii_case(name) {
+                line.text = spice_device_value(&line.text, &param, key, mode)
+                    .map_err(|e| located(Some(&line.origin), e))?;
+                found = true;
             }
             continue;
         }

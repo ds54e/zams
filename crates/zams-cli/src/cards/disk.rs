@@ -6,7 +6,8 @@ use crate::compile::digest;
 use std::io::{Read, Write};
 
 // v14 strips inline comments after a quote closes on a continuation.
-const SCHEMA: &[u8] = b"zams-spice-cards-v14";
+// v15 consumes SPICE headers and detects switches to Spectre in includes.
+const SCHEMA: &[u8] = b"zams-spice-cards-v15";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]

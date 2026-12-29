@@ -533,6 +533,13 @@ fn spice_device(cmd: &str, args: &str) -> bool {
     }
 }
 
+fn spice_advisory(cmd: &str) -> bool {
+    use crate::cards::vocabulary::*;
+    cmd.strip_prefix('.').is_some_and(|name| {
+        spice(&crate::cards::lowercase(name), Scope::Card) == Some(Disposition::Advisory)
+    })
+}
+
 fn is_parameters(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || c == '(').next() == Some("parameters")
 }
@@ -1096,6 +1103,7 @@ impl Template {
             invocation: cards.invocation,
             cosim_config: cards.cosim_config.clone(),
             mixed_functions: cards.mixed_functions,
+            option_warnings: cards.option_warnings.clone(),
             ..Default::default()
         };
         point.preloaded.campaign = cards.preloaded.campaign.clone();
@@ -1259,13 +1267,32 @@ impl Template {
         for line in &mut lines {
             let top = depth.top_level(line);
             let (cmd, args) = split(&line.text);
-            if line.spice && top && matches!(cmd, ".save" | ".print" | ".probe") {
-                crate::cards::SaveSet::add_output(&mut cards.saves, cmd, args, Some(&line.origin))?;
+            if line.spice {
+                // Leave all other SPICE cards intact for analysis and device binding.
+                if !top || !cmd.starts_with('.') {
+                    continue;
+                }
+                let directive = crate::cards::lowercase(cmd);
+                if matches!(directive.as_ref(), ".save" | ".print" | ".probe") {
+                    crate::cards::SaveSet::add_output(
+                        &mut cards.saves,
+                        &directive,
+                        args,
+                        Some(&line.origin),
+                    )?;
+                } else if spice_advisory(&directive) {
+                    crate::front::warn_option_once(
+                        cards,
+                        format!("{}: ignoring {cmd}", line.origin),
+                    );
+                } else {
+                    continue;
+                }
                 line.text.clear();
                 saved = true;
                 continue;
             }
-            if let (false, Some(tail)) = (line.spice, option_args(cmd, args)) {
+            if let Some(tail) = option_args(cmd, args) {
                 let mut opts = fields(tail)
                     .and_then(|w| front::Params::read(&w))
                     .map_err(|e| located(Some(&line.origin), e))?
@@ -1314,7 +1341,7 @@ impl Template {
                 saved = true;
                 continue;
             }
-            if line.spice || cmd != "save" {
+            if cmd != "save" {
                 continue;
             }
             if !top || args.is_empty() {

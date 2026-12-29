@@ -1326,6 +1326,261 @@ fn drop_in_volare_active_link_selects_the_nested_variant() {
 }
 
 #[test]
+fn issue_1916_control_outputs_preserve_spectre_includes_from_spice() {
+    let d = Deck::new();
+    let divider = "simulator lang=spectre
+subckt div (a b)
+r1 (a b) resistor r=1k
+r2 (b 0) resistor r=3k
+ends div";
+    d.write("parts/div.inc", divider);
+    d.write(
+        "parts/options.inc",
+        &divider.replace("lang=spectre", "lang=spectre insensitive=yes"),
+    );
+    d.write("parts/wrapper.inc", ".inc div.inc");
+    d.write("parts/guarded.inc", ".if 1\n.inc div.inc\n.endif");
+    // A pure SPICE include can still require the batch reader for .func.
+    d.write(
+        "parts/spice.inc",
+        ".func f(x) x*1k
+.subckt div a b
+R1 a b {f(1)}
+R2 b 0 3k
+.ends div",
+    );
+    d.write("parts/guarded-spice.inc", ".if 1\n.inc spice.inc\n.endif");
+    d.write("parts/repeated.inc", "simulator lang=spice\n.inc spice.inc");
+    d.write(
+        "parts/inactive.inc",
+        ".if 0\nsimulator lang=spectre\n.endif\n.inc spice.inc",
+    );
+    d.write(
+        "parts/active.inc",
+        &format!(".if 1\n{divider}\nsimulator lang=spice\n.endif"),
+    );
+    d.write(
+        "parts/conditional.inc",
+        ".if enabled\n.inc options.inc\n.else\n.inc repeated.inc\n.endif",
+    );
+    for header in [
+        "simulator lang=spectre\nv1 (in 0) vsource dc=1\nsimulator lang=spice",
+        "simulator lang=spice\nV1 in 0 1",
+    ] {
+        for enabled in [0, 1] {
+            d.write(
+                "mixed.scs",
+                &format!(
+                    "{header}
+.include parts/conditional.inc
+.param enabled={enabled}
+X1 in out div
+.control
+op
+let y = v(out)*2
+print y
+.endc"
+                ),
+            );
+            let out = success(d.cli().arg("mixed.scs").output().unwrap());
+            assert!(out.contains(" = 1.5000000000000000e0"), "{out}");
+        }
+    }
+    for (file, output, command) in [
+        ("div.inc", "", "let y = v(out)*2"),
+        ("wrapper.inc", "", "save v(out)"),
+        ("guarded.inc", "", "let y = v(out)*2"),
+        ("div.inc", ".print op v(out)", ""),
+        ("div.inc", ".save v(out)", ""),
+        ("div.inc", "", "write out.raw v(out)"),
+        ("div.inc", "", "wrdata out.dat v(out)"),
+        ("spice.inc", "", "let y = v(out)*2"),
+        ("guarded-spice.inc", "", "let y = v(out)*2"),
+        ("repeated.inc", "", "let y = v(out)*2"),
+        ("inactive.inc", "", "let y = v(out)*2"),
+        ("active.inc", "", "let y = v(out)*2"),
+    ] {
+        let probe = if command.starts_with("let") {
+            "y"
+        } else {
+            "v(out)*2"
+        };
+        d.write(
+            "mixed.scs",
+            &format!(
+                "simulator lang=spectre
+v1 (in 0) vsource dc=1
+simulator lang=spice
+.include \"parts/{file}\"
+X1 in out div
+{output}
+.control
+op
+{command}
+print {probe}
+.endc"
+            ),
+        );
+        let out = success(d.cli().arg("mixed.scs").output().unwrap());
+        assert!(out.contains(" = 1.5000000000000000e0"), "{out}");
+    }
+    let data = fs::read_to_string(d.0.join("out.dat")).unwrap();
+    assert_eq!(
+        data.split_whitespace().last(),
+        Some("7.5000000000000000e-1")
+    );
+    assert!(fs::metadata(d.0.join("out.raw")).unwrap().len() > 0);
+}
+
+#[test]
+fn issue_1916_control_reports_missing_include_and_library_section() {
+    let d = Deck::new();
+    d.write("parts.lib", ".lib tt\n.param x=1\n.endl");
+    for (include, reason) in [
+        (".include absent.inc", "absent.inc"),
+        (".lib parts.lib ss", "missing .lib section ss"),
+    ] {
+        for header in [
+            "simulator lang=spice\nV1 out 0 1",
+            "simulator lang=spectre\nv1 (out 0) vsource dc=1\nsimulator lang=spice",
+        ] {
+            d.write(
+                "mixed.scs",
+                &format!("{header}\n{include}\n.control\nop\nlet y = v(out)\nprint y\n.endc"),
+            );
+            failure(d.cli().arg("mixed.scs").output().unwrap(), reason);
+        }
+    }
+}
+
+#[test]
+fn issue_1916_spice_library_section_takes_precedence_over_spectre_preamble() {
+    let d = Deck::new();
+    d.write(
+        "models.lib",
+        "simulator lang=spectre
+simulator lang=spice
+.lib tt
+.param rt=1k
+.endl tt",
+    );
+    let divider = ".lib \"models.lib\" tt
+V1 in 0 1
+R1 in out {rt}
+R2 out 0 3k
+.op";
+    d.write("plain.sp", &format!("* plain SPICE\n{divider}\n.end"));
+    assert_eq!(
+        volts(d.cli().args(["dc", "plain.sp", "--probe", "v(out)"])),
+        0.75
+    );
+    d.write(
+        "alter.sp",
+        &format!("simulator lang=spice\n{divider}\n.alter higher bias\nV1 in 0 2\n.end"),
+    );
+    let output = d
+        .cli()
+        .args(["dc", "alter.sp", "--probe", "v(out)"])
+        .output()
+        .unwrap();
+    assert_eq!(success(output), "alter,v(out)\n0,0.75\n1,1.5\n");
+}
+
+#[test]
+fn issue_1916_spice_header_selects_a_spectre_library_section() {
+    let d = Deck::new();
+    let sections = "section tt
+parameters rt=1k
+endsection tt
+section ss
+parameters rt=3k
+endsection ss";
+    d.write(
+        "corners.lib",
+        &format!("simulator lang=spectre\n{sections}"),
+    );
+    d.write("corners.scs", sections);
+    for file in ["corners.lib", "corners.scs"] {
+        d.write(
+            "dut.sp",
+            &format!(
+                "simulator lang=spice
+.lib \"{file}\" tt
+V1 in 0 1
+R1 in out {{rt}}
+R2 out 0 3k
+.op"
+            ),
+        );
+        assert_eq!(volts(&mut d.analysis("dc")), 0.75, "{file}");
+    }
+}
+
+#[test]
+fn issue_1917_spice_directives_after_alter_apply_to_every_epoch() {
+    let d = Deck::new();
+    let base = "simulator lang=spectre
+parameters rr=1k
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=rr
+simulator lang=spice
+R2 out 0 {extra}
+simulator lang=spectre";
+    let runs = "t1 tran stop=1u step=1n
+a1 alter param=rr value=3k
+t2 tran stop=1u step=1n";
+    let cards = "simulator lang=spice
+.Meas tran x max v(out)
+.measure tran y min v(out)
+.save v(out)
+.print tran v(out)
+.probe v(out)
+.plot tran v(out)
+.width out=80
+.assert v(out) max=2
+.options reltol=1e-4
+.param extra=1k
+.ic v(in)=1
+.temp 27
+simulator lang=spectre";
+    let run = |body: String| {
+        d.write("mixed.scs", &format!("{base}\n{body}"));
+        success(d.cli().args(["compat", "mixed.scs"]).output().unwrap());
+        let output = d.cli().arg("mixed.scs").output().unwrap();
+        let warnings = String::from_utf8_lossy(&output.stderr);
+        for card in [".plot", ".width"] {
+            assert_eq!(
+                warnings.matches(&format!("ignoring {card}")).count(),
+                1,
+                "{warnings}"
+            );
+        }
+        success(output)
+    };
+    let after = run(format!("{runs}\n{cards}"));
+    assert_eq!(after, run(format!("{cards}\n{runs}")));
+    assert!(after.contains("x = 5.00000000e-1"), "{after}");
+    assert!(after.contains("x = 2.50000000e-1"), "{after}");
+    assert_eq!(after.matches("SOA ").count(), 2);
+    d.write(
+        "mixed.scs",
+        &format!("{base}\n{runs}\nsimulator lang=spice\n.param extra=1k\n.SaVe v(out)\n.PRINT tran v(in)\n.ProBe i(v1)"),
+    );
+    let csv = success(d.cli().args(["sim", "mixed.scs"]).output().unwrap());
+    assert_eq!(csv.lines().next(), Some("alter,time_s,v(out),v(in),i(v1)"));
+    for (card, reason) in [
+        ("R3 out 0 1k", "expected analysis or alter"),
+        (".step param rr list 1k 2k", ".step must precede"),
+    ] {
+        d.write(
+            "mixed.scs",
+            &format!("{base}\n{runs}\nsimulator lang=spice\n{card}"),
+        );
+        failure(d.cli().arg("mixed.scs").output().unwrap(), reason);
+    }
+}
+
+#[test]
 fn issue_910_mixed_control_executes_the_program_in_direct_and_batch_runs() {
     let source = include_str!("../../../../tests/fixtures/issues/0910/repro.scs");
     for batch in [false, true] {

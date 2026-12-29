@@ -155,6 +155,32 @@ fn is_four(line: &Line) -> bool {
     line.spice && split(&line.text).0.eq_ignore_ascii_case(".four")
 }
 
+// These directives apply to every epoch, even when written after the last
+// analysis. Keep topology changes and .step out of the shared declarations.
+fn netlist_directive(line: &Line) -> bool {
+    let (cmd, args) = split(&line.text);
+    if line.spice {
+        return matches!(
+            crate::cards::lowercase(cmd).as_ref(),
+            ".meas"
+                | ".measure"
+                | ".save"
+                | ".print"
+                | ".probe"
+                | ".assert"
+                | ".soa"
+                | ".option"
+                | ".options"
+                | ".param"
+                | ".params"
+                | ".ic"
+                | ".nodeset"
+                | ".temp"
+        ) || super::spice_advisory(cmd);
+    }
+    matches!(cmd, "save" | "ic" | "nodeset" | "options") || split(args).0 == "options"
+}
+
 #[derive(Default)]
 struct EpochScope {
     depth: ScopeDepth,
@@ -404,13 +430,7 @@ pub(super) fn epochs(
             }
         } else if scope.take_analysis(line)? {
             step.analyses.append(&mut chunk.lines);
-        } else if steps.is_empty()
-            || (!line.spice && scope.depth.is_top() && {
-                let (name, tail) = split(&line.text);
-                matches!(name, "save" | "ic" | "nodeset" | "options") || split(tail).0 == "options"
-            })
-        {
-            // Netlist-wide directives apply to the base and every overlay.
+        } else if steps.is_empty() || (scope.depth.is_top() && netlist_directive(line)) {
             state.push(chunk);
         } else if line.spice && split(&line.text).0.eq_ignore_ascii_case(".step") {
             return Err(format!("{}: .step must precede Spectre alter statements, use a sweep block for an individual epoch", line.origin).into());
@@ -660,12 +680,15 @@ fn update(
                 first.eq_ignore_ascii_case(".model") && split(rest).0.eq_ignore_ascii_case(name)
             }
             Target::Model(..) => first == "model" && split(rest).0 == name,
-            Target::Device(..) => !line.spice && first.split('(').next() == Some(name),
+            Target::Device(_, ref replacement) if line.spice => {
+                replacement.is_none() && !first.starts_with('.') && first.eq_ignore_ascii_case(name)
+            }
+            Target::Device(..) => {
+                first.split('(').next() == Some(name)
+                    && device_header(&fields(&line.text)?, cells).is_some()
+            }
         };
-        if !candidate
-            || matches!(target, Target::Device(..))
-                && device_header(&fields(&line.text)?, cells).is_none()
-        {
+        if !candidate {
             continue;
         }
         if let Some(first) = selected {
@@ -689,6 +712,22 @@ fn update(
             }
             Ok(())
         };
+        if line.spice && matches!(target, Target::Device(_, None)) {
+            let mut fields = patch.0.iter();
+            let (Some((param, value)), None) = (fields.next(), fields.next()) else {
+                return Err(format!("expected one parameter for SPICE device {name}").into());
+            };
+            record(Some(param))?;
+            // The analysis is selected later. Preserve both the DC and
+            // waveform clauses, including the original file's location.
+            line.text = sweep::spice_device_value(
+                &line.text,
+                param,
+                &scalar(value)?,
+                crate::cards::SourceMode::Both,
+            )?;
+            return Ok(());
+        }
         let words = fields(&line.text)?;
         let (mut prefix, args, osdi, mtline) = match &target {
             Target::Model(_, replacement) => {

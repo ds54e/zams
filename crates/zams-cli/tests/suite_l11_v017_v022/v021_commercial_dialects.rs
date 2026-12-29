@@ -1031,6 +1031,7 @@ fn dialect_inference_uses_syntax_with_neutral_filenames() {
         ("R1 x 0 2k", "spice", "resistor"),
         ("E1 a 0 vol='V(x)*2'", "hspice", "vol="),
         ("C1 x 0 1u Rser=2", "ltspice", "rser="),
+        ("C1 x 0 1u\n+ Rser=2", "ltspice", "rser="),
     ] {
         fs::write(&path, format!("* title\nV1 x 0 1\n{body}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
@@ -1304,6 +1305,26 @@ V1 x 0 1
 }
 
 #[test]
+fn issue_1915_compat_keeps_shared_power_syntax_in_plain_spice() {
+    let dir = test_dir::create("compat-spice-power");
+    for body in [
+        "Bias out 0 V=V(in)^3",
+        ".param rser=1\nB1 out 0 V=V(in)^3",
+        "Bvar out 0 V=V(in)^3",
+        "B1 out 0 V=V(in)^3\n.CoNtRoL\nop\nlet flux = v(out)\nprint flux\n.ENDC",
+        "B1 out 0 V=V(in)^3\n.step param rr list 1k 2k",
+        "C1 out 0 Q={1n*V(out)^3}",
+    ] {
+        let deck = format!("* cubic\nV1 in 0 2\n.param rr=1k\n{body}\nR1 out 0 {{rr}}\n.op\n.end");
+        let report = compat_report(&dir.join("power.sp"), &deck, 0);
+        assert!(report.contains("Dialect spice (supported)"), "{report}");
+        let report = compat_report(&dir.join("power.net"), &deck, 3);
+        assert!(report.contains("Boolean XOR"), "{report}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn ltspice_behavioral_differences_are_explicit_and_dialect_specific() {
     let dir = test_dir::create("compat-laws");
     let laws = "* sources\nV1 x 0 0.25\nB1 a 0 V=V(x)^2\nB2 b 0 V=1+IF(V(x),2,3)\nB3 c 0 V=if(V(x)>0.5,2,3)\n.end";
@@ -1350,10 +1371,10 @@ R2 x 0 R=if(V(x)>0.5,1k,2k)
         report.ends_with("6 unsupported, 0 silent ignores\n"),
         "{report}"
     );
-    // Q= and flux= would select LTspice even with a neutral extension.
+    // flux= would select LTspice even with a neutral extension.
     let spice = laws
         .lines()
-        .filter(|line| !line.starts_with(['C', 'L']))
+        .filter(|line| !line.starts_with('L'))
         .collect::<Vec<_>>()
         .join("\n");
     compat_report(&dir.join("laws.sp"), &spice, 0);

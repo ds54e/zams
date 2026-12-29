@@ -823,6 +823,8 @@ impl Cards {
 // Temporary logical cards survive cached include replay and guard selection.
 // They are removed before supplying solver lines.
 const OUTPUT: &str = ".output_card ";
+const SPECTRE_HEADER: &str = "simulator lang=spectre";
+const SPECTRE_SWITCH: &str = ".spectre_switch";
 
 #[derive(Default)]
 pub(crate) struct OutputCard {
@@ -1407,15 +1409,63 @@ pub(super) fn normalize_dc_voltage_unit(card: &mut String) -> bool {
     false
 }
 
+// Distinguish an actual language switch from an ordinary SPICE read error.
+// The latter belongs to the selected reader, with the original include site.
+#[derive(Debug)]
+struct SpectreSwitch(SourceLine);
+
+impl std::fmt::Display for SpectreSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: simulator lang=spectre requires a mixed-language deck",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SpectreSwitch {}
+
+// Both SPICE shortcuts must follow the same selected include tree. Let the
+// normal control selector resolve guards, including forward parameter binds.
+fn spice_includes(
+    invocation: Invocation,
+    path: &Path,
+    src: &Arc<String>,
+    skip: usize,
+    cache: &mut CardCache,
+) -> Result<Cards> {
+    let mut parsed = ParsedCards::default();
+    parsed.parse(
+        invocation,
+        path,
+        src,
+        src.lines().enumerate().skip(skip),
+        None,
+    )?;
+    let mut cards = Cards {
+        invocation,
+        ..Default::default()
+    };
+    cards.append(&parsed, &mut vec![(path.to_owned(), None)], cache, None)?;
+    if cards
+        .lines
+        .iter()
+        .any(|line| is_include(split(&line.text).0) || line.text == SPECTRE_HEADER)
+    {
+        cards.select_deferred_outputs(cache)?;
+    }
+    Ok(cards)
+}
+
 // A SPICE language header can replace the title. Function declarations
 // need the per-instance SPICE selector, just like SPICE .alter cases.
 fn spice_function_header(
     invocation: Invocation,
     path: &Path,
+    src: &Arc<String>,
     cache: &mut CardCache,
 ) -> Option<usize> {
-    let has_sourcepath = !cache.sourcepath.is_empty();
-    let src = cache.source(path).ok()?;
     let mut lines = src
         .lines()
         .enumerate()
@@ -1454,28 +1504,15 @@ fn spice_function_header(
                 }));
         if is_include(cmd) || is_bare_include(cmd, args) {
             includes = true;
-            needs_spice |= has_sourcepath || pdk_path::has_variable(args);
+            needs_spice |= !cache.sourcepath.is_empty() || pdk_path::has_variable(args);
         }
     }
     if includes {
-        // Use the usual section selection and include cache. A nested file
-        // can supply functions or switch languages. Leave unresolved includes
-        // and mixed-language syntax to the mixed reader.
-        let mut parsed = ParsedCards::default();
-        parsed
-            .parse(
-                invocation,
-                path,
-                src,
-                src.lines().enumerate().skip(index + 1),
-                None,
-            )
-            .ok()?;
-        let mut cards = Cards {
-            invocation,
-            ..Default::default()
+        let cards = match spice_includes(invocation, path, src, index + 1, cache) {
+            Ok(cards) => cards,
+            // Replay ordinary errors through the SPICE reader for their original diagnostics.
+            Err(e) => return (!e.is::<SpectreSwitch>()).then_some(index),
         };
-        let result = cards.append(&parsed, &mut vec![(path.to_owned(), None)], cache, None);
         // Nested libraries and PDK paths need the same section-aware reader
         // as direct ones. Otherwise a solver re-read loses the resolved edges.
         needs_spice |= cache.sections.iter().any(|((_, section), parsed)| {
@@ -1483,15 +1520,9 @@ fn spice_function_header(
                 matches!(action, Action::Include(edge) if pdk_path::has_variable(&edge.raw))
             })
         });
-        if result.is_err() && !needs_spice {
-            return None;
-        }
         needs_spice |= cards.control.present;
         for line in &cards.lines {
             let cmd = split(&line.text).0;
-            if cmd == "simulator" {
-                return None;
-            }
             // A guarded include can select a wrapper whose first PDK
             // reference is a .lib several files down. Keep it deferred
             // in the section-aware reader until its guard is selected.
@@ -1516,7 +1547,12 @@ impl<'a> BatchSpellings<'a> {
 
 // Use the batch reader when the native statements have a direct SPICE
 // spelling. Keep the physical line map for command replay and diagnostics.
-fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<Arc<String>> {
+fn spice_batch_source(
+    invocation: Invocation,
+    src: &str,
+    path: &Path,
+    cache: &mut CardCache,
+) -> Option<Arc<String>> {
     if !src.contains("simulator")
         || !src
             .lines()
@@ -1527,6 +1563,7 @@ fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<
     let mut lines: Vec<_> = src.lines().map(Cow::Borrowed).collect();
     let mut spice = false;
     let mut batch = false;
+    let mut includes = false;
     let mut header = false;
     let mut parameters = BatchSpellings::default();
     let mut nets = BatchSpellings::default();
@@ -1542,6 +1579,7 @@ fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<
             header = true;
             lines[i] = Cow::Borrowed("");
         } else if spice {
+            includes |= is_include(cmd) || is_bare_include(cmd, args);
             batch |= matches!(lowercase(cmd).as_ref(), ".print" | ".save" | ".probe");
             if cmd.eq_ignore_ascii_case(".end") {
                 break;
@@ -1571,7 +1609,14 @@ fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<
             return None;
         }
     }
-    batch.then(|| Arc::new(lines.join("\n")))
+    let source = batch.then(|| Arc::new(lines.join("\n")))?;
+    if includes
+        && spice_includes(invocation, path, &source, 0, cache)
+            .is_err_and(|e| e.is::<SpectreSwitch>())
+    {
+        return None;
+    }
+    Some(source)
 }
 
 // Preserve device names (including branch probes) and Spectre's case-sensitive
@@ -2306,6 +2351,12 @@ impl Cards {
                 ".output_card" | ".if" | ".elseif" | ".else" | ".endif" | ".param" | ".func"
                 | ".step" | ".temp" | ".option" | ".options" | ".alter" => lines.push(line.clone()),
                 _ if is_include(&cmd) => lines.push(line.clone()),
+                // Project guarded language switches as directives, so a
+                // surviving header cannot be mistaken for an S device.
+                "simulator" if line.text == SPECTRE_HEADER => lines.push(SpiceLine {
+                    text: SPECTRE_SWITCH.into(),
+                    source: line.source.clone(),
+                }),
                 // A later source can claim a bare step, even in an include.
                 // Only its name affects binding. Do not evaluate its waveform.
                 _ if sources.is_stepped(&cmd) => lines.push(SpiceLine {
@@ -2368,10 +2419,16 @@ impl Cards {
             }
             return Ok(());
         }
+        self.select_deferred_outputs(cache)
+    }
+
+    fn select_deferred_outputs(&mut self, cache: &mut CardCache) -> Result<()> {
         let sources = crate::front::Sources::from_steps(self.lines.iter().map(|l| l.text.as_str()));
         let lines = self.control_declarations(&sources, &BTreeMap::new());
         if !lines.iter().any(|l| {
-            l.text == ".control_block" || l.text.starts_with(OUTPUT) || is_include(split(&l.text).0)
+            matches!(l.text.as_str(), ".control_block" | SPECTRE_SWITCH)
+                || l.text.starts_with(OUTPUT)
+                || is_include(split(&l.text).0)
         }) {
             return Ok(());
         }
@@ -2390,6 +2447,9 @@ impl Cards {
         for point in 0..plan.point_count() {
             let mut selected = ControlState::default();
             let lines = plan.reference_lines(point, &scope, &mut BTreeSet::new())?;
+            if let Some(line) = lines.iter().find(|line| line.text == SPECTRE_SWITCH) {
+                return Err(SpectreSwitch(line.source.clone().unwrap()).into());
+            }
             {
                 let outputs = SaveSet::collect(&lines)?;
                 if point > 0 && outputs != self.saves {
@@ -2442,15 +2502,15 @@ impl Cards {
     fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
         cache.invocation = self.invocation;
         self.inputs.insert(path.to_owned());
-        let header = crate::spectre::spice_alter_header(cache.read_source(path, true)?)
-            .or_else(|| spice_function_header(self.invocation, path, cache));
-        let src = cache.source(path)?;
+        let src = cache.read_source(path, true)?.clone();
+        let header = crate::spectre::spice_alter_header(&src)
+            .or_else(|| spice_function_header(self.invocation, path, &src, cache));
         let batch = if header.is_none() {
-            spice_batch_source(self.invocation, src, path)
+            spice_batch_source(self.invocation, &src, path, cache)
         } else {
             None
         };
-        let src = batch.as_ref().unwrap_or(src);
+        let src = batch.as_ref().unwrap_or(&src);
         let mut lines = src.lines().enumerate();
         if header.is_none() && batch.is_none() {
             // A nested mixed-language include can expand a PDK path even
@@ -2465,10 +2525,7 @@ impl Cards {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("scs")))
                 && src.lines().any(|raw| {
                     let (cmd, args) = split(raw);
-                    cmd == "include"
-                        || cmd.eq_ignore_ascii_case(".include")
-                        || cmd.eq_ignore_ascii_case(".inc")
-                        || is_bare_include(cmd, args)
+                    cmd == "include" || is_include(cmd) || is_bare_include(cmd, args)
                 });
             let empty_overlay = includes && self.sens_rc.is_none();
             if empty_overlay {
@@ -2864,6 +2921,7 @@ impl ParsedCards {
         let section = selection.map(|(name, _)| name);
         let mut active = None;
         let mut first_definition = None;
+        let mut spectre_fallback = None;
         let dir = path.parent().unwrap();
         let mut conditional_depth = 0usize;
         let mut subckts = Subckts::default();
@@ -2950,11 +3008,37 @@ impl ParsedCards {
                 previous = None;
                 continue;
             }
-            if !match (&active, section) {
+            let selected = match (&active, section) {
                 (None, None) => true,
                 (Some((name, _)), Some(requested)) => name.eq_ignore_ascii_case(requested),
                 _ => false,
-            } {
+            };
+            // A matching SPICE .lib takes precedence over a Spectre preamble
+            // or a native section of the same name elsewhere in the file.
+            if active.is_none() && cmd == "section" && section == Some(args) {
+                spectre_fallback.get_or_insert_with(source);
+            }
+            if cmd == "simulator" && (selected || active.is_none()) {
+                match crate::front::comma_fields(args)?.as_slice() {
+                    ["lang", "=", "spectre", ..] if !selected => {
+                        spectre_fallback.get_or_insert_with(source);
+                    }
+                    ["lang", "=", "spectre", ..] if conditional_depth == 0 => {
+                        return Err(SpectreSwitch(source()).into());
+                    }
+                    ["lang", "=", "spectre", ..] => {
+                        self.lines.push(card(SPECTRE_HEADER.into()));
+                        previous = None;
+                        continue;
+                    }
+                    ["lang", "=", "spice"] => {
+                        previous = None;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if !selected {
                 continue;
             }
             // Match only literals that need no CLI unit rewrite. Leave
@@ -3146,6 +3230,9 @@ impl ParsedCards {
             return Err(format!("{opening}: unclosed .lib section {name}").into());
         }
         if let (Some((name, origin)), None) = (selection, first_definition) {
+            if let Some(header) = spectre_fallback {
+                return Err(SpectreSwitch(header).into());
+            }
             return Err(format!(
                 "{origin}: missing .lib section {name} in {}",
                 path.display()

@@ -2523,6 +2523,128 @@ fn local_tables_must_close_before_the_enclosing_scope() {
 }
 
 #[test]
+fn issue_1918_spectre_alter_and_sweep_bind_top_level_spice_devices() {
+    let deck = "simulator lang=spectre
+parameters scaleR=3k
+simulator lang=spice
+V1 in 0 DC 1 AC 2
+R1 in out 1k
+R2 out 0 1k
+.subckt unused p
+R2 p 0 1
+R3 p 0 1
+.ends
+simulator lang=spectre";
+    let dc = |src: &str| success(run("dc", src, &["--probe", "v(out)"]));
+    let alter = format!(
+        "{deck}
+d1 dc
+a1 alter dev=r2 param=r value=scaleR
+d2 dc
+a2 alter dev=V1 param=dc value=2
+d3 dc"
+    );
+    assert_eq!(dc(&alter), "alter,v(out)\n0,0.5\n1,0.75\n2,1.5\n");
+    let sweep = format!(
+        "{deck}
+sw sweep dev=R2 param=r values=[1k 3k] {{
+d dc
+}}"
+    );
+    assert_eq!(dc(&sweep), "r2_r,v(out)\n1000,0.5\n3000,0.75\n");
+    let source = format!(
+        "{deck}
+sw sweep dev=V1 param=DC values=[1 2] {{
+d dc
+}}"
+    );
+    assert_eq!(dc(&source), "v1_dc,v(out)\n1,0.5\n2,1\n");
+    assert_dc_error(
+        &source.replace("DC 1 AC 2", "DC="),
+        4,
+        "missing DC source value",
+    );
+    assert_dc_error(
+        &format!("{deck}\na alter dev=r3 param=r value=1k"),
+        12,
+        "unknown top-level alter target r3",
+    );
+}
+
+#[test]
+fn issue_1918_spice_alter_and_sweep_preserve_the_positional_resistor_model() {
+    let deck = "simulator lang=spice
+V1 in 0 1
+R1 in out 1k rmod
+R2 out 0 1k
+.model rmod R(TC1=0.01)
+.temp 127
+simulator lang=spectre";
+    for analysis in [
+        "d1 dc\na1 alter dev=R1 param=r value=2k\nd2 dc",
+        "s1 sweep dev=R1 param=r values=[1k 2k] {\nd1 dc\n}",
+    ] {
+        let src = format!("{deck}\n{analysis}");
+        let dc = |text, threads| {
+            success(run(
+                "dc",
+                text,
+                &["--probe", "v(out)", "--threads", threads],
+            ))
+        };
+        let csv = dc(&src, "1");
+        assert_eq!(csv, dc(&src, "4"));
+        let explicit = src.replace("1k rmod", "500 + 500 tc1=0.01");
+        assert_eq!(csv, dc(&explicit, "1"));
+        // At 100 degrees above TNOM, TC1 doubles both nominal resistances.
+        let volts: Vec<f64> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.split_once(',').unwrap().1.parse().unwrap())
+            .collect();
+        assert_eq!(volts.len(), 2, "{csv}");
+        assert!((volts[0] - 1. / 3.).abs() < 1e-14, "{csv}");
+        assert!((volts[1] - 0.2).abs() < 1e-14, "{csv}");
+    }
+}
+
+#[test]
+fn issue_1918_spice_voltage_port_sweeps_keep_the_series_impedance() {
+    for options in ["portnum 1 z0 50", "portnum=1 z0=50", "AC 2 portnum 1 z0 50"] {
+        let deck = format!(
+            "simulator lang=spice
+V1 out 0 DC 3 {options}
+R1 out 0 50
+simulator lang=spectre
+sw sweep dev=V1 param=dc values=[1 2] {{
+d dc
+}}"
+        );
+        // A matched load sees half of the open-circuit drive.
+        assert_eq!(
+            success(run("dc", &deck, &["--probe", "v(out)"])),
+            "v1_dc,v(out)\n1,0.5\n2,1\n",
+            "{options}"
+        );
+    }
+}
+
+#[test]
+fn issue_1918_spice_device_overrides_keep_modifiers_and_spectre_scales() {
+    let deck = "simulator lang=spice
+I1 0 out 2u
+R1 out 0 R=1meg m=2
+simulator lang=spectre
+d dc
+a alter dev=R1 param=r value=(4MOhm / 2)
+b alter dev=i1 param=dc value=3uA";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "alter,v(out)\n0,1\n1,2\n2,3\n"
+    );
+}
+
+#[test]
 fn mixed_spice_model_alter_matches_case_insensitively() {
     let deck = "simulator lang=spectre
 simulator lang=spice
