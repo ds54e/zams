@@ -1406,7 +1406,9 @@ fn m46_raw_psf_hostile_round_trip() {
     let ascii=b"Title: tran\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n0 time time\n1 x voltage\nValues:\n0 0\n -0\n1 1\n 5e-324\n";
     raw.extend(ascii);
     f.write("a.raw", raw);
-    f.check(&import, 0);
+    f.check(&import, 3);
+    assert!(!f.0.join("a.zwf").exists());
+    f.check(&[&import[..], &["--plot", "0"]].concat(), 0);
     f.check(
         &[
             "wave", "export", "a.zwf", "--format", "psfascii", "--out", "a.psf",

@@ -48,6 +48,7 @@ pub(in crate::analysis) struct ScalarRequest<'a> {
     flags: &'a Flags,
     probes: Vec<Probe>,
     stb_field: usize,
+    pub(super) warn_stb: Option<&'a (dyn Fn(u64, String) + Sync)>,
     hb: Option<hbmatch::Grid>,
     oscillator: Option<(f64, f64)>,
     pub(super) dc_row: Option<crate::front::DcRow<'a>>,
@@ -151,6 +152,7 @@ impl<'a> ScalarRequest<'a> {
             flags,
             probes,
             stb_field,
+            warn_stb: None,
             hb,
             oscillator,
             dc_row: None,
@@ -510,6 +512,26 @@ impl<'a> ScalarRequest<'a> {
                         }
                     })
                 })?;
+                // Only crossings and margins used for grading need a trusted probe.
+                let withhold = self.stb_field >= 4
+                    && self.flags.contains_key("--spec")
+                    && trace.likely_reversed();
+                if let Some(mut message) = trace.probe_warning(&card.probe) {
+                    if withhold {
+                        message.push_str(" STB crossings and margins withheld from grading.");
+                    }
+                    if let Some(warn) = self.warn_stb {
+                        warn(run, message);
+                    } else if withhold {
+                        // A single CLI invocation such as why pex can solve
+                        // many variants without the MC warning collector.
+                        static WARNED: std::sync::Once = std::sync::Once::new();
+                        WARNED.call_once(|| emit_stb_warning(&message));
+                    }
+                }
+                if withhold {
+                    selected = None;
+                }
                 return Ok(vec![selected]);
             }
             _ => unreachable!(),
@@ -645,6 +667,23 @@ R2 out 0 1k
         assert_eq!(solve(&mut counts)?, plain);
         assert_eq!(counts.unwrap().newton_iterations, 2 * one);
         Ok(one)
+    }
+
+    #[test]
+    fn reversed_stb_margins_are_withheld_even_without_a_warning_handler() -> Result<()> {
+        let deck =
+            deck("Rp p 0 1k\nRn n 0 1k\nG1 p 0 n 0 8m\nVprobe n p 0\n.stb Vprobe lin 2 0 1k")?;
+        let solve = |flags: &Flags| {
+            let request = ScalarRequest::new("stb", &deck, flags)?;
+            let c = deck.circuit()?;
+            let bound = request.bind(&deck, &c)?;
+            request.solve(&deck, c, bound, 0, None, &mut None)
+        };
+        let mut flags = Flags::from([("--probe".into(), "gain_margin_db".into())]);
+        assert!(solve(&flags)?[0].is_some_and(|db| db > 3.));
+        flags.insert("--spec".into(), "gain_margin_db > 3".into());
+        assert_eq!(solve(&flags)?, [None]);
+        Ok(())
     }
 
     #[test]

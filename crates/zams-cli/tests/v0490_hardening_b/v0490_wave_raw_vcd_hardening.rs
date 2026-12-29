@@ -184,7 +184,9 @@ fn raw_binary_truncation_and_invalid_skipped_times_are_atomic() {
     }
     let text = format!("{HEADER}Values:\n0 0 -0\n1 1 5e-324\n");
     fs::write(b.0.join("test.raw"), [&valid[..], text.as_bytes()].concat()).unwrap();
-    b.run(IMPORT, 0);
+    reject(&b, IMPORT, 3);
+    assert_eq!(b.read("test.zwf"), b"previous");
+    b.run(&[IMPORT, &["--plot", "0"]].concat(), 0);
     let export = ["wave", "export", "test.zwf", "--format", "raw"];
     assert_eq!(b.run(&export, 0).stdout, valid);
     b.run(&[IMPORT, &["--plot", "1"]].concat(), 0);

@@ -503,6 +503,93 @@ fn sqp_converges_at_a_binding_voltage_limit() {
     }
 }
 
+fn bias_resistor(start: &str) -> Case {
+    Case::new(&format!(
+        "bias resistor
+.param rb={start}
+V1 vdd 0 1
+R1 vdd s {{rb}}
+Vs s 0 0
+H1 y 0 Vs 1meg
+.op
+.end"
+    ))
+}
+
+#[test]
+fn sqp_rechecks_small_gradients_when_merit_is_just_above_tolerance() {
+    let b = bias_resistor("20k");
+    let run = |budget| {
+        let args = format!("opt case.sp --method sqp --param rb=1k:100meg --objective i(vs)=10u --budget {budget} --json");
+        parse(&b.run(&args.split_whitespace().collect::<Vec<_>>(), 0))
+    };
+    // At the first quarter-box step the current is only 40 nA.
+    let limited = run(2);
+    assert!(matches!(limited["summary"]["converged"], Json::False));
+    let report = run(100);
+    let s = &report["summary"];
+    assert!(matches!(s["converged"], Json::True), "{s:?}");
+    assert!(
+        (s["parameters"]["rb"].number() - 100_000.).abs() < 1.,
+        "{s:?}"
+    );
+    assert!((s["responses"]["i(vs)"].number() / 10e-6 - 1.).abs() < 1e-5);
+    assert!(s["circuit_evaluations"].number() <= 100.);
+}
+
+#[test]
+fn steep_initial_slope_does_not_certify_a_missed_current_target() {
+    for start in ["1k", "100"] {
+        let b = bias_resistor(start);
+        for (method, limit) in [("dbo", 9), ("sqp", 2)] {
+            for (objective, probe, target) in
+                [("i(vs)=10u", "i(vs)", 10e-6), ("v(y)=10", "v(y)", 10.)]
+            {
+                let run = |threads, budget| {
+                    let args = format!("opt case.sp --method {method} --param rb=100:1meg --objective {objective} --budget {budget} --threads {threads} --json");
+                    b.run(&args.split_whitespace().collect::<Vec<_>>(), 0)
+                };
+                let serial = run(1, 100);
+                assert_eq!(serial, run(4, 100));
+                let doc = parse(&serial);
+                let s = &doc["summary"];
+                assert!(matches!(s["converged"], Json::True), "{serial}");
+                assert!(
+                    (s["parameters"]["rb"].number() - 100_000.).abs() < 1.,
+                    "{serial}"
+                );
+                assert!((s["responses"][probe].number() / target - 1.).abs() < 1e-5);
+                assert!(s["evaluations"].number() <= 100.);
+                assert_eq!(s["evaluations"].number(), s["circuit_evaluations"].number());
+
+                let limited = parse(&run(1, limit));
+                let s = &limited["summary"];
+                assert!(matches!(s["converged"], Json::False));
+                assert_eq!(s["evaluations"].number(), f64::from(limit));
+            }
+        }
+    }
+}
+
+#[test]
+fn sqp_rechecks_every_restart_within_the_solve_budget() {
+    // Each quarter-box step reduces the gradient by more than 10^6.
+    // The projected gradient in local units only vanishes at the lower bound.
+    let b = Case::new("source\n.param drive=1\nV1 out 0 {drive}\nR1 out 0 1k\n.op\n.end");
+    for budget in 2..=5 {
+        let args = format!("opt case.sp --method sqp --param drive=0:1 --objective v(out)^64 --budget {budget} --json");
+        let doc = parse(&b.run(&args.split_whitespace().collect::<Vec<_>>(), 0));
+        let s = &doc["summary"];
+        assert_eq!(s["circuit_evaluations"].number(), f64::from(budget));
+        assert_eq!(s["evaluations"].number(), f64::from(budget));
+        assert_eq!(
+            s["parameters"]["drive"].number(),
+            1. - 0.25 * f64::from(budget - 1)
+        );
+        assert_eq!(matches!(s["converged"], Json::True), budget == 5);
+    }
+}
+
 #[test]
 fn local_sqp_resolves_a_squared_current_error_in_amperes() {
     let b = Case::new(DIVIDER);

@@ -3,6 +3,9 @@ use super::{bathtub, interpolate, number, Clock, Eye, Flags, Fold, Opening, Resu
 
 // Allow the oscillator to wander by ±1000 ppm while coasting between edges.
 const COAST_TOLERANCE: f64 = 1e-3;
+// Clamp the fitted period offset to ±5% of the nominal UI. Long runs
+// between early edges can still cause a cycle slip before the fit settles.
+const CAPTURE_RANGE: f64 = 0.05;
 const HOLDOVER: f64 = 0.5 / COAST_TOLERANCE;
 pub(super) const MIN_TRANSITIONS: u64 = 64;
 
@@ -40,6 +43,7 @@ struct Acquisition {
     mean_offset: f64,
     sxx: f64,
     sxy: f64,
+    syy: f64,
 }
 
 impl Acquisition {
@@ -52,11 +56,11 @@ impl Acquisition {
             mean_offset: 0.,
             sxx: 0.,
             sxy: 0.,
+            syy: 0.,
         }
     }
 
-    fn observe(&mut self, edge: Fold, m: u64, ui: f64, lock_ui: u64) -> (f64, f64) {
-        self.bits += m;
+    fn observe(&mut self, edge: Fold, ui: f64) -> (f64, f64) {
         self.count += 1.;
         let k = self.bits as f64;
         let y = (edge.edge - self.first.edge - self.bits as i64) as f64
@@ -67,12 +71,18 @@ impl Acquisition {
         self.mean_offset += dy / self.count;
         self.sxx += dx * (k - self.mean_bit);
         self.sxy += dx * (y - self.mean_offset);
-        let mut drift = self.sxy / self.sxx;
-        if self.bits < lock_ui {
-            // Early pairs can differ by most of a UI from jitter alone. Use
-            // the oscillator tolerance while unwrapping the acquisition data.
-            drift = drift.clamp(-COAST_TOLERANCE, COAST_TOLERANCE);
-        }
+        self.syy += dy * (y - self.mean_offset);
+        // A few jittered edges can look like a steady drift and cause a
+        // cycle slip on the next long run. Require eight edges and a trend
+        // explaining most of the variance before widening the capture range.
+        let slope = self.sxy / self.sxx;
+        let explained = slope * self.sxy;
+        let limit = if self.count >= 8. && explained > self.syy - explained {
+            CAPTURE_RANGE
+        } else {
+            COAST_TOLERANCE
+        };
+        let drift = slope.clamp(-limit, limit);
         (
             1. + drift,
             y - self.mean_offset - drift * (k - self.mean_bit),
@@ -295,28 +305,36 @@ impl Timing {
             return;
         }
         track.last = c;
-        if let Some(fit) = &mut track.acquisition {
-            let (period, post) = fit.observe(c, m as u64, ui, pll.lock_ui);
+        let period = track.period;
+        // Bootstrap over one natural loop time. A straight line through a
+        // longer acquisition lags a modulated clock. Let the PLL settle for
+        // the remaining UIs without counting them as locked measurements.
+        let seed = track.acquisition.as_mut().and_then(|fit| {
+            let fitting = fit.bits as f64 * pll.omega < 1.;
+            fit.bits += m as u64;
+            fitting.then(|| fit.observe(c, ui))
+        });
+        // Backward-Euler type-II loop gains for the actual interval m*T.
+        let (next, post) = seed.unwrap_or_else(|| {
+            let h = pll.omega * m * period;
+            let kp = 2. * pll.damping * h;
+            let ki = h * h;
+            let divisor = 1. + kp + ki;
+            (period + (ki / divisor) * error / m, error / divisor)
+        });
+        track.post = post;
+        track.set_period(next);
+        if let Some(fit) = &track.acquisition {
             if fit.bits >= pll.lock_ui {
                 self.segments += 1;
                 track.acquisition = None;
             }
-            track.set_period(period);
-            track.post = post;
             return;
         }
 
         track.last_error = Some(error);
-        let period = track.period;
         let phase_error = error / period;
         track.residual_range = (low.min(phase_error), high.max(phase_error));
-        // Backward-Euler type-II loop gains for the actual interval m*T.
-        let h = pll.omega * m * period;
-        let kp = 2. * pll.damping * h;
-        let ki = h * h;
-        let divisor = 1. + kp + ki;
-        track.post = error / divisor;
-        track.set_period(period + (ki / divisor) * error / m);
         eye.opening.include(&self.pending);
         self.pending = Opening::new(self.pending.threshold);
         eye.arrival(error * ui);
@@ -426,6 +444,23 @@ impl Timing {
 mod tests {
     use super::super::super::tests::four_way;
     use super::*;
+
+    #[test]
+    fn acquisition_bounds_both_signs_of_apparent_period_drift() {
+        for sign in [-1., 1.] {
+            let mut fit = Acquisition::new(Fold { edge: 0, tie: 0. });
+            for k in 1..=8 {
+                fit.bits += 1;
+                let edge = Fold {
+                    edge: k,
+                    tie: sign * k as f64 * 0.06,
+                };
+                let (period, _) = fit.observe(edge, 1.);
+                let limit = if k < 7 { COAST_TOLERANCE } else { 0.05 };
+                assert_eq!(period, 1. + sign * limit);
+            }
+        }
+    }
 
     #[test]
     fn first_interval_ambiguity_survives_nominal_phase_compensation() {

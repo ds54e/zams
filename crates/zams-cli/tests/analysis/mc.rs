@@ -667,6 +667,108 @@ Vprobe p n 0
 }
 
 #[test]
+fn stb_mc_warns_once_and_rejects_reversed_margins_for_yield() {
+    let d = Deck::new();
+    let deck = "three equal poles
+.param g=agauss(25,0.25,1)
+E1 a 0 0 fb {g}
+R1 a b 1k
+C1 b 0 1n
+E2 c 0 b 0 1
+R2 c d 1k
+C2 d 0 1n
+E3 e 0 d 0 1
+R3 e out 1k
+C3 out 0 1n
+Vp out fb 0
+Rfb fb 0 1meg
+.stb Vp dec 50 1k 100meg
+.end";
+    let args = [
+        "--probe",
+        "gain_margin_db",
+        "--spec",
+        "gain_margin_db > 3",
+        "--min-yield",
+        "90",
+        "--json",
+    ];
+    let grade = |deck: &str, nominal_gain: Option<f64>, warning_hz: Option<u32>| {
+        let margin = nominal_gain.map(|g| 20. * (8. / g).log10());
+        let passes = margin.is_some_and(|db| db > 3.);
+        d.write(deck);
+        let mut serial = None;
+        for threads in ["1", "4"] {
+            let mc = ["--analysis", "stb", "--runs", "8", "--threads", threads];
+            let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&d.0)
+                .args(["mc", "dut.sp"])
+                .args(mc)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(i32::from(!passes)), "{out:?}");
+            let err = String::from_utf8(out.stderr).unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let count = usize::from(warning_hz.is_some());
+            assert_eq!(err.matches("negative real loop gain").count(), count);
+            let doc = json::parse(&text);
+            let warnings: Vec<_> = doc["diagnostics"]
+                .array()
+                .iter()
+                .filter(|d| d["severity"].string() == "warning")
+                .collect();
+            assert_eq!(warnings.len(), count);
+            if let Some(hz) = warning_hz {
+                assert!(err.contains(&format!("negative real loop gain at {hz} Hz")));
+                assert!(warnings[0]["message"]
+                    .string()
+                    .contains("reversed probe vp"));
+            }
+            let check = doc["checks"]
+                .array()
+                .iter()
+                .find(|c| c["name"].string() == "joint yield")
+                .unwrap();
+            assert_eq!(
+                check["status"].string(),
+                if passes { "PASS" } else { "FAIL" }
+            );
+            assert_eq!(check["value"].number(), if passes { 100. } else { 0. });
+            let table = &doc["runs"].array()[0]["table"];
+            let field = |key| {
+                let col = table["columns"]
+                    .array()
+                    .iter()
+                    .position(|c| c["name"].string() == key)
+                    .unwrap();
+                table["rows"].array()[0].at(col)
+            };
+            if let Some(db) = margin {
+                assert_eq!(field("unresolved"), 0.);
+                assert!((field("gain_margin_db_mean") - db).abs() < 0.3);
+            } else {
+                assert_eq!(field("unresolved"), 8.);
+            }
+            let normalized = text.replace(r#""threads":4"#, r#""threads":1"#);
+            assert_eq!(
+                serial.get_or_insert_with(|| normalized.clone()),
+                &normalized
+            );
+        }
+    };
+    grade(deck, Some(25.), None);
+    grade(&deck.replace("Vp out fb", "Vp fb out"), None, Some(1000));
+
+    // The correctly oriented loop already lags by 96° at 100 kHz.
+    // Both crossings are in band and the nominal gain margin is 6 dB.
+    let lagging = deck
+        .replace("agauss(25,0.25,1)", "agauss(4,0.04,1)")
+        .replace("50 1k", "50 100k");
+    grade(&lagging, Some(4.), Some(100_000));
+}
+
+#[test]
 fn stb_mc_grades_the_lowest_signed_margin_across_batches() {
     let d = Deck::new();
     let deck = include_str!("../../../../tests/fixtures/issues/934/loop.sp")

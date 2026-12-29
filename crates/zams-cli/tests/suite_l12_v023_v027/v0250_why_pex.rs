@@ -121,6 +121,23 @@ fn shunt_caps_mask_each_other() {
 }
 
 #[test]
+fn reversed_stb_probe_warns_once_across_pex_solves() {
+    let c = Case::new(
+        "reversed probe\nRp p 0 1k\nRn n 0 1k\nG1 p 0 n 0 8m\nVprobe n p 0\n.stb Vprobe lin 2 0 1k\n.end",
+    );
+    c.write("x.dspf", "*|NET p 0\nCwire p 0 1p");
+    let report = run(&c, "gm > 3", &[], 5);
+    assert!(matches!(report["summary"]["m_full"], Json::Null));
+    let warnings = report["diagnostics"].array();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["code"].string(), "STB_PROBE_ORIENTATION");
+    assert_eq!(warnings[0]["severity"].string(), "warning");
+    let message = warnings[0]["message"].string();
+    assert!(message.contains("reversed probe vprobe"));
+    assert!(message.contains("withheld"));
+}
+
+#[test]
 fn three_pole_stability_metrics() {
     let c = Case::new(
         "stability

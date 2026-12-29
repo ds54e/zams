@@ -74,6 +74,13 @@ pub(super) fn min_yield(flags: &Flags) -> Result<Option<f64>> {
     Ok(Some(target))
 }
 
+fn emit_stb_warning(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+    if crate::outcome::json() {
+        crate::outcome::report().diagnostic("STB_PROBE_ORIENTATION", "warning", message);
+    }
+}
+
 pub(super) struct Spool {
     directory: crate::Scratch,
     workers: usize,
@@ -85,6 +92,7 @@ pub(super) struct Spool {
     assertions: AtomicU64,
     min_yield_pct: Option<f64>,
     below_target: AtomicU64,
+    stb_warning: Mutex<Option<(usize, u64, String)>>,
 }
 
 #[derive(Default)]
@@ -406,6 +414,7 @@ impl Spool {
             assertions: AtomicU64::default(),
             min_yield_pct: min_yield(flags)?,
             below_target: AtomicU64::default(),
+            stb_warning: Mutex::default(),
             directory: crate::Scratch::new()?,
             workers,
         })
@@ -413,6 +422,9 @@ impl Spool {
 
     // Report failures only after every corner's summary has been published.
     pub(super) fn status(&self) -> Result<()> {
+        if let Some((_, _, message)) = self.stb_warning.lock().unwrap().take() {
+            emit_stb_warning(&message);
+        }
         let assertions = self.assertions.load(Ordering::Relaxed);
         if assertions > 0 {
             let _ = writeln!(
@@ -970,6 +982,17 @@ pub(super) fn run(
     }
     let sampled = |i| source.zip(distribution.draw(i));
     let mut request = ScalarRequest::new(analysis, &deck, flags)?;
+    // Select the first affected trial in deck order, independent of scheduling.
+    let warn_stb = |run, message| {
+        let mut first = spool.stb_warning.lock().unwrap();
+        if first
+            .as_ref()
+            .is_none_or(|(p, r, _)| (point, run) < (*p, *r))
+        {
+            *first = Some((point, run, message));
+        }
+    };
+    request.warn_stb = Some(&warn_stb);
     if analysis == "dc" {
         request.dc_grid(plan, point, &[])?;
     }

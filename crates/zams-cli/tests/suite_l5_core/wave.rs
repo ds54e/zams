@@ -424,6 +424,44 @@ fn export_includes_decimal_tick_bounds_without_rounding_neighboring_cuts() {
 }
 
 #[test]
+fn multi_plot_import_requires_selection_before_publishing() {
+    let f = Fixture::new();
+    let mut w = f.writer("both.zwf", &["time_s", "v(in)"]);
+    for peak in [1., 3.] {
+        if peak == 3. {
+            w.start_run();
+        }
+        for row in [[0., 0.], [1., peak], [2., 0.]] {
+            w.row(&row).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    let import = ["import", "plots", "--out", "selected.zwf"];
+    for format in ["raw", "psfascii"] {
+        f.success(&["export", "both.zwf", "--format", format, "--out", "plots"]);
+        fs::write(f.0.join("selected.zwf"), b"previous").unwrap();
+        let out = f.run(&[&import[..], &["--json"]].concat());
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let message = doc["diagnostics"].array()[0]["message"].string();
+        assert!(
+            message.contains("2 plots") && message.contains("--plot"),
+            "{message}"
+        );
+        assert!(doc["artifacts"].array().is_empty());
+        assert_eq!(fs::read(f.0.join("selected.zwf")).unwrap(), b"previous");
+        for (plot, peak, status) in [("0", 1., 0), ("1", 3., 1)] {
+            f.success(&[&import[..], &["--plot", plot]].concat());
+            let soa = f.post_exit(
+                &["soa", "selected.zwf", "--probe", "v(in)", "--limit", "2"],
+                status,
+            );
+            assert_eq!(soa["peak_abs"].number(), peak);
+        }
+    }
+}
+
+#[test]
 fn issue_1958_raw_export_round_trips_ac_and_dc_words_and_projects_whole_probes() {
     let f = Fixture::new();
     for (plot, flags, axis, stride) in [

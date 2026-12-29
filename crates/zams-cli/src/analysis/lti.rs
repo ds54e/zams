@@ -550,12 +550,7 @@ pub(super) fn run(
                     .chain(STB_COLUMNS)
                     .map(str::to_owned),
             )?;
-            let mut first = true;
             let emit = |hz, row: [Option<f64>; 8]| {
-                if first && row[0].is_some_and(|re| re < 0.) {
-                    table.stb_warning = Some(format!("warning: negative real loop gain at {hz} Hz. Check for reversed probe {probe} (positive terminal on return, negative on drive) before interpreting margins."));
-                }
-                first = false;
                 if output_file.is_some() {
                     // Only margin fields are optional. Skip internal refinement points.
                     samples.push([Real(hz), Complex(row[0].unwrap(), row[1].unwrap())]);
@@ -573,6 +568,9 @@ pub(super) fn run(
                 trace.directed_batch(&c, &freqs, probe, workers, emit)
             }
             .map_err(crate::outcome::execution)?;
+            if table.stb_warning.is_none() {
+                table.stb_warning = trace.probe_warning(probe);
+            }
             if let Some(file) = output_file {
                 write_stb(file, &samples)?;
             }
@@ -1125,6 +1123,7 @@ pub(super) struct StabilityTrace {
     last_magnitude: f64,
     phase_origin: Option<f64>,
     last_point: Option<PhasePoint<1, ()>>,
+    negative_start: Option<(f64, Complex64)>,
 }
 
 // Subtracting the injection responses of a reciprocal bridge can leave
@@ -1374,6 +1373,19 @@ fn phase_batch<const N: usize, T: Copy>(
 }
 
 impl StabilityTrace {
+    pub(super) fn probe_warning(&self, probe: &str) -> Option<String> {
+        let (hz, _) = self.negative_start?;
+        Some(format!("warning: negative real loop gain at {hz} Hz. Check for reversed probe {probe} (positive terminal on return, negative on drive) before interpreting margins."))
+    }
+
+    pub(super) fn likely_reversed(&self) -> bool {
+        // A healthy loop can already lag by more than 90° at the sweep
+        // start. Withhold only for phase lead or a negative real gain
+        // whose imaginary part is zero to within angular roundoff.
+        self.negative_start
+            .is_some_and(|(_, gain)| gain.im >= -BRIDGE_ROUNDOFF * gain.re.abs())
+    }
+
     /// Keep each minimum signed margin paired with its own crossing.
     /// On ties retain the earlier crossing in the sweep.
     pub(super) fn lowest_margins(
@@ -1428,6 +1440,10 @@ impl StabilityTrace {
         phase_batch(hz, self.last_point, solve, |point, requested| {
             let gain = point.gains[0];
             if requested {
+                // Check the first requested point only, across all frequency batches.
+                if self.last_point.is_none() && gain.re < 0. {
+                    self.negative_start = Some((point.frequency_hz, gain));
+                }
                 emit(point.frequency_hz, self.sample(point.frequency_hz, gain)?);
                 self.last_point = Some(point);
             } else {

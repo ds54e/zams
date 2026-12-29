@@ -54,6 +54,12 @@ pub(super) fn import(mut args: impl Iterator<Item = String>) -> Result<()> {
         bytes = bytes.trim_ascii_start();
         index += 1;
     }
+    if index > 1 && !flags.contains_key("--plot") {
+        return Err(format!(
+            "waveform contains {index} plots; select one with --plot N (zero-based)"
+        )
+        .into());
+    }
     if index <= plot {
         return Err(format!("missing plot {plot}").into());
     }

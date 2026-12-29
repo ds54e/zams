@@ -94,6 +94,81 @@ fn recovered_eye_tracks_ppm_and_coasts_through_64_ui() {
 }
 
 #[test]
+fn pll_acquires_off_nominal_clocks_without_inserting_or_dropping_bits() {
+    let f = Fixture::new();
+    for period in [0.98, 1.02, 5.1 / 5.02, 5.1 / 4.95] {
+        ramps(&f, (0..1000).map(|i| 0.21 + f64::from(i) * period));
+        let r = f.post(RECOVER);
+        assert_eq!(r["locked_transitions"].number(), 999. - 128.);
+        assert_eq!(r["rho_t"].number(), 1.);
+        assert_eq!(r["lock_losses"].number(), 0.);
+        assert!((r["ui_hat"].number() - period).abs() < 1e-10);
+        assert!((r["eye_width"].number() - period).abs() < 1e-10);
+        assert!(r["jitter_pp"].number() < 1e-10);
+    }
+}
+
+#[test]
+fn pll_acquires_off_nominal_prbs7_with_sparse_early_edges() {
+    let f = Fixture::new();
+    for period in [0.98, 1.02] {
+        // PRBS7 starts with edges at bits 1, 7, 8 and 13.
+        let mut state = 127_u8;
+        let edges = (1..=16 * 127).filter_map(|bit| {
+            let prev = state;
+            state = ((state << 1) & 127) | (((state >> 6) ^ (state >> 5)) & 1);
+            ((state ^ prev) & 1 != 0).then_some(0.21 + f64::from(bit) * period)
+        });
+        ramps(&f, edges);
+        let r = f.post(RECOVER);
+        // Each period has 64 transitions. The 128 UI acquisition ends
+        // on the second transition of the second PRBS period.
+        assert_eq!(r["locked_transitions"].number(), 16. * 64. - 66.);
+        assert_eq!(r["lock_losses"].number(), 0.);
+        assert!((r["ui_hat"].number() - period).abs() < 1e-10);
+        assert!(r["jitter_pp"].number() < 1e-10);
+    }
+}
+
+#[test]
+fn pll_does_not_miscount_a_five_ui_gap_after_two_jittered_edges() {
+    let f = Fixture::new();
+    // Repeated runs of 1, 1, 5 UI with edge offsets of 0, 0.1, 0.2 UI.
+    ramps(
+        &f,
+        (0..900).map(|i| 0.3 + f64::from(i / 3) * 7. + [0., 1.1, 2.2][i as usize % 3]),
+    );
+    let ui = f.post(RECOVER)["ui_hat"].number();
+    assert!((ui - 1.).abs() < 1e-2, "ui_hat = {ui}");
+}
+
+#[test]
+fn pll_spread_spectrum_jitter_is_independent_of_acquisition_phase() {
+    let f = Fixture::new();
+    // Time in nominal 5 ns UIs. Two full cycles of 31.5 kHz triangular down-spread.
+    for phase in [0., 0.25, 0.5] {
+        let mut t = 0.4;
+        ramps(
+            &f,
+            (0..12800).map(|_| {
+                let edge = t;
+                let x = (t * 5e-9 * 31.5e3 + phase) % 1.;
+                t += 1. / (1. - 0.04 * f64::min(x, 1. - x));
+                edge
+            }),
+        );
+        let short = f.post(&[RECOVER, &["--cdr-lock-ui", "16"]].concat());
+        let r = f.post(RECOVER);
+        let jitter = r["jitter_pp"].number() * 5000.;
+        assert!((jitter - 77.1).abs() < 1., "{phase}: {jitter} ps");
+        assert!((jitter - short["jitter_pp"].number() * 5000.).abs() < 1.);
+        assert_eq!(r["locked_transitions"].number(), 12799. - 128.);
+        assert_eq!(r["rho_t"].number(), 1.);
+        assert_eq!(r["lock_losses"].number(), 0.);
+    }
+}
+
+#[test]
 fn pre_update_residual_includes_the_last_phase_step() {
     let f = Fixture::new();
     ramps(
