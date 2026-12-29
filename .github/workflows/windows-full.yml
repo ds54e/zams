@@ -17,10 +17,9 @@ jobs:
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      # LPT using per-target test times from Public CI run 52263903347.
-      # Count the library and both bins toward cli-0's 24 test executables.
+      # Keep the CLI targets and complementary suite filters in sync with Public CI.
       matrix:
-        leg: [cli-0, cli-1, cli-2, remaining-workspace]
+        leg: [cli-0, cli-1, cli-2, cli-3, cli-4, remaining-workspace]
     steps:
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -88,51 +87,78 @@ jobs:
         if: matrix.leg == 'cli-0'
         shell: pwsh
         run: |
-          cargo test --offline --locked -p zams-cli --lib --bins `
-            --test suite_l12_v023_v027 --test characterize_subckt --test v012_gui_observable_raw `
-            --test v014_raw_all_analyses --test suite_l4_cli --test cosim `
-            --test v0490_hardening_b --test workflow --test v020_pdk_install_doctor `
-            --test v025_complexity --test v0430_deck_center --test v0490_pdk_hardening `
-            --test determinism_cert_cli --test suite_l6_pdk --test v0400_tral_pdk_general `
-            --test v0460_cli_native_bsim4 --test preset_vx_dormancy --test emir_sens `
-            --test rom_methods --test delta_pex_adjoint_cli --test why_pex_eco `
+          $rc = 0
+          cargo test --offline --locked --no-fail-fast -p zams-cli --lib --bins `
+            --test rc_spef_xy --test v0240_runner_v4 `
             -- --test-threads=4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --offline --locked -p zams-cli --doc -- --test-threads=4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          cargo test --offline --locked --no-fail-fast -p zams-cli --doc -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          exit $rc
       - name: Test zams-cli (cli-1) on Windows x64
         if: matrix.leg == 'cli-1'
         shell: pwsh
         run: |
-          cargo test --offline --locked -p zams-cli `
-            --test suite_l5_core --test suite_l11_v017_v022 --test v015_b01_multirate_profile `
-            --test v012_gui_op_dc_raw --test v0490_hardening_a --test v032_finfet_gan_osdi `
-            --test six_sigma_cli --test suite_l9_v015_v016 --test v0440_rom_export `
-            --test pmic_aging_adjoint --test char_power --test v0380_cosim_power `
-            --test bjt_osdi_adjoint_cli --test v020_cross_os_paths --test v0430_cosim_stb `
-            --test pvt_pruning --test analog_fom_cli --test fork_study_cli `
-            --test emir_pdn --test sp_noise_sens --test v014_real_corpus_osdi `
-            --test v0240_runner_v4 --test v0270_fst_surfer `
+          $rc = 0
+          cargo test --offline --locked --no-fail-fast -p zams-cli --test suite_l5_core `
+            -- front:: m45_info_captab:: m46_study:: --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          cargo test --offline --locked --no-fail-fast -p zams-cli `
+            --test v012_gui_observable_raw --test v0490_hardening_a --test suite_l9_v015_v016 `
+            --test pdk_char_opensta_signoff --test v020_pdk_install_doctor --test v0440_shared_tape_mc `
+            --test v0490_pdk_hardening --test v0380_cosim_power --test dwr_transient_cli `
+            --test pvt_pruning --test v0460_cli_native_bsim4 --test emir_pdn `
+            --test v014_real_corpus_osdi --test v013_runner_v2_host `
             -- --test-threads=4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          exit $rc
       - name: Test zams-cli (cli-2) on Windows x64
         if: matrix.leg == 'cli-2'
         shell: pwsh
         run: |
-          cargo test --offline --locked -p zams-cli `
-            --test suite_l13_v028_v034 --test emir_pdn_scaling --test suite_l10_dogfood `
-            --test char_lvf --test v0400_frozen_stb --test pdk_char_opensta_signoff `
-            --test suite_l3_frontend --test suite_l8_v013_v014 --test v0390_rfic `
-            --test suite_l7_v012 --test v0440_shared_tape_mc --test v0420_cosim_isolation `
-            --test dwr_transient_cli --test ac_recycling --test transient_screening `
-            --test v014_pdk_install --test v0440_sim_windows --test stb_eye_adjoint `
-            --test v0490_acmi_bench_report --test rc_spef_xy --test saltation_swcap_cli `
-            --test v012_cosim_fst_vectors --test v013_cross_backend_parity --test v013_runner_v2_host `
+          $rc = 0
+          cargo test --offline --locked --no-fail-fast -p zams-cli --test suite_l5_core `
+            -- --skip front:: --skip m45_info_captab:: --skip m46_study:: --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          cargo test --offline --locked --no-fail-fast -p zams-cli `
+            --test v015_b01_multirate_profile --test suite_l4_cli --test v032_finfet_gan_osdi `
+            --test workflow --test v025_complexity --test v0390_rfic `
+            --test v0440_rom_export --test char_power --test bjt_osdi_adjoint_cli `
+            --test v0420_cosim_isolation --test ac_recycling --test analog_fom_cli `
+            --test emir_sens --test v012_cosim_fst_vectors `
+            -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          exit $rc
+      - name: Test zams-cli (cli-3) on Windows x64
+        if: matrix.leg == 'cli-3'
+        shell: pwsh
+        run: |
+          cargo test --offline --locked --no-fail-fast -p zams-cli `
+            --test suite_l13_v028_v034 --test emir_pdn_scaling --test v014_raw_all_analyses `
+            --test cosim --test suite_l10_dogfood --test v0400_frozen_stb `
+            --test suite_l8_v013_v014 --test six_sigma_cli --test suite_l7_v012 `
+            --test v0430_deck_center --test pmic_aging_adjoint --test determinism_cert_cli `
+            --test v020_cross_os_paths --test transient_screening --test v014_pdk_install `
+            --test preset_vx_dormancy --test fork_study_cli --test sp_noise_sens `
+            --test v0270_fst_surfer `
+            -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test zams-cli (cli-4) on Windows x64
+        if: matrix.leg == 'cli-4'
+        shell: pwsh
+        run: |
+          cargo test --offline --locked --no-fail-fast -p zams-cli `
+            --test characterize_subckt --test suite_l11_v017_v022 --test suite_l12_v023_v027 `
+            --test v012_gui_op_dc_raw --test v0490_hardening_b --test char_lvf `
+            --test suite_l3_frontend --test suite_l6_pdk --test v0400_tral_pdk_general `
+            --test v0430_cosim_stb --test v0440_sim_windows --test stb_eye_adjoint `
+            --test v0490_acmi_bench_report --test saltation_swcap_cli --test rom_methods `
+            --test delta_pex_adjoint_cli --test why_pex_eco --test v013_cross_backend_parity `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test remaining workspace crates on Windows x64
         if: matrix.leg == 'remaining-workspace'
         shell: pwsh
         run: |
-          cargo test --offline --locked --workspace --exclude zams-cli -- --test-threads=4
+          cargo test --offline --locked --no-fail-fast --workspace --exclude zams-cli -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -55,11 +55,13 @@ jobs:
           }
           require_run public-ci.yml "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" \
             "ci-gate" "check-windows-cross" "release" "test-macos" \
-            "test (solve-a)" "test (solve-b)" "test (cli-0)" "test (cli-1)" "test (cli-2)" \
+            "test (solve-a)" "test (solve-b)" "test (solve-c)" "test (solve-d)" \
+            "test (cli-0)" "test (cli-1)" "test (cli-2)" "test (cli-3)" "test (cli-4)" \
             "test-windows (curated)" "test-windows (static-release-smoke)" \
             "cosim-runners (ubuntu-latest)" "cosim-runners (ubuntu-24.04-arm)" "cosim-runners (windows-latest)"
           require_run windows-full.yml "$repo/actions/workflows/windows-full.yml/runs?head_sha=$sha&status=success&per_page=100" \
-            "test-windows (cli-0)" "test-windows (cli-1)" "test-windows (cli-2)" "test-windows (remaining-workspace)"
+            "test-windows (cli-0)" "test-windows (cli-1)" "test-windows (cli-2)" \
+            "test-windows (cli-3)" "test-windows (cli-4)" "test-windows (remaining-workspace)"
 
   build:
     needs: preflight
