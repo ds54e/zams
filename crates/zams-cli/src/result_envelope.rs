@@ -81,13 +81,19 @@ impl Report {
             }
             write!(
                 out,
-                r#"{{"analysis":{},"points":{},"measurements":{{"#,
+                r#"{{"analysis":{},"points":{},"measurements":["#,
                 quoted(run.analysis),
                 run.points
             )
             .unwrap();
-            out.push_str(&run.measurements.json());
-            out.push_str(r#"},"coordinates":"#);
+            // A control loop can record the same name more than once.
+            for (i, (name, value)) in run.measurements.json_values().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                write!(out, "[{},{value}]", quoted(name)).unwrap();
+            }
+            out.push_str(r#"],"coordinates":"#);
             write_numbers(&mut out, &run.coordinates);
             if !run.results.is_empty() {
                 out.push_str(r#","results":"#);

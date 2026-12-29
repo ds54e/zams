@@ -355,24 +355,31 @@ impl State {
         }
     }
     pub(super) fn eval(&self, s: &str) -> Result<Vector> {
-        let s = s
-            .trim()
-            .trim_matches(['\'', '"', '{', '}'])
-            .to_ascii_lowercase();
-        let (v, tail) = self.parse(&s)?;
-        if !tail.trim().is_empty() {
-            return Err(format!("unexpected expression suffix {tail}").into());
-        }
-        Ok(v)
+        Context::Plot(self).eval(s)
     }
-    fn parse<'a>(&'a self, s: &'a str) -> Result<(Vector, &'a str)> {
-        let mut parser = Parser {
-            context: Context::Plot(self),
-            s,
-            depth: 0,
-            before_colon: false,
-        };
-        Ok((parser.expr(0, true)?, parser.s))
+    pub(super) fn measurement_scalar(&self, s: &str) -> Result<f64> {
+        // Preserve scalar expressions such as mean(vdd) and vdd[1].
+        // Retry a waveform result with parameters ahead of probe aliases.
+        let v = self.eval(s)?;
+        if v.data.len() == 1 || self.plots[&self.current].params.is_empty() {
+            return v.number();
+        }
+        drop(v);
+        Context::Limit(self).eval(s)?.number()
+    }
+    fn lookup_limit(&self, name: &str) -> Result<Vector> {
+        let p = &self.plots[&self.current];
+        if let Some(v) = p
+            .vars
+            .get(name)
+            .or_else(|| self.plots["const"].vars.get(name))
+        {
+            return Ok(v.clone());
+        }
+        if let Some(&x) = p.params.get(name) {
+            return Ok(Vector::scalar(x));
+        }
+        self.lookup(name)
     }
     pub(super) fn scalar(&self, s: &str) -> Result<f64> {
         self.eval(s)?.number()
@@ -427,21 +434,7 @@ impl State {
 // Parse inactive expressions to visit references without evaluating functions,
 // allocating result vectors or assuming any particular signal values.
 pub(crate) fn check_expression(s: &str, check: impl Fn(&str) -> Result<()>) -> Result<()> {
-    let s = s
-        .trim()
-        .trim_matches(['\'', '"', '{', '}'])
-        .to_ascii_lowercase();
-    let mut parser = Parser {
-        context: Context::Check(&check),
-        s: &s,
-        depth: 0,
-        before_colon: false,
-    };
-    parser.expr(0, false)?;
-    if !parser.s.trim().is_empty() {
-        return Err(format!("unexpected expression suffix {}", parser.s).into());
-    }
-    Ok(())
+    Context::Check(&check).eval(s).map(drop)
 }
 
 pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> Result<()> {
@@ -460,7 +453,29 @@ pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> 
 
 enum Context<'a> {
     Plot(&'a State),
+    Limit(&'a State),
     Check(&'a dyn Fn(&str) -> Result<()>),
+}
+
+impl Context<'_> {
+    fn eval(self, s: &str) -> Result<Vector> {
+        let active = !matches!(self, Self::Check(_));
+        let s = s
+            .trim()
+            .trim_matches(['\'', '"', '{', '}'])
+            .to_ascii_lowercase();
+        let mut parser = Parser {
+            context: self,
+            s: &s,
+            depth: 0,
+            before_colon: false,
+        };
+        let v = parser.expr(0, active)?;
+        if !parser.s.trim().is_empty() {
+            return Err(format!("unexpected expression suffix {}", parser.s).into());
+        }
+        Ok(v)
+    }
 }
 
 // Check the call without evaluating it. In particular, deriv needs a real
@@ -488,7 +503,7 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn units(&self) -> Units {
         match self.context {
-            Context::Plot(state) => state.units,
+            Context::Plot(state) | Context::Limit(state) => state.units,
             Context::Check(_) => Units::Native,
         }
     }
@@ -554,9 +569,10 @@ impl Parser<'_> {
         }
         let lookup = |name: &str| {
             match self.context {
+                Context::Limit(state) if active => return state.lookup_limit(name),
                 Context::Plot(state) if active => return state.lookup(name),
                 Context::Check(check) => check(name)?,
-                Context::Plot(_) => (),
+                Context::Plot(_) | Context::Limit(_) => (),
             }
             Ok(Vector::scalar(0.))
         };

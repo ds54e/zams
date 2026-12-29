@@ -195,6 +195,7 @@ pub(super) struct State {
     // One group per analysis invocation, in deck point order.
     sweeps: Vec<Vec<String>>,
     edits: flow::Edits,
+    pub(super) saves: cards::SaveSet,
     // A mandatory limit seen on a non-transient plot still needs a
     // transient in the same .alter case, even if the script omits run.
     assertions: BTreeMap<usize, bool>,
@@ -477,6 +478,7 @@ impl State {
             group_start: 0,
             sweeps: Vec::new(),
             edits: Default::default(),
+            saves: Default::default(),
             assertions: Default::default(),
             strings: Default::default(),
             plots: BTreeMap::from([(
@@ -1109,7 +1111,7 @@ impl State {
             if p.unresolved.contains(&s.to_ascii_lowercase()) {
                 Ok(f64::NAN)
             } else {
-                self.scalar(s)
+                self.measurement_scalar(s)
             }
         };
         let mut spec = measure::Measure::control(kind, body, scalar)?;
@@ -1380,6 +1382,7 @@ impl State {
                 plan.flags
                     .insert("--param-seed".into(), self.resets.to_string());
             }
+            "save" => self.saves.save_command(args, origin)?,
             "set" => self.set(args)?,
             "option" | "options" => self.option(origin, args)?,
             "unset" => {
@@ -1661,6 +1664,7 @@ impl Session<'_> {
                         return Err(error("meas must follow run or a matching analysis").into());
                     }
                 }
+                "save" if !args.contains('$') => vm.saves.save_command(args, origin)?,
                 "reset" => vm.reset(),
                 "option" | "options" if !args.contains('$') => vm.option(origin, args)?,
                 "alter" | "alterparam" | "altermod" => {

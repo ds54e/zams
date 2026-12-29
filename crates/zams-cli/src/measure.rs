@@ -2369,25 +2369,26 @@ impl Measurements {
         Ok(())
     }
 
-    pub fn json(&self) -> String {
-        self.0
-            .iter()
-            .map(|(name, value)| {
-                let number = match value {
-                    MeasOutcome::Resolved(v) => format!("{v:e}"),
-                    MeasOutcome::Unresolved(_) => "null".into(),
-                };
-                format!("{}:{number}", crate::quoted(name))
-            })
-            .collect::<Vec<_>>()
-            .join(",")
+    pub fn json_values(&self) -> impl Iterator<Item = (&str, String)> {
+        self.0.iter().map(|(name, value)| {
+            let number = match value {
+                MeasOutcome::Resolved(v) => format!("{v:e}"),
+                MeasOutcome::Unresolved(_) => "null".into(),
+            };
+            (name.as_str(), number)
+        })
     }
 
     pub fn fields(&self) -> String {
         if self.0.is_empty() {
             return String::new();
         }
-        let mut fields = format!(r#","measurements":{{{}}}"#, self.json());
+        let values = self
+            .json_values()
+            .map(|(name, value)| format!("{}:{value}", crate::quoted(name)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut fields = format!(r#","measurements":{{{values}}}"#);
         let diagnostics = self.diagnostics().map(crate::quoted).collect::<Vec<_>>();
         if !diagnostics.is_empty() {
             fields.push_str(&format!(

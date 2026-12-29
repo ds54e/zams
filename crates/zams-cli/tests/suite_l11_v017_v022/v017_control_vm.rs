@@ -1579,6 +1579,193 @@ fn both_modes(deck: &str, check: impl Fn(&Bench, &str)) {
 }
 
 #[test]
+fn issue_2126_repeated_measurements_keep_every_metric_in_order() {
+    let b = Bench::new();
+    for (times, code, expected) in [
+        ("2u 1u 3u", 0, &[Some(2.), Some(1.), Some(3.)][..]),
+        ("9u 3u", 5, &[None, Some(3.)][..]),
+    ] {
+        let deck = format!(
+            "ramp
+V1 x 0 pwl(0 0 4u 4)
+.control
+tran 10n 4u
+foreach t {times}
+meas tran g find v(x) at=$t
+end
+.endc
+.end"
+        );
+        for flags in [&[][..], &["-b"]] {
+            fs::write(b.0.join("out.json"), "stale").unwrap();
+            let out = b
+                .command(&deck)
+                .args(flags)
+                .args(["bench.sp", "--json", "-o", "out.json"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            for text in [String::from_utf8(out.stdout).unwrap(), b.read("out.json")] {
+                let report = json::parse(&text);
+                assert_eq!(report["exit_code"].number(), f64::from(code));
+                assert_eq!(report["diagnostics"].array().is_empty(), code == 0);
+                let run = &report["runs"].array()[0];
+                let metrics = run["metrics"].array();
+                assert_eq!(metrics.len(), expected.len());
+                for (metric, value) in metrics.iter().zip(expected) {
+                    assert_eq!(metric["name"].string(), "g");
+                    if let Some(value) = value {
+                        assert!((metric["value"].number() - value).abs() < 1e-12);
+                    } else {
+                        assert!(matches!(metric["value"], json::Json::Null));
+                    }
+                }
+                assert_eq!(
+                    run["measurements"]["g"].number(),
+                    metrics.last().unwrap()["value"].number()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_2131_only_executed_saves_restrict_subsequent_plots() {
+    let deck = "divider
+V1 in 0 1
+R1 in o 1k
+R2 o 0 1k
+.control
+set filetype=ascii
+let quick = 0
+if quick > 0
+  save i(v1)
+end
+op
+print v(o)
+save v(in)
+op
+write second.raw
+save o
+op
+write third.raw
+setplot op1
+write first.raw
+.endc
+.end";
+    both_modes(deck, |b, out| {
+        assert_eq!(printed(out, "v(o)"), [0.5]);
+        for (file, names) in [
+            ("first.raw", "v(in) v(o) i(v1)"),
+            ("second.raw", "v(in)"),
+            ("third.raw", "v(in) v(o)"),
+        ] {
+            let raw = b.read(file);
+            let (_, vars) = raw.split_once("\nVariables:\n").unwrap();
+            let (vars, _) = vars.split_once("Values:").unwrap();
+            let labels = vars
+                .lines()
+                .map(|line| line.split_whitespace().nth(1).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(labels.join(" "), names, "{file}");
+        }
+    });
+}
+
+#[test]
+fn issue_2131_implicit_run_uses_saves_before_the_first_output() {
+    for (script, count) in [
+        ("save v(in)\nwrite test.raw", 1),
+        ("write test.raw\nsave v(in)", 3),
+    ] {
+        let deck = format!(
+            "divider
+V1 in 0 1
+R1 in o 1k
+R2 o 0 1k
+.op
+.control
+set filetype=ascii
+{script}
+.endc
+.end"
+        );
+        both_modes(&deck, |b, _| {
+            assert!(b
+                .read("test.raw")
+                .contains(&format!("No. Variables: {count}\n")));
+        });
+    }
+}
+
+#[test]
+fn issue_2132_measurement_limits_resolve_parameters_sharing_node_names() {
+    let deck = "ramp
+.param vdd=2
+Vs vdd 0 {vdd}
+V1 in 0 pwl(0 0 2u 2)
+.control
+tran 50n 2u
+meas tran quoted when v(in)='vdd/2' rise=1
+meas tran braced when v(in)={vdd/2}
+meas tran voltage when v(in)='v(vdd)/2'
+meas tran sample find v(in) at='vdd*0.75u'
+let vdd=0.5
+meas tran local when v(in)=vdd
+.endc
+.end";
+    for batch in [false, true] {
+        check_measurements(
+            deck,
+            batch,
+            &[
+                (0, "quoted", 1e-6),
+                (0, "braced", 1e-6),
+                (0, "voltage", 1e-6),
+                (0, "sample", 1.5),
+                (0, "local", 0.5e-6),
+            ],
+        );
+    }
+}
+
+#[test]
+fn issue_2133_write_expands_and_checks_foreach_destinations() {
+    let deck = "divider
+V1 in 0 1
+R1 in o 1k
+R2 o 0 1k
+.control
+set filetype=ascii
+foreach r 1k 3k
+  alter r2 = $r
+  op
+  write op_{$r}.raw v(o)
+end
+.endc
+.end";
+    both_modes(deck, |b, _| {
+        for (file, expected) in [("op_1k.raw", 0.5), ("op_3k.raw", 0.75)] {
+            let raw = b.read(file);
+            let (header, data) = raw.split_once("Values:").unwrap();
+            assert!(header.ends_with("\t0\tv(o)\tvoltage\n"));
+            assert_eq!(
+                data.split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap(),
+                expected
+            );
+        }
+    });
+    let b = Bench::new();
+    let err =
+        b.fail("path\nV1 x 0 1\n.control\nop\nforeach f bench.sp\nwrite $f\nend\n.endc\n.end");
+    assert!(err.contains("overwrite input"), "{err}");
+}
+
+#[test]
 fn alter_aliases_follow_command_order_and_reset_together() {
     let deck = include_str!("../../../../tests/fixtures/issues/0951/order.sp");
     let deck = deck.replace(

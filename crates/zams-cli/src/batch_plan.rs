@@ -1296,6 +1296,9 @@ impl BatchPlan {
         let mut plan = DeckPlan::new(&self.cards, &self.flags, None)?;
         plan.batch_has_tran = self.steps.iter().any(|s| s.analysis == Analysis::Tran);
         plan.saves = self.cards.saves_for(kind.name());
+        if let Some(state) = &vm {
+            plan.saves.extend_control(&state.saves);
+        }
         if kind == Analysis::Op
             && !plan.saves.requested()
             && !self.steps.iter().any(|s| {

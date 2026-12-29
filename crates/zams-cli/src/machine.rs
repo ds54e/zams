@@ -575,11 +575,13 @@ fn table(
 fn run(
     command: &str,
     index: usize,
-    mut fields: Fields<'_>,
+    fields: Fields<'_>,
     bounded: bool,
     report: &Outcome,
     unresolved: &mut BTreeSet<usize>,
 ) -> Result<String> {
+    let lookup;
+    let mut fields = fields;
     fields.remove("schema_version");
     let analysis = quoted(if command == "sim" || command == "tran" {
         "tran"
@@ -592,22 +594,41 @@ fn run(
         .or_else(|| fields.remove("parameters"))
         .unwrap_or("{}");
     let mut metrics = Vec::new();
-    for key in ["measurements", "results"] {
-        if let Some(data) = fields.get(key) {
-            for (name, value) in object(data)? {
-                let u = if key == "measurements" {
-                    if bounded && value == "null" {
-                        unresolved.insert(index);
-                    }
-                    "null".into()
-                } else {
-                    unit(&name)
+    if let Some(&data) = fields.get("measurements") {
+        let readings = if data.starts_with('[') {
+            // Deck reports carry ordered pairs. Keep every reading in metrics,
+            // and expose the last assignment through the legacy name lookup.
+            let readings = Json::new(data, "measurements").array(|pair| {
+                let [name, value] = pair.array(token)?[..] else {
+                    return Err("expected measurement name and value".into());
                 };
-                metrics.push(format!(
-                    r#"{{"name":{},"value":{value},"unit":{u}}}"#,
-                    quoted(&name)
-                ));
+                let name = Json::new(name, "measurement name").string()?;
+                Ok((name, value))
+            })?;
+            let latest: BTreeMap<_, _> = readings.iter().map(|(k, v)| (k, *v)).collect();
+            lookup = format!("{{{}}}", entries(latest));
+            fields.insert("measurements".into(), &lookup);
+            readings
+        } else {
+            object(data)?.into_iter().collect()
+        };
+        for (name, value) in readings {
+            if bounded && value == "null" {
+                unresolved.insert(index);
             }
+            metrics.push(format!(
+                r#"{{"name":{},"value":{value},"unit":null}}"#,
+                quoted(&name)
+            ));
+        }
+    }
+    if let Some(data) = fields.get("results") {
+        for (name, value) in object(data)? {
+            metrics.push(format!(
+                r#"{{"name":{},"value":{value},"unit":{}}}"#,
+                quoted(&name),
+                unit(&name)
+            ));
         }
     }
     let table = match (fields.remove("columns"), fields.remove("rows")) {

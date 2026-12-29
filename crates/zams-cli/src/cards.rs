@@ -683,6 +683,29 @@ impl SaveSet {
         }
     }
 
+    pub(crate) fn save_command(&mut self, args: &str, site: &SourceLine) -> Result<()> {
+        for vector in control::save_vectors(args)? {
+            self.control_save(&vector, site);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extend_control(&mut self, saves: &Self) {
+        self.all_voltages |= saves.all_voltages;
+        self.all_currents |= saves.all_currents;
+        self.no_sub |= saves.no_sub;
+        for label in &saves.labels {
+            self.insert_control(label.clone(), saves.origins[label].clone());
+        }
+    }
+
+    fn insert_control(&mut self, label: String, origin: String) {
+        if !self.origins.contains_key(&label) {
+            self.control_labels.insert(label.clone());
+        }
+        self.insert(label, origin);
+    }
+
     pub(super) fn control_save(&mut self, vector: &str, site: &SourceLine) {
         let label = vector.to_ascii_lowercase();
         match label.as_str() {
@@ -702,10 +725,7 @@ impl SaveSet {
                 } else {
                     format!("v({label})")
                 };
-                if !self.origins.contains_key(&label) {
-                    self.control_labels.insert(label.clone());
-                }
-                self.insert(label, format!("{site}: save"));
+                self.insert_control(label, format!("{site}: save"));
             }
         }
     }

@@ -20,6 +20,7 @@ impl Flow {
         let mut open = Vec::new();
         let mut setup_end = 0;
         let mut edited = false;
+        let mut plot_used = false;
         for (i, (site, text)) in program.iter().enumerate() {
             let (cmd, args) = cards::split(text);
             let invalid = || format!("{site}: unexpected .control {text}");
@@ -45,6 +46,10 @@ impl Flow {
                     target[start] = i;
                     target[i] = start;
                 }
+                // A leading save configures an implicit solve, but a later
+                // save must not move that solve past its first consumer.
+                "print" | "write" | "wrdata" | "meas" | "measure" | "setplot" => plot_used = true,
+                "save" if !plot_used => edited = true,
                 "alter" | "alterparam" | "altermod" | "reset" | "option" | "options" => {
                     edited = true
                 }

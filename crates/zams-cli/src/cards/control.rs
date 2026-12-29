@@ -469,7 +469,10 @@ impl ControlBlock {
                 let output = output_directive(&cmd, args, invocation).map_err(|e| {
                     format!("{origin}: unsupported .control command: {cmd} {args} ({e})")
                 })?;
-                self.outputs.push((self.cards.len(), origin, output));
+                // Sequential saves take effect only when the VM reaches them.
+                if !invocation.sequential || !matches!(output, Output::Save(_)) {
+                    self.outputs.push((self.cards.len(), origin, output));
+                }
                 return Ok(());
             }
             "let" => {
@@ -587,15 +590,12 @@ fn output_directive(cmd: &str, args: &str, invocation: Invocation) -> Result<Out
             }
             Ok(Output::Set(settings))
         }
-        "save" => {
-            super::parse_output_card("save", args)?;
-            Ok(Output::Save(vectors(args)?))
-        }
+        "save" => Ok(Output::Save(save_vectors(args)?)),
         _ => {
             let (file, rest) = super::file_arg(args)?;
             if file.is_empty()
                 || file.contains(['|', '>', '<', '`'])
-                || (file.contains('$') && !(cmd == "wrdata" && invocation.sequential))
+                || (file.contains('$') && !invocation.sequential)
             {
                 return Err("expected a literal output file name".into());
             }
@@ -626,6 +626,11 @@ fn output_directive(cmd: &str, args: &str, invocation: Invocation) -> Result<Out
             }
         }
     }
+}
+
+pub(super) fn save_vectors(args: &str) -> Result<Vec<String>> {
+    super::parse_output_card("save", args)?;
+    vectors(args)
 }
 
 fn vectors(args: &str) -> Result<Vec<String>> {
