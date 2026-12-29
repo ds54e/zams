@@ -5667,16 +5667,17 @@ fn solve_constraints(
         }
     }
 
-    let incidence = || {
+    let index_rows = |rows: &[ConstraintRow]| {
         // Elimination consumes the index and may insert fill or leave stale entries.
         let mut col_rows = vec![Vec::new(); columns];
-        for (id, (row, _, _)) in original.iter().enumerate() {
+        for (id, (row, _, _)) in rows.iter().enumerate() {
             for &(j, _) in row {
                 col_rows[j].push(id);
             }
         }
         col_rows
     };
+    let incidence = || index_rows(&original);
     let residual = |x: &[f64]| {
         let mut rows = original.clone();
         for (row, rhs, _) in &mut rows {
@@ -5693,7 +5694,7 @@ fn solve_constraints(
         }
         rows
     };
-    let (x, retry) = if jump_kcl
+    let (x, retry, scaled) = if jump_kcl
         .as_ref()
         .is_some_and(|k| k.mode == JumpSolve::Refined)
     {
@@ -5709,7 +5710,7 @@ fn solve_constraints(
         if !verify || constraint_error(&original, &x) == 0. {
             return Ok(x);
         }
-        (x, None)
+        (x, None, true)
     } else {
         // Keep the original pivot order and its exact bits whenever it succeeds.
         let first_solve = eliminate(original.clone(), col_rows, required.clone(), false);
@@ -5760,7 +5761,7 @@ fn solve_constraints(
                 }
             }
         }
-        (x, retry.ok())
+        (x, retry.ok(), scaled)
     };
     // A small state system can cross the sparse ordering threshold when
     // its rate columns are appended. Redundant gate-charge constraints
@@ -5781,7 +5782,7 @@ fn solve_constraints(
     }
     // Verification in original units failed. Only native electrical KCL rows have an
     // absolute tolerance in amperes. Check all other rows as before.
-    if let Some(kcl) = jump_kcl.filter(|kcl| !kcl.rows.is_empty()) {
+    if let Some(kcl) = jump_kcl.as_ref().filter(|kcl| !kcl.rows.is_empty()) {
         for &id in kcl.rows {
             let (row, _, floor) = &mut original[id];
             // On a high-impedance node, even a sub-pA residual can hide
@@ -5805,12 +5806,26 @@ fn solve_constraints(
             return Ok(y);
         }
     }
+    // The first solve can have full rank but fail verification. Ordered
+    // elimination can lose a winding balance against a large source slope,
+    // and a Markowitz retry can leave only tiny rate terms in a charge row
+    // after pivoting on conductance. Give these failures the same scaled
+    // retry as a rank failure, checking every row in its original units.
+    if jump_kcl.is_some() && !scaled {
+        if let Ok(y) =
+            equilibrated_jump(original.clone(), index_rows(&original), required.end, true)
+        {
+            if constraint_error(&original, &y) == 0. {
+                return Ok(y);
+            }
+        }
+    }
     Err(error("incompatible charge and algebraic constraints"))
 }
 
 // A conductance can cancel and leave a capacitance below the Markowitz
 // row cutoff. Change rate units and equilibrate with exact powers of two
-// only after rank recovery failed. Verification still uses the original rows.
+// for rank recovery or a failed residual check. Verify in the original units.
 fn equilibrated_jump(
     mut rows: Vec<ConstraintRow>,
     col_rows: Vec<Vec<usize>>,

@@ -109,6 +109,58 @@ fn split_package_matches_rk4_across_methods_and_threads() -> Result<()> {
 }
 
 #[test]
+fn package_outputs_keep_the_winding_balance_at_both_pulse_edges() -> Result<()> {
+    let driver = "Rs1 in p1 16.6
+                  L1 p1 q1 1.25n
+                  R1 q1 0 50
+                  Rs2 in p2 85.9
+                  C2 p2 g 14.8p
+                  Lg g 0 4.04n";
+    let two_outputs = "Rs1 in p1 16.8
+                       L1 p1 q1 2.73e-09
+                       R1 q1 0 50
+                       Rs2 in p2 38.3
+                       L2 p2 q2 2.73e-09
+                       R2 q2 0 50
+                       Lg g 0 2.58e-09
+                       Vs vdd 0 1.8
+                       Cd vd g 1.63e-11
+                       Lv vdd vd 1.39e-09";
+    // ngspice-47, .tran 2p 5n. Check the return during the ramp and
+    // the load after it. Backward Euler has first-order truncation error.
+    for (cards, ground, output) in [
+        (driver, -0.510049, 1.34636),
+        (two_outputs, -0.243968, 1.15358),
+    ] {
+        let c = parse_netlist(&format!("Vi in g PULSE(0 1.8 1n 0.1n 0.1n 2n 6n)\n{cards}"))?;
+        let [g, q] = ["g", "q1"].map(|s| c.node(s).unwrap());
+        for method in METHODS {
+            let cfg = Config {
+                method,
+                max_step: 2e-12,
+                initial_step: 2e-14,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.clone(), cfg, vec![], true)?;
+            let (gtol, qtol) = if method == Method::BackwardEuler {
+                (5e-4, 1e-3)
+            } else {
+                (1e-4, 1e-5)
+            };
+            sim.advance(1.05e-9)?;
+            let vg = sim.voltage(g);
+            assert!((vg - ground).abs() < gtol, "{method:?} {vg} V");
+            sim.advance(1.5e-9)?;
+            let vq = sim.voltage(q);
+            assert!((vq - output).abs() < qtol, "{method:?} {vq} V");
+            // Exercise the falling edge at 3.1 ns as well.
+            sim.advance(5e-9)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn split_package_uses_the_outgoing_current_slope_at_both_pulse_corners() -> Result<()> {
     let c = parse_netlist(&format!(
         "{}\nIx 0 p PULSE(0 1m 1.1n 0.2n 0.2n 6n 14n)",

@@ -302,6 +302,55 @@ fn issue_1108_switch_preserves_warm_osdi_storage() {
 }
 
 #[test]
+fn switch_jump_keeps_diode_charge_and_bipolar_kcl_on_sparse_retry() {
+    use std::fmt::Write;
+
+    // Three cells from a larger array. Cin stands in for the other input
+    // loads, so the switch jump requires the differentiated source law.
+    let mut deck = String::from(
+        "Sparse switch jump
+         Vdd vdd 0 1.8
+         Vin in 0 pulse(0 1.8 1n .2n .2n 3n 8n)
+         .model d1 d cjo=.1p rs=20 n=1.1
+         .model qn npn br=2 rb=100 re=2 rc=20 cjc=.03p tf=10p xcjc=.6
+         .model sw1 sw vt=.9 vh=.1 ron=100 roff=1meg
+         Rb26 in b26 5k
+         Q26 o26 b26 0 qn m=2
+         R26 vdd o26 5k
+         S6 vdd o6 in 0 sw1
+         R6 o6 0 47k
+         D13 in o13 d1 area=3
+         R13 o13 0 5k
+         C13 o13 0 10f
+         Cin in 0 1f\n",
+    );
+    // Bring the 12 states just past the 64-state ordered fallback.
+    for i in 0..53 {
+        writeln!(deck, "Rz{i} z{i} 0 1k").unwrap();
+    }
+    deck.push_str(".options reltol=1e-5\n.tran 10p 1.15n 0 10p\n.end\n");
+    let f = Fixture::new();
+    fs::write(f.0.join("bench.sp"), deck).unwrap();
+    let (csv, _) = f.repeatable(&[
+        "sim",
+        "bench.sp",
+        "--method",
+        "trap",
+        "--probe",
+        "v(o13),v(o26),v(o6)",
+    ]);
+    let last = csv.lines().last().unwrap();
+    let values: Vec<f64> = last.split(',').map(|s| s.parse().unwrap()).collect();
+    // Compare the diode and collector with the pre-regression Trap trace
+    // after the 1 V crossing. The closed switch forms a resistive divider.
+    assert_eq!(values.len(), 4);
+    assert!((values[0] - 1.15e-9).abs() < 1e-22);
+    assert!((values[1] - 1.245823845).abs() < 1e-6, "{last}");
+    assert!((values[2] - 2.245790374).abs() < 1e-6, "{last}");
+    assert!((values[3] - 1.8 * 470. / 471.).abs() < 1e-12, "{last}");
+}
+
+#[test]
 fn issue_1108_inductor_flux_survives_cold_and_warm_steps() {
     let f = Fixture::new();
     if !f.compile_osdi(
