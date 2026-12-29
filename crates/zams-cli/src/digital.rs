@@ -421,6 +421,15 @@ pub(super) fn start_error(program: &Path, error: std::io::Error) -> String {
     }
 }
 
+pub(super) fn sv_path(path: &Path, icarus: bool) -> OsString {
+    let clean = crate::compile::tool_path(path);
+    if cfg!(windows) && icarus {
+        OsString::from(clean.to_string_lossy().replace('\\', "/"))
+    } else {
+        clean.into_owned().into_os_string()
+    }
+}
+
 impl DigitalBackend {
     pub(super) fn from_flags(
         flags: &BTreeMap<String, String>,
@@ -493,37 +502,17 @@ impl DigitalBackend {
         })
     }
 
-    /// Share the original source directory and search order across port
-    /// validation and compilation, even for a DUT rewritten into scratch.
-    pub(super) fn include_args(
-        &self,
-        sources: &[PathBuf],
-        dirs: &[PathBuf],
-    ) -> Result<Vec<OsString>> {
+    /// Share the include search order across port validation and compilation.
+    pub(super) fn include_args(&self, dirs: &[PathBuf]) -> Result<Vec<OsString>> {
         let mut args = Vec::new();
         match self {
-            // Without relative includes, a header in the caller's working
-            // directory can shadow a sibling of the including file.
             Self::Icarus(_) => args.push("-grelative-include".into()),
             Self::Xezim(_) => (),
             Self::Cmd(_) if dirs.is_empty() => return Ok(args),
             Self::Cmd(_) => return Err("--sv-include requires the icarus or xezim backend".into()),
         }
-        let mut seen = std::collections::BTreeSet::new();
-        let is_icarus = matches!(self, Self::Icarus(_));
-        for dir in sources
-            .iter()
-            .filter_map(|source| source.parent())
-            .filter(|dir| seen.insert(*dir))
-            .chain(dirs.iter().map(PathBuf::as_path))
-        {
-            let clean = crate::compile::tool_path(dir);
-            let arg = if cfg!(windows) && is_icarus {
-                OsString::from(clean.to_string_lossy().replace('\\', "/"))
-            } else {
-                clean.as_os_str().to_owned()
-            };
-            args.extend(["-I".into(), arg]);
+        for dir in dirs {
+            args.extend(["-I".into(), sv_path(dir, matches!(self, Self::Icarus(_)))]);
         }
         Ok(args)
     }
@@ -597,14 +586,7 @@ impl DigitalBackend {
             _ => {}
         }
         let is_icarus = matches!(self, Self::Icarus(_));
-        args.extend(sources.iter().map(|path| {
-            let clean = crate::compile::tool_path(path);
-            if cfg!(windows) && is_icarus {
-                OsString::from(clean.to_string_lossy().replace('\\', "/"))
-            } else {
-                clean.into_owned().into_os_string()
-            }
-        }));
+        args.extend(sources.iter().map(|path| sv_path(path, is_icarus)));
         let program = match (self, harness_modules) {
             (Self::Icarus(compiler), _) => {
                 let image = crate::compile::tool_path(&dir.0.join("sim.vvp")).into_owned();

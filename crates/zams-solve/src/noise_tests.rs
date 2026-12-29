@@ -376,6 +376,24 @@ fn flicker_welch_four_decades() -> crate::Result<()> {
 }
 
 #[test]
+fn first_white_cell_distinguishes_seed_and_resistor_stream() {
+    // Resistors use even stream IDs. Test the formerly constant diagonal
+    // against a standard normal, and the symmetry across it separately.
+    let mut sum = 0.;
+    let mut power = 0.;
+    for i in 0..4096 {
+        let seed = 2 * i;
+        let draw = white_draws(seed, 0);
+        let z = draw(seed);
+        sum += z;
+        power += z * z;
+        assert_ne!(draw(seed + 2), white_draws(seed + 2, 0)(seed));
+    }
+    assert!((sum / 4096.).abs() < 0.1);
+    assert!((power / 4096. - 1.).abs() < 0.1);
+}
+
+#[test]
 fn unit_gain_keeps_canonical_resistor_and_diode_draws_bit_exact() -> crate::Result<()> {
     use crate::{CircuitBuilder, Config, GROUND};
     let mut b = CircuitBuilder::new();
@@ -389,9 +407,10 @@ fn unit_gain_keeps_canonical_resistor_and_diode_draws_bit_exact() -> crate::Resu
     assert!(shot > 0.);
     let fmax = 512.;
     for index in 0..8 {
-        let key = mix(173 ^ mix(index));
-        let draw =
-            |stream, psd: f64| (psd.sqrt() * f64::sqrt(fmax)) * normal(mix(key ^ mix(stream)));
+        let key = mix(mix(173 + 0x9e37_79b9_7f4a_7c15).wrapping_add(index));
+        let draw = |stream, psd: f64| {
+            (psd.sqrt() * f64::sqrt(fmax)) * normal(mix(key.wrapping_add(stream)))
+        };
         let expected = draw(0, thermal) + draw(2, shot);
         let time = index as f64 * (0.5 / fmax);
         for scale in [Config::default().noise_scale, 2.] {

@@ -11,6 +11,26 @@ fn strobe_edge(prev: f64, next: f64, threshold: f64, direction: Direction) -> bo
     }
 }
 
+fn strobe_sample(t: &[f64], y: &[f64], clock: &[f64], i: usize, threshold: f64) -> Result<f64> {
+    let nonfinite = || Exit::Inconclusive.error("nonfinite conversion data");
+    if t[i] == t[i + 1] {
+        // A cosim edge may have several updates at the same timestamp.
+        // Only the last row is settled, even if the earlier codes are X.
+        let last = i + t[i + 1..].partition_point(|&time| time == t[i]);
+        return y[last].is_finite().then_some(y[last]).ok_or_else(nonfinite);
+    }
+    if !y[i].is_finite() || !y[i + 1].is_finite() {
+        return Err(nonfinite());
+    }
+    Ok(crossing_coordinate(
+        y[i],
+        y[i + 1],
+        clock[0],
+        clock[1],
+        threshold,
+    ))
+}
+
 pub(super) fn run(
     command: &str,
     flags: &Flags,
@@ -78,10 +98,7 @@ pub(super) fn run(
                     break;
                 }
                 times.push(linear_hit(t[i], t[i + 1], p[0], p[1], v).0);
-                if !y[i].is_finite() || !y[i + 1].is_finite() {
-                    return Err(Exit::Inconclusive.error("nonfinite conversion data"));
-                }
-                values.push(crossing_coordinate(y[i], y[i + 1], p[0], p[1], v));
+                values.push(strobe_sample(&t, &y, p, i, v)?);
             }
         }
         t = times;
@@ -324,6 +341,20 @@ fn linearity(flags: &Flags, y: &[f64], x: &[f64], codes: usize) -> Result<()> {
         crate::JSON_V1_PREFIX
     )?;
     Ok(())
+}
+
+#[test]
+fn coincident_strobe_requires_a_finite_settled_sample() {
+    let sample = |t: &[f64], y: &[f64]| strobe_sample(t, y, &[0., 1.], 0, 0.5);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let err = sample(&[1., 1.], &[0., bad]).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<outcome::CliError>().unwrap().0,
+            Exit::Inconclusive
+        );
+        assert_eq!(sample(&[1., 1., 1., 2.], &[bad, bad, 7., 8.]).unwrap(), 7.);
+        assert!(sample(&[1., 1., 1.], &[0., 1., bad]).is_err());
+    }
 }
 
 #[test]

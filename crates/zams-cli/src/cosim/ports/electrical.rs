@@ -44,11 +44,11 @@ impl Scanner {
             .iter()
             .map(|p| p.canonicalize())
             .collect::<std::io::Result<Vec<_>>>()?;
-        // Match the source directories passed to the simulator before -I.
-        let mut scan = Self::default();
-        scan.dirs
-            .extend(paths.iter().filter_map(|p| p.parent().map(Path::to_owned)));
-        scan.dirs.extend(project.includes);
+        let mut scan = Self {
+            dirs: project.includes,
+            ..Self::default()
+        };
+        crate::cosim::filelist::add_source_dirs(&mut scan.dirs, &paths);
         let sources = paths
             .into_iter()
             .map(|path| scan.read(path))

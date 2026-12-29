@@ -66,7 +66,7 @@ pub(super) fn mc(b: &Bench, runs: &str, threads: &str, flags: &[&str]) -> Output
     )
 }
 
-fn backends() -> Vec<(&'static str, String)> {
+pub(super) fn backends() -> Vec<(&'static str, String)> {
     let mut bins = vec![("icarus", "iverilog".into())];
     if let Some(bin) = xezim::binary() {
         bins.push(("xezim", bin.to_str().unwrap().into()));

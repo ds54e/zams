@@ -87,20 +87,12 @@ impl Backend {
         Ok(Self::Verilator(bin))
     }
 
-    pub(super) fn include_args(
-        &self,
-        sources: &[PathBuf],
-        dirs: &[PathBuf],
-    ) -> Result<Vec<OsString>> {
+    pub(super) fn include_args(&self, dirs: &[PathBuf]) -> Result<Vec<OsString>> {
         if let Self::Sv(backend) = self {
-            return backend.include_args(sources, dirs);
+            return backend.include_args(dirs);
         }
-        let mut seen = std::collections::BTreeSet::new();
-        Ok(sources
+        Ok(dirs
             .iter()
-            .filter_map(|source| source.parent())
-            .filter(|dir| seen.insert(*dir))
-            .chain(dirs.iter().map(PathBuf::as_path))
             .map(|dir| {
                 let mut arg = OsString::from("-I");
                 arg.push(crate::compile::tool_path(dir).as_os_str());

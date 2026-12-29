@@ -131,6 +131,103 @@ fn strobe_and_undersampling() {
     assert!(s.contains("INCONCLUSIVE"));
 }
 #[test]
+fn coincident_strobe_samples_the_settled_conversion_on_either_edge() {
+    let b = Bench::new();
+    for (edge, low, high) in [("rising", 0., 1.), ("falling", 1., 0.)] {
+        let mut w = Writer::new(
+            std::fs::File::create(b.0.join("a.zwf")).unwrap(),
+            &[
+                "time_s".into(),
+                "r(code)".into(),
+                "r(dac)".into(),
+                "v(clk)".into(),
+            ],
+        )
+        .unwrap();
+        let (mut code, mut dac) = (128., 0.);
+        for i in 0..64 {
+            let t = i as f64;
+            w.row(&[t, code, dac, low]).unwrap();
+            if i % 2 == 1 {
+                // The clock can change one delta before the conversion settles.
+                w.row(&[t, code, dac, high]).unwrap();
+            }
+            code = (128.5 + 100. * (std::f64::consts::TAU * 3. * t / 64.).sin()).floor()
+                + 8. * (i % 2) as f64;
+            dac = if i == 3 { 3.8 } else { t.min(7.) };
+            w.row(&[t, code, dac, high]).unwrap();
+        }
+        w.finish().unwrap();
+        let strobe = ["--strobe", "v(clk)", "--threshold", "0.525", "--edge", edge];
+        let fft = b.run(
+            &[
+                &[
+                    "wave",
+                    "fft",
+                    "a.zwf",
+                    "--probe",
+                    "r(code)",
+                    "--sample-rate",
+                    "1",
+                    "--bin",
+                    "3",
+                    "--min-enob",
+                    "5",
+                ][..],
+                &strobe,
+            ]
+            .concat(),
+            1,
+        );
+        assert!((value(&fft, "enob") - 3.8476).abs() < 1e-4);
+        let levels = b.run(
+            &[
+                &[
+                    "wave",
+                    "linearity",
+                    "a.zwf",
+                    "--probe",
+                    "r(dac)",
+                    "--bits",
+                    "3",
+                    "--samples",
+                    "8",
+                ][..],
+                &strobe,
+            ]
+            .concat(),
+            0,
+        );
+        assert!((value(&levels, "max_dnl_lsb") - 0.8).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn finite_duration_strobe_still_interpolates_the_probe() {
+    // At the midpoints the four samples are exactly 0, 1, 2 and 3.
+    let b = recording(&[0., 0., 0., 2., 2., 2., 3., 3.]);
+    let levels = b.run(
+        &[
+            "wave",
+            "linearity",
+            "a.zwf",
+            "--probe",
+            "v(x)",
+            "--bits",
+            "2",
+            "--strobe",
+            "v(clk)",
+            "--threshold",
+            "0.5",
+            "--edge",
+            "rising",
+        ],
+        0,
+    );
+    assert_eq!(value(&levels, "max_dnl_lsb"), 0.);
+}
+
+#[test]
 fn ramp_and_nonmonotonic_levels() {
     let args = [
         "wave",

@@ -139,6 +139,8 @@ pub(super) fn build(
             "-Wno-fatal",
             // Using the first delay for every edge can turn a violation into a pass.
             "-Werror-RISEFALLDLY",
+            "-Werror-USERERROR",
+            "-Werror-USERFATAL",
             "--Mdir",
         ])
         .arg(dir.join("obj_dir"))
@@ -150,11 +152,14 @@ pub(super) fn build(
         .output()
         .map_err(|e| crate::digital::start_error(compiler, e))?;
     if !build.status.success() {
-        return Err(format!(
-            "Verilator DPI compilation failed: {}",
-            String::from_utf8_lossy(&build.stderr)
-        )
-        .into());
+        let diagnostics = String::from_utf8_lossy(&build.stderr);
+        let message = format!("Verilator DPI compilation failed: {diagnostics}");
+        if diagnostics.lines().any(|line| {
+            line.starts_with("%Error-USERERROR:") || line.starts_with("%Error-USERFATAL:")
+        }) {
+            return Err(crate::outcome::execution(message));
+        }
+        return Err(message.into());
     }
     Ok(dir.join("obj_dir").join(format!("V{top}")))
 }

@@ -1690,6 +1690,218 @@ fn cosim_resolves_source_relative_and_explicit_sv_includes() {
     }
 }
 
+fn output_pad() -> Bench {
+    let b = Bench::new();
+    b.put("dut.sp", "pad\nVdd vdd 0 1\nR1 q 0 1k\n.tran 1p 10p");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    b
+}
+
+#[test]
+fn each_source_uses_its_own_header_in_either_filelist_order() {
+    let b = output_pad();
+    for (dir, bits) in [("dac", 8), ("adc", 4)] {
+        fs::create_dir(b.0.join(dir)).unwrap();
+        b.put(
+            &format!("{dir}/params.svh"),
+            &format!("`define N_BITS {bits}\n"),
+        );
+    }
+    b.put(
+        "dac/ctl.sv",
+        r#"`timescale 1ps/1fs
+`include "params.svh"
+module ctl(output wire w); assign w = `N_BITS == 8; endmodule
+"#,
+    );
+    b.put(
+        "adc/top.sv",
+        r#"`timescale 1ps/1fs
+`include "params.svh"
+module dut(output wire q);
+    wire w; ctl u(w);
+    assign q = w && (`N_BITS == 4);
+endmodule
+"#,
+    );
+    check_header_orders(
+        &b,
+        [
+            "dac/ctl.sv\nadc/top.sv\n",
+            "+incdir+adc\nadc/top.sv\ndac/ctl.sv\n",
+        ],
+    );
+}
+
+#[test]
+fn nested_includes_prefer_siblings_then_incdir_then_source_directories() {
+    let b = output_pad();
+    for dir in ["dac", "dac/inc", "adc", "config"] {
+        fs::create_dir(b.0.join(dir)).unwrap();
+    }
+    b.put("dac/inc/params.svh", "`define LOCAL_BITS 8\n");
+    b.put("adc/params.svh", "`define LOCAL_BITS 4\n");
+    b.put("dac/inc/types.svh", "`define TYPE_BITS 3\n");
+    b.put(
+        "dac/inc/defs.svh",
+        "`include \"params.svh\"\n`include \"inc/types.svh\"\n",
+    );
+    b.put("dac/shared.svh", "`define SHARED_BITS 1\n");
+    b.put("config/shared.svh", "`define SHARED_BITS 2\n");
+    b.put(
+        "dac/ctl.sv",
+        r#"`timescale 1ps/1fs
+`include "inc/defs.svh"
+module ctl(output wire w); assign w = `LOCAL_BITS == 8 && `TYPE_BITS == 3; endmodule
+"#,
+    );
+    b.put(
+        "adc/top.sv",
+        r#"`timescale 1ps/1fs
+`include "params.svh"
+`include "shared.svh"
+module dut(output wire q);
+    wire w; ctl u(w);
+    assign q = w && (`LOCAL_BITS == 4) && (`SHARED_BITS == `EXPECTED);
+endmodule
+"#,
+    );
+    check_header_orders(
+        &b,
+        [
+            "+define+EXPECTED=1\ndac/ctl.sv\nadc/top.sv\n",
+            "+incdir+adc+config\n+define+EXPECTED=2\nadc/top.sv\ndac/ctl.sv\n",
+        ],
+    );
+}
+
+fn check_header_orders(b: &Bench, orders: [&str; 2]) {
+    for order in orders {
+        b.put("rtl.f", order);
+        for (backend, bin) in sv_compilers() {
+            let out = success(b.run(&[
+                "cosim",
+                "dut.sp",
+                "-f",
+                "rtl.f",
+                "--top",
+                "dut",
+                "--connect",
+                "map.json",
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                &bin,
+                "--probe",
+                "d(q)",
+                "--no-wave",
+            ]));
+            assert!(out.contains("d(q) = 1"), "{backend} {order} {out}");
+        }
+    }
+}
+
+#[test]
+fn icarus_checks_elaboration_after_lowering_norton_ports() {
+    let b = wire_and_norton_net_pulse();
+    b.put(
+        "guard.svh",
+        r#"if (`MODE != 0) $error("bad lowered MODE");"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1fs
+import zams_norton_pkg::*;
+module sar(inout norton_net bias, inout wire pad);
+    `include "guard.svh"
+    assign bias = norton_thv(1, 2.0, 4.0);
+    assign pad = 1'b1 ? 1'b1 : 1'bz;
+endmodule
+"#,
+    );
+    let run = |mode: &str| {
+        b.cosim(
+            "dut.sp",
+            &["--digital-backend", "icarus", "-D", mode, "--no-wave"],
+        )
+    };
+    success(run("MODE=0"));
+    let bad = run("MODE=1");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("bad lowered MODE"),
+        "{bad:?}"
+    );
+    expect_code(bad, 4);
+}
+
+fn sv_compilers() -> Vec<(&'static str, String)> {
+    let mut compilers = mc::backends();
+    if verilator::available() {
+        compilers.push(("verilator", "verilator".into()));
+    }
+    compilers
+}
+
+#[test]
+fn elaboration_errors_stop_only_selected_generate_branches() {
+    let b = output_pad();
+    b.put(
+        "checks.svh",
+        r#"module div #(parameter N=2)(output wire q);
+        localparam MODE = N == 6;
+        wire a = 1;
+        logic y;
+        if (MODE == 0) always_comb y = a; else $error("bad MODE");
+        if (N % 2) $error("N must be even");
+        generate if (N == 0) begin : bad
+            $fatal(1, "N must be positive");
+        end endgenerate
+        initial begin if (N < 0) $error("runtime check"); end
+        assign q = y;
+    endmodule
+    "#,
+    );
+    for (backend, bin) in sv_compilers() {
+        for (n, message) in [
+            (3, "N must be even"),
+            (0, "N must be positive"),
+            (6, "bad MODE"),
+            (4, ""),
+        ] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1fs\n`include \"checks.svh\"\n\
+                module dut(output wire q); div #(.N({n})) u(q); endmodule\n"
+                ),
+            );
+            let out = b.cosim_top(
+                "dut.sp",
+                "dut",
+                &[
+                    "--digital-backend",
+                    backend,
+                    "--digital-bin",
+                    &bin,
+                    "--probe",
+                    "v(q)",
+                    "--no-wave",
+                ],
+            );
+            if message.is_empty() {
+                success(out);
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(stderr.contains(message), "{backend}: {out:?}");
+                assert!(!expect_code(out, 4).contains("v(q) ="));
+            }
+        }
+    }
+}
+
 #[test]
 fn included_headers_survive_either_output_path() {
     let b = Bench::new();

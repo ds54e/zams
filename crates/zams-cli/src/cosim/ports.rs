@@ -1,8 +1,10 @@
 //! Inspect the selected DUT and analog sub-instance ports before connecting them.
 pub(super) mod celox;
+mod elaboration;
 mod electrical;
 mod hierarchy;
 pub(super) mod host;
+mod includes;
 pub(crate) mod inventory;
 mod legacy;
 pub(super) use electrical::electrical;
@@ -1437,7 +1439,10 @@ pub(super) struct Validated {
     pub sky130: Option<std::result::Result<Sky130, String>>,
     pub ranges: BTreeMap<String, (i128, i128)>,
     pub check_timescales: Vec<String>,
-    pub lowered: BTreeMap<usize, String>,
+    lowered: BTreeMap<usize, String>,
+    sources: Vec<PathBuf>,
+    // Pinned includes must remain available for every build of this design.
+    _headers: Option<crate::Scratch>,
     pub real: BTreeSet<String>,
 }
 
@@ -1461,82 +1466,142 @@ pub(super) fn read_sources(sources: &[PathBuf]) -> std::io::Result<Vec<String>> 
     sources.iter().map(|path| read_sv(path)).collect()
 }
 
-pub(super) fn inspect_sources<T>(
-    sources: &[PathBuf],
+pub(super) struct SourceText<'a> {
+    inputs: &'a [String],
+    files: Vec<PathBuf>,
+    headers: Option<crate::Scratch>,
+}
+
+impl Validated {
+    // Both elaboration and harness compilation need the same package and
+    // lowered DUT files in compilation order, with their original directives.
+    pub(super) fn dut_sources(
+        &self,
+        dir: &Path,
+        map: &Map,
+        verilator: bool,
+    ) -> Result<Vec<PathBuf>> {
+        let mut files = self.sources.clone();
+        for (&index, text) in &self.lowered {
+            files[index] = dir.join(format!("dut-{index}.sv"));
+            std::fs::write(&files[index], text)?;
+        }
+        if map.udn != 0 && !verilator {
+            let package = dir.join("zams_norton_pkg.sv");
+            let source = if map.portable_udn {
+                include_str!("portable_norton.sv")
+            } else {
+                include_str!("zams_norton_pkg.sv")
+            };
+            std::fs::write(&package, source)?;
+            files.insert(0, package);
+        }
+        Ok(files)
+    }
+}
+
+fn preprocess(
+    files: &[PathBuf],
     backend: &Backend,
     include_args: &[std::ffi::OsString],
-    inspect: impl FnOnce(&[String], &[&str], bool) -> Result<T>,
-) -> Result<T> {
-    let inputs = read_sources(sources)?;
-    let mut words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
-    let expanded;
-    let mut confirm_scales = false;
-    // Use preprocessing only (no elaboration, DUT execution or harness launch).
-    if needs_preprocessing(&words) {
-        let scratch = crate::Scratch::new()?;
-        let preprocessed = scratch.0.join("preprocessed.sv");
-        let mut cpp = match backend {
-            Backend::Sv(DigitalBackend::Icarus(bin)) => {
-                let mut cmd = Command::new(bin);
-                cmd.args(["-g2012", "-E", "-o"])
-                    .arg(crate::compile::tool_path(&preprocessed).as_os_str());
-                cmd
-            }
-            Backend::Verilator(bin) => {
-                let mut cmd = Command::new(bin);
-                cmd.args(["-E", "-P", "--relative-includes"]);
-                cmd
-            }
-            Backend::Sv(DigitalBackend::Xezim(bin)) => {
-                // --preprocess consumes active timescale directives, including
-                // those from includes. Confirm ambiguous cases with this backend.
-                if words
-                    .windows(2)
-                    .any(|w| w[0] == "`" && matches!(w[1], "include" | "timescale"))
-                {
-                    confirm_scales = true;
-                }
-                let mut cmd = Command::new(bin);
-                cmd.arg("--preprocess")
-                    .args(crate::digital::XEZIM_HARNESS_DEFINES);
-                cmd
-            }
-            Backend::Sv(DigitalBackend::Cmd(_)) => {
-                return Err("SV port validation under --digital-backend cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
-            }
-        };
-        let is_icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
-        zams_cli::env_compat::set_child_temp_dir(
-            &mut cpp,
-            crate::compile::tool_path(&scratch.0).as_ref(),
-        );
-        let output = cpp
-            .args(include_args)
-            .args(sources.iter().map(|s| {
-                let clean = crate::compile::tool_path(s);
-                if cfg!(windows) && is_icarus {
-                    std::ffi::OsString::from(clean.to_string_lossy().replace('\\', "/"))
-                } else {
-                    clean.into_owned().into_os_string()
-                }
-            }))
-            .output()
-            .map_err(|e| crate::digital::start_error(std::path::Path::new(cpp.get_program()), e))?;
-        if !output.status.success() {
-            return Err(format!(
-                "preprocessing SV port declarations: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
+    dir: &Path,
+) -> Result<String> {
+    let preprocessed = dir.join("preprocessed.sv");
+    let is_icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
+    let mut cpp = match backend {
+        Backend::Sv(DigitalBackend::Icarus(bin)) => {
+            let mut cmd = Command::new(bin);
+            cmd.args(["-g2012", "-E", "-o"])
+                .arg(crate::digital::sv_path(&preprocessed, true));
+            cmd
         }
-        expanded = if is_icarus {
-            read_sv(&preprocessed)?
-        } else {
-            String::from_utf8(output.stdout)?
-        };
-        words = tokens(&expanded);
+        Backend::Verilator(bin) => {
+            let mut cmd = Command::new(bin);
+            // Match the DPI build: separate headers may redefine a macro.
+            cmd.args(["-E", "-P", "--relative-includes", "-Wno-fatal"]);
+            cmd
+        }
+        Backend::Sv(DigitalBackend::Xezim(bin)) => {
+            let mut cmd = Command::new(bin);
+            cmd.arg("--preprocess");
+            cmd
+        }
+        Backend::Sv(DigitalBackend::Cmd(_)) => {
+            return Err("SV port validation under --digital-backend cmd requires preprocessed --sv input for sources with macros, includes or conditional directives".into());
+        }
+    };
+    zams_cli::env_compat::set_child_temp_dir(&mut cpp, crate::compile::tool_path(dir).as_ref());
+    if matches!(backend, Backend::Sv(DigitalBackend::Xezim(_))) {
+        // Xezim peers expect defines before include paths. Keep user defines
+        // before the harness defines, as in the actual compilation.
+        let dirs = include_args
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take_while(|pair| pair[0] == "-I")
+            .count();
+        let (includes, defines) = include_args.split_at(2 * dirs);
+        cpp.args(defines)
+            .args(crate::digital::XEZIM_HARNESS_DEFINES)
+            .args(includes);
+    } else {
+        cpp.args(include_args);
     }
-    inspect(&inputs, &words, confirm_scales)
+    let output = cpp
+        .args(files.iter().map(|s| crate::digital::sv_path(s, is_icarus)))
+        .output()
+        .map_err(|e| crate::digital::start_error(Path::new(cpp.get_program()), e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "preprocessing SV port declarations: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(if is_icarus {
+        read_sv(&preprocessed)?
+    } else {
+        String::from_utf8(output.stdout)?
+    })
+}
+
+pub(super) fn inspect_sources<T>(
+    project: &super::filelist::FileList,
+    backend: &Backend,
+    include_args: &[std::ffi::OsString],
+    inspect: impl FnOnce(SourceText<'_>, &[&str], bool) -> Result<T>,
+) -> Result<T> {
+    let mut files = project.sources.clone();
+    let mut inputs = read_sources(&files)?;
+    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
+    if !needs_preprocessing(&words) {
+        return inspect(
+            SourceText {
+                inputs: &inputs,
+                files,
+                headers: None,
+            },
+            &words,
+            false,
+        );
+    }
+    // Xezim consumes active timescale directives during preprocessing.
+    let confirm_scales = matches!(backend, Backend::Sv(DigitalBackend::Xezim(_)))
+        && words
+            .windows(2)
+            .any(|w| w[0] == "`" && matches!(w[1], "include" | "timescale"));
+    let scratch = crate::Scratch::new()?;
+    includes::pin(&mut files, &mut inputs, &project.includes, &scratch.0)?;
+    let expanded = preprocess(&files, backend, include_args, &scratch.0)?;
+    inspect(
+        SourceText {
+            inputs: &inputs,
+            files,
+            headers: Some(scratch),
+        },
+        &tokens(&expanded),
+        confirm_scales,
+    )
 }
 
 // Discovery and direction inference must see the same active compilation unit.
@@ -1547,9 +1612,7 @@ pub(super) fn inspect_project<T>(
 ) -> Result<T> {
     let backend = Backend::select(flags)?;
     let (project, args) = super::sv_project(flags, includes, &backend)?;
-    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
-        inspect(words)
-    })
+    inspect_sources(&project, &backend, &args, |_, words, _| inspect(words))
 }
 
 pub(super) fn top_port_list<'a>(words: &'a [&'a str], top: &str) -> Result<Option<&'a [&'a str]>> {
@@ -1600,17 +1663,17 @@ pub(super) fn infer<'a>(
 }
 
 pub(super) fn validate(
-    sources: &[PathBuf],
+    project: &super::filelist::FileList,
     top: &str,
     map: &Map,
     backend: &Backend,
     include_args: &[std::ffi::OsString],
 ) -> Result<Validated> {
     inspect_sources(
-        sources,
+        project,
         backend,
         include_args,
-        |inputs, words, confirm_scales| {
+        |source, words, confirm_scales| {
             if !map.udn_shapes.is_empty() {
                 let native_xezim = match backend {
                     Backend::Sv(DigitalBackend::Xezim(bin)) if !map.portable_udn => {
@@ -1621,7 +1684,11 @@ pub(super) fn validate(
                 check_norton_calls(words)?;
                 reject_struct_conditionals(words, native_xezim)?;
             }
-            let mut validated = validate_ports(inputs, words, confirm_scales, top, map, backend)?;
+            let mut validated =
+                validate_ports(source.inputs, words, confirm_scales, top, map, backend)?;
+            validated.sources = source.files;
+            validated._headers = source.headers;
+            elaboration::check(backend, top, &validated, map, include_args, words)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
             if map.power_domains.iter().any(|d| d.requires_four_state())
                 && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
@@ -1775,11 +1842,7 @@ pub(super) fn check_report(
     if !map.has_logic_bus() {
         return Ok(BTreeMap::new());
     }
-    let backend = Backend::select(flags)?;
-    let (project, args) = super::sv_project(flags, includes, &backend)?;
-    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
-        check(words)
-    })
+    inspect_project(flags, includes, check)
 }
 
 fn validate_ports(
@@ -1848,6 +1911,8 @@ fn validate_ports(
         }
     }
     Ok(Validated {
+        sources: Vec::new(),
+        _headers: None,
         sky130: None,
         power: None,
         ranges,

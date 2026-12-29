@@ -3,6 +3,19 @@ use super::map::identifier;
 pub(super) use parse::{validate_define, FileList};
 use std::path::PathBuf;
 
+// A sibling of the including file wins. Explicit include paths come
+// next, with other source directories as a project-wide fallback.
+pub(super) fn add_source_dirs(dirs: &mut Vec<PathBuf>, sources: &[PathBuf]) {
+    let mut seen = std::collections::BTreeSet::new();
+    dirs.extend(
+        sources
+            .iter()
+            .filter_map(|s| s.parent())
+            .filter(|dir| seen.insert(*dir))
+            .map(PathBuf::from),
+    );
+}
+
 // Keep canonical paths for filesystem operations and recursion checks. HDL
 // tools expect ordinary drive paths or a UNC path with both leading slashes.
 pub(super) fn tool_path(path: &mut PathBuf) {

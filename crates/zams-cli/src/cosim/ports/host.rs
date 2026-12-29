@@ -2,7 +2,7 @@
 //! would also require static bounds on unrelated debug and analog ports.
 use super::{
     boundary, branch_end, check_module,
-    hierarchy::{host_types, module_items, scope_tokens, SignalType, Types, Words},
+    hierarchy::{host_types, module_items, scope_tokens, Scope, SignalType, Types, Words},
     inventory::infer_single_top,
     logic_kind, oversized_index, range_bounds,
     sky130::fields,
@@ -149,7 +149,7 @@ struct Constants {
 impl Constants {
     fn new(words: &[&str], top: &str, header: &[&str], body: &[&str]) -> Self {
         let mut values = Self::default();
-        for i in scope_tokens(words, true) {
+        for i in scope_tokens(words, Scope::Observe) {
             match &words[i..] {
                 ["module" | "macromodule", "static" | "automatic", name, ..]
                 | ["module" | "macromodule", name, ..]

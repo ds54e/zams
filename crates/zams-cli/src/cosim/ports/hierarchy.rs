@@ -102,12 +102,35 @@ pub(super) fn modules(mut words: Words<'_>) -> BTreeMap<&str, Option<Words<'_>>>
     modules
 }
 
-// A generate region does not introduce a scope of its own. Port lowering
-// still excludes the whole region, since it requires unconditional items.
-pub(super) fn scope_tokens(body: Words<'_>, observe: bool) -> impl Iterator<Item = usize> + '_ {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Scope {
+    // Port lowering needs unconditional items outside generate regions.
+    Items,
+    // A generate region does not introduce a scope of its own.
+    Observe,
+    Elaboration,
+}
+
+pub(super) fn elaboration_tasks(words: Words<'_>) -> impl Iterator<Item = usize> + '_ {
+    scope_tokens(words, Scope::Elaboration).filter(|&i| matches!(words[i], "$error" | "$fatal"))
+}
+
+// A null assertion action ends at the semicolon. An immediate "else"
+// after the condition already starts the failure action.
+fn has_pass_action(tail: Words<'_>) -> bool {
+    let Some(condition) = tail.get(boundary(tail, &["("]) + 1..) else {
+        return false;
+    };
+    matches!(condition.get(boundary(condition, &[")"]) + 1), Some(&word) if !matches!(word, ";" | "else"))
+}
+
+pub(super) fn scope_tokens(body: Words<'_>, scope: Scope) -> impl Iterator<Item = usize> + '_ {
+    let observe = scope == Scope::Observe;
     let mut depth = 0usize;
     let mut skip_until = None;
     let mut classes = 0usize;
+    let mut procedure = false;
+    let mut pending_else = 0usize;
     (0..body.len()).filter(move |&i| {
         let prefix = &body[..i];
         // A task can contain e.g. "wait fork" or "disable fork". Its
@@ -155,10 +178,28 @@ pub(super) fn scope_tokens(body: Words<'_>, observe: bool) -> impl Iterator<Item
                 return false;
             }
             "fork" if matches!(prefix.last(), Some(&("wait" | "disable"))) => (),
-            "generate" if !observe => depth += 1,
-            "endgenerate" if !observe => depth = depth.saturating_sub(1),
+            "generate" if scope == Scope::Items => depth += 1,
+            "endgenerate" if scope == Scope::Items => depth = depth.saturating_sub(1),
             "module" | "macromodule" | "package" if observe => depth += 1,
             "endmodule" | "endpackage" if observe => depth = depth.saturating_sub(1),
+            // Descend into generate blocks, leaving procedural statements
+            // (including assertion actions and single-line bodies) alone.
+            "initial" | "final" | "always" | "always_comb" | "always_ff" | "always_latch"
+            | "assert" | "assume" | "cover" | "expect"
+                if scope == Scope::Elaboration =>
+            {
+                procedure = true;
+                if outer
+                    && matches!(body[i], "assert" | "assume" | "expect")
+                    && has_pass_action(&body[i + 1..])
+                {
+                    pending_else += 1;
+                }
+            }
+            "if" if procedure && outer => pending_else += 1,
+            "begin" | "case" if scope == Scope::Elaboration && !procedure => (),
+            "(" if procedure => depth += 1,
+            ")" if procedure => depth = depth.saturating_sub(1),
             // A case-generate selects a block without adding a path segment.
             "case" if observe && outer && item_start(prefix) => (),
             "begin" | "case" | "casez" | "casex" | "fork" | "{" => depth += 1,
@@ -167,7 +208,24 @@ pub(super) fn scope_tokens(body: Words<'_>, observe: bool) -> impl Iterator<Item
             }
             _ => (),
         }
-        outer
+        if procedure
+            && depth == 0
+            && matches!(
+                body[i],
+                ";" | "end" | "endcase" | "join" | "join_any" | "join_none"
+            )
+        {
+            let tail = &body[i + 1..];
+            // Only an unmatched conditional in the unbraced procedure
+            // can claim this else. Otherwise it belongs to a generate-if.
+            procedure = pending_else > 0 && matches!(tail, ["else", ..] | [":", _, "else", ..]);
+            if procedure {
+                pending_else -= 1;
+            } else {
+                pending_else = 0;
+            }
+        }
+        outer && !procedure
     })
 }
 
@@ -203,7 +261,12 @@ pub(super) fn module_items(body: Words<'_>) -> impl Iterator<Item = usize> + '_ 
 }
 
 fn item_indices(body: Words<'_>, observe: bool) -> impl Iterator<Item = usize> + '_ {
-    scope_tokens(body, observe).filter(|&i| item_start(&body[..i]))
+    let scope = if observe {
+        Scope::Observe
+    } else {
+        Scope::Items
+    };
+    scope_tokens(body, scope).filter(|&i| item_start(&body[..i]))
 }
 
 pub(super) fn module_parts<'a>(decl: Words<'a>) -> Result<(Words<'a>, Words<'a>, Words<'a>)> {
@@ -424,7 +487,7 @@ fn add_types<'a>(items: impl Iterator<Item = Words<'a>>, types: &mut Types<'a>) 
 fn unit_types(words: Words<'_>) -> Types<'_> {
     let mut types = Types::new();
     let mut local = BTreeSet::new();
-    for i in scope_tokens(words, true) {
+    for i in scope_tokens(words, Scope::Observe) {
         let tail = &words[i..];
         match tail {
             ["typedef" | "import", ..] => {
@@ -458,8 +521,8 @@ pub(super) fn host_types<'a>(words: Words<'a>, top: &str) -> Result<Types<'a>> {
 }
 
 fn named_block<'a>(body: Words<'a>, name: &str) -> Result<Option<Words<'a>>> {
-    let mut matches =
-        scope_tokens(body, true).filter(|&i| body[i..].starts_with(&["begin", ":", name]));
+    let mut matches = scope_tokens(body, Scope::Observe)
+        .filter(|&i| body[i..].starts_with(&["begin", ":", name]));
     let Some(i) = matches.next() else {
         return Ok(None);
     };
@@ -640,6 +703,29 @@ mod tests {
         observe(&words, "dut", &paths, &mut real)?;
         assert_eq!(real, BTreeSet::from(["a".into(), "b".into()]));
         Ok(())
+    }
+
+    #[test]
+    fn elaboration_else_after_a_bare_procedural_item() {
+        let words = tokens(
+            r#"module dut;
+                if (MODE == 0) always_comb y = a; else $error("bad MODE");
+                if (A) initial begin if (a) y = a; end else $fatal(1, "bad A");
+                if (B) assert property (@(posedge clk) ok); else $error("bad B");
+                initial if (a) y = a; else $error("runtime");
+                always_comb if (a) if (b) y = b; else y = a; else $fatal(1);
+                assert property (ok) begin : p y = a; end : p else $error("failed");
+                assert (a) else $fatal(1);
+                if (C) initial if (a) y = a; else y = b; else $fatal(1, "bad C");
+            endmodule"#,
+        );
+        let messages: Vec<_> = elaboration_tasks(&words)
+            .map(|i| words[i + if words[i] == "$fatal" { 4 } else { 2 }])
+            .collect();
+        assert_eq!(
+            messages,
+            [r#""bad MODE""#, r#""bad A""#, r#""bad B""#, r#""bad C""#]
+        );
     }
 
     #[test]

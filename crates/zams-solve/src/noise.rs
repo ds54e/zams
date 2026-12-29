@@ -14,6 +14,14 @@ pub(crate) fn normal(key: u64) -> f64 {
     (-2. * uniform(0).ln()).sqrt() * (std::f64::consts::TAU * uniform(0x49a7_7bd3_4910_c863)).cos()
 }
 
+// Fold the counters in order. XOR of separately mixed seed and source
+// made them interchangeable in cell zero, cancelling equal pairs.
+pub(crate) fn white_draws(seed: u64, index: u64) -> impl Fn(u64) -> f64 {
+    let stream = mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    let cell = mix(stream.wrapping_add(index));
+    move |source| normal(mix(cell.wrapping_add(source)))
+}
+
 // Exact integer charges until the injection boundary. The 48-bit time
 // bound leaves headroom for the bounded Box-Muller draw and octave sum.
 const UNITS: f64 = (1_u128 << 96) as f64;
@@ -373,7 +381,7 @@ impl NoiseCell {
         let draw_seed = held
             .filter(|cell| cell.index == index)
             .map_or(seed, |cell| cell.draw_seed);
-        let key = mix(draw_seed ^ mix(index));
+        let draw = white_draws(draw_seed, index);
         let mut laws = Vec::new();
         let flicker = if config.noise_flicker {
             Flicker::Collect(&mut laws)
@@ -399,7 +407,7 @@ impl NoiseCell {
             // Correlated drain/gate thermal noise also needs the clock.
             Some(&mut clock),
             &mut current,
-            |source, psd| (psd.sqrt() * amplitude) * normal(mix(key ^ mix(source))) * scale,
+            |source, psd| (psd.sqrt() * amplitude) * draw(source) * scale,
         )?;
         if held.is_some_and(|cell| {
             cell.banks.len() != clock.laws.len()

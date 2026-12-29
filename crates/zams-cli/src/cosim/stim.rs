@@ -97,7 +97,7 @@ fn load_host_bounds(host: &[HostPort]) -> Result<Bounds> {
     } else {
         let backend = Backend::select(flags)?;
         let (project, args) = sv_project(flags, &includes, &backend)?;
-        ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+        ports::inspect_sources(&project, &backend, &args, |_, words, _| {
             host_bounds(host, words, top)
         })
     }
@@ -419,9 +419,7 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
     } else {
         let backend = Backend::select(flags)?;
         let (project, args) = sv_project(flags, &includes, &backend)?;
-        ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
-            inspect(words)
-        })?;
+        ports::inspect_sources(&project, &backend, &args, |_, words, _| inspect(words))?;
     }
     Ok((roms, files))
 }

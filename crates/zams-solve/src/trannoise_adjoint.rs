@@ -20,7 +20,7 @@ use super::sens::{diode_partials, Device, Stamp};
 use crate::adjoint::{factor, step_linearize, Measurement, PencilLu, TransientObjective};
 use crate::checkpoint_sens::MosPartial;
 use crate::linear::Matrix;
-use crate::noise::{mix, normal, NoiseCell};
+use crate::noise::{white_draws, NoiseCell};
 use crate::{
     error, voltage, BranchPool, Circuit, Config, DenseStep, DiodeCapacitance, LocalStamp, Method,
     Node, Result, Simulator, Source, GAMMA, GROUND,
@@ -807,12 +807,11 @@ impl Parameters {
     ) -> Result<()> {
         let fmax = cfg.noise_fmax.unwrap();
         let k = NoiseCell::index_at(time, NoiseCell::width(fmax)?);
-        let key = mix(cfg.white_noise_seed.unwrap() ^ mix(k));
+        let z = white_draws(cfg.white_noise_seed.unwrap(), k);
         // NoiseCell::freeze_band and Circuit::scatter_white_noise reserve
         // even streams in R, diode, then device order, including quiet pins.
-        let draw = |i: usize, psd: f64| {
-            (psd.sqrt() * fmax.sqrt()) * normal(mix(key ^ mix(2 * i as u64))) * cfg.noise_scale
-        };
+        let draw =
+            |i: usize, psd: f64| (psd.sqrt() * fmax.sqrt()) * z(2 * i as u64) * cfg.noise_scale;
         let core = &c.core;
         let nr = core.resistors.len();
         for i in 0..nr {
@@ -1028,7 +1027,7 @@ mod tests {
                     .for_noise_trial(i as u64)
                     .white_noise_seed
                     .unwrap();
-                let z = normal(mix(mix(seed ^ mix(cell)) ^ mix(0)));
+                let z = white_draws(seed, cell)(0);
                 (4. * crate::device::BOLTZMANN * t.nominal * r.nominal / dt).sqrt()
                     * cfg.noise_scale
                     * z

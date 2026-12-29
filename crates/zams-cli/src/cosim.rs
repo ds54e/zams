@@ -1826,7 +1826,6 @@ fn sv_files(flags: &Flags, include_dirs: &[PathBuf]) -> Result<filelist::FileLis
 
 struct SvDesign {
     early_real: bool,
-    sources: Vec<PathBuf>,
     include_args: Vec<std::ffi::OsString>,
     ports: ports::Validated,
 }
@@ -1848,7 +1847,10 @@ fn sv_project(
     for path in project.sources.iter_mut().chain(&mut project.includes) {
         filelist::tool_path(path);
     }
-    let mut include_args = backend.include_args(&project.sources, &project.includes)?;
+    if !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
+        filelist::add_source_dirs(&mut project.includes, &project.sources);
+    }
+    let mut include_args = backend.include_args(&project.includes)?;
     if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
         crate::digital::engine_args(flags, &mut include_args);
     }
@@ -2601,7 +2603,7 @@ impl Session {
         let top = flags.get("--top").ok_or("missing --top")?;
         map::identifier(top)?;
         let (project, include_args) = sv_project(flags, include_dirs, &backend)?;
-        let ports = ports::validate(&project.sources, top, &self.map, &backend, &include_args)?;
+        let ports = ports::validate(&project, top, &self.map, &backend, &include_args)?;
         // Xezim and Verilator run real-sensitive processes on their first
         // settle. Icarus needs a delta to arm the DUT before changing the word.
         let early_real = matches!(
@@ -2614,7 +2616,6 @@ impl Session {
             .any(|p| ports.real.contains(&p.port));
         Ok(self.map.design.get_or_init(|| SvDesign {
             early_real,
-            sources: project.sources,
             include_args,
             ports,
         }))
@@ -2678,7 +2679,7 @@ impl Session {
         } else {
             let backend = Backend::select(flags)?;
             let (project, args) = sv_project(flags, &[], &backend)?;
-            ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+            ports::inspect_sources(&project, &backend, &args, |_, words, _| {
                 memories(words, top)
             })?;
             match backend {
@@ -2721,10 +2722,8 @@ impl Session {
         let top = required("--top")?;
         let design = self.inspect_sv(flags, include_dirs)?;
         let include_args = design.include_args.clone();
-        let mut files = design.sources.clone();
         let ports::Validated {
             check_timescales,
-            lowered,
             real,
             ..
         } = &design.ports;
@@ -2798,23 +2797,8 @@ impl Session {
         }
         let wrapper = dir.0.join("cosim.sv");
         fs::write(&wrapper, sv)?;
-        let package = dir.0.join("zams_norton_pkg.sv");
-        let mut sources = Vec::new();
-        if map.udn != 0 && !verilator {
-            let source = if map.portable_udn {
-                include_str!("cosim/portable_norton.sv")
-            } else {
-                include_str!("cosim/zams_norton_pkg.sv")
-            };
-            fs::write(&package, source)?;
-            sources.push(package.as_path());
-        }
-        for (&index, text) in lowered {
-            let dut = dir.0.join(format!("dut-{index}.sv"));
-            fs::write(&dut, text)?;
-            files[index] = dut;
-        }
-        sources.extend(files.iter().map(PathBuf::as_path));
+        let files = design.ports.dut_sources(&dir.0, map, verilator)?;
+        let mut sources: Vec<_> = files.iter().map(PathBuf::as_path).collect();
         sources.push(&wrapper);
         let harness_top = "zams_cosim_harness";
         let backend = match backend {
