@@ -3,6 +3,8 @@
 use super::*;
 
 pub(super) struct Flow {
+    // Implicit deck analyses run after circuit edits, before plot consumers.
+    pub setup_end: usize,
     target: Vec<usize>,
     stack: Vec<Frame>,
 }
@@ -16,6 +18,8 @@ impl Flow {
     pub fn compile(program: &[(SourceLine, String)]) -> Result<Self> {
         let mut target = vec![0; program.len()];
         let mut open = Vec::new();
+        let mut setup_end = 0;
+        let mut edited = false;
         for (i, (site, text)) in program.iter().enumerate() {
             let (cmd, args) = cards::split(text);
             let invalid = || format!("{site}: unexpected .control {text}");
@@ -41,13 +45,29 @@ impl Flow {
                     target[start] = i;
                     target[i] = start;
                 }
+                "alter" | "alterparam" | "altermod" | "reset" | "option" | "options" => {
+                    edited = true
+                }
+                "set" | "unset"
+                    if args
+                        .split([' ', '\t', '=', ','])
+                        .any(|s| s.eq_ignore_ascii_case("temp")) =>
+                {
+                    edited = true
+                }
                 _ => {}
+            }
+            // Never insert the implicit solve inside a branch or loop.
+            if edited && open.is_empty() {
+                setup_end = i + 1;
+                edited = false;
             }
         }
         if let Some((i, _)) = open.pop() {
             return Err(format!("{}: missing end for {}", program[i].0, program[i].1).into());
         }
         Ok(Self {
+            setup_end,
             target,
             stack: vec![],
         })

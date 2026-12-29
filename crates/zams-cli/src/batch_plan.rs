@@ -763,9 +763,11 @@ impl BatchPlan {
                 sites.insert(s, steps.len() - 1);
             }
         }
+        // Only a base sweep suppresses the OP fallback for a whole group.
+        // An overlay sweep takes precedence just in its own case.
         let dc_groups: BTreeSet<_> = steps
             .iter()
-            .filter(|s| s.analysis == Analysis::Dc)
+            .filter(|s| s.analysis == Analysis::Dc && s.index < alter_start)
             .map(|s| schedule.group(s.index))
             .collect();
         for (index, analysis) in global {
@@ -1083,6 +1085,7 @@ impl BatchPlan {
         self.cards.full_lines.take();
         self.cards.analysis = Some(analysis.into());
         self.cards.alter_analysis = None;
+        self.cards.op_sweep_cases.clear();
         self.cards.invocation.command = None;
         let mut restore = None;
         if let Some(mut point) = scoped {
@@ -1115,6 +1118,23 @@ impl BatchPlan {
                 Some(0) => 0..0,
                 Some(case) => self.cases[case].lines.clone(),
             };
+            if kind == Analysis::Op && !step.measurements.is_empty() {
+                // A single step represents all DC sweeps added by .alter.
+                // Keep the original ordinals even with a case-local script.
+                let mut ordinal = 0;
+                for i in overlay.clone() {
+                    if cards::split(&lines[i].text)
+                        .0
+                        .eq_ignore_ascii_case(".alter")
+                    {
+                        ordinal += 1;
+                    } else if matches!(self.directives[i], Directive::Execute(Analysis::Dc)) {
+                        self.cards
+                            .op_sweep_cases
+                            .insert(self.cards.alter_case.unwrap_or(ordinal));
+                    }
+                }
+            }
             let four = self.four.groups.get(&step.index);
             self.cards.lines = (0..self.alter_start)
                 .chain(overlay)
@@ -1432,7 +1452,11 @@ impl BatchPlan {
                 let mut soa = String::new();
                 if !deck.soa.is_empty() {
                     crate::soa::validate_assertions(&deck, &circuit, plan.batch_has_tran)?;
-                    if !self.options.validate && matches!(kind, Analysis::Tran | Analysis::Four) {
+                    let transient = matches!(kind, Analysis::Tran | Analysis::Four);
+                    if let Some(state) = &mut vm {
+                        state.observe_assertions(&deck, transient);
+                    }
+                    if !self.options.validate && transient {
                         *failure = Exit::Exec;
                         let point = Some(run_index);
                         #[cfg(feature = "embedded")]

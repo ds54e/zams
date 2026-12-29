@@ -208,6 +208,7 @@ impl Deck {
             rows: None,
             alter_analysis: None,
             alter_case: None,
+            op_sweep_cases: Default::default(),
             dc_replaced: false,
             scalar_dc: false,
             dc_resistor: None,

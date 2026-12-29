@@ -75,6 +75,170 @@ fn check_threads(one: &str, four: &str) {
     assert_eq!(one.replacen(r#""threads":1"#, r#""threads":4"#, 1), four);
 }
 
+fn direct_report(case: &Case, deck: &str, batch: bool, code: i32) -> Json {
+    case.put("test.sp", deck);
+    let run = |threads: &str| {
+        let mut command = case.command(&[]);
+        if batch {
+            case.put("test.raw", "");
+            command.arg("-b");
+        }
+        check(
+            command
+                .env("RAYON_NUM_THREADS", threads)
+                .args(["test.sp", "--threads", threads, "--json"])
+                .output()
+                .unwrap(),
+            code,
+            true,
+        )
+    };
+    let one = run("1");
+    check_threads(&one, &run("4"));
+    json::parse(&one)
+}
+
+#[test]
+fn control_enforces_transient_limits_once_1839() {
+    let case = Case::new();
+    let deck = |limit: &str, script: &str| {
+        format!(
+            "Divider
+V1 in 0 DC 1 AC 1 PULSE(0 1 1n 1n 1n 5n 20n)
+R1 in out 1k
+R2 out 0 1k
+C1 out 0 1p
+.tran 0.1n 20n
+{limit}
+.control
+{script}
+.endc
+.end\n"
+        )
+    };
+    for script in [
+        "op",
+        "dc V1 0 1 0.5",
+        "ac lin 2 1 10",
+        "noise v(out) V1 lin 2 1 10",
+        "tf v(out) V1",
+        "op\nrun",
+        "op\ntran 0.1n 20n",
+    ] {
+        for (limit, batch) in [(".assert", false), (".biaschk", true)] {
+            let input = deck(&format!("{limit} v(out) max=0.1"), script);
+            let report = direct_report(&case, &input, batch, 1);
+            assert_eq!(report["status"].string(), "FAIL");
+            let checks = report["checks"].array();
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0]["status"].string(), "FAIL");
+            assert!(checks[0]["value"].number() > 0.49);
+            let runs = report["runs"].array();
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[1]["analysis"].string(), "tran");
+        }
+    }
+    let edited = deck(".assert v(out) max=0.3", "alter r1=3k\nop");
+    let report = direct_report(&case, &edited, false, 0);
+    assert_eq!(report["status"].string(), "PASS");
+    assert!(report["checks"].array()[0]["value"].number() < 0.26);
+
+    let report = direct_report(&case, &deck("", "op"), false, 0);
+    assert_eq!(report["runs"].array().len(), 1);
+}
+
+#[test]
+fn dc_measurements_fall_back_to_op_per_alter_case_1871() {
+    let case = Case::new();
+    let deck = "Divider
+.param rl=1k
+V1 in 0 2
+R1 in out 1k
+R2 out 0 {rl}
+.op
+.meas dc vout max v(out)
+.meas dc iq max i(V1)
+.alter
+.param rl=3k
+.alter
+.dc V1 0 4 2
+.alter
+.end\n";
+    let report = direct_report(&case, deck, false, 0);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 5);
+    for (i, run) in runs[..4].iter().enumerate() {
+        assert_eq!(run["analysis"].string(), "op");
+        assert_eq!(run["coordinates"]["alter"].number(), i as f64);
+        let m = &run["measurements"];
+        if i == 2 {
+            assert!(matches!(m, Json::Object(values) if values.is_empty()));
+        } else {
+            assert_eq!(m["vout"].number(), if i == 1 { 1.5 } else { 1. });
+            assert_eq!(m["iq"].number(), if i == 1 { -0.0005 } else { -0.001 });
+        }
+    }
+    assert_eq!(runs[4]["analysis"].string(), "dc");
+    assert_eq!(runs[4]["coordinates"]["alter"].number(), 2.);
+    assert_eq!(runs[4]["measurements"]["vout"].number(), 2.);
+    assert_eq!(runs[4]["measurements"]["iq"].number(), 0.);
+}
+
+#[test]
+fn implicit_analyses_apply_control_edits_before_solving_1931() {
+    let case = Case::new();
+    let divider = |script: &str| {
+        format!(
+            "Divider
+V1 in 0 2
+R1 in out 1k tc1=5m
+R2 out 0 1k
+.dc V1 0 2 1
+.print dc v(out)
+.meas dc top max v(out)
+.control
+{script}
+.endc
+.end\n"
+        )
+    };
+    for (script, expected) in [
+        ("alter r1=3k", 0.5),
+        ("option temp=127", 0.8),
+        ("set temp=127", 0.8),
+        ("alter r1=3k\nreset", 1.),
+        ("alter r1=3k\nrun", 0.5),
+    ] {
+        for batch in [false, true] {
+            let report = direct_report(&case, &divider(script), batch, 0);
+            let runs = report["runs"].array();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0]["measurements"]["top"].number(), expected);
+        }
+    }
+    for (analysis, target) in [(".op", "dc"), (".tran 1n 10n", "tran")] {
+        let deck = divider("alter r1=3k")
+            .replace(".dc V1 0 2 1", "")
+            .replace(" dc ", &format!(" {target} "))
+            .replace(".endc", &format!(".endc\n{analysis}"));
+        let report = direct_report(&case, &deck, false, 0);
+        assert_eq!(
+            report["runs"].array()[0]["measurements"]["top"].number(),
+            0.5
+        );
+    }
+    let script = "foreach r 4k 3k\nalter r1=$r\nend\nmeas dc scriptmax max v(out)";
+    let report = direct_report(&case, &divider(script), false, 0);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["measurements"]["scriptmax"].number(), 0.5);
+
+    let bad = direct_report(&case, &divider("alter nosuch=3k"), false, 3);
+    assert!(bad["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("unknown alter target nosuch"));
+}
+
 #[test]
 fn control_rejects_bad_bindings_vectors_and_unbalanced_blocks() {
     let case = Case::new();

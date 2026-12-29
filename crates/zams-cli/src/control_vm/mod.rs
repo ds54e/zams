@@ -177,6 +177,9 @@ pub(super) struct State {
     // One group per analysis invocation, in deck point order.
     sweeps: Vec<Vec<String>>,
     edits: flow::Edits,
+    // A mandatory limit seen on a non-transient plot still needs a
+    // transient in the same .alter case, even if the script omits run.
+    assertions: BTreeMap<usize, bool>,
     strings: BTreeMap<String, String>,
     plots: BTreeMap<String, Data>,
     current: String,
@@ -454,6 +457,7 @@ impl State {
             group_start: 0,
             sweeps: Vec::new(),
             edits: Default::default(),
+            assertions: Default::default(),
             strings: Default::default(),
             plots: BTreeMap::from([(
                 "const".into(),
@@ -687,6 +691,17 @@ impl State {
         };
         Plot::new(&dest, kind, deck, c, run, 0)
     }
+    pub(super) fn observe_assertions(&mut self, deck: &LoadedDeck, transient: bool) {
+        if deck.soa.iter().any(|m| m.assertion) {
+            let case = deck.coordinates.get("alter").copied().unwrap_or_default() as usize;
+            *self.assertions.entry(case).or_default() |= transient;
+        }
+    }
+
+    fn needs_assertions(&self) -> bool {
+        self.assertions.values().any(|checked| !checked)
+    }
+
     pub(super) fn begin_step(&mut self) {
         self.sweeps.push(Vec::new());
     }
@@ -1489,14 +1504,11 @@ pub(super) fn execute(
         vm.budget = budget;
         vm.raw_budget = raw_budget;
         let flow = flow::Flow::compile(script)?;
-        let mut active = 0..0;
-        if plan.cases[index].dispatch.is_empty() {
-            active = 0..plan.implicit;
-            for i in active.clone() {
-                plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
-            }
-        }
         let mut session = Session {
+            implicit_at: plan.cases[index]
+                .dispatch
+                .is_empty()
+                .then_some(flow.setup_end),
             plan,
             lines,
             report,
@@ -1504,10 +1516,11 @@ pub(super) fn execute(
             index,
         };
         if session.plan.options.validate {
-            session.validate(script, &mut vm, active)?;
+            session.validate(script, &mut vm)?;
         } else {
             session.run(script, &mut vm, flow, &mut ticks)?;
         }
+        session.finish(&mut vm)?;
         // Cases are independent programs but share the batch allocation limits.
         budget = vm.budget;
         raw_budget = vm.raw_budget;
@@ -1516,6 +1529,7 @@ pub(super) fn execute(
 }
 
 struct Session<'a> {
+    implicit_at: Option<usize>,
     plan: &'a mut BatchPlan,
     lines: &'a [SpiceLine],
     report: &'a mut Report,
@@ -1534,16 +1548,52 @@ impl Session<'_> {
         }
     }
 
+    fn implicit(&mut self, vm: &mut State) -> Result<()> {
+        self.implicit_at = None;
+        for i in 0..self.plan.implicit {
+            self.step(i, vm)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, vm: &mut State) -> Result<()> {
+        if self.implicit_at.is_some() {
+            self.implicit(vm)?;
+        }
+        if vm.needs_assertions() {
+            // Dispatch only deck transients. An explicit tran or run that
+            // already checked the limits must not cause another solve.
+            let mut seen = BTreeSet::new();
+            for i in 0..self.plan.implicit {
+                let step = &self.plan.steps[i];
+                if step.analysis == Analysis::Tran
+                    && !self
+                        .lines
+                        .get(step.index)
+                        .and_then(site)
+                        .is_some_and(|s| self.plan.cases[self.index].dispatch.contains_key(&s))
+                    && seen.insert(step.index)
+                {
+                    self.step(i, vm)?;
+                }
+            }
+            if vm.needs_assertions() {
+                return Err(".assert or .biaschk requires .tran in the active case".into());
+            }
+        }
+        Ok(())
+    }
+
     // Follow the batch dispatch table without creating plots, solving the
     // circuit or opening output files. Only apply edits known before a solve.
-    fn validate(
-        &mut self,
-        program: &[(SourceLine, String)],
-        vm: &mut State,
-        mut active: std::ops::Range<usize>,
-    ) -> Result<()> {
+    fn validate(&mut self, program: &[(SourceLine, String)], vm: &mut State) -> Result<()> {
+        let mut active = 0..0;
         let mut dynamic_plot = false;
-        for (origin, text) in program {
+        for (pc, (origin, text)) in program.iter().enumerate() {
+            if self.implicit_at == Some(pc) {
+                self.implicit(vm)?;
+                active = 0..self.plan.implicit;
+            }
             let (cmd, args) = cards::split(text);
             if let Some(range) = self.plan.cases[self.index]
                 .dispatch
@@ -1598,6 +1648,9 @@ impl Session<'_> {
     ) -> Result<()> {
         let mut pc = 0;
         while let Some((origin, text)) = program.get(pc) {
+            if self.implicit_at == Some(pc) {
+                self.implicit(vm)?;
+            }
             *ticks += 1;
             self.plan.failure = Exit::Input;
             crate::limits::points("control commands", *ticks)

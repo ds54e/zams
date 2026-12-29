@@ -3534,6 +3534,17 @@ impl<'a> Template<'a> {
                 root.overlay(overlay);
                 root.swept_analyses = cards.rows.as_ref().map(|r| &r.swept_analyses);
             }
+            let ordinal = cards.alter_case.unwrap_or(epoch);
+            if cards.op_sweep_cases.contains(&ordinal) {
+                // Prune both inherited and local fallback measurements before
+                // resolving expressions and binding probes for the OP.
+                let keep = |line: &&SpiceLine| {
+                    !matches!(Directive::line(&line.text), Directive::Measure)
+                        || !split(split(&line.text).1).0.eq_ignore_ascii_case("dc")
+                };
+                root.lines.retain(keep);
+                root.changes.retain(keep);
+            }
             if let Some(config) = deferred_views {
                 root.deferred_views = Some(config);
             } else if let Some(config) = &cards.cosim_config {
@@ -3553,7 +3564,7 @@ impl<'a> Template<'a> {
             }
             .validate_rows()?;
             prior = prior.saturating_add(case.point_count());
-            cases.push((cards.alter_case.unwrap_or(epoch), case));
+            cases.push((ordinal, case));
         }
         Self::alter_cases(cards, seed, pins, cases)
     }

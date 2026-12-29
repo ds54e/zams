@@ -147,6 +147,8 @@ pub struct Cards {
     pub(crate) alter_analysis: Option<Analysis>,
     // A case-local .control program selects one original .alter ordinal.
     pub(crate) alter_case: Option<usize>,
+    // On an OP step, these cases measure their own DC sweep instead.
+    pub(crate) op_sweep_cases: BTreeSet<usize>,
     // A lowered sweep already supplies the selected top-level DC analysis.
     pub dc_replaced: bool,
     // MC reduces an entire DC curve to one set of metrics per draw.
