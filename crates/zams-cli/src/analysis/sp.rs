@@ -534,8 +534,7 @@ pub(super) fn run(
         if n == 2 {
             row.extend(stability(point, margins[index]));
         }
-        let json = table.json;
-        table.numeric_row(row.iter().map(|&v| (!json || v.is_finite()).then_some(v)));
+        table.extended_row(&row);
     }
     if let Some(file) = file {
         file.write(

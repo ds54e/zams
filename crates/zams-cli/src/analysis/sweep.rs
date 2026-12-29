@@ -10,7 +10,13 @@ use std::{
 
 struct Point {
     table: Table,
-    error: Option<(crate::Exit, String)>,
+    error: Option<PointError>,
+}
+
+struct PointError {
+    code: crate::Exit,
+    message: String,
+    keep_previous: bool,
 }
 
 // Each rebuilt bias has a fresh circuit and bindings. Keep the actual samples
@@ -163,11 +169,13 @@ pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
     }
 }
 
-// Commit in sweep order, including the solved prefix of a failed bias sweep.
+// Commit in sweep order. A DC curve can stop mid-point, whereas a stepped
+// analysis commits only whole points preceding a failed analysis.
 #[derive(Default)]
 struct Output {
     stable_orbit: bool,
     incomplete: bool,
+    layout: crate::outcome::TableLayout,
     groups: Vec<String>,
     summaries: BTreeMap<&'static str, Vec<String>>,
     info: Option<super::info::Report>,
@@ -250,12 +258,11 @@ impl Output {
     fn commit(&mut self, point: Point) -> Result<()> {
         let mut table = point.table;
         table.emit_phase_warning()?;
-        self.stable_orbit |= table.stable_orbit;
         // A DC source sweep may have produced rows before its last solve failed.
         let partial = point
             .error
             .as_ref()
-            .is_some_and(|(code, _)| *code == crate::Exit::Exec)
+            .is_some_and(|e| !e.keep_previous && e.code == crate::Exit::Exec)
             && (!table.rows.is_empty()
                 || table.waveform_rows.as_ref().is_some_and(|v| !v.is_empty()));
         if let Some(sample) = table.dc_sample.take().filter(|_| point.error.is_none()) {
@@ -270,6 +277,24 @@ impl Output {
         } else if point.error.is_none() && !self.dc_samples.is_empty() {
             return Err("DC measurement set changed during sweep".into());
         }
+        let (before, after) = table.diagnostics.split_at(table.columns_at);
+        let mut err = io::stderr().lock();
+        if let Some(warning) = table.stb_warning {
+            writeln!(err, "{warning}")?;
+        }
+        // Commit once per descriptor and extension, in the first point's order.
+        for warning in table.osdi_warnings {
+            if self.osdi_warnings.insert(warning.clone()) {
+                writeln!(err, "{warning}")?;
+            }
+        }
+        err.write_all(before)?;
+        if let Some(error) = point.error.as_ref().filter(|_| !partial) {
+            err.write_all(after)?;
+            self.incomplete = error.keep_previous;
+            return Err(error.code.error(&error.message));
+        }
+        self.stable_orbit |= table.stable_orbit;
         for (key, value) in table.summaries {
             self.summaries.entry(key).or_default().push(value);
         }
@@ -289,22 +314,6 @@ impl Output {
         // Keep equal-frequency checks and warnings in serial deck order.
         for check in table.fra_checks {
             crate::outcome::check(check);
-        }
-        let (before, after) = table.diagnostics.split_at(table.columns_at);
-        let mut err = io::stderr().lock();
-        if let Some(warning) = table.stb_warning {
-            writeln!(err, "{warning}")?;
-        }
-        // Commit once per descriptor and extension, in the first point's order.
-        for warning in table.osdi_warnings {
-            if self.osdi_warnings.insert(warning.clone()) {
-                writeln!(err, "{warning}")?;
-            }
-        }
-        err.write_all(before)?;
-        if let Some((code, error)) = point.error.as_ref().filter(|_| !partial) {
-            err.write_all(after)?;
-            return Err(code.error(error));
         }
         // A device table with text fields cannot join a numeric probe table.
         if (table.waveform_rows.is_some() && !self.rows.is_empty())
@@ -374,6 +383,16 @@ impl Output {
         if let Some(counts) = table.counters {
             self.counters.get_or_insert_default().merge(counts);
         }
+        if table.json && (!table.rows.is_empty() || !self.waveform_rows.is_empty()) {
+            let start = self.layout.point_ends.last().copied().unwrap_or(0);
+            self.layout.point_ends.push(start + table.row_count);
+            self.layout.nonfinite.extend(
+                table
+                    .nonfinite
+                    .into_iter()
+                    .map(|(row, col, v)| (start + row, col, v)),
+            );
+        }
         if table.rows.is_empty() {
             self.mc_files.extend(table.mc_files);
         } else {
@@ -381,8 +400,8 @@ impl Output {
             // the ordered diagnostics copied above.
             self.rows.push(table.rows);
         }
-        if let Some((code, error)) = point.error {
-            return Err(code.error(error));
+        if let Some(error) = point.error {
+            return Err(error.code.error(error.message));
         }
         Ok(())
     }
@@ -431,6 +450,9 @@ impl Output {
             } else {
                 crate::outcome::field(key, rows);
             }
+        }
+        for (_, col, _) in &mut self.layout.nonfinite {
+            *col += axes.len();
         }
         qualify_axes(&self.columns, &mut axes);
         let mut out = io::BufWriter::new(writer);
@@ -504,7 +526,7 @@ impl Output {
             }
             match self.measurements.as_slice() {
                 [] => (),
-                [one] => write!(out, "{}", one.fields())?,
+                [one] if self.layout.axes.is_empty() => write!(out, "{}", one.fields())?,
                 runs => {
                     write!(out, ",\"measurement_runs\":[")?;
                     for (index, run) in runs.iter().enumerate() {
@@ -524,6 +546,9 @@ impl Output {
             writeln!(io::stderr(), "phase_counters={}", counts.stderr_json())?;
         }
         out.flush()?;
+        if json && crate::outcome::json() {
+            crate::outcome::report().table = Some(self.layout);
+        }
         // A later failed solve can leave a valid prefix of a DC curve.
         if let Some(curve) = self.dc_raw {
             curve.write(&mut self.raw)?;
@@ -531,9 +556,11 @@ impl Output {
         raw::Destination::publish_prefix(self.raw, !self.incomplete)
             .map_err(crate::outcome::output)?;
         crate::measure::status(
-            self.measurements
-                .iter()
-                .any(|m| m.diagnostics().next().is_some()),
+            !self.incomplete
+                && self
+                    .measurements
+                    .iter()
+                    .any(|m| m.diagnostics().next().is_some()),
         )
     }
 }
@@ -655,6 +682,8 @@ pub(super) fn run(
     } else {
         plan.template.axes()
     };
+    let whole_points =
+        !axes.is_empty() && matches!(command, "ac" | "xf" | "op" | "noise" | "sens" | "sp");
     let default_waveform = count > 1
         && points.is_none()
         && !flags.contains_key("--probe")
@@ -689,6 +718,7 @@ pub(super) fn run(
         } else {
             plan.point(i, cache)
         };
+        let mut location = None;
         let result = deck.and_then(|mut deck| {
             check_paths(&deck)?;
             // Device tables report the selected instances in binding order.
@@ -794,6 +824,12 @@ pub(super) fn run(
                 if let Some((axis, run)) = raw_curve {
                     DcRaw::sample(deck, flags, &mut table, inner, axis, run, !carry)?;
                 } else {
+                    super::check_control_destinations(&deck, flags)?;
+                    // Only failures in the analysis can publish earlier points.
+                    // Deck and destination validation must remain atomic.
+                    if whole_points {
+                        location = Some(sweep_location(i, &deck.coordinates));
+                    }
                     run_point(command, deck, flags, &mut table, inner)?;
                 }
                 *history = table.dc_continuation.take().filter(|_| carry);
@@ -802,9 +838,27 @@ pub(super) fn run(
         });
         Point {
             table,
-            error: result
-                .err()
-                .map(|e| (crate::outcome::classify(e.as_ref()), e.to_string())),
+            error: result.err().map(|e| {
+                let code = crate::outcome::classify(e.as_ref());
+                let keep_previous =
+                    location.is_some() && matches!(code, crate::Exit::Input | crate::Exit::Exec);
+                let message = if whole_points {
+                    let at = location.unwrap_or_else(|| {
+                        plan.template.point_parameters(i).map_or_else(
+                            |_| format!("sweep {i}"),
+                            |coords| sweep_location(i, &coords),
+                        )
+                    });
+                    format!("{at}: {e}")
+                } else {
+                    e.to_string()
+                };
+                PointError {
+                    code,
+                    message,
+                    keep_previous,
+                }
+            }),
         }
     };
 
@@ -824,10 +878,14 @@ pub(super) fn run(
         }
     }
     if let Err(error) = result {
-        if matches!(command, "op" | "dc")
-            && crate::outcome::classify(error.as_ref()) == crate::Exit::Exec
+        let bias = matches!(command, "op" | "dc")
+            && crate::outcome::classify(error.as_ref()) == crate::Exit::Exec;
+        if (output.incomplete || bias)
             && (!output.rows.is_empty() || !output.waveform_rows.is_empty())
         {
+            if whole_points && crate::outcome::json() {
+                output.layout.axes.clone_from(&axes);
+            }
             output.incomplete = true;
             output.finish(axes, json, std::iter::empty(), writer)?;
         }
@@ -838,6 +896,15 @@ pub(super) fn run(
         .flat_map(|dir| (0..count).map(|i| dir.0.join(i.to_string())));
     output.finish(axes, json, envelope_files, writer)?;
     spool.as_ref().map_or(Ok(()), super::mc::Spool::status)
+}
+
+fn sweep_location(index: usize, coordinates: &BTreeMap<String, f64>) -> String {
+    let fields = coordinates
+        .iter()
+        .map(|(key, value)| format!("{}:{value:e}", crate::quoted(key)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("sweep {index} {{{fields}}}")
 }
 
 fn run_parallel(
@@ -885,6 +952,25 @@ fn single_point_table_bytes() -> Result<()> {
     table.write(&mut bytes)?;
     assert_eq!(bytes, b"v(out)\n-0\n");
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn extended_waveform_rows_distinguish_nonfinite_and_missing_cells() {
+    let mut table = Table {
+        json: true,
+        waveform_rows: Some(Vec::new()),
+        ..Default::default()
+    };
+    table.numeric_row([Some(1e6), None]);
+    table.extended_row(&[2e6, f64::NEG_INFINITY]);
+    assert!(table.rows.is_empty());
+    assert_eq!(table.row_count, 2);
+    assert_eq!(
+        table.waveform_rows.unwrap(),
+        [Some(1e6), None, Some(2e6), None]
+    );
+    assert_eq!(table.nonfinite, [(1, 1, f64::NEG_INFINITY)]);
 }
 
 #[cfg(test)]

@@ -344,16 +344,13 @@ pub(super) fn run(
             vec![String::new()]
         };
         samples.push([df, total, db]);
-        let level = if table.json && db == f64::NEG_INFINITY {
-            "null".into()
-        } else {
-            db.to_string()
-        };
-        let prefix = format!("{df},{level},{f0},{details}{limits}");
         for fields in &suffixes {
             for tau in &taus {
                 for rank in &ranks {
-                    table.row(&format!("{prefix}{fields}{tau}{rank}"))
+                    table.extended_row_with(
+                        &[df, db, f0],
+                        format_args!(",{details}{limits}{fields}{tau}{rank}"),
+                    );
                 }
             }
         }

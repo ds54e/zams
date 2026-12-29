@@ -750,6 +750,48 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
                 }
                 runs.push(run(command, runs.len(), data, bounded, r, &mut unresolved)?)
             }
+        } else if let Some(layout) = r.table.as_ref().filter(|t| !t.axes.is_empty()) {
+            // The native table and CSV share a header. An interrupted sweep
+            // reports each completed point as a run, including multi-row points.
+            let columns = fields.remove("columns").ok_or("missing sweep columns")?;
+            let rows = array(fields.remove("rows").ok_or("missing sweep rows")?)?;
+            let measurements = fields
+                .get("measurement_runs")
+                .map(|s| array(s))
+                .transpose()?
+                .filter(|items| items.len() == layout.point_ends.len());
+            if measurements.is_some() {
+                fields.remove("measurement_runs");
+            }
+            let mut start = 0;
+            for (index, &end) in layout.point_ends.iter().enumerate() {
+                let point = rows
+                    .get(start..end)
+                    .filter(|p| !p.is_empty())
+                    .ok_or("invalid sweep point bounds")?;
+                let coordinates = entries(
+                    layout
+                        .axes
+                        .iter()
+                        .zip(array(point[0])?)
+                        .filter(|(_, value)| *value != "null"),
+                );
+                let coordinates = format!("{{{coordinates}}}");
+                let data = format!("[{}]", point.join(","));
+                let mut point = Fields::from([
+                    ("columns".into(), columns),
+                    ("coordinates".into(), coordinates.as_str()),
+                    ("rows".into(), data.as_str()),
+                ]);
+                if let Some(items) = &measurements {
+                    point.extend(object(items[index])?);
+                }
+                runs.push(run(command, index, point, bounded, r, &mut unresolved)?);
+                start = end;
+            }
+            if start != rows.len() {
+                return Err("unassigned sweep rows".into());
+            }
         } else if fields.contains_key("columns") && fields.contains_key("rows")
             || fields.contains_key("tstop")
         {
@@ -820,8 +862,21 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
 }
 // Use the original number tokens and CSV quoting rules, including in
 // column labels such as v(out,ref). Never derive a file from the preview.
-fn csv(text: &str) -> Result<String> {
-    fn line(out: &mut String, row: &str) -> Result<()> {
+fn csv(text: &str, report: &Outcome) -> Result<Option<String>> {
+    if report.exit != Exit::Ok && text.trim().is_empty() {
+        return Ok(None);
+    }
+    let fields = object(text)?;
+    // A verdict can have only diagnostics (e.g. unknown orbit stability).
+    // A half-formed table is still a publication error.
+    if report.exit != Exit::Ok && !fields.contains_key("columns") && !fields.contains_key("rows") {
+        return Ok(None);
+    }
+    let columns = fields.get("columns").ok_or("missing CSV columns")?;
+    let rows = array(fields.get("rows").ok_or("missing CSV rows")?)?;
+    let mut special = report.table.iter().flat_map(|t| &t.nonfinite).peekable();
+    let mut out = String::new();
+    for (line, row) in std::iter::once(*columns).chain(rows).enumerate() {
         for (i, token) in array(row)?.into_iter().enumerate() {
             if i != 0 {
                 out.push(',');
@@ -842,21 +897,18 @@ fn csv(text: &str) -> Result<String> {
                 out.push('"');
             } else if token != "null" {
                 out.push_str(token);
+            } else if let Some((_, _, value)) =
+                special.next_if(|&&(r, c, _)| r + 1 == line && c == i)
+            {
+                out.push_str(&value.to_string());
             }
         }
         out.push('\n');
-        Ok(())
     }
-    let fields = object(text)?;
-    let mut out = String::new();
-    line(
-        &mut out,
-        fields.get("columns").ok_or("missing CSV columns")?,
-    )?;
-    for row in array(fields.get("rows").ok_or("missing CSV rows")?)? {
-        line(&mut out, row)?;
+    if special.next().is_some() {
+        return Err("unmatched non-finite CSV cell".into());
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn publish(command: &str, text: &str) -> Result<()> {
@@ -866,13 +918,21 @@ fn publish(command: &str, text: &str) -> Result<()> {
         }
         Ok(())
     }
-    let (csv_files, json_files, no_clobber) = {
-        let mut r = outcome::report();
-        (
-            std::mem::take(&mut r.csv_files),
-            std::mem::take(&mut r.json_files),
-            r.no_clobber,
-        )
+    let (csv_files, json_files, no_clobber, complete, data) = {
+        let mut report = outcome::report();
+        let csv_files = std::mem::take(&mut report.csv_files);
+        let json_files = std::mem::take(&mut report.json_files);
+        let complete = !matches!(report.exit, Exit::Input | Exit::Exec);
+        // A flushed table is publishable even if a trial or later point failed.
+        let data = if !csv_files.is_empty()
+            && (report.table.is_some()
+                || matches!(report.exit, Exit::Ok | Exit::Fail | Exit::Inconclusive))
+        {
+            csv(text, &report)?
+        } else {
+            None
+        };
+        (csv_files, json_files, report.no_clobber, complete, data)
     };
     let stage = |path: &Path| -> Result<Destination> {
         recheck(path)?;
@@ -881,13 +941,7 @@ fn publish(command: &str, text: &str) -> Result<()> {
         Ok(dest)
     };
     let mut staged = vec![];
-    let exit = outcome::report().exit;
-    let complete = exit != Exit::Exec;
-    if !csv_files.is_empty()
-        && (matches!(exit, Exit::Ok | Exit::Fail | Exit::Inconclusive)
-            || (exit == Exit::Exec && matches!(command, "op" | "dc") && !text.is_empty()))
-    {
-        let data = csv(text)?;
+    if let Some(data) = data {
         for path in csv_files {
             let mut dest = stage(&path)?;
             dest.file.write_all(data.as_bytes())?;

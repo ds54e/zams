@@ -651,6 +651,237 @@ fn direct_failure_reports_replace_stale_files_and_keep_solved_points() {
     }
 }
 
+impl Case {
+    // Compare the entire CSV and both JSON views, including signed zeros and
+    // the artifact hash. Only solver worker provenance can differ.
+    fn table_outputs(&self, args: &[&str], code: i32) -> (String, String, Json) {
+        let run = |threads: &str| {
+            let invoke = |extra: &[&str]| {
+                let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+                    .current_dir(&self.0)
+                    .env("RAYON_NUM_THREADS", threads)
+                    .args(args)
+                    .args(["--threads", threads])
+                    .args(extra)
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+                String::from_utf8(output.stdout).unwrap()
+            };
+            let plain = invoke(&[]);
+            let preview = invoke(&["--json", "-o", "out.csv", "-o", "out.json"]);
+            let full = self.read("out.json");
+            fs::remove_file(self.0.join("out.json")).unwrap();
+            for text in [&preview, &full] {
+                assert_eq!(parse(text)["exit_code"].number(), f64::from(code));
+            }
+            let csv = self.0.join("out.csv");
+            let file = if csv.exists() {
+                let text = self.read("out.csv");
+                fs::remove_file(csv).unwrap();
+                text
+            } else {
+                String::new()
+            };
+            let normalize = |text: String| text.replacen(r#""threads":4"#, r#""threads":1"#, 1);
+            (plain, file, normalize(preview), normalize(full))
+        };
+        let one = run("1");
+        assert_eq!(one, run("4"), "{args:?}");
+        (one.0, one.1, parse(&one.3))
+    }
+}
+
+#[test]
+fn issue_1948_failed_mc_replaces_stale_csv_and_keeps_all_trials() {
+    let b = Case::new();
+    b.write(
+        "mc.sp",
+        "one bad draw
+.param x=agauss(1,0.5,1)
+V1 a 0 1
+R1 a b {1k*sqrt(x)}
+R2 b 0 1k
+.end",
+    );
+    b.write("out.csv", "stale");
+    let (stdout, csv, doc) = b.table_outputs(
+        &[
+            "mc",
+            "--netlist",
+            "mc.sp",
+            "--analysis",
+            "dc",
+            "--probe",
+            "v(b)",
+            "--seed",
+            "0",
+            "--runs",
+            "40",
+        ],
+        4,
+    );
+    assert_eq!(csv, stdout);
+    assert_eq!(csv.lines().count(), 41);
+    assert_eq!(csv.lines().nth(18), Some("17,failed,"));
+    let rows = doc["runs"].array()[0]["table"]["rows"].array();
+    assert_eq!(rows.len(), 40);
+    assert_eq!(rows[17].array()[1].string(), "failed");
+    assert!(matches!(rows[17].array()[2], Json::Null));
+}
+
+#[test]
+fn issue_1955_failed_analysis_sweeps_keep_only_whole_points_in_order() {
+    let b = Case::new();
+    let deck = "* log domain failure at point 2
+.param lim=1
+V1 in 0 DC 1 AC 1
+R1 in out 1k
+C1 out 0 10p
+R3 out 0 {lim*1k}
+B1 x 0 V={ln(lim-v(in))}
+R2 x 0 1k
+.step param lim list 3 2 0.5 4
+.ac lin 2 1meg 2meg
+.end";
+    b.write(
+        "ac.sp",
+        &deck.replace(".end", ".meas ac pk max vm(out)\n.end"),
+    );
+    b.write("op.sp", &deck.replace(".ac lin 2 1meg 2meg", ".op"));
+    b.write("noise.sp", &deck.replace(".ac ", ".noise v(out) V1 "));
+    b.write(
+        "sp.sp",
+        &deck
+            .replace("V1 in 0 DC 1 AC 1", "P1 in 0 port=1 z0=50 dc=1")
+            .replace(".ac ", ".sp "),
+    );
+    for (args, code, count) in [
+        (&["ac", "ac.sp", "--probe", "v(out)"][..], 3, 2),
+        (&["ac", "--xf", "ac.sp", "--probe", "v(out)"], 3, 2),
+        (&["sens", "ac.sp", "--probe", "v(out)"], 3, 5),
+        (&["op", "op.sp"], 3, 1),
+        (&["noise", "noise.sp"], 3, 2),
+        (&["sp", "--netlist", "sp.sp"], 4, 2),
+    ] {
+        let (stdout, csv, doc) = b.table_outputs(args, code);
+        let runs = doc["runs"].array();
+        assert_eq!(runs.len(), 2, "{args:?}");
+        for (i, run) in runs.iter().enumerate() {
+            let lim = 3. - i as f64;
+            assert_eq!(run["coordinates"]["lim"].number(), lim);
+            let rows = run["table"]["rows"].array();
+            assert_eq!(rows.len(), count);
+            assert!(rows.iter().all(|row| row.at(0) == lim));
+            if args[0] == "ac" && !args.contains(&"--xf") {
+                assert_eq!(run["measurements"]["pk"].number(), rows[0].at(4));
+            }
+        }
+        for table in [stdout, csv] {
+            let mut lines = table.lines();
+            assert!(lines.next().unwrap().starts_with("lim,"));
+            for value in ["3,", "2,"] {
+                for _ in 0..count {
+                    assert!(lines.next().unwrap().starts_with(value));
+                }
+            }
+            assert!(lines.next().is_none());
+        }
+        assert!(matches!(
+            doc["artifacts"].array()[0]["complete"],
+            Json::False
+        ));
+        assert!(doc["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(r#"sweep 2 {"lim":5e-1}"#));
+    }
+    b.write("ac.sp", &deck.replace("3 2 0.5 4", "0.5 3"));
+    let (stdout, csv, doc) = b.table_outputs(&["ac", "ac.sp", "--probe", "v(out)"], 3);
+    assert!(stdout.is_empty() && csv.is_empty() && doc["runs"].array().is_empty());
+    assert!(doc["diagnostics"].array()[0]["message"]
+        .string()
+        .contains(r#"sweep 0 {"lim":5e-1}"#));
+}
+
+#[test]
+fn issue_1956_undecided_hb_has_no_csv_table() {
+    let b = Case::new();
+    b.write(
+        "u.sp",
+        "* dynamic wave feedback
+V1 in 0 SIN(0.5 0.2 100meg)
+R0 in a 50
+T1 a 0 c 0 z0=50 td=1n
+C1 c 0 1p
+T2 c 0 b 0 z0=80 td=0.7n
+RL b 0 200
+D1 b 0 dd
+.model dd d is=1e-14
+.end",
+    );
+    let (_, csv, doc) = b.table_outputs(
+        &[
+            "hb",
+            "--netlist",
+            "u.sp",
+            "--probe",
+            "v(b)",
+            "--fund",
+            "100meg",
+            "--harmonics",
+            "9",
+        ],
+        5,
+    );
+    assert!(csv.is_empty() && doc["artifacts"].array().is_empty());
+    assert_eq!(doc["summary"]["stability"].string(), "UNKNOWN");
+    let diagnostics = doc["diagnostics"].array();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"].string(), "StabilityUndecidable");
+}
+
+#[test]
+fn issue_1957_nonfinite_numbers_keep_their_csv_spelling_and_json_nulls() {
+    let b = Case::new();
+    b.write(
+        "tf.sp",
+        "* open input
+V1 in 0 1
+E1 o 0 in 0 2
+R1 o out 1k
+R2 out 0 1k
+.tf v(out) V1
+.op
+.end",
+    );
+    let (stdout, csv, doc) = b.table_outputs(&["dc", "--tf", "--netlist", "tf.sp"], 0);
+    assert_eq!(stdout, "gain,rin,rout\n1,inf,500\n");
+    assert_eq!(csv, stdout);
+    assert!(matches!(
+        doc["runs"].array()[0]["table"]["rows"].array()[0].array()[1],
+        Json::Null
+    ));
+
+    b.write(
+        "ports.sp",
+        "* isolated ports with passive and active terminations
+P1 a 0 port=1 z0=50
+P2 b 0 port=2 z0=50
+R1 a 0 100
+R2 b 0 {rr}
+.step param rr list 100 -100
+.sp lin 1 1meg 1meg 1
+.end",
+    );
+    let (stdout, csv, doc) = b.table_outputs(&["sp", "--netlist", "ports.sp"], 0);
+    assert_eq!(csv, stdout);
+    assert!(csv.contains(",NaN,NaN,NaN,NaN,NaN,inf,"));
+    assert!(csv.contains(",NaN,NaN,NaN,NaN,NaN,-inf,"));
+    for row in doc["runs"].array()[0]["table"]["rows"].array() {
+        assert!(row.array()[10..16].iter().all(|v| matches!(v, Json::Null)));
+    }
+}
+
 #[test]
 fn issue_1250_failed_sim_sweep_keeps_completed_measurements_and_names_the_failed_point() {
     let b = Case::new();

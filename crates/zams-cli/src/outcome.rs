@@ -231,6 +231,16 @@ impl<'a> Located<'a> {
     }
 }
 
+/// Information lost when a sweep is flattened into a JSON table.
+#[derive(Default)]
+pub struct TableLayout {
+    /// Ordered (row, column, value) entries for numbers encoded as JSON null.
+    pub nonfinite: Vec<(usize, usize, f64)>,
+    /// Preserve point boundaries for interrupted sweeps, even with repeated coordinates.
+    pub axes: Vec<String>,
+    pub point_ends: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct Outcome {
     pub exit: Exit,
@@ -242,6 +252,7 @@ pub struct Outcome {
     /// None withholds the worker count for a worker-independent report.
     pub threads: Option<usize>,
     pub body: Vec<u8>,
+    pub table: Option<TableLayout>,
     pub sim_csv: bool,
     pub no_clobber: bool,
     pub json_files: Vec<std::path::PathBuf>,
@@ -251,6 +262,7 @@ impl Outcome {
     pub fn internal_failure(&mut self) {
         self.exit = Exit::Exec;
         self.body.clear();
+        self.table = None;
         self.diagnostic("INTERNAL", "error", "internal command panic");
     }
     pub fn diagnostic(&mut self, code: &str, severity: &str, message: &str) {

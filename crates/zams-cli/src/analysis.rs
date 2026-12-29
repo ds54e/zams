@@ -1386,7 +1386,6 @@ fn run_point(
     table: &mut Table,
     frequency_workers: usize,
 ) -> Result<()> {
-    check_control_destinations(&deck, flags)?;
     if matches!(command, "four" | "fft") {
         return four_table(deck, flags, table, command == "fft");
     }
@@ -1722,7 +1721,7 @@ fn distinct_probes(flags: &Flags, probes: &[impl std::fmt::Display]) -> Result<(
     Ok(())
 }
 
-// Stage the table until every point succeeds, including a failed late corner.
+// Stage one point at a time for ordered sweep publication.
 #[derive(Default)]
 pub(crate) struct Table {
     groups: Option<String>,
@@ -1752,6 +1751,8 @@ pub(crate) struct Table {
     prefix: String,
     columns: Vec<String>,
     rows: String,
+    row_count: usize,
+    nonfinite: Vec<(usize, usize, f64)>,
     waveform_rows: Option<Vec<Option<f64>>>,
     run: usize,
     requests: std::sync::Arc<[raw::Request]>,
@@ -1934,15 +1935,7 @@ impl Table {
         )?;
         for &df in offsets {
             let p = compute(df)?;
-            let db = if self.json && p.l_dbc_per_hz == f64::NEG_INFINITY {
-                "null".into()
-            } else {
-                p.l_dbc_per_hz.to_string()
-            };
-            self.row(&format!(
-                "{df},{db},{f0},{},{}",
-                p.phase_psd, p.flicker_phase_psd
-            ));
+            self.extended_row(&[df, p.l_dbc_per_hz, f0, p.phase_psd, p.flicker_phase_psd]);
         }
         Ok(())
     }
@@ -1986,10 +1979,37 @@ impl Table {
     fn numeric_row(&mut self, values: impl IntoIterator<Item = Option<f64>>) {
         if let Some(rows) = &mut self.waveform_rows {
             rows.extend(values);
+            self.row_count += 1;
             return;
         }
         let missing = self.missing();
         self.row_with(|out| write_numbers(out, values, missing));
+    }
+    // Some derived metrics have well-defined CSV spellings even when JSON
+    // cannot represent the number. Keep those distinct from missing samples.
+    fn extended_fields<'a>(&mut self, values: &'a [f64]) -> impl Iterator<Item = Option<f64>> + 'a {
+        let json = self.json;
+        if json {
+            for (column, &value) in values.iter().enumerate() {
+                if !value.is_finite() {
+                    self.nonfinite.push((self.row_count, column, value));
+                }
+            }
+        }
+        values
+            .iter()
+            .map(move |&v| (!json || v.is_finite()).then_some(v))
+    }
+    fn extended_row(&mut self, values: &[f64]) {
+        let fields = self.extended_fields(values);
+        self.numeric_row(fields);
+    }
+    fn extended_row_with(&mut self, values: &[f64], suffix: std::fmt::Arguments<'_>) {
+        let fields = self.extended_fields(values);
+        self.row_with(|out| {
+            write_numbers(out, fields, "null");
+            out.write_fmt(suffix).unwrap();
+        });
     }
     fn row_with(&mut self, fields: impl FnOnce(&mut String)) {
         let (open, close) = self.delimiters(self.rows.is_empty());
@@ -1998,6 +2018,7 @@ impl Table {
         fields(&mut self.rows);
         self.rows.push_str(close);
         self.rows.push('\n');
+        self.row_count += 1;
     }
     fn numeric<const N: usize>(&mut self, columns: [String; N], rows: &[[f64; N]]) -> Result<()> {
         self.columns(columns)?;
@@ -2094,19 +2115,7 @@ pub(super) fn transfer(deck: &LoadedDeck, c: &Circuit) -> Result<zams_solve::Tra
 fn transfer_function(deck: &LoadedDeck, table: &mut Table) -> Result<()> {
     let result = transfer(deck, &circuit(deck)?)?;
     table.columns(["gain", "rin", "rout"].map(String::from))?;
-    let resistance = |r: f64| {
-        if table.json && r.is_infinite() {
-            "null".into()
-        } else {
-            r.to_string()
-        }
-    };
-    table.row(&format!(
-        "{},{},{}",
-        result.gain,
-        resistance(result.r_in),
-        resistance(result.r_out)
-    ));
+    table.extended_row(&[result.gain, result.r_in, result.r_out]);
     Ok(())
 }
 
