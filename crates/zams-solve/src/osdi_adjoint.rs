@@ -461,33 +461,23 @@ struct Recorder {
     stop: f64,
 }
 
-// A ramp starting at DC can change the current supplying a capacitive pin
-// at fixed charge. For an independent grounded source with no current
-// consumers, only its own KCL sees that change. The TR stage absorbs it
-// in the source current, which never enters the BDF charge history.
-fn startup_currents_only(
+// A change of slope can change the current supplying a capacitive pin
+// at fixed charge. An unobserved source or series meter enters only its
+// terminal KCL rows. The TR stage absorbs the change in that same branch
+// current, which never enters the BDF charge history.
+fn source_currents_only(
     sim: &Simulator,
     before: &[f64],
     step: &crate::DenseStep,
     objective: Option<&Measurement>,
 ) -> Result<bool> {
-    if step.start != 0.
-        || step.method != Method::TrBdf2
+    if step.method != Method::TrBdf2
         || !sim.config.adaptive
         || !sim.circuit.capacitive_source_corner(step.start)
     {
         return Ok(false);
     }
-    let report = sim.circuit.island_report(&[])?;
-    let mut independent = vec![false; before.len()];
-    for dc in report.topology.dc_boundaries {
-        independent[dc.branch.0] = true;
-    }
-    for law in report.vetoes {
-        if law.reasons == [crate::BoundaryVetoReason::TimeDependentSource] {
-            independent[law.branch.0] = true;
-        }
-    }
+    let independent = sim.circuit.unobserved_source_currents()?;
     // Interpolated objectives can read the outgoing current directly.
     let mut seed = vec![0.; before.len()];
     if let Some(measure) = objective {
@@ -534,7 +524,7 @@ impl Recorder {
         if !h.is_finite()
             || h <= 0.
             || !events.is_empty()
-            || (projected && !startup_currents_only(sim, &before.x, &step, objective.as_deref())?)
+            || (projected && !source_currents_only(sim, &before.x, &step, objective.as_deref())?)
             || !same(&sim.x, &step.last)
             || sim
                 .circuit
@@ -1406,6 +1396,43 @@ mod tests {
         let mut digest = FNV_OFFSET;
         let err = bank.advance(&sim.circuit, trial, &mut digest).unwrap_err();
         assert!(err.to_string().contains("limiting transition"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn projected_meter_current_cannot_seed_a_sample_at_a_corner() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let input = b.node("in");
+        let pin = b.node("pin");
+        let meter = b.voltage(pin, input, Source::Dc(0.));
+        b.voltage(
+            input,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (0.5, 0.), (1., 1.)]),
+        );
+        b.capacitor(pin, GROUND, 1e-3);
+        b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 27.)?;
+        let c = b.build()?;
+        let sample = |node| {
+            let config = Config {
+                method: Method::TrBdf2,
+                adaptive: true,
+                initial_step: 0.1,
+                max_step: 0.1,
+                ..Config::default()
+            };
+            let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+            transient_sensitivity(
+                &mut sim,
+                1.,
+                TransientObjective::Sample { node, time: 0.5 },
+                &[],
+                Options::default(),
+            )
+        };
+        assert_eq!(sample(pin)?.value, 0.);
+        let err = sample(meter).unwrap_err();
+        assert!(err.to_string().contains("unsupported event or projection"));
         Ok(())
     }
 

@@ -308,6 +308,55 @@ fn native_geometry_shared_model_and_checkpoint_replay() {
 }
 
 #[test]
+fn trbdf2_gate_current_projection_at_delayed_and_initial_edges() {
+    // Start at zero bias so only source currents change at the corner.
+    // Gate-drain charge coupling drives the output as the channel turns on.
+    let direct = ".options method=trbdf2 reltol=1e-7 abstol=1e-15 vntol=1e-13
+.param width=1.2u
+Vin g 0 pulse(0 0.875 0.5 0.5 0.5 1 4)
+Rd out 0 350
+Cd out 0 1m
+N1 out g 0 0 nch w={width} l=1u
+.model nch mos4
+.tran 0.02 1
+.sens v(out)";
+    let b = native_fixture("mos4", direct);
+    let metered = direct.replace("Vin g", "Vsense in g 0\nVin in");
+    let startup = metered.replace("0.875 0.5 0.5", "0.875 0 1");
+    for deck in [direct, &metered, &startup] {
+        b.deck(deck);
+        certify(
+            &b,
+            Some(Path::new("mos4.osdi")),
+            &[("n1.w", "width", 1.2e-6)],
+        );
+    }
+
+    let args = [
+        "sens",
+        "case.sp",
+        "--compact",
+        "osdi",
+        "--osdi",
+        "mos4.osdi",
+        "--param",
+        "n1.w",
+    ];
+    for link in [
+        "Vsense in g 0\nFcopy out 0 Vsense 1",
+        "Vsense in g 0.05",
+        "Ebuffer g 0 in 0 1",
+    ] {
+        b.deck(&metered.replace("Vsense in g 0", link));
+        let err = b.error(&args);
+        assert!(
+            err.contains("unsupported event or projection"),
+            "{link}: {err}"
+        );
+    }
+}
+
+#[test]
 fn memoryless_native_worker_replays_caller_checkpoints() {
     // The ramp immediately draws C_in * dVin/dt from the ideal source.
     let deck = ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
@@ -363,8 +412,6 @@ fn native_stage(file: &str, model: &str, field: &str, value: f64) {
     };
     eprintln!("testing {}", library.display());
     let b = Bench::new();
-    // As in the mock stage, drive the gate through a resistor. Directly
-    // ramping a charged gate needs a startup projection outside the adjoint.
     b.deck(&format!(
         ".options method=trbdf2 reltol=1e-9 abstol=1e-15 vntol=1e-13
 .param width=2u length=0.5u vt={value}

@@ -224,6 +224,52 @@ impl Circuit {
         self.find_boundaries(probes, Some(&mut veto))
     }
 
+    // A prescribed rail can extend through a chain of zero-volt meters.
+    // Retain every other boundary veto, especially branch-current consumers.
+    pub(crate) fn unobserved_source_currents(&self) -> Result<Vec<bool>> {
+        use BoundaryVetoReason::{NotGroundReferenced, TimeDependentSource};
+        let c = &self.core;
+        let ground = c.init.len();
+        let mut allowed = vec![false; ground];
+        for dc in self.dc_boundaries(&[], |law| {
+            allowed[law.branch.0] = matches!(
+                law.reasons.as_slice(),
+                [TimeDependentSource] | [NotGroundReferenced]
+            );
+        })? {
+            allowed[dc.branch.0] = true;
+        }
+
+        let mut fixed = Components::new(ground + 1);
+        let mut meters = Vec::new();
+        for law in &c.kvl {
+            let row = law.row.0;
+            if !allowed[row] {
+                continue;
+            }
+            let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+            if let Some((rail, _)) = grounded_rail(p, n) {
+                fixed.join(ground, rail.0);
+            } else if p != n
+                && !c.current_rows[p.0]
+                && !c.current_rows[n.0]
+                && law
+                    .source
+                    .is_some_and(|s| matches!(c.sources[s].2, Source::Dc(0.)))
+            {
+                fixed.join(p.0, n.0);
+                meters.push((row, p));
+            } else {
+                allowed[row] = false;
+            }
+        }
+        let reference = fixed.root(ground);
+        for (row, pin) in meters {
+            allowed[row] = fixed.root(pin.0) == reference;
+        }
+        Ok(allowed)
+    }
+
     fn find_boundaries(
         &self,
         probes: &[Node],
