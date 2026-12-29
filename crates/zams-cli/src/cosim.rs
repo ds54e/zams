@@ -3223,7 +3223,15 @@ fn exchange(
         .map_err(crate::outcome::output)?;
     let mut wave = wave_file
         .as_ref()
-        .map(|p| xwf2::Writer::new(File::create(p)?, &circuit.schema()))
+        .map(|p| {
+            let file = File::options()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .read(true)
+                .open(p)?;
+            xwf2::Writer::new(file, &circuit.schema())
+        })
         .transpose()?;
     let mut log = EventLog {
         pending: None,
@@ -3610,6 +3618,9 @@ fn exchange(
                 profile.switch(Phase::AnalogSettle);
                 let result = circuit.drive(SvTick(tick), bits, &mut log)?;
                 profile.switch(Phase::GridSealRecord);
+                if let (Mode::Event, Some(period), Some(writer)) = (mode, uniform, wave.as_mut()) {
+                    circuit.revise_uniform(writer, period)?;
+                }
                 let drift = ac_stb::drift(&circuit, SvTick(tick))?;
                 peak_history = peak_history.max(circuit.bridge.solver().max_history_len());
                 let before = if let Some((row, events)) = interval.take() {

@@ -9,6 +9,7 @@ mod prune;
 mod regression;
 pub use prune::TreeSpan;
 
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 type Result<T> = io::Result<T>;
@@ -367,6 +368,93 @@ impl<W: Write> Writer<W> {
         }
         self.out.write_all(END)?;
         self.out.flush()
+    }
+}
+
+impl Writer<File> {
+    /// Revise signal samples in a staged recording before publication.
+    /// Requires a readable, writable destination and a fresh scratch file
+    /// if the interval reaches back beyond the open row group.
+    pub fn revise_samples(
+        &mut self,
+        rows: Range<u64>,
+        columns: Range<usize>,
+        mut edit: impl FnMut(u64, &mut [f64]),
+        scratch: impl FnOnce() -> Result<File>,
+    ) -> Result<()> {
+        let count = self.leaves.len();
+        if rows.end > self.rows
+            || columns.end > count
+            || self.time_column.is_some_and(|i| columns.contains(&i))
+        {
+            return Err(invalid());
+        }
+        if rows.is_empty() || columns.is_empty() {
+            return Ok(());
+        }
+        let mut revise = |base: u64, slab: &mut [f64]| {
+            let end = base + (slab.len() / count) as u64;
+            for index in base.max(rows.start)..end.min(rows.end) {
+                let offset = (index - base) as usize * count;
+                let row = &mut slab[offset..offset + count];
+                edit(index, &mut row[columns.clone()]);
+            }
+        };
+        let buffered = self.rows - (self.row_slab.len() / count) as u64;
+        if rows.start < buffered {
+            self.revise_groups(rows.start, scratch()?, &mut revise)?;
+        }
+        revise(buffered, &mut self.row_slab);
+        Ok(())
+    }
+
+    // Spool only the encoded suffix. Rebuild one group at a time so block
+    // sizes, offsets and bounds match a single forward write.
+    fn revise_groups(
+        &mut self,
+        start: u64,
+        mut saved: File,
+        mut revise: impl FnMut(u64, &mut [f64]),
+    ) -> Result<()> {
+        let count = self.leaves.len();
+        let size = self.group_words / count;
+        let first = (start / size as u64) as usize;
+        let offset = self.leaves[0][first].offset;
+        self.out.seek(SeekFrom::Start(offset))?;
+        let bytes = self.offset - offset;
+        if io::copy(&mut self.out.get_mut().take(bytes), &mut saved)? != bytes {
+            return Err(invalid());
+        }
+        saved.rewind()?;
+        self.out.seek(SeekFrom::Start(offset))?;
+        self.out.get_mut().set_len(offset)?;
+        self.offset = offset;
+        let old: Vec<_> = self.leaves.iter_mut().map(|l| l.split_off(first)).collect();
+        let partial = std::mem::take(&mut self.row_slab);
+        let (mut values, mut planes) = (Vec::new(), Vec::new());
+        for group in 0..old[0].len() {
+            self.row_slab.resize(self.group_words, 0.);
+            for (column, leaves) in old.iter().enumerate() {
+                self.block.resize(leaves[group].size as usize, 0);
+                saved.read_exact(&mut self.block)?;
+                let (data, hash) = self
+                    .block
+                    .split_last_chunk::<CHECKSUM>()
+                    .ok_or_else(invalid)?;
+                if *hash != checksum(data) {
+                    return Err(invalid());
+                }
+                values.clear();
+                codec::decode_range_into(data, size, 0..size, &mut values, &mut planes)?;
+                for (row, value) in self.row_slab.chunks_exact_mut(count).zip(&values) {
+                    row[column] = *value;
+                }
+            }
+            revise((first + group) as u64 * size as u64, &mut self.row_slab);
+            self.flush_group()?;
+        }
+        self.row_slab = partial;
+        Ok(())
     }
 }
 

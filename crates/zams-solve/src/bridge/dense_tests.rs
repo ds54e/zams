@@ -269,7 +269,7 @@ fn dense_byte_budget_is_shared_and_a_shorter_interval_can_retry_after_eviction()
     b.groups[0].advance(one)?;
     let bracket = b.groups[0].bracket(one)?;
     let mut bytes = 0;
-    b.groups[0].visit_dense(one, &bracket, |span| {
+    b.groups[0].visit_dense(PhysTime(0), one, &bracket, |span| {
         bytes = span.retained_bytes().unwrap();
         Ok(())
     })?;

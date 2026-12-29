@@ -189,6 +189,47 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
 }
 
 #[test]
+fn idle_cut_before_drive_preserves_uniform_samples_across_a_wave_block() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "RC ramp
+Vdd vdd 0 1
+Rpad pad 0 1k
+Vr in 0 PWL(0 0 16n 1)
+R1 in out 1k
+C1 out 0 10p
+.option method=be reltol=0.1 vntol=0.01
+.tran 1n 10n 0 2n
+.trannoise fmax=25meg seed=42
+.end",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule dut(output reg drive=0); initial #8300 drive=1; endmodule",
+    );
+    b.put("map.json", r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"d2a":[{"port":"drive","node":"pad"}]}},"observe":{"probes":["out"]}}"#);
+    let cold = success(run(&b, "cold", &[]));
+    // The timer wakes on a sample tick just after the first 8192 rows
+    // flush. The drive at 8300 ps shortens the step covering both blocks.
+    dummy_timer(&b, 8_191_000);
+    let peer = ["--sv-backend", "cmd", "--sv-bin", "./wake"];
+    let saved = equal_run(
+        &b,
+        "saved",
+        &[&peer[..], &["--save-at", "8192", "image"]].concat(),
+        &cold,
+    );
+    assert_eq!(metric(&saved, "ipc_exchanges="), "4");
+    equal_run(
+        &b,
+        "restored",
+        &[&peer[..], &["--restore", "image"]].concat(),
+        &cold,
+    );
+}
+
+#[test]
 fn quiet_subtick_clock_coalesces_coincident_source_edges() {
     let b = Bench::new();
     b.put("dut.sv", "module dut(input sense); endmodule");

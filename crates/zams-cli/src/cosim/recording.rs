@@ -21,7 +21,64 @@ pub(super) fn uniform_window(columns: usize, period: u64) -> u64 {
     period.saturating_mul((QUEUE_BYTES / row).max(1) as u64)
 }
 
+fn fill_voltages(
+    segment: &CommittedSegment<'_>,
+    at: PhysTime,
+    settled: bool,
+    columns: &[(usize, [Node; 2])],
+    values: &mut [f64],
+) {
+    let right = segment.right_limit.filter(|_| settled && at == segment.end);
+    let u = segment.fraction(at);
+    let voltage = |node| match right {
+        Some(x) => zams_solve::voltage(x, node),
+        None => segment.step.node_at(node, u),
+    };
+    for &(col, [p, n]) in columns {
+        values[col] = voltage(p) - voltage(n);
+    }
+}
+
 impl Circuit<'_> {
+    // An idle exchange can sample a step before a subsequent DRIVE shortens
+    // it. Resample only the replaced part of that island's mesh. The digital
+    // latches and the other islands already have their final values.
+    pub(super) fn revise_uniform(&self, wave: &mut xwf2::Writer<File>, period: u64) -> Result<()> {
+        let mut result = Ok(());
+        let solver = self.bridge.solver();
+        solver.visit_replaced_prefix(|group, segment| {
+            let after = |at: PhysTime| (at.0 >> 64) as u64 / period + 1;
+            let rows = after(segment.start)..after(segment.end);
+            if rows.is_empty() || result.is_err() {
+                return;
+            }
+            let columns: Vec<_> = self
+                .voltages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(_, (owner, pair)))| (group == owner).then_some((i, pair)))
+                .collect();
+            if columns.is_empty() {
+                return;
+            }
+            let mut scratch = None;
+            result = wave.revise_samples(
+                rows,
+                1..1 + self.voltages.len(),
+                |index, values| {
+                    let at = PhysTime::at(SvTick(index * period));
+                    fill_voltages(&segment, at, true, &columns, values);
+                },
+                || {
+                    let dir = scratch
+                        .insert(Scratch::new().map_err(|e| std::io::Error::other(e.to_string()))?);
+                    File::create_new(dir.0.join("tail"))
+                },
+            );
+        })?;
+        Ok(result?)
+    }
+
     /// Return the adaptive left limit for comparison with the settled exchange.
     pub(super) fn commit_interval(
         &mut self,
@@ -94,17 +151,7 @@ impl Circuit<'_> {
         let visit = |group: usize, segment: CommittedSegment<'_>| -> Result<()> {
             observe(group, &segment)?;
             let fill = |at, values: &mut [f64]| {
-                let settled = segment
-                    .right_limit
-                    .filter(|_| at == segment.end && at != end);
-                let u = segment.fraction(at);
-                let voltage = |node| match settled {
-                    Some(x) => zams_solve::voltage(x, node),
-                    None => segment.step.node_at(node, u),
-                };
-                for &(col, [p, n]) in &columns[group] {
-                    values[col] = voltage(p) - voltage(n);
-                }
+                fill_voltages(&segment, at, at != end, &columns[group], values);
             };
             // Segments arrive in end-time order. All pending observations fit
             // in this group's current segment or were already filled by it.

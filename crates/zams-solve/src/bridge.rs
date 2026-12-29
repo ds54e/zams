@@ -146,9 +146,9 @@ impl DenseSpan {
         )
     }
 
-    fn segment(&self, group: &Timeline, phi: PhysTime) -> CommittedSegment<'_> {
+    fn segment(&self, group: &Timeline, from: PhysTime, phi: PhysTime) -> CommittedSegment<'_> {
         CommittedSegment {
-            start: self.mesh_start.max(group.committed),
+            start: self.mesh_start.max(from),
             end: self.mesh_end.min(phi),
             step: &self.step,
             right_limit: self.right_limit.as_deref(),
@@ -709,13 +709,14 @@ impl Timeline {
 
     fn visit_dense(
         &self,
+        from: PhysTime,
         phi: PhysTime,
         (left, right): &(Mark, Option<Mark>),
         mut visit: impl FnMut(DenseSpan) -> Result<()>,
     ) -> Result<()> {
         let mut mesh_start = self.anchor.at;
         let mut emit = |mark: &Mark| {
-            let start = mesh_start.max(self.committed);
+            let start = mesh_start.max(from);
             let end = mark.at.min(phi);
             if let Some(step) = mark.dense.as_ref().filter(|_| start < end) {
                 visit(DenseSpan {
@@ -1601,6 +1602,31 @@ impl AnalogSolverBridge {
         Ok(())
     }
 
+    /// Visit the part of an interpolated seal replaced by a later input.
+    /// Between settle and seal, a recorder can resample the affected group
+    /// on the shortened mesh. Other groups and completed steps are unchanged.
+    pub fn visit_replaced_prefix(
+        &self,
+        mut visit: impl FnMut(usize, CommittedSegment<'_>),
+    ) -> Result<()> {
+        for (i, g) in self.groups.iter().enumerate() {
+            let Some(next) = &g.committed_next else {
+                continue;
+            };
+            let Some(input) = g.input_log.first().filter(|r| r.at < next.at) else {
+                continue;
+            };
+            g.check_dense_stream()?;
+            let from = g.anchor.at;
+            let bracket = g.bracket(input.at)?;
+            g.visit_dense(from, g.committed, &bracket, |span| {
+                visit(i, span.segment(g, from, g.committed));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Seal all groups and visit the observed group's nonempty committed
     /// segments in increasing time. Enable the stream before speculating
     /// beyond the ring. A direct first seal enables it automatically.
@@ -1616,8 +1642,8 @@ impl AnalogSolverBridge {
         self.enable_dense_stream(group)?;
         let brackets = self.seal_brackets(phi)?;
         let g = &self.groups[group];
-        g.visit_dense(phi, &brackets[group], |span| {
-            visit(span.segment(g, phi));
+        g.visit_dense(g.committed, phi, &brackets[group], |span| {
+            visit(span.segment(g, g.committed, phi));
             Ok(())
         })?;
         self.pin_groups(phi, brackets);
@@ -1660,7 +1686,7 @@ impl AnalogSolverBridge {
         let brackets = brackets?;
         let mut spans = Vec::new();
         for (i, g) in self.groups.iter().enumerate() {
-            g.visit_dense(phi, &brackets[i], |span| {
+            g.visit_dense(g.committed, phi, &brackets[i], |span| {
                 let exhausted =
                     || error("dense seal exceeds staging byte budget. Retry a smaller interval");
                 remaining = remaining
@@ -1677,7 +1703,8 @@ impl AnalogSolverBridge {
         }
         spans.sort_unstable_by_key(|(i, span)| (span.mesh_end.min(phi), *i));
         for (i, span) in spans {
-            visit(i, span.segment(&self.groups[i], phi));
+            let g = &self.groups[i];
+            visit(i, span.segment(g, g.committed, phi));
         }
         self.pin_groups(phi, brackets);
         Ok(())
