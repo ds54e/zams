@@ -55,6 +55,29 @@ impl Case {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    fn audit(&self, deck: &str, tol: &str, code: i32) -> Json {
+        let run = |threads| {
+            self.run(
+                &[
+                    "sim",
+                    "--dwr-audit",
+                    deck,
+                    "--probe",
+                    "v(out)",
+                    "--dwr-tol",
+                    tol,
+                    "--threads",
+                    threads,
+                    "--json",
+                ],
+                code,
+            )
+        };
+        let one = run("1");
+        assert_eq!(one, run("4"));
+        json::parse(&one)
+    }
+
     // Ordinary LTE control with two tight step ceilings, without an adjoint
     // or the audit's replay mesh. Read the actual final sample from the CSV.
     fn reference(&self, deck: &str, stop: f64, max_step: &str) -> f64 {
@@ -176,6 +199,52 @@ fn mos1_inverter_at_decimal_source_corners() {
 }
 
 #[test]
+fn rc_ramps_pass_with_both_estimate_and_replay_inside_tolerance() {
+    let case = Case::new();
+    for (name, rise, step, stop) in [("slow.sp", 10., 0.5, 9.), ("fast.sp", 1., 0.1, 4.)] {
+        let deck = format!(
+            "RC ramp
+V1 a 0 PWL(0 0 {rise}n 1)
+R1 a out 1k
+C1 out 0 1p
+.tran {step}n {stop}n
+.end"
+        );
+        fs::write(case.0.join(name), deck).unwrap();
+        let doc = case.audit(name, "1e-2", 0);
+        assert_eq!(doc["status"].string(), "PASS");
+        let s = &doc["summary"];
+        // Unit ramp response for RC = 1 ns, followed by exponential settling.
+        let t = f64::min(rise, stop);
+        let truth = (t + (-t).exp_m1() * (t - stop).exp()) / rise;
+        let refined = s["refined_goal"].number();
+        let reference = s["reference_goal"].number();
+        let change = reference - refined;
+        assert!((reference - truth).abs() < 1e-8);
+        assert!((refined - truth).abs() < 1e-4);
+        assert_eq!(s["rounds"].number(), 1.);
+        let estimate = s["coarse_bound"].number();
+        let bound = s["certified_bound"].number();
+        assert_eq!(estimate < change.abs(), name == "slow.sp");
+        assert_eq!(bound, estimate.max(change.abs()));
+        assert_eq!(s["bound_ratio"].number(), bound / change.abs());
+        assert_eq!(
+            s["effectivity_index"].number(),
+            s["eta_dwr"].number() / change
+        );
+        let check = &doc["checks"].array()[0];
+        assert_eq!(check["value"].number(), bound);
+        assert_eq!(check["margin"].number(), 1e-2 - bound);
+    }
+    // On the slow ramp only the indicator sum fits this tighter tolerance.
+    let doc = case.audit("slow.sp", "1.1e-6", 5);
+    assert!(doc["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("did not meet tolerance"));
+    assert!(doc["checks"].array().is_empty());
+}
+
+#[test]
 fn settled_rc_passes_with_a_roundoff_bound() {
     let case = Case::new();
     // At 60 ns the 1 V replay gave zero change, while the 1.2 V
@@ -230,6 +299,33 @@ C1 out 0 1p
     }
 }
 
+fn ring(step: u32, stop: f64) -> String {
+    format!(
+        "Ring
+V1 in 0 PWL(0 0 10p 1)
+R1 in x 1
+L1 x out 10n
+C1 out 0 1p
+.tran {step}n {stop}n
+.end"
+    )
+}
+
+#[test]
+fn underresolved_ring_with_positive_effectivity_still_withholds_the_certificate() {
+    let case = Case::new();
+    // The correction points the right way, but the replay moves by 9.31 mV
+    // against only 6.55 uV of absolute indicators. Both fit the tolerance.
+    fs::write(case.0.join("ring.sp"), ring(2, 20.9)).unwrap();
+    let doc = case.audit("ring.sp", "1e-2", 5);
+    assert_eq!(doc["status"].string(), "INCONCLUSIVE");
+    assert!(doc["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("inconsistent with the estimated bound"));
+    assert!(doc["checks"].array().is_empty());
+    assert!(matches!(&doc["summary"], Json::Object(fields) if fields.is_empty()));
+}
+
 #[test]
 fn underresolved_ring_is_inconclusive_even_when_fixed_replays_agree() {
     let case = Case::new();
@@ -245,16 +341,7 @@ fn underresolved_ring_is_inconclusive_even_when_fixed_replays_agree() {
         // Average the exact unit step response over the 10 ps ramp.
         let truth = 1. - (primitive(stop) - primitive(stop - 0.01)) / 0.01;
         assert!((truth - 0.89650).abs() < 1e-6);
-        let deck = format!(
-            "Ring
-V1 in 0 PWL(0 0 10p 1)
-R1 in x 1
-L1 x out 10n
-C1 out 0 1p
-.tran {step}n {stop}n
-.end"
-        );
-        fs::write(case.0.join("ring.sp"), deck).unwrap();
+        fs::write(case.0.join("ring.sp"), ring(step, stop)).unwrap();
         for (command, mode) in [("sim", "--dwr-audit"), ("check", "--dwr")] {
             let audit = |n| {
                 case.run(

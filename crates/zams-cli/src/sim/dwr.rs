@@ -165,13 +165,14 @@ fn publish(
     // Allow a few dozen ulps at the replay voltage scale (1 V near zero).
     // Require the absolute sum to be small too, so cancellation cannot pass.
     let floor = 64. * f64::EPSILON * reference.abs().max(report.qoi_value.abs()).max(1.);
-    let bound = report.estimated_error.max(floor);
-    if bound > tol {
+    let estimate = report.estimated_error.max(floor);
+    if estimate > tol {
         return Err(Exit::Inconclusive.error(format!(
             "DWR replay round-off floor {floor:e} V exceeds tolerance {tol:e} V"
         )));
     }
-    let (effectivity, bound_ratio) = if change.abs() <= floor && report.estimated_error <= floor {
+    let bound = estimate.max(change.abs());
+    let (effectivity, bound_ratio) = if bound <= floor {
         (None, None)
     } else {
         let index = report.estimated_qoi_error / change;
@@ -179,9 +180,13 @@ fn publish(
         if !index.is_finite() || index <= 0. {
             return Err(Exit::Inconclusive.error("DWR effectivity is nonpositive or undefined"));
         }
-        if !ratio.is_finite() || change.abs() > bound {
+        // With like-signed indicators the absolute sum is just the magnitude
+        // of the leading-order correction. Test the discrepancy left after
+        // that correction against the independent estimate. A missed ring
+        // can exceed it by orders of magnitude even inside a loose tolerance.
+        if !ratio.is_finite() || (change - report.estimated_qoi_error).abs() > estimate {
             return Err(Exit::Inconclusive.error(format!(
-                "DWR replay difference {change:e} V is inconsistent with the estimated bound {bound:e} V"
+                "DWR replay difference {change:e} V is inconsistent with the estimated bound {estimate:e} V"
             )));
         }
         (Some(index), Some(ratio))

@@ -125,15 +125,19 @@ Sweep coordinates stay in `runs[i].coordinates`.
 
 `sim --dwr-audit` and `check --dwr` audit one voltage at the end of a transient.
 In `summary`, add `eta_dwr` to `refined_goal` for the corrected estimate in volts.
-`certified_bound` sums absolute step indicators, so cancellation cannot pass the
-check. Both this estimate and the absolute difference between `reference_goal`
-and `refined_goal` must be within `tolerance`. This checks time discretization
-under converged nonlinear solves. It gives no rigorous bound on the true error.
+The audit sums absolute step indicators so cancellation cannot pass the check.
+It applies a roundoff floor to this estimate. Outside roundoff, the correction
+must point toward `reference_goal` and leave a discrepancy no larger than the
+estimate. `certified_bound` is the larger of that estimate and the absolute
+difference between `reference_goal` and `refined_goal`. It must be within
+`tolerance`. This checks time discretization under converged nonlinear solves.
+It gives no rigorous bound on the true error.
 
 `effectivity_index` divides the signed correction by `reference_goal - refined_goal`.
-`bound_ratio` divides the bound by the absolute difference. Both are null for
-zero difference. The finer forward replay uses `reference_steps` additional steps
-outside `total_steps_all_rounds`. Exit 5 withholds the certificate.
+`bound_ratio` divides the bound by the absolute difference. Both are null when
+the bound is at the roundoff floor. The finer forward replay uses
+`reference_steps` additional steps outside `total_steps_all_rounds`. Exit 5
+withholds the certificate.
 
 A violated `.assert` fails its Monte Carlo trial. The trial stays in the
 yield denominator, including on campaign resume. Both `study run` and
