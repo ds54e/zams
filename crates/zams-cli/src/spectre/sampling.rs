@@ -308,7 +308,6 @@ pub(crate) struct Layout {
     pub(super) device_steps: BTreeMap<String, String>,
     pub(super) replay: Option<Box<super::structural::Replay>>,
     directory: PathBuf,
-    use_waveform: bool,
 }
 
 pub(crate) struct Hierarchy {
@@ -723,7 +722,6 @@ impl Layout {
             device_steps: BTreeMap::new(),
             replay: None,
             directory: dir.into(),
-            use_waveform: sources.use_waveform,
         })
     }
 
@@ -765,7 +763,7 @@ impl Layout {
             &self.directory,
             None,
             false,
-            self.use_waveform,
+            self.hierarchy.sources.mode,
         )
     }
 

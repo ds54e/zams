@@ -291,6 +291,74 @@ Xdut in o dv
 }
 
 #[test]
+fn spectre_assertions_use_the_pulse_alongside_the_bias() {
+    let b = Bench::new("");
+    let src = "simulator lang=spectre
+v1 (i 0) vsource type=pulse val0=0 val1=4 delay=100n rise=1n fall=1n width=1u period=5u dc=1 mag=1
+r1 (i o) resistor r=1k
+r2 (o 0) resistor r=1k
+t tran stop=1u step=10n
+simulator lang=spice
+.assert v(o) max=1.2";
+    b.write("a.scs", src);
+    // Terminate a separate port so it does not load the divider.
+    b.write(
+        "port.scs",
+        &src.replace(
+            ".assert",
+            "P1 x 0 z0=50\nR3 x 0 1k\n.sp lin 4 10k 40k\n.assert",
+        ),
+    );
+    for args in [
+        &["op", "a.scs"][..],
+        &["dc", "a.scs", "--probe", "v(o)"],
+        &["ac", "a.scs", "--probe", "v(o)", "--start", "1k"],
+        &["sens", "a.scs", "--probe", "v(o)"],
+        &["sp", "port.scs"],
+        &[
+            "noise", "a.scs", "--probe", "v(o)", "--source", "v1", "--start", "1k",
+        ],
+        &[
+            "mc",
+            "a.scs",
+            "--probe",
+            "v(o)",
+            "--analysis",
+            "op",
+            "--runs",
+            "2",
+        ],
+    ] {
+        let run = |n| b.run(&[args, &["--threads", n]].concat(), 1);
+        let one = run("1");
+        assert_eq!(one, run("4"));
+        let (csv, err) = one;
+        assert!(
+            err.contains(".assert violated") && err.contains(r#""value":2,"#),
+            "{args:?} {err}"
+        );
+        if args[0] == "mc" {
+            assert_eq!(err.matches(".assert violated").count(), 2);
+        }
+        if args[0] == "dc" {
+            assert_eq!(csv, "v(o)\n0.5\n");
+        }
+    }
+    let embedded = src.replace(src.lines().nth(1).unwrap(),
+        "simulator lang=spice\nv1 i 0 DC 1 AC 1 PULSE(0 4 100n 1n 1n 1u 5u)\nsimulator lang=spectre");
+    b.write("a.scs", &embedded);
+    let (csv, err) = b.run(&["dc", "a.scs", "--probe", "v(o)"], 1);
+    assert_eq!(csv, "v(o)\n0.5\n");
+    assert!(err.contains(".assert violated"));
+    // A high DC bias must not cause a violation when the pulse is safe.
+    b.write(
+        "a.scs",
+        &src.replace("dc=1", "dc=4").replace("val1=4", "val1=1"),
+    );
+    assert_eq!(b.run(&["dc", "a.scs", "--probe", "v(o)"], 0).0, "v(o)\n2\n");
+}
+
+#[test]
 fn waveform_limits_follow_the_selected_source_1204() {
     let b = Bench::new("");
     b.write("drive.txt", "0 0\n1n 1\n");

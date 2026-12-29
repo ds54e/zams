@@ -19,7 +19,11 @@ pub(crate) mod statistics;
 mod structural;
 mod sweep;
 
-use crate::{cards::split, front::views, Result};
+use crate::{
+    cards::{split, SourceMode},
+    front::views,
+    Result,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
@@ -1274,7 +1278,14 @@ impl Template {
         }
         lines.retain(|line| !line.text.is_empty());
         let dc = sweep::rebuild_dc(&mut lines, wanted)?;
-        let (rows, mut changed) = sweep::take(&mut lines, wanted, cards.use_waveform())?;
+        // Both native and embedded sources are lowered before DeckPlan can
+        // see the assertion monitors. Preserve the drive for their transient.
+        let mode = cards.source_mode().with_assertions(
+            lines
+                .iter()
+                .any(|line| line.spice && split(&line.text).0.eq_ignore_ascii_case(".assert")),
+        );
+        let (rows, mut changed) = sweep::take(&mut lines, wanted, mode)?;
         changed |= dc.is_some();
         changed |= saved;
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
@@ -1384,13 +1395,14 @@ impl Template {
         } else {
             None
         };
-        let sources = crate::front::Sources::new(
+        let mut sources = crate::front::Sources::new(
             lines
                 .iter()
                 .filter(|line| line.spice)
                 .map(|line| line.text.as_str()),
             cards,
         );
+        sources.mode = mode;
         let mut scope = sweep::ScopeDepth::default();
         let mut scoped_global = false;
         for line in &mut lines {
@@ -1506,7 +1518,7 @@ impl Template {
             dir,
             original.filter(|_| !changed && sampling.is_none()),
             rows.is_some() || dynamic_grid.is_some(),
-            sources.use_waveform,
+            sources.mode,
         )?;
         template.dynamic_grid = dynamic_grid;
         if let Some(dc) = dc {
@@ -1539,13 +1551,13 @@ impl Template {
         dir: &Path,
         original: Option<(&str, &Path)>,
         rows: bool,
-        use_waveform: bool,
+        mode: SourceMode,
     ) -> Result<Self> {
         let lines = lines.as_slice();
         fanout::check(lines)?;
         let mut changed = false;
         let mut declarations = front::Declarations::new(lines)?;
-        declarations.use_waveform = use_waveform;
+        declarations.source_mode = mode;
         let mut text = String::from("simulator lang=spectre\n");
         let mut origins = vec![None];
         let mut spice = false;
@@ -2188,12 +2200,20 @@ impl Template {
                     )
                     .map_err(|e| located(origin.as_ref(), e))?,
                     Device::File(points) => {
-                        let [.., wave, _, sample] = element.args.as_slice() else {
+                        let [bias @ .., wave, _, sample] = element.args.as_slice() else {
                             return Err("missing file waveform sample".into());
                         };
                         if wave != "pwl" {
                             return Err("expected file waveform metadata".into());
                         }
+                        let dc = if bias.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                crate::deck::dc_source_value(bias)
+                                    .ok_or("invalid file waveform bias")?,
+                            )
+                        };
                         let multiplier = crate::expr::scalar(sample)?;
                         crate::devices::Extra::FileSource {
                             multiplier,
@@ -2211,7 +2231,8 @@ impl Template {
                             points: pwl::scaled(points.clone(), multiplier)?,
                             ac: element.ac.unwrap_or_default(),
                             polar: metadata.ac_polar(ordinal),
-                            dc: None,
+                            dc,
+                            keep_waveform: dc.is_some(),
                         }
                     }
                 };

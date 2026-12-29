@@ -6,7 +6,7 @@ use super::{
     sweep, Template,
 };
 use crate::{
-    cards::{Cards, ControlRun},
+    cards::{Cards, ControlRun, SourceMode},
     front::{views, DrawKey},
     Result,
 };
@@ -63,7 +63,7 @@ pub(super) struct Replay {
     plot_count: usize,
     allow_zero_width: bool,
     meter_native_lines: bool,
-    force_waveform: bool,
+    source_override: Option<SourceMode>,
     check_ie_invariance: bool,
     external: Option<Arc<views::Config>>,
     nominal_config: Option<Arc<views::Config>>,
@@ -135,7 +135,7 @@ impl Replay {
             analysis: self.wanted.clone(),
             cosim_config: super::merge_config(self.external.as_deref().cloned(), flat.amsd)?,
             meter_native_lines: self.meter_native_lines,
-            force_waveform: self.force_waveform,
+            source_override: self.source_override,
             check_ie_invariance: self.check_ie_invariance,
             ..Default::default()
         };
@@ -449,7 +449,7 @@ impl Epoch<'_> {
                         plot_count,
                         allow_zero_width,
                         meter_native_lines: cards.meter_native_lines,
-                        force_waveform: cards.force_waveform,
+                        source_override: cards.source_override,
                         check_ie_invariance: cards.check_ie_invariance,
                         external: source.external.clone(),
                         nominal_config: cards.cosim_config.clone().map(Arc::new),
@@ -461,7 +461,7 @@ impl Epoch<'_> {
             };
         let mut schedule_lines = lines.clone();
         sweep::rebuild_dc(&mut schedule_lines, wanted)?;
-        let (rows, _) = sweep::take(&mut schedule_lines, wanted, cards.use_waveform())?;
+        let (rows, _) = sweep::take(&mut schedule_lines, wanted, cards.source_mode())?;
         let defs = sweep::top_defaults(&schedule_lines)?;
         let grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
         if rows.is_none() && grid.shape.axes().is_empty() {
@@ -548,7 +548,7 @@ impl Epoch<'_> {
                             )?,
                             meter_native_lines: cards.meter_native_lines,
                             analysis: cards.analysis.clone(),
-                            force_waveform: cards.force_waveform,
+                            source_override: cards.source_override,
                             check_ie_invariance: cards.check_ie_invariance,
                             ..Default::default()
                         };

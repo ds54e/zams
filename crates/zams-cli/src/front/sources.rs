@@ -1,5 +1,6 @@
 //! Bind and validate independent sources and their AC and transient clauses.
 use super::{comma_fields, located_at, split, Block, DrawKey, Env, Expr, Result, Scope};
+use crate::cards::SourceMode;
 use std::collections::BTreeMap;
 use zams_solve::{AnalyticWaveform, SpiceDeck};
 
@@ -635,8 +636,7 @@ pub(super) fn voltage_port(
 pub(crate) struct Sources {
     // Symbolic for decks lowered before grid expansion, numeric at a point.
     steps: BTreeMap<String, String>,
-    pub(crate) use_waveform: bool,
-    pub(super) assertions: bool,
+    pub(crate) mode: SourceMode,
     sampled: Vec<String>,
 }
 
@@ -705,7 +705,7 @@ pub(super) fn step_target(block: &Block<'_>, name: &str) -> StepTarget {
 impl Sources {
     pub(crate) fn new<'a>(lines: impl Iterator<Item = &'a str>, cards: &super::Cards) -> Self {
         Self {
-            use_waveform: cards.use_waveform(),
+            mode: cards.source_mode(),
             sampled: cards.sampled_sources.clone(),
             ..Self::from_steps(lines)
         }
@@ -740,8 +740,7 @@ impl Sources {
         }
         Ok(Self {
             steps,
-            use_waveform: self.use_waveform,
-            assertions: self.assertions,
+            mode: self.mode,
             sampled: self.sampled.clone(),
         })
     }
@@ -815,7 +814,7 @@ impl Sources {
     }
 
     fn check_waveform_step(&self, name: &str) -> Result<()> {
-        if self.use_waveform && self.is_stepped(&name.to_ascii_lowercase()) {
+        if self.mode == SourceMode::Waveform && self.is_stepped(&name.to_ascii_lowercase()) {
             return Err(format!(
                 "cannot .step waveform source {name} directly, use .step param with a parameterized waveform"
             ).into());
@@ -841,7 +840,7 @@ impl Sources {
             return Ok(None);
         }
         let bias = dc_value(name, fields, scope, key)?;
-        Ok((!self.use_waveform).then_some(bias))
+        Ok((self.mode != SourceMode::Waveform).then_some(bias))
     }
 
     pub(crate) fn samples(&self, path: &str, name: &str) -> bool {
@@ -876,10 +875,10 @@ impl Sources {
     pub(crate) fn lower_swept_dc(
         text: &str,
         key: &str,
-        use_waveform: bool,
+        mode: SourceMode,
     ) -> Result<Option<String>> {
         Self {
-            use_waveform,
+            mode,
             ..Self::default()
         }
         .lower_source(text, Some(&format!("{{{key}}}")), false)
@@ -952,11 +951,10 @@ impl Sources {
         {
             return Err(format!("invalid independent source {name}: non-finite DC value").into());
         }
-        // An assertion adds a transient to a bias analysis. Bind both clauses
-        // in the same instance and draw. The solver uses the explicit bias
-        // for the operating point and the waveform for transient startup.
+        // Without a bias the waveform supplies the operating point too.
+        // A dual binding keeps both clauses in the same instance and draw.
         let use_waveform = !sampled
-            && (self.use_waveform || self.assertions || (!stepped && !has_dc))
+            && (self.mode != SourceMode::Bias || (!stepped && !has_dc))
             && !transient.is_empty();
         if !use_waveform && !transient.is_empty() {
             check_discarded_waveform(name, pins, &transient, &pwl_options)?;
@@ -966,7 +964,7 @@ impl Sources {
         let dc = if stepped { bias.as_slice() } else { dc };
         let bind_dc = use_waveform
             && !dc.is_empty()
-            && (!self.use_waveform
+            && (self.mode == SourceMode::Both
                 || (!stepped && !matches!(dc, [v] if crate::expr::scalar(v).is_ok())));
         let selected = if sampled {
             &["0"][..]

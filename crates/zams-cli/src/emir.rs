@@ -199,39 +199,15 @@ fn amg_step_error(config: &Config, first: &[f64], stage: &[f64], last: &[f64]) -
     Ok(error)
 }
 
-fn waveform(args: &[String]) -> Option<(&str, &[String])> {
-    let i = args
-        .iter()
-        .position(|s| matches!(s.as_str(), "pwl" | "pulse" | "sin" | "exp" | "am" | "sffm"))?;
-    Some((&args[i], &args[i + 1..]))
-}
-
-// Waveform elaboration can discard a literal DC clause. Bind the same cards
-// in OP mode for DC wire checks, the thermal audit and AMG startup checks.
-// Only a combined analysis needs both bindings. They share the extraction.
-fn emir_deck(path: &Path, flags: &Flags, amg: bool) -> Result<(LoadedDeck, Option<LoadedDeck>)> {
-    let mut inputs = crate::deck::load_inputs(path, flags, false, None)?;
-    let deck = nominal_power_point(&mut inputs, flags)?;
-    if (deck.tran.is_none() || amg || flags.contains_key("--thermal-audit"))
-        && deck
-            .source_cards()
-            .any(|(_, args, _)| waveform(args).is_some())
-    {
-        inputs.0.analysis = Some("op".into());
-        let dc = nominal_power_point(&mut inputs, flags)?;
-        if deck.tran.is_none() || deck.parasitics.is_none() {
-            return Ok((dc, None));
-        }
-        return Ok((deck, Some(dc)));
-    }
-    Ok((deck, None))
+fn waveform_index(args: &[String]) -> Option<usize> {
+    args.iter()
+        .position(|s| matches!(s.as_str(), "pwl" | "pulse" | "sin" | "exp" | "am" | "sffm"))
 }
 
 fn check_amg_source(
     e: &zams_solve::SpiceElement,
     c: &Circuit,
     transient: bool,
-    dc: Option<f64>,
     rate: &mut f64,
 ) -> Result<()> {
     let name = &e.name;
@@ -245,7 +221,7 @@ fn check_amg_source(
     }
     // A vertical edge needs a separate fixed-charge projection.
     let unsupported = || format!("unsupported AMG waveform on {name}. Use --solver direct");
-    match waveform(&e.args) {
+    match waveform_index(&e.args).map(|i| (e.args[i].as_str(), &e.args[i + 1..])) {
         Some(("pwl", _)) => {
             let Some(zams_solve::Source::Pwl(points)) = e.pwl()? else {
                 return Err(unsupported().into());
@@ -283,7 +259,7 @@ fn check_amg_source(
         None => (),
     }
     // Opposing jumps can cancel in the assembled injection.
-    if c.source_bias(name, 0., true) != Some(bias) || dc.is_some_and(|v| v != bias) {
+    if c.source_bias(name, 0., true) != Some(bias) {
         return Err(
             format!("AMG needs a continuous start from DC on {name}. Use --solver direct").into(),
         );
@@ -464,12 +440,7 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(
-        deck: &LoadedDeck,
-        c: &Circuit,
-        workers: usize,
-        dc: Option<&LoadedDeck>,
-    ) -> Result<Self> {
+    fn new(deck: &LoadedDeck, c: &Circuit, workers: usize) -> Result<Self> {
         // Certify every component at alpha=0, even for transient runs.
         let solver = c.emir_amg(0., workers).map_err(|e| {
             format!("--solver amg requires a grounded linear RC grid with independent current sources. Connect pads through resistors to 0 in rail-relative coordinates or use --solver direct ({e})")
@@ -484,16 +455,6 @@ impl Grid {
             return Err("AMG needs finite positive capacitances".into());
         }
         let mut source_rate = amg_finite(c.max_source_frequency(), "source frequency")?;
-        let mut biases = BTreeMap::new();
-        if let Some(dc) = dc {
-            for (name, args, _) in dc.source_cards() {
-                if waveform(args).is_none() {
-                    let value = crate::deck::dc_source_value(args)
-                        .ok_or_else(|| format!("invalid DC current on {name}"))?;
-                    biases.insert(name.into_owned(), value);
-                }
-            }
-        }
         for e in deck.elements() {
             match (e.kind, e.args.as_slice()) {
                 // Zero capacitors can disappear during stamping.
@@ -504,13 +465,7 @@ impl Grid {
                         );
                     }
                 }
-                ('i', _) => check_amg_source(
-                    e,
-                    c,
-                    deck.tran.is_some(),
-                    biases.get(&e.name).copied(),
-                    &mut source_rate,
-                )?,
+                ('i', _) => check_amg_source(e, c, deck.tran.is_some(), &mut source_rate)?,
                 _ => (),
             }
         }
@@ -672,7 +627,10 @@ fn analyze(
     if use_amg && flags.contains_key("--thermal-audit") {
         return Err(crate::Exit::Usage.error("--thermal-audit requires auto or direct"));
     }
-    let (deck, dc_deck) = emir_deck(path, flags, use_amg)?;
+    // Bind both clauses once. The audit and AMG continuity checks read
+    // the same explicit bias that the wire circuit uses for its DC solve.
+    let mut inputs = crate::deck::load_mixed_inputs(path, flags)?;
+    let deck = nominal_power_point(&mut inputs, flags)?;
     let input = |key: &str| flags.get(key).map(|s| crate::number(key, s)).transpose();
     let rth = input("--rth-wire")?;
     let tile = input("--tile-k")?.unwrap_or(0.);
@@ -683,13 +641,10 @@ fn analyze(
     if rth.is_some_and(|v| v <= 0.) || !(1. + tc * tile).is_finite() || 1. + tc * tile <= 0. {
         return Err("invalid wire thermal parameters".into());
     }
-    let build = |deck: &LoadedDeck| {
-        let mut builder = deck.builder()?;
-        builder.probe_stiff_links();
-        builder.wire_tc1(tc)?;
-        deck.finish_circuit(builder)
-    };
-    let mut c = build(&deck)?;
+    let mut builder = deck.builder()?;
+    builder.probe_stiff_links();
+    builder.wire_tc1(tc)?;
+    let mut c = deck.finish_circuit(builder)?;
     let thermal_limit = heating.as_ref().map(|h| h.limit);
     let mut adjoint = if flags.contains_key("--sens") {
         Some(sens::Analysis::new(&deck, &c, budget)?)
@@ -699,9 +654,7 @@ fn analyze(
     // Independent adjoint outputs share each serial factorization.
     let workers = if adjoint.is_some() { 1 } else { workers };
     c.set_osdi_workers(workers);
-    let mut grid = use_amg
-        .then(|| Grid::new(&deck, &c, workers, dc_deck.as_ref()))
-        .transpose()?;
+    let mut grid = use_amg.then(|| Grid::new(&deck, &c, workers)).transpose()?;
     let resistances = deck.resistances(&c)?;
     resistances.check_implicit_dc(&c)?;
     // Publish the binding checks and carry their verdict into the standalone
@@ -713,14 +666,7 @@ fn analyze(
     };
     let mut out = String::from("{");
     if flags.contains_key("--thermal-audit") {
-        let (s, rows) = if let Some(dc) = &dc_deck {
-            let bias = build(dc)?;
-            bias.set_osdi_workers(workers);
-            dc.resistances(&bias)?.check_implicit_dc(&bias)?;
-            audit(&bias)?
-        } else {
-            audit(&c)?
-        };
+        let (s, rows) = audit(&c)?;
         status = combine(status, s);
         out.push_str(&rows);
         if deck.parasitics.is_none() {
@@ -729,7 +675,6 @@ fn analyze(
         }
         out.push(',');
     }
-    drop(dc_deck);
     let rc = deck.parasitics.as_ref().ok_or("missing --parasitics")?;
     let map = rc.wires.as_ref().ok_or("missing extraction provenance")?;
     if map.archived_eliminations() != 0 {

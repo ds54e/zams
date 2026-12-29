@@ -1169,7 +1169,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
                 path,
                 meters,
                 analysis,
-                false,
+                None,
                 &[],
                 false,
                 sens_rc,

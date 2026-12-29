@@ -127,6 +127,26 @@ pub(crate) struct Invocation {
     pub(crate) command: Option<&'static str>,
 }
 
+/// Which clauses to retain when an independent source specifies both.
+/// The AC phasor is independent of this choice.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SourceMode {
+    #[default]
+    Bias,
+    Waveform,
+    Both,
+}
+
+impl SourceMode {
+    pub(crate) fn with_assertions(self, assertions: bool) -> Self {
+        if assertions && self == Self::Bias {
+            Self::Both
+        } else {
+            self
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Cards {
     #[cfg(feature = "embedded")]
@@ -155,7 +175,7 @@ pub struct Cards {
     pub(crate) scalar_dc: bool,
     // Preserve the element namespace when a batch .dc becomes a grid axis.
     pub(crate) dc_resistor: Option<String>,
-    pub force_waveform: bool,
+    pub(crate) source_override: Option<SourceMode>,
     pub(crate) check_ie_invariance: bool,
     // Candidate local names of the one MC source. An island prefix can
     // also be an instance name until the deck has been elaborated.
@@ -1558,24 +1578,20 @@ fn spice_batch_card<'a>(
 }
 
 impl Cards {
-    // Periodic STB and the hidden waveform check for mismatch need the
-    // transient drive while retaining the selected analysis and sweep rows.
-    pub fn use_waveform(&self) -> bool {
-        self.force_waveform
-            || matches!(
-                self.analysis.as_deref(),
-                None | Some(
-                    "tran"
-                        | "four"
-                        | "hb"
-                        | "pss"
-                        | "hbxf"
-                        | "pnoise"
-                        | "hbnoise"
-                        | "hbmatch"
-                        | "envlp"
-                )
-            )
+    pub(crate) fn source_mode(&self) -> SourceMode {
+        if let Some(mode) = self.source_override {
+            return mode;
+        }
+        // Unselected decks provide the waveform view, including draw
+        // discovery in check scope. Consumers needing both opt in at load.
+        match self.analysis.as_deref() {
+            None
+            | Some(
+                "tran" | "four" | "hb" | "pss" | "hbxf" | "pnoise" | "hbnoise" | "hbmatch"
+                | "envlp",
+            ) => SourceMode::Waveform,
+            _ => SourceMode::Bias,
+        }
     }
 
     /// Read a selected include in the directory of the physical card.
@@ -1707,7 +1723,7 @@ impl Cards {
             path,
             meter_native_lines,
             analysis,
-            force_waveform,
+            force_waveform.then_some(SourceMode::Waveform),
             sampled_source.as_slice(),
             false,
             None,
@@ -1717,7 +1733,7 @@ impl Cards {
         path: &Path,
         meter_native_lines: bool,
         analysis: Option<&str>,
-        force_waveform: bool,
+        source_override: Option<SourceMode>,
         sampled_sources: &[&str],
         check_ie_invariance: bool,
         sens_rc: Option<Arc<crate::deck::SensRc>>,
@@ -1731,7 +1747,7 @@ impl Cards {
             // RF selects no particular carrier card. Keep its waveform and
             // Spectre bindings while scoping SPICE data rows in finish_root.
             analysis: analysis.filter(|&k| k != "rf").map(str::to_owned),
-            force_waveform,
+            source_override,
             meter_native_lines,
             check_ie_invariance,
             sens_rc,
@@ -1750,11 +1766,11 @@ impl Cards {
         path: &Path,
         analysis: Option<&str>,
         corner: Option<&Path>,
-        force_waveform: bool,
+        source_override: Option<SourceMode>,
     ) -> Result<Self> {
         let mut cards = Self {
             analysis: analysis.map(str::to_owned),
-            force_waveform,
+            source_override,
             campaign_includes: Some(Vec::new()),
             ..Self::default()
         };

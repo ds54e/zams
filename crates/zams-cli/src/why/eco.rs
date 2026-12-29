@@ -6,7 +6,8 @@ mod report;
 
 use super::{Flags, LoadedDeck, Result};
 use crate::{
-    analysis::pex::plan, deck::load_inputs, outcome, parse_flags_with_inputs, rc::Network, Exit,
+    analysis::pex::plan, deck::load_mixed_inputs, outcome, parse_flags_with_inputs, rc::Network,
+    Exit,
 };
 use diff::Layout;
 use metric::Metric;
@@ -56,8 +57,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let mut options = flags.clone();
         options.insert("--spef".into(), String::new());
         options.insert("--parasitics".into(), file);
-        let (cards, network) = load_inputs(path, &options, false, None)
-            .map_err(|e| outcome::context(flag.into(), e))?;
+        let (cards, network) =
+            load_mixed_inputs(path, &options).map_err(|e| outcome::context(flag.into(), e))?;
         Ok((cards, network.ok_or("missing SPEF extraction")?))
     };
     let (mut old_cards, old_rc) = load("--old-spef", old_path)?;
@@ -73,8 +74,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         )
     };
     // Use the selected measurement's bias for both endpoints and every edit.
-    old_cards.analysis = Some(metric.analysis.clone());
-    new_cards.analysis = Some(metric.analysis.clone());
+    for cards in [&mut old_cards, &mut new_cards] {
+        cards.source_override = None;
+        cards.analysis = Some(metric.analysis.clone());
+    }
     let before = plan(&old_cards, &flags, Some(old_rc.clone()))?;
     let after = plan(&new_cards, &flags, Some(new_rc.clone()))?;
     outcome::phase(Exit::Exec);

@@ -226,7 +226,17 @@ impl Grid {
         for e in deck.elements() {
             match e.kind {
                 'r' | 'c' => continue,
-                'v' | 'i' if crate::deck::dc_source_value(&e.args).is_some() => (),
+                'v' | 'i' => {
+                    // A DC-only solve may ignore a waveform following the
+                    // bias. A constant trace must still reject any waveform.
+                    let mut args = e.args.as_slice();
+                    if deck.tran.is_none() {
+                        if let Some(i) = super::waveform_index(args) {
+                            args = &args[..i];
+                        }
+                    }
+                    crate::deck::dc_source_value(args).ok_or(UNSUPPORTED)?;
+                }
                 _ => return Err(format!("{UNSUPPORTED} (unsupported {})", e.name).into()),
             }
             if e.kind == 'i' {

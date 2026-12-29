@@ -7,7 +7,7 @@ pub(crate) use sens_rc::SensRc;
 mod trial;
 pub(crate) use trial::TrialCircuit;
 mod typed;
-use crate::{compile, devices::Observer, source_text, Result};
+use crate::{cards::SourceMode, compile, devices::Observer, source_text, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::{
@@ -1474,7 +1474,25 @@ pub(super) fn load_waveform_inputs(
     flags: &BTreeMap<String, String>,
     analysis: &str,
 ) -> Result<Inputs> {
-    load_inputs_with(path, flags, false, Some(analysis), InputMode::Waveform)
+    load_inputs_with(
+        path,
+        flags,
+        false,
+        Some(analysis),
+        InputMode::Sources(SourceMode::Waveform),
+    )
+}
+
+/// EM/IR and PEX choose between bias and waveform after reading the deck.
+/// Spectre can lower sources during that read, before a metric is selected.
+pub(super) fn load_mixed_inputs(path: &Path, flags: &BTreeMap<String, String>) -> Result<Inputs> {
+    load_inputs_with(
+        path,
+        flags,
+        false,
+        None,
+        InputMode::Sources(SourceMode::Both),
+    )
 }
 
 pub(crate) fn load_cosim_inputs(
@@ -1494,7 +1512,7 @@ pub(crate) fn load_cosim_inputs(
 
 enum InputMode<'a> {
     Standard,
-    Waveform,
+    Sources(SourceMode),
     Cosim {
         island: Option<&'a str>,
         sampled: &'a [&'a str],
@@ -1508,8 +1526,17 @@ fn load_inputs_with(
     analysis: Option<&str>,
     mode: InputMode<'_>,
 ) -> Result<Inputs> {
-    let periodic_stb = analysis == Some("stb") && flags.contains_key("--periodic");
-    let force_waveform = matches!(mode, InputMode::Waveform);
+    // FRA needs the drive even without --period so it can diagnose missing
+    // periods. Keep the STB sweep selection in both time-domain modes.
+    let source_override = match mode {
+        InputMode::Sources(mode) => Some(mode),
+        _ if analysis == Some("stb")
+            && (flags.contains_key("--periodic") || flags.contains_key("--fra")) =>
+        {
+            Some(SourceMode::Waveform)
+        }
+        _ => None,
+    };
     let check_ie_invariance = matches!(mode, InputMode::Cosim { .. });
     // Only transient and cosim draws replace an entire waveform. HB needs
     // the original source so set_hb_source can edit or reject its offset.
@@ -1548,7 +1575,7 @@ fn load_inputs_with(
                 path,
                 analysis,
                 flags.get("--corner").map(Path::new),
-                force_waveform,
+                source_override,
             );
         }
         if flags.contains_key("--erc")
@@ -1559,6 +1586,8 @@ fn load_inputs_with(
             let mut cards = crate::cards::Cards {
                 stream_rc: true,
                 analysis: analysis.map(str::to_owned),
+                // ERC checks the operating point and can also follow a trajectory.
+                source_override: flags.contains_key("--erc").then_some(SourceMode::Both),
                 ..Default::default()
             };
             crate::cards::Cards::load_root(&mut cards, path, None, None)?;
@@ -1568,7 +1597,7 @@ fn load_inputs_with(
             path,
             meters,
             analysis,
-            periodic_stb || force_waveform,
+            source_override,
             sampled,
             check_ie_invariance,
             sens_rc,
@@ -2627,6 +2656,33 @@ mod milliohm_mesh;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_sources_start_transient_at_first_pwl_sample_after_dc() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("sources.sp");
+        std::fs::write(dir.0.join("wave.txt"), "0 -3\n2 1\n")?;
+        std::fs::write(
+            &file,
+            "independent biases
+V1 x 0 DC 10 PWL(0 -2V 1 2V 2 6V) R=0 AC 3 TD=1
+V2 y 0 DC 7 PWL FILE=\"wave.txt\"
+.tran .25 5
+.end",
+        )?;
+        let flags = BTreeMap::new();
+        let (cards, network) = load_mixed_inputs(&file, &flags)?;
+        let deck = single_point(cards, &flags, network)?;
+        let circuit = deck.circuit()?;
+        let x = circuit.node("x").unwrap();
+        let y = circuit.node("y").unwrap();
+        let dc = circuit.dc(0., &Default::default())?;
+        assert_eq!([dc[x.0], dc[y.0]], [10., 7.]);
+        let sim = zams_solve::Simulator::new(circuit, deck.transient_config()?, vec![], true)?;
+        assert_eq!(sim.time, 0.);
+        assert_eq!([sim.voltage(x), sim.voltage(y)], [-2., -3.]);
+        Ok(())
+    }
 
     #[test]
     fn small_signal_mesh_has_only_voltage_unknowns() -> Result<()> {

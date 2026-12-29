@@ -452,6 +452,79 @@ fn mock_heater() -> PathBuf {
 const HEATER: &str = "heater\nVc c 0 2\nN1 c 0 t dut\n.model dut et rth=1000\nRdie t 0 500";
 
 #[test]
+fn spectre_emir_uses_dc_for_the_wire_and_thermal_audit() {
+    let dir = test_dir::create("emir-bias");
+    fs::write(dir.join("wire.dspf"), "R1 vdd load 10 W=1u layer=M1\n").unwrap();
+    fs::write(dir.join("metal.toml"), "[M1]\navg=\"2 mA/um\"\n").unwrap();
+    fs::write(dir.join("load.scs"), "simulator lang=spectre
+Vpad (vdd 0) vsource dc=1
+Iload (load 0) isource dc=3m type=pulse val0=1m val1=5m delay=1n rise=0.2n fall=0.2n width=1n period=4n
+op1 dc").unwrap();
+    let check = |args: &[&str], code: i32| {
+        let solve = |n| {
+            run(
+                &dir,
+                &[args, &["--json", "--threads", n]].concat(),
+                code == 0,
+            )
+        };
+        let text = solve("1");
+        assert_eq!(
+            text,
+            solve("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+        );
+        let report = json::parse(&text);
+        assert_eq!(report["exit_code"].number(), f64::from(code));
+        report
+    };
+    let wire = [
+        "emir",
+        "load.scs",
+        "--parasitics",
+        "wire.dspf",
+        "--pad",
+        "vdd",
+        "--limits",
+        "metal.toml",
+    ];
+    for mode in [&[][..], &["--pdn-solver", "ldlt"], &["--pdn-solver", "amg"]] {
+        let report = check(&[&wire[..], mode].concat(), 1);
+        let segment = &report["summary"]["segments"].array()[0];
+        assert_eq!(segment["status"].string(), "FAIL");
+        assert!((segment["i_avg_a"].number() - 3e-3).abs() < 1e-12);
+        assert!((segment["v_drop_v"].number() - 0.03).abs() < 1e-12);
+    }
+
+    let heater = mock_heater();
+    fs::write(
+        dir.join("heat.scs"),
+        "simulator lang=spectre
+Vc (c 0) vsource dc=2 type=pulse val0=1 val1=5 delay=1n rise=1n fall=1n width=1n period=9n
+N1 (c 0 t) dut
+model dut et rth=1000
+Rdie (t 0) resistor r=500
+op1 dc",
+    )
+    .unwrap();
+    let report = check(
+        &[
+            "emir",
+            "heat.scs",
+            "--thermal-audit",
+            "--osdi",
+            heater.to_str().unwrap(),
+        ],
+        0,
+    );
+    let device = &report["summary"]["thermal"].array()[0];
+    // The mock has G = 1 mS + 20 uS/K * delta_t and thermal conductance 3 mW/K.
+    let power = 0.004 / (1. - 80e-6 / 0.003);
+    assert!((device["p_elec_w"].number() - power).abs() < 1e-10);
+    assert!((device["delta_t_k"].number() - power / 0.003).abs() < 1e-7);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn zero_heat_under_bias_disables_thermal_audit() {
     let dir = test_dir::create("emir-disabled");
     let dso = mock_heater();

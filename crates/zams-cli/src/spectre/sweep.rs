@@ -1,6 +1,6 @@
 //! Resolve named tables after include/section selection and before card lowering.
 use super::{fields, front::Params, input::Line, located, split};
-use crate::{rows::RowAxis, Result};
+use crate::{cards::SourceMode, rows::RowAxis, Result};
 use std::collections::BTreeMap;
 use zams_solve::{DcSweep, SourceLine};
 
@@ -794,7 +794,7 @@ impl Sweep {
 pub(super) fn take(
     lines: &mut Vec<Line>,
     wanted: Option<&str>,
-    use_waveform: bool,
+    mode: SourceMode,
 ) -> Result<(Option<RowAxis>, bool)> {
     // None means inventory all analyses. Keep OP distinct until inline DC
     // scans have been separated from explicit sweep blocks.
@@ -1015,7 +1015,7 @@ pub(super) fn take(
         at,
     } in devices
     {
-        bind_device(lines, &name, &param, &key, &at, use_waveform)?;
+        bind_device(lines, &name, &param, &key, &at, mode)?;
         // Unlike a design parameter, the generated coordinate has no
         // declaration. Initial hierarchy specialization can read it before
         // per-row overrides are applied (e.g. in a cell-local guard).
@@ -1049,7 +1049,7 @@ fn bind_device(
     param: &str,
     key: &str,
     at: &SourceLine,
-    use_waveform: bool,
+    mode: SourceMode,
 ) -> Result<()> {
     let cells = super::front::top_masters(lines)?;
     let param = param.to_ascii_lowercase();
@@ -1068,9 +1068,8 @@ fn bind_device(
         if line.spice {
             // List sweeps bind the bias before elaboration, like a SPICE .step.
             if param.eq_ignore_ascii_case("dc") && split(&line.text).0.eq_ignore_ascii_case(name) {
-                if let Some(text) =
-                    crate::front::Sources::lower_swept_dc(&line.text, key, use_waveform)
-                        .map_err(|e| located(Some(&line.origin), e))?
+                if let Some(text) = crate::front::Sources::lower_swept_dc(&line.text, key, mode)
+                    .map_err(|e| located(Some(&line.origin), e))?
                 {
                     line.text = text;
                     found = true;
@@ -1135,7 +1134,7 @@ mod tests {
                 &mut Default::default(),
             )?
             .lines;
-            let err = take(&mut lines, Some("dc"), false)
+            let err = take(&mut lines, Some("dc"), SourceMode::Bias)
                 .err()
                 .unwrap()
                 .to_string();
@@ -1181,7 +1180,7 @@ op1 dc
         assert!(sources.contains(0, "IBIAS"));
         assert!(sources.contains(0, "Drive"));
         assert!(!sources.contains(0, "drive"));
-        let (axis, _) = take(&mut lines, Some("dc"), false)?;
+        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias)?;
         assert!(axis.is_none());
         assert!(lines.last().unwrap().outer.is_some());
         Ok(())
@@ -1204,7 +1203,7 @@ op1 dc
             &mut Default::default(),
         )?
         .lines;
-        let (axis, _) = take(&mut lines, Some("dc"), false)?;
+        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias)?;
         let axis = axis.unwrap();
         assert_eq!(axis.columns, ["bias"]);
         assert_eq!(axis.rows, [[2.], [3.]]);

@@ -625,6 +625,82 @@ Rload b 0 1k
 }
 
 #[test]
+fn spectre_pex_uses_the_file_source_bias_before_and_after_extraction() {
+    let c = Case::new(
+        "simulator lang=spectre
+Vpad (vdd 0) vsource dc=1
+Iload (load 0) isource dc=3m type=pwl file=\"load.txt\"
+Rleak (load 0) resistor r=1k
+op1 dc",
+    );
+    c.write("load.txt", "0 1m\n1n 5m\n");
+    c.write("wire.dspf", "R1 vdd load 10 W=1u layer=M1\n");
+    let run = |n| {
+        let report = c.run(
+            &[
+                "why",
+                "pex",
+                "d.sp",
+                "--parasitics",
+                "wire.dspf",
+                "--spec",
+                "v(load) > 0.97",
+                "--threads",
+                n,
+            ],
+            0,
+        );
+        let summary = &report["summary"];
+        assert_eq!(summary["verdict"].string(), "EXPLAINED");
+        ["m_sch", "m_full", "m_joint"].map(|k| summary[k].number())
+    };
+    let values = run("1");
+    assert_eq!(values.map(f64::to_bits), run("4").map(f64::to_bits));
+    assert_eq!(values[0], -3.);
+    assert!((values[1] - 97. / 101.).abs() < 1e-12);
+    assert_eq!(values[2], values[0]);
+}
+
+#[test]
+fn spectre_eco_uses_dc_for_every_edit_and_waveform_for_tran() {
+    let c = Case::new("source");
+    c.write("load.scs", "simulator lang=spectre
+Vpad (vdd 0) vsource dc=1
+Iload (load 0) isource dc=3m type=pulse val0=1m val1=5m delay=1n rise=0.2n fall=0.2n width=1n period=4n
+t tran stop=2n step=10p
+simulator lang=spice
+.meas tran sample find v(load) at=0.5n");
+    c.write("old.dspf", "R1 vdd load 10 W=1u layer=M1\n");
+    c.write("new.dspf", "R1 vdd load 20 W=1u layer=M1\n");
+    for (spec, before, after) in [("v(load)", 0.97, 0.94), ("sample", 0.99, 0.98)] {
+        let run = |n| {
+            let result = c.run(
+                &[
+                    "why",
+                    "pex",
+                    "load.scs",
+                    "--old-spef",
+                    "old.dspf",
+                    "--new-spef",
+                    "new.dspf",
+                    "--spec",
+                    spec,
+                    "--threads",
+                    n,
+                ],
+                0,
+            );
+            ["old_metric", "new_metric", "replay_all_metric"].map(|k| result["summary"][k].number())
+        };
+        let values = run("1");
+        assert_eq!(values.map(f64::to_bits), run("4").map(f64::to_bits));
+        for (v, expected) in values.into_iter().zip([before, after, after]) {
+            assert!((v - expected).abs() < 1e-12, "{spec}: {v}");
+        }
+    }
+}
+
+#[test]
 fn why_pex_eco_uses_current_bias_for_every_step_and_waveform_for_tran() {
     let c = Case::new(
         "ECO divider

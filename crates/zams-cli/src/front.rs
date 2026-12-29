@@ -3,7 +3,7 @@
 use crate::{
     cards::{
         lowercase, split, CardCache, Cards, Directive, Include, IncludePaths, IncludeReplay,
-        IncludeSite, IncludeTarget,
+        IncludeSite, IncludeTarget, SourceMode,
     },
     deck::{DcList, LibraryRequest},
     devices::Extra,
@@ -3190,9 +3190,10 @@ impl<'a> Template<'a> {
             Self::specialized(root, grid_key, cards, !uic && !expand_reference, 0)?
         } else {
             let mut sources = Sources::new(cards.lines.iter().map(|l| l.text.as_str()), cards);
-            sources.assertions = soa
-                .iter()
-                .any(|l| split(&l.text).0.eq_ignore_ascii_case(".assert"));
+            sources.mode = sources.mode.with_assertions(
+                soa.iter()
+                    .any(|l| split(&l.text).0.eq_ignore_ascii_case(".assert")),
+            );
             let mut lines: Vec<SpiceLine> = cards
                 .lines
                 .iter()
@@ -4570,7 +4571,10 @@ impl<'a> Template<'a> {
                 }
                 let parallel = self.transient.as_ref().is_some_and(|opts| opts.workers > 1)
                     && out.len() >= PARALLEL_LAYOUT_MIN;
-                data.sources.assertions = data.soa.iter().any(|monitor| monitor.assertion);
+                data.sources.mode = data
+                    .sources
+                    .mode
+                    .with_assertions(data.soa.iter().any(|monitor| monitor.assertion));
                 let mut prepare = || {
                     let prepared = prepare_lines(&mut out, &data.sources, self.cards, false)?;
                     if self.meter_native_lines {
@@ -11828,6 +11832,7 @@ impl<'a> Expansion<'a> {
                         points: crate::spectre::pwl::scaled(points, m)
                             .map_err(|e| located(l, e))?,
                         dc: dc.map(|bias| bias * m),
+                        keep_waveform: self.sources.mode == SourceMode::Both,
                         ac: zams_solve::Complex64::unit_degrees(phase) * mag * m,
                         polar: (!ac.is_empty()).then_some((mag * m, phase)),
                     },

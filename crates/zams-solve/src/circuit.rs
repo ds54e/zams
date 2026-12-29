@@ -2423,7 +2423,9 @@ impl CircuitBuilder {
         }
     }
 
-    pub(crate) fn set_next_source_bias(&mut self, value: f64) -> Result<()> {
+    /// Set the explicit DC bias of the next independent source. Its waveform
+    /// still supplies transient values, including the initial value.
+    pub fn set_next_source_bias(&mut self, value: f64) -> Result<()> {
         if !value.is_finite() {
             return Err(error("non-finite DC source value"));
         }

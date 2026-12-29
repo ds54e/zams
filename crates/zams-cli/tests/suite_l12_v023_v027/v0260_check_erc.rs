@@ -103,6 +103,24 @@ fn bulk_diode() {
     );
 }
 #[test]
+fn bulk_diode_uses_dc_and_still_checks_the_trajectory() {
+    let deck = "forward-biased body
+Vdd vdd 0 DC 1.8 PWL(0 0 1u 1.8)
+Vb b 0 DC 1.2 PWL(0 0 1u 1.2)
+Vg g 0 1
+Rs s 0 1k
+RD vdd d 1k
+M1 d g s b nm w=1u l=1u
+.model nm nmos(level=1 vto=0.4 kp=100u)";
+    let args = ["check", "--erc", "test.sp", "--rules", "bulk_diode"];
+    let dc = Fixture::new(deck).deterministic(&args, 1);
+    assert_eq!(dc["summary"]["violations"].number(), 1.);
+    let ramp = deck.replace("DC 1.2", "DC 0");
+    Fixture::new(&ramp).deterministic(&args, 0);
+    Fixture::new(&format!("{ramp}\n.tran 5n 1u")).deterministic(&args, 1);
+}
+
+#[test]
 fn dyn_highz() {
     oracle(
         "dyn_highz",

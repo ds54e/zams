@@ -732,6 +732,107 @@ fn power_fsm_timeline_limits_apply_only_with_output() {
 }
 
 #[test]
+fn psrr_bias_with_startup_pulse() {
+    let b = Bench::new("psrr-bias");
+    b.put(
+        "plan.json",
+        r#"{"schema":"zams.pmic/1","tests":[
+        {"name":"rail","kind":"psrr","netlist":"reg.sp","source":"Vin",
+         "probe":"v(o)","frequencies":[1000],"limits":{"min_db":40}}]}"#,
+    );
+    let deck = "pass device
+Vin in 0 DC 3.3 AC 1
+Vg g 0 1.8
+M1 o g in in pm w=1000u l=1u
+.model pm pmos level=1 vto=-0.7 kp=50u lambda=0.05
+C1 o 0 1u
+RL o 0 1k
+.end";
+    b.put("reg.sp", deck);
+    let run = |n| b.run(&["study", "pmic", "plan.json", "--threads", n], 1);
+    let dc = run("1");
+    let db: f64 = dc.split_whitespace().nth(2).unwrap().parse().unwrap();
+    assert!((db + 0.60536).abs() < 1e-4, "{dc}");
+    b.put(
+        "reg.sp",
+        &deck.replace("AC 1", "AC 1 PULSE(0 3.3 0 10u 1u 1 2)"),
+    );
+    assert_eq!(dc, run("1"));
+    assert_eq!(dc, run("4"));
+    assert_eq!(dc, b.run(&["pmic", "plan.json"], 1));
+}
+
+#[test]
+fn fra_keeps_the_clock_with_explicit_dc() {
+    let b = Bench::new("fra-clock");
+    let loop_body = "B1 0 x I=(1m+2m*v(ck)**2)*(0-v(fb))
+Rx x 0 1k
+Cx x 0 10n
+Vp x fb 0
+.tran 5n 3u 0 5n
+.end";
+    let args = [
+        "stb",
+        "--fra",
+        "--netlist",
+        "loop.sp",
+        "--probe",
+        "Vp",
+        "--start",
+        "10k",
+    ];
+    let run = |n| {
+        b.run(
+            &[&args[..], &["--period", "1u", "--threads", n]].concat(),
+            0,
+        )
+    };
+    b.put(
+        "loop.sp",
+        &format!("clock\nVclk ck 0 SIN(0 0.5 1meg)\n{loop_body}"),
+    );
+    let clocked = run("1");
+    let data = row(clocked.lines().nth(1).unwrap());
+    // gm averages 1.25 mS against a 1 kohm, 10 us load.
+    ratio(
+        Z::new(data[1], data[2]),
+        Z::new(1.25, 0.) / Z::new(1., std::f64::consts::TAU * 0.1),
+        0.001,
+        0.01,
+    );
+    for source in [
+        "clock\nVclk ck 0 DC 0 SIN(0 0.5 1meg)",
+        "simulator lang=spectre\nVclk (ck 0) vsource dc=0 type=sine sinedc=0 ampl=0.5 freq=1M\nsimulator lang=spice",
+    ] {
+        b.put("loop.sp", &format!("{source}\n{loop_body}"));
+        assert_eq!(clocked, run("1"));
+        assert_eq!(clocked, run("4"));
+        b.run(&args, 4);
+    }
+    b.put(
+        "loop.sp",
+        "unstable
+Vlo lo 0 DC 0 SIN(0 2.0 10meg)
+Vin in 0 1.0
+Vp x fb 0
+Bmix n1 0 V={v(fb) * (1 + 1.5 * v(lo) * v(lo))}
+R1 n1 x 1k
+C1 x 0 15.9155p
+Rfb fb in 1k
+.tran 1n 100n
+.end",
+    );
+    let unstable = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&b.0)
+        .args(&args[..6])
+        .args(["--start", "100k", "--fra-volts", "1m", "--period", "100n"])
+        .output()
+        .unwrap();
+    assert_eq!(unstable.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unstable.stderr).contains("UNSTABLE lambda="));
+}
+
+#[test]
 fn study_pmic_uses_nominal_draws_for_transient_and_ac() {
     let b = Bench::new("nominal");
     b.put(

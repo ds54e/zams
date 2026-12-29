@@ -212,7 +212,7 @@ impl Deck {
             dc_replaced: false,
             scalar_dc: false,
             dc_resistor: None,
-            force_waveform: false,
+            source_override: None,
             check_ie_invariance: false,
             sampled_sources: Vec::new(),
             hb_spectrum: false,

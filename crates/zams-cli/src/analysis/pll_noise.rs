@@ -99,7 +99,7 @@ impl Spec {
             if !self.z.is_empty() || !self.filter.is_empty() {
                 return Err("duplicate filter inputs".into());
             }
-            let deck = crate::deck::load_deck(&root.join(path), flags)?;
+            let deck = crate::deck::load_single_deck(&root.join(path), flags, false, Some("ac"))?;
             let c = deck.circuit()?;
             let out = deck.resolve_pair(&name("filter_probe", "v(ctrl)"), &c)?;
             let input = name("filter_source", "itest");

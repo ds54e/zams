@@ -7,6 +7,7 @@ use super::{
     number, pwl, split,
 };
 use crate::{
+    cards::SourceMode,
     front::parameters::{assignment_keys, split_assignments},
     Result,
 };
@@ -960,7 +961,7 @@ pub(super) fn model_name(line: &Line) -> Option<&str> {
 
 pub(super) struct Declarations {
     pub(super) info: super::InfoCards,
-    pub(super) use_waveform: bool,
+    pub(super) source_mode: SourceMode,
     scopes: Vec<Scope>,
     va: Vec<VaMaster>,
     globals: BTreeSet<String>,
@@ -1295,7 +1296,7 @@ impl Declarations {
             return Err(format!("{origin}: missing ends {name}").into());
         }
         let mut declarations = Self {
-            use_waveform: true,
+            source_mode: SourceMode::Waveform,
             scopes,
             va,
             globals,
@@ -2442,9 +2443,13 @@ impl Declarations {
                 // source, retaining the AC phasor in either case.
                 if combined {
                     let bias = p.expr("dc")?;
-                    if !self.use_waveform {
-                        self.device = None;
-                        wave = bias;
+                    match self.source_mode {
+                        SourceMode::Bias => {
+                            self.device = None;
+                            wave = bias;
+                        }
+                        SourceMode::Waveform => (),
+                        SourceMode::Both => wave = format!("DC {bias} {wave}"),
                     }
                 }
                 let internal = self.name(name, master.chars().next().unwrap());

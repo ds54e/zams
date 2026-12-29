@@ -177,6 +177,7 @@ pub enum Extra {
         ac: zams_solve::Complex64,
         polar: Option<(f64, f64)>,
         dc: Option<f64>,
+        keep_waveform: bool,
     },
     CurrentSwitch {
         name: String,
@@ -1112,15 +1113,21 @@ pub fn stamp(
             ac,
             polar,
             dc,
+            keep_waveform,
             ..
         } = e
         {
             let [p, n] = pins.each_ref().map(|s| b.node_at(s, location.as_ref()));
             let wave = Source::timed_pwl(points.to_vec(), *repeat, *delay)
                 .map_err(|e| format!("{name}: {e}"))?;
-            // File sources bypass the native reader's separate bias slot.
+            // File sources bypass the native reader. Use its separate bias
+            // slot when both clauses are needed on the same circuit.
             let wave = match (dc, &observer) {
                 (_, Some(Observer::Assertions)) | (None, _) => wave,
+                (Some(bias), _) if *keep_waveform => {
+                    b.set_next_source_bias(*bias)?;
+                    wave
+                }
                 (Some(bias), _) => Source::Dc(*bias),
             };
             if *voltage {

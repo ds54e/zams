@@ -341,7 +341,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     flags.insert("--spef".into(), String::new());
     let path = Path::new(super::required(&flags, "--netlist")?);
     outcome::phase(Exit::Input);
-    let (mut cards, network) = crate::deck::load_inputs(path, &flags, false, None)?;
+    let (mut cards, network) = crate::deck::load_mixed_inputs(path, &flags)?;
     let rc = network.unwrap();
     let mut scores = screen(&rc);
     if scores.is_empty() {
@@ -362,6 +362,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut schematic = build(&cards, None)?;
     let (analysis, _) = metric.resolve(&schematic)?;
     if matches!(analysis, "op" | "dc" | "ac" | "stb") {
+        cards.source_override = None;
         cards.analysis = Some(analysis.into());
         schematic = build(&cards, None)?;
     }

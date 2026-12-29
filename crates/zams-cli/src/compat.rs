@@ -2,7 +2,7 @@
 //! requires the normal frontend and circuit builder for every selected point.
 mod inventory;
 use crate::{
-    cards::{physical_card, split, IncludeSite},
+    cards::{physical_card, split, IncludeSite, SourceMode},
     deck, front, quoted,
     source_text::SourceText,
     Result,
@@ -555,7 +555,7 @@ fn evaluate(
     let mut cards = crate::cards::Cards {
         stream_rc: true,
         analysis: analysis.map(str::to_owned),
-        force_waveform: mode == Some("pstb"),
+        source_override: (mode == Some("pstb")).then_some(SourceMode::Waveform),
         ..Default::default()
     };
     cards.invocation.command = Some("compat");

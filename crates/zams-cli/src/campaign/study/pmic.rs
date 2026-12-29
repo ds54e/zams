@@ -440,8 +440,12 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
             .parent()
             .unwrap_or(Path::new("."))
             .join(&p.test.netlist);
-        let analysis = (p.test.analysis != "ac").then_some("tran");
-        let mut inputs = crate::deck::load_inputs(&input, &flags, false, analysis)?;
+        let analysis = if p.test.analysis == "ac" {
+            "ac"
+        } else {
+            "tran"
+        };
+        let mut inputs = crate::deck::load_inputs(&input, &flags, false, Some(analysis))?;
         let mut deck = nominal_power_point(&mut inputs, &flags)?;
         if p.kind == "soft_start" {
             deck.uic = true;

@@ -205,6 +205,42 @@ fn integer_n_deck_budget_and_invalid_fraction() {
     b.run(&args, 3);
 }
 #[test]
+fn pll_filter_linearizes_at_dc_with_a_startup_ramp() {
+    let b = Bench::new();
+    let filter = "biased diode
+Vdd vdd 0 DC 2
+Itest 0 x AC 1
+Rz x y 1k
+Cz y 0 1n
+Rb vdd x 100k
+D1 x 0 dx
+Rs x ctrl 1k
+Cp ctrl 0 10p
+.model dx d(is=1e-14)
+.end";
+    b.write("f.sp", filter);
+    b.write(
+        "a.json",
+        r#"{"n":100,"fref_hz":1e7,"icp_a":1e-4,"kvco_hz_per_v":1e8,
+      "offsets_hz":[1e4,3e4,1e5,3e5,1e6,3e6],"filter_deck":"f.sp",
+      "s_vco":[1e-10,1e-10,1e-10,1e-10,1e-10,1e-10],
+      "s_icp":[1e-24,1e-24,1e-24,1e-24,1e-24,1e-24]}"#,
+    );
+    let run = |n| {
+        let s = b.run(
+            &["rf", "--pll-noise", "a.json", "--threads", n, "--json"],
+            0,
+        );
+        ["phase_margin_deg", "rms_jitter_s"].map(|key| value(&s, key).to_bits())
+    };
+    let dc = run("1");
+    assert!(f64::from_bits(dc[0]) > 70.);
+    b.write("f.sp", &filter.replace("DC 2", "DC 2 PWL(0 0 1u 2)"));
+    assert_eq!(dc, run("1"));
+    assert_eq!(dc, run("4"));
+}
+
+#[test]
 fn loop_bandwidth_guard() {
     let b = Bench::new();
     b.write("a.json",r#"{"n":4,"fref_hz":1000000,"icp_a":0.001,"kvco_hz_per_v":1e7,"offsets_hz":[1e4,5e5],"z_ohm":[[1000,0],[1000,0]],"s_icp":[0,0],"s_vco":[0,0],"s_vf":[0,0]}"#);
