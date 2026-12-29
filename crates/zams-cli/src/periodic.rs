@@ -542,8 +542,9 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         let (orbit, output) = options.shoot(&deck).map_err(crate::outcome::execution)?;
         let swing = autonomous::swing(&orbit, output);
         writeln!(std::io::stderr(),
-            "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e} newton_iterations={} scaled_closure={:.8e}",
-            orbit.period, orbit.period.recip(), swing / 2., orbit.newton_iterations, orbit.closure_error
+            "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e} newton_iterations={} scaled_closure={:.8e} crossings={} probe_hz={:.15e}",
+            orbit.period, orbit.period.recip(), swing / 2., orbit.newton_iterations, orbit.closure_error,
+            orbit.crossings, orbit.period.recip() * orbit.probe_harmonic as f64
         )?;
         return write_pss(
             out,

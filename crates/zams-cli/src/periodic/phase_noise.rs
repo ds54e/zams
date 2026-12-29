@@ -55,24 +55,42 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     let response = circuit
         .shooting_phase_response(&orbit)
         .map_err(crate::outcome::execution)?;
+    // Keep f0 and timing variance tied to the full circuit orbit. A time
+    // shift produces N times the phase shift at the Nth harmonic.
+    let f0 = orbit.period.recip();
+    let harmonic = orbit.probe_harmonic as f64;
+    let probe_hz = harmonic * f0;
+    if crate::outcome::json() {
+        let mut report = crate::outcome::report();
+        report
+            .fields
+            .insert("crossings".into(), orbit.crossings.to_string());
+        report
+            .fields
+            .insert("probe_hz".into(), probe_hz.to_string());
+    } else if orbit.crossings > 1 {
+        eprintln!("crossings={} probe_hz={probe_hz:.15e}", orbit.crossings);
+    }
     if flicker {
-        table.phase_spectrum(orbit.period.recip(), &offsets, |df| {
-            if let Some(r) = &response {
-                r.phase_noise_at(df, false).map(|p| p.0)
+        table.phase_spectrum(f0, &offsets, |df| {
+            let mut point = if let Some(r) = &response {
+                r.phase_noise_at(df, false)?.0
             } else {
-                orbit.phase_noise_at(df)
+                orbit.phase_noise_at(df)?
+            };
+            if harmonic > 1. {
+                point.phase_psd *= harmonic * harmonic;
+                point.flicker_phase_psd *= harmonic * harmonic;
+                point.l_dbc_per_hz += 20. * harmonic.log10();
             }
+            Ok(point)
         })?;
-        table.warn_phase_band(
-            orbit.period.recip(),
-            orbit.transverse_radius()?,
-            &offsets,
-            None,
-        );
+        table.warn_phase_band(f0, orbit.transverse_radius()?, &offsets, None);
         return table.write(out);
     }
-    let diffusion = orbit.phase_diffusion()?;
-    table.warn_phase_band(diffusion.f0_hz, orbit.transverse_radius()?, &offsets, None);
+    let mut diffusion = orbit.phase_diffusion()?;
+    diffusion.f0_hz = probe_hz;
+    table.warn_phase_band(f0, orbit.transverse_radius()?, &offsets, None);
     let native = if attribute && response.is_some() {
         // Bias response reports independent source slots. Bind them before
         // ranking so a quiet source cannot shift a later device's name.
@@ -181,7 +199,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
                 offset,
                 format!(
                     "{offset:.15e},{db},{:.15e},{:.15e},{:.15e},{total}",
-                    diffusion.f0_hz,
+                    f0,
                     diffusion.c,
                     variance.sqrt()
                 ),
@@ -206,7 +224,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
         };
         let total = format!(
             "{offset:.15e},{db},{:.15e},{:.15e},{:.15e}",
-            diffusion.f0_hz,
+            f0,
             diffusion.c,
             variance.sqrt()
         );

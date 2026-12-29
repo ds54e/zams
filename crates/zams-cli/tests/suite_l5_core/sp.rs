@@ -2554,6 +2554,109 @@ N9 x 0 0 0 nz
 }
 
 #[test]
+fn issue_2108_dc_tuned_storage_matches_linear_admittance() {
+    let b = Bench::new();
+    let cap = 1e-12 + 2e-12 / (1. + 1. / 0.7_f64).sqrt();
+    for (load, c, inverse_l) in [
+        ("C2 o 0 C='2p/sqrt(1+v(t)/0.7)'", cap, 0.),
+        ("B2 o 0 I=2p/sqrt(1+v(t)/0.7)*ddt(v(o))", cap, 0.),
+        ("L2 o 0 L='1u*v(t)'", 1e-12, 1e6),
+        ("L2 o 0 flux='1u*v(t)*x'", 1e-12, 1e6),
+    ] {
+        let gain = |hz| {
+            let omega = std::f64::consts::TAU * hz;
+            1. / 1_f64.hypot(1e3 * (omega * c - inverse_l / omega))
+        };
+        let deck = format!(
+            "tunable RC low-pass, DC tuning voltage
+V1 in 0 DC 0 SIN(0 0.5 50meg)
+Vt t 0 1
+R1 in o 1k
+C1 o 0 1p
+{load}
+.tran 0.05n 200n
+.end"
+        );
+        let run = |cmd, extra: &[&str]| {
+            let mut args = vec!["--probe", "v(o)"];
+            if cmd == "hb" {
+                args.extend(["--fund", "50meg", "--harmonics", "5"]);
+            } else {
+                args.extend(["--period", "20n"]);
+            }
+            args.extend(extra);
+            success(b.analysis(cmd, "tuned.sp", &deck, &args))
+        };
+        let amplitude = 0.5 * gain(50e6);
+        let spectrum = run("hb", &["--report", "summary"]);
+        close(cell(&spectrum, 0, "amplitude") / amplitude, 1.);
+        let peak = csv(&run("pss", &[]))
+            .iter()
+            .map(|r| r[1])
+            .fold(0., f64::max);
+        // Allow for shooting integration error and a peak between mesh samples.
+        assert!((peak / amplitude - 1.).abs() < 2e-4, "{load} {peak}");
+        for cmd in ["hb", "pss"] {
+            let pac = run(
+                cmd,
+                &[
+                    "--pac",
+                    "--frequency",
+                    "1k",
+                    "--source",
+                    "V1",
+                    "--sideband",
+                    "0",
+                ],
+            );
+            let actual = cell(&pac, 0, "real").hypot(cell(&pac, 0, "imag"));
+            let noise = run(cmd, &["--pnoise", "--frequency", "1k"]);
+            let expected = 4. * 1.380649e-23 * 300.15 * 1e3 * gain(1e3).powi(2);
+            assert!((actual / gain(1e3) - 1.).abs() < 1e-6, "{load} {pac}");
+            assert!(
+                (cell(&noise, 0, "output_psd") / expected - 1.).abs() < 1e-6,
+                "{load} {noise}"
+            );
+
+            // The tuning source is fixed on the orbit but its PAC column
+            // mixes with the positive-frequency half of the 50 MHz drive.
+            let tuning = run(
+                cmd,
+                &[
+                    "--pac",
+                    "--frequency",
+                    "1k",
+                    "--source",
+                    "Vt",
+                    "--sideband",
+                    "1",
+                ],
+            );
+            let actual = cell(&tuning, 0, "real").hypot(cell(&tuning, 0, "imag"));
+            let tau = std::f64::consts::TAU;
+            let sideband = 50e6 + 1e3;
+            let slope = if inverse_l == 0. {
+                tau * 50e6 * (c - 1e-12) / (2. * (0.7 + 1.))
+            } else {
+                // d(LI)/dt differentiates the whole product, L*dI/dt
+                // differentiates only the current.
+                let hz = if load.contains("flux") {
+                    50e6
+                } else {
+                    sideband
+                };
+                inverse_l / (tau * hz)
+            };
+            let expected = amplitude / 2. * slope * 1e3 * gain(sideband);
+            assert!(
+                (actual / expected - 1.).abs() < 1e-4,
+                "{load} {expected} {tuning}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shooting_rf_resolves_ammeter_and_fixed_load_controls() {
     let b = Bench::new();
     let write_deck = |body: &str| {
@@ -2647,6 +2750,38 @@ D1 p1 0 dm
         );
         assert!(out.stdout.is_empty());
     }
+}
+
+#[test]
+fn issue_2108_driven_capacitance_converts_to_the_upper_sideband() {
+    let b = Bench::new();
+    let deck = "modulated capacitance
+V1 in 0 DC 0 SIN(0 0.5 50meg)
+Vt t 0 DC 1 SIN(1 0.1 50meg)
+R1 in o 1k
+C1 o 0 1p
+C2 o 0 C='1p*v(t)'
+.tran 0.05n 200n
+.end";
+    let run = |cmd, grid: &[&str]| {
+        let args = [
+            "--probe",
+            "v(o)",
+            "--pac",
+            "--frequency",
+            "10meg",
+            "--source",
+            "V1",
+            "--sideband",
+            "1",
+        ];
+        let result = success(b.analysis(cmd, "pump.sp", deck, &[grid, &args].concat()));
+        cell(&result, 0, "real").hypot(cell(&result, 0, "imag"))
+    };
+    let hb = run("hb", &["--fund", "50meg", "--harmonics", "5"]);
+    let pss = run("pss", &["--period", "20n"]);
+    // Freezing Vt at its DC value would remove this 60 MHz component.
+    assert!(hb > 0.002 && (pss / hb - 1.).abs() < 1e-4, "{pss} {hb}");
 }
 
 #[test]

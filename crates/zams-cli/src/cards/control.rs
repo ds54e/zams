@@ -1,5 +1,5 @@
 //! SPICE batch commands shared by the plain and mixed-language readers.
-use super::{append_continuation, lowercase, split, BTreeSet, IncludeSite, Invocation};
+use super::{append_continuation, lowercase, split, BTreeMap, BTreeSet, IncludeSite, Invocation};
 use crate::Result;
 use std::path::Path;
 use zams_solve::{SourceLine, SpiceLine};
@@ -27,12 +27,50 @@ pub(crate) struct ControlBlock {
     outputs: Vec<(usize, SourceLine, Output)>,
 }
 
+// A control measurement reads the units at its own command. Top-level
+// .meas cards execute with the sweep, or use the deck setting if implicit.
+#[derive(Default)]
+pub(crate) struct PhaseUnits {
+    radians: bool,
+    sweep: Option<bool>,
+    measures: BTreeMap<IncludeSite, bool>,
+}
+
+impl PhaseUnits {
+    fn set(&mut self, output: &Output) {
+        if let Output::Set(settings) = output {
+            for (key, value) in settings {
+                if key == "units" {
+                    self.radians = value
+                        .as_ref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("radians"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply(&self, measure: &mut crate::measure::Measure) {
+        if measure.analysis != "ac" {
+            return;
+        }
+        let units = measure
+            .origin
+            .as_ref()
+            .and_then(|s| self.measures.get(&(s.file.clone(), s.line)).copied())
+            .or(self.sweep)
+            .unwrap_or(self.radians);
+        if units {
+            measure.phase_radians();
+        }
+    }
+}
+
 // Check order when replaying cached includes, in expanded deck order. Options
 // become global cards, so applying a later edit would also change earlier runs.
 #[derive(Default)]
 pub(crate) struct ControlState {
     pub present: bool,
-    pub radians: bool,
+    pub units: PhaseUnits,
     pub program: Vec<(SourceLine, String)>,
     // Program offsets of .alter boundaries preceding sequential blocks.
     pub alter_starts: Vec<usize>,
@@ -53,25 +91,31 @@ impl ControlState {
         for (origin, command) in &block.vector_commands {
             self.check_vectors(origin, command)?;
         }
+        let mut outputs = block.outputs.iter().peekable();
         for (index, (card, origin)) in block.cards.iter().enumerate() {
+            while let Some((_, _, output)) = outputs.next_if(|(at, ..)| *at == index) {
+                self.units.set(output);
+            }
             self.started |= block.first_run == Some(index);
             self.check_option(card, origin)?;
             match split(card).0 {
                 ".dc" => self.sweeps.push(("dc", origin.clone())),
-                ".ac" => self.sweeps.push(("ac", origin.clone())),
+                ".ac" => {
+                    self.sweeps.push(("ac", origin.clone()));
+                    self.units.sweep = Some(self.units.radians);
+                }
+                ".control" if card == super::RUN => self.units.sweep = Some(self.units.radians),
+                ".meas" | ".measure" => {
+                    self.units
+                        .measures
+                        .insert((origin.file.clone(), origin.line), self.units.radians);
+                }
                 _ => {}
             }
         }
-        for (_, _, output) in &block.outputs {
-            if let Output::Set(settings) = output {
-                for (key, value) in settings {
-                    if key == "units" {
-                        self.radians = value
-                            .as_ref()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("radians"));
-                    }
-                }
-            }
+        // Trailing settings carry forward into subsequent blocks.
+        for (_, _, output) in outputs {
+            self.units.set(output);
         }
         self.outputs
             .extend(block.outputs.iter().map(|(index, source, output)| {

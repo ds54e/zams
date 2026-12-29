@@ -3342,6 +3342,24 @@ fn driven_blocks_for_ac(
                 .then_some(row)
         })
         .collect();
+    // A DC tuning source can also be the PAC drive. Its column may vary
+    // along the orbit, but it cannot modulate the homogeneous dynamics.
+    let dc = std::cell::LazyCell::new(|| {
+        let mut fixed = vec![false; g.dim()];
+        for (law, index) in c.startup_voltage_sources() {
+            if !matches!(c.core.sources[index].2, crate::Source::Dc(_)) {
+                continue;
+            }
+            let (_, _, p, n, _) = c.core.linear_branches[law.voltage_term];
+            if let [v, GROUND] | [GROUND, v] = [p, n] {
+                if v != GROUND && !driven(v) {
+                    fixed[v.0] = true;
+                }
+            }
+        }
+        fixed
+    });
+    let fixed = |node: Node| node == GROUND || dc[node.0];
     for d in &c.core.devices {
         let d = &*d.0;
         let nodes = d.nodes();
@@ -3350,11 +3368,15 @@ fn driven_blocks_for_ac(
         {
             let voltage_law = !d.has_nonlinear_charge()
                 && matches!(nodes, [GROUND, branch, ..] if voltage_laws.contains(branch));
+            let fixed_feedback = c.transitions.is_empty() && d.has_constant_feedback(&fixed);
             for (i, &row) in nodes.iter().enumerate() {
                 if voltage_law && i >= 2 {
                     continue;
                 }
                 for (j, &col) in nodes.iter().enumerate() {
+                    if fixed_feedback && !fixed(col) {
+                        continue;
+                    }
                     let reactive = d.has_nonlinear_charge() && d.charge_entry(i, j);
                     if reactive || d.has_nonlinear_resist() && d.resist_entry(i, j) {
                         mark(row, col, reactive);

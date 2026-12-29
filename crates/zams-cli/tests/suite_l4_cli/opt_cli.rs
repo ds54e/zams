@@ -533,6 +533,119 @@ fn local_backtracks_respect_budget_and_binding_limits() {
     assert!(failed["summary"]["constraint_margins"]["v(out)>=580m"].number() < 0.);
 }
 
+const POWER_SWITCH: &str = "smallest PMOS power switch with a limited drop
+.param w=11m
+Vdd vdd 0 1.8
+M1 out 0 vdd vdd p w={w} l=0.18u
+RL out 0 18
+Varea area 0 {w}
+.model p pmos(level=1 vto=-0.45 kp=80u)
+.op
+.end";
+
+#[test]
+fn issue_2106_tight_budget_preserves_the_feasible_start_across_retries() {
+    let b = Case::new(&POWER_SWITCH.replace("11m", "95m"));
+    // At evaluation 12 the second penalty has reached the feasible 100 mm
+    // upper bound, but has yet to improve on the initial 95 mm design.
+    let result = parse(&b.run(
+        &[
+            "opt",
+            "case.sp",
+            "--method",
+            "sqp",
+            "--param",
+            "w=10m:100m",
+            "--objective",
+            "v(area);v(out)>=1.7982",
+            "--budget",
+            "12",
+            "--json",
+        ],
+        0,
+    ));
+    let s = &result["summary"];
+    assert_eq!(s["evaluations"].number(), 12.);
+    assert_eq!(s["circuit_evaluations"].number(), 12.);
+    assert!(matches!(s["converged"], Json::False));
+    assert!(s["constraint_margins"]["v(out)>=1.7982"].number() >= 0.);
+    assert_eq!(s["initial_objective"].number(), 0.095);
+    assert!(s["objective"].number() <= s["initial_objective"].number());
+    assert!(s["parameters"]["w"].number() <= 0.095);
+}
+
+#[test]
+fn issue_2106_switch_width_is_invariant_to_supply_offset() {
+    let drop = 1.8e-3;
+    let width = (1.7982 / 18.) * 0.18e-6 / (80e-6 * drop * (1.35 - drop / 2.));
+    for initial in ["11m", "50m"] {
+        let b = Case::new(&POWER_SWITCH.replace("11m", initial));
+        for method in ["dbo", "sqp"] {
+            for limit in ["v(out)>=1.7982", "v(vdd,out)<=1.8m"] {
+                let report = parse(&b.run(
+                    &[
+                        "opt",
+                        "case.sp",
+                        "--method",
+                        method,
+                        "--param",
+                        "w=10m:100m",
+                        "--objective",
+                        &format!("v(area);{limit}"),
+                        "--budget",
+                        "100",
+                        "--json",
+                    ],
+                    0,
+                ));
+                let s = &report["summary"];
+                assert!(s["evaluations"].number() <= 100.);
+                // Known gap: subtracting the two near-1.8 V nodes resolves
+                // the optimum width but can stall SQP in the 1.8 mV hinge.
+                if limit == "v(out)>=1.7982" {
+                    assert!(matches!(s["converged"], Json::True), "{s:?}");
+                } else if matches!(s["converged"], Json::False) {
+                    assert!(report["diagnostics"]
+                        .array()
+                        .iter()
+                        .any(|d| d["code"].string() == "OPT_NOT_CONVERGED"));
+                }
+                assert_eq!(s["evaluations"].number(), s["circuit_evaluations"].number());
+                assert!(s["constraint_margins"][limit].number() >= 0.);
+                assert!(
+                    (s["parameters"]["w"].number() / width - 1.).abs() < 1e-5,
+                    "{s:?}"
+                );
+            }
+        }
+    }
+
+    // The local minimum at 10 mm consumes two evaluations. The next one
+    // starts the new penalty and must still fit inside the original budget.
+    let b = Case::new(POWER_SWITCH);
+    let result = parse(&b.run(
+        &[
+            "opt",
+            "case.sp",
+            "--method",
+            "sqp",
+            "--param",
+            "w=10m:100m",
+            "--objective",
+            "v(area);v(out)>=1.7982",
+            "--budget",
+            "3",
+            "--json",
+        ],
+        1,
+    ));
+    let s = &result["summary"];
+    assert_eq!(s["evaluations"].number(), 3.);
+    assert_eq!(s["circuit_evaluations"].number(), 3.);
+    assert!(matches!(s["converged"], Json::False));
+    assert!(s["constraint_margins"]["v(out)>=1.7982"].number() < 0.);
+}
+
 #[test]
 fn sqp_converges_at_a_binding_voltage_limit() {
     let b = Case::new(DIVIDER);

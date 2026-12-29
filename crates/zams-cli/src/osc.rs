@@ -120,7 +120,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         differentiate(&deck, circuit, options, &flags, workers, &axes)?;
     let diffusion = PhaseDiffusion {
         c: result.c,
-        f0_hz: result.f0_hz,
+        f0_hz: result.f0_hz * orbit.probe_harmonic as f64,
     };
     let noise = offsets
         .into_iter()
@@ -187,7 +187,11 @@ fn differentiate(
         // or diffusion. Reuse the closed orbit without repeating startup.
         intervals *= 2;
         sim.config.osdi_workers = 1;
-        orbit = AutonomousOrbit::shoot(&sim, section(intervals, orbit.period, cross))?;
+        orbit = AutonomousOrbit::shoot_with_crossings(
+            &sim,
+            section(intervals, orbit.period, cross),
+            orbit.crossings,
+        )?;
         checks.check_orbit(orbit.samples())?;
     }
 }
@@ -244,12 +248,14 @@ fn report(
         ..
     } = *result;
     let samples = result.ppv.len();
+    let crossings = orbit.crossings;
+    let probe_hz = f0_hz * orbit.probe_harmonic as f64;
     let closure = orbit.closure_error;
     let iterations = orbit.newton_iterations;
     if json {
         write!(
             out,
-            r#"{{"f0_hz":{f0_hz:e},"period_s":{period:e},"diffusion_s":{c:e},"sigma_dT_s":{sigma_c:e},"certificate":{{"converged":true,"ppv_samples":{samples},"newton_iterations":{iterations},"scaled_closure":{closure:e},"mesh_relative_error":{mesh_error:e},"phase_multiplier":{phase_multiplier:e},"floquet_residual":{floquet_residual:e},"normalization_error":{normalization_error:e}}},"phase_noise":["#
+            r#"{{"f0_hz":{f0_hz:e},"period_s":{period:e},"crossings":{crossings},"probe_hz":{probe_hz:e},"diffusion_s":{c:e},"sigma_dT_s":{sigma_c:e},"certificate":{{"converged":true,"ppv_samples":{samples},"newton_iterations":{iterations},"scaled_closure":{closure:e},"mesh_relative_error":{mesh_error:e},"phase_multiplier":{phase_multiplier:e},"floquet_residual":{floquet_residual:e},"normalization_error":{normalization_error:e}}},"phase_noise":["#
         )?;
         for (i, &(df, level)) in noise.iter().enumerate() {
             let sep = if i == 0 { "" } else { "," };
@@ -263,7 +269,7 @@ fn report(
     } else {
         writeln!(
             out,
-            "f0_hz={f0_hz:e} period_s={period:e} diffusion_s={c:e} sigma_dT_s={sigma_c:e}"
+            "f0_hz={f0_hz:e} period_s={period:e} diffusion_s={c:e} sigma_dT_s={sigma_c:e} crossings={crossings} probe_hz={probe_hz:e}"
         )?;
         writeln!(out, "PPV converged  samples={samples} newton_iterations={iterations} scaled_closure={closure:e} mesh_relative_error={mesh_error:e}")?;
         writeln!(out, "phase_multiplier={phase_multiplier:e} floquet_residual={floquet_residual:e} normalization_error={normalization_error:e}")?;

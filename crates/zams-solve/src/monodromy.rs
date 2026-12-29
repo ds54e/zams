@@ -1382,6 +1382,10 @@ impl AutonomousShooting {
 
 /// A verified free-running orbit on the refined mesh.
 pub struct AutonomousOrbit {
+    /// Rising crossings of the probe section in one complete circuit orbit.
+    pub crossings: usize,
+    /// Number of repetitions of the probe waveform per circuit orbit.
+    pub probe_harmonic: usize,
     pub period: f64,
     pub coarse_period: f64,
     // Retain just the closed N-grid seam for an independent PPV replay.
@@ -1559,6 +1563,7 @@ impl Shot {
 
     fn solve(
         cfg: AutonomousShooting,
+        crossings: usize,
         seed: Arc<[f64]>,
         period: f64,
         open: &mut bool,
@@ -1576,7 +1581,7 @@ impl Shot {
             // Even a small endpoint mismatch can require a large correction
             // in a slow amplitude mode. Verify the section on a settled state.
             if closed && dx.iter().zip(&shot.scale).all(|(d, s)| d.abs() <= *s) {
-                let swing = shot.verify_section(cfg)?;
+                let swing = shot.verify_section(cfg, crossings)?;
                 if (dx[shot.initial.len()] / shot.period).abs() <= tol.rtol + tol.atol / swing {
                     return Ok((shot, iter, swing));
                 }
@@ -1765,9 +1770,52 @@ impl Shot {
             .collect())
     }
 
+    fn interpolate(&self, m: usize, u: f64, i: usize) -> f64 {
+        let left = if m == 0 {
+            &self.initial
+        } else {
+            &self.steps[m - 1].state
+        };
+        let step = &self.steps[m];
+        crate::Quadratic::through(left[i], step.bias[i], step.state[i], GAMMA).at(u)
+    }
+
+    // Interpolate every state at the same section hit. Allow for mesh error
+    // relative to each component's excursion, even if it crosses near zero.
+    fn returns_at(&self, m: usize, u: f64, mesh_rtol: f64) -> bool {
+        self.initial.iter().enumerate().all(|(i, &x)| {
+            let y = self.interpolate(m, u, i);
+            let excursion = self
+                .steps
+                .iter()
+                .map(|s| (s.state[i] - x).abs())
+                .fold(0., f64::max);
+            (x - y).abs() <= self.scale[i] + mesh_rtol * excursion
+        })
+    }
+
+    // Several rises can be unequal lobes of a single waveform. Scale output
+    // phase only when a shift by T/k reproduces the probe on the fine mesh.
+    fn probe_harmonic(&self, p: usize, crossings: usize, tolerance: f64) -> usize {
+        let n = self.steps.len();
+        for k in (2..=crossings)
+            .rev()
+            .filter(|&k| crossings.is_multiple_of(k))
+        {
+            let u = (n % k) as f64 / k as f64;
+            if self.steps.iter().enumerate().all(|(j, step)| {
+                let shifted = self.interpolate((j + 1 + n / k) % n, u, p);
+                (step.state[p] - shifted).abs() <= tolerance
+            }) {
+                return k;
+            }
+        }
+        1
+    }
+
     // Count increasing zero crossings of the TR-BDF2 dense output on [0,T).
     // Split each parabola at its vertex, including crossings hidden between samples.
-    fn verify_section(&self, cfg: AutonomousShooting) -> Result<f64> {
+    fn verify_section(&self, cfg: AutonomousShooting, expected: usize) -> Result<f64> {
         let p = cfg.probe.0;
         let mut left = self.initial[p] - cfg.v_cross;
         let mut lo = left;
@@ -1796,6 +1844,7 @@ impl Shot {
             if m + 1 == self.steps.len() {
                 incoming_slope = (poly.b + 2. * poly.a) / (s.end - s.start);
             }
+            let index = crossings;
             let mut segment = |end: f64| {
                 // Ignore a zero at a segment boundary until its outgoing sign
                 // is known. A tangent contact does not cross the section.
@@ -1815,6 +1864,21 @@ impl Shot {
                 }
             }
             segment(right);
+            // The seam is crossing zero. A shorter closed orbit must repeat
+            // an integral number of times, so only proper divisors qualify.
+            if crossings > index && index > 0 && index < expected && expected.is_multiple_of(index)
+            {
+                let u = poly
+                    .roots()
+                    .into_iter()
+                    .find(|&u| poly.b + 2. * poly.a * u >= 0.)
+                    .ok_or_else(|| error("unresolved interior rising crossing"))?;
+                if self.returns_at(m, u, cfg.mesh_rtol) {
+                    return Err(error(format!(
+                        "autonomous state repeats at crossing {index} of {expected}, use a shorter period"
+                    )));
+                }
+            }
             left = right;
         }
         let swing = hi - lo;
@@ -1832,9 +1896,14 @@ impl Shot {
         {
             return Err(error("phase anchor must be a mid-swing rising crossing"));
         }
-        if crossings != 1 {
+        if crossings != expected {
+            let count = if expected == 1 {
+                "one rising crossing".to_owned()
+            } else {
+                format!("{expected} rising crossings")
+            };
             return Err(error(format!(
-                "expected one rising crossing in [0,T), found {crossings}"
+                "expected {count} in [0,T), found {crossings}"
             )));
         }
         Ok(swing)
@@ -1847,9 +1916,18 @@ impl AutonomousOrbit {
     /// Both meshes must close and contain one resolved crossing. The returned
     /// samples come from a fresh one-period integration on the 2N mesh.
     pub fn shoot(sim: &Simulator, cfg: AutonomousShooting) -> Result<Self> {
+        Self::shoot_with_crossings(sim, cfg, 1)
+    }
+
+    pub(super) fn shoot_with_crossings(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        crossings: usize,
+    ) -> Result<Self> {
         sim.circuit.reject_osdi_delay()?;
         let tol = cfg.shooting;
-        if cfg.probe.0 >= sim.x.len()
+        if crossings == 0
+            || cfg.probe.0 >= sim.x.len()
             || sim.x.len() != sim.circuit.initial().len()
             || !cfg.v_cross.is_finite()
             || !(cfg.min_swing.is_finite() && cfg.min_swing > 0.)
@@ -1886,13 +1964,14 @@ impl AutonomousOrbit {
         {
             return Err(error("autonomous shooting requires unforced smooth deterministic memoryless TR-BDF2 stages without Norton drives"));
         }
-        with_native_entry(sim, || Self::shoot_meshes(sim, cfg, refined))
+        with_native_entry(sim, || Self::shoot_meshes(sim, cfg, refined, crossings))
     }
 
     fn shoot_meshes(
         sim: &Simulator,
         cfg: AutonomousShooting,
         fine_cfg: AutonomousShooting,
+        crossings: usize,
     ) -> Result<Self> {
         let tol = cfg.shooting;
         let mark = sim.snapshot()?;
@@ -1906,7 +1985,7 @@ impl AutonomousOrbit {
                     Shot::record(trial, initial, period, cfg)
                 })
             };
-            let direct = Shot::solve(cfg, seed, period, &mut open, &mut record);
+            let direct = Shot::solve(cfg, crossings, seed, period, &mut open, &mut record);
             // Only reseed a stalled open coarse orbit. A closed orbit
             // failing section verification or mesh agreement must fail.
             if direct.is_err()
@@ -1916,7 +1995,9 @@ impl AutonomousOrbit {
                 && !direct.as_ref().is_err_and(is_fatal_osdi_error)
             {
                 match sim.circuit.hb_shooting_seed(sim.time, cfg) {
-                    Ok((x, period)) => return Shot::solve(cfg, x, period, &mut open, record),
+                    Ok((x, period)) => {
+                        return Shot::solve(cfg, crossings, x, period, &mut open, record)
+                    }
                     Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                     Err(_) => (),
                 }
@@ -1991,6 +2072,8 @@ impl AutonomousOrbit {
         }))?
         .unwrap_or(1.);
         Ok(Self {
+            crossings,
+            probe_harmonic: fine.probe_harmonic(p, crossings, cfg.mesh_rtol * swing),
             period: fine.period,
             coarse_period,
             coarse_initial,
@@ -3504,17 +3587,33 @@ mod tests {
         let contact = 1. - 4. * GAMMA * (1. - GAMMA);
         shot.steps[1].bias[p] = contact;
         cfg.min_swing = 2.;
-        assert_eq!(shot.verify_section(cfg)?, 2.);
+        assert_eq!(shot.verify_section(cfg, 1)?, 2.);
         cfg.min_swing = 2_f64.next_up();
-        let err = shot.verify_section(cfg).unwrap_err();
+        let err = shot.verify_section(cfg, 1).unwrap_err();
         assert!(err.to_string().contains("probe swing"), "{err}");
 
         // Lower the vertex below zero while all three samples stay positive.
         cfg.min_swing = 2.;
         shot.steps[1].bias[p] = contact / 2.;
         assert!(shot.steps[1].bias[p] > 0.);
-        let err = shot.verify_section(cfg).unwrap_err();
+        let err = shot.verify_section(cfg, 1).unwrap_err();
         assert!(err.to_string().contains("found 2"), "{err}");
+        assert_eq!(shot.probe_harmonic(p, 2, 1e-3), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_rejects_two_traversals_even_with_two_requested_crossings() -> Result<()> {
+        let (sim, mut cfg) = oscillator(-0.9, false, 1.)?;
+        cfg.shooting.period = 2. * TAU;
+        // Exercise both an aligned return and one between mesh points.
+        for intervals in [96, 97] {
+            cfg.intervals = intervals;
+            let err = AutonomousOrbit::shoot_with_crossings(&sim, cfg, 2)
+                .err()
+                .expect("accepted twice the fundamental period");
+            assert!(err.to_string().contains("shorter period"), "{err}");
+        }
         Ok(())
     }
 
@@ -4019,7 +4118,7 @@ mod tests {
         cfg.min_swing = 1.9;
         let mark = sim.snapshot()?;
         let shot = Shot::record(&mut sim.replay(&mark)?, sim.x.clone(), TAU, cfg)?;
-        assert!(shot.error <= 1. && shot.verify_section(cfg).is_err());
+        assert!(shot.error <= 1. && shot.verify_section(cfg, 1).is_err());
         let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
         assert!(orbit.newton_iterations > 0);
         Ok(())

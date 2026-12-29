@@ -408,6 +408,11 @@ pub trait DeviceEval: Send + Sync {
     fn shunt_modulation(&self, _pinned: &[bool]) -> Option<(Node, bool, String)> {
         None
     }
+    /// With the indicated voltages held at DC, are all other columns of
+    /// both Jacobians constant? The DC columns remain live for PAC drives.
+    fn has_constant_feedback(&self, _fixed: &dyn Fn(Node) -> bool) -> bool {
+        false
+    }
     /// Known base frequencies in Hz and whether they account for all explicit
     /// time dependence. A partial list can still constrain the transient mesh.
     fn forcing_tones(&self) -> (&[f64], bool) {

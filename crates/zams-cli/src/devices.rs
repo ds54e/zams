@@ -397,19 +397,28 @@ fn scaled_gain(name: &str, gain: f64, scaled: f64) -> Result<f64> {
     Ok(scaled)
 }
 
+// Storage quadrature and knot finding require a memoryless affine law.
+pub(crate) fn affine_law(expr: &Expr) -> bool {
+    affine_expression(expr, false, &|_| false)
+}
+
 // Prove affinity from the complete law, before or after binding inputs.
 // Matching slopes at sampled phases cannot exclude an inactive nonlinear arm.
-pub(crate) fn affine_law(expr: &Expr) -> bool {
+fn affine_expression(expr: &Expr, allow_ddt: bool, fixed: &dyn Fn(&Expr) -> bool) -> bool {
+    let affine = |x: &Expr| affine_expression(x, allow_ddt, fixed);
+    let constant = |x: &Expr| x.constant_value().is_ok() || fixed(x);
     match expr {
         Expr::Number(_) | Expr::Voltage(..) | Expr::Current(_) | Expr::Input(_) => true,
-        Expr::Neg(x) => affine_law(x),
+        Expr::Neg(x) => affine(x),
+        // Before derivative rows are allocated, C and L coefficients
+        // multiply ddt(V) and ddt(I). The operand must itself be affine.
+        Expr::Call(name, args) if allow_ddt && name == "ddt" => {
+            matches!(args.as_slice(), [x] if affine_law(x))
+        }
         Expr::Op(op, x, y) => match op.as_str() {
-            "+" | "-" => affine_law(x) && affine_law(y),
-            "*" => {
-                x.constant_value().is_ok() && affine_law(y)
-                    || y.constant_value().is_ok() && affine_law(x)
-            }
-            "/" => y.constant_value().is_ok_and(|v| v != 0.) && affine_law(x),
+            "+" | "-" => affine(x) && affine(y),
+            "*" => constant(x) && affine(y) || constant(y) && affine(x),
+            "/" => (y.constant_value().is_ok_and(|v| v != 0.) || fixed(y)) && affine(x),
             _ => false,
         },
         _ => false,
@@ -421,7 +430,7 @@ fn affine_load(expr: &Expr, resistor: bool) -> bool {
         // The actual current is (Vp - Vn) / R.
         expr.constant_value().is_ok_and(|r| r > 0.)
     } else {
-        affine_law(expr)
+        affine_expression(expr, true, &|_| false)
     }
 }
 
@@ -437,7 +446,10 @@ impl Extra {
             return Ok(());
         };
         let resistor = match kind {
-            BehaviorKind::Current | BehaviorKind::Charge => false,
+            BehaviorKind::Current
+            | BehaviorKind::Charge
+            | BehaviorKind::Inductance
+            | BehaviorKind::Flux => false,
             BehaviorKind::Resistance { .. } => true,
             _ => return Ok(()),
         };
@@ -1865,6 +1877,21 @@ impl DeviceEval for Behavior {
             .then(|| (out, sign == "+", format!("{ports:?}:{law:?}")))
     }
 
+    fn has_constant_feedback(&self, fixed: &dyn Fn(Node) -> bool) -> bool {
+        // ddt arguments have their own equations by now. A storage
+        // coefficient may depend only on ideal DC voltages for this proof.
+        self.has_nonlinear_charge()
+            && self.resistor.is_none()
+            && self.is_time_invariant()
+            && self.derivatives.iter().all(|(_, arg)| affine_law(arg))
+            && affine_expression(&self.expr, false, &|coefficient| {
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &node)| !coefficient.reads_input(i) || fixed(node))
+            })
+    }
+
     fn resist_entry(&self, row: usize, col: usize) -> bool {
         // Only the two output equations receive current. Controls are
         // read-only. An output terminal is also a control only if the
@@ -2134,6 +2161,16 @@ impl DeviceEval for Behavior {
 #[cfg(test)]
 mod tests {
     use super::passive_rank;
+
+    #[test]
+    fn issue_2108_derivatives_are_affine_only_for_load_binding() -> crate::Result<()> {
+        let rate = super::Expr::parse_live("2p*ddt(v(o))", true)?;
+        assert!(!super::affine_law(&rate));
+        assert!(super::affine_load(&rate, false));
+        let nonlinear = super::Expr::parse_live("ddt(v(o)^2)", true)?;
+        assert!(!super::affine_load(&nonlinear, false));
+        Ok(())
+    }
 
     #[test]
     fn b_source_prefixes_preserve_voltage_and_current_laws() -> crate::Result<()> {

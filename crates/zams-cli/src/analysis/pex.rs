@@ -372,13 +372,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     }
     let build = |cards: &Cards, net| -> Result<LoadedDeck> {
         let plan = plan(cards, &flags, net)?;
-        let mut deck = plan.point(0, &plan.models)?;
-        if cards.control.radians {
-            for measure in &mut deck.measures {
-                measure.phase_radians();
-            }
-        }
-        Ok(deck)
+        plan.point(0, &plan.models)
     };
     // The active .meas can be scoped or conditional. Discover it before
     // solving, then bind the same sources for every counterfactual.

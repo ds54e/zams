@@ -867,6 +867,79 @@ fn differential_dc_scalar_matches_last_level_and_replays() {
 }
 
 #[test]
+fn issue_2098_phase_units_follow_each_ac_measurement() {
+    let c = Case::new();
+    let deck = "phase in radians, later plots in degrees
+V1 in 0 DC 1 AC 1
+R1 in o 1k
+C1 o 0 1n
+.meas ac top find vp(o) at=100k
+.control
+set units=radians
+ac dec 5 1k 1meg
+meas ac ph find vp(o) at=100k
+meas ac f45 when vp(o)=-0.785398 fall=1
+set units=degrees
+measure ac phdeg find vp(o) at=100k
+meas ac fdeg when vp(o)=-45 fall=1
+.endc
+.end";
+    for src in [
+        deck.to_owned(),
+        deck.replace(
+            "phase in radians, later plots in degrees",
+            "simulator lang=spice",
+        ),
+        deck.replace(".endc", "set units=radians\n.endc"),
+        deck.replace("measure ac", ".endc\n.control\nmeasure ac"),
+    ] {
+        c.write("rc.sp", src);
+        let ac = c.check(&["ac", "rc.sp", "--probe", "v(o)", "--json"], 0);
+        let doc = json::parse(std::str::from_utf8(&ac.stdout).unwrap());
+        let metrics = doc["runs"].array()[0]["metrics"].array();
+        let mc = super::deterministic_cli(
+            &c.0,
+            &[
+                "mc",
+                "rc.sp",
+                "--analysis",
+                "ac",
+                "--runs",
+                "1",
+                "--spec",
+                "f45 < 10k",
+                "--min-yield",
+                "100",
+            ],
+            1,
+        );
+        let mut lines = std::str::from_utf8(&mc).unwrap().lines();
+        let mut fields = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .zip(lines.next().unwrap().split(','));
+        let phase = -(std::f64::consts::TAU * 0.1).atan();
+        for (name, expected) in [
+            ("top", phase),
+            ("ph", phase),
+            ("phdeg", phase.to_degrees()),
+            ("f45", 159361.4),
+            ("fdeg", 159361.4),
+        ] {
+            let value =
+                metrics.iter().find(|m| m["name"].string() == name).unwrap()["value"].number();
+            // The dec-5 grid interpolates the two thresholds within 0.1 Hz.
+            assert!((value / expected - 1.).abs() < 1e-6, "{name} {value}");
+            let key = format!("{name}_mean");
+            let mean = fields.clone().find(|(k, _)| *k == key).unwrap().1;
+            assert_eq!(mean.parse::<f64>().unwrap(), value);
+        }
+        assert_eq!(fields.find(|(k, _)| *k == "yield").unwrap().1, "0");
+    }
+}
+
+#[test]
 fn ac_phase_units_apply_to_mc_crossings_campaigns_and_extracted_corners() {
     let c = Case::new();
     let rc = "RC low-pass

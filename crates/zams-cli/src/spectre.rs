@@ -1009,6 +1009,7 @@ impl Template {
             cards.control = std::mem::take(&mut flat.control);
         } else {
             cards.control.present = flat.control.present;
+            cards.control.units = std::mem::take(&mut flat.control.units);
         }
         cards.has_control_output = runs.iter().any(crate::cards::ControlRun::has_output);
         if runs.len() > 1 {

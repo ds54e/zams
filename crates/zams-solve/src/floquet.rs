@@ -401,13 +401,26 @@ impl std::fmt::Debug for AutonomousOrbit {
 impl AutonomousOrbit {
     /// Shoot from a rising section, preserving the caller's state and startup sources.
     pub fn shoot(sim: &Simulator, cfg: AutonomousShooting) -> crate::Result<Self> {
+        Self::shoot_with_crossings(sim, cfg, 1)
+    }
+
+    /// Shoot a multiplier output whose startup state returns after the given
+    /// number of rising crossings. Both meshes must reproduce that count.
+    pub fn shoot_with_crossings(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        crossings: usize,
+    ) -> crate::Result<Self> {
+        let shoot = |sim: &Simulator| {
+            shooting::AutonomousOrbit::shoot_with_crossings(sim, cfg, crossings).map(Self)
+        };
         if let Some(start) = seeded_start(sim)? {
             return sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |replay| {
                 replay.time = start;
-                shooting::AutonomousOrbit::shoot(replay, cfg).map(Self)
+                shoot(replay)
             });
         }
-        shooting::AutonomousOrbit::shoot(sim, cfg).map(Self)
+        shoot(sim)
     }
 
     forced::readouts! {

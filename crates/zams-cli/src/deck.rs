@@ -1421,13 +1421,7 @@ fn single_point(
     if plan.template.point_count() != 1 {
         return Err("this command requires a single deck point".into());
     }
-    let mut deck = plan.point(0, &plan.models)?;
-    if flags.contains_key("--spef") && cards.control.radians {
-        for measure in &mut deck.measures {
-            measure.phase_radians();
-        }
-    }
-    Ok(deck)
+    plan.point(0, &plan.models)
 }
 
 pub(super) struct DeckPlan<'a> {
@@ -1439,7 +1433,7 @@ pub(super) struct DeckPlan<'a> {
     pub saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
     draw_island: &'a str,
-    scalar_ac_radians: bool,
+    phase_units: Option<&'a crate::cards::PhaseUnits>,
     pub resample_params: bool,
     pub line_domain: crate::mtline::Domain,
     use_sp_ports: bool,
@@ -1945,8 +1939,8 @@ impl<'a> DeckPlan<'a> {
             saves: cards.saves_for(cards.analysis.as_deref().unwrap_or_default()),
             template,
             draw_island: &cards.draw_island,
-            scalar_ac_radians: cards.control.radians
-                && flags.get("--analysis").is_some_and(|a| a == "ac"),
+            // The sequential VM applies units itself as it executes each command.
+            phase_units: (!cards.invocation.sequential).then_some(&cards.control.units),
             line_domain: crate::mtline::Domain::Transient,
             transient: cards.analysis.as_deref() == Some("tran"),
             linearize_sources: matches!(analysis, "sens" | "tranmatch")
@@ -2674,10 +2668,8 @@ impl<'a> DeckPlan<'a> {
         loaded.dc_list = dc_list;
         let mut measures = measures;
         for measure in &mut measures {
-            // MC and study bind fresh measurements for each draw. Convert phase
-            // thresholds here as well as phase results, before recording samples.
-            if self.scalar_ac_radians && measure.analysis == "ac" {
-                measure.phase_radians();
+            if let Some(units) = self.phase_units {
+                units.apply(measure);
             }
             measure
                 .bind_names(&loaded)
@@ -2712,6 +2704,39 @@ mod milliohm_mesh;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_2098_ac_units_bind_even_without_an_analysis_flag() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let file = dir.0.join("units.sp");
+        let src = "mixed analyses
+V1 in 0 DC 1 AC 1
+R1 in o 1k
+C1 o 0 1n
+.meas ac ph find vp(o) at=100k
+.tran 1n 10n
+.ac dec 5 1k 1meg
+.control
+set units=radians
+.endc
+.end";
+        std::fs::write(&file, src)?;
+        for analysis in [None, Some("ac"), Some("tran")] {
+            let deck = load_single_deck(&file, &BTreeMap::new(), false, analysis)?;
+            let (_, hz, radians) = deck.measures[0].wire_objective()?;
+            assert_eq!(hz, 100e3);
+            assert!(radians);
+        }
+        std::fs::write(&file, src.replace(".meas ac", ".meas"))?;
+        let err = load_deck(&file, &BTreeMap::new())
+            .err()
+            .expect("untyped .meas was ignored");
+        assert!(
+            err.to_string().contains("expected .meas tran|dc|ac"),
+            "{err}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn mixed_sources_start_transient_at_first_pwl_sample_after_dc() -> Result<()> {

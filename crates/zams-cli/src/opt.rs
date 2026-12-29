@@ -1645,6 +1645,7 @@ impl Problem {
         y: &[f64],
         dy: &[Vec<f64>],
         scale: &mut Option<f64>,
+        limit_units: &[f64],
     ) -> Solve<(f64, Objective)> {
         let expr = self.spec.cost.as_ref().unwrap();
         let f = expr.value(y, 0.);
@@ -1656,24 +1657,21 @@ impl Problem {
         // a steep objective can reward movement farther outside a limit.
         // Round the L1 hinge just inside the feasible side, using the same
         // correction and derivative for the projection and the penalty.
-        const WIDTH: f64 = 1e-8;
         const WEIGHT: f64 = 4.;
         let mut projected = y.to_vec();
         let mut slopes = vec![1.; y.len()];
         let mut violation = 0.;
         let mut normal = vec![0.; self.variables.len()];
-        for limit in &self.spec.limits {
-            let unit = if limit.bound == 0. {
-                1.
-            } else {
-                limit.bound.abs()
-            };
+        for (limit, &unit) in self.spec.limits.iter().zip(limit_units) {
+            // Keep the hinge resolvable when subtracting a large offset,
+            // but no wider than one SQP tolerance on the new scale.
+            let width = (1e-8 * (limit.bound.abs() / unit)).clamp(1e-8, 1e-6);
             let margin = limit.margin(y) / unit;
-            if margin >= WIDTH {
+            if margin >= width {
                 continue;
             }
-            let slope = (1. - margin / WIDTH).min(1.);
-            let correction = (-margin).max(0.) + 0.5 * WIDTH * slope * slope;
+            let slope = (1. - margin / width).min(1.);
+            let correction = (-margin).max(0.) + 0.5 * width * slope * slope;
             projected[limit.probe] += limit.sign * unit * correction;
             slopes[limit.probe] -= slope;
             violation += correction;
@@ -1729,100 +1727,131 @@ impl Problem {
             x: Vec<f64>,
             y: Vec<f64>,
             objective: f64,
-            merit: f64,
         }
+        let limits = &self.spec.limits;
+        let feasible = |o: &Observation| limits.iter().all(|l| l.margin(&o.y) >= 0.);
+        let mut limit_units: Vec<_> = limits
+            .iter()
+            .map(|l| if l.bound == 0. { 1. } else { l.bound.abs() })
+            .collect();
         let mut observations = Vec::new();
         let mut scale = None;
-        let mut evaluate = |unit: &[f64]| {
-            let x = self.physical(unit);
-            let (y, dy) = self.measure(&x)?;
-            let (objective, score) = self.merit(&y, &dy, &mut scale)?;
-            observations.push(Observation {
-                x,
-                y,
-                objective,
-                merit: score.value,
-            });
-            Ok(score)
-        };
         let bounds = vec![[0., 1.]; initial.len()];
-        let mut report = optimizer.optimize_with_budget(
-            initial,
-            &bounds,
-            OptimizeTarget::Minimize(&mut evaluate),
-            budget,
-        )?;
-
-        // A steep initial slope can shrink the gradient below the absolute
-        // tolerance even when the merit is still above it. In local units,
-        // allow sqrt(tol) for the residual above that threshold and tol below.
-        // Also accept a linearized distance to zero merit within one design
-        // tolerance (as for a nearly exact squared target).
-        let tol = optimizer.local.tolerance;
-        let mut remaining = budget - report.evaluations;
-        let mut merit_unit = 1.;
-        while report.converged {
-            let best = &report.best;
-            let local = response_scale(best.objective, &best.gradient);
-            if (local > tol && best.kkt_residual <= tol.sqrt() * local)
-                || best.kkt_residual <= tol * local
-                || best.objective.abs() <= tol * local
-            {
-                break;
-            }
-            if remaining == 0 {
-                report.converged = false;
-                break;
-            }
-            // Restart only SQP. The incumbent is in the last pass's units,
-            // while new evaluations still use the original merit scale.
-            optimizer.global.initial_points = 0;
-            optimizer.global.ei_points = 0;
-            merit_unit *= local;
-            let mut cached = Some(Objective {
-                value: best.objective,
-                gradient: best.gradient.clone(),
-            });
-            let mut refine = |unit: &[f64]| {
-                let (mut score, divisor) = match cached.take() {
-                    Some(score) => (score, local),
-                    None => (evaluate(unit)?, merit_unit),
-                };
-                score.value /= divisor;
-                for g in &mut score.gradient {
-                    *g /= divisor;
-                }
+        let mut start = initial.to_vec();
+        let mut retries = 0;
+        let mut evaluations = 0;
+        let mut circuit_evaluations = 0;
+        let (candidate, converged, alternatives) = loop {
+            let before = observations.len();
+            let mut evaluate = |unit: &[f64]| {
+                let x = self.physical(unit);
+                let (y, dy) = self.measure(&x)?;
+                let (objective, score) = self.merit(&y, &dy, &mut scale, &limit_units)?;
+                observations.push(Observation { x, y, objective });
                 Ok(score)
             };
-            report = optimizer.optimize_with_budget(
-                &best.design,
+            let mut report = optimizer.optimize_with_budget(
+                &start,
                 &bounds,
-                OptimizeTarget::Minimize(&mut refine),
-                remaining + 1,
+                OptimizeTarget::Minimize(&mut evaluate),
+                budget - evaluations,
             )?;
-            // The first evaluation reuses the incumbent without a solve.
-            if report.evaluations == 1 {
-                break;
+            evaluations += report.evaluations;
+            circuit_evaluations += report.circuit_evaluations;
+
+            // A steep initial slope can shrink the gradient below the absolute
+            // tolerance even when the merit is still above it. In local units,
+            // allow sqrt(tol) for the residual above that threshold and tol below.
+            // Also accept a linearized distance to zero merit within one design
+            // tolerance (as for a nearly exact squared target).
+            let tol = optimizer.local.tolerance;
+            let mut remaining = budget - evaluations;
+            let mut merit_unit = 1.;
+            while report.converged {
+                let best = &report.best;
+                let local = response_scale(best.objective, &best.gradient);
+                if (local > tol && best.kkt_residual <= tol.sqrt() * local)
+                    || best.kkt_residual <= tol * local
+                    || best.objective.abs() <= tol * local
+                {
+                    break;
+                }
+                if remaining == 0 {
+                    report.converged = false;
+                    break;
+                }
+                // Restart only SQP. The incumbent is in the last pass's units,
+                // while new evaluations still use the original merit scale.
+                optimizer.global.initial_points = 0;
+                optimizer.global.ei_points = 0;
+                merit_unit *= local;
+                let mut cached = Some(Objective {
+                    value: best.objective,
+                    gradient: best.gradient.clone(),
+                });
+                let mut refine = |unit: &[f64]| {
+                    let (mut score, divisor) = match cached.take() {
+                        Some(score) => (score, local),
+                        None => (evaluate(unit)?, merit_unit),
+                    };
+                    score.value /= divisor;
+                    for g in &mut score.gradient {
+                        *g /= divisor;
+                    }
+                    Ok(score)
+                };
+                report = optimizer.optimize_with_budget(
+                    &best.design,
+                    &bounds,
+                    OptimizeTarget::Minimize(&mut refine),
+                    remaining + 1,
+                )?;
+                // The first evaluation reuses the incumbent without a solve.
+                if report.evaluations == 1 {
+                    break;
+                }
+                remaining -= report.evaluations - 1;
+                evaluations += report.evaluations - 1;
+                circuit_evaluations += report.circuit_evaluations - 1;
             }
-            remaining -= report.evaluations - 1;
-        }
-        // Never trade a feasible observation for a lower penalized value
-        // outside the limits, including on an interrupted line search.
-        let feasible = |o: &Observation| self.spec.limits.iter().all(|l| l.margin(&o.y) >= 0.);
-        let x = self.physical(&report.best.design);
-        let candidate = observations
-            .iter()
-            .find(|o| o.x == x)
-            .ok_or("no evaluated design")?;
-        let converged = report.converged && feasible(candidate);
-        let best = if feasible(candidate) {
-            candidate
-        } else {
-            observations
+
+            let x = self.physical(&report.best.design);
+            let candidate = observations[before..]
                 .iter()
-                .filter(|o| feasible(o))
-                .min_by(|a, b| a.merit.total_cmp(&b.merit))
-                .unwrap_or(candidate)
+                .rev()
+                .find(|o| o.x == x)
+                .ok_or("no evaluated design")?;
+            if feasible(candidate) {
+                break (candidate, report.converged, &observations[..before]);
+            }
+            // A large DC offset can make even a binding violation cheap.
+            // Increase only the violated penalties, using the observed gap
+            // as a response scale. Restart SQP so no model or line search
+            // compares different merit functions. Bound retries even when
+            // the caller supplies no budget and the limits are impossible.
+            if evaluations == budget || retries == 6 {
+                break (candidate, false, &observations[..]);
+            }
+            for (limit, unit) in limits.iter().zip(&mut limit_units) {
+                let gap = -limit.margin(&candidate.y);
+                if gap > 0. {
+                    *unit = (0.1 * unit.min(gap)).max(f64::MIN_POSITIVE);
+                }
+            }
+            start = report.best.design;
+            optimizer.global.initial_points = 0;
+            optimizer.global.ei_points = 0;
+            retries += 1;
+        };
+        // Merit values from different attempts are incomparable. Only the
+        // final candidate can carry the last attempt's convergence result.
+        let earlier = alternatives
+            .iter()
+            .filter(|o| feasible(o))
+            .min_by(|a, b| a.objective.total_cmp(&b.objective));
+        let (best, converged) = match earlier {
+            Some(o) if !feasible(candidate) || o.objective < candidate.objective => (o, false),
+            _ => (candidate, converged),
         };
         let margins = self
             .spec
@@ -1836,8 +1865,8 @@ impl Problem {
             initial_objective: observations[0].objective,
             responses: self.spec.responses(&best.y),
             margins,
-            evaluations: observations.len(),
-            circuit_evaluations: observations.len(),
+            evaluations,
+            circuit_evaluations,
             converged,
             details: Details::default(),
         })

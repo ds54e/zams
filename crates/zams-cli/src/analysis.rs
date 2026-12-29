@@ -1263,9 +1263,6 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             }
         }
     }
-    if command == "ac" && cards.control.radians {
-        flags.insert("control-radians".into(), String::new());
-    }
     let grid = (mismatch(command) || (command == "mc" && flags.contains_key("--method")))
         .then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref(), command)?;
@@ -1435,11 +1432,6 @@ fn run_point(
     }
     if command == "xf" {
         return lti::xf(&deck, flags, table, grid_workers);
-    }
-    if command == "ac" && flags.contains_key("control-radians") {
-        for m in &mut deck.measures {
-            m.phase_radians();
-        }
     }
     if matches!(command, "ac" | "noise" | "stb") {
         return lti::run(command, &deck, flags, table, grid_workers);

@@ -94,7 +94,7 @@ impl Options {
         let resistances = deck.resistances(&circuit)?;
         let mut sim = resistances.start(circuit, config, vec![])?;
         resistances.advance(&mut sim, self.start)?;
-        let (cross, estimate, swing) = seed(&mut sim, probe, stop, &resistances)?;
+        let (cross, estimate, swing, crossings) = seed(&mut sim, probe, stop, &resistances)?;
         // A nominal guess can be far outside Newton's basin at another corner.
         // Prefer the local estimate when successive cycles resolve the difference.
         let period = self
@@ -133,30 +133,57 @@ impl Options {
         // toward uniform scaling only on that stall. Each retry tightens
         // closure and repeats both meshes and the independent replay.
         let relative = cfg.shooting.rtol;
-        let shoot = |v_cross| {
+        let shoot = |v_cross, crossings, period| {
             let mut cfg = AutonomousShooting { v_cross, ..cfg };
-            let mut result = AutonomousOrbit::shoot(&sim, cfg);
+            cfg.shooting.period = period;
+            let mut result = AutonomousOrbit::shoot_with_crossings(&sim, cfg, crossings);
             for rtol in [relative / 8., relative / 64., 0.] {
                 if !result.as_ref().is_err_and(gmres_stalled) {
                     break;
                 }
                 cfg.shooting.rtol = rtol;
-                result = AutonomousOrbit::shoot(&sim, cfg);
+                result = AutonomousOrbit::shoot_with_crossings(&sim, cfg, crossings);
             }
             result
         };
-        let orbit = match shoot(cross) {
-            // The seed is the endpoint just after the rising crossing.
-            // Anchoring the section there eliminates the initial phase
-            // residual. Stay inside the measured swing, away from extrema.
-            Err(e) if gmres_stalled(&e) && (sim.x[probe.0] - cross).abs() < 0.1 * swing => {
-                shoot(sim.x[probe.0])?
+        let mut count = crossings;
+        let orbit = loop {
+            let guess = period / (crossings / count) as f64;
+            let result = match shoot(cross, count, guess) {
+                // The seed is the endpoint just after the rising crossing.
+                // Anchoring the section there eliminates the initial phase
+                // residual. Stay inside the measured swing, away from extrema.
+                Err(e) if gmres_stalled(&e) && (sim.x[probe.0] - cross).abs() < 0.1 * swing => {
+                    shoot(sim.x[probe.0], count, guess)
+                }
+                result => result,
+            };
+            // Interpolation of small startup currents can suggest a multiple
+            // of the period. Retry only a proper divisor identified by the
+            // full-state return check, with fresh solves on both meshes.
+            if let Err(e) = &result {
+                if let Some(shorter) = shorter_return(e, count) {
+                    count = shorter;
+                    continue;
+                }
             }
-            result => result?,
+            break result?;
         };
         resistances.check_orbit(orbit.samples())?;
         Ok((orbit, probe))
     }
+}
+
+fn shorter_return(e: &zams_api::AmsError, count: usize) -> Option<usize> {
+    let zams_api::AmsError::ProtocolViolation(message) = e else {
+        return None;
+    };
+    let n: usize = message
+        .strip_prefix("autonomous state repeats at crossing ")?
+        .strip_suffix(&format!(" of {count}, use a shorter period"))?
+        .parse()
+        .ok()?;
+    (n > 0 && n < count && count.is_multiple_of(n)).then_some(n)
 }
 
 fn gmres_stalled(e: &zams_api::AmsError) -> bool {
@@ -179,16 +206,41 @@ impl Cycle {
                 < rtol * (self.high - self.low)
     }
 
-    fn settled(&self, other: &Self) -> bool {
+    fn repeats(&self, other: &Self, rtol: f64) -> bool {
         // A single tank can plateau while the relative phase or the
         // amplitude of a second tank still drifts. Compare the complete
         // state at the same rising crossing, including branch currents.
-        self.agrees(other, SETTLED_RTOL)
+        self.agrees(other, rtol)
             && self
                 .section
                 .iter()
                 .zip(&other.section)
-                .all(|(&x, &y)| (x - y).abs() <= 1e-9 + SETTLED_RTOL * x.abs().max(y.abs()))
+                .all(|(&x, &y)| (x - y).abs() <= 1e-9 + rtol * x.abs().max(y.abs()))
+    }
+
+    fn last_period(&self, recent: &VecDeque<Self>) -> Option<(f64, usize)> {
+        // A multiplier can cross the same probe section several times per
+        // orbit. Find the shortest return of the circuit, checking the
+        // intervening crossings against the preceding orbit as well.
+        let cycles = std::iter::once(self).chain(recent.iter().rev());
+        let mut period = 0.;
+        for (i, cycle) in cycles.clone().take(recent.len().div_ceil(2)).enumerate() {
+            period += cycle.period;
+            let count = i + 1;
+            if cycles
+                .clone()
+                .take(count)
+                .zip(cycles.clone().skip(count))
+                .all(|(a, b)| a.repeats(b, SEED_RTOL))
+            {
+                return Some((period, count));
+            }
+        }
+        // Short or still-settling transients may only resolve the probe.
+        recent
+            .back()
+            .filter(|old| self.agrees(old, SEED_RTOL))
+            .map(|_| (self.period, 1))
     }
 }
 
@@ -199,7 +251,7 @@ fn seed(
     probe: Node,
     stop: f64,
     resistances: &crate::devices::resistance::Resistances,
-) -> Result<(f64, f64, f64)> {
+) -> Result<(f64, f64, f64, usize)> {
     let mut window = 32. * sim.config.max_step;
     let mut cross = sim.x[probe.0];
     let mut cycle_low = cross;
@@ -237,18 +289,21 @@ fn seed(
                             .collect(),
                     };
                     let settled = recent.len() == SETTLED_CYCLES
-                        && recent.iter().all(|old| cycle.settled(old));
-                    // For short decks use the last consistent pair when
-                    // there is no longer time to observe another cycle.
-                    let last_pair = stop - hit <= period
-                        && recent
-                            .back()
-                            .is_some_and(|old| cycle.agrees(old, SEED_RTOL));
-                    if (settled || last_pair)
-                        && (cross - cycle_low).min(cycle_high - cross) > 0.15 * swing
+                        && recent.iter().all(|old| cycle.repeats(old, SETTLED_RTOL));
+                    if (cross - cycle_low).min(cycle_high - cross) > 0.15 * swing
                         && swing > 8. * (1e-9 + 2e-7 * cross.abs())
                     {
-                        return Ok((cross, period, swing));
+                        if settled {
+                            return Ok((cross, period, swing, 1));
+                        }
+                        // Unevenly spaced crossings can leave a short interval
+                        // just before a long final stretch with no more hits.
+                        let longest = recent.iter().map(|old| old.period).fold(period, f64::max);
+                        if stop - hit <= longest {
+                            if let Some((full, crossings)) = cycle.last_period(&recent) {
+                                return Ok((cross, full, swing, crossings));
+                            }
+                        }
                     }
                     if recent.len() == SETTLED_CYCLES {
                         recent.pop_front();
@@ -292,6 +347,30 @@ mod tests {
     use zams_solve::{CircuitBuilder, Config, Source};
 
     #[test]
+    fn seed_handles_a_short_interval_before_the_last_long_gap() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        let node = builder.node("out");
+        let wave = [0., 1., 3., 4., 6., 7., 9.]
+            .into_iter()
+            .flat_map(|t| [(t - 0.25, -1.), (t, 0.), (t + 0.25, 1.)])
+            .skip(1)
+            .collect();
+        builder.voltage(node, GROUND, Source::Pwl(wave));
+        let config = Config {
+            max_step: 1. / 32.,
+            initial_step: 1. / 32.,
+            adaptive: false,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(builder.build()?, config, vec![], true)?;
+        let checks = crate::devices::resistance::Resistances::bind(&[], &sim.circuit)?;
+        // The last rise at 7 s is 1 s after the previous rise and 2 s before the next.
+        let (_, period, _, crossings) = seed(&mut sim, node, 8.5, &checks)?;
+        assert_eq!((period, crossings), (3., 2));
+        Ok(())
+    }
+
+    #[test]
     fn seed_retains_complete_cycles_across_window_boundaries() -> Result<()> {
         let mut builder = CircuitBuilder::new();
         let node = builder.node("out");
@@ -311,7 +390,8 @@ mod tests {
         let mut sim = Simulator::new(builder.build()?, config, vec![], true)?;
         // Windows end at 1, 3 and 3.25 s. No window contains three rises.
         let checks = crate::devices::resistance::Resistances::bind(&[], &sim.circuit)?;
-        let (level, period, swing) = seed(&mut sim, node, 3.25, &checks)?;
+        let (level, period, swing, crossings) = seed(&mut sim, node, 3.25, &checks)?;
+        assert_eq!(crossings, 1);
         assert_eq!((level, period, swing), (0., 1., 2.));
         Ok(())
     }

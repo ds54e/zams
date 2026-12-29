@@ -229,6 +229,95 @@ fn osc_preserves_autonomous_waveform_and_offers_human_ranking() {
 }
 
 #[test]
+fn issue_2107_multiplied_outputs_recover_the_core_period() {
+    let deck = Deck::new(
+        "push-push core with a behavioural pair and a squarer
+L1 p 0 5n
+L2 n 0 5n
+C1 p 0 5.066p
+C2 n 0 5.066p
+R1 p 0 300
+R2 n 0 300
+Bp 0 p I='-3m*tanh(8*(v(n)-v(p)))'
+Bn 0 n I='3m*tanh(8*(v(n)-v(p)))'
+Bo 0 out I='20m*(v(p)*v(p)+v(n)*v(n))'
+Rl out 0 200
+Co out 0 0.2p
+Ik p n PWL(0 0 0.1n 5m 0.4n 5m 0.5n 0)
+.tran 2p 60n 0 2p
+.end",
+    );
+    let core = deck.frequency("v(p)");
+    assert!((core * 1.00115e-9 - 1.).abs() < 1e-5);
+    let osc = ["osc", "osc.sp", "--probe", "v(out)"];
+    for extra in [&[][..], &["--period", "1.0011n"]] {
+        let out = deck.run(&[&osc[..], extra].concat(), true);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("crossings=2"));
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("time_s,v(out)"));
+        let wave: Vec<(f64, f64)> = lines
+            .map(|row| {
+                let (t, v) = row.split_once(',').unwrap();
+                (t.parse().unwrap(), v.parse().unwrap())
+            })
+            .collect();
+        let period = wave.last().unwrap().0 - wave[0].0;
+        assert!((period * core - 1.).abs() < 1e-5, "{period}");
+        // The output crosses 5 V twice during one full core period.
+        assert_eq!(
+            wave.windows(2)
+                .filter(|w| w[0].1 < 5. && w[1].1 >= 5.)
+                .count(),
+            2
+        );
+    }
+    let sens = deck.run(&[&osc[..], &["--sens", "C1", "--json"]].concat(), true);
+    let doc = parse(std::str::from_utf8(&sens.stdout).unwrap());
+    assert!((doc["summary"]["period_s"].number() * core - 1.).abs() < 5e-5);
+    assert_eq!(doc["summary"]["crossings"].number(), 2.);
+    assert_eq!(
+        doc["summary"]["probe_hz"].number(),
+        2. * doc["summary"]["f0_hz"].number()
+    );
+    assert!(parameter(&doc["summary"], "C1")["df0_dp"].number() < 0.);
+    let noise = |probe: &str, fundamental: f64| {
+        let out = deck.run(
+            &[
+                "pss",
+                "osc.sp",
+                "--autonomous",
+                "--probe",
+                probe,
+                "--pnoise",
+                "--frequency",
+                "100k",
+            ],
+            true,
+        );
+        let csv = String::from_utf8(out.stdout).unwrap();
+        let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        let f0 = row[2].parse::<f64>().unwrap();
+        assert!((f0 / fundamental - 1.).abs() < 1e-5, "{csv}");
+        row[1].parse::<f64>().unwrap()
+    };
+    // At offsets well outside the linewidth, multiplying phase by N
+    // raises single-sideband noise by 20 log10(N) dB.
+    let increase = noise("v(out)", core) - noise("v(p)", core);
+    assert!((increase - 20. * 2_f64.log10()).abs() < 0.01, "{increase}");
+
+    // The tank coordinates are in quadrature. cos(3a) = cos(a)^3 - 3 cos(a) sin(a)^2.
+    deck.write(&TANK.replace(
+        ".tran 200p 400n",
+        "Btrip out 0 V=v(tank)*(v(tank)^2-750*i(Vsense)^2)\n.tran 40p 800n 0 40p",
+    ));
+    let tank = deck.frequency("v(tank)");
+    assert!((deck.frequency("v(out)") / tank - 1.).abs() < 1e-5);
+    let increase = noise("v(out)", tank) - noise("v(tank)", tank);
+    assert!((increase - 20. * 3_f64.log10()).abs() < 0.01, "{increase}");
+}
+
+#[test]
 fn osc_cubic_tank_starts_from_stored_charge() {
     let deck = Deck::new(
         "Cubic sustaining current

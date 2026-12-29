@@ -88,17 +88,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     // import separate so a binding change cannot be charged to the last edit.
     let after_step = edits.len() + 1;
     let solve = |step: usize| -> Result<MetricValue> {
-        let (plan, cards) = if step == after_step {
-            (&after, &new_cards)
-        } else {
-            (&before, &old_cards)
-        };
+        let plan = if step == after_step { &after } else { &before };
         let mut deck = plan.point(0, &plan.models)?;
-        if cards.control.radians {
-            for m in &mut deck.measures {
-                m.phase_radians();
-            }
-        }
         let circuit = if step == 0 || step == after_step {
             deck.circuit()?
         } else {
