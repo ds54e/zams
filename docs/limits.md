@@ -224,6 +224,7 @@ The Berkeley BSIM4 adapter batches by default. For [qualification](pdk.md#qualif
 - [Analog checkpoints](netlists.md#incremental-ams) bind solver settings and startup history. Regenerate older MX checkpoints for exact continuation. Keep charge tolerance fixed.
 - [Coupled reuse](cosim.md#reuse-a-coupled-boundary) restores one prefix and replays digital exchanges from zero. Edits to sources or pins invalidate reuse. Use `--verify-cold` to compare with a fresh run.
 - CLI [transient sensitivities](sensitivity.md#checkpointed-transient-sensitivity) require a terminal voltage referenced to ground. Derivatives hold the accepted time grid fixed. Use cx or ax. Specify a positive checkpoint budget once. Both full tape and replay reject `.ic` DC clamps, UIC and Spectre `skipdc=yes`. Checkpoint replay also rejects switches, hysteresis, noise, TRAL, projected startup and non-replayable hidden state. The snapshot budget does not bound total process memory.
+- [Eye measurements](analyses.md#eye-measurements-and-clock-recovery) with `eye` process up to 2,000,000 accepted TR-BDF2 steps per word. `eye --sens` stores the trajectory for the adjoint and limits it to the smaller of 65,536 steps and 524,288 divided by the number of solver unknowns. Omit `--sens` if you only need the four measurements.
 
 ## Automatic feedback search
 

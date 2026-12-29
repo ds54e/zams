@@ -72,12 +72,122 @@ fn eye_uses_lte_independently_of_the_print_grid() {
         assert_eq!(across_threads(&coarse, &args), across_threads(&fine, &args));
     }
     let tiny = Fixture::new(&RC.replace("4n\n", "4n 0 1f\n"));
+    rejected(&tiny, RC_EYE, 3, "transient step budget");
     rejected(
         &tiny,
         &[RC_EYE, &["--sens", "C1"]].concat(),
         3,
         "tape limit",
     );
+}
+
+// x^7 + x^6 + 1, starting with 0000001. The first 26 UIs alone
+// need more accepted steps than fit on the five-section adjoint tape.
+const PRBS7: &str = concat!(
+    "0000001000001100001010001111001000101100111010100111110100001110",
+    "001001001101101011011110110001101001011101110011001010101111111",
+);
+
+fn ladder(bits: &str, sections: usize, lossy: bool) -> String {
+    use std::fmt::Write;
+
+    let mut deck = String::from("Terminated ladder\nVtx in 0 PWL(0 0");
+    for (i, pair) in bits.as_bytes().windows(2).enumerate() {
+        if pair[0] != pair[1] {
+            let t = i + 1;
+            write!(
+                deck,
+                " {t}n {} {t}.05n {}",
+                pair[0] as char, pair[1] as char
+            )
+            .unwrap();
+        }
+    }
+    deck.push_str(")\nRs in n0 50\n");
+    for i in 1..=sections {
+        let next = if lossy { 'm' } else { 'n' };
+        writeln!(deck, "L{i} n{} {next}{i} 1n", i - 1).unwrap();
+        if lossy {
+            writeln!(deck, "R{i} m{i} n{i} 1").unwrap();
+        }
+        writeln!(deck, "C{i} n{i} 0 0.4p").unwrap();
+    }
+    writeln!(deck, "Rt n{sections} 0 50\n.tran 20p {}n\n.end", bits.len()).unwrap();
+    deck
+}
+
+#[test]
+fn eye_streams_ringing_ladders_beyond_the_adjoint_tape() {
+    // Independent RK4 integration of the inductor currents and capacitor
+    // voltages at 0.125 ps. Halving from 0.25 ps changed heights by <1 nV.
+    for (bits, sections, lossy, height, tol) in [
+        (&PRBS7[..26], 5, true, 0.47574609, 3e-5),
+        (PRBS7, 3, false, 0.49933739, 3e-4),
+        (PRBS7, 10, true, 0.45447643, 1e-4),
+    ] {
+        let node = format!("n{sections}");
+        let args = [
+            "eye",
+            "test.sp",
+            "--probe",
+            &node,
+            "--ui",
+            "1n",
+            "--bits",
+            bits,
+            "--threshold",
+            ".25",
+            "--format",
+            "json",
+        ];
+        let deck = ladder(bits, sections, lossy);
+        let fixture = Fixture::new(&deck);
+        let run = |threads| fixture.run(&[&args[..], &["--threads", threads]].concat(), 0);
+        let one = run("1");
+        assert_eq!(one, run("4"));
+        let data = json::parse(&one);
+        let row = &data["rows"].array()[0];
+        assert!((row.at(0) - height).abs() < tol, "{one}");
+        assert!((row.at(1) + row.at(2) - 1e-9).abs() < 1e-24, "{one}");
+        if bits.len() == 26 {
+            // No implicit loosening of the default LTE budget.
+            let explicit = Fixture::new(&deck.replace("Rs in", ".option trtol=1\nRs in"));
+            assert_eq!(one, explicit.run(&args, 0));
+            assert!((row.at(2) - 2.751e-12).abs() < 2e-14, "{one}");
+            assert!((row.at(3) - 2.717e-12).abs() < 2e-14, "{one}");
+        }
+    }
+}
+
+#[test]
+fn eye_stream_and_tape_agree_on_all_four_metrics() {
+    let bits = &PRBS7[..8];
+    let deck = ladder(bits, 5, true);
+    let args = [
+        "eye",
+        "test.sp",
+        "--probe",
+        "n5",
+        "--ui",
+        "1n",
+        "--bits",
+        bits,
+        "--threshold",
+        ".25",
+    ];
+    let values = json::parse(&across_threads(&deck, &args));
+    let adjoint = json::parse(&across_threads(
+        &deck,
+        &[&args[..], &["--sens", "R1"]].concat(),
+    ));
+    for (i, name) in EYE_METRICS.iter().enumerate() {
+        let row = &adjoint["rows"].array()[i];
+        assert_eq!(row.array()[0].string(), *name);
+        assert_eq!(
+            row.at(1).to_bits(),
+            values["rows"].array()[0].at(i).to_bits()
+        );
+    }
 }
 
 fn check_copies(args: &[&str], deck: &str, card: &str) {

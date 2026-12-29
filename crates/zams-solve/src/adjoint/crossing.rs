@@ -130,7 +130,7 @@ impl Midpoint {
 // Keep exact sample zeros at their recorded fractions. In particular,
 // roundoff in the quadratic formula could otherwise push u = 1 off the step.
 // For a known root r > 0 the other root is c / (a*r) by Vieta's formula.
-fn step_roots(p: Quadratic, middle: f64, right: f64, m: f64) -> Result<Vec<f64>> {
+pub(crate) fn step_roots(p: Quadratic, middle: f64, right: f64, m: f64) -> Result<Vec<f64>> {
     if ![p.a, p.b, p.c].iter().all(|v| v.is_finite()) {
         return Err(error("non-finite crossing polynomial"));
     }
@@ -187,7 +187,7 @@ fn check_chord((h, slope): (f64, f64), (other_h, other): (f64, f64)) -> Result<(
 }
 
 // dg/du = h * dg/dt. A short step can have a tiny dg/du at full slew.
-fn checked_slew(slope: f64, h: f64) -> Result<f64> {
+pub(crate) fn checked_slew(slope: f64, h: f64) -> Result<f64> {
     let slew = slope / h;
     if !slew.is_finite() || slew.abs() <= 1e-12 {
         return Err(CrossingUnresolved(

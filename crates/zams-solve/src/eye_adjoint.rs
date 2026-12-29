@@ -8,7 +8,8 @@
 //! A tie needs one gradient per active observation, shared across its pairs.
 
 use crate::adjoint::{
-    AdjointTape, CrossingDirection, CrossingSpec, LuTemplatePool, TransientParameter,
+    checked_slew, step_roots, AdjointSteps, AdjointTape, CrossingDirection, CrossingSpec,
+    LuTemplatePool, TransientParameter,
 };
 use crate::checkpoint_sens::MosPartial;
 use crate::{
@@ -257,33 +258,66 @@ impl Extremes {
 
 type Sample<'a> = (f64, &'a [f64]);
 
-impl EyeSpec<'_> {
-    fn height(&self, samples: &[Sample<'_>]) -> Result<Extremes> {
-        if samples.len() < 3 {
-            return Err(error("eye height requires a complete TR-BDF2 step"));
+// A value-only run can recycle each step immediately. The tape uses the
+// same scan, with the sample indices and weights retained for its pullback.
+struct EyeScan<'a> {
+    spec: &'a EyeSpec<'a>,
+    start: f64,
+    atol: f64,
+    previous: Option<f64>,
+    incoming: Option<f64>,
+    ones: Vec<Site>,
+    zeros: Vec<Site>,
+    crossings: Vec<EyeCrossing>,
+    phases: Vec<Site>,
+}
+
+struct Measurements {
+    height: Extremes,
+    jitter: Extremes,
+    width_s: f64,
+    distortion: f64,
+    crossings: Vec<EyeCrossing>,
+    dcd: Vec<Seed>,
+}
+
+impl<'a> EyeScan<'a> {
+    fn new(spec: &'a EyeSpec<'a>, start: f64, atol: f64) -> Self {
+        Self {
+            spec,
+            start,
+            atol,
+            previous: None,
+            incoming: None,
+            ones: Vec::new(),
+            zeros: Vec::new(),
+            crossings: Vec::new(),
+            phases: Vec::new(),
         }
-        let mut ones = Vec::new();
-        let mut zeros = Vec::new();
-        let mut left = 0;
-        let mut previous = None;
-        for (index, &bit) in self.bits.iter().enumerate() {
-            let time = samples[0].0 + index as f64 * self.ui_s + self.t_sample_offset;
-            if previous.is_some_and(|t| time <= t) || time > samples.last().unwrap().0 {
+    }
+
+    fn observe(&mut self, left: usize, t: f64, end: f64, volts: [f64; 3]) -> Result<()> {
+        let spec = self.spec;
+        let h = end - t;
+        // A step can span several strobes. A shared endpoint belongs to
+        // the incoming step, including for the adjoint's interpolation seed.
+        let mut index = self.ones.len() + self.zeros.len();
+        while let Some(&bit) = spec.bits.get(index) {
+            let time = self.start + index as f64 * spec.ui_s + spec.t_sample_offset;
+            if time > end {
+                break;
+            }
+            if self.previous.is_some_and(|prev| time <= prev) {
                 return Err(error("unresolved eye sample time"));
             }
-            previous = Some(time);
-            while samples[left + 2].0 < time {
-                left += 2;
-            }
-            let (a, x) = samples[left];
-            let (b, y) = samples[left + 2];
-            let wa = (b - time) / (b - a);
-            let wb = (time - a) / (b - a);
-            let value = wa * x[self.node.0] + wb * y[self.node.0];
+            self.previous = Some(time);
+            let wa = (end - time) / h;
+            let wb = (time - t) / h;
+            let value = wa * volts[0] + wb * volts[2];
             if !value.is_finite() {
                 return Err(error("non-finite eye sample"));
             }
-            let rail = if bit { &mut ones } else { &mut zeros };
+            let rail = if bit { &mut self.ones } else { &mut self.zeros };
             rail.push(Site {
                 index,
                 value,
@@ -292,123 +326,160 @@ impl EyeSpec<'_> {
                     weights: [wa, 0., wb],
                 },
             });
+            index += 1;
         }
-        let height = Extremes::select(ones, zeros, self.tie_tol_v, true);
+        let [a, m, b] = volts.map(|v| v - spec.v_th);
+        let p = Quadratic::through(a, m, b, GAMMA);
+        if ![p.a, p.b, p.c].iter().all(|v| v.is_finite()) || p.grazing(16. * self.atol) {
+            return Err(error("grazing or non-finite eye crossing"));
+        }
+        if let Some(slope) = self.incoming.take() {
+            if (p.b / h - slope).abs() > 1e-10 * slope.abs() {
+                return Err(error("grazing or corner crossing at an eye step boundary"));
+            }
+        } else if a == 0. {
+            return Err(error("eye starts on the threshold"));
+        }
+        for u in step_roots(p, m, b, GAMMA)? {
+            if u == 0. && a == 0. {
+                continue;
+            }
+            let slope = 2. * p.a * u + p.b;
+            if slope.abs() <= 16. * self.atol {
+                return Err(error("grazing eye crossing"));
+            }
+            let slew = checked_slew(slope, h)?;
+            if u == 1. && b == 0. {
+                self.incoming = Some(slew);
+            }
+            let time_s = if u == 1. { end } else { t + u * h };
+            let delta = time_s - self.start;
+            let ui = (delta / spec.ui_s).floor();
+            let from_strobe = delta - spec.t_sample_offset;
+            let phase_s = from_strobe.rem_euclid(spec.ui_s);
+            // A rounded strobe time can have a nonzero remainder even
+            // when it coincides exactly with the sampled instant.
+            let nearest = (from_strobe / spec.ui_s).round();
+            if phase_s <= spec.tie_tol_s
+                || phase_s >= spec.ui_s - spec.tie_tol_s
+                || time_s == self.start + nearest * spec.ui_s + spec.t_sample_offset
+            {
+                return Err(error(
+                    "closed eye: invalid width (crossing within strobe tolerance)",
+                ));
+            }
+            let direction = if slope > 0. {
+                CrossingDirection::Rising
+            } else {
+                CrossingDirection::Falling
+            };
+            // Implicit root shift dt = -h * sum_j L_j(u) dV_j / dg/du.
+            let weights = [
+                (u - GAMMA) * (u - 1.) / GAMMA,
+                u * (u - 1.) / (GAMMA * (GAMMA - 1.)),
+                u * (u - GAMMA) / (1. - GAMMA),
+            ]
+            .map(|w| (-h / slope) * w);
+            self.phases.push(Site {
+                index: self.crossings.len(),
+                value: phase_s,
+                seed: Seed { left, weights },
+            });
+            self.crossings.push(EyeCrossing {
+                ui: ui as usize,
+                time_s,
+                phase_s,
+                direction,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Measurements> {
+        let spec = self.spec;
+        if self.ones.len() + self.zeros.len() != spec.bits.len() {
+            return Err(error("unresolved eye sample time"));
+        }
+        let height = Extremes::select(self.ones, self.zeros, spec.tie_tol_v, true);
         if !height.value.is_finite() || height.value <= 0. {
             return Err(error("closed eye: non-positive or non-finite eye height"));
         }
-        Ok(height)
-    }
-}
-
-// Preserve exact stage and endpoint roots, even if the quadratic formula
-// would round a root off the step. The other root follows from their product.
-fn roots(p: Quadratic, middle: f64, right: f64) -> Vec<f64> {
-    if middle == 0. && right == 0. {
-        return vec![GAMMA, 1.];
-    }
-    if middle == 0. || right == 0. {
-        let u = if right == 0. { 1. } else { GAMMA };
-        let mut roots = vec![u];
-        if p.a != 0. && p.c != 0. {
-            let other = p.c / (p.a * u);
-            if (0. ..=1.).contains(&other) && other != u {
-                roots.push(other);
-                roots.sort_by(f64::total_cmp);
-            }
-        }
-        return roots;
-    }
-    let mut roots = p.roots();
-    let first = usize::from(p.c == 0. || p.c.signum() != middle.signum());
-    if middle.signum() != right.signum() && roots.len() == first {
-        roots.push(1.);
-    }
-    roots
-}
-
-impl EyeSpec<'_> {
-    fn edges(&self, samples: &[Sample<'_>], atol: f64) -> Result<(Vec<EyeCrossing>, Vec<Site>)> {
-        let mut edges = Vec::new();
-        let mut phases = Vec::new();
-        let guard = |i: usize| samples[i].1[self.node.0] - self.v_th;
-        let mut incoming: Option<f64> = None;
-        for left in (0..samples.len() - 1).step_by(2) {
-            let t = samples[left].0;
-            let end = samples[left + 2].0;
-            let h = end - t;
-            let [a, m, b] = [left, left + 1, left + 2].map(guard);
-            let p = Quadratic::through(a, m, b, GAMMA);
-            if ![p.a, p.b, p.c].iter().all(|v| v.is_finite()) || p.grazing(16. * atol) {
-                return Err(error("grazing or non-finite eye crossing"));
-            }
-            if let Some(slope) = incoming.take() {
-                if (p.b / h - slope).abs() > 1e-10 * slope.abs() {
-                    return Err(error("grazing or corner crossing at an eye step boundary"));
-                }
-            } else if a == 0. {
-                return Err(error("eye starts on the threshold"));
-            }
-            for u in roots(p, m, b) {
-                if u == 0. && a == 0. {
-                    continue;
-                }
-                let slope = 2. * p.a * u + p.b;
-                if slope.abs() <= 16. * atol || !(slope / h).is_finite() {
-                    return Err(error("grazing eye crossing"));
-                }
-                if u == 1. && b == 0. {
-                    incoming = Some(slope / h);
-                }
-                let time_s = if u == 1. { end } else { t + u * h };
-                let delta = time_s - samples[0].0;
-                let ui = (delta / self.ui_s).floor();
-                let from_strobe = delta - self.t_sample_offset;
-                let phase_s = from_strobe.rem_euclid(self.ui_s);
-                // A rounded strobe time can have a nonzero remainder even
-                // when it coincides exactly with the sampled instant.
-                let nearest = (from_strobe / self.ui_s).round();
-                if phase_s <= self.tie_tol_s
-                    || phase_s >= self.ui_s - self.tie_tol_s
-                    || time_s == samples[0].0 + nearest * self.ui_s + self.t_sample_offset
-                {
-                    return Err(error(
-                        "closed eye: invalid width (crossing within strobe tolerance)",
-                    ));
-                }
-                let direction = if slope > 0. {
-                    CrossingDirection::Rising
-                } else {
-                    CrossingDirection::Falling
-                };
-                // Implicit root shift dt = -h * sum_j L_j(u) dV_j / dg/du.
-                let weights = [
-                    (u - GAMMA) * (u - 1.) / GAMMA,
-                    u * (u - 1.) / (GAMMA * (GAMMA - 1.)),
-                    u * (u - GAMMA) / (1. - GAMMA),
-                ]
-                .map(|w| (-h / slope) * w);
-                phases.push(Site {
-                    index: edges.len(),
-                    value: phase_s,
-                    seed: Seed { left, weights },
-                });
-                edges.push(EyeCrossing {
-                    ui: ui as usize,
-                    time_s,
-                    phase_s,
-                    direction,
-                });
-            }
-        }
-        if incoming.is_some() {
+        if self.incoming.is_some() {
             return Err(error("eye ends on the threshold"));
         }
-        Ok((edges, phases))
+        let crossings = self.crossings;
+        let phases = self.phases;
+        let rising = crossings
+            .iter()
+            .filter(|e| e.direction == CrossingDirection::Rising)
+            .count();
+        let falling = crossings.len() - rising;
+        if rising == 0 || falling == 0 {
+            return Err(error(
+                "closed eye: missing rising or falling threshold crossings",
+            ));
+        }
+        let mut sums = [0.; 2];
+        let mut dcd = Vec::with_capacity(phases.len());
+        for (phase, edge) in phases.iter().zip(&crossings) {
+            let scale = if edge.direction == CrossingDirection::Rising {
+                sums[0] += phase.value;
+                1. / rising as f64
+            } else {
+                sums[1] += phase.value;
+                -1. / falling as f64
+            };
+            dcd.push(phase.seed.scaled(scale));
+        }
+        let distortion = sums[0] / rising as f64 - sums[1] / falling as f64;
+        let jitter = Extremes::select(phases.clone(), phases, spec.tie_tol_s, false);
+        let width_s = spec.ui_s - jitter.value;
+        if !width_s.is_finite() || width_s <= 0. || !distortion.is_finite() {
+            return Err(error("closed eye: invalid width or duty-cycle distortion"));
+        }
+        Ok(Measurements {
+            height,
+            jitter,
+            width_s,
+            distortion,
+            crossings,
+            dcd,
+        })
     }
 }
 
 impl EyeSpec<'_> {
+    /// Advance one word without storing an adjoint tape. Return height (V),
+    /// width, peak-to-peak jitter and duty-cycle distortion (all times in s).
+    /// The work limit counts accepted steps, independent of circuit size.
+    pub fn values(&self, sim: &mut Simulator, max_steps: usize) -> Result<[f64; 4]> {
+        let stop = self.stop(sim.time, sim.x.len())?;
+        if sim.config.method != Method::TrBdf2 {
+            return Err(error("eye requires TR-BDF2"));
+        }
+        let mut steps = AdjointSteps::new(sim, stop)?;
+        let mut scan = EyeScan::new(self, sim.time, sim.config.atol);
+        let circuit = sim.circuit.clone();
+        for count in 0..max_steps {
+            if sim.time >= stop {
+                break;
+            }
+            let (step, _) = steps.advance(sim, &circuit)?;
+            if step.method != Method::TrBdf2 {
+                return Err(error("eye requires TR-BDF2 on every step"));
+            }
+            let i = self.node.0;
+            let volts = [step.first[i], step.stage[i], step.last[i]];
+            scan.observe(2 * count, step.start, step.end, volts)?;
+            sim.recycle_step(step);
+        }
+        if sim.time < stop {
+            return Err(error("eye transient step budget exceeded"));
+        }
+        let m = scan.finish()?;
+        Ok([m.height.value, m.width_s, m.jitter.value, m.distortion])
+    }
+
     fn stop(&self, start: f64, n: usize) -> Result<f64> {
         let stop = start + self.bits.len() as f64 * self.ui_s;
         if self.node.0 >= n
@@ -501,18 +572,19 @@ impl EyeTape {
                 "eye requires a full labeled interval and at least one worker",
             ));
         }
-        let height = spec.height(&samples)?;
-        let (crossings, phases) = spec.edges(&samples, self.atol)?;
-        let rising = crossings
-            .iter()
-            .filter(|e| e.direction == CrossingDirection::Rising)
-            .count();
-        let falling = crossings.len() - rising;
-        if rising == 0 || falling == 0 {
-            return Err(error(
-                "closed eye: missing rising or falling threshold crossings",
-            ));
+        let mut scan = EyeScan::new(spec, samples[0].0, self.atol);
+        for left in (0..samples.len() - 1).step_by(2) {
+            let volts = [left, left + 1, left + 2].map(|i| samples[i].1[spec.node.0]);
+            scan.observe(left, samples[left].0, samples[left + 2].0, volts)?;
         }
+        let Measurements {
+            height,
+            jitter,
+            width_s,
+            distortion,
+            crossings,
+            dcd,
+        } = scan.finish()?;
         // One value-only CrossingSpec scan checks ownership and the tape's
         // recorded slope tolerance through the last edge. No solve per edge.
         let mut last = CrossingSpec::new(spec.node, spec.v_th, CrossingDirection::Either);
@@ -521,24 +593,6 @@ impl EyeTape {
             != crossings.last().unwrap().time_s
         {
             return Err(error("inconsistent eye crossing sequence"));
-        }
-        let mut sums = [0.; 2];
-        let mut dcd = Vec::with_capacity(phases.len());
-        for (phase, edge) in phases.iter().zip(&crossings) {
-            let scale = if edge.direction == CrossingDirection::Rising {
-                sums[0] += phase.value;
-                1. / rising as f64
-            } else {
-                sums[1] += phase.value;
-                -1. / falling as f64
-            };
-            dcd.push(phase.seed.scaled(scale));
-        }
-        let distortion = sums[0] / rising as f64 - sums[1] / falling as f64;
-        let jitter = Extremes::select(phases.clone(), phases, spec.tie_tol_s, false);
-        let width_s = spec.ui_s - jitter.value;
-        if !width_s.is_finite() || width_s <= 0. || !distortion.is_finite() {
-            return Err(error("closed eye: invalid width or duty-cycle distortion"));
         }
         let mut goals = vec![dcd];
         height.objectives(&mut goals);
@@ -1193,7 +1247,9 @@ Rcopy data out 1"
     fn height_needs_a_complete_step() -> Result<()> {
         let (sim, mut spec) = pattern(SYMMETRIC, 0., 1)?;
         spec.t_sample_offset = 0.;
-        assert!(spec.height(&[(sim.time, &sim.x)]).is_err());
+        assert!(EyeScan::new(&spec, sim.time, sim.config.atol)
+            .finish()
+            .is_err());
         Ok(())
     }
 

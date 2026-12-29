@@ -210,13 +210,27 @@ pub(super) fn stb(
     Ok(())
 }
 
-// EyeTape retains two biases and their factorizations per accepted step,
-// even for value-only measurements. Count the adaptive steps without a
-// tape first, keeping a single snapshot of the original DC initialization.
-fn check_eye_mesh(sim: &mut zams_solve::Simulator, end: f64, table: &mut Table) -> Result<()> {
+// EyeTape retains two biases and their factorizations per accepted step.
+// Only preflight a streaming measurement when it could need the same
+// tight-tolerance retry as --sens (including for finite differences).
+fn check_eye_mesh(
+    sim: &mut zams_solve::Simulator,
+    end: f64,
+    table: &mut Table,
+    record: bool,
+) -> Result<()> {
     let limit = 65_536.min(524_288 / sim.x.len());
     let too_large = || format!("eye exceeds the adjoint tape limit of {limit} steps");
-    if end / sim.config.max_step > (limit as f64).next_up() {
+    // Very tight Newton tolerances can make the algebraic interpolation
+    // test alone consume millions of steps. Keep explicit TRTol binding.
+    let trtol = (1e-6 / sim.config.rtol).min(1e-8 / sim.config.atol);
+    let mut retry =
+        (sim.config.trtol.is_none() && trtol.is_finite() && trtol > 1.).then_some(trtol);
+    let exceeds = end / sim.config.max_step > (limit as f64).next_up();
+    if !record && (retry.is_none() || exceeds) {
+        return Ok(());
+    }
+    if exceeds {
         return Err(too_large().into());
     }
     let dc = sim.snapshot()?;
@@ -233,12 +247,7 @@ fn check_eye_mesh(sim: &mut zams_solve::Simulator, end: f64, table: &mut Table) 
         if fits {
             return Ok(());
         }
-        // Very tight Newton tolerances can make the algebraic interpolation
-        // test alone consume millions of steps. Keep explicit TRTol binding.
-        let trtol = (1e-6 / sim.config.rtol).min(1e-8 / sim.config.atol);
-        if sim.config.trtol.is_some() || !trtol.is_finite() || trtol <= 1. {
-            return Err(too_large().into());
-        }
+        let trtol = retry.take().ok_or_else(too_large)?;
         sim.config.trtol = Some(trtol);
         writeln!(
             table.diagnostics,
@@ -253,6 +262,9 @@ fn check_eye_mesh(sim: &mut zams_solve::Simulator, end: f64, table: &mut Table) 
                     table.run
                 ),
             ));
+        }
+        if !record {
+            return Ok(());
         }
     }
 }
@@ -334,27 +346,38 @@ pub(super) fn eye(
     config.initial_step = (0.01 * config.max_step).max(config.min_step);
     config.osdi_workers = workers;
     let mut sim = deck.resistances(&circuit)?.start(circuit, config, vec![])?;
-    check_eye_mesh(&mut sim, end, table)?;
-    let report = eye_adjoint(&mut sim, &spec, &params, workers)?;
-    let metrics = [
-        ("eye_height_v", &report.eye_height),
-        ("eye_width_s", &report.eye_width),
-        ("peak_to_peak_jitter_s", &report.peak_to_peak_jitter),
-        ("dcd_s", &report.dcd),
+    check_eye_mesh(&mut sim, end, table, !cards.is_empty())?;
+    let labels = [
+        "eye_height_v",
+        "eye_width_s",
+        "peak_to_peak_jitter_s",
+        "dcd_s",
     ];
     if cards.is_empty() {
+        // Bound forward work independently of the size of an adjoint tape.
+        const MAX_STEPS: usize = 2_000_000;
+        if end / sim.config.max_step > (MAX_STEPS as f64).next_up() {
+            return Err("eye transient step budget exceeded".into());
+        }
         return table.numeric(
-            metrics.map(|(label, _)| label.to_string()),
-            &[metrics.map(|(_, metric)| metric.value)],
+            labels.map(String::from),
+            &[spec.values(&mut sim, MAX_STEPS)?],
         );
     }
+    let report = eye_adjoint(&mut sim, &spec, &params, workers)?;
+    let metrics = [
+        &report.eye_height,
+        &report.eye_width,
+        &report.peak_to_peak_jitter,
+        &report.dcd,
+    ];
     table.columns(
         COLUMNS
             .into_iter()
             .chain(["positive_index", "negative_index"])
             .map(String::from),
     )?;
-    for (label, metric) in metrics {
+    for (label, metric) in labels.into_iter().zip(metrics) {
         let mut ranks = Vec::with_capacity(cards.len());
         for (index, card) in cards.iter().enumerate() {
             let mut score = 0_f64;

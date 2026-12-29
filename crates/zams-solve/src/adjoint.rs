@@ -4,7 +4,7 @@
 //! Jacobians sampled in the corresponding analysis (e.g. MOS1 and quasi-static PSP103).
 //! Positive charge flows from ground **into** the selected KCL node.
 
-use crate::checkpoint_sens::{AnchorAdjoints, TralStage, TralTrace};
+use crate::checkpoint_sens::{AnchorAdjoints, TralStage, TralStep, TralTrace};
 use crate::linear::{Csc, Matrix};
 use crate::sparse_lu::{CscPattern, GpLu};
 use crate::DcMismatchDerivative;
@@ -35,6 +35,7 @@ pub use cell::{
     TiePolicy, Uncertified,
 };
 pub(crate) use compat::{factor, LuTemplatePool, PencilLu};
+pub(crate) use crossing::{checked_slew, step_roots};
 pub use crossing::{CrossingDirection, CrossingSpec, TimingSensitivity};
 pub(crate) use screening::normal_tail;
 pub use screening::{
@@ -734,15 +735,16 @@ pub(crate) fn check_adjoint_start(sim: &Simulator) -> Result<()> {
     Ok(())
 }
 
-impl AdjointTape {
-    /// Advance from the simulator's current time to an exact strobe endpoint.
-    /// Fixed linear stages share factors for identical integration coefficients.
-    /// A switch jump ends the smooth interval and yields an error.
-    /// TRAL differentiates the accepted grid and sequence of affine anchors.
-    /// Uncertified TRAL rejects latent anchors at entry before advancing.
-    /// Recording fails on a grazing radius, an ambiguous wake within a
-    /// step, or a latent device whose anchor predates the recording.
-    pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {
+// Keep forward-only observations on exactly the same accepted steps as
+// a recording, including the final landing and smooth-interval checks.
+pub(crate) struct AdjointSteps {
+    trace: TralTrace,
+    stop: f64,
+    count: usize,
+}
+
+impl AdjointSteps {
+    pub(crate) fn new(sim: &Simulator, strobe: f64) -> Result<Self> {
         check_jump(&sim.circuit, sim.time)?;
         check_adjoint_start(sim)?;
         if !sim.circuit.supports_adjoint() {
@@ -756,7 +758,55 @@ impl AdjointTape {
                 "adjoint requires a forward interval and devices without hidden state",
             ));
         }
-        let mut trace = TralTrace::new(sim)?;
+        Ok(Self {
+            trace: TralTrace::new(sim)?,
+            stop: strobe,
+            count: 0,
+        })
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        sim: &mut Simulator,
+        circuit: &Circuit,
+    ) -> Result<(crate::DenseStep, TralStep)> {
+        let strobe = self.stop;
+        // An adaptive run can spend thousands of steps at the hard cap.
+        // If accumulated rounding would leave an extra step at the
+        // strobe, divide the remaining interval before forming dQ/dt.
+        // Both steps still obey LTE, breakpoints and the maximum step.
+        let h = sim.config.max_step;
+        let tail = strobe - (sim.time + h);
+        let roundoff = (self.count as f64 + 1.) * f64::EPSILON * strobe;
+        let limit = if sim.config.adaptive
+            && tail > 0.
+            && tail <= roundoff.min(0.25 * h)
+            && 0.5 * h >= sim.config.min_step
+        {
+            sim.time.midpoint(strobe)
+        } else {
+            strobe
+        };
+        let (step, _, tral) = self.trace.advance(sim, limit)?;
+        check_jump(&sim.circuit, step.start)?;
+        if !sim.circuit.same_devices(circuit) {
+            return Err(error("switch jump inside adjoint interval"));
+        }
+        self.count += 1;
+        Ok((step, tral))
+    }
+}
+
+impl AdjointTape {
+    /// Advance from the simulator's current time to an exact strobe endpoint.
+    /// Fixed linear stages share factors for identical integration coefficients.
+    /// A switch jump ends the smooth interval and yields an error.
+    /// TRAL differentiates the accepted grid and sequence of affine anchors.
+    /// Uncertified TRAL rejects latent anchors at entry before advancing.
+    /// Recording fails on a grazing radius, an ambiguous wake within a
+    /// step, or a latent device whose anchor predates the recording.
+    pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {
+        let mut steps = AdjointSteps::new(sim, strobe)?;
         // Unlimited probes must not evict an accepted native image or train
         // the forward worker's caches between two latent steps.
         let circuit = if sim.circuit.tral_enabled() {
@@ -818,27 +868,7 @@ impl AdjointTape {
             let circuit = sim.circuit.clone();
             let prior = sim.previous_charge_sample().map(|s| s.time);
             let previous_h = prior.map(|t| sim.time - t);
-            // An adaptive run can spend thousands of steps at the hard cap.
-            // If accumulated rounding would leave an extra step at the
-            // strobe, divide the remaining interval before forming dQ/dt.
-            // Both steps still obey LTE, breakpoints and the maximum step.
-            let h = sim.config.max_step;
-            let tail = strobe - (sim.time + h);
-            let roundoff = (tape.steps.len() as f64 + 1.) * f64::EPSILON * strobe;
-            let limit = if sim.config.adaptive
-                && tail > 0.
-                && tail <= roundoff.min(0.25 * h)
-                && 0.5 * h >= sim.config.min_step
-            {
-                sim.time.midpoint(strobe)
-            } else {
-                strobe
-            };
-            let (step, _, tral) = trace.advance(sim, limit)?;
-            check_jump(&sim.circuit, step.start)?;
-            if !sim.circuit.same_devices(&circuit) {
-                return Err(error("switch jump inside adjoint interval"));
-            }
+            let (step, tral) = steps.advance(sim, &circuit)?;
             let parent = tape.biases.len() - 1;
             let h = step.end - step.start;
             let kind = Midpoint::new(sim, &step, prior)?;
