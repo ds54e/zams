@@ -540,6 +540,10 @@ impl DigitalBackend {
             Some(BoundaryRun::Harness {
                 vpi, include_args, ..
             }) => {
+                if matches!(self, Self::Icarus(_)) {
+                    // Icarus otherwise parses specify paths but drops their delays.
+                    args.push("-gspecify".into());
+                }
                 args.extend_from_slice(include_args);
                 vpi.as_ref()
             }

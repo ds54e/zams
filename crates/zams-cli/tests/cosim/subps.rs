@@ -227,6 +227,88 @@ fn margins(report: &str) -> [f64; 4] {
 }
 
 #[test]
+fn timing_checks_do_not_pass_with_dropped_delays_2104_2117() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "Capture clock\nVdd vdd 0 1\nVa a 0 PULSE(0 1 1n 10p 10p 490p 1n)\nRq q 0 10k\n.tran 10p 6n\n.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+            "a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"q","node":"q"}]}},
+            "checks":{"setup_hold":[{"name":"io","data":"q","clock":"a","setup_ps":200,"hold_ps":0}]}}"#,
+    );
+    let verilator = super::verilator::available();
+    let xezim = xezim::binary();
+    const UNUSED: &str = "module unused(output X, input A); buf #(100,900) (X,A); endmodule";
+    for (driver, library, unsupported) in [
+        ("buf #(100,900) (q, r);", "", Some("RISEFALLDLY")),
+        ("dly u(q, r);", "", Some("specify")),
+        ("buf #900 (q, r);", "", None),
+        ("buf #900 (q, r);", UNUSED, None),
+    ] {
+        // The specify path is unreachable in the buf cases.
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ps/1ps
+                module dly(output X, input A);
+                    buf (X, A);
+                    specify (A => X) = 900; endspecify
+                endmodule
+                module dut(input wire a, output wire q);
+                    reg r = 0;
+                    always @(posedge a) r <= ~r;
+                    {driver}
+                endmodule
+                {library}"
+            ),
+        );
+        let run = |backend, bin| {
+            b.cosim_top(
+                "dut.sp",
+                "dut",
+                &[
+                    "--digital-backend",
+                    backend,
+                    "--digital-bin",
+                    bin,
+                    "--no-wave",
+                ],
+            )
+        };
+        let violation = |out| {
+            let report = super::expect_code(out, 1);
+            // 1000 ps period - 900 ps propagation - 200 ps setup.
+            assert!(
+                (margins(&report)[2] / 1e-12 + 100.).abs() < 1e-6,
+                "{report}"
+            );
+        };
+        violation(run("icarus", "iverilog"));
+        if let Some(bin) = &xezim {
+            violation(run("xezim", bin.to_str().unwrap()));
+        }
+        if verilator {
+            let out = run("verilator", "verilator");
+            // Verilator 5.020 diagnoses even unused cells at parse time.
+            // If the compiler accepts that library, the live delay must still apply.
+            if library == UNUSED && out.status.code() == Some(3) {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(err.contains("%Error-RISEFALLDLY"), "{err}");
+            } else if let Some(reason) = unsupported {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(3), "{driver}: {out:?}");
+                assert!(err.contains(reason), "{driver}: {out:?}");
+            } else {
+                violation(out);
+            }
+        }
+    }
+}
+
+#[test]
 fn timing_checks_cdr_dense_and_delivered_edges() {
     let b = fixture();
     b.put(

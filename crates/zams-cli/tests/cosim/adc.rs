@@ -246,6 +246,49 @@ fn adc_spectrum_postponed_frames_and_waveformless_mc() {
 }
 
 #[test]
+fn adc_spectrum_waits_for_a_known_strobe_before_reset_2110() {
+    let (b, sv) = bench();
+    let mut peers = vec![("icarus", std::path::PathBuf::from("iverilog"))];
+    peers.extend(super::xezim::binary().map(|bin| ("xezim", bin)));
+    if super::verilator::available() {
+        peers.push(("verilator", "verilator".into()));
+    }
+    let run = |backend: &str, bin: &std::path::Path| {
+        let out = success(b.cosim_top(
+            "dut.sp",
+            "dut",
+            &[
+                "--digital-backend",
+                backend,
+                "--digital-bin",
+                bin.to_str().unwrap(),
+                "--no-wave",
+            ],
+        ));
+        ["adc_enob", "adc_sinad_db", "adc_sfdr_dbc", "adc_thd_dbc"].map(|key| result(&out, key))
+    };
+    let mut reference = None;
+    for (backend, bin) in peers {
+        b.put("dut.sv", &sv);
+        let baseline = run(backend, &bin);
+        assert_eq!(*reference.get_or_insert(baseline), baseline, "{backend}");
+        // Only four-state peers can expose Z followed by a first known high.
+        // Neither may sample the idle X bus.
+        let late = if backend == "verilator" {
+            "#3 ready=0;"
+        } else {
+            "#1 ready=1'bz; #1 ready=1; #1 ready=0;"
+        };
+        for reset in ["#1 ready=0;", late] {
+            let delayed = sv.replacen("ready=0;", reset, 1);
+            assert_ne!(delayed, sv, "missing ready reset in fixture");
+            b.put("dut.sv", &delayed);
+            assert_eq!(run(backend, &bin), baseline, "{backend}: {reset}");
+        }
+    }
+}
+
+#[test]
 fn adc_spectrum_rejects_unknowns_and_bad_apertures() {
     let (b, sv) = bench();
     let mut peers = vec![("icarus", std::path::PathBuf::from("iverilog"))];
@@ -281,6 +324,11 @@ fn adc_spectrum_rejects_unknowns_and_bad_apertures() {
             MAP.replace(":64", ":128"),
             sv.clone(),
             "collected 64 of 128",
+        ),
+        (
+            MAP.into(),
+            "module dut(output reg ready, output reg [31:0] code); endmodule".into(),
+            "collected 0 of 64 samples",
         ),
         (
             MAP.into(),

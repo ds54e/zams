@@ -205,6 +205,10 @@ impl RealPort {
 }
 
 impl Map {
+    fn has_logic_bus(&self) -> bool {
+        self.d2a.iter().chain(&self.a2d).any(|p| p.nodes.len() > 1)
+    }
+
     fn logic_label(&self, port: &Port, bit: usize) -> String {
         // The protocol and node list are LSB first. A packed SV vector's
         // least significant bit is its right bound, in either direction.
@@ -216,7 +220,7 @@ impl Map {
         let bounds = self
             .design
             .get()
-            .map_or(&self.controller_ranges, |d| &d.ports.ranges);
+            .map_or(&self.fallback_ranges, |d| &d.ports.ranges);
         if let Some(&(left, right)) = bounds.get(&port.name) {
             let index = if left < right {
                 right - bit as i128
@@ -2583,14 +2587,7 @@ impl Session {
     // Bind probes to the same preprocessed declarations as the harness,
     // including the nominal validation pass before the first MC trial.
     pub(crate) fn prepare_vector_labels(&self, flags: &Flags, includes: &[PathBuf]) -> Result<()> {
-        if self.map.controller.is_none()
-            && self
-                .map
-                .d2a
-                .iter()
-                .chain(&self.map.a2d)
-                .any(|p| p.nodes.len() > 1)
-        {
+        if self.map.controller.is_none() && self.map.has_logic_bus() {
             self.inspect_sv(flags, includes)?;
         }
         Ok(())

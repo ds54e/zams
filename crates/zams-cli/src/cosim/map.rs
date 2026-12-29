@@ -820,7 +820,8 @@ pub(super) struct Capture {
     pub code: String,
 }
 pub(crate) struct Map {
-    pub(super) controller_ranges: BTreeMap<String, (i128, i128)>,
+    // Controllers and IE reports have no compiled SV harness.
+    pub(super) fallback_ranges: BTreeMap<String, (i128, i128)>,
     pub(super) design: std::sync::OnceLock<super::SvDesign>,
     pub(super) capture: Option<Capture>,
     pub(super) rtl: Vec<(String, String)>,
@@ -1037,7 +1038,7 @@ impl Map {
         let doc = schema::parse(src)?;
         let mut report_only = false;
         let mut map = Self {
-            controller_ranges: BTreeMap::new(),
+            fallback_ranges: BTreeMap::new(),
             design: Default::default(),
             capture: None,
             rtl: vec![],
@@ -1254,14 +1255,6 @@ impl Map {
         }
         // Preserve array order within io, then inout, then inferred pads.
         split.extend(wires);
-        let explicit = !split.is_empty()
-            || !map.d2a.is_empty()
-            || !map.a2d.is_empty()
-            || !map.host.is_empty()
-            || !map.d2a_real.is_empty()
-            || !map.a2d_real.is_empty()
-            || !real_pairs.is_empty()
-            || !udn_pairs.is_empty();
         // Implicit supplies and release semantics apply to maps using extended IE settings.
         map.extended_ie = auto_connect.is_some()
             || domains
@@ -1450,7 +1443,7 @@ impl Map {
             }
         }
         if map.controller.is_some() && (flags.contains_key("--sv") || flags.contains_key("-f")) {
-            map.controller_ranges = super::ports::controller_ranges(&map, flags, includes)?;
+            map.fallback_ranges = super::ports::controller_ranges(&map, flags, includes)?;
         }
         if let Some(adc) = &map.capture {
             for source in super::sv_files(flags, includes)?.sources {
@@ -1645,9 +1638,6 @@ impl Map {
                     }
                 }
             }
-        }
-        if explicit && decks.is_empty() && map.controller.is_none() {
-            super::ports::check_report(&map, flags, includes)?;
         }
         for file in map
             .islands

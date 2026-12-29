@@ -388,6 +388,10 @@ fn v3_and_v4_preserve_the_release_report_and_shared_node_order() {
     };
     let bytes = report(3);
     assert_eq!(bytes, report(4));
+    assert_eq!(
+        hex(&sha256_bytes(&bytes)),
+        "6be81ce96a7bbe6bf1f28924a34e769a0834d0093fa4ca6c11ac6eee103038db"
+    );
     // Reorder the DUT formals and add v4 measurements. Neither changes
     // the boundary rows, which are in map order within each direction.
     b.put(
@@ -412,18 +416,98 @@ fn v3_and_v4_preserve_the_release_report_and_shared_node_order() {
         bindings,
         [
             ("z", "z"),
-            ("data[0]", "q"),
-            ("data[1]", "r"),
-            ("sense[0]", "a"),
-            ("sense[1]", "vdd"),
+            ("data[1]", "q"),
+            ("data[0]", "r"),
+            ("sense[4]", "a"),
+            ("sense[5]", "vdd"),
             ("again", "a")
         ]
     );
-    // Complete IE report emitted by the 405dff43 release.
+    // Without a DUT there are no declared bounds. Keep the complete
+    // zero-based IE report emitted by the 405dff43 release.
+    let map_only = b.run(&[REPORT, &["--top", "dut"]].concat(), 0);
     assert_eq!(
-        hex(&sha256_bytes(&bytes)),
+        hex(&sha256_bytes(&map_only.stdout)),
         "d92271c61f242aa8b43ea78e36e031593570dd8af6a5b232770f7819d643042f"
     );
+}
+
+#[test]
+fn deckless_ie_report_without_listed_ports_2111() {
+    let b = fixture();
+    b.put("dut.sv", "module dut(input a, output q); endmodule");
+    // Without --netlist, auto_connect still needs a source of analog nodes.
+    reject(
+        &b,
+        r#"{"schema_version":3,"structure":{"auto_connect":true}}"#,
+        SV,
+        "missing --netlist or connect map islands",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"auto_connect":true,"islands":{"core":"d.sp"}}}"#,
+    );
+    let report = || String::from_utf8(b.run(&[REPORT, SV].concat(), 0).stdout).unwrap();
+    let text = report();
+    let doc = json::parse(&text);
+    assert_eq!(doc["connect_summary"]["explicit"].number(), 0.);
+    assert_eq!(doc["connect_summary"]["auto_connected"].number(), 2.);
+    let rows = doc["boundaries"].array();
+    assert_eq!(rows.len(), 2);
+    for (row, port) in rows.iter().zip(["q", "a"]) {
+        assert_eq!(row["port"].string(), port);
+        assert_eq!(row["node"].string(), port);
+        assert_eq!(row["connection"].string(), "auto");
+    }
+
+    // A capture-only map has no electrical crossings or need for a deck.
+    b.put(
+        "dut.sv",
+        "module dut(input a, output code, ready); endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"code","strobe":"ready"}}}}"#,
+    );
+    assert!(json::parse(&report())["boundaries"].array().is_empty());
+}
+
+#[test]
+fn ie_report_uses_preprocessed_packed_bounds_with_a_deck_2111() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = fixture();
+    b.put(
+        "map.json",
+        &format!(r#"{{"schema_version":3,"structure":{STRUCTURE}}}"#),
+    );
+    b.put(
+        "dut.sv",
+        "module dut(input [`MSB:4] sense, input again, output [0:1] data, output z); endmodule",
+    );
+    let args = [
+        "cosim",
+        "d.sp",
+        "--connect",
+        "map.json",
+        "-D",
+        "MSB=5",
+        "--ie-report",
+    ];
+    let out = b.run(&[&args[..], SV].concat(), 0);
+    let table = String::from_utf8(out.stdout).unwrap();
+    for (port, node) in [
+        ("data[1]", "q"),
+        ("data[0]", "r"),
+        ("sense[4]", "a"),
+        ("sense[5]", "vdd"),
+    ] {
+        assert!(
+            table.contains(&format!("port={port} node=\"{node}\"")),
+            "{table}"
+        );
+    }
 }
 
 #[test]

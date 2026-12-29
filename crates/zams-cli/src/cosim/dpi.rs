@@ -137,6 +137,8 @@ pub(super) fn build(
             "--top-module",
             top,
             "-Wno-fatal",
+            // Using the first delay for every edge can turn a violation into a pass.
+            "-Werror-RISEFALLDLY",
             "--Mdir",
         ])
         .arg(dir.join("obj_dir"))

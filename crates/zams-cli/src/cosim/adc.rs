@@ -115,6 +115,8 @@ impl Aperture {
         let high = match strobe {
             "0" => false,
             "1" => true,
+            // The first known level establishes the baseline for a 0-to-1 edge.
+            "x" | "z" if self.high.is_none() => return Ok(()),
             _ => {
                 return Err(
                     format!("ADC strobe must be 0 or 1 at tick {tick}, got {strobe:?}").into(),

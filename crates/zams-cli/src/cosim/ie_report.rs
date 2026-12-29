@@ -82,12 +82,16 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             }
             // A map alone remains inspectable without deck files. With a
             // netlist, use the same merged cards and node probes as a run.
-            let map = if flags.contains_key("--netlist") {
+            let mut map = if flags.contains_key("--netlist") {
                 super::standalone(&flags, &includes)?.0
             } else {
                 read_map(&flags, &includes, |_, _, _| Ok(Default::default()))
                     .map_err(|e| format!("--connect: {e}"))?
             };
+            if map.controller.is_none() && (map.has_logic_bus() || !flags.contains_key("--netlist"))
+            {
+                map.fallback_ranges = super::ports::check_report(&map, &flags, &includes)?;
+            }
             // Explicit io_udn mappings bypass ACMI inference. When a DUT is
             // supplied, check its declarations before reporting N2E rows.
             if map.udn != 0
@@ -109,7 +113,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 summary,
                 plan,
                 |row, boundary| {
-                    boundary.write(row)?;
+                    boundary.write(row, &map)?;
                     if summary.is_some() {
                         boundary.summary(row, &map)?;
                     }
@@ -513,15 +517,11 @@ impl Boundary<'_> {
         Ok(())
     }
 
-    fn write(&self, row: &mut Row<'_>) -> Result<()> {
+    fn write(&self, row: &mut Row<'_>, map: &Map) -> Result<()> {
         row.start("kind", self.kind())?;
         let (port, bit) = match *self {
             Self::L2E(p, bit) | Self::E2L(p, bit) => {
-                if p.nodes.len() > 1 {
-                    row.word("port", &format!("{}[{bit}]", p.name))?;
-                } else {
-                    row.word("port", &p.name)?;
-                }
+                row.word("port", &map.logic_label(p, bit))?;
                 (p, bit)
             }
             Self::Bidir {
@@ -825,10 +825,13 @@ mod tests {
             r#"Bidir out=oa oe=ea in=ia node="pad_a" "#,
         ]) {
             let mut bytes = vec![];
-            row.write(&mut Row {
-                out: &mut bytes,
-                format: Format::Table,
-            })?;
+            row.write(
+                &mut Row {
+                    out: &mut bytes,
+                    format: Format::Table,
+                },
+                &map,
+            )?;
             writeln!(bytes)?;
             let line = String::from_utf8(bytes)?;
             assert!(line.starts_with(expected), "{line}");
@@ -1073,10 +1076,13 @@ mod tests {
         )?;
         let mut bytes = vec![];
         for row in boundary_table(&map) {
-            row.write(&mut Row {
-                out: &mut bytes,
-                format: Format::Table,
-            })?;
+            row.write(
+                &mut Row {
+                    out: &mut bytes,
+                    format: Format::Table,
+                },
+                &map,
+            )?;
             writeln!(bytes)?;
         }
         assert_eq!(

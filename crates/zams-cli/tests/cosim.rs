@@ -2744,6 +2744,8 @@ fn only_unit_dependent_delays_require_a_dut_timebase() {
     for (backend, bin) in peers {
         for (i, (source, reject)) in [
             ("module sar(output reg q=0); initial #1.5 q=1; endmodule", true),
+            ("module sar(input a, output q); buf (q,a); specify (a => q) = 0.9; endspecify endmodule", true),
+            ("`include \"scaled.svh\"\n`resetall\nmodule sar(input a, output q); buf (q,a); specify (a => q) = `DELAY; endspecify endmodule", true),
             ("`timescale 1ps/1ps\nmodule child; endmodule\n`resetall\nmodule sar(output reg q=0); initial #(2) q=1; endmodule", true),
             ("module sar #(parameter N=2)(output q); child #(N) a(q); endmodule\nmodule child #(parameter N=1)(output reg q=0); initial begin #0 q=1; $display(\"#9\"); end endmodule // #7", false),
             ("module sar(output reg q=0); timeunit 1ps; timeprecision 1fs; initial #2 q=1; endmodule", false),
@@ -2755,7 +2757,8 @@ fn only_unit_dependent_delays_require_a_dut_timebase() {
             let wave = format!("{backend}{i}.xwf2");
             let out = b.cosim("pad.sp",&["--sv-backend",backend,"--sv-bin",bin.to_str().unwrap(),"--wave",&wave,"--event-log",&format!("{backend}{i}.events")]);
             if reject {
-                assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("COSIM-UNTIMED-DELAY"), "{backend} {i}: {out:?}");
+                assert_eq!(out.status.code(), Some(3), "{backend} {i}: {out:?}");
+                assert!(String::from_utf8_lossy(&out.stderr).contains("COSIM-UNTIMED-DELAY"), "{backend} {i}: {out:?}");
                 assert!(!b.0.join(wave).exists());
             } else { success(out); }
         }

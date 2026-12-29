@@ -214,8 +214,11 @@ fn net_delay_prefix(mut prefix: &[&str]) -> bool {
 
 // Recognize timing controls in the preprocessed design. A hash on a type,
 // module declaration or parameterized instance is not a parenthesized delay.
-fn timing_delay(words: &[&str], i: usize) -> bool {
+fn timing_delay<'a, 's>(words: &'a [&'s str], i: usize) -> Option<&'a [&'s str]> {
     let prev = i.checked_sub(1).and_then(|n| words.get(n)).copied();
+    if prev == Some("#") {
+        return None; // cycle delay (##)
+    }
     let tail = &words[i + 1..];
     const DELAY_PREFIX: &[&str] = &[
         "initial",
@@ -269,7 +272,7 @@ fn timing_delay(words: &[&str], i: usize) -> bool {
             _
         ]
     );
-    let value = match tail {
+    Some(match tail {
         ["(", rest @ ..]
             if after_label
                 || prev.is_some_and(|w| DELAY_PREFIX.contains(&w))
@@ -277,24 +280,62 @@ fn timing_delay(words: &[&str], i: usize) -> bool {
         {
             &rest[..boundary(rest, &[")"])]
         }
-        ["(", ..] | ["#", ..] | [] => return false,
+        ["(", ..] | ["#", ..] | [] => return None,
         [_, ".", _, ..] => &tail[..3],
         _ => &tail[..1],
-    };
-    if prev == Some("#") {
-        return false; // cycle delay (##)
+    })
+}
+
+#[derive(PartialEq)]
+enum Delay {
+    Zero,
+    WithUnit,
+    UnitDependent,
+}
+
+fn delay_kind(value: &[&str]) -> Delay {
+    // Keep identifiers such as _0 distinct from numeric literals.
+    if !value
+        .first()
+        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return Delay::UnitDependent;
     }
     let literal = value.concat().replace('_', "");
-    if literal.starts_with(|c: char| c.is_ascii_digit())
-        && ["fs", "ps", "ns", "us", "ms", "s", "step"].iter().any(|u| {
-            literal
-                .strip_suffix(u)
-                .is_some_and(|n| n.parse::<f64>().is_ok())
-        })
-    {
-        return false;
+    let number = ["fs", "ps", "ns", "us", "ms", "s", "step"]
+        .iter()
+        .find_map(|unit| literal.strip_suffix(unit));
+    match number.unwrap_or(&literal).parse::<f64>() {
+        Ok(0.) => Delay::Zero,
+        Ok(_) if number.is_some() => Delay::WithUnit,
+        _ => Delay::UnitDependent,
     }
-    literal.parse::<f64>() != Ok(0.)
+}
+
+// Only path declarations (=> or *>) carry propagation delays. Ignore
+// literal-zero placeholders, including SDF rise/fall and min:typ:max lists.
+// Even explicit path delays can round to zero at Icarus's default precision.
+fn has_specify_delay(words: &[&str]) -> bool {
+    let end = words
+        .iter()
+        .position(|&w| w == "endspecify")
+        .unwrap_or(words.len());
+    words[..end].split(|&w| w == ";").any(|stmt| {
+        let Some(arrow) = stmt.windows(2).position(|w| matches!(w, ["=" | "*", ">"])) else {
+            return false;
+        };
+        let tail = &stmt[arrow + 2..];
+        let Some(eq) = tail.iter().position(|&w| w == "=") else {
+            return true;
+        };
+        let values = match &tail[eq + 1..] {
+            ["(", values @ .., ")"] => values,
+            values => values,
+        };
+        values
+            .split(|&w| matches!(w, "," | ":"))
+            .any(|v| delay_kind(v) != Delay::Zero)
+    })
 }
 
 // Skip only a literal-false branch with a known end. Unknown expressions and
@@ -323,11 +364,16 @@ fn inactive_branch_len(words: &[&str], is_module: impl Fn(&str) -> bool) -> Opti
     None
 }
 
-fn instance_tree<'a>(
-    mut words: &[&'a str],
-    top: &'a str,
-) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
-    let mut delayed = BTreeSet::new();
+#[derive(Default)]
+struct InstanceTree<'a> {
+    reachable: BTreeSet<&'a str>,
+    delayed: BTreeSet<&'a str>,
+    specify_path: Option<&'a str>,
+    rise_fall: Option<&'a str>,
+}
+
+fn instance_tree<'a>(mut words: &[&'a str], top: &'a str) -> InstanceTree<'a> {
+    let mut tree = InstanceTree::default();
     let mut modules = BTreeMap::new();
     let mut directive = false;
     let mut unit = false;
@@ -364,12 +410,11 @@ fn instance_tree<'a>(
         }
     }
     let mut todo = vec![top];
-    let mut checked = BTreeSet::new();
     while let Some(name) = todo.pop() {
         let Some(&(timed, body)) = modules.get(name) else {
             continue;
         };
-        if !checked.insert(name) {
+        if !tree.reachable.insert(name) {
             continue;
         }
         let mut i = 0;
@@ -382,8 +427,22 @@ fn instance_tree<'a>(
                     continue;
                 }
             }
-            if !timed && w == "#" && timing_delay(body, i) {
-                delayed.insert(name);
+            if w == "#" {
+                if let Some(value) = timing_delay(body, i) {
+                    if !timed && delay_kind(value) == Delay::UnitDependent {
+                        tree.delayed.insert(name);
+                    }
+                    // Commas inside calls or concatenations are not edge delays.
+                    if boundary(value, &[","]) < value.len() {
+                        tree.rise_fall.get_or_insert(name);
+                    }
+                }
+            }
+            if w == "specify" && has_specify_delay(&body[i + 1..]) {
+                tree.specify_path.get_or_insert(name);
+                if !timed {
+                    tree.delayed.insert(name);
+                }
             }
             let child = sv_name(w);
             if modules.contains_key(child) && instance_follows(&body[i + 1..]) {
@@ -392,7 +451,7 @@ fn instance_tree<'a>(
             i += 1;
         }
     }
-    (checked, delayed)
+    tree
 }
 
 // The harness instantiates the selected top without parameter overrides.
@@ -1556,8 +1615,7 @@ pub(super) fn validate(
                 check_norton_calls(words)?;
                 reject_struct_conditionals(words, native_xezim)?;
             }
-            let icarus = matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
-            let mut validated = validate_ports(inputs, words, confirm_scales, top, map, icarus)?;
+            let mut validated = validate_ports(inputs, words, confirm_scales, top, map, backend)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
             if map.power_domains.iter().any(|d| d.requires_four_state())
                 && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
@@ -1686,18 +1744,36 @@ pub(super) fn controller_ranges(
     Ok(check_ports(&words, top, &buses, &BTreeMap::new(), false)?.ranges)
 }
 
-// A deckless IE report has no later harness validation. Check explicit
-// bindings against literal SV without selecting or launching a simulator.
-pub(super) fn check_report(map: &Map, flags: &super::Flags, includes: &[PathBuf]) -> Result<()> {
-    let Some(top) = flags.get("--top") else {
-        return Ok(());
+// A dry run has no later harness validation. Keep literal declarations
+// inspectable offline, and expand macros only when needed to label a bus.
+pub(super) fn check_report(
+    map: &Map,
+    flags: &super::Flags,
+    includes: &[PathBuf],
+) -> Result<BTreeMap<String, (i128, i128)>> {
+    let check = |words: &[&str]| -> Result<_> {
+        let top = match flags.get("--top") {
+            Some(top) => top.as_str(),
+            None => inventory::infer_single_top(words)?,
+        };
+        Ok(check_ports(words, top, &mappings(map), &map.udn_shapes, false)?.ranges)
     };
     let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
-    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
-    if !inputs.is_empty() && !needs_preprocessing(&words) {
-        check_ports(&words, top, &mappings(map), &map.udn_shapes, false)?;
+    if inputs.is_empty() || (!flags.contains_key("--top") && !map.has_logic_bus()) {
+        return Ok(BTreeMap::new());
     }
-    Ok(())
+    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
+    if !needs_preprocessing(&words) {
+        return check(&words);
+    }
+    if !map.has_logic_bus() {
+        return Ok(BTreeMap::new());
+    }
+    let backend = Backend::select(flags)?;
+    let (project, args) = super::sv_project(flags, includes, &backend)?;
+    inspect_sources(&project.sources, &backend, &args, |_, words, _| {
+        check(words)
+    })
 }
 
 fn validate_ports(
@@ -1706,7 +1782,7 @@ fn validate_ports(
     confirm_scales: bool,
     top: &str,
     map: &Map,
-    icarus: bool,
+    backend: &Backend,
 ) -> Result<Validated> {
     let mut mapped = mappings(map);
     let udn = &map.udn_shapes;
@@ -1737,17 +1813,31 @@ fn validate_ports(
         let text = apply_edits(&inputs[index], original)?;
         lowered.insert(index, text);
     }
-    let (reachable, delayed) = instance_tree(words, top);
-    if icarus && !udn.is_empty() {
+    let tree = instance_tree(words, top);
+    // Some Verilator versions accept the syntax without RISEFALLDLY
+    // but fail to deliver the delayed transitions to the harness.
+    if let (Backend::Verilator(_), Some(name)) = (backend, tree.rise_fall) {
+        return Err(format!(
+            "Verilator RISEFALLDLY: separate edge delays in module {name} require Icarus or Xezim"
+        )
+        .into());
+    }
+    if let (Backend::Verilator(_), Some(name)) = (backend, tree.specify_path) {
+        return Err(format!(
+            "Verilator ignores specify path delays in module {name}. Use Icarus or Xezim for this design"
+        )
+        .into());
+    }
+    if matches!(backend, Backend::Sv(DigitalBackend::Icarus(_))) && !udn.is_empty() {
         for (index, input) in inputs.iter().enumerate() {
             let src = lowered.get(&index).unwrap_or(input);
-            if let Some(text) = lower::unused_norton_ports(src, &reachable)? {
+            if let Some(text) = lower::unused_norton_ports(src, &tree.reachable)? {
                 lowered.insert(index, text);
             }
         }
     }
     if !confirm_scales {
-        if let Some(name) = delayed.first() {
+        if let Some(name) = tree.delayed.first() {
             return Err(crate::digital::untimed_delay(name).into());
         }
     }
@@ -1755,7 +1845,7 @@ fn validate_ports(
         sky130: None,
         power: None,
         ranges,
-        check_timescales: delayed.into_iter().map(str::to_owned).collect(),
+        check_timescales: tree.delayed.into_iter().map(str::to_owned).collect(),
         lowered,
         real,
     })
@@ -1766,7 +1856,7 @@ mod tests {
     use super::*;
 
     fn untimed_delays<'a>(words: &[&'a str], top: &'a str) -> BTreeSet<&'a str> {
-        instance_tree(words, top).1
+        instance_tree(words, top).delayed
     }
 
     fn check<'a>(
@@ -1899,7 +1989,8 @@ mod tests {
         )?;
         let src = "module model(output real j, input real feedback,
                                 output [63:0] g, input [63:0] raw); endmodule";
-        let ports = validate_ports(&[], &tokens(src), false, "model", &map, false)?;
+        let backend = Backend::Verilator("verilator".into());
+        let ports = validate_ports(&[], &tokens(src), false, "model", &map, &backend)?;
         for mode in [Mode::Event, Mode::Sampled] {
             let sv = harness(
                 &map,
@@ -1938,7 +2029,8 @@ mod tests {
             }}}"#,
         )?;
         let src = "module model(input [63:0] x, output [63:0] y); endmodule";
-        let ports = validate_ports(&[], &tokens(src), false, "model", &map, false)?;
+        let backend = Backend::Verilator("verilator".into());
+        let ports = validate_ports(&[], &tokens(src), false, "model", &map, &backend)?;
         let sv = harness(
             &map,
             "model",
@@ -2098,6 +2190,70 @@ mod tests {
                 assert!(untimed_delays(&tokens(&timed), "dut").is_empty(), "{timed}");
             }
         }
+    }
+
+    #[test]
+    fn specify_paths_require_effective_units_except_for_literal_zero_2117() {
+        for delay in ["0.9", "T", "(0, 900)", "(0:1:0, 0:0:0)"] {
+            let src = format!(
+                "module dut(input a, output q); specify specparam T=2;
+                 (a => q) = 0; (a *> q) = {delay}; endspecify endmodule"
+            );
+            assert_eq!(
+                untimed_delays(&tokens(&src), "dut"),
+                BTreeSet::from(["dut"]),
+                "{delay}"
+            );
+            let timed = format!("`timescale 1ns/1ps\n{src}");
+            assert!(untimed_delays(&tokens(&timed), "dut").is_empty());
+        }
+        for delay in ["0", "0ps", "(0.0)", "(0:0:0, 0:0:0)"] {
+            let src = format!(
+                "module dut(input a, output q); specify (a => q) = {delay}; endspecify endmodule"
+            );
+            let tree = instance_tree(&tokens(&src), "dut");
+            assert!(tree.delayed.is_empty(), "{delay}");
+            assert_eq!(tree.specify_path, None, "{delay}");
+        }
+    }
+
+    #[test]
+    fn specify_paths_only_count_in_reachable_cells_2117() {
+        let src = r#"module delay(input a, output q);
+                specify (a *> q) = (100, 900); endspecify
+            endmodule
+            module dut(input a, output q);
+                // specify (a => q) = 1; endspecify
+                initial $display("specify (a *> q) = 2; endspecify");
+                specify specparam t=1; endspecify
+                if (0) delay u(a, q);
+            endmodule"#;
+        assert_eq!(instance_tree(&tokens(src), "dut").specify_path, None);
+        assert!(untimed_delays(&tokens(src), "dut").is_empty());
+        let active = src.replace("if (0)", "if (1)");
+        assert_eq!(
+            untimed_delays(&tokens(&active), "dut"),
+            BTreeSet::from(["delay"])
+        );
+        assert_eq!(
+            instance_tree(&tokens(&active), "dut").specify_path,
+            Some("delay")
+        );
+    }
+
+    #[test]
+    fn only_reachable_top_level_delay_lists_count_as_edge_delays_2104() {
+        let src = "module lib(input a, output q); buf #(100,900) (q, a); endmodule
+                   module dut(input a, output q);
+                       assign #(f(100, 900)) q = a;
+                       if (0) lib u(a,q);
+                   endmodule";
+        assert_eq!(instance_tree(&tokens(src), "dut").rise_fall, None);
+        let active = src.replace("if (0)", "if (1)");
+        assert_eq!(
+            instance_tree(&tokens(&active), "dut").rise_fall,
+            Some("lib")
+        );
     }
 
     #[test]
