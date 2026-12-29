@@ -1041,6 +1041,11 @@ fn bjt_args(
     while !fields.is_empty() {
         let (key, value, rest) = match fields {
             [key, "=", value, rest @ ..] => (key.to_ascii_lowercase(), *value, rest),
+            [flag, rest @ ..] if flag.eq_ignore_ascii_case("off") => {
+                // OFF requests the default zero-voltage Newton start.
+                fields = rest;
+                continue;
+            }
             [value, rest @ ..] if !seen.contains("area") => ("area".into(), *value, rest),
             _ => return Err(error("invalid BJT instance parameters")),
         };
@@ -1080,6 +1085,20 @@ fn bjt_pin_count(
         .position(|w| w[1] == "=")
         .unwrap_or(fields.len());
     let (positional, named) = fields.split_at(end);
+    // Exclude the start hint from the model/area count. A fourth terminal
+    // can still precede a model actually named OFF.
+    let positional = match positional {
+        [rest @ .., flag]
+            if flag.eq_ignore_ascii_case("off")
+                && rest.len() >= 4
+                && (rest.len() > 4
+                    || grouped == Some(3)
+                    || (grouped.is_none() && known_model(rest[3]))) =>
+        {
+            rest
+        }
+        _ => positional,
+    };
     if named
         .windows(2)
         .any(|w| w[0].eq_ignore_ascii_case("area") && w[1] == "=")
@@ -3826,8 +3845,15 @@ impl SpiceDeck {
                             1.
                         };
                         let mut ip = Vec::with_capacity(params.len() / 2);
+                        let mut strings = Vec::new();
                         for (k, v) in pairs(params)? {
-                            ip.push((k.into(), number(v)? * mos_geometry_factor(k, scale)));
+                            if let Some(value) =
+                                v.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                            {
+                                strings.push((k.into(), value.into()));
+                            } else {
+                                ip.push((k.into(), number(v)? * mos_geometry_factor(k, scale)));
+                            }
                         }
                         use std::collections::btree_map::Entry;
                         let binding = match prepared.entry(key) {
@@ -3866,8 +3892,15 @@ impl SpiceDeck {
                         if let Some(count) = instances.remove(*model) {
                             binding.reserve_instances(count)?;
                         }
-                        b.add_osdi_instance_at(binding, ip, element.nodes, temp, Some(name))
-                            .map_err(|e| located(loc, e))?;
+                        b.add_osdi_instance_at(
+                            binding,
+                            ip,
+                            strings,
+                            element.nodes,
+                            temp,
+                            Some(name),
+                        )
+                        .map_err(|e| located(loc, e))?;
                         if let Some(locals) = internal_ic.remove(name) {
                             b.bind_osdi_ics(name, &locals);
                         }

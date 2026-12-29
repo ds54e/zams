@@ -257,6 +257,16 @@ pub(super) fn instance_text(
 ) -> Result<String> {
     let mut text = format!("{cmd} {}", pos.join(" "));
     for (k, v) in defs {
+        // Keep literal strings intact through SPICE specialization. A bare
+        // identifier can also name a numeric parameter in the caller.
+        if cmd.starts_with('n')
+            && (v.starts_with('"')
+                || (super::parameters::identifier(&v)
+                    && super::lookup(env, &v.to_ascii_lowercase()).is_err()))
+        {
+            write!(text, " {k}={v}")?;
+            continue;
+        }
         let x = value(&v, env, seed.named(&k))?;
         let key = if cmd.starts_with('m') {
             dimension_key(&k)

@@ -1133,6 +1133,37 @@ fn mos_and_bjt_off_preserves_model_geometry_area_and_operands() {
 }
 
 #[test]
+fn scs_spice_off_keeps_bjt_area_and_mos_geometry() {
+    let deck = Deck::new("");
+    for (device, model) in [
+        ("Q1 a b 0 x OFF", "npn"),
+        ("Q1 a b 0 0 x 2 OFF", "npn"),
+        ("Q1 a b 0 x area=off OFF", "npn"),
+        ("M1 a b 0 0 x w=2u l=1u OFF", "nmos(level=1 vto=.4 kp=100u)"),
+        ("M1 a b 0 0 x OFF w=2u l=1u", "nmos(level=1 vto=.4 kp=100u)"),
+    ] {
+        let body = format!(".param off=2\nV1 a 0 1\nVb b 0 .7\n{device}\n.model x {model}");
+        deck.write(
+            "test.sp",
+            &format!("reference\n{}\n.op\n.end", body.replace(" OFF", "")),
+        );
+        deck.write(
+            "mixed.scs",
+            &format!(
+                "simulator lang=spice\n{}\nsimulator lang=spectre\nRz (z 0) resistor r=1",
+                body.replace(" OFF", " oFf")
+            ),
+        );
+        let reference = output(deck.run("dc", &["--probe", "i(v1)"]));
+        assert_eq!(
+            deterministic_dc(&deck, "mixed.scs", "i(v1)"),
+            reference,
+            "{device}"
+        );
+    }
+}
+
+#[test]
 fn sim_uses_temperature_adjusted_resistance() {
     let deck = Deck::new(
         "temperature-dependent divider
@@ -3764,16 +3795,78 @@ fn large_file_current_source_matches_inline_and_is_rebuilt_for_alter() {
 
 #[cfg(unix)]
 fn compile_resistor(d: &Deck) {
+    compile_resistor_with(d, &[]);
+}
+
+#[cfg(unix)]
+fn compile_resistor_with(d: &Deck, flags: &[&str]) {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
     assert!(Command::new("cc")
         .args(["-shared", "-fPIC", "-O2"])
+        .args(flags)
         .arg(source)
         .args(["-lm", "-o"])
         .arg(d.0.join("fixture.osdi"))
         .status()
         .unwrap()
         .success());
+}
+
+fn deterministic_dc(deck: &Deck, file: &str, probe: &str) -> String {
+    let run = |threads: &str| {
+        output(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&deck.0)
+                .env("RAYON_NUM_THREADS", threads)
+                .args(["dc", "--netlist", file])
+                .args(["--probe", probe, "--threads", threads])
+                .output()
+                .unwrap(),
+        )
+    };
+    let csv = run("1");
+    assert_eq!(csv, run("4"));
+    csv
+}
+
+#[cfg(unix)]
+#[test]
+fn n_card_string_overrides_are_case_sensitive_and_instance_local() {
+    let deck = Deck::new("");
+    compile_resistor_with(&deck, &["-DINSTANCE_LABEL_PROBE"]);
+    for (scale, label) in [
+        ("1", r#""Y""#),
+        ("{max(1,1)}", "Y"),
+        ("{max(1,1)}", r#""Y""#),
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                r#"string selectors
+pre_osdi fixture.osdi
+.model f resistor label="y" scale={scale}
+V1 a 0 1
+N1 a 0 f label={label}
+N2 a 0 f
+.op
+.end"#
+            ),
+        );
+        let csv = deterministic_dc(&deck, "test.sp", "i(v1)");
+        // Only N1 uses 10 mS. N2 inherits the 1 mS model default.
+        close(csv.lines().nth(1).unwrap().parse().unwrap(), -0.011, 1e-15);
+    }
+    for invalid in [r#"unknown="Y""#, "label={missing}", "label=2"] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "bad input\npre_osdi fixture.osdi\n.model f resistor\nV1 a 0 1\nN1 a 0 f {invalid}"
+            ),
+        );
+        let run = deck.run("dc", &["--probe", "i(v1)"]);
+        assert_eq!(run.status.code(), Some(3), "{invalid}: {run:?}");
+    }
 }
 
 #[cfg(unix)]
@@ -11258,6 +11351,30 @@ M1 d g 0 0 nch rd=0 l=1 w=1
     d.write("test.sp", &src.replace("l=1 w=1", "l=1.01 w=1"));
     let run = d.run("dc", &["--probe", "i(vd)"]);
     assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("bin gap"));
+}
+
+#[test]
+fn spectre_mos_bin_includes_lmax_before_a_gap() {
+    let deck = Deck::new("");
+    let src = "simulator lang=spectre
+model nx mos1 {
+1: type=n lmin=0.1u lmax=0.2u wmin=0.5u wmax=5u vto=0.3 kp=100u
+2: type=n lmin=1u lmax=10u wmin=0.5u wmax=5u vto=0.5 kp=100u
+}
+Vd (d 0) vsource dc=1
+Vg (g 0) vsource dc=0.8
+M1 (d g 0 0) nx w=1u l=0.2u";
+    deck.write("hole.scs", src);
+    let csv = deterministic_dc(&deck, "hole.scs", "i(vd)");
+    close(
+        csv.lines().nth(1).unwrap().parse().unwrap(),
+        -62.5e-6,
+        2e-12,
+    );
+    deck.write("hole.scs", &src.replace("l=0.2u", "l=0.3u"));
+    let gap = deck.run_netlist("hole.scs", "dc", &["--probe", "i(vd)"]);
+    assert_eq!(gap.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&gap.stderr).contains("bin gap"));
 }
 
 #[test]

@@ -641,6 +641,7 @@ impl Runner<'_> {
         let mut steps = 0;
         let mut trace = vec![point.record(self.plan, steps, radius, 0., 0., true)?];
         let mut model = vec![];
+        let mut protect_margins = false;
         let reason = loop {
             if radius < f.radius_min {
                 break "RADIUS_MIN";
@@ -657,7 +658,8 @@ impl Runner<'_> {
                     return Err(Failure::NoGradient.into());
                 }
             }
-            let (trial, predicted) = minimax::propose(&model, &point.design, &f.bounds, radius)?;
+            let (trial, predicted) =
+                minimax::propose(&model, &point.design, &f.bounds, radius, protect_margins)?;
             // At a kink two active planes can alternate by a few ulps.
             // Shrinking a much larger trust box cannot resolve that tie.
             let stationary = trial
@@ -674,17 +676,22 @@ impl Runner<'_> {
             let (sufficient, expand) = acceptance(gain, predicted);
             // Do not trade one violation for a new or larger violation,
             // even if the global worst margin improves.
-            let accept = sufficient
-                && point
-                    .margins
-                    .iter()
-                    .zip(&checked.margins)
-                    .all(|(&old, &new)| new >= old.min(0.));
+            let preserves = point
+                .margins
+                .iter()
+                .zip(&checked.margins)
+                .all(|(&old, &new)| new >= old.min(0.));
+            let accept = sufficient && preserves;
             trace.push(checked.record(self.plan, steps, radius, predicted, gain, accept)?);
             if accept {
                 finite(checked.worst - initial_beta)?;
                 point = checked;
                 model.clear();
+                protect_margins = false;
+            } else if !preserves {
+                // Shrinking the box alone can keep proposing the same
+                // infeasible direction until the radius is exhausted.
+                protect_margins = true;
             }
             radius = next_radius(radius, accept && expand);
         };

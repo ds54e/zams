@@ -76,8 +76,10 @@ impl Axis {
                 marker.set_param_numeric(scope, key, 1.)?;
             }
         } else {
-            for [key, _] in &args[position + 1..] {
-                if !crate::native::instance_temperature(&card.model_type, key) {
+            for [key, value] in &args[position + 1..] {
+                if !value.starts_with('"')
+                    && !crate::native::instance_temperature(&card.model_type, key)
+                {
                     marker.set_param_numeric(scope, key, 1.)?;
                 }
             }

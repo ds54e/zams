@@ -60,6 +60,7 @@ pub(super) fn propose(
     design: &[f64],
     bounds: &[(f64, f64)],
     radius: f64,
+    protect_margins: bool,
 ) -> Result<(Vec<f64>, f64), Failure> {
     let a = ranked(surfaces, design.len())?;
     let scale = a[0].gradient.iter().map(|g| g.abs()).fold(0., f64::max);
@@ -82,6 +83,14 @@ pub(super) fn propose(
         for &g in &s.gradient {
             let g = finite(g / scale)?;
             row.extend([-g, g]);
+        }
+        if protect_margins && a[0].beta < 0. && s.beta > a[0].beta {
+            // On a retry, forbid increasing any existing violation and
+            // spend at most half of each satisfied limit's slack. A step
+            // aimed exactly at zero can cross it under nonlinear replay.
+            let mut guard = row.clone();
+            guard.extend([0., finite(0.5 * s.beta.max(0.) / scale)?]);
+            rows.push(guard);
         }
         row.extend([1., finite((s.beta - a[0].beta) / scale)?]);
         rows.push(row);
@@ -121,18 +130,29 @@ mod tests {
     fn steep_ninth_limit_constrains_the_worst_case() {
         let mut rows = vec![row(0., &[1.]); 8];
         rows.push(row(1., &[-9.]));
-        let expected = propose(&rows, &[0.], &[(0., 1.)], 0.8).unwrap();
+        let expected = propose(&rows, &[0.], &[(0., 1.)], 0.8, false).unwrap();
         assert_eq!(expected.0, [0.1]);
         assert!((expected.1 - 0.1).abs() < 1e-14);
         rows.reverse();
-        assert_eq!(expected, propose(&rows, &[0.], &[(0., 1.)], 0.8).unwrap());
+        assert_eq!(
+            expected,
+            propose(&rows, &[0.], &[(0., 1.)], 0.8, false).unwrap()
+        );
+    }
+
+    #[test]
+    fn retry_redirects_the_step_to_preserve_slack() {
+        let rows = [row(-1., &[1., 1.]), row(0.1, &[-1., 0.])];
+        let (x, predicted) = propose(&rows, &[0.; 2], &[(0., 1.); 2], 0.25, true).unwrap();
+        assert_eq!(x, [0.05, 0.25]);
+        assert_eq!(predicted, 0.3);
     }
 
     #[test]
     fn independent_axes_meet_on_three_tied_planes() {
         // max min(x, y, 1-x-y) = 1/3 at x = y = 1/3.
         let rows = [row(0., &[1., 0.]), row(0., &[0., 1.]), row(1., &[-1., -1.])];
-        let (x, predicted) = propose(&rows, &[0.; 2], &[(0., 1.); 2], 1.).unwrap();
+        let (x, predicted) = propose(&rows, &[0.; 2], &[(0., 1.); 2], 1., false).unwrap();
         for v in x.into_iter().chain([predicted]) {
             assert!((v - 1. / 3.).abs() < 1e-14);
         }

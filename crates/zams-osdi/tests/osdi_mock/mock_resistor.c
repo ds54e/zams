@@ -78,6 +78,9 @@ static void configure(Model *m,OsdiInitInfo *out) {
 static void initialize(Instance *i,Model *m) {if (!i->label) i->label=m->label;}
 static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
     double g=m->scale/m->r;
+#ifdef INSTANCE_LABEL_PROBE
+    if (!strcmp(i->label, "Y")) g *= 10.;
+#endif
 #ifdef SIGMA_PROBE
     g *= 1. + i->rd;
 #endif

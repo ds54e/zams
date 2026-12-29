@@ -718,7 +718,7 @@ mod tests {
         // The second library does not declare its instance storage stateless.
         let library = CircuitBuilder::with_mock_resistor()?;
         let mut opaque = library.prepare_osdi_model("resistor", &[], &[], None, &pins)?;
-        b.add_osdi_instance_at(&mut opaque, vec![], &pins, 27., None)?;
+        b.add_osdi_instance_at(&mut opaque, vec![], vec![], &pins, 27., None)?;
         let sim = Simulator::new(b.build()?, Config::default(), vec![], true)?;
         assert!(sim.circuit.stateful());
         assert!(matches!(CanonicalSnapshot::capture(&sim, None),

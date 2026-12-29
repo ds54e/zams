@@ -678,6 +678,7 @@ pub(super) struct ArenaRecipe {
     pub(super) inputs: Arc<ModelInputs>,
     pub(super) entity_seed: u32,
     pub(super) instance: Vec<(String, f64)>,
+    pub(super) instance_strings: Box<[(String, String)]>,
     pub(super) terminals: Arc<[u32]>,
     pub(super) first: u32,
     pub(super) temp_c: f64,
@@ -895,6 +896,10 @@ impl ArenaRecipe {
         b.set_entity_seed(self.entity_seed);
         for (name, value) in &self.instance {
             b.set_param_numeric(ParamScope::Instance, name, *value)
+                .map_err(native_error)?;
+        }
+        for (name, value) in &self.instance_strings {
+            b.set_string_param(ParamScope::Instance, name, value)
                 .map_err(native_error)?;
         }
         let temperature = self.temp_c + 273.15;
@@ -1643,7 +1648,14 @@ impl CircuitBuilder {
         temp_c: f64,
     ) -> Result<()> {
         let mut card = self.prepare_osdi_model(model, params, strings, self.tnom, terminals)?;
-        self.add_osdi_instance_at(&mut card, instance.to_vec(), terminals, temp_c, None)
+        self.add_osdi_instance_at(
+            &mut card,
+            instance.to_vec(),
+            vec![],
+            terminals,
+            temp_c,
+            None,
+        )
     }
 
     pub(crate) fn prepare_osdi_model(
@@ -1784,6 +1796,7 @@ impl CircuitBuilder {
         &mut self,
         card: &mut PreparedModel,
         mut instance: Vec<(String, f64)>,
+        instance_strings: Vec<(String, String)>,
         terminals: &[Node],
         temp_c: f64,
         path: Option<&str>,
@@ -1795,6 +1808,11 @@ impl CircuitBuilder {
                 numeric,
                 tnom_c,
             } => {
+                if let Some((name, _)) = instance_strings.first() {
+                    return Err(error(format!(
+                        "expected numeric BSIM4 instance parameter {name}"
+                    )));
+                }
                 return self
                     .add_native_bsim4(descriptor, numeric, instance, terminals, temp_c, *tnom_c);
             }
@@ -1913,6 +1931,7 @@ impl CircuitBuilder {
             model: card.model.clone(),
             inputs,
             instance,
+            instance_strings: instance_strings.into_boxed_slice(),
             terminals: terms.into(),
             first,
             temp_c: temperature,
@@ -17501,7 +17520,7 @@ mod tests {
             ("m4", "mos4"),
         ] {
             let mut card = b.prepare_osdi_model(model, &[], &[], None, &pins)?;
-            b.add_osdi_instance_at(&mut card, vec![], &pins, 27., Some(name))?;
+            b.add_osdi_instance_at(&mut card, vec![], vec![], &pins, 27., Some(name))?;
             b.record_sens_primitive(name, char::from(name.as_bytes()[0]), None);
         }
         assert!(matches!(

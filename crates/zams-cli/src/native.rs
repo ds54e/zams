@@ -163,7 +163,11 @@ pub(super) fn configured_arena(
     }
     let mut inputs = Vec::new();
     for [k, v] in params.as_chunks::<2>().0 {
-        inputs.push((k.clone(), scalar(v)?));
+        if let Some(value) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            builder.set_string_param(ParamScope::Instance, k, value)?;
+        } else {
+            inputs.push((k.clone(), scalar(v)?));
+        }
     }
     let mut temp = option("temp", 27.)?;
     if bsim(&card.model_type) {

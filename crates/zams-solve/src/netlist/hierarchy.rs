@@ -1649,7 +1649,11 @@ pub(super) fn model_assignments(name: &str, w: &[&str]) -> Result<Vec<(String, S
     Ok(params)
 }
 
-fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
+pub(super) fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
+    device_params(w, false)
+}
+
+fn device_params(w: &[&str], allow_off: bool) -> Result<Vec<(String, String)>> {
     let mut params = Vec::with_capacity(w.len() / 3);
     let mut words: Vec<_> = w.iter().copied().rev().collect();
     while let Some(name) = words.pop() {
@@ -1657,6 +1661,11 @@ fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
         // value, such as len=(base + delta), is a single expression.
         if let Some(group) = name.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
             words.extend(fields(group)?.into_iter().rev());
+            continue;
+        }
+        // Only a bare MOS key selects the default zero-voltage start.
+        // Keep OFF as an operand, including in alternating pairs like W off.
+        if allow_off && name.eq_ignore_ascii_case("off") && words.last() != Some(&"=") {
             continue;
         }
         if words.last() == Some(&"=") {
@@ -2653,14 +2662,24 @@ fn primitive(
             }
         }
         (b'm' | b'n', [model, rest @ ..]) => {
-            let mut params = model_params(rest)?;
+            let mut params = device_params(rest, kind == b'm' && explicit_kind.is_none())?;
             let mut wnflag = scope.wnflag();
             for (key, v) in &mut params {
+                // Preserve string literals, including case and numeric-looking
+                // contents, until the OSDI setter can check scope and type.
+                if kind == b'n' && key != "wnflag" && v.starts_with('"') {
+                    continue;
+                }
                 if !crate::expr::number(v).is_ok_and(f64::is_finite) {
-                    *v = scope
-                        .num(v)
-                        .map_err(|e| super::parameter_error(key, v, e))?
-                        .to_string();
+                    // As on .model, a bare identifier can be a string if
+                    // it does not resolve in the numeric parameter scope.
+                    *v = match scope.num(v) {
+                        Ok(x) => x.to_string(),
+                        Err(_) if kind == b'n' && model_string(v) => {
+                            format!("\"{}\"", v.trim_matches('\''))
+                        }
+                        Err(e) => return Err(super::parameter_error(key, v, e)),
+                    };
                 }
                 if key == "wnflag" {
                     wnflag = parse_wnflag(super::number(v)?)?;

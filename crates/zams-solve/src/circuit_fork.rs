@@ -1190,6 +1190,14 @@ impl Core {
                 params.bytes(k.as_bytes());
                 params.bytes(v.as_bytes());
             }
+            if !recipe.instance_strings.is_empty() {
+                params.bytes(b"OSDI instance strings");
+                params.word(recipe.instance_strings.len() as u64);
+                for (k, v) in &recipe.instance_strings {
+                    params.bytes(k.as_bytes());
+                    params.bytes(v.as_bytes());
+                }
+            }
         }
         Ok((layout.0, params.0))
     }

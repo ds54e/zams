@@ -675,6 +675,14 @@ fn encode_core(core: &super::Core, w: &mut Encoder) -> Result<()> {
             w.blob(name.as_bytes());
             w.blob(value.as_bytes());
         }
+        if !recipe.instance_strings.is_empty() {
+            w.blob(b"OSDI instance strings");
+            w.word(recipe.instance_strings.len() as u64);
+            for (name, value) in &recipe.instance_strings {
+                w.blob(name.as_bytes());
+                w.blob(value.as_bytes());
+            }
+        }
     }
     Ok(())
 }

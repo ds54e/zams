@@ -83,8 +83,8 @@ fn covers(x: f64, lo: f64, hi: f64) -> bool {
 }
 
 /// Select a visible model by scaled length and width in metres. Lower edges
-/// are inclusive. Upper edges belong to the next bin except at the outermost
-/// edge of the active slice. At the deepest matching scope, overlaps report
+/// are inclusive. Upper edges are inclusive unless another bin covers the
+/// point beyond that edge. At the deepest matching scope, overlaps report
 /// all conflicting names in lexical order, independent of table order.
 pub fn select_bin<'a>(
     bins: impl IntoIterator<Item = ModelBin<'a>, IntoIter: Clone>,
@@ -100,28 +100,25 @@ pub fn select_bin<'a>(
     if bins.clone().next().is_none() {
         return Err(BinError::EmptyTable);
     }
+    // A disjoint bin across a gap cannot claim either upper edge.
+    let candidates = bins.filter(|bin| {
+        let b = bin.bounds;
+        covers(length, b.lmin, b.lmax) && covers(width, b.wmin, b.wmax)
+    });
     // Resolve width first. A bin ending at an internal width edge must not
     // extend the outer length of the slice starting there.
-    let wmax = bins
+    let wmax = candidates
         .clone()
-        .map(|bin| bin.bounds)
-        .filter(|b| covers(length, b.lmin, b.lmax))
-        .map(|b| b.wmax)
+        .map(|bin| bin.bounds.wmax)
         .reduce(f64::max)
         .ok_or(BinError::Gap)?;
-    let slice = bins.filter(|bin| {
-        let b = bin.bounds;
-        covers(width, b.wmin, b.wmax) && (!at(width, b.wmax) || b.wmax == wmax)
-    });
+    let slice = candidates.filter(|bin| !at(width, bin.bounds.wmax) || bin.bounds.wmax == wmax);
     let lmax = slice
         .clone()
         .map(|bin| bin.bounds.lmax)
         .reduce(f64::max)
         .ok_or(BinError::Gap)?;
-    let matches = slice.filter(|bin| {
-        let b = bin.bounds;
-        covers(length, b.lmin, b.lmax) && (!at(length, b.lmax) || b.lmax == lmax)
-    });
+    let matches = slice.filter(|bin| !at(length, bin.bounds.lmax) || bin.bounds.lmax == lmax);
     let depth = matches
         .clone()
         .map(|bin| bin.depth)
@@ -300,6 +297,21 @@ mod tests {
             assert_eq!(select_bin(bins, length, width), Ok(expected));
         }
         assert_eq!(select_bin(bins, 2.1, 2.), Err(BinError::Gap));
+    }
+
+    #[test]
+    fn upper_edges_before_gaps_belong_to_the_covering_bin() {
+        let bins = [
+            bin("corner", [0.1, 0.2, 0.5, 1.]),
+            bin("long", [1., 10., 0.5, 1.]),
+            bin("wide", [0.1, 0.2, 5., 10.]),
+        ];
+        for (l, w) in [(0.2, 0.7), (0.15, 1.), (0.2, 1.)] {
+            assert_eq!(select_bin(bins, l, w), Ok("corner"));
+        }
+        for (l, w) in [(0.3, 0.7), (0.15, 2.), (0.3, 2.)] {
+            assert_eq!(select_bin(bins, l, w), Err(BinError::Gap));
+        }
     }
 
     #[test]

@@ -33,7 +33,14 @@ impl Case {
         );
     }
     fn run(&self, code: i32, extra: &[&str]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        self.run_with_threads(code, extra, None)
+    }
+    fn run_with_threads(&self, code: i32, extra: &[&str], threads: Option<usize>) -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+        if let Some(n) = threads {
+            command.env("RAYON_NUM_THREADS", n.to_string());
+        }
+        let out = command
             .current_dir(&self.0)
             .args(["study", "center", "design/plan.json", "--json"])
             .args(extra)
@@ -209,6 +216,53 @@ fn measured_pvt_center_has_verified_monotone_trace_and_identical_parallel_bytes(
     }
     assert_eq!(best, number(r, "final_worst_margin"));
     assert!(number(r, "evals_used") >= 4. * (trace.len() + 2) as f64);
+}
+
+#[test]
+fn two_tap_divider_repairs_one_window_without_breaking_the_other() {
+    let case = Case::new();
+    case.write(
+        "divider.sp",
+        "two taps
+.param rt=1k rm=1k
+Vref in 0 1
+Rt in a {rt}
+Rm a b {rm}
+Rb b 0 1k
+.end",
+    );
+    for (initial, extra) in [("2000,4000", &[][..]), ("2323,4337", &["--adjoint"][..])] {
+        fs::write(case.0.join("design/plan.json"), format!(r#"{{
+            "schema":"zams.center/1","design_axes":["rt","rm"],"initial":[{initial}],
+            "bounds":[[200,10000],[200,10000]],"grid_step":[0,0],"radius":0.25,
+            "radius_min":0.00001,"max_steps":64,"max_evals":4000,
+            "surfaces":[{{"spec_name":"deck:bench/targets.json","surface_id":0,"beta":0,"gradient":[0,0]}}]
+        }}"#)).unwrap();
+        let run = |threads| {
+            case.write("targets.json", &format!(r#"{{
+                "deck":"divider.sp","analysis":"op","threads":{threads},
+                "specs":[{{"metric":"v(a)","min":0.72,"max":0.78}},{{"metric":"v(b)","min":0.22,"max":0.28}}]
+            }}"#));
+            case.run_with_threads(0, extra, Some(threads))
+        };
+        let one = run(1);
+        assert_eq!(one, run(4));
+        let r = report(&one);
+        let design = vector(r, "final");
+        close(design[0], 1000., 1e-5);
+        close(design[1], 2000., 1e-5);
+        close(number(r, "final_worst_margin"), 0.03, 1e-9);
+        let mut previous = vec![];
+        for step in list(r, "trace") {
+            if field(step, "accepted") == "true" {
+                let margins = vector(list(step, "corners")[0], "margins");
+                for (&new, old) in margins.iter().zip(previous) {
+                    assert!(new >= f64::min(old, 0.));
+                }
+                previous = margins;
+            }
+        }
+    }
 }
 
 #[test]
