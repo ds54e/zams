@@ -31,6 +31,326 @@ fn close(actual: f64, expected: f64, tolerance: f64) {
     );
 }
 
+// Compare the full result files, including rows beyond the console limit.
+// The requested worker count is the only expected difference.
+fn deterministic_deck(deck: &str, args: &[&str], exit: i32) -> json::Json {
+    let dir = crate::test_dir::create("spice-analysis");
+    std::fs::write(dir.join("test.sp"), deck).unwrap();
+    let run = |threads: &str| {
+        let file = format!("result-{threads}.json");
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(args)
+            .args((!args.is_empty()).then_some("--netlist"))
+            .args(["test.sp", "--threads", threads, "--json", "-o", &file])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        std::fs::read_to_string(dir.join(file)).unwrap()
+    };
+    let serial = run("1");
+    let parallel = run("4");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(parallel.contains(r#""threads":4}"#));
+    assert_eq!(
+        serial,
+        parallel.replacen(r#""threads":4}"#, r#""threads":1}"#, 1)
+    );
+    json::parse(&serial)
+}
+
+#[test]
+fn issue_2040_cell_analysis_cards_do_not_change_the_top_level_grid() {
+    fn only_run(report: &json::Json) -> &json::Json {
+        let runs = report["runs"].array();
+        assert_eq!(runs.len(), 1);
+        &runs[0]
+    }
+
+    let tran = "Cell with a leftover test bench
+V1 a 0 PULSE(0 1 1u 1u 1u 4u 20u)
+.tran 0.1u 20u
+X1 a o cell
+.meas tran vavg avg v(o)
+.meas tran vmin min v(o) from=6u
+.subckt cell a b
+R1 a b 1k
+C1 b 0 1n
+.tran 0.1u 7u
+.ends
+.end";
+    // UIC also exercises startup collection during CLI specialization.
+    for deck in [tran, &tran.replace("7u", "7u uic")] {
+        let direct = deterministic_deck(deck, &[], 0);
+        let run = only_run(&direct);
+        assert_eq!(run["points"].number(), 201.);
+        close(run["measurements"]["vavg"].number(), 0.25, 1e-6);
+        close(run["measurements"]["vmin"].number(), 1.405e-6, 1e-9);
+        let sim = deterministic_deck(deck, &["sim", "--probe", "v(o)"], 0);
+        assert_eq!(only_run(&sim)["t_last"].number(), 20e-6);
+    }
+
+    let ac = "AC grid
+V1 a 0 AC 1
+.ac dec 2 1k 1meg
+X1 a o cell
+.meas ac g min vm(o)
+.subckt cell a b
+R1 a b 1k
+C1 b 0 1n
+.ac dec 1 1k 10k
+.ends
+.end";
+    for args in [&[][..], &["ac", "--probe", "v(o)"]] {
+        let report = deterministic_deck(ac, args, 0);
+        let run = only_run(&report);
+        assert_eq!(run["table"]["rows"].array().len(), 7);
+        close(run["measurements"]["g"].number(), 1. / TAU.hypot(1.), 1e-14);
+    }
+
+    let dc = "DC grid
+V1 a 0 0
+.dc V1 0 2 1
+X1 a o cell
+.print dc v(o)
+.subckt cell a b
+Vref ref 0 0
+R1 a b 1k
+R2 b ref 1k
+.dc Vref 0 1 1
+.ends
+.end";
+    for deck in [dc, &dc.replace("Vref 0 1 1", "Vref list 0 1")] {
+        for args in [&[][..], &["dc"]] {
+            let report = deterministic_deck(deck, args, 0);
+            let rows = only_run(&report)["table"]["rows"].array();
+            assert_eq!(rows.len(), 3);
+            assert_eq!([rows[2].at(0), rows[2].at(1)], [2., 1.]);
+        }
+    }
+}
+
+#[test]
+fn issue_2041_param_does_not_substitute_a_measurement_from_another_plot_or_later_card() {
+    let deck = |cards: &str| {
+        format!(
+            "Divider
+.param vout=1.8
+V1 a 0 {{vout}} AC 1
+R1 a o 1k
+R2 o 0 1k
+.tran 1n 100n
+{cards}
+.end"
+        )
+    };
+    let find = ".measure tran Vout find v(o) at=50n";
+    let err = ".meas tran err param='vout-0.9'";
+    let later = deck(&format!("{err}\n{find}"));
+    let cross = deck(&format!(
+        "{find}\n.ac lin 1 1k 1k\n.meas ac g find vm(o) at=1k\n.meas ac r param='g/vout'"
+    ));
+    let same_name =
+        deck(".meas tran vout find v(o) at=50n\n.ac lin 1 1k 1k\n.meas ac vout param='vout'");
+    let cross_param = same_name.replace("find v(o) at=50n", "param='0.9'");
+    // The standalone reader also accepts '=' between name and operation.
+    let equals = later.replace("Vout find", "Vout=find");
+    for (input, args, earlier) in [
+        (&later, &[][..], "tran"),
+        (&equals, &["sim", "--probe", "v(o)"], "tran"),
+        (&cross, &[], "ac"),
+        (&same_name, &[], "ac"),
+        (&cross_param, &[], "ac"),
+    ] {
+        let report = deterministic_deck(input, args, 3);
+        let reason = report["diagnostics"].array()[0]["message"].string();
+        assert!(
+            reason.contains(&format!("requires an earlier {earlier} measurement vout")),
+            "{reason}"
+        );
+    }
+    let valid = deterministic_deck(&deck(&format!("{find}\n{err}")), &[], 0);
+    close(
+        valid["runs"].array()[0]["measurements"]["err"].number(),
+        0.,
+        1e-15,
+    );
+    let inactive = deterministic_deck(&deck(&format!("{err}\n.if 0\n{find}\n.endif")), &[], 0);
+    close(
+        inactive["runs"].array()[0]["measurements"]["err"].number(),
+        0.9,
+        1e-15,
+    );
+}
+
+#[test]
+fn issue_2041_param_can_read_the_deck_parameter_with_its_own_name() {
+    let deck = "Supply
+.param vdd=1.8
+V1 a 0 {vdd}
+R1 a 0 1k
+.tran 1n 2n
+.meas tran half param='vdd/2'
+.meas tran vdd param='vdd'
+.end";
+    let report = deterministic_deck(deck, &[], 0);
+    let values = &report["runs"].array()[0]["measurements"];
+    assert_eq!(values["half"].number(), 0.9);
+    assert_eq!(values["vdd"].number(), 1.8);
+
+    // Once an earlier PARAM has produced a reading, it takes precedence.
+    let prior = deck.replace(
+        "vdd param='vdd'",
+        "vdd param='1'\n.meas tran after param='vdd'",
+    );
+    let report = deterministic_deck(&prior, &[], 0);
+    let values = &report["runs"].array()[0]["measurements"];
+    assert_eq!(values["after"].number(), 1.);
+}
+
+#[test]
+fn issue_2041_cell_measurements_shadow_parameters_only_in_their_instance() {
+    let deck = "Local measurements
+.param sample=9
+V1 a 0 1.25
+X1 a cell
+.tran 1n 2n
+.meas tran outside param='sample'
+.subckt cell in
+R1 in 0 1k
+.meas tran Sample find v(in) at=1n
+.meas tran twice param='2*sample'
+.ends
+.end";
+    let report = deterministic_deck(deck, &[], 0);
+    let values = &report["runs"].array()[0]["measurements"];
+    assert_eq!(values["outside"].number(), 9.);
+    assert_eq!(values["x1.twice"].number(), 2.5);
+
+    let forward = deck.replace("R1 in 0 1k", "R1 in 0 1k\n.meas tran early param='sample'");
+    let report = deterministic_deck(&forward, &[], 3);
+    assert!(report["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("requires an earlier tran measurement x1.sample"));
+}
+
+#[test]
+fn issue_2041_alter_reserves_only_the_selected_measurements() {
+    let deck = "Independent cases
+.param sample=9
+V1 a 0 1.25
+R1 a 0 1k
+.tran 1n 2n
+.alter reading
+.meas tran sample find v(a) at=1n
+.meas tran result param='sample'
+.alter parameter
+.meas tran result param='sample'
+.end";
+    let report = deterministic_deck(deck, &[], 0);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[1]["measurements"]["result"].number(), 1.25);
+    assert_eq!(runs[2]["measurements"]["result"].number(), 9.);
+}
+
+#[test]
+fn issue_2041_op_supplies_dc_measurements_only_without_a_sweep() {
+    let deck = "Operating point
+V1 a 0 1.25
+R1 a 0 1k
+.op
+.meas dc sample find v(a) at=0
+.end";
+    let report = deterministic_deck(deck, &[], 0);
+    let op = &report["runs"].array()[0];
+    assert_eq!(op["analysis"].string(), "op");
+    assert_eq!(op["measurements"]["sample"].number(), 1.25);
+
+    let swept = deterministic_deck(&deck.replace(".op", ".op\n.dc V1 0 1 1"), &[], 0);
+    let runs = swept["runs"].array();
+    assert!(matches!(&runs[0]["measurements"], json::Json::Object(m) if m.is_empty()));
+    assert_eq!(runs[1]["measurements"]["sample"].number(), 0.);
+}
+
+#[test]
+fn issue_2042_numeric_vector_substitution_reads_the_node() {
+    let deck = "Numeric node
+V1 5 0 3.25
+R1 5 0 1k
+V2 3v3 0 2.75
+V3 5v 0 4.5
+V9 z 0 0
+Rz z 0 1k
+.control
+op
+echo $&5 $&5[0] $&v(5)
+echo $&3v3 $&3v3[0] $&5v
+if $&5 > 4
+  echo above
+else
+  echo below
+end
+alter v9 = $&5
+op
+print v(z)
+.endc
+.end";
+    let report = deterministic_deck(deck, &[], 0);
+    let text = report["summary"]["console"].string();
+    assert!(
+        text.starts_with("3.25 3.25 3.25\n2.75 2.75 4.5\nbelow\n"),
+        "{text}"
+    );
+    assert_eq!(
+        report["runs"].array()[1]["table"]["rows"].array()[0].at(1),
+        3.25
+    );
+    let missing = deterministic_deck(&deck.replace("$&5", "$&99"), &[], 3);
+    assert!(missing["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("unknown vector"));
+}
+
+#[test]
+fn issue_2043_dc_units_apply_only_to_values_on_both_axes() {
+    for name in ["V:5V", "V#5V", "V:5ohm"] {
+        let short = &name[..3];
+        let deck = format!(
+            "Two supplies
+{short} a 0 5
+R1 a 0 1k
+{name} b 0 5
+R2 b 0 1k
+.dc {name} 1V 2V 1V
+.print dc v(a) v(b)
+.end"
+        );
+        let report = deterministic_deck(&deck, &["dc"], 0);
+        let rows = report["runs"].array()[0]["table"]["rows"].array();
+        assert_eq!(rows.len(), 2);
+        for (row, value) in rows.iter().zip([1., 2.]) {
+            assert_eq!([row.at(1), row.at(2)], [5., value]);
+        }
+    }
+    let nested = deterministic_deck(
+        "Nested supplies
+V:5V a 0 5
+V#5V b 0 5
+.dc V:5V 0V + 1V 2V 1V V#5V 3V 4V 1V
+.print dc v(a) v(b)
+.end",
+        &["dc"],
+        0,
+    );
+    let rows = nested["runs"].array()[0]["table"]["rows"].array();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        assert_eq!([row.at(2), row.at(3)], [row.at(1), row.at(0)]);
+    }
+}
+
 #[test]
 fn dc_operating_point_and_sweep_follow_the_deck() {
     let op = success(run("dc", "rc.sp", "V(OUT)", &[]));

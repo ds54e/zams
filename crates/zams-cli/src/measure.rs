@@ -13,6 +13,22 @@ use crate::{
 };
 use zams_solve::{Circuit, DenseStep, Node, Quadratic, GROUND};
 
+const DECK_ANALYSES: [&str; 3] = ["tran", "dc", "ac"];
+
+pub(super) fn plot_analysis(plot: &str) -> &str {
+    if plot == "op" {
+        "dc"
+    } else {
+        plot
+    }
+}
+
+// Other plots contribute names for PARAM, but never bind their operands here.
+pub(super) fn declaration_only(target: &str, plot: &str) -> bool {
+    let active = plot_analysis(plot);
+    target != active && DECK_ANALYSES.contains(&target) && DECK_ANALYSES.contains(&active)
+}
+
 #[derive(PartialEq)]
 pub struct Measure {
     pub(crate) origin: Option<zams_solve::SourceLine>,
@@ -606,8 +622,11 @@ impl Measure {
             })
             .collect();
         let w: Vec<_> = words.iter().map(String::as_str).collect();
-        let [analysis @ ("tran" | "dc" | "ac"), name, op, tail @ ..] = w.as_slice() else {
-            return Err("expected .meas tran|dc|ac NAME operation".into());
+        let (analysis, name, op, tail) = match w.as_slice() {
+            [analysis, name, op, tail @ ..] if DECK_ANALYSES.contains(analysis) => {
+                (analysis, name, op, tail)
+            }
+            _ => return Err("expected .meas tran|dc|ac NAME operation".into()),
         };
         let name = name.to_ascii_lowercase();
         let value = bind(analysis, &name);

@@ -479,6 +479,7 @@ fn block(
     name: Option<&str>,
     globals: &mut BTreeSet<String>,
     depth: usize,
+    spectre: bool,
 ) -> Result<Block> {
     let mut body = Block::default();
     let mut unknown = super::UnknownOptions::default();
@@ -513,7 +514,7 @@ fn block(
                         ))));
                     }
                 }
-                let mut inner = block(cards, Some(&child), globals, depth + 1)?;
+                let mut inner = block(cards, Some(&child), globals, depth + 1, spectre)?;
                 if let Some(loc) = &card.source {
                     for key in params.keys() {
                         inner
@@ -535,6 +536,9 @@ fn block(
                 unknown.check()?;
                 return Ok(body);
             }
+            // SPICE analyses belong to the deck. Spectre also lowers its
+            // instance-local sweeps to these directives for parameter binding.
+            ".tran" | ".ac" | ".dc" if name.is_some() && !spectre => continue,
             ".param" | ".params" => {
                 let at = |e| super::located(card.source.as_ref(), e);
                 for (key, value) in parameter_card(args).map_err(at)? {
@@ -865,6 +869,23 @@ impl SpiceTemplate {
         }
     }
 
+    /// Split the text after the first DC source into inner values, outer
+    /// source and outer values. Use the sweep reader's expression boundaries
+    /// so ungrouped arithmetic cannot shift the second source into a value.
+    pub fn split_dc_values(values: &str) -> Option<(&str, &str, &str)> {
+        let fields = fields(values).ok()?;
+        if fields.len() < 7 || fields[0].eq_ignore_ascii_case("list") || fields.contains(&"=") {
+            return None;
+        }
+        let mut rest = fields.as_slice();
+        for _ in 0..3 {
+            next_expression(&mut rest).ok()?;
+        }
+        let source = *rest.first()?;
+        let (inner, tail) = values.split_at(source.as_ptr() as usize - values.as_ptr() as usize);
+        Some((inner, source, &tail[source.len()..]))
+    }
+
     /// Bind a controlling source or coupled winding relative to this scope.
     /// Strip ngspice's type prefix only for a matching leaf under a known
     /// instance. Ordinary dotted names remain one escaped component.
@@ -946,7 +967,7 @@ impl SpiceTemplate {
 
     pub(super) fn from_cards(cards: Vec<Card>, spectre: bool) -> Result<Self> {
         let mut globals = BTreeSet::new();
-        let mut root = block(&mut cards.into_iter(), None, &mut globals, 0)?;
+        let mut root = block(&mut cards.into_iter(), None, &mut globals, 0, spectre)?;
         let declared_temp = !spectre && root.params.contains_key("temp");
         // Spectre temperatures are also expression operands. Install
         // expressions before resolving the dependency graph so that options

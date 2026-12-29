@@ -4410,6 +4410,11 @@ impl<'a> Template<'a> {
         }
         let mut data = Expansion {
             hierarchy_warnings: Some(&self.cards.option_warnings),
+            batch_analysis: self
+                .cards
+                .analysis
+                .as_deref()
+                .filter(|_| self.cards.invocation.sequential),
             statistics,
             seed: key,
             waves: Some(&self.cards.waves),
@@ -4476,6 +4481,9 @@ impl<'a> Template<'a> {
                         data.four(args, &scope, Some(origin))
                             .map_err(|e| format!("{origin}: {e}"))?;
                     }
+                    for (args, ..) in &template.measurements {
+                        data.declare_measurement(args, &scope);
+                    }
                     for (args, origin, number) in &template.measurements {
                         data.measure(args, &scope, *number, Some(origin))
                             .map_err(|e| format!("{origin}: {e}"))?;
@@ -4497,6 +4505,9 @@ impl<'a> Template<'a> {
                     env: ScopedEnv::from(&deck.parameters),
                     ..Default::default()
                 };
+                for line in measurements {
+                    data.declare_measurement(split(&line.text).1, &scope);
+                }
                 for line in measurements {
                     data.measure(
                         split(&line.text).1,
@@ -4921,7 +4932,8 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
     let values = match cmd.as_ref() {
         // Measurement operands have their own unit parser.
         ".meas" | ".measure" | "pre_osdi" => return Ok(()),
-        ".tran" | ".ac" | ".dc" | ".options" | ".option" => args,
+        ".tran" | ".ac" | ".options" | ".option" => args,
+        ".dc" => crate::cards::positional(args).1,
         _ if bindings => args,
         _ if cmd.starts_with(['v', 'i', 'l']) => {
             sources::prefix(args).map_err(|e| located(line, e))?.1
@@ -4931,14 +4943,26 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
     };
     if !values.is_empty() {
         let start = line.text.trim_end().len() - values.len();
-        let literals =
-            SpiceTemplate::normalize_micro_suffixes(values).map_err(|e| located(line, e))?;
-        let normalized = if bindings {
-            crate::expr::decimal_bindings(&literals)
+        let normalize = |text: &str| -> Result<String> {
+            let literals = SpiceTemplate::normalize_micro_suffixes(text)?;
+            if bindings {
+                crate::expr::decimal_bindings(&literals)
+            } else {
+                crate::expr::normalize_literals(&literals, true)
+            }
+        };
+        // Both sweep sources are opaque identifiers, even if part of the
+        // name looks like a literal with a physical unit (e.g. V:5V).
+        let axes = (cmd == ".dc")
+            .then(|| SpiceTemplate::split_dc_values(values))
+            .flatten();
+        let normalized = if let Some((inner, source, outer)) = axes {
+            let inner = normalize(inner).map_err(|e| located(line, e))?;
+            let outer = normalize(outer).map_err(|e| located(line, e))?;
+            format!("{inner}{source}{outer}")
         } else {
-            crate::expr::normalize_literals(&literals, true)
-        }
-        .map_err(|e| located(line, e))?;
+            normalize(values).map_err(|e| located(line, e))?
+        };
         if normalized != values {
             line.text
                 .replace_range(start..start + values.len(), &normalized);
@@ -9393,6 +9417,11 @@ pub(crate) struct SpiceWindings {
     nominals: BTreeMap<String, (f64, f64)>,
 }
 
+struct MeasurementDeclaration {
+    analysis: String,
+    is_param: bool,
+}
+
 #[derive(Default)]
 struct Expansion<'a> {
     inspect: Option<&'a mut InspectBlock<'a>>,
@@ -9442,6 +9471,8 @@ struct Expansion<'a> {
     pending_network: Option<&'a crate::rc::Network>,
     pins: Option<crate::rc::PinBindings<'a>>,
     extra: Vec<crate::devices::LocatedExtra>,
+    batch_analysis: Option<&'a str>,
+    measurement_declarations: BTreeMap<String, Vec<MeasurementDeclaration>>,
     measures: Vec<Measure>,
     four: Vec<crate::four::Request>,
     soa: Vec<crate::soa::Monitor>,
@@ -9582,6 +9613,7 @@ impl<'a> Expansion<'a> {
         self.rf
             .sensitivity_nominals
             .append(&mut devices.rf.sensitivity_nominals);
+        self.measurement_declarations = devices.measurement_declarations;
         self.measures.append(&mut devices.measures);
         self.soa.append(&mut devices.soa);
         self.current_multipliers
@@ -10246,6 +10278,24 @@ impl<'a> Expansion<'a> {
         });
         Ok(())
     }
+    // Reserve all selected names in this scope before folding any PARAM
+    // expression. The reading pass enforces order and analysis membership.
+    fn declare_measurement(&mut self, args: &str, scope: &Scope) {
+        // As in Measure::parse_operands, '=' can separate the name and operation.
+        let mut words = args
+            .split(|c: char| c.is_whitespace() || c == '=')
+            .filter(|s| !s.is_empty());
+        if let (Some(analysis), Some(name), Some(op)) = (words.next(), words.next(), words.next()) {
+            self.measurement_declarations
+                .entry(scope.path_to(&name.to_ascii_lowercase()))
+                .or_default()
+                .push(MeasurementDeclaration {
+                    analysis: analysis.to_ascii_lowercase(),
+                    is_param: op.eq_ignore_ascii_case("param"),
+                });
+        }
+    }
+
     fn measure(
         &mut self,
         args: &str,
@@ -10253,6 +10303,12 @@ impl<'a> Expansion<'a> {
         number: crate::expr::NumberParser,
         origin: Option<&SourceLine>,
     ) -> Result<()> {
+        if let Some(analysis) = self.batch_analysis.filter(|_| scope.path.is_empty()) {
+            let target = lowercase(split(args).0);
+            if crate::measure::declaration_only(&target, analysis) {
+                return Ok(());
+            }
+        }
         // Like a behavioral voltage source, PAR samples the expression
         // before reduction, including both operands of a crossing search.
         let expanded;
@@ -10297,6 +10353,7 @@ impl<'a> Expansion<'a> {
         } else {
             args
         };
+        let declarations = &self.measurement_declarations;
         let measures = &self.measures;
         let mut m = Measure::parse_with_roles(
             args,
@@ -10310,17 +10367,24 @@ impl<'a> Expansion<'a> {
                     .named(analysis)
                     .named(name);
                 let analysis = analysis.to_owned();
+                let is_reading = move |k: &str| {
+                    let path = scope.path_to(k);
+                    // A PARAM in this analysis shadows a deck parameter only
+                    // after it runs. Other declarations always reserve the name.
+                    measures
+                        .iter()
+                        .any(|m| m.analysis == analysis && m.name == path)
+                        || declarations.get(&path).is_some_and(|cards| {
+                            cards.iter().any(|c| c.analysis != analysis || !c.is_param)
+                        })
+                };
                 move |clause, role, s| {
                     let seed = key.named(clause).named(role);
-                    // Leave prior readings for the reporting pass, even when
+                    // Leave readings for the reporting pass, even when
                     // the whole PARAM expression could otherwise be folded.
                     let expr = measurement_expr(s, Some(seed), number)?;
                     eval_constant(expr, s, &mut |k| {
-                        if role == "param"
-                            && measures
-                                .iter()
-                                .any(|m| m.analysis == analysis && m.name == scope.path_to(k))
-                        {
+                        if role == "param" && is_reading(k) {
                             return Err("measurement requires runtime evaluation".into());
                         }
                         lookup(&scope.env, k)
@@ -10816,6 +10880,7 @@ impl<'a> Expansion<'a> {
             *self = Self {
                 globals,
                 hierarchy_warnings: self.hierarchy_warnings,
+                batch_analysis: self.batch_analysis,
                 layout: self.layout.as_ref().map(|l| BoundLayout::new(l.fold)),
                 include_cache: self.include_cache.clone(),
                 include_replay: self.include_replay.take(),
@@ -11428,7 +11493,9 @@ impl<'a> Expansion<'a> {
         let mut local_models = ModelIndex::default();
         for &line in lines {
             let (cmd, args) = split(&line.text);
-            if !self.collecting_temperature && cmd.eq_ignore_ascii_case(".model") {
+            if cmd.eq_ignore_ascii_case(".meas") || cmd.eq_ignore_ascii_case(".measure") {
+                self.declare_measurement(args, &scope);
+            } else if !self.collecting_temperature && cmd.eq_ignore_ascii_case(".model") {
                 if self.psp(line).is_some() {
                     validate_model_name(&mut declarations, line, args)?;
                 } else {
@@ -11895,6 +11962,11 @@ impl<'a> Expansion<'a> {
                     out.push(rendered(text));
                     continue;
                 }
+            }
+            // Match native hierarchy selection before collecting UIC or
+            // binding a DC list from a cell's test bench.
+            if !outer.is_empty() && matches!(c.as_ref(), ".tran" | ".ac" | ".dc") {
+                continue;
             }
             if let Some((source, fields)) = dc_list_args(&c, a) {
                 self.dc_origin = l.source.clone();

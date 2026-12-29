@@ -913,6 +913,7 @@ impl State {
                 .bytes()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || (vector && *c == b'.'))
                 .count();
+            let base = &name[..end];
             // Keep the whole probe and any following sample index. Stop at
             // the matching delimiter so surrounding expression syntax stays intact.
             if vector && end > 0 {
@@ -937,7 +938,15 @@ impl State {
             // ngspice uses {$var} to delimit a substitution inside a name.
             let braced = before.ends_with('{') && name[end..].starts_with('}');
             append(&before[..before.len() - usize::from(braced)])?;
-            let key = &name[..end];
+            // A digit-leading node such as 3v3 would parse as a number.
+            // Keep the sample index outside the probe, as in $&v(3v3)[0].
+            let probe;
+            let key = if vector && base.starts_with(|c: char| c.is_ascii_digit()) {
+                probe = format!("v({base}){}", &name[base.len()..end]);
+                &probe[..]
+            } else {
+                &name[..end]
+            };
             if key.eq_ignore_ascii_case("curplot") {
                 local = true;
                 append(&self.current)?

@@ -354,11 +354,7 @@ impl FileKind {
 
 impl Analysis {
     pub(crate) fn measurement_analysis(self) -> &'static str {
-        if self == Self::Op {
-            "dc"
-        } else {
-            self.name()
-        }
+        measure::plot_analysis(self.name())
     }
 
     fn axis(self) -> AxisKind {
@@ -778,11 +774,14 @@ impl BatchPlan {
                 if schedule.group(step.index) != group {
                     continue;
                 }
-                if analysis == step.analysis.name()
-                    || (analysis == "dc" && step.analysis == Analysis::Op && !has_dc)
-                {
+                let matches = analysis == step.analysis.name()
+                    || (analysis == "dc" && step.analysis == Analysis::Op && !has_dc);
+                found |= matches;
+                // Keep other deck measurement declarations through guard and
+                // .alter selection. PARAM needs their names, but only the
+                // matching plot will bind their operands.
+                if matches || measure::declaration_only(&analysis, step.analysis.name()) {
                     step.measurements.push(index);
-                    found = true;
                 }
             }
             if !found {
