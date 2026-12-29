@@ -65,6 +65,39 @@ class Invariants(GateTest):
     def invariants(self, base, error=None):
         return self.check(SCRIPTS / "check_invariants.sh", base, error=error)
 
+    def test_pushed_branch_does_not_use_itself_as_base(self):
+        self.write(LIB, "#[test] fn keep_me() {}")
+        self.commit()
+        with tempfile.TemporaryDirectory() as remote:
+            self.git("init", "--quiet", "--bare", remote)
+            self.git("remote", "add", "origin", remote)
+            self.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
+            self.git("checkout", "--quiet", "-b", "topic")
+            self.write(LIB, "")
+            self.commit("Drop test")
+            self.git("push", "--quiet", "-u", "origin", "topic")
+            self.assertEqual(self.git("rev-parse", "@{upstream}"), self.git("rev-parse", "HEAD"))
+            self.check(SCRIPTS / "check_invariants.sh", error=LIB + " lost tests")
+            self.git("push", "--quiet", "origin", "topic:main")
+            self.check(SCRIPTS / "check_invariants.sh", error="pass an explicit base")
+            for ref in ("HEAD", "origin/main"):
+                stderr = self.invariants(ref)
+                self.assertIn(self.git("rev-parse", "HEAD"), stderr)
+                self.assertIn("warning: explicit base resolves to HEAD", stderr)
+
+    def test_invalid_explicit_base_does_not_fall_back(self):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.commit("Valid comparison")
+        stderr = self.check(SCRIPTS / "check_invariants.sh")
+        self.assertIn(base, stderr)
+        self.assertNotIn("warning:", stderr)
+        for ref in ("missing-ref", ""):
+            with self.subTest(ref=ref):
+                stderr = self.invariants(ref, error=f"cannot resolve explicit base '{ref}'")
+                self.assertNotIn("fatal:", stderr)
+                self.assertNotIn(base, stderr)
+
     def test_moves_stay_out_of_crates(self):
         source = "crates/demo/src/nested/options.rs"
         self.write(source, "fn options() {}")
@@ -104,6 +137,36 @@ class Invariants(GateTest):
         self.write("crates/demo/tests/fixture.rs", 'pub unsafe extern "C" fn probe() {}')
         self.git("add", "-A")
         self.invariants(base)
+
+    def test_target_feature_budget_in_crates(self):
+        attr = '#[target_feature(enable = "sse2")]\n'
+        self.write(LIB, attr + "fn existing() {}")
+        base = self.commit()
+        self.write(LIB, attr + 'fn existing() { let _ = cfg!(target_feature = "sse2"); }')
+        self.invariants(base)
+        self.write(LIB, attr * 2 + "fn existing() {}")
+        self.invariants(base, error=LIB + " added target_feature")
+        self.write(LIB, attr + "fn existing() {}")
+        path = "crates/demo/tests/new.rs"
+        self.write(path, '#[cfg_attr(unix,\n target_feature /* cpu */ (enable = "avx"))]\nfn f() {}')
+        self.invariants(base, error=path)
+        self.git("add", path)
+        self.write(path, "fn f() {}")
+        self.invariants(base, error=path)
+        self.git("add", path)
+        self.invariants(base)
+
+    def test_widened_target_feature(self):
+        for comment in ("", "/* SIMD (x86) */ "):
+            with self.subTest(comment=comment):
+                source = f'#[target_feature({comment}enable = "avx2")]\nfn existing() {{}}'
+                self.write(LIB, source)
+                base = self.commit()
+                self.write(LIB, source.replace("avx2", "avx2,avx512f"))
+                self.invariants(base, error=LIB + " added target_feature")
+                self.git("add", LIB)
+                self.write(LIB, source)
+                self.invariants(base, error=LIB + " added target_feature")
 
     def test_c_abi_exports_and_existing_constants(self):
         path = CAPI + "ffi/api.rs"
@@ -150,6 +213,22 @@ class Invariants(GateTest):
         self.git("mv", path, "new.rs")
         self.write("new.rs", "#[test] fn replacement() {}\n" + "// filler\n" * 10)
         self.invariants(base, error="original")
+
+    def test_staged_test_loss_survives_worktree_restore(self):
+        source = "#[test] fn keep_me() {}\n"
+        self.write(LIB, source)
+        base = self.commit()
+        for staged in ("", source.replace("keep_me", "other_name"), None):
+            with self.subTest(staged=staged):
+                if staged is None:
+                    (self.repo / LIB).unlink()
+                else:
+                    self.write(LIB, staged)
+                self.git("add", LIB)
+                self.write(LIB, source)
+                self.invariants(base, error=LIB + " lost tests")
+                self.git("add", LIB)
+                self.invariants(base)
 
     def test_preserves_templates_raw_identifiers_and_duplicate_names(self):
         path = "tests/suite.rs"

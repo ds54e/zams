@@ -5249,9 +5249,21 @@ fn evaluate(
     local: &mut Vec<f64>,
     out: &mut LocalStamp,
 ) -> crate::EvalFlags {
+    // Sample buffers can change owners even when their dimensions match.
+    out.clear(dev.nodes().len());
+    evaluate_cleared(dev, t, x, mode, local, out)
+}
+
+fn evaluate_cleared(
+    dev: &dyn DeviceEval,
+    t: f64,
+    x: &[f64],
+    mode: EvalMode,
+    local: &mut Vec<f64>,
+    out: &mut LocalStamp,
+) -> crate::EvalFlags {
     local.clear();
     local.extend(dev.nodes().iter().map(|&i| voltage(x, i)));
-    out.clear(local.len());
     let point = EvalPoint {
         x: local,
         time: t,
@@ -11029,6 +11041,11 @@ struct PreparedDevice {
     jump_rows: Box<[Node]>,
 }
 impl PreparedDevice {
+    fn evaluate(&mut self, dev: &dyn DeviceEval, t: f64, x: &[f64], mode: EvalMode) {
+        dev.clear_stamp(&mut self.out);
+        self.flags = evaluate_cleared(dev, t, x, mode, &mut self.local, &mut self.out);
+    }
+
     fn new(
         dev: &dyn DeviceEval,
         core: &Core,
@@ -12380,7 +12397,7 @@ impl Workspace {
         };
         if group.len() < 4 {
             crate::linear::parallel(&mut self.prepared, workers, DEVICE_GRAIN, |i, d| {
-                d.flags = evaluate(&*core.devices[i].0, t, x, mode, &mut d.local, &mut d.out);
+                d.evaluate(&*core.devices[i].0, t, x, mode);
                 check(i, d)
             })?;
             return Ok(());
@@ -12428,7 +12445,7 @@ impl Workspace {
                                 &mut d.out,
                             );
                         } else {
-                            d.flags = evaluate(dev, t, x, mode, &mut d.local, &mut d.out);
+                            d.evaluate(dev, t, x, mode);
                         }
                     }
                     cursor = i + 1;
@@ -12448,14 +12465,7 @@ impl Workspace {
                 Mos1::evaluate_batch(&mut stamps, mode.analysis == Analysis::Tran);
             }
             for (j, d) in part[cursor..].iter_mut().enumerate() {
-                d.flags = evaluate(
-                    &*core.devices[start + cursor + j].0,
-                    t,
-                    x,
-                    mode,
-                    &mut d.local,
-                    &mut d.out,
-                );
+                d.evaluate(&*core.devices[start + cursor + j].0, t, x, mode);
             }
         })?;
         if group.len() + core.diode_charge_count != core.devices.len() {

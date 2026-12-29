@@ -2,7 +2,23 @@
 # Compare the staged and working trees against the branch point.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-base=$(git merge-base HEAD "${1:-a476169866eb3de00c323802cc8909db8021823c}")
+head=$(git rev-parse HEAD)
+if (( $# )); then
+    base=$(git merge-base -- HEAD "$1" 2>/dev/null) || {
+        printf "cannot resolve explicit base '%s' against HEAD\n" "$1" >&2
+        exit 1
+    }
+    if [[ $base == "$head" ]]; then
+        echo 'warning: explicit base resolves to HEAD; only staged and working changes will be checked' >&2
+    fi
+elif ! base=$(git merge-base HEAD a476169866eb3de00c323802cc8909db8021823c 2>/dev/null); then
+    # The public history may not share the original integration commit.
+    if ! base=$(git merge-base HEAD origin/main 2>/dev/null) || [[ $base == "$head" ]]; then
+        echo 'no branch point to compare; pass an explicit base' >&2
+        exit 1
+    fi
+fi
+printf 'invariants base: %s\n' "$base" >&2
 git diff --exit-code "$base" -- 'docs/status.*' docs/timings.json 'docs/subsystems.*'
 test "$(wc -l <Cargo.lock)" -eq 65
 test "$(grep -c '^source = ' Cargo.lock)" -eq 3
@@ -50,21 +66,30 @@ tests = re.compile(r'#\s*\[\s*test\s*\]\s*(?:#\[[^\n]*?\]\s*)*'
 shared = r'\bZAMS_\w*|\bthread_local\s*!|\bdebug_assert\w*\s*!'
 core = re.compile(shared + r'|\bunsafe\b|\bextern\s+"C"')
 ffi = re.compile(shared)
+# Include cfg_attr(..., target_feature(...)) but allow cfg!(target_feature = "...").
+# A ')' inside a comment must not truncate the enable list.
+comment = r'//[^\n]*\n|/\*.*?\*/'
+feature = re.compile(rf'\btarget_feature(?:\s|{comment})*\((?:[^)/]|{comment})*\)', re.S)
 
-def rust_changes():
+def rust_changes(cached):
     # Treat moves as deletion plus addition so neither the old tests nor the
     # destination's token policy can be bypassed by Git's rename detection.
-    diff = git('diff', '--name-status', '--no-renames', '-z', base, '--', '*.rs')
+    options = ['--cached'] if cached else []
+    diff = git('diff', *options, '--name-status', '--no-renames', '-z', base, '--', '*.rs')
     fields = iter(diff.split('\0')[:-1])
     for status in fields:
         yield status, next(fields)
+    if cached:
+        return
     untracked = git('ls-files', '--others', '--exclude-standard', '-z', '--', '*.rs')
     for path in untracked.split('\0')[:-1]:
         yield 'A', path
 
-for status, path in rust_changes():
-    before = '' if status == 'A' else git('show', base+':'+path)
-    after = '' if status == 'D' else pathlib.Path(path).read_text(encoding='utf-8')
+def check_rust(path, before, after):
+    if path.startswith('crates/'):
+        added = Counter(feature.findall(after)) - Counter(feature.findall(before))
+        if added:
+            sys.exit(f'{path} added target_feature attributes')
     missing = Counter(tests.findall(before)) - Counter(tests.findall(after))
     if missing:
         sys.exit(f'{path} lost tests {missing}')
@@ -73,9 +98,21 @@ for status, path in rust_changes():
     elif '/src/' in path or path.startswith('tools/zams-capi/'):
         restricted = core
     else:
-        continue
+        return
     added = Counter(restricted.findall(after)) - Counter(restricted.findall(before))
     if added:
         sys.exit(f'{path} added restricted tokens {added}')
+
+# Check the index independently even if the working copy was restored.
+for cached in (True, False):
+    for status, path in rust_changes(cached):
+        before = '' if status == 'A' else git('show', base+':'+path)
+        if status == 'D':
+            after = ''
+        elif cached:
+            after = git('show', ':'+path)
+        else:
+            after = pathlib.Path(path).read_text(encoding='utf-8')
+        check_rust(path, before, after)
 print('invariants OK against', base)
 PY

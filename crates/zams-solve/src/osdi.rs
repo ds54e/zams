@@ -402,6 +402,7 @@ impl CircuitBuilder {
 struct Bsim4Device {
     nodes: Vec<Node>,
     lanes: Vec<[usize; 9]>,
+    sparse_slots: Option<Vec<usize>>,
     resist: Vec<bool>,
     charge: Vec<bool>,
     gmin: f64,
@@ -441,6 +442,27 @@ impl Bsim4Device {
         let n = nodes.len();
         let mut resist = vec![false; n * n];
         let mut charge = vec![false; n * n];
+        // Scatter adds even structural zeros. Both Jacobians stay within
+        // each lane's Cartesian product, including the tied return plate.
+        // Mark local slots after aliasing private rows and shared terminals.
+        let mut touched = vec![false; n * n];
+        for rows in &lanes {
+            for &row in rows {
+                for &col in rows {
+                    touched[row * n + col] = true;
+                }
+            }
+        }
+        // Contiguous fills beat indexed stores on short tiles. Keep the
+        // index list only when we can skip more than 3/4 of each matrix.
+        let used = touched.iter().filter(|&&slot| slot).count();
+        let sparse_slots = (4 * used < n * n).then(|| {
+            touched
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &used)| used.then_some(i))
+                .collect()
+        });
         for &[d, g, s, b, di, si, bi, sb, db] in &lanes {
             for row in [di, si, bi] {
                 for col in [di, g, si, bi] {
@@ -480,6 +502,7 @@ impl Bsim4Device {
         Self {
             nodes,
             lanes,
+            sparse_slots,
             resist,
             charge,
             gmin,
@@ -548,20 +571,49 @@ impl DeviceEval for Bsim4Device {
         Err(error("BSIM4 noise requires bsim4_ecl.osdi"))
     }
 
+    fn clear_stamp(&self, out: &mut LocalStamp) {
+        let LocalStamp {
+            f,
+            q,
+            jf,
+            jq,
+            dq_dt,
+        } = out;
+        let n = self.nodes.len();
+        if f.len() != n || q.len() != n || jf.len() != n * n || jq.len() != n * n {
+            out.clear(n);
+            return;
+        }
+        dq_dt.clear();
+        f.fill(0.);
+        q.fill(0.);
+        if let Some(slots) = &self.sparse_slots {
+            for &slot in slots {
+                jf[slot] = 0.;
+                jq[slot] = 0.;
+            }
+        } else {
+            jf.fill(0.);
+            jq.fill(0.);
+        }
+    }
+
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> crate::EvalFlags {
         let mut scratch = self.scratch.lock().unwrap();
-        let mut inputs = self.inputs(point.x);
-        let inputs = &mut inputs[..self.lanes.len()];
         let init = point.enable_lim && point.init_lim;
+        scratch.unlimited = !init;
+        let tile = &mut scratch.tile;
         if init {
+            let mut inputs = self.inputs(point.x);
+            let inputs = &mut inputs[..self.lanes.len()];
             for input in &mut *inputs {
                 input.init = true;
                 input.limit = true;
             }
+            tile.eval_batch(inputs);
+        } else {
+            tile.eval_batch_unlim(point.x, &self.lanes, self.gmin);
         }
-        scratch.unlimited = !init;
-        let tile = &mut scratch.tile;
-        tile.eval_batch(inputs);
         if let Some(counts) = &self.counts {
             counts[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -12123,6 +12175,112 @@ mod tests {
         assert_eq!(bsim4_preset(AdapterMode::Ax), abi::EVAL_BYPASS_AX);
         assert_eq!(bsim4_preset(AdapterMode::Mx), abi::EVAL_BYPASS_MX);
         assert_eq!(bsim4_preset(AdapterMode::Vx), abi::EVAL_BYPASS_MX);
+    }
+
+    #[test]
+    fn native_bsim4_sparse_clear_isolates_poisoned_stamps() -> Result<()> {
+        let mut builder = CircuitBuilder::new();
+        let [d, g, s, a, b] = ["d", "g", "s", "a", "b"].map(|name| builder.node(name));
+        for i in 0..8 {
+            let (pins, body) = match i {
+                0 => ([d, g, s, GROUND], true),
+                1 => ([a, b, s, b], false),
+                _ => (
+                    ["d", "g", "s", "b"].map(|p| builder.node(&format!("{p}{i}"))),
+                    true,
+                ),
+            };
+            builder.add_osdi_instance(
+                "nmos",
+                &[
+                    ("level".into(), 54.),
+                    ("rbodymod".into(), f64::from(body)),
+                    ("tnoimod".into(), f64::from(body)),
+                ],
+                &[],
+                &[("l".into(), 160e-9), ("w".into(), 1.1e-6)],
+                &pins,
+                27.,
+            )?;
+        }
+        let group = &builder.libraries.native_bsim4.pending;
+        assert_eq!(group[0].params.private_rows(), [true; 5]);
+        assert_eq!(group[1].params.private_rows(), [false; 5]);
+        // A short tile must clear even the gaps between lanes.
+        for count in [2, 3] {
+            let dev = Bsim4Device::new(&group[..count], 1e-12, None);
+            assert!(dev.sparse_slots.is_none());
+            let mut stamp = LocalStamp::default();
+            stamp.clear(dev.nodes.len());
+            stamp.jf.fill(f64::NAN);
+            stamp.jq.fill(f64::NAN);
+            dev.clear_stamp(&mut stamp);
+            assert!(stamp.jf.iter().chain(&stamp.jq).all(|v| v.to_bits() == 0));
+        }
+        let dev = Bsim4Device::new(group, 1e-12, None);
+        let n = dev.nodes.len();
+        assert!(dev.sparse_slots.is_some());
+        let mut x = vec![0.; builder.init.len()];
+        x[g.0] = 1.5;
+        x[a.0] = 0.6;
+        let mut local = Vec::new();
+        let mut shared = LocalStamp::default();
+        let mut dedicated = LocalStamp::default();
+        shared.clear(n);
+        // A partially sized stamp must be initialized in full, even if both
+        // Jacobians already have the right length and contain stale data.
+        dedicated.jf = vec![f64::NAN; n * n];
+        dedicated.jq = dedicated.jf.clone();
+        for (init, vd, vs) in [(true, 0., 0.), (false, 0.2, 0.9), (false, 0.9, 0.2)] {
+            x[d.0] = vd;
+            x[s.0] = vs;
+            x[group[0].rows[4].0] = vd;
+            x[group[0].rows[5].0] = vs;
+            let mode = EvalMode {
+                init,
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            // Shared samples may follow an unrelated device of the same size.
+            // Poison even the cross-lane slots skipped by the sparse clear.
+            shared.jf.fill(f64::NAN);
+            shared.jq.fill(f64::NAN);
+            let reference = evaluate(&dev, 0., &x, mode, &mut local, &mut shared);
+            shared.validate(n, false)?;
+            dedicated.dq_dt.push(f64::NAN);
+            dev.clear_stamp(&mut dedicated);
+            assert!(dedicated.dq_dt.is_empty());
+            let flags = evaluate_cleared(&dev, 0., &x, mode, &mut local, &mut dedicated);
+            assert_eq!(flags.limited, reference.limited);
+            for (got, expected) in [
+                (&dedicated.f, &shared.f),
+                (&dedicated.q, &shared.q),
+                (&dedicated.jf, &shared.jf),
+                (&dedicated.jq, &shared.jq),
+            ] {
+                assert_eq!(got.len(), expected.len());
+                for (a, b) in got.iter().zip(expected) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+            // Poison the whole write set, including structural zeros. A
+            // missing slot in the clear plan would survive the next +=.
+            for rows in &dev.lanes {
+                for &r in rows {
+                    for &c in rows {
+                        dedicated.jf[r * n + c] = f64::NAN;
+                        dedicated.jq[r * n + c] = f64::NAN;
+                    }
+                }
+            }
+        }
+        dev.clear_stamp(&mut dedicated);
+        assert!(dedicated
+            .jf
+            .iter()
+            .chain(&dedicated.jq)
+            .all(|v| v.to_bits() == 0));
+        Ok(())
     }
 
     #[test]

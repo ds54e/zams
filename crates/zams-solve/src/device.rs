@@ -552,6 +552,12 @@ pub trait DeviceEval: Send + Sync {
     fn charge_conserving_terminals(&self) -> bool {
         true
     }
+    /// Reset a workspace stamp dedicated to this device. On first use its
+    /// vectors are empty. Subsequent calls may rely on unwritten slots staying
+    /// zero. Samples shared between devices always use `LocalStamp::clear`.
+    fn clear_stamp(&self, out: &mut LocalStamp) {
+        out.clear(self.nodes().len());
+    }
     /// Small-signal linearization at the solved DC bias.
     fn evaluate_ac(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
         self.evaluate(point, out)

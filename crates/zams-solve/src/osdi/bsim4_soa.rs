@@ -2677,6 +2677,16 @@ impl<V: SimdF64> Tile<V> {
         self.eval_inputs::<1>(inputs)
     }
 
+    /// Gather unlimited voltages directly into the tile. Pad short batches
+    /// with the first lane, just as in parameter and limiter input packing.
+    pub(crate) fn eval_batch_unlim(&mut self, x: &[f64], lanes: &[[usize; N]], gmin: f64) {
+        assert_eq!(self.count, lanes.len());
+        self.v = from_fn(|r| V::pack(|i| x[lanes.get(i).unwrap_or(&lanes[0])[r]]));
+        let zero = V::zero();
+        let none = V::one().lt(zero);
+        self.eval_packed::<1>([zero; 12], V::splat(gmin), none, none)
+    }
+
     /// Update I, Q and trial limiter state. Leave the last G, C, lr and lq
     /// untouched. A subsequent linearization must use a full evaluation.
     pub(crate) fn eval_residual_batch(&mut self, inputs: &[Input]) {
@@ -4322,6 +4332,44 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         for n in 1..8 {
             width::<Lane4>(&cases[..n]);
             width::<Lane8>(&cases[..n]);
+        }
+    }
+
+    #[test]
+    fn unlimited_gather_matches_inputs_for_reverse_bias_and_mixed_private_rows() {
+        // Both directions and polarities share this short tile. Reuse it
+        // after limiter initialization, then swap drain and source biases.
+        let cases = [sky(1., false, 6), sky(1., true, 3), sky(-1., true, 7)];
+        let cards = cases.each_ref().map(Case::params);
+        let mut tile = Tile::<Lane8>::new(&cards);
+        let mut inputs = cases.each_ref().map(|c| c.input);
+        tile.eval_batch(&inputs.map(|x| Input {
+            init: true,
+            limit: true,
+            ..x
+        }));
+        let lanes: [_; 3] = from_fn(|i| from_fn(|r| r * 3 + i));
+        for _ in 0..2 {
+            let mut reference = Tile::<Lane8>::new(&cards);
+            reference.eval_batch(&inputs);
+            let x: [f64; N * 3] = from_fn(|j| inputs[j % 3].v[j / 3]);
+            tile.eval_batch_unlim(&x, &lanes, inputs[0].gmin);
+            for i in 0..Lane8::WIDTH {
+                let expected = values(&reference, i);
+                for (a, b) in values(&tile, i).into_iter().zip(expected) {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits(), "lane {i}");
+                }
+                assert_eq!(
+                    tile.v.map(|v| v.lane(i).to_bits()),
+                    reference.v.map(|v| v.lane(i).to_bits())
+                );
+            }
+            for input in &mut inputs {
+                input.v.swap(0, 2);
+                input.v.swap(DRAIN, SOURCE);
+                input.v.swap(DB, SB);
+            }
         }
     }
 
