@@ -82,9 +82,9 @@ finds it by name. For a server, use `zams pdk install sky130 --url "$url"`.
 The `zams.osdi-bundle/2` host manifest lists `engines` by filename stem.
 Every engine entry includes `osdi_minor` (integer), `noise_typed` (boolean)
 and `noise_laws` (array of strings). The list must match the engines present.
-A BSIM4-only target supports SKY130 and GF180MCU. SG13G2 needs `psp103`
-and optionally `vbic_1p3` for HBTs. A missing required engine gives
-`MODEL_UNAVAILABLE` and exit 3, even if an old engine remains cached.
+A BSIM4-only target supports SKY130 and GF180MCU. SG13G2 and SG13CMOS5L
+need `psp103`. SG13G2 can also use `vbic_1p3` for HBTs. A missing required
+engine gives `MODEL_UNAVAILABLE` and exit 3, even if an old engine remains cached.
 
 Portable archives use the same schema with `target` set to `any`, a
 `kit`, an `index`, the required `engines` and per-file `entries` containing
@@ -104,6 +104,7 @@ containing `cornerMOSlv.lib`. Compare the printed hashes with the lock file.
 | Trusted local archive | `zams pdk install --from-archive "$archive" --sha256 "$digest"` | Python-free. Verify archive bytes with Rust SHA-256 and extract with system tar |
 | Trusted remote archive | `zams pdk install --url "$url" --sha256 "$digest"` | Python-free. Also needs curl. Supply the digest independently |
 | Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Rust staging of prebuilt models. Also supports sky130, gf180mcu, bsim4-ecl, vbic and asap7 |
+| Pinned checkout | `zams pdk install sg13cmos5l --from /path/to/IHP-Open-PDK` | Verify every card and the license. Install the engines separately. TR-1um also supports this workflow |
 | Diagnose | `zams pdk doctor --format json` | Inspect `tools` and `pdks` separately for missing engines, cards or digest failures |
 
 Each run selects one generation under
@@ -154,6 +155,33 @@ Archive engines and foundry model cards are separate. Packaged BSIM4 must export
 ### Local bundles
 
 Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_party/osdi` beside the executable or at the checkout root for a local Cargo build. Supply a full bundle for cards. Named objects live under `$ZAMS_CACHE_DIR/pdk` or `$XDG_CACHE_HOME/zams/osdi/pdk`, normally `~/.cache/zams/osdi/pdk`. Use absolute paths for `ZAMS_OSDI_DIR`, `ZAMS_CACHE_DIR`, `ZAMS_SKY130_MODELS` and `ZAMS_OPENVAF_BIN`. Remove a stale override when selecting an installed archive.
+
+### IHP SG13CMOS5L
+
+Install a trusted `psp103.osdi` engine first. SG13CMOS5L can reuse the
+engine installed for SG13G2. Zams takes only data from the pinned
+checkout. The two kits keep separate model cards and
+receipts. Doctor reports `sg13cmos5l` as installed when its engine and cards
+are ready. Its provenance is `shuttle-unverified`.
+
+Run `zams pdk install sg13cmos5l` to fetch the
+[pinned IHP-Open-PDK snapshot](https://github.com/IHP-GmbH/IHP-Open-PDK/tree/e73adb4045731ddec21634146d536380057f6a26/ihp-sg13cmos5l/libs.tech/ngspice/models)
+with curl. For offline installation, use
+`zams pdk install sg13cmos5l --from /path/to/IHP-Open-PDK`.
+Zams selects `ihp-sg13cmos5l/libs.tech/ngspice/models` and verifies the
+repository's Apache-2.0 `LICENSE` and all 33 model files. It resolves the
+25 pinned links to shared SG13G2 cards and checks the target bytes before
+storing regular files. For a standalone `ihp-sg13cmos5l` tree, supply
+the resolved files and keep `LICENSE` at the tree root. You can also
+point `--from` directly at a flat `models/` directory with `LICENSE`
+inside it or in its parent.
+
+Use `.lib sg13cmos5l mos_tt` for the typical low-voltage MOS section of
+`cornerMOSlv.lib`. The shorthand `.include sg13cmos5l` selects that same
+section. For another corner, use its section name, such as
+`.lib sg13cmos5l mos_ff`. The alias `ihp-sg13cmos5l` works for both
+installation and deck selection. The bare `.lib cornerMOSlv.lib mos_tt`
+lookup still selects SG13G2 when no local file exists.
 
 ### OpenSUSI TR-1um
 
@@ -225,6 +253,7 @@ root against the registry and accepts trees without one.
 | SKY130 | `.lib sky130 tt` | `bsim4_ecl.osdi` for 1.8 V, LVT, HVT and 5 V MOS. The broad tree also includes bipolar, poly resistor and MIM cards. Use `.options scale=1u` for dimensions given in micrometres |
 | GF180MCU | `.lib gf180mcu typical` | `bsim4_ecl.osdi` for binned 3.3 V MOS |
 | IHP SG13G2 | `.lib sg13g2 mos_tt` | `psp103.osdi`, PSP103VA. Check channel `ids` versus terminal `ide` |
+| IHP SG13CMOS5L | `.lib sg13cmos5l mos_tt` or `.include sg13cmos5l` | `psp103.osdi` for low-voltage MOS, shuttle-unverified |
 | OpenSUSI TR-1um | `.include tr1um` | BSIM3 3.3 and 3.2, shuttle-unverified |
 | ISHI-kai OpenRule1um | External NMOS/PMOS cards with `LEVEL=8` | Supply `bsim3v3.osdi` separately. [Illustrative inverter](../examples/xschem/openrule1um_bsim3v3_inv.spice) |
 

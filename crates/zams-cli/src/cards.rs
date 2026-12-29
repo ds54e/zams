@@ -2763,15 +2763,15 @@ impl<'a> Include<'a> {
         Self::search(raw, origin, &SourcePath::default())
     }
     pub fn search(raw: &'a str, origin: &'a SourceLine, paths: &SourcePath) -> Result<Self> {
-        let (file, section) = include_args(raw).map_err(|e| format!("{origin}: {e}"))?;
+        let (file, mut section) = include_args(raw).map_err(|e| format!("{origin}: {e}"))?;
         let dir = origin.file.parent().unwrap();
         let (mut path, searched) =
             pdk_path::search(dir, file, &paths.dirs).map_err(|e| format!("{origin}: {e}"))?;
         if !path.try_exists()? {
-            if let Some(installed) = crate::pdk::library(file, section.is_some())
-                .map_err(|e| format!("{origin}: {e}"))?
+            if let Some(installed) =
+                crate::pdk::library(file, section).map_err(|e| format!("{origin}: {e}"))?
             {
-                path = installed;
+                (path, section) = installed;
             }
         }
         let path = crate::source_text::canonicalize_input(&path)

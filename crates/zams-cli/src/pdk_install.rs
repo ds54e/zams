@@ -1479,10 +1479,14 @@ pub fn check_corners(cards: &Path, kit: Kit) -> Result<()> {
         ))
     }
 
-    if matches!(kit.spec().entry, Some(Entry::Include(_))) {
-        return kit.spec().verify_snapshot(cards);
+    if matches!(kit.spec().source, Source::Github { .. }) {
+        kit.spec().verify_snapshot(cards)?;
+        if matches!(kit.spec().entry, Some(Entry::Include(_))) {
+            return Ok(());
+        }
+    } else {
+        kit.spec().license.verify_if_present(cards)?;
     }
-    kit.spec().license.verify_if_present(cards)?;
     let index = kit.installed_index(cards)?;
     let text = fs::read_to_string(cards.join(index))?;
     let mut names = BTreeSet::new();

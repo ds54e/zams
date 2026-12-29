@@ -20,10 +20,12 @@ const HELP: &str = "Usage: zams pdk doctor [--format text|json] [--dest DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
        zams pdk inspect --osdi FILE [--format csv|json | --json]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
+       zams pdk install {sg13g2,sg13cmos5l,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
+SG13CMOS5L (ihp-sg13cmos5l) uses psp103 and .lib sg13cmos5l mos_tt
+or .include sg13cmos5l for the same corner (shuttle-unverified).
 TR-1um uses .include tr1um (shuttle-unverified), bsim3v3 and bsim3v32.
-Without --from, tr1um fetches pinned OpenSUSI cards and LICENSE using curl.
+Without --from, sg13cmos5l and tr1um fetch pinned cards and LICENSE using curl.
 SKY130B selects sky130. GF180MCU-D and WaferSpace select gf180mcu.
 
 Inspect loads trusted native libraries and lists their operating-point outputs
@@ -52,8 +54,11 @@ fn python_bin() -> &'static str {
     }
 }
 
-pub(super) fn library(file: &str, section: bool) -> Result<Option<PathBuf>> {
-    let Some(kit) = Kit::library(file, section) else {
+pub(super) fn library<'a>(
+    file: &str,
+    section: Option<&'a str>,
+) -> Result<Option<(PathBuf, Option<&'a str>)>> {
+    let Some(kit) = Kit::library(file, section.is_some()) else {
         return Ok(None);
     };
     if kit == Kit::Asap7 {
@@ -70,13 +75,17 @@ pub(super) fn library(file: &str, section: bool) -> Result<Option<PathBuf>> {
         )
         .into());
     };
-    if matches!(kit.spec().source, Source::Github(_)) {
+    if matches!(kit.spec().source, Source::Github { .. }) {
         kit.spec().verify_snapshot(&cards)?;
     }
     let index = cards.join(kit.installed_index(&cards)?);
     check_dir_path(cards.parent().unwrap(), index.parent().unwrap())?;
     regular_file(&index)?;
-    Ok(Some(index))
+    let section = section.or(match kit.spec().entry {
+        Some(Entry::LibWithDefault { section, .. }) => Some(section),
+        _ => None,
+    });
+    Ok(Some((index, section)))
 }
 
 // While large corner files are being hashed, prime the OSDI reader's
@@ -554,7 +563,7 @@ fn prebuilt(root: &Path, name: &str) -> Result<Option<EngineFile>> {
 }
 
 fn install(kit: Kit, requested: &str, source: Option<&Path>) -> Result<PathBuf> {
-    let snapshot = matches!(kit.spec().source, Source::Github(_));
+    let snapshot = matches!(kit.spec().source, Source::Github { .. });
     let store = ModelStore::open(if snapshot { None } else { source })?;
     let root = store.bundle();
     let base = store.install_cache(kit)?;
@@ -697,6 +706,7 @@ fn named_install(kit: Kit, requested: &str, args: &[&str]) -> Result<PathBuf> {
     let Some(pdk_install::Pin {
         path: filename,
         sha256: digest,
+        ..
     }) = kit.spec().archive()
     else {
         return match args {

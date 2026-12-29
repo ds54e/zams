@@ -10,7 +10,8 @@ use std::io::{Read, Write};
 // v16 excludes trees with stripped nested .ends mismatches or misfolded continuations.
 // v17 recognizes IP62 placeholder diodes and installed PDK includes.
 // v18 preserves indexed pins and extracted names in continued SPICE cards.
-const SCHEMA: &[u8] = b"zams-spice-cards-v18";
+// v19 selects the installed SG13CMOS5L typical corner for plain includes.
+const SCHEMA: &[u8] = b"zams-spice-cards-v19";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]

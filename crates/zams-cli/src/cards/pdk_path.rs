@@ -87,6 +87,7 @@ const KITS: &[&str] = &[
     "gf180mcuC",
     "gf180mcuD",
     "ihp-sg13g2",
+    "ihp-sg13cmos5l",
 ];
 
 // Include origins are canonical. Match the active kit link as well as a

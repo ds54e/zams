@@ -1,7 +1,10 @@
 //! Named kits are compiled into the CLI. A checkout can supply bytes, never
 //! additional URLs, engine requirements, digests or code to execute.
 use super::{check_dir_path, download, require_file, sha256_file, Engine, Result};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kit {
@@ -9,6 +12,7 @@ pub enum Kit {
     Sky130,
     Gf180,
     Sg13,
+    Sg13Cmos5l,
     Vbic,
     Asap7,
     Tr1um,
@@ -35,12 +39,28 @@ impl Provenance {
 pub struct Pin {
     pub path: &'static str,
     pub sha256: &'static str,
+    // Git stores the target text for shared models. The installed bytes
+    // must always match sha256, even when the checkout has a real link.
+    pub link_sha256: Option<&'static str>,
 }
 
 const fn pin(path: &'static str, sha256: &'static str) -> Pin {
-    Pin { path, sha256 }
+    Pin {
+        path,
+        sha256,
+        link_sha256: None,
+    }
 }
 
+const fn shared_model(path: &'static str, link_sha256: &'static str, sha256: &'static str) -> Pin {
+    Pin {
+        path,
+        sha256,
+        link_sha256: Some(link_sha256),
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum Source {
     // Prebuilt engines are host-specific. These pins identify the source
     // inputs, while the host archive or sidecar authenticates the binary.
@@ -51,13 +71,20 @@ pub enum Source {
         profiles: &'static [&'static str],
     },
     Asap7,
-    Github(&'static str),
+    // The first directory is the upstream location, followed by local layouts.
+    Github {
+        directories: &'static [&'static str],
+    },
 }
 
 #[derive(Clone, Copy)]
 pub enum Entry {
     Lib(&'static str, &'static [&'static str]),
     Include(&'static str),
+    LibWithDefault {
+        index: &'static str,
+        section: &'static str,
+    },
 }
 
 pub struct KitSpec {
@@ -80,6 +107,12 @@ const APACHE: Pin = pin(
     "LICENSE",
     "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
 );
+const IHP_LICENSE: Pin = pin(
+    "LICENSE",
+    "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+);
+const CMOS_MODELS: &str = "ihp-sg13cmos5l/libs.tech/ngspice/models";
+const G2_MODELS: &str = "ihp-sg13g2/libs.tech/ngspice/models";
 const IHP: &str = "IHP-GmbH/IHP-Open-PDK";
 const IHP_REF: &str = "e73adb4045731ddec21634146d536380057f6a26";
 
@@ -217,14 +250,189 @@ pub static KITS: &[KitSpec] = &[
             "zams-pdk-sg13g2.tar.gz",
             "03e24d64e62199385c8fe204caaaf4741b01a2e0b0cdc868ebcb9f66442d92b4",
         )],
-        license: pin(
-            "LICENSE",
-            "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
-        ),
+        license: IHP_LICENSE,
         spdx: "Apache-2.0",
         required: &[Engine::Psp103],
         optional: &[Engine::Vbic],
         entry: Some(Entry::Lib("cornerMOSlv.lib", &[])),
+        provenance: Provenance::ShuttleUnverified,
+    },
+    KitSpec {
+        kit: Kit::Sg13Cmos5l,
+        name: "sg13cmos5l",
+        aliases: &["ihp-sg13cmos5l"],
+        upstream: IHP,
+        revision: IHP_REF,
+        source: Source::Github {
+            directories: &[CMOS_MODELS, "libs.tech/ngspice/models", "models", ""],
+        },
+        files: &[
+            pin(
+                "cap_cmomf.lib",
+                "4704625f619ad55a0728ccd0b7c902155a974805833d1874901bd2262c642a5e",
+            ),
+            pin(
+                "cap_cmomi.lib",
+                "ea8e1e2b2efcb072c0b516138f4ef1900691d217b7f1d8a7e810efe2de5d5e9a",
+            ),
+            pin(
+                "cornerCAP.lib",
+                "6813c423f6669bf03f0e7fddda5f032ba6ec7e94b6ed1c4bf117311ed0cdb1d1",
+            ),
+            pin(
+                "cornerDIO.lib",
+                "52556bd7acaf9c004540747b6e2bcd94c4bb2fb54ad59d2a42953902412eda5e",
+            ),
+            shared_model(
+                "cornerMOSCAP.lib",
+                "7f16cd326bdf1119986b9ab6c55910e5916a9927edc2522aaffe80fcf07536d7",
+                "68f3fc5450d6185cc45360662a0ca9d2640a31db3a082bc2af7ec589d2bfd807",
+            ),
+            shared_model(
+                "cornerMOShv.lib",
+                "0f249c640d714bc328aa65ac9285d1581b43cd278bdbee9b6b059fad7321c00a",
+                "5a1f862dc304fdfe2fb9758b15d54809a688d83c3ce981dad2e8473b3e93481a",
+            ),
+            shared_model(
+                "cornerMOSlv.lib",
+                "cc1006640cd69609ddbc9a79dfadfb9ea7866b6381429b6e28a862cd397375d2",
+                "03d505847c880d233b341be115a1e5460edf4d8e9b3e8a7df791a52fa4455d67",
+            ),
+            pin(
+                "cornerPNP.lib",
+                "c47c8ae5550bab99885ec179c6e583bfcbd1853be788a2fc7cbc822a3e02e9d4",
+            ),
+            shared_model(
+                "cornerRES.lib",
+                "09f5638e07f1db6399257f4ab8c39a79862d9c33ca38a8724019ad4ab0d5d4bd",
+                "e0432415be26b0e530ea1acea44000c42d65904b406955464e4a7f97e95bfa2c",
+            ),
+            pin(
+                "diodes.lib",
+                "1674bd548fb948f066b9ee16d524e67e132ecaa2a6ad070859880b3b17068d54",
+            ),
+            shared_model(
+                "resistors_mod.lib",
+                "ae831a7bc5f0273667a93fd0cae07d8c55e92ec6f2d0c4b51b31182c472d1ac1",
+                "b79812f31c7b757013a872fe419ad8c1cea3416f77f82826ac3ba34a4506e60d",
+            ),
+            shared_model(
+                "resistors_stat.lib",
+                "86e0f721b8eb5c1841bc5dbbe5007eb7eec72a84c6560fca42ab1fe7de88d8fc",
+                "15b87c1af76d3a010ec28bf56f9a6f2f0c2874f95bc8f42dafba91f580380b02",
+            ),
+            pin(
+                "sg13cmos5l_pnpMPA_mod.lib",
+                "0283ad85c094dd1e1be635c5b405c4d4c96ac053423781f25e702bdfbcadaeaa",
+            ),
+            pin(
+                "sg13cmos5l_pnpMPA_stat.lib",
+                "f8ec3f58c793d065028823248f2fee95cec2d69aceca1fb7dae0203bdc0680ad",
+            ),
+            shared_model(
+                "sg13g2_bondpad.lib",
+                "c3a201bcb2ada9131939231ba3deabd23ccd9b7b418fa023e4eee051c9cfc164",
+                "19b3edd62d507bfaf03633b3dc3e89b4ab4d43187a309e8fc665cc5af28a0a4f",
+            ),
+            shared_model(
+                "sg13g2_esd.lib",
+                "95b03678fff6a9b5424dd230b97551fa205595bf86ccb03d5f937728396bc169",
+                "4a4fb26a87f64bc6ed807f161cc7b3afaeb8d5ca7230b08ebba728e805caa925",
+            ),
+            shared_model(
+                "sg13g2_moscap_mismatch.lib",
+                "5a7e6b2ceeb51c0095b74bd3b4189a0dfb015c8a3e23b0e8c5186c19fefc8c81",
+                "347786491f820dc1b74720f543dea2ec2d84ee0c3c8bafd8bb334563bd4487da",
+            ),
+            shared_model(
+                "sg13g2_moscap_mod.lib",
+                "6c9b2da2a7954c0c1b988a05d0eff685822baa5defdb512f529f73ce15087bc8",
+                "4873c91eb09fbd167d3239683535d7cb72c6a66ff7419a08ef2817e80c4d2f8d",
+            ),
+            shared_model(
+                "sg13g2_moscap_mod_mismatch.lib",
+                "669ef580f78dc951bdee83051847f03137d1fce49a2bc1e53af0a543831ae777",
+                "a8f5c79bb5327569e6fb7fdc3c4e64995f817fbdbc00931f4e3b19151d0cf112",
+            ),
+            shared_model(
+                "sg13g2_moscap_parm.lib",
+                "7ae9c9d371a198db7d3b0b474a38d033de74ef7bd7879f4d6e976dfcaab96d95",
+                "52e62c52e7097b3da032ba44127dd478821ee5263b065621f5cf45fc7ffc0490",
+            ),
+            shared_model(
+                "sg13g2_moscap_stat.lib",
+                "0018f33dd54d2ab9a7706b50b03c7fdead2dcb328bcfdc5ec8649435da6b3131",
+                "38bb882ac751c3e33da6deeb55d00a7526f2057ad3baab9b4f91945361dff817",
+            ),
+            shared_model(
+                "sg13g2_moshv_mismatch.lib",
+                "d3d63ecd8215adb9f25dc52586de7bc14ee97d72dab8ab75f459a8d8c08c64a2",
+                "2e9612bdb8252c281f422511039dc9b3ea983892aec89f8ef3361592e68fed09",
+            ),
+            shared_model(
+                "sg13g2_moshv_mod.lib",
+                "643edd41d32b300f1f7b04c0804abfd057ccbcfdfa53688b0127f525a8a25971",
+                "58ce3084c253f2d3753c3b95386e8f4b81dcadfed4f4503dce56862a556c3328",
+            ),
+            shared_model(
+                "sg13g2_moshv_mod_mismatch.lib",
+                "af32612402b6cf0cbd815e33fd141de39e9a0bdc5f643b157bba5ad62a6a3f64",
+                "75c30f6975aad4cfe95af7c80fcea142ab0df6c9d7667c09120c7d0c9b814801",
+            ),
+            shared_model(
+                "sg13g2_moshv_parm.lib",
+                "d60c8b199485a7b5ac482a929a4bf204d03da0f5053ed541dfbfd0fc3c91cd96",
+                "eea5bbed39184cb1e2654ae29425a9ed6ee2f2341d6cb76c472591c75237bd35",
+            ),
+            shared_model(
+                "sg13g2_moshv_stat.lib",
+                "be6a0b53f7c10b975a62e67b56d33294739c0778b9c36a0c1d825aacc459318d",
+                "cd30f22637e41fdbbaba506ebe0f17746b8438027e4651a7a87b241a39d68903",
+            ),
+            shared_model(
+                "sg13g2_moslv_mismatch.lib",
+                "0e2afac3506159ec0105648a9216c7b07e93d656bb058eb1ccfa3a88f06ea340",
+                "2d3251e2d42eadb0f8af152a4915fdc60a68bceb95a2d17a52f90cfb34b7e63e",
+            ),
+            shared_model(
+                "sg13g2_moslv_mod.lib",
+                "913b750b1c9137d14406101ccfb390ddac565c82be3ced513d30b40d7cc183b6",
+                "84ec57080b9dd4666417f05db6f7b34c8dd3f12118929f9b308018613bece16e",
+            ),
+            shared_model(
+                "sg13g2_moslv_mod_mismatch.lib",
+                "ade06af7a605584202c33f572a8781de725c133347e9e2d64196a5eae2ea018c",
+                "fac66b4344da4e31dece9a95c32d7af5aac7b40a60b4e029201e1904fb4e8acd",
+            ),
+            shared_model(
+                "sg13g2_moslv_parm.lib",
+                "637280ee112702c9a600e944c89ec6d6b00fc64cbdb7410b1da23ebf47977fe0",
+                "cbf10b8453a18bb70b8ad0d6e40faa0937338e699b5460947a94900db6c92a6e",
+            ),
+            shared_model(
+                "sg13g2_moslv_stat.lib",
+                "7c6279d73ea3dcf0b1661004e81c1ed266f25b9bddcb2edd911d2f1574bb3b1e",
+                "8d807e0ae41be381e655bf51f0eecf72269c8eaa022a2da59a1c90b0772e229a",
+            ),
+            shared_model(
+                "sg13g2_svaricaphv_mod.lib",
+                "5509c86f431c4e7df3ce1ed922d2f6f500a1b168a4af5b573331aeaf5bdc7607",
+                "b6ae39c7334c75c222ecdee9d6b04c9be48657e91351429aebac47d1192a9abb",
+            ),
+            shared_model(
+                "sg13g2_svaricaphv_mod_mismatch.lib",
+                "c999a3e8c46be92714d0a5bd6088412dac10d1da94d1fb958ae2291edc8aa4e5",
+                "064e1c751508149f2674914c1791c418195c55fff7d82236d20c2c79f49030fe",
+            ),
+        ],
+        license: IHP_LICENSE,
+        spdx: "Apache-2.0",
+        required: &[Engine::Psp103],
+        optional: &[],
+        entry: Some(Entry::LibWithDefault {
+            index: "cornerMOSlv.lib",
+            section: "mos_tt",
+        }),
         provenance: Provenance::ShuttleUnverified,
     },
     KitSpec {
@@ -285,7 +493,7 @@ pub static KITS: &[KitSpec] = &[
         aliases: &["tr-1um", "opensusi-tr-1um"],
         upstream: "OpenSUSI/TR-1um",
         revision: "79d27a16af76cb7105583babac93e848db430d0b",
-        source: Source::Github("https://raw.githubusercontent.com"),
+        source: Source::Github { directories: &[""] },
         files: &[
             pin(
                 "libs.tech/ngspice/.spiceinit",
@@ -355,6 +563,8 @@ impl Kit {
                         || index.eq_ignore_ascii_case(name)
                         || aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
                 }
+                // Keep the bare cornerMOSlv.lib spelling with SG13G2.
+                Some(Entry::LibWithDefault { .. }) => k.matches(name),
                 Some(Entry::Include(index)) if !section => {
                     k.matches(name) || index.rsplit('/').next().unwrap().eq_ignore_ascii_case(name)
                 }
@@ -398,12 +608,28 @@ impl Kit {
 
     pub fn index(self) -> Option<&'static str> {
         match self.spec().entry? {
-            Entry::Lib(index, _) | Entry::Include(index) => Some(index),
+            Entry::Lib(index, _) | Entry::Include(index) | Entry::LibWithDefault { index, .. } => {
+                Some(index)
+            }
         }
     }
 }
 
 impl Pin {
+    fn copy(&self, root: &Path, dest: &Path) -> Result<String> {
+        let src = root.join(self.path);
+        check_dir_path(root, src.parent().unwrap())?;
+        if self.link_sha256.is_some() && src.is_symlink() {
+            // Read the Git blob without ever following a checkout symlink.
+            let link = fs::read_link(&src)?;
+            fs::write(dest, link.as_os_str().as_encoded_bytes())?;
+        } else {
+            require_file(&src)?;
+            fs::copy(&src, dest)?;
+        }
+        Ok(src.display().to_string())
+    }
+
     // Older local trees and prebuilt bundles may omit upstream sources
     // and licenses. Check any that are supplied against the registry.
     pub fn verify_if_present(&self, root: &Path) -> Result<bool> {
@@ -463,30 +689,96 @@ impl KitSpec {
     /// The checkout is data only. Do not copy its manifest, execute startup
     /// scripts or discover native libraries next to untrusted model cards.
     pub fn stage_snapshot(&self, root: Option<&Path>, cards: &Path) -> Result<()> {
-        let Source::Github(base) = self.source else {
+        let Source::Github { directories } = self.source else {
             return Err("kit has no upstream snapshot".into());
+        };
+        let local = root
+            .map(|root| snapshot_layout(root, directories))
+            .transpose()?;
+        let fetch = |dir: &str, pin: Pin, dest: &Path| -> Result<String> {
+            let prefix = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            let url = format!(
+                "https://raw.githubusercontent.com/{}/{}/{prefix}{}",
+                self.upstream, self.revision, pin.path
+            );
+            download(&url, dest)?;
+            Ok(url)
         };
         for pin in self.pins() {
             let dest = cards.join(pin.path);
             fs::create_dir_all(dest.parent().unwrap())?;
-            if let Some(root) = root {
-                let src = root.join(pin.path);
-                check_dir_path(root, src.parent().unwrap())?;
-                pin.copy_verified(&src, &dest)?;
+            let license = pin.path == self.license.path;
+            let mut source = if let Some((root, models)) = &local {
+                pin.copy(if license { root } else { models }, &dest)?
             } else {
-                let url = format!("{base}/{}/{}/{}", self.upstream, self.revision, pin.path);
-                download(&url, &dest)?;
-                pin.verify_from(&dest, url)?;
+                fetch(if license { "" } else { directories[0] }, pin, &dest)?
+            };
+            // Raw GitHub and checkouts with symlinks disabled supply link
+            // text. Only the exact pinned blob authorizes a shared file.
+            if matches!(pin.link_sha256, Some(link) if sha256_file(&dest)? == link) {
+                if let Some((_, models)) = &local {
+                    let repo = checkout_root(models, CMOS_MODELS).ok_or_else(|| {
+                        format!("{} requires the IHP checkout or a resolved model", pin.path)
+                    })?;
+                    let shared = repo.join(G2_MODELS);
+                    check_dir_path(repo, &shared)?;
+                    pin.copy_verified(&shared.join(pin.path), &dest)?;
+                    continue;
+                }
+                source = fetch(G2_MODELS, pin, &dest)?;
             }
+            pin.verify_from(&dest, source)?;
         }
         Ok(())
     }
 }
 
+fn checkout_root<'a>(dir: &'a Path, suffix: &str) -> Option<&'a Path> {
+    dir.ancestors()
+        .nth(Path::new(suffix).components().count())
+        .filter(|_| dir.ends_with(suffix))
+}
+
+// Select one layout before inspecting any model. A missing file in that
+// layout must never be filled from another variant or a flatter directory.
+fn snapshot_layout(root: &Path, directories: &[&str]) -> Result<(PathBuf, PathBuf)> {
+    let root = std::path::absolute(root)?;
+    super::require_root(&root)?;
+    let mut models = root.clone();
+    for dir in directories {
+        let candidate = root.join(dir);
+        check_dir_path(&root, &candidate)?;
+        if candidate.try_exists()? {
+            super::require_dir(&candidate)?;
+            models = candidate;
+            break;
+        }
+    }
+    let mut license = root.as_path();
+    if directories[0] == CMOS_MODELS && !super::regular_file(&license.join("LICENSE"))? {
+        // A direct --from models/ may still be inside a checkout.
+        if let Some(parent) = checkout_root(license, "libs.tech/ngspice/models")
+            .or_else(|| checkout_root(license, "models"))
+        {
+            license = parent;
+        }
+        if let Some(repo) = checkout_root(license, "ihp-sg13cmos5l") {
+            if !super::regular_file(&license.join("LICENSE"))? {
+                license = repo;
+            }
+        }
+    }
+    Ok((license.to_owned(), models))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pdk_install::{check_digest, check_relative};
+    use crate::pdk_install::{check_digest, check_relative, hex, sha256_bytes};
     use std::collections::BTreeSet;
 
     #[test]
@@ -524,13 +816,106 @@ mod tests {
     }
 
     #[test]
+    fn sg13cmos5l_has_distinct_names_and_pinned_shared_models() {
+        let kit = Kit::Sg13Cmos5l;
+        let spec = kit.spec();
+        for name in ["sg13cmos5l", "ihp-sg13cmos5l", "IHP-SG13CMOS5L"] {
+            assert_eq!(Kit::named(name), Some(kit));
+            assert_eq!(Kit::library(name, true), Some(kit));
+            assert_eq!(Kit::library(name, false), Some(kit));
+        }
+        assert_eq!(Kit::library("cornerMOSlv.lib", true), Some(Kit::Sg13));
+        assert_eq!(Kit::library("ihp-sg13g2", false), None);
+        assert_eq!(spec.provenance, Provenance::ShuttleUnverified);
+        assert!(spec.required == [Engine::Psp103]);
+        assert!(spec.optional.is_empty());
+        assert_eq!(spec.spdx, "Apache-2.0");
+        assert_eq!(spec.files.len(), 33);
+        let mut shared = 0;
+        for pin in spec.files {
+            if let Some(link) = pin.link_sha256 {
+                let target = format!("../../../../{G2_MODELS}/{}", pin.path);
+                assert_eq!(link, hex(&sha256_bytes(target.as_bytes())));
+                shared += 1;
+            }
+        }
+        assert_eq!(shared, 25);
+    }
+
+    #[test]
+    fn sg13cmos5l_resolves_only_pinned_links_and_checks_the_target() -> Result<()> {
+        const MODEL: Pin = shared_model(
+            "cornerMOSlv.lib",
+            "cc1006640cd69609ddbc9a79dfadfb9ea7866b6381429b6e28a862cd397375d2",
+            "24ceacfec0386d403536182e5aeba259041d8d06b4de6f8af3dbb8c5b5d4c77c",
+        );
+        let spec = KitSpec {
+            license: pin(
+                "LICENSE",
+                "3a427a45a5dd0b6ae06b4dd1937bb357971ffe18ccbfc81f0c49eb55ae27458e",
+            ),
+            files: &[MODEL],
+            ..*Kit::Sg13Cmos5l.spec()
+        };
+        let root = crate::test_dir::create("sg13cmos5l");
+        let cards = root.join("cards");
+        let models = root.join(CMOS_MODELS);
+        let shared = root.join(G2_MODELS);
+        fs::create_dir_all(&models)?;
+        fs::create_dir_all(&shared)?;
+        fs::write(root.join("LICENSE"), "test license\n")?;
+        let model = models.join(MODEL.path);
+        let target = shared.join(MODEL.path);
+        fs::write(&target, "* model\n")?;
+        let stage = || spec.stage_snapshot(Some(&root), &cards);
+        assert!(stage().is_err()); // No fallback to a same-named sibling.
+        fs::write(&model, "* changed\n")?;
+        assert_eq!(
+            stage().unwrap_err().to_string(),
+            format!(
+                "{}: SHA-256 mismatch",
+                std::path::absolute(&model)?.display()
+            )
+        );
+        let link = format!("../../../../{G2_MODELS}/{}", MODEL.path);
+        fs::write(&model, &link)?;
+        stage()?;
+        assert_eq!(fs::read(cards.join(MODEL.path))?, b"* model\n");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&model)?;
+            std::os::unix::fs::symlink(&target, &model)?;
+            assert!(stage().is_err());
+            fs::remove_file(&model)?;
+            std::os::unix::fs::symlink(&link, &model)?;
+            stage()?;
+            assert!(!cards.join(MODEL.path).is_symlink());
+        }
+        fs::write(&target, "* changed\n")?;
+        assert_eq!(
+            stage().unwrap_err().to_string(),
+            format!(
+                "{}: SHA-256 mismatch",
+                std::path::absolute(&target)?.display()
+            )
+        );
+        fs::remove_file(&model)?;
+        fs::write(&model, "* model\n")?;
+        for dir in [&root, &root.join("ihp-sg13cmos5l"), &models] {
+            spec.stage_snapshot(Some(dir), &cards)?;
+            spec.verify_snapshot(&cards)?;
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn tr1um_snapshot_checks_missing_and_changed_model_after_valid_license() -> Result<()> {
         const MODEL: Pin = pin(
             "models/test.lib",
             "24ceacfec0386d403536182e5aeba259041d8d06b4de6f8af3dbb8c5b5d4c77c",
         );
         let spec = KitSpec {
-            source: Source::Github("unused"),
             license: pin(
                 "LICENSE",
                 "3a427a45a5dd0b6ae06b4dd1937bb357971ffe18ccbfc81f0c49eb55ae27458e",

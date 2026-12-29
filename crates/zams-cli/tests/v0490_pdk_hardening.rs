@@ -791,6 +791,128 @@ fn pdk_layout_profiles_share_receipts_and_check_supplied_licenses() {
 }
 
 #[test]
+fn sg13cmos5l_rejects_bad_pins_without_using_sg13g2_cards() {
+    let b = Bench::new();
+    flat(&b);
+    let root = b.0.join("flat");
+    let models = |kit: &str| root.join(kit).join("libs.tech/ngspice/models");
+    let g2 = models("ihp-sg13g2");
+    let cmos = models("ihp-sg13cmos5l");
+    fs::create_dir_all(&g2).unwrap();
+    fs::create_dir_all(&cmos).unwrap();
+    fs::write(
+        g2.join("cornerMOSlv.lib"),
+        ".lib mos_tt\n.param r=2k\n.endl",
+    )
+    .unwrap();
+    fs::write(
+        cmos.join("cornerMOSlv.lib"),
+        ".lib mos_tt\n.param r=4k\n.endl",
+    )
+    .unwrap();
+    b.ok(&["pdk", "install", "sg13g2", "--from", "flat"]);
+    let receipt = b.0.join(CACHE).join("sg13g2");
+    let saved = fs::read(&receipt).unwrap();
+    b.deck(".lib ihp-sg13g2 mos_tt\nV1 in 0 3\nR1 in out {r}\nR2 out 0 1k\n.dc V1 0 3 1");
+    let dc = ["dc", "case.sp", "--probe", "v(out)"];
+    assert_eq!(b.ok(&dc).lines().last(), Some("3,1"));
+
+    let report = json::parse(&b.ok(DOCTOR));
+    let kit = &report["pdks"]["sg13cmos5l"];
+    assert!(matches!(kit["engine_ready"], json::Json::True));
+    assert!(matches!(kit["cards_ready"], json::Json::False));
+    assert!(matches!(kit["installed"], json::Json::False));
+    assert_eq!(kit["provenance"].string(), "shuttle-unverified");
+    assert_eq!(kit["required"].array()[0].string(), "psp103.osdi");
+    assert!(kit["optional"].array().is_empty());
+    let license = root.join("LICENSE");
+    let install = ["pdk", "install", "ihp-sg13cmos5l", "--from", "flat"];
+    assert!(b.error(&install).contains("LICENSE"));
+    fs::write(&license, "changed").unwrap();
+    assert!(b.error(&install).contains("LICENSE: SHA-256 mismatch"));
+    // Restore the Apache-2.0 template used by IHP.
+    let text = include_str!("../../../LICENSE")
+        .replace("2026 zams contributors", "[yyyy] [name of copyright owner]")
+        .replace("\r\n", "\n");
+    fs::write(license, text).unwrap();
+    fs::write(g2.join("cap_cmomf.lib"), "sibling").unwrap();
+    assert!(b.error(&install).contains("cap_cmomf.lib"));
+    fs::write(cmos.join("cap_cmomf.lib"), "changed").unwrap();
+    assert!(b
+        .error(&install)
+        .contains("cap_cmomf.lib: SHA-256 mismatch"));
+    assert_eq!(fs::read(receipt).unwrap(), saved);
+    for name in ["sg13cmos5l", "ihp-sg13cmos5l"] {
+        assert!(!b.0.join(CACHE).join(name).exists());
+        for line in [format!(".lib {name} mos_tt"), format!(".include {name}")] {
+            b.deck(&line);
+            assert!(b.error(&dc).contains("pdk install sg13cmos5l"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "set PDK_ROOT to the pinned IHP-Open-PDK checkout"]
+fn sg13cmos5l_and_sg13g2_install_separately_from_one_ihp_checkout() {
+    let b = Bench::new();
+    flat(&b);
+    b.ok(&["pdk", "install", "sg13g2", "--from", "flat"]);
+    let root = std::env::var("PDK_ROOT").unwrap();
+    for kit in ["sg13cmos5l", "ihp-sg13g2"] {
+        b.ok(&["pdk", "install", kit, "--from", &root]);
+    }
+    let report = json::parse(&b.ok(DOCTOR));
+    let installed = |name: &str| {
+        let kit = &report["pdks"][name];
+        assert!(matches!(kit["installed"], json::Json::True));
+        assert_eq!(kit["provenance"].string(), "shuttle-unverified");
+        Path::new(kit["library"].string()).parent().unwrap()
+    };
+    let cards = installed("sg13cmos5l");
+    let g2 = installed("sg13g2");
+    let model = "sg13cmos5l_pnpMPA_mod.lib";
+    assert!(cards.join(model).is_file());
+    assert!(!g2.join(model).exists());
+    assert_eq!(fs::read_dir(cards).unwrap().count(), 34);
+    let receipt = b.0.join(CACHE).join("sg13cmos5l");
+    let saved = fs::read(&receipt).unwrap();
+    let direct = b.0.join("models");
+    fs::create_dir(&direct).unwrap();
+    for pin in Kit::Sg13Cmos5l.spec().pins() {
+        fs::copy(cards.join(pin.path), direct.join(pin.path)).unwrap();
+    }
+    let install = ["pdk", "install", "ihp-sg13cmos5l", "--from", "models"];
+    b.ok(&install);
+    assert_eq!(fs::read(&receipt).unwrap(), saved);
+    for file in [model, "LICENSE"] {
+        fs::write(direct.join(file), "changed").unwrap();
+        assert!(b
+            .error(&install)
+            .contains(&format!("{file}: SHA-256 mismatch")));
+        assert_eq!(fs::read(&receipt).unwrap(), saved);
+        fs::copy(cards.join(file), direct.join(file)).unwrap();
+    }
+    for name in ["sg13cmos5l", "ihp-sg13cmos5l"] {
+        for line in [format!(".lib {name} mos_tt"), format!(".include {name}")] {
+            b.deck(&format!("{line}\nV1 in 0 2\nR1 in out {{1k*sg13g2_lv_nmos_vfbo}}\nR2 out 0 1k\n.dc V1 0 2 1"));
+            let csv = b.ok(&["dc", "case.sp", "--probe", "v(out)"]);
+            assert_eq!(csv.lines().last(), Some("2,1"));
+        }
+    }
+    fs::write(cards.join(model), "changed").unwrap();
+    assert!(b.error(&["dc", "case.sp"]).contains("SHA-256 mismatch"));
+    let report = json::parse(&b.ok(DOCTOR));
+    assert!(matches!(
+        report["pdks"]["sg13cmos5l"]["installed"],
+        json::Json::False
+    ));
+    assert!(matches!(
+        report["pdks"]["sg13g2"]["installed"],
+        json::Json::True
+    ));
+}
+
+#[test]
 fn tr1um_never_trusts_checkout_manifests_or_a_changed_license() {
     let b = Bench::new();
     let src = b.0.join("checkout");
