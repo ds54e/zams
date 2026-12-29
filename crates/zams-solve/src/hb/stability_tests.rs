@@ -617,6 +617,46 @@ fn sparse_rc_blocks_do_not_mask_stiff_growth_or_marginal_poles() -> Result<()> {
 }
 
 #[test]
+fn varying_rc_needs_one_charge_norm_for_the_whole_period() {
+    let rows = [0, 1];
+    let certify = |samples: &[Jacobian]| varying_rc_decay(samples, &rows, &rows, DECAY_MARGIN);
+    let mut first = identity_pencil(2);
+    first.0.add(0, 1, -3.);
+    let mut second = first.clone();
+    second.1.add(0, 0, 2.);
+    assert!(certify(&[first.clone(), second.clone()]));
+    second.1.add(0, 1, 0.1);
+    assert!(!certify(&[first.clone(), second]));
+
+    // Both triangular systems decay in isolation. Switching the direction
+    // of gain every second gives a period map with radius > 1.
+    let mut reverse = identity_pencil(2);
+    reverse.0.add(1, 0, -3.);
+    assert!(certify(std::slice::from_ref(&reverse)));
+    assert!(!certify(&[first, reverse]));
+
+    // A series resistor to a pinned supply is a shunt after elimination.
+    // Reversing just its KCL stamp turns it into a negative conductance.
+    let mut branch = (Matrix::new(2), Matrix::new(2));
+    branch.0.add(0, 1, 1.);
+    branch.0.add(1, 0, 1.);
+    branch.0.add(1, 1, -0.5);
+    branch.1.add(0, 0, 1.);
+    assert!(certify(std::slice::from_ref(&branch)));
+    branch.0.add(0, 1, -2.);
+    assert!(!certify(&[branch]));
+}
+
+#[test]
+fn wave_scaling_rejects_unity_or_growing_round_trips() {
+    // A large launch in one direction needs many powers to contract.
+    let check = |gain| wave_contraction(&[vec![0., 128.], vec![gain / 128., 0.]]);
+    assert!(check(0.99));
+    assert!(!check(1.));
+    assert!(!check(1.01));
+}
+
+#[test]
 fn floquet_chained_rc_keeps_exact_ties_but_never_rounds_away_a_deficit() {
     // Four 0.1 S links sum to exactly 0.4 S, though three round up.
     let mut g = Matrix::new(5);
@@ -965,7 +1005,11 @@ fn dense_reactive_stencil_uses_the_union_of_sampled_charge_edges() -> Result<()>
     };
     let mut samples = [pencil(0, 1), pencil(1, 2)];
     let plan = FloatingPlan::build(&c, &samples);
-    assert_eq!(plan.eliminations, [(vec![0, 1, 2], 0)]);
+    assert_eq!(plan.eliminations.len(), 1);
+    let group = &plan.eliminations[0];
+    assert_eq!(group.rows, [0, 1, 2]);
+    assert_eq!(group.hub, 0);
+    assert!(group.subtract.is_some());
     samples[1].1.add(2, 2, 1e-8);
     assert!(FloatingPlan::build(&c, &samples).eliminations.is_empty());
     assert!(plan.apply_one(&mut samples[1]).is_err());

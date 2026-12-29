@@ -5073,6 +5073,192 @@ Rl b 0 50
     }
 }
 
+fn periodic_csv(bench: &Bench, cmd: &str, deck: &str, args: &[&str]) -> String {
+    let run = |threads| {
+        let options = [args, &["--threads", threads]].concat();
+        success(bench.analysis(cmd, "periodic.sp", deck, &options))
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    serial
+}
+
+// Trapezoidal quadrature includes any shortened final shooting interval.
+fn shooting_fundamental(wave: &str, hz: f64) -> f64 {
+    let mut re = 0.;
+    let mut im = 0.;
+    for pair in csv(wave).windows(2) {
+        for point in pair {
+            let phase = std::f64::consts::TAU * hz * point[0];
+            let weight = (pair[1][0] - pair[0][0]) * hz * point[1];
+            re += weight * phase.cos();
+            im += weight * phase.sin();
+        }
+    }
+    re.hypot(im)
+}
+
+#[test]
+fn issue_2145_ac_coupled_follower_keeps_both_charge_plates() {
+    let bench = Bench::new();
+    for (tf, cap, beta) in [
+        (45., 120, 100),
+        (45.5, 120, 100),
+        (46., 120, 100),
+        (45., 120, 200),
+        (45., 220, 200),
+    ] {
+        let deck = format!(
+            "AC-coupled emitter follower
+V1 in 0 SIN(0 0.33 1meg)
+Vdd vdd 0 3
+C2 in b {cap}p
+R2 vdd b 5k
+R3 b 0 7.5k
+Q1 vdd b out qn
+R4 out 0 3k
+.model qn NPN(is=2e-16 bf={beta} tf={tf}p)
+.tran 2.5n 20u
+.end"
+        );
+        let hb = periodic_csv(
+            &bench,
+            "hb",
+            &deck,
+            &["--probe", "v(out)", "--fund", "1meg", "--harmonics", "15"],
+        );
+        let peak = cell(&hb, 1, "amplitude");
+        if beta == 100 {
+            assert!((peak - 0.29400).abs() < 1e-5);
+        }
+        let wave = periodic_csv(
+            &bench,
+            "pss",
+            &deck,
+            &["--probe", "v(out)", "--period", "1u"],
+        );
+        assert!((shooting_fundamental(&wave, 1e6) - peak).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn issue_2146_distributed_rc_with_a_charged_clamp() {
+    let bench = Bench::new();
+    for n in [100, 200] {
+        let mut deck = String::from("RC wire into a clamp\nV1 w0 0 SIN(0.6 0.1 1g)\n");
+        for i in 1..=n {
+            deck.push_str(&format!(
+                "R{i} w{} w{i} {}\nC{i} w{i} 0 {}f\n",
+                i - 1,
+                100. / n as f64,
+                1000 / n
+            ));
+        }
+        deck.push_str(&format!(
+            "D1 w{n} 0 dm\n.model dm d is=1e-14 cjo=50f\n.tran 2p 1n\n.end"
+        ));
+        let probe = format!("v(w{n})");
+        let pss = periodic_csv(&bench, "pss", &deck, &["--probe", &probe, "--period", "1n"]);
+        let end = csv(&pss).last().unwrap()[1];
+        // Poincare reference at 100 sections, allowing for discretization at 200.
+        let tol = if n == 100 { 1e-6 } else { 2e-4 };
+        assert!((end - 0.56485418).abs() < tol, "{end}");
+        let hb = periodic_csv(
+            &bench,
+            "hb",
+            &deck,
+            &["--probe", &probe, "--fund", "1g", "--harmonics", "15"],
+        );
+        assert!((shooting_fundamental(&pss, 1e9) - cell(&hb, 1, "amplitude")).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn issue_2147_nport_with_mismatched_line_matches_ac() {
+    use std::fmt::Write;
+    let bench = Bench::new();
+    // Two 50 ohm reference planes around a resistive T with a 0.2 pF shunt.
+    let mut data = String::from("# HZ S RI R 50\n");
+    for i in 0..=200 {
+        let f = i as f64 * 1e8;
+        let g = 1. / 60. + 1. / 80. + 1. / 90.;
+        let b = std::f64::consts::TAU * f * 0.2e-12;
+        write!(data, "{f}").unwrap();
+        for (r, s) in [(80., 80.), (80., 90.), (90., 80.), (90., 90.)] {
+            let k = 100. / (r * s * (g * g + b * b));
+            let direct = if r == s { 1. - 100. / r } else { 0. };
+            write!(data, " {} {}", direct + k * g, -k * b).unwrap();
+        }
+        data.push('\n');
+    }
+    fs::write(bench.0.join("two.s2p"), data).unwrap();
+    for r in [25, 50, 75, 100, 1000, 10_000] {
+        let deck = format!(
+            "Passive line stub
+V1 in 0 dc 0.5 sin(0.5 0.3 1g) ac 0.3
+R1 in a 50
+Y1 a 0 b 0 nport file=\"two.s2p\"
+R2 b 0 75
+T1 a 0 c 0 z0=50 td=20p
+R9 c 0 {r}
+.ac lin 1 1g 1g
+.end"
+        );
+        let ac = success(bench.analysis("ac", "ac.sp", &deck, &["--probe", "v(b)"]));
+        let hb = periodic_csv(
+            &bench,
+            "hb",
+            &deck,
+            &["--probe", "v(b)", "--fund", "1g", "--harmonics", "3"],
+        );
+        let peak = cell(&hb, 1, "amplitude");
+        close(peak, cell(&ac, 0, "magnitude"));
+        if r == 100 {
+            assert!((peak - 0.0498252).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn issue_2148_idle_high_gain_buffer_keeps_the_driven_rc_solution() {
+    let bench = Bench::new();
+    let rc = "V1 in 0 sin(0 1 10meg)\nR1 in out 1k\nC1 out 0 10p";
+    let deck = |drive, gain| {
+        format!(
+            "Reference buffer
+{drive}
+Vref ref 0 1
+E1 e 0 ref buf {gain}
+Re e buf 1k
+Ce buf 0 1n
+.tran 0.25n 1u
+.end"
+        )
+    };
+    let alone = periodic_csv(
+        &bench,
+        "pss",
+        &deck("", 1e5),
+        &["--probe", "v(buf)", "--period", "100n"],
+    );
+    for row in csv(&alone) {
+        close(row[1], 1e5 / (1. + 1e5));
+    }
+    for method in ["be", "trbdf2"] {
+        let opts = ["--probe", "v(out)", "--period", "100n", "--method", method];
+        let reference = success(bench.analysis("pss", "control.sp", &deck(rc, 1e4), &opts));
+        for gain in [3e4, 1e5, 1e6] {
+            let out = periodic_csv(&bench, "pss", &deck(rc, gain), &opts);
+            let actual = csv(&out);
+            let expected = csv(&reference);
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                close(a[1], b[1]);
+            }
+        }
+    }
+}
+
 #[test]
 fn hb_pnoise_floating_junctions_match_shooting_and_keep_attribution() {
     let bench = Bench::new();

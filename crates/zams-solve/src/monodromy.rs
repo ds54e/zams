@@ -1058,7 +1058,7 @@ impl ShootingMesh {
                 rhs[i] = b - a;
             }
             if orbit.closure_error <= 1. {
-                orbit.refine_drift(&sim.circuit, &mut rhs)?;
+                orbit.refine_drift(&sim.circuit, &mut rhs, &mut sweep)?;
             }
             for (v, s) in rhs.iter_mut().zip(&scale) {
                 *v /= s;
@@ -1168,7 +1168,12 @@ impl ShootingMesh {
     /// Recover sub-ulp charge drift from the accepted stages' current integral.
     /// A tiny endpoint subtraction error is otherwise amplified by (I-Phi)^-1
     /// for a long time constant. Use the same quadrature as the discrete stages.
-    fn refine_drift(&self, c: &crate::Circuit, drift: &mut [f64]) -> Result<()> {
+    fn refine_drift(
+        &self,
+        c: &crate::Circuit,
+        drift: &mut [f64],
+        sweep: &mut StepWorkspace,
+    ) -> Result<()> {
         if !(0..drift.len()).any(|i| c.differential(i)) {
             return Ok(());
         }
@@ -1208,6 +1213,15 @@ impl ShootingMesh {
         // The last stage maps the charge defect to a consistent state update,
         // including the algebraic voltages and currents dependent on that charge.
         last.last.lu.solve(&mut dq, &mut left.r);
+        if self.constant_pencil.is_some() {
+            // The integrated defect is needed for modes near +1. A fast
+            // feedback loop instead forgets earlier stage roundoff, which
+            // the last LU alone can turn into a large idle branch current.
+            // Keep the measured endpoint drift intact and propagate only
+            // the defect: (I-Phi)^-1 Phi = (I-Phi)^-1 - I retains the
+            // full slow-mode amplification without the direct feedthrough.
+            self.product_into(&mut dq, false, sweep);
+        }
         axpy(drift, 1., &dq);
         Ok(())
     }

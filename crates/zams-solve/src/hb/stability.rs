@@ -107,7 +107,24 @@ fn wave_contraction(bound: &[Vec<f64>]) -> bool {
             return true;
         }
     }
-    false
+    // A few powers need not contract in the original units (line
+    // voltages and normalized nport waves can have very different gains).
+    // A common positive scaling w with B w < w bounds every round trip
+    // in the weighted maximum norm, independently of propagation delays.
+    let mut comparison = Matrix::new(bound.len());
+    for (i, row) in bound.iter().enumerate() {
+        let d = (1. - 1e-12 - row[i]).next_down();
+        if d <= 0. || !row.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        comparison.add(i, i, d);
+        for (j, &v) in row.iter().enumerate() {
+            if i != j {
+                comparison.add(i, j, -v);
+            }
+        }
+    }
+    scaled_diagonal_dominance(&comparison)
 }
 
 const MAX_DENSE_ORDER: usize = 256;
@@ -125,6 +142,12 @@ const MAX_SPARSE_DENSE_WORK: u128 = 1 << 28;
 const MAX_DRIVEN_ORDER: usize = 64;
 const MAX_DRIVEN_WORK: u128 = 1 << 25;
 const MAX_DRIVEN_SAMPLES: usize = 1 << 15;
+
+// Above the small-orbit log-radius path, a varying charge block may
+// admit a sparse comparison even when dense propagation is over budget.
+fn sparse_charge(order: usize, circuit: Option<&Circuit>) -> bool {
+    order > 16 && circuit.is_some_and(|c| c.traits().nl_charge)
+}
 
 fn check_driven_work(order: usize, samples: usize) -> Result<()> {
     if order > MAX_DRIVEN_ORDER
@@ -372,6 +395,26 @@ fn sparse_spectrum(
             let sub = block_pencil(&samples[0], &block, &mut local);
             let rate = DECAY_MARGIN * f0;
             if chained_rc_decay(&sub, rate) || scaled_rc_decay(&sub, rate) {
+                continue;
+            }
+        }
+        // A varying C rules out the fixed-energy proof above. Test charge
+        // decay before mapping fast RC poles to a cluster near -1.
+        if !fixed
+            && evidence
+            && n > 16
+            && samples[1..]
+                .iter()
+                .any(|(_, c)| block.iter().any(|&i| c.row(i) != c0.row(i)))
+        {
+            for (j, &i) in block.iter().enumerate() {
+                local[i] = j;
+            }
+            let decay = varying_rc_decay(samples, &block, &local, DECAY_MARGIN * f0);
+            for &i in &block {
+                local[i] = usize::MAX;
+            }
+            if decay {
                 continue;
             }
         }
@@ -960,10 +1003,72 @@ fn chained_rc_decay((g, c): &Jacobian, rate: f64) -> bool {
     scaled_diagonal_dominance(&comparison)
 }
 
+// For diagonal positive C(t), q = C(t)x satisfies q' = -G(t) C(t)^-1 q.
+// One set of positive weights with
+//   w_j (G_jj - rate C_jj) > sum_{i != j} w_i |G_ij|
+// makes sum w_j |q_j| decay at every phase, even when junction storage
+// varies. Frozen voltages or a separate scaling per phase would not suffice.
+fn varying_rc_decay(samples: &[Jacobian], block: &[usize], local: &[usize], rate: f64) -> bool {
+    let base = &samples[0].0;
+    let mut flow = Matrix::new(block.len());
+    let mut storage = Matrix::new(block.len());
+    let mut links = BTreeMap::<usize, f64>::new();
+    for (r, &i) in block.iter().enumerate() {
+        let branch = base.get(i, i) < 0.;
+        let mut diagonal = f64::INFINITY;
+        let mut peak_cap = 0_f64;
+        links.clear();
+        for (g, c) in samples {
+            let cap = c.get(i, i);
+            let d = g.get(i, i);
+            if !d.is_finite()
+                || !cap.is_finite()
+                || c.row(i)
+                    .iter()
+                    .any(|&(j, v)| j != i && local[j] != usize::MAX && v != 0.)
+            {
+                return false;
+            }
+            // Only eliminate fixed, reciprocal series-current equations.
+            if branch {
+                if cap != 0. || g.row(i) != base.row(i) {
+                    return false;
+                }
+            } else if cap <= 0. || d < 0. {
+                return false;
+            }
+            diagonal = diagonal.min(d);
+            peak_cap = peak_cap.max(cap);
+            for &(j, v) in g.row(i) {
+                if j != i && local[j] != usize::MAX {
+                    if !v.is_finite() || (branch || base.get(j, j) < 0.) && v != g.get(j, i) {
+                        return false;
+                    }
+                    let link = links.entry(local[j]).or_default();
+                    *link = link.max(v.abs());
+                }
+            }
+        }
+        // Transpose so that the comparison bounds columns of G.
+        flow.add(r, r, diagonal);
+        storage.add(r, r, peak_cap);
+        for (&col, &peak) in &links {
+            flow.add(col, r, -peak);
+        }
+    }
+    scaled_rc_bound(&flow, &storage, rate)
+}
+
 // For a reciprocal constant block prove G - rate C > 0 after eliminating
-// series currents. C is bounded above by diag(|C| 1), so subtract its
-// row sums before scaling. Bound diagonals below and radii above.
+// series currents. C is bounded above by diag(|C| 1).
 fn scaled_rc_decay((g, c): &Jacobian, rate: f64) -> bool {
+    (0..g.dim()).all(|i| g.row(i).iter().all(|&(j, v)| v == g.get(j, i)))
+        && scaled_rc_bound(g, c, rate)
+}
+
+// Bound diagonals below and radii above before scaling. Both the energy
+// and charge tests require reciprocal incidence on series currents.
+fn scaled_rc_bound(g: &Matrix, c: &Matrix, rate: f64) -> bool {
     let mut comparison = Matrix::new(g.dim());
     for i in 0..g.dim() {
         let Some(off) = charge_radius(c, i, |_| 1.) else {
@@ -980,9 +1085,6 @@ fn scaled_rc_decay((g, c): &Jacobian, rate: f64) -> bool {
         // the same terminal conductance, without filling in the graph.
         let mut diagonal = if branch { (-4. / d).next_down() } else { d };
         for &(j, v) in g.row(i) {
-            if v != g.get(j, i) {
-                return false;
-            }
             if i == j {
                 continue;
             }
@@ -1249,6 +1351,7 @@ fn multipliers(
         .collect();
     let mut next = vec![vec![0.; n]; n];
     let mut wave_norms = vec![vec![0_f64; groups]; groups];
+    let mut reflection = Vec::new();
     for batch in samples.chunks(lanes * span) {
         let steps = &mut steps[..batch.len().div_ceil(span)];
         parallel(steps, lanes, 1, |i, (step, maps)| {
@@ -1279,6 +1382,23 @@ fn multipliers(
                         let norm = &mut wave_norms[out.group][input.group];
                         *norm = norm.hypot(v.re);
                     }
+                }
+                // The Frobenius bound counts even independent reflections
+                // together. Use the induced norm for each multiport's own
+                // return, which matters when a stub reflects nearly fully.
+                let mut start = 0;
+                for group in ports.chunk_by(|a, b| a.group == b.group) {
+                    let end = start + group.len();
+                    if group.len() > 1 {
+                        reflection.clear();
+                        for i in start..end {
+                            let row = i * ports.len();
+                            reflection.extend_from_slice(&returns[row + start..row + end]);
+                        }
+                        let k = group[0].group;
+                        wave_norms[k][k] = crate::passive::sigma(&reflection, group.len());
+                    }
+                    start = end;
                 }
                 for (peak, sample) in bound.iter_mut().flatten().zip(wave_norms.iter().flatten()) {
                     *peak = peak.max(*sample);
@@ -2234,7 +2354,7 @@ fn pinned_charge((g, c): &Jacobian, row: usize) -> bool {
 // terminals. Only a nonzero sampled derivative connects two charge rows.
 // Since ground has no matrix row or column, keep explicit capacitor shunts
 // even if rounded out of C. Check device shunts by column conservation below.
-fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<Vec<usize>> {
+fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<(Vec<usize>, bool)> {
     let core = &c.core;
     if samples.is_empty() || !core.shorts.is_empty() {
         return Vec::new();
@@ -2268,51 +2388,66 @@ fn floating_charge(c: &Circuit, samples: &[Jacobian]) -> Vec<Vec<usize>> {
         layout.conserved_charge_edges(&mut candidates);
         edges.extend(layout.absolute_storage_rows().map(|r| (Node(r), GROUND)));
     }
-    edges.extend(candidates.into_iter().filter(|&(p, n)| {
+    edges.extend(candidates.iter().copied().filter(|&(p, n)| {
         p != GROUND
             && n != GROUND
             && p != n
             && samples.iter().any(|(_, cap)| cap.get(p.0, n.0) != 0.)
     }));
-    super::super::floating_caps(core.init.len(), &edges)
+    let dim = core.init.len();
+    let groups = super::super::floating_caps(dim, &edges);
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    // A voltage source pins a voltage, but supplies no charge derivative.
+    // The transient projection also anchors such pins. Here only a possible
+    // charge connection leaving the sampled group requires subtracting the
+    // linear plates. Include unstamped device entries and ground in this test.
+    let mut owner = vec![groups.len(); dim + 1];
+    for (k, group) in groups.iter().enumerate() {
+        for &i in group {
+            owner[i] = k;
+        }
+    }
+    let mut isolated = vec![true; groups.len() + 1];
+    for (p, n) in candidates {
+        let (a, b) = (owner[p.0.min(dim)], owner[n.0.min(dim)]);
+        if a != b {
+            isolated[a] = false;
+            isolated[b] = false;
+        }
+    }
+    groups
         .into_iter()
-        .filter(|group| group.len() >= 2)
+        .zip(isolated)
+        .filter(|(g, _)| g.len() >= 2)
         .collect()
 }
 
-fn group_charge_conserved(j: &Jacobian, group: &[usize], c: &Circuit) -> bool {
-    if group.len() < 2 {
-        return false;
-    }
-    // When the entire structural component floats, both plates of every
-    // charge law belong to it. Check the assembled columns directly:
-    // subtracting a large coupling capacitor loses digits of a junction
-    // derivative. For a sampled subset or a possible ground return, keep
-    // the stricter device-only scale so a tiny shunt stays visible.
-    let groups = c.floating_charge_groups();
-    let isolated = groups
-        .binary_search_by_key(&group[0], |g| g[0])
-        .is_ok_and(|i| {
-            groups[i].len() == group.len()
-                && groups[i].iter().all(|r| group.binary_search(r).is_ok())
-        });
-    let mut col_sums = BTreeMap::<usize, (f64, f64)>::new();
-    for &r in group {
-        for &(col, value) in j.1.row(r) {
-            let value = if isolated {
-                value
-            } else {
-                value - c.core.q.lin.get(r, col)
-            };
-            let entry = col_sums.entry(col).or_insert((0., 0.));
-            entry.0 += value;
-            entry.1 += value.abs();
+struct FloatingGroup<'c> {
+    rows: Vec<usize>,
+    hub: usize,
+    // Use the full column scale for complete charge components. Subtracting
+    // a large coupling capacitor can lose many digits of a junction tangent.
+    subtract: Option<&'c Matrix>,
+}
+
+impl FloatingGroup<'_> {
+    fn conserved(&self, j: &Jacobian) -> bool {
+        let mut col_sums = BTreeMap::<usize, (f64, f64)>::new();
+        for &r in &self.rows {
+            for &(col, value) in j.1.row(r) {
+                let value = self.subtract.map_or(value, |m| value - m.get(r, col));
+                let entry = col_sums.entry(col).or_insert((0., 0.));
+                entry.0 += value;
+                entry.1 += value.abs();
+            }
         }
+        !col_sums.is_empty()
+            && col_sums
+                .values()
+                .all(|&(sum, norm)| sum.is_finite() && sum.abs() <= 64. * f64::EPSILON * norm)
     }
-    !col_sums.is_empty()
-        && col_sums
-            .values()
-            .all(|&(sum, norm)| sum.is_finite() && sum.abs() <= 64. * f64::EPSILON * norm)
 }
 
 // Orbit-constant floating-charge elimination plan. Holding both the island
@@ -2320,8 +2455,7 @@ fn group_charge_conserved(j: &Jacobian, group: &[usize], c: &Circuit) -> bool {
 // refinement mesh guarantees a constant invertible coordinate change (zero
 // artificial projection damping when capacitances vary over the period).
 pub(super) struct FloatingPlan<'c> {
-    circuit: &'c Circuit,
-    eliminations: Vec<(Vec<usize>, usize)>,
+    eliminations: Vec<FloatingGroup<'c>>,
     flux: super::drive::FluxRows,
     unresolved_shunt: bool,
 }
@@ -2330,7 +2464,6 @@ impl<'c> FloatingPlan<'c> {
     pub(super) fn build(c: &'c Circuit, samples: &[Jacobian]) -> Self {
         let linear = &c.core.q.lin;
         let mut plan = Self {
-            circuit: c,
             eliminations: Vec::new(),
             flux: c.loop_flux_rows(samples.first().map_or(linear, |j| &j.1)),
             unresolved_shunt: false,
@@ -2370,15 +2503,19 @@ impl<'c> FloatingPlan<'c> {
                 })
                 .unwrap()
         };
-        for mut group in floating {
-            group.sort_unstable();
-            if samples.iter().all(|j| group_charge_conserved(j, &group, c)) {
-                if group.iter().any(|&i| ground_return[i]) {
+        for (mut rows, isolated) in floating {
+            rows.sort_unstable();
+            let group = FloatingGroup {
+                hub: pick_hub(&rows),
+                rows,
+                subtract: (!isolated).then_some(linear),
+            };
+            if samples.iter().all(|j| group.conserved(j)) {
+                if group.rows.iter().any(|&i| ground_return[i]) {
                     plan.unresolved_shunt = true;
                     return plan;
                 }
-                let hub = pick_hub(&group);
-                plan.eliminations.push((group, hub));
+                plan.eliminations.push(group);
             }
         }
         plan
@@ -2405,14 +2542,14 @@ impl<'c> FloatingPlan<'c> {
             j.0.replace_row(row, terms.clone());
             j.1.replace_row(row, Vec::new());
         }
-        for (group, hub) in &self.eliminations {
-            if !group_charge_conserved(j, group, self.circuit) {
+        for group in &self.eliminations {
+            if !group.conserved(j) {
                 return Err(error(
                     "floating charge conservation violated on refined stability mesh",
                 ));
             }
-            let row = *hub;
-            for &other in group {
+            let row = group.hub;
+            for &other in &group.rows {
                 if other == row {
                     continue;
                 }
@@ -2666,7 +2803,7 @@ fn assess_driven(
     let mut order = n.max(ports.len());
     // Above the dense limit reuse the sparse block and Arnoldi
     // certificates, with their own work and memory preflights.
-    let sparse = |order| ports.is_empty() && order > MAX_DRIVEN_ORDER;
+    let large = ports.is_empty() && order > MAX_DRIVEN_ORDER;
     // Constant lumped pencils have their own bounded, single-sample
     // certificate. Charge the driven mesh budget only when synthesizing
     // phases below. Wave feedback still requires the smaller dense limit.
@@ -2728,13 +2865,17 @@ fn assess_driven(
     let k = orbit.harmonics.len() - 1;
     let mut count = (4 * k + 1)
         .next_power_of_two()
-        .max(if sparse(order) { 16 } else { 256 });
+        .max(if large { 16 } else { 256 });
     // The log-radius test needs at least three meshes (N, 2N, 4N).
     // For long beat periods start at the Nyquist grid for the retained
     // series so both refinements fit the cumulative sample budget.
     if ports.is_empty() && n <= 16 && count > MAX_DRIVEN_SAMPLES / 7 {
         count /= 2;
     }
+    // Keep the original sampling density. Charge dense work only to
+    // blocks that still need propagation after the sparse decay tests.
+    let sparse =
+        |order| ports.is_empty() && (order > MAX_DRIVEN_ORDER || sparse_charge(order, Some(c)));
     let mut total = 0;
     let mut grid = super::PhaseGrid::default();
     let mut synthesize_raw =
@@ -3531,12 +3672,15 @@ fn certify(
         Analysis::Shooting => MAX_DENSE_ORDER,
     };
     let mut total_samples = 0;
-    let mut spectrum = |samples: &[Jacobian], rows: &[_], constant, drive: Option<&DrivenSlots>| {
-        let mask = drive.map(|slots| slots.charge_mask(rows));
+    let mut spectrum = |samples: &[Jacobian], rows: &[_], fixed: bool, d: Option<&DrivenSlots>| {
+        let mask = d.map(|slots| slots.charge_mask(rows));
         total_samples += samples.len();
         let n = rows.len();
         let sparse = ports.is_empty()
             && (n > dense_order
+                || !fixed
+                    && boundary.analysis != Analysis::Noise
+                    && sparse_charge(n, boundary.circuit)
                 || batch_size(n, &samples[0], 1, samples.len()).is_err()
                 || check_mesh(&samples[0], samples.len()).is_err()
                 || check_lumped_work(n, total_samples).is_err());
@@ -3552,7 +3696,7 @@ fn certify(
                 pinned,
                 &shunts,
                 mask.as_deref(),
-                if constant {
+                if fixed {
                     SparseMesh::Constant
                 } else if boundary.analysis == Analysis::Driven {
                     SparseMesh::Driven {
@@ -3572,7 +3716,7 @@ fn certify(
                     rows,
                     &shunts,
                     f0 * samples.len() as f64,
-                    constant,
+                    fixed,
                     &mut work,
                     &mut scratch,
                 );
@@ -3585,7 +3729,7 @@ fn certify(
                 }
             }
             drop(scratch);
-            multipliers(samples, rows, f0, ports, mask.as_deref(), constant, workers)
+            multipliers(samples, rows, f0, ports, mask.as_deref(), fixed, workers)
         }?;
         Ok((values, resolved, sparse))
     };
