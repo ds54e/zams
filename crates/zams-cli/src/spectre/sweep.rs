@@ -1,7 +1,7 @@
 //! Resolve named tables after include/section selection and before card lowering.
 use super::{fields, front::Params, input::Line, located, split};
 use crate::{cards::SourceMode, rows::RowAxis, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zams_solve::{DcSweep, SourceLine};
 
 #[derive(Default)]
@@ -48,6 +48,30 @@ fn design_parameter(key: &str, defs: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+// Use the selected declarations for the scheduling decision and for
+// lowering. A Spectre source named Ref must stay on the bias sweep path.
+fn dc_axes(lines: &[Line], i: usize) -> Result<Option<crate::front::RebuiltDc>> {
+    let line = &lines[i];
+    let args = split(&line.text).1;
+    // Avoid a declaration pass for ordinary V/I and temperature sweeps.
+    let sources = args
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .any(|s| s.starts_with(['r', 'R']))
+        .then(|| super::front::SweepSources::collect(lines))
+        .transpose()?;
+    crate::front::rebuild_dc_axes(args, false, false, |name| {
+        sources
+            .as_ref()
+            .is_some_and(|s| s.spectre_source_for_spice(i, name))
+    })
+}
+
+pub(super) fn is_rebuilt_dc(lines: &[Line], i: usize) -> bool {
+    lines[i].spice
+        && split(&lines[i].text).0.eq_ignore_ascii_case(".dc")
+        && matches!(dc_axes(lines, i), Ok(Some(_)))
+}
+
 pub(super) fn rebuild_dc(
     lines: &mut Vec<Line>,
     wanted: Option<&str>,
@@ -62,20 +86,7 @@ pub(super) fn rebuild_dc(
         return Ok(None);
     };
     let line = &lines[i];
-    let args = split(&line.text).1;
-    // Avoid a declaration pass for ordinary V/I and temperature sweeps.
-    let sources = args
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .any(|s| s.starts_with(['r', 'R']))
-        .then(|| super::front::SweepSources::collect(lines))
-        .transpose()?;
-    let Some(dc) = crate::front::rebuild_dc_axes(args, false, false, |name| {
-        sources
-            .as_ref()
-            .is_some_and(|s| s.spectre_source_for_spice(i, name))
-    })
-    .map_err(|e| located(Some(&line.origin), e))?
-    else {
+    let Some(dc) = dc_axes(lines, i).map_err(|e| located(Some(&line.origin), e))? else {
         return Ok(None);
     };
     // Validate before consuming the original card, including duplicate DCs.
@@ -169,7 +180,7 @@ fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
     Ok(text)
 }
 
-fn declares(line: &Line, name: &str) -> bool {
+pub(super) fn declares(line: &Line, name: &str) -> bool {
     if line.spice {
         let (cmd, args) = split(&line.text);
         (cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".params"))
@@ -183,7 +194,7 @@ fn declares(line: &Line, name: &str) -> bool {
 
 // A local declaration shadows free references throughout its cell, including
 // references that precede the declaration.
-fn references(lines: &[Line], name: &str) -> bool {
+pub(super) fn references(lines: &[Line], name: &str) -> bool {
     let mut scopes = Vec::new();
     let (mut local, mut used) = (false, false);
     for line in lines {
@@ -213,9 +224,109 @@ fn references(lines: &[Line], name: &str) -> bool {
     used && !local
 }
 
+// A bare passive step follows the declared parameter when the device
+// already uses it, including through top-level aliases. Otherwise replace
+// only its nominal operand. Sources named V/I use the native bias path.
+enum DeviceStep {
+    Bias,
+    Operand(Option<String>),
+}
+
+fn device_step(
+    line: &Line,
+    masters: &BTreeSet<String>,
+    resistor: bool,
+    aliases: &BTreeSet<String>,
+    operand: Option<&str>,
+) -> Result<Option<DeviceStep>> {
+    let (cmd, args) = split(&line.text);
+    let at = |e| located(Some(&line.origin), e);
+    if line.spice {
+        if cmd.starts_with(['v', 'V', 'i', 'I']) {
+            return Ok(Some(DeviceStep::Bias));
+        }
+        if !cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L'])
+            || aliases
+                .iter()
+                .any(|name| crate::front::card_references(&line.text, name))
+        {
+            return Ok(None);
+        }
+        let text = operand
+            .map(|key| spice_passive(cmd, args, key))
+            .transpose()
+            .map_err(at)?;
+        return Ok(Some(DeviceStep::Operand(text)));
+    }
+    let words = fields(&line.text).map_err(at)?;
+    let Some(header) = super::front::device_header(&words, masters) else {
+        return Ok(None);
+    };
+    if masters.contains(header.master) {
+        return Ok(None);
+    }
+    let key = match header.master {
+        "vsource" | "isource" if !resistor && cmd.starts_with(['v', 'V', 'i', 'I']) => {
+            return Ok(Some(DeviceStep::Bias));
+        }
+        "vsource" | "isource" if !resistor => "dc",
+        "resistor" => "r",
+        "capacitor" if !resistor => "c",
+        "inductor" if !resistor => "l",
+        _ => return Ok(None),
+    };
+    let mut params = Params::read(header.args).map_err(at)?;
+    if key != "dc"
+        && aliases.iter().any(|name| {
+            params
+                .0
+                .values()
+                .any(|rhs| crate::expr::references_name(rhs, name))
+        })
+    {
+        return Ok(None);
+    }
+    let text = if let Some(operand) = operand {
+        params.0.insert(key.into(), operand.into());
+        Some(format!(
+            "{} {}",
+            header.grouped(words[0]),
+            params.ordered_assignments(header.args).map_err(at)?
+        ))
+    } else {
+        None
+    };
+    Ok(Some(DeviceStep::Operand(text)))
+}
+
+// Apply the selected operands both to the root and to files opened later.
+// The latter may supply the only definition of a stepped device.
+pub(super) fn bind_devices(lines: &mut [Line], devices: &BTreeMap<String, String>) -> Result<()> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let masters = super::front::top_masters(lines)?;
+    let mut scope = ScopeDepth::default();
+    for line in lines {
+        if !scope.top_level(line) {
+            continue;
+        }
+        let name = line.name().to_ascii_lowercase();
+        if let Some(operand) = devices.get(&name) {
+            if let Some(DeviceStep::Operand(Some(text))) =
+                device_step(line, &masters, false, &BTreeSet::new(), Some(operand))?
+            {
+                line.text = text;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind_steps(
-    lines: &mut [Line],
+    lines: &[Line],
     dc: Option<&crate::front::RebuiltDc>,
+    source: Option<super::Lowering<'_>>,
 ) -> Result<BTreeMap<String, String>> {
     let mut devices = BTreeMap::new();
     let mut scope = ScopeDepth::default();
@@ -238,77 +349,48 @@ pub(super) fn bind_steps(
     if steps.is_empty() {
         return Ok(devices);
     }
-    let defs = top_defaults(lines)?;
-    let masters = super::front::top_masters(lines)?;
+    let declarations = source.and_then(super::Lowering::schedule).unwrap_or(lines);
+    let defs = top_defaults(declarations)?;
+    let masters = super::front::top_masters(declarations)?;
     for (name, explicit, origin) in steps {
         let resistor = dc.and_then(|d| d.resistor.as_ref()) == Some(&name);
         let declared = defs.contains_key(&name) || matches!(name.as_str(), "temp" | "temper");
-        // A .dc resistor is unambiguous even if a parameter shares its
-        // name. Keep the public coordinate and bind a separate operand.
+        // Keep the public coordinate separate from the device operand so
+        // stepping a passive cannot change unrelated parameter references.
         let mut operand = name.clone();
         if declared && !explicit {
             while defs.contains_key(&operand) {
                 operand.push('_');
             }
         }
+        let target = source
+            .and_then(super::Lowering::targets)
+            .map(|t| t.contains(&name));
         let mut found = false;
-        let mut scope = ScopeDepth::default();
-        if !explicit {
-            for line in lines.iter_mut() {
-                if !scope.top_level(line) {
+        if !explicit && (resistor || target != Some(false)) {
+            let mut aliases = BTreeSet::new();
+            if declared && !resistor && target.is_none() {
+                aliases.insert(name.clone());
+                super::sampling::extend_aliases(&mut aliases, &defs);
+            }
+            // A deferred include may contain the only selected device.
+            let mut scope = ScopeDepth::default();
+            for line in declarations {
+                if !scope.top_level(line) || !line.name().eq_ignore_ascii_case(&name) {
                     continue;
                 }
-                let (cmd, args) = split(&line.text);
-                if !cmd
-                    .split('(')
-                    .next()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
-                {
-                    continue;
-                }
-                let at = |e| located(Some(&line.origin), e);
-                if line.spice {
-                    if cmd.starts_with(['v', 'V', 'i', 'I']) {
-                        found = true;
-                        break;
+                match device_step(line, &masters, resistor, &aliases, None)? {
+                    Some(DeviceStep::Bias) => {}
+                    Some(DeviceStep::Operand(_)) => {
+                        devices.insert(name.clone(), operand);
                     }
-                    if !cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L']) || (declared && !resistor) {
-                        continue;
-                    }
-                    line.text = spice_passive(cmd, args, &operand).map_err(at)?;
-                } else {
-                    let words = fields(&line.text).map_err(at)?;
-                    let Some(header) = super::front::device_header(&words, &masters) else {
-                        continue;
-                    };
-                    if masters.contains(header.master) {
-                        continue;
-                    }
-                    let key = match header.master {
-                        "vsource" | "isource" if !resistor && name.starts_with(['v', 'i']) => {
-                            found = true;
-                            break;
-                        }
-                        "vsource" | "isource" if !resistor => "dc",
-                        "resistor" => "r",
-                        "capacitor" if !resistor => "c",
-                        "inductor" if !resistor => "l",
-                        _ => continue,
-                    };
-                    if declared && !resistor && key != "dc" {
-                        continue;
-                    }
-                    let mut params = Params::read(header.args).map_err(at)?;
-                    params.0.insert(key.into(), operand.clone());
-                    line.text = format!(
-                        "{} {}",
-                        header.grouped(words[0]),
-                        params.ordered_assignments(header.args).map_err(at)?
-                    );
+                    None => continue,
                 }
                 found = true;
-                devices.insert(name.clone(), operand);
                 break;
+            }
+            if !found && target == Some(true) {
+                return Err(format!("{origin}: cannot bind selected .step device {name}").into());
             }
         }
         if found {
@@ -319,7 +401,27 @@ pub(super) fn bind_steps(
         }
         // Free parameters are legal in SPICE. Only count expression operands,
         // never the step header, an instance name or a terminal.
-        if !declared && !references(lines, &name) {
+        // Discovery cannot check a target supplied by a deferred include.
+        let Some(source) = source else { continue };
+        let mut depth = ScopeDepth::default();
+        if !declared
+            && origin.file.as_ref() != std::path::Path::new(super::CLI_ORIGIN)
+            && !references(lines, &name)
+            && !source
+                .schedule()
+                .is_some_and(|active| references(active, &name))
+            && !source
+                .guarded
+                .iter()
+                .chain(source.group.into_iter().flat_map(|g| &g.included_guards))
+                .any(|line| {
+                    let (cmd, args) = split(&line.text);
+                    depth.top_level(line)
+                        && line.spice
+                        && (cmd.eq_ignore_ascii_case(".if") || cmd.eq_ignore_ascii_case(".elseif"))
+                        && crate::expr::references_name(args, &name)
+                })
+        {
             let kind = if explicit { "param" } else { "target" };
             return Err(format!("{origin}: unknown .step {kind} {name}").into());
         }
@@ -383,8 +485,16 @@ pub(super) fn requires_temperature_replay(lines: &[Line], guarded: bool) -> bool
 }
 
 pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
+    Ok(defaults_with_temperature(lines)?.0)
+}
+
+// Only a winning SPICE .param temp shadows the operating temperature.
+pub(super) fn defaults_with_temperature(
+    lines: &[Line],
+) -> Result<(BTreeMap<String, String>, bool)> {
     let mut defs = BTreeMap::new();
     let mut operating = None;
+    let mut spice_temp = false;
     let mut nominal = None;
     let mut names = super::parameters::Spellings::default();
     let mut scope = ScopeDepth::default();
@@ -399,15 +509,21 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
                 let at = |e| located(Some(&line.origin), e);
                 for (name, value) in super::parameters::declaration(&line.text).map_err(at)? {
                     names.declare(name, &line.origin)?;
+                    if name.eq_ignore_ascii_case("temp") {
+                        spice_temp = false;
+                    }
                     defs.insert(
                         name.to_ascii_lowercase(),
                         super::front::expression(&value).map_err(at)?,
                     );
                 }
             }
-            ".param" if line.spice => defs.extend(
-                crate::front::param_defs(args).map_err(|e| located(Some(&line.origin), e))?,
-            ),
+            ".param" if line.spice => {
+                let params =
+                    crate::front::param_defs(args).map_err(|e| located(Some(&line.origin), e))?;
+                spice_temp |= params.contains_key("temp");
+                defs.extend(params);
+            }
             _ => {
                 if let Some(temp) = operating_temperature(line)? {
                     operating = Some(temp);
@@ -429,7 +545,7 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
     if let Some(expr) = nominal {
         defs.entry("tnom".into()).or_insert(expr);
     }
-    Ok(defs)
+    Ok((defs, spice_temp))
 }
 
 fn analysis(text: &str) -> Result<Option<&str>> {
@@ -873,14 +989,8 @@ impl Sweep {
     }
 }
 
-pub(super) fn take(
-    lines: &mut Vec<Line>,
-    wanted: Option<&str>,
-    mode: SourceMode,
-) -> Result<(Option<RowAxis>, bool)> {
-    // None means inventory all analyses. Keep OP distinct until inline DC
-    // scans have been separated from explicit sweep blocks.
-    let wanted = match wanted {
+pub(super) fn requested<'a>(lines: &[Line], wanted: Option<&'a str>) -> Option<&'a str> {
+    match wanted {
         Some("sens")
             if lines.iter().any(|line| {
                 let (cmd, args) = split(&line.text);
@@ -896,7 +1006,19 @@ pub(super) fn take(
         Some("sens") => Some("dc"),
         Some("ac-sens") => Some("ac"),
         other => other,
-    };
+    }
+}
+
+pub(super) fn take(
+    lines: &mut Vec<Line>,
+    wanted: Option<&str>,
+    mode: SourceMode,
+    schedule: Option<&[Line]>,
+    batch: bool,
+) -> Result<(Option<RowAxis>, bool)> {
+    // None means inventory all analyses. Keep OP distinct until inline DC
+    // scans have been separated from explicit sweep blocks.
+    let wanted = requested(lines, wanted);
     let mut changed = false;
     // Bind each parameter value before elaboration, but keep the inline
     // analysis distinct from an explicit sweep around an operating point.
@@ -942,7 +1064,7 @@ pub(super) fn take(
         Some("op") => Some("dc"),
         other => other,
     };
-    let defs = top_defaults(lines)?;
+    let defs = top_defaults(schedule.unwrap_or(lines))?;
     let original_len = lines.len();
     let mut tables = take_tables(lines, &defs)?;
     let sources = super::front::SweepSources::collect(lines)?;
@@ -1065,6 +1187,17 @@ pub(super) fn take(
     }
 
     if let Some(rows) = &selected {
+        // A native axis owns its coordinate at every row. Reject a CLI
+        // override here, after selecting the requested analysis and arm.
+        for (flag, name) in lines.iter().filter_map(Line::cli_override) {
+            if let Some(axis) = rows.axes().find(|a| a.columns.iter().any(|k| k == name)) {
+                return Err(format!(
+                    "{}: {flag} conflicts with native sweep parameter {name}",
+                    axis.origin
+                )
+                .into());
+            }
+        }
         // The solver supplies the implicit temper alias. A synthetic .param
         // here would shadow it as a user declaration on every row.
         // DC runs a standalone source curve in full at each SPICE corner.
@@ -1072,6 +1205,7 @@ pub(super) fn take(
         let grid = inner_grid(lines, &defs, Some(rows), false)?;
         let axis = rows.innermost();
         if axis.restart_no
+            && (!batch || axis.dc_parameter)
             && wanted == Some("dc")
             && grid.shape.point_count() > 1
             && (op || !rows.dc_operating_points)
@@ -1209,7 +1343,7 @@ mod tests {
                 &mut Default::default(),
             )?
             .lines;
-            let err = take(&mut lines, Some("dc"), SourceMode::Bias)
+            let err = take(&mut lines, Some("dc"), SourceMode::Bias, None, false)
                 .err()
                 .unwrap()
                 .to_string();
@@ -1255,7 +1389,7 @@ op1 dc
         assert!(sources.contains(0, "IBIAS"));
         assert!(sources.contains(0, "Drive"));
         assert!(!sources.contains(0, "drive"));
-        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias)?;
+        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias, None, false)?;
         assert!(axis.is_none());
         assert!(lines.last().unwrap().outer.is_some());
         Ok(())
@@ -1278,7 +1412,7 @@ op1 dc
             &mut Default::default(),
         )?
         .lines;
-        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias)?;
+        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias, None, false)?;
         let axis = axis.unwrap();
         assert_eq!(axis.columns, ["bias"]);
         assert_eq!(axis.rows, [[2.], [3.]]);

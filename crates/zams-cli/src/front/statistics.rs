@@ -536,7 +536,7 @@ pub(crate) fn sample_hierarchy<'a>(
     trial: Option<&'a Trial<'a>>,
     inputs: &mut BTreeSet<PathBuf>,
 ) -> Result<(Vec<SpiceLine>, Replay<'a>, SpiceWindings)> {
-    let mut root = Block::read(&mut layout.lines.iter(), None)?;
+    let (mut root, _) = Block::spectre_root(&layout.lines)?;
     root.swaps.clone_from(&layout.swaps);
     root.deferred_views = layout.deferred_views.as_deref();
     let mut expansion = Expansion {

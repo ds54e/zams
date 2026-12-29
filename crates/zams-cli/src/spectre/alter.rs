@@ -101,7 +101,7 @@ struct Step {
 // Analysis cards can be interleaved with groups. In that form each command
 // sees the analyses declared in its own epoch. Decks with analyses only in the
 // base (or supplied by CLI flags) run those analyses across all alterations.
-fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
+pub(super) fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
     let kind = if line.spice {
         split(&line.text).0.strip_prefix('.')?
     } else {
@@ -181,6 +181,14 @@ fn netlist_directive(line: &Line) -> bool {
     matches!(cmd, "save" | "ic" | "nodeset" | "options") || split(args).0 == "options"
 }
 
+fn is_guard(line: &Line) -> bool {
+    line.spice
+        && matches!(
+            crate::cards::lowercase(split(&line.text).0).as_ref(),
+            ".if" | ".elseif" | ".else" | ".endif"
+        )
+}
+
 #[derive(Default)]
 struct EpochScope {
     depth: ScopeDepth,
@@ -200,6 +208,24 @@ impl EpochScope {
     }
 }
 
+// A deferred base include can contain both the circuit and analyses.
+// Interleaved alters inherit only its circuit, including nested files.
+pub(super) fn declarations_only(lines: Vec<Line>) -> Result<Vec<Line>> {
+    let mut scope = EpochScope {
+        cells: top_masters(&lines)?,
+        ..Default::default()
+    };
+    let mut kept = Vec::new();
+    for mut line in lines {
+        if !scope.take_analysis(&line)? {
+            line.inherit_include();
+            kept.push(line);
+        }
+    }
+    scope.sweeps.finish()?;
+    Ok(kept)
+}
+
 // A structural branch can change the number of devices preceding a card.
 // Identify a run by its position among the analyses of the bound epoch.
 #[derive(Clone, Copy, PartialEq)]
@@ -211,12 +237,16 @@ pub(super) struct BatchAnalysis {
 }
 
 impl BatchAnalysis {
-    pub(super) fn reselect(self, lines: &[Line]) -> Result<Vec<Line>> {
-        batch_analyses(lines)?
+    pub(super) fn reselect(self, source: super::Lowering<'_>) -> Result<Vec<Line>> {
+        let (_, origin, selected) = batch_analyses(source.schedule().unwrap_or(source.guarded))?
             .nth(self.ordinal)
             .filter(|(analysis, _, _)| *analysis == self)
-            .map(|(_, _, selected)| selected)
-            .ok_or_else(|| "structural condition changes the analysis schedule".into())
+            .ok_or("structural condition changes the analysis schedule")?;
+        if source.replay_sweep(&selected) {
+            source.guarded_sweep(self, origin, &selected)
+        } else {
+            Ok(selected)
+        }
     }
 }
 
@@ -316,6 +346,48 @@ pub(super) fn batch_analyses(
         }))
 }
 
+// The implicit OP is a deck-wide fallback. An inactive guard in one
+// epoch must not add an OP when another epoch runs a declared analysis.
+pub(super) fn batch_epochs(
+    flat: Flat,
+    cards: &mut crate::cards::Cards,
+    mut compile: impl FnMut(usize, &[Line], &[Line], bool, &mut crate::cards::Cards) -> Result<()>,
+) -> Result<()> {
+    let mut empty = Vec::new();
+    epochs(flat, None, None, |index, lines, overrides| {
+        compile(index, &lines, overrides, false, cards)?;
+        if cards.spectre_batch.is_empty() && cards.control.program.is_empty() {
+            empty.push((index, lines, overrides.to_vec()));
+        } else {
+            empty.clear();
+        }
+        Ok(())
+    })?;
+    if !empty.is_empty() {
+        crate::front::warn_option_once(
+            cards,
+            "no analysis declared, computing the operating point".into(),
+        );
+        for (index, mut lines, overrides) in empty {
+            implicit_op(&mut lines)?;
+            compile(index, &lines, &overrides, true, cards)?;
+        }
+    }
+    Ok(())
+}
+
+// A structural if may already have removed the last analysis, leaving
+// no SPICE guards for batch_schedule to visit.
+pub(super) fn implicit_op(lines: &mut Vec<Line>) -> Result<()> {
+    let origin = lines
+        .first()
+        .ok_or("empty Spectre alter epoch")?
+        .origin
+        .clone();
+    lines.push(Line::directive(".op".into(), origin));
+    Ok(())
+}
+
 pub(super) fn epochs(
     flat: Flat,
     wanted: Option<&str>,
@@ -347,6 +419,7 @@ pub(super) fn epochs(
             return Err(format!("{}: the alter sweep axis is already in use", line.origin).into());
         }
     }
+    let mut guards = super::parameters::Guards::default();
     for mut chunk in chunks(flat)? {
         if let Some(line) = chunk
             .lines
@@ -370,6 +443,9 @@ pub(super) fn epochs(
                     chunk.section = None;
                 }
                 for line in std::mem::take(&mut chunk.lines) {
+                    if scope.depth.is_top() && is_guard(&line) {
+                        step.analyses.push(line.clone());
+                    }
                     if scope.take_analysis(&line)? {
                         step.analyses.push(line);
                     } else {
@@ -394,6 +470,7 @@ pub(super) fn epochs(
         }
         let line = chunk.lines.first().ok_or("missing Spectre alter card")?;
         let (kind, args) = statement(line);
+        let guarded = scope.depth.is_top() && guards.guarded(line);
         if matches!(kind, "alter" | "altergroup") {
             if group.is_some() || !scope.depth.is_top() {
                 return Err(
@@ -428,9 +505,17 @@ pub(super) fn epochs(
             } else {
                 step.changes.push(chunk);
             }
+        } else if scope.depth.is_top() && is_guard(line) {
+            // Moving analyses to the end of the epoch must move their
+            // predicates too. Base devices retain the same guard structure.
+            step.analyses.push(line.clone());
+            if steps.is_empty() {
+                state.push(chunk);
+            }
         } else if scope.take_analysis(line)? {
             step.analyses.append(&mut chunk.lines);
-        } else if steps.is_empty() || (scope.depth.is_top() && netlist_directive(line)) {
+        } else if steps.is_empty() || (scope.depth.is_top() && !guarded && netlist_directive(line))
+        {
             state.push(chunk);
         } else if line.spice && split(&line.text).0.eq_ignore_ascii_case(".step") {
             return Err(format!("{}: .step must precede Spectre alter statements, use a sweep block for an individual epoch", line.origin).into());
@@ -482,7 +567,7 @@ pub(super) fn epochs(
         .iter()
         .skip(1)
         .flat_map(|step| &step.analyses)
-        .any(|line| !is_four(line));
+        .any(|line| !is_four(line) && !is_guard(line));
     // Keep parameter and options overlays for structural re-selection. Copying
     // the entire environment would leak defaults from the original branch.
     let mut overrides = Vec::new();
@@ -550,12 +635,13 @@ pub(super) fn epochs(
         {
             continue;
         }
-        let lines = state
-            .iter()
-            .flat_map(|c| &c.lines)
-            .cloned()
-            .chain(analyses)
-            .collect();
+        let mut lines: Vec<_> = state.iter().flat_map(|c| &c.lines).cloned().collect();
+        if scheduled && index != 0 {
+            for line in &mut lines {
+                line.inherit_include();
+            }
+        }
+        lines.extend(analyses);
         compile(index, lines, &overrides)?;
     }
     Ok(())
@@ -970,7 +1056,26 @@ fn apply(
         return Err("expected a Spectre declaration in altergroup".into());
     }
     let (kind, tail) = statement(line);
-    let mut card = line.clone();
+    // Keep temperature and option overrides for structural predicate replay.
+    let mut push = |card: Line| {
+        if card.spice && split(&card.text).0 == ".temp" {
+            let mut scope = ScopeDepth::default();
+            for chunk in state.iter_mut() {
+                chunk.lines.retain_mut(|line| {
+                    !scope.top_level(line) || line.keep_after_temperature_alter()
+                });
+            }
+        }
+        overrides.push(card.clone());
+        state.push(Chunk::card(card));
+    };
+    let temperature = |value: &str| -> Result<Line> {
+        // Replace inherited temperature settings before selecting the new epoch.
+        Ok(Line::directive(
+            format!(".temp {{{}}}", scalar(value)?),
+            line.origin.clone(),
+        ))
+    };
     if kind == "alter" {
         let mut p = Params::read(&override_fields(tail)?)?;
         let key = p.raw("param")?;
@@ -1000,8 +1105,7 @@ fn apply(
             );
         }
         if key == "temp" {
-            scalar(&value)?;
-            card.text = format!("alterOptions options temp={value}");
+            push(temperature(&value)?);
         } else {
             return parameter(state, &key, &value, line, true, overrides);
         }
@@ -1036,26 +1140,29 @@ fn apply(
                 );
             }
             [_, "options", args @ ..] | ["options", args @ ..] => {
-                let params = Params::read(args)?;
+                let mut params = Params::read(args)?;
                 if params.0.is_empty() {
                     return Err("empty options override in altergroup".into());
                 }
-                for key in ["temp", "tnom"] {
-                    if let Some(value) = params.0.get(key) {
-                        scalar(value)?;
-                    }
+                if let Some(value) = params.0.get("tnom") {
+                    scalar(value)?;
                 }
-                if !matches!(words.as_slice(), [_, "options", ..]) {
-                    card.text = format!("alterOptions {}", line.text);
+                if let Some(value) = params.0.remove("temp") {
+                    push(temperature(&value)?);
+                }
+                if !params.0.is_empty() {
+                    let mut options = line.clone();
+                    let name = match words.as_slice() {
+                        [name, "options", ..] => name,
+                        _ => "alterOptions",
+                    };
+                    options.text = format!("{name} options {}", params.ordered_assignments(args)?);
+                    push(options);
                 }
             }
             _ => return Err("altergroup cannot redefine subckts, topology or analyses".into()),
         }
     }
-    // Only options reach here. top_defaults extracts their operating
-    // temperature when replaying the structural predicates.
-    overrides.push(card.clone());
-    state.push(Chunk::card(card));
     Ok(())
 }
 

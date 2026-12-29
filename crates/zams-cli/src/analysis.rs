@@ -1172,15 +1172,11 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             let mut rc = crate::rc::Network::load_for_sens(&extraction)
                 .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;
             let sens_rc = crate::deck::SensRc::from_network(&extraction, &mut rc).map(Into::into);
-            let mut cards = crate::cards::Cards::load_with_options(
-                path,
-                meters,
-                analysis,
-                None,
-                &[],
-                false,
+            let mut cards = crate::cards::Cards {
                 sens_rc,
-            )?;
+                ..Default::default()
+            }
+            .load_with_options(path, meters, analysis, None, &[], false)?;
             crate::rc::stitch::substitute(&mut cards, &flags)?;
             rc.bind_ground(&extraction, &mut cards, None)?;
             rc.prepare_import(&extraction, &flags, &cards)?;

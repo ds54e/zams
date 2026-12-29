@@ -29,6 +29,9 @@ impl Deck {
     fn output(&self, args: &[&str]) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         cmd.current_dir(self.0.parent().unwrap());
+        if let Some(pair) = args.windows(2).find(|a| a[0] == "--threads") {
+            cmd.env("RAYON_NUM_THREADS", pair[1]);
+        }
         if let Some((command, rest)) = args.split_first().filter(|(cmd, _)| !cmd.starts_with('-')) {
             cmd.args([command, "--netlist"]).arg(&self.0).args(rest);
         } else {
@@ -1274,6 +1277,11 @@ fn mixed_dc_rebuilds_temperature_and_resistor_axes_for_cli_and_batch() {
     check(
         &Deck::new(&text.replace(".dc", ".step")).run(&dc),
         "v(b)",
+        &[0.5, 1. / 3., 0.25],
+    );
+    check(
+        &Deck::new(&text.replace(".dc", ".step param")).run(&dc),
+        "v(b)",
         &[0.5, 2. / 3., 0.75],
     );
 }
@@ -1415,4 +1423,2297 @@ d1 dc {selector} values=[0 vin vin/2 vin/2 0]"
         check(&deck.csv(), "v(out)", &[0., 0.5, 0.25, 0.25, 0.]);
         compatible(&deck);
     }
+}
+
+impl Deck {
+    // CSV uses round-trip numbers. Compare the entire output at both budgets.
+    fn deterministic_sweep(&self, kind: &str, probes: &str) -> String {
+        let run = |threads| self.run(&[kind, "--probe", probes, "--threads", threads]);
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        serial
+    }
+
+    fn deterministic_run(&self, args: &[&str]) -> String {
+        let run = |threads| self.run(&[args, &["--threads", threads]].concat());
+        let serial = run("1");
+        assert_eq!(
+            serial,
+            run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+        );
+        serial
+    }
+
+    fn batch_csv(&self) -> String {
+        self.batch_with(&[])
+    }
+
+    fn batch_with(&self, args: &[&str]) -> String {
+        let run = |threads| {
+            self.run(&[args, &["--threads", threads, "-o", "out.csv"]].concat());
+            fs::read_to_string(self.0.with_file_name("out.csv")).unwrap()
+        };
+        let serial = run("1");
+        assert_eq!(serial, run("4"));
+        serial
+    }
+}
+
+impl Deck {
+    fn dc_and_batch(&self) -> [String; 2] {
+        [self.deterministic_sweep("dc", "v(out)"), self.batch_csv()]
+    }
+
+    fn input_error(&self, commands: &[&[&str]], expected: &str) {
+        for &args in commands {
+            let run = |threads| {
+                let out = self.output(&[args, &["--threads", threads]].concat());
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(3), "{args:?} {err}");
+                assert!(err.contains(expected), "{args:?} {err}");
+                err
+            };
+            assert_eq!(run("1"), run("4"));
+        }
+    }
+}
+
+#[test]
+fn issue_1875_selected_bounds_are_independent_of_axis_order() {
+    let defaults = ".if en\n.param hi=5\n.else\n.param hi=10\n.endif";
+    let step = ".step param x 4 {hi} 1";
+    for body in [
+        format!("{defaults}\n{step}\n.op"),
+        format!("{step}\n{defaults}\n.op"),
+        format!("{defaults}\nsimulator lang=spectre\nsw sweep param=x values=[4 hi] {{\n operating dc\n}}"),
+        format!("{defaults}\nsimulator lang=spectre\nbias dc param=x start=4 stop=hi step=1"),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en=1 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+{body}"
+        ));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), [4., 5.], "{body}\n{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_dc_rejects_different_conditional_axes() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=0 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.step param en list 0 1
+.if en
+.step param x list 2 3
+.endif
+.op",
+    );
+    deck.input_error(&[&["dc"]], "test.scs:8: conditional");
+    assert_eq!(column(&deck.batch_csv(), "v(out)"), [1., 2., 3.]);
+}
+
+#[test]
+fn issue_1875_extending_a_grid_still_checks_existing_axis_bounds() {
+    let text = "simulator lang=spectre
+parameters en=1 mode=0 x=1 y=0
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.step param mode list 0 1
+.if mode
+.param hi=5
+.else
+.param hi=10
+.endif
+.step param x list 4 {hi}
+.if en
+.step param y list 0 1
+.endif
+.op";
+    for operands in ["list 4 {hi}", "4 {hi} 1"] {
+        let deck = text.replace("list 4 {hi}", operands);
+        Deck::new(&deck).input_error(
+            &[&["dc", "--probe", "v(out)"], &[]],
+            "test.scs:12: cyclic conditional sweep axis",
+        );
+        // A fixed bound still permits the extra axis in both commands.
+        for csv in Deck::new(&deck.replace("hi=10", "hi=5")).dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), [4., 4., 5., 5.].repeat(2), "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_direct_checks_bounds_of_newly_selected_spice_axes() {
+    let text = "simulator lang=spectre
+parameters en=1 mode=0 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.step param mode list 0 1
+.if mode
+.param hi=5
+.else
+.param hi=10
+.endif
+.if en
+.step param x list 4 {hi}
+.endif
+.op";
+    for (operands, expected) in [
+        ("list 4 {hi}", &[4., 10., 4., 5.][..]),
+        ("4 {hi} 1", &[4., 5., 6., 7., 8., 9., 10., 4., 5.]),
+    ] {
+        let deck = Deck::new(&text.replace("list 4 {hi}", operands));
+        deck.input_error(
+            &[&["dc"]],
+            "test.scs:13: conditional arms require different sweep axes",
+        );
+        assert_eq!(column(&deck.batch_csv(), "v(out)"), expected);
+    }
+    // Equal operands with distinct spellings still share one direct grid.
+    for csv in Deck::new(&text.replace("hi=10", "hi=5.0")).dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [4., 5., 4., 5.], "{csv}");
+    }
+    // Both corners select hi=5 even though the nominal mode selects hi=10.
+    let ranges = text
+        .replace("list 0 1", "1 2 1")
+        .replace("list 4 {hi}", "4 {hi} 1");
+    for csv in Deck::new(&ranges).dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [4., 5., 4., 5.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_direct_checks_rebuilt_dc_bounds_across_spice_corners() {
+    for (axis, device) in [
+        ("temp", "V1 (out 0) vsource dc=temper"),
+        ("R1", "I1 (0 out) isource dc=1\nR1 (out 0) resistor r=27"),
+    ] {
+        let text = format!(
+            "simulator lang=spectre
+parameters mode=0
+{device}
+save out
+simulator lang=spice
+.step param mode list 0 1 0 1
+.if mode
+.param hi=125
+.else
+.param hi=76
+.endif
+.dc {axis}"
+        );
+        let site = text.lines().count();
+        let ranges = format!("{text} 27 {{hi}} 49");
+        let deck = Deck::new(&ranges.replace("list 0 1 0 1", "0 1 1"));
+        let csv = deck.batch_csv();
+        for name in ["source_value", "v(out)"] {
+            assert_eq!(column(&csv, name), [27., 76., 27., 76., 125.], "{csv}");
+        }
+        let deck = Deck::new(&ranges.replace("list 0 1 0 1", "1 2 1"));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), [27., 76., 125.].repeat(2), "{csv}");
+        }
+        // Only the last LIST slot differs. Check the whole curve at mode=1.
+        for (operands, expected) in [
+            ("27 {hi} 49", &[27., 76., 27., 76., 125.][..]),
+            ("LIST 27 76 {hi}", &[27., 76., 76., 27., 76., 125.]),
+        ] {
+            let deck = Deck::new(&format!("{text} {operands}"));
+            deck.input_error(
+                &[&["dc", "--probe", "v(out)"]],
+                &format!("test.scs:{site}: conditional arms require different sweep axes"),
+            );
+            // Reusing an arm must preserve the order of whole curves.
+            let csv = deck.batch_csv();
+            assert_eq!(column(&csv, "source_value"), expected.repeat(2), "{csv}");
+            assert_eq!(column(&csv, "v(out)"), expected.repeat(2), "{csv}");
+        }
+        // Different bounds can still generate the same stepped coordinates.
+        for (hi, operands, last) in [
+            ("80", "27 {hi} 49", 76.),
+            ("76.0", "LIST 27 {hi+mode}", 77.),
+        ] {
+            let equal = text.replace("hi=125", &format!("hi={hi}"));
+            for csv in Deck::new(&format!("{equal} {operands}")).dc_and_batch() {
+                assert_eq!(
+                    column(&csv, "v(out)"),
+                    [27., 76., 27., last].repeat(2),
+                    "{csv}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1875_source_dc_bounds_bind_at_each_spice_corner() {
+    for (operands, expected) in [
+        ("1 {hi} 1", &[1., 2., 1., 2., 3.][..]),
+        ("LIST 1 {hi} 1", &[1., 2., 1., 1., 3., 1.]),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters mode=0
+V1 (out 0) vsource dc=0
+save out
+simulator lang=spice
+.step param mode list 0 1
+.if mode
+.param hi=3
+.else
+.param hi=2
+.endif
+.dc V1 {operands}"
+        ));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "source_value"), expected, "{csv}");
+            assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_dc_checks_native_bounds_across_spice_corners() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.step param en list 0 1
+.if en
+.param hi=5
+.else
+.param hi=10
+.endif
+simulator lang=spectre
+sw sweep param=x values=[4 hi] {
+  bias dc
+}",
+    );
+    deck.input_error(&[&["dc"]], "test.scs:13: conditional");
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "en"), [0., 0., 1., 1.], "{csv}");
+    assert_eq!(column(&csv, "v(out)"), [4., 10., 4., 5.], "{csv}");
+}
+
+#[test]
+fn issue_1875_native_rows_reselect_scalar_temperature_but_require_fixed_axes() {
+    let text = "simulator lang=spectre
+parameters hot=0 x=1
+V1 (out 0) vsource dc=temper
+save out
+simulator lang=spice
+.if hot
+.temp 125
+.else
+.temp 27
+.endif
+simulator lang=spectre
+sw sweep param=hot values=[0 1] {
+  bias dc
+}";
+    for csv in Deck::new(text).dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [27., 125.], "{csv}");
+    }
+    for axis in [".temp 100 125", ".step param x list 2 3"] {
+        Deck::new(&text.replace(".temp 125", axis))
+            .input_error(&[&[], &["dc"]], "test.scs:7: conditional");
+    }
+}
+
+#[test]
+fn issue_1875_conditional_temperature_alias_guards_a_step_in_a_native_sweep() {
+    let text = "simulator lang=spectre
+parameters hot=0 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if hot
+.temp 125
+.else
+.temp 27
+.endif
+.if (temp>100)
+.step param x list 2 3
+.endif
+simulator lang=spectre
+sw sweep param=hot values=[0 1] {
+  bias dc
+}";
+    for guard in ["temper>100", "temp>100"] {
+        Deck::new(&text.replace("temp>100", guard))
+            .input_error(&[&[], &["dc"]], "test.scs:12: conditional SPICE axis");
+    }
+    let shadowed = Deck::new(&text.replace(".if hot", ".param temp=27\n.if hot"));
+    for csv in shadowed.dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [1., 1.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_mixed_overrides_identify_structural_if_restriction() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1
+if (en) { V1 (out 0) vsource dc=1 }
+simulator lang=spice
+.param x=1
+.op",
+    );
+    deck.input_error(
+        &[&["dc", "--set", "x=2"], &["--temp", "125"]],
+        "mixed decks with a structural Spectre if",
+    );
+}
+
+#[test]
+fn issue_1875_mixed_campaign_overrides_name_the_restriction() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+.param r=1k
+R1 in out {r}
+R2 out 0 1k
+.op",
+    );
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(deck.0.parent().unwrap())
+            .args(["study", "mc", "--campaign", "results", "--netlist"])
+            .arg(&deck.0)
+            .args(["--runs", "2", "--seed", "7", "--threads", threads])
+            .args(["--analysis", "dc", "--probe", "v(out)", "--set", "r=2k"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{err}");
+        assert!(
+            err.contains("with --campaign require a SPICE-only deck"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn issue_1875_cli_overrides_select_includes_axes_and_analyses() {
+    for (guard, flags) in [
+        ("full", &["--set", "full=1"]),
+        ("temper>100", &["--temp", "125"]),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+V1 (in 0) vsource dc=6
+save out
+simulator lang=spice
+.param full=0 x=0
+.temp 27
+R1 in out 1k
+.if ({guard})
+.include enabled.inc
+.step param x list 2 3
+.op
+.else
+.include missing.inc
+.tran 1n 2n
+.endif"
+        ));
+        fs::write(deck.0.with_file_name("enabled.inc"), "R2 out 0 3k\n").unwrap();
+        for csv in [
+            deck.batch_with(flags),
+            deck.deterministic_run(&["dc", "--probe", "v(out)", flags[0], flags[1]]),
+        ] {
+            assert_eq!(column(&csv, "x"), [2., 3.], "{csv}");
+            assert_eq!(column(&csv, "v(out)"), [4.5, 4.5], "{csv}");
+        }
+    }
+}
+
+const BARE_STEP_GUARD: &str = "simulator lang=spectre
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+.param x=1
+R1 in out 1k
+.step x list 2 8
+.if (x>3)
+R2 out 0 3k
+.else
+R2 out 0 1k
+.endif
+.op";
+
+fn bare_step_runs(deck: &Deck, setting: &str) -> [String; 3] {
+    [
+        deck.batch_with(&["--set", setting]),
+        deck.deterministic_run(&["dc", "--probe", "v(out)", "--set", setting]),
+        deck.deterministic_run(&["op", "--set", setting]),
+    ]
+}
+
+#[test]
+fn issue_1875_set_on_a_bare_step_keeps_later_guards_bound() {
+    // Direct commands replay devices per point, but must discover guarded axes first.
+    let text = BARE_STEP_GUARD;
+    let stepped = text.replace("R2 out 0 3k", ".step param y list 1 3\nR2 out 0 {y*1k}");
+    for (source, expected) in [(text, &[0.75][..]), (stepped.as_str(), &[0.5, 0.75][..])] {
+        for csv in bare_step_runs(&Deck::new(source), "x=5") {
+            assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+        }
+    }
+}
+
+fn check_bare_step_arms(deck: &Deck) {
+    for csv in bare_step_runs(deck, "x=2,5") {
+        assert_eq!(column(&csv, "x"), [2., 5.], "{csv}");
+        assert_eq!(column(&csv, "v(out)"), [0.5, 0.75], "{csv}");
+    }
+}
+
+fn check_bare_step_axes(text: &str) {
+    for csv in bare_step_runs(&Deck::new(text), "x=5,8") {
+        assert_eq!(column(&csv, "x"), [5., 8., 5., 8.], "{csv}");
+        assert_eq!(column(&csv, "y"), [1., 1., 3., 3.], "{csv}");
+        assert_eq!(column(&csv, "v(out)"), [0.5, 0.5, 0.75, 0.75], "{csv}");
+    }
+}
+
+fn check_bare_step_nested_axis(text: &str) {
+    check_bare_step_axes(&text.replace("R2 out 0 3k", ".step param y list 1 3\nR2 out 0 {y*1k}"));
+}
+
+#[test]
+fn issue_1875_list_set_on_a_bare_step_selects_each_guard_arm() {
+    check_bare_step_arms(&Deck::new(BARE_STEP_GUARD));
+}
+
+#[test]
+fn issue_1875_list_set_on_a_bare_step_discovers_a_guarded_axis() {
+    check_bare_step_nested_axis(BARE_STEP_GUARD);
+}
+
+fn guarded_bare_step() -> String {
+    BARE_STEP_GUARD
+        .replace(".param x=1", ".param x=1 en=1")
+        .replace(".step x list 2 8", ".if en\n.step x list 2 8\n.endif")
+}
+
+#[test]
+fn issue_1875_list_set_on_a_guarded_bare_step_selects_each_guard_arm() {
+    check_bare_step_arms(&Deck::new(&guarded_bare_step()));
+}
+
+#[test]
+fn issue_1875_list_set_on_a_guarded_bare_step_in_an_include_selects_each_guard_arm() {
+    let deck = Deck::new(&guarded_bare_step().replace(".step x list 2 8", ".include step.inc"));
+    fs::write(deck.0.with_file_name("step.inc"), ".step x list 2 8\n").unwrap();
+    check_bare_step_arms(&deck);
+}
+
+#[test]
+fn issue_1875_list_set_on_a_guarded_bare_step_discovers_a_nested_axis() {
+    check_bare_step_nested_axis(&guarded_bare_step());
+}
+
+#[test]
+fn issue_1875_list_set_on_a_bare_step_keeps_guarded_axis_defaults() {
+    // The defaults pass has no point coordinates. The nominal x and both
+    // CLI points select the same declaration for the common y step.
+    for text in [BARE_STEP_GUARD, &guarded_bare_step()] {
+        let text = text
+            .replace(".param x=1", ".param x=5")
+            .replace("R2 out 0 3k", ".param hi=3\nR2 out 0 {y*1k}")
+            .replace(".op", ".step param y list 1 {hi}\n.op");
+        check_bare_step_axes(&text);
+    }
+}
+
+#[test]
+fn issue_1875_cli_values_override_guarded_defaults_and_drive_each_list_point() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+.param en=1
+.if en
+.param full=0
+.endif
+R1 in out 1k
+.if full
+.include three.inc
+.else
+R2 out 0 1k
+.endif
+.op",
+    );
+    fs::write(deck.0.with_file_name("three.inc"), "R2 out 0 3k\n").unwrap();
+    for (flag, expected) in [("full=1", &[0.75][..]), ("full=0,1", &[0.5, 0.75][..])] {
+        for csv in [
+            deck.batch_with(&["--set", flag]),
+            deck.deterministic_run(&["dc", "--probe", "v(out)", "--set", flag]),
+        ] {
+            assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_rebuilt_dc_guards_require_fixed_spice_axes_and_bounds() {
+    for guard in ["temper>100", "temp>100"] {
+        for operands in ["27 125 98", "LIST 27 125"] {
+            let text = format!(
+                "simulator lang=spectre
+parameters x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if ({guard})
+.step param x list 2 3
+.endif
+R1 out 0 27
+.dc temp {operands}"
+            );
+            let commands: &[&[&str]] = &[&["dc", "--probe", "v(out)"], &[]];
+            Deck::new(&text).input_error(commands, "test.scs:7: conditional SPICE axis");
+            if !operands.starts_with("LIST") {
+                // The outer axis is rebuilt even when the inner source stays in the solver.
+                Deck::new(&text.replace(".dc ", ".dc V1 1 2 1 "))
+                    .input_error(commands, "test.scs:7: conditional SPICE axis");
+            }
+            let included = Deck::new(&text.replace(".step param x list 2 3", ".include grid.inc"));
+            fs::write(
+                included.0.with_file_name("grid.inc"),
+                ".step param x list 2 3\n",
+            )
+            .unwrap();
+            included.input_error(commands, "grid.inc:1: conditional SPICE axis");
+
+            for step in ["list 4 {hi}", "4 {hi} 1"] {
+                let bounds = text.replace(
+                    ".step param x list 2 3\n.endif",
+                    &format!(".param hi=5\n.else\n.param hi=10\n.endif\n.step param x {step}"),
+                );
+                Deck::new(&bounds).input_error(commands, "test.scs:11: conditional SPICE axis");
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1875_rebuilt_dc_leaves_same_named_spice_parameters_constant() {
+    for (parameter, guard, axis, expected) in [
+        ("R1=1k", "r1<100", "R1 1k 3k 1k", &[1., 1., 1.][..]),
+        ("R1=27", "r1<100", "R1 27 125 98", &[2., 2., 3., 3.]),
+        ("temp=27", "temp<100", "temp 27 125 98", &[2., 2., 3., 3.]),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.param {parameter}
+.if ({guard})
+.step param x list 2 3
+.endif
+R1 out 0 27
+.dc {axis}"
+        ));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_rebuilt_dc_temperature_reselects_the_included_load() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+R1 in out 1k
+.if (temper>100)
+.include hot.inc
+.else
+R2 out 0 1k
+.endif
+.dc temp 27 125 98",
+    );
+    fs::write(deck.0.with_file_name("hot.inc"), "R2 out 0 3k\n").unwrap();
+    for csv in deck.dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [0.5, 0.75], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1876_step_binds_both_guarded_passives() {
+    for en in [0, 1] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en={en}
+V1 (in 0) vsource dc=6
+save out
+simulator lang=spice
+R1 in out 1k
+.if en
+R2 out 0 1k
+.else
+R2 out 0 2k
+.endif
+.step R2 list 1k 3k
+.op"
+        ));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), [3., 4.5], "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_implicit_op_excludes_inactive_steps() {
+    for condition in ["", "if (en==0) { parameters x=1 }"] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en=0 x=1 y=0
+{condition}
+V1 (out 0) vsource dc=x+y
+save out
+simulator lang=spice
+.step param y list 0 1
+.if en
+.step param x list 2 3
+.tran 1n 2n
+.endif"
+        ));
+        let csv = deck.batch_csv();
+        assert_eq!(column(&csv, "v(out)"), [1., 2.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_guard_after_alter_cannot_introduce_a_parameter() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=0 x=1
+V1 (out 0) vsource dc=x
+save out
+before dc
+change alter param=x value=2
+simulator lang=spice
+.if en
+.param x=3
+.endif
+.op",
+    );
+    deck.input_error(
+        &[&[], &["dc"]],
+        "test.scs:9: expected analysis or alter after a Spectre overlay",
+    );
+}
+
+#[test]
+fn issue_1875_implicit_op_uses_each_alter_when_all_analyses_are_inactive() {
+    let text = "simulator lang=spectre
+parameters en=0 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if en
+.tran 1n 2n
+.endif
+simulator lang=spectre
+change alter param=x value=2";
+    for condition in ["", "if (en==0) { parameters z=1 }"] {
+        let csv =
+            Deck::new(&text.replace("save out", &format!("{condition}\nsave out"))).batch_csv();
+        assert_eq!(csv, "alter,v(out)\n0,1\n1,2\n");
+    }
+    let native = text.replace(
+        "simulator lang=spice\n.if en\n.tran 1n 2n\n.endif\nsimulator lang=spectre",
+        "if (en) { trial tran stop=2n step=1n }",
+    );
+    assert_eq!(Deck::new(&native).batch_csv(), "alter,v(out)\n0,1\n1,2\n");
+    // A real analysis in any epoch suppresses the deck-wide fallback.
+    let csv = Deck::new(&text.replace(".if en", ".if (x==2)")).batch_csv();
+    assert_eq!(column(&csv, "v(out)"), [2., 2., 2.], "{csv}");
+    assert_eq!(column(&csv, "time_s"), [0., 1e-9, 2e-9], "{csv}");
+}
+
+#[test]
+fn issue_1879_alter_temperature_replaces_the_inherited_temperature_list() {
+    for change in [
+        "cold alter param=temp value=-40",
+        "cold altergroup {\n  c options temp=-40\n}",
+    ] {
+        let text = format!(
+            "simulator lang=spectre
+V1 (out 0) vsource dc=temper
+save out
+simulator lang=spice
+.temp 27 125
+simulator lang=spectre
+before dc
+{change}
+after dc"
+        );
+        for axis in [
+            ".temp 27 125",
+            ".step temp list 27 125",
+            ".step LIN TEMP 27 125 98",
+        ] {
+            for temperatures in [axis, ".if 1\n.include base.inc\n.endif"] {
+                let deck = Deck::new(&text.replace(".temp 27 125", temperatures));
+                fs::write(deck.0.with_file_name("base.inc"), axis).unwrap();
+                for csv in deck.dc_and_batch() {
+                    assert_eq!(column(&csv, "alter"), [0., 0., 1.], "{csv}");
+                    assert_eq!(column(&csv, "v(out)"), [27., 125., -40.], "{csv}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1875_interleaved_alter_inherits_devices_but_not_included_analyses() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1 x=2
+V1 (in 0) vsource dc=x
+save out
+simulator lang=spice
+R1 in out 1k
+.if en
+.include base.inc
+.endif
+simulator lang=spectre
+change alter param=x value=4
+after dc",
+    );
+    fs::write(deck.0.with_file_name("base.inc"), "R2 out 0 1k\n.op\n").unwrap();
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "alter"), [0., 1.], "{csv}");
+    assert_eq!(column(&csv, "v(out)"), [1., 2.], "{csv}");
+}
+
+#[test]
+fn issue_1879_alter_temperature_supersedes_a_guarded_base_scalar() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+.if en
+.temp 27
+.endif
+R1 in out 1k
+.if (temper>100)
+R2 out 0 3k
+.else
+R2 out 0 1k
+.endif
+simulator lang=spectre
+before dc
+hot alter param=temp value=125
+after dc",
+    );
+    for csv in deck.dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [0.5, 0.75], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_native_sweep_and_alter_reselect_guarded_includes() {
+    for (analyses, axis) in [
+        ("sw sweep param=hv values=[0 1] {\n bias dc\n}", "hv"),
+        ("lo dc\nchange alter param=hv value=1\nhi dc", "alter"),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters hv=0
+simulator lang=spice
+.if (hv==0)
+.include lo.inc
+.else
+.include hi.inc
+.endif
+simulator lang=spectre
+save out
+{analyses}"
+        ));
+        fs::write(deck.0.with_file_name("lo.inc"), "V1 out 0 3\n").unwrap();
+        fs::write(deck.0.with_file_name("hi.inc"), "V1 out 0 7\n").unwrap();
+        let csv = deck.batch_csv();
+        assert_eq!(csv, format!("{axis},v(out)\n0,3\n1,7\n"));
+        check(
+            &deck.deterministic_sweep("dc", "v(out)"),
+            "v(out)",
+            &[3., 7.],
+        );
+    }
+}
+
+#[test]
+fn issue_1875_batch_guards_follow_operating_temperature() {
+    for (temperatures, guard, expected) in [
+        ("125", "temper", "tran  3 points\n"),
+        ("27 125", "temp", "op  1 point\ntran  3 points\n"),
+        ("27 125", "temper", "op  1 point\ntran  3 points\n"),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+V1 (in 0) vsource dc=1
+simulator lang=spice
+.temp {temperatures}
+simulator lang=spectre
+o1 options temp=27
+simulator lang=spice
+R1 in 0 1k
+.if ({guard}>100)
+.tran 1n 2n
+.else
+.op
+.endif"
+        ));
+        for threads in ["1", "4"] {
+            assert_eq!(deck.run(&["-b", "--threads", threads]), expected);
+        }
+    }
+}
+
+#[test]
+fn issue_1875_guard_in_a_deferred_include_resolves_its_function() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters enabled=1
+V1 (in 0) vsource dc=1
+simulator lang=spice
+R1 in 0 1k
+.if enabled
+.include run.inc
+.endif",
+    );
+    fs::write(
+        deck.0.with_file_name("run.inc"),
+        ".func active(x) {x==1}\n.if active(enabled)\n.tran 1n 2n\n.else\n.op\n.endif\n",
+    )
+    .unwrap();
+    assert_eq!(deck.deterministic_run(&[]), "tran  3 points\n");
+}
+
+#[test]
+fn issue_1875_guarded_axes_project_onto_common_steps_in_either_order() {
+    let common = ".step param mode list 0 1";
+    for (axis, name) in [
+        (".step param bias list 2 3 4", "bias"),
+        (".temp 2 3 4", "temp"),
+    ] {
+        for (before, after) in [(common, ""), ("", common)] {
+            let deck = Deck::new(&format!(
+                "simulator lang=spectre
+parameters mode=0 bias=1
+V1 (out 0) vsource dc=mode
+save out
+simulator lang=spice
+.func enabled(x) {{x==1}}
+{before}
+.if enabled(mode)
+{axis}
+.endif
+{after}
+.op"
+            ));
+            let csv = deck.batch_csv();
+            assert_eq!(column(&csv, "mode"), [0., 1., 1., 1.], "{csv}");
+            assert_eq!(column(&csv, "v(out)"), [0., 1., 1., 1.], "{csv}");
+            assert_eq!(column(&csv, name), [2., 3., 4.], "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_guarded_axes_bind_later_guards() {
+    for (axis, guard, name, values) in [
+        (".step param bias list 2 3", "bias==3", "bias", [2., 3.]),
+        (".temp 27 125", "temper>100", "temp", [27., 125.]),
+    ] {
+        let text = format!(
+            "simulator lang=spectre
+parameters en=1 bias=0
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+R1 in out 1k
+.if (en==1)
+{axis}
+.endif
+.if ({guard})
+R2 out 0 3k
+.else
+R2 out 0 1k
+.endif
+.op"
+        );
+        for deck in [text.clone(), text.replace(" bias=0", "")] {
+            let csv = Deck::new(&deck).batch_csv();
+            assert_eq!(column(&csv, name), values, "{csv}");
+            assert_eq!(column(&csv, "v(out)"), [0.5, 0.75], "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_reselects_nested_axes_and_rejects_a_self_disabling_step() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1 bias=0
+V1 (out 0) vsource dc=temper
+save out
+simulator lang=spice
+.if en
+.step param bias list 2 3
+.endif
+.if (bias==3)
+.temp 27 125
+.elseif (bias==0)
+.include missing.inc
+.endif
+.if (temper>100)
+.op
+.endif",
+    );
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "bias"), [3.], "{csv}");
+    assert_eq!(column(&csv, "v(out)"), [125.], "{csv}");
+
+    let cycle = Deck::new(
+        "simulator lang=spectre
+parameters en=1
+V1 (out 0) vsource dc=en
+simulator lang=spice
+.if en
+.step param en list 1 0
+.endif
+.op",
+    );
+    cycle.input_error(&[&[], &["dc"]], "cyclic conditional sweep axis");
+}
+
+#[test]
+fn issue_1875_device_functions_survive_batch_selection() {
+    let function = ".func half(x) {x/2}";
+    let load = "R2 out 0 {half(6k)}";
+    for (top, included) in [
+        (format!("{function}\n{load}"), String::new()),
+        (function.to_owned(), load.to_owned()),
+        (String::new(), format!("{function}\n{load}")),
+    ] {
+        let text = format!(
+            "simulator lang=spectre
+parameters en=1
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+{top}
+R1 in out 1k
+.if en
+.include load.inc
+.endif"
+        );
+        for (analysis, expected) in [
+            (".op", &[0.75][..]),
+            (
+                "simulator lang=spectre\nsw sweep param=en values=[1 2] {\n bias dc\n}",
+                &[0.75, 0.75][..],
+            ),
+        ] {
+            let deck = Deck::new(&format!("{text}\n{analysis}"));
+            fs::write(deck.0.with_file_name("load.inc"), &included).unwrap();
+            for csv in [deck.batch_csv(), deck.deterministic_sweep("dc", "v(out)")] {
+                assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1875_native_analysis_inside_spice_guard_runs_only_when_selected() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=0
+V1 (out 0) vsource dc=en
+simulator lang=spice
+.step param en list 0 1
+.op
+.if en
+simulator lang=spectre
+t1 tran stop=5n step=1n
+simulator lang=spice
+.endif",
+    );
+    let serial = deck.deterministic_run(&["--json"]);
+    let report = json::parse(&serial);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0]["coordinates"]["en"].number(), 0.);
+    assert_eq!(runs[1]["coordinates"]["en"].number(), 1.);
+    assert_eq!(runs[2]["coordinates"]["en"].number(), 1.);
+    assert_eq!(runs[2]["analysis"].string(), "tran");
+    let rows = runs[2]["table"]["rows"].array();
+    assert_eq!(rows.last().unwrap().at(0), 5e-9);
+}
+
+#[test]
+fn issue_1875_native_sweep_uses_only_selected_spice_axes() {
+    for (axis, name, expected) in [
+        (".step param bias list 2 3", "bias", [2., 3., 2., 3.]),
+        (".temp 27 125", "temp", [27., 125., 27., 125.]),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en=1 bias=1 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if en
+{axis}
+.param hi=5
+.else
+.param hi=10
+.step param bias list 8 9
+.temp 60 70
+.endif
+simulator lang=spectre
+sw sweep param=x values=[4 hi] {{
+  operating dc
+}}"
+        ));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, name), expected, "{csv}");
+            assert_eq!(column(&csv, "v(out)"), [4., 4., 5., 5.], "{csv}");
+        }
+    }
+
+    // The inactive scalar must not become the sweep's default for temper.
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if en
+.temp 42
+.else
+.temp 90
+.endif
+simulator lang=spectre
+sw sweep param=x values=[temper 5] {
+  operating dc
+}",
+    );
+    for csv in deck.dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [42., 5.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_excluded_point_never_binds_the_guarded_load() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+R1 in out 1k
+.step param rl list 0 1k
+.if (rl>0)
+RL out 0 {rl}
+.tran 1n 2n
+.endif",
+    );
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "rl"), [1000.; 3], "{csv}");
+    assert_eq!(column(&csv, "v(out)"), [0.5; 3], "{csv}");
+}
+
+#[test]
+fn issue_1875_rebuilt_dc_in_a_conditional_include_replays_the_circuit() {
+    for (analysis, expected) in [
+        (".dc temp 27 125 98", [0.5, 0.75]),
+        (".dc R1 1k 3k 2k", [0.5, 0.25]),
+    ] {
+        let deck = Deck::new(
+            "simulator lang=spectre
+parameters en=1
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+.if en
+.include run.inc
+.endif",
+        );
+        fs::write(
+            deck.0.with_file_name("run.inc"),
+            format!("R1 in out 1k\n.if (temper>100)\nR2 out 0 3k\n.else\nR2 out 0 1k\n.endif\n{analysis}\n"),
+        )
+        .unwrap();
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+        }
+    }
+
+    // A direct command cannot run a curve at only one corner.
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=0
+V1 (out 0) vsource dc=temper
+save out
+simulator lang=spice
+.step param en 0 1 1
+.if en
+.include run.inc
+.endif",
+    );
+    fs::write(deck.0.with_file_name("run.inc"), ".dc temp 27 125 98\n").unwrap();
+    deck.input_error(&[&["dc"]], "run.inc:1: conditional sweep requires batch");
+    assert_eq!(column(&deck.batch_csv(), "v(out)"), [27., 125.]);
+}
+
+#[test]
+fn issue_1875_native_sweep_in_conditional_include_is_located() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1
+V1 (out 0) vsource dc=en
+simulator lang=spice
+.if en
+.include run.inc
+.endif",
+    );
+    fs::write(
+        deck.0.with_file_name("run.inc"),
+        "simulator lang=spectre\nsw sweep param=en values=[0 1] {\n  bias dc\n}\n",
+    )
+    .unwrap();
+    deck.input_error(
+        &[&[]],
+        "run.inc:3: native sweep inside a conditional include",
+    );
+}
+
+#[test]
+fn issue_1875_guard_on_fast_axis_keeps_cartesian_row_order() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters bias=0 en=0
+V1 (in 0) vsource dc=bias
+save out
+simulator lang=spice
+R1 in out 1k
+.step param bias list 2 4
+.step param en list 0 1
+.if en
+R2 out 0 3k
+.op
+.else
+R2 out 0 1k
+.op
+.endif",
+    );
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "bias"), [2., 2., 4., 4.], "{csv}");
+    assert_eq!(column(&csv, "en"), [0., 1., 0., 1.], "{csv}");
+    assert_eq!(column(&csv, "v(out)"), [1., 1.5, 2., 3.], "{csv}");
+}
+
+#[test]
+fn issue_1875_shared_replays_preserve_order_across_nested_axis_insertions() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters x=1 mode=0 y=0
+V1 (out 0) vsource dc=10*x+y
+save out
+simulator lang=spice
+.if mode
+.step param y list 1 2
+.endif
+.step param x 1 3 1
+.step param mode list 0 1
+.if (y==2)
+.temp 27 125
+.endif
+.op",
+    );
+    let csv = deck.batch_csv();
+    assert_eq!(
+        column(&csv, "v(out)"),
+        [10., 11., 12., 12., 20., 21., 22., 22., 30., 31., 32., 32.],
+        "{csv}"
+    );
+    assert_eq!(column(&csv, "temp"), [27., 125.].repeat(3), "{csv}");
+}
+
+#[test]
+fn issue_1875_guarded_slow_axis_preserves_the_fast_axis_order() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters full=1 bias=0 mode=0
+V1 (in 0) vsource dc=bias
+save out
+simulator lang=spice
+R1 in out 1k
+.if (mode==1)
+R2 out 0 1k
+.else
+R2 out 0 3k
+.endif
+.if (full==1)
+.step param bias list 2 4
+.endif
+.step param mode list 1 2
+.op",
+    );
+    let csv = deck.batch_csv();
+    assert_eq!(csv, "bias,mode,v(out)\n2,1,1\n2,2,1.5\n4,1,2\n4,2,3\n");
+    assert!(deck.deterministic_sweep("dc", "v(out)").starts_with(&csv));
+}
+
+#[test]
+fn issue_1875_native_sweep_interleaves_guarded_spice_corners() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters x=0 hv=0
+V1 (in 0) vsource dc=x
+save out
+simulator lang=spice
+R1 in out 1k
+.step param hv list 0 1
+.if hv
+.include high.inc
+.else
+R2 out 0 1k
+.endif
+simulator lang=spectre
+sw sweep param=x values=[1 2] {
+  operating dc
+}",
+    );
+    fs::write(deck.0.with_file_name("high.inc"), "R2 out 0 3k\n").unwrap();
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "x"), [1., 1., 2., 2.], "{csv}");
+    assert_eq!(column(&csv, "hv"), [0., 1., 0., 1.], "{csv}");
+    assert_eq!(column(&csv, "v(out)"), [0.5, 0.75, 1., 1.5], "{csv}");
+}
+
+#[test]
+fn issue_1875_inline_dc_rejects_restart_across_spice_corners() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters x=0 corner=1
+V1 (out 0) vsource dc=x
+simulator lang=spice
+.step param corner list 1 2
+simulator lang=spectre
+bias dc param=x values=[1 0.5] restart=no",
+    );
+    deck.input_error(
+        &[&[], &["dc"]],
+        "test.scs:7: unsupported Spectre parameter restart",
+    );
+}
+
+#[test]
+fn issue_1875_native_restart_preserves_each_guarded_corner() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters level=0 hv=0
+save out
+simulator lang=spice
+Vgate ctrl 0 {level*hv}
+Vrail rail 0 1
+Sload rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+.step param hv list 0 1
+.if hv
+.include load.inc
+.else
+Rload out 0 1k
+.endif
+simulator lang=spectre
+sw sweep param=level values=[1 0.5] restart=no {
+  operating dc
+}",
+    );
+    fs::write(deck.0.with_file_name("load.inc"), "Rload out 0 2k\n").unwrap();
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "level"), [1., 1., 0.5, 0.5], "{csv}");
+    let on: Vec<_> = column(&csv, "v(out)").iter().map(|v| *v > 0.5).collect();
+    assert_eq!(on, [false, true, false, true], "{csv}");
+}
+
+#[test]
+fn issue_1875_step_bounds_use_selected_defaults_and_reject_cycles() {
+    let text = "simulator lang=spectre
+parameters fast=1 x=0
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if (fast==1)
+.param hi=5
+.else
+.param hi=10
+.endif
+.step param x list 4 {hi}
+.if (x>0)
+.op
+.endif";
+    for (fast, hi) in [(1, 5.), (0, 10.)] {
+        let deck = Deck::new(&text.replace("fast=1", &format!("fast={fast}")));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "x"), [4., hi], "{csv}");
+            assert_eq!(column(&csv, "v(out)"), [4., hi], "{csv}");
+        }
+    }
+    let prefixed = text.replace(
+        ".if (fast==1)",
+        ".param mode=0\n.step param mode list 0 1\n.if (fast==1)",
+    );
+    let csv = Deck::new(&prefixed).batch_csv();
+    assert_eq!(column(&csv, "x"), [4., 5., 4., 5.], "{csv}");
+    for guard in ["x==10", "x==4"] {
+        let cycle = Deck::new(&text.replace("fast==1", guard));
+        cycle.input_error(&[&[], &["dc"]], "cyclic conditional sweep axis");
+    }
+}
+
+#[test]
+fn issue_1876_guarded_passive_step_does_not_override_a_parameter() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=6
+save out p
+simulator lang=spice
+.param r2=5 en=1
+R1 in out 1k
+.if (en==1)
+R2 out 0 1k
+.endif
+V2 p 0 {r2}
+.op
+.step R2 list 1k 3k
+.if (r2==5)
+.tran 1n 5n
+.endif",
+    );
+    for threads in ["1", "4"] {
+        let log = deck.run(&["--threads", threads]);
+        assert_eq!(log.matches("tran  6 points").count(), 2, "{log}");
+    }
+    let csv = deck.deterministic_sweep("dc", "v(out),v(p)");
+    assert_eq!(column(&csv, "v(out)"), [3., 4.5], "{csv}");
+    assert_eq!(column(&csv, "v(p)"), [5., 5.], "{csv}");
+}
+
+#[test]
+fn issue_1875_free_step_used_only_in_an_included_guard() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1
+V1 (in 0) vsource dc=6
+simulator lang=spice
+.step param mode list 0 1
+.if en
+.include mode.inc
+.endif",
+    );
+    fs::write(
+        deck.0.with_file_name("mode.inc"),
+        ".if mode\n.tran 1n 2n\n.else\n.op\n.endif\n",
+    )
+    .unwrap();
+    for threads in ["1", "4"] {
+        assert_eq!(
+            deck.run(&["--threads", threads]),
+            "op  1 point\ntran  3 points\n"
+        );
+    }
+}
+
+#[test]
+fn issue_1875_dc_uses_only_the_active_axis_declaration() {
+    for (full, expected) in [(1, [2., 4.]), (0, [6., 8.])] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters full={full} bias=0
+V1 (out 0) vsource dc=bias
+save out
+simulator lang=spice
+.if full
+.step param bias list 2 4
+.else
+.step param bias list 6 8
+.endif
+.op"
+        ));
+        let csv = deck.deterministic_sweep("dc", "v(out)");
+        assert_eq!(column(&csv, "bias"), expected, "{csv}");
+        assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_only_guarded_analysis_falls_back_to_operating_point() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=0
+V1 (in 0) vsource dc=6
+simulator lang=spice
+.if en
+.tran 1n 2n
+.endif",
+    );
+    for threads in ["1", "4"] {
+        let log = deck.run(&["--threads", threads]);
+        assert!(log.starts_with("op  1 point\n"), "{log}");
+        assert!(log.contains("no analysis declared"), "{log}");
+        assert!(!log.contains("tran"), "{log}");
+    }
+}
+
+#[test]
+fn issue_1879_alter_temperature_reselects_the_guarded_analysis() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+.temp 27
+R1 in out 1k
+.if (temper>100)
+R2 out 0 3k
+.tran 1n 2n
+.else
+R2 out 0 1k
+.op
+.endif
+simulator lang=spectre
+hot alter param=temp value=125",
+    );
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "alter"), [0., 1., 1., 1.], "{csv}");
+    assert_eq!(column(&csv, "v(out)"), [0.5, 0.75, 0.75, 0.75], "{csv}");
+    assert_eq!(column(&csv, "time_s"), [0., 1e-9, 2e-9], "{csv}");
+}
+
+#[test]
+fn issue_1879_altergroup_temperature_overrides_earlier_scalars() {
+    for (first, last, expected, nominal) in [
+        ("hot alter param=temp value=125", "-40", [125., -40.], 27.),
+        (
+            "simulator lang=spice\n.temp 27\nsimulator lang=spectre",
+            "125 tnom=30",
+            [27., 125.],
+            30.,
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters temp=27
+v1 (a 0) vsource dc=temp
+v2 (b 0) vsource dc=temper
+v3 (c 0) vsource dc=tnom
+save a b c
+{first}
+before dc
+change altergroup {{
+  c options temp={last}
+}}
+after dc"
+        ));
+        for csv in [
+            deck.batch_csv(),
+            deck.deterministic_sweep("dc", "v(a),v(b),v(c)"),
+        ] {
+            assert_eq!(column(&csv, "v(a)"), [27., 27.], "{csv}");
+            assert_eq!(column(&csv, "v(b)"), expected, "{csv}");
+            assert_eq!(column(&csv, "v(c)"), [27., nominal], "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1877_native_temperature_parameter_distinguishes_scalar_and_list_temp() {
+    for (temp, parameter, operating) in [
+        ("125", &[27.][..], &[125.][..]),
+        ("27 125", &[27., 125.][..], &[27., 125.][..]),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters temp=27
+v1 (a 0) vsource dc=temp
+v2 (b 0) vsource dc=temper
+save a b
+simulator lang=spice
+.temp {temp}
+.op"
+        ));
+        for csv in [
+            deck.batch_csv(),
+            deck.deterministic_sweep("dc", "v(a),v(b)"),
+        ] {
+            assert_eq!(column(&csv, "v(a)"), parameter, "{csv}");
+            assert_eq!(column(&csv, "v(b)"), operating, "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1877_native_temperature_parameter_follows_native_sweep() {
+    for expr in ["temp", "min(temp,200)"] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters temp=27
+v1 (a 0) vsource dc={expr}
+v2 (b 0) vsource dc=temper
+save a b
+sw sweep param=temp values=[27 125] {{
+  bias dc
+}}"
+        ));
+        for csv in [
+            deck.batch_csv(),
+            deck.deterministic_sweep("dc", "v(a),v(b)"),
+        ] {
+            assert_eq!(column(&csv, "temp"), [27., 125.]);
+            assert_eq!(column(&csv, "v(a)"), [27., 125.], "{csv}");
+            assert_eq!(column(&csv, "v(b)"), [27., 125.], "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_mixed_batch_selects_guarded_analyses_and_includes() {
+    for (full, branch, expected) in [
+        ("1", ".include tr.inc", "op  1 point\ntran  6 points\n"),
+        ("0", ".tran 1n 5n\n.include missing.inc", "op  1 point\n"),
+        (
+            "0\n.step param full list 0 1",
+            ".include tr.inc",
+            "op  1 point\nop  1 point\ntran  6 points\n",
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+V1 (in 0) vsource dc=6
+simulator lang=spice
+.param full={full}
+R1 in out 1k
+R2 out 0 1k
+.op
+.if (full==1)
+{branch}
+.endif"
+        ));
+        fs::write(deck.0.with_file_name("tr.inc"), ".tran 1n 5n\n").unwrap();
+        for flags in [&[][..], &["-b"][..]] {
+            let run = |threads| {
+                let out = deck.run(&[flags, &["--threads", threads, "-r", "dut.raw"]].concat());
+                assert_eq!(out, expected);
+                fs::read(deck.0.with_file_name("dut.raw")).unwrap()
+            };
+            assert_eq!(run("1"), run("4"));
+        }
+    }
+}
+
+#[test]
+fn issue_1875_mixed_guards_select_whole_dc_curves() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=6
+simulator lang=spice
+.param full=0
+R1 in out 1k
+R2 out 0 1k
+.if (full)
+.dc V1 1 2 1
+.else
+.dc R1 list 1k 2k 3k
+.endif
+.step param full list 0 1",
+    );
+    let report = json::parse(&deck.deterministic_run(&["--json"]));
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 2);
+    for (run, full, n, last) in [(&runs[0], 0., 3, 1.5), (&runs[1], 1., 2, 1.)] {
+        assert_eq!(run["coordinates"]["full"].number(), full);
+        let rows = run["table"]["rows"].array();
+        assert_eq!(rows.len(), n);
+        assert_eq!(rows[n - 1].at(2), last);
+    }
+}
+
+#[test]
+fn issue_1876_mixed_passive_step_keeps_the_parameter_independent() {
+    for divider in [
+        "parameters r2=5\nR1 (in out) resistor r=1k\nR2 (out 0) resistor r=1k\nsimulator lang=spice",
+        "simulator lang=spice\n.param r2=5\nR1 in out 1k\nR2 out 0 1k",
+    ] {
+        let text = format!(
+            "simulator lang=spectre
+V1 (in 0) vsource dc=6
+{divider}
+V2 p 0 {{r2}}
+.op
+.step R2 list 1k 3k"
+        );
+        let dc = |s| Deck::new(s).deterministic_sweep("dc", "v(out),v(p)");
+        let csv = dc(&text);
+        assert_eq!(column(&csv, "v(out)"), [3., 4.5]);
+        assert_eq!(column(&csv, "v(p)"), [5., 5.]);
+        let guarded = Deck::new(&format!("{text}\n.if (r2==5)\n.tran 1n 5n\n.endif"));
+        assert_eq!(guarded.deterministic_run(&[]).matches("tran  6 points").count(), 2);
+        let own = text
+            .replace("out 0) resistor r=1k", "out 0) resistor r=r2/2")
+            .replace("R2 out 0 1k", "R2 out 0 {r2/2}");
+        assert_eq!(dc(&own), dc(&own.replace(".step R2", ".step param R2")));
+    }
+    for element in ["C2", "L2"] {
+        let text = format!(
+            "simulator lang=spectre
+V1 (in 0) vsource mag=1
+simulator lang=spice
+R1 in out 1k
+{element} out 0 1u
+.step {element} list 1u 2u
+.ac lin 1 1k 1k"
+        );
+        let ac = |s| Deck::new(s).deterministic_sweep("ac", "v(out)");
+        assert_eq!(ac(&format!("{text}\n.param {element}=5")), ac(&text));
+    }
+}
+
+#[test]
+fn issue_1877_mixed_temp_parameter_is_distinct_from_operating_temperature() {
+    let deck = "simulator lang=spectre
+Rz (z 0) resistor r=1k
+simulator lang=spice
+.param temp=3 twice='temp*2'
+V1 a 0 {temp}
+V2 b 0 {twice}
+V3 c 0 {temper}
+R4 a out 1k tc1=10m
+R5 out 0 1k
+.op";
+    for extra in ["", ".if (temp==3)\nR1 a 0 1k\n.endif"] {
+        for (axis, temperatures) in [
+            (".temp 50", &[50.][..]),
+            (".temp 27 50", &[27., 50.]),
+            (".step temp list 27 50", &[27., 50.]),
+        ] {
+            let d = Deck::new(&format!("{deck}\n{extra}\n{axis}"));
+            let csv = d.deterministic_sweep("dc", "v(a),v(b),v(c),v(out)");
+            assert_eq!(column(&csv, "v(a)"), vec![3.; temperatures.len()]);
+            assert_eq!(column(&csv, "v(b)"), vec![6.; temperatures.len()]);
+            assert_eq!(column(&csv, "v(c)"), temperatures);
+            let expected: Vec<_> = temperatures
+                .iter()
+                .map(|t| 3. / (2. + 0.01 * (t - 27.)))
+                .collect();
+            check(&csv, "v(out)", &expected);
+        }
+    }
+}
+
+#[test]
+fn issue_1879_spectre_alter_supersedes_scalar_temp_for_later_analyses() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k tc1=10m
+r2 (out 0) resistor r=1k
+simulator lang=spice
+.param temp=3
+Vparam p 0 {temp}
+Vphysical t 0 {temper}
+.temp 27
+simulator lang=spectre
+o1 dc
+hot alter param=temp value=125
+o2 dc",
+    );
+    for csv in [
+        deck.batch_csv(),
+        deck.deterministic_sweep("dc", "v(out),v(p),v(t)"),
+    ] {
+        assert_eq!(column(&csv, "v(p)"), [3., 3.]);
+        assert_eq!(column(&csv, "v(t)"), [27., 125.]);
+        let values = column(&csv, "v(out)");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0], 0.5);
+        assert!((values[1] - 1. / 2.98).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn issue_1875_direct_bounds_follow_guards_in_each_epoch_and_analysis() {
+    for (command, analysis, extra, expected) in [
+        (
+            "dc",
+            "dc",
+            "hot alter param=temp value=125",
+            &[4., 5., 4., 5.][..],
+        ),
+        ("dc", "dc", "", &[4., 5.][..]),
+        ("ac", "ac freq=1k", "", &[4., 5.][..]),
+        ("tran", "tran stop=1n step=1n", "", &[4., 5.][..]),
+    ] {
+        let condition = if command == "dc" && extra.is_empty() {
+            "if (en==1) { parameters offset=0 }"
+        } else {
+            ""
+        };
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en=1 x=1
+{condition}
+V1 (out 0) vsource dc=x mag=1
+save out
+simulator lang=spice
+.if en
+.param hi=5
+.else
+.param hi=10
+.endif
+simulator lang=spectre
+sw sweep param=x values=[4 hi] {{
+ bias {analysis}
+}}
+{extra}"
+        ));
+        let csv = deck.deterministic_sweep(command, "v(out)");
+        assert_eq!(column(&csv, "x"), expected, "{command} {csv}");
+    }
+}
+
+#[test]
+fn issue_1875_direct_control_plots_preserve_selected_list_bounds() {
+    for condition in ["", "if (en==1) { parameters offset=0 }"] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en=1 x=1
+{condition}
+V1 (out 0) vsource dc=x
+simulator lang=spice
+.if en
+.param hi=5
+.else
+.param hi=10
+.endif
+.step param x list 4 {{hi}}
+.control
+run
+meas tran first max v(out)
+run
+meas tran second max v(out)
+.endc
+.tran 1n 1n"
+        ));
+        let csv = deck.deterministic_sweep("tran", "v(out)");
+        assert_eq!(column(&csv, "alter"), [0., 0., 1., 1.], "{csv}");
+        assert_eq!(column(&csv, "x"), [4., 5., 4., 5.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_direct_rejects_conditional_sweep_declarations() {
+    for sweep in [
+        ".dc V1 1 3 1",
+        "simulator lang=spectre\nsw sweep param=x values=[2 3] {\n bias dc\n}\nsimulator lang=spice",
+        "simulator lang=spectre\nbias dc param=x values=[2 3]\nsimulator lang=spice",
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en=0 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if en
+{sweep}
+.endif
+.op"
+        ));
+        let line = if sweep.starts_with('.') { 7 } else { 8 };
+        deck.input_error(&[&["dc"]], &format!("test.scs:{line}: conditional"));
+        assert_eq!(column(&deck.batch_csv(), "v(out)"), [1.]);
+    }
+}
+
+#[test]
+fn issue_1875_native_guards_cannot_change_spice_bounds_or_included_axes() {
+    let source = "simulator lang=spectre
+parameters hot=0 x=1 en=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.param flag={hot}
+.if flag
+.param hi=5
+.else
+.param hi=10
+.endif
+.param upper={hi}
+.step param x 4 {upper} 1
+simulator lang=spectre
+sw sweep param=hot values=[0 1] {
+ bias dc
+}";
+    for bound in ["hi", "upper"] {
+        Deck::new(&source.replace("{upper}", &format!("{{{bound}}}")))
+            .input_error(&[&[], &["dc"]], "test.scs:13: conditional");
+    }
+    let deck = Deck::new(&source.replace(
+        ".step param x 4 {upper} 1",
+        ".if en\n.include grid.inc\n.endif",
+    ));
+    fs::write(
+        deck.0.with_file_name("grid.inc"),
+        ".step param x 4 {upper} 1\n",
+    )
+    .unwrap();
+    deck.input_error(&[&[], &["dc"]], "grid.inc:1: conditional");
+    for guard in ["hot", "hot==0"] {
+        let deck = Deck::new(&source.replace(
+            ".step param x 4 {upper} 1",
+            &format!(".if {guard}\n.include grid.inc\n.endif"),
+        ));
+        fs::write(
+            deck.0.with_file_name("grid.inc"),
+            ".step param x list 4 5\n",
+        )
+        .unwrap();
+        deck.input_error(&[&[], &["dc"]], "grid.inc:1: conditional");
+    }
+}
+
+#[test]
+fn issue_1876_set_parameter_preserves_same_named_resistor_step() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=6
+save out p
+simulator lang=spice
+.param r2=5
+V2 p 0 {r2}
+R1 in out 1k
+R2 out 0 1k
+.step R2 list 1k 3k
+.op",
+    );
+    for csv in [
+        deck.batch_with(&["--set", "r2=7"]),
+        deck.deterministic_run(&["dc", "--probe", "v(out),v(p)", "--set", "r2=7"]),
+    ] {
+        assert_eq!(column(&csv, "v(out)"), [3., 4.5], "{csv}");
+        assert_eq!(column(&csv, "v(p)"), [7., 7.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_cli_overrides_reach_selected_includes() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1
+save out
+simulator lang=spice
+.if en
+.include selected.inc
+.else
+.include missing.inc
+.endif
+.op",
+    );
+    let file = deck.0.with_file_name("selected.inc");
+    for cards in [
+        ".param x=1\n.step param x list 2 3\nV1 out 0 {x}",
+        ".param x=1\nV1 out 0 {x}",
+        ".step param x list 2 3\nV1 out 0 {x}",
+    ] {
+        fs::write(&file, cards).unwrap();
+        for (flag, expected) in [("x=5", &[5.][..]), ("x=5,8", &[5., 8.][..])] {
+            for csv in [
+                deck.batch_with(&["--set", flag]),
+                deck.deterministic_run(&["dc", "--probe", "v(out)", "--set", flag]),
+            ] {
+                assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+            }
+        }
+    }
+    fs::write(&file, ".param x=1\n.step param x list 2 3\nV1 out 0 {x}").unwrap();
+    for csv in deck.dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [2., 3.], "{csv}");
+    }
+    deck.input_error(
+        &[&["dc", "--set", "absent=1"], &["--set", "absent=1"]],
+        "unknown --set parameter",
+    );
+    fs::write(
+        &file,
+        ".temp 27\n.if (temper>100)\nV1 out 0 {temper}\n.else\nV1 out 0 0\n.endif",
+    )
+    .unwrap();
+    for csv in [
+        deck.batch_with(&["--temp", "125"]),
+        deck.deterministic_run(&["dc", "--probe", "v(out)", "--temp", "125"]),
+    ] {
+        assert_eq!(column(&csv, "v(out)"), [125.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1879_cli_temperature_preserves_altergroup_section_ranges() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+include \"models.scs\" section=tt
+V1 (out 0) vsource dc=gain
+V2 (t 0) vsource dc=temper
+save out t
+simulator lang=spice
+R1 out 0 1k
+simulator lang=spectre
+base dc
+switch altergroup {
+ include \"models.scs\" section=ff
+}
+after dc",
+    );
+    fs::write(
+        deck.0.with_file_name("models.scs"),
+        "section tt
+parameters gain=1
+model clamp diode is=1p
+endsection
+section ff
+parameters gain=3
+model clamp diode is=3p
+endsection",
+    )
+    .unwrap();
+    for csv in [
+        deck.batch_with(&["--temp", "125"]),
+        deck.deterministic_run(&["dc", "--probe", "v(out),v(t)", "--temp", "125"]),
+    ] {
+        assert_eq!(column(&csv, "v(out)"), [1., 3.], "{csv}");
+        assert_eq!(column(&csv, "v(t)"), [125., 125.], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_guarded_temperature_options_set_native_bounds() {
+    // Check tnom at the deck boundary. Its use by the periodic noise solver
+    // is covered separately by #1878.
+    for option in [".options temp=", "simulator lang=spectre\no options temp="] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en=1 x=1
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if en
+{option}42 tnom=5
+simulator lang=spice
+.else
+{option}90 tnom=10
+simulator lang=spice
+.endif
+simulator lang=spectre
+sw sweep param=x values=[temper tnom] {{
+ bias dc
+}}"
+        ));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), [42., 5.], "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1875_cli_overrides_reject_native_axis_conflicts() {
+    for (key, flag, value) in [("x", "--set", "x=7"), ("temp", "--temp", "125")] {
+        for sweep in [
+            format!("sw sweep param={key} values=[4 5] {{\n bias dc\n}}"),
+            format!("bias dc param={key} values=[4 5]"),
+        ] {
+            let deck = Deck::new(&format!(
+                "simulator lang=spectre
+parameters x=1
+V1 (out 0) vsource dc=x
+simulator lang=spice
+R1 out 0 1k
+simulator lang=spectre
+{sweep}"
+            ));
+            deck.input_error(
+                &[&["dc", flag, value], &[flag, value]],
+                &format!("test.scs:7: {flag}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1876_bare_step_uses_the_selected_resistor_operand() {
+    let source = "simulator lang=spectre
+V1 (in 0) vsource dc=6
+save out
+simulator lang=spice
+.param r2=1k en=1
+R1 in out 1k
+.if en
+R2 out 0 {r2}
+.else
+R2 out 0 2k
+.endif
+.step R2 list 1k 3k
+.op";
+    for en in [1, 0] {
+        let deck = Deck::new(&source.replace("en=1", &format!("en={en}")));
+        for csv in deck.dc_and_batch() {
+            assert_eq!(column(&csv, "v(out)"), [3., 4.5], "{csv}");
+        }
+    }
+}
+
+#[test]
+fn issue_1876_bare_step_follows_parameter_aliases() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+V1 (in 0) vsource dc=6
+save out
+simulator lang=spice
+.param r2=1k
+.param half={r2/2}
+R1 in out 1k
+R2 out 0 {half}
+.step R2 list 1k 3k
+.op",
+    );
+    for csv in deck.dc_and_batch() {
+        check(&csv, "v(out)", &[2., 3.6]);
+    }
+}
+
+#[test]
+fn issue_1876_bare_device_axis_crosses_guarded_include_boundaries() {
+    let device = "R2 out 0 2k";
+    let step = ".step R2 list 1k 3k";
+    for (root, included) in [(device, step), (step, device)] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+V1 (in 0) vsource dc=6
+save out p
+simulator lang=spice
+.param r2=5 en=1
+R1 in out 1k
+V2 p 0 {{r2}}
+{root}
+.if en
+.include selected.inc
+.else
+.include missing.inc
+.endif
+.op"
+        ));
+        fs::write(deck.0.with_file_name("selected.inc"), included).unwrap();
+        for (flags, expected) in [(&[][..], 5.), (&["--set", "r2=7"][..], 7.)] {
+            for csv in [
+                deck.batch_with(flags),
+                deck.deterministic_run(&[&["dc", "--probe", "v(out),v(p)"][..], flags].concat()),
+            ] {
+                assert_eq!(column(&csv, "v(out)"), [3., 4.5], "{csv}");
+                assert_eq!(column(&csv, "v(p)"), [expected, expected], "{csv}");
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1875_unrelated_guarded_dc_allows_tran_and_ac() {
+    for en in [0, 1] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+parameters en={en}
+V1 (out 0) vsource dc=1 mag=1
+save out
+simulator lang=spice
+.if en
+.dc V1 1 3 1
+.endif
+.tran 1n 2n"
+        ));
+        deck.deterministic_sweep("tran", "v(out)");
+        deck.deterministic_run(&["ac", "--probe", "v(out)", "--start", "1k"]);
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(["check", "--erc"])
+            .arg(&deck.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn issue_1875_structural_batch_selects_spice_guards_on_each_branch() {
+    let source = "simulator lang=spectre
+parameters mode=0 en=0 x=1 y=0
+if (mode==1) { parameters y=10 }
+V1 (out 0) vsource dc=x+y
+save out
+simulator lang=spice
+.step param mode list 0 1
+.if en
+.step param x list 2 3
+.endif
+.op";
+    for inactive in [".step param x list 2 3", ".temp 25 75", ".dc V1 1 3 1"] {
+        let deck = Deck::new(&source.replace(".step param x list 2 3", inactive));
+        let csv = deck.batch_csv();
+        assert_eq!(column(&csv, "v(out)"), [1., 11.], "{csv}");
+    }
+    let tran = source
+        .replace(".step param x list 2 3", ".tran 1n 8n")
+        .replace(".op", ".tran 1n 2n");
+    let log = Deck::new(&tran).deterministic_run(&[]);
+    assert_eq!(log.matches("tran  3 points").count(), 2, "{log}");
+    let log = Deck::new(&tran.replace(".if en", ".if mode")).deterministic_run(&[]);
+    assert_eq!(log.matches("tran  3 points").count(), 2, "{log}");
+    assert_eq!(log.matches("tran  9 points").count(), 1, "{log}");
+}
+
+#[test]
+fn issue_1875_native_include_can_change_a_parent_axis_guard() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters hot=0 x=1 mode=0
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.if hot
+.include mode.inc
+.endif
+.if mode
+.step param x list 2 3
+.endif
+simulator lang=spectre
+sw sweep param=hot values=[0 1] {
+ bias dc
+}",
+    );
+    fs::write(deck.0.with_file_name("mode.inc"), ".param mode=1").unwrap();
+    deck.input_error(&[&[], &["dc"]], "test.scs:10: conditional");
+}
+
+#[test]
+fn issue_1875_set_matches_an_include_selected_only_on_a_later_native_row() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters hot=0
+save out
+simulator lang=spice
+.if hot
+.include hot.inc
+.else
+V1 out 0 1
+.endif
+simulator lang=spectre
+sw sweep param=hot values=[0 1] {
+ bias dc
+}",
+    );
+    fs::write(
+        deck.0.with_file_name("hot.inc"),
+        ".param bias=3\nV1 out 0 {bias}",
+    )
+    .unwrap();
+    for (flag, expected) in [
+        ("bias=7", &[1., 7.][..]),
+        ("bias=3,7", &[1., 1., 3., 7.][..]),
+    ] {
+        for csv in [
+            deck.batch_with(&["--set", flag]),
+            deck.deterministic_run(&["dc", "--probe", "v(out)", "--set", flag]),
+        ] {
+            assert_eq!(column(&csv, "v(out)"), expected, "{csv}");
+        }
+    }
+    deck.input_error(
+        &[&["dc", "--set", "absent=7"], &["--set", "absent=7"]],
+        "unknown --set parameter",
+    );
+}
+
+#[test]
+fn issue_1879_alter_temperature_supersedes_an_included_scalar() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters en=1
+V1 (in 0) vsource dc=1
+save out
+simulator lang=spice
+.if en
+.include base.inc
+.endif
+R1 in out 1k
+.if (temper>100)
+R2 out 0 3k
+.else
+R2 out 0 1k
+.endif
+simulator lang=spectre
+before dc
+hot alter param=temp value=125
+after dc",
+    );
+    fs::write(deck.0.with_file_name("base.inc"), ".temp 27").unwrap();
+    for csv in deck.dc_and_batch() {
+        assert_eq!(column(&csv, "v(out)"), [0.5, 0.75], "{csv}");
+    }
+}
+
+#[test]
+fn issue_1875_structural_batch_binds_lists_from_the_selected_spice_arm() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+parameters mode=0 en=0 x=1
+if (mode==1) { parameters en=1 }
+V1 (out 0) vsource dc=x
+save out
+simulator lang=spice
+.step param mode list 0 1
+.if en
+.param hi=11
+.else
+.param hi=1
+.endif
+.step param x list {hi}
+.if (en<0)
+.dc V1 1 3 1
+.endif
+.op",
+    );
+    let csv = deck.batch_csv();
+    assert_eq!(column(&csv, "v(out)"), [1., 11.], "{csv}");
 }

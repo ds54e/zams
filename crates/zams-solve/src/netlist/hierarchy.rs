@@ -992,7 +992,7 @@ impl SpiceTemplate {
     ) -> Result<Self> {
         let mut cards = Vec::new();
         read(lines.map(Ok), pack, dir, &mut vec![], &mut cards)?;
-        Self::from_cards(cards, false)
+        Self::from_cards(cards, None)
     }
 
     /// Bind an explicit SPICE temperature before resolving parameters. A
@@ -1025,10 +1025,17 @@ impl SpiceTemplate {
         true
     }
 
-    pub(super) fn from_cards(cards: Vec<Card>, spectre: bool) -> Result<Self> {
+    pub(super) fn from_cards(
+        cards: Vec<Card>,
+        spectre_params: Option<&BTreeMap<String, &str>>,
+    ) -> Result<Self> {
+        let spectre = spectre_params.is_some();
         let mut globals = BTreeSet::new();
         let mut root = block(&mut cards.into_iter(), None, &mut globals, 0, spectre)?;
-        let declared_temp = !spectre && root.params.contains_key("temp");
+        // Native parameters and embedded .param cards have both been lowered
+        // to .param. Only the SPICE declaration shadows a temperature sweep.
+        let declared_temp = root.params.contains_key("temp")
+            && !spectre_params.is_some_and(|params| params.contains_key("temp"));
         let declared_temper = root.params.contains_key("temper");
         let mut grid = if spectre && declared_temper {
             super::SweepGrid::with_independent_temper()

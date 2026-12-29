@@ -40,74 +40,108 @@ fn values(text: &str, temperature: bool) -> Result<Vec<String>> {
         .collect()
 }
 
-pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String>) -> Result<()> {
-    let temp = flags.get("--temp");
-    let sets = flags.get("--set");
-    if temp.is_none() && sets.is_none() {
-        return Ok(());
-    }
-    if !cards.spectre.is_empty() {
-        return Err("--temp and --set require a SPICE deck".into());
-    }
-    let mut names = BTreeSet::new();
-    let temp = temp.map(|text| values(text, true)).transpose()?;
-    for pair in sets.into_iter().flat_map(|s| s.split('\0')) {
-        let (name, text) = pair.split_once('=').ok_or("expected --set NAME=VALUE")?;
-        let name = name.trim().to_ascii_lowercase();
-        if !crate::front::parameters::ordinary_parameter(&name) || !names.insert(name.clone()) {
-            return Err(format!("invalid or duplicate --set parameter {name:?}").into());
-        }
-        let list = values(text, false)?;
-        let text = if list.len() == 1 {
-            format!(".param {name}={}", list[0])
-        } else {
-            format!(".step param {name} list {}", list.join(" "))
-        };
-        cards.sets.push(ParameterOverride {
-            name,
-            initial: list[0].parse()?,
-            card: SpiceLine { text, source: None },
-            fallback: false,
-        });
-    }
+// A mixed deck selects includes while it is being read. Stage the same
+// validated cards for that reader and the ordinary SPICE elaborator.
+pub(crate) struct Overrides {
+    pub sets: Vec<ParameterOverride>,
+    pub temp: Option<String>,
+}
 
-    cards.override_data_columns();
-    let Some(temp) = temp else { return Ok(()) };
-    cards.full_lines.take();
-    let mut depth = crate::cards::SpiceDepth::default();
-    let mut kept = Vec::with_capacity(cards.lines.len());
-    for mut line in std::mem::take(&mut cards.lines) {
-        let (cmd, args) = split(&line.text);
-        if depth.at_root(cmd) {
-            if cmd.eq_ignore_ascii_case(".temp")
-                || (cmd.eq_ignore_ascii_case(".step") && crate::front::is_temperature_step(args))
-            {
-                continue;
+impl Overrides {
+    pub(crate) fn parse(flags: &BTreeMap<String, String>) -> Result<Option<Box<Self>>> {
+        let temp = flags.get("--temp");
+        let sets = flags.get("--set");
+        if temp.is_none() && sets.is_none() {
+            return Ok(None);
+        }
+        let mut parsed = Vec::new();
+        let mut names = BTreeSet::new();
+        let temp = temp.map(|text| values(text, true)).transpose()?;
+        for pair in sets.into_iter().flat_map(|s| s.split('\0')) {
+            let (name, text) = pair.split_once('=').ok_or("expected --set NAME=VALUE")?;
+            let name = name.trim().to_ascii_lowercase();
+            if !crate::front::parameters::ordinary_parameter(&name) || !names.insert(name.clone()) {
+                return Err(format!("invalid or duplicate --set parameter {name:?}").into());
             }
-            if cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options") {
-                let (removed, other) = crate::front::take_options(args, &["temp"])?;
-                if !removed.is_empty() {
-                    if other.is_empty() {
-                        continue;
+            let list = values(text, false)?;
+            let text = if list.len() == 1 {
+                format!(".param {name}={}", list[0])
+            } else {
+                format!(".step param {name} list {}", list.join(" "))
+            };
+            parsed.push(ParameterOverride {
+                name,
+                initial: list[0].parse()?,
+                card: SpiceLine { text, source: None },
+                fallback: false,
+            });
+        }
+
+        Ok(Some(Box::new(Self {
+            sets: parsed,
+            temp: temp.map(|values| values.join(" ")),
+        })))
+    }
+}
+
+pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String>) -> Result<()> {
+    cards.pending_overrides = Overrides::parse(flags)?;
+    cards.finish_overrides()
+}
+
+impl Cards {
+    pub(crate) fn finish_overrides(&mut self) -> Result<()> {
+        let Some(overrides) = self.pending_overrides.take() else {
+            return Ok(());
+        };
+        if !self.spectre.is_empty() || !self.spectre_templates.is_empty() {
+            if self.preloaded.campaign.is_some() {
+                return Err("--temp and --set with --campaign require a SPICE-only deck".into());
+            }
+            return Err("--temp and --set require a SPICE or mixed Spectre/SPICE deck".into());
+        }
+        self.sets.extend(overrides.sets);
+        self.override_data_columns();
+        let Some(temp) = overrides.temp else {
+            return Ok(());
+        };
+        self.full_lines.take();
+        let mut depth = crate::cards::SpiceDepth::default();
+        let mut kept = Vec::with_capacity(self.lines.len());
+        for mut line in std::mem::take(&mut self.lines) {
+            let (cmd, args) = split(&line.text);
+            if depth.at_root(cmd) {
+                if cmd.eq_ignore_ascii_case(".temp")
+                    || (cmd.eq_ignore_ascii_case(".step")
+                        && crate::front::is_temperature_step(args))
+                {
+                    continue;
+                }
+                if cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options") {
+                    let (removed, other) = crate::front::take_options(args, &["temp"])?;
+                    if !removed.is_empty() {
+                        if other.is_empty() {
+                            continue;
+                        }
+                        line.text = format!("{cmd} {other}");
                     }
-                    line.text = format!("{cmd} {other}");
                 }
             }
+            kept.push(line);
         }
-        kept.push(line);
+        // All .alter cases inherit the base temperature.
+        let end = kept
+            .iter()
+            .position(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
+            .unwrap_or(kept.len());
+        kept.insert(
+            end,
+            SpiceLine {
+                text: format!(".temp {temp}"),
+                source: None,
+            },
+        );
+        self.lines = kept;
+        Ok(())
     }
-    // All .alter cases inherit the base temperature.
-    let end = kept
-        .iter()
-        .position(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
-        .unwrap_or(kept.len());
-    kept.insert(
-        end,
-        SpiceLine {
-            text: format!(".temp {}", temp.join(" ")),
-            source: None,
-        },
-    );
-    cards.lines = kept;
-    Ok(())
 }

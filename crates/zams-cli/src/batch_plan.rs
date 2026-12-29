@@ -161,6 +161,16 @@ impl Options {
 fn deck_inputs(path: &Path) -> BTreeSet<PathBuf> {
     let mut cards = Cards::default();
     let _ = Cards::load_root(&mut cards, path, Some("tran"), None);
+    // Guarded SPICE includes are opened only during point selection.
+    if cards
+        .lines
+        .iter()
+        .any(|l| cards::is_include(cards::split(&l.text).0))
+    {
+        let mut inputs = BTreeSet::new();
+        let _ = crate::front::batch_analyses(&cards, &mut inputs, |_| {});
+        cards.inputs.append(&mut inputs);
+    }
     cards.inputs
 }
 
@@ -180,8 +190,26 @@ fn protect_reports(inputs: &BTreeSet<PathBuf>) {
         .retain(|path| !inputs.contains(path));
 }
 
+// Argument errors can publish JSON before the normal deck load records inputs.
+fn protect_existing_reports(path: &Path) {
+    if path.as_os_str().is_empty() {
+        outcome::report().json_files.retain(|file| !file.exists());
+    } else if outcome::report().json_files.iter().any(|f| f.exists()) {
+        protect_reports(&deck_inputs(path));
+    }
+}
+
+#[cfg(test)]
 fn batch_cards(path: &Path) -> Result<Cards> {
+    batch_cards_with_overrides(path, &BTreeMap::new())
+}
+
+fn batch_cards_with_overrides(path: &Path, flags: &BTreeMap<String, String>) -> Result<Cards> {
+    if flags.contains_key("--set") || flags.contains_key("--temp") {
+        protect_existing_reports(path);
+    }
     let mut cards = Cards {
+        pending_overrides: crate::deck::Overrides::parse(flags)?,
         invocation: cards::Invocation {
             sequential: true,
             command: None,
@@ -226,13 +254,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         ..Default::default()
     };
     if let Err(e) = opts.parse(args) {
-        // Usage errors also publish JSON. Only replace an existing report
-        // after identifying the deck and checking its includes.
-        if opts.file.as_os_str().is_empty() {
-            outcome::report().json_files.retain(|file| !file.exists());
-        } else if outcome::report().json_files.iter().any(|f| f.exists()) {
-            protect_reports(&deck_inputs(&opts.file));
-        }
+        protect_existing_reports(&opts.file);
         return Err(e);
     }
     if compat() || crate::personality::detected() || crate::personality::batch_log().is_some() {
@@ -242,21 +264,9 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     outcome::phase(Exit::Input);
     report.input = Some(opts.file.display().to_string());
     report.batch = opts.batch;
-    let plan = batch_cards(&opts.file).and_then(|mut cards| {
-        if cards.spectre_batch.iter().all(|a| a.point.is_none()) {
-            crate::deck::apply_overrides(&mut cards, &opts.overrides)?;
-        } else {
-            for point in cards
-                .spectre_batch
-                .iter_mut()
-                .filter_map(|a| a.point.as_deref_mut())
-            {
-                crate::deck::apply_overrides(point, &opts.overrides)?;
-            }
-        }
-        BatchPlan::build(cards, &opts)
-    });
-    let mut plan = plan?;
+    let mut cards = batch_cards_with_overrides(&opts.file, &opts.overrides)?;
+    cards.finish_overrides()?;
+    let mut plan = BatchPlan::build(cards, &opts)?;
     // Before the plan exists, the common failure reporter owns -o JSON.
     // Once built, stage reports with all the other deck artifacts.
     outcome::report().json_files.clear();
@@ -408,7 +418,8 @@ struct AnalysisPlan {
     window: Option<usize>,
     measurements: Vec<usize>,
     writes: Vec<Destination>,
-    spectre: Option<Box<Cards>>,
+    spectre: Option<usize>,
+    selection: Option<crate::spectre::BatchSelection>,
 }
 
 // A direct deck can project every .four card for a transient window in
@@ -494,6 +505,7 @@ struct BatchPlan {
     fast: bool,
     cards: Cards,
     steps: Vec<AnalysisPlan>,
+    templates: Vec<Cards>,
     directives: Vec<Directive>,
     schedule: Schedule,
     alter_start: usize,
@@ -518,6 +530,7 @@ impl AnalysisPlan {
             measurements: vec![],
             writes: vec![],
             spectre: None,
+            selection: None,
         }
     }
 
@@ -818,10 +831,21 @@ impl BatchPlan {
         if !cards.spectre_batch.is_empty() || !cards.spectre.is_empty() {
             let start = steps.len();
             let mut explicit = BTreeMap::<IncludeSite, Vec<AnalysisPlan>>::new();
+            for point in &mut cards.spectre_templates {
+                point
+                    .mixed_option_origins
+                    .clone_from(&cards.mixed_option_origins);
+            }
             // Spectre templates already carry their .meas cards. Decide the
             // OP fallback per alter epoch, once lowering has identified sweeps.
-            let epoch =
-                |a: &crate::spectre::BatchAnalysis| a.point.as_ref()?.spectre.first()?.epoch;
+            let epoch = |a: &crate::spectre::BatchAnalysis| {
+                cards
+                    .spectre_templates
+                    .get(a.point?)?
+                    .spectre
+                    .first()?
+                    .epoch
+            };
             let dc_epochs: BTreeSet<_> = cards
                 .spectre_batch
                 .iter()
@@ -831,12 +855,8 @@ impl BatchPlan {
             for analysis in cards.spectre_batch.drain(..) {
                 let mut step = AnalysisPlan::new(analysis.kind, 0);
                 step.dc_fallback &= !dc_epochs.contains(&epoch(&analysis));
-                if let Some(mut point) = analysis.point {
-                    point
-                        .mixed_option_origins
-                        .clone_from(&cards.mixed_option_origins);
-                    step.spectre = Some(point);
-                }
+                step.selection = analysis.selection;
+                step.spectre = analysis.point;
                 let site = (analysis.origin.file, analysis.origin.line);
                 if commands.contains(&site) {
                     explicit.entry(site).or_default().push(step);
@@ -945,6 +965,7 @@ impl BatchPlan {
             cases,
             implicit,
             inputs: cards.inputs.clone(),
+            templates: std::mem::take(&mut cards.spectre_templates),
             cards,
             steps,
             directives,
@@ -1089,7 +1110,7 @@ impl BatchPlan {
         if let Some(state) = &mut vm {
             state.begin_step();
         }
-        let scoped = self.steps[i].spectre.take();
+        let scoped = self.steps[i].spectre;
         let spice = scoped.is_none() && self.cards.spectre.is_empty();
         let step = &self.steps[i];
         let kind = step.analysis;
@@ -1103,14 +1124,15 @@ impl BatchPlan {
         self.cards.op_sweep_cases.clear();
         self.cards.invocation.command = None;
         let mut restore = None;
-        if let Some(mut point) = scoped {
-            std::mem::swap(&mut self.cards, &mut point);
+        if let Some(index) = scoped {
+            // A fast-axis guard or a control loop can revisit this template.
+            // Keep the unedited lines for the next run of the same arm.
+            let root = &mut self.templates[index];
+            std::mem::swap(&mut self.cards, root);
             if vm.is_some() {
-                // A loop or a later run can execute this same template again.
-                // Keep the shared control saves and restore the unedited lines.
-                std::mem::swap(&mut point.control, &mut self.cards.control);
-                restore = Some((point, self.cards.lines.clone()));
+                std::mem::swap(&mut root.control, &mut self.cards.control);
             }
+            restore = Some((index, self.cards.lines.clone(), vm.is_some()));
             self.cards.lines.splice(..0, lines.iter().cloned());
         } else {
             let carrier = if matches!(kind, Analysis::Pnoise | Analysis::Hbxf) {
@@ -1241,11 +1263,13 @@ impl BatchPlan {
         if let Some(original) = original {
             self.cards.spectre = original;
         }
-        if let Some((mut root, lines)) = restore {
+        if let Some((index, lines, control)) = restore {
             self.cards.lines = lines;
-            std::mem::swap(&mut root.control, &mut self.cards.control);
-            std::mem::swap(&mut self.cards, &mut root);
-            self.steps[i].spectre = Some(root);
+            let root = &mut self.templates[index];
+            if control {
+                std::mem::swap(&mut root.control, &mut self.cards.control);
+            }
+            std::mem::swap(&mut self.cards, root);
         }
         result
     }
@@ -1344,10 +1368,18 @@ impl BatchPlan {
         // A rebuilt outer DC axis still belongs to one plot per trial.
         // Stage each partial run until its last inner curve has been solved.
         let mut nested = BTreeMap::<u64, (Run, Vec<Plot>)>::new();
-        let mut history = None;
-        let mut next = 0;
-        while next < points {
+        // Key each settled state by its exact successor. If a guard
+        // excludes that point the state is dropped, even across a gap.
+        let mut histories = BTreeMap::new();
+        let range = step
+            .selection
+            .as_ref()
+            .and_then(|s| plan.template.batch_range(s))
+            .unwrap_or(0..points);
+        let mut next = range.start;
+        while next < range.end {
             let point = next;
+            let mut history = histories.remove(&point);
             let parameter = if kind == Analysis::Dc {
                 plan.template.parameter_curve(point, false)?
             } else {
@@ -1380,9 +1412,17 @@ impl BatchPlan {
             } else {
                 rebuild.as_ref().map_or(point + 1, |(_, range)| range.end)
             };
-            let carry =
-                kind == Analysis::Op && monte.is_none() && plan.template.continue_sweep(point)?;
-            if carry {
+            if let Some(selection) = &step.selection {
+                if !plan.template.batch_selected(point, selection)? {
+                    continue;
+                }
+            }
+            let successor = if kind == Analysis::Op && monte.is_none() {
+                plan.template.sweep_successor(point)?
+            } else {
+                None
+            };
+            if successor.is_some() {
                 history.get_or_insert_default();
             }
             let mut run_point = |trial: u64,
@@ -1710,8 +1750,8 @@ impl BatchPlan {
                 }
                 report.runs.push(run);
             }
-            if !carry {
-                history = None;
+            if let (Some(next), Some(history)) = (successor, history) {
+                histories.insert(next, history);
             }
         }
         Ok(())
@@ -3193,7 +3233,9 @@ tc sweep param=temp values=[27 85] {{
             // Only the SPICE reader accepts sweep monte=N. Supply its
             // single-trial schedule to the same lowered Spectre analysis.
             let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
-            plan.cards = *plan.steps[0].spectre.take().unwrap();
+            plan.cards = plan
+                .templates
+                .swap_remove(plan.steps[0].spectre.take().unwrap());
             let mut mc = Report::new("mc");
             plan.execute_analysis(0, &[], &mut mc, &mut vec![], None, Some(1))?;
             assert!(mc.runs.iter().all(|run| run.coordinates["monte"] == 0.));
@@ -3202,6 +3244,99 @@ tc sweep param=temp values=[27 85] {{
 
             fs::write(path, deck.replace(" restart=no", ""))?;
             assert_eq!(states(demo(batch_cards(path)?)?), cold);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn batch_spectre_reuses_each_fast_axis_template() -> Result<()> {
+        crate::command_tests::isolated(&[], || {
+            let path = Path::new("fast.scs");
+            let deck = "simulator lang=spectre
+parameters x=1 mode=0 y=0
+V1 (out 0) vsource dc=x
+simulator lang=spice
+.step param x 1 32 1
+.step param mode list 0 1
+.if mode
+.op
+.else
+.op
+.endif";
+            for extra in ["", ".step param y list 0 1"] {
+                fs::write(
+                    path,
+                    deck.replace(".if mode", &format!(".if mode\n{extra}")),
+                )?;
+                let cards = batch_cards(path)?;
+                assert_eq!(cards.spectre_templates.len(), 2);
+                assert_eq!(cards.spectre_batch.len(), 64);
+                for (i, run) in cards.spectre_batch.iter().enumerate() {
+                    assert_eq!(run.point, Some(i % 2));
+                    let points = &*run.selection.as_ref().unwrap().points;
+                    if i % 2 == 1 && !extra.is_empty() {
+                        assert_eq!(points, &[2 * i, 2 * i + 1]);
+                    } else {
+                        assert_eq!(points, &[i]);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn batch_restart_no_starts_cold_after_a_skipped_point() -> Result<()> {
+        crate::command_tests::isolated(&[], || {
+            let path = Path::new("switch.scs");
+            fs::write(
+                path,
+                "simulator lang=spectre
+parameters level=0
+simulator lang=spice
+Vgate ctrl 0 {level}
+Vrail rail 0 1
+Sload rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+Rload out 0 1k
+.meas dc read find v(out) at=0
+simulator lang=spectre
+sw sweep param=level values=[1 0 0.5] restart=no {
+  operating dc
+}",
+            )?;
+            // Exercise both skip paths. The switch is in its dead band on
+            // the final row and must start open after the gap.
+            for spectre in [false, true] {
+                let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
+                if spectre {
+                    plan.steps[0].selection = Some(crate::spectre::BatchSelection {
+                        axes: [(
+                            "level".into(),
+                            3,
+                            zams_solve::SourceLine {
+                                file: path.into(),
+                                line: 11,
+                            },
+                        )]
+                        .into(),
+                        points: [0, 2].into(),
+                    });
+                } else {
+                    plan.schedule = Schedule {
+                        ends: vec![1, 2],
+                        points: vec![0, 1, 0],
+                    };
+                }
+                let mut report = Report::new("batch");
+                plan.execute(&mut report, &mut vec![])?;
+                let states: Vec<_> = report
+                    .runs
+                    .iter()
+                    .map(|r| r.measurements.resolved().next().unwrap().1 > 0.5)
+                    .collect();
+                assert_eq!(states, [true, false]);
+            }
             Ok(())
         })
     }

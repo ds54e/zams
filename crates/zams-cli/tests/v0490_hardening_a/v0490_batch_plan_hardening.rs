@@ -754,6 +754,19 @@ fn error_reports_cannot_overwrite_includes_or_escape_control_paths() {
     );
     assert_eq!(c.read("part.json"), input);
     assert_eq!(json::parse(&c.read("error.json"))["exit_code"].number(), 2.);
+    for include in [".include part.json", ".if en\n.include part.json\n.endif"] {
+        c.write(
+            "test.sp",
+            &format!("* inputs\n.param en=1\n{include}\nV1 out 0 {{supply}}\n.op\n.end\n"),
+        );
+        for flag in ["--set", "--temp"] {
+            c.write("error.json", "stale");
+            let args = ["test.sp", flag, "broken", "-opart.json", "-oerror.json"];
+            c.reject(&args, 3, flag);
+            assert_eq!(c.read("part.json"), input);
+            assert_eq!(json::parse(&c.read("error.json"))["exit_code"].number(), 3.);
+        }
+    }
     c.deck(".op");
     c.reject(
         &["test.sp", "-o", "a.csv", "-o", "sub/../a.csv"],

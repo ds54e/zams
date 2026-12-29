@@ -1255,3 +1255,64 @@ Rneg z inv 1k
         assert!(field(method, "reason").contains("rt"));
     }
 }
+
+#[test]
+fn issue_1879_center_corners_supersede_spectre_scalar_temp() {
+    for (native, spice, parameter) in [("", ".param temp=3", 3.), ("temp=27", "", 27.)] {
+        let case = Case::new();
+        case.plan(1000., 900., 1100.);
+        case.write(
+            "divider.scs",
+            &format!(
+                "simulator lang=spectre
+parameters rt=1k {native}
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=rt tc1=10m
+r2 (out 0) resistor r=1k
+o1 dc
+simulator lang=spice
+{spice}
+Vparam p 0 {{temp}}
+Vphysical t 0 {{temper}}
+.temp 27
+.if (temper>100)
+Vguard g 0 1
+.else
+Vguard g 0 0
+.endif"
+            ),
+        );
+        let run = |threads, min, max, code| {
+            let lo = parameter - 0.01;
+            let hi = parameter + 0.01;
+            case.write("targets.json", &format!(r#"{{
+            "deck":"divider.scs","analysis":"op","threads":{threads},
+            "corners":[{{"name":"cold","temp_c":-40}},{{"name":"tt","temp_c":27}},{{"name":"hot","temp_c":125}}],
+            "specs":[{{"metric":"v(out)","min":{min},"max":{max}}},
+                     {{"metric":"v(p)","min":{lo},"max":{hi}}},
+                     {{"metric":"v(t)","min":-41,"max":126}},
+                     {{"metric":"v(g)","min":-1,"max":2}}]
+        }}"#));
+            case.run(code, &[])
+        };
+        let serial = run(1, 0.45, 0.55, 1);
+        assert_eq!(serial, run(4, 0.45, 0.55, 1));
+        let checks = list(&serial, "checks");
+        assert_eq!(field(checks[0], "reason"), r#""SPECS_NOT_MET""#);
+
+        // A passing range exposes the individual voltages in the trace.
+        let wide = run(1, 0.1, 0.9, 0);
+        assert_eq!(wide, run(4, 0.1, 0.9, 0));
+        let initial = list(report(&wide), "trace")[0];
+        let corners = list(initial, "corners");
+        assert_eq!(corners.len(), 3);
+        for (corner, (ratio, temp)) in corners.iter().zip([(0.33, -40.), (1., 27.), (1.98, 125.)]) {
+            let values = vector(corner, "values");
+            close(values[0], 1. / (1. + ratio), 1e-14);
+            assert_eq!(
+                values[1..],
+                [parameter, temp, if temp > 100. { 1. } else { 0. }]
+            );
+        }
+    }
+}

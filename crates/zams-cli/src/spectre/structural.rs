@@ -143,15 +143,10 @@ impl Replay {
         if self.check_ie_invariance {
             check_branch_ie(self.nominal_config.as_deref(), branch.cosim_config.as_ref())?;
         }
-        Template::read_lines(
-            flat.lines,
-            dir,
-            None,
-            self.plot,
-            self.wanted.as_deref(),
-            true,
-            &mut branch,
-        )?;
+        let wanted = self.wanted.as_deref();
+        super::sampling::direct(flat.lines, wanted, &mut branch, |lines, source, cards| {
+            Template::read_lines(lines, dir, source, self.plot, wanted, true, cards)
+        })?;
         // Replay bypasses front::Template::build, so enforce availability
         // before using the selected layout directly.
         if !branch.view_errors.is_empty() {
@@ -231,10 +226,21 @@ pub(super) fn compile(
         }
     }
     if source.alters.is_empty() || runs.len() > 1 {
-        source.compile_epoch(None, flat.lines, runs, &[], cards)
+        source.compile_epoch(None, flat.lines, runs, &[], false, cards)
+    } else if batch {
+        alter::batch_epochs(flat, cards, |index, lines, changes, implicit_op, cards| {
+            source.compile_epoch(
+                Some(index),
+                lines.to_vec(),
+                &[],
+                changes,
+                implicit_op,
+                cards,
+            )
+        })
     } else {
         alter::epochs(flat, wanted, None, |index, lines, changes| {
-            source.compile_epoch(Some(index), lines, &[], changes, cards)
+            source.compile_epoch(Some(index), lines, &[], changes, false, cards)
         })
     }
 }
@@ -266,6 +272,42 @@ struct Plot {
     indices: Vec<usize>,
     grid_points: Vec<usize>,
     coordinates: Vec<f64>,
+}
+
+// A structural path can still select several SPICE schedules. Resolve
+// their guards once per path, then use the same corner for LIST bounds
+// and for the analysis ordinal in that filtered schedule.
+struct BranchSchedules<'a> {
+    groups: BTreeMap<Vec<bool>, Vec<super::sampling::BatchGroup>>,
+    grid: &'a zams_solve::SweepGrid,
+    rows: Option<&'a crate::rows::RowAxis>,
+    implicit_op: bool,
+}
+
+impl BranchSchedules<'_> {
+    fn select(
+        &mut self,
+        path: &[bool],
+        lines: &[Line],
+        point: usize,
+        cards: &mut Cards,
+    ) -> Result<Option<(usize, &super::sampling::BatchGroup)>> {
+        let groups = match self.groups.entry(path.to_vec()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(Template::batch_schedule(lines, cards, self.implicit_op)?)
+            }
+        };
+        if groups.is_empty() {
+            return Ok(None);
+        }
+        for (index, group) in groups.iter().enumerate() {
+            if group.contains(point, self.grid, self.rows)? {
+                return Ok(Some((index, group)));
+            }
+        }
+        Err("structural condition changes the sweep grid".into())
+    }
 }
 
 fn validate_grid(
@@ -304,6 +346,7 @@ impl Source<'_> {
         lines: Vec<Line>,
         runs: &[ControlRun],
         overrides: &[Line],
+        implicit_op: bool,
         cards: &mut Cards,
     ) -> Result<()> {
         let bound = Epoch {
@@ -311,6 +354,7 @@ impl Source<'_> {
             index: epoch,
             defaults: sweep::top_defaults(overrides)?,
             runs,
+            implicit_op,
         };
         let mut selection = None;
         let lines = if overrides.is_empty() {
@@ -324,14 +368,21 @@ impl Source<'_> {
             lines
         };
         if self.batch {
-            Template::batch_analyses(&lines, cards, |analysis, selected, point| {
-                bound.compile_grid(selected, selection.as_ref(), Some(analysis), point)
-            })?;
+            Template::batch_analyses(
+                &lines,
+                cards,
+                epoch.is_none(),
+                |analysis, selected, batch, point| {
+                    bound.compile_grid(selected, selection.as_ref(), Some(analysis), batch, point)
+                },
+            )?;
             if epoch.is_some() || !cards.spectre_batch.is_empty() {
                 return Ok(());
             }
         }
-        bound.compile_grid(lines, selection.as_ref(), None, cards)
+        super::sampling::direct(lines, self.wanted, cards, |lines, source, cards| {
+            bound.compile_grid(lines, selection.as_ref(), None, source, cards)
+        })
     }
 }
 
@@ -340,6 +391,7 @@ struct Epoch<'a> {
     index: Option<usize>,
     defaults: BTreeMap<String, String>,
     runs: &'a [ControlRun],
+    implicit_op: bool,
 }
 
 struct Selection {
@@ -386,9 +438,12 @@ impl Epoch<'_> {
         let lines = if let Some(index) = self.index {
             // Apply the same overlays to the newly selected declarations.
             let mut selected = None;
-            alter::epochs(flat, source.wanted, Some(index), |_, lines, changes| {
+            alter::epochs(flat, source.wanted, Some(index), |_, mut lines, changes| {
                 if sweep::top_defaults(changes)? != self.defaults {
                     return Err("structural condition changes the alter parameters".into());
+                }
+                if self.implicit_op {
+                    alter::implicit_op(&mut lines)?;
                 }
                 selected = Some(lines);
                 Ok(())
@@ -410,6 +465,7 @@ impl Epoch<'_> {
         lines: Vec<Line>,
         selection: Option<&Selection>,
         analysis: Option<alter::BatchAnalysis>,
+        batch: super::Lowering<'_>,
         cards: &mut Cards,
     ) -> Result<()> {
         let source = self.source;
@@ -420,45 +476,73 @@ impl Epoch<'_> {
         let invocation = cards.invocation;
         let allow_zero_width = cards.analysis.as_deref() == Some("dcmatch");
         let mut src: Option<Arc<str>> = None;
-        let mut compile =
-            |lines, nominal, plot: Option<usize>, plot_count, cards: &mut Cards| -> Result<()> {
-                Template::read_lines(lines, dir, None, plot.or(self.index), wanted, true, cards)?;
-                let Some(template) = cards.spectre.last_mut() else {
-                    return Ok(());
-                };
-                let (Some(stats), Some(layout)) = (&template.statistics, &mut template.sampling)
-                else {
-                    return Ok(());
-                };
-                let defaults = layout.top_defaults()?;
-                if stats.names().any(|k| defaults.contains_key(k)) {
-                    layout.replay = Some(Box::new(Replay {
-                        ahdl: source.ahdl.clone(),
-                        invocation,
-                        campaign: campaign.clone(),
-                        src: src.get_or_insert_with(|| Arc::from(source.src)).clone(),
-                        file: source.path.into(),
-                        wanted: wanted.map(str::to_owned),
-                        plot,
-                        plot_count,
-                        allow_zero_width,
-                        meter_native_lines: cards.meter_native_lines,
-                        source_override: cards.source_override,
-                        check_ie_invariance: cards.check_ie_invariance,
-                        external: source.external.clone(),
-                        nominal_config: cards.cosim_config.clone().map(Arc::new),
-                        nominal,
-                        defaults,
-                    }));
-                }
-                Ok(())
+        let nominal_path = selection.map_or(&source.nominal, |selected| &selected.path);
+        let mut compile = |lines,
+                           lowering: super::Lowering<'_>,
+                           nominal,
+                           plot: Option<usize>,
+                           plot_count,
+                           cards: &mut Cards|
+         -> Result<()> {
+            let epoch = plot.or(self.index);
+            if analysis.is_none() && (nominal != *nominal_path || plot_count > 1) {
+                super::sampling::direct(lines, wanted, cards, |lines, branch, cards| {
+                    Template::read_lines(lines, dir, branch, epoch, wanted, true, cards)
+                })?;
+            } else {
+                Template::read_lines(lines, dir, lowering, epoch, wanted, true, cards)?;
+            }
+            let Some(template) = cards.spectre.last_mut() else {
+                return Ok(());
             };
+            let (Some(stats), Some(layout)) = (&template.statistics, &mut template.sampling) else {
+                return Ok(());
+            };
+            let defaults = layout.top_defaults()?;
+            if stats.names().any(|k| defaults.contains_key(k)) {
+                layout.replay = Some(Box::new(Replay {
+                    ahdl: source.ahdl.clone(),
+                    invocation,
+                    campaign: campaign.clone(),
+                    src: src.get_or_insert_with(|| Arc::from(source.src)).clone(),
+                    file: source.path.into(),
+                    wanted: wanted.map(str::to_owned),
+                    plot,
+                    plot_count,
+                    allow_zero_width,
+                    meter_native_lines: cards.meter_native_lines,
+                    source_override: cards.source_override,
+                    check_ie_invariance: cards.check_ie_invariance,
+                    external: source.external.clone(),
+                    nominal_config: cards.cosim_config.clone().map(Arc::new),
+                    nominal,
+                    defaults,
+                }));
+            }
+            Ok(())
+        };
         let mut schedule_lines = lines.clone();
         super::statistics::Statistics::take(&mut schedule_lines)?;
-        let (rows, _) = sweep::take(&mut schedule_lines, wanted, cards.source_mode())?;
+        let (rows, _) = sweep::take(
+            &mut schedule_lines,
+            wanted,
+            cards.source_mode(),
+            batch.schedule(),
+            cards.invocation.sequential,
+        )?;
         sweep::rebuild_dc(&mut schedule_lines, wanted)?;
-        let defs = sweep::top_defaults(&schedule_lines)?;
-        let grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
+        let defs = sweep::top_defaults(batch.schedule().unwrap_or(&schedule_lines))?;
+        let mut grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
+        if let Some(targets) = batch.targets() {
+            grid.source_steps.extend(targets.iter().cloned());
+        }
+        // Plot indices refer to the unmodified cards. Select each plot
+        // before moving any guarded axes into its final schedule.
+        let lines = if analysis.is_none() && runs.len() > 1 && batch.schedule().is_some() {
+            batch.guarded.to_vec()
+        } else {
+            lines
+        };
         if rows.is_none() && grid.shape.axes().is_empty() {
             let mut nominal = source.nominal.clone();
             let previous = if let Some(selected) = selection {
@@ -475,13 +559,37 @@ impl Epoch<'_> {
                 None
             };
             for (plot, lines) in input::plots(lines, runs) {
-                compile(lines, nominal.clone(), plot, runs.len().max(1), cards)?;
+                compile(
+                    lines,
+                    batch,
+                    nominal.clone(),
+                    plot,
+                    runs.len().max(1),
+                    cards,
+                )?;
             }
             if let Some(config) = previous {
                 cards.cosim_config = config;
             }
             return Ok(());
         }
+        // A replay of this same structural branch already has a selected
+        // SPICE schedule, including any implicit operating point.
+        let mut schedules = BranchSchedules {
+            groups: BTreeMap::new(),
+            grid: &grid.shape,
+            rows: rows.as_ref(),
+            implicit_op: self.index.is_none(),
+        };
+        // Filter before comparing analysis ordinals. An excluded point can
+        // legitimately have more runs. Native sweeps share a template across
+        // groups, so their union is still projected by the batch planner.
+        let partial = batch.group.filter(|g| {
+            analysis.is_some()
+                && g.runs.iter().all(|(_, selection)| selection.is_some())
+                && !batch.replay_sweep(&lines)
+        });
+        let scheduled = (batch.group.is_some() || analysis.is_some()).then_some(lines);
         // Match Template::row_point: the inner SPICE grid varies fastest.
         // Select before declaration lookup, compiling each path just once.
         let inner = grid.shape.point_count();
@@ -492,12 +600,17 @@ impl Epoch<'_> {
         let mut plots = Vec::<Plot>::new();
         let mut paths = BTreeMap::new();
         for point in 0..count {
+            if let Some(group) = partial {
+                if !group.contains(point, &grid.shape, rows.as_ref())? {
+                    continue;
+                }
+            }
             let bindings = rows
                 .iter()
                 .flat_map(|r| r.bindings(point / inner))
                 .map(|(name, value)| (name.clone(), value))
                 .collect();
-            let mut select_prefix = |prefix: &BTreeMap<String, f64>| {
+            let select_prefix = |prefix: &BTreeMap<String, f64>, cards: &mut Cards| {
                 let mut active = self.defaults.clone();
                 bind_coordinates(
                     &mut active,
@@ -509,25 +622,47 @@ impl Epoch<'_> {
                 self.select(active, cards)
             };
             let coordinates = grid.structural_coordinates(point % inner, bindings, |prefix| {
-                let lines = select_prefix(prefix)?.lines;
-                let lines = lines.ok_or("structural condition changes the alter analyses")?;
-                sweep::top_defaults(&lines)
+                let selected = select_prefix(prefix, cards)?;
+                let lines = selected
+                    .lines
+                    .ok_or("structural condition changes the alter analyses")?;
+                if selected.path == *nominal_path && scheduled.is_some() {
+                    return Ok(defs.clone());
+                }
+                if analysis.is_some() {
+                    let group = schedules.select(&selected.path, &lines, point, cards)?;
+                    return sweep::top_defaults(group.map_or(&lines[..], |(_, g)| &g.lines));
+                }
+                super::sampling::direct(lines, wanted, cards, |lines, branch, _| {
+                    sweep::top_defaults(branch.schedule().unwrap_or(&lines))
+                })
             })?;
             let Selection {
                 path,
                 lines,
                 runs,
                 amsd,
-            } = select_prefix(&coordinates)?;
+            } = select_prefix(&coordinates, cards)?;
             let lines = lines.ok_or("structural condition changes the alter analyses")?;
-            let indices = match paths.entry(path) {
+            let group = if analysis.is_some() && path != *nominal_path {
+                schedules.select(&path, &lines, point, cards)?
+            } else {
+                None
+            };
+            let indices = match paths.entry((path, group.map(|(index, _)| index))) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     // Reapply the same declaration filter after a branch change.
                     // In particular, two DC cards can have distinct sweep axes.
-                    let lines = match analysis {
-                        Some(a) => a.reselect(&lines)?,
-                        None => lines,
+                    let (lines, lowering) = match (&scheduled, analysis) {
+                        (Some(selected), _) if entry.key().0 == *nominal_path => {
+                            (selected.clone(), batch)
+                        }
+                        (_, Some(a)) => {
+                            let lowering = super::Lowering::selected(&lines, group.map(|(_, g)| g));
+                            (a.reselect(lowering)?, lowering)
+                        }
+                        (_, None) => (lines, batch),
                     };
                     cards.has_control_output |= runs.iter().any(ControlRun::has_output);
                     if runs.len() > 1 {
@@ -536,6 +671,7 @@ impl Epoch<'_> {
                     let mut indices = Vec::new();
                     for (plot, lines) in input::plots(lines, &runs) {
                         let mut branch = Cards {
+                            invocation,
                             sens_rc: cards.sens_rc.clone(),
                             cosim_config: super::merge_config(
                                 source.external.as_deref().cloned(),
@@ -556,7 +692,8 @@ impl Epoch<'_> {
                         }
                         compile(
                             lines,
-                            entry.key().clone(),
+                            lowering,
+                            entry.key().0.clone(),
                             plot,
                             runs.len().max(1),
                             &mut branch,
@@ -597,7 +734,7 @@ impl Epoch<'_> {
             };
             for (ordinal, (plot, &index)) in plots.iter_mut().zip(indices.iter()).enumerate() {
                 plot.indices.push(index);
-                if ordinal > 0 {
+                if ordinal > 0 || partial.is_some() {
                     plot.grid_points.push(point);
                 }
                 // Freeze LIST values from their own prefixes. A later axis can

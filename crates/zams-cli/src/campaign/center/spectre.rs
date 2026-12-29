@@ -60,7 +60,7 @@ impl Overlay {
             writeln!(out, "parameters {k}={v:e}")?;
         }
         if let Some(t) = temp_c {
-            writeln!(out, "centerOpts options temp={t:e}")?;
+            writeln!(out, "simulator lang=spice\n.temp {t:e}")?;
         }
         Ok(overlay)
     }

@@ -9,16 +9,20 @@ use std::{
     borrow::Cow,
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use zams_solve::{SourceLine, SpiceTemplate};
 
 // Only the reader can attach validated native-code bindings. A deck cannot
 // forge one by spelling a model or a path in a card.
+#[derive(Clone)]
 pub(super) enum Include {
     Deferred {
         sources: super::ahdl::Sources,
         depth: usize,
+        inherited: bool,
+        replaced_temperature: bool,
+        overrides: Option<Arc<CliOverrides>>,
     },
     Ahdl {
         unit: Arc<super::ahdl::Unit>,
@@ -38,6 +42,54 @@ pub(super) struct Line {
 }
 
 impl Line {
+    pub(super) fn name(&self) -> &str {
+        super::split(&self.text)
+            .0
+            .split('(')
+            .next()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn cli_override(&self) -> Option<(&'static str, &str)> {
+        if self.origin.file.as_ref() != Path::new(super::CLI_ORIGIN) {
+            return None;
+        }
+        let (cmd, args) = super::split(&self.text);
+        match cmd {
+            ".temp" => Some(("--temp", "temp")),
+            ".param" => Some(("--set", args.split_once('=')?.0)),
+            ".step" => Some(("--set", crate::front::step_name(args)?)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn inherit_include(&mut self) {
+        if let Some(Include::Deferred { inherited, .. }) = self.include.as_mut().map(Arc::make_mut)
+        {
+            *inherited = true;
+        }
+    }
+
+    fn temperature_card(&self) -> bool {
+        let (cmd, args) = super::split(&self.text);
+        self.spice
+            && (cmd.eq_ignore_ascii_case(".temp")
+                || (cmd.eq_ignore_ascii_case(".step") && crate::front::is_temperature_step(args)))
+    }
+
+    // A scalar alter supersedes inherited temperature axes, including
+    // those in files that will only be opened after guard selection.
+    pub(super) fn keep_after_temperature_alter(&mut self) -> bool {
+        if let Some(Include::Deferred {
+            replaced_temperature,
+            ..
+        }) = self.include.as_mut().map(Arc::make_mut)
+        {
+            *replaced_temperature = true;
+        }
+        !self.temperature_card()
+    }
+
     pub(super) fn ahdl_args(&self) -> Option<&str> {
         let (cmd, args) = super::split(&self.text);
         (!self.spice && cmd == "ahdl_include" && !args.starts_with('(')).then_some(args)
@@ -284,7 +336,184 @@ pub(super) struct Flat {
     pub conditions: super::structural::Conditions,
 }
 
+// A name can be declared only in a deferred file. Record matches across
+// selected files and epochs without opening any inactive include.
+pub(super) struct CliOverrides {
+    sets: BTreeMap<String, OnceLock<()>>,
+    temperature: bool,
+}
+
+impl CliOverrides {
+    pub(super) fn validate(&self, cards: &mut crate::cards::Cards) -> Result<()> {
+        // Nominal expansion cannot see a parameter declared only on another
+        // native row. Replay just the scheduled points until all names match.
+        // Never open a file from an excluded corner to validate an override.
+        let direct = cards.spectre.iter().map(|template| (template, None));
+        let batch = cards
+            .spectre_batch
+            .iter()
+            .filter_map(|run| {
+                let point = cards.spectre_templates.get(run.point?)?;
+                Some(
+                    point
+                        .spectre
+                        .iter()
+                        .map(|template| (template, run.selection.as_ref())),
+                )
+            })
+            .flatten();
+        for (template, selection) in direct.chain(batch) {
+            if self.sets.values().all(|matched| matched.get().is_some()) {
+                return Ok(());
+            }
+            let (Some(rows), Some(layout)) = (&template.rows, &template.sampling) else {
+                continue;
+            };
+            let grid = template.grid();
+            let inner = grid.point_count();
+            let count = rows
+                .len()
+                .checked_mul(inner)
+                .ok_or("row sweep size overflow")?;
+            crate::limits::points("Spectre sweep", count)?;
+            for point in 0..count {
+                if let Some(selection) = selection {
+                    if !selection.contains(point, grid, Some(rows))? {
+                        continue;
+                    }
+                }
+                let row = rows
+                    .bindings(point / inner)
+                    .map(|(k, v)| (k.clone(), v))
+                    .collect();
+                let coordinates = template.coordinates(point, point % inner, row)?;
+                layout.expand(coordinates, Default::default(), None, &mut cards.inputs)?;
+                if self.sets.values().all(|matched| matched.get().is_some()) {
+                    return Ok(());
+                }
+            }
+        }
+        for (name, matched) in &self.sets {
+            if matched.get().is_none() {
+                return Err(format!("unknown --set parameter {name:?}").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn filter(self: &Arc<Self>, lines: &mut Vec<Line>, deferred: bool) -> Result<Vec<usize>> {
+        if self.sets.values().any(|m| m.get().is_none()) {
+            let defaults = super::sweep::top_defaults(lines)?;
+            for (name, matched) in &self.sets {
+                // Guarded declarations are legal override targets even though
+                // they are excluded from the unconditional grid defaults.
+                let mut scope = super::sweep::ScopeDepth::default();
+                if defaults.contains_key(name)
+                    || lines
+                        .iter()
+                        .any(|line| scope.top_level(line) && super::sweep::declares(line, name))
+                    || super::sweep::references(lines, name)
+                {
+                    matched.get_or_init(|| ());
+                }
+            }
+        }
+        // A bare step can name a device in a different file. Leave it
+        // for BatchGroup until the whole selected circuit is available.
+        let targets = if deferred || self.sets.is_empty() {
+            None
+        } else {
+            Some(super::sampling::device_targets(lines)?)
+        };
+        let mut scope = super::sweep::ScopeDepth::default();
+        let mut offsets = Vec::with_capacity(lines.len() + 1);
+        let mut kept = 0;
+        lines.retain_mut(|line| {
+            offsets.push(kept);
+            if scope.top_level(line) {
+                if let Some(Include::Deferred { overrides, .. }) =
+                    line.include.as_mut().map(Arc::make_mut)
+                {
+                    *overrides = Some(self.clone());
+                }
+                if self.temperature && line.temperature_card() {
+                    return false;
+                }
+                let (cmd, args) = super::split(&line.text);
+                if line.spice && cmd.eq_ignore_ascii_case(".step") {
+                    if let Some(step) = crate::front::step_header(args) {
+                        let name = step.name.to_ascii_lowercase();
+                        if let Some(matched) = self.sets.get(&name).filter(|_| {
+                            step.explicit_param
+                                || targets.as_ref().is_some_and(|t| !t.contains(&name))
+                        }) {
+                            matched.get_or_init(|| ());
+                            return false;
+                        }
+                    }
+                }
+            }
+            kept += 1;
+            true
+        });
+        offsets.push(kept);
+        Ok(offsets)
+    }
+}
+
 impl Flat {
+    // Install CLI cards before guard selection and sweep discovery. Both
+    // removed and inserted cards move the flattened section/control ranges.
+    pub(super) fn apply_overrides(
+        &mut self,
+        overrides: crate::deck::Overrides,
+    ) -> Result<Arc<CliOverrides>> {
+        let filter = Arc::new(CliOverrides {
+            sets: overrides
+                .sets
+                .iter()
+                .map(|s| (s.name.clone(), OnceLock::new()))
+                .collect(),
+            temperature: overrides.temp.is_some(),
+        });
+        let deferred = self
+            .lines
+            .iter()
+            .any(|line| line.spice && super::split(&line.text).0.eq_ignore_ascii_case(".if"));
+        let mut offsets = filter.filter(&mut self.lines, deferred)?;
+        let end = self
+            .lines
+            .iter()
+            .position(super::alter::is_alter)
+            .unwrap_or(self.lines.len());
+        let cards = overrides
+            .sets
+            .into_iter()
+            .map(|set| set.card.text)
+            .chain(overrides.temp.map(|temp| format!(".temp {temp}")));
+        // An include ending immediately before the alter owns no CLI cards.
+        let inserted = filter.sets.len() + usize::from(filter.temperature);
+        for offset in &mut offsets {
+            if *offset > end {
+                *offset += inserted;
+            }
+        }
+        self.remap(&offsets);
+        self.lines.splice(
+            end..end,
+            cards.enumerate().map(|(i, text)| {
+                Line::directive(
+                    text,
+                    SourceLine {
+                        file: Path::new(super::CLI_ORIGIN).into(),
+                        line: i + 1,
+                    },
+                )
+            }),
+        );
+        Ok(filter)
+    }
+
     pub(super) fn remap(&mut self, offsets: &[usize]) {
         if offsets.is_empty() {
             return;
@@ -486,6 +715,9 @@ impl<'i> Reader<'i> {
         Arc::new(Include::Deferred {
             sources: self.flat.conditions.ahdl.clone(),
             depth: self.parent_depth + self.stack.len() - 1,
+            inherited: false,
+            replaced_temperature: false,
+            overrides: None,
         })
     }
 
@@ -964,13 +1196,32 @@ pub(super) fn selected_include(
     // The file is part of the calling cell. Its own guards can also
     // depend on instance parameters.
     reader.cells = 1;
-    let Some(Include::Deferred { sources, depth }) = line.include.as_deref() else {
+    let Some(Include::Deferred {
+        sources,
+        depth,
+        inherited,
+        replaced_temperature,
+        overrides,
+    }) = line.include.as_deref()
+    else {
         return Err(error("missing deferred Spectre include context"));
     };
     reader.flat.conditions.ahdl = sources.clone();
     reader.parent_depth = *depth;
     reader.include(line, path.parent().unwrap())?;
-    Ok(finish(reader)?.lines)
+    let mut lines = finish(reader)?.lines;
+    if let Some(overrides) = overrides {
+        overrides.filter(&mut lines, true)?;
+    }
+    if *replaced_temperature {
+        let mut scope = super::sweep::ScopeDepth::default();
+        lines.retain_mut(|line| !scope.top_level(line) || line.keep_after_temperature_alter());
+    }
+    if *inherited {
+        super::alter::declarations_only(lines)
+    } else {
+        Ok(lines)
+    }
 }
 
 fn finish(mut reader: Reader<'_>) -> Result<Flat> {

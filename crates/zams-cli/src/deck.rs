@@ -1,6 +1,6 @@
 mod overrides;
 mod support;
-pub(crate) use overrides::apply_overrides;
+pub(crate) use overrides::{apply_overrides, Overrides};
 pub(crate) mod probe;
 mod sens_rc;
 pub(crate) use sens_rc::SensRc;
@@ -1633,13 +1633,16 @@ fn load_inputs_with(
         (None, None, None)
     };
     let load = || {
+        let pending_overrides = Overrides::parse(flags)?;
         if flags.contains_key("--campaign") {
-            return crate::cards::Cards::load_campaign(
+            let mut cards = crate::cards::Cards::load_campaign(
                 path,
                 analysis,
                 flags.get("--corner").map(Path::new),
                 source_override,
-            );
+            )?;
+            cards.pending_overrides = pending_overrides;
+            return Ok(cards);
         }
         if flags.contains_key("--erc")
             || flags.contains_key("--live") && !flags.contains_key("--analysis")
@@ -1648,6 +1651,7 @@ fn load_inputs_with(
             // selection. Keep every SPICE table for the single-point check.
             let mut cards = crate::cards::Cards {
                 stream_rc: true,
+                pending_overrides,
                 analysis: analysis.map(str::to_owned),
                 // ERC checks the operating point and can also follow a trajectory.
                 source_override: flags.contains_key("--erc").then_some(SourceMode::Both),
@@ -1656,14 +1660,18 @@ fn load_inputs_with(
             crate::cards::Cards::load_root(&mut cards, path, None, None)?;
             return Ok(cards);
         }
-        crate::cards::Cards::load_with_options(
+        crate::cards::Cards {
+            sens_rc,
+            pending_overrides,
+            ..Default::default()
+        }
+        .load_with_options(
             path,
             meters,
             analysis,
             source_override,
             sampled,
             check_ie_invariance,
-            sens_rc,
         )
     };
     let mut cards = if let Some(file) = flags.get("--config") {
@@ -1684,7 +1692,7 @@ fn load_inputs_with(
         load()?
     };
     crate::rc::stitch::substitute(&mut cards, flags)?;
-    apply_overrides(&mut cards, flags)?;
+    cards.finish_overrides()?;
     cards.hb_spectrum = analysis == Some("hb")
         && !flags.contains_key("--resonator")
         && ![

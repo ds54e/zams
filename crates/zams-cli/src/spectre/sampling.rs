@@ -279,7 +279,8 @@ pub(super) fn needs_binding(line: &Line) -> bool {
     if line.spice {
         // An X call can target a native cell even without a SPICE .subckt.
         let (cmd, args) = split(&line.text);
-        return scoped_spice_card(&line.text)
+        return cmd.eq_ignore_ascii_case(".func")
+            || scoped_spice_card(&line.text)
             || ((cmd.eq_ignore_ascii_case(".param") || cmd.starts_with(['x', 'X']))
                 && front::statistical_expression(args));
     }
@@ -303,14 +304,902 @@ pub(super) type Expanded = (Vec<Line>, front::SpiceWindings);
 pub(crate) struct Layout {
     pub(crate) conditional: bool,
     pub(super) hierarchy: Hierarchy,
-    source_steps: BTreeSet<String>,
-    pub(super) device_steps: BTreeMap<String, String>,
+    pub(super) source_steps: BTreeSet<String>,
     pub(super) replay: Option<Box<super::structural::Replay>>,
     directory: PathBuf,
 }
 
+// Keep the declaration kind through SPICE selection. A .temp card has
+// precedence over options even when the latter appear later in the deck.
+fn temperature_binding(line: &Line) -> Result<Option<String>> {
+    Ok(super::sweep::operating_temperature(line)?.map(|temp| {
+        if line.spice && split(&line.text).0.eq_ignore_ascii_case(".temp") {
+            line.text.clone()
+        } else {
+            format!(".options temp={temp}")
+        }
+    }))
+}
+
+// Expose just the declarations and guards needed by the SPICE selector.
+// Keep an ordered marker for every surviving original card, including
+// parameter declarations and entire cells, for analysis-specific lowering.
+fn batch_lines(lines: &[Line], offset: usize) -> Result<Vec<SpiceLine>> {
+    let mut scope = super::sweep::ScopeDepth::default();
+    let mut cards = Vec::new();
+    let mut predicates = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let index = offset + i;
+        let mut push = |text| {
+            cards.push(SpiceLine {
+                text,
+                source: Some(line.origin.clone()),
+            })
+        };
+        if scope.top_level(line) {
+            let cmd = split(&line.text).0;
+            if line.is_include() {
+                push(format!(".include {index}"));
+                continue;
+            }
+            if line.spice
+                && matches!(
+                    crate::cards::lowercase(cmd).as_ref(),
+                    ".if" | ".elseif" | ".else" | ".endif"
+                )
+            {
+                // Expose an included file's predicates only to callers that
+                // selected this include. They can be the sole use of a step.
+                if offset != 0
+                    && (cmd.eq_ignore_ascii_case(".if") || cmd.eq_ignore_ascii_case(".elseif"))
+                {
+                    predicates.push(SpiceLine {
+                        text: format!(".spectre_guard {index}"),
+                        source: Some(line.origin.clone()),
+                    });
+                }
+                push(line.text.clone());
+                continue;
+            }
+            if line.spice
+                && (cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".func"))
+            {
+                push(line.text.clone());
+            } else if !line.spice && super::is_parameters(&line.text) {
+                let words = fields(&line.text)?;
+                push(parameters(&words[1..])?);
+            } else if let Some(temp) = temperature_binding(line)? {
+                push(temp);
+            } else if step_or_temp(line) {
+                push(format!(".spectre_axis {index}"));
+                continue;
+            }
+        }
+        push(format!(".spectre_card {index}"));
+    }
+    cards.extend(predicates);
+    Ok(cards)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct BatchGrid {
+    sites: Vec<zams_solve::SourceLine>,
+    // A guarded arm or include can introduce a bare step on the first replay.
+    sets: BTreeSet<String>,
+    defaults: BTreeMap<String, String>,
+    pub(super) targets: BTreeSet<String>,
+}
+
+pub(super) fn device_targets(lines: &[Line]) -> Result<BTreeSet<String>> {
+    let sources =
+        front::Sources::from_steps(lines.iter().filter(|l| l.spice).map(|l| l.text.as_str()));
+    let mut targets = source_steps(lines, &sources)?;
+    targets.extend(super::sweep::bind_steps(lines, None, None)?.into_keys());
+    Ok(targets)
+}
+
+impl BatchGrid {
+    fn new(lines: &mut Vec<Line>) -> Result<Self> {
+        let targets = device_targets(lines)?;
+        let sets: BTreeSet<_> = lines
+            .iter()
+            .filter_map(Line::cli_override)
+            .filter(|(flag, name)| *flag == "--set" && !targets.contains(*name))
+            .map(|(_, name)| name.to_owned())
+            .collect();
+        if !sets.is_empty() {
+            let mut scope = super::sweep::ScopeDepth::default();
+            lines.retain(|line| {
+                let (cmd, args) = split(&line.text);
+                !(scope.top_level(line)
+                    && line.spice
+                    && cmd.eq_ignore_ascii_case(".step")
+                    && front::step_header(args).is_some_and(|s| {
+                        !s.explicit_param && sets.contains(&s.name.to_ascii_lowercase())
+                    }))
+            });
+        }
+        Ok(Self {
+            sites: axis_sites(lines)?,
+            sets,
+            defaults: super::sweep::top_defaults(lines)?,
+            targets,
+        })
+    }
+
+    // A guard may change arbitrary device parameters. A change to a
+    // declaration used by an axis (also through aliases) is a cycle, even
+    // if this particular slot of a LIST happens to be a literal.
+    fn check_bounds(&self, selected: &Self, lines: &[Line]) -> Result<()> {
+        if self.sites.is_empty() || self.defaults == selected.defaults {
+            return Ok(());
+        }
+        let mut changed = self
+            .defaults
+            .keys()
+            .chain(selected.defaults.keys())
+            .filter(|name| self.defaults.get(*name) != selected.defaults.get(*name))
+            .cloned()
+            .collect();
+        extend_aliases(&mut changed, &self.defaults);
+        if let Some(axis) = lines
+            .iter()
+            .find(|line| self.sites.contains(&line.origin) && reads_any(line, &changed))
+        {
+            return Err(format!("{}: cyclic conditional sweep axis", axis.origin).into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct BatchGroup {
+    pub lines: Vec<Line>,
+    pub included_guards: Vec<Line>,
+    // Direct DC must install these before the per-point include replay.
+    included_dc: Vec<Line>,
+    pub grid: BatchGrid,
+    // Preserve the position of each adjacent run without compiling the
+    // selected cards again when a fast axis alternates between arms.
+    pub runs: Vec<(usize, Option<super::BatchSelection>)>,
+}
+
+struct DirectGrid {
+    steps: front::StepGrid,
+    sites: Vec<zams_solve::SourceLine>,
+    rows: Option<crate::rows::RowAxis>,
+}
+
+impl BatchGroup {
+    fn steps(&self) -> Result<front::StepGrid> {
+        let mut grid = super::sweep::inner_grid(&self.lines, &self.grid.defaults, None, true)?;
+        grid.source_steps.clone_from(&self.grid.targets);
+        Ok(grid)
+    }
+
+    fn direct_grid(
+        &self,
+        wanted: Option<&str>,
+        mode: crate::cards::SourceMode,
+    ) -> Result<DirectGrid> {
+        // Match read_lines: only temperature and device scans turn into
+        // steps. Ordinary source operands bind separately at each corner.
+        let mut lines = self.lines.clone();
+        super::statistics::Statistics::take(&mut lines)?;
+        let (rows, _) = super::sweep::take(&mut lines, wanted, mode, Some(&self.lines), false)?;
+        super::sweep::rebuild_dc(&mut lines, wanted)?;
+        Ok(DirectGrid {
+            steps: super::sweep::inner_grid(&lines, &self.grid.defaults, None, true)?,
+            sites: axis_sites(&lines)?,
+            rows,
+        })
+    }
+
+    // An axis first discovered in two different arms has no common
+    // predecessor for check_bounds. Direct lowering uses the first arm's
+    // defaults everywhere, so verify them at the other arm's actual points.
+    fn check_direct_steps(&self, first: &DirectGrid, other: &DirectGrid) -> Result<()> {
+        let sites = &other.sites;
+        let (first, other) = (&first.steps, &other.steps);
+        let axes = other.shape.axes();
+        let mismatch = |site: &zams_solve::SourceLine| {
+            format!("{site}: conditional arms require different sweep axes")
+        };
+        for (((a, x), (b, y)), site) in first.shape.axes().iter().zip(axes).zip(sites) {
+            if a != b || !front::same_coordinates(x, y) {
+                return Err(mismatch(site).into());
+            }
+        }
+        // LIST values can depend on the outer coordinates. The grid shape
+        // alone contains only placeholders for these operands.
+        if first.has_lists() || other.has_lists() {
+            let check = |i| -> Result<()> {
+                let a = first.spectre_coordinates(i, BTreeMap::new())?;
+                let b = other.spectre_coordinates(i, BTreeMap::new())?;
+                for ((name, _), site) in axes.iter().zip(sites) {
+                    if a[name].to_bits() != b[name].to_bits() {
+                        return Err(mismatch(site).into());
+                    }
+                }
+                Ok(())
+            };
+            for (_, selection) in &self.runs {
+                match selection {
+                    Some(selected) => {
+                        let width = selected.point_width(&other.shape);
+                        for &point in selected.points.iter() {
+                            (point * width..(point + 1) * width).try_for_each(check)?;
+                        }
+                    }
+                    None => (0..other.shape.point_count()).try_for_each(check)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn contains(
+        &self,
+        point: usize,
+        grid: &zams_solve::SweepGrid,
+        rows: Option<&crate::rows::RowAxis>,
+    ) -> Result<bool> {
+        for (_, selection) in &self.runs {
+            if let Some(selection) = selection {
+                if !selection.contains(point, grid, rows)? {
+                    continue;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn new(
+        mut lines: Vec<Line>,
+        included_guards: Vec<Line>,
+        included_dc: Vec<Line>,
+    ) -> Result<Self> {
+        Ok(Self {
+            grid: BatchGrid::new(&mut lines)?,
+            lines,
+            included_guards,
+            included_dc,
+            runs: Vec::new(),
+        })
+    }
+}
+
+fn step_or_temp(line: &Line) -> bool {
+    let cmd = split(&line.text).0;
+    line.spice && (cmd.eq_ignore_ascii_case(".step") || cmd.eq_ignore_ascii_case(".temp"))
+}
+
+fn axis(line: &Line) -> Result<bool> {
+    Ok(step_or_temp(line) && temperature_binding(line)?.is_none())
+}
+
+pub(super) fn extend_aliases(names: &mut BTreeSet<String>, defaults: &BTreeMap<String, String>) {
+    let mut pending: Vec<_> = names.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        for (alias, value) in defaults {
+            if !names.contains(alias) && crate::expr::references_name(value, &name) {
+                names.insert(alias.clone());
+                pending.push(alias.clone());
+            }
+        }
+    }
+}
+
+fn reads_any(line: &Line, names: &BTreeSet<String>) -> bool {
+    names
+        .iter()
+        .any(|name| front::card_references(&line.text, name))
+}
+
+// Native and rebuilt DC sweeps have a fixed SPICE grid. Track both the
+// guards that can change and the declarations they can replace. Carry
+// that context into files only when their include is actually selected.
+#[derive(Clone, Default)]
+pub(super) struct AxisGuards {
+    varying: BTreeSet<String>,
+    conditional: BTreeSet<String>,
+    defaults: BTreeMap<String, String>,
+    axes: Vec<Line>,
+    includes: Vec<zams_solve::SourceLine>,
+    // Keep parent predicates available when a selected file adds a
+    // declaration that can vary. Share the root across point replays.
+    files: Vec<(Option<zams_solve::SourceLine>, std::sync::Arc<[Line]>)>,
+}
+
+impl AxisGuards {
+    pub(super) fn new(
+        lines: &[Line],
+        mut varying: BTreeSet<String>,
+        schedule: &[Line],
+        lowered: &[Line],
+    ) -> Result<Self> {
+        let (defaults, spice_temp) = super::sweep::defaults_with_temperature(schedule)?;
+        if varying.contains("temp") {
+            varying.insert("temper".into());
+            if spice_temp {
+                varying.remove("temp");
+            }
+        }
+        let mut state = Self {
+            varying,
+            defaults,
+            ..Default::default()
+        };
+        let mut scope = super::sweep::ScopeDepth::default();
+        for line in lowered {
+            if scope.top_level(line) && axis(line)? {
+                state.axes.push(line.clone());
+            }
+        }
+        state.check(lines, None)?;
+        Ok(state)
+    }
+
+    fn check(&mut self, lines: &[Line], site: Option<zams_solve::SourceLine>) -> Result<()> {
+        let mut scope = super::sweep::ScopeDepth::default();
+        let mut declarations = Vec::new();
+        for line in lines {
+            if !scope.top_level(line) {
+                continue;
+            }
+            let cmd = split(&line.text).0;
+            if line.is_include()
+                || step_or_temp(line)
+                || (line.spice
+                    && matches!(
+                        crate::cards::lowercase(cmd).as_ref(),
+                        ".if" | ".elseif" | ".endif" | ".param"
+                    ))
+                || (!line.spice && super::is_parameters(&line.text))
+                || temperature_binding(line)?.is_some()
+            {
+                declarations.push(line.clone());
+            }
+        }
+        self.files.push((site, declarations.into()));
+        let reject = |line: &Line| {
+            format!(
+                "{}: conditional SPICE axis depends on a native or rebuilt DC sweep",
+                line.origin
+            )
+        };
+        // A guarded assignment can itself control a later guard. Resolve
+        // these dependencies to a fixed point regardless of card order.
+        loop {
+            self.varying.extend(self.conditional.iter().cloned());
+            extend_aliases(&mut self.varying, &self.defaults);
+            let before = (self.conditional.len(), self.includes.len());
+            for (site, declarations) in &self.files {
+                let inherited = site.as_ref().is_some_and(|at| self.includes.contains(at));
+                let mut guards = Vec::new();
+                for line in declarations.iter() {
+                    let cmd = split(&line.text).0;
+                    if line.spice {
+                        match crate::cards::lowercase(cmd).as_ref() {
+                            ".if" => {
+                                guards.push(reads_any(line, &self.varying));
+                                continue;
+                            }
+                            ".elseif" => {
+                                if let Some(active) = guards.last_mut() {
+                                    *active |= reads_any(line, &self.varying);
+                                }
+                                continue;
+                            }
+                            ".endif" => {
+                                guards.pop();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if inherited || guards.contains(&true) {
+                        if axis(line)? {
+                            return Err(reject(line).into());
+                        }
+                        if line.is_include() && !self.includes.contains(&line.origin) {
+                            self.includes.push(line.origin.clone());
+                        }
+                        self.conditional.extend(
+                            super::sweep::top_defaults(std::slice::from_ref(line))?.into_keys(),
+                        );
+                    }
+                }
+            }
+            if self.conditional.contains("temper") && !self.defaults.contains_key("temp") {
+                self.conditional.insert("temp".into());
+            }
+            if (self.conditional.len(), self.includes.len()) == before {
+                break;
+            }
+        }
+        extend_aliases(&mut self.conditional, &self.defaults);
+        if let Some(axis) = self
+            .axes
+            .iter()
+            .find(|line| reads_any(line, &self.conditional))
+        {
+            return Err(reject(axis).into());
+        }
+        Ok(())
+    }
+}
+
+// A native or rebuilt DC row reselects the circuit, including scalar
+// temperatures. Only the axes belong to the already selected schedule.
+pub(super) fn native_grid(guarded: Vec<Line>, selected: &[Line]) -> Result<Vec<Line>> {
+    let mut scope = super::sweep::ScopeDepth::default();
+    let mut lines = Vec::with_capacity(guarded.len());
+    for line in guarded {
+        if !scope.top_level(&line) || !axis(&line)? {
+            lines.push(line);
+        }
+    }
+    let mut scope = super::sweep::ScopeDepth::default();
+    for line in selected {
+        if scope.top_level(line) && axis(line)? {
+            lines.push(line.clone());
+        }
+    }
+    Ok(lines)
+}
+
+// The selector has to run before either language evaluates a bound.
+// Paramset cells, just like expression-valued lists, can read a guarded
+// declaration. Literal grids need no preliminary include expansion.
+fn needs_defaults(lines: &[Line]) -> Result<bool> {
+    for line in lines {
+        if line.spice {
+            if (step_or_temp(line) || split(&line.text).0.eq_ignore_ascii_case(".dc"))
+                && front::parameterized_axis(&line.text)
+            {
+                return Ok(true);
+            }
+            continue;
+        }
+        let params = if let Some(args) = super::sweep::header(line) {
+            fields(args)
+                .and_then(|w| Params::read(&w))
+                .map_err(|e| super::located(Some(&line.origin), e))?
+        } else if let Some(params) = super::sweep::inline_dc(line)? {
+            params
+        } else {
+            continue;
+        };
+        if params.0.iter().any(|(key, value)| match key.as_str() {
+            "paramset" => true,
+            "values" | "start" | "stop" | "step" | "lin" | "log" | "dec" | "oct" | "center"
+            | "span" => value
+                .split([',', ' ', '\t', '[', ']'])
+                .any(|v| !v.is_empty() && super::number(v).is_err()),
+            _ => false,
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Every direct analysis can replay guards per point, but can expose only
+// one grid. Select it after binding the plot, alter or structural branch.
+pub(super) fn direct<T>(
+    lines: Vec<Line>,
+    wanted: Option<&str>,
+    cards: &mut crate::cards::Cards,
+    compile: impl FnOnce(Vec<Line>, super::Lowering<'_>, &mut crate::cards::Cards) -> Result<T>,
+) -> Result<T> {
+    let mut groups = batch_groups(&lines, cards, Mode::Direct(wanted))?.into_iter();
+    let Some(first) = groups.next() else {
+        return compile(lines, super::Lowering::default(), cards);
+    };
+    // Two arms can keep the same SPICE sites while supplying different
+    // bounds to the same sweep. Compare the resolved coordinates, since
+    // unrelated defaults are allowed to vary across the SPICE corners.
+    let varying_defaults = groups
+        .as_slice()
+        .iter()
+        .any(|g| g.grid.defaults != first.grid.defaults);
+    let first_grid = (varying_defaults && needs_defaults(&first.lines)?)
+        .then(|| first.direct_grid(wanted, cards.source_mode()))
+        .transpose()?;
+    // A deferred DC sweep can supply a direct grid only when every
+    // selected corner runs the same declaration.
+    let dc = &first.included_dc;
+    for group in groups {
+        let other = &group.included_dc;
+        if dc
+            .iter()
+            .map(|l| &l.origin)
+            .ne(other.iter().map(|l| &l.origin))
+        {
+            let site = &dc.iter().chain(other).next().unwrap().origin;
+            return Err(format!("{site}: conditional sweep requires batch analysis").into());
+        }
+        if first.grid.sites != group.grid.sites || first.grid.targets != group.grid.targets {
+            let sites = &first.grid.sites;
+            let other = &group.grid.sites;
+            let site = sites
+                .iter()
+                .find(|s| !other.contains(s))
+                .or_else(|| other.iter().find(|s| !sites.contains(s)))
+                .or_else(|| sites.first())
+                .ok_or("missing conditional sweep site")?;
+            return Err(format!("{site}: conditional arms require different sweep axes").into());
+        }
+        if first.grid.defaults == group.grid.defaults {
+            continue;
+        }
+        if let Some(grid) = &first_grid {
+            let other = group.direct_grid(wanted, cards.source_mode())?;
+            group.check_direct_steps(grid, &other)?;
+            if grid.rows != other.rows {
+                let site = &grid
+                    .rows
+                    .as_ref()
+                    .or(other.rows.as_ref())
+                    .ok_or("missing native sweep")?
+                    .origin;
+                return Err(
+                    format!("{site}: conditional arms require different sweep axes").into(),
+                );
+            }
+        }
+    }
+    let mut selected = native_grid(lines.clone(), &first.lines)?;
+    if !dc.is_empty() {
+        for line in &mut selected {
+            line.inherit_include();
+        }
+        selected.extend_from_slice(dc);
+    }
+    compile(
+        selected,
+        super::Lowering::selected(&lines, Some(&first)),
+        cards,
+    )
+}
+
+fn axis_sites(lines: &[Line]) -> Result<Vec<zams_solve::SourceLine>> {
+    let mut scope = super::sweep::ScopeDepth::default();
+    let mut sites = Vec::new();
+    for line in lines {
+        if scope.top_level(line) && axis(line)? {
+            sites.push(line.origin.clone());
+        }
+    }
+    Ok(sites)
+}
+
+// These declarations are consumed before per-point replay. An inactive
+// sweep must never be lowered as an unconditional one.
+fn check_direct_sweep(lines: &[Line], wanted: &str) -> Result<()> {
+    use super::sweep::{self, Blocks, Card};
+    let line = &lines[0];
+    let reject = || format!("{}: conditional sweep requires batch analysis", line.origin);
+    if wanted == "dc"
+        && ((line.spice && split(&line.text).0.eq_ignore_ascii_case(".dc"))
+            || sweep::inline_dc(line)?.is_some())
+    {
+        return Err(reject().into());
+    }
+    // A native sweep applies only to its child analyses. As in sweep::take,
+    // a block around DC operating points also supplies an OP request.
+    if sweep::header(line).is_some() {
+        let mut blocks = Blocks::default();
+        for child in lines {
+            match blocks.visit(child)? {
+                Card::Analysis(kind) if kind == wanted || (wanted == "op" && kind == "dc") => {
+                    return Err(reject().into());
+                }
+                Card::Close if blocks.depth() == 0 => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Mode<'a> {
+    Batch,
+    Direct(Option<&'a str>),
+}
+
+// A deferred include can introduce several analyses. Select it before
+// counting them, grouping adjacent points that chose the same cards.
+pub(super) fn batch_groups(
+    lines: &[Line],
+    cards: &mut crate::cards::Cards,
+    mode: Mode<'_>,
+) -> Result<Vec<BatchGroup>> {
+    if !lines
+        .iter()
+        .any(|line| line.spice && split(&line.text).0.eq_ignore_ascii_case(".if"))
+    {
+        return Ok(Vec::new());
+    }
+    let mut scope = super::sweep::ScopeDepth::default();
+    let cells = super::front::top_masters(lines)?;
+    let needs_defaults = needs_defaults(lines)?;
+    let wanted = match mode {
+        Mode::Direct(wanted) => super::sweep::requested(lines, wanted),
+        Mode::Batch => None,
+    };
+    let bare: BTreeSet<_> = lines
+        .iter()
+        .filter_map(|line| {
+            let (cmd, args) = split(&line.text);
+            if !line.spice || !cmd.eq_ignore_ascii_case(".step") {
+                return None;
+            }
+            front::step_header(args)
+                .filter(|s| !s.explicit_param)
+                .map(|s| s.name.to_ascii_lowercase())
+        })
+        .collect();
+    let mut guards = super::parameters::Guards::default();
+    let mut guarded = lines
+        .iter()
+        .filter_map(Line::cli_override)
+        .any(|(flag, name)| flag == "--set" && bare.contains(name));
+    for (i, line) in lines.iter().enumerate() {
+        if !scope.top_level(line) || !guards.guarded(line) {
+            continue;
+        }
+        let cmd = split(&line.text).0;
+        if let Some(kind) = wanted {
+            check_direct_sweep(&lines[i..], kind)?;
+        }
+        let parameter = if line.spice {
+            cmd.eq_ignore_ascii_case(".param")
+        } else {
+            super::is_parameters(&line.text)
+        };
+        let scheduled = matches!(mode, Mode::Batch)
+            && if line.spice {
+                crate::cards::Directive::line(&line.text).scheduled()
+            } else {
+                super::sweep::header(line).is_some()
+                    || super::alter::analysis(line, &cells).is_some()
+            };
+        guarded |= step_or_temp(line)
+            || line.is_include()
+            || scheduled
+            || (!bare.is_empty()
+                && (parameter || bare.contains(&line.name().to_ascii_lowercase())))
+            || (needs_defaults
+                && (parameter
+                    || temperature_binding(line)?.is_some()
+                    || nominal_temperature(line)?.is_some()));
+    }
+    if !guarded {
+        return Ok(Vec::new());
+    }
+    let layout = Hierarchy {
+        lines: batch_lines(lines, 0)?,
+        cards: lines.to_vec(),
+        campaign: cards.preloaded.campaign.clone(),
+        batch: true,
+        ..Default::default()
+    };
+    let mut guards = super::parameters::Guards::default();
+    let common = lines
+        .iter()
+        .filter(|l| !guards.guarded(l))
+        .cloned()
+        .collect();
+    let mut initial = BatchGroup::new(common, Vec::new(), Vec::new())?;
+    // A guarded declaration can supply an operand of a common axis. Do
+    // not open speculative includes for grids made entirely of literals.
+    if needs_defaults
+        && initial.lines.iter().any(|line| {
+            initial.grid.sites.contains(&line.origin) && front::parameterized_axis(&line.text)
+        })
+    {
+        // Literal steps already have their operands. Other pending
+        // axes defer only the guards that need their coordinates.
+        let literals = initial
+            .lines
+            .iter()
+            .filter(|line| step_or_temp(line) && !front::parameterized_axis(&line.text))
+            .map(|line| line.origin.clone())
+            .collect::<Vec<_>>();
+        let empty = super::sweep::inner_grid(&[], &BTreeMap::new(), None, true)?;
+        front::select_spectre(
+            &layout,
+            &empty,
+            &literals,
+            &initial.grid.sets,
+            |_| Ok(Some(0)),
+            &mut cards.inputs,
+            |_, _, markers, replay| {
+                let mut selected = Vec::new();
+                for marker in markers {
+                    let (cmd, args) = split(&marker.text);
+                    if cmd == ".spectre_card" {
+                        selected.push(replay.card(args.parse()?)?.clone());
+                    }
+                }
+                initial.grid.defaults = super::sweep::top_defaults(&selected)?;
+                Ok(())
+            },
+        )?;
+    }
+
+    // Each run owns a position in the schedule. A grid extension splits
+    // that position into child runs, even when many non-adjacent positions
+    // share one replay of the extended grid.
+    initial.runs.push((0, None));
+    let mut children = vec![Vec::new()];
+    let mut groups = vec![initial];
+    let mut pending = vec![(0, Vec::new())];
+    while let Some((id, mut previous)) = pending.pop() {
+        let parents = std::mem::take(&mut groups[id].runs);
+        let base = &groups[id];
+        let key = &base.grid;
+        let grid = base.steps()?;
+        let count = grid.shape.point_count();
+        crate::limits::points("Spectre sweep", count)?;
+        previous.push(key.targets.clone());
+        // All parents were selected on the same grid. Project once per
+        // point, including when a new axis precedes the original axes.
+        let mut owner = BTreeMap::new();
+        for (run, selection) in &parents {
+            if let Some(selection) = selection {
+                owner.extend(selection.points.iter().map(|&i| (i, *run)));
+            }
+        }
+        // Include indices belong to this replay. Intern the selections
+        // locally so equal IDs from another expansion can never alias.
+        let mut cache = BTreeMap::new();
+        let mut selected = Vec::<BatchGroup>::new();
+        let mut runs = BTreeMap::<usize, Vec<(usize, Vec<usize>)>>::new();
+        front::select_spectre(
+            &layout,
+            &grid,
+            &key.sites,
+            &key.sets,
+            |i| match &parents[0].1 {
+                None => Ok(Some(parents[0].0)),
+                Some(selection) => Ok(owner
+                    .get(&selection.project(i, &grid.shape, None)?)
+                    .copied()),
+            },
+            &mut cards.inputs,
+            |parent, i, markers, replay| {
+                let mut ids = Vec::new();
+                for marker in markers {
+                    let (cmd, args) = split(&marker.text);
+                    if matches!(cmd, ".spectre_card" | ".spectre_axis" | ".spectre_guard") {
+                        ids.push((args.parse::<usize>()?, cmd == ".spectre_guard"));
+                    }
+                }
+                let index = if let Some(&index) = cache.get(&ids) {
+                    index
+                } else {
+                    let mut active = Vec::new();
+                    let mut guards = Vec::new();
+                    let mut dc_sites = Vec::new();
+                    for &(id, guard) in &ids {
+                        let line = replay.card(id)?;
+                        if let Some(kind) = wanted.filter(|_| id >= lines.len()) {
+                            if matches!(mode, Mode::Direct(Some("dc")))
+                                && line.spice
+                                && split(&line.text).0.eq_ignore_ascii_case(".dc")
+                            {
+                                dc_sites.push(active.len());
+                            } else {
+                                check_direct_sweep(&replay.included[id - lines.len()..], kind)?;
+                            }
+                        }
+                        let dest = if guard { &mut guards } else { &mut active };
+                        dest.push(line.clone());
+                    }
+                    // A later declaration can identify an R-prefixed source.
+                    let mut included_dc = Vec::new();
+                    for site in dc_sites {
+                        if !super::sweep::is_rebuilt_dc(&active, site) {
+                            check_direct_sweep(&active[site..], "dc")?;
+                        }
+                        included_dc.push(active[site].clone());
+                    }
+                    let group = BatchGroup::new(active, guards, included_dc)?;
+                    key.check_bounds(&group.grid, &group.lines)?;
+                    // Replay discards provisional device and analysis choices.
+                    // Intern by grid until those choices become final.
+                    let reselect =
+                        group.grid.sites != key.sites || group.grid.targets != key.targets;
+                    let index = selected
+                        .iter()
+                        .position(|g| reselect && g.grid == group.grid)
+                        .unwrap_or_else(|| {
+                            selected.push(group);
+                            selected.len() - 1
+                        });
+                    cache.insert(ids, index);
+                    index
+                };
+                let runs = runs.entry(parent).or_default();
+                if let Some((_, points)) = runs.last_mut().filter(|(last, _)| *last == index) {
+                    points.push(i);
+                } else {
+                    runs.push((index, vec![i]));
+                }
+                Ok(())
+            },
+        )?;
+        let axes: std::sync::Arc<[_]> = grid
+            .shape
+            .axes()
+            .iter()
+            .zip(&key.sites)
+            .map(|((name, values), site)| (name.clone(), values.len(), site.clone()))
+            .collect();
+        for (parent, runs) in runs {
+            for (index, points) in runs {
+                let selection = (points.len() != count).then(|| super::BatchSelection {
+                    axes: axes.clone(),
+                    points: points.into(),
+                });
+                let run = children.len();
+                children[parent].push(run);
+                children.push(Vec::new());
+                selected[index].runs.push((run, selection));
+            }
+        }
+        let start = groups.len();
+        for (index, group) in selected.iter().enumerate().rev() {
+            let next = &group.grid;
+            if next.sites == key.sites && next.targets == key.targets {
+                continue;
+            }
+            if let Some(site) = key.sites.iter().find(|site| !next.sites.contains(site)) {
+                return Err(format!("{site}: cyclic conditional sweep axis").into());
+            }
+            let extend = next.sites.len() > key.sites.len();
+            if !extend && previous.contains(&next.targets) {
+                return Err(format!("{}: cyclic conditional sweep target", key.sites[0]).into());
+            }
+            let history = if extend { Vec::new() } else { previous.clone() };
+            pending.push((start + index, history));
+        }
+        groups.extend(selected);
+    }
+    groups.retain(|group| !group.runs.is_empty());
+    // Restore depth-first run order independently of replay order.
+    let mut order = vec![0; children.len()];
+    let mut stack = vec![0];
+    let mut ordinal = 0;
+    while let Some(run) = stack.pop() {
+        if children[run].is_empty() {
+            order[run] = ordinal;
+            ordinal += 1;
+        } else {
+            stack.extend(children[run].iter().rev().copied());
+        }
+    }
+    for group in &mut groups {
+        for (run, _) in &mut group.runs {
+            *run = order[*run];
+        }
+        group.runs.sort_by_key(|r| r.0);
+    }
+    groups.sort_by_key(|group| group.runs[0].0);
+    Ok(groups)
+}
+
+#[derive(Default)]
 pub(crate) struct Hierarchy {
     pub(crate) network: Option<std::sync::Arc<crate::rc::Network>>,
+    batch: bool,
+    pub(super) fixed_axes: bool,
+    pub(super) device_steps: BTreeMap<String, String>,
+    pub(super) axis_guards: Option<Box<AxisGuards>>,
     pub(crate) warnings: Option<std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>>,
     pub(super) campaign: Option<std::sync::Arc<crate::cards::CampaignSources>>,
     pub(crate) swaps: Option<front::views::Swaps>,
@@ -339,23 +1228,17 @@ impl Hierarchy {
             declarations.cell(index, master)
         })?;
         Ok(Self {
-            network: None,
-            warnings: None,
-            campaign: None,
-            swaps: None,
-            deferred_views: None,
             lines: hierarchy,
-            behavior_names: BTreeMap::new(),
             include_scopes: lines
                 .iter()
                 .any(Line::is_include)
                 .then(|| Box::new(declarations)),
-            sources: Default::default(),
             cards: if selected.is_none() {
                 lines.to_vec()
             } else {
                 Vec::new()
             },
+            ..Default::default()
         })
     }
 
@@ -416,7 +1299,7 @@ impl Hierarchy {
                     && (scoped_spice_card(&line.text)
                         || crate::cards::commercial::hierarchy_option(cmd, args)))
                     || [
-                        ".subckt", ".ends", ".param", ".if", ".elseif", ".else", ".endif",
+                        ".subckt", ".ends", ".param", ".func", ".if", ".elseif", ".else", ".endif",
                     ]
                     .iter()
                     .any(|k| cmd.eq_ignore_ascii_case(k))
@@ -499,6 +1382,7 @@ pub(crate) struct Replay<'a> {
     // The selected root knows whether a temper coordinate is physical.
     pub(crate) swept_temperature: Option<f64>,
     layout: &'a Hierarchy,
+    axis_guards: Option<Box<AxisGuards>>,
     included: Vec<Line>,
     // A selected include can introduce private cells and further guarded
     // includes. Keep the declaration table and enclosing directive by offset.
@@ -510,6 +1394,7 @@ impl<'a> Replay<'a> {
         Self {
             layout,
             swept_temperature: None,
+            axis_guards: None,
             included: Vec::new(),
             scopes: BTreeMap::new(),
         }
@@ -523,10 +1408,44 @@ impl<'a> Replay<'a> {
         let directive = self.card(index)?;
         let mut lines =
             super::input::selected_include(directive, inputs, self.layout.campaign.as_deref())?;
+        if self.layout.batch {
+            let cards = batch_lines(&lines, self.layout.cards.len() + self.included.len())?;
+            self.included.extend(lines);
+            return Ok(cards);
+        }
+        if let Some(initial) = &self.layout.axis_guards {
+            let at = directive.origin.clone();
+            let state = self.axis_guards.get_or_insert_with(|| initial.clone());
+            state.check(&lines, Some(at))?;
+        }
+        // native_grid already installed each selected axis once. The
+        // deferred file still supplies devices and scalar temperatures.
+        if self.layout.fixed_axes {
+            lines = native_grid(lines, &[])?;
+        }
+        let root = self
+            .layout
+            .include_scopes
+            .as_ref()
+            .ok_or("missing include scope")?;
         super::lower_spice(&mut lines, inputs)?;
+        // A nested include is top-level only if every enclosing directive
+        // is. Never bind a same-named local device in a subcircuit.
+        let mut site = index;
+        let mut top = true;
+        while let Some((&start, (table, parent))) = self.scopes.range(..=site).next_back() {
+            top &= table.top_level(site - start);
+            site = *parent;
+        }
+        top &= root.top_level(site);
+        if top && !self.layout.device_steps.is_empty() {
+            super::sweep::bind_devices(&mut lines, &self.layout.device_steps)?;
+        }
+        let mut scope = super::sweep::ScopeDepth::default();
         for line in &mut lines {
+            let at_root = top && scope.top_level(line);
             let replacement = if line.spice {
-                self.layout.sources.lower(&line.text, false)
+                self.layout.sources.lower(&line.text, at_root)
             } else {
                 super::front::normalize_pins(&line.text)
             };
@@ -536,11 +1455,6 @@ impl<'a> Replay<'a> {
         }
         let offset = self.layout.cards.len() + self.included.len();
         let declarations = super::structural::declarations(&lines)?;
-        let root = self
-            .layout
-            .include_scopes
-            .as_ref()
-            .ok_or("missing include scope")?;
         let hierarchy = Hierarchy::translate(&lines, None, offset, |local, master| {
             // Resolve forward declarations in this file first. A local model
             // also shadows a cell from an enclosing file.
@@ -564,6 +1478,27 @@ impl<'a> Replay<'a> {
         }
         self.included.extend(lines);
         Ok(hierarchy)
+    }
+
+    // Both languages lower parameter cards to .param. Consult the winning
+    // declaration, including overrides from a selected include.
+    pub(crate) fn spice_parameter(&self, origin: &zams_solve::SourceLine) -> bool {
+        self.layout
+            .cards
+            .iter()
+            .chain(&self.included)
+            .any(|line| line.spice && &line.origin == origin)
+    }
+
+    pub(crate) fn axis_name(&self, index: usize) -> Result<String> {
+        let line = self.card(index)?;
+        let (cmd, args) = split(&line.text);
+        if cmd.eq_ignore_ascii_case(".temp") {
+            return Ok("temp".into());
+        }
+        front::step_name(args)
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| format!("{}: missing .step target", line.origin).into())
     }
 
     fn card(&self, index: usize) -> Result<&Line> {
@@ -629,10 +1564,11 @@ impl<'a> Replay<'a> {
         index: usize,
         env: &impl front::ParameterLookup,
         path: &str,
+        functions: Option<&front::Functions>,
     ) -> Result<String> {
         let line = self.card(index)?;
         let mut marker = format!(".spectre_card {index}");
-        let name = split(&line.text).0.split('(').next().unwrap_or_default();
+        let name = line.name();
         if self.layout.sources.samples(path, name) {
             if line.spice {
                 if let Some(text) = self.layout.sources.lower_sampled(&line.text)? {
@@ -656,7 +1592,20 @@ impl<'a> Replay<'a> {
                 }
             }
         }
-        if !line.spice {
+        if line.spice {
+            // The SPICE selector sees only the marker. Expand the actual
+            // device in the same function scope as its selected guards.
+            if let Some(functions) = functions {
+                let mut card = SpiceLine {
+                    text: line.text.clone(),
+                    source: Some(line.origin.clone()),
+                };
+                functions.line(&mut card)?;
+                if card.text != line.text {
+                    return Ok(format!("{marker} {}", card.text));
+                }
+            }
+        } else {
             if let Some(GeneratedDevice {
                 header,
                 mut params,
@@ -712,12 +1661,7 @@ pub(super) fn source_steps(lines: &[Line], sources: &front::Sources) -> Result<B
             if !scope.top_level(line) {
                 continue;
             }
-            let cmd = split(&line.text).0;
-            let name = cmd
-                .split('(')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
+            let name = line.name().to_ascii_lowercase();
             if name.starts_with(['v', 'i'])
                 && sources.is_stepped(&name)
                 && (line.spice
@@ -749,7 +1693,6 @@ impl Layout {
             conditional,
             hierarchy,
             source_steps,
-            device_steps: BTreeMap::new(),
             replay: None,
             directory: dir.into(),
         })
@@ -818,7 +1761,7 @@ impl Layout {
                 ));
             }
         }
-        for (axis, operand) in &self.device_steps {
+        for (axis, operand) in &self.hierarchy.device_steps {
             // The initial expansion builds the grid. A stepped L with IC
             // or m needs a scalar even here, before any points are solved.
             let value = if bound {
@@ -950,6 +1893,30 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_grid_mismatch_locates_the_changed_or_missing_axis() -> Result<()> {
+        let site = zams_solve::SourceLine {
+            file: Path::new("sweep.inc").into(),
+            line: 9,
+        };
+        let selection = super::super::BatchSelection {
+            axes: [("x".into(), 2, site.clone())].into(),
+            points: [0].into(),
+        };
+        for lines in [
+            vec![],
+            vec![Line::directive(".step param x list 1".into(), site.clone())],
+        ] {
+            let grid = super::super::sweep::inner_grid(&lines, &BTreeMap::new(), None, true)?;
+            let error = selection.contains(0, &grid.shape, None).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "sweep.inc:9: conditional analysis grid mismatch"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn conditional_parameters_follow_each_instances_sample() -> Result<()> {

@@ -157,6 +157,7 @@ pub struct Cards {
     pub stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
     pub(crate) sets: Vec<ParameterOverride>,
+    pub(crate) pending_overrides: Option<Box<crate::deck::Overrides>>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.
     pub(crate) view_errors: Vec<String>,
@@ -191,6 +192,7 @@ pub struct Cards {
     pub statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
     pub spectre: Vec<crate::spectre::Template>,
     pub(crate) spectre_batch: Vec<crate::spectre::BatchAnalysis>,
+    pub(crate) spectre_templates: Vec<Cards>,
     // Native elaboration keeps the first card of each literal run here.
     // Its source location identifies the remaining borrowed physical lines.
     pub lines: Vec<SpiceLine>,
@@ -1834,27 +1836,26 @@ impl Cards {
         force_waveform: bool,
         sampled_source: Option<&str>,
     ) -> Result<Self> {
-        Self::load_with_options(
+        Self::default().load_with_options(
             path,
             meter_native_lines,
             analysis,
             force_waveform.then_some(SourceMode::Waveform),
             sampled_source.as_slice(),
             false,
-            None,
         )
     }
     pub(crate) fn load_with_options(
+        self,
         path: &Path,
         meter_native_lines: bool,
         analysis: Option<&str>,
         source_override: Option<SourceMode>,
         sampled_sources: &[&str],
         check_ie_invariance: bool,
-        sens_rc: Option<Arc<crate::deck::SensRc>>,
     ) -> Result<Self> {
         let mut cards = Self {
-            stream_rc: !meter_native_lines && !check_ie_invariance && sens_rc.is_none(),
+            stream_rc: !meter_native_lines && !check_ie_invariance && self.sens_rc.is_none(),
             sampled_sources: sampled_sources
                 .iter()
                 .map(|s| s.to_ascii_lowercase())
@@ -1865,8 +1866,7 @@ impl Cards {
             source_override,
             meter_native_lines,
             check_ie_invariance,
-            sens_rc,
-            ..Self::default()
+            ..self
         };
         Self::load_root(&mut cards, path, analysis, None)?;
         // The frequency override selects AC rows and Spectre epochs. Once

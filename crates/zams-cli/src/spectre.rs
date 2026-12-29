@@ -467,7 +467,7 @@ pub(crate) fn check_statement(
     Template::read_lines(
         vec![line],
         origin.file.parent().unwrap_or(Path::new(".")),
-        None,
+        Default::default(),
         None,
         None,
         false,
@@ -816,11 +816,74 @@ struct SpAnalysis {
     noise: Option<bool>,
 }
 
+#[derive(Clone)]
+pub(crate) struct BatchSelection {
+    pub axes: std::sync::Arc<[(String, usize, SourceLine)]>,
+    pub points: std::sync::Arc<[usize]>,
+}
+
+impl BatchSelection {
+    // Rebuilt DC axes are appended after the selected SPICE axes. Each
+    // original slot now owns a contiguous curve, including repeated biases.
+    pub(super) fn point_width(&self, grid: &SweepGrid) -> usize {
+        grid.axes()
+            .iter()
+            .skip(self.axes.len())
+            .map(|(_, values)| values.len())
+            .product()
+    }
+
+    // Project by slot, not value. A selected arm can insert axes anywhere,
+    // and a rebuilt DC curve can add more at the end.
+    pub(super) fn contains(
+        &self,
+        index: usize,
+        grid: &SweepGrid,
+        rows: Option<&crate::rows::RowAxis>,
+    ) -> Result<bool> {
+        let point = self.project(index, grid, rows)?;
+        Ok(self.points.binary_search(&point).is_ok())
+    }
+
+    fn project(
+        &self,
+        mut index: usize,
+        grid: &SweepGrid,
+        rows: Option<&crate::rows::RowAxis>,
+    ) -> Result<usize> {
+        let mut common = self.axes.iter().rev().peekable();
+        let mut point = 0;
+        let mut stride = 1;
+        for (name, values) in grid.axes().iter().rev() {
+            if let Some((_, count, site)) = common.next_if(|(axis, ..)| axis == name) {
+                if *count != values.len() {
+                    return Err(format!("{site}: conditional analysis grid mismatch").into());
+                }
+                point += (index % count) * stride;
+                stride *= count;
+            }
+            index /= values.len();
+        }
+        // Native sweep rows are outside the SPICE grid. A paramset still
+        // contributes a single slot, regardless of its number of columns.
+        for (name, count, site) in common {
+            let axis = rows
+                .and_then(|r| r.axes().find(|a| a.columns.contains(name)))
+                .filter(|a| a.rows.len() == *count)
+                .ok_or_else(|| format!("{site}: conditional analysis grid mismatch"))?;
+            point += axis.index(index) * stride;
+            stride *= count;
+        }
+        Ok(point)
+    }
+}
+
 pub(crate) struct BatchAnalysis {
     pub kind: crate::cards::Analysis,
     pub origin: SourceLine,
     // Structural sweeps share the template compiled for the selected arms.
-    pub point: Option<Box<crate::cards::Cards>>,
+    pub point: Option<usize>,
+    pub selection: Option<BatchSelection>,
 }
 
 impl BatchAnalysis {
@@ -844,6 +907,7 @@ impl BatchAnalysis {
             kind,
             origin: origin.clone(),
             point: None,
+            selection: None,
         }
     }
 }
@@ -853,7 +917,7 @@ pub struct Template {
     info: InfoCards,
     pub(super) epoch: Option<usize>,
     variant_by_point: Vec<usize>,
-    // Later control plots can cover a subset of the Cartesian grid.
+    // A control plot or guarded batch run can cover a subset of the grid.
     pub(super) grid_points: Vec<usize>,
     // Inner axis values in plot point order, frozen at structural selection.
     structural_coordinates: Vec<f64>,
@@ -905,6 +969,7 @@ enum InstanceName {
     Renamed(String, String),
 }
 const LOWERED: &str = "<translated-spectre>";
+pub(crate) const CLI_ORIGIN: &str = "<command line>";
 // Keep the lowered cards and source map shared. The solver accepts overrides
 // through .step, so append singleton axes for just the requested table row.
 struct RowText {
@@ -917,6 +982,74 @@ fn compile_solver(text: &str, dir: &Path, origins: &[Option<SourceLine>]) -> Res
     SpiceTemplate::spectre(text, Path::new(LOWERED), dir, &mut BTreeSet::new())
         .map_err(|e| remap(origins, e))?
         .ok_or_else(|| error("missing Spectre language header"))
+}
+
+// A batch can bind devices from the guarded circuit while its sweep
+// declarations come from the selected arm. Retain the predicates too, since
+// they may be the only use of a free .step parameter.
+#[derive(Clone, Copy, Default)]
+struct Lowering<'a> {
+    original: Option<(&'a str, &'a Path)>,
+    group: Option<&'a sampling::BatchGroup>,
+    guarded: &'a [input::Line],
+}
+
+impl<'a> Lowering<'a> {
+    fn selected(guarded: &'a [input::Line], group: Option<&'a sampling::BatchGroup>) -> Self {
+        Self {
+            group,
+            guarded,
+            original: None,
+        }
+    }
+
+    fn schedule(self) -> Option<&'a [input::Line]> {
+        self.group.map(|g| g.lines.as_slice())
+    }
+
+    fn targets(self) -> Option<&'a BTreeSet<String>> {
+        self.group.map(|g| &g.grid.targets)
+    }
+
+    fn native_sweep(&self, selected: &[input::Line]) -> bool {
+        self.group.is_some()
+            && selected.iter().any(|line| {
+                sweep::header(line).is_some() || matches!(sweep::inline_dc(line), Ok(Some(_)))
+            })
+    }
+
+    fn rebuilt_dc(&self, selected: &[input::Line]) -> bool {
+        self.group.is_some() && (0..selected.len()).any(|i| sweep::is_rebuilt_dc(selected, i))
+    }
+
+    fn replay_sweep(&self, selected: &[input::Line]) -> bool {
+        self.native_sweep(selected) || self.rebuilt_dc(selected)
+    }
+
+    fn guarded_sweep(
+        &self,
+        analysis: alter::BatchAnalysis,
+        origin: &SourceLine,
+        selected: &[input::Line],
+    ) -> Result<Vec<input::Line>> {
+        if let Some((_, _, guarded)) = alter::batch_analyses(self.guarded)?
+            .find(|(run, site, _)| *site == origin && run.run == analysis.run)
+        {
+            return sampling::native_grid(guarded, selected);
+        }
+        // A deferred file's analysis has no site in the unexpanded deck.
+        // Replay its circuit without scheduling the included analyses again.
+        if let Some((_, dc)) = selected
+            .iter()
+            .enumerate()
+            .find(|(i, line)| &line.origin == origin && sweep::is_rebuilt_dc(selected, *i))
+        {
+            let mut guarded = alter::declarations_only(self.guarded.to_vec())?;
+            guarded.push(dc.clone());
+            return sampling::native_grid(guarded, selected);
+        }
+        Err(format!("{origin}: native sweep inside a conditional include").into())
+    }
 }
 
 impl Template {
@@ -971,6 +1104,15 @@ impl Template {
             cards.preloaded.campaign.as_deref(),
             cards.invocation,
         )?;
+        let mut overrides = None;
+        if flat.lines.iter().any(|l| l.spice) {
+            if let Some(cli) = cards.pending_overrides.take() {
+                if !flat.conditions.path.is_empty() {
+                    return Err("--temp and --set are unsupported in mixed decks with a structural Spectre if".into());
+                }
+                overrides = Some(flat.apply_overrides(*cli)?);
+            }
+        }
         sampling::prepare_widths(
             &mut flat.lines,
             cards.analysis.as_deref() == Some("dcmatch"),
@@ -1045,53 +1187,75 @@ impl Template {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("scs")))
         {
-            let mut compile = |epoch, lines: &[input::Line]| {
-                Self::batch_analyses(lines, cards, |analysis, selected, point| {
-                    Self::read_lines(
-                        selected,
-                        dir,
-                        None,
-                        epoch,
-                        Some(analysis.kind),
-                        false,
-                        point,
+            let compile =
+                |epoch: Option<usize>, lines: &[input::Line], cards: &mut crate::cards::Cards| {
+                    Self::batch_analyses(
+                        lines,
+                        cards,
+                        epoch.is_none(),
+                        |analysis, selected, source, point| {
+                            Self::read_lines(
+                                selected,
+                                dir,
+                                source,
+                                epoch,
+                                Some(analysis.kind),
+                                false,
+                                point,
+                            )
+                        },
                     )
-                })
-            };
+                };
             if has_alters {
-                alter::epochs(flat, None, None, |index, lines, _| {
-                    compile(Some(index), &lines)
+                alter::batch_epochs(flat, cards, |index, lines, _, _, cards| {
+                    compile(Some(index), lines, cards)
                 })?;
             } else {
-                compile(None, &flat.lines)?;
+                compile(None, &flat.lines, cards)?;
                 if cards.spectre_batch.is_empty() {
-                    Self::read_lines(flat.lines, dir, None, None, wanted, false, cards)?;
+                    Self::read_lines(
+                        flat.lines,
+                        dir,
+                        Default::default(),
+                        None,
+                        wanted,
+                        false,
+                        cards,
+                    )?;
                 }
             }
-            return Ok(true);
-        }
-        if !flat.conditions.path.is_empty() {
+        } else if !flat.conditions.path.is_empty() {
             structural::compile(src, path, dir, wanted, flat, &runs, cards)?;
-        } else if runs.len() > 1 {
-            for (plot, lines) in input::plots(flat.lines, &runs) {
-                Self::read_lines(lines, dir, None, plot, wanted, false, cards)?;
-            }
-        } else if has_alters {
-            alter::epochs(flat, wanted, None, |ordinal, lines, _| {
-                Self::read_lines(lines, dir, None, Some(ordinal), wanted, false, cards)
-            })?;
         } else {
-            Self::read_lines(
-                flat.lines,
-                dir,
-                (!flat.translated).then_some((src, path)),
-                None,
-                wanted,
-                false,
-                cards,
-            )?;
+            let mut direct = |lines, epoch, original: Option<(&str, &Path)>| {
+                sampling::direct(lines, wanted, cards, |lines, source, cards| {
+                    let source = Lowering {
+                        original: original.filter(|_| source.schedule().is_none()),
+                        ..source
+                    };
+                    Self::read_lines(lines, dir, source, epoch, wanted, false, cards)
+                })
+            };
+            if runs.len() > 1 {
+                for (plot, lines) in input::plots(flat.lines, &runs) {
+                    direct(lines, plot, None)?;
+                }
+            } else if has_alters {
+                alter::epochs(flat, wanted, None, |ordinal, lines, _| {
+                    direct(lines, Some(ordinal), None)
+                })?;
+            } else {
+                direct(flat.lines, None, (!flat.translated).then_some((src, path)))?;
+            }
         }
-        if has_alters && cards.spectre.is_empty() && cards.spectre_batch.is_empty() {
+        if let Some(overrides) = overrides {
+            overrides.validate(cards)?;
+        }
+        if !cards.invocation.sequential
+            && has_alters
+            && cards.spectre.is_empty()
+            && cards.spectre_batch.is_empty()
+        {
             return Err("no matching analysis in Spectre alter epochs".into());
         }
         Ok(true)
@@ -1110,44 +1274,137 @@ impl Template {
         point
     }
 
+    fn batch_schedule(
+        lines: &[input::Line],
+        cards: &mut crate::cards::Cards,
+        implicit_op: bool,
+    ) -> Result<Vec<sampling::BatchGroup>> {
+        let mut groups = sampling::batch_groups(lines, cards, sampling::Mode::Batch)?;
+        // If no arm declares an active analysis, use the same selected
+        // schedules for the implicit OP. Re-reading the raw deck here
+        // would revive inactive steps and includes.
+        if implicit_op
+            && !groups.is_empty()
+            && cards.control.program.is_empty()
+            && groups
+                .iter()
+                .all(|g| alter::batch_analyses(&g.lines).is_ok_and(|a| a.len() == 0))
+        {
+            crate::front::warn_option_once(
+                cards,
+                "no analysis declared, computing the operating point".into(),
+            );
+            for group in &mut groups {
+                group.lines.push(input::Line::directive(
+                    ".op".into(),
+                    lines[0].origin.clone(),
+                ));
+            }
+        }
+        Ok(groups)
+    }
+
     fn batch_analyses(
         lines: &[input::Line],
         cards: &mut crate::cards::Cards,
+        implicit_op: bool,
         mut compile: impl FnMut(
             alter::BatchAnalysis,
             Vec<input::Line>,
+            Lowering<'_>,
             &mut crate::cards::Cards,
         ) -> Result<()>,
     ) -> Result<()> {
-        for (analysis, origin, selected) in alter::batch_analyses(lines)? {
-            let mut point = Self::batch_point(cards, Some(analysis.kind.into()));
-            point.control = std::mem::take(&mut cards.control);
-            let compiled = compile(analysis, selected, &mut point);
-            cards.control = std::mem::take(&mut point.control);
-            compiled?;
-            // Only lowering knows whether a bare dc inside a sweep became
-            // an independent-source scan or a sequence of operating points.
-            let mut run = analysis.run;
-            if run == crate::cards::Analysis::Dc {
-                for template in &mut point.spectre {
-                    template.continue_dc_source();
-                }
-                if !point.spectre.iter().any(|t| t.has_dc_sweep)
-                    && !point
-                        .lines
+        let groups = Self::batch_schedule(lines, cards, implicit_op)?;
+        let mut ordered = Vec::<(usize, BatchAnalysis)>::new();
+        let mut native = Vec::<(&sampling::BatchGrid, usize, Vec<usize>)>::new();
+        let all = [(0, None)];
+        for group in groups
+            .iter()
+            .map(Some)
+            .chain(groups.is_empty().then_some(None))
+        {
+            let source = Lowering::selected(lines, group);
+            let schedule = source.schedule().unwrap_or(lines);
+            let runs = group.map_or(all.as_slice(), |g| g.runs.as_slice());
+            for (analysis, origin, mut selected) in alter::batch_analyses(schedule)? {
+                // A native sweep binds the guarded circuit at every row. All
+                // arms with the same grid and defaults share its row order
+                // and continuation, even if a sibling changes the ordinal.
+                let sweep = group.filter(|_| source.native_sweep(&selected));
+                if let Some(group) = sweep {
+                    let points = runs
                         .iter()
-                        .any(|l| split(&l.text).0.eq_ignore_ascii_case(".dc"))
-                {
-                    run = crate::cards::Analysis::Op;
+                        .filter_map(|(_, s)| s.as_ref())
+                        .flat_map(|s| s.points.iter().copied());
+                    if let Some((_, _, union)) = native.iter_mut().find(|(grid, i, _)| {
+                        *grid == &group.grid && ordered[*i].1.origin == *origin
+                    }) {
+                        union.extend(points);
+                        continue;
+                    }
+                    native.push((&group.grid, ordered.len(), points.collect()));
+                }
+                // A rebuilt DC curve runs inside each SPICE corner. Replay
+                // its guards but keep alternating runs in their original order.
+                if sweep.is_some() || source.rebuilt_dc(&selected) {
+                    selected = source.guarded_sweep(analysis, origin, &selected)?;
+                }
+                let mut point = Self::batch_point(cards, Some(analysis.kind.into()));
+                point.control = std::mem::take(&mut cards.control);
+                let compiled = compile(analysis, selected, source, &mut point);
+                cards.control = std::mem::take(&mut point.control);
+                compiled?;
+                // Only lowering knows whether a bare dc inside a sweep became
+                // an independent-source scan or a sequence of operating points.
+                let mut run = analysis.run;
+                if run == crate::cards::Analysis::Dc {
+                    for template in &mut point.spectre {
+                        template.continue_dc_source();
+                    }
+                    if !point.spectre.iter().any(|t| t.has_dc_sweep)
+                        && !point
+                            .lines
+                            .iter()
+                            .any(|l| split(&l.text).0.eq_ignore_ascii_case(".dc"))
+                    {
+                        run = crate::cards::Analysis::Op;
+                    }
+                }
+                cards.inputs.append(&mut point.inputs);
+                let index = cards.spectre_templates.len();
+                cards.spectre_templates.push(point);
+                for (order, selection) in runs {
+                    ordered.push((
+                        *order,
+                        BatchAnalysis {
+                            kind: run,
+                            origin: origin.clone(),
+                            point: Some(index),
+                            selection: selection.clone(),
+                        },
+                    ));
+                    if sweep.is_some() {
+                        break;
+                    }
                 }
             }
-            cards.inputs.append(&mut point.inputs);
-            cards.spectre_batch.push(BatchAnalysis {
-                kind: run,
-                origin: origin.clone(),
-                point: Some(Box::new(point)),
-            });
         }
+        for (_, i, mut points) in native {
+            if let Some(selection) = &mut ordered[i].1.selection {
+                points.sort_unstable();
+                points.dedup();
+                if points.len() == selection.axes.iter().map(|(_, n, _)| n).product::<usize>() {
+                    ordered[i].1.selection = None;
+                } else {
+                    selection.points = points.into();
+                }
+            }
+        }
+        ordered.sort_by_key(|(order, _)| *order);
+        cards
+            .spectre_batch
+            .extend(ordered.into_iter().map(|(_, analysis)| analysis));
         Ok(())
     }
 
@@ -1191,7 +1448,7 @@ impl Template {
         Self::read_lines(
             lines,
             &input.dir,
-            None,
+            Lowering::default(),
             template.epoch,
             cards.analysis.as_deref(),
             false,
@@ -1209,7 +1466,7 @@ impl Template {
     fn read_lines(
         mut lines: Vec<input::Line>,
         dir: &Path,
-        original: Option<(&str, &Path)>,
+        source: Lowering<'_>,
         epoch: Option<usize>,
         wanted: Option<&str>,
         structural: bool,
@@ -1402,8 +1659,37 @@ impl Template {
                 .iter()
                 .any(|line| line.spice && split(&line.text).0.eq_ignore_ascii_case(".assert")),
         );
-        let (rows, mut changed) = sweep::take(&mut lines, wanted, mode)?;
+        let (rows, mut changed) = sweep::take(
+            &mut lines,
+            wanted,
+            mode,
+            source.schedule(),
+            cards.invocation.sequential,
+        )?;
         let dc = sweep::rebuild_dc(&mut lines, wanted)?;
+        let axis_guards =
+            if let Some(schedule) = source.schedule().filter(|_| rows.is_some() || dc.is_some()) {
+                // DC source and resistor operands do not override same-named
+                // parameters. Only temperature can change a guard directly.
+                let varying = rows
+                    .iter()
+                    .flat_map(|r| r.parameters())
+                    .chain(
+                        dc.iter()
+                            .flat_map(|d| d.inner.iter().chain(&d.outer_name))
+                            .filter(|name| *name == "temp"),
+                    )
+                    .cloned()
+                    .collect();
+                Some(Box::new(sampling::AxisGuards::new(
+                    source.guarded,
+                    varying,
+                    schedule,
+                    &lines,
+                )?))
+            } else {
+                None
+            };
         changed |= dc.is_some();
         changed |= saved;
         for line in &lines {
@@ -1495,11 +1781,15 @@ impl Template {
             }));
             changed = true;
         }
-        let device_steps = sweep::bind_steps(&mut lines, dc.as_ref())?;
+        let device_steps = sweep::bind_steps(&lines, dc.as_ref(), Some(source))?;
+        sweep::bind_devices(&mut lines, &device_steps)?;
         changed |= !device_steps.is_empty();
         // Even the first LIST can depend on a structural choice or a draw.
-        // Retain the operands so each trial can bind its own singleton axes.
-        let defer_lists = structural || cards.statistics.is_some();
+        // Keep the selected schedule's ranges too. Nominal expansion can
+        // otherwise restore another arm's bounds.
+        let defer_lists = structural
+            || cards.statistics.is_some()
+            || (dc.is_some() && source.schedule().is_some());
         let dynamic_grid = if lines
             .iter()
             .filter(|line| {
@@ -1510,9 +1800,9 @@ impl Template {
             .nth(if defer_lists { 0 } else { 1 })
             .is_some()
         {
-            let defs = sweep::top_defaults(&lines)?;
+            let defs = sweep::top_defaults(source.schedule().unwrap_or(&lines))?;
             let grid = sweep::inner_grid(&lines, &defs, rows.as_ref(), defer_lists)?;
-            grid.has_lists().then_some(grid)
+            (source.schedule().is_some() || grid.has_lists()).then_some(grid)
         } else {
             None
         };
@@ -1597,7 +1887,12 @@ impl Template {
                 cause
             })?;
         if let Some(layout) = &mut sampling {
-            layout.device_steps = device_steps;
+            if let Some(schedule) = source.schedule() {
+                layout.source_steps = sampling::source_steps(schedule, &sources)?;
+            }
+            layout.hierarchy.device_steps = device_steps;
+            layout.hierarchy.fixed_axes = source.schedule().is_some();
+            layout.hierarchy.axis_guards = axis_guards;
             layout.hierarchy.campaign = cards.preloaded.campaign.clone();
             if spice_hierarchy || guarded {
                 layout.hierarchy.warnings = Some(cards.option_warnings.clone());
@@ -1637,7 +1932,7 @@ impl Template {
             &mut cards.inputs,
             cards.preloaded.campaign.clone(),
             dir,
-            original.filter(|_| !changed && sampling.is_none()),
+            source.original.filter(|_| !changed && sampling.is_none()),
             rows.is_some() || dynamic_grid.is_some(),
             sources.mode,
         )?;

@@ -36,7 +36,7 @@ mod diode;
 mod initial;
 pub(crate) use initial::{has_inline_ic, passive_fields, startup_directive, Startup};
 mod functions;
-use functions::Functions;
+pub(crate) use functions::Functions;
 pub(super) use functions::{
     arguments as function_arguments, mixed_functions, MixedCard, MixedConditions,
 };
@@ -356,6 +356,74 @@ pub(super) fn batch_analyses(
             let changes = block.changes.into_iter().filter(scheduled).collect();
             visit(Block::merge(base, changes).into_iter().cloned().collect());
         })?;
+    }
+    Ok(())
+}
+
+// Keep one include cache and one table of mixed-language card indices for
+// the whole grid. Each point still selects its own declarations and guards.
+pub(super) fn select_spectre(
+    layout: &crate::spectre::sampling::Hierarchy,
+    grid: &StepGrid,
+    axes: &[SourceLine],
+    sets: &BTreeSet<String>,
+    parent: impl Fn(usize) -> Result<Option<usize>>,
+    inputs: &mut BTreeSet<PathBuf>,
+    mut visit: impl FnMut(usize, usize, Vec<SpiceLine>, &Replay) -> Result<()>,
+) -> Result<()> {
+    let (mut root, explicit_temperature) = Block::spectre_root(&layout.lines)?;
+    let spectre_temp_alias = !root.params.defs.contains_key("temp");
+    let temperature = SpiceTemperature::new(&root.params.defs, None);
+    // Hoist scalar temperatures for forward references. Keep the directives
+    // for source-order replay when a selected include changes the defaults.
+    let plan = GridPlan::from_lines(
+        &root.params.defs,
+        root.grid_lines.iter().copied(),
+        DrawKey::default(),
+    )?;
+    root.params.defs = plan.defs.into_owned();
+    crate::spectre::expression_temperatures(&mut root.params.defs, None);
+    let replay = Replay::new(layout);
+    let spice_temp = root.params.spice_temp(Some(&replay));
+    let mut expansion = Expansion {
+        spectre_hierarchy: Some(replay),
+        ..Default::default()
+    };
+    for index in 0..grid.shape.point_count() {
+        let Some(run) = parent(index)? else { continue };
+        let mut coordinates = grid.spectre_coordinates(index, Env::new())?;
+        coordinates.retain(|name, _| !grid.source_steps.contains(name));
+        if let Some(&t) = coordinates.get("temp") {
+            coordinates.insert("temper".into(), t);
+            if spice_temp {
+                coordinates.remove("temp");
+            }
+        }
+        let mut params = root.params.clone();
+        let mut scope = Scope::point(coordinates);
+        scope.apply_overrides();
+        expansion.include_replay = None;
+        let selected = expansion.expand_sections(
+            &root,
+            &mut scope,
+            &mut params,
+            Some(&mut Vec::new()),
+            &mut Selection {
+                explicit_temperature,
+                spectre_temp_alias,
+                temperature: temperature.clone(),
+                batch_axes: Some((axes, sets)),
+                ..Default::default()
+            },
+        );
+        inputs.append(&mut expansion.inputs);
+        let [base, _] = selected?;
+        visit(
+            run,
+            index,
+            base,
+            expansion.spectre_hierarchy.as_ref().unwrap(),
+        )?;
     }
     Ok(())
 }
@@ -3714,6 +3782,42 @@ impl<'a> Template<'a> {
             }
     }
 
+    // A selected run on an unchanged SPICE prefix owns a contiguous
+    // range of curves. Avoid scanning the grid for each transition.
+    pub(super) fn batch_range(
+        &self,
+        selection: &crate::spectre::BatchSelection,
+    ) -> Option<std::ops::Range<usize>> {
+        match &self.body {
+            Body::Alter { .. } => return None,
+            Body::Spectre(t) if !t.grid_points.is_empty() => return None,
+            Body::Specialized { plots, .. } if !plots.points.is_empty() => return None,
+            _ => {}
+        }
+        if self.rows.is_some()
+            || !self
+                .grid()
+                .axes()
+                .iter()
+                .take(selection.axes.len())
+                .map(|(k, v)| (k, v.len()))
+                .eq(selection.axes.iter().map(|(k, n, _)| (k, *n)))
+        {
+            return None;
+        }
+        let width = selection.point_width(self.grid());
+        Some(selection.points.first()? * width..(selection.points.last()? + 1) * width)
+    }
+
+    pub(super) fn batch_selected(
+        &self,
+        index: usize,
+        selection: &crate::spectre::BatchSelection,
+    ) -> Result<bool> {
+        let (case, local, _) = self.case(index)?;
+        selection.contains(case.plot_point(local).1, case.grid(), case.rows)
+    }
+
     fn row_point(&self, index: usize) -> Result<(usize, Env)> {
         if index >= self.point_count() {
             return Err("sweep index out of range".into());
@@ -3803,18 +3907,25 @@ impl<'a> Template<'a> {
         }
     }
 
-    // Like scalar MC replay, continue only within one innermost curve.
-    // A new outer row, SPICE corner or alter epoch starts with a fresh bias.
     pub(crate) fn continue_sweep(&self, point: usize) -> Result<bool> {
+        Ok(self.sweep_successor(point)? == Some(point + 1))
+    }
+
+    // Batch may interleave SPICE corners inside a native row. Carry the
+    // bias only to the same corner of the next row of this inner curve.
+    pub(super) fn sweep_successor(&self, point: usize) -> Result<Option<usize>> {
         let (case, local, _) = self.case(point)?;
         let Some(inner) = case.continued_axis() else {
-            return Ok(false);
+            return Ok(None);
         };
-        if case.grid().point_count() != 1 || local + 1 >= case.point_count() {
-            return Ok(false);
+        let stride = case.grid().point_count();
+        if local + stride >= case.point_count() {
+            return Ok(None);
         }
-        let row = case.plot_point(local).1;
-        Ok(inner.index(row) + 1 < inner.rows.len() && case.plot_point(local + 1).1 == row + 1)
+        let current = case.plot_point(local).1;
+        Ok((inner.index(current / stride) + 1 < inner.rows.len()
+            && case.plot_point(local + stride).1 == current + stride)
+            .then_some(point + stride))
     }
 
     pub(crate) fn parameter_starts(&self) -> Result<Option<Vec<usize>>> {
@@ -5766,6 +5877,17 @@ impl Parameters {
         Ok(())
     }
 
+    fn spice_temp(&self, hierarchy: Option<&Replay>) -> bool {
+        match hierarchy {
+            None => self.defs.contains_key("temp"),
+            Some(replay) => self
+                .origins
+                .get("temp")
+                .and_then(Option::as_ref)
+                .is_some_and(|origin| replay.spice_parameter(origin)),
+        }
+    }
+
     fn at(defs: Defs, line: &SpiceLine) -> Self {
         let origins = defs
             .keys()
@@ -5981,6 +6103,9 @@ struct Selection<'a> {
     // On the second pass temp is borrowed from a temper sweep.
     replaying_temper: bool,
     temperature: SpiceTemperature,
+    explicit_temperature: bool,
+    pending_temperature: bool,
+    batch_axes: Option<(&'a [SourceLine], &'a BTreeSet<String>)>,
     functions: Functions,
     alter_functions: BTreeSet<String>,
     control: crate::cards::ControlState,
@@ -6616,6 +6741,37 @@ impl<'a> Block<'a> {
         }
         Err("missing .ends".into())
     }
+    fn spectre_root(lines: &'a [SpiceLine]) -> Result<(Self, bool)> {
+        let mut root = Self::read(&mut lines.iter(), None)?;
+        // A selected .param or include must not shadow a scalar --set
+        // between its hoisted definition and the actual CLI card.
+        for (name, origin) in &root.params.origins {
+            if origin
+                .as_ref()
+                .is_some_and(|at| at.file.as_ref() == Path::new(crate::spectre::CLI_ORIGIN))
+            {
+                root.alter_params.insert(name.clone());
+            }
+        }
+        // The final unconditional .temp is already hoisted. An earlier
+        // guarded scalar must not reset it before a later device predicate.
+        let last = root
+            .grid_lines
+            .iter()
+            .copied()
+            .rev()
+            .find(|l| split(&l.text).0.eq_ignore_ascii_case(".temp"));
+        let explicit_temperature = last.is_some();
+        if let Some(last) = last {
+            let mut before = true;
+            root.lines.retain(|line| {
+                before &= !std::ptr::eq(*line, last);
+                !before || !split(&line.text).0.eq_ignore_ascii_case(".temp")
+            });
+        }
+        Ok((root, explicit_temperature))
+    }
+
     fn read(lines: &mut std::slice::Iter<'a, SpiceLine>, name: Option<&str>) -> Result<Self> {
         Self::indexed(lines, name, &bins::Index::default())
     }
@@ -6971,6 +7127,21 @@ pub(super) fn card_references(text: &str, name: &str) -> bool {
         _ => &args[args.find(['=', '{', '\'']).unwrap_or(args.len())..],
     };
     references_name(values, name)
+}
+
+pub(super) fn parameterized_axis(text: &str) -> bool {
+    let (cmd, args) = split(text);
+    let operands = if cmd.eq_ignore_ascii_case(".step") {
+        step_header(args).map_or("", |s| s.operands)
+    } else if cmd.eq_ignore_ascii_case(".dc") {
+        dc_list_args(cmd, args)
+            .map_or_else(|| crate::cards::positional(args).1, |(_, values)| values)
+    } else {
+        args
+    };
+    operands
+        .split([',', ' ', '\t'])
+        .any(|s| !s.is_empty() && crate::spectre::number(s).is_err())
 }
 
 pub(super) fn step_name(args: &str) -> Option<&str> {
@@ -10671,6 +10842,10 @@ impl<'a> Expansion<'a> {
             .functions
             .hoist(block.changes.iter().copied(), &BTreeSet::new())?;
         state.alter_functions = state.functions.names();
+        // spectre_root hoisted the last unconditional scalar and removed
+        // earlier root scalars. Ignore included scalars until we reach the
+        // same card, including across nested deferred files.
+        state.pending_temperature = self.spectre_hierarchy.is_some() && state.explicit_temperature;
         let base = self
             .expand_includes(
                 &block.lines,
@@ -10835,10 +11010,17 @@ impl<'a> Expansion<'a> {
                 }
                 _ => {}
             }
-            let active =
-                self.select_line(&mut conditions, &cmd, line, selected.is_none(), || {
-                    state.predicate(args, params, scope, seed)
-                })?;
+            // While discovering an axis, defer predicates that read it
+            // (including through aliases), not independent declarations
+            // that can supply its bounds later in the deck.
+            let pending = state.batch_axes.is_some() && state.grid.is_some();
+            let active = self.select_line(
+                &mut conditions,
+                &cmd,
+                line,
+                selected.is_none() || pending,
+                || state.predicate(args, params, scope, seed),
+            )?;
             if active.is_none() {
                 unresolved_depth = Some(guard_depth);
             }
@@ -10880,6 +11062,26 @@ impl<'a> Expansion<'a> {
                     scope.reset_to_overrides();
                 }
                 continue;
+            }
+            if cmd == ".spectre_axis" {
+                if let (Some((axes, sets)), Some(origin)) = (state.batch_axes, &line.source) {
+                    if !axes.contains(origin) {
+                        let name = self
+                            .spectre_hierarchy
+                            .as_ref()
+                            .ok_or("missing Spectre axis context")?
+                            .axis_name(args.parse()?)?;
+                        // The defaults pass has no coordinates yet, even for list --set.
+                        if !protected.contains(&name) && !sets.contains(&name) {
+                            let grid = state.grid.get_or_insert_with(GridGuards::default);
+                            if name == "temp" {
+                                grid.unbound.insert("temper".into());
+                            }
+                            grid.unbound.insert(name);
+                            scope.reset_to_overrides();
+                        }
+                    }
+                }
             }
             if cmd == ".func" {
                 if let Some(grid) = &mut state.grid {
@@ -10937,9 +11139,19 @@ impl<'a> Expansion<'a> {
                         state.declare(scope, params, declarations);
                     }
                 } else {
-                    if let Some(temp) =
-                        operating_temperature(&cmd, args).map_err(|e| located(line, e))?
+                    if cmd == ".temp" && state.pending_temperature {
+                        if !self.includes.is_empty() {
+                            continue;
+                        }
+                        state.pending_temperature = false;
+                    }
+                    if let Some(temp) = operating_temperature(&cmd, args)
+                        .map_err(|e| located(line, e))?
+                        .filter(|_| cmd == ".temp" || !state.explicit_temperature)
                     {
+                        if state.batch_axes.is_some() && cmd == ".temp" {
+                            state.explicit_temperature = true;
+                        }
                         let mut temperatures = Defs::new();
                         if self.spectre_hierarchy.is_some() && scope.path.is_empty() {
                             if !scope.overrides.contains_key("temp") {
@@ -11148,10 +11360,12 @@ impl<'a> Expansion<'a> {
             && !b.params.defs.contains_key("temper");
         if let Some(temp) = point_temperature {
             scope.overrides.insert("temper".into(), temp);
-            // Keep the physical coordinate for temper and the device options.
-            // As with scalar .temp, only supply temp when the deck did not.
-            if b.params.defs.contains_key("temp") && self.spectre_hierarchy.is_none() {
-                scope.overrides.remove("temp");
+        }
+        // Keep the physical coordinate when an embedded SPICE parameter
+        // shadows the expression name. Native temp remains a sweep target.
+        if outer.is_empty() && b.params.spice_temp(self.spectre_hierarchy.as_ref()) {
+            if let Some(temp) = scope.overrides.remove("temp") {
+                scope.overrides.entry("temper".into()).or_insert(temp);
             }
         }
         if let Some(values) = &b.literals {
@@ -12366,7 +12580,7 @@ impl<'a> Expansion<'a> {
                     let layout = self.spectre_hierarchy.as_ref().unwrap();
                     let index = a.parse()?;
                     let mut text = layout
-                        .bind_card(index, &scope.env, &scope.path)
+                        .bind_card(index, &scope.env, &scope.path, b.functions.as_deref())
                         .map_err(|e| located(l, e))?;
                     if let Some(pins) = &mut self.pins {
                         layout
@@ -12617,7 +12831,12 @@ impl<'a> Expansion<'a> {
                         }
                         let layout = self.spectre_hierarchy.as_ref().unwrap();
                         let text = layout
-                            .bind_card(index.parse()?, &scope.env, &scope.path)
+                            .bind_card(
+                                index.parse()?,
+                                &scope.env,
+                                &scope.path,
+                                b.functions.as_deref(),
+                            )
                             .map_err(|e| located(l, e))?;
                         out.push(rendered(text));
                         continue;
@@ -12995,6 +13214,8 @@ impl<'a> Expansion<'a> {
                     }
                     self.extra.push((extra, l.source.clone()));
                 }
+                // The original mixed-language card is replayed by its marker.
+                ".temp" if self.spectre_hierarchy.is_some() => (),
                 ".temp" => {
                     if scoped_temperature.is_none() {
                         bound_temperature = None;

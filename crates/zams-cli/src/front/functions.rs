@@ -10,7 +10,7 @@ struct Function {
 // A function body resolves helpers in its declaring scope. Its actual
 // arguments, on the other hand, are expressions in the caller's scope.
 #[derive(Default)]
-pub(super) struct Functions {
+pub(crate) struct Functions {
     local: BTreeMap<String, Function>,
     pub parent: Option<Arc<Functions>>,
 }
@@ -351,7 +351,7 @@ impl Functions {
         Ok(Cow::Owned(expanded))
     }
 
-    pub fn parameters(&self, params: &mut Parameters) -> Result<()> {
+    pub(super) fn parameters(&self, params: &mut Parameters) -> Result<()> {
         for (key, rhs) in &mut params.defs {
             if let Cow::Owned(value) = self
                 .expression(rhs)
@@ -396,7 +396,7 @@ impl Functions {
         Ok(())
     }
 
-    fn line(&self, line: &mut SpiceLine) -> Result<()> {
+    pub(crate) fn line(&self, line: &mut SpiceLine) -> Result<()> {
         let (cmd, args) = split(&line.text);
         if crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case("pre_osdi") {
             return Ok(());
@@ -551,6 +551,11 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     {
         return Ok(None);
     }
+    // A selected file may call a function declared in the parent deck.
+    // Keep root definitions visible until the include has been expanded.
+    let keep = cards
+        .iter()
+        .any(|l| crate::cards::is_include(split(&l.text).0));
     let mut conditions = MixedConditions::default();
     let mut scopes = vec![(0, Functions::default())];
     let mut scope = 0;
@@ -572,7 +577,9 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
                     );
                 }
                 scopes[scope].1.declare(line, &BTreeSet::new())?;
-                line.text.clear();
+                if !keep || scope != 0 {
+                    line.text.clear();
+                }
             }
             ".subckt" => {
                 scopes.push((scope, Functions::default()));

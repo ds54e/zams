@@ -783,7 +783,7 @@ fn evaluate(
             let circuit_cards = cards
                 .spectre_batch
                 .iter()
-                .find_map(|a| a.point.as_deref())
+                .find_map(|a| a.point.map(|index| &cards.spectre_templates[index]))
                 .unwrap_or(&cards);
             let plan = deck::DeckPlan::with_grid_ledger(
                 circuit_cards,
