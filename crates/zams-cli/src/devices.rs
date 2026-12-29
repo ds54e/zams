@@ -1392,6 +1392,7 @@ pub fn stamp(
                     _ => expr.clone(),
                 };
                 let mut delayed = BTreeMap::new();
+                let mut uses_current = false;
                 expr.bind(&mut |e| {
                     let mut input = |id| {
                         let i = nodes.iter().position(|&n| n == id).unwrap_or_else(|| {
@@ -1402,7 +1403,10 @@ pub fn stamp(
                     };
                     let (p, n) = match e {
                         Expr::Voltage(p, n) => (b.node_at(p, loc), b.node_at(n, loc)),
-                        Expr::Current(n) => (control_branch(b, name, n)?, GROUND),
+                        Expr::Current(n) => {
+                            uses_current = true;
+                            (control_branch(b, name, n)?, GROUND)
+                        }
                         _ => return Err("unresolved source expression".into()),
                     };
                     if let Some(td) = delay {
@@ -1454,12 +1458,23 @@ pub fn stamp(
                     fingerprint =
                         zams_solve::fnv1a(fingerprint, if voltage { b"flux" } else { b"charge" });
                 }
+                // Both I() and V() bind to Input. Classify the original law
+                // before a derivative can also be lowered to a plain input.
+                let mut ax_static_qr =
+                    matches!(kind, BehaviorKind::Charge | BehaviorKind::Resistance { .. })
+                        && delay.is_none()
+                        && delayed.is_empty()
+                        && !uses_current
+                        && !expr.uses_time()
+                        && resistor.as_ref().is_none_or(|r| r.resistance_row.is_none())
+                        && expr.is_ax_static_qr_allowed();
                 // For a prescribed voltage, differentiate Q analytically just
                 // like ddt(Q). Keep the charge stamp for unknown plate voltages.
                 if transient && matches!(kind, BehaviorKind::Charge) {
                     if let Some(rate) = prescribed_derivative(&expr, b, &mut nodes) {
                         expr = rate;
                         dynamic = false;
+                        ax_static_qr = false;
                     }
                 }
                 let mut derivatives = Vec::new();
@@ -1524,6 +1539,9 @@ pub fn stamp(
                 let storage = matches!(kind, BehaviorKind::Charge)
                     || (matches!(kind, BehaviorKind::Current) && has_ddt);
                 let device = b.device(Box::new(Behavior {
+                    ax_static_qr: ax_static_qr
+                        && derivatives.is_empty()
+                        && (dynamic || resistor.is_some()),
                     dynamic,
                     nonfinite,
                     derivatives,
@@ -1762,6 +1780,7 @@ fn bind_derivatives(
 }
 
 struct Behavior {
+    ax_static_qr: bool,
     dynamic: bool,
     nonfinite: Option<Arc<AtomicBool>>,
     derivatives: Vec<(usize, Expr)>,
@@ -1775,6 +1794,10 @@ struct Behavior {
     fingerprint: u64,
 }
 impl DeviceEval for Behavior {
+    fn ax_static_qr_eligible(&self) -> bool {
+        self.ax_static_qr
+    }
+
     fn seed_uic(&self, state: &mut [f64]) {
         if self.derivatives.is_empty() {
             return;
@@ -2357,6 +2380,17 @@ R1 out 0 1k
     }
 
     #[test]
+    fn ax_static_qr_rejects_bound_table() -> crate::Result<()> {
+        use super::*;
+        let mut table = table::Card::recognize("TABLE {v(n)} = (0,0) (1,1)")
+            .unwrap()
+            .expression(false, |_, value| scalar(value))?;
+        table.bind(&mut |_| Ok(Expr::Input(0)))?;
+        assert!(!table.is_ax_static_qr_allowed());
+        Ok(())
+    }
+
+    #[test]
     fn behavioral_and_mutual_laws_declare_white_only_noise() {
         use super::*;
         use zams_solve::NoiseCapability::WhiteOnly;
@@ -2366,6 +2400,7 @@ R1 out 0 1k
             WhiteOnly
         );
         let device = Behavior {
+            ax_static_qr: false,
             dynamic: false,
             nonfinite: None,
             derivatives: vec![],

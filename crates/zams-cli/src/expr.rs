@@ -677,6 +677,33 @@ impl Expr {
             .unwrap_or((f64::NAN, f64::NAN))
     }
 
+    // Called after voltage binding and before lowering derivative operators.
+    // The binder separately excludes branch currents, also stored as inputs.
+    pub(crate) fn is_ax_static_qr_allowed(&self) -> bool {
+        match self {
+            Self::Number(v) => v.is_finite(),
+            Self::Input(_) => true,
+            Self::Neg(a) => a.is_ax_static_qr_allowed(),
+            Self::Op(op, a, b) => match op.as_str() {
+                "+" | "-" | "*" | "/" => a.is_ax_static_qr_allowed() && b.is_ax_static_qr_allowed(),
+                "^" | "**" => {
+                    a.is_ax_static_qr_allowed() && matches!(**b, Self::Number(v) if v.is_finite())
+                }
+                _ => false,
+            },
+            Self::Call(name, args) => {
+                matches!(
+                    (name.as_str(), args.len()),
+                    (
+                        "abs" | "exp" | "ln" | "log" | "log10" | "sqrt" | "cosh" | "tanh" | "atan",
+                        1
+                    ) | ("min" | "max", 2..)
+                ) && args.iter().all(Self::is_ax_static_qr_allowed)
+            }
+            _ => false,
+        }
+    }
+
     // A discontinuous operand can jump across a comparison threshold even
     // when its value at the bias is well away from that threshold.
     pub(crate) fn is_continuous_expr(&self) -> bool {
@@ -1324,6 +1351,61 @@ impl Parser<'_> {
             ));
         }
         Ok((Expr::Call(name, args), height + 1))
+    }
+}
+
+#[test]
+fn ax_static_qr_recursive_allowlist() {
+    use Expr::*;
+    let input = Input(0);
+    for name in [
+        "abs", "exp", "ln", "log", "log10", "sqrt", "cosh", "tanh", "atan",
+    ] {
+        assert!(Call(name.into(), vec![input.clone()]).is_ax_static_qr_allowed());
+    }
+    for name in ["min", "max"] {
+        assert!(
+            Call(name.into(), vec![input.clone(), Number(2.), Number(-1.)])
+                .is_ax_static_qr_allowed()
+        );
+        assert!(!Call(name.into(), vec![input.clone()]).is_ax_static_qr_allowed());
+    }
+    for op in ["+", "-", "*", "/", "^", "**"] {
+        assert!(Op(
+            op.into(),
+            Box::new(Neg(Box::new(input.clone()))),
+            Box::new(Number(2.))
+        )
+        .is_ax_static_qr_allowed());
+    }
+    let mut denied = vec![
+        Number(f64::NAN),
+        Number(f64::INFINITY),
+        Name("x".into()),
+        Time,
+        Voltage("v".into(), "0".into()),
+        Current("vx".into()),
+        Pwl([(0., 0.), (1., 1.)].into(), Box::new(input.clone())),
+    ];
+    for op in ["%", "==", "<", "&&", "^", "**"] {
+        denied.push(Op(
+            op.into(),
+            Box::new(input.clone()),
+            Box::new(input.clone()),
+        ));
+    }
+    for exponent in [Number(f64::INFINITY), Neg(Box::new(input.clone()))] {
+        denied.push(Op("^".into(), Box::new(input.clone()), Box::new(exponent)));
+    }
+    for name in [
+        "if", "ddt", "idt", "sgn", "sign", "u", "stp", "tan", "asin", "acos", "atan2", "floor",
+        "ceil", "round", "gauss", "agauss", "unknown",
+    ] {
+        denied.push(Call(name.into(), vec![input.clone()]));
+    }
+    for arg in denied {
+        let nested = Call("min".into(), vec![input.clone(), Neg(Box::new(arg))]);
+        assert!(!nested.is_ax_static_qr_allowed(), "{nested:?}");
     }
 }
 

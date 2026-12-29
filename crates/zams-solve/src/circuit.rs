@@ -4424,6 +4424,7 @@ impl CircuitBuilder {
             tight_initial_dc: false,
             adapter_mode: zams_api::AdapterMode::Off,
             reduced_preset: None,
+            explicit_ax_static_qr: false,
             modal_rc: None,
             observations: Arc::new(self.observations),
             candidates: Default::default(),
@@ -5016,6 +5017,7 @@ pub struct Circuit {
     pub(crate) rail_rows: Option<Arc<[usize]>>,
     adapter_mode: zams_api::AdapterMode,
     pub(crate) reduced_preset: Option<ReducedPreset>,
+    explicit_ax_static_qr: bool,
     modal_rc: Option<Arc<ModalReduction>>,
     // Bindings may be resolved on any sibling, even after a worker starts.
     observations: Arc<ObservationRegistry>,
@@ -6272,6 +6274,22 @@ struct ReducedHistory<'a> {
     iteration: &'a [(usize, zams_osdi::OsdiStateSnapshot)],
 }
 
+impl ReducedHistory<'_> {
+    fn restore_iteration(self, w: &Workspace) -> std::result::Result<(), ReducedFailure> {
+        if !self.iteration.is_empty() {
+            w.native
+                .as_ref()
+                .unwrap()
+                .pool
+                .lock()
+                .unwrap()
+                .restore(self.iteration)
+                .map_err(|e| ReducedFailure::Nonconverged.or_fatal(e))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct ReducedEntryImage {
     image: crate::integrate::NativeImage,
@@ -6689,6 +6707,7 @@ impl SchurMargin {
 }
 
 struct ReducedNewton {
+    ax_static_qr: bool,
     boundary: Vec<usize>,
     boundary_span: Option<std::ops::Range<usize>>,
     interior: Vec<usize>,
@@ -6947,15 +6966,10 @@ impl ReducedNewton {
         modal: Option<&ModalReduction>,
     ) -> std::result::Result<Self, &'static str> {
         let core = &circuit.core;
-        // Only known terminal laws may be moved to the boundary. In
-        // particular a behavioral R can have a constant tangent at startup.
-        if core.devices.len() != core.diode_charge_count + circuit.mos1_devices().count()
-            || core.diodes.iter().any(|d| d.series_resistor.is_some())
-            || !core.shorts.is_empty()
-            || !circuit.switches.is_empty()
-            || !circuit.drivers.is_empty()
-            || !core.norton_ports.is_empty()
-            || circuit.has_delay_history()
+        let ax_qr = modal.is_none() && circuit.ax_static_qr_active_with(true);
+        if !ax_qr
+            && (core.devices.len() != core.diode_charge_count + circuit.mos1_devices().count()
+                || circuit.has_unsupported_reduced_elements())
         {
             return Err("unsupported_elements");
         }
@@ -7361,6 +7375,7 @@ impl ReducedNewton {
         let active_c = triplets(&active_c);
         let private_count = private.iter().flatten().count();
         let packed_only = private_count != 0
+            && !ax_qr
             && core.diodes.is_empty()
             && core.devices.is_empty()
             && !core.thermal.contains(&true);
@@ -7433,6 +7448,7 @@ impl ReducedNewton {
             }
         }
         Ok(Self {
+            ax_static_qr: ax_qr,
             class_b_rows,
             builtin_slopes,
             row_norms,
@@ -8383,7 +8399,7 @@ impl ReducedNewton {
         if !self.probe_rhs.is_empty() {
             std::mem::swap(&mut self.rhs, &mut self.probe_rhs);
             self.probe_rhs.clear();
-        } else if core.traits.nonlinear() || !self.dropped_caps.is_empty() {
+        } else if self.ax_static_qr || core.traits.nonlinear() || !self.dropped_caps.is_empty() {
             let seed = &self.stage;
             seed.boundary_rhs(&self.base, &self.xb, &mut self.rhs, w.workers)
                 .map_err(|_| ExpandAssemble)?;
@@ -8972,9 +8988,11 @@ impl ReducedNewton {
         let profiled = assembly.is_some();
         // A lumped linear solve also needs residual corrections. Start it
         // at zero to retain the absolute solver's predictor independence.
-        let linear_lumped = !core.traits.nonlinear() && !self.dropped_caps.is_empty();
-        let corrections = core.traits.nonlinear() || linear_lumped;
-        let chords = core.traits.nonlinear() && circuit.chord_depth >= 1;
+        let ax_qr = self.ax_static_qr;
+        let nonlinear = ax_qr || core.traits.nonlinear();
+        let linear_lumped = !nonlinear && !self.dropped_caps.is_empty();
+        let corrections = nonlinear || linear_lumped;
+        let chords = nonlinear && !ax_qr && circuit.chord_depth >= 1;
         // Compare the packed certified endpoint before overwriting history.
         // A changed coefficient or distant predictor requires a fresh LU.
         // Ax and Mx can carry the boundary LU across a wider prediction
@@ -9066,6 +9084,7 @@ impl ReducedNewton {
         // A speculative frozen endpoint may legitimately fail KCL before
         // Newton convergence. Reserve the Lanczos audit for the live solve.
         let probing = chords
+            && !ax_qr
             && circuit.reduced_newton
             && iteration_history.is_empty()
             && circuit.osdi_bypass_config().is_none()
@@ -9094,15 +9113,8 @@ impl ReducedNewton {
         for iter in 0..100 {
             let start = Instant::now();
             w.newton_scratch.limited_nr.total_nr_iterations += 1;
-            if iter != 0 && !iteration_history.is_empty() {
-                w.native
-                    .as_ref()
-                    .unwrap()
-                    .pool
-                    .lock()
-                    .unwrap()
-                    .restore(iteration_history)
-                    .map_err(|e| Nonconverged.or_fatal(e))?;
+            if iter != 0 {
+                stage.restore_iteration(w)?;
             }
 
             // A changed bias needs a live stamp for the chord defect anyway.
@@ -9441,6 +9453,20 @@ impl ReducedNewton {
                 continue;
             }
 
+            if ax_qr && step != 0. {
+                // A small correction can land exactly on a fold. The LU at
+                // the previous bias and even zero endpoint KCL cannot rule
+                // out a singular tangent there. advance() has already moved
+                // the packed rows to the candidate, but it is still in y.
+                stage.restore_iteration(w)?;
+                std::mem::swap(&mut self.x, &mut self.y);
+                self.stamp_iteration(core, w, t, k, history, true)?;
+                std::mem::swap(&mut self.x, &mut self.y);
+                if w.limited || self.scratch.has_limit_correction() {
+                    return Err(Nonconverged);
+                }
+                self.update_factor(w, k, pivot_iter)?;
+            }
             let rank = NewtonMisc::Rank.enter();
             // Always certify the live tangent, including any chord perturbation.
             if self.unresolved_rank(k, core.gmin) {
@@ -14900,6 +14926,46 @@ impl Circuit {
     /// Select the reduced transient policy before initialization or restart.
     pub fn set_reduced_preset(&mut self, preset: Option<ReducedPreset>) {
         self.reduced_preset = preset;
+    }
+
+    /// Opt in only for an explicitly selected AX transient, before initialization.
+    pub fn set_explicit_ax_static_qr(&mut self, enabled: bool) {
+        self.explicit_ax_static_qr = enabled && self.has_admissible_static_qr();
+    }
+
+    fn has_unsupported_reduced_elements(&self) -> bool {
+        self.core.diodes.iter().any(|d| d.series_resistor.is_some())
+            || !self.core.shorts.is_empty()
+            || !self.switches.is_empty()
+            || !self.drivers.is_empty()
+            || !self.core.norton_ports.is_empty()
+            || self.has_delay_history()
+    }
+
+    pub(crate) fn has_admissible_static_qr(&self) -> bool {
+        let core = &self.core;
+        // The builder registers external callbacks, diode charges and MOS1
+        // channels in disjoint slots. Every external slot must opt in, and
+        // no other builtin (e.g. nonlinear storage) may be left over.
+        !core.external_devices.is_empty()
+            && core.devices.len()
+                == core.external_devices.len() + core.diode_charge_count + core.mos1_group.len()
+            && core.external_devices.iter().all(|&i| {
+                let d = &core.devices[i].0;
+                d.ax_static_qr_eligible()
+                    && d.nodes().iter().all(|&n| n == GROUND || !core.current_rows[n.0])
+            })
+            && !self.has_unsupported_reduced_elements()
+    }
+
+    pub(crate) fn ax_static_qr_active_with(&self, reduced_newton: bool) -> bool {
+        self.explicit_ax_static_qr
+            && reduced_newton
+            && matches!(self.reduced_preset, Some(ReducedPreset::Ax))
+            && self.tral.is_none()
+            && self.modal_rc.is_none()
+            && self.evolution.is_none()
+            && self.has_admissible_static_qr()
     }
 
     /// Opt in before Simulator::new creates a fresh Newton workspace.

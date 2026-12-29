@@ -63,6 +63,235 @@ fn samples(s: &str) -> Vec<Vec<f64>> {
         .collect::<Vec<_>>()
 }
 
+// The control voltage has only linear RC stamps. It must remain on the
+// boundary even though neither behavioral law writes its KCL equation.
+fn controlled_load(laws: &str) -> String {
+    format!(
+        "Voltage-controlled load
+Vx in 0 PWL(0 0 1n 1 2n 0.2)
+Rin in ctl 400
+Cctl ctl 0 200f
+Rdrive in mid 300
+Cmid mid 0 50f
+Rout mid out 500
+Cout out 0 100f
+{laws}
+.tran 10p 2n 0 2p
+.save v(ctl) v(out)
+.end"
+    )
+}
+
+fn check_ax_live(log: &str) {
+    for (name, value) in [
+        ("reduced_newton_active=", "true"),
+        ("chord_solves=", "0"),
+        ("frozen_endpoint_attempts=", "0"),
+        ("condense_fallbacks=", "0"),
+    ] {
+        assert_eq!(field(log, name), value, "{log}");
+    }
+}
+
+fn compare_wave(actual: &str, reference: &str, tol: f64) {
+    let rows = samples(actual);
+    let expected = samples(reference);
+    assert!(rows.len() > 1);
+    assert_eq!(rows.len(), expected.len());
+    for (row, want) in rows.iter().zip(expected) {
+        assert_eq!(row[0].to_bits(), want[0].to_bits());
+        assert_eq!(row.len(), want.len());
+        for (&a, &b) in row[1..].iter().zip(&want[1..]) {
+            assert!((a - b).abs() < tol, "{row:?} vs {want:?}");
+        }
+    }
+}
+
+#[test]
+fn ax_static_qr_varactor_and_read_only_controls() {
+    let dir = fixture::build_dir();
+    // SKY130 cap_var_lvt-style voltage laws, with a separate RC control.
+    let cg = "Cg out 0 Q='100f*(x+0.1*log(cosh((v(ctl)-0.3)/0.2)))'";
+    let rg = "Rg out 0 R='1k+200*(1+tanh((v(ctl)-0.16)/0.1))*exp(-abs(v(ctl)/0.28))'";
+    for laws in [cg.into(), rg.into(), format!("{cg}\n{rg}")] {
+        fs::write(dir.join("dut.sp"), controlled_load(&laws)).unwrap();
+        let (serial, log) = success(run(&dir, "ax", 1, &[]));
+        check_ax_live(&log);
+        assert_eq!(field(&log, "interior_dim="), "1", "{log}");
+        let (full, _) = success(run(&dir, "ax", 1, &["--reduced-newton", "off"]));
+        compare_wave(&serial, &full, 2e-6);
+    }
+}
+
+#[test]
+fn ax_static_qr_parallel_and_checkpoint_replay_zero_ulp() {
+    let dir = fixture::build_dir();
+    // Four 128-device worker chunks, plus a partial chunk.
+    let mut laws = String::new();
+    for i in 0..257 {
+        writeln!(
+            laws,
+            "Cg{i} out 0 Q='0.4f*(x+v(ctl)^2)'\nRg{i} out 0 R='257k+{i}*v(ctl)'"
+        )
+        .unwrap();
+    }
+    let deck = controlled_load(&laws).replace(".tran 10p 2n", ".tran 10p 100p");
+    fs::write(dir.join("dut.sp"), deck).unwrap();
+    let (serial, log) = success(run(
+        &dir,
+        "ax",
+        1,
+        &["--save-state", "state.bin", "--save-at", "40p"],
+    ));
+    check_ax_live(&log);
+    let hash = field(&log, "trajectory_hash=");
+    assert_ne!(hash, "unavailable");
+    let (parallel, other) = success(run(&dir, "ax", 4, &[]));
+    assert_eq!(field(&other, "threads="), "4");
+    assert_eq!(serial, parallel);
+    let (tail, resumed) = success(run(&dir, "ax", 1, &["--restart", "state.bin"]));
+    let (_, tail) = tail.split_once('\n').unwrap();
+    assert!(!tail.is_empty() && serial.ends_with(tail));
+    for other in [other, resumed] {
+        check_ax_live(&other);
+        assert_eq!(hash, field(&other, "trajectory_hash="));
+    }
+}
+
+#[test]
+fn ax_static_qr_rejects_mixed_unsupported_laws() {
+    let dir = fixture::build_dir();
+    for law in [
+        "Rb out 0 R='if(v(ctl)>2,1k,2k)'",
+        "Cb out 0 Q='1f*x*(v(ctl)>2 ? 1 : 2)'",
+        "Rb out 0 R='pwl(v(ctl),0,1k,1,2k)'",
+        "Rb out 0 R='1k+(1+v(ctl))^v(out)'",
+        "Bb out 0 I='1f*ddt(v(ctl))'",
+        "Eb b 0 TD=50p VALUE={v(ctl)}",
+        "Rb out 0 R='1k+time*1e9'",
+        "Lb out 0 flux='1u*(x+x^3)'",
+        "Lb out 0 L='1u*(1+v(ctl))'",
+        "Bb b 0 V='v(ctl)^2'",
+        "Bb out 0 I='1u*v(ctl)'",
+        "Rb out 0 R='1k+i(Vx)'",
+        "Cb out 0 Q='1f*(x+i(Vx))'",
+        "Cb out 0 Q='1f*v(in)'", // prescribed voltage derivative
+        "Db out 0 junction\n.model junction D(is=1e-14 rs=2)",
+    ] {
+        let src = controlled_load(&format!("Rg out 0 R='1k+v(ctl)'\n{law}"));
+        fs::write(dir.join("dut.sp"), src).unwrap();
+        let (_, log) = success(run(&dir, "ax", 1, &[]));
+        assert_eq!(
+            field(&log, "reduced_newton_active="),
+            "false",
+            "{law}: {log}"
+        );
+    }
+}
+
+#[test]
+fn ax_static_qr_preset_isolation_matches_87aae2e1() {
+    let dir = fixture::build_dir();
+    let deck = controlled_load("Cg out 0 Q='100f*(x+v(ctl)*v(ctl))'\nRg out 0 R='1k+200*v(ctl)'");
+    fs::write(dir.join("dut.sp"), deck).unwrap();
+    // Hash all accepted states, including the unobserved passive voltage.
+    for (preset, options, hash) in [
+        ("cx", &[][..], "4028ed29d042981a"),
+        ("cx", &["--reduced-newton", "on"], "29c3c0abeda4ced2"),
+        ("mx", &[], "d110023d4a9ca89a"),
+        ("vx", &[], "d110023d4a9ca89a"),
+        ("ax", &["--reduced-newton", "auto"], "4028ed29d042981a"),
+        ("ax", &["--reduced-newton", "off"], "4028ed29d042981a"),
+        ("ax", &["--tral", "on"], "b582ba93ada9dbf1"),
+    ] {
+        let (_, log) = success(run(&dir, preset, 1, options));
+        assert_eq!(field(&log, "reduced_newton_active="), "false", "{log}");
+        assert_eq!(
+            field(&log, "trajectory_hash="),
+            hash,
+            "{preset} {options:?}"
+        );
+    }
+    let (sens, _) = success(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args([
+                "sens",
+                "--netlist",
+                "dut.sp",
+                "--preset",
+                "ax",
+                "--analysis",
+                "tran",
+                "--probe",
+                "v(out)",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        sens.contains("\"rdrive\",300,-0.00001656810413997186\n"),
+        "{sens}"
+    );
+
+    let diode = controlled_load("Dclamp out 0 junction\n.model junction D(is=1e-14 n=1)");
+    fs::write(dir.join("dut.sp"), diode).unwrap();
+    let (_, log) = success(run(&dir, "ax", 1, &[]));
+    assert_eq!(field(&log, "trajectory_hash="), "5bea531865eedeaa");
+    assert_eq!(field(&log, "chord_solves="), "303");
+}
+
+#[test]
+fn ax_static_qr_fold_uses_live_tangents_with_osdi() {
+    let dir = fixture::build_dir();
+    fixture::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c"),
+        &dir.join("bank.osdi"),
+        &[],
+    );
+    let mut deck = String::from(
+        "Fold at unit voltage
+.model load resistor resistance=1k
+Iz 0 z 0.3333333333333333
+Rz z 0 R='1+v(z)+v(z)^2'
+.ic v(z)=0.985
+Vin in 0 PWL(0 0 1n 0.1)
+.tran 20p 1n 0 5p
+.meas tran zstart find v(z) at=0
+.save v(z) v(p0)
+",
+    );
+    for i in 0..16 {
+        writeln!(
+            deck,
+            "Ra{i} in x{i} 1k\nCa{i} x{i} 0 1p\nRb{i} x{i} p{i} 1k\nN{i} p{i} 0 load"
+        )
+        .unwrap();
+    }
+    deck.push_str(".end\n");
+    fs::write(dir.join("dut.sp"), deck).unwrap();
+    let (wave, log) = success(run(&dir, "ax", 1, &["--osdi", "bank.osdi"]));
+    check_ax_live(&log);
+    assert_eq!(field(&log, "interior_dim="), "16", "{log}");
+    let rows = samples(&wave);
+    assert_eq!(
+        log.lines()
+            .find_map(|s| s.strip_prefix("zstart = "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap(),
+        0.985
+    );
+    assert!((rows.last().unwrap()[1] - 1.).abs() < 1e-6);
+    let (reference, _) = success(run(
+        &dir,
+        "ax",
+        1,
+        &["--osdi", "bank.osdi", "--reduced-newton", "off"],
+    ));
+    compare_wave(&wave, &reference, 2e-6);
+}
+
 #[test]
 fn legacy_trajectories_match_base0_and_vx_is_explicit() {
     let dir = fixture::build_dir();

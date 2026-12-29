@@ -2282,6 +2282,13 @@ fn run_with_output(
                     certify: certify.unwrap_or(default_tral && tral_defaults.certify),
                     ..tral_defaults
                 });
+            circuit.set_explicit_ax_static_qr(
+                explicit_preset
+                    && preset == Preset::Ax
+                    && reduced_mode == ReducedMode::On
+                    && config.reduced_newton
+                    && config.tral.is_none(),
+            );
             if certify == Some(true) && config.tral.is_none() {
                 return Err("--tral-certify requires --tral on".into());
             }
@@ -3676,7 +3683,10 @@ fn advance_with_projection(
             jumps,
             projection,
             readings,
-            |sim, part, readings| observe(sim, part, readings, Landing::Replay),
+            |sim, part, readings| {
+                resistances.check_endpoint(sim, part)?;
+                observe(sim, part, readings, Landing::Replay)
+            },
         )?;
         resistances.check_endpoint(sim, &step)?;
         observe(
@@ -4172,6 +4182,158 @@ pub(crate) fn stamp_cmin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_static_qr_singular_small_step_matches_full_newton() -> Result<()> {
+        use zams_solve::{Config, Method, ReducedPreset, Source, GROUND};
+        let dir = Scratch::new()?;
+        let path = dir.0.join("fold.sp");
+        let z = "((v(v)-1)+(1-v(u))/1024)";
+        fs::write(
+            &path,
+            format!(
+                "Singular endpoint
+Ru u 0 1
+Rv v 0 R='1+{z}+{z}^2'
+Rx u x 1
+Cx x 0 1
+.end"
+            ),
+        )?;
+        let deck = crate::deck::load_deck(&path, &Default::default())?;
+        let mut b = deck.builder()?;
+        let [v, u, x] = ["v", "u", "x"].map(|name| b.node(name));
+        // z starts at exactly zero. The first, small Newton correction lands
+        // at (1,1), where d(v/R)/dv vanishes despite a nonsingular start.
+        let eps = 2f64.powi(-30);
+        b.current(GROUND, v, Source::Pwl(vec![(0., 1. + eps), (1., 1.)]));
+        b.current(
+            GROUND,
+            u,
+            Source::Pwl(vec![(0., 1. + 2048. * eps), (1., 1.)]),
+        );
+        b.ic(v, 1. + eps);
+        b.ic(u, 1. + 1024. * eps);
+        b.ic(x, 1.);
+        b.set_newton_tolerances(1e-4, 1e-12, 1e-5)?;
+        let circuit = b.build()?;
+        let slope =
+            |bias: &[f64]| -> Result<_> { Ok(circuit.jacobians(1., bias)?.0.get(v.0, v.0)) };
+        assert_eq!(slope(&circuit.initial())?, -eps);
+        assert_eq!(slope(&[1.; 3])?, 0.);
+        let run = |enabled: bool| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.set_reduced_preset(enabled.then_some(ReducedPreset::Ax));
+            c.set_explicit_ax_static_qr(enabled);
+            let cfg = Config {
+                reduced_newton: enabled,
+                chord_depth: 3,
+                method: Method::BackwardEuler,
+                initial_step: 1.,
+                min_step: 1.,
+                max_step: 1.,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c, cfg, vec![], false)?;
+            assert_eq!(sim.voltage(v), 1. + eps);
+            assert_eq!(sim.voltage(u), 1. + 1024. * eps);
+            let err = sim.step(1.).unwrap_err();
+            assert_eq!(sim.time, 0.);
+            // AX must have tried reduction and returned the singular stage
+            // to full Newton. A deck rejected at admission would miss this.
+            let timing = sim.circuit.newton_timing();
+            assert_eq!(timing.condense_fallbacks, u64::from(enabled));
+            assert_eq!(timing.chord_solves, 0);
+            Ok(err.to_string())
+        };
+        let full = run(false)?;
+        assert!(full.contains("singular"), "{full}");
+        assert_eq!(run(true)?, full);
+        Ok(())
+    }
+
+    #[test]
+    fn resistance_checks_solved_stage_and_replay_before_observation() -> Result<()> {
+        use zams_solve::{Config, Method, ReducedPreset};
+        let dir = Scratch::new()?;
+        let path = dir.0.join("stage.sp");
+        for replay in [false, true] {
+            // The first complete step is valid in the replay case. Its left
+            // limit sees the current pulse, forcing a shorter replay part.
+            let (law, load) = if replay {
+                (
+                    "(v(ctl)-0.25)^2-0.06",
+                    "B1 0 out I='if(v(ctl)>0.8 && v(ctl)<1,1,0)'",
+                )
+            } else {
+                ("max(0,(v(ctl)-0.55)^2-0.01)", "R2 out mid 1\nC2 mid 0 1")
+            };
+            fs::write(
+                &path,
+                format!(
+                    "Intermediate resistance
+V1 ctl 0 PWL(0 0 1 1)
+R1 out 0 1
+Rbad out out R='{law}'
+{load}
+.end"
+                ),
+            )?;
+            let deck = crate::deck::load_deck(&path, &Default::default())?;
+            let mut c = deck.circuit()?;
+            c.set_reduced_preset(Some(ReducedPreset::Ax));
+            c.set_explicit_ax_static_qr(true);
+            let checks = deck.resistances(&c)?;
+            let cfg = Config {
+                method: Method::TrBdf2,
+                reduced_newton: true,
+                adaptive: replay,
+                initial_step: 1.,
+                max_step: 1.,
+                ..Default::default()
+            };
+            let mut sim = checks.start(c, cfg, vec![])?;
+            if !replay {
+                // Fixed Euler only interpolates this midpoint. A zero there
+                // must not invalidate two positive solved endpoint values.
+                let mut cfg = sim.config.clone();
+                cfg.method = Method::BackwardEuler;
+                let mut euler = checks.start(sim.circuit.worker_clone()?, cfg, vec![])?;
+                let (step, _) = euler.step(1.)?;
+                assert!(checks.check(0.5, &step.stage).is_err());
+                checks.check_endpoint(&euler, &step)?;
+            }
+            let before = sim.snapshot()?;
+            let (step, _) = sim.step(1.)?;
+            assert_eq!(step.end, 1.);
+            if !replay {
+                assert_eq!(sim.circuit.newton_timing().condensed_rows, 1);
+            }
+            checks.check(sim.time, &sim.x)?;
+            assert_eq!(checks.check_endpoint(&sim, &step).is_ok(), replay);
+            sim.restore(&before)?;
+            let err = advance_with_projection(
+                &mut sim,
+                &Projection::Accepted,
+                1.,
+                if replay { &[1.] } else { &[] },
+                &checks,
+                &mut [],
+                |_, _, _, _| panic!("published invalid state"),
+            )
+            .unwrap_err();
+            let Some(zams_api::AmsError::ProtocolViolation(msg)) = err.downcast_ref() else {
+                panic!("{err}");
+            };
+            assert!(msg.contains("rbad: behavioral resistance must be finite and positive"));
+            if !replay {
+                assert!(msg.contains("got 0 at t="), "{msg}");
+            }
+            assert_eq!(sim.time < 1., replay);
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_ordering_policy_is_usage_before_deck_load() -> Result<()> {

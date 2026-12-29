@@ -962,6 +962,162 @@ mod tests {
         Ok(bytes)
     }
 
+    struct StaticR([Node; 2]);
+
+    impl crate::DeviceEval for StaticR {
+        fn ax_static_qr_eligible(&self) -> bool {
+            true
+        }
+        fn checkpoint_fingerprint(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(
+            &self,
+            p: &crate::EvalPoint<'_>,
+            s: &mut crate::LocalStamp,
+        ) -> crate::EvalFlags {
+            let v = p.x[0] - p.x[1];
+            let r = 1. + v * v;
+            let g = (1. - v * v) / (r * r);
+            s.f.copy_from_slice(&[v / r, -v / r]);
+            s.jf.copy_from_slice(&[g, -g, -g, g]);
+            crate::EvalFlags::default()
+        }
+    }
+
+    #[test]
+    fn ax_static_qr_requires_voltage_rows_and_supported_devices() -> Result<()> {
+        use crate::{
+            CircuitBuilder, DiodeCapacitance, Mos1, MosType, NonlinearCapacitor, Source, GROUND,
+        };
+        for (current, storage) in [(true, false), (false, true), (false, false)] {
+            let mut b = CircuitBuilder::new();
+            let v = b.node("v");
+            let i = b.voltage(v, GROUND, Source::Dc(0.));
+            // Interleave a known charge, an opt-in callback and a MOS channel.
+            let cap = DiodeCapacitance::new(1e-12, 1., 0.5, 0.5, 0.)?;
+            b.diode_with_capacitance(v, GROUND, 1e-14, 0.02585, cap);
+            b.device(Box::new(StaticR([if current { i } else { v }, GROUND])));
+            b.mos1(Mos1::new(MosType::Nmos, v, v, GROUND, GROUND));
+            if storage {
+                b.nonlinear_capacitor(NonlinearCapacitor::new(v, GROUND, 1e-12, 1e-12));
+            }
+            assert_eq!(b.build()?.has_admissible_static_qr(), !current && !storage);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ax_static_qr_checkpoint_and_incremental_cache_isolation() -> Result<()> {
+        use crate::incremental_cache::{PrefixCacheKey, PrefixInputs};
+        use crate::{CircuitBuilder, ReducedPreset, Source, GROUND};
+        let mut b = CircuitBuilder::new();
+        let [v, x] = ["v", "x"].map(|name| b.node(name));
+        b.current(GROUND, v, Source::Pwl(vec![(0., 0.), (1., 0.1)]));
+        b.resistor(v, x, 1.);
+        b.capacitor(x, GROUND, 1.);
+        b.device(Box::new(StaticR([v, GROUND])));
+        let mut c = b.build()?;
+        assert!(c.has_admissible_static_qr());
+        assert!(!c.favors_reduced_newton());
+        c.set_reduced_preset(Some(ReducedPreset::Ax));
+        // Sensitivity selects the AX step policy without the transient opt-in.
+        assert!(!c.ax_static_qr_active_with(true));
+        let config = Config {
+            reduced_newton: true,
+            adaptive: false,
+            initial_step: 0.125,
+            max_step: 0.125,
+            chord_depth: 3,
+            ..Default::default()
+        };
+        let make = |tag| {
+            let mut worker = c.worker_clone()?;
+            worker.set_explicit_ax_static_qr(tag);
+            Simulator::new(worker, config.clone(), vec![], true)
+        };
+        let keys = |s: &Simulator| -> Result<_> {
+            let cp = s.checkpoint(&[])?;
+            let prefix = PrefixCacheKey::compute(s, 0., &PrefixInputs::default())?;
+            Ok((cp.layout_hash(), cp.static_params_hash(), prefix))
+        };
+        let plain = keys(&make(false)?)?;
+        let tagged = keys(&make(true)?)?;
+        assert_ne!(plain.0, tagged.0);
+        assert_eq!(plain.1, tagged.1);
+        assert_ne!(plain.2, tagged.2);
+        for tag in [false, true] {
+            let mut live = make(tag)?;
+            let before = keys(&live)?;
+            live.step(1.)?;
+            assert_eq!(keys(&live)?, before);
+            assert_eq!(
+                live.circuit.newton_timing().condensed_rows,
+                usize::from(tag)
+            );
+            let image = save(&live)?;
+            let checkpoint = live.checkpoint(&[])?;
+            assert!(make(!tag)?.resume(&checkpoint).is_err());
+            live.step(1.)?;
+            for mode in [Restore::Fresh, Restore::Prepared, Restore::VerifiedPrefix] {
+                let mut other = make(!tag)?;
+                let err = other.read_analog(&image[..], mode, false).unwrap_err();
+                assert!(err.to_string().contains("configuration mismatch"), "{err}");
+            }
+            for mode in [Restore::Fresh, Restore::Prepared, Restore::VerifiedPrefix] {
+                let mut resumed = make(tag)?;
+                resumed.read_analog(&image[..], mode, false)?;
+                resumed.step(1.)?;
+                assert_eq!(save(&resumed)?, save(&live)?);
+            }
+        }
+
+        let mut opted = c.worker_clone()?;
+        opted.set_explicit_ax_static_qr(true);
+        assert!(!opted.ax_static_qr_active_with(false));
+        assert!(!opted
+            .clone()
+            .with_modal_rc(1., 2., 1, 1e-6)
+            .ax_static_qr_active_with(true));
+        let ax = Some(ReducedPreset::Ax);
+        let mx = Some(ReducedPreset::Mx {
+            reference_max_step: 0.125,
+        });
+        let rc = crate::parse_netlist("I1 0 v 1\nR1 v x 1\nR2 x 0 1\nC1 x 0 1")?;
+        for (base, preset, reduced_newton) in [
+            (&c, None, true),
+            (&c, mx, true),
+            (&c, ax, false),
+            (&rc, ax, true),
+        ] {
+            let run = |tag| -> Result<_> {
+                let mut worker = base.worker_clone()?;
+                worker.set_reduced_preset(preset);
+                worker.set_explicit_ax_static_qr(tag);
+                assert!(!worker.ax_static_qr_active_with(reduced_newton));
+                let cfg = Config {
+                    reduced_newton,
+                    ..config.clone()
+                };
+                let mut s = Simulator::new(worker, cfg, vec![], true)?;
+                let key = keys(&s)?;
+                s.step(1.)?;
+                Ok((key, save(&s)?))
+            };
+            assert_eq!(run(false)?, run(true)?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn image_hash_matches_scalar_fnv_across_zero_blocks_and_splits() {
         let mut bytes = [0; 193];

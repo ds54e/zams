@@ -191,7 +191,15 @@ impl PrefixCacheKey {
         w.blob(b"solver");
         match sim.circuit.reduced_preset {
             None => w.blob(b"cx"),
-            Some(ReducedPreset::Ax) => w.blob(b"ax"),
+            Some(ReducedPreset::Ax) => {
+                w.blob(b"ax");
+                if sim
+                    .circuit
+                    .ax_static_qr_active_with(sim.config.reduced_newton)
+                {
+                    w.blob(b"AXQR0001");
+                }
+            }
             Some(ReducedPreset::Mx { reference_max_step }) => {
                 w.blob(b"mx");
                 w.float(reference_max_step);

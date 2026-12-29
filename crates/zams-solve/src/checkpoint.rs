@@ -387,6 +387,11 @@ fn finish_key(
     // interior slots in the normal image. Reject a changed projection or
     // newly probed interior before decoding any of those slots as voltages.
     circuit.hash_evolution(&mut layout);
+    // Verified prefixes also require a matching layout. The circuit latches
+    // reduced Newton only on step entry, so use the launch configuration.
+    if circuit.ax_static_qr_active_with(config.reduced_newton) {
+        layout.word(u64::from_le_bytes(*b"AXQR0001"));
+    }
     layout.word(guards.len() as u64);
     for g in guards {
         g.hash_definition(&mut layout, &mut params)?;

@@ -328,6 +328,12 @@ impl crate::complex::ScaledPower {
 }
 
 pub trait DeviceEval: Send + Sync {
+    /// A time-independent, voltage-controlled charge or resistance law
+    /// that can be stamped entirely on the AX Newton boundary.
+    fn ax_static_qr_eligible(&self) -> bool {
+        false
+    }
+
     /// Diagnostic label for a behavioral V/I law that needs grounded supplies
     /// established before its initial value and derivatives can be sampled.
     /// These laws stamp the first two terminals and only read any others.

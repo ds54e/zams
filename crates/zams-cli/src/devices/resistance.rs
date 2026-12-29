@@ -118,7 +118,7 @@ impl Resistances {
     pub fn check(&self, time: f64, state: &[f64]) -> Result<()> {
         for law in &self.laws {
             positive(&law.name, law.expr.eval(state, time, usize::MAX).0)
-                .map_err(|e| format!("{e} at t={time:e}"))?;
+                .map_err(|e| zams_api::AmsError::ProtocolViolation(format!("{e} at t={time:e}")))?;
         }
         Ok(())
     }
@@ -363,6 +363,14 @@ impl Resistances {
         sim: &zams_solve::Simulator,
         step: &zams_solve::DenseStep,
     ) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        // TR-BDF2 accepts two solved states. A dense midpoint for Gear,
+        // SPICE trap or fixed Euler can instead be an interpolated value.
+        if step.method == zams_solve::Method::TrBdf2 && step.middle > 0. && step.middle < 1. {
+            self.check(step.time_at(step.middle), &step.stage)?;
+        }
         // A zero-time switch landing can have distinct left and right states.
         if !std::sync::Arc::ptr_eq(&step.last, &sim.x) {
             self.check(step.end, &step.last)?;
