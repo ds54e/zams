@@ -387,6 +387,24 @@ impl ResolvedBranch {
             reversed: reversed ^ ground_first,
         }
     }
+
+    fn terminals(&self) -> Option<(String, bool)> {
+        let named = self.name.as_deref().map(|id| (id, self.reversed));
+        branch_terminals(&self.p, &self.n, named)
+    }
+
+    fn ddx_unknown(&self, kind: AccessKind) -> Option<(String, bool)> {
+        if kind == AccessKind::Current {
+            return self.terminals();
+        }
+        // OpenVAF needs the flattened voltage nodes in branch declaration
+        // order. A reversed pair would introduce a negation inside ddx.
+        if self.reversed {
+            branch_terminals(&self.n, &self.p, None).map(|(nodes, rev)| (nodes, !rev))
+        } else {
+            branch_terminals(&self.p, &self.n, None)
+        }
+    }
 }
 
 pub(crate) fn lower_stmt(
@@ -1206,13 +1224,7 @@ fn render_expr(
         }
         Expr::Branch(b) => {
             let acc = b.kind.accessor();
-            let ResolvedBranch {
-                p,
-                n,
-                name,
-                reversed,
-            } = node(b)?;
-            match branch_terminals(&p, &n, name.as_deref().map(|id| (id, reversed))) {
+            match node(b)?.terminals() {
                 Some((terminals, true)) => format!("(-{acc}({terminals}))"),
                 Some((terminals, false)) => format!("{acc}({terminals})"),
                 None => "0.0".into(),
@@ -1234,6 +1246,24 @@ fn render_expr(
         }
         Expr::Call { name, args, span } => {
             let tolerance = scope.validate_call(name, args, *span)?;
+            if let ("ddx", [arg, Expr::Branch(var)]) = (name.as_str(), args.as_slice()) {
+                let value = format_expr(arg, node, scope)?;
+                let (terminals, reversed) = node(var)?.ddx_unknown(var.kind).ok_or_else(|| {
+                    Diagnostic::error(
+                        "VAMS-ELAB007",
+                        var.span,
+                        "ddx variable has shorted terminals",
+                    )
+                })?;
+                let access = var.kind.accessor();
+                let call = format!("ddx({value}, {access}({terminals}))");
+                // The unknown must be a bare access, so apply its sign outside ddx.
+                return Ok(Operand {
+                    text: if reversed { format!("(-{call})") } else { call },
+                    kind: NumericKind::Real,
+                    wide: false,
+                });
+            }
             let mut promoted = NumericKind::Integer;
             let rendered: Vec<String> = args
                 .iter()
@@ -1699,6 +1729,7 @@ mod tests {
             ("white_noise(1, 42)", "42", "string literal"),
             ("flicker_noise(1)", "flicker_noise", "flicker_noise"),
             ("ddx(V(p), 2)", "2", "variable"),
+            ("ddx(V(p), V(0))", "V(0)", "variable"),
             ("limexp(1, 2)", "limexp", "one argument"),
             ("pow(V(p))", "pow", "two arguments"),
         ] {

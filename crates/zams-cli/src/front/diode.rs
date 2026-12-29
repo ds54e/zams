@@ -221,7 +221,6 @@ impl Model {
     pub fn geometry(
         &self,
         params: &mut OrderedParams,
-        positional_area: bool,
         env: &ScopedEnv,
         seed: DrawKey,
     ) -> Result<Option<Rectangle>> {
@@ -257,7 +256,7 @@ impl Model {
         let (Some(width), Some(length)) = (w, l) else {
             // One dimension suppresses the model AREA and PJ defaults.
             // ngspice-47 still applies a model PERIM as an instance default.
-            if !positional_area && !params.iter().any(|(k, _)| k == "area") {
+            if !params.iter().any(|(k, _)| k == "area") {
                 params.push(("area".into(), "1".into()));
             }
             if !self.has_perim && !params.iter().any(|(k, _)| k == "pj") {
@@ -334,6 +333,7 @@ mod tests {
             ("area=1e12 pj=4e6", (1e12, 4e6)),
             ("w=1e6 l=1e6", (1., 4.)),
             ("2 pj=7", (2., 7.)),
+            ("2 w=2", (2., 13.)),
             ("w=2 area=2 pj=7", (2., 7.)),
             ("l=3 area=2", (2., 13.)),
             ("w=2", (1., 13.)),

@@ -307,6 +307,32 @@ fn check_reimport(typed: &TypedAnalogIr, va: &str, bias: &[f64]) {
 }
 
 #[test]
+fn flattened_ddx_keeps_voltage_orientation_and_current_branch_identity() {
+    let src = "module leaf(inout electrical p,n,o);
+            branch (p,n) sense;
+            analog begin
+                V(sense) <+ 0;
+                I(o) <+ ddx(V(p,n), V(n,p));
+                I(o) <+ ddx(V(p), V(0,p));
+                I(o) <+ ddx(I(sense), I(sense));
+            end
+        endmodule
+        module top(inout electrical a,b,out);
+            leaf u(a,b,out);
+        endmodule";
+    let ir = compile_vams(src, &Default::default()).unwrap().analog_ir;
+    let va = ir.emit_openvaf_va();
+    for expr in [
+        "(-ddx(V(top_u_$b1), V(a, b)))",
+        "(-ddx(V(top_u_$b2), V(a)))",
+        "ddx(I(top_u_sense), I(top_u_sense))",
+    ] {
+        assert!(va.contains(expr), "missing {expr} in {va}");
+    }
+    compile_osdi_if_available(&ir.module_name, &va);
+}
+
+#[test]
 fn flattened_instances_keep_distinct_nodes_branches_and_overrides() {
     // The instance paths a_b and a.b would collide if joined verbatim.
     let src = "module leaf #(parameter real gain=1)(inout electrical p,n);

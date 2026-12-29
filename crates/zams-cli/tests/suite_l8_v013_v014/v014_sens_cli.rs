@@ -521,6 +521,36 @@ tr tran step=1n stop=40n",
 }
 
 #[test]
+fn diode_sensitivities_distinguish_model_area_from_inline_vt() {
+    let solve = |fields: &str, threads| {
+        let deck = format!(
+            "* positional diode parameters
+.step param bias list 0.7 0.8 0.9 1
+V1 a 0 {{bias}}
+R1 b 0 1k
+D1 a b {fields}
+.model dmod d(is=1p)
+.sens v(b)
+.end"
+        );
+        success(&deck, &["--threads", threads])
+    };
+    for (positional, named) in [
+        ("dmod 2", "dmod area=2"),
+        ("dmod 2 m=4", "dmod area=2 m=4"),
+        ("1p 26m m=4", "is=1p vt=26m m=4"),
+    ] {
+        let expected = solve(named, "1");
+        for axis in ["d1.is", "d1.vt"] {
+            assert_ne!(sensitivity_row(&expected, axis)[1], 0., "{expected}");
+        }
+        for threads in ["1", "4"] {
+            assert_eq!(solve(positional, threads), expected, "{positional}");
+        }
+    }
+}
+
+#[test]
 fn inline_diode_sensitivities_match_parallel_junctions() {
     let src = "* inline junction
 V1 in 0 1

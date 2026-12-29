@@ -185,6 +185,67 @@ fn issue_1069_ladder_keeps_all_poles_and_checks_the_transfer() {
 }
 
 #[test]
+fn issue_1965_submodule_ddx_uses_the_bound_node_voltage() {
+    let src = "module sub(inout electrical x, out);
+        analog I(out) <+ -ddx(V(x)*V(x), V(x));
+    endmodule
+    module m(inout electrical a, o);
+        sub u(a, o);
+    endmodule";
+    let va = zams_vams::compile_vams_for_osdi(src, &Default::default())
+        .unwrap()
+        .analog_ir
+        .emit_openvaf_va();
+    assert!(va.contains("ddx((V(m_u_$b1) * V(m_u_$b1)), V(a))"), "{va}");
+
+    let f = Fixture::new();
+    if !f.compile_osdi("derivative", &va) {
+        return;
+    }
+    fs::write(
+        f.0.join("bench.sp"),
+        "derivative as an output
+.model mm m_analog
+N1 a o mm
+Va a 0 0.7
+Ro o 0 1
+.dc Va 0.7 0.7 1
+.print dc v(o)
+.end",
+    )
+    .unwrap();
+    let (csv, _) = f.repeatable(&["dc", "bench.sp", "--osdi", "derivative.osdi"]);
+    assert_eq!(csv, "source_value,v(o)\n0.7,1.4\n");
+}
+
+#[test]
+fn issue_1967_positional_diode_area_replays_named_area_draws() {
+    let f = Fixture::new();
+    for fields in ["{agauss(1,0.05,1)} m=2", "{gauss(1,0.05,1)} off temp=50"] {
+        let run = |prefix| {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!("diode area\nI1 0 a 1m\nD1 a 0 dm {prefix}{fields}\n.model dm d is=1e-14\n.op\n.end"),
+            )
+            .unwrap();
+            let (op, _) = f.repeatable(&["op", "bench.sp"]);
+            let (mc, _) = f.repeatable(&["mc", "bench.sp", "--probe", "v(a)", "--runs", "8"]);
+            (op, mc)
+        };
+        let (op, mc) = run("");
+        let values: Vec<_> = mc
+            .lines()
+            .skip(1)
+            .map(|row| row.split_once(',').unwrap().1)
+            .collect();
+        assert_eq!(values.len(), 8);
+        assert_eq!(op.lines().nth(1), Some(values[0]));
+        assert!(values.iter().any(|&v| v != values[0]));
+        assert_eq!((op, mc), run("area="), "{fields}");
+    }
+}
+
+#[test]
 fn issue_1130_only_circuit_biases_emit_model_messages() {
     let f = Fixture::new();
     if !f.compile_osdi(

@@ -286,12 +286,19 @@ pub(super) fn diode_text(
     geometry: &mut super::passive::Models,
 ) -> Result<String> {
     let (mut pos, mut params) = device_header(args)?;
+    let model = pos.get(2).and_then(|name| Frame::model(frames, name));
     if pos.len() == 2 {
         // Drop shadowed inline multipliers before evaluating expressions or
         // sending a reference card to another simulator.
         if let Some(last) = params.extract_if(.., |(key, _)| key == "m").last() {
             params.push(last);
         }
+    } else if model.is_some() && pos.get(3).is_some_and(|arg| arg != "off") {
+        // Only a model takes an area here. Inline diodes use IS VT instead.
+        // Give positional area the same scope and draw key as area=.
+        // Keep the whole expression together, including a possible trailing OFF.
+        params.insert(0, ("area".into(), pos[3..].join(" ")));
+        pos.truncate(3);
     }
     let scope = frames.last().unwrap().scope;
     let env = &scope.env;
@@ -306,12 +313,8 @@ pub(super) fn diode_text(
             }
         }
     }
-    if let Some((Model::Diode(model), _)) = pos.get(2).and_then(|name| Frame::model(frames, name)) {
-        let positional_area = pos.get(3).is_some_and(|arg| arg != "off");
-        if let Some(rect) = model.geometry(&mut params, positional_area, env, seed)? {
-            if positional_area {
-                value(&pos.remove(3), env, seed.named("area"))?;
-            }
+    if let Some((Model::Diode(model), _)) = model {
+        if let Some(rect) = model.geometry(&mut params, env, seed)? {
             geometry.diode(&scope.definition, cmd, rect);
         }
     }
