@@ -770,7 +770,15 @@ impl AdjointSteps {
         sim: &mut Simulator,
         circuit: &Circuit,
     ) -> Result<(crate::DenseStep, TralStep)> {
-        let strobe = self.stop;
+        self.advance_to(sim, circuit, self.stop)
+    }
+
+    pub(crate) fn advance_to(
+        &mut self,
+        sim: &mut Simulator,
+        circuit: &Circuit,
+        strobe: f64,
+    ) -> Result<(crate::DenseStep, TralStep)> {
         // An adaptive run can spend thousands of steps at the hard cap.
         // If accumulated rounding would leave an extra step at the
         // strobe, divide the remaining interval before forming dQ/dt.
@@ -806,7 +814,13 @@ impl AdjointTape {
     /// Recording fails on a grazing radius, an ambiguous wake within a
     /// step, or a latent device whose anchor predates the recording.
     pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {
-        let mut steps = AdjointSteps::new(sim, strobe)?;
+        Self::record_with_stops(sim, &[strobe])
+    }
+
+    // A single continuous tape across increasing, exact landing times.
+    // Keep the current stop through any shorter steps the controller takes.
+    fn record_with_stops(sim: &mut Simulator, mut stops: &[f64]) -> Result<Self> {
+        let mut steps = AdjointSteps::new(sim, stops[0])?;
         // Unlimited probes must not evict an accepted native image or train
         // the forward worker's caches between two latent steps.
         let circuit = if sim.circuit.tral_enabled() {
@@ -864,11 +878,14 @@ impl AdjointTape {
             dense: vec![],
             injectable,
         };
-        while sim.time < strobe {
+        while let Some(&strobe) = stops.first() {
             let circuit = sim.circuit.clone();
             let prior = sim.previous_charge_sample().map(|s| s.time);
             let previous_h = prior.map(|t| sim.time - t);
-            let (step, tral) = steps.advance(sim, &circuit)?;
+            let (step, tral) = steps.advance_to(sim, &circuit, strobe)?;
+            if step.end == strobe {
+                stops = &stops[1..];
+            }
             let parent = tape.biases.len() - 1;
             let h = step.end - step.start;
             let kind = Midpoint::new(sim, &step, prior)?;

@@ -79,7 +79,9 @@ A histogram measures code widths and cannot detect reordering.
 These modes use a deterministic initial condition and a single `.tran`
 point. White noise is included by default. Add `--flicker` for power laws
 and optionally `--noise-fmax` for the top pole in Hz. Both meshes use the
-same pole frequencies. A change in sigma above 2% at half step gives exit 5.
+same pole frequencies. The second run bisects every accepted time step,
+including steps shortened by adaptive error control. A change in sigma
+above 2% or insufficient time resolution to bisect a step gives exit 5.
 
 - `noise --netlist delay.sp --tdnoise --probe 'v(out)' --threshold .6 --direction rising`
   reports jitter in seconds. Use `--trigger 'v(clk)' --trigger-threshold .6`

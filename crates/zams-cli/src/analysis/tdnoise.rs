@@ -13,6 +13,30 @@ fn agreement(a: f64, b: f64, what: &str) -> Result<f64> {
     Ok(delta)
 }
 
+struct Estimate {
+    noise: TransientNoise,
+    gain: f64,
+}
+
+impl Estimate {
+    fn sigma(&self) -> f64 {
+        self.noise.sigma / self.gain.abs()
+    }
+}
+
+fn on_meshes(
+    sim: &mut zams_solve::Simulator,
+    end: f64,
+    evaluate: impl Fn(&AdjointTape) -> Result<Estimate>,
+) -> Result<(Estimate, Estimate)> {
+    let initial = sim.snapshot()?;
+    let tape = AdjointTape::record(sim, end)?;
+    let coarse = evaluate(&tape)?;
+    sim.restore(&initial)?;
+    let fine = evaluate(&tape.refine_noise(sim)?)?;
+    Ok((coarse, fine))
+}
+
 struct Trial<'a> {
     flags: &'a Flags,
     workers: usize,
@@ -25,73 +49,64 @@ impl Trial<'_> {
         &self,
         deck: &LoadedDeck,
         end: f64,
-        refine: bool,
         source: Option<&str>,
-    ) -> Result<(TransientNoise, f64)> {
+    ) -> Result<(Estimate, Estimate)> {
         if !(end > 0. && end <= self.stop) {
             return Err("sample outside .tran interval".into());
         }
         let f = self.flags;
         let c = circuit(deck)?;
-        let pair = |s| tranmatch::voltage_probe(deck, &c, s);
         let sampled_input = source.is_none() && f.contains_key("--comparator");
-        let target = pair(required(
+        let probe = required(
             f,
             if sampled_input {
                 "--sample-probe"
             } else {
                 "--probe"
             },
-        )?)?;
-        let trigger = f.get("--trigger").map(|s| pair(s)).transpose()?;
+        )?;
         let (mut sim, _, _) = tranmatch::start(deck, c, self.workers)?;
         let opts = NoiseOptions {
             fmax: self.opts.fmax.or(Some(0.5 / sim.config.max_step)),
             ..self.opts
         };
-        if refine {
-            sim.config.max_step *= 0.5;
-            sim.config.initial_step = sim.config.max_step;
-        }
-        let tape = AdjointTape::record(&mut sim, end)?;
         if !f.contains_key("--sample-phase") && source.is_none() {
-            let threshold = scalar(f, "--threshold")?;
-            let spec = tranmatch::crossing(f, target, "--", || Ok(threshold))?;
-            let tr = trigger
-                .map(|p| {
-                    tranmatch::crossing(f, p, "--trigger-", || {
-                        if f.contains_key("--trigger-threshold") {
-                            scalar(f, "--trigger-threshold")
-                        } else {
-                            Ok(threshold)
-                        }
-                    })
+            let (spec, trigger) = tranmatch::crossings(deck, &sim.circuit, probe, f)?;
+            return on_meshes(&mut sim, end, |tape| {
+                Ok(Estimate {
+                    noise: tape.crossing_noise(&spec, trigger.as_ref(), opts)?,
+                    gain: 1.,
                 })
-                .transpose()?;
-            return Ok((tape.crossing_noise(&spec, tr.as_ref(), opts)?, 1.));
+            });
         }
+        let target = tranmatch::voltage_probe(deck, &sim.circuit, probe)?;
         let mut weights = vec![0.; sim.x.len()];
         for (n, w) in [(target.0, 1.), (target.1, -1.)] {
             if n != zams_solve::GROUND {
                 weights[n.0] += w;
             }
         }
-        let gain = if let Some(source) = source {
-            let mut rows = vec![vec![0.; weights.len()]; tape.samples().len()];
-            rows.last_mut().unwrap().copy_from_slice(&weights);
-            tape.stage_gradient(
-                &rows,
-                &[TransientParameter::Primitive(source.into())],
-                self.workers,
-            )?[0]
-                .derivative
-        } else {
-            1.
-        };
-        if !gain.is_finite() || gain == 0. {
-            return Err(Exit::Inconclusive.error("unresolved input gain"));
-        }
-        Ok((tape.terminal_noise(&weights, opts)?, gain))
+        on_meshes(&mut sim, end, |tape| {
+            let gain = if let Some(source) = source {
+                let mut rows = vec![vec![0.; weights.len()]; tape.samples().len()];
+                rows.last_mut().unwrap().copy_from_slice(&weights);
+                tape.stage_gradient(
+                    &rows,
+                    &[TransientParameter::Primitive(source.into())],
+                    self.workers,
+                )?[0]
+                    .derivative
+            } else {
+                1.
+            };
+            if !gain.is_finite() || gain == 0. {
+                return Err(Exit::Inconclusive.error("unresolved input gain"));
+            }
+            Ok(Estimate {
+                noise: tape.terminal_noise(&weights, opts)?,
+                gain,
+            })
+        })
     }
 
     fn kickback(&self, deck: &mut LoadedDeck, source: &str) -> Result<String> {
@@ -136,9 +151,8 @@ impl Trial<'_> {
     }
 
     fn sample(&self, deck: &LoadedDeck, end: f64) -> Result<(TransientNoise, f64)> {
-        let (a, _) = self.measure(deck, end, false, None)?;
-        let (b, _) = self.measure(deck, end, true, None)?;
-        Ok((b, agreement(a.sigma, b.sigma, "mesh")?))
+        let (coarse, fine) = self.measure(deck, end, None)?;
+        Ok((fine.noise, agreement(coarse.sigma(), fine.sigma(), "mesh")?))
     }
 
     fn comparator(&self, mut deck: LoadedDeck) -> Result<()> {
@@ -158,13 +172,13 @@ impl Trial<'_> {
         let mut vin = initial;
         for _ in 0..16 {
             deck.set_dc_source(&source, vin)?;
-            let (r, g) = self.measure(&deck, strobe, true, Some(&source))?;
+            let (coarse, fine) = self.measure(&deck, strobe, Some(&source))?;
+            let Estimate { noise: r, gain: g } = fine;
             if r.nominal.abs() <= 1e-8 && (r.nominal / g).abs() <= 1e-9 {
-                let sigma = r.sigma / g.abs();
-                let (coarse, cg) = self.measure(&deck, strobe, false, Some(&source))?;
-                let mesh = agreement(coarse.sigma / cg.abs(), sigma, "mesh")?;
-                let (late, lg) = self.measure(&deck, strobe + tau, true, Some(&source))?;
-                let stability = agreement(late.sigma / lg.abs(), sigma, "regeneration strobes")?;
+                let sigma = fine.sigma();
+                let mesh = agreement(coarse.sigma(), sigma, "mesh")?;
+                let (_, late) = self.measure(&deck, strobe + tau, Some(&source))?;
+                let stability = agreement(late.sigma(), sigma, "regeneration strobes")?;
                 let offset = vin
                     - f.get("--reference-v")
                         .map(|v| number("--reference-v", v))

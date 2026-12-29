@@ -23,6 +23,36 @@ pub struct TransientNoise {
 }
 
 impl AdjointTape {
+    /// Re-record from the same initial state, bisecting every accepted step.
+    /// The simulator must be restored to the start of this tape. LTE control
+    /// and source breakpoints can still shorten either half.
+    pub fn refine_noise(self, sim: &mut Simulator) -> Result<Self> {
+        if sim.time != self.biases[0].t {
+            return Err(error("noise refinement requires the original start time"));
+        }
+        let mut stops = Vec::with_capacity(2 * self.steps.len());
+        let mut start = sim.time;
+        for step in &self.steps {
+            // Only accepted endpoints define the mesh. The interior TR-BDF2
+            // stage is neither a separate step nor the midpoint.
+            let end = self.biases[step.endpoint].t;
+            for stop in [start.midpoint(end), end] {
+                let h = stop - start;
+                let stage = start + GAMMA * h;
+                if h < sim.config.min_step || !(start < stage && stage < stop) {
+                    return Err(AmsError::NoiseUnresolved(
+                        "half-step mesh below transient time resolution".into(),
+                    ));
+                }
+                stops.push(stop);
+                start = stop;
+            }
+        }
+        // Keep only the schedule while recording the larger tape.
+        drop(self);
+        Self::record_with_stops(sim, &stops)
+    }
+
     pub fn crossing_noise(
         &self,
         target: &CrossingSpec,
@@ -146,4 +176,38 @@ impl AdjointTape {
             sigma,
         })
     }
+}
+
+#[test]
+fn noise_refinement_bisects_fixed_and_adaptive_steps() -> Result<()> {
+    for adaptive in [false, true] {
+        let diode = if adaptive { "D1 out 0 1e-14 0.026" } else { "" };
+        let c = crate::parse_netlist(&format!(
+            "Vin in 0 PWL(0 0 7e-9 1)\nR1 in out 1k\nC1 out 0 1p\n{diode}"
+        ))?;
+        let config = crate::Config {
+            adaptive,
+            initial_step: 2e-9,
+            max_step: 2e-9,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        let initial = sim.snapshot()?;
+        let coarse = AdjointTape::record(&mut sim, 10e-9)?;
+        let mut grid = vec![0.];
+        grid.extend(coarse.steps.iter().map(|s| coarse.biases[s.endpoint].t));
+        assert!(grid.contains(&7e-9));
+        if adaptive {
+            assert!(coarse.steps.iter().any(|s| s.h < 0.1 * sim.config.max_step));
+        }
+        sim.restore(&initial)?;
+        let fine = coarse.refine_noise(&mut sim)?;
+        let mut accepted = fine.steps.iter().map(|s| fine.biases[s.endpoint].t);
+        for &[a, b] in grid.array_windows() {
+            assert!(accepted.any(|t| t == a.midpoint(b)));
+            assert!(accepted.any(|t| t == b));
+        }
+        assert!(fine.steps.len() <= 3 * (grid.len() - 1));
+    }
+    Ok(())
 }

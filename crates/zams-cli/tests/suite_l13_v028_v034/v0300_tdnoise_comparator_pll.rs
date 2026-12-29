@@ -3,6 +3,89 @@ mod v0300;
 use v0300::*;
 
 #[test]
+fn sample_and_jitter_check_the_accepted_mesh() {
+    let b = Bench::new();
+    // The independent diode changes the adaptive steps but contributes no
+    // noise to hold. Its presence must not disable the half-step check.
+    let diode = "D9 d9 0 dd
+R9 v9 d9 1k
+V9 v9 0 SIN(0 1 1meg)
+.model dd d(is=1e-14 cjo=1p)
+";
+    let deck = |file, drive, extra, tran| {
+        b.write(
+            file,
+            &format!(
+                "* kT/C\nVin in 0 {drive}\nR4 in hold 2.4k\nCh hold 0 0.1p\n{extra}.tran {tran}\n.end\n"
+            ),
+        );
+    };
+    let sine = "SIN(0.6 0.1 1meg)";
+    let ramp = "PWL(0 0 2u 1)";
+    deck("linear.sp", sine, "", "20n 2u");
+    deck("ktc.sp", sine, diode, "20n 2u");
+    deck("fine.sp", sine, diode, "20n 2u 0 50p");
+    deck("jitter.sp", ramp, diode, "20n 2u");
+    deck("jitter_fine.sp", ramp, diode, "10p 2u");
+    deck("floor.sp", "0", "", "1e-21 1e-21");
+
+    let sample = &["--sample-phase", "1.6u"][..];
+    let jitter = &["--tdnoise", "--threshold", "0.75", "--direction", "rising"][..];
+    let run = |file, mode: &[&str], threads, code| {
+        let args = [
+            "noise",
+            "--netlist",
+            file,
+            "--probe",
+            "v(hold)",
+            "--json",
+            "--threads",
+            threads,
+        ];
+        b.run(&[&args[..], mode].concat(), code)
+    };
+    let unresolved = run("floor.sp", &["--sample-phase", "1e-21"], "1", 5);
+    assert!(unresolved.contains("time resolution"), "{unresolved}");
+    for (file, mode) in [
+        ("linear.sp", sample),
+        ("ktc.sp", sample),
+        ("jitter.sp", jitter),
+    ] {
+        for threads in ["1", "4"] {
+            let s = run(file, mode, threads, 5);
+            assert!(s.contains("mesh differs by more than 2%"), "{s}");
+        }
+    }
+    for (file, mode, quantity, expected) in [
+        ("fine.sp", sample, "sigma_v", 2.0353e-4),
+        ("jitter_fine.sp", jitter, "jitter_s", 4.051e-10),
+    ] {
+        let one = run(file, mode, "1", 0);
+        let four = run(file, mode, "4", 0);
+        assert!(
+            (value(&one, quantity) / expected - 1.).abs() < 0.001,
+            "{one}"
+        );
+        let change = value(&one, "mesh_change");
+        assert!(change > 0. && change < 0.002, "{one}");
+        for key in [
+            quantity,
+            "nominal",
+            "variance",
+            "white_variance",
+            "flicker_variance",
+            "mesh_change",
+        ] {
+            assert_eq!(
+                value(&one, key).to_bits(),
+                value(&four, key).to_bits(),
+                "{file} {key}"
+            );
+        }
+    }
+}
+
+#[test]
 fn finite_tracking_time_ktc() {
     let b = Bench::new();
     for c in [100e-15_f64, 1e-12] {
