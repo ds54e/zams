@@ -5,9 +5,42 @@ use measure::{Bench, Probe, Trial};
 
 pub struct Design<'a> {
     pub dump: &'a Dump,
+    pub fanin: BTreeMap<&'a str, Vec<&'a str>>,
     pub rc: Extraction,
     pub ports: BTreeMap<String, Vec<String>>,
     pub bench: Bench,
+}
+
+// The dump has pin directions but no off-path timing arcs. Conservatively
+// associate every output with all inputs of the same combinational instance.
+pub fn combinational_fanin(dump: &Dump) -> Result<BTreeMap<&str, Vec<&str>>> {
+    let mut cells = BTreeMap::new();
+    let mut fanin = BTreeMap::new();
+    for pin in dump.pins.values() {
+        if pin.cell.is_empty() || dump.launch_data.contains_key(&pin.cell) {
+            // A known port or register driver ends a cone. An absent
+            // driver is missing evidence, not a static input.
+            if pin.driver {
+                fanin.entry(pin.net.as_str()).or_insert_with(Vec::new);
+            }
+            continue;
+        }
+        let (inst, _) = pin.name.rsplit_once('/').ok_or("expected instance pin")?;
+        let (inputs, outputs) = cells
+            .entry(inst)
+            .or_insert_with(|| (Vec::new(), Vec::new()));
+        let nets = if pin.driver { outputs } else { inputs };
+        nets.push(pin.net.as_str());
+    }
+    for (inputs, outputs) in cells.into_values() {
+        for net in outputs {
+            fanin
+                .entry(net)
+                .or_insert_with(Vec::new)
+                .extend_from_slice(&inputs);
+        }
+    }
+    Ok(fanin)
 }
 
 pub fn subckts(text: &str) -> Result<BTreeMap<String, Vec<String>>> {
@@ -78,12 +111,15 @@ struct Aggressor {
     node: String,
     windows: Vec<Window>,
 }
+const SCAN_RESOLUTION: f64 = 0.25e-12;
 struct Window {
     rise: bool,
     width: f64,
     lo: f64,
     hi: f64,
-    window: &'static str,
+    // STA bounds apply to the driver as a whole. Each artificial
+    // interval belongs to one victim stage.
+    victim: Option<usize>,
     seeds: Vec<f64>,
 }
 impl Window {
@@ -92,7 +128,11 @@ impl Window {
         format!(
             r#"{{"net":{},"edge":"{edge}","window":"{}","min":{:e},"max":{:e},"offset":{offset:e}}}"#,
             q(net),
-            self.window,
+            if self.victim.is_some() {
+                "unbounded"
+            } else {
+                "bounded"
+            },
             self.lo,
             self.hi
         )
@@ -110,10 +150,25 @@ pub struct PathCircuit<'a> {
     pub path: &'a TimingPath,
     stages: Vec<Stage>,
     nets: BTreeSet<String>,
+    neighbours: BTreeMap<String, BTreeSet<String>>,
     pub probes: Vec<Probe>,
 }
 
 impl Design<'_> {
+    fn cone<'a>(&'a self, mut pending: Vec<&'a str>) -> Result<BTreeSet<&'a str>> {
+        let mut seen = BTreeSet::new();
+        while let Some(net) = pending.pop() {
+            if seen.insert(net) {
+                let inputs = self
+                    .fanin
+                    .get(net)
+                    .ok_or_else(|| format!("no driver for {net}"))?;
+                pending.extend_from_slice(inputs);
+            }
+        }
+        Ok(seen)
+    }
+
     fn cell(&self, i: usize, a: &Point, b: &Point) -> Result<Cell> {
         let (inst, input, output) = a.cell_arc(b)?;
         let formals = self
@@ -134,6 +189,7 @@ impl Design<'_> {
             } else if formal.eq_ignore_ascii_case(output) {
                 "@out".into()
             } else if data.is_some_and(|d| d.eq_ignore_ascii_case(formal)) {
+                // D is sampled before launch, even when its cone feeds back from Q.
                 "@data".into()
             } else if matches!(
                 lower.as_str(),
@@ -245,21 +301,61 @@ impl<'a> PathCircuit<'a> {
             design,
             path,
             stages,
+            neighbours: design.rc.neighbours(&nets),
             nets,
             probes,
         })
     }
 
+    fn check_sides(&self) -> Result<()> {
+        let mut pending = Vec::new();
+        for cell in self.stages.iter().filter_map(|s| s.cell.as_ref()) {
+            if cell.sides.len() > 12 {
+                return Err("unsupported side-input fanin or reconvergence".into());
+            }
+            pending.extend(cell.sides.iter().map(String::as_str));
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let launch = &self.path.points[0];
+        let mut switching = self.design.cone(vec![&launch.net])?;
+        // All outputs of this register can switch on the same edge. Stop
+        // at the register boundary, including on branches off the CK cone.
+        if !launch.cell.is_empty() {
+            let (inst, _, _) = launch.cell_arc(&self.path.points[self.stages[0].driver])?;
+            for pin in self.design.dump.pins.values() {
+                if pin.driver
+                    && pin
+                        .name
+                        .rsplit_once('/')
+                        .is_some_and(|(name, _)| name == inst)
+                {
+                    switching.insert(&pin.net);
+                }
+            }
+        }
+        for net in self.design.cone(pending)? {
+            if self.nets.contains(net) || switching.contains(net) {
+                return Err(
+                    format!("unsupported side-input fanin or reconvergence on {net}").into(),
+                );
+            }
+            if self.neighbours.contains_key(net) {
+                return Err(format!("unsupported side-input aggressor on {net}").into());
+            }
+        }
+        Ok(())
+    }
+
     fn vectors(&self) -> Result<Vec<Vector>> {
+        self.check_sides()?;
         let d = self.design.dump;
         let mut vectors = vec![Vector::new()];
         for stage in &self.stages {
             let Some(cell) = &stage.cell else { continue };
             let a = &self.path.points[stage.start];
             let b = &self.path.points[stage.driver];
-            if cell.sides.len() > 12 || cell.sides.iter().any(|s| self.nets.contains(s)) {
-                return Err("unsupported side-input fanin or reconvergence".into());
-            }
             let mut valid = Vec::new();
             for mask in 0..1usize << cell.sides.len() {
                 let local: Vector = cell
@@ -303,13 +399,17 @@ impl<'a> PathCircuit<'a> {
         Ok(vectors)
     }
 
+    fn ramp_lead(&self, rise: bool, width: f64) -> f64 {
+        let threshold = self.design.dump.threshold("input", rise);
+        width * if rise { threshold } else { 1. - threshold }
+    }
+
     fn source(&self, node: &str, rise: bool, width: f64, at: f64, prime: bool) -> Result<String> {
         let d = self.design.dump;
         if width <= 0. || !width.is_finite() {
             return Err("missing STA slew".into());
         }
-        let threshold = d.threshold("input", rise);
-        let t = at - width * if rise { threshold } else { 1. - threshold };
+        let t = at - self.ramp_lead(rise, width);
         if t <= 0. || t + width >= self.design.bench.stop {
             return Err("transition outside transient".into());
         }
@@ -418,12 +518,13 @@ impl<'a> PathCircuit<'a> {
         quiet: &Trial,
     ) -> Result<Vec<Window>> {
         let d = self.design.dump;
-        let mut centers = Vec::new();
+        let mut transitions = Vec::new();
         let mut edges = BTreeSet::new();
-        for stage in &self.stages {
+        for (i, stage) in self.stages.iter().enumerate() {
             let point = &self.path.points[stage.driver];
             if victims.contains(&point.net) {
-                centers.push(quiet.times[stage.driver] - quiet.times[0]);
+                let crossings = [stage.driver, stage.end].map(|j| quiet.times[j] - quiet.times[0]);
+                transitions.push((i, crossings));
                 edges.insert(point.rise ^ d.setup);
             }
         }
@@ -445,20 +546,28 @@ impl<'a> PathCircuit<'a> {
                         width,
                         lo,
                         hi,
-                        window: "bounded",
-                        seeds: centers.iter().map(|t| t.clamp(lo, hi)).collect(),
+                        victim: None,
+                        seeds: transitions
+                            .iter()
+                            .flat_map(|&(_, times)| times.map(|t| t.clamp(lo, hi)))
+                            .collect(),
                     });
                 }
                 [_] => {
                     let span = (width * 3.).max(60e-12);
-                    for &center in &centers {
+                    // Start the last ramp at least one scan step before
+                    // the quiet receiver crossing. A later glitch can change
+                    // setup timing, so this is an artificial limit. Reject
+                    // peaks at the cut-off and excursions beyond the window.
+                    let lead = (self.ramp_lead(rise, width) - SCAN_RESOLUTION).max(0.);
+                    for &(i, [driver, receiver]) in &transitions {
                         windows.push(Window {
                             rise,
                             width,
-                            lo: center - span,
-                            hi: center + span,
-                            window: "unbounded",
-                            seeds: vec![center],
+                            lo: driver.min(receiver) - span,
+                            hi: (driver + span).max(receiver + lead),
+                            victim: Some(i),
+                            seeds: vec![driver, receiver],
                         });
                     }
                 }
@@ -497,7 +606,7 @@ impl<'a> PathCircuit<'a> {
                     &mut chosen,
                 )?;
             }
-            if step <= 0.25e-12 {
+            if step <= SCAN_RESOLUTION {
                 break;
             }
             left = (chosen - step).max(window.lo);
@@ -506,23 +615,69 @@ impl<'a> PathCircuit<'a> {
         Ok((best, chosen))
     }
 
+    fn check_window(
+        &self,
+        net: &str,
+        window: &Window,
+        at: Option<f64>,
+        trial: &Trial,
+    ) -> Result<()> {
+        let Some(i) = window.victim else {
+            return Ok(());
+        };
+        let stage = &self.stages[i];
+        let point = &self.path.points[stage.driver];
+        // A helpful edge naturally does least good at a boundary.
+        if window.rise != (point.rise ^ self.design.dump.setup) {
+            return Ok(());
+        }
+        if at.is_some_and(|t| t - window.lo <= SCAN_RESOLUTION || window.hi - t <= SCAN_RESOLUTION)
+        {
+            return Err(format!(
+                "aggressor {net} optimum at unbounded search limit on {}",
+                point.net
+            )
+            .into());
+        }
+        for j in [stage.driver, stage.end] {
+            let crossing = trial.times[j] - trial.times[0];
+            if !(window.lo..=window.hi).contains(&crossing) {
+                return Err(format!(
+                    "{} crossing outside unbounded search window for {net}",
+                    self.path.points[j].pin
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn aligned(&self, v: &Vector, quiet: &Trial) -> Result<(Trial, String)> {
         let d = self.design.dump;
         let bench = &self.design.bench;
         let mut nets = self.nets.clone();
         let mut drivers = Vec::new();
-        for (net, victims) in self.design.rc.neighbours(&self.nets) {
-            let mut candidates = d.pins.values().filter(|p| p.driver && p.net == net);
+        for (net, victims) in &self.neighbours {
+            // drive() already clamps the launch pin with a primed waveform.
+            // A second source anywhere on that clock net cannot reproduce it.
+            if net == &self.path.points[0].net {
+                return Err(format!("unsupported launch clock aggressor on {net}").into());
+            }
+            let mut candidates = d.pins.values().filter(|p| p.driver && &p.net == net);
             let pin = candidates
                 .next()
                 .ok_or_else(|| format!("no aggressor driver for {net}"))?;
             if candidates.next().is_some() {
                 return Err("multiple aggressor drivers".into());
             }
-            let node = self.design.rc.terminal(&pin.name, &net)?;
-            let windows = self.windows(pin, &victims, quiet)?;
+            let node = self.design.rc.terminal(&pin.name, net)?;
+            let windows = self.windows(pin, victims, quiet)?;
             nets.insert(net.clone());
-            drivers.push(Aggressor { net, node, windows });
+            drivers.push(Aggressor {
+                net: net.clone(),
+                node,
+                windows,
+            });
         }
         let mut cards = self.drive(&self.stages[0])? + &self.wires(&nets, false)?;
         for s in &self.stages {
@@ -556,12 +711,20 @@ impl<'a> PathCircuit<'a> {
                     selected[i] = (window, at);
                     simulate(&selected)
                 })?;
+                self.check_window(&driver.net, window, Some(offset), &trial)?;
                 if self.better(trial.delay(), best.delay()) {
                     best = trial;
                     winner = (window, offset);
                 }
             }
             selected[i] = winner;
+        }
+        // Later selections can move a crossing out of an earlier search,
+        // even when the response inside that window was flat.
+        for driver in &drivers {
+            for window in &driver.windows {
+                self.check_window(&driver.net, window, None, &best)?;
+            }
         }
         let report = drivers
             .iter()

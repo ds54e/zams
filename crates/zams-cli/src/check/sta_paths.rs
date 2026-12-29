@@ -146,6 +146,7 @@ fn prepare<'a>(
     };
     Ok(Design {
         dump: d,
+        fanin: circuit::combinational_fanin(d)?,
         rc,
         ports,
         bench,

@@ -112,7 +112,7 @@ impl Case {
         // The dump reader hashes referenced files before parsing the cells.
         fs::write(
             self.0.join("paths.json"),
-            r#"{"schema":"opensta.paths/1","sta_version":"3.1.0","mode":"max",
+            r#"{"schema":"opensta.paths/1","window_version":2,"sta_version":"3.1.0","mode":"max",
             "top":"dut","section":"tt","hashes":{},"corner":{},"launch_data":{},
             "pins":[],"unannotated":0,"paths":[{"endpoint":"out","points":[],
             "window_origin":0,"required":0}],"files":{"cells":"INPUT","liberty":"INPUT",

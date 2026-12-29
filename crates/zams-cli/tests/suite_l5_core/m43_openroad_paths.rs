@@ -58,7 +58,15 @@ impl Fixture {
         log
     }
     fn dump(&self, mode: &str) {
-        self.sta(&format!("source {{{}/../../scripts/dump_paths.tcl}}\nm43::dump paths.json top {{liberty cells.lib verilog top.v sdc top.sdc cells cells.sp models models.lib spef top.spef}} tt {mode} 100\n",env!("CARGO_MANIFEST_DIR")));
+        self.dump_with_launch(mode, "");
+    }
+    fn dump_with_launch(&self, mode: &str, launch: &str) {
+        self.sta(&format!(
+            "source {{{}/../../scripts/dump_paths.tcl}}\n\
+             m43::dump paths.json top {{liberty cells.lib verilog top.v sdc top.sdc \
+             cells cells.sp models models.lib spef top.spef}} tt {mode} 100 {{{launch}}}\n",
+            env!("CARGO_MANIFEST_DIR")
+        ));
         let raw = self.read("paths.json");
         assert!(raw.contains("\"unannotated\":0"), "{raw}");
         self.write("original.json", &raw);
@@ -292,6 +300,235 @@ Cy y 0 35f
 }
 
 #[test]
+fn unbounded_aggressor_reaches_slow_wire_receiver() {
+    let Some(f) = Fixture::new() else { return };
+    f.replace("top.spef", "n 19", "n 101");
+    f.replace("top.spef", "u2:A 15", "u2:A 100");
+    f.replace("top.spef", "u1:Y u2:A 2000", "u1:Y u2:A 4000");
+    f.replace("top.spef", "ag 6", "ag 3");
+    f.replace("top.spef", "u2:A u3:A 4", "u2:A u3:A 1");
+    f.replace("top.spef", "u3:A u2:A 4", "u3:A u2:A 1");
+    f.replace("cells.sp", "C2 A VSS 1f\n", "");
+    f.replace("top.sdc", "set_load 0.03", "set_load 0");
+    f.write(
+        "top.sdc",
+        &(f.read("top.sdc") + "set_false_path -from [get_ports ag]\n"),
+    );
+    for (mode, limit, sign) in [("max", 354, 1.), ("min", 342, -1.)] {
+        f.dump(mode);
+        let required = format!("p['required'] = p['window_origin'] + {limit}e-12");
+        f.edit(&required);
+        let free = f.check(0);
+        let ag = &first(&free)["aggressors"].array()[0];
+        assert_eq!(ag["window"].string(), "unbounded");
+        let at = ag["offset"].number();
+        assert!(ag["min"].number() < at && at < ag["max"].number(), "{ag:?}");
+        assert!(matches!(first(&free)["timing_met"], Json::False));
+        // A known feasible offset on the same wire bounds the worst delay.
+        f.edit(&format!(
+            "{required}\nfor edge in ['rise','fall']: ag[edge][1:] = [p['window_origin'] + 280e-12] * 2"
+        ));
+        let control = f.check(0);
+        assert!(sign * (delay(&free, "aligned") - delay(&control, "aligned")) >= 0.);
+    }
+
+    // Stronger coupling pushes the receiver beyond the quiet search
+    // interval even though the best offset is inside it.
+    f.replace("top.spef", "n 101", "n 105");
+    f.replace("top.spef", "ag 3", "ag 7");
+    f.replace("top.spef", "u2:A u3:A 1", "u2:A u3:A 5");
+    f.replace("top.spef", "u3:A u2:A 1", "u3:A u2:A 5");
+    f.dump("max");
+    let r = f.check(5);
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+    assert!(first(&r)["aligned"]["reason"]
+        .string()
+        .contains("outside unbounded"));
+
+    // With less output filtering the optimum itself hits the limit.
+    f.replace("cells.sp", "R1 b Y 800", "R1 b Y 100");
+    f.dump("max");
+    let r = f.check(5);
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+    assert!(first(&r)["aligned"]["reason"]
+        .string()
+        .contains("search limit"));
+
+    // Just beyond that cut-off the receiver crosses twice in the
+    // requested direction. Neither crossing may certify setup timing.
+    f.edit("for edge in ['rise','fall']: ag[edge][1:] = [p['window_origin'] + 320e-12] * 2");
+    let r = f.check(5);
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+    assert!(first(&r)["aligned"]["reason"]
+        .string()
+        .contains("ambiguous crossing"));
+}
+
+#[test]
+fn shared_aggressor_must_clear_the_losing_victims_search_limit() {
+    let Some(f) = Fixture::new() else { return };
+    // Two inverting stages separate the adverse edges. A falling aggressor
+    // peaks near 50 ps on a, a rising one at the far end of slow wire n.
+    f.replace("cells.lib", r#"function : "A""#, r#"function : "!A""#);
+    f.replace("cells.lib", "positive_unate", "negative_unate");
+    f.replace(
+        "cells.sp",
+        "E1 b VSS A VSS 1",
+        "B1 b VSS V=0.5*(1-tanh(10*(v(A)-0.5)))",
+    );
+    f.replace("cells.sp", "R1 b Y 800", "R1 b Y 20");
+    f.replace("cells.sp", "C2 A VSS 1f\n", "");
+    f.replace("top.sdc", "set_load 0.03", "set_load 0");
+    f.replace(
+        "top.sdc",
+        "set_input_transition 0.02 [get_ports ag]",
+        "set_input_transition -rise 0.006 [get_ports ag]\n\
+         set_input_transition -fall 0.03 [get_ports ag]\n\
+         set_false_path -from [get_ports ag]\n\
+         set_false_path -fall_to [get_ports y]",
+    );
+    f.replace("top.spef", "*D_NET a 1", "*D_NET a 26");
+    f.replace("top.spef", "1 u1:A 1", "1 u1:A 20\n2 u1:A u3:A 6");
+    f.replace("top.spef", "1 a u1:A 10", "1 a u1:A 3000");
+    f.replace("top.spef", "n 19", "n 101.5");
+    f.replace("top.spef", "u2:A 15", "u2:A 100");
+    f.replace("top.spef", "u2:A 2000", "u2:A 4000");
+    f.replace("top.spef", "u2:A u3:A 4", "u2:A u3:A 1.5");
+    f.replace("top.spef", "ag 6", "ag 9.5");
+    f.replace("top.spef", "u3:A u2:A 4", "u3:A u2:A 1.5\n3 u3:A u1:A 6");
+    f.dump("max");
+
+    // Pin the rising edge near the late peak to verify the early edge wins.
+    f.edit("ag['rise'][1:] = [p['window_origin'] + 344e-12] * 2");
+    let control = f.check(0);
+    let winner = &first(&control)["aggressors"].array()[0];
+    assert_eq!(winner["edge"].string(), "fall");
+    near(winner["offset"].number(), 50e-12, 1e-12);
+    f.edit("");
+    let r = f.check(5);
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+    assert!(
+        first(&r)["aligned"]["reason"]
+            .string()
+            .contains("search limit on n"),
+        "{r:?}"
+    );
+    assert!(!f.read("out.sdf").contains("IOPATH"));
+}
+
+#[test]
+fn aggressor_uses_fast_slew_even_for_setup() {
+    let Some(f) = Fixture::new() else { return };
+    f.replace("top.sdc", "set_input_transition 0.02 [get_ports ag]",
+        "set_input_transition -min 0.0255 [get_ports ag]\nset_input_transition -max 0.0727 [get_ports ag]");
+    f.replace("top.sdc", "set_input_transition 0.02 [get_ports a]",
+        "set_input_transition -min 0.01 [get_ports a]\nset_input_transition -max 0.02 [get_ports a]");
+    for (mode, slew) in [("max", 20e-12), ("min", 10e-12)] {
+        f.dump(mode);
+        let d = json::parse(&f.read("paths.json"));
+        let ag = d["pins"]
+            .array()
+            .iter()
+            .find(|pin| pin["pin"].string() == "ag")
+            .unwrap();
+        for edge in ["rise", "fall"] {
+            near(ag[edge].array()[0].number(), 25.5e-12, 1e-17);
+        }
+        let launch = &d["paths"].array()[0]["points"].array()[0];
+        near(launch["slew"].number(), slew, 1e-17);
+        if mode == "max" {
+            f.edit("del d['window_version']");
+            f.output(f.command().args(["--min-paths", "1"]), 3);
+            // The slow edge gives 88.4 ps. The fast edge gives 91.4 ps.
+            f.edit("p['required'] = p['window_origin'] + 90e-12");
+            assert!(matches!(first(&f.check(0))["timing_met"], Json::False));
+        } else {
+            f.check(0);
+        }
+    }
+}
+
+fn side_input(f: &Fixture, net: &str) {
+    f.replace("top.v", "BUF u2(.A(n)", &format!("SIDE u2(.B({net}),.A(n)"));
+    let lib = f.read("cells.lib");
+    let (_, buf) = include_str!("../m43/cells.lib")
+        .split_once(" cell (BUF)")
+        .unwrap();
+    let side = buf
+        .replace(
+            "pin (A)",
+            "pin (B) {direction : input; capacitance : 0.001;}\n pin (A)",
+        )
+        .replace("function : \"A\"", "function : \"A & !B\"");
+    f.write(
+        "cells.lib",
+        &format!(
+            "{} cell (SIDE){side}",
+            lib.trim_end().strip_suffix('}').unwrap()
+        ),
+    );
+    let side = include_str!("../m43/cells.sp")
+        .replace(" b ", " mid ")
+        .replace("BUF Y", "SIDE Y B")
+        .replace("VSS A VSS 1", "VSS A B 1");
+    f.write("cells.sp", &(f.read("cells.sp") + &side));
+}
+
+#[test]
+fn side_input_reconverges_through_two_buffers() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    // Give u2 a side input driven by u3, initially independent of the path.
+    side_input(&f, "z");
+    f.replace("top.spef", "*P z O", "*P z O\n*I u2:B I");
+    f.replace("top.spef", "1 u3:Y z 20", "1 u3:Y z 20\n2 u3:Y u2:B 20");
+    f.dump("max");
+    assert!(matches!(first(&f.check(0))["vector"]["z"], Json::False));
+    f.edit("ag['driver'] = 0");
+    assert!(first(&f.check(5))["reason"]
+        .string()
+        .contains("no driver for ag"));
+
+    // Reconnect as a -> u4 -> ag -> u3 -> z -> u2/B.
+    f.replace("top.v", "input ag,", "");
+    f.replace("top.v", "wire n;", "wire n,ag; BUF u4(.A(a),.Y(ag));");
+    f.write(
+        "top.sdc",
+        &f.read("top.sdc")
+            .lines()
+            .filter(|s| !s.contains("ports ag"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    f.replace("top.spef", "\nag I\n", "\n");
+    f.replace("top.spef", "*I u1:A I", "*I u1:A I\n*I u4:A I");
+    f.replace("top.spef", "1 a u1:A 10", "1 a u1:A 10\n2 a u4:A 10");
+    f.replace("top.spef", "*P ag I", "*I u4:Y O");
+    f.replace("top.spef", "1 ag u3:A", "1 u4:Y u3:A");
+    for mode in ["max", "min"] {
+        f.dump(mode);
+        let r = f.check(5);
+        assert!(first(&r)["reason"].string().contains("reconvergence"));
+        assert!(matches!(first(&r)["timing_met"], Json::Null));
+        assert!(!f.read("out.sdf").contains("IOPATH"));
+    }
+}
+
+#[test]
+fn static_side_input_cannot_also_switch_as_an_aggressor() {
+    let Some(f) = Fixture::new() else { return };
+    side_input(&f, "ag");
+    f.replace("top.spef", "*P ag I", "*P ag I\n*I u2:B I");
+    f.replace("top.spef", "1 ag u3:A 20", "1 ag u3:A 20\n2 ag u2:B 20");
+    f.dump("max");
+    let r = f.check(5);
+    assert!(first(&r)["reason"]
+        .string()
+        .contains("side-input aggressor"));
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+}
+
+#[test]
 fn shared_aggressor_tracks_worst_endpoint_in_both_spef_orders() {
     let Some(f) = Fixture::new() else { return };
     f.replace("cells.lib", r#"function : "A""#, r#"function : "!A""#);
@@ -332,14 +569,23 @@ fn shared_aggressor_tracks_worst_endpoint_in_both_spef_orders() {
                 first(&b)[case]["deck_sha256"].string()
             );
         }
-        // Without STA bounds the first victim's search interval cannot
-        // reach the setup peak. The second victim must seed its own scan.
-        f.edit("for edge in ['rise', 'fall']: ag[edge] = ag[edge][:1]");
+        // Remove the bounds for the edge adverse to y. The interval for n
+        // cannot reach the setup peak, so y must seed its own scan.
+        f.edit(&format!("ag['{edge}'] = ag['{edge}'][:1]"));
         let unbounded = f.check(0);
         let driver = &first(&unbounded)["aggressors"].array()[0];
         assert_eq!(driver["window"].string(), "unbounded");
         assert_eq!(driver["edge"].string(), edge);
         near(delay(&unbounded, "aligned"), expected_ps * 1e-12, 0.01e-12);
+
+        // The opposite polarity is adverse to n. Its weak coupling is
+        // dominated by y and its best offset sits at the search limit.
+        f.edit("for edge in ['rise', 'fall']: ag[edge] = ag[edge][:1]");
+        let r = f.check(5);
+        assert!(first(&r)["aligned"]["reason"]
+            .string()
+            .contains("search limit on n"));
+        assert!(matches!(first(&r)["timing_met"], Json::Null));
     }
 }
 
@@ -707,10 +953,8 @@ foreach pin {y z} {
     replay_launch_clock();
 }
 
-// OpenSTA's points list begins at Q. Check that the extractor recovers
-// CK and that SDF carries the measured clock-to-Q delay after priming.
-fn replay_launch_clock() {
-    let f = Fixture::new().unwrap();
+fn launch_clock_fixture() -> Option<Fixture> {
+    let f = Fixture::new()?;
     f.ground();
     f.replace("top.v", "input a,", "input a,input d,");
     f.replace("top.v", "BUF u1(.A(a),.Y(n))", "FF u1(.CK(a),.D(d),.Q(n))");
@@ -774,7 +1018,14 @@ R1 Q 0 1g
 .ends
 "#),
     );
-    f.sta(&format!("source {{{}/../../scripts/dump_paths.tcl}}\nm43::dump paths.json top {{liberty cells.lib verilog top.v sdc top.sdc cells cells.sp models models.lib spef top.spef}} tt max 100 {{FF D}}\n",env!("CARGO_MANIFEST_DIR")));
+    Some(f)
+}
+
+// OpenSTA's points list begins at Q. Check that the extractor recovers
+// CK and that SDF carries the measured clock-to-Q delay after priming.
+fn replay_launch_clock() {
+    let f = launch_clock_fixture().unwrap();
+    f.dump_with_launch("max", "FF D");
     let result = f.check(0);
     assert!(f.read("out.sdf").contains("IOPATH CK Q"));
     let log = f.sta(
@@ -795,4 +1046,117 @@ puts "arrival [$end data_arrival_time]"
         .parse::<f64>()
         .unwrap();
     near(arrival, delay(&result, "aligned"), 1e-15);
+}
+
+#[test]
+fn launch_sibling_output_and_clock_fanin_cannot_drive_static_sides() {
+    let Some(f) = launch_clock_fixture() else {
+        return;
+    };
+    side_input(&f, "qn");
+    f.replace("top.v", "wire n;", "wire n,qn;");
+    f.replace("top.v", ".Q(n)", ".Q(n),.QN(qn)");
+    f.replace(
+        "cells.lib",
+        "pin(Q)",
+        r#"pin(QN) {direction : output; function : "IQN";}
+  pin(Q)"#,
+    );
+    f.replace("cells.sp", "VSS Q\n", "VSS Q QN\nE2 QN VSS VDD Q 1\n");
+    f.write(
+        "top.spef",
+        &(f.read("top.spef")
+            + r#"*D_NET qn 1
+*CONN
+*I u1:QN O
+*I u2:B I
+*CAP
+1 u2:B 1
+*RES
+1 u1:QN u2:B 20
+*END
+"#),
+    );
+    let check = |f: &Fixture, net| {
+        f.dump_with_launch("max", "FF D");
+        let r = f.check(5);
+        assert!(
+            first(&r)["reason"]
+                .string()
+                .contains(&format!("reconvergence on {net}")),
+            "{r:?}"
+        );
+        assert!(matches!(first(&r)["timing_met"], Json::Null));
+        assert!(!f.read("out.sdf").contains("IOPATH"));
+    };
+    check(&f, "qn");
+
+    // The branch at a precedes the buffer driving CK. Neither the launch
+    // pin's net nor any data path net is directly connected to B.
+    let f = launch_clock_fixture().unwrap();
+    side_input(&f, "a");
+    f.replace("top.v", "wire n;", "wire n,ck; BUF bufck(.A(a),.Y(ck));");
+    f.replace("top.v", ".CK(a)", ".CK(ck)");
+    f.replace("top.spef", "u1:CK", "bufck:A");
+    f.replace("top.spef", "*P a I", "*P a I\n*I u2:B I");
+    f.replace("top.spef", "1 a bufck:A 10", "1 a bufck:A 10\n2 a u2:B 20");
+    f.write(
+        "top.spef",
+        &(f.read("top.spef")
+            + r#"*D_NET ck 1
+*CONN
+*I bufck:Y O
+*I u1:CK I
+*CAP
+1 u1:CK 1
+*RES
+1 bufck:Y u1:CK 10
+*END
+"#),
+    );
+    check(&f, "a");
+}
+
+#[test]
+fn launch_data_feedback_is_sampled_before_the_edge() {
+    let Some(f) = launch_clock_fixture() else {
+        return;
+    };
+    // Q -> u2 -> D is a register feedback loop, not a static side input.
+    f.replace("top.v", "input d,", "");
+    f.replace("top.v", ".D(d)", ".D(y)");
+    let spef = f.read("top.spef");
+    f.write("top.spef", spef.split_once("*D_NET d ").unwrap().0);
+    f.replace("top.spef", "\nd I\n", "\n");
+    f.replace("top.spef", "*P y O", "*P y O\n*I u1:D I");
+    f.replace("top.spef", "1 u2:Y y 20", "1 u2:Y y 20\n2 u2:Y u1:D 20");
+    f.dump_with_launch("max", "FF D");
+    let r = f.check(0);
+    assert!(matches!(first(&r)["timing_met"], Json::True));
+    assert!(f.read("out.sdf").contains("IOPATH CK Q"));
+}
+
+#[test]
+fn launch_clock_cannot_also_be_an_independent_aggressor() {
+    let Some(f) = launch_clock_fixture() else {
+        return;
+    };
+    // The primed ideal source at CK would clamp a second source on net a.
+    f.replace("top.sdc", "period 2", "period 0.6");
+    f.write(
+        "top.sdc",
+        &(f.read("top.sdc")
+            + "set_input_transition 0.02 [get_ports a]\nset_propagated_clock [get_clocks v]\n"),
+    );
+    f.replace("top.spef", "*D_NET a 1", "*D_NET a 5");
+    f.replace("top.spef", "1 u1:CK 1", "1 u1:CK 1\n2 u1:CK u2:A 4");
+    f.replace("top.spef", "2 u2:A 4", "2 u2:A u1:CK 4");
+    f.dump_with_launch("max", "FF D");
+    let r = f.check(5);
+    assert_eq!(first(&r)["quiet"]["status"].string(), "PASS");
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+    assert!(first(&r)["aligned"]["reason"]
+        .string()
+        .contains("launch clock"));
+    assert!(!f.read("out.sdf").contains("IOPATH"));
 }

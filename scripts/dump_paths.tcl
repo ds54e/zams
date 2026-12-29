@@ -33,8 +33,10 @@ namespace eval m43 {
         }
         return $lib
     }
-    proc window {vertex rf mode} {
-        set slew [$vertex slew $rf $mode]
+    proc window {vertex rf} {
+        # A fast aggressor injects more coupling current even on a setup
+        # path. Only the path points themselves use the path's slew mode.
+        set slew [$vertex slew $rf min]
         set times {}
         foreach mm {min max} {
             set p [sta::vertex_worst_arrival_path_rf $vertex $rf $mm]
@@ -149,13 +151,13 @@ namespace eval m43 {
             set windows ""
             if {$driver($name)} {
                 foreach rf {rise fall} {
-                    append windows ",\"$rf\":[window $vertex($name) $rf $mode]"
+                    append windows ",\"$rf\":[window $vertex($name) $rf]"
                 }
             }
             lappend pins "{$id($name),\"driver\":$driver($name),\"cap\":$capacitance($name)$windows}"
         }
         set f [open $out w]
-        puts $f "{\"schema\":\"opensta.paths/1\",\"sta_version\":[quote [sta::version]],\"top\":[quote $top],\"mode\":\"$mode\","
+        puts $f "{\"schema\":\"opensta.paths/1\",\"window_version\":2,\"sta_version\":[quote [sta::version]],\"top\":[quote $top],\"mode\":\"$mode\","
         puts $f "\"files\":{[join $inputs ,]},\"hashes\":{[join $hashes ,]},\"section\":[quote $section],"
         puts $f "\"corner\":{[join $corner ,]},\"launch_data\":{[join $seq ,]},\"unannotated\":[expr {$missing+$partial}],"
         puts $f "\"pins\":\[[join $pins ,\n]\],\"paths\":\[[join $paths ,\n]\]}"

@@ -120,6 +120,10 @@ impl Dump {
         {
             return Err("expected opensta.paths/1 from OpenSTA 3.1.0".into());
         }
+        // Earlier setup dumps stored the maximum slew in driver windows.
+        if f.get("window_version").copied() != Some("2") {
+            return Err("expected driver window version 2, rerun dump_paths.tcl".into());
+        }
         let setup = match get(&f, "mode")?.string()?.as_str() {
             "max" => true,
             "min" => false,
