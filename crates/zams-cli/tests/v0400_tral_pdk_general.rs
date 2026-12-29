@@ -166,8 +166,9 @@ fn ax_and_cx_keep_the_native_cmos_baseline_at_zero_ulp() {
     let dir = native::build_dir();
     fs::write(dir.join("dut.sp"), chain(MOS1, false)).unwrap();
     assert_eq!(run(&dir, "mx", "1", &[]).field("tral_enabled="), "true");
-    // CSV bytes from 1cd468dfc4da with one worker on x86-64 Linux/glibc.
-    for (preset, digest) in [("ax", 0x1071e10b5e1dc5a8), ("cx", 0x8930eadc3514571b)] {
+    // CSV bytes from 5d5b0e288382 after MOS1 reverse-clamp smoothing,
+    // with one worker on x86-64 Linux/glibc.
+    for (preset, digest) in [("ax", 0xab80b1083cb2eaee), ("cx", 0xe872de40562280ee)] {
         let default = run(&dir, preset, "1", &[]);
         assert_eq!(default.field("tral_enabled="), "false");
         default.identical(&run(&dir, preset, "1", &["--tral", "off"]));
