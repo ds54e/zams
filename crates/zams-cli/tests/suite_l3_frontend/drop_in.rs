@@ -1,4 +1,6 @@
 //! Exercise real CLI parsing with isolated environment, home and persistent cache.
+#[path = "../../../zams-solve/tests/support/json.rs"]
+mod json;
 use super::success;
 use std::{
     fs,
@@ -1423,6 +1425,156 @@ fn issue_910_mixed_run_uses_declarations_and_measures_each_plot_once() {
         .unwrap()
         .status
         .success());
+}
+
+// Compare the entire full-precision report except for the worker count.
+fn spectre_report(deck: &str) -> String {
+    let d = Deck::new();
+    d.write("dut.scs", deck);
+    let run = |threads| {
+        success(
+            d.cli()
+                .env("RAYON_NUM_THREADS", threads)
+                .args(["dut.scs", "--json", "--threads", threads])
+                .output()
+                .unwrap(),
+        )
+    };
+    let serial = run("1");
+    assert_eq!(
+        serial,
+        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+    );
+    serial
+}
+
+#[test]
+fn issue_2014_spectre_dc_measurements_prefer_the_sweep_in_each_epoch() {
+    let divider = "simulator lang=spectre
+parameters bias=2
+V1 (in 0) vsource dc=bias
+R1 (in out) resistor r=1k
+R2 (out 0) resistor r=1k";
+    let sweep = "scan dc dev=V1 start=0 stop=2 step=1";
+    for analyses in [
+        format!("biasOp dc\n{sweep}"),
+        format!("{sweep}\nbiasOp dc annotate=status"),
+    ] {
+        let report = json::parse(&spectre_report(&format!(
+            "{divider}\n{analyses}\nsimulator lang=spice
+.meas dc mid find v(out) at=1
+.measure dc span pp v(out)"
+        )));
+        let runs = report["runs"].array();
+        assert_eq!(runs.len(), 2);
+        let find = |kind| {
+            runs.iter()
+                .find(|r| r["analysis"].string() == kind)
+                .unwrap()
+        };
+        assert!(matches!(&find("op")["measurements"], json::Json::Object(m) if m.is_empty()));
+        let dc = &find("dc")["measurements"];
+        assert_eq!(dc["mid"].number(), 0.5);
+        assert_eq!(dc["span"].number(), 1.);
+    }
+
+    // A sweep in a later epoch must leave the base OP measurement intact.
+    let report = json::parse(&spectre_report(&format!(
+        "{divider}
+simulator lang=spice
+.meas dc span pp v(out)
+simulator lang=spectre
+biasOp dc
+change alter param=bias value=1
+{sweep}"
+    )));
+    let runs = report["runs"].array();
+    assert_eq!(runs[0]["measurements"]["span"].number(), 0.);
+    assert_eq!(runs[1]["measurements"]["span"].number(), 1.);
+}
+
+#[test]
+fn issue_2015_spectre_sweep_parameter_can_contain_a_source_master() {
+    // A statistics block may also span lines in the middle of a statement.
+    let stats = "statistics {
+  process { vary my_vsource dist=gauss std=1u
+  }
+}";
+    for (name, block) in [("isource_val", ""), ("my_vsource", stats)] {
+        let report = json::parse(&spectre_report(&format!(
+            "simulator lang=spectre
+parameters {name}=1m
+I1 (0 out) isource dc={name}
+R2 (out 0) resistor r=1k
+{block}
+sw sweep param={name} values=[1m 3m] {{
+op1 dc
+}}"
+        )));
+        let runs = report["runs"].array();
+        assert_eq!(runs.len(), 2);
+        for (run, volts) in runs.iter().zip([1., 3.]) {
+            assert_eq!(run["table"]["rows"].array()[0].at(0), volts);
+        }
+    }
+}
+
+#[test]
+fn issue_2016_spectre_mtline_matrix_entries_keep_spaced_operators() {
+    // Include AC so the comparison exercises the inductance as well as DC loss.
+    let line = |inductance| {
+        spectre_report(&format!(
+            "simulator lang=spectre
+parameters l0=125n
+V1 (in 0) vsource dc=1 mag=1
+T1 (in out 0 0) mtline len=1 l=[{inductance}] c=[100p] r=[5]
+R2 (out 0) resistor r=100
+op1 dc
+ac1 ac freq=1M"
+        ))
+    };
+    let reference = line("250n");
+    let report = json::parse(&reference);
+    let out = report["runs"].array()[0]["table"]["rows"].array()[0].at(1);
+    assert!((out - 100. / 105.).abs() < 1e-14);
+    for expression in ["l0 * 2", "l0 + l0"] {
+        assert_eq!(line(expression), reference);
+    }
+}
+
+#[test]
+fn issue_2017_spectre_statistics_allow_spice_temperature_and_resistor_sweeps() {
+    let divider = "simulator lang=spectre
+parameters r=1k
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=r tc1=1m";
+    let load = "r2 (out 0) resistor r=1k";
+    let stats = "statistics {
+  process {
+    vary r dist=gauss std=10
+  }
+}";
+    for (axis, at, expected) in [
+        ("temp 27 127 100", "127", 1. / 2.1),
+        ("R2 1k 2k 1k", "2k", 2. / 3.),
+    ] {
+        let cards = format!("simulator lang=spice\n.dc {axis}\n.meas dc hot find v(out) at={at}");
+        let nominal = spectre_report(&format!("{divider}\n{load}\n{cards}"));
+        let report = json::parse(&nominal);
+        let hot = report["runs"].array()[0]["measurements"]["hot"].number();
+        assert!((hot - expected).abs() < 1e-14);
+        assert_eq!(
+            spectre_report(&format!("{divider}\n{load}\n{stats}\n{cards}")),
+            nominal
+        );
+        // A structural branch builds a separate copy of the sweep schedule.
+        assert_eq!(
+            spectre_report(&format!(
+                "{divider}\nif (r > 0) {{ {load} }}\n{stats}\n{cards}"
+            )),
+            nominal
+        );
+    }
 }
 
 #[test]

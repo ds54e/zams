@@ -460,8 +460,9 @@ impl Epoch<'_> {
                 Ok(())
             };
         let mut schedule_lines = lines.clone();
-        sweep::rebuild_dc(&mut schedule_lines, wanted)?;
+        super::statistics::Statistics::take(&mut schedule_lines)?;
         let (rows, _) = sweep::take(&mut schedule_lines, wanted, cards.source_mode())?;
+        sweep::rebuild_dc(&mut schedule_lines, wanted)?;
         let defs = sweep::top_defaults(&schedule_lines)?;
         let grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
         if rows.is_none() && grid.shape.axes().is_empty() {

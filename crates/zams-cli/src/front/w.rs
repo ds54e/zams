@@ -136,7 +136,7 @@ pub(super) fn bind(
             "rs" | "gd" => &k,
             _ => return Err(format!("unsupported W RLGC parameter {k}").into()),
         };
-        let values = mtline::matrix_values(&v)?
+        let values = comma_fields(mtline::matrix_body(&v))?
             .iter()
             .enumerate()
             .map(|(i, s)| model_value(s, &format!("{name}{i}")))

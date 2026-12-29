@@ -1278,7 +1278,9 @@ impl Template {
             }
         }
         lines.retain(|line| !line.text.is_empty());
-        let dc = sweep::rebuild_dc(&mut lines, wanted)?;
+        // Consume statistics before scanning sweep sources, then remove sweep
+        // blocks before DC rebuild validates individual declarations.
+        cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         // Both native and embedded sources are lowered before DeckPlan can
         // see the assertion monitors. Preserve the drive for their transient.
         let mode = cards.source_mode().with_assertions(
@@ -1287,9 +1289,9 @@ impl Template {
                 .any(|line| line.spice && split(&line.text).0.eq_ignore_ascii_case(".assert")),
         );
         let (rows, mut changed) = sweep::take(&mut lines, wanted, mode)?;
+        let dc = sweep::rebuild_dc(&mut lines, wanted)?;
         changed |= dc.is_some();
         changed |= saved;
-        cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         for line in &lines {
             if line.spice {
                 continue;

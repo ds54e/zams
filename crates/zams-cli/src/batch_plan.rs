@@ -403,6 +403,7 @@ struct Destination {
 
 struct AnalysisPlan {
     analysis: Analysis,
+    dc_fallback: bool,
     index: usize,
     window: Option<usize>,
     measurements: Vec<usize>,
@@ -511,11 +512,20 @@ impl AnalysisPlan {
     fn new(analysis: Analysis, index: usize) -> Self {
         Self {
             analysis,
+            dc_fallback: analysis == Analysis::Op,
             index,
             window: None,
             measurements: vec![],
             writes: vec![],
             spectre: None,
+        }
+    }
+
+    fn measurement_analysis(&self) -> &'static str {
+        if self.dc_fallback {
+            "dc"
+        } else {
+            self.analysis.name()
         }
     }
 
@@ -808,8 +818,19 @@ impl BatchPlan {
         if !cards.spectre_batch.is_empty() || !cards.spectre.is_empty() {
             let start = steps.len();
             let mut explicit = BTreeMap::<IncludeSite, Vec<AnalysisPlan>>::new();
+            // Spectre templates already carry their .meas cards. Decide the
+            // OP fallback per alter epoch, once lowering has identified sweeps.
+            let epoch =
+                |a: &crate::spectre::BatchAnalysis| a.point.as_ref()?.spectre.first()?.epoch;
+            let dc_epochs: BTreeSet<_> = cards
+                .spectre_batch
+                .iter()
+                .filter(|a| a.kind == Analysis::Dc)
+                .map(epoch)
+                .collect();
             for analysis in cards.spectre_batch.drain(..) {
                 let mut step = AnalysisPlan::new(analysis.kind, 0);
+                step.dc_fallback &= !dc_epochs.contains(&epoch(&analysis));
                 if let Some(mut point) = analysis.point {
                     point
                         .mixed_option_origins
@@ -1076,7 +1097,7 @@ impl BatchPlan {
         let spice = scoped.is_none() && self.cards.spectre.is_empty();
         let step = &self.steps[i];
         let kind = step.analysis;
-        let analysis = kind.measurement_analysis();
+        let analysis = step.measurement_analysis();
         // Isolate repeated sweeps and transient windows. The front end
         // still binds parameters, sources and .meas expressions per point.
         // A prior analysis may have requested an expanded reference.
@@ -1225,7 +1246,7 @@ impl BatchPlan {
     ) -> Result<()> {
         let step = &self.steps[i];
         let kind = step.analysis;
-        let analysis = kind.measurement_analysis();
+        let analysis = step.measurement_analysis();
         if let Some(state) = &vm {
             state.configure(&mut self.cards)?;
         }

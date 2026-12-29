@@ -355,11 +355,17 @@ impl SweepSources {
         let primitives_only = BTreeSet::new();
         let mut inline = BTreeMap::new();
         let mut forwarding = BTreeSet::new();
-        for (i, line) in lines.iter().enumerate() {
-            let (name, tail) = split(&line.text);
+        // Sweep delimiters are not complete statements for the field scanner.
+        let statements = || {
+            lines.iter().enumerate().filter(|(_, line)| {
+                line.spice || !(line.text.ends_with('{') || line.text.starts_with('}'))
+            })
+        };
+        for (i, line) in statements() {
             let id = declarations.scope_at[i];
             let scope = &mut names[id];
             if line.spice {
+                let name = split(&line.text).0;
                 if name.starts_with(['v', 'V', 'i', 'I']) {
                     scope.spice.insert(name.to_ascii_lowercase());
                 }
@@ -367,14 +373,13 @@ impl SweepSources {
                 if let Some(Master::Cell(child)) = declarations.master(id, master) {
                     inline.insert(child, (master.as_str(), i));
                 }
-            } else if tail.contains("vsource") || tail.contains("isource") {
+            } else {
                 let words =
                     tokens(&line.text).map_err(|e| super::located(Some(&line.origin), e))?;
                 if let Some(header) = device_header(&words, &primitives_only).filter(|header| {
                     matches!(header.master, "vsource" | "isource")
                         && !declarations.declared(i, header.master)
                 }) {
-                    // The whitespace split includes attached pins in e.g. V1(out).
                     let name = words[0];
                     scope.spectre.insert(name.to_owned());
                     if let Some(&(master, start)) = inline.get(&id) {
@@ -387,8 +392,8 @@ impl SweepSources {
         }
         // Calls may precede their inline declaration.
         if !forwarding.is_empty() {
-            for (i, line) in lines.iter().enumerate() {
-                if line.spice || line.text.ends_with('{') || line.text.starts_with('}') {
+            for (i, line) in statements() {
+                if line.spice {
                     continue;
                 }
                 let words =

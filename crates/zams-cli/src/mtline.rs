@@ -27,12 +27,11 @@ pub fn dimension(n: f64) -> Result<usize> {
     Ok(n as usize)
 }
 
-pub fn matrix_values(raw: &str) -> Result<Vec<&str>> {
-    let inner = [('[', ']'), ('(', ')')]
+pub fn matrix_body(raw: &str) -> &str {
+    [('[', ']'), ('(', ')')]
         .into_iter()
         .find_map(|(a, b)| raw.strip_prefix(a)?.strip_suffix(b))
-        .unwrap_or(raw);
-    crate::front::comma_fields(inner)
+        .unwrap_or(raw)
 }
 
 pub fn physical(

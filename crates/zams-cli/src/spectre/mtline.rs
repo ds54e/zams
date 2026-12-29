@@ -55,7 +55,7 @@ pub(super) fn operands(mut params: BTreeMap<String, String>) -> Result<String> {
         match key.as_str() {
             "len" | "n" => write!(text, " {key}={{{}}}", expression(&raw)?)?,
             "r" | "l" | "g" | "c" | "rs" | "gd" => {
-                let values = crate::mtline::matrix_values(&raw)?;
+                let values = super::front::vector_fields(crate::mtline::matrix_body(&raw))?;
                 if values.is_empty() || values.len() > 16 {
                     return Err("invalid mtline matrix size".into());
                 }
