@@ -47,7 +47,11 @@ static OsdiParamOpvar params[]={
 #else
     PARAM("label",PARA_KIND_INST,PARA_TY_STR),
 #endif
+#ifdef TNOM_NOISE
+    PARAM("tnom",PARA_KIND_MODEL,PARA_TY_REAL),
+#else
     {.name=(char *[]){"R","resistance"},.num_alias=1,.flags=PARA_TY_REAL},
+#endif
     PARAM("scale",PARA_KIND_MODEL,PARA_TY_INT),
     PARAM("current",PARA_KIND_OPVAR,PARA_TY_REAL),
 };
@@ -66,7 +70,14 @@ static void *access_param(void *inst,void *model,uint32_t id,uint32_t flags) {
     }
 }
 static void configure(Model *m,OsdiInitInfo *out) {
+#ifdef TNOM_NOISE
+    // Use the real model input for TNOM. At 77 C the test resistor has
+    // R = 1 kohm at nominal and a temperature coefficient of 1%/K.
+    double nominal = m->r_given ? m->r : 77.;
+    m->r = 1000. * (1. + 0.01 * (77. - nominal));
+#else
     if (!m->r_given) m->r=1000.0;
+#endif
     if (m->r<=0) {
         out->num_errors=1;
         out->errors=calloc(1,sizeof(*out->errors));
@@ -151,8 +162,12 @@ static uint32_t evaluate(Instance *i,Model *m,OsdiSimInfo *s) {
 #endif
 #ifdef VERSION_04
     if ((s->flags & (CALC_NOISE | ANALYSIS_NOISE)) == (CALC_NOISE | ANALYSIS_NOISE)) {
+#ifdef TNOM_NOISE
+        i->bound = 4. * 1.380649e-23 * 350.15 * g;
+#else
         double v = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
         i->bound = 1.e-18 * (1.0 + v*v);
+#endif
     } else {
         i->bound = NAN;
     }
@@ -245,7 +260,10 @@ static void set_noise(OsdiDescriptor *d) {
         NOISE_TYPE_WHITE, NOISE_TYPE_FLICKER, NOISE_TYPE_WHITE,
         NOISE_TYPE_WHITE, NOISE_TYPE_WHITE
     };
-#if defined(PASSIVE_TABLE) || defined(NONPASSIVE_TABLE)
+#ifdef TNOM_NOISE
+    // Exercise the private white-noise probes, not the flicker model path.
+    types[1] = NOISE_TYPE_WHITE;
+#elif defined(PASSIVE_TABLE) || defined(NONPASSIVE_TABLE)
     types[1] = NOISE_TYPE_TABLE;
 #endif
 #ifdef COLORED_FLOW

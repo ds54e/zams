@@ -183,37 +183,44 @@ impl Sample {
 }
 
 struct Mesh {
+    period: f64,
     steps: Vec<Interval>,
     samples: Vec<Sample>,
     scale: Vec<f64>,
 }
 
 impl Mesh {
-    // The verified orbit exports endpoints. Recover the internal TR stages
-    // on the solver's isolated fixed-mesh path and check every landing.
+    // Reconstruct each closed trajectory from its own seam. Check the fine
+    // mesh against every published endpoint and both meshes at closure.
     fn replay(
         sim: &mut Simulator,
         orbit: &AutonomousOrbit,
         cfg: AutonomousShooting,
+        coarse: bool,
     ) -> Result<Self> {
         let n = sim.x.len();
         let mut path = orbit.samples();
         let (start, x0) = path.next().ok_or_else(|| error("empty shooting orbit"))?;
         let p = cfg.probe.0;
-        let count = cfg
-            .intervals
-            .checked_mul(2)
-            .ok_or_else(|| error("invalid mesh size"))?;
-        let t = orbit.period;
+        let (count, t, x0) = if coarse {
+            (
+                cfg.intervals,
+                orbit.coarse_period,
+                orbit.coarse_initial.as_ref(),
+            )
+        } else {
+            (2 * cfg.intervals, orbit.period, x0)
+        };
         let h = t / count as f64;
         let tol = cfg.shooting;
-        if count < 4
+        if cfg.intervals < 2
             || !(h.is_finite() && h > 0. && t.recip().is_finite())
             || !(cfg.mesh_rtol.is_finite() && cfg.mesh_rtol > 0.)
             || !(tol.period.is_finite()
                 && tol.period > 0.
                 && (0.5..=2.).contains(&(t / tol.period)))
-            || !(orbit.coarse_period > 0. && (t / orbit.coarse_period - 1.).abs() <= cfg.mesh_rtol)
+            || !(orbit.coarse_period > 0.
+                && (orbit.period / orbit.coarse_period - 1.).abs() <= cfg.mesh_rtol)
             || start != sim.time
             || n != x0.len()
             || p >= n
@@ -243,13 +250,19 @@ impl Mesh {
                     bound.is_finite() && (x - y).abs() <= bound
                 })
         };
-        for (i, (time, expected)) in path.enumerate() {
-            if time != start + t * ((i + 1) as f64 / count as f64) || time <= sim.time {
+        for i in 1..=count {
+            let time = start + t * (i as f64 / count as f64);
+            if time <= sim.time {
                 return Err(error("shooting orbit does not match the fixed period mesh"));
             }
             sim.config.max_step = time - sim.time;
             let s = sim.fixed_mesh_step(time)?;
-            if !matches(&s.last, expected) || !all_finite(&s.stage) {
+            if !all_finite(&s.stage)
+                || !coarse
+                    && !path
+                        .next()
+                        .is_some_and(|(end, expected)| end == time && matches(&s.last, expected))
+            {
                 return Err(error("PPV replay diverged from verified shooting orbit"));
             }
             // Linearize and contract on the same uninterrupted replay.
@@ -289,11 +302,12 @@ impl Mesh {
             samples.push(Sample::new(tm, s.stage.into()));
             samples.push(Sample::new(time, s.last));
         }
-        if steps.len() != count
-            || high - low < cfg.min_swing
+        if !matches(&sim.x, x0) {
+            return Err(error("PPV replay diverged at the oscillator seam"));
+        }
+        if high - low < cfg.min_swing
             || samples[1].state[p] <= x0[p]
             || samples[2 * count - 1].state[p] >= x0[p]
-            || !matches(&sim.x, x0)
         {
             return Err(error("open, damped or unpinned oscillator orbit"));
         }
@@ -304,6 +318,7 @@ impl Mesh {
             }
         }
         Ok(Self {
+            period: t,
             steps,
             samples,
             scale,
@@ -340,14 +355,6 @@ impl Mesh {
         if mu.im.abs() > 1e-9 || rest.iter().any(|z| z.abs() >= 1. - drift - tolerance) {
             return Err(error(format!(
                 "unresolved oscillator phase or unstable cycle, leading multiplier {mu:?}"
-            )));
-        }
-        // Only an isolated real mode with excessive drift is a candidate
-        // for automatic mesh refinement. Never relax the acceptance bound.
-        if drift > 1e-6 {
-            return Err(crate::api::AmsError::FloquetUnresolved(format!(
-                "oscillator phase multiplier {} differs from one by {drift:e}, refine the mesh",
-                mu.re
             )));
         }
         Ok(mu.re)
@@ -546,6 +553,8 @@ impl PpvAdjoint {
 
     /// Reuse a converged orbit with the simulator and section used to
     /// shoot it. Independent parameters use the simulator's worker budget.
+    /// This differentiates the discrete fine trajectory. Use
+    /// [Self::from_orbit_checked] to require N/2N agreement of the readouts.
     pub fn from_orbit(
         sim: &Simulator,
         cfg: AutonomousShooting,
@@ -574,12 +583,52 @@ impl PpvAdjoint {
             ));
         }
         c.require_white_declarations("oscillator PPV", true)?;
+        if cfg.intervals.checked_mul(2) != Some(orbit.samples().skip(1).count()) {
+            return Err(error("shooting orbit does not match the fixed period mesh"));
+        }
+        Self::solve_mesh(sim, cfg, orbit, parameters, false)
+    }
+
+    /// Require mesh agreement before reporting converged sensitivities and
+    /// diffusion. Return the fine adjoint and the worst relative error across
+    /// the period, signed derivatives and white timing diffusion.
+    pub fn from_orbit_checked(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        orbit: &AutonomousOrbit,
+        parameters: &[&str],
+    ) -> Result<(Self, f64)> {
+        let fine = Self::from_orbit(sim, cfg, orbit, parameters)?;
+        // A closed N-grid orbit can still have a frequency derivative
+        // dominated by amplitude error. Replay it from its own seam after
+        // releasing the fine factorization.
+        let coarse = Self::solve_mesh(sim, cfg, orbit, parameters, true)?;
+        let error = fine.check_mesh(&coarse, parameters, cfg.mesh_rtol)?;
+        Ok((fine, error))
+    }
+
+    fn solve_mesh(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        orbit: &AutonomousOrbit,
+        parameters: &[&str],
+        coarse: bool,
+    ) -> Result<Self> {
         let mark = sim.snapshot()?;
         sim.with_isolated_replay(&mark, &mut None, |trial| {
-            let mut mesh = Mesh::replay(trial, orbit, cfg)?;
+            let mut mesh = Mesh::replay(trial, orbit, cfg, coarse)?;
             let mut sweep = Sweep::new(mesh.scale.len());
             let mu = mesh.phase_multiplier(&mut sweep)?;
-            let period = orbit.period;
+            // Both meshes need an isolated real mode. The coarse projection
+            // uses its measured multiplier only for estimating discretization
+            // error. Keep the 1e-6 acceptance bound on the published PPV.
+            let drift = (mu - 1.).abs();
+            if !coarse && drift > 1e-6 {
+                return Err(crate::api::AmsError::FloquetUnresolved(format!(
+                    "oscillator phase multiplier {mu} differs from one by {drift:e}, refine the mesh"
+                )));
+            }
+            let period = mesh.period;
             let f0_hz = period.recip();
             let z = mesh.border(&mut sweep, cfg.probe.0, 1.)?;
             mesh.contract(&mut sweep, z)?;
@@ -611,6 +660,45 @@ impl PpvAdjoint {
                 samples: mesh.samples,
             })
         })
+    }
+
+    fn check_mesh(&self, coarse: &Self, parameters: &[&str], rtol: f64) -> Result<f64> {
+        let mut worst = (self.period / coarse.period - 1.).abs();
+        let mut check = |quantity: &str, a: f64, b: f64, floor: f64| -> Result<()> {
+            let delta = (a - b).abs();
+            if delta <= floor {
+                return Ok(());
+            }
+            let relative = delta / a.abs().max(b.abs());
+            if !relative.is_finite() || relative > rtol {
+                return Err(crate::api::AmsError::FloquetUnresolved(format!(
+                    "oscillator N/2N mesh disagreement for {quantity}: {a:e} vs {b:e}, relative error {relative:e} exceeds {rtol:e}, refine the mesh"
+                )));
+            }
+            worst = worst.max(relative);
+            Ok(())
+        };
+        check("diffusion_s", coarse.c, self.c, 0.)?;
+        for ((a, b), name) in coarse.gradients.iter().zip(&self.gradients).zip(parameters) {
+            // A symmetry can make the exact derivative zero. Allow accumulated
+            // roundoff in the dimensionless elasticity, using one native unit
+            // as the perturbation scale for a zero-valued source.
+            let scale = if b.nominal == 0. { 1. } else { b.nominal.abs() };
+            let floor = 64. * f64::EPSILON * self.ppv.len() as f64 / scale;
+            check(
+                &format!("df0_dp({name})"),
+                a.df_dp,
+                b.df_dp,
+                self.f0_hz * floor,
+            )?;
+            check(
+                &format!("dt_dp({name})"),
+                a.dt_dp,
+                b.dt_dp,
+                self.period * floor,
+            )?;
+        }
+        Ok(worst)
     }
 
     /// Differentiate an additional device or shared design variable

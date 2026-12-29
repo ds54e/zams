@@ -1370,6 +1370,8 @@ impl AutonomousShooting {
 pub struct AutonomousOrbit {
     pub period: f64,
     pub coarse_period: f64,
+    // Retain just the closed N-grid seam for an independent PPV replay.
+    pub(crate) coarse_initial: Arc<[f64]>,
     pub newton_iterations: usize,
     /// Largest componentwise scaled closure residual on the final replay.
     pub closure_error: f64,
@@ -1897,10 +1899,10 @@ impl AutonomousOrbit {
         let (coarse, coarse_iters, _) = solve(cfg, sim.x.clone(), tol.period)?;
         let p = cfg.probe.0;
         let coarse_period = coarse.period;
-        let seed = coarse.initial.clone();
+        let coarse_initial = coarse.initial.clone();
         let waveform: Vec<_> = coarse.steps.iter().map(|s| s.state[p]).collect();
         drop(coarse);
-        let (fine, fine_iters, swing) = solve(fine_cfg, seed, coarse_period)?;
+        let (fine, fine_iters, swing) = solve(fine_cfg, coarse_initial.clone(), coarse_period)?;
         sim.circuit
             .check_lumped_band(fine.period.recip(), fine.period.recip())?;
         let freq_error = (fine.period / coarse_period - 1.).abs();
@@ -1950,6 +1952,7 @@ impl AutonomousOrbit {
         Ok(Self {
             period: fine.period,
             coarse_period,
+            coarse_initial,
             newton_iterations: coarse_iters + fine_iters,
             closure_error,
             samples,

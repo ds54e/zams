@@ -127,7 +127,7 @@ impl Circuit {
         self.check_qp_band(&coarse, orbit.frequencies_hz)?;
         let worker_limit =
             super::limits::check_conversion(self, coarse.size, coarse.indices.len(), xf_sources)?;
-        let fine = coarse.verification_grid();
+        let fine = coarse.verification_grid(false);
         let keys: Vec<_> = orbit.signed_indices().collect();
         let [f1, f2] = orbit.frequencies_hz;
         let offset_hz = |(a, b): (i32, i32)| f64::from(a).mul_add(f1, f64::from(b) * f2);

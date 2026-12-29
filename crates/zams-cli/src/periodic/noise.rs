@@ -4,11 +4,11 @@ use super::{node, scalar, Circuit, Extra, LoadedDeck, Node, Result, GROUND};
 use crate::deck::{Contributor, TypedNoise};
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use zams_osdi::{abi, OsdiArena};
+use zams_osdi::OsdiArena;
 use zams_solve::{
     api::AmsError,
     floquet::{NoiseSource, NoiseSpectrum},
-    voltage, DeviceEval, SpiceElement, TabulatedPassive,
+    voltage, DeviceEval, TabulatedPassive,
 };
 
 pub(crate) fn flicker(
@@ -64,30 +64,6 @@ fn option(deck: &LoadedDeck, key: &str, default: f64) -> Result<f64> {
     deck.options.get(key).map_or(Ok(default), |s| scalar(s))
 }
 
-struct Native {
-    arena: OsdiArena,
-    bias_rows: Vec<Node>,
-    noise_rows: BTreeMap<u32, Node>,
-}
-
-fn native_arena(deck: &LoadedDeck, e: &SpiceElement, c: &Circuit) -> Result<OsdiArena> {
-    // Preserve the terminal ties/grounds of the elaborated instance.
-    // The private internal IDs need only be disjoint from its terminal IDs.
-    let pins = e
-        .nodes
-        .iter()
-        .map(|s| {
-            let n = node(c, s)?;
-            Ok(if n == GROUND {
-                abi::GROUND
-            } else {
-                u32::try_from(n.0)?
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    crate::native::configured_arena(deck, e, &deck.osdi_libraries, &pins)
-}
-
 // Check the instantiated descriptors before the orbit search. A transient
 // startup source or a failed Newton solve must not mask declared flicker.
 pub(crate) fn validate_hb(deck: &LoadedDeck, circuit: &Circuit) -> Result<()> {
@@ -101,9 +77,9 @@ pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: b
         .iter()
         .filter(|e| matches!(e.kind, 'm' | 'n'));
     let mut checked = std::collections::BTreeSet::new();
-    for e in native {
+    for (instance, e) in native.enumerate() {
         if transient || checked.insert(e.args.first()) {
-            let mut arena = native_arena(deck, e, circuit)?;
+            let mut arena = circuit.osdi_probe_arena(instance)?;
             if transient && arena.noise_capability() == zams_osdi::NoiseCapability::WhiteOnly {
                 continue;
             }
@@ -120,70 +96,41 @@ pub(crate) fn validate_native(deck: &LoadedDeck, circuit: &Circuit, transient: b
     Ok(())
 }
 
-impl Native {
-    fn new(deck: &LoadedDeck, e: &SpiceElement, c: &Circuit, instance: usize) -> Result<Self> {
-        let arena = native_arena(deck, e, c)?;
-        let bias_rows = arena
-            .active_node_names()
-            .iter()
-            .map(|s| {
-                c.osdi_node(instance, s)
-                    .ok_or_else(|| format!("unknown native noise row {s}").into())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let noise_rows = arena
-            .scatter()
-            .local_to_external
-            .iter()
-            .copied()
-            .zip(bias_rows.iter().copied())
-            .collect();
-        Ok(Self {
-            arena,
-            bias_rows,
-            noise_rows,
-        })
+fn sample_native(
+    arena: &mut OsdiArena,
+    t: f64,
+    x: &[f64],
+    sources: &mut Vec<NoiseSource>,
+) -> zams_solve::Result<()> {
+    // The recipe preserves terminal ties and internal MNA rows, so both
+    // the local bias and source injections use the orbit's coordinates.
+    let bias = arena
+        .scatter()
+        .local_to_external
+        .iter()
+        .map(|&row| x[row as usize])
+        .collect::<Vec<_>>();
+    let sample = arena.white_noise(&bias, t).map_err(|e| {
+        invalid(format!(
+            "PNoise requires typed white sources (non-white 1/f unsupported): {e}"
+        ))
+    })?;
+    if sample.has_nonzero_colored {
+        return Err(invalid(
+            "OSDI model contains non-white noise; periodic 1/f noise is unsupported",
+        ));
     }
-
-    fn sample(
-        &mut self,
-        t: f64,
-        x: &[f64],
-        sources: &mut Vec<NoiseSource>,
-    ) -> zams_solve::Result<()> {
-        let bias = self
-            .bias_rows
-            .iter()
-            .map(|&r| voltage(x, r))
-            .collect::<Vec<_>>();
-        let sample = self.arena.white_noise(&bias, t).map_err(|e| {
-            invalid(format!(
-                "PNoise requires typed white sources (non-white 1/f unsupported): {e}"
-            ))
-        })?;
-        if sample.has_nonzero_colored {
-            return Err(invalid(
-                "OSDI model contains non-white noise; periodic 1/f noise is unsupported",
-            ));
-        }
-        for src in sample.sources {
-            let rows = src
+    for src in sample.sources {
+        sources.push(NoiseSource {
+            rows: src
                 .rows
                 .into_iter()
-                .map(|(row, gain)| {
-                    self.noise_rows
-                        .get(&row)
-                        .map(|&r| (r, gain))
-                        .ok_or_else(|| invalid("invalid OSDI noise row"))
-                })
-                .collect::<zams_solve::Result<_>>()?;
-            sources.push(NoiseSource {
-                rows,
-                spectrum: NoiseSpectrum::White(src.density),
-            });
-        }
-        Ok(())
+                .map(|(row, gain)| (Node(row as usize), gain))
+                .collect(),
+            spectrum: NoiseSpectrum::White(src.density),
+        });
     }
+    Ok(())
 }
 
 enum Law {
@@ -193,7 +140,7 @@ enum Law {
     Typed(TypedNoise),
     JunctionTransistor(usize),
     Diode(usize),
-    Native(Box<Native>),
+    Native(Box<OsdiArena>),
 }
 
 pub(crate) struct Device {
@@ -400,7 +347,7 @@ pub(crate) fn load(
                 law
             }
             ('m' | 'n', _) => {
-                let law = Law::Native(Box::new(Native::new(deck, e, c, instance)?));
+                let law = Law::Native(Box::new(c.osdi_probe_arena(instance)?));
                 instance += 1;
                 law
             }
@@ -504,7 +451,7 @@ impl Device {
                 }
             }
             Law::Native(native) => {
-                native.sample(t, x, sources)?;
+                sample_native(native, t, x, sources)?;
             }
         }
         Ok(())

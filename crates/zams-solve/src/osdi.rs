@@ -2669,6 +2669,15 @@ impl Circuit {
         Ok(max_c2)
     }
 
+    /// Rebuild a private probe with the assembled instance's model defaults,
+    /// scoped simulator options and external row mapping. Sampling it cannot
+    /// change the live device history.
+    pub fn osdi_probe_arena(&self, instance: usize) -> Result<OsdiArena> {
+        let (recipe, _) = self.core.recipes.get(instance)
+            .ok_or_else(|| error(format!("unknown OSDI instance {instance}")))?;
+        recipe.build()
+    }
+
     /// Descriptor selected at assembly, including resolution of generic BSIM cards.
     /// Instance indices follow the same order as [Self::dc_opvars].
     pub fn osdi_model_info(&self, instance: usize) -> Option<zams_osdi::ModelInfo<'_>> {

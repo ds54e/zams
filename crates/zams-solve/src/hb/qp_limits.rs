@@ -247,17 +247,13 @@ impl QpOptions {
         if coarse > self.max_samples {
             return Err(HbInputDiagnostic::SampleLimit.error("QP refinement exceeds sample budget"));
         }
-        let [n1, n2] = if refined {
-            super::mixed::smooth_size(size)
-        } else {
-            verification_size(size)
-        };
+        let ([n1, n2], mixed) = verification_size(size, refined, circuit.needs_fine_hb_grid());
         let fine = n1 * n2;
         let dim = circuit.core.init.len();
         // Each unknown needs one synthesis and two analyses (F and Q).
         // The direct separable DFT sums n1+n2 complex products per point.
         let cost = |mut n: usize| {
-            if !refined {
+            if !mixed {
                 return n;
             }
             let mut work = 0;
@@ -353,7 +349,7 @@ pub(super) fn check_conversion(
     xf_sources: usize,
 ) -> Result<usize> {
     let coarse = size.iter().product();
-    let fine: usize = verification_size(size).iter().product();
+    let fine: usize = verification_size(size, false, false).0.iter().product();
     let signed = 2 * retained - 1;
     let dim = circuit.core.init.len();
     let (mut budget, workers, slots) = Budget::common(circuit, coarse, signed, MAX_BYTES)?;

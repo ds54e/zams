@@ -119,13 +119,7 @@ pub(super) fn run(
     workers: usize,
     pnoise: bool,
 ) -> Result<Vec<[f64; 3]>> {
-    for key in [
-        "--tones",
-        "--fund2",
-        "--source",
-        "--sideband",
-        "--noise-truncation-tol",
-    ] {
+    for key in ["--tones", "--fund2", "--source", "--sideband"] {
         if flags.contains_key(key) {
             return Err(format!(
                 "{key} is incompatible with autonomous HB phase noise and sensitivity"
@@ -143,6 +137,12 @@ pub(super) fn run(
     {
         return Err("an offset grid or --top-k requires --pnoise".into());
     }
+    if !pnoise && flags.contains_key("--noise-truncation-tol") {
+        return Err("--noise-truncation-tol requires HB PNoise".into());
+    }
+    let tolerance = pnoise
+        .then(|| super::noise::truncation_tolerance(flags))
+        .transpose()?;
     let flicker = pnoise && crate::periodic::noise::flicker(deck, flags, "hbnoise", true)?;
     let (circuit, typed) = deck.noise_circuit()?;
     if pnoise {
@@ -157,7 +157,14 @@ pub(super) fn run(
             );
         }
     }
-    let (_, hb, _) = autonomous::solve(deck, &circuit, flags, workers, &mut table.diagnostics)?;
+    let (_, hb, _) = autonomous::solve_checked(
+        deck,
+        &circuit,
+        flags,
+        workers,
+        &mut table.diagnostics,
+        tolerance,
+    )?;
     let f0 = hb.frequency_hz;
     let mut columns = if !pnoise {
         vec!["f0_hz"]

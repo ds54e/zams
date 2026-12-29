@@ -84,9 +84,18 @@ impl QpLattice {
     }
 }
 
-// grid_size bounds both axes before this doubling.
-fn verification_size(size: [usize; 2]) -> [usize; 2] {
-    size.map(|n| 2 * n + 1)
+// A behavioral law can be active only near a joint peak, with zero
+// tangent everywhere on the Newton grid. Check both phases independently
+// at >128 points per turn (covering radius <0.035 radians on the torus).
+// Use the odd mixed-radix transform for the larger grid. The workspace
+// and transform budgets must use exactly the same shape as verification.
+fn verification_size(size: [usize; 2], refined: bool, behavioral: bool) -> ([usize; 2], bool) {
+    if behavioral || refined {
+        let minimum = if behavioral { 64 } else { 0 };
+        (mixed::smooth_size(size.map(|n| n.max(minimum))), true)
+    } else {
+        (size.map(|n| 2 * n + 1), false)
+    }
 }
 
 /// Normalized Fourier coefficients referred to the sources' time origin.
@@ -189,13 +198,9 @@ impl Torus {
         })
     }
 
-    fn verification_grid(&self) -> Self {
+    fn verification_grid(&self, behavioral: bool) -> Self {
         let mut grid = self.clone();
-        grid.size = if self.refined {
-            mixed::smooth_size(self.size)
-        } else {
-            verification_size(self.size)
-        };
+        (grid.size, grid.refined) = verification_size(self.size, self.refined, behavioral);
         grid
     }
 
@@ -752,7 +757,8 @@ impl QpSystem {
     }
 
     fn verify(&self, x: &[Vec<Z>], hz: [f64; 2]) -> Result<(f64, f64)> {
-        let fine = self.grid.verification_grid();
+        let behavioral = self.workers[0].needs_fine_hb_grid();
+        let fine = self.grid.verification_grid(behavioral);
         let [n1, n2] = fine.size;
         let mut shifted = x.to_vec();
         let forcing: Vec<_> = x
@@ -858,6 +864,7 @@ impl QpSystem {
                     worst = (a, b, row);
                 }
             }
+            let mut ac_energy = 0.;
             for (slot, (&rhs, &w)) in expected.iter().zip(&omega).enumerate() {
                 let residual = (f[slot] + Z::new(0., w) * q[slot] - rhs).abs();
                 // The AC normalization is independent of DC bias and of the
@@ -884,10 +891,23 @@ impl QpSystem {
                 peak = peak.max(excess / scale.max(f64::MIN_POSITIVE));
                 let budget = if slot == 0 { scale } else { ac_budget };
                 let defect = excess / budget.max(f64::MIN_POSITIVE);
+                if behavioral && slot != 0 && !self.devices.linear_rows[row] {
+                    ac_energy += defect * defect;
+                }
                 if defect > checked_peak {
                     checked_peak = defect;
                     worst = (signed(slot / n2, n1), signed(slot % n2, n2), row);
                 }
+            }
+            // A steep, short pulse raises the peak Jacobian scale while
+            // spreading its error over many individually small coefficients.
+            // Parseval gives the RMS residual from the signed AC bins, after
+            // subtracting the same per-bin roundoff floor as the peak test.
+            if ac_energy > rtol * rtol && checked_peak <= rtol {
+                return Err(error(format!(
+                    "QP HB truncation defect {:e} exceeds {rtol:e} (AC RMS in row {row})",
+                    ac_energy.sqrt()
+                )));
             }
         }
         if checked_peak > rtol {
@@ -1051,8 +1071,9 @@ impl Circuit {
     /// retained signed lattice and initial grids larger than 1024 samples.
     /// If joint source continuation stalls, ramp the first tone alone, then
     /// hold it at full amplitude while ramping the second. Verify all bins
-    /// on a (2N1+1) by (2N2+1) torus with independent phase offsets and
-    /// reject a normalized truncation defect above RELTOL / 10, clamped
+    /// on a shifted odd torus of at least (2N1+1) by (2N2+1) points.
+    /// Behavioral laws use at least 135 points per axis and an additional
+    /// AC RMS check. Reject a normalized defect above RELTOL / 10, clamped
     /// to 1e-6 through 1e-4 (default 1e-5). The AC grid check uses the same
     /// bounded absolute allowance as [Self::harmonic_balance].
     pub fn harmonic_balance_qp(

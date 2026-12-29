@@ -252,12 +252,27 @@ mod rf_periodic {
         }
 
         fn run(&self, args: &[&str], workers: &str) -> Output {
-            Command::new(env!("CARGO_BIN_EXE_zams"))
+            let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
+            if matches!(workers, "1" | "4") {
+                command.env("RAYON_NUM_THREADS", workers);
+            }
+            command
                 .current_dir(&self.0)
                 .args(args)
                 .args(["--threads", workers])
                 .output()
                 .unwrap()
+        }
+
+        fn one_and_four(&self, args: &[&str], code: i32) -> Output {
+            let one = self.run(args, "1");
+            let four = self.run(args, "4");
+            assert_eq!(one.status.code(), Some(code), "{args:?} {one:?}");
+            assert_eq!(one.status, four.status);
+            assert_eq!(one.stdout, four.stdout);
+            assert_eq!(one.stderr, four.stderr);
+            assert!(code == 0 || one.stdout.is_empty());
+            one
         }
 
         fn compare(&self, args: &[&str], success: bool) -> Output {
@@ -404,26 +419,246 @@ mod rf_periodic {
         }
     }
 
+    fn first_value(csv: &str) -> f64 {
+        let row = csv.lines().nth(1).unwrap();
+        row.split(',').nth(1).unwrap().parse().unwrap()
+    }
+
+    #[cfg(unix)]
+    impl Bench {
+        fn compile_resistor(&self, defines: &[&str]) {
+            let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+            assert!(Command::new("cc")
+                .args([
+                    "-std=c11",
+                    "-shared",
+                    "-fPIC",
+                    "-DVERSION_04",
+                    "-DZERO_COLORED_PSD"
+                ])
+                .args(defines)
+                .arg(mock)
+                .args(["-lm", "-o"])
+                .arg(self.0.join("model.osdi"))
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn periodic_noise_uses_assembled_tnom_1878() {
+        let bench = Bench::new();
+        bench.compile_resistor(&["-DTNOM_NOISE"]);
+        for (global, local, card, nominal) in [
+            ("", "", "", 77.),
+            (".options tnom=50", "", "", 50.),
+            (".options tnom=50", ".options tnom=0", "", 0.),
+            (".options tnom=50", ".options tnom=0", "tnom=77", 77.),
+        ] {
+            bench.write(
+                "divider.sp",
+                &format!(
+                    "OSDI divider at 77 C
+.subckt load p
+{local}
+.model dut resistor {card}
+N1 p 0 dut
+.ends
+{global}
+Vin in 0 sin(1 0.1 1meg)
+R1 in out 1k
+X1 out load
+C1 out 0 1p
+.temp 77
+.tran 5n 2u
+.end"
+                ),
+            );
+            let g = 1e-3 + 1e-3 / (1. + 0.01 * (77. - nominal));
+            let expected =
+                4. * 1.380649e-23 * 350.15 * g / (g * g + (TAU * 1000001. * 1e-12).powi(2));
+            for engine in [
+                &["pss", "--period", "1u"][..],
+                &["hb", "--fund", "1meg", "--harmonics", "4"],
+            ] {
+                let args = [
+                    engine,
+                    &[
+                        "--pnoise",
+                        "--frequency",
+                        "1000001",
+                        "--netlist",
+                        "divider.sp",
+                        "--osdi",
+                        "model.osdi",
+                        "--probe",
+                        "v(out)",
+                    ],
+                ]
+                .concat();
+                let out = bench.one_and_four(&args, 0);
+                let csv = std::str::from_utf8(&out.stdout).unwrap();
+                let psd = first_value(csv);
+                assert!(
+                    (psd / expected - 1.).abs() < 1e-5,
+                    "{args:?} {nominal} {csv}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_tone_peak_limiter_is_unresolved_at_either_phase_1920() {
+        let bench = Bench::new();
+        for (a, b) in [(30, 45), (0, 0)] {
+            let source = |law: &str| {
+                format!(
+                    "Two-tone peak test
+V1 a 0 sin(0 0.5 1meg 0 0 {a})
+V2 in a sin(0 0.5 1.01meg 0 0 {b})
+R1 in 0 1k
+B1 0 o I='{law}'
+R2 o 0 1k
+.end"
+                )
+            };
+            let args = [
+                "hb",
+                "clip.sp",
+                "--tones",
+                "1meg,1.01meg",
+                "--probe",
+                "v(o)",
+            ];
+            // The clipped patch has radius 0.063 radians. The Newton grid
+            // hits it zero or one times. Neither resolves the 1.59 mV IM3.
+            bench.write("clip.sp", &source("1m*v(in)-5m*max(0,v(in)-0.999)/0.001"));
+            for extra in [&[][..], &["--harmonics", "7"]] {
+                let out = bench.one_and_four(&[&args[..], extra].concat(), 4);
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("QP HB truncation defect"),
+                    "{out:?}"
+                );
+            }
+            // Quadratic DC = A² and cubic IM3 = 3 A³/4 at either phase.
+            bench.write("clip.sp", &source("1m*(v(in)+v(in)^2+v(in)^3)"));
+            let out = bench.one_and_four(&args, 0);
+            let csv = std::str::from_utf8(&out.stdout).unwrap();
+            for (bin, expected) in [("\"v(o)\",0,0,", 0.25), ("\"v(o)\",2,-1,", 0.09375)] {
+                let row = csv.lines().find(|line| line.starts_with(bin)).unwrap();
+                close(
+                    row.split(',').nth(6).unwrap().parse().unwrap(),
+                    expected,
+                    1e-12,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn autonomous_phase_noise_requires_resolved_conversion_1922() {
+        let bench = Bench::new();
+        bench.write(
+            "osc.sp",
+            "LC with a quiet mixing input
+L1 a 0 1u
+C1 a 0 1n
+B1 a 0 I=-200u*v(a)+200u*v(a)*v(a)*v(a)
+Rn x 0 1k
+B2 a 0 I=1m*v(x)*sin(20*v(a))
+I0 a 0 PWL(0 0 1n 100u 50n 100u 51n 0)
+.tran 0.1n 60u
+.end",
+        );
+        let args = [
+            "hb",
+            "--autonomous",
+            "osc.sp",
+            "--probe",
+            "v(a)",
+            "--fund",
+            "5.03meg",
+            "--pnoise",
+            "1k",
+        ];
+        let out = bench.one_and_four(&[&args[..], &["--ppv-out", "phase.csv"]].concat(), 5);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("K=9") && error.contains("conversion energy outside band"),
+            "{error}"
+        );
+        assert!(!bench.0.join("phase.csv").exists());
+        let out = bench.one_and_four(
+            &[
+                &args[..],
+                &["--harmonics", "31", "--noise-truncation-tol", "0.01"],
+            ]
+            .concat(),
+            0,
+        );
+        let csv = std::str::from_utf8(&out.stdout).unwrap();
+        let db = first_value(csv);
+        // Mean of sin²(theta) sin²(20 A cos(theta)) for A=2/sqrt(3).
+        assert!((db + 134.071).abs() < 0.01, "{csv}");
+    }
+
+    #[test]
+    fn oscillator_mesh_checks_gain_and_diffusion_1923() {
+        let bench = Bench::new();
+        let verify = |axis, probe, period, quantity: &str| {
+            let args = [
+                "osc", "osc.sp", "--sens", axis, "--probe", probe, "--period", period,
+            ];
+            let failed = bench.one_and_four(&[&args[..], &["--intervals", "128"]].concat(), 4);
+            let err = String::from_utf8_lossy(&failed.stderr);
+            assert!(err.contains("N/2N") && err.contains(quantity), "{err}");
+            let out = bench.one_and_four(&[&args[..], &["--format", "json"]].concat(), 0);
+            let result = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            let cert = &result["certificate"];
+            assert!(cert["ppv_samples"].number() > 256.);
+            assert!(cert["mesh_relative_error"].number() <= 1e-3);
+            result
+        };
+        // At unit radius the pulling term vanishes and df/dV = 1 MHz * 50 ppm/V.
+        bench.write("osc.sp", "Quadrature oscillator with weak amplitude restoration
+Vctrl c 0 1
+Cx x 0 1n
+Cy y 0 1n
+Bx 0 x I=1u*(1-v(x)*v(x)-v(y)*v(y))*v(x)-.006283185307179586*v(y)*(1+50u*v(c)+.3*v(c)*(v(x)*v(x)+v(y)*v(y)-1))
+By 0 y I=1u*(1-v(x)*v(x)-v(y)*v(y))*v(y)+.006283185307179586*v(x)*(1+50u*v(c)+.3*v(c)*(v(x)*v(x)+v(y)*v(y)-1))
+.ic v(x)=1 v(y)=0
+.tran 5n 20u uic
+.end");
+        let quad = verify("vctrl", "v(x)", "1u", "df0_dp");
+        let gain = quad["sensitivities"].array()[0]["df0_dp"].number();
+        assert!((gain / 50. - 1.).abs() < 1e-3, "{gain}");
+        // L sensitivity is already resolved. The narrow noise gate alone
+        // requires refinement to match the sinusoidal phase integral.
+        bench.write(
+            "osc.sp",
+            "LC with gated noise
+L1 a 0 1u
+C1 a 0 1n
+B1 a 0 I=-200u*v(a)+200u*v(a)*v(a)*v(a)
+Rn x 0 1k
+B2 a 0 I=1m*v(x)*exp(-(v(a)/0.05)^2)
+I0 a 0 PWL(0 0 1n 100u 50n 100u 51n 0)
+.tran 0.5n 60u
+.end",
+        );
+        let gate = verify("l1", "v(a)", "198.7n", "diffusion_s");
+        let c = gate["diffusion_s"].number();
+        assert!((c / 1.0736e-22 - 1.).abs() < 1e-3, "{c}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn native_resistor_and_extracted_rc_set_the_orbit_and_noise() {
         let b = Bench::new();
-        let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
-        assert!(Command::new("cc")
-            .args([
-                "-std=c11",
-                "-shared",
-                "-fPIC",
-                "-DVERSION_04",
-                "-DZERO_COLORED_PSD"
-            ])
-            .arg(mock)
-            .args(["-lm", "-o"])
-            .arg(b.0.join("model.osdi"))
-            .status()
-            .unwrap()
-            .success());
+        b.compile_resistor(&[]);
         b.write(
             "test.sp",
             "Forced RC

@@ -70,6 +70,17 @@ pub(crate) fn solve(
     workers: usize,
     diagnostics: &mut impl Write,
 ) -> Result<(String, HarmonicBalance, Probe)> {
+    solve_checked(deck, circuit, flags, workers, diagnostics, None)
+}
+
+pub(super) fn solve_checked(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    flags: &Flags,
+    workers: usize,
+    diagnostics: &mut impl Write,
+    noise_tolerance: Option<f64>,
+) -> Result<(String, HarmonicBalance, Probe)> {
     let (label, options, fund) =
         setup(deck, circuit, flags, workers).map_err(crate::outcome::input_source)?;
     let probe = options.probe;
@@ -119,6 +130,11 @@ pub(crate) fn solve(
             other => other?,
         }
     };
+    // A converged orbit can have a much wider conversion spectrum at a
+    // quiet input. Verify the noise band before check can publish the PPV.
+    if let Some(tolerance) = noise_tolerance {
+        super::noise::check_conversion_energy(circuit, &hb, tolerance)?;
+    }
     check(deck, circuit, flags, diagnostics, &hb, probe)?;
     Ok((label, hb, probe))
 }

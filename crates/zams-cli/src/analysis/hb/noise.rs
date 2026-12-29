@@ -270,7 +270,11 @@ fn channel_powers(
 // A quiet input can have zero orbit residual and still mix noise from
 // outside the adjoint's -K..K bands. Check the flow and charge derivatives
 // separately on an odd grid independent of the HB collocation grid.
-fn check_conversion_energy(circuit: &Circuit, hb: &HarmonicBalance, tolerance: f64) -> Result<()> {
+pub(super) fn check_conversion_energy(
+    circuit: &Circuit,
+    hb: &HarmonicBalance,
+    tolerance: f64,
+) -> Result<()> {
     let traits = circuit.traits();
     if !(traits.nl_static || traits.nl_charge || traits.osdi) || tolerance >= 1. {
         return Ok(());
@@ -411,7 +415,7 @@ fn nf_rows(
     Ok((rows, total))
 }
 
-fn truncation_tolerance(flags: &Flags) -> Result<f64> {
+pub(super) fn truncation_tolerance(flags: &Flags) -> Result<f64> {
     let tolerance = flags
         .get("--noise-truncation-tol")
         .map_or(Ok(0.01), |s| scalar(s))?;

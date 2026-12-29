@@ -4349,6 +4349,8 @@ fn m40_qphb_saturating_single_tone_matches_hb() {
     let bench = Bench::new();
     let deck =
         include_str!("../sp/cubic.sp").replace("4*v(in)-12*v(in)*v(in)*v(in)", "tanh(4*v(in))");
+    // Bracket two-tone compression at -10 and -8 dBm per tone. A 3 dB
+    // step overshoots to -6 dBm, where the 7,7 box misses 2.33e-6 AC RMS.
     let run = |engine, extra: &[&str]| {
         let mut args = vec![
             "--engine",
@@ -4365,7 +4367,7 @@ fn m40_qphb_saturating_single_tone_matches_hb() {
             "--stop-dbm",
             "-3",
             "--step-db",
-            "3",
+            "2",
             "--threads",
             "1",
         ];
@@ -4377,6 +4379,10 @@ fn m40_qphb_saturating_single_tone_matches_hb() {
     // tone needs more than seven harmonics at its higher crossing.
     let qp = run("qphb", &["--fund2", "1.025meg", "--harmonics", "7,7"]);
     let last = qp.lines().count() - 2;
+    // Direct Fourier projection of tanh(4A(sin x + sin y)) on a 128×128
+    // grid, with matched peak A = sqrt(2 Rs Pin) and Pin in watts.
+    let pair = cell(&qp, last, "two_tone_input_p1db_dbm");
+    assert!((pair + 8.71167).abs() < 0.001, "{qp}");
     for column in ["input_p1db_dbm", "output_p1db_dbm"] {
         let diff = cell(&qp, last, &format!("single_{column}")) - cell(&hb, 0, column);
         // The standalone HB sweep bisects to a 0.02 dB bracket.

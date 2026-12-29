@@ -116,7 +116,8 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let circuit = deck.circuit()?;
     let names = parameters(&deck, &circuit, list.as_deref())?;
     let axes: Vec<_> = names.iter().map(String::as_str).collect();
-    let (orbit, result) = differentiate(&deck, circuit, options, &flags, workers, &axes)?;
+    let (orbit, result, mesh_error) =
+        differentiate(&deck, circuit, options, &flags, workers, &axes)?;
     let diffusion = PhaseDiffusion {
         c: result.c,
         f0_hz: result.f0_hz,
@@ -126,7 +127,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         .map(|df| diffusion.l_dbc_per_hz(df).map(|level| (df, level)))
         .collect::<zams_solve::Result<Vec<_>>>()?;
     outcome::phase(Exit::Output);
-    report(json, &orbit, &result, &names, &noise)
+    report(json, &orbit, &result, mesh_error, &names, &noise)
 }
 
 fn differentiate(
@@ -136,7 +137,7 @@ fn differentiate(
     flags: &BTreeMap<String, String>,
     workers: usize,
     axes: &[&str],
-) -> Result<(AutonomousOrbit, PpvAdjoint)> {
+) -> Result<(AutonomousOrbit, PpvAdjoint, f64)> {
     let mut config = deck.transient_config()?;
     config.method = Method::TrBdf2;
     config.adaptive = false;
@@ -170,20 +171,20 @@ fn differentiate(
     };
     loop {
         // Rebind the memoryless replay at the verified seam after startup.
-        // from_orbit checks every recomputed endpoint for exact equality.
+        // The adjoint verifies closure on both meshes and each fine endpoint.
         let (time, state) = orbit.samples().next().ok_or("empty oscillator orbit")?;
         sim.time = time;
         sim.x = state.into();
         let cross = state[probe.0];
         let cfg = section(intervals, orbit.period, cross);
         sim.config.osdi_workers = workers;
-        match PpvAdjoint::from_orbit(&sim, cfg, &orbit, axes) {
-            Ok(result) => return Ok((orbit, result)),
-            Err(zams_api::AmsError::FloquetUnresolved(_)) if automatic && intervals < 2048 => (),
+        match PpvAdjoint::from_orbit_checked(&sim, cfg, &orbit, axes) {
+            Ok((result, error)) => return Ok((orbit, result, error)),
+            Err(zams_api::AmsError::FloquetUnresolved(_)) if automatic && intervals < 4096 => (),
             Err(e) => return Err(e.into()),
         }
-        // Sharp inverter transitions can resolve the waveform before the
-        // neutral mode. Reuse the closed orbit without repeating startup.
+        // The waveform can converge before the neutral mode, sensitivity
+        // or diffusion. Reuse the closed orbit without repeating startup.
         intervals *= 2;
         sim.config.osdi_workers = 1;
         orbit = AutonomousOrbit::shoot(&sim, section(intervals, orbit.period, cross))?;
@@ -227,6 +228,7 @@ fn report(
     json: bool,
     orbit: &AutonomousOrbit,
     result: &PpvAdjoint,
+    mesh_error: f64,
     names: &[String],
     noise: &[(f64, f64)],
 ) -> Result<()> {
@@ -244,7 +246,6 @@ fn report(
     let samples = result.ppv.len();
     let closure = orbit.closure_error;
     let iterations = orbit.newton_iterations;
-    let mesh_error = (period / orbit.coarse_period - 1.).abs();
     if json {
         write!(
             out,
