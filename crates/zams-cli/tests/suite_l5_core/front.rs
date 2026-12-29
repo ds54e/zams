@@ -1031,6 +1031,61 @@ R1 out 0 1k
 }
 
 #[test]
+fn issue_1996_dc_crosses_a_comparator_threshold_with_feedback() {
+    let circuit = "comparator
+Vin in 0 0.8
+R1 in p 1k
+R2 p out 50k";
+    for law in [
+        "B1 out 0 V=v(p)>0.4 ? 2 : 0",
+        "E1 out 0 VALUE={if(v(p)>0.4,2,0)}",
+        "B1 out 0 V=2*u(v(p)-0.4)",
+    ] {
+        let deck = Deck::new(&format!("{circuit}\n{law}\n.tran 1n 10n"));
+        for analysis in ["dc", "sim"] {
+            let rows = deterministic_rows(&deck, analysis, "v(p),v(out)");
+            assert!(!rows.is_empty());
+            for row in rows {
+                close(row[row.len() - 2], 42. / 51., 1e-12);
+                close(row[row.len() - 1], 2., 1e-12);
+            }
+        }
+    }
+    // At 0.39 V the inverted law contradicts both possible output levels.
+    let inverted = format!("{circuit}\nB1 out 0 V=v(p)>0.4 ? 0 : 2").replace("0.8", "0.39");
+    let bad = Deck::new(&inverted).run("dc", &["--probe", "v(out)"]);
+    assert_eq!(bad.status.code(), Some(4), "{bad:?}");
+}
+
+#[test]
+fn issue_1997_cross_coupled_switches_settle_at_startup() {
+    let circuit = "cross-coupled latch
+Vdd vdd 0 5
+R1 vdd q 11k
+R2 vdd qb 10k
+S1 q 0 qb 0 sw
+S2 qb 0 q 0 sw
+.model sw sw(vt=2.5 vh=0.2 ron=100 roff=1g)
+.tran 1n 10n";
+    for (hint, high) in [
+        ("", false),
+        (".nodeset v(q)=5 v(qb)=0", true),
+        (".nodeset v(q)=0 v(qb)=5", false),
+    ] {
+        let deck = Deck::new(&format!("{circuit}\n{hint}"));
+        for analysis in ["dc", "sim"] {
+            let rows = deterministic_rows(&deck, analysis, "v(q),v(qb)");
+            assert!(!rows.is_empty());
+            for row in rows {
+                let [r1, r2] = if high { [1e9, 100.] } else { [100., 1e9] };
+                close(row[row.len() - 2], 5. * r1 / (11e3 + r1), 1e-12);
+                close(row[row.len() - 1], 5. * r2 / (10e3 + r2), 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
 fn dc_list_preserves_switch_hysteresis_on_reversal() {
     let deck = Deck::new(
         "switch
@@ -5966,6 +6021,113 @@ Vout out 0 9",
         .map(|row| row.rsplit(',').next().unwrap().parse().unwrap())
         .collect();
     assert_eq!(values, [6., 9.]);
+}
+
+#[test]
+fn issue_1998_actimes_checks_motion_in_derivative_capacitors() {
+    for (element, step) in [
+        ("C1 out 0 C='1p*(1+v(out))'", "1n"),
+        ("C1 out 0 C='1p*(1+v(out))'", "0.1n"),
+        ("B1 out 0 I=1.8p*ddt(v(out))", "1n"),
+        ("B1 out 0 I=1.8p*ddt(v(out))", "10p"),
+    ] {
+        let deck = Deck::new(&format!(
+            "RC step
+Vin in 0 DC 0.1 AC 1 PULSE(0.1 0.8 10n 1n 1n 1 2)
+R1 in out 1k
+{element}
+.tran {step} 1u
+.ac lin 1 100meg 100meg"
+        ));
+        let args = [
+            "sim",
+            "test.sp",
+            "--probe",
+            "v(out)",
+            "--actimes",
+            "0.3u,0.95u",
+        ];
+        let csv = String::from_utf8(crate::deterministic_cli(&deck.0, &args, 0)).unwrap();
+        let gain = 1. / (std::f64::consts::TAU * 1e8 * 1e3 * 1.8e-12).hypot(1.);
+        assert_eq!(csv.matches("reason_code=PASS").count(), 2);
+        let rows: Vec<_> = csv.lines().filter(|s| s.starts_with("1e8,")).collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            close(row.split(',').nth(1).unwrap().parse().unwrap(), gain, 1e-12);
+        }
+        let early = deck.run("sim", &["--probe", "v(out)", "--actimes", "11n"]);
+        assert_eq!(early.status.code(), Some(5), "{early:?}");
+    }
+
+    // The drift per print interval is only 0.1 nV and the current is
+    // 0.18 pA, but the 0.1 V/s derivative is well above roundoff.
+    let ramp = Deck::new(
+        "slow drift
+Vin in 0 AC 1 PWL(0 0.1 1 0.2)
+R1 in out 1k
+B1 out 0 I=1.8p*ddt(v(out))
+.tran 1n 1u
+.ac lin 1 100meg 100meg",
+    );
+    let run = ramp.run("sim", &["--probe", "v(out)", "--actimes", "0.3u"]);
+    assert_eq!(run.status.code(), Some(5), "{run:?}");
+}
+
+#[test]
+fn issue_1998_stbtimes_accepts_a_settled_variable_capacitor() {
+    let deck = Deck::new(
+        "unity-gain loop
+Vin in 0 PWL(0 0 10n 0 11n 0.5)
+G1 0 a in fb 1m
+R1 a 0 100k
+C1 a 0 C='10p*(1+0.1*v(fb))'
+Vp a fb 0
+.tran 1n 20u
+.stb Vp dec 5 1k 1g",
+    );
+    let args = ["sim", "test.sp", "--stbtimes", "10u,19u"];
+    let csv = String::from_utf8(crate::deterministic_cli(&deck.0, &args, 0)).unwrap();
+    assert_eq!(csv.matches("settled=true").count(), 2, "{csv}");
+}
+
+#[test]
+fn issue_1995_opaque_source_only_leaves_unprescribed_stress_unknown() {
+    let src = "gate voltage limit
+V1 g 0 PULSE(0 1.2 1n 0.1n 0.1n 2n 5n)
+R1 g 0 1k
+V2 a 0 1
+B1 b 0 V='v(a)*v(a)'
+R2 b 0 1k
+.tran 10p 5n";
+    let deck = Deck::new(src);
+    let mut args = vec![
+        "sim", "test.sp", "--soa", "--probe", "v(g)", "--limit", "1.25",
+    ];
+    let solo = crate::deterministic_cli(&deck.0, &args, 0);
+    let peak = json::parse(std::str::from_utf8(&solo).unwrap());
+    assert_eq!(peak["value"].number(), 1.2);
+    assert!(matches!(peak["violated"], json::Json::False));
+    args.extend(["--probe", "v(b)", "--limit", "1.25"]);
+    let mixed = crate::deterministic_cli(&deck.0, &args, 5);
+    let peaks = json::parse(std::str::from_utf8(&mixed).unwrap());
+    assert!(matches!(peaks.array()[0]["violated"], json::Json::False));
+    assert!(matches!(peaks.array()[1]["violated"], json::Json::Null));
+    for (limit, exit) in [("1.25", 0), ("1.1", 1)] {
+        deck.write("test.sp", &format!("{src}\n.assert v(g) max={limit}"));
+        crate::deterministic_cli(&deck.0, &["sim", "test.sp", "--probe", "v(g)"], exit);
+    }
+}
+
+#[test]
+fn issue_1995_soa_keeps_a_behavioral_sine_peak_unresolved() {
+    let deck = Deck::new("behavioral sine\nB1 p 0 V=sin(2*pi*(time+0.1234567))\n.tran 1 1");
+    let args = [
+        "sim", "test.sp", "--soa", "--probe", "v(p)", "--limit", "1.1",
+    ];
+    let output = crate::deterministic_cli(&deck.0, &args, 5);
+    let peak = json::parse(std::str::from_utf8(&output).unwrap());
+    assert!((0.9..1.1).contains(&peak["peak_abs"].number()));
+    assert!(matches!(peak["violated"], json::Json::Null));
 }
 
 #[test]

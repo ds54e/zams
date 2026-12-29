@@ -159,8 +159,9 @@ impl DcopCache {
             ..DcTerms::CLEAN
         };
         let mut x = self.cold(c, 0., backend, terms)?;
+        let mut switches = super::SwitchSettlement::new(true);
         for _ in 0..32 {
-            if c.switches.is_empty() || !c.update_switches(&x) {
+            if !switches.update(c, &x) {
                 return Ok(x);
             }
             // This bias is a continuation seed, not the settled OP.

@@ -1037,9 +1037,10 @@ impl Circuit {
         if self.switches.is_empty() {
             return Ok(x);
         }
+        let mut switches = super::SwitchSettlement::new(terms.cold_init);
         terms.cold_init = false;
         for _ in 0..32 {
-            if !self.update_switches(&x) {
+            if !switches.update(self, &x) {
                 return Ok(x);
             }
             let next = self.dc_op_with_scratch(0., &x, backend, terms, None, scratch)?;

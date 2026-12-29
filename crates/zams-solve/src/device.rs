@@ -354,6 +354,11 @@ pub trait DeviceEval: Send + Sync {
         None
     }
 
+    /// A finite change in a DC control can switch the law discontinuously.
+    fn has_dc_discontinuity(&self) -> bool {
+        false
+    }
+
     /// Explain a failed behavioral charge or flux evaluation at this local
     /// bias. Called only for a non-finite stamp, outside the hot path.
     fn storage_error(&self, _bias: &[f64]) -> Option<String> {

@@ -563,6 +563,17 @@ impl Switch {
         self.control.filter(|_| self.hysteresis >= 0.)
     }
 
+    fn needs_change(&self, x: &[f64]) -> bool {
+        self.discrete_control().is_some_and(|(p, n)| {
+            let v = voltage(x, p) - voltage(x, n);
+            if self.on {
+                v < self.threshold - self.hysteresis
+            } else {
+                v > self.threshold + self.hysteresis
+            }
+        })
+    }
+
     pub(crate) fn default_roff(gmin: f64) -> f64 {
         if gmin > 0. {
             gmin.recip()
@@ -18422,9 +18433,10 @@ impl Circuit {
             if c.switches.is_empty() {
                 return Ok(x);
             }
+            let mut switches = SwitchSettlement::new(terms.cold_init);
             terms.cold_init = false;
             for _ in 0..32 {
-                if !c.update_switches(&x) {
+                if !switches.update(c, &x) {
                     return Ok(x);
                 }
                 let next = c.dc_op_with_scratch(t, &x, backend, terms, None, scratch)?;
@@ -21931,15 +21943,9 @@ impl Circuit {
         let mut changed = false;
         self.finish_input_edit();
         for s in Arc::make_mut(&mut self.switches) {
-            if let Some((p, n)) = s.discrete_control() {
-                let v = voltage(x, p) - voltage(x, n);
-                let old = s.on;
-                if v > s.threshold + s.hysteresis {
-                    s.on = true
-                } else if v < s.threshold - s.hysteresis {
-                    s.on = false
-                }
-                changed |= old != s.on
+            if s.needs_change(x) {
+                s.on = !s.on;
+                changed = true;
             }
         }
         changed
@@ -22154,6 +22160,49 @@ fn finite_sample<T: AsRef<[f64]>>(values: T) -> Result<T> {
         Ok(values)
     } else {
         Err(error("non-finite DAE residual or charge"))
+    }
+}
+
+// Local to one bias point. Simultaneous updates can make a latch alternate
+// between all open and all closed. On a repeated pattern change just one
+// inconsistent switch, then solve again before judging any other control.
+pub(crate) struct SwitchSettlement {
+    seen: std::collections::BTreeSet<Vec<bool>>,
+    cold: bool,
+}
+
+impl SwitchSettlement {
+    pub(crate) fn new(cold: bool) -> Self {
+        Self {
+            seen: Default::default(),
+            cold,
+        }
+    }
+
+    pub(crate) fn update(&mut self, c: &mut Circuit, x: &[f64]) -> bool {
+        let Some(first) = c.switches.iter().position(|s| s.needs_change(x)) else {
+            return false;
+        };
+        if c.switches.len() == 1 || self.seen.insert(c.switch_state_snapshot()) {
+            return c.update_switches(x);
+        }
+        // A nodeset only breaks ties on cold startup. It cannot force a
+        // switch against its solved control or override a warm sweep.
+        let mut index = first;
+        if self.cold && !c.core.nodeset.is_empty() {
+            let mut hinted = x.to_vec();
+            for &(node, value) in &c.core.nodeset {
+                hinted[node.0] = value;
+            }
+            index = c
+                .switches
+                .iter()
+                .position(|s| s.needs_change(x) && s.needs_change(&hinted))
+                .unwrap_or(first);
+        }
+        let s = c.runtime_switch_mut(index);
+        s.on = !s.on;
+        true
     }
 }
 

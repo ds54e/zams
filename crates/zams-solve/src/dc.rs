@@ -707,6 +707,7 @@ pub(super) struct TrustRegion {
     residual: f64,
     excursion: f64,
     stale: usize,
+    crossed_jump: bool,
 }
 
 impl TrustRegion {
@@ -1133,7 +1134,8 @@ impl Circuit {
                 std::mem::swap(r, &mut flow.r);
             }
             let mut storage_failure = None;
-            for _ in 0..32 {
+            let mut uphill = None;
+            for attempt in 0..32 {
                 check_stop(stop)?;
                 for ((v, &a), &d) in trial.iter_mut().zip(x).zip(step.iter()) {
                     *v = a + alpha * d;
@@ -1153,6 +1155,9 @@ impl Circuit {
                         }
                     };
                     let actual = norm(&flow.r);
+                    if attempt == 0 && actual.is_finite() && actual > initial {
+                        uphill = Some((alpha, actual));
+                    }
                     // Access resistance roundoff can dominate the merit norm
                     // even when the unlimited Newton correction is tiny. Let
                     // the next iteration test the full correction instead of
@@ -1205,6 +1210,27 @@ impl Circuit {
                 #[cfg(any(test, feature = "profiling-counters"))]
                 crate::profiling::count(|c| &mut c.watchdog_backtracks);
                 alpha *= 0.5;
+            }
+            // At a comparator threshold every decreasing step can stay on
+            // the wrong side. Once per solve, retry the finite, radius-limited
+            // first trial as an iterate. The next tangent sees the new law
+            // and the usual update and physical residual tests still apply.
+            if let Some((scale, actual)) = uphill {
+                if !region.crossed_jump
+                    && terms.clean()
+                    && !w.limited
+                    && !self.traits().osdi
+                    && storage_failure.is_none()
+                    && self.core.devices.iter().any(|d| d.0.has_dc_discontinuity())
+                {
+                    region.crossed_jump = true;
+                    alpha = scale;
+                    accepted = Some(actual);
+                    for ((v, &a), &d) in trial.iter_mut().zip(x).zip(step.iter()) {
+                        *v = a + alpha * d;
+                    }
+                    return Ok(radius);
+                }
             }
             Err(storage_failure.unwrap_or_else(|| error("DC line search exhausted")))
         })();

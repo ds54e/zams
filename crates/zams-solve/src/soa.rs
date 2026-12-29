@@ -293,19 +293,20 @@ impl Simulator {
                 .circuit
                 .has_driven_nonlinear_component(self.time, self.config.uic);
         let opaque = stop > self.time && self.circuit.has_opaque_time_law();
-        let prescribed = driven.then(|| self.circuit.prescribed_stresses());
+        // An opaque load cannot change a voltage imposed by ideal sources.
+        // Each factor still needs its own proof and the mesh checks below.
+        let prescribed = (opaque || driven).then(|| self.circuit.prescribed_stresses());
         let mut monitors = Vec::with_capacity(probes.len());
         for &stress in probes {
             let signed = stress.signed;
             let mut peak = SoaPeak {
                 time: self.time,
                 value: stress.value(&self.x),
-                time_resolved: !opaque
-                    && prescribed.as_ref().is_none_or(|fixed| {
-                        std::iter::once(stress.pair)
-                            .chain(stress.times)
-                            .all(|(p, n)| fixed(p, n))
-                    }),
+                time_resolved: prescribed.as_ref().is_none_or(|fixed| {
+                    std::iter::once(stress.pair)
+                        .chain(stress.times)
+                        .all(|(p, n)| fixed(p, n))
+                }),
             };
             peak.observe(self.time, stress.value(&self.x), signed)?;
             monitors.push(Monitor {

@@ -265,7 +265,25 @@ fn settlement(
         [.., (t1, _), (t2, _)] => t2 - t1,
         _ => window, // No accepted step yet at t = 0.
     };
-    let (max_v, max_i) = class_maxima(branches, sim.x.iter().copied());
+    // A private ddt row stores a rate, so differencing a constant argument
+    // can leave O(eps * |z| / h) even at rest. Require zero DC rate and
+    // roundoff-sized samples on both intervals. A short landing alone must
+    // not enlarge the allowance, nor hide drift over the print interval.
+    let mut quiet_rates = BTreeSet::new();
+    if let (Some(bias), [.., (t0, a), (t1, b), (_, c)]) = (&dc, points) {
+        let h = h1.max(t1 - t0);
+        for (Node(i), scale) in sim.accepted_rate_scales() {
+            let bound = (roundoff(scale) / h).min(DV_RECAPTURE_TOL / window);
+            if bias[i] == 0.
+                && residual[i] == c[i]
+                && [a[i], b[i], c[i]].iter().all(|v| v.abs() <= bound)
+            {
+                quiet_rates.insert(i);
+            }
+        }
+    }
+    let filtered = |(i, &v): (usize, &f64)| if quiet_rates.contains(&i) { 0. } else { v };
+    let (max_v, max_i) = class_maxima(branches, sim.x.iter().enumerate().map(filtered));
     let current_floor = roundoff(max_i.max(max_kcl_flow(sim, branches, h1)?));
     // With constant charge, the trapezoidal rule permits equal and
     // opposite displacement currents at successive endpoints. Certify the
@@ -290,7 +308,7 @@ fn settlement(
     // Either state can certify equilibrium. Centering cancels displacement
     // current at a clamped terminal, but can upset KCL when the branch
     // already balances ripple arriving through several resistive paths.
-    let raw = max_abs(residual.iter().copied());
+    let raw = max_abs(residual.iter().enumerate().map(filtered));
     let equilibrium_distance = if ringing.is_empty() {
         raw
     } else {
@@ -299,20 +317,18 @@ fn settlement(
             centered[i] = mean;
         }
         let restamped = sim.circuit.frozen_dc_residual(sim.time, &centered)?;
-        raw.min(max_abs(restamped.into_iter()))
+        raw.min(max_abs(restamped.iter().enumerate().map(filtered)))
     };
     let split = |a: &[f64], b: &[f64]| {
         class_maxima(
             branches,
-            a.iter().zip(b).enumerate().map(
-                |(i, (x, y))| {
-                    if ringing.contains_key(&i) {
-                        0.
-                    } else {
-                        x - y
-                    }
-                },
-            ),
+            a.iter().zip(b).enumerate().map(|(i, (x, y))| {
+                if ringing.contains_key(&i) || quiet_rates.contains(&i) {
+                    0.
+                } else {
+                    x - y
+                }
+            }),
         )
     };
     let (mut dv, mut di) = match &dc {

@@ -2691,6 +2691,7 @@ impl Simulator {
         };
         // The seed can contain unsolved branch currents. Keep the declared
         // hysteresis state until the first DC or charge-constrained solution.
+        let mut switches = crate::circuit::SwitchSettlement::new(true);
         for iter in 0..32 {
             if dc {
                 x = circuit.initial_dc(&x, iter == 0, &config.backend)?;
@@ -2720,7 +2721,11 @@ impl Simulator {
                 }
                 x = jump.x;
             }
-            let switched = circuit.update_switches(&x);
+            let switched = if dc {
+                switches.update(&mut circuit, &x)
+            } else {
+                circuit.update_switches(&x)
+            };
             let mut assignments = vec![];
             for g in &mut guards {
                 let asserted = iter > 0 && g.initial_event().is_some();
@@ -2986,6 +2991,25 @@ impl Simulator {
     pub fn accepted_qdot(&self) -> &[f64] {
         &self.accepted.qdot
     }
+
+    /// Private derivative rows and the scale of the argument being
+    /// differenced. Check the accepted stamp y = dz/dt as well as its
+    /// sparsity so ordinary storage coordinates keep their own units.
+    pub fn accepted_rate_scales(&self) -> impl Iterator<Item = (Node, f64)> + '_ {
+        let c = &self.circuit;
+        let a = &self.accepted;
+        let rows = if c.has_behavioral_sources() {
+            a.x.len()
+        } else {
+            0
+        };
+        (0..rows).filter_map(move |i| {
+            let j = c.auxiliary_rate_input(i)?;
+            (a.q[i] == -a.x[j] && a.qdot[i] == -a.x[i])
+                .then(|| (Node(i), c.rate_input_scale(j, &a.x)))
+        })
+    }
+
     pub fn jump(&mut self) -> Result<Vec<Crossing>> {
         self.jump_from(&self.jump_seed()?)
     }

@@ -1843,6 +1843,10 @@ impl DeviceEval for Behavior {
         self.resistor.is_none().then_some(&self.label)
     }
 
+    fn has_dc_discontinuity(&self) -> bool {
+        !self.dynamic && self.resistor.is_none() && !self.expr.is_continuous_expr()
+    }
+
     fn storage_error(&self, bias: &[f64]) -> Option<String> {
         let (law, input, _) = storage_integral(&self.expr)?;
         let reason = law.integrate(input.value(bias, 0.)).err()?;

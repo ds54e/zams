@@ -105,6 +105,39 @@ fn diode_conductance_and_differential_charge_at_dc_bias() -> Result<()> {
 }
 
 #[test]
+fn issue_1997_latch_cache_and_sweep_use_only_settled_switch_states() -> Result<()> {
+    let c = parse_netlist(
+        "Vdd vdd 0 5
+R1 vdd q 11k
+R2 vdd qb 10k
+S1 q 0 qb 0 100 1g 2.5 0.2
+S2 qb 0 q 0 100 1g 2.5 0.2
+.nodeset v(q)=5 v(qb)=0",
+    )?;
+    let q = c.node("q").unwrap().0;
+    let qb = c.node("qb").unwrap().0;
+    let mut cached = c.clone();
+    let mut cache = DcopCache::new();
+    let x = cache.operating_point(&mut cached, None, &Backend::Sparse)?;
+    assert_eq!(cached.switch_state_snapshot(), [false, true]);
+    close(x[q], 5. * 1e9 / (1e9 + 11e3));
+    close(x[qb], 5. / 101.);
+    let mut direct = c.clone();
+    assert_eq!(direct.operating_point(None, None, &Backend::Sparse)?, x);
+    let sweep = c.dc_sweep_values("vdd", &[5., 4.], &Backend::Sparse)?;
+    assert_eq!(sweep[0].x, x);
+    close(sweep[1].x[qb], 4. / 101.);
+    assert_eq!(c.switch_state_snapshot(), [false, false]);
+
+    // Neither state is self-consistent for the self-controlled switch.
+    let mut cycle = parse_netlist("I1 0 q 1m\nS1 q 0 q 0 100 1000 0.5 0.1")?;
+    assert!(cache
+        .operating_point(&mut cycle, None, &Backend::Sparse)
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn controlled_switch_settles_at_each_bias_and_holds_state_in_deadband() -> Result<()> {
     let deck = parse_spice_str("switch\nVctrl ctl 0 1\nI1 0 out DC 1m AC 2m\nS1 out 0 ctl 0 2 20 0.5 0.2\n.dc vctrl 1 0 -0.25\n.ac lin 1 10 10", None)?;
     let c = unsafe { deck.build_circuit() }?;
