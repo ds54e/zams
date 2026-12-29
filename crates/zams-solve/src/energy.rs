@@ -100,6 +100,9 @@ impl<'a> Names<'a> {
                 _ => (),
             }
         }
+        for &(switch, device) in &core.smooth_switch_devices {
+            builtin[device] = switches[switch];
+        }
         let mut labels = vec![None; sources.len()];
         for (i, (p, _, _)) in core.sources.iter().enumerate() {
             // CCVS front ends reserve a zero RHS before binding the gain.

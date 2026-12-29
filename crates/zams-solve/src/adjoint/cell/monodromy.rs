@@ -567,10 +567,17 @@ impl Monodromy {
         self.propagate(v, None)
     }
 
-    pub(crate) fn propagate(
+    pub(crate) fn propagate(&self, v: &[f64], tone: Option<&mut Tone>) -> Result<(Vec<f64>, f64)> {
+        self.propagate_observed(v, tone, |_| {})
+    }
+
+    // Each step endpoint and outgoing jump corresponds to one sample
+    // after the initial point in CellTape::samples().
+    pub(crate) fn propagate_observed(
         &self,
         v: &[f64],
         mut tone: Option<&mut Tone>,
+        mut observe: impl FnMut(&[f64]),
     ) -> Result<(Vec<f64>, f64)> {
         if v.len() != self.n || v.iter().any(|a| !a.is_finite()) {
             return Err(error("invalid monodromy perturbation").into());
@@ -631,6 +638,7 @@ impl Monodromy {
                     std::mem::swap(x, rhs);
                 }
             };
+            observe(&states[0]);
         }
         if !time.is_finite() {
             return Err(error("non-finite Floquet tangent").into());

@@ -267,6 +267,108 @@ fn event_map_matches_fd_and_tran() {
     }
 }
 
+fn check_poincare_power(c: &Circuit, check: impl Fn(&PeriodicOrbit, &energy::CycleEnergy)) {
+    let run = |osdi_workers| {
+        let cfg = Config {
+            initial_step: 1e-9,
+            max_step: 1e-9,
+            adaptive: false,
+            osdi_workers,
+            ..Config::default()
+        };
+        let sim = Simulator::new(c.clone(), cfg, vec![], true).unwrap();
+        let shooting = Shooting {
+            period: 1e-6,
+            rtol: 1e-7,
+            ..shot()
+        };
+        let orbit = PeriodicOrbit::shoot_events(&sim, shooting, None).unwrap();
+        let (a, b) = orbit.power_breakdown().unwrap();
+        let mut bits = vec![orbit.newton_iterations as u64];
+        for (grid, energy) in [(&orbit.coarse, a), (&orbit.refined, b)] {
+            check(grid, &energy);
+            bits.extend(
+                [grid.closure_error, energy.delivered_j, energy.residual].map(f64::to_bits),
+            );
+            for (t, x) in grid.samples() {
+                bits.push(t.to_bits());
+                bits.extend(x.iter().map(|v| v.to_bits()));
+            }
+            for row in energy.rows {
+                bits.extend(row.instance.bytes().map(u64::from));
+                bits.extend([row.flow_j, row.charge_j, row.total_j, row.avg_w].map(f64::to_bits));
+            }
+        }
+        bits
+    };
+    let one = run(1);
+    let four = run(4);
+    assert_eq!(one.len(), four.len());
+    for (i, (a, b)) in one.iter().zip(&four).enumerate() {
+        assert_eq!(a, b, "mismatch at value {i}");
+    }
+}
+
+#[test]
+fn poincare_checks_tank_ripple_above_dc_inductor_current() {
+    for bias in [1., 0.1] {
+        let deck = format!(
+            "Iac out 0 SIN(0 500p 1meg)
+             Ib out 0 {bias}
+             R1 out ref 100k
+             C1 out ref 159.15494309189535p
+             L1 out ref 159.15494309189535u
+             Vref ref 0 5"
+        );
+        let c = parse_netlist(&deck).unwrap();
+        let out = c.node("out").unwrap().0;
+        check_poincare_power(&c, |grid, energy| {
+            // At resonance Vpk = 500 pA * 100 kOhm, and P = Vpk² / (2 R).
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (_, x) in grid.samples() {
+                lo = lo.min(x[out]);
+                hi = hi.max(x[out]);
+            }
+            let r = energy.rows.iter().find(|r| r.instance == "r1").unwrap();
+            assert!(((hi - lo) / 100e-6 - 1.).abs() < 1e-3, "{lo}..{hi}");
+            assert!((r.avg_w / 1.25e-14 - 1.).abs() < 1e-3, "{r:?}");
+        });
+    }
+}
+
+#[test]
+fn poincare_power_breakdown_combines_smooth_switch_stamps() {
+    for (name, switch) in [
+        ("s1", "S1 in o g 0 sm\n.model sm sw vt=0.5 vh=-0.1"),
+        (
+            "w1",
+            "Rg g gi 1k\nVs gi 0 0\nW1 in o Vs sm\n.model sm csw it=0.5m ih=-0.1m",
+        ),
+        ("s1", "S1 in o g 0 sm\n.model sm sw vt=0.5 vh=0.1"),
+    ] {
+        let deck = format!(
+            "Vin in 0 5
+             Vg g 0 PULSE(0 1 0 10n 10n 490n 1u)
+             {switch} ron=1 roff=1meg
+             Rload o 0 4
+             C1 o 0 1p"
+        );
+        check_poincare_power(&parse_netlist(&deck).unwrap(), |_, energy| {
+            let joules = |id| {
+                energy
+                    .rows
+                    .iter()
+                    .find(|r| r.instance == id)
+                    .unwrap()
+                    .total_j
+            };
+            // 1 A through 1 Ohm for half a microsecond, plus ramp losses.
+            assert!((joules(name) / 5e-7 - 1.).abs() < 0.01, "{energy:?}");
+            assert!(joules("<unattributed>").abs() < 1e-15, "{energy:?}");
+        });
+    }
+}
+
 #[test]
 fn capacitive_switch_node_cycle_work() {
     let diode = "D1 0 sw dd\n.model dd d is=1e-9 rs=0.02";

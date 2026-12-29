@@ -28,6 +28,28 @@ struct Trial {
     endpoint: Arc<[f64]>,
 }
 
+impl Trial {
+    fn small_correction(&self, dx: &[f64], scale: &[f64], cfg: Shooting) -> Result<bool> {
+        if !dx.iter().all(|d| d.abs() <= 1.) {
+            return Ok(false);
+        }
+        // A small correction relative to a winding's DC current can
+        // account for the entire voltage ripple a quarter period later.
+        // Check the physical correction at every sample, including jumps.
+        let delta: Vec<_> = dx.iter().zip(scale).map(|(d, s)| d * s).collect();
+        let mut samples = self.orbit.tape.samples().skip(1);
+        let mut small = true;
+        self.map.propagate_observed(&delta, None, |tangent| {
+            let (_, state) = samples.next().unwrap();
+            small &= tangent
+                .iter()
+                .zip(state)
+                .all(|(d, x)| d.abs() <= cfg.atol + cfg.rtol * x.abs());
+        })?;
+        Ok(small)
+    }
+}
+
 fn record(
     sim: &mut Simulator,
     period: f64,
@@ -387,7 +409,7 @@ fn shoot_grid(
                     }
                 },
             )?;
-            if trial.orbit.closure_error <= 1. && dx.iter().all(|d| d.abs() <= 1.) {
+            if trial.orbit.closure_error <= 1. && trial.small_correction(dx, &scale, cfg)? {
                 let (values, estimate) = trial.map.event_multipliers()?;
                 // T is eliminated by landing on the section in each Newton trial.
                 // Move the seam to an existing interior mesh point so that the

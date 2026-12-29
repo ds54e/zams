@@ -102,6 +102,86 @@ fn erc(b: &Bench, extra: &[&str], exit: i32) -> json::Json {
 }
 
 #[test]
+fn single_bsim4_nodeset_selects_the_latch_state_at_dc_and_transient_startup() {
+    let ff = ".subckt inv a y vdd
+Mn y a 0 0 nm w=1u l=0.15u
+Mp y a vdd vdd pm w=2u l=0.15u
+.ends
+.subckt tg a y vdd
+Mn y vdd a 0 nm w=0.5u l=0.15u
+Mp y 0 a vdd pm w=1u l=0.15u
+.ends
+.model nm nmos level=54 vth0=.5 k1=.53 k2=-.0186
+.model pm pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+Vdd vdd 0 1.8
+Xi3 s1 q vdd inv
+Xi4 q s3 vdd inv
+Xt4 s3 s1 vdd tg
+Xi5 q d vdd inv
+Xt1 d m1 vdd tg
+Xi1 m1 m2 vdd inv";
+    let latch = ".model n nmos level=54
+.model p pmos level=54
+Vdd vdd 0 1.2
+Mn1 qb q 0 0 n w=1u l=0.13u
+Mp1 qb q vdd vdd p w=2u l=0.13u
+Mn2 x qb 0 0 n w=1u l=0.13u
+Mp2 x qb vdd vdd p w=2u l=0.13u
+Mn3 x vdd q 0 n w=0.5u l=0.13u
+Mp3 x 0 q vdd p w=1u l=0.13u";
+    let lib = zams_cli::env_compat::osdi_dir(None)
+        .unwrap()
+        .join("osdi/bsim4_ecl.osdi");
+    let b = Bench::new();
+    let solve = |analysis: &str, osdi: bool, threads: &str| {
+        let mut cmd = isolated(&b, &[analysis, "case.sp", "--probe", "v(q),i(Vdd)"]);
+        cmd.env("RAYON_NUM_THREADS", threads)
+            .args(["--threads", threads]);
+        if osdi {
+            cmd.arg("--osdi").arg(&lib);
+        }
+        if analysis == "op" {
+            cmd.args(["--raw-out", "op.raw"]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{cmd:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for osdi in [false, true] {
+        if osdi && !lib.is_file() {
+            continue;
+        }
+        // ngspice-47 low-state voltages and supply leakage after hint release.
+        for (cell, rail, low, leakage) in [
+            (ff, 1.8, 8.78e-10, 1.44e-11),
+            (latch, 1.2, 3.93e-8, 1.58e-10),
+        ] {
+            for hint in [0., rail] {
+                b.deck(&format!(
+                    "{cell}\n.nodeset v(q)={hint}\n.op\n.tran 10p 100p"
+                ));
+                for analysis in ["dc", "op", "sim"] {
+                    let csv = solve(analysis, osdi, "1");
+                    assert_eq!(csv, solve(analysis, osdi, "4"));
+                    let mut row = csv.lines().nth(1).unwrap().rsplit(',');
+                    let idd = row.next().unwrap().parse::<f64>().unwrap();
+                    let q = row.next().unwrap().parse::<f64>().unwrap();
+                    if hint == 0. {
+                        assert!((q / low - 1.).abs() < 0.01, "{analysis} osdi={osdi} {csv}");
+                    } else {
+                        assert!((q - rail).abs() < 1e-7, "{analysis} osdi={osdi} {csv}");
+                    }
+                    assert!(
+                        (idd / leakage + 1.).abs() < 0.01,
+                        "{analysis} osdi={osdi} {csv}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bsim4_validates_versions_and_reports_equation_fallback() {
     let b = Bench::new();
     for version in [

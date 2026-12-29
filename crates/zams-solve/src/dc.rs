@@ -3261,7 +3261,16 @@ impl<'a> DcSearch<'a> {
             for g in [1e-4, 1e-5, 1e-6] {
                 x = self.newton(&x, DcTerms { g, ..limited })?;
             }
-            self.newton(&x, terms)?
+            match self.newton(&x, terms) {
+                // A cold device limiter can point uphill from the last
+                // shunted solution. Before discarding the held bias, retry
+                // without the line search, as on the preceding Gmin steps.
+                // The unshunted check below and the free solve still apply.
+                Err(e) if terms.clamp_nodeset && !is_fatal_osdi_error(&e) => {
+                    self.newton(&x, limited)?
+                }
+                result => result?,
+            }
         };
         // Check the unshunted equations from the original limiter history.
         self.resume()?;

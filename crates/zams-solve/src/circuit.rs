@@ -3599,6 +3599,7 @@ impl CircuitBuilder {
         }
         // W controls may refer to a branch declared later in the deck.
         // Once bound, continuous switches need no discrete state changes.
+        let mut smooth_switch_devices = Vec::new();
         for i in 0..self.switches.len() {
             let s = &mut self.switches[i];
             if s.hysteresis < 0. {
@@ -3620,7 +3621,8 @@ impl CircuitBuilder {
                     delta_g: ron.recip() - s.roff.recip(),
                     kelvin: self.temp_c.unwrap_or(27.) + 273.15,
                 };
-                self.register_device(None, Arc::new(law), false);
+                let device = self.register_device(None, Arc::new(law), false);
+                smooth_switch_devices.push((i, device));
             }
         }
         if let Some(e) = self.invalid_device {
@@ -4356,6 +4358,7 @@ impl CircuitBuilder {
             delay_taps: self.delay_taps,
             switch_initial_on: self.switches.iter().map(|s| s.on).collect(),
             switch_branches: self.switch_branches,
+            smooth_switch_devices,
             kvl: self.kvl,
             branches: self.branches,
             traits,
@@ -4621,6 +4624,8 @@ struct Core {
     current_rows: Vec<bool>,
     switch_initial_on: Vec<bool>,
     switch_branches: BTreeMap<usize, Node>,
+    // (switch, device) for the nonlinear conductance in parallel with Roff.
+    smooth_switch_devices: Vec<(usize, usize)>,
     kvl: Vec<Kvl>,
     // Same ordering as truncation_charges (assembled rows, then compact device slots).
     thermal: Vec<bool>,
