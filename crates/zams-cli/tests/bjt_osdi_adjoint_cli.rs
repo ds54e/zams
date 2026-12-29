@@ -282,6 +282,35 @@ simulator lang=spice";
 }
 
 #[test]
+fn native_level_one_pnp_bjt_dtemp_tracks_ambient_unless_temp_is_set() {
+    let b = Bench::new();
+    let ic = |ambient: i32, local: &str| {
+        b.deck(&format!(
+            ".temp {ambient}
+Vc c 0 -1.2
+Vb b 0 -0.7
+.model dut pnp level=1 is=1e-16 bf=100
+Q1 c b 0 dut {local}"
+        ));
+        let run = |threads| b.ok(&["dc", "case.sp", "--probe", "i(vc)", "--threads", threads]);
+        let one = run("1");
+        assert_eq!(one, run("4"));
+        one.lines().last().unwrap().parse::<f64>().unwrap()
+    };
+    // ngspice 47 collector currents. Allow for the native model's physical
+    // constants, but require identical bits for equivalent temperatures.
+    let hot = ic(39, "");
+    let fixed = ic(37, "");
+    assert!((hot / 1.1731038955967976e-4 - 1.).abs() < 2e-5);
+    assert!((fixed / 1.0429784627781778e-4 - 1.).abs() < 2e-5);
+    assert!(ic(27, "") < fixed && fixed < hot);
+    assert_eq!(ic(27, "dtemp=12").to_bits(), hot.to_bits());
+    for local in ["temp=37 dtemp=12", "dtemp=12 temp=37"] {
+        assert_eq!(ic(27, local).to_bits(), fixed.to_bits(), "{local}");
+    }
+}
+
+#[test]
 fn bjt_dtemp_in_language_selected_spice_matches_absolute_temp_at_all_worker_counts() {
     let b = Bench::new();
     // Select SPICE explicitly so the mixed-language reader binds the Q card.

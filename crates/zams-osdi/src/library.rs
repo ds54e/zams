@@ -687,9 +687,13 @@ fn check_module_flags(flags: u32, version: AbiVersion, accept: bool) -> Result<(
 // Only these known V/A-typed nodes represent a temperature rise. In
 // particular, four-terminal VBIC keeps dt internal, after the substrate.
 fn thermal_override(model: &str, terminals: u32, i: usize, node: &str) -> bool {
-    match (model, terminals, node) {
-        ("hicumL2va", 5, "tnode") | ("vbic13_5t", 5, "dt") => i == 4,
-        ("vbic13_4t", 4, "dt") => i >= 4,
+    use crate::{VBIC_4T, VBIC_5T, VBIC_GENERIC};
+    if model == "hicumL2va" {
+        return terminals == 5 && i == 4 && node == "tnode";
+    }
+    match (crate::vbic_module(model), terminals, node) {
+        (Some(VBIC_GENERIC | VBIC_5T), 5, "dt") => i == 4,
+        (Some(VBIC_GENERIC | VBIC_4T), 4, "dt") => i >= 4,
         _ => false,
     }
 }
@@ -1486,7 +1490,7 @@ impl Model {
                 // electrical-discipline units. Their terminal charge transfers
                 // still enter KCL and are checked in every potential column.
                 let auxiliary = class == SlotClass::Internal
-                    && matches!(
+                    && (matches!(
                         (model_name.as_str(), node_name.as_str()),
                         ("mosvar", "n")
                             | ("bsimbulk", "N1")
@@ -1495,10 +1499,10 @@ impl Model {
                             | ("asmhemt","trap1"|"trap2")
                             | ("mvsg_cmc","tr"|"tr1"|"dtrapin2"|"gtrapin2"|"xt1"|"xt2")
                             | ("hisimhv_va"|"hisimhv_n4_va"|"hisimhv_n5_va","qi"|"qb"|"qbd")
-                            | ("vbic13_4t", "xf1" | "xf2")
                             | ("hicumL2va", "xf1" | "xf2" | "xf" | "n1" | "n2")
                             | ("PSP103VA" | "PSP103TVA" | "PSPNQS103VA", "NOI")
-                    );
+                    ) || (matches!(node_name.as_str(), "xf1" | "xf2")
+                        && crate::vbic_module(&model_name).is_some()));
                 nodes.push(node_name);
                 node_class.push(class);
                 flow_residual.push(FlowResidual::from_units(residual_units));
@@ -2186,6 +2190,11 @@ fn electrical_thermal_overrides_require_the_descriptor_and_port() {
     assert!(thermal_override("hicumL2va", 5, 4, "tnode"));
     assert!(thermal_override("vbic13_4t", 4, 7, "dt"));
     assert!(thermal_override("vbic13_5t", 5, 4, "dt"));
+    assert!(thermal_override("VBiC", 4, 4, "dt"));
+    assert!(thermal_override("vbic", 5, 4, "dt"));
+    assert!(!thermal_override("vbic", 5, 5, "dt"));
+    assert!(!thermal_override("vbic13_5t", 4, 4, "dt"));
+    assert!(!thermal_override("vbic_other", 4, 4, "dt"));
     assert!(!thermal_override("vbic13_4t", 4, 3, "dt"));
     assert!(!thermal_override("hicumL2va", 4, 3, "tnode"));
     assert!(!thermal_override("mos", 5, 4, "dt"));

@@ -45,6 +45,41 @@ pub use library::{AbiVersion, ModelInfo, OpvarInfo, OsdiLibrary};
 pub use purity::{Purity, PurityReport};
 pub use scatter::{ScatterMap, SlotClass};
 
+pub const VBIC_GENERIC: &str = "vbic";
+pub const VBIC_4T: &str = "vbic13_4t";
+pub const VBIC_5T: &str = "vbic13_5t";
+
+/// Canonical spelling of a supported VBIC module. A name prefix alone
+/// does not establish compatibility with the IHP descriptor layout.
+pub fn vbic_module(name: &str) -> Option<&'static str> {
+    [VBIC_GENERIC, VBIC_4T, VBIC_5T]
+        .into_iter()
+        .find(|module| name.eq_ignore_ascii_case(module))
+}
+
+/// Resolve the generic VBIC spelling and routed SPICE level 9 against
+/// loaded descriptors. Both IHP builds expose dt at node 4. Prefer an
+/// exact match and never substitute for an explicitly named revision.
+pub fn vbic_descriptor(
+    kind: &str,
+    params: &[(String, f64)],
+    available: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    let module = vbic_module(kind)?;
+    if module == VBIC_GENERIC {
+        if available(module) {
+            return Some(module);
+        }
+    } else if module != VBIC_4T
+        || !params
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("level") && *v == 9.)
+    {
+        return None;
+    }
+    [VBIC_4T, VBIC_5T].into_iter().find(|name| available(name))
+}
+
 /// Check source even for targets and optional fixtures excluded by this build.
 /// Clippy separately checks the compiled syntax including multiline blocks.
 #[test]

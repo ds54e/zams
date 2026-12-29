@@ -56,8 +56,10 @@ impl Model {
     // The IHP four-pin VBIC DSO exposes its temperature rise as the
     // first internal unknown. Wire it directly only for this exact layout.
     pub(crate) fn wiring_limit(&self) -> usize {
-        if self.name == "vbic13_4t"
-            && self.terminals == 4
+        if matches!(
+            crate::vbic_module(&self.name),
+            Some(crate::VBIC_GENERIC | crate::VBIC_4T)
+        ) && self.terminals == 4
             && self.nodes.get(4).is_some_and(|n| n == "dt")
             && self.node_class[4] == SlotClass::Thermal
         {

@@ -836,7 +836,7 @@ fn thermal_capacities(arena: &mut OsdiArena, initial: &[f64], capacity: &mut [f6
 }
 
 fn bipolar_descriptor(model: &str) -> bool {
-    ["vbic", "hicum", "mextram"].iter().any(|prefix| {
+    [zams_osdi::VBIC_GENERIC, "hicum", "mextram"].iter().any(|prefix| {
         model
             .get(..prefix.len())
             .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
@@ -1702,6 +1702,8 @@ impl CircuitBuilder {
     /// NMOS/PMOS card. Supply D, G, S, B in order, total width and length in
     /// metres, junction areas in m², and temperature in degrees Celsius.
     /// Built-in BSIM4 applies DTEMP only when the instance omits TEMP.
+    /// On raw VBIC OSDI instances TEMP is the setup temperature in kelvin,
+    /// and DTEMP remains the model's additive local temperature rise.
     pub fn add_osdi_instance(
         &mut self,
         model: &str,
@@ -1736,7 +1738,10 @@ impl CircuitBuilder {
             family.check_terminals(terminals)?;
             family.descriptor(&kind, params, strings, &self.libraries)?
         } else {
-            model
+            zams_osdi::vbic_descriptor(model, params, |name| {
+                self.libraries.find_model(name).is_some()
+            })
+            .unwrap_or(model)
         };
         let loaded = self.libraries.find_model(model);
         if family == Some(Bsim::Bsim4)
@@ -1928,6 +1933,21 @@ impl CircuitBuilder {
             mapped = order.map(|i| terminals[i]);
             &mapped[..]
         } else {
+            // ngspice-47 handles raw OSDI TEMP in kelvin at setup_instance.
+            // Keep DTEMP (an alias for trise) on the device, including when
+            // TEMP is present. A descriptor's own TEMP takes precedence.
+            if zams_osdi::vbic_module(model).is_some()
+                && lib.parameter_scope(model, "temp").is_none()
+            {
+                instance.retain(|(key, value)| {
+                    if key.eq_ignore_ascii_case("temp") {
+                        temperature = value - 273.15;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             terminals
         };
         let first = u32::try_from(self.init.len()).map_err(|_| error("node count overflow"))?;

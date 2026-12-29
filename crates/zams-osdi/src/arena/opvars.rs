@@ -7,7 +7,9 @@ pub(crate) const VBIC: &[&str] = &[
 ];
 
 pub(crate) fn vbic_layout(name: &str, nodes: &[String]) -> bool {
-    name.eq_ignore_ascii_case("vbic13_4t")
+    // Both IHP builds use the same equations and node order. Only the
+    // visibility of dt as a native terminal differs.
+    crate::vbic_module(name).is_some()
         && nodes
             == [
                 "c", "b", "e", "s", "dt", "cx", "ci", "bx", "bi", "ei", "bp", "si", "xf1", "xf2",

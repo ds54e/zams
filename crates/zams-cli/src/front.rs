@@ -21,6 +21,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+use zams_osdi::{vbic_module, VBIC_4T};
 use zams_solve::{
     parse_spice_lines, SeriesBranchMode, SourceLine, SpiceConditions, SpiceDeck, SpiceLine,
     SpiceTemplate, SweepGrid,
@@ -8770,12 +8771,12 @@ pub(super) fn located_at(source: Option<&SourceLine>, message: impl std::fmt::Di
 
 fn cmc_mfactor(model_args: &str) -> bool {
     let kind = model_parts(model_args).0;
-    kind.eq_ignore_ascii_case("r3_cmc") || kind.eq_ignore_ascii_case("mosvar") || vbic_model(kind)
-}
-
-fn vbic_model(kind: &str) -> bool {
-    kind.get(..4)
-        .is_some_and(|s| s.eq_ignore_ascii_case("vbic"))
+    // Raw N cards also use $mfactor on other VBIC revisions.
+    kind.eq_ignore_ascii_case("r3_cmc")
+        || kind.eq_ignore_ascii_case("mosvar")
+        || kind
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(zams_osdi::VBIC_GENERIC))
 }
 
 pub(super) fn model_parts(args: &str) -> (&str, &str) {
@@ -8901,13 +8902,15 @@ fn model_level(name: &str, expr: &str, env: &ScopedEnv, seed: DrawKey) -> Result
         .map_err(|e| format!(".model {name}: invalid level expression {expr}: {e}").into())
 }
 
-fn foundry_kind(args: &str) -> Option<(&str, &str)> {
+fn foundry_kind(args: &str) -> Option<(&'static str, &str)> {
     let (kind, params) = model_parts(args);
-    (["nmos", "pmos", "npn", "pnp"]
-        .iter()
-        .any(|k| kind.eq_ignore_ascii_case(k))
-        && has_model_level(params))
-    .then_some((kind, params.trim()))
+    if let Some(module) = vbic_module(kind) {
+        return Some((module, params));
+    }
+    let kind = ["nmos", "pmos", "npn", "pnp"]
+        .into_iter()
+        .find(|name| kind.eq_ignore_ascii_case(name))?;
+    has_model_level(params).then_some((kind, params))
 }
 
 struct FoundryModel {
@@ -8917,7 +8920,11 @@ struct FoundryModel {
 
 impl FoundryModel {
     fn is_bipolar(&self) -> bool {
-        matches!(self.descriptor, "vbic13_4t" | "hicumL2va")
+        self.is_vbic() || self.descriptor == "hicumL2va"
+    }
+
+    fn is_vbic(&self) -> bool {
+        vbic_module(self.descriptor).is_some()
     }
 
     fn parse(args: &str, env: &ScopedEnv, seed: DrawKey) -> Result<Option<Self>> {
@@ -8933,12 +8940,26 @@ impl FoundryModel {
             params.push((key.to_ascii_lowercase(), expr.join(" ")));
             Ok(())
         })?;
+        // Direct VBIC descriptors may be used on Q as well as N cards.
+        // Unlike NPN/PNP, the descriptor name does not specify polarity.
+        if vbic_module(kind).is_some() {
+            // Only routed NPN/PNP cards carry LEVEL as a fallback marker.
+            params.retain(|(key, _)| key != "level");
+            for (key, _) in &mut params {
+                if key == "selft" {
+                    *key = "sw_et".into();
+                }
+            }
+            return Ok(Some(Self {
+                descriptor: kind,
+                params,
+            }));
+        }
         let Some((_, level)) = params.iter().rev().find(|(key, _)| key == "level") else {
             return Ok(None);
         };
         let level = eval(level)?;
-        let kind = kind.to_ascii_lowercase();
-        let descriptor = match (kind.as_str(), level) {
+        let descriptor = match (kind, level) {
             ("nmos" | "pmos", 54. | 14.) => "bsim4_ecl",
             ("nmos" | "pmos", 103.6) => "PSP103VA",
             ("nmos" | "pmos", 72.) => "bsimcmg_va",
@@ -8949,7 +8970,7 @@ impl FoundryModel {
                 return Err(format!("unsupported MOS level={level} on {} (unknown OSDI model {kind}), supported levels: 1, 8, 14, 49, 53, 54, 70, 72, 73, 77, 103.6",split(args).0).into());
             }
             ("npn" | "pnp", 8.) => "hicumL2va",
-            ("npn" | "pnp", 9.) => "vbic13_4t",
+            ("npn" | "pnp", 9.) => VBIC_4T,
             _ => return Ok(None),
         };
         let polarity = if kind.starts_with('p') { "-1" } else { "1" };
@@ -8958,7 +8979,7 @@ impl FoundryModel {
         }
         for (key, expr) in &mut params {
             match key.as_str() {
-                "selft" if descriptor == "vbic13_4t" => *key = "sw_et".into(),
+                "selft" if descriptor == VBIC_4T => *key = "sw_et".into(),
                 "type" => *expr = polarity.into(),
                 // PSP's integer LEVEL denotes the major family.
                 "level" => {
@@ -9582,6 +9603,9 @@ impl ModelRouter {
                 .source
                 .map(|loc| format!("{loc}: "))
                 .unwrap_or_default();
+            if let Some(descriptor) = crate::pdk::vbic_descriptor(card, libraries) {
+                card.model_type = descriptor.into();
+            }
             let Some(lib) = libraries.iter().find(|lib| {
                 lib.model_names()
                     .any(|n| n.eq_ignore_ascii_case(&card.model_type))
@@ -13678,7 +13702,10 @@ impl<'a> Expansion<'a> {
                         out.push(rendered(text));
                     } else {
                         let (pos, params) = instance::device_header(a)?;
-                        if params.iter().any(|(key, _)| key == "dtemp") {
+                        if params
+                            .iter()
+                            .any(|(key, _)| matches!(key.as_str(), "temp" | "dtemp"))
+                        {
                             // The native reader applies DTEMP to the instance
                             // ambient and gives an explicit TEMP precedence.
                             out.push(rendered(instance_text(&c, &pos, params, &scope.env, key)?));

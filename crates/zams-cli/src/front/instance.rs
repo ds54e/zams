@@ -396,8 +396,9 @@ impl Block<'_> {
                 return None;
             }
             let (pos, _) = device_header(args).ok()?;
-            (bipolar_model(&pos, frames)
-                .is_some_and(|(i, m, _)| i == 5 && m.descriptor == "vbic13_4t"))
+            (bipolar_model(&pos, frames).is_some_and(|(i, m, _)| {
+                i == 5 && m.is_vbic() && m.descriptor != zams_osdi::VBIC_5T
+            }))
             .then(|| (line, pos[4].clone()))
         })?;
         if matches!(node.as_str(), "0" | "gnd")
@@ -488,7 +489,7 @@ pub(super) fn bipolar_instance(
     // VBIC 1.3 applies its own m to branch currents and then again to
     // shot noise. Use the simulator multiplier for both area and copies,
     // retaining separate draw keys until the two factors are evaluated.
-    let native_vbic = model.descriptor == "vbic13_4t" && !reference;
+    let native_vbic = model.is_vbic() && !reference;
     let multiplier = if native_vbic {
         let mut copies = defs.iter_mut().filter(|(k, _)| k == "m" || k == "$mfactor");
         if let Some((key, _)) = copies.next() {
@@ -514,11 +515,15 @@ pub(super) fn bipolar_instance(
             defs.push((multiplier.into(), area.to_string()));
         }
     }
-    if model.descriptor == "vbic13_4t" {
+    if model.is_vbic() {
         let dummy = index == 5 && Some(pos[4].as_str()) == thermal;
-        for (key, _) in &mut defs {
+        for (key, expr) in &mut defs {
             if key == "selft" {
                 *key = "sw_et".into();
+            } else if key == "temp" {
+                // Q specifies Celsius. Raw OSDI N uses kelvin, with DTEMP
+                // applied independently by VBIC through its trise alias.
+                *expr = (value(expr, env, seed.named(key))? + 273.15).to_string();
             }
         }
         if !defs.iter().chain(&model.params).any(|(k, _)| k == "sw_et") {

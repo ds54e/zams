@@ -95,6 +95,13 @@ impl Bench {
         })
     }
     fn z(&self, deck: &str, args: &[&str], replay: bool) -> Rows {
+        self.table(deck, args, replay, |header, rows| {
+            if args[0] == "sp" {
+                check_rf_grid(header, rows).unwrap();
+            }
+        })
+    }
+    fn table(&self, deck: &str, args: &[&str], replay: bool, check: impl Fn(&str, &Rows)) -> Rows {
         fs::write(self.dir.join("dut.sp"), format!("{deck}\n.end\n")).unwrap();
         let run = |threads: &str| {
             let out = Command::new(env!("CARGO_BIN_EXE_zams"))
@@ -152,9 +159,7 @@ impl Bench {
                         .collect()
                 })
                 .collect::<Rows>();
-            if args[0] == "sp" {
-                check_rf_grid(header, &rows).unwrap();
-            }
+            check(header, &rows);
             assert!(!rows.is_empty(), "{args:?} {csv}");
             rows
         };
@@ -348,6 +353,282 @@ fn bias(card: &str, pins: &str) -> String {
 }
 fn op(b: &Bench, deck: &str, probe: &str) -> f64 {
     b.z(deck, &["dc", "--probe", probe], false)[0][0]
+}
+
+// Route the SG13G2 level-9 card through Q, but compare to the very same
+// equations in ngspice via N. Its native level 9 is a different revision.
+fn vbic_q(heating: bool) -> String {
+    let card = change(CORE, "vbic13_4t", "npn level=9");
+    format!(
+        "{DC}\nQ1 c b 0 0 dt dut selft={}\n{card}",
+        u8::from(heating)
+    )
+}
+
+#[test]
+fn sg13g2_vbic_four_pins_and_folded_dummy_on_five_terminal_library() {
+    let Some(b) = Bench::new("vbic13_5t") else {
+        return;
+    };
+    for kind in ["npn level=9", "vbic"] {
+        let card = change(CORE, "vbic13_4t", kind);
+        // A four-pin Q defaults to isothermal. The wrapper's private dt
+        // and 1 Gohm shunt fold away, leaving self-heating internal.
+        for (device, expected) in [
+            ("Q1 c b 0 0 dut", -1.33501007241656e-4),
+            (
+                ".subckt cell c b e s
+Q1 c b e s dt dut selft=1
+Rt dt 0 1e9
+.ends
+X1 c b 0 0 cell",
+                -1.41432001511356e-4,
+            ),
+        ] {
+            let deck = format!("{DC}\n{device}\n{card}");
+            let rows = b.z(&deck, &["dc", "--probe", "i(vc)"], true);
+            near(kind, rows[0][0], expected, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn sg13g2_vbic_dc_thermal_balance_and_slopes() {
+    let Some(b) = Bench::new(VB) else { return };
+    for (heating, ic) in [(false, -1.33501007241656e-4), (true, -1.41432001511356e-4)] {
+        let deck = vbic_q(heating);
+        let raw = bias(
+            CORE,
+            if heating {
+                "dut sw_et=1"
+            } else {
+                "dut sw_et=0"
+            },
+        );
+        for sweep in ["dc Vb 0.76 0.84 0.02", "dc Vc 0.6 1.4 0.2"] {
+            let reference = b.ng(&raw, sweep, "i(vc) i(vb)");
+            for (j, probe) in [(1, "i(vc)"), (2, "i(vb)")] {
+                let rows = b.z(
+                    &format!("{deck}\n.{sweep}"),
+                    &["dc", "--probe", probe],
+                    true,
+                );
+                assert_eq!(rows.len(), 5);
+                if let Some(ref oracle) = reference {
+                    assert_eq!(rows.len(), oracle.len());
+                    for (p, q) in rows.iter().zip(oracle) {
+                        near(sweep, p[0], q[0], 1e-12);
+                        near(probe, p[1], q[j], 1e-7);
+                    }
+                }
+            }
+        }
+        near("Ic", op(&b, &deck, "i(vc)"), ic, 1e-9);
+        near("private dt", op(&b, &raw, "i(vc)"), ic, 1e-9);
+        let rise = op(&b, &deck, "v(dt)");
+        let power = -1.2 * ic - 0.8 * op(&b, &deck, "i(vb)");
+        near(
+            "delta T",
+            rise,
+            if heating {
+                power * 11351.979345381458
+            } else {
+                0.
+            },
+            1e-6,
+        );
+        // Terminal slopes include the series resistors and thermal feedback.
+        for (drive, bias, probe) in [
+            ("Vb", 0.8, "i(vc)"),
+            ("Vb", 0.8, "i(vb)"),
+            ("Vc", 1.2, "i(vc)"),
+        ] {
+            let step = 1e-5;
+            let dc = b.z(
+                &format!("{deck}\n.dc {drive} {} {} {step}", bias - step, bias + step),
+                &["dc", "--probe", probe],
+                false,
+            );
+            assert_eq!(dc.len(), 3);
+            let ac = b.z(
+                &deck,
+                &["ac", "--source", drive, "--probe", probe, "--start", "1"],
+                false,
+            );
+            near(probe, ac[0][1], (dc[2][1] - dc[0][1]) / (2. * step), 1e-6);
+        }
+    }
+}
+
+#[test]
+fn sg13g2_vbic_ac_ft_fmax_and_thermal_pole() {
+    let Some(b) = Bench::new(VB) else { return };
+    let deck = vbic_q(true);
+    let grid = "dec 10 1meg 1t";
+    let forward = ac_grid(&b, &deck, grid, true);
+    let reverse = ac_grid(
+        &b,
+        &deck
+            .replace("1.2 ac 0", "1.2 ac 1")
+            .replace("0.8 ac 1", "0.8 ac 0"),
+        grid,
+        true,
+    );
+    assert_eq!((forward.len(), reverse.len()), (61, 61));
+    // ngspice-47, log interpolation on this same grid. Files contain
+    // source currents, i.e. [-Y21, -Y11] and [-Y22, -Y12].
+    near("fT", ft(&forward), 144918679920.654, 1e-9);
+    let y: Rows = forward
+        .iter()
+        .zip(&reverse)
+        .map(|(f, r)| {
+            assert_eq!(f[0], r[0]);
+            [f.as_slice(), &r[1..]].concat()
+        })
+        .collect();
+    // Mason's unilateral power gain U crosses one at fmax.
+    let fmax = unity_crossing(&y, |r| {
+        ((r[1] - r[7]).powi(2) + (r[2] - r[8]).powi(2)) / (4. * (r[3] * r[5] - r[7] * r[1]))
+    });
+    near("fmax", fmax, 204537686162.129, 1e-9);
+    let response = |extra: &str| {
+        b.z(
+            &format!("{deck}\n{extra}\n.ac dec 1 1meg 1g"),
+            &["ac", "--probe", "v(dt)"],
+            true,
+        )
+    };
+    let dt = response("");
+    assert_eq!(dt.len(), 4);
+    near("10 MHz thermal gain", dt[1][3], 60.680003197613, 1e-9);
+    assert!(dt[3][3] < 0.04 * dt[0][3]);
+    // An external shunt should be equivalent to adding the same C to Cth.
+    let shunt = response("Ct dt 0 1p");
+    let larger = change(
+        &deck,
+        "cth=4.287093850145173e-13",
+        "cth=1.4287093850145173e-12",
+    );
+    let internal = b.z(
+        &format!("{larger}\n.ac dec 1 1meg 1g"),
+        &["ac", "--probe", "v(dt)"],
+        false,
+    );
+    assert!(shunt[1][3] < 0.8 * dt[1][3]);
+    for (p, q) in shunt.iter().zip(internal) {
+        assert!(complex_error(&p[1..], &q[1..]) < 1e-9);
+    }
+}
+
+#[test]
+fn sg13g2_vbic_sp_matches_ngspice_across_thermal_pole() {
+    let Some(b) = Bench::new(VB) else { return };
+    let ports = |deck: &str| {
+        deck.replace("ac 0", "ac 0 portnum 2 z0 50")
+            .replace("ac 1", "ac 1 portnum 1 z0 50")
+    };
+    let grid = "sp dec 1 1meg 1t 0";
+    let deck = format!("{}\n.{grid}", ports(&vbic_q(true)));
+    let rows = b.table(&deck, &["sp"], true, |header, rows| {
+        assert!(header
+            .starts_with("frequency_hz,s11_re,s11_im,s12_re,s12_im,s21_re,s21_im,s22_re,s22_im,"));
+        assert_eq!(rows.len(), 7);
+    });
+    // Keep an independent check when only the DSO is installed.
+    let at_100_mhz = [
+        0.9994397953993434,
+        -3.694397670845072e-4,
+        4.003062464378513e-6,
+        1.1243690321297481e-4,
+        -0.4430451153842871,
+        7.843125583216124e-3,
+        0.9998826823786706,
+        -2.135921794709116e-5,
+    ];
+    for (x, y) in rows[2][1..9].iter().zip(at_100_mhz) {
+        near("S at 100 MHz", *x, y, 1e-8);
+    }
+    near("S21 below pole", rows[0][5], -0.4671031132742187, 1e-9);
+    if let Some(oracle) = b.ng(
+        &ports(&bias(CORE, "dut sw_et=1")),
+        grid,
+        "s_1_1 s_1_2 s_2_1 s_2_2",
+    ) {
+        assert_eq!(rows.len(), oracle.len());
+        for (p, q) in rows.iter().zip(oracle) {
+            near("frequency", p[0], q[0], 1e-12);
+            for j in [1, 3, 5, 7] {
+                assert!(complex_error(&p[j..], &q[j..]) < 1e-8, "{p:?} vs {q:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sg13g2_vbic_periodic_thermal_response_tracks_ac() {
+    let Some(b) = Bench::new(VB) else { return };
+    let deck = vbic_q(true);
+    let ac = b.z(
+        &deck,
+        &["ac", "--probe", "v(dt)", "--start", "10meg"],
+        false,
+    );
+    let driven = change(&deck, "0.8 ac 1", "0.8 sin(0.8 100u 10meg) ac 1");
+    let driven = format!("{driven}\n.tran .25n 300n 0 .25n");
+    let hb = b.z(
+        &driven,
+        &[
+            "hb",
+            "--fund",
+            "10meg",
+            "--harmonics",
+            "5",
+            "--probe",
+            "v(dt)",
+        ],
+        true,
+    );
+    let pss = b.z(
+        &driven,
+        &["pss", "--period", "100n", "--probe", "v(dt)"],
+        true,
+    );
+    // At 100 uV the fundamental is linear to a few ppm. Shooting samples
+    // the peaks on a finite mesh, so allow a larger error on its swing.
+    near("HB thermal fundamental", hb[1][3], 1e-4 * ac[0][3], 1e-5);
+    near("HB thermal phase", hb[1][4], ac[0][4] - 90., 1e-5);
+    near("PSS thermal swing", span(&pss), 2. * hb[1][3], 1e-3);
+}
+
+#[test]
+fn sg13g2_vbic_temperature_and_noise() {
+    let Some(b) = Bench::new(VB) else { return };
+    let raw = bias(CORE, "dut sw_et=1 temp=310.15 dtemp=15");
+    let q = change(&vbic_q(true), "selft=1", "selft=1 dtemp=15 temp=37");
+    let generic = change(&raw, "vbic13_4t", "vbic");
+    let ambient = format!("{}\n.temp 52", vbic_q(true));
+    for deck in [&q, &raw, &generic, &ambient] {
+        near("52 C Ic", op(&b, deck, "i(vc)"), -2.8578531034579e-4, 1e-9);
+    }
+    let load = |deck: &str| deck.replace("Vc c 0", "Rload dd c 1k\nVc dd 0");
+    let grid = "noise v(c) Vb dec 1 1 1g";
+    let rows = b.z(&format!("{}\n.{grid}", load(&q)), &["noise"], true);
+    assert_eq!(rows.len(), 10);
+    near("1 Hz output PSD", rows[0][1], 6.980965298978559e-14, 1e-6);
+    near("1 GHz input PSD", rows[9][2], 3.762131631558621e-18, 1e-6);
+    if let Some(oracle) = b.ng(
+        &load(&raw),
+        &format!("{grid}\nsetplot noise1"),
+        "onoise_spectrum inoise_spectrum",
+    ) {
+        assert_eq!(rows.len(), oracle.len());
+        for (p, q) in rows.iter().zip(oracle) {
+            near("frequency", p[0], q[0], 1e-12);
+            for j in [1, 2] {
+                near("PSD", p[j], q[j].powi(2), 1e-6);
+            }
+        }
+    }
 }
 
 // Evaluate just the products in the typical corner. El=2.5 um for l/v,
@@ -590,25 +871,33 @@ fn complex_error(a: &[f64], b: &[f64]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1]) / b[0].hypot(b[1])
 }
 fn ft(y: &Rows) -> f64 {
-    let gain = |r: &Vec<f64>| (r[1].hypot(r[2]) / r[3].hypot(r[4])).ln();
+    unity_crossing(y, |r| r[1].hypot(r[2]) / r[3].hypot(r[4]))
+}
+fn unity_crossing(y: &Rows, ratio: impl Fn(&[f64]) -> f64) -> f64 {
+    let gain = |r: &[f64]| ratio(r).ln();
     let pair = y
         .windows(2)
         .find(|p| gain(&p[0]) >= 0. && gain(&p[1]) < 0.)
-        .expect("no unity current-gain crossing");
+        .expect("no unity gain crossing");
     let u = gain(&pair[0]) / (gain(&pair[0]) - gain(&pair[1]));
     pair[0][0] * (pair[1][0] / pair[0][0]).powf(u)
 }
 fn ac(b: &Bench, deck: &str, replay: bool) -> Rows {
+    let rows = ac_grid(b, deck, "dec 10 1meg 100g", replay);
+    assert_eq!(rows.len(), 51);
+    rows
+}
+fn ac_grid(b: &Bench, deck: &str, grid: &str, replay: bool) -> Rows {
     let run = |probe: &str| {
         b.z(
-            &format!("{deck}\n.ac dec 10 1meg 100g"),
+            &format!("{deck}\n.ac {grid}"),
             &["ac", "--probe", probe],
             replay,
         )
     };
     let ic = run("i(vc)");
     let ib = run("i(vb)");
-    assert_eq!((ic.len(), ib.len()), (51, 51));
+    assert_eq!(ic.len(), ib.len());
     ic.iter()
         .zip(ib)
         .map(|(c, b)| vec![c[0], c[1], c[2], b[1], b[2]])

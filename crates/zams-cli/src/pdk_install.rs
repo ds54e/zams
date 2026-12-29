@@ -1363,7 +1363,7 @@ impl Engine {
             Self::Psp103 => "PSP103VA",
             Self::Bsim3 => "bsim3v3",
             Self::Bsim3v32 => "bsim3v32",
-            Self::Vbic => "vbic13_4t",
+            Self::Vbic => zams_osdi::VBIC_4T,
             Self::BsimCmg => "bsimcmg_va",
         }
     }
@@ -1436,6 +1436,7 @@ impl Engine {
                 _ => None,
             },
             "bsim4" => Some(Self::Bsim4),
+            zams_osdi::VBIC_GENERIC => Some(Self::Vbic),
             _ => Self::ALL.into_iter().find(|engine| engine.provides(kind)),
         }
     }

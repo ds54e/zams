@@ -152,7 +152,7 @@ impl ModelFamily {
     pub(crate) fn classify(name: &str) -> Self {
         if name.eq_ignore_ascii_case("bsim4_ecl") {
             Self::Bsim4Ecl
-        } else if name.eq_ignore_ascii_case("vbic13_4t") {
+        } else if zams_osdi::vbic_module(name).is_some() {
             Self::Vbic13
         } else if zams_osdi::mos::is_bsim3(name) || name.eq_ignore_ascii_case("bsim4va") {
             Self::OtherMos
@@ -1216,6 +1216,14 @@ pub(super) fn biases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vbic_op_outputs_recognize_only_supported_modules() {
+        for name in ["VBiC", "vbic13_4t", "VBIC13_5T"] {
+            assert!(ModelFamily::classify(name) == ModelFamily::Vbic13);
+        }
+        assert!(ModelFamily::classify("vbic_other") == ModelFamily::Other);
+    }
 
     fn fixture() -> ModelInfo<'static> {
         ModelInfo {

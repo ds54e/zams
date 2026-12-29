@@ -164,6 +164,72 @@ fn hicum_multiplier_scales_collector_current() -> Result<()> {
 }
 
 #[test]
+fn vbic_model_and_temperature_binding_without_a_pdk() -> Result<()> {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    let lib = native::build_dir().join("thermal.osdi");
+    native::compile(&source, &lib, &["-DVBIC_TERMINAL_PROBE"]);
+    // The fixture rejects a fifth native terminal. The solver can still
+    // wire descriptor node 4 (dt) and replay the resulting setup.
+    let c = circuit(&lib, "VBIC", "heat", "temp=310.15", "Vt heat 0 3")?;
+    assert_eq!(c.osdi_model_info(0).unwrap().name, "vbic13_4t");
+    let dt = c.node("heat").unwrap().0;
+    let arena = c.osdi_probe_arena(0)?;
+    assert_eq!(arena.scatter().external_node(4).unwrap() as usize, dt);
+    near(c.dc(0., &Backend::Auto)?[dt], 3.);
+    assert!(circuit(&lib, "vbic", "heat extra", "", "").is_err());
+    circuit(&lib, "vbic", "", "temp=310.15", "")?;
+    assert!(circuit(&lib, "vbic", "", "temp=0", "").is_err());
+    Ok(())
+}
+
+#[test]
+fn vbic_thermal_terminal_keeps_the_same_jacobian_and_opvars() -> Result<()> {
+    let names = [
+        "gm", "gpi", "go", "ft", "gmu", "gx", "vbe", "vbc", "ib", "ic", "cbe", "cbc", "cbep",
+        "cbcp", "ie", "is", "vce", "beta", "cje", "cjc",
+    ];
+    let mut reference = None;
+    // Optional builds of vbic_1p3.va use -DfiveTerminal or the module name vbic.
+    for (name, descriptor) in [
+        ("vbic_1p3", "vbic13_4t"),
+        ("vbic13_5t", "vbic13_5t"),
+        ("vbic_1p3_generic", "vbic"),
+    ] {
+        let Some(lib) = library(name) else { continue };
+        let model = format!("{descriptor} rth=200 cth=3p td=2.8e-13 rcx=20 rci=20 rbx=20 rbi=20 re=5 vef=100 cje=5f cjc=3f tf=1p");
+        let c = circuit(&lib, &model, "heat", "sw_et=1", "")?;
+        assert_eq!(c.osdi_model_info(0).unwrap().name, descriptor);
+        let x = c.dc(0., &Backend::Auto)?;
+        let dt = c.node("heat").unwrap().0;
+        near(x[dt], 0.4528098500441424);
+        let (_, charge) = c.ac_jacobians(0., &x)?;
+        near(charge.get(dt, dt), 3e-12);
+        let fields = c
+            .dc_opvars(0, &x, names)?
+            .map(|v| v.expect("missing VBIC operating point"));
+        for (field, expected) in fields.into_iter().zip(*reference.get_or_insert(fields)) {
+            near(field, expected);
+        }
+        eprintln!(
+            "{descriptor}: checked {} operating-point fields",
+            fields.len()
+        );
+        // Intrinsic values reconstructed from the four-terminal stamps.
+        // go differentiates transport current with respect to Vbci at fixed Vbei.
+        for (field, expected) in fields.into_iter().zip([
+            0.07235375505957417,
+            0.0007213233515325981,
+            -0.000016688656706566632,
+            126342561789.81056,
+        ]) {
+            near(field, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn vbic_thermal_limiter_matches_ngspice() -> Result<()> {
     // Exercise both the standard build and the IHP -D__NGSPICE__
     // build (limitlog/1) when installed alongside it.
@@ -183,7 +249,7 @@ fn limitlog_registration_and_real_terminal_charge_are_checked_without_a_pdk(
 ) -> zams_osdi::Result<()> {
     use zams_osdi::{OsdiError, OsdiLibrary, ParamScope};
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_bipolar.c");
-    for name in ["vbic13_4t", "hicumL2va"] {
+    for name in ["vbic", "vbic13_4t", "vbic13_5t", "hicumL2va"] {
         let path = native::build_dir().join("bipolar.osdi");
         native::compile(&source, &path, &[&format!("-DMODEL_NAME=\"{name}\"")]);
         // SAFETY: this test compiles only the in-tree analytic fixture.

@@ -1083,6 +1083,105 @@ NQ3 c b 0 0 vb",
 }
 
 #[test]
+fn vbic_descriptor_selection_respects_the_requested_revision() -> Result<()> {
+    let select = |kind: &str, providers: &[&str]| -> Result<_> {
+        let deck = elaborate(&format!(".model dut {kind}"))?;
+        let card = &deck.models["dut"];
+        Ok(zams_osdi::vbic_descriptor(
+            &card.model_type,
+            &card.numeric,
+            |name| providers.contains(&name),
+        ))
+    };
+    let four = "vbic13_4t";
+    let five = "vbic13_5t";
+    assert_eq!(select("vbic", &["vbic", four, five])?, Some("vbic"));
+    for kind in ["vbic", "npn level=9", "pnp level=9"] {
+        assert_eq!(select(kind, &[five, four])?, Some(four));
+        assert_eq!(select(kind, &[five])?, Some(five));
+        assert_eq!(select(kind, &["unrelated"])?, None);
+    }
+    assert_eq!(select(four, &[five])?, None);
+    assert_eq!(select("vbic13_4t level=9", &[five])?, None);
+    assert_eq!(select(five, &[four])?, None);
+    assert_eq!(select("npn level=1", &[four])?, None);
+    Ok(())
+}
+
+#[test]
+fn vbic_routes_temperature_and_thermal_pins_without_a_library() -> Result<()> {
+    for (card, descriptor) in [
+        ("pnp level=9", "vbic13_4t"),
+        ("VBiC type=-1", "vbic"),
+        ("VBIC13_4T type=-1", "vbic13_4t"),
+        ("VBIC13_5T type=-1", "vbic13_5t"),
+    ] {
+        let deck = elaborate(&format!(
+            ".param local=37
+Q1 (c b e s heat) dut TEMP={{local}} dtemp=15 selft=1
+Q2 c b e s dut
+N1 c b e s dut temp=310.15 dtemp=15
+.model dut {card} rth=200 cth=3p"
+        ))?;
+        let model = &deck.models["dut"];
+        assert_eq!(model.model_type, descriptor);
+        if descriptor == "vbic" {
+            use zams_cli::pdk_install::Engine;
+            assert!(matches!(
+                Engine::for_card_with_strings(descriptor, &model.numeric, &model.strings),
+                Some(Engine::Vbic)
+            ));
+        }
+        assert!(model.numeric.contains(&("type".into(), -1.)));
+        assert!(model.numeric.contains(&("rth".into(), 200.)));
+        assert!(model.numeric.contains(&("cth".into(), 3e-12)));
+        let [wired, private, raw] = deck.elements() else {
+            panic!("expected three devices")
+        };
+        assert_eq!(wired.name, "nq1");
+        assert_eq!(wired.nodes, ["c", "b", "e", "s", "heat"]);
+        assert_eq!(private.nodes, ["c", "b", "e", "s"]);
+        let param = |device: &zams_solve::SpiceElement, key: &str| {
+            device.args[1..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|p| p[0] == key)
+                .map(|p| p[1].parse::<f64>().unwrap())
+        };
+        for device in [wired, raw] {
+            assert_eq!(param(device, "temp"), Some(310.15));
+            assert_eq!(param(device, "dtemp"), Some(15.));
+        }
+        assert_eq!(param(wired, "sw_et"), Some(1.));
+        assert_eq!(param(private, "sw_et"), Some(0.));
+        assert_eq!(param(raw, "sw_et"), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn sg13g2_native_pnp_preserves_local_temperature_in_a_vbic_deck() -> Result<()> {
+    let deck = elaborate(
+        ".model hbt npn level=9
+.subckt cell c b e rise=5
+.model local pnp level=1
+Qp c b e local area=2 dtemp=rise
+.ends
+X1 c b 0 cell rise=12
+Qn c b 0 hbt",
+    )?;
+    let [pnp, npn] = deck.elements() else {
+        panic!("expected two devices")
+    };
+    assert_eq!(pnp.kind, 'q');
+    assert_eq!(pnp.args[1..], ["2", "dtemp", "12"]);
+    assert_eq!(npn.kind, 'n');
+    assert_eq!(npn.nodes, ["c", "b", "0", "0"]);
+    Ok(())
+}
+
+#[test]
 fn vbic_uses_the_lexical_model_and_folds_only_the_private_ihp_dummy() {
     let src = ".model qmod pnp level=9
 .subckt npn13G2 c b e bn
