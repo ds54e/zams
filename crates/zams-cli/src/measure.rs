@@ -869,6 +869,10 @@ impl Measure {
         self.bind(c, None)
     }
 
+    pub(crate) fn start_in_deck(&self, deck: &LoadedDeck, c: &Circuit) -> Result<Reading<'_>> {
+        self.bind(c, Some(deck))
+    }
+
     fn bind(&self, c: &Circuit, deck: Option<&LoadedDeck>) -> Result<Reading<'_>> {
         let mut reading = self.unbound();
         for (i, signal) in self.signals().into_iter().enumerate() {
@@ -1469,7 +1473,7 @@ impl Reading<'_> {
         t: f64,
         x: &[f64],
     ) -> Result<()> {
-        let bound = self.accumulator.spec.bind(c, Some(deck))?;
+        let bound = self.accumulator.spec.start_in_deck(deck, c)?;
         self.nodes = bound.nodes;
         self.opvars = bound.opvars;
         self.sample_at(c, t, x)
@@ -2109,7 +2113,7 @@ pub(crate) fn start_selected<'a>(
     c: &Circuit,
 ) -> Result<Vec<Reading<'a>>> {
     start_readings(specs, analysis, |spec| {
-        spec.bind(c, Some(deck))
+        spec.start_in_deck(deck, c)
             .map_err(|e| crate::front::located_at(spec.origin.as_ref(), e).into())
     })
 }

@@ -1608,10 +1608,16 @@ impl Session<'_> {
                 .get(&(origin.file.clone(), origin.line))
                 .cloned()
             {
-                active = range;
-                dynamic_plot = false;
-                for i in active.clone() {
+                // Like State::store, validate Fourier readouts without
+                // changing the current plot for a subsequent measurement.
+                let mut selects_plot = false;
+                for i in range.clone() {
                     self.step(i, vm)?;
+                    selects_plot |= self.plan.steps[i].analysis != Analysis::Four;
+                }
+                if selects_plot {
+                    active = range;
+                    dynamic_plot = false;
                 }
                 continue;
             }

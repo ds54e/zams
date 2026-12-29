@@ -353,6 +353,14 @@ impl FileKind {
 }
 
 impl Analysis {
+    pub(crate) fn measurement_analysis(self) -> &'static str {
+        if self == Self::Op {
+            "dc"
+        } else {
+            self.name()
+        }
+    }
+
     fn axis(self) -> AxisKind {
         match self {
             Self::Op | Self::Tf | Self::Sens => AxisKind::Scalar,
@@ -513,14 +521,6 @@ impl AnalysisPlan {
             measurements: vec![],
             writes: vec![],
             spectre: None,
-        }
-    }
-
-    fn measurement_analysis(&self) -> &'static str {
-        if self.analysis == Analysis::Op {
-            "dc"
-        } else {
-            self.analysis.name()
         }
     }
 
@@ -1079,7 +1079,7 @@ impl BatchPlan {
         let spice = scoped.is_none() && self.cards.spectre.is_empty();
         let step = &self.steps[i];
         let kind = step.analysis;
-        let analysis = step.measurement_analysis();
+        let analysis = kind.measurement_analysis();
         // Isolate repeated sweeps and transient windows. The front end
         // still binds parameters, sources and .meas expressions per point.
         // A prior analysis may have requested an expanded reference.
@@ -1228,7 +1228,7 @@ impl BatchPlan {
     ) -> Result<()> {
         let step = &self.steps[i];
         let kind = step.analysis;
-        let analysis = step.measurement_analysis();
+        let analysis = kind.measurement_analysis();
         if let Some(state) = &vm {
             state.configure(&mut self.cards)?;
         }

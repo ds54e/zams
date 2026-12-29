@@ -710,7 +710,7 @@ fn evaluate(
     // A flat deck can be checked at the original card sites before the
     // batch planner filters outputs by analysis. Multi-analysis decks need
     // the planner to separate their independent requests first.
-    let mut analyses = 0;
+    let mut flat_analysis = None;
     let needs_plan = !cards.spectre_batch.is_empty()
         || cards
             .lines
@@ -718,10 +718,7 @@ fn evaluate(
             .any(|line| match Directive::line(&line.text) {
                 Directive::Execute(Analysis::Four) => false,
                 Directive::Execute(_) if language.is_some() => true,
-                Directive::Execute(_) => {
-                    analyses += 1;
-                    analyses > 1
-                }
+                Directive::Execute(kind) => flat_analysis.replace(kind).is_some(),
                 Directive::Run | Directive::Reject => true,
                 _ => matches!(
                     crate::cards::lowercase(split(&line.text).0).as_ref(),
@@ -730,6 +727,13 @@ fn evaluate(
             });
     if batch && cards.control.program.is_empty() && needs_plan {
         return crate::batch_plan::validate(cards, path, Some(checks));
+    }
+    if batch {
+        // The batch reader starts in transient mode to retain all directives.
+        // Bind sources for the selected analysis (including implicit OP), as
+        // the planner does when it executes the individual steps below.
+        let kind = flat_analysis.unwrap_or(Analysis::Op);
+        cards.analysis = Some(kind.measurement_analysis().into());
     }
     // Collect independent errors from flat SPICE decks. Recovery uses only
     // this in-memory inventory. Never run or publish a repaired deck.
@@ -748,7 +752,7 @@ fn evaluate(
                 flags,
                 None,
                 None,
-                analysis.unwrap_or("tran"),
+                circuit_cards.analysis.as_deref().unwrap_or("tran"),
             )?;
             for i in 0..plan.template.point_count() {
                 let point = plan.point(i, &plan.models)?;
@@ -756,9 +760,12 @@ fn evaluate(
                     check_models(entries, dialect, |ty| point.known_model_type(ty));
                 }
                 if !parasitics.is_empty() {
-                    point.check_passive_resistors(|site| {
+                    for (site, name, value) in point.resistor_values(|site| {
                         parasitics.contains(&(site.file.clone(), site.line))
-                    })?;
+                    }) {
+                        crate::cards::parasitics::check_resistance(name, value)
+                            .map_err(|e| format!("{site}: {e}"))?;
+                    }
                 }
                 plan.validate_models(i, &point)?;
                 let circuit = point.circuit()?;
@@ -847,7 +854,7 @@ fn evaluate(
                     })?;
                 }
                 for measure in &point.measures {
-                    measure.start(&circuit).map_err(|e| {
+                    measure.start_in_deck(&point, &circuit).map_err(|e| {
                         front::located_at(
                             measure.origin.as_ref(),
                             format!(".meas {}: {e}", measure.name),

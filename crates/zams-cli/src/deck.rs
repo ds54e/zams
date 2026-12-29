@@ -907,25 +907,30 @@ impl LoadedDeck {
         Ok(SparseFactor::analyze(&flow)?.factor(&flow)?)
     }
 
+    pub(crate) fn resistor_values(
+        &self,
+        selected: impl Fn(&zams_solve::SourceLine) -> bool,
+    ) -> impl Iterator<Item = (&zams_solve::SourceLine, &str, f64)> {
+        self.elements().iter().filter_map(move |element| {
+            let site = element.location.as_ref()?;
+            if element.kind != 'r' || !selected(site) {
+                return None;
+            }
+            let value = crate::expr::scalar(element.args.first()?).ok()?;
+            Some((site, element.name.as_str(), value))
+        })
+    }
+
     // Ordinary SPICE simulations allow jumpers and active conductances.
     // Diagnostic callers can require passive R cards at selected source sites.
     pub(crate) fn check_passive_resistors(
         &self,
         selected: impl Fn(&zams_solve::SourceLine) -> bool,
     ) -> Result<()> {
-        for element in self.elements().iter().filter(|e| e.kind == 'r') {
-            let Some(site) = &element.location else {
-                continue;
-            };
-            if selected(site)
-                && element
-                    .args
-                    .first()
-                    .is_some_and(|s| crate::expr::scalar(s).is_ok_and(|r| r <= 0.))
-            {
+        for (site, name, value) in self.resistor_values(selected) {
+            if value <= 0. {
                 return Err(format!(
-                    "{site}: invalid device parameter for {}: expected positive resistance",
-                    element.name
+                    "{site}: invalid device parameter for {name}: expected positive resistance"
                 )
                 .into());
             }

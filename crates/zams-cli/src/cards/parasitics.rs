@@ -88,6 +88,20 @@ pub(crate) fn expand<T>(
     Ok(true)
 }
 
+// Only called for resistors at a lowered C, L or V site. An expression can
+// become the same ideal series connection as literal Rser=0 after binding.
+pub(crate) fn check_resistance(name: &str, value: f64) -> Result<()> {
+    let local = name.rsplit('.').next().unwrap();
+    if local.starts_with("r__lt_") {
+        if value < 0. {
+            return Err("Rser requires a nonnegative resistance".into());
+        }
+    } else if value <= 0. {
+        return Err("Rpar requires a positive resistance".into());
+    }
+    Ok(())
+}
+
 // All parts of one lowered card are adjacent and retain its physical origin.
 // Only group the generated elements, never a user's similarly named resistor.
 pub(crate) fn principal<'a>(group: &[&'a SpiceLine]) -> Option<&'a SpiceLine> {

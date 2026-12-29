@@ -37,6 +37,29 @@ impl Bench {
     fn json(&self, args: &[&str], code: i32) -> json::Json {
         json::parse(&self.run(args, code).0)
     }
+    fn compat_and_run(&self, deck: &str) -> json::Json {
+        self.write("case.sp", deck);
+        let report = self.json(&["compat", "case.sp", "--json"], 0);
+        assert_eq!(report["summary"]["unsupported_count"].number(), 0.);
+        assert_eq!(report["summary"]["silent_ignores"].number(), 0.);
+        assert!(report["runs"].array().is_empty());
+
+        // Compare every round-trip number in the full reports, including
+        // samples beyond the stdout preview. Only thread provenance differs.
+        let [one, four] = ["1", "4"].map(|workers| {
+            let out = self
+                .command()
+                .env("RAYON_NUM_THREADS", workers)
+                .args(["case.sp", "--threads", workers, "-o", "full.json"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{deck}\n{out:?}");
+            self.read("full.json")
+                .replacen(&format!("\"threads\":{workers}"), "\"threads\":1", 1)
+        });
+        assert_eq!(one, four, "{deck}");
+        json::parse(&one)
+    }
     fn record(&self, deck: &str, probes: &str, grid: &str, file: &str) -> json::Json {
         self.run(
             &[
@@ -630,6 +653,130 @@ fn issue_797_early_reader_cannot_mask_a_failed_command() {
         let out = b.command().args(args).stdout(writer).output().unwrap();
         assert_eq!(out.status.code(), Some(6), "{out:?}");
         assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+    }
+}
+
+#[test]
+fn issue_1966_compat_binds_device_measurements() {
+    let b = Bench::new();
+    let deck = "* device currents
+.model nm nmos(level=1 vto=0.5 kp=100u)
+VG g 0 PULSE(0 1.5 0 1n 1n 5n 20n)
+VD s 0 1
+R1 s d 1
+M1 d g 0 0 nm w=10u l=1u
+.tran 0.1n 20n
+.meas tran a find @r1[i] at=5n
+.meas tran b find @m1[id] at=5n
+.meas tran c find i(m1) at=5n
+.meas tran supply find i(VD) at=5n
+.end";
+    let report = b.compat_and_run(deck);
+    let m = &report["runs"].array()[0]["measurements"];
+    for key in ["a", "b", "c"] {
+        assert!((m[key].number() - 0.5e-3).abs() < 1e-6);
+        assert!((m[key].number() + m["supply"].number()).abs() < 1e-12);
+    }
+    b.write("bad.sp", &deck.replace("@r1[i]", "@r1[bogus]"));
+    let bad = b.run(&["compat", "bad.sp"], 3).0;
+    assert!(
+        bad.contains("bad.sp:8: .meas a:") && bad.contains("1 unsupported"),
+        "{bad}"
+    );
+}
+
+#[test]
+fn issue_1968_compat_accepts_zero_series_resistance_in_a_sweep() {
+    let b = Bench::new();
+    let deck = "* stepped series resistances
+.param q=0
+V1 in 0 3 Rser={q}
+R1 in n 1k
+L1 n out 1u Rser={q}
+C1 out 0 1u Rser={q}
+R2 out 0 1k
+.step param q list 0 10
+.save v(out)
+.op
+.end";
+    let report = b.compat_and_run(deck);
+    let runs = report["runs"].array();
+    assert_eq!(runs.len(), 2);
+    for (run, q) in runs.iter().zip([0., 10.]) {
+        let out = run["table"]["rows"].array()[0].at(0);
+        assert!((out - 3000. / (2000. + 2. * q)).abs() < 1e-12);
+    }
+    b.write(
+        "bad.sp",
+        &deck.replace("1u Rser={q}\nR2", "1u Rser={q} Rpar={q}\nR2"),
+    );
+    assert!(b.run(&["compat", "bad.sp"], 3).0.contains("Rpar requires"));
+}
+
+#[test]
+fn issue_1969_compat_preserves_the_transient_after_fourier() {
+    let b = Bench::new();
+    let deck = "* measure after Fourier
+V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.control
+tran 10u 2m
+fourier 1k v(out)
+meas tran pk max v(out)
+.endc
+.end";
+    let report = b.compat_and_run(deck);
+    let runs = report["runs"].array();
+    assert_eq!(runs[1]["analysis"].string(), "four");
+    assert!((runs[0]["measurements"]["pk"].number() - 0.5).abs() < 1e-12);
+    for bad in [
+        deck.replace("meas tran", "meas ac"),
+        deck.replace("fourier 1k", "fourier 0"),
+    ] {
+        b.write("bad.sp", &bad);
+        b.run(&["compat", "bad.sp"], 3);
+        b.run(&["bad.sp"], 3);
+    }
+}
+
+#[test]
+fn issue_1970_compat_steps_waveform_bias_only_outside_transient() {
+    let b = Bench::new();
+    let deck = "* stepped waveform bias
+Vin in 0 2 ac 1
+I1 out 0 PWL(0 0.5m 1 0.5m)
+R1 in out 1k
+R2 out 0 1k
+.step I1 list 0 1m 2m
+.save v(out)
+.op
+.end";
+    let report = b.compat_and_run(deck);
+    let voltages: Vec<_> = report["runs"]
+        .array()
+        .iter()
+        .map(|r| r["table"]["rows"].array()[0].at(0))
+        .collect();
+    assert_eq!(voltages, [1., 0.5, 0.]);
+    for analysis in [
+        "",
+        ".dc Vin 0 2 1",
+        ".ac lin 1 1k 1k",
+        ".control\nop\n.endc",
+    ] {
+        b.compat_and_run(&deck.replace(".op", analysis));
+    }
+    let voltage = deck
+        .replace("2 ac 1", "PULSE(0 2 0 1u 1u 2u 10u)")
+        .replace("I1 list 0 1m 2m", "Vin list 1 2");
+    b.compat_and_run(&voltage);
+    for src in [deck, &voltage] {
+        b.write("tran.sp", &src.replace(".op", ".tran 1u 10u"));
+        let bad = b.run(&["compat", "tran.sp"], 3).0;
+        assert!(bad.contains("cannot .step waveform source"), "{bad}");
+        b.run(&["tran.sp"], 3);
+        b.run(&["compat", "tran.sp", "--analysis", "op"], 0);
     }
 }
 
