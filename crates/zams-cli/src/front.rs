@@ -2771,6 +2771,7 @@ fn compatibility_cards(lines: &mut Vec<SpiceLine>, cards: &Cards) -> Result<Opti
 struct PreparedLines {
     dc_origin: Option<SourceLine>,
     noise_origin: Option<SourceLine>,
+    duplicate: Option<String>,
     check_waveforms: bool,
 }
 
@@ -2778,11 +2779,23 @@ fn prepare_lines(
     lines: &mut Vec<SpiceLine>,
     sources: &Sources,
     cards: &Cards,
-    native: bool,
+    expanded: Option<&crate::rf::Deck>,
 ) -> Result<PreparedLines> {
+    let native = expanded.is_none();
     let dc_origin = compatibility_cards(lines, cards)?;
     let mut scopes = vec![(ElementNames::default(), BTreeMap::new())];
     let mut check_waveforms = false;
+    // Transient windows survive expansion. Let startup and numeric window
+    // validation report more specific errors before rejecting a second one.
+    let mut duplicate = None;
+    // A dedicated XF grid is extracted while expanding the active cards.
+    // Only check AC as a fallback after every guard and case has been applied.
+    let mut single = if native || matches!(cards.analysis.as_deref(), Some("tran" | "xf")) {
+        analysis_cards::Single::requested(cards).with_xf(expanded.is_some_and(|rf| rf.xf.is_some()))
+    } else {
+        // Expansion checks the active cards before extracting DC lists and axes.
+        analysis_cards::Single::default()
+    };
     // The solver stores one noise sweep. Check the selected cards, after
     // conditional selection and .alter replacement, before it can overwrite one.
     let mut noise = None;
@@ -2790,6 +2803,14 @@ fn prepare_lines(
         let (cmd, args) = split(&line.text);
         if scopes.len() == 1 {
             analysis_cards::check(line, cmd, args)?;
+            if duplicate.is_none() {
+                duplicate = single
+                    .check(
+                        SpiceTemplate::spice_card_name(cmd, args),
+                        line.source.as_ref(),
+                    )
+                    .err();
+            }
         }
         if cmd.eq_ignore_ascii_case(".subckt") {
             scopes.push(Default::default());
@@ -2830,6 +2851,7 @@ fn prepare_lines(
     Ok(PreparedLines {
         dc_origin,
         noise_origin: noise.and_then(|line| line.source.clone()),
+        duplicate,
         check_waveforms,
     })
 }
@@ -2929,6 +2951,11 @@ impl<'a> Template<'a> {
             seed: self.draw_key(0),
             sources: sources.at_point(&coords)?,
             include_cache: cache.clone(),
+            temperature_reset: self
+                .cards
+                .control
+                .resets_temperature()
+                .then_some(&self.cards.control),
             ..Default::default()
         };
         data.set_point_temperature(
@@ -2942,6 +2969,62 @@ impl<'a> Template<'a> {
         let result = data.render(root, &[], Scope::point(coords), &mut Vec::new());
         inputs.append(&mut data.inputs);
         result.map(|_| ())
+    }
+
+    // Resolve guards before deciding whether run executes this analysis.
+    // Drop expired options before temperature hoisting and device binding.
+    fn for_plot<'b>(
+        &self,
+        root: &'b Block<'a>,
+        point: usize,
+        plot: Option<usize>,
+    ) -> Result<Cow<'b, Block<'a>>> {
+        let control = &self.cards.control;
+        if !control.resets_options() {
+            return Ok(Cow::Borrowed(root));
+        }
+        let analysis = self.cards.analysis.as_deref();
+        let plot = plot.unwrap_or(0);
+        let (kind, deck) = if analysis == Some("tran") {
+            // Planning already resolved the active deck window for this point.
+            let Body::Specialized { plots, .. } = &self.body else {
+                return Ok(Cow::Borrowed(root));
+            };
+            let grid_point = self.plot_point(point).1;
+            let deck = plots
+                .deck_tran
+                .get(grid_point)
+                .ok_or("missing selected control schedule")?;
+            ("tran", *deck)
+        } else if self.cards.has_deferred_cards() {
+            let mut active = None;
+            self.inspect_point(
+                point,
+                &IncludeCache::for_cards(self.cards),
+                &mut BTreeSet::new(),
+                |block| {
+                    let lines = Block::merge(block.lines, block.changes);
+                    active = Some(control.spice_sweep(analysis, lines.into_iter()));
+                },
+            )?;
+            active.ok_or("missing selected control schedule")?
+        } else {
+            // Unconditional single analyses were selected at load time.
+            return Ok(Cow::Borrowed(root));
+        };
+        let discarded = control.discarded_options(kind, deck, plot)?;
+        if discarded.is_empty() {
+            return Ok(Cow::Borrowed(root));
+        }
+        let keep = |l: &&SpiceLine| {
+            l.source
+                .as_ref()
+                .is_none_or(|s| !discarded.contains(&(s.file.clone(), s.line)))
+        };
+        let mut selected = root.clone();
+        selected.lines.retain(keep);
+        selected.grid_lines.retain(keep);
+        Ok(Cow::Owned(selected))
     }
 
     // Validate after bounding the entire grid, including all .alter cases.
@@ -3300,7 +3383,7 @@ impl<'a> Template<'a> {
             if let Some(rc) = &cards.sens_rc {
                 rc.append_to(&mut lines);
             }
-            let prepared = prepare_lines(&mut lines, &sources, cards, true)?;
+            let prepared = prepare_lines(&mut lines, &sources, cards, None)?;
             if cards.meter_native_lines {
                 meter_lines(&mut lines);
             }
@@ -3432,7 +3515,11 @@ impl<'a> Template<'a> {
                     || split(&l.text).0.eq_ignore_ascii_case(".if")
             })
         {
-            select_dc(cards, seed, Env::new())?.pop()
+            let mut active = select_dc(cards, seed, Env::new())?;
+            if let Some(second) = active.get(1) {
+                return Err(located(second, analysis_cards::multiple("dc")).into());
+            }
+            active.pop()
         } else {
             let mut depth = 0usize;
             let mut selected = None;
@@ -3488,10 +3575,8 @@ impl<'a> Template<'a> {
                     text: format!(".step {axis}"),
                     source: line.source,
                 };
-                root.lines
-                    .retain(|l| !split(&l.text).0.eq_ignore_ascii_case(".dc"));
-                root.changes
-                    .retain(|l| !split(&l.text).0.eq_ignore_ascii_case(".dc"));
+                // Keep the original cards through guard and .alter selection
+                // so a rebuilt axis cannot hide another active .dc.
                 root.dc_replaced = true;
                 if split(&axis).0.eq_ignore_ascii_case("temp") {
                     root.step_parameters.insert("temp".into());
@@ -3553,6 +3638,7 @@ impl<'a> Template<'a> {
         prior: usize,
     ) -> Result<Body<'a>> {
         root.include_context = Some(&cards.preloaded);
+        root.requested = analysis_cards::Single::requested(cards);
         root.dc_resistors.extend(cards.dc_resistor.iter().cloned());
         root.parameter_steps = Block::merge(root.grid_lines.clone(), root.grid_changes.clone())
             .into_iter()
@@ -3570,7 +3656,7 @@ impl<'a> Template<'a> {
             original_reference: original_reference && grid.shape.axes().is_empty(),
             plots: ControlPlots::build(cards, &root, &grid, &temperature, &sources, seed, prior)?,
             hb_spectrum: cards.hb_spectrum,
-            dc_replaced: cards.dc_replaced || root.dc_replaced,
+            dc_replaced: cards.dc_replaced,
             trial_axes,
             sources,
             temperature,
@@ -3769,6 +3855,40 @@ impl<'a> Template<'a> {
             }
         }
         (None, index)
+    }
+
+    pub(crate) fn has_deck_transient(&self) -> bool {
+        match &self.body {
+            Body::Alter { cases, .. } => cases.iter().any(|(_, case)| case.has_deck_transient()),
+            Body::Spectre(template) => template.has_deck_transient(),
+            Body::Specialized { plots, .. } => plots.deck_tran.contains(&true),
+            _ => false,
+        }
+    }
+
+    // Plot ordinals are local to the active commands at this point. If a
+    // guarded deck window is absent, skip bare runs when matching the plot
+    // to the output destinations opened for the whole grid.
+    pub(crate) fn transient_output_plot(&self, index: usize) -> Result<usize> {
+        let (case, point, epoch) = self.case(index)?;
+        let (plot, grid_point) = case.plot_point(point);
+        let plot = plot
+            .or(epoch)
+            .ok_or("missing .control transient run index")?;
+        let deck = match &case.body {
+            Body::Spectre(template) => template.at_point(point).deck_tran,
+            Body::Specialized { plots, .. } => *plots
+                .deck_tran
+                .get(grid_point)
+                .ok_or("missing selected control schedule")?,
+            _ => return Err("missing selected control schedule".into()),
+        };
+        self.cards
+            .control
+            .transient_sites(deck)
+            .nth(plot)
+            .map(|(i, _)| i)
+            .ok_or_else(|| "missing .control transient run".into())
     }
 
     pub(crate) fn has_control_output(&self) -> bool {
@@ -4240,6 +4360,8 @@ impl<'a> Template<'a> {
             };
             let mut out = Vec::new();
             let (plot, grid_point) = case.plot_point(point);
+            let selected = case.for_plot(root, point, plot)?;
+            let root = &selected;
             data.control = ControlSelection::run(case.cards, plot);
             let coordinates = if case.rows.is_some() {
                 case.point_parameters(point)?
@@ -4259,7 +4381,7 @@ impl<'a> Template<'a> {
             // The native run already reports cross-directive warnings.
             data.initial.report(!ngspice)?;
             if data.sources.has_steps() {
-                prepare_lines(&mut out, &data.sources, self.cards, false)?;
+                prepare_lines(&mut out, &data.sources, self.cards, Some(&data.rf))?;
             }
             inputs.append(&mut data.inputs);
             return Ok(out.into());
@@ -4633,6 +4755,9 @@ impl<'a> Template<'a> {
             } => {
                 data.rf.noise_origin = prepared.noise_origin.clone();
                 let mut deck = template.point(index).map_err(analysis_cards::diagnostic)?;
+                if let Some(error) = &prepared.duplicate {
+                    return Err(error.clone().into());
+                }
                 deck.dc_origin = prepared.dc_origin.clone();
                 let scope = Scope {
                     env: ScopedEnv::from(&deck.parameters),
@@ -4683,6 +4808,8 @@ impl<'a> Template<'a> {
                 data.hb_spectrum = *hb_spectrum;
                 data.dc_replaced = *dc_replaced;
                 let (plot, grid_point) = self.plot_point(index);
+                let selected = self.for_plot(root, index, plot)?;
+                let root = &selected;
                 data.control = ControlSelection::run(self.cards, plot);
                 data.sources = sources.at_point(&coordinates)?;
                 data.set_point_temperature(
@@ -4730,7 +4857,8 @@ impl<'a> Template<'a> {
                     .mode
                     .with_assertions(data.soa.iter().any(|monitor| monitor.assertion));
                 let mut prepare = || {
-                    let prepared = prepare_lines(&mut out, &data.sources, self.cards, false)?;
+                    let prepared =
+                        prepare_lines(&mut out, &data.sources, self.cards, Some(&data.rf))?;
                     if self.meter_native_lines {
                         meter_lines(&mut out);
                     }
@@ -4844,6 +4972,9 @@ impl<'a> Template<'a> {
                 // Keep the implicit value available to observers without
                 // turning it into an explicit option in the solver.
                 deck.parameters.entry("temper".into()).or_insert(27.);
+                if let Some(error) = prepared.duplicate {
+                    return Err(error.into());
+                }
                 deck.dc_origin = prepared.dc_origin.or(data.dc_origin.take());
                 // Bin declarations and lexical lookup went through the native
                 // reader. Restore their evaluated fields before model routing.
@@ -5922,6 +6053,7 @@ impl Parameters {
 // enables an additional transient at only some sweep coordinates.
 #[derive(Default)]
 struct ControlPlots {
+    deck_tran: Vec<bool>,
     points: Vec<(usize, usize)>,
     output: bool,
 }
@@ -5942,7 +6074,8 @@ impl ControlPlots {
         }
         // Replay control commands after selecting guards and includes.
         let lines = || root.lines.iter().chain(&root.changes);
-        if !lines().any(|line| crate::cards::is_include(split(&line.text).0))
+        if !cards.control.resets_options()
+            && !lines().any(|line| crate::cards::is_include(split(&line.text).0))
             && (cards.control_sites.is_empty()
                 || !lines().any(|line| split(&line.text).0 == ".control"))
         {
@@ -5967,6 +6100,7 @@ impl ControlPlots {
                 seed,
                 sources: sources.at_point(&coords)?,
                 include_cache: cache.clone(),
+                temperature_reset: cards.control.resets_temperature().then_some(&cards.control),
                 ..Default::default()
             };
             data.set_point_temperature(root, &coords, temperature, row, &mut BTreeSet::new())?;
@@ -5996,6 +6130,7 @@ impl ControlPlots {
 
     fn push(&mut self, point: usize, active: ControlSelection<'_>) {
         self.output |= active.output;
+        self.deck_tran.push(active.deck_tran);
         if self.points.is_empty() {
             if !active.multiple {
                 return;
@@ -6010,6 +6145,7 @@ impl ControlPlots {
 struct ControlSelection<'a> {
     sites: &'a BTreeSet<IncludeSite>,
     plot: Option<usize>,
+    deck_tran: bool,
     multiple: bool,
     count: usize,
     output: bool,
@@ -6020,6 +6156,7 @@ impl<'a> ControlSelection<'a> {
         Self {
             sites,
             plot: None,
+            deck_tran: false,
             multiple: false,
             count: 0,
             output: false,
@@ -6041,6 +6178,15 @@ impl<'a> ControlSelection<'a> {
                 sites.to_mut().extend(file.control_sites.iter().cloned());
             }
         }
+        // A run of other deck analyses does not consume a transient plot.
+        self.deck_tran = block.lines.iter().chain(&block.changes).any(|l| {
+            let (cmd, args) = split(&l.text);
+            SpiceTemplate::spice_card_name(cmd, args).eq_ignore_ascii_case(".tran")
+                && !l
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| sites.contains(&(s.file.clone(), s.line)))
+        });
         // A section with its own control plots replaces the base schedule.
         // Otherwise it inherits the base plots with this section's deck edits.
         let runs = |lines: &[&SpiceLine], offset| {
@@ -6057,8 +6203,13 @@ impl<'a> ControlSelection<'a> {
                     .then_some((offset + i, l.text.as_str()))
             }))
         };
-        let base = runs(&block.lines, 0);
-        let changes = runs(&block.changes, block.lines.len());
+        let mut base = runs(&block.lines, 0);
+        let mut changes = runs(&block.changes, block.lines.len());
+        let mut skipped = Vec::new();
+        if !self.deck_tran {
+            crate::cards::ControlRun::skip_deck_runs(&mut base, &mut skipped);
+            crate::cards::ControlRun::skip_deck_runs(&mut changes, &mut skipped);
+        }
         self.multiple = base.len() + changes.len() > 1;
         let (active, replaced) = if changes.is_empty() {
             (base, changes)
@@ -6071,7 +6222,7 @@ impl<'a> ControlSelection<'a> {
         if plot >= self.count.max(1) {
             return Err("conditional .control transient schedule changed".into());
         }
-        if !active.is_empty() {
+        if !active.is_empty() || !skipped.is_empty() {
             let mut keep = crate::cards::control_mask(
                 block
                     .lines
@@ -6081,7 +6232,11 @@ impl<'a> ControlSelection<'a> {
                 &active,
                 plot,
             );
-            for index in replaced.into_iter().flat_map(|run| run.indices) {
+            for index in replaced
+                .into_iter()
+                .flat_map(|run| run.indices)
+                .chain(skipped)
+            {
                 keep[index] = false;
             }
             let mut keep = keep.into_iter();
@@ -6246,6 +6401,7 @@ pub(crate) fn island_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<Str
 struct Block<'a> {
     stream: Option<&'a Cards>,
     include_context: Option<&'a CardCache>,
+    requested: analysis_cards::Single,
     dc_source: Option<SpiceLine>,
     dc_resistors: BTreeSet<String>,
     dc_outer: Option<String>,
@@ -7074,7 +7230,7 @@ struct SelectedTemperature {
 #[derive(Clone, Copy)]
 pub(super) struct StepHeader<'a> {
     pub name: &'a str,
-    operands: &'a str,
+    pub operands: &'a str,
     pub explicit_param: bool,
     kind: StepKind,
 }
@@ -7629,6 +7785,30 @@ pub(super) enum GridDialect {
     Spectre { independent_temper: bool },
 }
 
+// Mixed decks have already selected native arms and collected their defaults.
+// Replay only the SPICE declarations, using the same unbound-axis checks as
+// the plain reader. An undecided guard must not leak its fallback value.
+pub(super) fn structural_parameters(
+    defaults: &Defs,
+    declarations: &crate::spectre::sampling::Hierarchy,
+    step_parameters: BTreeSet<String>,
+    prefix: Env,
+) -> Result<Defs> {
+    let root = Block {
+        lines: declarations.lines.iter().collect(),
+        step_parameters,
+        ..Default::default()
+    };
+    let seed = DrawKey::default();
+    let plan = GridPlan::from_lines(defaults, [], seed)?;
+    let mut selected =
+        plan.select_with_includes(&root, seed, prefix, Some(Replay::new(declarations)))?;
+    selected
+        .defs
+        .retain(|k, _| !selected.guards.params.contains(k));
+    Ok(selected.defs)
+}
+
 impl<'a> GridPlan<'a> {
     fn from_lines(
         defaults: &'a Defs,
@@ -7701,11 +7881,22 @@ impl<'a> GridPlan<'a> {
         seed: DrawKey,
         coordinates: Env,
     ) -> Result<GridDeclarations> {
+        self.select_with_includes(root, seed, coordinates, None)
+    }
+
+    fn select_with_includes(
+        &self,
+        root: &Block<'_>,
+        seed: DrawKey,
+        coordinates: Env,
+        spectre_hierarchy: Option<Replay<'_>>,
+    ) -> Result<GridDeclarations> {
         let mut data = Expansion {
             // A guard can need a step coordinate unavailable at grid creation.
             // Recheck the list operands in the fully selected point scope.
             collecting_temperature: true,
             seed,
+            spectre_hierarchy,
             ..Default::default()
         };
         let mut scope = Scope::point(coordinates);
@@ -9743,6 +9934,7 @@ struct MeasurementDeclaration {
 #[derive(Default)]
 struct Expansion<'a> {
     inspect: Option<&'a mut InspectBlock<'a>>,
+    temperature_reset: Option<&'a crate::cards::ControlState>,
     hierarchy_warnings: Option<&'a std::sync::Mutex<BTreeSet<String>>>,
     parhier_global: Option<bool>,
     layout: Option<Box<BoundLayout>>,
@@ -10868,6 +11060,9 @@ impl<'a> Expansion<'a> {
             )?
             .0;
         let mut sections = [base, changes];
+        if scope.path.is_empty() {
+            state.control.select_sweeps(&mut sections);
+        }
         for lines in &mut sections {
             state.control.apply_spice_overrides(lines);
         }
@@ -10922,9 +11117,7 @@ impl<'a> Expansion<'a> {
             return accounting.cached(line, file);
         }
         let mut cards = Cards::default();
-        cards.lines = replay
-            .include(split(&line.text).1.parse()?, &mut cards.inputs)
-            .map_err(|e| located(line, e))?;
+        cards.lines = replay.include(split(&line.text).1.parse()?, &mut cards.inputs)?;
         let file = cache.parsed(cards)?;
         accounting.files.insert(Rc::as_ptr(&file));
         cache.directives.insert(key, file.clone());
@@ -11014,12 +11207,27 @@ impl<'a> Expansion<'a> {
             // (including through aliases), not independent declarations
             // that can supply its bounds later in the deck.
             let pending = state.batch_axes.is_some() && state.grid.is_some();
+            let reset = self
+                .temperature_reset
+                .filter(|_| selected.is_some() && scope.path.is_empty());
             let active = self.select_line(
                 &mut conditions,
                 &cmd,
                 line,
                 selected.is_none() || pending,
-                || state.predicate(args, params, scope, seed),
+                || {
+                    if let Some(control) = reset {
+                        let mut bindings = Cow::Borrowed(&*params);
+                        if !state.functions.is_empty() {
+                            state.functions.parameters(bindings.to_mut())?;
+                        }
+                        control.check_temperature_expression(
+                            &state.functions.expression(args)?,
+                            &bindings.defs,
+                        )?;
+                    }
+                    state.predicate(args, params, scope, seed)
+                },
             )?;
             if active.is_none() {
                 unresolved_depth = Some(guard_depth);
@@ -11589,6 +11797,8 @@ impl<'a> Expansion<'a> {
                     block.functions = Some(Arc::new(state.functions));
                 }
                 // Direct .alter definitions override the expanded base section.
+                block.requested = b.requested;
+                block.dc_replaced = b.dc_replaced;
                 block.dc_resistors.clone_from(&b.dc_resistors);
                 block.children.extend(b.children.clone());
                 block.overlay(Block::indexed(
@@ -11649,6 +11859,17 @@ impl<'a> Expansion<'a> {
             };
             drop(initial);
             drop(seen);
+            if let Some(control) = self.temperature_reset.filter(|_| outer.is_empty()) {
+                for line in &b.parameter_steps {
+                    if let Some(step) = step_header(split(&line.text).1) {
+                        let operands = match &block.functions {
+                            Some(functions) => functions.expression(step.operands)?,
+                            None => Cow::Borrowed(step.operands),
+                        };
+                        control.check_temperature_expression(&operands, &defs.defs)?;
+                    }
+                }
+            }
             if let Some(visit) = &mut self.inspect {
                 block.params = defs;
                 visit(block);
@@ -12162,6 +12383,7 @@ impl<'a> Expansion<'a> {
         }
         let mut conditions = SpiceConditions::default();
         let mut elements = ElementNames::default();
+        let mut single = b.requested;
         let mut local_wnflag = None;
         // Cache inherited masters only for this lexical invocation. A sibling
         // called here sees its declaring frames, not this caller's children.
@@ -12244,6 +12466,12 @@ impl<'a> Expansion<'a> {
                             .map_err(|e| located(l, e))?,
                     );
                 }
+                continue;
+            }
+            if c != ".tran" {
+                single.check(&c, l.source.as_ref())?;
+            }
+            if b.dc_replaced && c == ".dc" {
                 continue;
             }
             // The batch temperature pass can precede row selection. During

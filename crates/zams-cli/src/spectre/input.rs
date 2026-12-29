@@ -23,6 +23,7 @@ pub(super) enum Include {
         inherited: bool,
         replaced_temperature: bool,
         overrides: Option<Arc<CliOverrides>>,
+        functions: Option<Arc<crate::front::Functions>>,
     },
     Ahdl {
         unit: Arc<super::ahdl::Unit>,
@@ -88,6 +89,26 @@ impl Line {
             *replaced_temperature = true;
         }
         !self.temperature_card()
+    }
+
+    pub(super) fn declare_function(&self, functions: &mut crate::front::Functions) -> Result<()> {
+        functions.declare(
+            &zams_solve::SpiceLine {
+                text: self.text.clone(),
+                source: Some(self.origin.clone()),
+            },
+            &BTreeSet::new(),
+        )
+    }
+
+    pub(super) fn expand_functions(&mut self, functions: &crate::front::Functions) -> Result<()> {
+        let mut card = zams_solve::SpiceLine {
+            text: std::mem::take(&mut self.text),
+            source: Some(self.origin.clone()),
+        };
+        functions.line(&mut card)?;
+        self.text = card.text;
+        Ok(())
     }
 
     pub(super) fn ahdl_args(&self) -> Option<&str> {
@@ -331,6 +352,11 @@ pub(super) struct Flat {
     pub lines: Vec<Line>,
     pub control: crate::cards::ControlState,
     pub control_blocks: Vec<std::ops::Range<usize>>,
+    pub guarded_functions: bool,
+    // The suffix starting with the first deferred block must be replayed in
+    // order. In particular a quit cannot affect a later block until selected.
+    // Only guarded blocks carry an opening site.
+    pub deferred_controls: Vec<(Option<SourceLine>, Arc<crate::cards::ControlBlock>)>,
     pub sections: Vec<Section>,
     pub translated: bool,
     pub conditions: super::structural::Conditions,
@@ -514,6 +540,26 @@ impl Flat {
         Ok(filter)
     }
 
+    pub(super) fn select_blocks(&mut self) -> Result<Option<SourceLine>> {
+        let start = self.control_blocks.len() - self.deferred_controls.len();
+        let mut markers = Vec::new();
+        let mut guarded = None;
+        for (span, (opening, block)) in self.control_blocks[start..]
+            .iter()
+            .zip(self.deferred_controls.drain(..))
+        {
+            if !span.is_empty() {
+                guarded = guarded.or(opening);
+                self.control.accept(&block)?;
+                if block.cards.is_empty() {
+                    markers.push(span.start);
+                }
+            }
+        }
+        self.remove_cards(&markers);
+        Ok(guarded)
+    }
+
     pub(super) fn remap(&mut self, offsets: &[usize]) {
         if offsets.is_empty() {
             return;
@@ -544,6 +590,17 @@ impl Flat {
         )
     }
 
+    pub(super) fn skip_deck_runs(&mut self, runs: &mut Vec<crate::cards::ControlRun>) {
+        let mut skipped = Vec::new();
+        crate::cards::ControlRun::skip_deck_runs(runs, &mut skipped);
+        if !skipped.is_empty() {
+            for index in runs.iter_mut().flat_map(|run| &mut run.indices) {
+                *index -= skipped.partition_point(|&i| i < *index);
+            }
+            self.remove_cards(&skipped);
+        }
+    }
+
     pub(super) fn select_control(
         &mut self,
         runs: &[crate::cards::ControlRun],
@@ -553,24 +610,37 @@ impl Flat {
             None
         } else if ordinal < runs.len() {
             Some(crate::cards::control_mask(
-                self.lines.iter().map(|l| l.text.as_str()),
+                analysis_cards(&self.lines, &super::front::top_masters(&self.lines)?),
                 runs,
                 ordinal,
             ))
         } else {
             return Err("structural condition changes the control schedule".into());
         };
-        // Section replacement uses flattened line offsets. Removing a run
-        // marker before or inside an include moves its boundaries.
-        let mut removed = Vec::new();
+        let removed: Vec<_> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                mask.as_ref()
+                    .map_or_else(|| line.text == crate::cards::RUN, |m| !m[i])
+                    .then_some(i)
+            })
+            .collect();
+        self.remove_cards(&removed);
+        Ok(())
+    }
+
+    // Section replacement uses flattened line offsets. Removing a run
+    // marker before or inside an include moves its boundaries.
+    fn remove_cards(&mut self, removed: &[usize]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut indices = removed.iter().copied().peekable();
         let mut index = 0;
-        self.lines.retain(|line| {
-            let keep = mask
-                .as_ref()
-                .map_or_else(|| line.text != crate::cards::RUN, |m| m[index]);
-            if !keep {
-                removed.push(index);
-            }
+        self.lines.retain(|_| {
+            let keep = indices.next_if_eq(&index).is_none();
             index += 1;
             keep
         });
@@ -583,8 +653,26 @@ impl Flat {
         {
             *span = remap(span.start)..remap(span.end);
         }
-        Ok(())
     }
+}
+
+// Give the shared plot mask the same view of native windows as
+// SPICE cards. A device or subcircuit named tran is still a device.
+fn analysis_cards<'a>(
+    lines: &'a [Line],
+    cells: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a str> {
+    let mut depth = super::sweep::ScopeDepth::default();
+    lines.iter().map(move |line| {
+        if depth.top_level(line)
+            && !line.spice
+            && super::alter::analysis(line, cells) == Some("tran")
+        {
+            ".tran"
+        } else {
+            line.text.as_str()
+        }
+    })
 }
 
 // Zero or one run has already been selected in place. Multiple runs
@@ -592,12 +680,17 @@ impl Flat {
 pub(super) fn plots(
     mut lines: Vec<Line>,
     runs: &[crate::cards::ControlRun],
-) -> impl Iterator<Item = (Option<usize>, Vec<Line>)> + '_ {
-    (0..runs.len().max(1)).map(move |ordinal| {
+) -> Result<impl Iterator<Item = (Option<usize>, Vec<Line>)> + '_> {
+    let cells = if runs.len() > 1 {
+        super::front::top_masters(&lines)?
+    } else {
+        BTreeSet::new()
+    };
+    Ok((0..runs.len().max(1)).map(move |ordinal| {
         if runs.len() <= 1 {
             return (None, std::mem::take(&mut lines));
         }
-        let keep = crate::cards::control_mask(lines.iter().map(|l| l.text.as_str()), runs, ordinal);
+        let keep = crate::cards::control_mask(analysis_cards(&lines, &cells), runs, ordinal);
         let selected = lines
             .iter()
             .zip(keep)
@@ -605,7 +698,7 @@ pub(super) fn plots(
             .map(|(line, _)| line.clone())
             .collect();
         (Some(ordinal), selected)
-    })
+    }))
 }
 
 // Keep one entry per physical line, including blanks, for source locations.
@@ -674,7 +767,9 @@ impl IncludeCache<'_> {
 }
 
 struct Reader<'a> {
-    invocation: crate::cards::Invocation,
+    // Deferred includes supply cards to an existing schedule. Only the
+    // original reader can register control commands in that schedule.
+    control_invocation: Option<crate::cards::Invocation>,
     inputs: &'a mut BTreeSet<PathBuf>,
     cache: IncludeCache<'a>,
     stack: Vec<crate::cards::IncludeTarget>,
@@ -690,10 +785,10 @@ impl<'i> Reader<'i> {
         path: &Path,
         inputs: &'i mut BTreeSet<PathBuf>,
         campaign: Option<&'i crate::cards::CampaignSources>,
-        invocation: crate::cards::Invocation,
+        control_invocation: Option<crate::cards::Invocation>,
     ) -> Self {
         Self {
-            invocation,
+            control_invocation,
             inputs,
             cache: IncludeCache {
                 campaign,
@@ -718,6 +813,7 @@ impl<'i> Reader<'i> {
             inherited: false,
             replaced_temperature: false,
             overrides: None,
+            functions: None,
         })
     }
 
@@ -993,19 +1089,41 @@ impl<'i> Reader<'i> {
                 }
                 _ if spice && cmd.eq_ignore_ascii_case(".end") => break,
                 _ if spice && cmd.eq_ignore_ascii_case(".control") => {
+                    let Some(invocation) = self.control_invocation else {
+                        return Err(at(error(
+                            ".control in a guard-selected include is unsupported. Move the block to an unconditional location",
+                        )));
+                    };
+                    let guarded = conditions.deferred().then(|| line.origin.clone());
                     self.flat.translated = true;
                     let mut raw = lines.by_ref().map(|(i, (raw, _))| (i, raw));
                     let block = crate::cards::ControlBlock::read_with_invocation(
-                        self.invocation,
+                        invocation,
                         &mut raw,
-                        line.origin,
+                        line.origin.clone(),
                         args,
                         dir,
                     )?;
-                    self.flat.control.accept(&block)?;
                     let start = self.flat.lines.len();
-                    for (text, origin) in block.cards {
-                        self.flat.lines.push(Line::new(text, origin, true));
+                    if guarded.is_some() || !self.flat.deferred_controls.is_empty() {
+                        // Output-only blocks and quit/reset have no solver
+                        // card. Give their opening a selectable span too.
+                        if block.cards.is_empty() {
+                            self.flat
+                                .lines
+                                .push(Line::directive(".control_block".into(), line.origin));
+                        }
+                        self.flat.lines.extend(
+                            block.cards.iter().map(|(text, origin)| {
+                                Line::new(text.clone(), origin.clone(), true)
+                            }),
+                        );
+                        self.flat.deferred_controls.push((guarded, Arc::new(block)));
+                    } else {
+                        self.flat.control.accept(&block)?;
+                        for (text, origin) in block.cards {
+                            self.flat.lines.push(Line::new(text, origin, true));
+                        }
                     }
                     self.flat.control_blocks.push(start..self.flat.lines.len());
                     previous = None;
@@ -1175,7 +1293,7 @@ pub(super) fn select(
     campaign: Option<&crate::cards::CampaignSources>,
     invocation: crate::cards::Invocation,
 ) -> Result<Flat> {
-    let mut reader = Reader::new(path, inputs, campaign, invocation);
+    let mut reader = Reader::new(path, inputs, campaign, Some(invocation));
     reader.flat.conditions = conditions;
     reader.flat.conditions.ahdl.set_deck(path, dir);
     let lines = src
@@ -1183,7 +1301,9 @@ pub(super) fn select(
         .lines()
         .map(|raw| (raw, None));
     reader.read(lines, path, dir, None, false)?;
-    finish(reader)
+    let mut flat = finish(reader)?;
+    included_functions(&mut flat, Default::default())?;
+    Ok(flat)
 }
 
 pub(super) fn selected_include(
@@ -1192,7 +1312,7 @@ pub(super) fn selected_include(
     campaign: Option<&crate::cards::CampaignSources>,
 ) -> Result<Vec<Line>> {
     let path = line.origin.file.as_ref();
-    let mut reader = Reader::new(path, inputs, campaign, Default::default());
+    let mut reader = Reader::new(path, inputs, campaign, None);
     // The file is part of the calling cell. Its own guards can also
     // depend on instance parameters.
     reader.cells = 1;
@@ -1202,6 +1322,7 @@ pub(super) fn selected_include(
         inherited,
         replaced_temperature,
         overrides,
+        functions,
     }) = line.include.as_deref()
     else {
         return Err(error("missing deferred Spectre include context"));
@@ -1209,7 +1330,13 @@ pub(super) fn selected_include(
     reader.flat.conditions.ahdl = sources.clone();
     reader.parent_depth = *depth;
     reader.include(line, path.parent().unwrap())?;
-    let mut lines = finish(reader)?.lines;
+    let mut flat = finish(reader).map_err(|e| located(Some(&line.origin), e))?;
+    if let Some(parent) = functions {
+        let mut globals = crate::front::Functions::default();
+        globals.parent = Some(parent.clone());
+        included_functions(&mut flat, globals)?;
+    }
+    let mut lines = flat.lines;
     if let Some(overrides) = overrides {
         overrides.filter(&mut lines, true)?;
     }
@@ -1222,6 +1349,79 @@ pub(super) fn selected_include(
     } else {
         Ok(lines)
     }
+}
+
+// The root .func pass cannot see declarations in includes. Bind them in
+// the flattened hierarchy, including subcircuit defaults and bodies. A
+// selected include can supply further definitions after guard selection.
+pub(super) fn included_functions(flat: &mut Flat, globals: crate::front::Functions) -> Result<()> {
+    if globals.is_empty()
+        && !flat
+            .lines
+            .iter()
+            .any(|l| l.spice && super::split(&l.text).0.eq_ignore_ascii_case(".func"))
+    {
+        return Ok(());
+    }
+    // A deferred file inherits the caller's scope and can itself provide
+    // declarations to later predicates in the caller. Leave those visible.
+    let keep_globals = globals.parent.is_some();
+    let mut scopes = vec![(0, globals)];
+    let mut scope = 0;
+    let mut active = Vec::new();
+    let mut depth = super::sweep::ScopeDepth::default();
+    let mut guards = super::parameters::Guards::default();
+    let mut removed = Vec::new();
+    for (i, line) in flat.lines.iter_mut().enumerate() {
+        let in_block = depth.in_block();
+        depth.top_level(line);
+        if in_block {
+            continue;
+        }
+        if line.opens_cell() {
+            scopes.push((scope, Default::default()));
+            scope = scopes.len() - 1;
+        } else if line.closes_cell() {
+            scope = scopes[scope].0;
+            continue;
+        }
+        if !line.spice {
+            continue;
+        }
+        let guarded = guards.guarded(line);
+        if super::split(&line.text).0.eq_ignore_ascii_case(".func") {
+            // A selected definition can replace a default even in calls
+            // preceding the guard. No lines have been rewritten yet.
+            if guarded {
+                flat.guarded_functions = true;
+                return Ok(());
+            }
+            line.declare_function(&mut scopes[scope].1)?;
+            if scope != 0 || !keep_globals {
+                removed.push(i);
+            }
+        } else {
+            active.push((scope, line));
+        }
+    }
+    if removed.is_empty() && scopes[0].1.is_empty() {
+        return Ok(());
+    }
+    let bound = crate::front::Functions::bind_scopes(scopes)?;
+    for (scope, line) in active {
+        if let Some(include) = &mut line.include {
+            if let Include::Deferred { functions, .. } = Arc::make_mut(include) {
+                // This file may call a function from an earlier include.
+                // Keep its guard bound to the current sweep point.
+                flat.guarded_functions = true;
+                *functions = Some(bound[scope].clone());
+            }
+        }
+        line.expand_functions(&bound[scope])?;
+    }
+    flat.remove_cards(&removed);
+    flat.translated = true;
+    Ok(())
 }
 
 fn finish(mut reader: Reader<'_>) -> Result<Flat> {

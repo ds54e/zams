@@ -310,13 +310,21 @@ impl Tables {
     }
 }
 
-pub fn hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Option<RowAxis>> {
+pub fn hspice(
+    lines: &mut Vec<SpiceLine>,
+    analysis: Option<&str>,
+    single: crate::front::analysis_cards::Single,
+) -> Result<Option<RowAxis>> {
     // Unrelated analysis cards are discarded during the read.
-    read_hspice(lines, analysis)?.select(lines, None)
+    read_hspice(lines, analysis, single)?.select(lines, None)
 }
 
 // Resolve references after collecting declarations so a table can follow its analysis.
-pub(crate) fn read_hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) -> Result<Tables> {
+pub(crate) fn read_hspice(
+    lines: &mut Vec<SpiceLine>,
+    analysis: Option<&str>,
+    mut single: crate::front::analysis_cards::Single,
+) -> Result<Tables> {
     let mut tables = Tables::default();
     if !lines.iter().any(|l| {
         let (cmd, args) = split(&l.text);
@@ -380,6 +388,11 @@ pub(crate) fn read_hspice(lines: &mut Vec<SpiceLine>, analysis: Option<&str>) ->
                 }
                 _ => (),
             }
+        }
+        // A standalone table below becomes .op. Catch a second unconditional
+        // .dc at its original site before losing that distinction.
+        if top_level && cmd == ".dc" {
+            single.check(&cmd, line.source.as_ref())?;
         }
         if cmd == ".data" {
             let at = line

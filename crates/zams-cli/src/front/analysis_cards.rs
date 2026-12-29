@@ -8,6 +8,74 @@ const INCREMENT: &str = "use a nonzero increment from START toward STOP (positiv
 pub(crate) const DISTO: &str =
     "unsupported .disto analysis, use .tran with .four FREQ PROBE for harmonic distortion";
 
+pub(crate) fn multiple(kind: &str) -> String {
+    format!("multiple .{kind} analysis cards require separate plots. Use zams DECK or zams -b DECK to run them in order")
+}
+
+// A standalone command consumes a single sweep. Batch execution schedules
+// each occurrence separately. Check the selected cards before lowering them
+// into the solver, after guards, .alter replacement and control plot selection.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Single {
+    kind: Option<&'static str>,
+    seen: bool,
+}
+
+impl Single {
+    pub(crate) fn requested(cards: &super::Cards) -> Self {
+        if cards.invocation.sequential {
+            return Self::default();
+        }
+        let kind = match cards.analysis.as_deref() {
+            Some("dc" | "dcmatch") => "dc",
+            Some("ac" | "acmatch") => "ac",
+            Some("xf") => "xf",
+            Some("tran") => "tran",
+            Some("stb") => "stb",
+            _ => return Self::default(),
+        };
+        // A standalone .dc data=TABLE has already become one .op per row.
+        let seen = kind == "dc" && cards.rows.as_ref().is_some_and(|r| r.standalone_dc_table);
+        Self {
+            kind: Some(kind),
+            seen,
+        }
+    }
+
+    pub(crate) fn with_xf(mut self, has_xf: bool) -> Self {
+        // XF borrows the AC sweep only in the absence of a dedicated grid.
+        if self.kind == Some("xf") && !has_xf {
+            self.kind = Some("ac");
+        }
+        self
+    }
+
+    pub(crate) fn check(
+        &mut self,
+        cmd: &str,
+        origin: Option<&zams_solve::SourceLine>,
+    ) -> std::result::Result<(), String> {
+        if let Some(name) = cmd.strip_prefix('.') {
+            self.check_kind(name, origin)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_kind(
+        &mut self,
+        name: &str,
+        origin: Option<&zams_solve::SourceLine>,
+    ) -> std::result::Result<(), String> {
+        if let Some(kind) = self.kind.filter(|k| name.eq_ignore_ascii_case(k)) {
+            if self.seen {
+                return Err(super::located_at(origin, multiple(kind)));
+            }
+            self.seen = true;
+        }
+        Ok(())
+    }
+}
+
 // Xschem decks sometimes use the singular spelling as a display flag.
 // Strip only the bare flag, preserving real savecurrents assignments.
 pub(crate) fn compat_options(line: &mut SpiceLine) -> Result<()> {

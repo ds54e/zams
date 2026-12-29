@@ -133,6 +133,7 @@ impl Replay {
         let widths = super::sampling::prepare_widths(&mut flat.lines, self.allow_zero_width);
         let mut branch = Cards {
             analysis: self.wanted.clone(),
+            invocation: self.invocation,
             cosim_config: super::merge_config(self.external.as_deref().cloned(), flat.amsd)?,
             meter_native_lines: self.meter_native_lines,
             source_override: self.source_override,
@@ -209,8 +210,7 @@ pub(super) fn compile(
         ahdl: flat.conditions.ahdl.clone(),
         nominal: flat.conditions.path.clone(),
         external: cards.cosim_config.take().map(Arc::new),
-        src,
-        path,
+        deck: Deck::Native(src, path),
         dir,
         wanted,
         alters: schedule(&flat.lines),
@@ -253,12 +253,38 @@ fn schedule(lines: &[Line]) -> Vec<(SourceLine, String)> {
         .collect()
 }
 
+// SPICE guards select from the same parsed deck at every coordinate.
+// Only native structural branches can change the eager include tree.
+enum Deck<'a> {
+    Native(&'a str, &'a Path),
+    Spice(&'a input::Flat),
+}
+
+pub(super) fn compile_spice(
+    flat: &input::Flat,
+    dir: &Path,
+    wanted: Option<&str>,
+    epoch: Option<usize>,
+    cards: &mut Cards,
+) -> Result<()> {
+    let source = Source {
+        deck: Deck::Spice(flat),
+        dir,
+        wanted,
+        external: cards.cosim_config.clone().map(Arc::new),
+        nominal: Vec::new(),
+        ahdl: Default::default(),
+        alters: Vec::new(),
+        batch: false,
+    };
+    source.compile_epoch(epoch, flat.lines.clone(), &[], &[], false, cards)
+}
+
 struct Source<'a> {
     ahdl: super::ahdl::Sources,
     nominal: Vec<bool>,
     external: Option<Arc<views::Config>>,
-    src: &'a str,
-    path: &'a Path,
+    deck: Deck<'a>,
     dir: &'a Path,
     wanted: Option<&'a str>,
     alters: Vec<(SourceLine, String)>,
@@ -360,7 +386,7 @@ impl Source<'_> {
         let lines = if overrides.is_empty() {
             lines
         } else {
-            let selected = selection.insert(bound.select(bound.defaults.clone(), cards)?);
+            let selected = selection.insert(bound.select(BTreeMap::new(), false, cards)?);
             let Some(lines) = selected.lines.take() else {
                 // The bound epoch has no analysis of the requested kind.
                 return Ok(());
@@ -380,6 +406,9 @@ impl Source<'_> {
                 return Ok(());
             }
         }
+        if matches!(self.deck, Deck::Spice(_)) {
+            return bound.compile_grid(lines, selection.as_ref(), None, Default::default(), cards);
+        }
         super::sampling::direct(lines, self.wanted, cards, |lines, source, cards| {
             bound.compile_grid(lines, selection.as_ref(), None, source, cards)
         })
@@ -398,33 +427,367 @@ struct Selection {
     path: Vec<bool>,
     lines: Option<Vec<Line>>,
     runs: Vec<ControlRun>,
+    deck_tran: bool,
     amsd: Option<(String, SourceLine)>,
 }
 
+#[derive(Default)]
+pub(super) struct SpiceGuards {
+    pub per_point: bool,
+    pub analysis: bool,
+    pub sweep: bool,
+    pub dc: Option<SourceLine>,
+}
+
+// Constant predicates were folded on input. A remaining device guard
+// needs the point bindings, but cannot change what a bare run executes.
+pub(super) fn spice_guards(lines: &[Line], temperature_reset: bool) -> Result<SpiceGuards> {
+    let mut plan = SpiceGuards::default();
+    let mut scope = sweep::ScopeDepth::default();
+    let mut guards = super::parameters::Guards::default();
+    let mut guarded = false;
+    for line in lines {
+        if !scope.top_level(line) {
+            continue;
+        }
+        if guards.guarded(line) {
+            guarded = true;
+            if line.spice {
+                let cmd = crate::cards::lowercase(super::split(&line.text).0);
+                plan.sweep |= matches!(
+                    cmd.as_ref(),
+                    ".ac" | ".tran" | ".stb" | ".lstb" | ".xf" | ".dc"
+                );
+                if cmd == ".dc" && plan.dc.is_none() {
+                    plan.dc = Some(line.origin.clone());
+                }
+            }
+            plan.analysis |= line.is_include()
+                || if line.spice || line.text.starts_with('.') {
+                    matches!(
+                        crate::cards::Directive::line(&line.text),
+                        crate::cards::Directive::Execute(_)
+                    )
+                } else {
+                    super::fields(&line.text)
+                        .is_ok_and(|words| alter::native_analysis(&words).is_some())
+                };
+        } else if line.spice {
+            let cmd = super::split(&line.text).0;
+            plan.per_point |= cmd.eq_ignore_ascii_case(".step")
+                || cmd.eq_ignore_ascii_case(".data")
+                || (cmd.eq_ignore_ascii_case(".temp")
+                    && sweep::operating_temperature(line)?.is_none());
+        }
+    }
+    // Even a single point can reach a temperature predicate through a
+    // deferred file. Inspect it before splitting the control plots.
+    plan.per_point = guarded && (plan.per_point || temperature_reset);
+    Ok(plan)
+}
+
+// Ranges bind before any step, while a LIST binds after its outer axes.
+// Replay declarations and only the includes selected by the bound prefix.
+fn grid_defaults(
+    lines: &[Line],
+    prefix: &BTreeMap<String, f64>,
+    campaign: Option<&Arc<crate::cards::CampaignSources>>,
+) -> Result<BTreeMap<String, String>> {
+    let mut defaults = sweep::top_defaults(lines)?;
+    let top = || {
+        let mut scope = sweep::ScopeDepth::default();
+        lines.iter().filter(move |l| scope.top_level(l))
+    };
+    let mut guards = super::parameters::Guards::default();
+    if !top().any(|l| {
+        guards.guarded(l)
+            && (l.is_include()
+                || super::split(&l.text).0.eq_ignore_ascii_case(".param")
+                || (!l.spice && super::is_parameters(&l.text)))
+    }) {
+        return Ok(defaults);
+    }
+    let mut declarations = Vec::new();
+    let mut axes = BTreeSet::new();
+    for line in top() {
+        if line.is_include() || (!line.spice && super::is_parameters(&line.text)) {
+            declarations.push(line.clone());
+            continue;
+        }
+        if !line.spice {
+            continue;
+        }
+        let (cmd, args) = super::split(&line.text);
+        match crate::cards::lowercase(cmd).as_ref() {
+            ".step" => {
+                if let Some(name) = crate::front::step_name(args) {
+                    axes.insert(name.to_ascii_lowercase());
+                }
+            }
+            ".temp" if sweep::operating_temperature(line)?.is_none() => {
+                axes.insert("temp".into());
+            }
+            ".if" | ".elseif" | ".else" | ".endif" | ".param" => declarations.push(line.clone()),
+            _ => {}
+        }
+    }
+    if axes.is_empty() {
+        return Ok(defaults);
+    }
+    let sources = sweep::source_steps(lines)?;
+    axes.retain(|name| !sources.contains(name));
+    let mut bound = prefix.clone();
+    bound.retain(|name, _| !sources.contains(name));
+    super::expression_temperatures(&mut defaults, None);
+    let mut hierarchy = super::sampling::Hierarchy::new(&declarations, None)?;
+    hierarchy.campaign = campaign.cloned();
+    crate::front::structural_parameters(&defaults, &hierarchy, axes, bound)
+}
+
+// With fixed declarations, compute the path from just the top-level
+// predicates. Only a new path needs to copy the devices and model library.
+// A selected include, parameter or function can change the next predicate.
+fn fixed_predicates(lines: &[Line]) -> Option<Vec<Line>> {
+    let mut scope = sweep::ScopeDepth::default();
+    let mut guards = super::parameters::Guards::default();
+    let mut predicates = Vec::new();
+    for line in lines.iter().filter(|l| scope.top_level(l)) {
+        let cmd = super::split(&line.text).0;
+        let declaration = (line.spice
+            && (cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".func")))
+            || (!line.spice && super::is_parameters(&line.text));
+        if guards.guarded(line) && (line.is_include() || declaration) {
+            return None;
+        }
+        if declaration
+            || (line.spice
+                && matches!(
+                    crate::cards::lowercase(cmd).as_ref(),
+                    ".if" | ".elseif" | ".else" | ".endif"
+                ))
+        {
+            predicates.push(line.clone());
+        }
+    }
+    Some(predicates)
+}
+
+// Record SPICE choices in the same variant key as native Spectre arms.
+// Preserve the control block offsets for each surviving command.
+pub(super) fn select_spice_guards(
+    flat: &mut input::Flat,
+    coordinates: &BTreeMap<String, String>,
+    cards: &mut Cards,
+) -> Result<Option<SourceLine>> {
+    let mut defs = sweep::top_defaults(&flat.lines)?;
+    // The guard can be the only reference to a free step parameter. Keep
+    // its binding visible to bind_steps after removing the predicate.
+    for (name, value) in coordinates {
+        if !defs.contains_key(name) && !matches!(name.as_str(), "temp" | "temper") {
+            if let Some(guard) = flat.lines.iter().find(|line| {
+                line.spice
+                    && matches!(
+                        crate::cards::lowercase(super::split(&line.text).0).as_ref(),
+                        ".if" | ".elseif"
+                    )
+                    && crate::front::card_references(&line.text, name)
+            }) {
+                flat.lines.push(Line::directive(
+                    format!(".param {name}={value}"),
+                    guard.origin.clone(),
+                ));
+            }
+        }
+    }
+    // CLI overrides already participate in the defaults. Earlier deck
+    // declarations must not shadow them while replaying the selected arm.
+    let sets: BTreeSet<_> = flat
+        .lines
+        .iter()
+        .filter_map(Line::cli_override)
+        .filter(|(flag, _)| *flag == "--set")
+        .map(|(_, key)| key.to_owned())
+        .collect();
+    defs.append(&mut flat.conditions.bindings);
+    super::expression_temperatures(&mut defs, None);
+    let mut guards = SpiceConditions::default();
+    let mut depth = sweep::ScopeDepth::default();
+    let mut offsets = Vec::with_capacity(flat.lines.len() + 1);
+    let mut selected = Vec::new();
+    let mut lines = std::mem::take(&mut flat.lines).into_iter();
+    let mut included = Vec::new();
+    let mut replayed = 0;
+    let mut deferred_predicates = Vec::new();
+    let mut functions = crate::front::Functions::default();
+    // Only the original cards delimit control blocks. Expand selected files
+    // at their include sites before deciding what a bare run executes.
+    while let Some(mut line) = included.pop().or_else(|| {
+        offsets.push(selected.len());
+        lines.next()
+    }) {
+        let top = depth.top_level(&line);
+        let (cmd, args) = super::split(&line.text);
+        let directive = if top && line.spice {
+            cmd.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let keep = guards
+            .select(&directive, || -> Result<_> {
+                let predicate = functions.expression(args)?;
+                flat.control
+                    .check_temperature_expression(&predicate, &defs)?;
+                let value = crate::front::sweep_value(&predicate, &defs)?;
+                // A later unconditional reset can itself be pending replay.
+                if !flat.deferred_controls.is_empty() && !cards.invocation.sequential {
+                    deferred_predicates.push(predicate.into_owned());
+                }
+                flat.conditions.path.push(value != 0.);
+                Ok(value)
+            })
+            .map_err(|e| super::located(Some(&line.origin), e))?;
+        if keep {
+            if top && line.is_include() {
+                let file = input::selected_include(
+                    &line,
+                    &mut cards.inputs,
+                    cards.preloaded.campaign.as_deref(),
+                )?;
+                replayed = crate::cards::replay_budget(replayed, file.len())?;
+                included.extend(file.into_iter().rev());
+                continue;
+            }
+            // A selected file can declare a function used by a later
+            // predicate or parameter in its caller.
+            if directive == ".func" {
+                line.declare_function(&mut functions)?;
+                continue;
+            }
+            // Parameters can feed the next predicate. Bind device and
+            // subcircuit calls together once the selected scope is complete.
+            if directive == ".param" && !functions.is_empty() {
+                line.expand_functions(&functions)?;
+            }
+            if directive == ".param" || (top && !line.spice && super::is_parameters(&line.text)) {
+                let values = sweep::top_defaults(std::slice::from_ref(&line))?;
+                // Selected declarations affect later predicates, but a
+                // step coordinate still overrides its declared default.
+                defs.extend(
+                    values
+                        .into_iter()
+                        .filter(|(k, _)| !coordinates.contains_key(k) && !sets.contains(k)),
+                );
+            }
+            selected.push(line);
+        }
+    }
+    guards.finish()?;
+    flat.lines = selected;
+    flat.remap(&offsets);
+    let guarded = flat.select_blocks()?;
+    if guarded.is_some() {
+        flat.control.reject_conditional_reset()?;
+    }
+    input::included_functions(flat, functions)?;
+    if flat.control.resets_temperature() {
+        for predicate in deferred_predicates {
+            flat.control
+                .check_temperature_expression(&predicate, &defs)?;
+        }
+        check_step_temperatures(&flat.lines, &defs, &flat.control)?;
+    }
+    Ok(guarded)
+}
+
+pub(super) fn check_step_temperatures(
+    lines: &[Line],
+    defs: &BTreeMap<String, String>,
+    control: &crate::cards::ControlState,
+) -> Result<()> {
+    let mut depth = sweep::ScopeDepth::default();
+    for line in lines.iter().filter(|l| depth.top_level(l) && l.spice) {
+        let (cmd, args) = super::split(&line.text);
+        if cmd.eq_ignore_ascii_case(".step") {
+            if let Some(step) = crate::front::step_header(args) {
+                control.check_temperature_expression(step.operands, defs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Epoch<'_> {
-    fn select(&self, bindings: BTreeMap<String, String>, cards: &mut Cards) -> Result<Selection> {
+    fn select(
+        &self,
+        coordinates: BTreeMap<String, String>,
+        point: bool,
+        cards: &mut Cards,
+    ) -> Result<Selection> {
         let source = self.source;
-        let mut flat = input::select(
-            source.src,
-            source.path,
-            source.dir,
-            &mut cards.inputs,
-            Conditions {
-                ahdl: source.ahdl.clone(),
-                bindings,
+        let mut bindings = self.defaults.clone();
+        bindings.extend(coordinates.clone());
+        let conditions = Conditions {
+            ahdl: source.ahdl.clone(),
+            bindings,
+            ..Default::default()
+        };
+        let mut flat = match source.deck {
+            Deck::Spice(original) => input::Flat {
+                lines: original.lines.clone(),
+                control_blocks: original.control_blocks.clone(),
+                deferred_controls: original.deferred_controls.clone(),
+                control: original.control.clone(),
+                conditions,
                 ..Default::default()
             },
-            cards.preloaded.campaign.as_deref(),
-            cards.invocation,
-        )?;
-        if cards.invocation.sequential && flat.control.program != cards.control.program {
-            return Err("structural condition changes the control program".into());
+            Deck::Native(src, path) => {
+                let mut flat = input::select(
+                    src,
+                    path,
+                    source.dir,
+                    &mut cards.inputs,
+                    conditions,
+                    cards.preloaded.campaign.as_deref(),
+                    cards.invocation,
+                )?;
+                if cards.invocation.sequential && flat.control.program != cards.control.program {
+                    return Err("structural condition changes the control program".into());
+                }
+                super::sampling::prepare_widths(
+                    &mut flat.lines,
+                    cards.analysis.as_deref() == Some("dcmatch"),
+                )?;
+                flat
+            }
+        };
+        let deferred = !flat.deferred_controls.is_empty();
+        let select = point && (source.nominal.is_empty() || deferred);
+        if select {
+            if let Some(opening) = select_spice_guards(&mut flat, &coordinates, cards)? {
+                flat.control.check_guarded_outputs(&opening)?;
+            }
+            if deferred {
+                flat.control.check_sweep(source.wanted)?;
+                flat.control.finish()?;
+                if cards.invocation.sequential || flat.control.present && !cards.control.present {
+                    cards.control = flat.control.clone();
+                }
+            }
         }
-        super::sampling::prepare_widths(
-            &mut flat.lines,
-            cards.analysis.as_deref() == Some("dcmatch"),
-        )?;
-        let runs = flat.control_runs(source.wanted);
+        let transient = point
+            && flat.control.present
+            && source.wanted == Some("tran")
+            && !cards.invocation.sequential;
+        if select && !cards.invocation.sequential && !transient && flat.control.present {
+            let (kind, deck) = Template::active_sweep(&flat.lines, &flat.control, source.wanted)?;
+            Template::select_options(&mut flat.lines, &flat.control, kind, deck, 0)?;
+        }
+        let mut runs = flat.control_runs(source.wanted);
+        let deck_tran =
+            transient && Template::active_sweep(&flat.lines, &flat.control, source.wanted)?.1;
+        if transient && !deck_tran {
+            flat.skip_deck_runs(&mut runs);
+        }
         if runs.len() <= 1 {
             flat.select_control(&runs, 0)?;
         } else if self.index.is_some() {
@@ -456,6 +819,7 @@ impl Epoch<'_> {
             path,
             lines,
             runs,
+            deck_tran,
             amsd,
         })
     }
@@ -499,13 +863,16 @@ impl Epoch<'_> {
                 return Ok(());
             };
             let defaults = layout.top_defaults()?;
+            let Deck::Native(text, path) = source.deck else {
+                return Ok(());
+            };
             if stats.names().any(|k| defaults.contains_key(k)) {
                 layout.replay = Some(Box::new(Replay {
                     ahdl: source.ahdl.clone(),
                     invocation,
                     campaign: campaign.clone(),
-                    src: src.get_or_insert_with(|| Arc::from(source.src)).clone(),
-                    file: source.path.into(),
+                    src: src.get_or_insert_with(|| Arc::from(text)).clone(),
+                    file: path.into(),
                     wanted: wanted.map(str::to_owned),
                     plot,
                     plot_count,
@@ -529,9 +896,13 @@ impl Epoch<'_> {
             cards.source_mode(),
             batch.schedule(),
             cards.invocation.sequential,
+            crate::front::analysis_cards::Single::requested(cards),
         )?;
         sweep::rebuild_dc(&mut schedule_lines, wanted)?;
-        let defs = sweep::top_defaults(batch.schedule().unwrap_or(&schedule_lines))?;
+        let defs = match source.deck {
+            Deck::Spice(_) => grid_defaults(&schedule_lines, &BTreeMap::new(), campaign.as_ref())?,
+            Deck::Native(..) => sweep::top_defaults(batch.schedule().unwrap_or(&schedule_lines))?,
+        };
         let mut grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
         if let Some(targets) = batch.targets() {
             grid.source_steps.extend(targets.iter().cloned());
@@ -543,7 +914,25 @@ impl Epoch<'_> {
         } else {
             lines
         };
+        let guarded_batch = invocation.sequential
+            && matches!(source.deck, Deck::Spice(flat) if !flat.deferred_controls.is_empty());
         if rows.is_none() && grid.shape.axes().is_empty() {
+            // A .data table can belong to another analysis. Deferred SPICE
+            // guards still need one complete selection, even without axes.
+            let point;
+            let (lines, runs, deck_tran) = if source.nominal.is_empty() {
+                point = self.select(BTreeMap::new(), true, cards)?;
+                let lines = point
+                    .lines
+                    .ok_or("structural condition changes the alter analyses")?;
+                (lines, point.runs.as_slice(), point.deck_tran)
+            } else {
+                (lines, runs, false)
+            };
+            if guarded_batch {
+                return Template::compile_batch(&lines, dir, self.index, cards);
+            }
+            cards.has_control_output |= runs.iter().any(ControlRun::has_output);
             let mut nominal = source.nominal.clone();
             let previous = if let Some(selected) = selection {
                 nominal.clone_from(&selected.path);
@@ -558,7 +947,16 @@ impl Epoch<'_> {
             } else {
                 None
             };
-            for (plot, lines) in input::plots(lines, runs) {
+            for (plot, mut lines) in input::plots(lines, runs)? {
+                if wanted == Some("tran") && cards.control.resets_options() {
+                    Template::select_options(
+                        &mut lines,
+                        &cards.control,
+                        "tran",
+                        deck_tran,
+                        plot.unwrap_or(0),
+                    )?;
+                }
                 compile(
                     lines,
                     batch,
@@ -567,6 +965,9 @@ impl Epoch<'_> {
                     runs.len().max(1),
                     cards,
                 )?;
+                if let Some(template) = cards.spectre.last_mut() {
+                    template.deck_tran = deck_tran;
+                }
             }
             if let Some(config) = previous {
                 cards.cosim_config = config;
@@ -599,6 +1000,13 @@ impl Epoch<'_> {
         crate::limits::points("Spectre sweep", count)?;
         let mut plots = Vec::<Plot>::new();
         let mut paths = BTreeMap::new();
+        let mut batch_paths = BTreeMap::new();
+        let spice_temp = matches!(source.deck, Deck::Spice(_))
+            && sweep::defaults_with_temperature(&schedule_lines)?.1;
+        let predicates = match source.deck {
+            Deck::Spice(original) if count > 1 => fixed_predicates(&original.lines),
+            _ => None,
+        };
         for point in 0..count {
             if let Some(group) = partial {
                 if !group.contains(point, &grid.shape, rows.as_ref())? {
@@ -610,8 +1018,8 @@ impl Epoch<'_> {
                 .flat_map(|r| r.bindings(point / inner))
                 .map(|(name, value)| (name.clone(), value))
                 .collect();
-            let select_prefix = |prefix: &BTreeMap<String, f64>, cards: &mut Cards| {
-                let mut active = self.defaults.clone();
+            let parameters = |prefix: &BTreeMap<String, f64>| {
+                let mut active = BTreeMap::new();
                 bind_coordinates(
                     &mut active,
                     prefix
@@ -619,10 +1027,24 @@ impl Epoch<'_> {
                         .filter(|(k, _)| !grid.source_steps.contains(*k))
                         .map(|(k, &v)| (k, v)),
                 );
-                self.select(active, cards)
+                if grid.shape.is_temperature("temper") {
+                    if let Some(temp) = active.get("temp").cloned() {
+                        active.insert("temper".into(), temp);
+                        if spice_temp {
+                            active.remove("temp");
+                        }
+                    }
+                }
+                active
             };
             let coordinates = grid.structural_coordinates(point % inner, bindings, |prefix| {
-                let selected = select_prefix(prefix, cards)?;
+                if predicates.is_some() {
+                    return Ok(defs.clone());
+                }
+                if let Deck::Spice(original) = source.deck {
+                    return grid_defaults(&original.lines, prefix, campaign.as_ref());
+                }
+                let selected = self.select(parameters(prefix), false, cards)?;
                 let lines = selected
                     .lines
                     .ok_or("structural condition changes the alter analyses")?;
@@ -637,24 +1059,79 @@ impl Epoch<'_> {
                     sweep::top_defaults(branch.schedule().unwrap_or(&lines))
                 })
             })?;
-            let Selection {
-                path,
-                lines,
-                runs,
-                amsd,
-            } = select_prefix(&coordinates, cards)?;
-            let lines = lines.ok_or("structural condition changes the alter analyses")?;
+            let active = parameters(&coordinates);
+            let mut selected = None;
+            let path = if let Some(predicates) = &predicates {
+                let mut flat = input::Flat {
+                    lines: predicates.clone(),
+                    ..Default::default()
+                };
+                flat.conditions.bindings.clone_from(&defs);
+                flat.conditions.bindings.extend(active.clone());
+                select_spice_guards(&mut flat, &active, cards)?;
+                flat.conditions.path
+            } else {
+                std::mem::take(
+                    &mut selected
+                        .insert(self.select(active.clone(), true, cards)?)
+                        .path,
+                )
+            };
+            if guarded_batch {
+                // A selected program and its implicit deck analyses share
+                // the same point mask. Compile each path once, in first-use order.
+                let group = match batch_paths.entry(path) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let point = match selected {
+                            Some(point) => point,
+                            None => self.select(active, true, cards)?,
+                        };
+                        let lines = point
+                            .lines
+                            .ok_or("structural condition changes the alter analyses")?;
+                        Template::compile_batch(&lines, dir, self.index, cards)?;
+                        let schedule = &mut cards.batch_schedule;
+                        schedule.mixed = true;
+                        schedule
+                            .programs
+                            .push(std::mem::take(&mut cards.control.program));
+                        schedule.ends.push(cards.spectre_batch.len());
+                        *entry.insert(schedule.ends.len() - 1)
+                    }
+                };
+                cards.batch_schedule.points.push(group);
+                continue;
+            }
             let group = if analysis.is_some() && path != *nominal_path {
-                schedules.select(&path, &lines, point, cards)?
+                let lines = selected
+                    .as_ref()
+                    .and_then(|s| s.lines.as_deref())
+                    .ok_or("structural condition changes the alter analyses")?;
+                schedules.select(&path, lines, point, cards)?
             } else {
                 None
             };
             let indices = match paths.entry((path, group.map(|(index, _)| index))) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
+                    let Selection {
+                        lines,
+                        runs,
+                        deck_tran,
+                        amsd,
+                        path,
+                    } = match selected {
+                        Some(selection) => selection,
+                        None => self.select(active, true, cards)?,
+                    };
+                    if predicates.is_some() && path != entry.key().0 {
+                        return Err("structural condition changes during guard selection".into());
+                    }
+                    let lines = lines.ok_or("structural condition changes the alter analyses")?;
                     // Reapply the same declaration filter after a branch change.
                     // In particular, two DC cards can have distinct sweep axes.
-                    let (lines, lowering) = match (&scheduled, analysis) {
+                    let (mut lines, lowering) = match (&scheduled, analysis) {
                         (Some(selected), _) if entry.key().0 == *nominal_path => {
                             (selected.clone(), batch)
                         }
@@ -667,9 +1144,19 @@ impl Epoch<'_> {
                     cards.has_control_output |= runs.iter().any(ControlRun::has_output);
                     if runs.len() > 1 {
                         super::parameters::validate(&lines)?;
+                        sweep::share_tran_table(&mut lines, rows.as_ref())?;
                     }
                     let mut indices = Vec::new();
-                    for (plot, lines) in input::plots(lines, &runs) {
+                    for (plot, mut lines) in input::plots(lines, &runs)? {
+                        if wanted == Some("tran") && cards.control.resets_options() {
+                            Template::select_options(
+                                &mut lines,
+                                &cards.control,
+                                "tran",
+                                deck_tran,
+                                plot.unwrap_or(0),
+                            )?;
+                        }
                         let mut branch = Cards {
                             invocation,
                             sens_rc: cards.sens_rc.clone(),
@@ -702,6 +1189,7 @@ impl Epoch<'_> {
                             .spectre
                             .pop()
                             .ok_or("conditional sweep requires a Spectre circuit")?;
+                        template.deck_tran = deck_tran;
                         validate_grid(&template, &grid, rows.as_ref())?;
                         // Independent batch points can save nodes local to each arm.
                         // A single DC parameter curve must retain the same outputs.

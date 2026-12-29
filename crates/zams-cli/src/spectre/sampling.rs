@@ -485,7 +485,14 @@ impl BatchGroup {
         // steps. Ordinary source operands bind separately at each corner.
         let mut lines = self.lines.clone();
         super::statistics::Statistics::take(&mut lines)?;
-        let (rows, _) = super::sweep::take(&mut lines, wanted, mode, Some(&self.lines), false)?;
+        let (rows, _) = super::sweep::take(
+            &mut lines,
+            wanted,
+            mode,
+            Some(&self.lines),
+            false,
+            Default::default(),
+        )?;
         super::sweep::rebuild_dc(&mut lines, wanted)?;
         Ok(DirectGrid {
             steps: super::sweep::inner_grid(&lines, &self.grid.defaults, None, true)?,
@@ -1406,15 +1413,28 @@ impl<'a> Replay<'a> {
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<Vec<SpiceLine>> {
         let directive = self.card(index)?;
-        let mut lines =
+        let lines =
             super::input::selected_include(directive, inputs, self.layout.campaign.as_deref())?;
+        // The reader already locates include errors. Add the caller's
+        // location only for errors translating the selected cards.
+        let origin = directive.origin.clone();
+        self.translate_include(index, lines, inputs)
+            .map_err(|e| super::located(Some(&origin), e))
+    }
+
+    fn translate_include(
+        &mut self,
+        index: usize,
+        mut lines: Vec<Line>,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<Vec<SpiceLine>> {
         if self.layout.batch {
             let cards = batch_lines(&lines, self.layout.cards.len() + self.included.len())?;
             self.included.extend(lines);
             return Ok(cards);
         }
         if let Some(initial) = &self.layout.axis_guards {
-            let at = directive.origin.clone();
+            let at = self.card(index)?.origin.clone();
             let state = self.axis_guards.get_or_insert_with(|| initial.clone());
             state.check(&lines, Some(at))?;
         }

@@ -500,6 +500,7 @@ pub(super) fn defaults_with_temperature(
     let mut scope = ScopeDepth::default();
     let mut guards = super::parameters::Guards::default();
     for line in lines {
+        // Only unconditional defaults are visible before arm selection.
         if !scope.top_level(line) || guards.guarded(line) {
             continue;
         }
@@ -989,6 +990,72 @@ impl Sweep {
     }
 }
 
+// A transient table belongs to the whole sweep. Preserve its reference
+// when a plot drops the original command, including on a bare run.
+pub(super) fn share_tran_table(lines: &mut [Line], rows: Option<&RowAxis>) -> Result<()> {
+    let Some(table) = rows
+        .filter(|r| r.swept_analyses.contains(".tran"))
+        .and_then(|r| r.name.as_ref())
+    else {
+        return Ok(());
+    };
+    let mut depth = ScopeDepth::default();
+    for line in lines {
+        if depth.top_level(line) && line.spice {
+            let (cmd, args) = split(&line.text);
+            if cmd.eq_ignore_ascii_case(".tran")
+                && crate::rows::data_reference(cmd, args)?.is_none()
+            {
+                line.text.push_str(&format!(" sweep data={table}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn take_spice_table(
+    lines: &mut Vec<Line>,
+    wanted: &str,
+    single: crate::front::analysis_cards::Single,
+) -> Result<Option<RowAxis>> {
+    // Use the same row axis for scheduling and compiling each plot.
+    // The SPICE reader removes tables and rewrites the analysis in
+    // place, preserving the order and origins of surviving cards.
+    let mut spice = lines
+        .iter()
+        .filter(|l| l.spice)
+        .map(|l| zams_solve::SpiceLine {
+            text: l.text.clone(),
+            source: Some(l.origin.clone()),
+        })
+        .collect();
+    let analysis = match wanted {
+        "op" | "dcmatch" => "dc",
+        "acmatch" => "ac",
+        other => other,
+    };
+    let rows = crate::rows::hspice(&mut spice, Some(analysis), single)?;
+    let mut remaining = spice.into_iter().peekable();
+    lines.retain_mut(|line| {
+        if !line.spice {
+            return true;
+        }
+        let Some(card) = remaining.next_if(|l| l.source.as_ref() == Some(&line.origin)) else {
+            return false;
+        };
+        line.text = card.text;
+        true
+    });
+    if let Some(card) = remaining.next() {
+        return Err(crate::front::located(
+            &card,
+            "unmatched SPICE card after .data table selection",
+        )
+        .into());
+    }
+    Ok(rows)
+}
+
 pub(super) fn requested<'a>(lines: &[Line], wanted: Option<&'a str>) -> Option<&'a str> {
     match wanted {
         Some("sens")
@@ -1015,6 +1082,7 @@ pub(super) fn take(
     mode: SourceMode,
     schedule: Option<&[Line]>,
     batch: bool,
+    single: crate::front::analysis_cards::Single,
 ) -> Result<(Option<RowAxis>, bool)> {
     // None means inventory all analyses. Keep OP distinct until inline DC
     // scans have been separated from explicit sweep blocks.
@@ -1056,6 +1124,16 @@ pub(super) fn take(
             )
     });
     if !has_blocks && dc.is_none() {
+        // Consume tables even when only a different analysis uses them.
+        // No table or foreign sweep should reach the native solver.
+        if let Some(kind) = wanted.filter(|_| {
+            lines
+                .iter()
+                .any(|l| l.spice && split(&l.text).0.eq_ignore_ascii_case(".data"))
+        }) {
+            let rows = take_spice_table(lines, kind, single)?;
+            return Ok((rows, true));
+        }
         return Ok((None, changed));
     }
     // An explicit sweep around a DC operating point also applies to OP.
@@ -1234,16 +1312,20 @@ pub(super) fn take(
     Ok((selected, changed))
 }
 
+pub(super) fn source_steps(lines: &[Line]) -> Result<BTreeSet<String>> {
+    let sources = crate::front::Sources::from_steps(
+        lines.iter().filter(|l| l.spice).map(|l| l.text.as_str()),
+    );
+    super::sampling::source_steps(lines, &sources)
+}
+
 pub(super) fn inner_grid(
     lines: &[Line],
     defs: &BTreeMap<String, String>,
     rows: Option<&RowAxis>,
     structural: bool,
 ) -> Result<crate::front::StepGrid> {
-    let sources = crate::front::Sources::from_steps(
-        lines.iter().filter(|l| l.spice).map(|l| l.text.as_str()),
-    );
-    let targets = super::sampling::source_steps(lines, &sources)?;
+    let targets = source_steps(lines)?;
     let mut scope = ScopeDepth::default();
     let spice = lines
         .iter()
@@ -1343,10 +1425,17 @@ mod tests {
                 &mut Default::default(),
             )?
             .lines;
-            let err = take(&mut lines, Some("dc"), SourceMode::Bias, None, false)
-                .err()
-                .unwrap()
-                .to_string();
+            let err = take(
+                &mut lines,
+                Some("dc"),
+                SourceMode::Bias,
+                None,
+                false,
+                Default::default(),
+            )
+            .err()
+            .unwrap()
+            .to_string();
             assert!(
                 err.contains("restart.scs:3:")
                     && err.contains("restart=no")
@@ -1389,7 +1478,14 @@ op1 dc
         assert!(sources.contains(0, "IBIAS"));
         assert!(sources.contains(0, "Drive"));
         assert!(!sources.contains(0, "drive"));
-        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias, None, false)?;
+        let (axis, _) = take(
+            &mut lines,
+            Some("dc"),
+            SourceMode::Bias,
+            None,
+            false,
+            Default::default(),
+        )?;
         assert!(axis.is_none());
         assert!(lines.last().unwrap().outer.is_some());
         Ok(())
@@ -1412,7 +1508,14 @@ op1 dc
             &mut Default::default(),
         )?
         .lines;
-        let (axis, _) = take(&mut lines, Some("dc"), SourceMode::Bias, None, false)?;
+        let (axis, _) = take(
+            &mut lines,
+            Some("dc"),
+            SourceMode::Bias,
+            None,
+            false,
+            Default::default(),
+        )?;
         let axis = axis.unwrap();
         assert_eq!(axis.columns, ["bias"]);
         assert_eq!(axis.rows, [[2.], [3.]]);

@@ -12247,6 +12247,1815 @@ fn reversing_dc_measurements_follow_the_selected_leg_and_source_alias() {
     }
 }
 
+fn analysis_at_threads(deck: &Deck, cmd: &str, args: &[&str], threads: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&deck.0)
+        .env("RAYON_NUM_THREADS", threads)
+        .args(analysis_command::args(cmd))
+        .args(["test.sp", "--threads", threads])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+// Compare round-trippable CSV values and measurement logs byte for byte.
+fn deterministic_analysis(deck: &Deck, cmd: &str, args: &[&str]) -> (String, String) {
+    let run = |threads| {
+        let result = analysis_at_threads(deck, cmd, args, threads);
+        assert!(result.status.success(), "{result:?}");
+        (
+            String::from_utf8(result.stdout).unwrap(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    serial
+}
+
+#[test]
+fn single_analysis_rejects_the_second_active_card_1375() {
+    let devices = "V1 a 0 0 AC 1
+V2 b 0 0
+R1 a out {agauss(1k,10,1)}
+R2 b fb 2k
+Vp out fb 0";
+    let circuit = format!("two sweeps\n{devices}");
+    let deck = Deck::new(&circuit);
+    let reject = |cmd, args: &[&str], location: &str, message: &str| {
+        let run = deck.run(cmd, args);
+        assert_eq!(run.status.code(), Some(3), "{cmd} {args:?}: {run:?}");
+        assert!(run.stdout.is_empty(), "{run:?}");
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(err.contains(location) && err.contains(message), "{err}");
+        assert!(err.contains("Use zams DECK or zams -b DECK"), "{err}");
+    };
+    for (kind, first, second) in [
+        ("dc", ".dc V1 0 1 .5", ".DC V2 0 1 .5"),
+        ("ac", ".ac lin 3 1meg 3meg", ".AC lin 3 10meg 30meg"),
+        ("tran", ".tran 1u 4u", ".TRAN 1u 2u"),
+        ("stb", ".stb Vp dec 5 1 1meg", ".STB Vp dec 5 1 10"),
+    ] {
+        let message = format!("multiple .{kind} analysis cards");
+        let cmd = if kind == "tran" { "sim" } else { kind };
+        let probe = if kind == "stb" {
+            &[][..]
+        } else {
+            &["--probe", "v(out)"]
+        };
+        for (header, guard, end) in [
+            ("two sweeps", "", ""),
+            (MIXED_CONTROL_HEADER, "", ""),
+            (
+                MIXED_CONTROL_HEADER,
+                ".step param en list 0 1\n.if en\n",
+                ".endif\n",
+            ),
+        ] {
+            let prefix = format!("{header}\n{devices}\n{first}\n{guard}");
+            let location = format!("test.sp:{}:", prefix.lines().count() + 1);
+            deck.write("test.sp", &format!("{prefix}{second}\n{end}.end"));
+            reject(cmd, probe, &location, &message);
+            reject(
+                "mc",
+                &[
+                    "--analysis",
+                    kind,
+                    "--runs",
+                    "4",
+                    "--probe",
+                    if kind == "stb" { "magnitude" } else { "v(out)" },
+                ],
+                &location,
+                &message,
+            );
+            if guard.is_empty() {
+                assert_eq!(batch_report(&deck, &[])["runs"].array().len(), 2);
+            }
+        }
+    }
+
+    let spec = [
+        "--analysis",
+        "dc",
+        "--runs",
+        "20",
+        "--seed",
+        "123",
+        "--spec",
+        "x < 0.5",
+        "--report",
+        "summary",
+    ];
+    deck.write(
+        "test.sp",
+        &format!(
+            "{circuit}\n.dc V1 0 1 .5\n.if 1\n.include second.inc\n.endif\n.meas dc x max v(out)"
+        ),
+    );
+    for second in [
+        ".dc V2 0 1 .5",
+        ".dc temp 27 37 10",
+        ".dc R1 1k 2k 1k",
+        ".dc V2 list 0 1",
+    ] {
+        deck.write("second.inc", second);
+        reject(
+            "dc",
+            &["--probe", "v(out)"],
+            "second.inc:1:",
+            "multiple .dc",
+        );
+        reject("mc", &spec, "second.inc:1:", "multiple .dc");
+        assert_eq!(
+            batch_report(&deck, &[])["runs"].array().len(),
+            2,
+            "{second}"
+        );
+    }
+    deck.write("second.inc", "* only the first sweep");
+    let (csv, _) = deterministic_analysis(&deck, "mc", &spec);
+    assert!(csv.trim_end().ends_with(",0,0"), "{csv}");
+
+    deck.write(
+        "test.sp",
+        &format!("{circuit}\n.dc data=d\n.dc data=d\n.data d bias\n1\n.enddata\n.param bias=0"),
+    );
+    reject("dc", &["--probe", "v(out)"], "test.sp:8:", "multiple .dc");
+    assert_eq!(batch_report(&deck, &[])["runs"].array().len(), 2);
+
+    let commands = format!("{circuit}\n.control\nac lin 3 1meg 3meg\nac lin 3 10meg 30meg\n.endc");
+    deck.write("test.sp", &commands);
+    for cmd in ["ac", "acmatch"] {
+        reject(
+            cmd,
+            &["--probe", "v(out)"],
+            "test.sp:9:",
+            "multiple .control ac sweeps",
+        );
+    }
+    reject("xf", &["--probe", "v(out)"], "test.sp:9:", "multiple .ac");
+    deck.write("test.sp", &format!("{commands}\n.xf V(out) lin 1 1k 1k"));
+    assert!(output(deck.run("xf", &[])).contains("1000,"));
+}
+
+#[test]
+fn single_analysis_counts_native_and_spice_ac_in_source_order() {
+    let native = "simulator lang=spectre\nac1 ac start=1k stop=2k lin=2";
+    let spice = "simulator lang=spice\n.ac lin 2 3k 4k";
+    for (first, second) in [(native, spice), (spice, native)] {
+        let deck = Deck::new(&format!(
+            "{MIXED_CONTROL_HEADER}\nV1 out 0 DC 1 AC 1\n{first}\n{second}"
+        ));
+        let run = deck.run("ac", &["--probe", "v(out)"]);
+        assert_eq!(run.status.code(), Some(3), "{run:?}");
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            error.contains("test.sp:8: multiple .ac analysis cards"),
+            "{error}"
+        );
+        assert!(error.contains("Use zams DECK or zams -b DECK"), "{error}");
+        assert_eq!(batch_report(&deck, &[])["runs"].array().len(), 2);
+    }
+}
+
+#[test]
+fn single_analysis_rejects_duplicate_native_transients_with_or_without_spice() {
+    for suffix in ["", "\nsimulator lang=spice\n.include load.inc"] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+drive (out 0) vsource dc=1
+first tran stop=2u step=1u
+second tran stop=4u step=1u{suffix}"
+        ));
+        deck.write("load.inc", "R1 out 0 1k");
+        let run = deck.run("sim", &["--probe", "v(out)"]);
+        assert_eq!(run.status.code(), Some(3), "{run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr)
+                .contains("test.sp:4: multiple .tran analysis cards"),
+            "{run:?}"
+        );
+        assert_eq!(batch_report(&deck, &[])["runs"].array().len(), 2);
+    }
+}
+
+#[test]
+fn single_analysis_checks_only_the_selected_sweep_per_case() {
+    // Mixed decks use native Spectre alterations, so exercise each SPICE
+    // guard arm directly there and keep the SPICE .alter replacement too.
+    for (header, enabled, alter, rows) in [
+        ("conditional", 1, "\n.alter longer\n.dc V1 0 2 1", 6),
+        (MIXED_CONTROL_HEADER, 1, "", 3),
+        (MIXED_CONTROL_HEADER, 0, "", 7),
+    ] {
+        let deck = Deck::new(&format!(
+            "{header}
+V1 out 0 0
+.param enabled={enabled}
+.if enabled
+.dc V1 0 1 1
+.else
+.dc V1 0 5 1
+.endif
+.ac lin 3 1 10
+.ac lin 3 10 100{alter}"
+        ));
+        let (csv, _) = deterministic_analysis(&deck, "dc", &["--probe", "v(out)"]);
+        assert_eq!(csv.lines().count(), rows, "{csv}");
+    }
+}
+
+// A SPICE language header alone can still take the plain SPICE reader.
+const MIXED_CONTROL_HEADER: &str =
+    "simulator lang=spectre\nanchor (ref 0) resistor r=1k\nsimulator lang=spice";
+const THERMAL_DIVIDER: &str = "V1 in 0 DC 1 AC 1
+R1 in out 1k tc1=10m
+R2 out 0 1k
+.temp 27";
+
+fn deterministic_batch(deck: &Deck) -> String {
+    let run = |threads| {
+        let result = run_spice(deck, &["--json", "--threads", threads]);
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let serial = run("1");
+    assert_eq!(
+        serial,
+        run("4").replacen(r#""threads":4"#, r#""threads":1"#, 1)
+    );
+    serial
+}
+
+#[test]
+fn control_batch_shared_commands_keep_guarded_analysis_points() {
+    let deck = Deck::new("");
+    for (values, order) in [("0 1", [0., 1.]), ("1 0", [1., 0.])] {
+        let run = |otherwise: &str, program: &str| {
+            deck.write(
+                "test.sp",
+                &format!(
+                    "plain
+V1 out 0 DC 1 AC 1
+.step param en list {values}
+.if en
+.ac lin 2 3k 4k
+{otherwise}
+.endif
+.control
+{program}
+.endc"
+                ),
+            );
+            let report = json::parse(&deterministic_batch(&deck));
+            report["runs"]
+                .array()
+                .iter()
+                .map(|r| {
+                    assert_eq!(r["analysis"].string(), "ac");
+                    let rows = r["table"]["rows"].array();
+                    assert_eq!(rows.len(), 2);
+                    (
+                        r["coordinates"]["en"].number(),
+                        rows[0].at(0),
+                        rows[1].at(0),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let otherwise = ".else\n.ac lin 2 1k 2k";
+        let declared = order.map(|en| (en, 1000. + 2000. * en, 2000. + 2000. * en));
+        let explicit = order.map(|en| (en, 5000., 6000.));
+        assert_eq!(run(otherwise, "run"), declared);
+        assert_eq!(run("", "run"), [(1., 3000., 4000.)]);
+        assert_eq!(run(otherwise, "ac lin 2 5k 6k"), explicit);
+        assert_eq!(
+            run(otherwise, "run\nac lin 2 5k 6k"),
+            [declared, explicit].concat()
+        );
+    }
+}
+
+#[test]
+fn control_inactive_block_allows_unconditional_reset() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        for axis in ["", ".param x=0\n.step param x list 1 2"] {
+            let base = format!("{header}\n{THERMAL_DIVIDER}\n.param en=0\n{axis}");
+            let program = ".control\noption temp=77\ntran 1u 2u\nreset\ntran 1u 2u\n.endc";
+            let deck = Deck::new(&format!("{base}\n{program}"));
+            let run = || deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+            let expected = run();
+            deck.write(
+                "test.sp",
+                &format!("{base}\n.if en\n.control\nquit\n.endc\n.endif\n{program}"),
+            );
+            assert_eq!(run(), expected);
+        }
+    }
+}
+
+#[test]
+fn control_inactive_blocks_leave_deck_sweeps_intact() {
+    let deck = Deck::new("");
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let base = format!("{header}\nV1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 fb 0 1k\nVp out fb 0");
+        for (cmd, cards, command) in [
+            ("ac", ".ac lin 2 1k 2k", "ac lin 2 3k 4k"),
+            ("dc", ".dc V1 0 1 1", "dc V1 2 3 1"),
+            ("stb", ".stb Vp lin 2 1k 2k", "stb Vp lin 2 3k 4k"),
+            ("xf", ".xf V(out) lin 2 1k 2k", "xf V(out) lin 2 3k 4k"),
+            (
+                "xf",
+                ".xf V(out) lin 2 1k 2k\n.ac lin 2 5k 6k",
+                "xf V(out) lin 2 3k 4k",
+            ),
+            ("tran", ".tran 1u 2u", "tran 1u 3u"),
+        ] {
+            let args = if matches!(cmd, "stb" | "xf") {
+                &[][..]
+            } else {
+                &["--probe", "v(out)"]
+            };
+            let run = |src: &str| {
+                deck.write("test.sp", src);
+                (
+                    deterministic_analysis(&deck, cmd, args),
+                    deterministic_batch(&deck),
+                )
+            };
+            for (defs, guard) in [("", "0"), (".param en=0", "en")] {
+                let src = format!("{base}\n{defs}\n{cards}");
+                let block = format!("{src}\n.if {guard}\n.control\n{command}\n.endc\n.endif");
+                assert_eq!(run(&block), run(&src), "{block}");
+            }
+
+            // Compare each coordinate with the same grid and only its
+            // selected cards. With no script, batch runs both XF and AC.
+            for values in ["0 1", "1 0"] {
+                let src = format!("{base}\n.param en=0\n.step param en list {values}");
+                let block = format!("{src}\n{cards}\n.if en\n.control\n{command}\n.endc\n.endif");
+                let ((csv, log), batch) = run(&block);
+                let at = |csv: &str, batch: &str, en: f64| {
+                    let rows: Vec<_> = csv
+                        .lines()
+                        .skip(1)
+                        .filter(|l| l.split(',').next().unwrap().parse::<f64>().unwrap() == en)
+                        .map(str::to_owned)
+                        .collect();
+                    let report = json::parse(batch);
+                    let runs: Vec<_> = report["runs"]
+                        .array()
+                        .iter()
+                        .filter(|r| r["coordinates"]["en"].number() == en)
+                        .map(|r| format!("{:?} {:?}", r["analysis"], r["table"]))
+                        .collect();
+                    assert!(
+                        !rows.is_empty() && !runs.is_empty(),
+                        "{block}: {csv} {batch}"
+                    );
+                    (rows, runs)
+                };
+                for (en, selected) in [(0., cards.to_owned()), (1., format!(".{command}"))] {
+                    let ((expected, expected_log), report) = run(&format!("{src}\n{selected}"));
+                    assert_eq!(csv.lines().next(), expected.lines().next());
+                    assert_eq!(log, expected_log, "{block}");
+                    assert_eq!(at(&csv, &batch, en), at(&expected, &report, en), "{block}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn control_inactive_quit_does_not_stop_a_later_unconditional_block() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let base = format!("{header}\nV1 out 0 DC 1 AC 1\n.param en=0");
+        let later = ".control\nac lin 2 1k 2k\n.endc";
+        let deck = Deck::new(&format!("{base}\n{later}"));
+        let run = || {
+            (
+                deterministic_analysis(&deck, "ac", &["--probe", "v(out)"]),
+                deterministic_batch(&deck),
+            )
+        };
+        let expected = run();
+        deck.write(
+            "test.sp",
+            &format!("{base}\n.if en\n.control\nquit\n.endc\n.endif\n{later}"),
+        );
+        assert_eq!(run(), expected);
+        let before = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .args(["--json", "test.sp", "--threads", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(output(before), expected.1);
+    }
+}
+
+#[test]
+fn control_mixed_fixed_guard_selects_exports_before_opening_files() {
+    for en in [0, 1] {
+        for batch in [false, true] {
+            let run = |threads| {
+                let deck = Deck::new(&format!(
+                    "{MIXED_CONTROL_HEADER}\nV1 out 0 1\n.param en={en}\n.tran 1u 2u
+.save v(out)
+.if en
+.control
+run
+wrdata extra.dat v(out)
+.endc
+.endif"
+                ));
+                output(if batch {
+                    run_spice(&deck, &["--threads", threads])
+                } else {
+                    analysis_at_threads(&deck, "sim", &[], threads)
+                });
+                let data = deck.0.join("extra.dat");
+                assert_eq!(data.exists(), en == 1);
+                data.exists().then(|| fs::read(data).unwrap())
+            };
+            assert_eq!(run("1"), run("4"));
+        }
+    }
+}
+
+#[test]
+fn control_reset_rejects_measurements_on_the_wrong_side_of_reset_1392() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        for (kind, drive, command, probe) in [
+            ("dc", "1", "dc V1 0 1 1", "v(out)"),
+            ("ac", "1 ac 1", "ac lin 2 1 2", "vm(out)"),
+        ] {
+            for (measure, guard) in [
+                ("meas", ""),
+                (
+                    "measure",
+                    ".step param en list 0 1\n.if en\nR3 ref2 0 1k\n.endif\n",
+                ),
+            ] {
+                let deck = Deck::new(&format!(
+                    "{header}
+V1 in 0 {drive}
+R1 in out 1k tc1=10m
+R2 out 0 1k
+.temp 27
+.op
+{guard}.control
+option temp=77
+run
+{measure} {kind} hot find {probe} at=1
+reset
+{command}
+meas {kind} nom find {probe} at=1
+.endc"
+                ));
+                for threads in ["1", "4"] {
+                    let result = analysis_at_threads(&deck, kind, &["--probe", "v(out)"], threads);
+                    assert_eq!(result.status.code(), Some(3), "{header} {kind}: {result:?}");
+                    assert!(result.stdout.is_empty());
+                    let err = String::from_utf8_lossy(&result.stderr);
+                    assert!(
+                        err.contains("measurement") && err.contains("across reset"),
+                        "{err}"
+                    );
+                    assert!(!err.contains("hot = "), "{err}");
+                }
+            }
+        }
+    }
+}
+
+fn reject_guarded_control(deck: &Deck, sim_args: &[&str], expected: &str) {
+    let run = |threads| {
+        [
+            analysis_at_threads(deck, "sim", sim_args, threads),
+            run_spice(deck, &["--threads", threads]),
+        ]
+        .map(|result| {
+            assert_eq!(result.status.code(), Some(3), "{result:?}");
+            assert!(result.stdout.is_empty(), "{result:?}");
+            let err = String::from_utf8(result.stderr).unwrap();
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(err.matches("test.sp:").count(), 1, "{err}");
+            assert!(!deck.0.join("base.dat").exists() && !deck.0.join("extra.dat").exists());
+            err
+        })
+    };
+    assert_eq!(run("1"), run("4"));
+}
+
+#[test]
+fn control_guarded_plain_run_cannot_shift_another_blocks_export() {
+    let extra = ".if en\n.control\ntran 1u 3u\n.endc\n.endif";
+    for write in ["wrdata", "write"] {
+        let base = format!(".control\ntran 1u 2u\n{write} base.dat v(out)\n.endc");
+        for values in ["0 1", "1 0"] {
+            for (first, second, opening) in [(extra, base.as_str(), 5), (base.as_str(), extra, 9)] {
+                let deck = Deck::new(&format!(
+                    "plain\nV1 out 0 1\n.step param en list {values}\n{first}\n{second}"
+                ));
+                reject_guarded_control(
+                    &deck,
+                    &[],
+                    &format!("test.sp:{opening}: guarded .control output"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn control_guarded_plain_export_checks_sites_even_when_run_counts_match() {
+    let deck = Deck::new(
+        "plain
+V1 out 0 1
+.step param en list 1 0
+.if en
+.control
+tran 1u 3u
+.endc
+.else
+.control
+tran 1u 4u
+.endc
+.endif
+.control
+tran 1u 2u
+wrdata base.dat v(out)
+.endc",
+    );
+    reject_guarded_control(&deck, &[], "test.sp:5: guarded .control output");
+}
+
+#[test]
+fn control_guarded_plain_export_keeps_both_points_for_a_constant_schedule() {
+    let run = |threads| {
+        let deck = Deck::new(
+            "plain
+V1 out 0 {en}
+.step param en list 1 2
+.if en
+.control
+tran 1u 3u
+.endc
+.endif
+.control
+tran 1u 2u
+wrdata base.dat v(out)
+.endc",
+        );
+        let result = analysis_at_threads(&deck, "sim", &[], threads);
+        assert!(result.status.success(), "{result:?}");
+        fs::read_to_string(deck.0.join("base.dat")).unwrap()
+    };
+    let serial = run("1");
+    assert_eq!(serial, run("4"));
+    let values: Vec<f64> = serial
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        [0., 1., 1e-6, 1., 2e-6, 1., 0., 2., 1e-6, 2., 2e-6, 2.]
+    );
+}
+
+#[test]
+fn control_guarded_mixed_exports_fail_before_opening_either_file() {
+    for write in ["wrdata", "write"] {
+        let deck = Deck::new(&format!(
+            "{MIXED_CONTROL_HEADER}
+V1 out 0 1
+.step param en list 0 1
+.if en
+.control
+tran 1u 3u
+{write} extra.dat v(out)
+.endc
+.endif
+.control
+tran 1u 2u
+{write} base.dat v(out)
+.endc"
+        ));
+        reject_guarded_control(&deck, &[], "test.sp:7: guarded .control output");
+    }
+}
+
+#[test]
+fn control_guarded_mixed_exports_locate_the_block_after_an_unconditional_write() {
+    for write in ["wrdata extra.dat v(out)", ""] {
+        let deck = Deck::new(&format!(
+            "{MIXED_CONTROL_HEADER}
+V1 out 0 1
+.step param en list 0 1
+.control
+tran 1u 2u
+wrdata base.dat v(out)
+.endc
+.if en
+.control
+tran 1u 3u
+{write}
+.endc
+.endif"
+        ));
+        reject_guarded_control(&deck, &[], "test.sp:11: guarded .control output");
+    }
+}
+
+#[test]
+fn control_guarded_mixed_include_rejects_writes_before_opening_either_file() {
+    // A step selects the file per point. A fixed parameter selects it
+    // during sampling layout expansion instead.
+    for enable in [".step param en list 0 1", ".param en=1"] {
+        let deck = Deck::new(&format!(
+            "{MIXED_CONTROL_HEADER}
+V1 out 0 1
+{enable}
+.if en
+.include extra.inc
+.endif
+.control
+tran 1u 2u
+wrdata base.dat v(out)
+.endc"
+        ));
+        deck.write(
+            "extra.inc",
+            ".control\ntran 1u 3u\nwrdata extra.dat v(out)\n.endc",
+        );
+        reject_guarded_control(
+            &deck,
+            &[],
+            "extra.inc:1: .control in a guard-selected include",
+        );
+    }
+}
+
+#[test]
+fn control_guarded_mixed_include_rejects_reset_before_running_hot() {
+    for enable in [".step param en list 1 2", ".param en=1"] {
+        let deck = Deck::new(&format!(
+            "{MIXED_CONTROL_HEADER}
+V1 in 0 1
+R1 in out 1k tc1=10m
+R2 out 0 1k
+{enable}
+.if en
+.include extra.inc
+.endif"
+        ));
+        deck.write(
+            "extra.inc",
+            ".control\noption temp=77\nop\nreset\ntran 1u 2u\n.endc",
+        );
+        reject_guarded_control(
+            &deck,
+            &["--probe", "v(out)"],
+            "extra.inc:1: .control in a guard-selected include",
+        );
+    }
+}
+
+#[test]
+fn control_commands_replace_native_analyses_1375() {
+    let deck = Deck::new("");
+    for (cmd, native, command) in [
+        ("sim", "t1 tran stop=9u step=1u", "tran 1u 2u"),
+        ("ac", "a1 ac start=10 stop=20 lin=2", "ac lin 2 1 2"),
+        (
+            "dc",
+            "d1 dc dev=V1 param=dc start=0 stop=9 step=1",
+            "dc V1 0 1 1",
+        ),
+    ] {
+        let run = |before: &str, program: &str| {
+            deck.write("test.sp", &format!("{MIXED_CONTROL_HEADER}\n{THERMAL_DIVIDER}\nsimulator lang=spectre\n{before}\nsimulator lang=spice\n.control\n{program}\n.endc"));
+            deterministic_analysis(&deck, cmd, &["--probe", "v(out)"]).0
+        };
+        assert_eq!(run(native, command), run("", command));
+        if cmd == "sim" {
+            let csv = run(native, &format!("run\n{command}"));
+            assert_eq!(csv.lines().count(), 1 + 9 + 2, "{csv}");
+        }
+    }
+}
+
+#[test]
+fn single_analysis_op_ignores_duplicate_dc_cards_with_data_1375() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+V1 out 0 1
+R1 out 0 1k
+.dc V1 0 1 1
+.dc V1 1 2 1
+.data d bias
+1
+.enddata"
+        ));
+        let csv = output(deck.run("op", &[]));
+        assert!(csv.contains("v(out)") && csv.contains("-0.001"), "{csv}");
+        assert_eq!(batch_report(&deck, &[])["runs"].array().len(), 2);
+    }
+}
+
+#[test]
+fn control_batch_rebinds_temperature_and_step_guards_after_reset_1392() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        for (kind, analysis, expr) in [
+            ("tran", "tran 1u 2u", "v(out) at=1u"),
+            ("dc", "dc V1 0 1 1", "v(out) at=1"),
+            ("ac", "ac lin 2 1 2", "vm(out) at=1"),
+        ] {
+            for guard in [
+                "",
+                ".step param en list 0 1\n.if temper > 50 && en\nR3 out 0 1k\n.endif\n",
+                ".func hot(x) {temper > x}\n.step param en list 0 1\n.if hot(50) && en\nR3 out 0 1k\n.endif\n",
+            ] {
+                let deck = Deck::new(&format!(
+                    "{header}
+{THERMAL_DIVIDER}
+{guard}.{analysis}
+.control
+option temp=77
+run
+meas {kind} hot find {expr}
+reset
+run
+meas {kind} nom find {expr}
+.endc"
+                ));
+                let expected = if guard.is_empty() {
+                    vec![0.4, 0.5]
+                } else {
+                    vec![0.4, 0.25, 0.5, 0.5]
+                };
+                let values = |threads| {
+                    let report = batch_report(&deck, &["--threads", threads]);
+                    let runs = report["runs"].array();
+                    assert_eq!(runs.len(), expected.len(), "{header} {kind} {guard}");
+                    runs.iter()
+                        .enumerate()
+                        .map(|(i, run)| {
+                            let name = if i < runs.len() / 2 { "hot" } else { "nom" };
+                            run["measurements"][name].number()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(values("1"), expected, "{header} {kind} {guard}");
+                assert_eq!(values("4"), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn control_reset_follows_temperature_functions_in_guards_and_steps() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        reject_temperature_reset(
+            header,
+            ".step param corner list 1 2\n.if corner\n.include load.inc\n.endif\n.if hot(50)\nR2 out 0 1k\n.endif",
+            ".func hot(x) {temper > x}",
+        );
+        for declarations in [".func hot(x) {temper > x}", ".include load.inc"] {
+            for guard in ["hot(50)", "enabled"] {
+                reject_temperature_reset(
+                    header,
+                    &format!("{declarations}\n.param enabled=hot(50)\n.step param corner list 1 2\n.if {guard}\nR2 out 0 1k\n.endif"),
+                    ".func hot(x) {temper > x}",
+                );
+            }
+        }
+        reject_temperature_reset(
+            header,
+            ".func reading(x) {temper+x}\n.step param corner list {reading(1)} 2",
+            "",
+        );
+    }
+}
+
+#[test]
+fn control_reset_mixed_ac_binds_device_and_analysis_guards_at_each_step() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let circuit = format!(
+            "{header}
+V1 in 0 DC 1 AC 1
+R1 in out 1k tc1=10m
+.step param en list 0 1
+.if en
+R2 out 0 1k
+.endif"
+        );
+        let deck = Deck::new("");
+        deck.write("on.inc", ".ac lin 2 3k 4k");
+        deck.write("off.inc", ".ac lin 2 1k 2k");
+        for (analysis, frequencies) in [
+            (".ac lin 2 1k 2k", [1000., 2000., 1000., 2000.]),
+            (
+                ".if en\n.ac lin 2 3k 4k\n.else\n.ac lin 2 1k 2k\n.endif",
+                [1000., 2000., 3000., 4000.],
+            ),
+            (
+                ".if en\n.include on.inc\n.else\n.include off.inc\n.endif",
+                [1000., 2000., 3000., 4000.],
+            ),
+        ] {
+            deck.write(
+                "test.sp",
+                &format!("{circuit}\n{analysis}\n.control\noption temp=77\nrun\nreset\n.endc"),
+            );
+            let (csv, _) = deterministic_analysis(&deck, "ac", &["--probe", "v(out)"]);
+            let rows: Vec<_> = csv
+                .lines()
+                .skip(1)
+                .map(|row| {
+                    let mut fields = row.split(',').map(|s| s.parse::<f64>().unwrap());
+                    (
+                        fields.next().unwrap(),
+                        fields.next().unwrap(),
+                        fields.next().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(rows.len(), 4, "{csv}");
+            for (i, (en, frequency, real)) in rows.into_iter().enumerate() {
+                assert_eq!(en, (i / 2) as f64, "{csv}");
+                assert_eq!(frequency, frequencies[i], "{csv}");
+                close(real, if en == 0. { 1. } else { 0.4 }, 1e-14);
+            }
+        }
+    }
+}
+
+fn check_step_voltages(circuit: &str, expected: &[f64]) {
+    check_step_with_include(circuit, None, expected);
+}
+
+fn check_step_with_include(circuit: &str, include: Option<&str>, expected: &[f64]) {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!("{header}\n{circuit}\n.control\ntran 1u 2u\n.endc"));
+        if let Some(text) = include {
+            deck.write("level.inc", text);
+        }
+        let (csv, _) = deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+        let values: Vec<f64> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.rsplit_once(',').unwrap().1.parse().unwrap())
+            .collect();
+        assert_eq!(values, expected, "{header} {circuit}: {csv}");
+    }
+}
+
+#[test]
+fn control_mixed_subcircuit_calls_functions_from_eager_and_selected_includes() {
+    for include in [".include level.inc", ".if en\n.include level.inc\n.endif"] {
+        check_step_with_include(
+            &format!(
+                ".param en=0
+.step param en list 1 2
+{include}
+.subckt cell out bias=0
+V1 out 0 {{twice(bias)}}
+.ends
+X1 out cell bias={{en}}"
+            ),
+            Some(".func twice(x) {2*x}"),
+            &[2., 2., 4., 4.],
+        );
+    }
+}
+
+#[test]
+fn control_mixed_selected_subcircuit_inherits_an_earlier_library_function() {
+    let deck = Deck::new(&format!(
+        "{MIXED_CONTROL_HEADER}
+.step param en list 1 2
+.include functions.inc
+.if en
+.include cell.inc
+.endif
+X1 out cell
+.tran 1u 2u"
+    ));
+    deck.write("functions.inc", ".func twice(x) {2*x}");
+    deck.write("cell.inc", ".subckt cell out\nV1 out 0 {twice(2)}\n.ends");
+    let (csv, _) = deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+    let values: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .map(|row| row.rsplit_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(values, [4., 4., 4., 4.]);
+}
+
+#[test]
+fn control_mixed_included_functions_resolve_helpers_in_the_declaring_scope() {
+    check_step_with_include(
+        ".param en=0\n.step param en list 1 2\n.include level.inc\nX1 out cell bias={en}",
+        Some(
+            ".func scale(x) {2*x}
+.func wrap(x) {scale(x)}
+.subckt cell out bias=0
+V1 out 0 {wrap(scale(bias))}
+.func scale(x) {x+3}
+.ends",
+        ),
+        &[8., 8., 10., 10.],
+    );
+}
+
+#[test]
+fn control_mixed_included_functions_select_default_and_middle_elseif() {
+    for (definitions, expected) in [
+        (".func f(x) {x}\n.if en\n.func f(x) {2*x}\n.endif", [3., 3., 6., 6., 6., 6.]),
+        (".if en == 0\n.func f(x) {x}\n.elseif en == 1\n.func f(x) {2*x}\n.else\n.func f(x) {3*x}\n.endif", [3., 3., 6., 6., 9., 9.]),
+    ] {
+        check_step_with_include(
+            ".step param en list 0 1 2\n.include level.inc\nV1 out 0 {f(3)}",
+            Some(definitions),
+            &expected,
+        );
+        for en in [0, 1] {
+            check_step_with_include(
+                &format!(".param en={en}\n.include level.inc\nV1 out 0 {{f(3)}}"),
+                Some(definitions),
+                &expected[2 * en..2 * en + 2],
+            );
+        }
+    }
+}
+
+#[test]
+fn control_mixed_step_uses_guarded_included_functions_in_later_predicates() {
+    check_step_with_include(
+        ".step param en list 0 1
+.include level.inc
+.if f(1)
+V1 out 0 4
+.else
+V1 out 0 2
+.endif",
+        Some(".if en\n.func f(x) {x}\n.else\n.func f(x) {0*x}\n.endif"),
+        &[2., 2., 4., 4.],
+    );
+}
+
+#[test]
+fn control_mixed_step_exposes_selected_parameters_to_later_guards() {
+    check_step_voltages(
+        "V1 in 0 1
+R1 in out 1k
+.step param corner list 0 1
+.if corner
+.param load=1
+.else
+.param load=0
+.endif
+.if load
+R2 out 0 1k
+.endif",
+        &[1., 1., 0.5, 0.5],
+    );
+}
+
+#[test]
+fn control_mixed_step_selected_parameter_overrides_unconditional_default() {
+    check_step_voltages(
+        "V1 in 0 1
+R1 in out 1k
+.param load=0
+.step param corner list 0 1
+.if corner
+.param load=1
+.endif
+.if load
+R2 out 0 1k
+.endif",
+        &[1., 1., 0.5, 0.5],
+    );
+}
+
+#[test]
+fn control_mixed_step_uses_guard_selected_parameter_as_range_bound() {
+    check_step_voltages(
+        "V1 out 0 {bias}
+.param enabled=1
+.if enabled
+.param limit=2
+.else
+.param limit=5
+.endif
+.step param bias 1 {limit} 1",
+        &[1., 1., 2., 2.],
+    );
+}
+
+#[test]
+fn control_mixed_step_binds_guard_selected_alias_at_each_list_prefix() {
+    check_step_voltages(
+        "V1 out 0 {bias}
+.param level=2
+.step param corner list 0 1
+.if corner
+.param level=5
+.endif
+.step param bias list {level}",
+        &[2., 2., 5., 5.],
+    );
+}
+
+#[test]
+fn control_step_selects_included_parameters_at_each_list_prefix() {
+    for included in [
+        ".param level=5",
+        ".params level=5",
+        ".if corner\n.params level=5\n.endif",
+    ] {
+        check_step_with_include(
+            "V1 out 0 {bias}
+.param level=2
+.step param corner list 0 1
+.if corner
+.include level.inc
+.endif
+.step param bias list {level}",
+            Some(included),
+            &[2., 2., 5., 5.],
+        );
+    }
+}
+
+#[test]
+fn control_step_rejects_a_list_alias_that_an_unbound_include_can_replace() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+V1 out 0 {{bias}}
+.param level=2
+.step param bias list {{level}}
+.step param corner list 0 1
+.if corner
+.include level.inc
+.endif
+.control
+tran 1u 2u
+.endc"
+        ));
+        deck.write("level.inc", ".param level=5");
+        let run = deck.run("sim", &["--probe", "v(out)"]);
+        assert_eq!(run.status.code(), Some(3), "{header}: {run:?}");
+        assert!(run.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("level"),
+            "{run:?}"
+        );
+    }
+}
+
+#[test]
+fn control_run_counts_only_the_active_deck_analysis() {
+    let deck = Deck::new("");
+    let probe = ["--probe", "v(out)"];
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let base = format!("{header}\n{THERMAL_DIVIDER}");
+        let control = ".control\noption temp=77\nrun\nreset";
+        for card in [".op", ".op\n.if 0\n.tran 1u 9u\n.endif"] {
+            deck.write(
+                "test.sp",
+                &format!("{base}\n{card}\n{control}\ntran 1u 2u\n.endc"),
+            );
+            let (csv, _) = deterministic_analysis(&deck, "sim", &probe);
+            deck.write("test.sp", &format!("{base}\n.tran 1u 2u"));
+            assert_eq!(csv, output(deck.run("sim", &probe)), "{header} {card}");
+        }
+
+        for (cards, dedicated) in [
+            (".xf V(out) lin 1 1k 1k", true),
+            (".op\n.if 0\n.xf V(out) lin 1 1k 1k\n.endif", false),
+            (".op\n.if 1\n.xf V(out) lin 1 1k 1k\n.endif", true),
+            (
+                ".op\n.param usexf=0\n.if usexf\n.xf V(out) lin 1 1k 1k\n.endif",
+                false,
+            ),
+        ] {
+            deck.write(
+                "test.sp",
+                &format!("{base}\n{cards}\n{control}\nac lin 3 3k 4k\n.endc"),
+            );
+            let (csv, _) = deterministic_analysis(&deck, "xf", &probe);
+            let row = csv.lines().nth(1).unwrap().split(',').collect::<Vec<_>>();
+            let (frequency, gain) = if dedicated {
+                ("1000", 0.4)
+            } else {
+                ("3000", 0.5)
+            };
+            assert_eq!(row[0], frequency, "{csv}");
+            close(row[3].parse().unwrap(), gain, 1e-14);
+
+            deck.write(
+                "test.sp",
+                &format!("{base}\n{cards}\n.ac lin 3 2k 3k\n.ac lin 3 3k 4k"),
+            );
+            let run = deck.run("xf", &probe);
+            if !dedicated {
+                assert_eq!(run.status.code(), Some(3), "{run:?}");
+                assert!(
+                    String::from_utf8_lossy(&run.stderr).contains("multiple .ac"),
+                    "{run:?}"
+                );
+            } else {
+                assert!(output(run).contains("1000,"));
+            }
+        }
+        // Without run, only the explicit command executes, in either order.
+        for (cmd, card, command) in [
+            ("ac", ".ac lin 3 1k 2k", "ac lin 3 3k 4k"),
+            ("sim", ".tran 1u 9u", "tran 1u 2u"),
+            ("dc", ".dc V1 0 2 1", "dc V1 0 1 .5"),
+            ("stb", ".stb Vp lin 3 1k 2k", "stb Vp lin 3 3k 4k"),
+        ] {
+            let args = if cmd == "stb" { &[][..] } else { &probe };
+            let src = if cmd == "stb" {
+                format!("{header}\nV1 in 0 1\nR1 in out 1k\nR2 fb 0 1k\nVp out fb 0")
+            } else {
+                base.clone()
+            };
+            deck.write("test.sp", &format!("{src}\n.{command}"));
+            let expected = output(deck.run(cmd, args));
+            if cmd == "ac" {
+                let frequencies: Vec<_> = expected
+                    .lines()
+                    .skip(1)
+                    .map(|row| row.split(',').next().unwrap())
+                    .collect();
+                assert_eq!(frequencies, ["3000", "3500", "4000"]);
+            }
+            let block = format!(".control\n{command}\n.endc");
+            for body in [format!("{card}\n{block}"), format!("{block}\n{card}")] {
+                deck.write("test.sp", &format!("{src}\n{body}"));
+                let (csv, _) = deterministic_analysis(&deck, cmd, args);
+                assert_eq!(csv, expected, "{header} {body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn control_reset_rejects_conflicting_op_settings_before_writing() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new("");
+        for (cmd, card, program) in [
+            ("op", "", "op\nreset\nop"),
+            ("op", ".op", "run\nreset\nop"),
+            ("dc", "", "op\nwrdata op.dat v(out)\nreset\ndc V1 0 1 1"),
+            ("dc", "", "dc V1 0 1 1\nreset\nop\nwrite op.raw v(out)"),
+            ("dc", ".op", "run\nwrdata op.dat v(out)\nreset\ndc V1 0 1 1"),
+            (
+                "ac",
+                ".tran 1u 2u",
+                "run\nwrdata op.dat v(out)\nreset\nac lin 3 1k 3k",
+            ),
+        ] {
+            deck.write(
+                "test.sp",
+                &format!("{header}\n{THERMAL_DIVIDER}\n{card}\n.control\noption temp=77\n{program}\n.endc"),
+            );
+            let run = deck.run(cmd, &[]);
+            assert_eq!(run.status.code(), Some(3), "{header} {program}: {run:?}");
+            let err = String::from_utf8_lossy(&run.stderr);
+            assert!(err.contains("separate plots"), "{err}");
+            if cmd != "op" {
+                let source = if program.starts_with("run") {
+                    "run"
+                } else {
+                    "op"
+                };
+                assert!(
+                    err.contains(&format!("{source} export")) && err.contains("reset"),
+                    "{err}"
+                );
+            }
+            assert!(run.stdout.is_empty());
+            assert!(!deck.0.join("op.dat").exists());
+            assert!(!deck.0.join("op.raw").exists());
+        }
+    }
+}
+
+// wrdata includes the initial point in addition to the print grid.
+fn check_divider_output(deck: &Deck, file: &str, value: f64, runs: usize) -> String {
+    let path = deck.0.join(file);
+    let written = fs::read_to_string(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let samples: Vec<f64> = written
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
+    assert_eq!(
+        samples,
+        [0., value, 1e-6, value, 2e-6, value].repeat(runs),
+        "{file}"
+    );
+    written
+}
+
+#[test]
+fn control_wrdata_keeps_each_deck_run_on_its_own_side_of_reset() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+{THERMAL_DIVIDER}
+.tran 1u 2u
+.control
+option temp=77
+run
+wrdata hot.dat v(out)
+reset
+run
+wrdata nom.dat v(out)
+.endc"
+        ));
+        let run = |threads| {
+            output(analysis_at_threads(&deck, "sim", &[], threads));
+            [
+                check_divider_output(&deck, "hot.dat", 0.4, 1),
+                check_divider_output(&deck, "nom.dat", 0.5, 1),
+            ]
+        };
+        assert_eq!(run("1"), run("4"));
+    }
+}
+
+#[test]
+fn control_run_needs_a_deck_window_even_with_clock_flags() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}\n{THERMAL_DIVIDER}\n.op\n.control\nrun\nwrdata absent.dat v(out)\n.endc"
+        ));
+        for flag in ["--clock-period", "--fixed-clock"] {
+            let run = deck.run("sim", &[flag, "1u", "--probe", "v(out)"]);
+            assert_eq!(run.status.code(), Some(3), "{header} {flag}: {run:?}");
+            assert!(
+                String::from_utf8_lossy(&run.stderr).contains(".tran"),
+                "{run:?}"
+            );
+            assert!(!deck.0.join("absent.dat").exists());
+        }
+    }
+}
+
+#[test]
+fn control_wrdata_uses_the_first_actual_transient_after_an_op_run() {
+    for header in ["output after reset", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+{THERMAL_DIVIDER}
+.op
+.if 0
+.tran 1u 9u
+.endif
+.control
+option temp=77
+run
+wrdata skipped.dat v(out)
+reset
+tran 1u 2u
+wrdata values.dat v(out)
+.endc"
+        ));
+        for args in [&[][..], &["--clock-period", "1u"]] {
+            output(deck.run("sim", args));
+            assert!(!deck.0.join("skipped.dat").exists());
+            check_divider_output(&deck, "values.dat", 0.5, 1);
+        }
+    }
+}
+
+#[test]
+fn control_skipped_run_does_not_measure_a_later_transient() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        for grid in ["", ".step param en list 0 1\n.if en\nR3 ref2 0 1k\n.endif"] {
+            let deck = Deck::new(&format!(
+                "{header}
+{THERMAL_DIVIDER}
+{grid}
+.op
+.if 0
+.tran 1u 9u
+.endif
+.control
+option temp=77
+run
+meas tran hot find v(out) at=1u
+reset
+tran 1u 2u
+measure tran nom find v(out) at=1u
+.endc"
+            ));
+            let (_, log) = deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+            assert!(!log.contains("hot = "), "{header} {grid}: {log}");
+            assert!(log.contains("nom = 5.00000000000000000e-1"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn control_reset_with_a_data_table_for_a_different_analysis() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+V1 in 0 DC 1 AC 1
+R1 in out 1k tc1=10m
+.param load=1
+.if load
+R2 out 0 1k
+.endif
+.data corners load
+1
+.enddata
+.tran 1u 2u sweep data=corners
+.ac lin 2 1k 2k
+.control
+option temp=77
+op
+reset
+run
+.endc"
+        ));
+        let (csv, _) = deterministic_analysis(&deck, "ac", &["--probe", "v(out)"]);
+        let values: Vec<f64> = csv
+            .lines()
+            .skip(1)
+            .map(|r| r.split(',').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(values, [0.5, 0.5], "{header}: {csv}");
+    }
+}
+
+#[test]
+fn control_wrdata_with_an_unused_data_table_keeps_the_deck_transient() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+{THERMAL_DIVIDER}
+.param load=1
+.if load
+R3 ref2 0 1k
+.endif
+.data corners load
+1
+.enddata
+.tran 1u 2u
+.control
+option temp=77
+op
+reset
+run
+wrdata values.dat v(out)
+.endc"
+        ));
+        let run = |threads| {
+            output(analysis_at_threads(&deck, "sim", &[], threads));
+            check_divider_output(&deck, "values.dat", 0.5, 1)
+        };
+        assert_eq!(run("1"), run("4"));
+    }
+}
+
+#[test]
+fn control_explicit_tran_binds_device_guards_at_each_sweep_point() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        for (axis, guard, suffix) in [
+            (".step param enabled list 0 1", "enabled", ""),
+            (".temp 27 77", "temper > 50", ""),
+            (
+                ".data corners enabled\n0\n1\n.enddata",
+                "enabled",
+                " sweep data=corners",
+            ),
+        ] {
+            let deck = Deck::new(&format!(
+                "{header}
+V1 in 0 1
+R1 in out 1k
+{axis}
+.if {guard}
+R2 out 0 1k
+.endif
+.control
+tran 1u 2u{suffix}
+.endc"
+            ));
+            let (csv, _) = deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+            let values: Vec<f64> = csv
+                .lines()
+                .skip(1)
+                .map(|row| row.rsplit_once(',').unwrap().1.parse().unwrap())
+                .collect();
+            assert_eq!(values, [1., 1., 0.5, 0.5], "{header} {axis}: {csv}");
+
+            // The same axis can enable a deck window at the second point.
+            // The run and explicit tran must both keep that coordinate.
+            deck.write(
+                "test.sp",
+                &format!(
+                    "{header}
+V1 out 0 1
+{axis}
+.if {guard}
+.tran 1u 3u
+.endif
+.control
+run
+reset
+tran 1u 2u{suffix}
+.endc"
+                ),
+            );
+            let (csv, _) = deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+            let times: Vec<f64> = csv
+                .lines()
+                .skip(1)
+                .map(|row| row.rsplit(',').nth(1).unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(
+                times,
+                [1e-6, 2e-6, 1e-6, 2e-6, 3e-6, 1e-6, 2e-6],
+                "{header} {axis}: {csv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn control_transient_resolves_the_deck_window_at_each_step() {
+    for header in ["selected window", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+{THERMAL_DIVIDER}
+.step param enabled list 0 1
+.op
+.if enabled
+.tran 1u 2u
+.endif
+.control
+option temp=77
+run
+wrdata hot.dat v(out)
+reset
+tran 1u 2u
+wrdata nom.dat v(out)
+.endc"
+        ));
+        let (csv, _) = deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+        let samples: Vec<f64> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.rsplit_once(',').unwrap().1.parse().unwrap())
+            .collect();
+        // Plot zero is the explicit command at enabled=0 and the deck run at
+        // enabled=1. Only the latter point has a second transient.
+        assert_eq!(samples, [0.5, 0.5, 0.4, 0.4, 0.5, 0.5], "{csv}");
+
+        assert!(!deck.0.join("hot.dat").exists());
+        assert!(!deck.0.join("nom.dat").exists());
+        let run = |threads| {
+            output(analysis_at_threads(&deck, "sim", &[], threads));
+            [
+                check_divider_output(&deck, "hot.dat", 0.4, 1),
+                check_divider_output(&deck, "nom.dat", 0.5, 2),
+            ]
+        };
+        assert_eq!(run("1"), run("4"));
+    }
+}
+
+#[test]
+fn control_repeated_runs_need_separate_curves_only_if_settings_change() {
+    let deck = Deck::new("");
+    let base = "V1 in 0 DC 1 AC 1\nR1 in out 1k\nR2 fb 0 1k\nVp out fb 0";
+    let probe = &["--probe", "v(out)"][..];
+    for (cmd, card, args) in [
+        ("dc", ".dc V1 0 1 1", probe),
+        ("ac", ".ac lin 3 1k 3k", probe),
+        ("xf", ".ac lin 3 1k 3k", probe),
+        ("xf", ".xf V(out) lin 3 1k 3k", &[]),
+        ("stb", ".stb Vp lin 3 1k 3k", &[]),
+        ("op", ".op", &[]),
+    ] {
+        for header in ["plain", MIXED_CONTROL_HEADER] {
+            let src = format!("{header}\n{base}\n{card}");
+            let run = |program: &str| {
+                deck.write("test.sp", &format!("{src}\n.control\n{program}\n.endc"));
+                deck.run(cmd, args)
+            };
+            let nominal = output(run("run"));
+            for program in ["run\nreset\nrun", "option temp=77\nreset\nrun\nrun"] {
+                assert_eq!(output(run(program)), nominal);
+            }
+            assert_eq!(
+                output(run("option temp=77\nrun\nrun\nreset")),
+                output(run("option temp=77\nrun")),
+            );
+            let changed = run("option temp=77\nrun\nreset\nrun");
+            assert_eq!(changed.status.code(), Some(3), "{cmd} {card}: {changed:?}");
+            assert!(
+                String::from_utf8_lossy(&changed.stderr).contains("separate plots"),
+                "{changed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn control_quit_rejects_later_steps_cards_and_outputs_at_the_quit_site() {
+    let deck = Deck::new("");
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        for later in [
+            "run",
+            "reset",
+            "reset\nrun\nprint v(out)",
+            "print v(out)",
+            "save v(out)",
+            "ac lin 3 1k 3k",
+        ] {
+            deck.write("test.sp", &format!("{header}\nV1 out 0 1\n.op\n.control\nop\nquit\n.endc\n.control\n{later}\n.endc"));
+            let run = deck.run("op", &[]);
+            assert_eq!(run.status.code(), Some(3), "{run:?}");
+            let line = header.lines().count() + 5;
+            assert!(
+                String::from_utf8_lossy(&run.stderr).contains(&format!(
+                    "test.sp:{line}: .control commands in another block after quit"
+                )),
+                "{run:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn control_reset_rejects_conditional_and_alternate_option_schedules() {
+    let deck = Deck::new("");
+    let commands = ".control\noption temp=77\nreset\ntran 1n 2n\n.endc";
+    for src in [
+        format!("guard\nV1 out 0 1\n.if 1\n{commands}\n.endif"),
+        format!("{MIXED_CONTROL_HEADER}\nV1 out 0 1\n.param en=1\n.if en\n{commands}\n.endif"),
+        format!("{MIXED_CONTROL_HEADER}\nV1 out 0 1\n.if temper < 50\n.control\nquit\n.endc\n.endif\n{commands}"),
+        format!("{MIXED_CONTROL_HEADER}\nV1 out 0 1\n.step param en list 0 1\n.if en\n{commands}\n.endif"),
+        format!("{MIXED_CONTROL_HEADER}\nV1 in 0 {{corner}}\nR1 in out 1k\n.step param corner list 1 2\n.if temper > 50\nR2 out 0 1k\n.endif\n.control\noption temp=77\ntran 1u 2u\nreset\ntran 1u 2u\n.endc"),
+        format!("alternate\nV1 out 0 1\n{commands}\n.alter next\nV1 out 0 2"),
+        format!("simulator lang=spectre\nparameters x=1\nif (x) {{ drive (out 0) vsource dc=7 }}\nelse {{ drive (out 0) vsource dc=2 }}\nsimulator lang=spice\n{commands}"),
+        format!("simulator lang=spectre\nparameters x=1\ndrive (out 0) vsource dc=x\nchange alter param=x value=2\nsimulator lang=spice\n{commands}"),
+    ] {
+        deck.write("test.sp", &src);
+        let run = deck.run("sim", &["--probe", "v(out)"]);
+        assert_eq!(run.status.code(), Some(3), "{src}: {run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("reset after option in a conditional or alternate schedule requires zams DECK"), "{src}: {run:?}");
+    }
+}
+
+#[test]
+fn control_reset_rejects_temperature_guards_through_parameters() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        for params in [
+            ".param hot={temper > 50}",
+            ".param hot={t > 50}\n.param t=temper",
+        ] {
+            reject_temperature_reset(
+                header,
+                &format!(".step param corner list 1 2\n{params}\n.if hot\nR2 out 0 1k\n.endif"),
+                "",
+            );
+        }
+    }
+}
+
+fn reject_temperature_reset(header: &str, body: &str, included: &str) {
+    let deck = Deck::new(&format!(
+        "{header}
+V1 in 0 {{corner}}
+R1 in out 1k
+{body}
+.control
+option temp=77
+tran 1u 2u
+reset
+tran 1u 2u
+.endc"
+    ));
+    deck.write("load.inc", included);
+    let run = deck.run("sim", &["--probe", "v(out)"]);
+    assert_eq!(
+        run.status.code(),
+        Some(3),
+        "{header} {body} {included}: {run:?}"
+    );
+    assert!(run.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains(
+            "reset after option in a conditional or alternate schedule requires zams DECK"
+        ),
+        "{header} {body} {included}: {run:?}"
+    );
+}
+
+#[test]
+fn control_reset_checks_guards_and_aliases_inside_selected_includes() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        reject_temperature_reset(
+            header,
+            ".param corner=1\n.if corner\n.include load.inc\n.endif",
+            ".if temper > 50\nR2 out 0 1k\n.endif",
+        );
+        let body = ".step param corner list 1 2\n.if corner\n.include load.inc\n.endif";
+        reject_temperature_reset(header, body, ".if temper > 50\nR2 out 0 1k\n.endif");
+        reject_temperature_reset(
+            header,
+            &format!("{body}\n.if hot\nR2 out 0 1k\n.endif"),
+            ".params hot={reading > 50} reading=temper",
+        );
+    }
+}
+
+#[test]
+fn control_reset_checks_step_operands_and_native_temperature_aliases() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        reject_temperature_reset(
+            header,
+            ".param level=1
+.step param en list 0 1
+.if en
+.include load.inc
+.endif
+.step param corner list {level}",
+            ".param level=temper",
+        );
+        for step in [
+            ".step param corner list {temper} 2",
+            ".param reading=temp\n.step param corner 1 {reading} 1",
+        ] {
+            reject_temperature_reset(header, step, "");
+        }
+    }
+    let header = "simulator lang=spectre\nanchor (ref 0) resistor r=1k\nparameters hot=temp>50\nsimulator lang=spice";
+    reject_temperature_reset(
+        header,
+        ".step param corner list 1 2\n.if hot\nR2 out 0 1k\n.endif",
+        "",
+    );
+    reject_temperature_reset(header, ".step param corner list {hot} 2", "");
+}
+
+#[test]
+fn control_reset_rejects_a_temperature_override_on_a_temperature_list() {
+    for header in ["plain", MIXED_CONTROL_HEADER] {
+        let deck = Deck::new(&format!(
+            "{header}
+{THERMAL_DIVIDER} 77
+.control
+option temp=50
+tran 1u 2u
+reset
+tran 1u 2u
+.endc"
+        ));
+        let run = deck.run("sim", &["--probe", "v(out)"]);
+        assert_eq!(run.status.code(), Some(3), "{header}: {run:?}");
+        assert!(run.stdout.is_empty());
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            error.contains("option temp with a .temp list requires zams DECK"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn control_reset_restores_gmin_and_reltol_on_sensitive_circuits() {
+    let deck = Deck::new("");
+    for (circuit, nominal, changed) in [
+        // Reverse-biased junction leakage competes with the divider conductance.
+        (
+            "V1 in 0 1\nR1 in out 1g\nR2 out 0 1g\nD1 0 out diode\n.model diode d(is=1e-18)",
+            "gmin=1p",
+            "gmin=1n",
+        ),
+        // The adaptive RC integration steps depend on the relative tolerance.
+        (
+            "V1 in 0 PWL(0 0 1n 1)\nR1 in out 1k\nC1 out 0 1n",
+            "reltol=1e-7",
+            "reltol=1m",
+        ),
+    ] {
+        for header in ["plain", MIXED_CONTROL_HEADER] {
+            let measure = |program: &str| {
+                deck.write(
+                    "test.sp",
+                    &format!("{header}\n{circuit}\n.options {nominal}\n.control\n{program}\n.endc"),
+                );
+                let (_, log) = deterministic_analysis(&deck, "sim", &["--probe", "v(out)"]);
+                log.lines()
+                    .filter_map(|line| line.strip_prefix("sample = ").map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            let plot = "tran 1u 2u\nmeas tran sample find v(out) at=1u";
+            let reference = measure(plot);
+            let overridden = measure(&format!("option {changed}\n{plot}"));
+            assert_eq!(reference.len(), 1);
+            assert_eq!(overridden.len(), 1);
+            assert_ne!(reference, overridden, "{header} {changed}");
+            assert_eq!(
+                measure(&format!("option {changed}\n{plot}\nreset\n{plot}")),
+                [overridden, reference].concat(),
+                "{header} {changed}",
+            );
+        }
+    }
+}
+
+#[test]
+fn control_reset_restores_the_deck_at_one_and_four_threads_1392() {
+    let circuit = format!("reset\n{THERMAL_DIVIDER}");
+    let deck = Deck::new(&circuit);
+    let check = |cmd: &str, src: &str| {
+        deck.write("test.sp", src);
+        deterministic_analysis(&deck, cmd, &["--probe", "v(out)"]).1
+    };
+    for (setting, hot) in [("temp=77", 0.4), ("rshunt=1k", 1. / 3.)] {
+        let src = format!(
+            "{circuit}
+.control
+option {setting}
+tran 1u 2u
+meas tran hot find v(out) at=1u
+reset
+tran 1u 3u
+meas tran nom find v(out) at=1u
+.endc"
+        );
+        let log = check("sim", &src);
+        assert!(log.contains(&format!("hot = {hot:.17e}")), "{log}");
+        assert!(log.contains("nom = 5.00000000000000000e-1"), "{log}");
+        let log = check("sim", &src.replace("\nreset\n", "\nquit\n"));
+        assert!(log.contains("hot = ") && !log.contains("nom = "), "{log}");
+        for (cmd, sweep, expr) in [
+            ("dc", "dc V1 0 1 1", "v(out) at=1"),
+            ("ac", "ac lin 3 500 1500", "vm(out) at=1k"),
+        ] {
+            for (card, first) in [("", "op"), (".op", "run")] {
+                let src = format!(
+                    "{circuit}
+{card}
+.control
+option {setting}
+{first}
+.endc
+.control
+ReSeT
+{sweep}
+meas {cmd} nom find {expr}
+.endc"
+                );
+                let log = check(cmd, &src);
+                assert!(log.contains("nom = 5.00000000000000000e-1"), "{log}");
+            }
+            deck.write(
+                "test.sp",
+                &format!("{circuit}\n.{sweep}\n.control\noption {setting}\nrun\nreset\nrun\n.endc"),
+            );
+            let result = deck.run(cmd, &["--probe", "v(out)"]);
+            assert_eq!(result.status.code(), Some(3), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("separate plots"));
+        }
+    }
+    let log = check(
+        "sim",
+        &format!(
+            "{circuit}
+.options rshunt=2k
+.tran 1u 2u
+.control
+options temp=77 rshunt=1k gmin=1e-10 reltol=1m
+run
+meas tran hot find v(out) at=1u
+reset
+run
+meas tran nom find v(out) at=1u
+.endc"
+        ),
+    );
+    assert!(log.contains("hot = 2.50000000000000000e-1"), "{log}");
+    assert!(log.contains(&format!("nom = {:.17e}", 0.4)), "{log}");
+}
+
 #[test]
 fn control_transients_share_their_alter_epoch() {
     let deck = Deck::new(
@@ -14670,10 +16479,15 @@ fn pdk_inspect_binds_lifecycle_evidence_to_the_loaded_image() {
 }
 
 fn run_spice(deck: &Deck, flags: &[&str]) -> Output {
+    let (mode, options) = match flags {
+        ["compat" | "-b", ..] => flags.split_at(1),
+        _ => flags.split_at(0),
+    };
     Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&deck.0)
-        .args(flags)
+        .args(mode)
         .arg("test.sp")
+        .args(options)
         .output()
         .unwrap()
 }

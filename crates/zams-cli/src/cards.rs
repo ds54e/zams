@@ -194,6 +194,7 @@ pub struct Cards {
     pub spectre: Vec<crate::spectre::Template>,
     pub(crate) spectre_batch: Vec<crate::spectre::BatchAnalysis>,
     pub(crate) spectre_templates: Vec<Cards>,
+    pub(crate) batch_source: Option<Box<crate::spectre::BatchSource>>,
     // Native elaboration keeps the first card of each literal run here.
     // Its source location identifies the remaining borrowed physical lines.
     pub lines: Vec<SpiceLine>,
@@ -205,6 +206,7 @@ pub struct Cards {
     pub(crate) mixed_option_origins: BTreeMap<String, SourceLine>,
     pub(crate) option_warnings: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pub(crate) control: ControlState,
+    pub(crate) batch_schedule: crate::batch_plan::Schedule,
     pub(crate) device_edits: BTreeMap<String, crate::batch_plan::DeviceEdits>,
     pub(crate) control_blocks: Vec<(usize, SourceLine)>,
     pub(crate) defer_controls: bool,
@@ -230,6 +232,17 @@ pub(crate) struct ControlRun {
 impl ControlRun {
     pub fn has_output(&self) -> bool {
         self.indices.len() > 1
+    }
+
+    // Group commands before dropping a bare run. Its measurements and
+    // Fourier requests must not migrate to a neighboring transient.
+    pub fn skip_deck_runs(runs: &mut Vec<Self>, skipped: &mut Vec<usize>) {
+        runs.retain_mut(|run| {
+            if run.deck_analysis {
+                skipped.append(&mut run.indices);
+            }
+            !run.deck_analysis
+        });
     }
 }
 
@@ -263,8 +276,9 @@ pub(crate) fn control_mask<'a>(
     runs: &[ControlRun],
     plot: usize,
 ) -> Vec<bool> {
+    let explicit = runs.get(plot).is_some_and(|run| !run.deck_analysis);
     let mut keep: Vec<_> = lines
-        .map(|line| runs[plot].deck_analysis || !split(line).0.eq_ignore_ascii_case(".tran"))
+        .map(|line| line != RUN && (!explicit || !split(line).0.eq_ignore_ascii_case(".tran")))
         .collect();
     for (i, run) in runs.iter().enumerate() {
         for &index in &run.indices {
@@ -2007,6 +2021,45 @@ impl Cards {
 
     fn finish_root(cards: &mut Self, mut cache: CardCache, analysis: Option<&str>) -> Result<()> {
         cards.lines.retain(|line| !line.text.starts_with(OUTPUT));
+        if cards.control.present && !cards.invocation.sequential && cards.spectre.is_empty() {
+            // A deferred command may replace the deck sweep at only some
+            // points. Replay its marker with the selected top-level cards.
+            if !cards.defer_controls {
+                cards
+                    .control
+                    .select_sweeps(std::slice::from_mut(&mut cards.lines));
+            }
+            if cards.control.resets_options() {
+                let mut top = top_level();
+                cards.control.check_temperature_reset(
+                    cards
+                        .lines
+                        .iter()
+                        .filter(|l| top(split(&l.text).0))
+                        .map(|l| l.text.as_str()),
+                )?;
+                if cards
+                    .lines
+                    .iter()
+                    .any(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
+                {
+                    cards.control.reject_conditional_reset()?;
+                }
+                // A guard may change the deck analyses at each grid point.
+                // In that case select the options with the plot during elaboration.
+                if !cards.has_deferred_cards() {
+                    let (kind, deck) = cards.control.spice_sweep(analysis, cards.lines.iter());
+                    let discarded = cards.control.discarded_options(kind, deck, 0)?;
+                    if !discarded.is_empty() {
+                        cards.lines.retain(|l| {
+                            l.source
+                                .as_ref()
+                                .is_none_or(|s| !discarded.contains(&(s.file.clone(), s.line)))
+                        });
+                    }
+                }
+            }
+        }
         commercial::lower(cards)?;
         cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
@@ -2044,10 +2097,12 @@ impl Cards {
             // None selects all references. Keep the requested analysis even
             // when it cannot own a .data sweep, so it inherits no other rows.
             if defer_tables {
-                let tables = crate::rows::read_hspice(&mut cards.lines, None)?;
+                let tables = crate::rows::read_hspice(&mut cards.lines, None, Default::default())?;
                 cards.pending_tables = (!tables.is_empty()).then(|| Box::new(tables));
             } else {
-                cards.rows = crate::rows::hspice(&mut cards.lines, analysis.map(table_analysis))?;
+                let single = crate::front::analysis_cards::Single::requested(cards);
+                cards.rows =
+                    crate::rows::hspice(&mut cards.lines, analysis.map(table_analysis), single)?;
             }
         }
         // A conditional can disable the instance that owns a source, even if
@@ -2465,8 +2520,27 @@ impl Cards {
         let plan = crate::front::Template::new(&scope, 0)?;
         let mut active_sites = BTreeSet::new();
         let mut blocks = BTreeMap::new();
+        let mut run_blocks = Vec::new();
+        let mut varying_runs = false;
+        // An include may supply only devices or analyses. A reset is safe
+        // when all selected controls are unconditional root blocks.
+        let mut depth = 0usize;
+        let unconditional: Vec<_> = scope
+            .lines
+            .iter()
+            .filter_map(|line| {
+                match lowercase(split(&line.text).0).as_ref() {
+                    ".if" => depth += 1,
+                    ".endif" => depth = depth.saturating_sub(1),
+                    ".control_block" if depth == 0 => return line.source.as_ref(),
+                    _ => {}
+                }
+                None
+            })
+            .collect();
         for point in 0..plan.point_count() {
             let mut selected = ControlState::default();
+            let mut runs = Vec::new();
             let lines = plan.reference_lines(point, &scope, &mut BTreeSet::new())?;
             if let Some(line) = lines.iter().find(|line| line.text == SPECTRE_SWITCH) {
                 return Err(SpectreSwitch(line.source.clone().unwrap()).into());
@@ -2491,25 +2565,69 @@ impl Cards {
                         e.insert(block)
                     }
                 };
+                // Each cached block has a fixed sequence of runs. Its opening
+                // identifies all of them, including in the sequential reader.
+                if block.first_run.is_some() {
+                    runs.push(origin.clone());
+                }
                 selected.accept(block)?;
             }
             selected.finish()?;
             selected.check_sweep(self.analysis.as_deref())?;
+            if self.invocation.sequential {
+                self.batch_schedule.record(&selected.program);
+            }
+            if lines
+                .iter()
+                .filter(|l| l.text == ".control_block")
+                .filter_map(|l| l.source.as_ref())
+                .ne(unconditional.iter().copied())
+            {
+                selected.reject_conditional_reset()?;
+                self.control.reject_conditional_reset()?;
+            }
             // The writer opens one set of destinations for the entire sweep.
             if point == 0 {
-                selected.present |= self.control.present;
                 self.control = selected;
+                run_blocks = runs;
             } else if !self
                 .control
                 .outputs
                 .iter()
+                .filter(|(_, _, o)| !matches!(o, control::Output::Quit))
                 .map(|(_, s, o)| (s, o))
-                .eq(selected.outputs.iter().map(|(_, s, o)| (s, o)))
+                .eq(selected
+                    .outputs
+                    .iter()
+                    .filter(|(_, _, o)| !matches!(o, control::Output::Quit))
+                    .map(|(_, s, o)| (s, o)))
             {
                 return Err(
                     "conditional .control output requests change across sweep points".into(),
                 );
+            } else if runs != run_blocks {
+                varying_runs = true;
+                // Even a block without a write can shift another plot's
+                // ordinal. Locate the inserted or omitted block in either
+                // sweep direction, before the writer uses point zero's plan.
+                let common = runs
+                    .iter()
+                    .zip(&run_blocks)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let longer = if runs.len() > run_blocks.len() {
+                    &runs
+                } else {
+                    &run_blocks
+                };
+                self.control.check_guarded_outputs(&longer[common])?;
             }
+        }
+        // A constant schedule can safely replace unused cards before .data
+        // lowering. Otherwise the point selector needs both candidates.
+        self.defer_controls = varying_runs;
+        if self.batch_schedule.programs.len() <= 1 {
+            self.batch_schedule = Default::default();
         }
         // The writer assigns plot numbers from these sites before solving.
         // An inactive tran must not consume a plot number.
@@ -3267,6 +3385,43 @@ impl ParsedCards {
 #[cfg(test)]
 mod tests {
     use super::take_scalar_option;
+
+    #[test]
+    fn inactive_control_does_not_select_scripted_mode() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("inactive.sp");
+        for header in [
+            "plain",
+            "simulator lang=spectre\nanchor (ref 0) resistor r=1k\nsimulator lang=spice",
+        ] {
+            for guard in [
+                ".if 0",
+                ".param en=0\n.if en",
+                ".step param en list 0 1\n.if en > 1",
+            ] {
+                std::fs::write(
+                    &path,
+                    format!(
+                        "{header}\nV1 out 0 1\n.tran 1n 2n\n{guard}\n.control\nquit\n.endc\n.endif"
+                    ),
+                )?;
+                for sequential in [false, true] {
+                    let mut cards = super::Cards {
+                        invocation: super::Invocation {
+                            sequential,
+                            command: None,
+                        },
+                        analysis: Some("tran".into()),
+                        ..Default::default()
+                    };
+                    super::Cards::load_root(&mut cards, &path, Some("tran"), None)?;
+                    assert!(!cards.control.present, "{header} {guard}");
+                    assert!(cards.control.program.is_empty() && cards.control.outputs.is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn spectre_batch_phase_alone_has_zero_magnitude() -> crate::Result<()> {

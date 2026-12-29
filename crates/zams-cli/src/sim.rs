@@ -1815,7 +1815,10 @@ fn run_with_output(
     let control::Outputs {
         requests,
         declared: mut destinations,
-    } = control::requests(&cards, &flags)?;
+    } = control::transient_requests(&cards, &flags, &plan.template)?;
+    let multiple_plots = requests
+        .iter()
+        .any(|r| matches!(r.target, raw::Target::Transient(_)));
     let implicit_waveform = !explicit_probes
         && !card_outputs.requested()
         && requests.is_empty()
@@ -2150,7 +2153,11 @@ fn run_with_output(
                     point,
                     &deck,
                     &circuit,
-                    raw::Analysis::Tran,
+                    raw::Analysis::Tran(
+                        multiple_plots
+                            .then(|| plan.template.transient_output_plot(point))
+                            .transpose()?,
+                    ),
                     signals,
                 )?;
                 signals = selected;

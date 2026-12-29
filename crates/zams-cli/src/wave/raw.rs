@@ -184,7 +184,7 @@ pub(crate) fn bind_ac(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<Bou
 }
 
 pub(crate) fn bind_signal(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result<BoundSignal> {
-    bind_waveform(deck, c, label, Analysis::Tran)
+    bind_waveform(deck, c, label, Analysis::Tran(None))
 }
 
 fn bind_waveform(
@@ -669,7 +669,8 @@ pub(crate) enum Analysis<'a> {
     Op,
     Dc(&'a str, Option<&'a str>),
     Ac,
-    Tran,
+    // Source command selected for this point when routing control outputs.
+    Tran(Option<usize>),
 }
 
 pub(crate) fn dc_axis(deck: &LoadedDeck, source: &str) -> Result<Sweep> {
@@ -714,7 +715,7 @@ pub(crate) fn plot_title(run: usize, deck: &LoadedDeck) -> String {
 fn plot_analysis(deck: &LoadedDeck, analysis: Analysis<'_>) -> Result<RawAnalysis> {
     Ok(match analysis {
         Analysis::Op => RawAnalysis::Op,
-        Analysis::Tran => RawAnalysis::Tran,
+        Analysis::Tran(_) => RawAnalysis::Tran,
         Analysis::Ac => RawAnalysis::Ac,
         Analysis::Dc(inner, outer) => RawAnalysis::Dc(
             dc_axis(deck, inner)?,
@@ -1420,7 +1421,7 @@ struct Layout {
 impl Layout {
     fn new(deck: &LoadedDeck, analysis: Analysis<'_>, probes: Vec<Probe>) -> Result<Self> {
         let (scale, axes, stride) = match analysis {
-            Analysis::Tran => ("time", 1, 1),
+            Analysis::Tran(_) => ("time", 1, 1),
             Analysis::Ac => ("frequency", 1, 2),
             Analysis::Dc(source, outer) => {
                 let scale = match dc_axis(deck, source)? {
@@ -1596,11 +1597,10 @@ impl<W: Write + Seek> Plots<W> {
         let mut layout = Layout::new(deck, analysis, probes)?;
         for (request, writer) in requests.iter().zip(writers) {
             if let Target::Transient(plot) = request.target {
-                let index = deck
-                    .coordinates
-                    .get("alter")
-                    .ok_or("missing .control transient run index")?;
-                if *index != plot as f64 {
+                let Analysis::Tran(Some(index)) = analysis else {
+                    return Err("missing .control transient run index".into());
+                };
+                if index != plot {
                     continue;
                 }
             }
@@ -1656,11 +1656,9 @@ impl<W: Write + Seek> Plots<W> {
             Probe::Device(label) => bind_static(deck, circuit, label).is_err(),
             _ => false,
         };
-        if let Some(mode) = deck
-            .transient_probes
-            .as_ref()
-            .filter(|_| matches!(analysis, Analysis::Tran) && layout.probes.iter().any(needs_state))
-        {
+        if let Some(mode) = deck.transient_probes.as_ref().filter(|_| {
+            matches!(analysis, Analysis::Tran(_)) && layout.probes.iter().any(needs_state)
+        }) {
             let names = layout
                 .probes
                 .iter()

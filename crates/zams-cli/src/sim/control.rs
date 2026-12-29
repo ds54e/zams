@@ -177,8 +177,7 @@ pub(crate) struct Outputs {
     pub declared: Vec<PathBuf>,
 }
 
-// Mixed-language lowering retains the presence flag but drops the output
-// sites. Use the front end's command reader for validation only.
+// Mixed readers without retained output sites still validate declared paths.
 fn mixed_destinations(cards: &Cards, root: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
     for path in &cards.inputs {
         let source = source_text(path)?;
@@ -226,12 +225,20 @@ pub(crate) struct BatchWrite {
 
 pub(crate) fn batch_writes(cards: &Cards, redirect: bool) -> Result<Vec<BatchWrite>> {
     let mut writes = Vec::new();
-    collect(cards, &BTreeMap::new(), Some(&mut writes), redirect)?;
+    collect(cards, &BTreeMap::new(), Some(&mut writes), redirect, true)?;
     Ok(writes)
 }
 
 pub(crate) fn requests(cards: &Cards, flags: &BTreeMap<String, String>) -> Result<Outputs> {
-    collect(cards, flags, None, false)
+    collect(cards, flags, None, false, true)
+}
+
+pub(super) fn transient_requests(
+    cards: &Cards,
+    flags: &BTreeMap<String, String>,
+    template: &crate::front::Template<'_>,
+) -> Result<Outputs> {
+    collect(cards, flags, None, false, template.has_deck_transient())
 }
 
 fn collect(
@@ -239,6 +246,7 @@ fn collect(
     flags: &BTreeMap<String, String>,
     mut batch: Option<&mut Vec<BatchWrite>>,
     redirect: bool,
+    deck_tran: bool,
 ) -> Result<Outputs> {
     let mut outputs = Outputs::default();
     if let Some(path) = flags.get("--raw-out") {
@@ -260,14 +268,15 @@ fn collect(
     if batch.is_some() && !cards.spectre.is_empty() {
         return Ok(outputs);
     }
-    let root = if overridden || !cards.spectre.is_empty() {
+    let validate_only = !cards.spectre.is_empty() && cards.control.outputs.is_empty();
+    let root = if overridden || validate_only {
         let netlist =
             Path::new(flags.get("--netlist").ok_or("missing --netlist")?).canonicalize()?;
         netlist.parent().ok_or("missing deck directory")?.to_owned()
     } else {
         std::env::current_dir()?.canonicalize()?
     };
-    if !cards.spectre.is_empty() {
+    if validate_only {
         mixed_destinations(cards, &root, &mut outputs.declared)?;
         return Ok(outputs);
     }
@@ -275,13 +284,7 @@ fn collect(
     let mut ascii = false;
     let mut append = false;
     let mut data = Wrdata::default();
-    let runs = cards::take_control_runs(cards.lines.iter().enumerate().filter_map(|(i, line)| {
-        let site = line.source.as_ref()?;
-        cards
-            .control_sites
-            .contains(&(site.file.clone(), site.line))
-            .then_some((i, line.text.as_str()))
-    }));
+    let runs: Vec<_> = cards.control.transient_sites(deck_tran).collect();
     let multiple_runs = cards.analysis.as_deref() == Some("tran") && runs.len() > 1;
     // The front end exposes the transient run ordinal as "alter" only
     // when no section epoch replaces it.
@@ -378,7 +381,9 @@ fn collect(
                     let analysis = cards.analysis.as_deref();
                     if kind == "op" && analysis == Some("dc") {
                         target = Target::Op;
-                    } else if kind != "run" && analysis != Some(kind) {
+                    } else if (kind == "run" && !deck_tran)
+                        || (kind != "run" && analysis != Some(kind))
+                    {
                         continue;
                     }
                     if ambiguous_runs {
@@ -388,14 +393,9 @@ fn collect(
                         .into());
                     }
                     if multiple_runs {
-                        let plot = runs
+                        let &(plot, _) = runs
                             .iter()
-                            .position(|run| {
-                                cards.lines[run.indices[0]]
-                                    .source
-                                    .as_ref()
-                                    .is_some_and(|s| s.file == site.0 && s.line == site.1)
-                            })
+                            .find(|(_, run)| run.file == site.0 && run.line == site.1)
                             .ok_or_else(|| format!("{origin}: missing .control transient run"))?;
                         target = Target::Transient(plot);
                     }

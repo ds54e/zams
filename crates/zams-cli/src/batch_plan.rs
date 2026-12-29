@@ -488,6 +488,7 @@ impl FourierBatch {
 #[derive(Default)]
 struct ControlCase {
     program: std::ops::Range<usize>,
+    implicit: std::ops::Range<usize>,
     lines: std::ops::Range<usize>,
     dispatch: BTreeMap<IncludeSite, std::ops::Range<usize>>,
 }
@@ -501,7 +502,6 @@ struct BatchPlan {
     text: BTreeMap<PathBuf, control_vm::Text>,
     console: Vec<u8>,
     cases: Vec<ControlCase>,
-    implicit: usize,
     fast: bool,
     cards: Cards,
     steps: Vec<AnalysisPlan>,
@@ -571,12 +571,26 @@ fn measurement_plot<T>(
 // Group points with the same ordered set of analyses. This keeps repeated
 // cards distinct and shares the normal analysis plan across sweep points.
 #[derive(Default)]
-struct Schedule {
-    ends: Vec<usize>,
-    points: Vec<usize>,
+pub(crate) struct Schedule {
+    pub(crate) mixed: bool,
+    pub(crate) ends: Vec<usize>,
+    pub(crate) points: Vec<usize>,
+    pub(crate) programs: Vec<Vec<(zams_solve::SourceLine, String)>>,
 }
 
 impl Schedule {
+    pub(crate) fn record(&mut self, program: &[(zams_solve::SourceLine, String)]) {
+        let index = self
+            .programs
+            .iter()
+            .position(|p| p == program)
+            .unwrap_or_else(|| {
+                self.programs.push(program.to_vec());
+                self.programs.len() - 1
+            });
+        self.points.push(index);
+    }
+
     fn group(&self, index: usize) -> usize {
         self.ends.partition_point(|&end| end <= index)
     }
@@ -600,7 +614,14 @@ fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
         }
         guards != 0 && (cards::is_include(cmd) || Directive::line(&line.text).scheduled())
     });
-    if !deferred || !cards.spectre.is_empty() || !cards.spectre_batch.is_empty() {
+    let controls = std::mem::take(&mut cards.batch_schedule);
+    if !controls.ends.is_empty() {
+        return Ok(controls);
+    }
+    if (!deferred && controls.programs.is_empty())
+        || !cards.spectre.is_empty()
+        || !cards.spectre_batch.is_empty()
+    {
         return Ok(Schedule::default());
     }
     // This pass precedes analysis-specific control plot selection.
@@ -609,12 +630,20 @@ fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
     let mut groups: Vec<Vec<SpiceLine>> = Vec::new();
     let mut schedule = Schedule::default();
     let selection = crate::front::batch_analyses(cards, &mut inputs, |lines| {
-        let group = groups.iter().position(|g| {
-            g.iter()
-                .map(|l| (&l.source, &l.text))
-                .eq(lines.iter().map(|l| (&l.source, &l.text)))
+        let program = controls
+            .points
+            .get(schedule.points.len())
+            .map(|&i| &controls.programs[i]);
+        let group = groups.iter().enumerate().position(|(i, g)| {
+            program.is_none_or(|p| p == &schedule.programs[i])
+                && g.iter()
+                    .map(|l| (&l.source, &l.text))
+                    .eq(lines.iter().map(|l| (&l.source, &l.text)))
         });
         schedule.points.push(group.unwrap_or_else(|| {
+            if let Some(program) = program {
+                schedule.programs.push(program.clone());
+            }
             groups.push(lines);
             groups.len() - 1
         }));
@@ -623,6 +652,9 @@ fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
     cards.inputs.append(&mut inputs);
     protect_reports(&cards.inputs);
     selection?;
+    if !controls.points.is_empty() && controls.points.len() != schedule.points.len() {
+        return Err("conditional control grid mismatch".into());
+    }
     cards.preloaded.batch_scheduled = true;
     cards.full_lines.take();
     let mut depth = cards::SpiceDepth::default();
@@ -648,12 +680,27 @@ fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
 
 impl BatchPlan {
     fn build(mut cards: Cards, opts: &Options) -> Result<Self> {
-        let schedule = select_analyses(&mut cards)?;
+        let mut schedule = select_analyses(&mut cards)?;
         let search = bisection::Search::take(&mut cards)?;
         let mut steps: Vec<AnalysisPlan> = vec![];
         let mut sites = BTreeMap::new();
         let mut depth = cards::SpiceDepth::default();
         let mut cases = vec![ControlCase::default()];
+        let grouped = !schedule.programs.is_empty();
+        if grouped {
+            // Each distinct selection owns its program and dispatch table.
+            // An empty selection runs only this group's deck declarations.
+            cases.clear();
+            cards.control.program.clear();
+            for mut program in schedule.programs.drain(..) {
+                let start = cards.control.program.len();
+                cards.control.program.append(&mut program);
+                cases.push(ControlCase {
+                    program: start..cards.control.program.len(),
+                    ..Default::default()
+                });
+            }
+        }
         let scoped = !cards.control.alter_starts.is_empty() && !cards.control.program.is_empty();
         let directives: Vec<_> = cards
             .lines
@@ -666,7 +713,14 @@ impl BatchPlan {
                 }
             })
             .collect();
-        let has_run = directives.iter().any(|d| matches!(d, Directive::Run));
+        // A shared program dispatches one command across all analysis groups.
+        let control_group = |i| if grouped { schedule.group(i) } else { 0 };
+        let run_groups: BTreeSet<_> = directives
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| matches!(d, Directive::Run))
+            .map(|(i, _)| control_group(i))
+            .collect();
         let commands = if !cards.control.program.is_empty() {
             cards
                 .control
@@ -687,11 +741,15 @@ impl BatchPlan {
             .position(|l| cards::split(&l.text).0.eq_ignore_ascii_case(".alter"))
             .unwrap_or(cards.lines.len());
         let mut declared = Vec::new();
+        let shared = !grouped && !scoped && schedule.ends.len() > 1;
+        let mut explicit = BTreeMap::<IncludeSite, Vec<usize>>::new();
         for (i, line) in cards.lines.iter().enumerate() {
             if let Directive::Execute(kind) = directives[i] {
-                if !site(line).is_some_and(|s| commands.contains(&s))
-                    && (i < alter_start || !declared.iter().any(|&(k, _)| k == kind))
-                {
+                if let Some(site) = site(line).filter(|s| commands.contains(s)) {
+                    if shared {
+                        explicit.entry(site).or_default().push(i);
+                    }
+                } else if i < alter_start || !declared.iter().any(|&(k, _)| k == kind) {
                     declared.push((kind, i));
                 }
             }
@@ -713,28 +771,47 @@ impl BatchPlan {
                     ..Default::default()
                 });
             }
-            let in_control = site(line).is_some_and(|s| commands.contains(&s));
+            let command = site(line).filter(|s| commands.contains(s));
+            let in_control = command.is_some();
+            // The first occurrence owns the entire range for this site.
+            if shared
+                && command
+                    .as_ref()
+                    .is_some_and(|s| cases[0].dispatch.contains_key(s))
+            {
+                continue;
+            }
+            let group = control_group(index);
             let start = steps.len();
             match directives[index] {
                 Directive::Run => {
-                    if declared.is_empty() {
+                    steps.extend(
+                        declared
+                            .iter()
+                            .filter(|&&(_, i)| control_group(i) == group)
+                            .map(|&(kind, i)| AnalysisPlan::new(kind, i)),
+                    );
+                    if start == steps.len() {
                         return Err(crate::front::located(
                             line,
                             ".control run requires a deck analysis",
                         )
                         .into());
                     }
-                    steps.extend(declared.iter().map(|&(kind, i)| AnalysisPlan::new(kind, i)));
                 }
                 Directive::Execute(kind) => {
                     if !in_control
                         && (scoped
-                            || has_run
+                            || run_groups.contains(&group)
                             || (index >= alter_start && !declared.contains(&(kind, index))))
                     {
                         continue;
                     }
-                    steps.push(AnalysisPlan::new(kind, index));
+                    if let Some(indices) = command.as_ref().and_then(|s| explicit.remove(s)) {
+                        steps.extend(indices.into_iter().map(|i| AnalysisPlan::new(kind, i)));
+                    } else {
+                        steps.push(AnalysisPlan::new(kind, index));
+                    }
                 }
                 Directive::Measure => {
                     let target = cards::lowercase(cards::split(args).0);
@@ -770,13 +847,14 @@ impl BatchPlan {
                 }
                 Directive::Marker | Directive::Configure => continue,
             }
-            if in_control {
+            if let Some(site) = command {
                 active = start..steps.len();
-                cases
-                    .last_mut()
-                    .unwrap()
-                    .dispatch
-                    .insert(site(line).unwrap(), start..steps.len());
+                let case = if grouped {
+                    &mut cases[group]
+                } else {
+                    cases.last_mut().unwrap()
+                };
+                case.dispatch.insert(site, start..steps.len());
             }
             if let Some(s) = site(line) {
                 sites.insert(s, steps.len() - 1);
@@ -817,6 +895,12 @@ impl BatchPlan {
         }
         let mut start = 0;
         for (i, case) in cases.iter_mut().enumerate() {
+            if grouped {
+                let end = steps.partition_point(|s| schedule.group(s.index) <= i);
+                case.implicit = start..end;
+                start = end;
+                continue;
+            }
             let end = cards
                 .control
                 .alter_starts
@@ -829,15 +913,13 @@ impl BatchPlan {
         // A mixed deck has already selected and lowered its analyses. Bind
         // their original sites to the VM just like ordinary SPICE directives.
         if !cards.spectre_batch.is_empty() || !cards.spectre.is_empty() {
-            let start = steps.len();
-            let mut explicit = BTreeMap::<IncludeSite, Vec<AnalysisPlan>>::new();
             for point in &mut cards.spectre_templates {
                 point
                     .mixed_option_origins
                     .clone_from(&cards.mixed_option_origins);
             }
             // Spectre templates already carry their .meas cards. Decide the
-            // OP fallback per alter epoch, once lowering has identified sweeps.
+            // OP fallback per program and alter epoch after lowering sweeps.
             let epoch = |a: &crate::spectre::BatchAnalysis| {
                 cards
                     .spectre_templates
@@ -846,26 +928,33 @@ impl BatchPlan {
                     .first()?
                     .epoch
             };
-            let dc_epochs: BTreeSet<_> = cards
-                .spectre_batch
-                .iter()
-                .filter(|a| a.kind == Analysis::Dc)
-                .map(epoch)
-                .collect();
-            for analysis in cards.spectre_batch.drain(..) {
-                let mut step = AnalysisPlan::new(analysis.kind, 0);
-                step.dc_fallback &= !dc_epochs.contains(&epoch(&analysis));
-                step.selection = analysis.selection;
-                step.spectre = analysis.point;
-                let site = (analysis.origin.file, analysis.origin.line);
-                if commands.contains(&site) {
-                    explicit.entry(site).or_default().push(step);
-                } else {
-                    steps.push(step);
+            let total = cards.spectre_batch.len();
+            let mut analyses = cards.spectre_batch.drain(..);
+            let mut first = 0;
+            for (group, case) in cases.iter_mut().enumerate() {
+                let start = steps.len();
+                let mut explicit = BTreeMap::<IncludeSite, Vec<AnalysisPlan>>::new();
+                let end = if grouped { schedule.ends[group] } else { total };
+                let dc_epochs: BTreeSet<_> = analyses.as_slice()[..end - first]
+                    .iter()
+                    .filter(|a| a.kind == Analysis::Dc)
+                    .map(epoch)
+                    .collect();
+                for analysis in analyses.by_ref().take(end - first) {
+                    let mut step = AnalysisPlan::new(analysis.kind, 0);
+                    step.dc_fallback &= !dc_epochs.contains(&epoch(&analysis));
+                    step.selection = analysis.selection;
+                    step.spectre = analysis.point;
+                    let site = (analysis.origin.file, analysis.origin.line);
+                    if commands.contains(&site) {
+                        explicit.entry(site).or_default().push(step);
+                    } else {
+                        steps.push(step);
+                    }
                 }
-            }
-            let declared = start..steps.len();
-            for case in &mut cases {
+                first = end;
+                let declared = start..steps.len();
+                case.implicit = declared.clone();
                 let dispatch = &mut case.dispatch;
                 for (origin, text) in &cards.control.program[case.program.clone()] {
                     let site = (origin.file.clone(), origin.line);
@@ -957,13 +1046,17 @@ impl BatchPlan {
             }
         }
         let implicit = if scoped { declared.len() } else { steps.len() };
+        if !grouped {
+            for case in &mut cases {
+                case.implicit = 0..implicit;
+            }
+        }
         Ok(Self {
             failure: Exit::Input,
             options: opts.clone(),
             text: Default::default(),
             console: vec![],
             cases,
-            implicit,
             inputs: cards.inputs.clone(),
             templates: std::mem::take(&mut cards.spectre_templates),
             cards,
@@ -1249,7 +1342,8 @@ impl BatchPlan {
             if monte.is_some() && declarations > 1 {
                 return Err("cannot replace a Monte Carlo analysis in an .alter case".into());
             }
-            self.cards.rows = crate::rows::hspice(&mut self.cards.lines, Some(analysis))?;
+            self.cards.rows =
+                crate::rows::hspice(&mut self.cards.lines, Some(analysis), Default::default())?;
             self.cards.override_data_columns();
         }
         let original = if let Some(state) = &vm {
@@ -1286,6 +1380,13 @@ impl BatchPlan {
         let step = &self.steps[i];
         let kind = step.analysis;
         let analysis = step.measurement_analysis();
+        if let Some(state) = &vm {
+            // STB and XF report tables without RAW vectors. A program that
+            // only schedules analyses has no consumer for a captured plot.
+            if state.analyses_only && matches!(kind, Analysis::Stb | Analysis::Xf) {
+                vm = None;
+            }
+        }
         self.cards.dc_resistor = None;
         let shared_axis = if kind == Analysis::Dc {
             batch_dc_grid(&mut self.cards, vm.is_some())?
@@ -1362,7 +1463,9 @@ impl BatchPlan {
         {
             return Err("VCD and FST require one transient trace, use ZWF for a sweep".into());
         }
-        let group = self.schedule.group(step.index);
+        let group = self
+            .schedule
+            .group(if self.schedule.mixed { i } else { step.index });
         let mut choices = self.schedule.points.iter();
         let mut next_curve = 0;
         // A rebuilt outer DC axis still belongs to one plot per trial.
@@ -2412,7 +2515,7 @@ impl Plot {
                 run,
                 deck,
                 circuit,
-                raw::Analysis::Tran,
+                raw::Analysis::Tran(None),
                 probes,
             )?;
             self.data = Some(data);
@@ -2448,7 +2551,7 @@ impl Plot {
                 (RawAnalysis::noise(deck, &card.input), None)
             }
             Analysis::Sp => (RawAnalysis::Sp(deck.rf.analyzed_ports().len()), None),
-            Analysis::Tran => (RawAnalysis::Tran, Some(raw::Analysis::Tran)),
+            Analysis::Tran => (RawAnalysis::Tran, Some(raw::Analysis::Tran(None))),
             Analysis::Op => (RawAnalysis::Op, Some(raw::Analysis::Op)),
             Analysis::Ac => (RawAnalysis::Ac, Some(raw::Analysis::Ac)),
             Analysis::Dc => {
@@ -3326,6 +3429,7 @@ sw sweep param=level values=[1 0 0.5] restart=no {
                     plan.schedule = Schedule {
                         ends: vec![1, 2],
                         points: vec![0, 1, 0],
+                        ..Default::default()
                     };
                 }
                 let mut report = Report::new("batch");

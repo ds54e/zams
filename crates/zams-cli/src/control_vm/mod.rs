@@ -215,6 +215,7 @@ pub(super) struct State {
     devices: BTreeSet<String>,
     tran_commands: BTreeSet<String>,
     tran_readings_only: bool,
+    pub(super) analyses_only: bool,
     tran_samples_before: usize,
     accepted: Accepted,
 }
@@ -426,9 +427,15 @@ impl State {
         let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
         let mut tran_readings_only = true;
+        let mut analyses_only = true;
         for (_, text) in program {
             let (cmd, args) = cards::split(text);
             let cmd = cmd.to_ascii_lowercase();
+            analyses_only &= matches!(cmd.as_str(), "quit" | "reset" | "option" | "options")
+                || matches!(
+                    Directive::parse(&cmd),
+                    Directive::Run | Directive::Execute(_)
+                );
             // Only a straight-line program with no vector consumers can
             // dispense with a copy of the print grid. Check the actual
             // measurement bindings separately for each elaborated point.
@@ -499,6 +506,7 @@ impl State {
             devices,
             tran_commands,
             tran_readings_only,
+            analyses_only,
             tran_samples_before: 0,
             accepted: Accepted::default(),
         }
@@ -666,6 +674,17 @@ impl State {
         if !cards.spectre.is_empty() {
             let replace_temp = matches!(self.temp, Some(Temperature::Set(..)));
             return crate::spectre::Template::with_batch_options(cards, options, replace_temp);
+        }
+        if matches!(self.temp, Some(Temperature::Option(_))) {
+            // Keep an earlier deck temperature from shadowing the VM
+            // setting when function binding replays declarations in order.
+            let mut top = cards::top_level();
+            let mut base = true;
+            cards.lines.retain(|card| {
+                let cmd = cards::split(&card.text).0;
+                base &= !cmd.eq_ignore_ascii_case(".alter");
+                !base || !top(cmd) || !cmd.eq_ignore_ascii_case(".temp")
+            });
         }
         for line in options {
             cards.insert_base(line.clone());
@@ -1566,7 +1585,7 @@ pub(super) fn execute(
     let mut budget = Budget::default();
     let mut raw_budget = Budget::default();
     let mut ticks = 0;
-    let scoped = plan.cases.len() > 1;
+    let scoped = plan.cases.len() > 1 && !plan.cards.control.alter_starts.is_empty();
     let sets = plan.cards.sets.clone();
     for ordinal in 0..plan.cases.len() {
         if ordinal > 0 {
@@ -1575,7 +1594,7 @@ pub(super) fn execute(
         }
         plan.cards.alter_case = scoped.then_some(ordinal);
         // With no local block, inherit the base program or its deck analyses.
-        let index = if plan.cases[ordinal].program.is_empty() {
+        let index = if scoped && plan.cases[ordinal].program.is_empty() {
             0
         } else {
             ordinal
@@ -1631,8 +1650,17 @@ impl Session<'_> {
 
     fn implicit(&mut self, vm: &mut State) -> Result<()> {
         self.implicit_at = None;
-        for i in 0..self.plan.implicit {
-            self.step(i, vm)?;
+        for i in self.plan.cases[self.index].implicit.clone() {
+            // Unscripted points use their own deck outputs. Implicit .alter
+            // cases still share the VM's batch RAW file with scripted cases.
+            if self.plan.cards.alter_case.is_none()
+                && self.plan.cases[self.index].program.is_empty()
+            {
+                self.plan
+                    .execute_step(i, self.lines, self.report, self.plots, None)?;
+            } else {
+                self.step(i, vm)?;
+            }
         }
         Ok(())
     }
@@ -1645,7 +1673,7 @@ impl Session<'_> {
             // Dispatch only deck transients. An explicit tran or run that
             // already checked the limits must not cause another solve.
             let mut seen = BTreeSet::new();
-            for i in 0..self.plan.implicit {
+            for i in self.plan.cases[self.index].implicit.clone() {
                 let step = &self.plan.steps[i];
                 if step.analysis == Analysis::Tran
                     && !self
@@ -1673,7 +1701,7 @@ impl Session<'_> {
         for (pc, (origin, text)) in program.iter().enumerate() {
             if self.implicit_at == Some(pc) {
                 self.implicit(vm)?;
-                active = 0..self.plan.implicit;
+                active = self.plan.cases[self.index].implicit.clone();
             }
             let (cmd, args) = cards::split(text);
             if let Some(range) = self.plan.cases[self.index]

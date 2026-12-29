@@ -19,17 +19,42 @@ pub(crate) enum Output {
 pub(crate) struct ControlBlock {
     pub(super) opening: usize,
     pub cards: Vec<(String, SourceLine)>,
-    first_run: Option<usize>,
+    pub(super) first_run: Option<usize>,
     program: Vec<(SourceLine, String)>,
     // Replay vector lifetimes in expanded include order, across blocks.
     vector_commands: Vec<(SourceLine, String)>,
     // Position between solver cards, including consecutive runs.
     outputs: Vec<(usize, SourceLine, Output)>,
+    steps: Vec<Step>,
+}
+
+// Keep only the commands that affect which solver options a standalone
+// analysis sees. The batch VM executes its own complete program instead.
+#[derive(Clone)]
+enum Step {
+    Option {
+        site: IncludeSite,
+        temperature: bool,
+    },
+    Reset(SourceLine),
+    Run(String, SourceLine),
+    Write(SourceLine),
+    Measure(String, SourceLine),
+}
+
+fn sweep_kind(analysis: Option<&str>) -> &str {
+    match analysis {
+        Some("acmatch") => "ac",
+        Some("dcmatch") => "dc",
+        // Generic deck loads can still be used to solve the operating point.
+        None => "op",
+        Some(kind) => kind,
+    }
 }
 
 // A control measurement reads the units at its own command. Top-level
 // .meas cards execute with the sweep, or use the deck setting if implicit.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PhaseUnits {
     radians: bool,
     sweep: Option<bool>,
@@ -67,7 +92,7 @@ impl PhaseUnits {
 
 // Check order when replaying cached includes, in expanded deck order. Options
 // become global cards, so applying a later edit would also change earlier runs.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ControlState {
     pub present: bool,
     pub units: PhaseUnits,
@@ -80,8 +105,9 @@ pub(crate) struct ControlState {
     pub bindings: Vec<(SourceLine, String, String)>,
     pub display: bool,
     card_count: usize,
-    sweeps: Vec<(&'static str, SourceLine)>,
     pub overrides: BTreeSet<IncludeSite>,
+    quit: Option<SourceLine>,
+    steps: Vec<Step>,
     pub outputs: Vec<(usize, SourceLine, Output)>,
 }
 
@@ -92,18 +118,49 @@ fn control_sweep(command: &str) -> Option<&'static str> {
         ".dc" => Some("dc"),
         ".ac" => Some("ac"),
         ".stb" | ".lstb" => Some("stb"),
+        ".xf" => Some("xf"),
         _ => None,
     }
 }
 
+fn multiple_sweeps(kind: &str, origin: &SourceLine) -> String {
+    format!("{origin}: multiple .control {kind} sweeps require separate plots. Use zams DECK or zams -b DECK to run them in order")
+}
+
 impl ControlState {
+    // A single output plan cannot represent a block whose existence
+    // depends on the sweep point. Reject it before opening any destination.
+    pub(crate) fn check_guarded_outputs(&self, opening: &SourceLine) -> Result<()> {
+        if self
+            .outputs
+            .iter()
+            .any(|(_, _, output)| matches!(output, Output::Write { .. } | Output::Wrdata { .. }))
+        {
+            return Err(format!("{opening}: guarded .control output schedule can change across sweep points. Move this block outside the guard").into());
+        }
+        Ok(())
+    }
+
     pub fn accept(&mut self, block: &ControlBlock) -> Result<()> {
+        if let Some(origin) = &self.quit {
+            if !block.cards.is_empty()
+                || !block.steps.is_empty()
+                || !block.outputs.is_empty()
+                || !block.vector_commands.is_empty()
+            {
+                return Err(format!(
+                    "{origin}: .control commands in another block after quit require zams DECK"
+                )
+                .into());
+            }
+        }
         self.present = true;
         self.program.extend_from_slice(&block.program);
         for (origin, command) in &block.vector_commands {
             self.check_vectors(origin, command)?;
         }
         let mut outputs = block.outputs.iter().peekable();
+        self.steps.extend_from_slice(&block.steps);
         for (index, (card, origin)) in block.cards.iter().enumerate() {
             while let Some((_, _, output)) = outputs.next_if(|(at, ..)| *at == index) {
                 self.units.set(output);
@@ -114,9 +171,6 @@ impl ControlState {
                 self.overrides.insert((origin.file.clone(), origin.line));
             }
             let command = split(card).0;
-            if let Some(kind) = control_sweep(command) {
-                self.sweeps.push((kind, origin.clone()));
-            }
             match command {
                 ".ac" => self.units.sweep = Some(self.units.radians),
                 ".control" if card == super::RUN => self.units.sweep = Some(self.units.radians),
@@ -132,12 +186,305 @@ impl ControlState {
         for (_, _, output) in outputs {
             self.units.set(output);
         }
+        if block.program.is_empty() {
+            if let Some((_, origin, _)) = block
+                .outputs
+                .iter()
+                .find(|(_, _, output)| matches!(output, Output::Quit))
+            {
+                self.quit = Some(origin.clone());
+            }
+        }
         self.outputs
             .extend(block.outputs.iter().map(|(index, source, output)| {
                 (self.card_count + index, source.clone(), output.clone())
             }));
         self.card_count += block.cards.len();
         Ok(())
+    }
+
+    fn option_reset(&self, temperature_only: bool) -> Option<&SourceLine> {
+        let mut options = false;
+        for step in &self.steps {
+            match step {
+                Step::Option { temperature, .. } => options |= !temperature_only || *temperature,
+                Step::Reset(origin) if options => return Some(origin),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(crate) fn reject_conditional_reset(&self) -> Result<()> {
+        if let Some(origin) = self.option_reset(false) {
+            return Err(format!("{origin}: .control reset after option in a conditional or alternate schedule requires zams DECK").into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resets_temperature(&self) -> bool {
+        self.option_reset(true).is_some()
+    }
+
+    // Selected includes and native Spectre declarations are only visible
+    // when binding the guard or sweep operand in its own scope.
+    pub(crate) fn check_temperature_expression(
+        &self,
+        expr: &str,
+        defs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        if self.resets_temperature() {
+            self.check_temperature_dependencies(vec![expr], |name| {
+                defs.get(name).map(std::slice::from_ref)
+            })?;
+        }
+        Ok(())
+    }
+
+    // The grid and its guards are shared by all standalone plots. Neither
+    // can depend on a control temperature that expires between plots.
+    pub(crate) fn check_temperature_reset<'a>(
+        &self,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let Some(origin) = self.option_reset(true) else {
+            return Ok(());
+        };
+        let mut definitions = BTreeMap::<String, Vec<String>>::new();
+        let mut expressions = Vec::new();
+        for text in lines {
+            let (cmd, args) = split(text);
+            match lowercase(cmd).as_ref() {
+                ".temp" if crate::front::operating_temperature(cmd, args)?.is_none() => {
+                    return Err(format!("{origin}: .control reset after option temp with a .temp list requires zams DECK").into());
+                }
+                ".if" | ".elseif" => expressions.push(args),
+                ".step" => {
+                    if let Some(step) = crate::front::step_header(args) {
+                        expressions.push(step.operands);
+                    }
+                }
+                ".param" | ".params" => {
+                    for (name, value) in crate::front::param_defs(args)? {
+                        definitions.entry(name).or_default().push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.check_temperature_dependencies(expressions, |name| {
+            definitions.get(name).map(Vec::as_slice)
+        })
+    }
+
+    fn check_temperature_dependencies<'a>(
+        &self,
+        mut expressions: Vec<&'a str>,
+        definitions: impl Fn(&str) -> Option<&'a [String]>,
+    ) -> Result<()> {
+        // An expression may read a forward alias or one of several guarded
+        // definitions. Follow only reachable names, once even for cycles.
+        let mut visited = BTreeSet::new();
+        while let Some(expr) = expressions.pop() {
+            for name in expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                let name = lowercase(name);
+                let name = name.as_ref();
+                if matches!(name, "temper" | "temp") && crate::expr::references_name(expr, name) {
+                    return self.reject_conditional_reset();
+                }
+                if let Some(values) = definitions(name) {
+                    if crate::expr::references_name(expr, name) && visited.insert(name.to_owned()) {
+                        expressions.extend(values.iter().map(String::as_str));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn runs(&self, kind: &str) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, Step::Run(k, _) if k == kind))
+    }
+
+    // The mixed reader consumes the run markers while compiling each plot.
+    // Retain their original order for routing write and wrdata in both readers.
+    pub(crate) fn transient_sites(&self, deck: bool) -> impl Iterator<Item = (usize, &SourceLine)> {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, step)| match step {
+                Step::Run(cmd, origin) if cmd == "tran" || (deck && cmd == "run") => {
+                    Some((i, origin))
+                }
+                _ => None,
+            })
+    }
+
+    pub(crate) fn resets_options(&self) -> bool {
+        self.option_reset(false).is_some()
+    }
+
+    fn explicit(&self, at: Option<&SourceLine>) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Run(_, origin) if Some(origin) == at))
+    }
+
+    // Without run, an explicit sweep replaces the unused deck sweep. The
+    // transient scheduler handles its own per-plot window selection.
+    pub(crate) fn overrides(&self, cmd: &str, at: Option<&SourceLine>) -> bool {
+        let Some(kind) = cmd.strip_prefix('.') else {
+            return false;
+        };
+        self.overrides_kind(kind, at)
+    }
+
+    pub(crate) fn overrides_kind(&self, kind: &str, at: Option<&SourceLine>) -> bool {
+        let kind = lowercase(kind);
+        let kind = if kind == "lstb" { "stb" } else { &kind };
+        matches!(kind, "ac" | "dc" | "stb" | "xf")
+            && !self.runs("run")
+            && self.runs(kind)
+            && !self.explicit(at)
+    }
+
+    pub(crate) fn select_sweeps(&self, sections: &mut [Vec<SpiceLine>]) {
+        if self.steps.is_empty() || self.runs("run") {
+            return;
+        }
+        for lines in sections {
+            let mut top = super::top_level();
+            lines.retain(|l| {
+                let cmd = split(&l.text).0;
+                !top(cmd) || !self.overrides(cmd, l.source.as_ref())
+            });
+        }
+    }
+
+    // Only selected top-level declarations participate. A dotted command
+    // emitted by .control can supply a grid, but run never executes it.
+    pub(crate) fn active_sweep<'a, 'b>(
+        &self,
+        analysis: Option<&'a str>,
+        cards: impl Iterator<Item = (&'b str, Option<&'b SourceLine>)>,
+    ) -> (&'a str, bool) {
+        let kind = sweep_kind(analysis);
+        let mut present = false;
+        let mut deck = false;
+        let mut ac = false;
+        for (name, at) in cards {
+            if name.eq_ignore_ascii_case(kind) {
+                present = true;
+                deck |= !self.explicit(at);
+            } else if kind == "xf" && name.eq_ignore_ascii_case("ac") {
+                ac |= !self.explicit(at);
+            }
+        }
+        if kind == "xf" && !present {
+            ("ac", ac)
+        } else {
+            (kind, deck)
+        }
+    }
+
+    pub(crate) fn spice_sweep<'a, 'b>(
+        &self,
+        analysis: Option<&'a str>,
+        lines: impl Iterator<Item = &'b SpiceLine>,
+    ) -> (&'a str, bool) {
+        let mut top = super::top_level();
+        self.active_sweep(
+            analysis,
+            lines.filter_map(|l| {
+                let (cmd, args) = split(&l.text);
+                let name = zams_solve::SpiceTemplate::spice_card_name(cmd, args);
+                if !top(name) {
+                    return None;
+                }
+                Some((name.strip_prefix('.')?, l.source.as_ref()))
+            }),
+        )
+    }
+
+    // Options can only be set before the first analysis. A reset can thus
+    // switch from the overridden settings to the deck settings just once.
+    fn check_runs(&self, kind: &str, deck: bool) -> Result<()> {
+        let mut options = false;
+        let mut curve = None;
+        let mut active = None;
+        let mut observed = None;
+        let conflict = |cmd: &str, request: &str, origin: &SourceLine| {
+            format!("{origin}: .control {cmd} {request} and {kind} use different options across reset and require separate plots. Use zams DECK or zams -b DECK to run them in order")
+        };
+        for step in &self.steps {
+            match step {
+                Step::Option { .. } => options = true,
+                Step::Reset(_) => options = false,
+                Step::Run(cmd, origin) => {
+                    active = Some((options, cmd.as_str()));
+                    if (cmd == kind || (deck && cmd == "run"))
+                        && curve.replace(options).is_some_and(|prior| prior != options)
+                    {
+                        return Err(multiple_sweeps(kind, origin).into());
+                    }
+                }
+                // A bare run may produce just an operating point. Its
+                // observations must never bind to a later sweep after reset.
+                Step::Write(origin) | Step::Measure(_, origin) => {
+                    let Some((settings, cmd)) = active else {
+                        continue;
+                    };
+                    let request = match step {
+                        Step::Measure(target, _) if target == kind && cmd != kind => "measurement",
+                        Step::Write(_) if cmd == "run" || (kind == "dc" && cmd == "op") => "export",
+                        _ => continue,
+                    };
+                    if observed.is_some_and(|(prior, _, _, _)| prior != settings) {
+                        return Err(conflict(cmd, request, origin).into());
+                    }
+                    observed = Some((settings, cmd, request, origin));
+                }
+            }
+        }
+        if let Some((settings, cmd, request, origin)) = observed {
+            if settings != curve.unwrap_or(options) {
+                return Err(conflict(cmd, request, origin).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discarded_options(
+        &self,
+        kind: &str,
+        deck: bool,
+        mut plot: usize,
+    ) -> Result<BTreeSet<IncludeSite>> {
+        if kind != "tran" {
+            self.check_runs(kind, deck)?;
+        }
+        let mut expired = BTreeSet::new();
+        let mut pending = BTreeSet::new();
+        for step in &self.steps {
+            match step {
+                Step::Run(cmd, _) if cmd == kind || (deck && cmd == "run") => {
+                    if plot == 0 {
+                        break;
+                    }
+                    plot -= 1;
+                }
+                Step::Option { site, .. } => {
+                    pending.insert(site.clone());
+                }
+                Step::Reset(_) => expired.append(&mut pending),
+                _ => {}
+            }
+        }
+        // A later expansion of an include may set the same option again.
+        expired.retain(|site| !pending.contains(site));
+        Ok(expired)
     }
 
     fn check_vectors(&mut self, origin: &SourceLine, command: &str) -> Result<()> {
@@ -195,22 +542,26 @@ impl ControlState {
     // The single-analysis reader stores one curve and one set of measures.
     // Check the selected blocks together, including repeated includes.
     pub(crate) fn check_sweep(&self, analysis: Option<&str>) -> Result<()> {
-        if let Some((kind, origin)) = self
-            .sweeps
-            .iter()
-            .filter(|(k, _)| Some(*k) == analysis)
-            .nth(1)
-        {
-            return Err(format!(
-                "{origin}: multiple .control {kind} sweeps require separate plots. Use zams DECK or zams -b DECK to run them in order"
-            ).into());
+        let kind = sweep_kind(analysis);
+        if matches!(kind, "ac" | "dc" | "stb" | "xf") {
+            if let Some(origin) = self
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Run(cmd, origin) if cmd == kind => Some(origin),
+                    _ => None,
+                })
+                .nth(1)
+            {
+                return Err(multiple_sweeps(kind, origin).into());
+            }
         }
         Ok(())
     }
 
     // A standalone assignment with no display is a request to compute a
     // vector. Check only after all includes and blocks have been replayed.
-    pub(super) fn finish(&self) -> Result<()> {
+    pub(crate) fn finish(&self) -> Result<()> {
         if let Some(index) = self.standalone {
             let (origin, _, args) = &self.bindings[index];
             return Err(format!("{origin}: unsupported .control command: let {args} (only display expressions are supported, use plot or compute the vector offline)").into());
@@ -233,8 +584,15 @@ impl ControlState {
 
     pub(crate) fn replay(&mut self, line: &SpiceLine) -> Result<()> {
         let (_, command) = split(&line.text);
-        if matches!(command, "run" | "analysis") {
+        let (cmd, kind) = split(command);
+        if matches!(cmd, "run" | "analysis") {
             self.started = true;
+            if let Some(origin) = &line.source {
+                let run = if cmd == "run" { cmd } else { kind };
+                if !run.is_empty() {
+                    self.steps.push(Step::Run(run.into(), origin.clone()));
+                }
+            }
         } else if let Some(origin) = &line.source {
             self.check_option(command, origin)?;
             self.overrides.insert((origin.file.clone(), origin.line));
@@ -372,9 +730,15 @@ impl ControlBlock {
             {
                 sites.insert((source.file.clone(), source.line));
             }
-            if self.first_run == Some(i) && card != super::RUN {
+            let cmd = split(card).0;
+            let sweep = control_sweep(cmd).filter(|_| self.program.is_empty());
+            if sweep.is_some() || (self.first_run == Some(i) && card != super::RUN) {
                 lines.push(SpiceLine {
-                    text: ".control analysis".into(),
+                    text: if let Some(kind) = sweep {
+                        format!(".control analysis {kind}")
+                    } else {
+                        ".control analysis".into()
+                    },
                     source: Some(source.clone()),
                 });
             }
@@ -411,8 +775,13 @@ impl ControlBlock {
             vector_commands: Vec::new(),
             program: Vec::new(),
             outputs: Vec::new(),
+            steps: Vec::new(),
         };
         Self::commands(invocation, lines, opening, args, |origin, command| {
+            if !invocation.sequential && matches!(block.outputs.last(), Some((_, _, Output::Quit)))
+            {
+                return Ok(());
+            }
             if invocation.sequential {
                 block.program.push((origin.clone(), command.clone()));
                 let (cmd, args) = split(&command);
@@ -551,6 +920,10 @@ impl ControlBlock {
             self.vector_commands
                 .push((origin.clone(), command.to_owned()));
         }
+        if !invocation.sequential && (cmd == "run" || analysis(&cmd)) {
+            let kind = if cmd == "lstb" { "stb" } else { &cmd };
+            self.steps.push(Step::Run(kind.to_string(), origin.clone()));
+        }
         let card = match cmd.as_ref() {
             "run" if args.is_empty() => {
                 self.first_run.get_or_insert(self.cards.len());
@@ -563,8 +936,14 @@ impl ControlBlock {
             "disto" => {
                 return Err(format!("{origin}: {}", crate::front::analysis_cards::DISTO).into())
             }
-            "four" | "meas" | "measure" => format!(".{cmd} {args}"),
-            "fourier" => format!(".four {args}"),
+            "meas" | "measure" => {
+                self.steps.push(Step::Measure(
+                    split(args).0.to_ascii_lowercase(),
+                    origin.clone(),
+                ));
+                format!(".{cmd} {args}")
+            }
+            "four" | "fourier" => format!(".four {args}"),
             "pre_osdi" => {
                 for card in super::pre_osdi(dir, args).map_err(|e| format!("{origin}: {e}"))? {
                     self.cards.push((card, origin.clone()));
@@ -577,6 +956,11 @@ impl ControlBlock {
                 let output = output_directive(&cmd, args, invocation).map_err(|e| {
                     format!("{origin}: unsupported .control command: {cmd} {args} ({e})")
                 })?;
+                if !invocation.sequential
+                    && matches!(output, Output::Write { .. } | Output::Wrdata { .. })
+                {
+                    self.steps.push(Step::Write(origin.clone()));
+                }
                 // Sequential saves take effect only when the VM reaches them.
                 if !invocation.sequential || !matches!(output, Output::Save(_)) {
                     self.outputs.push((self.cards.len(), origin, output));
@@ -597,7 +981,12 @@ impl ControlBlock {
             }
             "unlet" if !args.is_empty() => return Ok(()),
             "destroy" if args.eq_ignore_ascii_case("all") => return Ok(()),
-            "reset" if args.is_empty() => return Ok(()),
+            "reset" if args.is_empty() => {
+                if !invocation.sequential {
+                    self.steps.push(Step::Reset(origin));
+                }
+                return Ok(());
+            }
             "echo" | "print" if redirects(args) => {
                 return Err(format!("{origin}: unsupported .control command: {cmd} {args} (file redirection is unsupported, use wrdata FILE VECTORS)").into());
             }
@@ -619,6 +1008,12 @@ impl ControlBlock {
                 // only as it reaches each command, including after a run.
                 if invocation.sequential {
                     return Ok(());
+                }
+                if temp.is_some() || !settings.is_empty() {
+                    self.steps.push(Step::Option {
+                        site: (origin.file.clone(), origin.line),
+                        temperature: temp.is_some(),
+                    });
                 }
                 if let Some(temp) = temp {
                     self.cards.push((format!(".temp {temp}"), origin.clone()));
@@ -1290,6 +1685,35 @@ fourier 1g v(x)
     }
 
     #[test]
+    fn bare_run_needs_a_selected_deck_transient() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("runs.sp");
+        for header in [
+            "plain",
+            "simulator lang=spectre\nload (x 0) resistor r=1k\nsimulator lang=spice",
+        ] {
+            for (window, expected) in [
+                (".op", false),
+                (".tran 1n 2n", true),
+                (
+                    ".step param en list 0 0\n.if en\n.tran 1n 2n\n.endif",
+                    false,
+                ),
+                (".step param en list 0 1\n.if en\n.tran 1n 2n\n.endif", true),
+            ] {
+                fs::write(
+                    &path,
+                    format!("{header}\nV1 x 0 1\n{window}\n.control\nrun\ntran 1n 4n\n.endc"),
+                )?;
+                let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
+                let plan = crate::front::Template::new(&cards, 0)?;
+                assert_eq!(plan.has_deck_transient(), expected, "{header} {window}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bare_runs_use_the_deck_window_and_own_their_outputs() -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("runs.sp");
@@ -1428,6 +1852,26 @@ V1 x 0 2"
                 err.contains("late.inc:2: unsupported .control command: option temp=50"),
                 "{err}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_reset_preserves_op_options_without_an_analysis_selector() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("op.sp");
+        for header in ["plain", "simulator lang=spice"] {
+            for (card, command) in [("", "op"), (".op", "run")] {
+                fs::write(
+                    &path,
+                    format!("{header}\nV1 out 0 1\n.temp 27\n{card}\n.control\noption temp=77\n{command}\nreset\n.endc"),
+                )?;
+                let cards = Cards::load(&path)?;
+                assert!(cards.analysis.is_none());
+                let plan = crate::front::Template::new(&cards, 0)?;
+                let deck = plan.elaborate(0, &mut Default::default())?.0;
+                assert_eq!(deck.options["temp"].parse::<f64>()?, 77.);
+            }
         }
         Ok(())
     }

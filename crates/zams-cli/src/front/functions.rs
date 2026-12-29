@@ -324,6 +324,20 @@ impl Functions {
         validate(self)
     }
 
+    // Both the root source and flattened includes have forward-visible
+    // declarations. Bind parents before validating calls in child scopes.
+    pub(crate) fn bind_scopes(scopes: Vec<(usize, Self)>) -> Result<Vec<Arc<Self>>> {
+        let mut bound = Vec::with_capacity(scopes.len());
+        for (parent, mut defs) in scopes {
+            if let Some(enclosing) = bound.get(parent) {
+                defs.parent = Some(Arc::clone(enclosing));
+            }
+            defs.validate()?;
+            bound.push(Arc::new(defs));
+        }
+        Ok(bound)
+    }
+
     pub fn expression<'a>(&self, args: &'a str) -> Result<Cow<'a, str>> {
         if self.is_empty() || !function_calls(args).any(|k| self.lookup(k).is_some()) {
             return Ok(Cow::Borrowed(args));
@@ -591,12 +605,7 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
         }
     }
     conditions.finish()?;
-    let mut bound: Vec<Arc<Functions>> = Vec::new();
-    for (parent, mut defs) in scopes {
-        defs.parent = bound.get(parent).cloned();
-        defs.validate()?;
-        bound.push(Arc::new(defs));
-    }
+    let bound = Functions::bind_scopes(scopes)?;
     for (scope, line) in active {
         bound[scope].line(line)?;
     }
