@@ -2678,6 +2678,8 @@ V2 y 0 DC 7 PWL FILE=\"wave.txt\"
         let sim = zams_solve::Simulator::new(circuit, deck.transient_config()?, vec![], true)?;
         assert_eq!(sim.time, 0.);
         assert_eq!([sim.voltage(x), sim.voltage(y)], [-2., -3.]);
+        Ok(())
+    }
 
     #[test]
     fn bsim4_probe_excludes_node_shunts() -> Result<()> {
