@@ -2,6 +2,19 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.63.0 (2026-12-30)
+
+This release corrects how Zams handles switching edges, periodic stability and mixed-language sweeps. See the [release notes](.github/release-notes/v0.63.0.md) for examples and upgrade guidance.
+
+- **Transients and OSDI.** Preserved diode charge and current balance through switching, honored fixed-clock time grids, scaled `ddt` error limits by derivative gain and propagated fatal OSDI messages even when a model omitted the error flag.
+- **RF and noise.** Preserved voltage and current constraints in harmonic balance, refined PSS and Floquet stability checks and included MOS1 series losses and body effect in noise sensitivities.
+- **Circuit checks.** Corrected STA supply mapping and clock alignment, based high-impedance ERC on equivalent DC conductance, checked Liberty switching energy at the end of each window and retained short gaps in EMIR runs.
+- **Sizing and trim.** `opt --sigma` compares limits by distance to their nearest failure points. SQP retries retain better feasible designs. TCXO trim counts distinct temperatures before fitting.
+- **SPICE and Spectre.** Mixed decks resolve sweep targets after evaluating guards, distinguish a SPICE parameter named `temp` from operating temperature and apply `.control` settings in command order.
+- **Co-simulation and Windows.** Corrected VAMS initialization, Celox real-valued muxes, non-overlap checks at 0 V startup and non-ANSI port widths. Made the `ax` diode regression portable and fixed Windows Clippy warnings.
+
+**Noise replay.** Zams now distinguishes the seed from the source identifier when generating transient white noise. Regenerate reference waveforms even if you reuse the same seed.
+
 **Co-simulation compatibility.** With `vsup=auto`, a pin whose explicit rail conflicts with the only unscoped domain in its island now reports “no compatible domain”. An unscoped numeric supply and a named rail can also make automatic selection ambiguous. Select the domain by name or specify both `vdd` and `vss` on the pin.
 
 **Checkpoint compatibility.** Zams rejects older checkpoints that contain crossings with expression thresholds or differential triggers. Restart those simulations from the beginning to rebuild the crossing counts.
