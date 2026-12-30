@@ -2147,7 +2147,7 @@ fn frequency_bound(mut rest: &str, noise: bool) -> String {
         let (mut token, tail) = rest.split_at(len);
         // Noise accepts trailing letters after a SPICE scale, as in 5Gig.
         // Keep explicit Hz units strict so 1MegHzX still reports a typo.
-        if let Some((number, power, _)) = expr::scale(token) {
+        if let Some((number, power, 1)) = expr::scale(token) {
             let (scaled, unit) = token.split_at(number.len() + expr::scale_len(power));
             let hertz = unit.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("hz"));
             if unit.eq_ignore_ascii_case("hz") || (noise && power != 0 && !hertz) {
@@ -3337,6 +3337,18 @@ mod tests {
     use super::{Path, SpiceTemplate, MAX_DEFINITION_DEPTH, MAX_EXPANSION_DEPTH};
     use crate::{linear::Backend, parse_spice_str, Result};
     use std::fmt::Write;
+
+    #[test]
+    fn noise_mil_bounds_keep_their_nondecimal_multiplier() -> Result<()> {
+        let parse = |start: &str| {
+            parse_spice_str(&format!("noise\n.noise v(out) Vin lin 2 {start} 1"), None)
+        };
+        let mil = parse("5mil")?.noise.unwrap().sweep.start;
+        assert_ne!(mil, parse("5m")?.noise.unwrap().sweep.start);
+        assert_eq!(mil, 5e-5 * 2.54);
+        assert!(parse("5milHz").is_err());
+        Ok(())
+    }
 
     #[test]
     fn noise_frequency_scales_apply_only_to_bound_literals() -> Result<()> {
