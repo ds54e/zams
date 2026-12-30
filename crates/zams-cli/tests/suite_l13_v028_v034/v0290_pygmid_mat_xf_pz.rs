@@ -268,6 +268,27 @@ fn gm_id_mos1_tox_and_saved_cgg_match_meyer_ac() {
 }
 
 #[test]
+fn mos1_meyer_gate_ramp_agrees_with_saved_and_exported_cgg() {
+    let bias = Fixture::new(MEYER);
+    let grid = checked_grid(&bias, "m1", "len=1u,2u");
+    let saved = csv_row(&checked_output(&bias, &["op", "test.sp"]));
+    // At 1 ns the ramp reaches the same VGS=.45, VDS=.3, VSB=.2
+    // as the operating point and slot 8 (L=1 um, last body slice).
+    let ramp = MEYER
+        .replace("0.45 AC 1", "PWL(0 0.44 2n 0.46)")
+        .replace(".dc VG 0.45 0.85 0.4 VD 0.3 0.9 0.6", ".tran 1n 2n 0 10p");
+    let tran = csv_row(&checked_output(
+        &Fixture::new(&ramp),
+        &["sim", "test.sp", "--probe", "v(g),i(vg)"],
+    ));
+    assert!((tran[1] - 0.45).abs() < 1e-12);
+    let cgg = -tran[2] / (0.02 / 2e-9);
+    for value in [saved[0], grid[8 * 9 + 3]] {
+        assert!((value / cgg - 1.).abs() < 1e-8, "{value} vs {cgg}");
+    }
+}
+
+#[test]
 fn gm_id_mos1_series_lut_and_oppoint_match_terminal_ac() {
     let series = MEYER
         .replace("tox=5n", "tox=5n rd=400 rs=400")

@@ -88,11 +88,13 @@ and `ise` return the model's active drain and source values. When `sdint`
 is negative, the model has interchanged those terminals.
 
 For SPICE level 1 cards, the CLI uses Meyer differential gate capacitances
-when the model specifies `tox`. Overlap capacitances are additive. The
-explicit `cox` extension retains the Ward–Dutton charge model. Rust callers
-can select the CLI behavior by setting `SpiceDeck::meyer_mos1` before
-building the circuit. The CLI warns about `wd` and uses the drawn width.
-The `ld` correction still applies to the channel length.
+when the model specifies `tox`. Saved `@m1[cgg]` and the `CGG` column of
+`dc --gm-id -o` use the same gate capacitance as AC at the solved bias,
+including overlaps. The explicit `cox` extension retains the Ward–Dutton
+charge model. Rust callers can select the CLI behavior by setting
+`SpiceDeck::meyer_mos1` before building the circuit. The CLI warns about
+`wd` and uses the drawn width. The `ld` correction still applies to the
+channel length.
 
 For flicker noise, an explicit `nlev` selects the noise law. Meyer cards
 default to `nlev=2`, which applies `af` to frequency. Other MOS1 cards
