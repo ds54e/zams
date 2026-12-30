@@ -272,3 +272,43 @@ fn indexed_fields_and_words_keep_their_expression_widths() {
         0xa6,
     );
 }
+
+#[test]
+fn packed_slices_select_elements_of_members_formals_and_locals() {
+    let Some(exe) = xezim::binary() else { return };
+    for decl in ["ch_t ch [2];", "ch_t [1:0] ch;"] {
+        for (expr, expected) in [
+            ("ch[1].tap[2:1]", 0xa5),
+            ("ch[1].tap[1 +: 2]", 0xa5),
+            ("$size(ch[1].tap)", 4),
+        ] {
+            check_byte(
+                &exe,
+                &format!(
+                    "typedef struct packed {{ logic [1:0] lvl; logic [3:0][3:0] tap; }} ch_t;
+                     {decl}
+                     initial ch[1] = {{2'b01, 16'h1a53}};
+                     assign q = {expr};"
+                ),
+                expected,
+            );
+        }
+    }
+    for body in [
+        "return x[2:1];",
+        "logic [3:0][3:0] y; y = x; return y[2:1];",
+        "logic [0:3][3:0] y; y = x; return y[1:2];",
+    ] {
+        check_byte(
+            &exe,
+            &format!(
+                "logic [3:0][3:0] m = 16'h1a53;
+                 function automatic logic [7:0] mid(input logic [3:0][3:0] x);
+                     {body}
+                 endfunction
+                 assign q = mid(m);"
+            ),
+            0xa5,
+        );
+    }
+}
