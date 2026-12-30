@@ -2549,18 +2549,39 @@ pub(super) fn instance_fields<'a, 's>(
     kind: u8,
     w: &'a [&'s str],
 ) -> Result<(std::borrow::Cow<'a, [&'s str]>, Option<usize>)> {
-    let (mut words, count): (std::borrow::Cow<'_, [_]>, _) =
-        if w.first().is_some_and(|v| v.starts_with('(')) {
-            let mut pins = terminals(&w[..1])?;
+    // Count expanded pins, not words. Leave grouped values, POLY dimensions
+    // and expressions on the right of assignments to their own readers.
+    // Only the first two pins are certain before MOS/native model lookup.
+    let limit = match kind {
+        b'm' | b'n' => 2,
+        _ => pin_limit(kind),
+    };
+    let mut words = std::borrow::Cow::Borrowed(w);
+    let mut count = None;
+    let mut i = 0;
+    while i < limit && i < words.len() {
+        let word = words[i];
+        if word == "="
+            || (i == 2 && matches!(kind, b'e' | b'g') && word.eq_ignore_ascii_case("poly"))
+        {
+            break;
+        }
+        if word.starts_with('(') {
+            let pins = terminals(&[word])?;
             if pins.contains(&"=") {
                 return Err(error("unexpected assignment in terminal list"));
             }
-            let count = pins.len();
-            pins.extend_from_slice(&w[1..]);
-            (pins.into(), Some(count))
+            if pins.is_empty() {
+                return Err(error("empty terminal group"));
+            }
+            let end = i + pins.len();
+            words.to_mut().splice(i..=i, pins);
+            i = end;
+            count = Some(i);
         } else {
-            (w.into(), None)
-        };
+            i += 1;
+        }
+    }
     // Keep only the last instance M before extracting a trailing scalar
     // multiplier. Inherited X copies still multiply that single value.
     // T lines have their own strict parameter grammar.
@@ -2863,6 +2884,18 @@ fn primitive(
         return Err(error("missing terminals"));
     }
     let pins = poly.as_ref().map_or(&w[..count], |poly| &poly.pins);
+    // The model position now separates any remaining terminal groups from
+    // parenthesized instance expressions, including fields without '='.
+    let expanded_pins;
+    let pins = if mos.is_some() && pins[2..].iter().any(|pin| pin.starts_with('(')) {
+        expanded_pins = terminals(pins)?;
+        if expanded_pins.contains(&"=") {
+            return Err(error("unexpected assignment in terminal list"));
+        }
+        &expanded_pins
+    } else {
+        pins
+    };
     let mut nodes: Vec<_> = pins
         .iter()
         .map(|n| terminal_name(n, explicit_kind.is_some()))
@@ -3410,6 +3443,36 @@ R1 m 0 1k
         assert_eq!(devices[1].args[0], "xtop.x1.vs");
         assert_eq!(devices[2].args[1], "xtop.x1.vs");
         assert_eq!(devices[3].args[0], "xtop.v%2elocal");
+        Ok(())
+    }
+
+    #[test]
+    fn individually_grouped_terminals_match_plain_pins() -> Result<()> {
+        let deck = parse_spice_str(
+            "separate pin groups
+             V1 (in) (0) (1)
+             R1 in (out) 1k
+             R2 (out) (0) (500+500)
+             L2 (out) (0) 1m
+             D2 (out) (0) dm
+             G1 (out 0) (in 0) 2m
+             M1 (out) (in) (0) (0) nch (w=2u l=1u)
+             M2 (out in) (0 0) nch w (1u + 1u) * 2 l 1u
+             .model nch nmos level=1
+             .model dm d",
+            None,
+        )?;
+        let elements = deck.elements();
+        assert_eq!(elements[0].nodes, ["in", "0"]);
+        assert_eq!(elements[1].nodes, ["in", "out"]);
+        for element in &elements[2..5] {
+            assert_eq!(element.nodes, ["out", "0"]);
+        }
+        assert_eq!(elements[2].args, ["1000"]);
+        assert_eq!(elements[5].nodes, ["out", "0", "in", "0"]);
+        assert_eq!(elements[6].nodes, ["out", "in", "0", "0"]);
+        assert_eq!(elements[7].nodes, elements[6].nodes);
+        assert_eq!(elements[7].args[2].parse::<f64>().unwrap(), 4e-6);
         Ok(())
     }
 
