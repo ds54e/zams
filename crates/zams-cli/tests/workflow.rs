@@ -5067,6 +5067,50 @@ esac
 }
 
 #[test]
+fn issue_1441_tral_refreshes_nonlinear_flow_columns() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "br",
+        r#"`include "disciplines.vams"
+module satl(a,b); inout a,b; electrical a,b;
+  analog V(a,b) <+ ddt(1n*tanh(I(a,b)/1m));
+endmodule
+module vres(a,b); inout a,b; electrical a,b;
+  analog V(a,b) <+ 1k*I(a,b)*(1+1e12*I(a,b)*I(a,b));
+endmodule"#,
+    ) {
+        return;
+    }
+    for (model, drive, measurement, expected) in [
+        (
+            "satl",
+            "V1 i 0 SIN(0 10 1meg)\nR1 i a 5k",
+            "MAX",
+            4e-3 * std::f64::consts::PI,
+        ),
+        ("vres", "I1 0 a SIN(0 1u 1meg)", "RMS", 1.25e-3),
+    ] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "flow\n{drive}\nN1 a 0 mm\n.model mm {model}
+.tran 5n 3u
+.meas tran value {measurement} v(a) FROM=1u TO=3u
+.end\n"
+            ),
+        )
+        .unwrap();
+        let args = ["sim", "bench.sp", "--osdi", "br.osdi"];
+        let (_, result) = f.repeatable(&args);
+        let (_, exact) = f.repeatable(&[&args[..], &["--tral", "off"]].concat());
+        assert_eq!(result, exact, "{model}");
+        // Peak d(flux)/dt at zero current and RMS of 1 mV * (sin + sin^3).
+        let value: f64 = log_field(&result, "value = ").parse().unwrap();
+        assert!((value / expected - 1.).abs() < 1e-3, "{model} {value}");
+    }
+}
+
+#[test]
 fn issue_1432_saved_osdi_current_uses_the_analysis_of_each_row() {
     let f = Fixture::new();
     if !f.compile_osdi(

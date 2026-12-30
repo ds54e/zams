@@ -2007,6 +2007,21 @@ impl OsdiArena {
     pub fn reactive_entries(&self) -> impl Iterator<Item = bool> + '_ {
         self.model().jac.iter().map(|j| j.react_ptr_off != u32::MAX)
     }
+    /// TRAL has a voltage radius only. A flow column is safe to reuse
+    /// within it only when its resistive and reactive slopes are constant.
+    pub fn has_nonlinear_flow_input(&self) -> bool {
+        self.scatter.local_is_flow.contains(&true)
+            && self.scatter.active_jacobian_indices().any(|k| {
+                let col = self.scatter.jacobian[k].1 as usize;
+                let entry = &self.model().jac[k];
+                self.scatter.local_is_flow[col]
+                    && (entry.flags & (JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_RESIST_CONST)
+                        == JACOBIAN_ENTRY_RESIST
+                        || (entry.react_ptr_off != u32::MAX
+                            && entry.flags & JACOBIAN_ENTRY_REACT_CONST == 0))
+            })
+    }
+
     /// Conservative test for a nonlinear branch voltage law. A parameterized
     /// gain can also lack the constant-Jacobian flag. Flow unknowns carrying
     /// noise with a current residual are excluded.

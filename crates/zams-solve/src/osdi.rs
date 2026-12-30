@@ -8118,6 +8118,7 @@ impl Instance {
             // storage equation with its reset constraint. A nearby affine
             // stamp from the other branch cannot certify this device.
             eligible: !l.has_implicit_storage()
+                && !arena.has_nonlinear_flow_input()
                 && arena.purity_report().time_independent
                 && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
                     || (arena.stateless_instance() && arena.purity_report().periodic_memoryless())),
