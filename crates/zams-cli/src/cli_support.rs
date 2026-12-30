@@ -363,6 +363,14 @@ pub(crate) fn parse_flags_with_inputs(
             return Err(format!("repeated option {flag}").into());
         }
     }
+    // A zero per-node capacitance is a no-op. Normalize it after duplicate
+    // checks and before extraction, transient pruning and shunt stamping.
+    if flags
+        .get("--cmin")
+        .is_some_and(|v| expr::scalar(v).ok() == Some(0.))
+    {
+        flags.remove("--cmin");
+    }
     Ok(Some(flags))
 }
 

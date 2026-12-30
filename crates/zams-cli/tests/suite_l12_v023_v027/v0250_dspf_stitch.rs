@@ -594,14 +594,24 @@ R1 a y 5k
 .end";
     let c = Case::new(deck);
     c.write("x.dspf", TAPPED_CELL);
+    let args = ["sim", "d.sp", "--dspf", "x.dspf", "--collapse-shorts"];
+    let plain = c.run(&args, 0);
+    let measure = |j: &Json| j["runs"].array()[0]["measurements"]["m"].number();
+    for zero in ["0", "0p"] {
+        let out = c.run(&[&args[..], &["--cmin", zero]].concat(), 0);
+        assert_eq!(out["summary"]["collapsed_count"].number(), 2.);
+        assert_eq!(measure(&out).to_bits(), measure(&plain).to_bits());
+        assert!(out["diagnostics"].array().is_empty());
+    }
+    c.run(&[&args[..], &["--cmin", "-1p"]].concat(), 2);
     for (opts, flags) in [
         (".options rshunt=20k", &[][..]),
         (".option cshunt = 1p", &[][..]),
         ("", &["--cmin", "1p"][..]),
+        (".option cshunt=1p", &["--cmin", "0"][..]),
     ] {
         c.write("d.sp", &deck.replace(".tran", &format!("{opts}\n.tran")));
         let args = [&["sim", "d.sp", "--dspf", "x.dspf"][..], flags].concat();
-        let measure = |j: &Json| j["runs"].array()[0]["measurements"]["m"].number();
         let reference = c.run(&args, 0);
         let collapsed = c.run(&[&args[..], &["--collapse-shorts"]].concat(), 0);
         assert_eq!(measure(&reference), measure(&collapsed), "{opts} {flags:?}");
