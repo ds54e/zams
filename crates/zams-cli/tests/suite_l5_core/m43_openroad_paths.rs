@@ -670,6 +670,49 @@ fn data_bounds_apply_only_to_paths_in_the_same_launch_domain() {
 }
 
 #[test]
+fn open_sibling_outputs_have_private_nodes() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.dump("max");
+    let control = f.check(0);
+    f.replace(
+        "cells.lib",
+        "pin (Y)",
+        r#"pin (QN) {direction : output; function : "!A";}
+ pin (Y)"#,
+    );
+    // Sharing a node would short two ideal sources with different inputs.
+    f.replace("cells.sp", "A VSS\n", "A VSS QN\nE2 QN VSS VDD A 1\n");
+    for inst in ["u1", "u2"] {
+        f.replace("top.v", &format!("{inst}("), &format!("{inst}(.QN(),"));
+    }
+    for named in [false, true] {
+        if named {
+            f.replace("top.v", "wire n;", "wire n,unused;");
+            f.replace("top.v", "u1(.QN()", "u1(.QN(unused)");
+        }
+        f.dump("max");
+        let open = f.check(0);
+        for mode in ["quiet", "aligned"] {
+            near(delay(&control, mode), delay(&open, mode), 1e-15);
+        }
+    }
+    // A receiver makes the missing extraction significant.
+    f.edit("d['pins'].append(dict(pin='off/A', net='unused', cell='BUF', driver=0, cap=1e-15))");
+    assert!(first(&f.check(5))["reason"]
+        .string()
+        .contains("missing SPEF pin u1/QN"));
+
+    // The extractor must also keep this driver in the annotation count.
+    f.replace("top.v", "wire n,unused;", "wire n;");
+    f.replace("top.v", "output y,", "output unused,output y,");
+    f.sta(&f.read("run.tcl"));
+    assert!(first(&f.check(5))["reason"]
+        .string()
+        .contains("1 unannotated drivers"));
+}
+
+#[test]
 fn sibling_output_keeps_its_wire_and_port_load() {
     let Some(f) = Fixture::new() else { return };
     f.ground();
@@ -725,6 +768,7 @@ fn sibling_output_keeps_its_wire_and_port_load() {
     let light = f.check(0);
     assert!(matches!(first(&light)["timing_met"], Json::True));
     // Moving the port load into the wire at the same terminal is equivalent.
+    let original = f.read("top.spef");
     f.replace("top.spef", "D_NET yn 5", "D_NET yn 105");
     f.replace("top.spef", "1 yn 5", "1 yn 105");
     f.edit("rehash('spef')\nnext(pin for pin in d['pins'] if pin['pin']=='yn')['cap'] = 0");
@@ -733,6 +777,27 @@ fn sibling_output_keeps_its_wire_and_port_load() {
         near(delay(&loaded, mode), delay(&wire, mode), 1e-15);
         assert!(delay(&loaded, mode) > delay(&light, mode) + 20e-12);
     }
+
+    f.write("top.spef", &original);
+    f.replace("top.v", "output yn", "inout yn");
+    f.replace("top.spef", "yn O", "yn B");
+    f.dump("max");
+    f.edit("assert sum(x['driver'] for x in d['pins'] if x['net']=='yn') == 2");
+    let inout = f.check(0);
+    for mode in ["quiet", "aligned"] {
+        assert_eq!(delay(&loaded, mode), delay(&inout, mode));
+    }
+    f.replace("top.spef", "yn B", "yn I");
+    f.edit("rehash('spef')");
+    assert!(first(&f.check(5))["reason"]
+        .string()
+        .contains("multiple drivers on sibling output yn"));
+    f.replace("top.spef", "yn I", "yn B");
+    f.replace("top.spef", "1 yn 5", "1 yn 5\n2 yn u3:A 4");
+    f.edit("rehash('spef')");
+    assert!(first(&f.check(5))["reason"]
+        .string()
+        .contains("unsupported aggressor on a sibling output"));
 }
 
 #[test]

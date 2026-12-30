@@ -110,13 +110,17 @@ impl Extraction {
             .is_some_and(|id| self.network.inout_ports.contains(id))
     }
 
+    pub fn has_net(&self, net: &str) -> bool {
+        self.network.defined.0.contains_key(net)
+    }
+
     pub fn terminal(&self, pin: &str, net: &str) -> Result<String> {
         let id = *self
             .pins
             .get(&pin.to_ascii_lowercase())
             .ok_or_else(|| format!("missing SPEF pin {pin}"))?;
         let net = net.to_ascii_lowercase();
-        if self.owner.get(&id) != Some(&net) || !self.network.defined.0.contains_key(&net) {
+        if self.owner.get(&id) != Some(&net) || !self.has_net(&net) {
             return Err(format!("missing or mismatched SPEF net {net} at {pin}").into());
         }
         Ok(format!("n{}", self.deck_ids[id as usize]))

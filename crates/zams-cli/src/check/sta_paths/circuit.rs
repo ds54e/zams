@@ -218,6 +218,25 @@ impl Design<'_> {
                 && self.rc.inout_port(&pin.name))
     }
 
+    fn another_driver(&self, driver: &input::Pin, path: &TimingPath) -> bool {
+        matches!(self.drivers.get(driver.net.as_str()), Some(None))
+            && self.dump.pins.values().any(|pin| {
+                pin.net == driver.net && pin.name != driver.name && self.drives(pin, path)
+            })
+    }
+
+    fn open_output(&self, pin: &input::Pin) -> bool {
+        // Empty names are independent opens. A named stub can still carry
+        // extracted wire load, and a missing SPEF pin on a real net is an error.
+        pin.net.is_empty()
+            || (!self.rc.has_net(&pin.net)
+                && !self
+                    .dump
+                    .pins
+                    .values()
+                    .any(|p| p.net == pin.net && p.name != pin.name))
+    }
+
     fn side_constant(&self, net: &str) -> Result<Option<bool>> {
         match self.drivers.get(net) {
             Some(Some(pin)) => self.constant(pin),
@@ -271,7 +290,7 @@ impl Design<'_> {
         }
     }
 
-    fn cell(&self, i: usize, a: &Point, b: &Point) -> Result<Cell> {
+    fn cell(&self, i: usize, a: &Point, b: &Point, path: &TimingPath) -> Result<Cell> {
         let (inst, input, output) = a.cell_arc(b)?;
         let formals = self
             .ports
@@ -315,8 +334,10 @@ impl Design<'_> {
                     .take_while(|(name, _)| name.starts_with(&prefix))
                     .find(|(name, _)| name[prefix.len()..].eq_ignore_ascii_case(formal))
                     .ok_or_else(|| format!("unmapped formal {prefix}{formal}"))?;
-                if pin.driver {
-                    if matches!(self.drivers.get(pin.net.as_str()), Some(None)) {
+                if pin.driver && self.open_output(pin) {
+                    Port::Node(format!("@unused{i}_{}", ports.len()))
+                } else if pin.driver {
+                    if self.another_driver(pin, path) {
                         return Err(
                             format!("multiple drivers on sibling output {}", pin.net).into()
                         );
@@ -394,18 +415,14 @@ impl<'a> PathCircuit<'a> {
             // second driver. Neither an open pin nor a fixed capacitance
             // establishes its load. Keep inout receivers as ordinary loads.
             let net = &pts[driver].net;
-            if matches!(design.drivers.get(net.as_str()), Some(None))
-                && d.pins.values().any(|pin| {
-                    &pin.net == net && pin.name != pts[driver].pin && design.drives(pin, path)
-                })
-            {
+            if design.another_driver(&d.pins[&pts[driver].pin], path) {
                 return Err(format!("multiple drivers on path net {net}").into());
             }
             design.rc.connected(&pts[driver].pin, &pts[end].pin)?;
             let cell = if start == driver {
                 None
             } else {
-                Some(design.cell(start, &pts[start], &pts[driver])?)
+                Some(design.cell(start, &pts[start], &pts[driver], path)?)
             };
             stages.push(Stage {
                 start,

@@ -166,21 +166,39 @@ namespace eval m43 {
         read_sdc [dict get $files sdc]
         set groups [clock_groups]
         read_spef [dict get $files spef]
-        report_parasitic_annotation > $out.annotation
+        report_parasitic_annotation -report_unannotated > $out.annotation
         set annotation [readtext $out.annotation]
-        if {![regexp {Found ([0-9]+) unannotated} $annotation _ missing] ||
-            ![regexp {Found ([0-9]+) partially unannotated} $annotation _ partial]} {
+        if {![regexp {Found ([0-9]+) unannotated drivers\.\n(.*?)Found ([0-9]+) partially unannotated} $annotation _ missing names partial]} {
             error "unknown parasitic annotation report"
+        }
+        # Discount only specific fully unannotated outputs proven to have
+        # no receiver. Never subtract from the partially annotated count.
+        foreach line [split $names \n] {
+            set unannotated([string trim $line]) 1
         }
 
         set paths {}
         set launches {}
         set pins {}
         set scene [sta::cmd_scene]
+        # The net iterator omits open pins, but OpenSTA counts them in
+        # the annotation report. Keep their direction for SPICE binding.
+        if {$missing} {
+            foreach pin [get_pins *] {
+                if {[$pin net] ne "NULL" || ![$pin is_driver]} {continue}
+                set name [get_full_name $pin]
+                if {![info exists unannotated($name)]} {continue}
+                incr missing -1
+                set cell [get_property [$pin instance] ref_name]
+                lappend pins "{\"pin\":[quote $name],\"cell\":[quote $cell],\"net\":\"\",\"driver\":1,\"cap\":0,\"rise\":\[0\],\"fall\":\[0\]}"
+            }
+        }
         foreach n [get_nets *] {
             set net [get_full_name $n]
             set it [$n connected_pin_iterator]
+            set terminals 0
             while {[$it has_next]} {
+                incr terminals
                 set pin [$it next]
                 set name [get_full_name $pin]
                 set cell ""
@@ -199,6 +217,10 @@ namespace eval m43 {
                 set capacitance($name) $cap
             }
             $it finish
+            # A named stub can also terminate at its driver alone.
+            if {$terminals == 1 && $cell ne "" && $driver($name) && [info exists unannotated($name)]} {
+                incr missing -1
+            }
         }
         foreach end [find_timing_paths -path_delay $mode -group_path_count $count -endpoint_path_count 1 -sort_by_slack] {
             set points {}
