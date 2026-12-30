@@ -2760,6 +2760,12 @@ impl Circuit {
     ) -> Result<Vec<T>> {
         let rhs = self.validated_ac_rhs(frequencies, source, workers)?;
         let matrix = match frozen {
+            None if self.charge_closure.is_some() && !frequencies.contains(&0.) => {
+                self.with_sweep_state(|c| {
+                    let bias = c.ac_bias(backend)?;
+                    FrozenMatrix::new(c, &bias)
+                })?
+            }
             None => self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?,
             Some((t, state)) => self.with_frozen_state(t, state, |_, _, matrix| Ok(matrix))?,
         };
