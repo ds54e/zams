@@ -736,17 +736,18 @@ pub(super) fn diode_capacitance_partials(
         )
 }
 
-pub(super) fn diode_partials(
+// Fixed-voltage derivatives of (-I, G) with respect to nominal IS and VT.
+fn conduction_partials(
     d: &super::Diode,
     dv: f64,
-    cap: DiodeCapacitance,
-) -> impl Iterator<Item = (&'static str, f64, DiodePartial)> {
-    let tt = cap.tt;
-    let area = d.area;
-    let reverse = d.level_one && dv < -3. * d.vt;
+    breakdown: Option<crate::device::Breakdown>,
+    level_one: bool,
+) -> [(f64, f64); 2] {
+    let reverse = level_one && dv < -3. * d.vt;
     // Differentiate a single physical junction, excluding avalanche here
     // because its calibration also depends on the model parameters.
-    let (_, current, g) = crate::device::junction_tangent(dv, d.unit_isat, d.vt, None, d.level_one);
+    let (_, mut current, mut g) =
+        crate::device::junction_tangent(dv, d.unit_isat, d.vt, None, level_one);
     // In the reverse continuation g is proportional to VT^3 / V^4.
     let z = if reverse { -4. } else { dv / d.vt };
     let dg_dis = g / d.nominal_is;
@@ -755,25 +756,47 @@ pub(super) fn diode_partials(
     let dg_dvt = -g * (1. + z + d.log_is_scale) / d.nominal_vt;
     let mut rhs_is = -current / d.nominal_is;
     let mut rhs_vt = (g * dv + current * d.log_is_scale) / d.nominal_vt;
-    let stored = |v| if tt == 0. { 0. } else { tt * v };
     let (mut conductance_is, mut conductance_vt) = (dg_dis, dg_dvt);
-    if let Some(b) = d.breakdown.filter(|_| !reverse) {
-        if b.unshifted {
-            // I = I_forward - I_rev(over), G = G_forward + G_rev(over).
-            // Both branches scale with IS, including the linear tail.
-            if let Some((over, i_rev, g_rev)) = b.unshifted_tangent(dv, d.vt) {
+    if let Some(b) = breakdown {
+        if level_one || b.unshifted {
+            // Differentiate the excess avalanche current, including
+            // the onset shift and the constant-slope continuation.
+            let [di, dt] = b.onset_partials;
+            let shift_vt = dt - di * d.log_is_scale;
+            if let Some((over, i_rev, g_rev)) = b.excess_tangent(dv, d.unit_isat, d.vt) {
                 let z = over / d.vt;
-                let exponent = if z < crate::device::AVALANCHE_LIMIT {
-                    z
+                let slope = if z < crate::device::AVALANCHE_LIMIT {
+                    g_rev
                 } else {
                     0.
                 };
-                rhs_is += i_rev / d.nominal_is;
-                conductance_is += g_rev / d.nominal_is;
-                rhs_vt -= (g_rev * over + i_rev * d.log_is_scale) / d.nominal_vt;
-                conductance_vt -= g_rev * (1. + exponent + d.log_is_scale) / d.nominal_vt;
+                rhs_is += (i_rev - g_rev * di) / d.nominal_is;
+                conductance_is += (g_rev - slope * di / d.vt) / d.nominal_is;
+                rhs_vt -= (g_rev * (over + shift_vt) + i_rev * d.log_is_scale) / d.nominal_vt;
+                conductance_vt -=
+                    (g_rev * (1. + d.log_is_scale) + slope * (z + shift_vt / d.vt)) / d.nominal_vt;
+                current -= i_rev;
+                g += g_rev;
             }
-        } else {
+            if let Some((direct, w, dw)) = b.handover(level_one, d.vt) {
+                let (_, id, gd) =
+                    crate::device::junction_tangent(dv, d.unit_isat, d.vt, Some(direct), false);
+                let [is, vt] = conduction_partials(d, dv, Some(direct), false);
+                // Product rule for w(onset / VT).
+                let mix = |(r, c): (f64, f64), rhs, conductance, dx| {
+                    (
+                        (1. - w) * r + w * rhs + (id - current) * dw * dx,
+                        (1. - w) * c + w * conductance + (g - gd) * dw * dx,
+                    )
+                };
+                let dx_is = di / d.vt / d.nominal_is;
+                let dx_vt = (shift_vt - b.bv) / d.vt / d.nominal_vt;
+                return [
+                    mix(is, rhs_is, conductance_is, dx_is),
+                    mix(vt, rhs_vt, conductance_vt, dx_vt),
+                ];
+            }
+        } else if b.amplitude > 0. {
             // Differentiate the calibrated amplitude as well as the
             // avalanche exponential before forming the TT charge derivatives.
             let (shape, slope) = b.shape(dv, d.vt);
@@ -797,6 +820,19 @@ pub(super) fn diode_partials(
                 (amplitude_log_vt * slope + b.amplitude * slope_log_vt) / d.nominal_vt;
         }
     }
+    [(rhs_is, conductance_is), (rhs_vt, conductance_vt)]
+}
+
+pub(super) fn diode_partials(
+    d: &super::Diode,
+    dv: f64,
+    cap: DiodeCapacitance,
+) -> impl Iterator<Item = (&'static str, f64, DiodePartial)> {
+    let tt = cap.tt;
+    let area = d.area;
+    let stored = |v| if tt == 0. { 0. } else { tt * v };
+    let [(rhs_is, conductance_is), (rhs_vt, conductance_vt)] =
+        conduction_partials(d, dv, d.breakdown, d.level_one);
     let scaled = |rhs: f64, g: f64| DiodePartial {
         rhs: d.copies * rhs,
         q: d.copies * stored(-rhs),

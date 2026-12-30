@@ -19987,3 +19987,227 @@ endmodule
         1e-4,
     );
 }
+
+#[test]
+fn issue_1497_device_tables_count_osdi_copies_once() {
+    let deck = Deck::new(
+        "parallel copies
+.model mm custom_mos
+Vg g 0 0.9
+Vd d 0 1
+N1 d g 0 0 mm
+N3 d g 0 0 mm m=3
+.dc Vg 0.9 0.9 1
+.end",
+    );
+    let model = r#"`include "disciplines.vams"
+module custom_mos(d,g,s,b);
+  inout d,g,s,b;
+  electrical d,g,s,b;
+  (* desc="gm" *) real gm;
+  (* desc="gds" *) real gds;
+  (* desc="cgg" *) real cgg;
+  real ids;
+  analog begin
+    ids = 1m*(V(g,s)-0.4)*(V(g,s)-0.4)*(1+0.1*V(d,s));
+    gm = ddx(ids,V(g));
+    gds = ddx(ids,V(d));
+    cgg = 1f;
+    I(d,s) <+ ids;
+    I(g,s) <+ ddt(1f*V(g,s));
+  end
+endmodule"#;
+    for factor in ["", "$mfactor*"] {
+        let src = model
+            .replace("= ddx", &format!("= {factor}ddx"))
+            .replace("= 1f", &format!("= {factor}1f"));
+        deck.write("mos.va", &src);
+        compile_osdi_fixture(&deck, &deck.0.join("mos.va"));
+        for (cmd, extra) in [("op", "--devices"), ("dc", "--gm-id")] {
+            let csv = output(deck.run(cmd, &[extra, "--osdi", "model.osdi"]));
+            assert_eq!(csv.lines().count(), 3, "{csv}");
+            for (row, m) in csv.lines().skip(1).zip([1., 3.]) {
+                let fields: Vec<_> = row.rsplit(',').collect();
+                let value = |i: usize| fields[i].parse().unwrap();
+                close(value(7), m * 1.1e-3, 1e-17);
+                close(value(6), m * 25e-6, 1e-18);
+                close(value(3), m * 1e-15, 1e-28);
+                close(value(1), m * 0.275e-3, 1e-17);
+                close(value(0), 4., 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1498_bsim6_threshold_is_already_polarity_normalized() {
+    let deck = Deck::new("");
+    deck.write(
+        "mos.va",
+        r#"`include "disciplines.vams"
+module bsim6(d,g,s,b);
+  inout d,g,s,b;
+  electrical d,g,s,b;
+  parameter integer TYPE=1;
+  (* desc="gate" *) real VGS;
+  (* desc="drain" *) real VDS;
+  (* desc="threshold" *) real VTH;
+  (* desc="saturation" *) real VDSAT;
+  analog begin
+    VGS = V(g,s);
+    VDS = V(d,s);
+    VTH = 0.3;
+    VDSAT = 0.2;
+    I(d,s) <+ 1u*V(d,s);
+  end
+endmodule"#,
+    );
+    compile_osdi_fixture(&deck, &deck.0.join("mos.va"));
+    for sign in [1., -1.] {
+        for (gate, region) in [(0., 0.), (0.5, 2.)] {
+            deck.write("test.sp", &format!(
+                "mirrored MOS\n.model mm bsim6 TYPE={sign}\nN1 d g 0 0 mm\nVd d 0 {}\nVg g 0 {}\n.end",
+                sign * 0.6, sign * gate
+            ));
+            let doc = json::parse(&output(
+                deck.run("op", &["--osdi", "model.osdi", "--info", "oppoint"]),
+            ));
+            let row = doc["rows"]
+                .array()
+                .iter()
+                .chain(doc["cutoff"].array())
+                .next()
+                .unwrap();
+            close(row["vov"].number(), gate - 0.3, 1e-15);
+            assert_eq!(row["region"].number(), region);
+            assert_eq!(row["status"].string().contains("cutoff"), gate == 0.);
+        }
+    }
+}
+
+#[test]
+fn issue_1707_memoryless_osdi_divider_samples_the_source_ramp() {
+    let deck = Deck::new("");
+    deck.write(
+        "vcr.va",
+        r#"`include "disciplines.vams"
+module vcr(p,n,c);
+  inout p,n,c;
+  electrical p,n,c;
+  analog I(p,n) <+ V(p,n)/(100+3k*V(c));
+endmodule"#,
+    );
+    compile_osdi_fixture(&deck, &deck.0.join("vcr.va"));
+    for edge in [
+        "PWL(0 0 97n 0 107n 1 500n 1)",
+        "PULSE(0 1 97n 10n 10n 500n 1u)",
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "static divider\nV1 in 0 {edge}\nN1 in out in m\n.model m vcr\nR2 out 0 1k\n\
+             .tran 100n 500n\n.meas tran v100 find v(out) at=100n\n.end"
+            ),
+        );
+        for method in ["trap", "gear"] {
+            let run = deck.run(
+                "sim",
+                &[
+                    "--osdi",
+                    "model.osdi",
+                    "--probe",
+                    "v(out)",
+                    "--method",
+                    method,
+                ],
+            );
+            let log = String::from_utf8_lossy(&run.stderr).into_owned();
+            let csv = output(run);
+            let measured = log.lines().find_map(|s| s.strip_prefix("v100 = ")).unwrap();
+            // At 100 ns the source is at 0.3 V and both resistors are 1 kOhm.
+            close(measured.parse().unwrap(), 0.15, 1e-4);
+            let printed = csv.lines().nth(1).unwrap().split_once(',').unwrap().1;
+            close(printed.parse().unwrap(), 0.15, 1e-4);
+        }
+    }
+}
+
+#[test]
+fn issue_1602_default_level_uses_the_same_breakdown_law() {
+    let deck = Deck::new("");
+    let sweep = |source: &str, card: &str, dc: &str, probe: &str| {
+        let run = |level: &str| {
+            deck.write(
+                "test.sp",
+                &format!("clamp\n{source}\nD1 0 k dz\n.model dz d({card} {level})\n.dc {dc}\n.end"),
+            );
+            output(deck.run("dc", &["--probe", probe]))
+        };
+        let csv = run("");
+        assert_eq!(csv, run("level=1"));
+        csv.lines()
+            .skip(1)
+            .map(|row| row.rsplit(',').next().unwrap().parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let v = sweep(
+        "I1 0 k 1m",
+        "is=1e-13 bv=5.1 ibv=1m",
+        "temp 215 223 2",
+        "v(k)",
+    );
+    assert!(v.windows(2).all(|p| (p[1] - p[0]).abs() < 0.1), "{v:?}");
+    close(v[2], 5.2512, 0.002);
+    // Place IBV = IS * BV / VT at 27 C and straddle it by a microkelvin.
+    // A finite onset iteration must also join the unshifted branch.
+    let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
+    let isat = 1e-3 * vt / 5.1;
+    let temperatures = "temp 26.999999 27.000001 1u";
+    for n in [1., 2.] {
+        let knee = sweep(
+            "I1 0 k 1m",
+            &format!("is={isat} bv=5.1 ibv=1m n={n}"),
+            temperatures,
+            "v(k)",
+        );
+        assert_eq!(knee.len(), 3);
+        assert!(
+            knee.windows(2).all(|p| (p[1] - p[0]).abs() < 1e-4),
+            "N={n}: {knee:?}"
+        );
+        // Put the shifted onset at 3 N VT. Use appreciable leakage so
+        // a hard switch of calibration is visible on the temperature sweep.
+        for (bv, ibv) in [
+            (6. * n * vt, 1e-5 * (3_f64.exp_m1() + 3. * n)),
+            (3. * n * vt, 2e-5), // unshifted onset at the same boundary
+        ] {
+            let card = format!("is=10u n={n} bv={bv} ibv={ibv}");
+            let i = sweep(&format!("V1 k 0 {bv}"), &card, temperatures, "i(V1)");
+            assert_eq!(i.len(), 3);
+            for current in i {
+                close(current, -ibv, 1e-11);
+            }
+            let bias = sweep("I1 0 k 10u", &card, temperatures, "v(k)");
+            assert_eq!(bias.len(), 3);
+            assert!(
+                bias.windows(2).all(|p| (p[1] - p[0]).abs() < 1e-7),
+                "{bias:?}"
+            );
+        }
+    }
+    let i = sweep(
+        "V1 k 0 40",
+        "is=1e-7 n=1.05 rs=0.05 bv=40 ibv=0.5m",
+        "V1 39 41 0.5",
+        "i(V1)",
+    );
+    close(i[2], -346.1e-6, 0.2e-6);
+    // IS(T) underflows here. The directly calibrated breakdown remains.
+    let cold = sweep(
+        "V1 k 0 5.1",
+        "is=1e-13 bv=5.1 ibv=1m",
+        "temp -260 -260 1",
+        "i(V1)",
+    );
+    close(cold[0], -1e-3, 1e-10);
+}

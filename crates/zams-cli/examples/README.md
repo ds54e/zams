@@ -15,6 +15,8 @@ Both commands emit `zams.info/1` JSON. In [this sweep](margins.sp) the worst mar
 
 For conducting NJF and PJF devices, headroom is `|Vds| - (Vgs - VTO)` with gate drive measured from the active source and normalized for polarity. A negative margin indicates linear operation. When `RD` or `RS` creates private terminals, the row reports unavailable intrinsic voltages in `status` and leaves the margin null.
 
+For built-in BJTs and MOS1, `oppoint.ft` estimates unity current gain from intrinsic transconductance and input capacitance at the solved bias. VBIC uses its junction-based estimate. The reported capacitance matrix and MOS1 LUT still refer to the external pins, so series resistors can make the LUT ratio differ from `oppoint.ft`. Use an AC current-gain sweep for the actual unity crossing.
+
 Read `caps.c` in row-major `caps.pins` order, including tied pins. The charge law gives signed ∂Qi/∂Vj in farads. MOS transfer capacitances use the opposite sign. Here `cgd_F` is zero and `cdg_F` is 3.2 fF. Meyer entries describe the simulated reciprocal rate law. `Schur1` denotes first-order elimination of internal variables with temperature held fixed.
 
 In `pairs`, `total` is `-device_ij + fixed_C + pex_Cc + pex_Cg`. Use `total_ji` for the other direction. With `--parasitics FILE`, pairs rank by absolute change from the schematic. The change includes the device bias shift, extracted coupling and extracted ground capacitance (`ground`, also called `pex_Cg`). Use the full extraction for `captab` and omit `--preset mx` and `--rc-fmax`.

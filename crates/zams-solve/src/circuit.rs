@@ -3096,7 +3096,6 @@ impl CircuitBuilder {
         log_is_scale: f64,
         copies: f64,
     ) -> Result<()> {
-        let level_one = model.foundry.is_some();
         let unit_area = model.foundry.map_or(1., |p| p.area);
         let area = crate::device::diode_area(unit_area, copies)?;
         let unit_isat = model.isat * unit_area * log_is_scale.exp();
@@ -3107,10 +3106,14 @@ impl CircuitBuilder {
         if !isat.is_finite() {
             return Err(error("invalid scaled diode parameters"));
         }
-        let breakdown = model
+        let mut breakdown = model
             .breakdown
             .map(|(bv, ibv)| Breakdown::new(bv, ibv, unit_isat, vt))
             .transpose()?;
+        let level_one = match &mut breakdown {
+            Some(b) if model.foundry.is_some() => b.set_level_one_onset(unit_isat, vt, kelvin)?,
+            _ => model.foundry.is_some(),
+        };
         if !model.rs.is_finite() || model.rs < 0. {
             return Err(error("diode RS must be finite and nonnegative"));
         }
@@ -3995,7 +3998,9 @@ impl CircuitBuilder {
             .iter()
             .any(|(p, n, s)| !valid(*p) || !valid(*n) || !s.valid())
             || self.diodes.iter().any(|d| {
-                let valid_is = d.isat > 0. || (d.area == 0. && d.isat == 0.);
+                let breakdown_only =
+                    d.breakdown.is_some() && d.nominal_is > 0. && d.unit_isat == 0.;
+                let valid_is = d.isat > 0. || (d.isat == 0. && (d.area == 0. || breakdown_only));
                 !valid(d.p) || !valid(d.n) || !(valid_is && d.vt > 0.)
             })
             || self.switches.iter().enumerate().any(|(i, s)| {
@@ -4361,7 +4366,13 @@ impl CircuitBuilder {
             // mesh for opaque devices with their own time dependence.
             memoryless_nonlinear_ramp: traits.nl_static
                 && !storage_rows.contains(&true)
-                && self.devices.iter().any(Device::can_bend_ramp)
+                && (self.devices.iter().any(Device::can_bend_ramp)
+                    || self.arenas.iter().any(|a| {
+                        !a.model_uses_abstime()
+                            && !a.has_accept()
+                            && !a.has_events()
+                            && !a.has_absdelay()
+                    }))
                 && self.sources.iter().any(|(_, _, source)| {
                     matches!(
                         source,
@@ -14621,6 +14632,20 @@ impl Circuit {
     pub fn osdi_node_name(&self, index: usize) -> Option<&str> {
         self.core.layouts.iter().find_map(|l| l.node_name(index))
     }
+    /// Can an interior sample be solved without advancing native history?
+    /// The caller must also exclude storage and delayed circuit elements.
+    pub fn can_project_osdi(&self) -> bool {
+        !self.core.stateful
+            && !self.core.osdi_accept
+            && !self.core.osdi_events
+            && !self.core.osdi_absdelay
+            && self
+                .core
+                .recipes
+                .iter()
+                .all(|(_, report)| report.time_independent && report.periodic_memoryless())
+    }
+
     /// Native terminal voltages without native charge history. A static
     /// output law can jump within a dense step, even with an external load.
     pub fn algebraic_osdi_pins(&self) -> &[bool] {
@@ -18383,6 +18408,11 @@ impl Circuit {
     // the ordinary PWL mesh for prescribed voltages and affine feedthrough.
     // Branch currents aren't part of the algebraic voltage error estimate.
     fn needs_ramp_samples(&self, start: f64, end: f64) -> bool {
+        // A compiled I(V) law can be nonlinear even without a charge row.
+        // Its stamp at the initial bias cannot prove an affine transfer.
+        if self.algebraic_osdi_pins().contains(&true) {
+            return true;
+        }
         let mut bias = self.core.init.clone();
         let mut rails = BTreeMap::new();
         for (law, index) in self.startup_voltage_sources() {

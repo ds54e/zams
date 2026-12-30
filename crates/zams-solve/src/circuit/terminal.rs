@@ -302,10 +302,20 @@ pub struct DevicePoint {
     pub caps: TerminalCaps,
     pub gm: f64,
     pub gds: f64,
+    /// First-order unity current gain estimate before series resistance.
+    pub ft: Option<f64>,
     pub reversed: bool,
     pub drive: f64,
     pub vov: Option<f64>,
     pub headroom: f64,
+}
+
+impl DevicePoint {
+    /// Use a transconductance and input capacitance at the same port.
+    pub fn transition_frequency(gm: f64, input: f64) -> Option<f64> {
+        let ft = gm / (std::f64::consts::TAU * input);
+        (gm > 0. && input > 0. && input.is_finite() && ft.is_finite()).then_some(ft)
+    }
 }
 
 /// A named MOS1 bound to the same channel, gate and junctions as the AC solve.
@@ -317,7 +327,7 @@ pub struct Mos1Probe {
 }
 
 /// Keep the intrinsic channel derivatives used by SPICE saves separate
-/// from the external admittance used for gain and transition frequency.
+/// from the external admittance used for terminal gain and capacitance.
 pub struct Mos1Sample {
     pub point: DevicePoint,
     /// DC currents into the physical D/G/S/B pins, including bulk diodes.
@@ -682,6 +692,15 @@ impl Core {
         } else {
             CapLaw::Charge
         };
+        // Hold D' and S' fixed for fT. Eliminate only the three unit-G
+        // Meyer rate equations, leaving the gate overlaps in the diagonal.
+        let mut intrinsic_cgg = c[n + 1];
+        if gate.is_some() {
+            for k in 4..7 {
+                intrinsic_cgg -= g[n + k] * c[k * n + 1];
+            }
+        }
+        let ft = DevicePoint::transition_frequency(g[d * n + 1], intrinsic_cgg);
         // Use the active drain row of the same external G + sC as AC.
         // Meyer rate equations alone do not change the DC conductance.
         let (terminal_gm, terminal_gds) = if parts.series.is_empty() {
@@ -700,6 +719,7 @@ impl Core {
         )?;
         let point = DevicePoint {
             caps,
+            ft,
             gm: terminal_gm,
             gds: terminal_gds,
             reversed: d == 2,
@@ -731,8 +751,18 @@ impl Circuit {
         let mut scratch = AcScratch::default();
         scratch.sample(b.as_ref(), x, 0.);
         let AcScratch { local, out: mut s } = scratch;
+        // Rows 0..3 belong to C', B', E' and substrate. Bypass RB for
+        // the small signal: drive B and B' together and sum both charges.
+        // XCJC can put part of the depletion charge on the external base.
         let gm = s.jf[1];
         let ext = b.external_pins();
+        let n = local.len();
+        let base = ext[1];
+        let mut cbb = s.jq[n + 1];
+        if base != 1 {
+            cbb += s.jq[n + base] + s.jq[base * n + 1] + s.jq[base * n + base];
+        }
+        let ft = DevicePoint::transition_frequency(gm, cbb);
         // An external collector resistor contributes to the diagonal.
         // Recover the intrinsic derivative by voltage translation invariance.
         let gds = if ext[0] == 0 {
@@ -753,6 +783,7 @@ impl Circuit {
         let sign = b.polarity();
         Ok(DevicePoint {
             caps,
+            ft,
             gm,
             gds,
             reversed: sign * (local[0] - local[2]) < 0.,

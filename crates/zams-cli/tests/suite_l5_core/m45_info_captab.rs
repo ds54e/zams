@@ -979,3 +979,68 @@ M1 out g 0 0 nch w=2u l=1u
         .iter()
         .any(|r| r["path"].string() == "n1"));
 }
+
+#[test]
+fn issue_1709_ft_uses_the_same_intrinsic_ports_with_series_resistance() {
+    let case = Case::new();
+    let ft = |deck: &str| {
+        case.write("m.sp", deck);
+        let doc = json::parse(&case.ok(&["op", "m.sp", "--info", "oppoint"]));
+        doc["rows"].array()[0]["ft"].number()
+    };
+    for (param, pins, resistor, model, tolerance) in [
+        ("rb=100", "c bi 0", "Rb b bi 100", "", 1e-5),
+        ("rb=100", "c bi 0", "Rb b bi 100", "xcjc=0.5", 1e-5),
+        // Constant CJC removes the bias dependence of the external
+        // depletion capacitance on the DC drop across RB.
+        ("rb=100", "c bi 0", "Rb b bi 100", "xcjc=0.5 mjc=0", 1e-12),
+        ("re=5", "c b ei", "Re ei 0 5", "", 1e-5),
+        ("rc=10", "ci b 0", "Rc c ci 10", "", 1e-5),
+    ] {
+        let bjt = |extra, nodes, card| {
+            format!(
+                "current driven BJT\n.model qm npn(is=1e-16 bf=100 vaf=50 cje=100f cjc=50f tf=10p {extra} {model})\n\
+                 Q1 {nodes} qm\n{card}\nVc c 0 2\nIb 0 b dc 100u ac 1\n.end"
+            )
+        };
+        let external = ft(&bjt("", pins, resistor));
+        let internal = ft(&bjt(param, "c b 0", ""));
+        assert!((external / 15.1e9 - 1.).abs() < 0.01);
+        assert!(
+            (internal / external - 1.).abs() < tolerance,
+            "{param} {model}: {internal} vs {external}"
+        );
+    }
+    let mos = |extra, source, card| {
+        format!(
+            "source degeneration\n.model nm nmos level=1 vto=0.5 kp=200u lambda=0.02 cgso=0.3n cgdo=0.3n {extra}\n\
+             M1 d g {source} 0 nm w=20u l=1u\n{card}\nVd d 0 1.8\nVg g 0 1.5\n.end"
+        )
+    };
+    let external = ft(&mos("", "si", "Rs si 0 500"));
+    let internal = ft(&mos("rs=500", "0", ""));
+    assert!((external / 33.5e9 - 1.).abs() < 0.01);
+    assert!((internal / external - 1.).abs() < 1e-5);
+}
+
+#[test]
+fn issue_1709_vbic_ft_matches_the_native_junction_estimate() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/vbic_1p3.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    let case = Case::new();
+    case.write(
+        "bias.sp",
+        &format!(
+            "forward active\npre_osdi \"{}\"\nVc c 0 1\nVb b 0 0.75\nQ1 c b 0 0 mm\n\
+             .model mm npn level=9 is=1e-17 ibei=1e-19 vef=50 rcx=1 rci=1 rbx=50 rbi=1 re=5 cje=1p cjc=0.1p\n.end",
+            lib.display()
+        ),
+    );
+    let report = json::parse(&case.ok(&["op", "bias.sp", "--info", "oppoint"]));
+    let raw = case.ok(&["op", "bias.sp", "--probe", "@q1[ft]", "--raw-out", "q.raw"]);
+    let native: f64 = raw.lines().nth(1).unwrap().parse().unwrap();
+    assert!(native > 0.);
+    assert_eq!(report["rows"].array()[0]["ft"].number(), native);
+}
