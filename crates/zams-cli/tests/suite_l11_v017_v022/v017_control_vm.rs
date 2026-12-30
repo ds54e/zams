@@ -1453,6 +1453,41 @@ fn issue_1396_only_reached_options_apply_to_each_control_program() {
 }
 
 #[test]
+fn issue_1398_guarded_scripts_follow_step_and_alter_order() {
+    let deck = "guarded program
+.param debug=0
+V1 a 0 1
+R1 a b 1k
+R2 b 0 1k
+.if (debug==1)
+.control
+alter r2=3k
+op
+print v(b)
+.endc
+.endif
+.op";
+    for axis in [".alter\n.param debug=1", ".step param debug list 0 1"] {
+        both_modes(&format!("{deck}\n{axis}\n.end"), |_, out| {
+            assert_eq!(printed(out, "v(b)"), [0.75]);
+            assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+        });
+    }
+    let arms = deck.replace(
+        ".endif\n.op",
+        ".else\n.control\nalter r2=9k\nop\nprint v(b)\n.endc\n.endif",
+    );
+    for axis in [
+        ".step param debug list 0 1 0",
+        ".alter\n.param debug=1\n.alter\n.param debug=0",
+    ] {
+        both_modes(&format!("{arms}\n{axis}\n.end"), |_, out| {
+            assert_eq!(printed(out, "v(b)"), [0.9, 0.75, 0.9]);
+        });
+    }
+}
+
+#[test]
 fn issue_909_reset_restores_deck_temperature_and_shunt() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");

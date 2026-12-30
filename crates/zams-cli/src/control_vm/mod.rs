@@ -1587,11 +1587,26 @@ pub(super) fn execute(
     let mut ticks = 0;
     let scoped = plan.cases.len() > 1 && !plan.cards.control.alter_starts.is_empty();
     let sets = plan.cards.sets.clone();
-    for ordinal in 0..plan.cases.len() {
-        if ordinal > 0 {
+    // Reuse compiled scripts, but run a returning .if arm at its position
+    // in the grid, after the intervening program or implicit deck analysis.
+    let grouped = !scoped && plan.cases.len() > 1;
+    let count = if grouped {
+        plan.schedule.points.len()
+    } else {
+        plan.cases.len()
+    };
+    let mut next = 0;
+    while next < count {
+        if next > 0 {
             plan.cards.sets.clone_from(&sets);
             plan.flags.clone_from(&plan.options.overrides);
         }
+        let ordinal = if grouped {
+            plan.schedule.select_span(&mut next)
+        } else {
+            next += 1;
+            next - 1
+        };
         plan.cards.alter_case = scoped.then_some(ordinal);
         // With no local block, inherit the base program or its deck analyses.
         let index = if scoped && !plan.cards.control.local_blocks.contains(&ordinal) {

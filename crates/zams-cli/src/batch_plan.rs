@@ -584,6 +584,8 @@ pub(crate) struct Schedule {
     pub(crate) ends: Vec<usize>,
     pub(crate) points: Vec<usize>,
     pub(crate) programs: Vec<Vec<(zams_solve::SourceLine, String)>>,
+    // Consecutive sweep points executing the current conditional program.
+    active: Option<std::ops::Range<usize>>,
 }
 
 impl Schedule {
@@ -601,6 +603,16 @@ impl Schedule {
 
     fn group(&self, index: usize) -> usize {
         self.ends.partition_point(|&end| end <= index)
+    }
+
+    fn select_span(&mut self, next: &mut usize) -> usize {
+        let start = *next;
+        let group = self.points[start];
+        while self.points.get(*next) == Some(&group) {
+            *next += 1;
+        }
+        self.active = Some(start..*next);
+        group
     }
 }
 
@@ -1474,7 +1486,6 @@ impl BatchPlan {
         let group = self
             .schedule
             .group(if self.schedule.mixed { i } else { step.index });
-        let mut choices = self.schedule.points.iter();
         let mut next_curve = 0;
         // A rebuilt outer DC axis still belongs to one plot per trial.
         // Stage each partial run until its last inner curve has been solved.
@@ -1482,10 +1493,24 @@ impl BatchPlan {
         // Key each settled state by its exact successor. If a guard
         // excludes that point the state is dropped, even across a gap.
         let mut histories = BTreeMap::new();
+        // Jump directly to this program's points unless DC lowering
+        // expanded a single choice into multiple inner samples.
+        let span = self
+            .schedule
+            .active
+            .as_ref()
+            .filter(|_| step.selection.is_none() && points == self.schedule.points.len());
+        let mut choices = self
+            .schedule
+            .points
+            .iter()
+            .enumerate()
+            .skip(span.map_or(0, |r| r.start));
         let range = step
             .selection
             .as_ref()
             .and_then(|s| plan.template.batch_range(s))
+            .or_else(|| span.cloned())
             .unwrap_or(0..points);
         let mut next = range.start;
         while next < range.end {
@@ -1505,7 +1530,15 @@ impl BatchPlan {
             // A rebuilt DC curve still belongs to one outer sweep point.
             if self.schedule.ends.len() > 1 && point >= next_curve {
                 next_curve = rebuild.as_ref().map_or(point + 1, |(_, range)| range.end);
-                if *choices.next().ok_or("conditional analysis grid mismatch")? != group {
+                let (index, &choice) =
+                    choices.next().ok_or("conditional analysis grid mismatch")?;
+                if choice != group
+                    || self
+                        .schedule
+                        .active
+                        .as_ref()
+                        .is_some_and(|r| !r.contains(&index))
+                {
                     next = next_curve;
                     continue;
                 }
