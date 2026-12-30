@@ -1455,6 +1455,20 @@ fn slew_selects_the_local_reference_across_a_passive_load() {
         .all(|c| c["status"].string() == "PASS"));
 }
 
+fn check_noisy_hold(points: &str) {
+    let f = Fixture::new(&format!(
+        "noisy hold\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
+    ));
+    // The entry threshold is unobserved, so the short edge is inconclusive.
+    let d = f.deterministic(
+        &[
+            "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+        ],
+        5,
+    );
+    assert_eq!(d["summary"]["violations"].number(), 0., "{points}");
+}
+
 #[test]
 fn slew_excludes_noisy_holds_before_motion_and_at_turns() {
     for points in [
@@ -1464,18 +1478,34 @@ fn slew_excludes_noisy_holds_before_motion_and_at_turns() {
         "0 0.9 1n 0.3 2n 0.3000001 20n 0.3000001 21n 1.8",
         "0 0.9 1n 1.5 18n 1.5 19n 1.5000001 20n 1.5 21n 0",
     ] {
-        let f = Fixture::new(&format!(
-            "noisy hold\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
-        ));
-        // The entry threshold is unobserved, so the short edge is inconclusive.
-        let d = f.deterministic(
-            &[
-                "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
-            ],
-            5,
-        );
-        assert_eq!(d["summary"]["violations"].number(), 0., "{points}");
+        check_noisy_hold(points);
     }
+}
+
+// Each sample is within 1 uV of the bias, but the pair spans 1.2 uV.
+#[test]
+fn slew_two_sided_noise_before_fall() {
+    check_noisy_hold("0 0.9 1n 0.9000006 2n 0.8999994 3n 0.9 20n 0.9 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_held_at_lower_bias_before_fall() {
+    check_noisy_hold("0 0.9 1n 0.9000006 2n 0.8999994 20n 0.8999994 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_before_rise() {
+    check_noisy_hold("0 0.9 1n 0.8999994 2n 0.9000006 3n 0.9 20n 0.9 21n 1.8");
+}
+
+#[test]
+fn slew_two_sided_noise_at_peak() {
+    check_noisy_hold("0 0.9 1n 1.5000006 2n 1.4999994 3n 1.5 20n 1.5 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_at_trough() {
+    check_noisy_hold("0 0.9 1n 0.2999994 2n 0.3000006 3n 0.3 20n 0.3 21n 1.8");
 }
 
 #[test]

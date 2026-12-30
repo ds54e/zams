@@ -1051,11 +1051,18 @@ impl Transition {
         deadband: f64,
     ) -> Option<(f64, f64)> {
         let e = self.inferred.as_mut()?;
-        // Ignore noise during the initial hold. Keep the initial voltage
-        // fixed so a slow ramp can accumulate more than one deadband.
-        if (left - e.initial).abs() <= deadband && (e.extreme - e.initial).abs() <= deadband {
+        // A return to a noisy peak or trough can also delay departure.
+        if (left - e.initial).abs() <= deadband {
             self.start = start;
             e.last_advance.0 = start;
+        }
+        // Keep the extremum at the initial voltage until departure. Two
+        // samples inside the deadband can be more than one deadband apart.
+        if e.extreme == e.initial {
+            if (value - e.initial).abs() <= deadband {
+                return None;
+            }
+            self.rising = value > e.initial;
         }
         if (left - e.extreme).abs() <= deadband {
             // Date the next edge from the last sample on a noisy plateau.
