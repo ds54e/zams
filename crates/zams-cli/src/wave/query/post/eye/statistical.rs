@@ -1,5 +1,5 @@
 //! Learn transition waveforms separately for each ordered symbol history.
-//! The last two symbols select the driver response. Older symbols give a
+//! Both edges of the current UI select the driver response. Older symbols give a
 //! discrete ISI distribution convolved with the within-history residual.
 use super::*;
 
@@ -28,8 +28,8 @@ fn distribution(
     range: &mut [(f64, f64)],
 ) -> Vec<Pdf> {
     let mut out = vec![vec![0.; BINS + 1]; levels];
-    let contexts = levels * levels;
-    let mut groups = vec![vec![]; contexts * contexts];
+    let contexts = levels.pow(3);
+    let mut groups = vec![vec![]; contexts * levels * levels];
     for (&v, &code) in values.iter().zip(codes) {
         groups[code].push(v);
     }
@@ -210,7 +210,13 @@ pub(super) fn run(
     let history = 3..symbols - 1 - usize::from(rj > 0.);
     let codes: Vec<_> = history
         .clone()
-        .map(|i| digits[i - 3..=i].iter().fold(0, |a, d| a * levels + d))
+        .map(|i| {
+            // Keep the current level in the low digit. Condition residuals
+            // on both neighbors so a departing edge cannot be mixed into
+            // a history that holds its level through the next boundary.
+            let prior = digits[i - 3..i].iter().fold(0, |a, d| a * levels + d);
+            (prior * levels + digits[i + 1]) * levels + digits[i]
+        })
         .collect();
     if (0..levels).any(|l| !codes.iter().any(|c| c % levels == l)) {
         return Err("missing symbol level at UI center".into());

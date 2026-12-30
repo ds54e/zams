@@ -214,6 +214,40 @@ fn optional_psp103() {
 }
 
 #[test]
+fn ideal_nrz_width_is_independent_of_transition_history() {
+    let dir = test_dir::create("centered NRZ edges");
+    let file = dir.join("out.zwf");
+    for bits in [
+        (0..256).map(|i| i % 2 == 1).collect::<Vec<_>>(),
+        prbs().take(256).collect(),
+        prbs().take(1000).collect(),
+    ] {
+        let mut w = Writer::new(
+            File::create(&file).unwrap(),
+            &["time_s".into(), "out".into()],
+        )
+        .unwrap();
+        w.row(&[0., f64::from(bits[0])]).unwrap();
+        for (i, pair) in bits.windows(2).enumerate() {
+            if pair[0] != pair[1] {
+                let t = (i + 1) as f64;
+                w.row(&[(t - 0.3) * UI, f64::from(pair[0])]).unwrap();
+                w.row(&[(t + 0.3) * UI, f64::from(pair[1])]).unwrap();
+            }
+        }
+        w.row(&[bits.len() as f64 * UI, f64::from(*bits.last().unwrap())])
+            .unwrap();
+        w.finish().unwrap();
+        let result = report(&file, &["--threshold", "0.5"]);
+        let eye = &result["eyes"].array()[0];
+        // Linear edges cross only at the boundary, leaving 127 open phases.
+        assert!((eye["eye_width"].number() / UI - 127. / 128.).abs() < 1e-12);
+        assert_eq!(eye["eye_height"].number(), 1.);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pam4_jitter() {
     let dir = test_dir::create("pam4");
     let file = dir.join("out.zwf");

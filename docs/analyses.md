@@ -265,8 +265,9 @@ Use `--threshold` to change the middle decision level independently.
 PAM4 assumes equally spaced rails. Check that centers half a UI after
 each boundary decode correctly before interpreting the result.
 
-At 128 phases per UI, the analyzer combines four-symbol histories, older
-voltage shifts and residuals for each ordered pair. Add equal-weight
+At 128 phases per UI, the analyzer groups each symbol with its previous
+and next neighbors. Within each group it combines voltage shifts from
+the two earlier symbols with the measured residuals. Add equal-weight
 peak-to-peak jitter with `--dj` and Gaussian RMS jitter with `--rj` in
 seconds. Both add to recorded jitter.
 
