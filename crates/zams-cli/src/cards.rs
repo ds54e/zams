@@ -2113,6 +2113,7 @@ impl Cards {
         cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
             let mut trimmed = CardCache {
+                dialect: cache.dialect,
                 bins: cache.bins,
                 psp: cache.psp,
                 literals: cache.literals,
@@ -2781,6 +2782,8 @@ impl Cards {
         if header.is_some() || !src.trim_start_matches([' ', '\t']).starts_with('.') {
             self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         }
+        // Only source bytes are shared with includes. A root stops at .end
+        // and must bypass both the in-memory and on-disk include trees.
         let mut parsed = ParsedCards::default();
         let result = parsed.parse(self.invocation, path, src, lines, None);
         if parsed.actions.is_empty() && self.lines.is_empty() && cache.bins.is_empty() {
@@ -3474,6 +3477,21 @@ impl ParsedCards {
 #[cfg(test)]
 mod tests {
     use super::take_scalar_option;
+
+    #[test]
+    fn trimmed_cache_retains_dialect_for_inherited_context() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("deck.sp");
+        for (option, dialect) in [("post", "hspice"), ("plotwinsize=0", "ltspice")] {
+            std::fs::write(&path, format!("* test\n.option {option}\nR1 x 0 1k\n.end"))?;
+            let cards = super::Cards::load(&path)?;
+            assert!(cards.preloaded.sources.is_empty());
+            let mut inherited = super::CardCache::default();
+            inherited.inherit_context(&cards.preloaded);
+            assert_eq!(inherited.dialect, dialect);
+        }
+        Ok(())
+    }
 
     #[test]
     fn inactive_control_does_not_select_scripted_mode() -> crate::Result<()> {
