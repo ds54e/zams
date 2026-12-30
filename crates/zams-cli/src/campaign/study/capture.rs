@@ -184,16 +184,16 @@ impl Test {
                         {
                             return Err("expected input_psd or output_psd and .noise".into());
                         }
+                        // All implicit PSD captures share the deck's .noise sweep.
+                        // Keep it independent of the masks in this revision.
+                        if kind == "psd" && c.grid.is_empty() && noise_grid.is_empty() {
+                            noise_grid.clone_from(&g);
+                        }
                         for calc in self
                             .calc
                             .iter()
                             .filter(|x| x.input == c.name && x.op == "mask")
                         {
-                            // A report can be regraded without opening the deck. Preserve
-                            // its original .noise frequencies before merging breakpoints.
-                            if kind == "psd" && c.grid.is_empty() && noise_grid.is_empty() {
-                                noise_grid.clone_from(&g);
-                            }
                             let (lo, hi) = (g[0], g[g.len() - 1]);
                             g.extend(
                                 calc.mask

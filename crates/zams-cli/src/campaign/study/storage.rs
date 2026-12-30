@@ -157,14 +157,11 @@ pub(super) fn parameters(
 
 impl Snapshot {
     pub fn capture_grid<'a>(&'a self, c: &'a Capture, solved: &'a [f64]) -> &'a [f64] {
-        if c.kind != "psd" {
-            solved
-        } else if !c.grid.is_empty() {
-            &c.grid
-        } else if !self.noise_grid.is_empty() {
-            &self.noise_grid
-        } else {
-            solved
+        match c.kind.as_str() {
+            "psd" if !c.grid.is_empty() => &c.grid,
+            "psd" if !self.noise_grid.is_empty() => &self.noise_grid,
+            // Older locks without a separate .noise sweep used the solved grid.
+            _ => solved,
         }
     }
 
