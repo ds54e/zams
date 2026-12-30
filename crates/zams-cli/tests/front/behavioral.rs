@@ -1,4 +1,4 @@
-use super::{close, output, Deck};
+use super::{close, json, output, Deck};
 
 fn check_dc(deck: &Deck, probe: &str, expected: f64) {
     let run = deck.run("dc", &["--probe", probe]);
@@ -111,6 +111,77 @@ R1 o1 0 1k"
         let run = deck.run("dc", &["--probe", "v(x1.vss)"]);
         assert_eq!(run.status.code(), Some(3), "{rails}: {run:?}");
         assert!(String::from_utf8_lossy(&run.stderr).contains("unknown probe v(x1.vss)"));
+    }
+}
+
+#[test]
+fn par_ratios_only_need_finite_samples_inside_the_measurement_window() {
+    let deck = Deck::new(
+        "Divider efficiency
+V1 in 0 PWL(0 0 1u 5 90u 5 91u 0)
+Vs in a 0
+R1 a out 1k
+R2 out 0 9k
+C1 out 0 1n
+.tran 10n 100u
+.meas tran vf FIND v(out) AT=80u
+.meas tran eff AVG PAR('v(out)*v(out)/9k/(v(in)*i(vs))') FROM=60u TO=80u
+.end",
+    );
+    let run = deck.run("sim", &["--json"]);
+    let doc = json::parse(&output(run));
+    let results = &doc["runs"].array()[0]["measurements"];
+    close(results["vf"].number(), 4.5, 1e-8);
+    close(results["eff"].number(), 0.9, 1e-8);
+}
+
+#[test]
+fn par_comparisons_use_the_requested_samples_on_a_linear_ramp() {
+    let deck = Deck::new(
+        "Grouped PAR operands
+V1 a 0 PWL(0 0 1 1)
+R1 a 0 1k
+.tran 0.125 1
+.meas tran below FIND PAR('v(a) >= 0.5 ? 1 : 0') AT=0.25
+.meas tran equal FIND PAR('v(a) >= 0.5 ? 1 : 0') AT=0.5
+.meas tran peak MAX PAR('v(a) == 0.5 ? 1 : 0')
+.meas tran crossing WHEN PAR('2 * v(a)')=0.5 RISE=1
+.meas tran rhs FIND PAR('1 + v(a)') WHEN v(a)=PAR('v(a) >= 0 ? 0.75 : 0') RISE=1
+.end",
+    );
+    let doc = json::parse(&output(deck.run("sim", &["--json"])));
+    let results = &doc["runs"].array()[0]["measurements"];
+    assert_eq!(results["below"].number(), 0.);
+    assert_eq!(results["equal"].number(), 1.);
+    assert_eq!(results["peak"].number(), 1.);
+    close(results["crossing"].number(), 0.25, 1e-12);
+    close(results["rhs"].number(), 1.75, 1e-12);
+}
+
+#[test]
+fn par_zero_divisor_only_invalidates_the_affected_dc_measurement() {
+    let deck = Deck::new(
+        "Divider gain
+V1 in 0 0
+R1 in out 1k
+R2 out 0 1k
+.dc V1 0 1 0.25
+.meas dc bad FIND PAR('v(out)/v(in)') AT=0
+.meas dc invalid AVG PAR('v(out)/v(in)') FROM=0 TO=1
+.meas dc gain FIND PAR('v(out)/v(in)') AT=0.25
+.meas dc mean AVG PAR('v(out)/v(in)') FROM=0.25 TO=1
+.meas dc at_crossing FIND PAR('v(out)/v(in)') WHEN v(in)=PAR('v(out)+0.25')
+.meas dc vf FIND v(out) AT=1
+.end",
+    );
+    let run = deck.run("dc", &["--json", "--probe", "v(out)"]);
+    assert_eq!(run.status.code(), Some(5), "{run:?}");
+    let doc = json::parse(std::str::from_utf8(&run.stdout).unwrap());
+    let results = &doc["runs"].array()[0]["measurements"];
+    assert!(matches!(results["bad"], json::Json::Null));
+    assert!(matches!(results["invalid"], json::Json::Null));
+    for key in ["gain", "mean", "at_crossing", "vf"] {
+        close(results[key].number(), 0.5, 1e-12);
     }
 }
 

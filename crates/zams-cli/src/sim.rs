@@ -3669,10 +3669,9 @@ pub(super) fn prepare_transient(
 fn measurement_projection(deck: &LoadedDeck, sim: &Simulator) -> Projection {
     deck.tran
         .filter(|_| {
-            deck.measures
-                .iter()
-                .any(crate::measure::Measure::needs_projection)
-                && project_algebraic(deck, sim)
+            let curved = curved_waveforms(sim);
+            deck.measures.iter().any(|m| m.needs_projection(curved))
+                && can_project_algebraic(deck, sim)
         })
         .map_or(Projection::Accepted, |(dt, stop)| {
             Projection::Measurements(PrintGrid::new(deck.tran_start, dt, stop))
@@ -3835,14 +3834,21 @@ fn verify_endpoint(last_sample: Option<f64>, stop: f64) -> Result<f64> {
     }
 }
 
+pub(super) fn project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
+    curved_waveforms(sim) && can_project_algebraic(deck, sim)
+}
+
+fn curved_waveforms(sim: &Simulator) -> bool {
+    sim.circuit.traits().nl_static || sim.circuit.max_source_frequency() > 0.
+}
+
 // Only resample networks known to have no charge, flux, delay or switch
 // history. Zero charge at one endpoint alone does not establish this.
-pub(super) fn project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
+fn can_project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
     use crate::devices::{Control, Extra};
     sim.config.white_noise_seed.is_none()
         && !sim.circuit.traits().nl_charge
         && !sim.circuit.has_storage()
-        && (sim.circuit.traits().nl_static || sim.circuit.max_source_frequency() > 0.)
         && deck.parasitics.is_none()
         && deck.typed.is_empty()
         && deck.rf.lines.is_empty()

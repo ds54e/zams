@@ -769,7 +769,7 @@ impl Observations {
             || deck.options.contains_key("savecurrents");
         self.nodes
             .extend(deck.ic.keys().chain(deck.nodeset.keys()).cloned());
-        for signal in measures.iter().flat_map(Measure::signals).flatten() {
+        for signal in measures.iter().flat_map(Measure::input_signals) {
             self.signal(&signal.label(), str::to_owned);
         }
         self.nodes
@@ -10937,13 +10937,22 @@ impl<'a> Expansion<'a> {
                 return Ok(());
             }
         }
-        // Like a behavioral voltage source, PAR samples the expression
-        // before reduction, including both operands of a crossing search.
+        let parse_par = |body: &str| -> Result<Expr> {
+            let mut expr = Expr::parse_with_numbers(body.trim(), None, number)?;
+            expr.bind(&mut |term| match term {
+                Expr::Name(key) => Ok(Expr::Number(lookup(&scope.env, key)?)),
+                _ => Ok(scope.behavior_probe(term, &self.globals)),
+            })?;
+            Ok(expr)
+        };
+        // AC needs the small-signal linearization at the bias. DC and
+        // transient PAR operands are observations of solved states.
         let expanded;
-        let args = if args
-            .as_bytes()
-            .windows(4)
-            .any(|p| p.eq_ignore_ascii_case(b"par("))
+        let args = if split(args).0.eq_ignore_ascii_case("ac")
+            && args
+                .as_bytes()
+                .windows(4)
+                .any(|p| p.eq_ignore_ascii_case(b"par("))
         {
             let mut words = tokens(args)?
                 .into_iter()
@@ -10957,11 +10966,7 @@ impl<'a> Expansion<'a> {
                 if !fun.eq_ignore_ascii_case("par") {
                     continue;
                 }
-                let mut expr = Expr::parse_with_numbers(body.trim(), None, number)?;
-                expr.bind(&mut |term| match term {
-                    Expr::Name(key) => Ok(Expr::Number(lookup(&scope.env, key)?)),
-                    _ => Ok(scope.behavior_probe(term, &self.globals)),
-                })?;
+                let expr = parse_par(body)?;
                 let local = format!("__meas_par_{}_{}", self.measures.len(), i);
                 self.extra.push((
                     Extra::Behavior {
@@ -10987,6 +10992,7 @@ impl<'a> Expansion<'a> {
             args,
             |s| scope.probe_node(s, &self.globals),
             |s| scope.path_to(&s.to_ascii_lowercase()),
+            parse_par,
             |analysis, name| {
                 let key = self
                     .seed

@@ -99,7 +99,11 @@ measurements succeed, `area[0]` and `area[1]` hold the results in sweep order.
 | `.meas tran load FIND @r1[i] AT=5n` | Current through R1 at 5 ns |
 | `.meas dc gain FIND @m1[gm] AT=1` | MOS transconductance at source value 1 |
 
-Direct runs, `sim`, `dc` and `ac` accept device observables in `.meas` without a `.save` card. Where no branch current exists, `i(r1)` selects `@r1[i]` and `i(m1)` selects `@m1[id]`. The `check` and `compat` commands still reject these device measurements.
+Use `.meas tran gain AVG PAR('v(out)/v(in)') FROM=1u TO=5u` to average a voltage ratio after startup. DC and transient measurements evaluate `PAR` on solved samples. A zero denominator leaves the measurement unresolved only when it needs that sample, including for interpolation at a window boundary. Other measurements still run.
+
+Quote expressions with spaces or comparisons, as in `FIND PAR('v(a) >= 0.5 ? 1 : 0') AT=5n`. You can also use `PAR` on either side of a crossing condition, as in `WHEN PAR('2 * v(a)')=0.5`.
+
+Direct runs, `sim`, `dc` and `ac` accept device observables in `.meas` without a `.save` card. Where no branch current exists, `i(r1)` selects `@r1[i]` and `i(m1)` selects `@m1[id]`. Use `check` without `--incremental` for these device measurements. `compat` validates them against the circuit.
 
 In transient and DC measurements, `WHEN V(a)=V(b) RISE=1` finds the first rising zero crossing of `V(a)-V(b)`. The condition also works with `FIND` and `DERIV`. The two sides can use up to two distinct probes in total, including expressions such as `'2*V(b)'`. The output can use a separate probe, as in `.meas dc load FIND I(Vs) WHEN V(a)=V(b)`. Direct measurements and `wave meas` subtract before interpolating.
 

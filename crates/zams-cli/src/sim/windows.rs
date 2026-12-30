@@ -235,8 +235,7 @@ impl Output<'_> {
             .measures
             .iter()
             .filter(|m| m.analysis == "tran")
-            .flat_map(|m| m.signals())
-            .flatten()
+            .flat_map(|m| m.input_signals())
             .any(|s| !matches!(s.probe, Probe::Voltage(_)))
         {
             return self.serial("current measurement");
