@@ -15,7 +15,25 @@ use zams_solve::{
 };
 
 type Column = BTreeMap<String, f64>;
-type Metrics = Vec<(f64, Column)>;
+type Metrics = Vec<Metric>;
+
+struct Metric {
+    value: f64,
+    gradient: Column,
+    // Forward crossings carry the local voltage tolerance in seconds.
+    // An instantaneous jump has no slew-dependent timing uncertainty.
+    crossing_atol: Option<f64>,
+}
+
+impl Metric {
+    fn new(value: f64, gradient: Column) -> Self {
+        Self {
+            value,
+            gradient,
+            crossing_atol: None,
+        }
+    }
+}
 
 fn single_point<T>(points: Vec<T>) -> Result<T> {
     let [point]: [T; 1] = points.try_into().map_err(|_| "expected one design point")?;
@@ -125,7 +143,11 @@ impl Request<'_> {
             ("rise(", CrossingDirection::Rising),
             ("fall(", CrossingDirection::Falling),
         ] {
-            if let Some(pair) = probe.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
+            if let Some(pair) = probe
+                .split_at_checked(prefix.len())
+                .filter(|(head, _)| head.eq_ignore_ascii_case(prefix))
+                .and_then(|(_, s)| s.strip_suffix(')'))
+            {
                 let (name, level) = pair.split_once(',').ok_or("expected NODE,LEVEL")?;
                 let (node, _) = deck.resolve_pair(&format!("v({name})"), c)?;
                 return Ok(Objective::Crossing {
@@ -157,6 +179,7 @@ impl Request<'_> {
             .map(|p| self.objective(deck, &c, p))
             .collect::<Result<Vec<_>>>()?;
         let mut config = deck.transient_config()?;
+        let vntol = config.atol;
         config.uic = deck.uic;
         config.osdi_workers = self.workers;
         let axes = keys.map(|_| transient_parameters(deck, &c)).transpose()?;
@@ -194,7 +217,7 @@ impl Request<'_> {
                     let result = tape.objective_gradient(obj, &params, self.workers);
                     work.nanos[2] += start.elapsed().as_nanos();
                     let (v, g) = result?;
-                    Ok((
+                    Ok(Metric::new(
                         v,
                         names
                             .iter()
@@ -234,7 +257,7 @@ impl Request<'_> {
                     // At a source slope change the outgoing projection can
                     // jump at fixed charge before this polynomial begins.
                     if sign * (voltage(&incoming, node) - threshold) < 0. && f(0.) >= 0. {
-                        *hit = Some(step.start);
+                        *hit = Some((step.start, 0.));
                         continue;
                     }
                     // Split a quadratic at its vertex to catch two roots in one step.
@@ -254,14 +277,23 @@ impl Request<'_> {
                                     r = u
                                 }
                             }
-                            *hit = Some(step.start + r * (step.end - step.start));
+                            // Differentiate the same dense quadratic at the root.
+                            // Its coordinate runs from 0 to 1 over this step.
+                            let dt = step.end - step.start;
+                            let slew = (f(1.) - f(0.) + a * (2. * r - 1.)).abs() / dt;
+                            let atol = vntol / slew;
+                            // A grazing root must not give an infinite error budget.
+                            *hit = Some((
+                                step.start + r * dt,
+                                if atol.is_finite() { atol } else { 0. },
+                            ));
                             break;
                         }
                     }
                     // The dense polynomial ends on the incoming side of a
                     // jump. The settled state at the same time owns its edge.
                     if hit.is_none() && f(1.) < 0. && sign * (sim.voltage(node) - threshold) >= 0. {
-                        *hit = Some(step.end);
+                        *hit = Some((step.end, 0.));
                     }
                 }
             }
@@ -272,16 +304,23 @@ impl Request<'_> {
             .into_iter()
             .zip(hits)
             .map(|(obj, hit)| {
-                Ok((
-                    match obj {
-                        Objective::Terminal(n) => voltage(&sim.x, n),
-                        Objective::Differential { p, n } => voltage(&sim.x, p) - voltage(&sim.x, n),
-                        _ => hit.ok_or_else(|| {
+                let (value, crossing_atol) = match obj {
+                    Objective::Terminal(n) => (voltage(&sim.x, n), None),
+                    Objective::Differential { p, n } => {
+                        (voltage(&sim.x, p) - voltage(&sim.x, n), None)
+                    }
+                    _ => {
+                        let (time, atol) = hit.ok_or_else(|| {
                             crate::Exit::Inconclusive.error("no threshold crossing")
-                        })?,
-                    },
-                    Column::new(),
-                ))
+                        })?;
+                        (time, Some(atol))
+                    }
+                };
+                Ok(Metric {
+                    value,
+                    gradient: Column::new(),
+                    crossing_atol,
+                })
             })
             .collect()
     }
@@ -338,7 +377,7 @@ impl Request<'_> {
                     if m.derivatives.len() != report.parameters.len() {
                         return Err(format!("incomplete STB derivatives for {name}").into());
                     }
-                    Ok((
+                    Ok(Metric::new(
                         m.value,
                         report
                             .parameters
@@ -355,7 +394,7 @@ impl Request<'_> {
             .iter()
             .map(|s| deck.resolve_pair(s, &c))
             .collect::<Result<Vec<_>>>()?;
-        let plain = |v| (v, Column::new());
+        let plain = |v| Metric::new(v, Column::new());
         let start = Instant::now();
         let values = match self.analysis {
             "dc" if grad => table(
@@ -445,7 +484,7 @@ impl Request<'_> {
         let result = self.measure(deck, keys, work);
         work.nanos[usize::from(tape)] += start.elapsed().as_nanos() - (work.nanos[2] - reverse);
         let values = result?;
-        if values.len() != self.probes.len() || values.iter().any(|(v, _)| !v.is_finite()) {
+        if values.len() != self.probes.len() || values.iter().any(|m| !m.value.is_finite()) {
             return Err("missing or nonfinite metric".into());
         }
         Ok(values)
@@ -474,7 +513,7 @@ fn table(t: SensitivityTable, magnitude: bool) -> Result<Metrics> {
                     return Err("ambiguous derivative".into());
                 }
             }
-            Ok((if magnitude { v.abs() } else { v.re }, d))
+            Ok(Metric::new(if magnitude { v.abs() } else { v.re }, d))
         })
         .collect()
 }
@@ -593,9 +632,9 @@ impl FdStencil {
             .zip(b)
             .map(|((v, a), b)| {
                 if self.interior {
-                    (4. * (a.0 - v.0) - (b.0 - v.0)) / (2. * self.h)
+                    (4. * (a.value - v.value) - (b.value - v.value)) / (2. * self.h)
                 } else {
-                    (b.0 - a.0) / (hi - lo)
+                    (b.value - a.value) / (hi - lo)
                 }
             })
             .collect()
@@ -705,7 +744,13 @@ impl Request<'_> {
 
     // Compare errors in the units of the readout, before division by
     // the parameter span. A second difference has absolute weights 1,2,1.
-    fn transient_floors(&self, base: &LoadedDeck, nominal: &Metrics) -> Result<Vec<f64>> {
+    fn transient_floors(
+        &self,
+        base: &LoadedDeck,
+        nominal: &Metrics,
+        a: &Metrics,
+        b: &Metrics,
+    ) -> Result<Vec<f64>> {
         let config = base.transient_config()?;
         let rtol = config.rtol.min(COARSE_RTOL);
         let current = base
@@ -716,15 +761,17 @@ impl Request<'_> {
             .probes
             .iter()
             .zip(nominal)
-            .map(|(probe, (v, _))| {
-                let atol = if probe.starts_with("rise(") || probe.starts_with("fall(") {
-                    config.min_step
-                } else if probe.starts_with(['i', 'I']) {
-                    current
-                } else {
-                    config.atol
+            .enumerate()
+            .map(|(i, (probe, v))| {
+                // Both stencil points are forward solves even when the nominal
+                // uses a tape. Use the better resolved edge so a single shallow
+                // crossing cannot mask a timing discontinuity.
+                let atol = match (a[i].crossing_atol, b[i].crossing_atol) {
+                    (Some(left), Some(right)) => config.min_step.max(left.min(right)),
+                    _ if probe.starts_with(['i', 'I']) => current,
+                    _ => config.atol,
                 };
-                4. * (rtol * v.abs() + atol)
+                4. * (rtol * v.value.abs() + atol)
             })
             .collect())
     }
@@ -855,7 +902,7 @@ impl Request<'_> {
             (s, "interior_fd", sample(&far, work)?)
         };
         if self.analysis == "tran" {
-            let floors = self.transient_floors(base, nominal)?;
+            let floors = self.transient_floors(base, nominal, &a, &b)?;
             // Even equal counts can hide different adaptive grids. Allow a
             // single shared cutback at startup or a corner.
             let suspect = left != right
@@ -866,9 +913,9 @@ impl Request<'_> {
                     .zip(&floors)
                     .any(|(((a, v), b), &floor)| {
                         let (lo, hi) = if stencil.interior {
-                            (a.0 - v.0, b.0 - a.0)
+                            (a.value - v.value, b.value - a.value)
                         } else {
-                            (v.0 - a.0, b.0 - v.0)
+                            (v.value - a.value, b.value - v.value)
                         };
                         (hi - lo).abs() > floor.max(0.05 * (hi.abs() + lo.abs()))
                     });
@@ -1083,9 +1130,9 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         let gradient = map.and_then(|m| {
             metrics
                 .iter()
-                .map(|(_, d)| {
+                .map(|metric| {
                     m.iter()
-                        .map(|(axis, scale)| Some(d.get(axis)? * scale))
+                        .map(|(axis, scale)| Some(metric.gradient.get(axis)? * scale))
                         .sum::<Option<f64>>()
                         .filter(|v| v.is_finite())
                 })
@@ -1165,7 +1212,7 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         r#"{{"analysis":{},"probes":[{}],"values":[{}],"parameters":[{}],"bins":[{}],"inputs":[{}],"fallback":{},"work":{{"plain":{},"taped":{},"adjoints":{},"stencils":{},"fd":{},"accepted":{},"rejected":{},"replays":0}}{profile}}}"#,
         quoted(req.analysis),
         crate::quoted_list(&req.probes),
-        numbers(metrics.iter().map(|p| p.0)),
+        numbers(metrics.iter().map(|p| p.value)),
         columns.join(","),
         bins.join(","),
         inputs.join(","),

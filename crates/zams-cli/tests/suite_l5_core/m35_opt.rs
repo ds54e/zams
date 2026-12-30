@@ -1074,32 +1074,41 @@ V1 bias 0 PWL(0 0 2u 0 4u {bias})
 
 #[test]
 fn design_transient_insensitive_probe_survives_unequal_grids() {
-    let deck = Temp::write(
-        "* independent RCs on one adaptive grid
+    // At half swing the 1 ns RC slews at 0.5 V/ns or just 5 mV/ns.
+    // Each stop time splits the step counts of the initial stencil.
+    for (swing, stop, probes, tolerance, slope_b) in [
+        (1_f64, "1.295565n", "v(a);v(b)", 5e-5, -0.231802),
+        (1., "1.295565n", "rise(a,0.5);v(b)", 5e-14, -0.231802),
+        (0.01, "1.286084n", "rise(a,5m);v(b)", 5e-13, -0.00234281),
+        (-0.01, "1.286084n", "fall(a,-5m);v(b)", 5e-13, 0.00234281),
+    ] {
+        let deck = Temp::write(&format!(
+            "* independent RCs on one adaptive grid
 .param p=1
-V1 in 0 pulse(0 1 0.1n 0.1n 0.1n 20n 40n)
+V1 in 0 pulse(0 {swing} 0.1n 0.1n 0.1n 20n 40n)
 R1 in a 1k
 C1 a 0 1p
-R2 in b {p*500}
+R2 in b {{p*500}}
 C2 b 0 1p
-.tran 0.4n 1.295565n uic
+.tran 0.4n {stop} uic
 .end\n",
-    );
-    let args = ["p", "--analysis", "tran", "--probe", "v(a);v(b)"];
-    let steps = |set| {
-        design(&deck, &[&args[..], &["--set", set, "--values"]].concat())
-            .0
-            .work
-            .accepted
-    };
-    assert_ne!(steps("p=0.99999"), steps("p=1.00001"));
-    let (r, _) = design(&deck, &args);
-    assert_eq!(r.work.central, 6);
-    // The shared ideal drive isolates a. For b, differentiate the RC
-    // ramp response 1 - tau/tr * (exp(-(t-tr)/tau) - exp(-t/tau)).
-    let d = &r.columns[0];
-    assert!(d[0].abs() < 5e-5, "{r:?}");
-    assert!((d[1] + 0.231802).abs() < 1e-4, "{r:?}");
+        ));
+        let args = ["p", "--analysis", "tran", "--probe", probes];
+        let steps = |set| {
+            design(&deck, &[&args[..], &["--set", set, "--values"]].concat())
+                .0
+                .work
+                .accepted
+        };
+        assert_ne!(steps("p=0.99999"), steps("p=1.00001"));
+        let (r, _) = design(&deck, &args);
+        assert_eq!(r.work.central, 6);
+        // The shared ideal drive isolates a. For b, differentiate the RC
+        // ramp response swing * (1 - tau/tr * (exp(-(t-tr)/tau) - exp(-t/tau))).
+        let d = &r.columns[0];
+        assert!(d[0].abs() < tolerance, "{r:?}");
+        assert!((d[1] - slope_b).abs() < 1e-4 * swing.abs(), "{r:?}");
+    }
 }
 
 #[test]
@@ -1197,6 +1206,16 @@ fn design_transient_disagreement_uses_probe_units_and_deck_tolerances() {
     let step = "V1 x 0 {if(p>1,1n,0)}\nR1 x 0 1";
     unresolved_transient(step, "i(V1)");
     unresolved_transient(&format!("{step}\n.options vntol=1e-13"), "v(x)");
+}
+
+#[test]
+fn design_transient_uppercase_crossings_reject_timing_jumps() {
+    for probe in ["RISE(x,0.5)", "FALL(x,0.5)"] {
+        unresolved_transient(
+            "V1 x 0 pulse(0 1 {if(p>1,2n,1n)} 1n 1n 1n 40n)\nR1 x 0 1k",
+            probe,
+        );
+    }
 }
 
 #[test]

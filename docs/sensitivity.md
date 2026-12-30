@@ -97,8 +97,9 @@ network stays fixed as parameters change.
 * Use `--analysis noise --start 1meg --source Vin` for one output PSD. Set `--probe 'v(out)'` or use the output from the deck’s `.noise` card.
 * Use `--analysis tran --probe 'v(out);rise(out,0.5)'` with .tran for a
   terminal value and first rising crossing in seconds. Use `fall` for a
-  falling crossing. The reverse sweeps share one tape and hold the accepted
-  adaptive grid fixed. Memory scales with the number of stages.
+  falling crossing. Both names are case-insensitive. The reverse sweeps
+  share one tape and hold the accepted adaptive grid fixed. Memory scales
+  with the number of stages.
 
 The card map includes all devices sharing a parameter. Optional
 `--diffusion-depth 100n` replaces MOS diffusion areas and perimeters using
@@ -131,8 +132,11 @@ this refinement.
 Zams reports exit 5 (`INCONCLUSIVE`) if the refined slopes differ by more
 than 5% and their difference over the wider span exceeds four times
 `rtol * abs(nominal) + atol`. Here `rtol` is the tighter of the deck setting
-and 1e-7. The absolute tolerance is `vntol` for voltages, `abstol` for currents
-and the minimum time step for crossings.
+and 1e-7. The absolute tolerance is `vntol` for voltages and `abstol` for
+currents. For crossings, Zams converts `vntol` to seconds using the local
+slew rate, `vntol / |dv/dt|`. It uses the smaller estimate from the two
+initial stencil points, with the minimum time step as a lower bound.
+Instantaneous jumps use the minimum time step.
 
 A missing threshold crossing or loop metric stops
 `sens --design` with exit 5 (`INCONCLUSIVE`). The same status applies
