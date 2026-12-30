@@ -14,8 +14,7 @@ use std::{
     path::Path,
 };
 use zams_solve::{
-    voltage, AnalyticWaveform, Circuit, ConstraintAnalysis, DenseStep, MosType, SourceLine,
-    TerminalCaps,
+    voltage, Circuit, ConstraintAnalysis, DenseStep, MosType, SourceLine, TerminalCaps,
 };
 
 const RULES: [&str; 8] = [
@@ -43,6 +42,7 @@ struct Limits {
     cap: [f64; 2],
     slew: [f64; 2],
     vdd: f64,
+    vss: f64,
     node: Option<String>,
 }
 struct Report {
@@ -219,29 +219,6 @@ fn check_geometry(deck: &deck::LoadedDeck) -> Result<()> {
     Ok(())
 }
 
-// Read the bound waveform, including any explicit DC prefix, using the
-// same .tran defaults as the independent source stamp.
-fn analytic_levels(deck: &deck::LoadedDeck) -> Result<BTreeMap<&str, Option<f64>>> {
-    let (step, stop) = deck.tran.unwrap_or((1e-12, 1.));
-    let mut levels = BTreeMap::new();
-    for e in deck.elements().iter().filter(|e| e.kind == 'v') {
-        let Some(i) = e
-            .args
-            .iter()
-            .position(|a| matches!(a.as_str(), "sin" | "exp" | "sffm" | "am"))
-        else {
-            continue;
-        };
-        let params = e.args[i + 1..]
-            .iter()
-            .map(|v| crate::expr::scalar(v))
-            .collect::<Result<Vec<_>>>()?;
-        let wave = AnalyticWaveform::parse(&e.args[i], &params, step, stop)?;
-        levels.insert(e.name.as_str(), wave.high_level());
-    }
-    Ok(levels)
-}
-
 // Use the same terminal spellings and resistance values as the extraction
 // stamp. SPEF zero-ohm aliases have already been merged into the endpoints.
 struct Wire<'a> {
@@ -351,6 +328,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         cap: [number("--cap-min", 0.)?, number("--cap-max", 1e-9)?],
         slew: [number("--slew-min", 0.)?, number("--slew-max", 1e-8)?],
         vdd: number("--vdd", 0.)?,
+        vss: 0.,
         node: None,
     };
     if l.t * 0.5 == 0.
@@ -419,7 +397,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         mos: None,
         law: None,
     }));
-    let levels = analytic_levels(&deck)?;
+    let mut swing = 0.;
+    let mut negative_rail = 0_f64;
     let mut rails = BTreeMap::from([("0", 0.)]);
     let mut domains = rails.clone();
     let mut swing_known = true;
@@ -434,12 +413,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         match *p.pins.as_slice() {
             [a, "0"] if a != "0" => {
                 rails.insert(a, v);
-                let high = levels
-                    .get(p.name)
-                    .copied()
-                    .unwrap_or_else(|| c.source_high(p.name).or(Some(v)));
-                if let Some(high) = high {
+                if let Some((low, high)) = c.source_levels(p.name) {
                     domains.insert(a, high);
+                    // A negative DC bias alone does not move positive logic.
+                    negative_rail = negative_rail.min(low);
+                    let base = low.min(0.);
+                    let width = high - base;
+                    if width > swing || width == swing && base < l.vss {
+                        swing = width;
+                        l.vss = base;
+                    }
                 } else {
                     report.missing(LEVEL, p, "a finite high level");
                     if l.vdd == 0. {
@@ -459,7 +442,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     // Keep the established slew reference separate from reversed DC biases.
     if l.vdd == 0. && swing_known {
-        l.vdd = domains.values().copied().fold(0., f64::max);
+        l.vdd = if report.rules.contains_key(&SLEW) {
+            if swing > 0. {
+                swing
+            } else {
+                -negative_rail
+            }
+        } else {
+            domains.values().copied().fold(0., f64::max)
+        };
+    }
+    if negative_rail < 0. && l.vss == 0. {
+        l.vss = -l.vdd;
     }
     domains.extend(reversed);
     if report.rules.keys().any(|&i| i <= BULK) {
@@ -550,10 +544,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             while sim.time < stop {
                 let (step, _) = sim.step(stop)?;
                 resistance.check_endpoint(&sim, &step)?;
-                monitor.slew(&step, &parts, &sim.circuit, &l, &mut report);
+                for band in &mut monitor.bands {
+                    band.slew(&step, &parts, &sim.circuit, &l, &mut report);
+                }
                 monitor.observe(&parts, &sim, Some(&step), &l, &mut report)?;
             }
-            monitor.finish_slew(&sim, &parts, &l, &mut report);
+            for band in &monitor.bands {
+                band.finish_slew(&sim, &parts, &l, &mut report);
+            }
             Ok(())
         };
         if let Err(e) = run() {
@@ -1004,6 +1002,11 @@ fn static_checks<'a>(
     bulk_checks(parts, 0., |s| rails.get(s).copied(), out);
 }
 
+struct SlewBand {
+    base: f64,
+    transitions: BTreeMap<String, Transition>,
+}
+
 struct Transition {
     rising: bool,
     start: f64,
@@ -1023,7 +1026,7 @@ struct Interval {
 #[derive(Default)]
 struct Monitor {
     since: BTreeMap<(usize, String), Interval>,
-    transitions: BTreeMap<String, Transition>,
+    bands: Vec<SlewBand>,
     series: BTreeMap<String, zams_solve::Node>,
     distributed: BTreeSet<zams_solve::Node>,
 }
@@ -1146,7 +1149,25 @@ impl Monitor {
                 }
             }
         }
+        let mut bands = Vec::new();
+        if out.rules.contains_key(&SLEW) {
+            if l.vdd <= 0. || !l.vdd.is_finite() {
+                out.unknown(SLEW, "No positive swing reference. Supply --vdd.");
+            } else {
+                // Negative and positive logic may coexist. Keep disjoint bands
+                // independent, but measure a bipolar waveform as a single swing.
+                let band = |base| SlewBand {
+                    base,
+                    transitions: BTreeMap::new(),
+                };
+                bands.push(band(l.vss));
+                if l.vss < 0. && l.vss + l.vdd <= 0. {
+                    bands.push(band(0.));
+                }
+            }
+        }
         Self {
+            bands,
             series,
             distributed,
             ..Self::default()
@@ -1403,7 +1424,9 @@ impl Monitor {
         }
         Active { keys, network }
     }
+}
 
+impl SlewBand {
     fn finish_slew(
         &self,
         sim: &zams_solve::Simulator,
@@ -1431,18 +1454,11 @@ impl Monitor {
         l: &Limits,
         out: &mut Report,
     ) {
-        if !out.rules.contains_key(&SLEW) {
-            return;
-        }
-        if l.vdd <= 0. {
-            out.unknown(SLEW, "No positive swing reference. Supply --vdd.");
-            return;
-        }
+        let (low, high) = (self.base + 0.1 * l.vdd, self.base + 0.9 * l.vdd);
         for (name, node) in c.named_nodes().filter(|(n, _)| l.selected(n)) {
             // Split the dense quadratic at its vertex so each bracket is monotone.
             let at = |u| step.node_at(node, u);
             let (y0, ym, y1) = (at(0.), at(0.5), at(1.));
-            let (low, high) = (0.1 * l.vdd, 0.9 * l.vdd);
             let a = 2. * (y1 + y0 - 2. * ym);
             let vertex = (a + y0 - y1) / (2. * a);
             let mut cuts = vec![0.];

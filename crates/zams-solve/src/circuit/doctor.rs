@@ -301,13 +301,20 @@ impl Circuit {
         })
     }
     pub fn source_high(&self, name: &str) -> Option<f64> {
+        self.source_levels(name).map(|(_, high)| high)
+    }
+    /// Transient low and high levels, independent of an explicit DC bias.
+    pub fn source_levels(&self, name: &str) -> Option<(f64, f64)> {
         let i = self.sweep_source(name).ok()?.index;
         Some(match &self.core.sources[i].2 {
-            Source::Pulse(p) => p.lo.max(p.hi),
+            Source::Pulse(p) => (p.lo.min(p.hi), p.lo.max(p.hi)),
             Source::Pwl(p) | Source::RepeatingPwl(RepeatingPwl { points: p, .. }) => {
-                p.iter().map(|(_, v)| *v).reduce(f64::max)?
+                let first = p.first()?.1;
+                p.iter()
+                    .fold((first, first), |(lo, hi), &(_, v)| (lo.min(v), hi.max(v)))
             }
-            s => s.value(0.),
+            Source::Analytic(w) => w.levels()?,
+            Source::Dc(v) => (*v, *v),
         })
     }
     pub fn source_bias(&self, name: &str, t: f64, tran: bool) -> Option<f64> {

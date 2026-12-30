@@ -1194,3 +1194,28 @@ fn slew_keeps_slow_excursions_that_return_through_the_entry_threshold() {
     run(&pass.replace("110n", "200n"), "out", 1);
     run(&long.replace("100n", "1n").replace("200n", "2n"), "n", 5);
 }
+
+#[test]
+fn slew_measures_the_swing_from_a_negative_low() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for levels in ["-1.2 0", "0 -1.2", "-0.6 0.6", "0 1.2"] {
+        let f = Fixture::new(&format!(
+            "shifted logic\nVin in 0 pulse({levels} 5n 30n 30n 100n 300n)\n\
+             R1 in x 1\nC1 x 0 1f\n.tran 1n 250n\n.end\n"
+        ));
+        for flags in [&["--vdd", "1.2"][..], &[]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 1);
+            assert_eq!(d["summary"]["vdd"].number(), 1.2);
+            let hit = &d["checks"].array()[1];
+            assert!((hit["t_s"].number() - 8e-9).abs() < 1e-12);
+            assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+        }
+    }
+    let mixed = Fixture::new(
+        "mixed rails\nVneg n 0 pwl(0 -1.2 30n 0)\nVpos x 0 pwl(0 0 30n 1.2)\n.tran 1n 40n\n.end\n",
+    );
+    let d = mixed.deterministic(&args[..5], 1);
+    assert_eq!(d["summary"]["violations"].number(), 2.);
+}
