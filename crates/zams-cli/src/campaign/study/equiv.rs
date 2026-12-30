@@ -108,14 +108,14 @@ impl Trace<'_> {
     }
 
     // Width at half prominence for analog pulses, edge to edge for steps.
-    fn pulses(self, turns: &[usize], steps: &[bool]) -> Vec<(f64, bool, f64, f64)> {
+    fn pulses(self, turns: &[usize], steps: &[bool], threshold: f64) -> Vec<(f64, bool, f64, f64)> {
         let mut pulses = Vec::new();
-        for &[i, j, end] in turns.array_windows() {
+        let mut record = |i: usize, j: usize, end: usize| {
             let peak = self.v[j];
             let left = peak - self.v[i];
             let right = peak - self.v[end];
             if left.signum() != right.signum() {
-                continue;
+                return;
             }
             let amp = left.abs().min(right.abs());
             let half = peak - left.signum() * amp * 0.5;
@@ -138,6 +138,26 @@ impl Trace<'_> {
                 amp,
                 crossing(stop) - crossing(start),
             ));
+        };
+        for &[i, j, end] in turns.array_windows() {
+            record(i, j, end);
+            // An excursion beyond a settled level can share its extremum
+            // with the enclosing clock pulse. Measure it separately between
+            // the nearest flat sections, without splitting a resolved ramp.
+            let peak = self.v[j];
+            let level = |n: usize, base: usize| {
+                let v = self.v[n];
+                self.v[n - 1] == v
+                    && v > peak.min(self.v[base])
+                    && v < peak.max(self.v[base])
+                    && (peak - v).abs() >= threshold
+                    && (v - self.v[base]).abs() >= threshold
+            };
+            let before = (i + 1..=j).rev().find(|&n| level(n, i));
+            let after = (j + 1..=end).find(|&n| level(n, end));
+            if let (Some(a), Some(b)) = (before, after) {
+                record(a, j, b);
+            }
         }
         pulses
     }
@@ -354,7 +374,7 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     // A narrower pulse inside the tube must not add two ordinary events.
     let qualified = |x: Trace<'_>, steps: &[bool]| {
         let turns = x.extrema(steps, l.amplitude);
-        x.pulses(&turns, steps)
+        x.pulses(&turns, steps, l.amplitude)
             .into_iter()
             .filter(|&(_, _, amp, width)| amp >= l.amplitude && width >= l.width)
             .collect::<Vec<_>>()

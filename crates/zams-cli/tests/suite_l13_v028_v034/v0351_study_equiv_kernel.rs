@@ -173,6 +173,55 @@ fn aligned_ringing_keeps_matching_across_voltage_thresholds() {
 }
 
 #[test]
+fn glitches_on_both_clock_levels_bind_in_either_direction() {
+    let limits = Limits {
+        epsilon: 0.1,
+        amplitude: 0.05,
+        width: 0.02,
+        delta: 0.02,
+    };
+    let clock = Trace {
+        t: &[
+            0., 1., 1.1, 3., 3.05, 3.15, 3.2, 5., 5.1, 7., 7.05, 7.15, 7.2, 9., 9.1, 13., 13.1, 16.,
+        ],
+        v: &[
+            0., 0., 1., 1., 1., 1., 1., 1., 0., 0., 0., 0., 0., 0., 1., 1., 0., 0.,
+        ],
+    };
+    for (i, outward) in [(4, 0.08), (10, -0.08)] {
+        for dv in [outward, -outward] {
+            let mut v = clock.v.to_vec();
+            v[i] += dv;
+            v[i + 1] += dv;
+            let pulse = Trace { v: &v, ..clock };
+            for (a, b) in [(clock, pulse), (pulse, clock)] {
+                check(
+                    compare(a, b, limits, Mode::Linear, true),
+                    "UNMATCHED_GLITCH",
+                    1,
+                );
+            }
+            check(compare(pulse, pulse, limits, Mode::Linear, true), "PASS", 0);
+            if dv == outward {
+                // The excursion is 0.15 ns wide at half its 80 mV prominence.
+                for loose in [
+                    Limits {
+                        width: 0.16,
+                        ..limits
+                    },
+                    Limits {
+                        amplitude: 0.09,
+                        ..limits
+                    },
+                ] {
+                    check(compare(clock, pulse, loose, Mode::Linear, true), "PASS", 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn in_tube_pulse_must_also_meet_the_glitch_width_limit() {
     let limits = Limits {
         epsilon: 0.1,
