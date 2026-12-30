@@ -10491,7 +10491,16 @@ impl<'a> Expansion<'a> {
                 .insert(scope.name(&cmd), temp + 273.15);
         }
         let mut modeled_law = None;
-        if try_model {
+        // A lone value can name a parameter even when a model has the same
+        // name. Check before reducing explicit capacitor overrides to a model.
+        let bare_parameter = match fields.get(pin_count..) {
+            Some([name]) if try_model => {
+                let name = lowercase(name);
+                env.contains_key(&name) && Frame::declaration(frames, &name).is_some()
+            }
+            _ => false,
+        };
+        if try_model && !bare_parameter {
             let mut binding = Cow::Borrowed(frames);
             let mut local;
             if dtemp.is_some() || scope.local_temp.is_some() {
@@ -10539,7 +10548,7 @@ impl<'a> Expansion<'a> {
                 }
             }
         }
-        if !scalar {
+        if !scalar && !bare_parameter {
             return Ok(Some(line.text.clone()));
         }
         let (pins, tail) = fields

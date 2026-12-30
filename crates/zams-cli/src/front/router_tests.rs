@@ -3039,6 +3039,34 @@ C2 b 0 plate l=2 w=3
 }
 
 #[test]
+fn passive_model_names_do_not_shadow_bare_parameter_values() -> Result<()> {
+    let input = cards(
+        ".param rm=2k
+.model rm R(r=1k)
+.model cl C(cap=5n)
+.subckt load a b rm=2k cl=2n
+R1 a b RM
+C1 b 0 cl
+C2 b 0 cl c=4n
+.ends
+X1 in out load rm=3k cl=1n
+R2 in 0 rm
+.step param rm list 1k 3k 9k",
+    );
+    let template = Template::new(&input, 0)?;
+    for (point, stepped) in [1000., 3000., 9000.].into_iter().enumerate() {
+        let deck = template.elaborate(point, &mut BTreeSet::new())?.0;
+        let values: Vec<_> = deck
+            .elements()
+            .iter()
+            .map(|e| crate::expr::scalar(&e.args[0]).unwrap())
+            .collect();
+        assert_eq!(values, [3000., 1e-9, 4e-9, stepped]);
+    }
+    Ok(())
+}
+
+#[test]
 fn passive_model_fixed_resistor_needs_no_instance_parameters() -> Result<()> {
     let deck = elaborate("R1 a 0 film\n.model film R(res=2k)")?;
     assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 2000.);
