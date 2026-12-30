@@ -231,10 +231,48 @@ impl Axis {
     }
 }
 
+// Elaboration folds parallel copies into scalar R, C and I values. The
+// resistor adjoint already uses the per-copy resistance, whereas capacitance
+// and current columns differentiate the total stamped value.
+#[derive(Clone, Copy, PartialEq)]
+enum Binding {
+    Direct,
+    Resistance(f64),
+    Parallel(f64),
+}
+
+#[derive(PartialEq)]
+struct Change {
+    binding: Binding,
+    values: (f64, f64),
+}
+
+impl Binding {
+    fn change(self, base: f64, point: f64) -> Option<Change> {
+        let fold = |x| match self {
+            Self::Resistance(m) => x / m,
+            Self::Parallel(m) => x * m,
+            Self::Direct => x,
+        };
+        let values = (fold(base), fold(point));
+        (values.0 != values.1).then_some(Change {
+            binding: self,
+            values,
+        })
+    }
+
+    fn stamp_scale(self) -> f64 {
+        match self {
+            Self::Parallel(m) => m,
+            Self::Direct | Self::Resistance(_) => 1.,
+        }
+    }
+}
+
 // Compare elaborated cards, including *all* uses of a shared model. This
 // inventory is also checked on the actual joint draws. Single-axis checks
 // alone would miss terms that vanish at the other axes' nominal values.
-fn changes(base: &SpiceDeck, point: &SpiceDeck) -> Result<BTreeMap<String, (f64, f64)>> {
+fn changes(base: &SpiceDeck, point: &SpiceDeck) -> Result<BTreeMap<String, Change>> {
     let invalid = || error("SPICE binding changes topology, analysis or unsupported stamp");
     let mut probes = BTreeMap::new();
     if point.models.len() != base.models.len() || base.elements().len() != point.elements().len() {
@@ -264,7 +302,11 @@ fn changes(base: &SpiceDeck, point: &SpiceDeck) -> Result<BTreeMap<String, (f64,
             for device in base.elements() {
                 if device.kind == kind && device.args.first() == Some(model) {
                     let probe = format!("{}.{suffix}", device.name);
-                    if probes.insert(probe, (*a, *b)).is_some() {
+                    let change = Change {
+                        binding: Binding::Direct,
+                        values: (*a, *b),
+                    };
+                    if probes.insert(probe, change).is_some() {
                         return Err(invalid());
                     }
                 }
@@ -312,8 +354,13 @@ fn changes(base: &SpiceDeck, point: &SpiceDeck) -> Result<BTreeMap<String, (f64,
                 }
                 _ => return Err(invalid()),
             };
-            let pair = (crate::expr::number(v)?, crate::expr::number(w)?);
-            if pair.0 != pair.1 && probes.insert(probe, pair).is_some() {
+            let binding = match a.kind {
+                'r' => Binding::Resistance(a.multiplier),
+                'c' | 'i' => Binding::Parallel(a.multiplier),
+                _ => Binding::Direct,
+            };
+            let values = (crate::expr::number(v)?, crate::expr::number(w)?);
+            if values.0 != values.1 && probes.insert(probe, Change { binding, values }).is_some() {
                 return Err(invalid());
             }
         }
@@ -351,6 +398,7 @@ pub struct SixSigmaDesignAnalyzer<'a> {
     base: SpiceDeck,
     axes: Vec<Axis>,
     probes: Vec<TransientParameter>,
+    bindings: Vec<Binding>,
     draws: usize,
     design: Vec<f64>,
     objective: Objective<'a>,
@@ -391,6 +439,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         };
         let mut axes: Vec<Axis> = Vec::new();
         let mut probes = Vec::new();
+        let mut bindings = Vec::new();
         let mut nominal = Vec::new();
         for (i, &name) in design
             .iter()
@@ -411,10 +460,17 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                 let tag = if x == 0. { 1. } else { x * 0.5 };
                 let marked = template.point_with_parameters(0, &[(&key, tag)])?;
                 let copies = changes(&base, &marked)?;
-                if copies.is_empty() || copies.values().any(|&pair| pair != (x, tag)) {
+                if copies.is_empty()
+                    || copies
+                        .values()
+                        .any(|c| c.binding.change(x, tag).as_ref() != Some(c))
+                {
                     return Err(error(format!("expected direct SPICE bindings for {name}")));
                 }
-                probes.extend(copies.into_keys().map(TransientParameter::Primitive));
+                for (probe, change) in copies {
+                    probes.push(TransientParameter::Primitive(probe));
+                    bindings.push(change.binding);
+                }
                 axes.push(Axis {
                     name: key,
                     nominal: x,
@@ -443,6 +499,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             base,
             axes,
             probes,
+            bindings,
             draws: variations.len(),
             design: nominal,
             objective,
@@ -492,11 +549,11 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             |deck, _| {
                 let mut observed = changes(&self.base, deck)?;
                 for (axis, &(_, x)) in self.axes.iter().zip(&values) {
-                    for probe in &self.probes[axis.columns.clone()] {
-                        let TransientParameter::Primitive(probe) = probe else {
+                    for j in axis.columns.clone() {
+                        let TransientParameter::Primitive(probe) = &self.probes[j] else {
                             return Err(error("expected a built-in SPICE primitive"));
                         };
-                        let expected = (x != axis.nominal).then_some((axis.nominal, x));
+                        let expected = self.bindings[j].change(axis.nominal, x);
                         if observed.remove(probe) != expected {
                             return Err(error(format!("inconsistent SPICE binding for {probe}")));
                         }
@@ -522,17 +579,20 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         state.grad_p.resize(p.len(), 0.);
         for ((axis, (_, x)), (du, dp)) in self.axes.iter().zip(values).zip(partials) {
             let mut derivative = 0.;
-            for column in &columns[axis.columns.clone()] {
-                // Refuse implicit scale, temperature, or geometry conversion.
+            for j in axis.columns.clone() {
+                let column = &columns[j];
+                let scale = self.bindings[j].stamp_scale();
+                let expected = scale * x;
                 if !column.nominal.is_finite()
-                    || (column.nominal - x).abs() > 32. * f64::EPSILON * x.abs()
+                    || !expected.is_finite()
+                    || (column.nominal - expected).abs() > 32. * f64::EPSILON * expected.abs()
                 {
                     return Err(error(format!(
                         "{} is not in assembled stamp units",
                         axis.name
                     )));
                 }
-                derivative += sign * column.derivative;
+                derivative += sign * column.derivative * scale;
             }
             if let Some((i, _)) = axis.draw {
                 state.grad_u[i] = derivative * du;
@@ -1407,6 +1467,71 @@ M2 out minus 0 0 nm w=1u l=1u
         assert_eq!(expected, snapshot(&run(4)?));
         assert_eq!(expected, snapshot(&run(8)?));
         Ok(serial)
+    }
+
+    #[test]
+    fn parallel_card_spreads_match_separate_devices_and_gradients() -> Result<()> {
+        for (deck, card, name, sigma, objective, lower) in [
+            (
+                ".param r=2k\nV1 in 0 1\nR2 out 0 1k",
+                "R1 in out {r}",
+                "r",
+                200.,
+                Objective::Dc("out"),
+                0.4,
+            ),
+            (
+                ".param i=0.5m\nR2 out 0 1k",
+                "I1 0 out dc {i}",
+                "i",
+                0.05e-3,
+                Objective::Dc("out"),
+                0.7,
+            ),
+            (
+                ".param c=0.5p\nV1 in 0 pwl(0 0 1p 1)\nR2 in out 1k\n.tran 1p 1n",
+                "C1 out 0 {c}",
+                "c",
+                0.05e-12,
+                Objective::Terminal("out"),
+                0.55,
+            ),
+        ] {
+            let build = |devices: &str| {
+                SixSigmaDesignAnalyzer::new(
+                    &format!("{deck}\n{devices}\n.end"),
+                    &[(name, Normal(sigma))],
+                    &[name],
+                    objective,
+                    Spec::Lower(lower),
+                )
+            };
+            let parallel = build(&format!("{card} m=2"))?;
+            let pair = build(&format!("{card}\n{}", card.replacen('1', "1b", 1)))?;
+            let evaluate = |a: &SixSigmaDesignAnalyzer<'_>| {
+                a.evaluate(
+                    &[0.75],
+                    a.nominal_design(),
+                    Some(CheckpointSchedule::single_sweep(4)?),
+                )
+            };
+            let a = evaluate(&parallel)?;
+            let b = evaluate(&pair)?;
+            for (got, want) in [
+                (a.g, b.g),
+                (a.grad_p[0], b.grad_p[0]),
+                (a.grad_u[0], b.grad_u[0]),
+            ] {
+                assert!((got / want - 1.).abs() < 1e-8, "{card} {got} vs {want}");
+            }
+            if name != "c" {
+                let mpp = parallel.solve_mpp(parallel.nominal_design(), &config(1, 0))?;
+                let expected = if name == "r" { 5. } else { 3. };
+                assert!((mpp.beta - expected).abs() < 1e-7);
+            }
+            assert!(build(&format!("{card} m={{{name}}}")).is_err());
+        }
+        Ok(())
     }
 
     #[test]
