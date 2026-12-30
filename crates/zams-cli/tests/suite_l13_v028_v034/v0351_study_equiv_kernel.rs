@@ -516,19 +516,33 @@ fn rnm_staircases_count_each_matched_edge_on_both_sides() {
             t: &[0., 9.99, 10., 19.99, 20., 29.99, 30., 40.],
             v: &[0., 0., v[1], v[1], v[2], v[2], v[3], v[4]],
         };
-        for other in [held, analog] {
-            for (a, b, mode) in [(held, other, Mode::RnmA), (other, held, Mode::RnmB)] {
-                for (epsilon, amplitude) in [(0.01, 0.05), (0.24, 10.)] {
-                    let limits = Limits {
-                        epsilon,
-                        amplitude,
-                        delta: 0.1,
-                        width: 0.1,
-                    };
+        // Consecutive changes on a common grid, each within delta.
+        let fast = Trace {
+            t: &[0., 0.1, 0.2, 0.3, 40.],
+            ..held
+        };
+        for (epsilon, amplitude) in [(0.01, 0.05), (0.24, 10.)] {
+            let limits = Limits {
+                epsilon,
+                amplitude,
+                delta: 0.1,
+                width: 0.1,
+            };
+            // On identical axes too, the analog side needs a sample just
+            // before each edge. Only the RNM side may omit those samples.
+            for (rnm, other) in [(fast, fast), (held, analog), (analog, analog)] {
+                for (a, b, mode) in [(rnm, other, Mode::RnmA), (other, rnm, Mode::RnmB)] {
                     let r = compare(a, b, limits, mode, true);
                     assert_eq!(r.events, [3, 3]);
                     check(r, "PASS", 0);
                 }
+            }
+            // Treating the sparse knots as analog instead gives one
+            // long ramp, even with identical sample values.
+            for (mode, counts) in [(Mode::RnmA, [3, 1]), (Mode::RnmB, [1, 3])] {
+                let ramp = compare(held, held, limits, mode, true);
+                assert_eq!(ramp.events, counts);
+                check(ramp, "EVENT_COUNT_MISMATCH", 1);
             }
         }
     }
