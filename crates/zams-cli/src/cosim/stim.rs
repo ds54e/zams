@@ -360,7 +360,7 @@ pub(super) fn include_rom(inputs: &mut BTreeSet<PathBuf>, call: &[&str]) -> Resu
         _ => None,
     }
     .ok_or("checkpoint requires literal $readmem paths")?;
-    let runtime = path.canonicalize()?;
+    let runtime = zams_api::clean_canonicalize(&path)?;
     if let Some(src) = inputs.iter().find(|p| p.ends_with(&path)) {
         if src == &runtime
             || crate::compile::file_digest(src)? == crate::compile::file_digest(&runtime)?

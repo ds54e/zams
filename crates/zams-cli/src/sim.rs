@@ -941,6 +941,11 @@ fn differential(probe: &Probe) -> Option<(&str, &str)> {
 // comparison key, keeping the resolved path intact for staging and publication.
 fn case_insensitive_key(path: &Path) -> PathBuf {
     if let Some(name) = path.to_str() {
+        let name = if cfg!(windows) {
+            zams_api::verbatim_drive(name).unwrap_or(name)
+        } else {
+            name
+        };
         return name.to_lowercase().into();
     }
     let mut key = path.to_owned();
@@ -1881,7 +1886,9 @@ fn run_with_output(
         .into_iter()
         .chain(flags.get("--typed-vams"))
     {
-        outputs.insert(output_collision_key(&fs::canonicalize(src)?));
+        outputs.insert(output_collision_key(&zams_api::clean_canonicalize(
+            Path::new(src),
+        )?));
     }
     if crate::outcome::active() {
         for path in &crate::outcome::report().json_files {

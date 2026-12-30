@@ -209,7 +209,7 @@ fn discover(
         }
         if let Some(entry) = store.engine(engine)? {
             providers.push(LibraryRequest {
-                path: entry.path.canonicalize()?,
+                path: zams_api::clean_canonicalize(&entry.path)?,
                 expected: Some(entry.digest),
             });
         } else if engine == v32 || (engine == Engine::Bsim3 && v32_in_use) {
@@ -605,7 +605,7 @@ fn install(kit: Kit, requested: &str, source: Option<&Path>) -> Result<PathBuf> 
     let root = store.bundle();
     let base = store.install_cache(kit)?;
     fs::create_dir_all(&base)?;
-    let base = base.canonicalize()?;
+    let base = zams_api::clean_canonicalize(&base)?;
     let temp = std::env::temp_dir();
     if base
         .ancestors()

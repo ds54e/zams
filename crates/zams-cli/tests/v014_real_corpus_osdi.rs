@@ -219,7 +219,9 @@ mod live {
         // mod/spice (the separate mod/bsim3v3.osdi is a different model).
         env::split_paths(&env::var_os("PATH").unwrap_or_default())
             .filter(|dir| dir.is_absolute())
-            .filter_map(|dir| executable_path(dir.join("vacask")).canonicalize().ok())
+            .filter_map(|dir| {
+                zams_api::clean_canonicalize(&executable_path(dir.join("vacask"))).ok()
+            })
             .find_map(|exe| {
                 let lib = exe
                     .parent()?

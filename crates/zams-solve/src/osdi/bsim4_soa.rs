@@ -4640,7 +4640,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             eprintln!("{} unavailable, using recorded vectors", lib.display());
             return;
         }
-        let lib = lib.canonicalize().unwrap();
+        let lib = zams_api::clean_canonicalize(&lib).unwrap();
         let dir = (0..)
             .find_map(|i| {
                 let path =

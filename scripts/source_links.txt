@@ -70,6 +70,7 @@ crates/zams-osdi/src/arena.rs path crates/zams-osdi/src/bsim4.rs
 crates/zams-osdi/src/arena.rs path crates/zams-osdi/src/certification.rs
 crates/zams-osdi/src/arena.rs path crates/zams-osdi/src/qualification.rs
 crates/zams-osdi/src/arena/mx_hot.rs include crates/zams-osdi/src/arena/mx_layout.rs
+crates/zams-osdi/src/lib.rs path crates/zams-api/src/canonical.rs
 crates/zams-osdi/src/library.rs path crates/zams-cli/src/compile/sha256.rs
 crates/zams-solve/src/ac_recycling.rs path crates/zams-cli/src/portable_sha.rs
 crates/zams-solve/src/aging_adjoint.rs path crates/zams-cli/src/portable_sha.rs
@@ -256,6 +257,8 @@ crates/zams-solve/tests/v0490_dormancy_stepladder_turbo.rs path crates/zams-solv
 crates/zams-vams/src/veryl.rs path crates/zams-vams/src/veryl/runner.rs
 crates/zams-vams/src/veryl/runner.rs path crates/zams-vams/src/veryl/scanner.rs
 tools/zams-cosim-runner-core/src/cli.rs path crates/zams-cli/src/cosim/filelist/parse.rs
+tools/zams-cosim-runner-core/src/lib.rs path crates/zams-api/src/canonical.rs
 tools/zams-cosim-runner-core/src/lib.rs path crates/zams-cli/src/cosim/layout.rs
 tools/zams-cosim-runner-core/src/lib.rs path crates/zams-cli/src/portable_sha.rs
 tools/zams-cosim-runner-core/src/lib.rs path crates/zams-cli/src/source_text.rs
+tools/zams-fair-bench/src/lib.rs path crates/zams-api/src/canonical.rs

@@ -50,10 +50,10 @@ pub(super) fn prebuilt(cache: &Path, deck_root: &Path, unit: &Unit) -> Result<Li
             )
         }
     };
-    let cache = cache.canonicalize().map_err(|e| failure(&relative, e))?;
+    let cache = zams_api::clean_canonicalize(cache).map_err(|e| failure(&relative, e))?;
     let check = |file: &Path| checked_path(&cache, file).map_err(|e| failure(file, e));
     let (path, _) = check(&relative)?;
-    if path.starts_with(deck_root) {
+    if crate::canonical_relative(&path, deck_root).is_some() {
         return Err(format!(
             "untrusted AHDL cache inside deck root: {}",
             relative.display()

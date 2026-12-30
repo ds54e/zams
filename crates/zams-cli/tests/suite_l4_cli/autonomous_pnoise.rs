@@ -184,7 +184,7 @@ fn psp103_ranks_white_devices_and_rejects_nonzero_flicker() {
     if explicit.is_none() && !bundle.try_exists().unwrap() {
         return;
     }
-    let bundle = bundle.canonicalize().unwrap();
+    let bundle = zams_api::clean_canonicalize(&bundle).unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pnoise-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let stock = bundle.join("oracle/models/ihp_sg13g2_lv_flat_tt.mod");

@@ -276,8 +276,8 @@ fn study_json_keeps_corner_diagnostics_and_written_artifacts() {
             let file = f.0.join(format!("TT.{ext}"));
             assert_eq!(item["corner"].string(), "TT");
             assert_eq!(
-                fs::canonicalize(f.0.join(item["path"].string())).unwrap(),
-                fs::canonicalize(&file).unwrap()
+                zams_api::clean_canonicalize(&f.0.join(item["path"].string())).unwrap(),
+                zams_api::clean_canonicalize(&file).unwrap()
             );
             assert_eq!(
                 item["bytes"].number(),

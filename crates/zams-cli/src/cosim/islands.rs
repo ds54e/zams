@@ -10,14 +10,12 @@ pub(crate) fn paths(
 ) -> Result<Vec<(String, std::path::PathBuf)>> {
     let mut paths = Vec::new();
     for (name, file) in &map.islands {
-        let path = map_dir
-            .join(file)
-            .canonicalize()
+        let path = zams_api::clean_canonicalize(&map_dir.join(file))
             .map_err(|e| format!("island {name:?}, deck {file:?}: {e}"))?;
         paths.push((name.clone(), path));
     }
     if let Some(path) = netlist {
-        let path = Path::new(path).canonicalize()?;
+        let path = zams_api::clean_canonicalize(Path::new(path))?;
         if !paths.iter().any(|(_, p)| p == &path) {
             paths.insert(0, (String::new(), path));
         }

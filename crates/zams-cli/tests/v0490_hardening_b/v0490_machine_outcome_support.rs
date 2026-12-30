@@ -398,7 +398,7 @@ fn linked_ancestors_work_and_linked_leaves_are_never_touched() {
     let stored = doc["artifacts"].array()[0]["path"].string();
     assert_eq!(
         std::path::Path::new(stored),
-        b.0.join(csv).canonicalize().unwrap()
+        zams_api::clean_canonicalize(&b.0.join(csv)).unwrap()
     );
     assert!(b.text(csv).starts_with("source_value,v(out)\n"));
     result(

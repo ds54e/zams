@@ -3728,7 +3728,10 @@ fn uic_implicit_supply_matches_declared_across_methods_and_presets() {
                 }
                 source = source.replace(
                     line,
-                    &format!("{kind} \"{}\"", path.canonicalize().unwrap().display()),
+                    &format!(
+                        "{kind} \"{}\"",
+                        zams_api::clean_canonicalize(&path).unwrap().display()
+                    ),
                 );
             }
         }

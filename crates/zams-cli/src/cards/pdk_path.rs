@@ -73,7 +73,7 @@ fn contained(root: &Path, relative: &Path, name: &str) -> Result<PathBuf> {
     }
     let path = crate::source_text::canonicalize_input(&root.join(relative))
         .map_err(|e| format!("cannot open include {name}: {e}"))?;
-    if !path.starts_with(root.canonicalize()?) {
+    if crate::canonical_relative(&path, &zams_api::clean_canonicalize(root)?).is_none() {
         return Err(escape().into());
     }
     Ok(path)
@@ -99,7 +99,8 @@ fn enclosing_kit<'a>(dir: &Path, roots: &'a [PathBuf]) -> Option<(&'a Path, &'st
         };
         for root in roots {
             let path = root.join(kit);
-            if path == ancestor || path.canonicalize().is_ok_and(|p| p == ancestor) {
+            if path == ancestor || zams_api::clean_canonicalize(&path).is_ok_and(|p| p == ancestor)
+            {
                 return Some((root, kit));
             }
         }

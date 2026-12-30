@@ -268,10 +268,9 @@ fn cache_follows_ancestors_but_leaves_links_and_their_targets_alone() {
     symlink(&real, &cache).unwrap();
     let cold = sweep(&b, "1");
     let paths = entries(&b);
-    assert!(paths[0]
-        .canonicalize()
+    assert!(zams_api::clean_canonicalize(&paths[0])
         .unwrap()
-        .starts_with(real.canonicalize().unwrap()));
+        .starts_with(zams_api::clean_canonicalize(&real).unwrap()));
     let stamp = age(&paths[0]);
     assert_eq!(sweep(&b, "4"), cold);
     assert_eq!(paths[0].metadata().unwrap().modified().unwrap(), stamp);

@@ -64,8 +64,7 @@ impl Work {
         if !zams.is_file() {
             return Err("missing sibling zams executable, build with scripts/zams-bench.sh".into());
         }
-        let dir = env::temp_dir()
-            .canonicalize()?
+        let dir = zams_api::clean_canonicalize(&env::temp_dir())?
             .join(format!("zams-bench-{}", std::process::id()));
         fs::create_dir(&dir)?;
         Ok(Self {

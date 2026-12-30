@@ -30,7 +30,7 @@ impl Headers<'_> {
             else {
                 continue;
             };
-            let header = header.canonicalize()?;
+            let header = zams_api::clean_canonicalize(&header)?;
             // Register before visiting children. Guarded cycles and shared
             // subtrees must point back to the same copy.
             let index = self.copies.len();

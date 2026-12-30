@@ -554,7 +554,7 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
             for index in 0..template.point_count() {
                 let (deck, _, _, _, _, _, rf, ..) = template.elaborate(index, &mut inputs)?;
                 for instance in rf.nports {
-                    match instance.file.canonicalize() {
+                    match zams_api::clean_canonicalize(&instance.file) {
                         Ok(path) => {
                             inputs.insert(path);
                         }
@@ -576,13 +576,13 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
                     }
                 }
                 for path in deck.libraries {
-                    inputs.insert(path.canonicalize()?);
+                    inputs.insert(zams_api::clean_canonicalize(&path)?);
                 }
             }
         } else {
             for (cmd, path) in cards.lines.iter().map(|l| crate::cards::split(&l.text)) {
                 if cmd.eq_ignore_ascii_case("pre_osdi") {
-                    inputs.insert(Path::new(path).canonicalize()?);
+                    inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
                 }
             }
         }
@@ -590,12 +590,12 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
             match flag.as_str() {
                 "--osdi" => {
                     for path in crate::osdi_paths(value) {
-                        inputs.insert(Path::new(path).canonicalize()?);
+                        inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
                     }
                 }
                 "--parasitics" | "--dspf" | "--vams" | "--typed-vams" | "--restart"
                 | "--restore" => {
-                    inputs.insert(Path::new(value).canonicalize()?);
+                    inputs.insert(zams_api::clean_canonicalize(Path::new(value))?);
                 }
                 _ => {}
             }

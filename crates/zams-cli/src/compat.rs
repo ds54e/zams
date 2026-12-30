@@ -1247,7 +1247,7 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
     }
     let frequency = validate_options(&mut flags)?;
     let read = || -> io::Result<_> {
-        let path = Path::new(&file).canonicalize()?;
+        let path = zams_api::clean_canonicalize(Path::new(&file))?;
         let src = SourceText::load(&path)?.text()?;
         Ok((path, src))
     };

@@ -189,8 +189,8 @@ fn fallback_and_portable_cards_are_separate_generations() {
         "--sha256",
         &digest,
     ]);
-    let tree = b.0.join(custom.trim()).canonicalize().unwrap();
-    assert!(tree.starts_with(b.0.join("custom").canonicalize().unwrap()));
+    let tree = zams_api::clean_canonicalize(&b.0.join(custom.trim())).unwrap();
+    assert!(tree.starts_with(zams_api::clean_canonicalize(&b.0.join("custom")).unwrap()));
     assert!(tree.join(index).is_file());
     assert_eq!(b.text("custom/current").trim(), engine);
     assert!(!b.0.join("cache/zams/osdi/pdk/sky130").exists());

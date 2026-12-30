@@ -23,6 +23,7 @@ pub mod publish;
 pub mod rnm_check;
 pub mod rpc_core;
 pub mod source_text;
+use zams_api::clean_canonicalize;
 pub mod vams;
 pub mod xwf2;
 

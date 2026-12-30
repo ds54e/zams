@@ -1610,8 +1610,7 @@ fn load_inputs_with(
         _ => (None, source.as_slice()),
     };
     let (mut network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
-        let path = Path::new(file)
-            .canonicalize()
+        let path = zams_api::clean_canonicalize(Path::new(file))
             .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), Box::new(e)))?;
         let mut rc = if let Some(name) = island {
             crate::rc::Network::load_island(&path, name)
@@ -1688,8 +1687,7 @@ fn load_inputs_with(
         )
     };
     let mut cards = if let Some(file) = flags.get("--config") {
-        let config_path = Path::new(file)
-            .canonicalize()
+        let config_path = zams_api::clean_canonicalize(Path::new(file))
             .map_err(|e| format!("--config {file}: {e}"))?;
         let src = crate::source_text::read_bounded_regular_string(
             &config_path,
@@ -1978,7 +1976,7 @@ impl<'a> DeckPlan<'a> {
                 flags.get("--top").cloned(),
                 analysis,
             )?;
-            inputs.insert(Path::new(path).canonicalize()?);
+            inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
             Some(Arc::new(law))
         } else {
             None
@@ -3036,7 +3034,9 @@ X1 out cell
             "config c; design top; instance top.X1 use rtl; endconfig",
         )?;
         let deck = load_cosim_deck(&file, &flags)?;
-        assert!(deck.inputs.contains(&config.canonicalize()?));
+        assert!(deck
+            .inputs
+            .contains(&zams_api::clean_canonicalize(&config)?));
         assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 42.);
         std::fs::write(&config, "invalid")?;
         let err = load_cosim_deck(&file, &flags).err().unwrap().to_string();
@@ -3535,7 +3535,7 @@ X1 out cell";
             .arg(&path)
             .status()?
             .success());
-        let path = path.canonicalize()?;
+        let path = zams_api::clean_canonicalize(&path)?;
         let file = dir.0.join("test.sp");
         std::fs::write(
             &file,
@@ -3580,7 +3580,7 @@ X1 out cell";
                 .arg(&path)
                 .status()?
                 .success());
-            Ok(path.canonicalize()?)
+            Ok(zams_api::clean_canonicalize(&path)?)
         };
         let resistor = build("resistor")?;
         let diode = build("diode")?;

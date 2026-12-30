@@ -1388,7 +1388,7 @@ quit
         for _ in 0..2 {
             let cards = Cards::load(&path)?;
             let requests = cards.control.outputs;
-            let file = inc.canonicalize()?;
+            let file = zams_api::clean_canonicalize(&inc)?;
             assert!(requests
                 .iter()
                 .all(|(_, origin, _)| origin.file.as_ref() == file));
@@ -1643,7 +1643,7 @@ measure tran late max v(x)
                 ["common", name]
             );
             assert_eq!(
-                inputs.contains(&dir.0.join("inner.inc").canonicalize()?),
+                inputs.contains(&zams_api::clean_canonicalize(&dir.0.join("inner.inc"))?),
                 point != 0
             );
         }

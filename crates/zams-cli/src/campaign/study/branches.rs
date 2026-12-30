@@ -177,7 +177,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         .get();
     let out = PathBuf::from(flags.get("--out").ok_or(USAGE)?);
     outcome::phase(Exit::Input);
-    let manifest = Path::new(manifest).canonicalize()?;
+    let manifest = zams_api::clean_canonicalize(Path::new(manifest))?;
     let base = manifest.parent().ok_or("invalid manifest path")?;
     let Plan {
         image,

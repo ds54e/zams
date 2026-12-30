@@ -429,10 +429,8 @@ fn loaded_split_port_ramps_match_ngspice_and_backend_worker_matrix() {
 #[test]
 #[ignore = "requires third_party/osdi with ngspice-47"]
 fn loaded_split_port_ramps_replay_ngspice47() {
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     split_port_ramps(Some(&bundle));
 }
 

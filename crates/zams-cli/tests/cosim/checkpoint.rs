@@ -161,10 +161,8 @@ fn sar_across_backends_and_worker_budgets() {
 #[ignore = "requires third_party/osdi with SG13G2 PSP103"]
 fn sg13g2_psp103_across_backends_and_worker_budgets() {
     let b = Bench::new();
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     let devices = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/silicon_corpus/devices.inc");
     b.put(
         "dut.sp",

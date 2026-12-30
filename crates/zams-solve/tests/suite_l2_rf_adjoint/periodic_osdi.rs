@@ -11,7 +11,7 @@ fn quasi_static_cards_pass_periodic_memoryless() -> Result<(), Box<dyn std::erro
         eprintln!("periodic OSDI card test skipped: model bundle is unavailable");
         return Ok(());
     }
-    let root = root.canonicalize()?;
+    let root = zams_api::clean_canonicalize(&root)?;
     let bsim4 = bsim4::library().unwrap();
     for (model, library, terminals) in [
         ("PSP103VA", root.join("osdi/psp103.osdi"), 4),

@@ -110,14 +110,14 @@ const VIEWS: [(&str, &str); 3] = [("spice", "E2L"), ("rtl", "L2E"), ("svrnm", "R
 
 impl Design {
     fn bench(&self) -> Bench {
-        let root = PathBuf::from(env::var_os("ZAMS_TIER3_DIR").expect("set ZAMS_TIER3_DIR"))
-            .canonicalize()
-            .unwrap();
-        let osdi = zams_cli::env_compat::osdi_dir(None)
-            .unwrap()
-            .join("osdi")
-            .canonicalize()
-            .unwrap();
+        let root = zams_api::clean_canonicalize(&PathBuf::from(
+            env::var_os("ZAMS_TIER3_DIR").expect("set ZAMS_TIER3_DIR"),
+        ))
+        .unwrap();
+        let osdi = zams_api::clean_canonicalize(
+            &zams_cli::env_compat::osdi_dir(None).unwrap().join("osdi"),
+        )
+        .unwrap();
         let deck = self
             .deck
             .replace("@PDK@", "@TIER3@/pdks/sky130A-ext2b")
@@ -271,7 +271,7 @@ fn deck_arg(args: &str) -> (&str, &str) {
 // Follow the fixture's SPICE includes relative to each declaring file.
 // Only dut.sp has a title. The first line of an include can be a device.
 fn deck_hashes(b: &Bench) -> BTreeMap<PathBuf, String> {
-    let top = b.0.join("dut.sp").canonicalize().unwrap();
+    let top = zams_api::clean_canonicalize(&b.0.join("dut.sp")).unwrap();
     let mut pending = vec![(top.clone(), None::<String>)];
     // A file has one digest, but each selected section has its own dependencies.
     let mut visited = BTreeSet::new();
@@ -322,8 +322,7 @@ fn deck_hashes(b: &Bench) -> BTreeMap<PathBuf, String> {
                 continue;
             };
             let child = path.parent().unwrap().join(file);
-            let child = child
-                .canonicalize()
+            let child = zams_api::clean_canonicalize(&child)
                 .unwrap_or_else(|e| panic!("{}: {e}", child.display()));
             pending.push((child, corner));
         }
@@ -385,7 +384,7 @@ fn deck_hashes_track_selected_library_sections_and_nested_includes() {
     b.put("kit models/bias.inc", "R2 in 0 2k");
     let original = deck_hashes(&b);
     assert_eq!(original.len(), 5);
-    let bias = b.0.join("kit models/bias.inc").canonicalize().unwrap();
+    let bias = zams_api::clean_canonicalize(&b.0.join("kit models/bias.inc")).unwrap();
     b.put("kit models/bias.inc", "R2 in 0 3k");
     assert_ne!(deck_hashes(&b)[&bias], original[&bias]);
 }

@@ -193,7 +193,7 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         if !metadata.dependencies.is_empty() {
             return Err("external Veryl dependencies are unsupported".into());
         }
-        let manifest = path.canonicalize()?;
+        let manifest = zams_cosim_runner_core::clean_canonicalize(&path)?;
         let root = manifest.parent().ok_or("missing project directory")?;
         (project_files(root, &metadata)?, Some(metadata))
     } else {

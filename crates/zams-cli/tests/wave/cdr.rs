@@ -290,10 +290,8 @@ fn overlapping_dual_dirac_matches_known_jitter_and_tail_opening() {
 fn sg13g2_prbs_matches_ngspice47_and_thread_budgets() {
     use std::{fmt::Write, fs, process::Command};
     let f = Fixture::new();
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     std::os::unix::fs::symlink(bundle, f.0.join("bundle")).unwrap();
     let ng = f.0.join("bundle/local/bin/ngspice");
     let version = Command::new(&ng).arg("--version").output().unwrap();

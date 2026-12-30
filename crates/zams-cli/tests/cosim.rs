@@ -5422,7 +5422,7 @@ fn configure_real_runner(cmd: &mut Command, name: &str, design: &str) {
     // Without an override, exercise actual sibling/PATH discovery.
     if let Some(path) = runner.and_then(std::env::var_os).filter(|v| !v.is_empty()) {
         cmd.arg("--digital-bin")
-            .arg(PathBuf::from(path).canonicalize().unwrap());
+            .arg(zams_api::clean_canonicalize(&PathBuf::from(path)).unwrap());
     }
 }
 

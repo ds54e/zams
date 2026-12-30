@@ -48,7 +48,7 @@ impl<'a> NetworkFile<'a> {
         if ports.iter().any(|p| p.z0 != z0) {
             return Err("Touchstone v1 requires a common reference impedance".into());
         }
-        if path.canonicalize().is_ok_and(|p| deck.inputs.contains(&p)) {
+        if zams_api::clean_canonicalize(path).is_ok_and(|p| deck.inputs.contains(&p)) {
             return Err("Touchstone output is also a deck input".into());
         }
         Ok(Some(Self { path, encoding, z0 }))

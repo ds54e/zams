@@ -175,7 +175,7 @@ pub(super) fn report(
         .map(|test| {
             test.options
                 .get("--parasitics")
-                .map(|file| manifest.with_file_name(file).canonicalize())
+                .map(|file| zams_api::clean_canonicalize(&manifest.with_file_name(file)))
                 .transpose()
         })
         .collect::<std::io::Result<Vec<_>>>()?;

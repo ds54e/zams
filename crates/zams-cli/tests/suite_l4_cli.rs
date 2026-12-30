@@ -843,7 +843,7 @@ R2 o 0 1k
         if !lib.is_file() {
             return;
         }
-        let lib = lib.canonicalize().unwrap();
+        let lib = zams_api::clean_canonicalize(&lib).unwrap();
         let bench = Bench::new();
         let deck = "Cross-coupled BSIM4 tank
 Vdd vdd 0 1.2

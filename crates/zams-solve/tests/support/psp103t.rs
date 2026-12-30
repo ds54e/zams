@@ -3,12 +3,12 @@ use std::{path::PathBuf, process::Command};
 
 pub fn library() -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("G1_PSP103T_OSDI") {
-        return Ok(std::fs::canonicalize(path)?);
+        return Ok(zams_api::clean_canonicalize(std::path::Path::new(&path))?);
     }
     let root = super::osdi_dir::osdi_dir();
     let bundled = root.join("osdi/psp103t.osdi");
     if bundled.try_exists()? {
-        return Ok(bundled.canonicalize()?);
+        return Ok(zams_api::clean_canonicalize(&bundled)?);
     }
     let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("psp103t-{}.osdi", std::process::id()));

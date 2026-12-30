@@ -1002,7 +1002,7 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
             retarget(&mut lines[i], &target)?;
         }
         cards.stitched.wires.insert(owner, cell.rc.resistor_owners);
-        cards.inputs.insert(path.canonicalize()?);
+        cards.inputs.insert(zams_api::clean_canonicalize(path)?);
     }
     Ok(())
 }

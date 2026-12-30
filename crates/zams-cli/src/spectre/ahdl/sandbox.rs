@@ -62,7 +62,7 @@ pub(super) fn checked_path(root: &Path, relative: &Path) -> io::Result<(PathBuf,
             if !meta.is_file() {
                 return Err(invalid("expected a regular AHDL file"));
             }
-            if !path.canonicalize()?.starts_with(root) {
+            if crate::canonical_relative(&zams_api::clean_canonicalize(&path)?, root).is_none() {
                 return Err(invalid("AHDL path escapes pinned root"));
             }
             return Ok((path, meta));

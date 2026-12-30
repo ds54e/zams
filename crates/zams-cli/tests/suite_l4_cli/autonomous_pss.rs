@@ -143,7 +143,11 @@ fn gate(template: &str, name: &str, volts: [f64; 3], source: &str, mesh: (f64, f
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pss-{name}-{}", std::process::id())),
     );
     fs::create_dir(&dir.0).unwrap();
-    symlink_dir(bundle.canonicalize().unwrap(), dir.0.join("bundle")).unwrap();
+    symlink_dir(
+        zams_api::clean_canonicalize(&bundle).unwrap(),
+        dir.0.join("bundle"),
+    )
+    .unwrap();
     fs::write(dir.0.join("x.spef"), "*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*D_NET x 1e-12\n*CAP\n1 x 1e-12\n*END\n").unwrap();
     let mut cmd = cli(&dir.0);
     cmd.args([

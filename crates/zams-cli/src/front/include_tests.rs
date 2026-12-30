@@ -22,7 +22,7 @@ fn selected_include_cycle_preserves_intervening_eager_hops() -> Result<()> {
                 err.to_string(),
                 format!(
                     "{}:3: cyclic include or .lib: a.inc -> b.inc -> models.lib[tt] -> a.inc",
-                    lib.canonicalize()?.display()
+                    zams_api::clean_canonicalize(&lib)?.display()
                 )
             );
         }
@@ -224,7 +224,7 @@ X1 a cell",
     assert!(
         error.to_string().contains(&format!(
             "{}:2: undefined parameter missing (in parameter gain)",
-            values.canonicalize()?.display()
+            zams_api::clean_canonicalize(&values)?.display()
         )),
         "{error}"
     );
@@ -256,8 +256,8 @@ X2 b cell loopback=1",
         error.to_string(),
         format!(
             "{}:7: {}:2: cyclic include or .lib: child.inc -> models.lib[tt] -> child.inc",
-            deck.canonicalize()?.display(),
-            lib.canonicalize()?.display()
+            zams_api::clean_canonicalize(&deck)?.display(),
+            zams_api::clean_canonicalize(&lib)?.display()
         )
     );
     Ok(())

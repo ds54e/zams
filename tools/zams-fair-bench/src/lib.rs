@@ -1,6 +1,8 @@
 //! Paired transient and RF benchmarks. A report exists only after every run passes.
 
 mod adapter;
+#[path = "../../../crates/zams-api/src/canonical.rs"]
+mod canonical;
 mod cpu_regime;
 pub mod k7;
 mod metrics;

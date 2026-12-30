@@ -94,7 +94,7 @@ fn gate(lc: bool) -> Result<()> {
         eprintln!("OSDI oscillator gate skipped because the model bundle is unavailable");
         return Ok(());
     }
-    let root = root.canonicalize()?;
+    let root = zams_api::clean_canonicalize(&root)?;
     let deck = oscillator(&root, lc);
     let spice = parse_spice_str(&format!("{deck}.endc\n.end\n"), None)?;
     let (mut sim, cfg) = seeded(&spice, lc)?;
@@ -171,7 +171,7 @@ fn psp103_white_phase_diffusion_mesh_convergence() -> Result<()> {
         eprintln!("OSDI diffusion gate skipped because the model bundle is unavailable");
         return Ok(());
     }
-    let deck = oscillator(&root.canonicalize()?, true);
+    let deck = oscillator(&zams_api::clean_canonicalize(&root)?, true);
     let mut spice = parse_spice_str(&format!("{deck}.endc\n.end\n"), None)?;
     // The flattened IHP geometry cards use the LW coefficients of the PSP
     // number/mobility fluctuation model. Leave all thermal noise active.
@@ -212,7 +212,8 @@ fn psp103_auto_hb_lc_against_shooting() -> Result<()> {
     }
     // Loading the tank keeps transistor conduction smooth enough for K=31.
     // The shooting reference uses the identical load and a separate startup kick.
-    let deck = oscillator(&root.canonicalize()?, true).replace("R1 x y 12k", "R1 x y 1500");
+    let deck = oscillator(&zams_api::clean_canonicalize(&root)?, true)
+        .replace("R1 x y 12k", "R1 x y 1500");
     let dc_deck = deck
         .lines()
         .filter(|line| !line.starts_with("Ik "))
@@ -317,7 +318,7 @@ fn psp103_ring_hb_flicker() -> Result<()> {
         return Ok(());
     }
     // Resistive loading between stages limits the swing for K=31.
-    let deck = oscillator(&root.canonicalize()?, false)
+    let deck = oscillator(&zams_api::clean_canonicalize(&root)?, false)
         .lines()
         .filter(|line| !line.starts_with("Ik "))
         .collect::<Vec<_>>()

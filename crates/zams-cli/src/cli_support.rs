@@ -904,6 +904,31 @@ mod scratch {
     }
 }
 
+// A long descendant can retain its verbatim prefix while its short parent
+// loses it. Compare canonical components after matching the same drive, never
+// by textual prefix or by discarding a UNC server/share.
+pub(crate) fn canonical_relative<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    use std::path::{Component, Prefix};
+
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative);
+    }
+    let mut path = path.components();
+    let mut root = root.components();
+    let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) = (path.next(), root.next())
+    else {
+        return None;
+    };
+    match (a.kind(), b.kind()) {
+        (Prefix::Disk(x), Prefix::VerbatimDisk(y)) | (Prefix::VerbatimDisk(x), Prefix::Disk(y))
+            if x == y =>
+        {
+            path.as_path().strip_prefix(root.as_path()).ok()
+        }
+        _ => None,
+    }
+}
+
 pub(crate) struct Scratch(pub(crate) PathBuf);
 impl Scratch {
     pub(crate) fn new() -> Result<Self> {
@@ -916,7 +941,7 @@ impl Scratch {
         let parent = if parent.as_os_str().is_empty() {
             env::current_dir()?
         } else {
-            parent.canonicalize()?
+            zams_api::clean_canonicalize(parent)?
         };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -955,7 +980,8 @@ impl Drop for Scratch {
 
 pub(crate) fn ngspice_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     let candidate = find_ngspice(explicit)?;
-    if candidate.canonicalize()? == env::current_exe()?.canonicalize()?
+    if zams_api::clean_canonicalize(&candidate)?
+        == zams_api::clean_canonicalize(&env::current_exe()?)?
         || std::process::Command::new(&candidate)
             .arg("--version")
             .output()
@@ -975,8 +1001,7 @@ pub(crate) fn ngspice_binary(explicit: Option<&Path>) -> Result<PathBuf> {
 fn find_ngspice(explicit: Option<&Path>) -> Result<PathBuf> {
     let bundled = env_compat::bundled_ngspice(&osdi_dir(explicit)?);
     if bundled.is_file() || explicit.is_some() || env_compat::OSDI_DIR.get().is_some() {
-        return bundled
-            .canonicalize()
+        return zams_api::clean_canonicalize(&bundled)
             .map_err(|e| format!("ngspice {}: {e}", bundled.display()).into());
     }
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
@@ -988,12 +1013,12 @@ fn find_ngspice(explicit: Option<&Path>) -> Result<PathBuf> {
 
 #[cfg(test)]
 pub(crate) fn ngspice_windows_path(path: &str) -> String {
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        return format!("//{}", unc.replace('\\', "/"));
+    let tool = crate::compile::windows_tool_path(path);
+    let name = tool.to_string_lossy();
+    if name.starts_with(r"\\?\") {
+        return name.into_owned();
     }
-    path.strip_prefix(r"\\?\")
-        .unwrap_or(path)
-        .replace('\\', "/")
+    name.replace('\\', "/")
 }
 
 #[cfg(test)]
@@ -1054,6 +1079,19 @@ mod tests {
             assert_eq!(ngspice_windows_path(input), windows);
             let expected = if cfg!(windows) { windows } else { input };
             assert_eq!(ngspice_path(Path::new(input)), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_relative_matches_only_the_same_drive_and_directory() {
+        let path = Path::new(r"\\?\C:\kit\lib\model.va");
+        assert_eq!(
+            canonical_relative(path, Path::new(r"C:\kit")),
+            Some(Path::new(r"lib\model.va"))
+        );
+        for other in [r"D:\kit", r"C:\ki", r"\\server\share\kit"] {
+            assert!(canonical_relative(path, Path::new(other)).is_none());
         }
     }
 

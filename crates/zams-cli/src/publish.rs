@@ -66,12 +66,12 @@ pub(crate) fn check_pointer(current: &Path) -> io::Result<bool> {
 /// Use the on-disk spelling for existing files and resolve the parent for new ones.
 pub fn regular_output_path(path: &Path) -> io::Result<PathBuf> {
     if check_pointer(path)? {
-        return path.canonicalize();
+        return zams_api::clean_canonicalize(path);
     }
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing output filename"))?;
-    Ok(parent(path).canonicalize()?.join(name))
+    Ok(zams_api::clean_canonicalize(parent(path))?.join(name))
 }
 
 /// Recheck at publication, since a simulation may run long after preflight.
@@ -118,18 +118,18 @@ mod tests {
         let dest = dir.join("report");
         assert_eq!(
             regular_output_path(&dest).unwrap(),
-            dir.canonicalize().unwrap().join("report")
+            zams_api::clean_canonicalize(&dir).unwrap().join("report")
         );
         fs::write(&dest, b"old").unwrap();
         assert_eq!(
             regular_output_path(&dest).unwrap(),
-            dest.canonicalize().unwrap()
+            zams_api::clean_canonicalize(&dest).unwrap()
         );
         let alias = dir.join("REPORT");
         if alias.is_file() {
             assert_eq!(
                 regular_output_path(&alias).unwrap(),
-                alias.canonicalize().unwrap()
+                zams_api::clean_canonicalize(&alias).unwrap()
             );
         }
         assert!(regular_output_path(&dir).is_err());
