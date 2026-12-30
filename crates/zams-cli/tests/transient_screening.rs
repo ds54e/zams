@@ -494,6 +494,53 @@ Re x 0 {{agauss(1k,10,1)}}
 }
 
 #[test]
+fn mismatch_rejects_a_threshold_touch_before_a_later_edge() {
+    for (peak, code) in [("0.5", 5), ("0.5 500n 0.5", 5), ("0.52", 0)] {
+        let f = Fixture::new(&format!(
+            "* A peak at 400 ns precedes a second rising edge at 1 us
+V1 in 0 pwl(0 0 100n 0 400n {peak} 900n 0 1200n 1.5)
+R1 in d {{agauss(1k,30,3)}}
+R2 d 0 {{agauss(1k,30,3)}}
+.tran 10n 1300n
+.end"
+        ));
+        let run = |threads| {
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&f.0)
+                .args([
+                    "mismatch",
+                    "tran",
+                    "test.sp",
+                    "--probe",
+                    "v(d)",
+                    "--threshold",
+                    "0.25",
+                    "--direction",
+                    "rising",
+                    "--format",
+                    "json",
+                    "--threads",
+                    threads,
+                ])
+                .output()
+                .unwrap()
+        };
+        let one = run("1");
+        assert_eq!(one, run("4"));
+        assert_eq!(one, run("8"));
+        assert_eq!(one.status.code(), Some(code), "{peak} {one:?}");
+        if code == 5 {
+            assert!(one.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&one.stderr).contains("grazing"));
+        } else {
+            let table = parse(std::str::from_utf8(&one.stdout).unwrap());
+            let time = table["rows"].array()[0].at(1);
+            assert!((time - (100e-9 + 300e-9 * 0.5 / 0.52)).abs() < 1e-18);
+        }
+    }
+}
+
+#[test]
 fn documented_non_sens_commands_accept_top_k() {
     let ranked = |command: &str, deck: &str| {
         let mut args: Vec<_> = command.split_whitespace().collect();

@@ -534,11 +534,8 @@ impl AdjointTape {
                     continue;
                 }
                 let slope = 2. * p.a * u + p.b;
-                if !spec.direction.matches(slope) {
-                    continue;
-                }
-                let slew = checked_slew(slope, step.h)?;
                 let next = self.steps.get(index + 1);
+                let mut outgoing = None;
                 if u == 1. && right == 0. {
                     if let Some(next) = next {
                         let q = Quadratic::through(
@@ -547,18 +544,26 @@ impl AdjointTape {
                             guard(&self.biases[next.endpoint].x),
                             self.dense[index + 1].0.fraction(),
                         );
-                        let outgoing = q.b / next.h;
-                        if !outgoing.is_finite() || outgoing.abs() <= 1e-12 {
+                        // Perturbing a turning contact can create or remove
+                        // both edges, changing the requested occurrence.
+                        let rate = q.b / next.h;
+                        if !rate.is_finite()
+                            || rate.abs() <= 1e-12
+                            || rate.signum() != slope.signum()
+                        {
                             return Err(CrossingUnresolved(
                                 "grazing crossing at transient boundary",
                             ));
                         }
-                        // A shared turning contact is not an occurrence.
-                        if outgoing.signum() != slope.signum() {
-                            continue;
-                        }
-                        check_corner(slew, outgoing)?;
+                        outgoing = Some(rate);
                     }
+                }
+                if !spec.direction.matches(slope) {
+                    continue;
+                }
+                let slew = checked_slew(slope, step.h)?;
+                if let Some(rate) = outgoing {
+                    check_corner(slew, rate)?;
                 }
                 if matches!(midpoint, Midpoint::Chord) {
                     if let Some(adjacent) = previous {
@@ -1098,7 +1103,7 @@ Vturn turn 0 PWL(0 0 1 1 2 0)",
                 ("flat", 1., "grazing"),
                 ("slow", 5e-11, "grazing"),
                 ("kink", 1., "corner"),
-                ("turn", 1., "not found"),
+                ("turn", 1., "grazing"),
             ] {
                 let edge =
                     CrossingSpec::new(c.node(name).unwrap(), threshold, CrossingDirection::Either);
