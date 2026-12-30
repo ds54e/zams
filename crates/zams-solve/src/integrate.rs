@@ -6748,8 +6748,13 @@ impl Simulator {
                     // An unrelated device's nonlinear charge cannot bound
                     // the response of a free linear storage row. Keep the
                     // existing checks on prescribed and device terminals.
-                    let free =
-                        (adaptive_trap_start && !startup_trap).then(|| c.free_linear_storage());
+                    // Reduced trajectories have their own defect governor
+                    // and must keep the same replay mesh across restarts.
+                    let free = (adaptive_trap_start
+                        && !startup_trap
+                        && !self.config.reduced_newton
+                        && c.reduced_preset.is_none())
+                    .then(|| c.free_linear_storage());
                     let check_trap_row =
                         |i: usize| startup_trap || free.as_ref().is_some_and(|rows| rows[i]);
                     // Near Q=0 a nonlinear capacitor still has a voltage
