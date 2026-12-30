@@ -2607,6 +2607,29 @@ R9 y 0 1k
 }
 
 #[test]
+fn issue_1473_spectre_tran_distinguishes_start_from_outputstart() {
+    let deck = "simulator lang=spectre
+R1 (a 0) resistor r=1k
+C1 (a 0) capacitor c=1n
+ic a=1
+t1 tran start=1u stop=2u step=0.5u";
+    let sim = |s: &str| run_with_extension("sim", s, "scs", &["--probe", "v(a)"]);
+    let bad = sim(deck);
+    assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+    assert!(bad.stdout.is_empty());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        err.contains("tran start") && err.contains("outputstart"),
+        "{err}"
+    );
+    let zero = success(sim(&deck.replace("start=1u", "start=0")));
+    assert_eq!(zero, success(sim(&deck.replace("start=1u", ""))));
+    let delayed = success(sim(&deck.replace("start=", "outputstart=")));
+    assert_eq!(delayed.lines().count(), 4);
+    assert_eq!(delayed.lines().nth(1), zero.lines().nth(2));
+}
+
+#[test]
 fn issue_1918_spice_alter_and_sweep_preserve_the_positional_resistor_model() {
     let deck = "simulator lang=spice
 V1 in 0 1

@@ -762,8 +762,15 @@ fn lower<'a>(
             let step = raw_step
                 .filter(|s| super::number(s).is_ok_and(|v| step.parse::<f64>() == Ok(v)))
                 .unwrap_or_else(|| format!("{{{step}}}").into());
-            let start = p.optional("start", "0")?;
-            let mut args = format!("{step} {{{stop}}} {{{start}}}");
+            // SPICE TSTART gates output. Spectre start moves the initial
+            // condition, which requires a solver time origin other than zero.
+            if p.0.contains_key("start") && super::number(&p.take("start")?).ok() != Some(0.) {
+                return Err(error(
+                    "Spectre tran start must be literal zero or omitted. Use outputstart to delay output while integrating from zero",
+                ));
+            }
+            let output = p.optional("outputstart", "0")?;
+            let mut args = format!("{step} {{{stop}}} {{{output}}}");
             if let Some(max) = max {
                 args.push_str(&format!(" {{{max}}}"));
             }

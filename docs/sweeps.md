@@ -115,6 +115,8 @@ DC and transient measurements count an arrival at a plateau once. To absorb solv
 
 `.tran TPRINT TSTOP [TSTART [TMAX]]` defaults to DC startup with optional clamps like `.ic V(out)=0`. Trailing `UIC`, `sim --uic` or Spectre `skipdc=yes` uses `.ic` and capacitor/inductor `ic=` values, defaulting to zero. Parallel inductors preserve their initial flux difference under UIC. DC sets it to zero. See [OSDI startup limits](limits.md#transient-startup-and-thermal-limits) and the [ring startup pulse](limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
 
+Spectre `tran` integrates from time zero. Omit `start` or specify a literal zero. Use `outputstart=1u` to suppress output before 1 µs while retaining the circuit history from zero. SPICE `.tran` uses `TSTART` for the same output delay.
+
 ## Transient verification with ngspice
 
 Transient queries use print times and stop time. Recordings include the initial state if `TSTART` is zero. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
