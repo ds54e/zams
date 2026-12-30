@@ -17603,6 +17603,16 @@ impl Circuit {
         changed
     }
 
+    // Explicit partial of F = Gx - b(t) for independent piecewise-linear
+    // forcing. A step starting at a knot uses the outgoing slope.
+    pub(crate) fn source_flow_slope(&self, t: f64, flow: &mut [f64]) {
+        for (p, n, source) in &self.core.sources {
+            let slope = source.slope(t);
+            inject(flow, self.core.representative(*p), -slope);
+            inject(flow, self.core.representative(*n), slope);
+        }
+    }
+
     pub(crate) fn autonomous_after(&self, start: f64) -> bool {
         !self.traits().smooth_src
             && self.core.sources.iter().all(|(_, _, src)| match src {

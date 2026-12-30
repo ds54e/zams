@@ -9,12 +9,13 @@ use support::{
 use zams_solve::{parse_netlist, Config, Method, Simulator};
 
 fn deterministic(f: &Fixture, options: &[&str]) -> Json {
-    let [one, four] = ["1", "4"].map(|workers| {
+    let [one, four, eight] = ["1", "4", "8"].map(|workers| {
         let mut args = vec!["swcap", "test.sp", "--json", "--threads", workers];
         args.extend(options);
         f.run(&args, 0)
     });
     assert_eq!(one, four);
+    assert_eq!(one, eight);
     let doc = json::parse(&one);
     assert_eq!(doc["schema"].string(), "zams.result/2");
     assert_eq!(doc["status"].string(), "COMPLETED");
@@ -91,6 +92,30 @@ fn forward_voltage(text: &str, step: f64, stop: f64, dc: bool) -> f64 {
     let mut sim = Simulator::new(circuit, config, vec![], dc).unwrap();
     sim.advance(stop).unwrap();
     sim.voltage(out)
+}
+
+#[test]
+fn switch_on_a_step_boundary_keeps_the_ramp_slew() {
+    for h in [20, 10, 4, 1, 40, 19] {
+        let f = Fixture::new(&format!(
+            "* The 2.1 V threshold is reached at 840 ns
+V1 in 0 pwl(0 0 2u 5)
+S1 in a in 0 sw
+.model sw sw(ron=100 roff=10meg vt=2 vh=0.1)
+R1 a out 1k
+C1 out 0 1n
+R2 out 0 5k
+.tran {h}n 2u
+.end"
+        ));
+        let derivative = |objective| {
+            let doc = deterministic(&f, &["--objective", objective, "--param", "s1.vt"]);
+            row(&doc["summary"], "s1.vt")["derivative"].number()
+        };
+        relative("event", derivative("event:1"), 2e-6 / 5., 1e-12);
+        // Central difference of the transient at vt = 2 +/- 13 mV.
+        relative("voltage", derivative("v(out)"), -0.21090, 1e-3);
+    }
 }
 
 #[test]

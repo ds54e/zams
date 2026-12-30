@@ -278,6 +278,16 @@ fn landing(
     sim: &Simulator,
     eps: f64,
 ) -> Result<Option<SwitchEvent>> {
+    landing_at(before, step, sim, &sim.x, eps)
+}
+
+fn landing_at(
+    before: &Circuit,
+    step: &DenseStep,
+    sim: &Simulator,
+    projected: &[f64],
+    eps: f64,
+) -> Result<Option<SwitchEvent>> {
     let mut event = None;
     let after = &sim.circuit;
     let detached = !Arc::ptr_eq(&before.switches, &after.switches);
@@ -323,13 +333,13 @@ fn landing(
         }
         // Opposing slopes are normal at a Schmitt edge. The next guard
         // must be separated from the projected control in that case.
-        let margin = (control(post, &sim.x) - threshold(post)) * if post.on { 1. } else { -1. };
+        let margin = (control(post, projected) - threshold(post)) * if post.on { 1. } else { -1. };
         finite(&[margin])?;
         if margin < -resolution || (s.hysteresis > 0. && margin <= resolution) {
             return Err(SaltationError::Chattering);
         }
         if margin <= resolution {
-            let right = sim.circuit.startup_rates(step.end, &sim.x)?;
+            let right = sim.circuit.startup_rates(step.end, projected)?;
             check_exit(d, control(post, &right), eps)?;
         }
         event = Some(SwitchEvent {
@@ -427,7 +437,7 @@ impl SwitchTape {
         };
         let mut previous = sim.time;
         while sim.time < stop {
-            let mode = tape.events.len();
+            let mut mode = tape.events.len();
             let start = sim.x.clone();
             let (dense, _) = sim.step(stop)?;
             if dense.method == Method::Gear2
@@ -437,11 +447,11 @@ impl SwitchTape {
             {
                 return Err(SaltationError::AmbiguousEvent);
             }
-            if !Arc::ptr_eq(&start, &dense.first) {
+            let projected = !Arc::ptr_eq(&start, &dense.first);
+            if projected && tape.steps.is_empty() {
                 // Releasing a DC clamp can project the initial state at
                 // fixed charge even if no contact changes its decision.
                 if !initial_dc
-                    || !tape.steps.is_empty()
                     || tape.modes[0].dc_clamps().is_empty()
                     || tape.modes[0].switch_state_snapshot() != sim.circuit.switch_state_snapshot()
                 {
@@ -459,7 +469,24 @@ impl SwitchTape {
             finite(&dense.stage)?;
             finite(&dense.last)?;
             finite(&sim.x)?;
-            let event = landing(before, &dense, sim, eps_grazing)?;
+            // A root within roundoff of the left endpoint can be committed
+            // before the outgoing step. Validate it against the incoming
+            // bracket and the actual reset state. Reject a second reset.
+            let at_start = projected && !tape.steps.is_empty();
+            let event = if at_start {
+                let prior = tape.steps.last_mut().unwrap();
+                if prior.landing || !Arc::ptr_eq(&dense.last, &sim.x) {
+                    return Err(SaltationError::AmbiguousEvent);
+                }
+                let edge = landing_at(before, &prior.dense, sim, &dense.first, eps_grazing)?
+                    .ok_or(SaltationError::AmbiguousEvent)?;
+                landing(&sim.circuit, &dense, sim, eps_grazing)?;
+                prior.landing = true;
+                mode += 1;
+                Some(edge)
+            } else {
+                landing(before, &dense, sim, eps_grazing)?
+            };
             if let Some(edge) = event {
                 if edge.time - previous <= sim.config.min_step.max(16. * f64::EPSILON * edge.time) {
                     return Err(SaltationError::Chattering);
@@ -474,7 +501,7 @@ impl SwitchTape {
             tape.steps.push(Step {
                 dense,
                 mode,
-                landing: event.is_some(),
+                landing: event.is_some() && !at_start,
             });
         }
         Ok(tape)
@@ -577,18 +604,12 @@ impl SwitchTape {
             let c = &self.modes[mode];
             let s = &step.dense;
             let moving = saltation && (step.landing || mode != 0);
-            let slope = if moving && !c.autonomous_after(s.start) {
-                // Between two breakpoints the independent drive is affine.
-                // Evaluate its increment at the same bias on both sides.
-                let a = c.flow(s.start, &s.first)?;
-                let b = c.flow(s.end, &s.first)?;
-                b.iter()
-                    .zip(a)
-                    .map(|(r, l)| (r - l) / (s.end - s.start))
-                    .collect()
-            } else {
-                vec![0.; n]
-            };
+            let mut slope = vec![0.; n];
+            if moving {
+                // A short landing can lose the entire source increment to
+                // rounding. Differentiate the active affine segment directly.
+                c.source_flow_slope(s.start, &mut slope);
+            }
             let mut linear = LinearStep::new(c, s, moving, &slope, &mut pool)?;
             if step.landing {
                 let post = &self.modes[mode + 1];
