@@ -42,7 +42,6 @@ struct Limits {
     cap: [f64; 2],
     slew: [f64; 2],
     vdd: f64,
-    vss: f64,
     node: Option<String>,
 }
 struct Report {
@@ -328,7 +327,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         cap: [number("--cap-min", 0.)?, number("--cap-max", 1e-9)?],
         slew: [number("--slew-min", 0.)?, number("--slew-max", 1e-8)?],
         vdd: number("--vdd", 0.)?,
-        vss: 0.,
         node: None,
     };
     if l.t * 0.5 == 0.
@@ -427,11 +425,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             _ => (),
         }
     }
-    if report.rules.contains_key(&SLEW) {
-        l.slew_reference(&parts, &c, &mut report);
-    } else if l.vdd == 0. && swing_known {
-        l.vdd = domains.values().copied().fold(0., f64::max);
-    }
+    let bands = if report.rules.contains_key(&SLEW) {
+        l.slew_reference(&parts, &c, &mut report)
+    } else {
+        if l.vdd == 0. && swing_known {
+            l.vdd = domains.values().copied().fold(0., f64::max);
+        }
+        Vec::new()
+    };
     domains.extend(reversed);
     if report.rules.keys().any(|&i| i <= BULK) {
         let analysis = if deck.uic {
@@ -522,20 +523,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             outcome::field("max_step", crate::json_number(Some(config.max_step)));
             let resistance = deck.resistances(&c)?;
             let mut sim = crate::sim::start_transient(&deck, c, config, &resistance)?;
-            let mut monitor = Monitor::new(&parts, &sim.circuit, &l, &mut report);
+            let mut monitor = Monitor::new(&parts, &sim.circuit, &l, &mut report, bands);
             monitor.observe(&parts, &sim, None, &l, &mut report)?;
             while sim.time < stop {
-                let before = sim.x.clone();
+                let before = (!monitor.bands.is_empty()).then(|| sim.x.clone());
                 let (step, _) = sim.step(stop)?;
                 resistance.check_endpoint(&sim, &step)?;
-                for band in &mut monitor.bands {
-                    band.slew(&step, &before, &parts, &sim, &l, &mut report);
+                if let Some(before) = before {
+                    monitor.slew(&step, &before, &parts, &sim, &l, &mut report);
                 }
                 monitor.observe(&parts, &sim, Some(&step), &l, &mut report)?;
             }
-            for band in &monitor.bands {
-                band.finish_slew(&sim, &parts, &l, &mut report);
-            }
+            monitor.finish_slew(&sim, &parts, &l, &mut report);
             Ok(())
         };
         if let Err(e) = run() {
@@ -1006,15 +1005,22 @@ fn static_checks<'a>(
     bulk_checks(parts, 0., |s| rails.get(s).copied(), out);
 }
 
-struct SlewBand {
+#[derive(Clone, Copy, PartialEq)]
+struct SlewReference {
     base: f64,
-    transitions: BTreeMap<String, Transition>,
+    swing: f64,
+}
+
+struct SlewBand {
+    name: String,
+    node: zams_solve::Node,
+    reference: SlewReference,
+    transition: Option<Transition>,
 }
 
 struct Transition {
     rising: bool,
     start: f64,
-    node: zams_solve::Node,
     inferred_from: Option<f64>,
 }
 
@@ -1123,8 +1129,50 @@ fn origin<'a>(parts: &[Part<'a>], node: &str) -> Option<&'a SourceLine> {
         .find(|p| p.pins.contains(&node))
         .and_then(|p| p.loc)
 }
+
+fn extend_slew_domains<'a>(
+    parts: &[Part<'a>],
+    rails: &BTreeSet<&str>,
+    drives: &mut BTreeMap<&'a str, SlewReference>,
+) {
+    // Trace passive paths and channel terminals, never controls.
+    // Stop at each ideal drive so a shared rail cannot join loads.
+    let mut graph = Graph::new();
+    for p in parts {
+        let pins = match (p.kind, p.pins.as_slice()) {
+            ('r' | 'l' | 's' | 'w' | 'd', &[a, b, ..]) => Some((a, b)),
+            ('m' | 'j', &[d, _, s, ..]) => Some((d, s)),
+            ('t' | 'o', _) => through(p),
+            _ => None,
+        };
+        if let Some((a, b)) = pins {
+            link(&mut graph, a, b);
+        }
+    }
+    let mut visited = BTreeSet::new();
+    for &pin in graph.keys() {
+        if rails.contains(pin) || visited.contains(pin) {
+            continue;
+        }
+        let component = reach_avoiding(&graph, [pin], rails);
+        visited.extend(component.iter().copied());
+        let mut refs = component
+            .iter()
+            .flat_map(|n| &graph[n])
+            .filter_map(|n| drives.get(n));
+        let reference = refs
+            .next()
+            .filter(|first| refs.all(|r| r == *first))
+            .copied();
+
+        if let Some(reference) = reference {
+            drives.extend(component.into_iter().map(|n| (n, reference)));
+        }
+    }
+}
+
 impl Limits {
-    fn slew_reference(&mut self, parts: &[Part], c: &Circuit, out: &mut Report) {
+    fn slew_reference(&mut self, parts: &[Part], c: &Circuit, out: &mut Report) -> Vec<SlewBand> {
         // V(a) - V(b) is the source waveform. Walk only the component tied
         // to ground, reversing both the sign and the extrema when needed.
         let mut links = BTreeMap::new();
@@ -1139,8 +1187,8 @@ impl Limits {
         }
         let mut seen = BTreeSet::from(["0"]);
         let mut stack = vec![("0", 0., 0.)];
-        let mut swing = 0.;
-        let mut negative_rail = 0_f64;
+        let mut levels = Vec::new();
+        let mut positive = 0_f64;
         while let Some((node, min, max)) = stack.pop() {
             for &(other, p, reverse) in links.get(node).into_iter().flatten() {
                 if !seen.insert(other) {
@@ -1153,7 +1201,7 @@ impl Limits {
                 else {
                     if self.vdd == 0. {
                         out.missing(SLEW, p, "a finite ground-referenced swing");
-                        return;
+                        return Vec::new();
                     }
                     continue;
                 };
@@ -1163,22 +1211,63 @@ impl Limits {
                     (min + lo, max + hi)
                 };
                 stack.push((other, low, high));
-                // A negative DC bias alone does not move positive logic.
-                negative_rail = negative_rail.min(low);
-                let base = low.min(0.);
-                let width = high - base;
-                if width > swing || width == swing && base < self.vss {
-                    swing = width;
-                    self.vss = base;
+                if low >= 0. {
+                    positive = positive.max(high);
                 }
+                levels.push((other, low, high));
+            }
+        }
+
+        // A bipolar source defines its own low and swing. It contributes
+        // neither to the high of positive logic nor to another source's low.
+        let mut drives = BTreeMap::new();
+        for (name, low, high) in levels {
+            let (base, width) = if low >= 0. {
+                (0., positive)
+            } else {
+                (low, if low == high { -low } else { high - low })
+            };
+            let swing = if self.vdd > 0. { self.vdd } else { width };
+            if swing > 0. {
+                drives.insert(name, SlewReference { base, swing });
             }
         }
         if self.vdd == 0. {
-            self.vdd = if swing > 0. { swing } else { -negative_rail };
+            self.vdd = drives.values().map(|r| r.swing).fold(0., f64::max);
         }
-        if negative_rail < 0. && self.vss == 0. {
-            self.vss = -self.vdd;
+        if self.vdd <= 0. || !self.vdd.is_finite() {
+            out.unknown(SLEW, "No positive swing reference. Supply --vdd.");
+            return Vec::new();
         }
+        let positive_only = drives.values().all(|r| r.base == 0.);
+        if !positive_only {
+            extend_slew_domains(parts, &seen, &mut drives);
+        }
+        let mut bands = Vec::new();
+        for (name, node) in c.named_nodes().filter(|(name, _)| self.selected(name)) {
+            let reference = if positive_only {
+                Some(SlewReference {
+                    base: 0.,
+                    swing: self.vdd,
+                })
+            } else {
+                drives.get(name).copied()
+            };
+            let Some(reference) = reference else {
+                out.unknown(SLEW, &format!("Ambiguous slew reference on {name}"));
+                continue;
+            };
+            bands.push(SlewBand {
+                name: name.to_owned(),
+                node,
+                reference,
+                transition: None,
+            });
+        }
+        if let [band] = &bands[..] {
+            self.vdd = band.reference.swing;
+        }
+        bands
     }
 
     fn selected(&self, node: &str) -> bool {
@@ -1187,7 +1276,13 @@ impl Limits {
 }
 
 impl Monitor {
-    fn new(parts: &[Part], c: &Circuit, l: &Limits, out: &mut Report) -> Self {
+    fn new(
+        parts: &[Part],
+        c: &Circuit,
+        l: &Limits,
+        out: &mut Report,
+        bands: Vec<SlewBand>,
+    ) -> Self {
         // Stiff branches solve directly for current. In particular a
         // jumper's zero voltage drop cannot recover its current via V/R.
         let series = parts
@@ -1218,23 +1313,6 @@ impl Monitor {
                         out.missing(CAP, p, "a lumped equivalent for distributed capacitance");
                         distributed.insert(node);
                     }
-                }
-            }
-        }
-        let mut bands = Vec::new();
-        if out.rules.contains_key(&SLEW) {
-            if l.vdd <= 0. || !l.vdd.is_finite() {
-                out.unknown(SLEW, "No positive swing reference. Supply --vdd.");
-            } else {
-                // Negative and positive logic may coexist. Keep disjoint bands
-                // independent, but measure a bipolar waveform as a single swing.
-                let band = |base| SlewBand {
-                    base,
-                    transitions: BTreeMap::new(),
-                };
-                bands.push(band(l.vss));
-                if l.vss < 0. && l.vss + l.vdd <= 0. {
-                    bands.push(band(0.));
                 }
             }
         }
@@ -1506,9 +1584,7 @@ impl Monitor {
         }
         Active { keys, network }
     }
-}
 
-impl SlewBand {
     fn finish_slew(
         &self,
         sim: &zams_solve::Simulator,
@@ -1516,9 +1592,11 @@ impl SlewBand {
         l: &Limits,
         out: &mut Report,
     ) {
-        for (name, edge) in &self.transitions {
-            if edge.significant(voltage(&sim.x, edge.node), l.vdd) {
-                out.slew_interval(parts, name, edge.start, sim.time, l.slew, false);
+        for band in &self.bands {
+            if let Some(edge) = &band.transition {
+                if edge.significant(voltage(&sim.x, band.node), band.reference.swing) {
+                    out.slew_interval(parts, &band.name, edge.start, sim.time, l.slew, false);
+                }
             }
         }
     }
@@ -1532,8 +1610,10 @@ impl SlewBand {
         l: &Limits,
         out: &mut Report,
     ) {
-        let (low, high) = (self.base + 0.1 * l.vdd, self.base + 0.9 * l.vdd);
-        for (name, node) in sim.circuit.named_nodes().filter(|(n, _)| l.selected(n)) {
+        for band in &mut self.bands {
+            let (name, node) = (band.name.as_str(), band.node);
+            let SlewReference { base, swing } = band.reference;
+            let (low, high) = (base + 0.1 * swing, base + 0.9 * swing);
             // Split the dense quadratic at its vertex so each bracket is monotone.
             let at = |u| step.node_at(node, u);
             let (y0, ym, y1) = (at(0.), at(0.5), at(1.));
@@ -1563,19 +1643,18 @@ impl SlewBand {
                 // Filter ripple by total excursion, not by the voltage change
                 // per solver step, which shrinks as the mesh is refined.
                 if (left == entry || (low < left && left < high))
-                    && self
-                        .transitions
-                        .get(name)
+                    && band
+                        .transition
+                        .as_ref()
                         .is_none_or(|edge| edge.inferred_from.is_some() && edge.rising != rising)
                 {
                     let next = Transition {
-                        node,
                         rising,
                         start: step.time_at(u),
                         inferred_from: (left != entry).then_some(left),
                     };
-                    if let Some(edge) = self.transitions.insert(name.into(), next) {
-                        if edge.significant(left, l.vdd) {
+                    if let Some(edge) = band.transition.replace(next) {
+                        if edge.significant(left, swing) {
                             out.slew_interval(
                                 parts,
                                 name,
@@ -1609,16 +1688,12 @@ impl SlewBand {
                     }
                     let t = step.time_at(hi);
                     if start {
-                        self.transitions.insert(
-                            name.into(),
-                            Transition {
-                                node,
-                                rising,
-                                start: t,
-                                inferred_from: None,
-                            },
-                        );
-                    } else if let Some(edge) = self.transitions.remove(name) {
+                        band.transition = Some(Transition {
+                            rising,
+                            start: t,
+                            inferred_from: None,
+                        });
+                    } else if let Some(edge) = band.transition.take() {
                         // Returning through the entry threshold ends an
                         // incomplete edge. Its elapsed time still bounds slew.
                         out.slew_interval(

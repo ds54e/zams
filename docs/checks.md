@@ -80,15 +80,22 @@ cannot determine junction bias, ERC also tries an operating point. With
 `.tran`, `bulk_diode` also checks bias at accepted transient steps.
 With `--parasitics FILE`, ERC follows SPEF and DSPF resistors to device pins.
 
-`level_shifter` and the default `slew` swing use ground-referenced source
-highs. SIN and SFFM use offset plus absolute amplitude, EXP the higher
-level and AM the upper envelope. For `slew`, either terminal may be grounded
-and a stack of DC sources adds with the sign of each voltage drop. Use
-`--vdd` to select a swing when sources belong to different domains, a source
-has no finite high level or a stack has multiple varying sources. For a waveform
-with a negative low, `slew` measures the swing from that low. For example,
-a −1.2 V to 0 V signal crosses −1.08 V and −0.12 V with `--vdd 1.2`.
-Positive and negative ground-referenced logic use separate threshold bands.
+`level_shifter` uses ground-referenced source highs. SIN and SFFM use
+offset plus absolute amplitude, EXP the higher level and AM the upper
+envelope. For `slew`, either terminal may be grounded and a stack of DC
+sources adds with the sign of each voltage drop. Positive logic uses
+ground and the highest level among sources whose low is at least 0 V.
+A waveform with a negative low uses its own low and high. For example,
+a −1.2 V to 0 V signal crosses −1.08 V and −0.12 V, even alongside a
+1.8 V supply.
+
+`--vdd` sets the swing while preserving each drive's low reference. Use it
+to select a positive supply domain or when a source has no finite high
+level or a stack has multiple varying sources. ERC traces loads through
+passive connections and transistor channels, stopping at ideal drives.
+If a load has conflicting references, including separate positive and
+negative DC rails, `slew` reports INCONCLUSIVE. With `--node`, the reported
+`vdd` is the selected swing. Otherwise it is the largest swing.
 
 The other five rules need a completed `.tran`. ERC limits transient steps to
 half of `--t-min`. The three duration checks bracket changes on dense output

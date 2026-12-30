@@ -1352,3 +1352,95 @@ fn slew_counts_crossings_at_pwl_and_switch_jumps() {
     // A distinct knot just beyond the requested window must stay excluded.
     run("1.0000000000000001e-7", "100n", 0);
 }
+
+#[test]
+fn slew_keeps_ground_referenced_logic_separate_from_bipolar_sources() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for (points, exit) in [
+        ("0 1.8 20n 1.8 21n 0", 0),
+        ("0 0 20n 0 21n 0.8 121n 1.8", 1),
+    ] {
+        let signal = format!("V1 x 0 pwl({points})");
+        let mut sources = ["VDD vdd 0 1.8", "Vin in 0 sin(0 0.9 1meg)", &signal];
+        for _ in 0..2 {
+            let deck = format!(
+                "mixed reference\n{}\nR1 x 0 1k\n.tran 1n 250n\n.end\n",
+                sources.join("\n")
+            );
+            let f = Fixture::new(&deck);
+            for flags in [&[][..], &["--vdd", "1.8"]] {
+                let cmd = [&args[..], flags].concat();
+                let d = f.deterministic(&cmd, exit);
+                assert_eq!(d["summary"]["vdd"].number(), 1.8);
+                if exit == 0 {
+                    // A tighter minimum proves the clean fall was actually measured.
+                    let d = f.deterministic(&[&cmd[..], &["--slew-min", "0.81n"]].concat(), 1);
+                    let hit = &d["checks"].array()[1];
+                    assert!((hit["t_s"].number() - 20.1e-9).abs() < 1e-15);
+                    assert!((hit["value"].number() - 0.8e-9).abs() < 1e-15);
+                } else {
+                    // 0.18 V at 20.225 ns and 1.62 V at 103 ns.
+                    let hit = &d["checks"].array()[1];
+                    assert!((hit["t_s"].number() - 20.225e-9).abs() < 1e-15);
+                    assert!((hit["value"].number() - 82.775e-9).abs() < 1e-15);
+                }
+            }
+            sources.reverse();
+        }
+    }
+}
+
+#[test]
+fn slew_selects_the_local_reference_across_a_passive_load() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for (sources, width) in [
+        (
+            "VDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)",
+            "1.2",
+        ),
+        (
+            "Vin in 0 pulse(0 1.8 5n 30n 30n 100n 300n)\nVa a 0 sin(0 2 1meg)",
+            "1.8",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "mixed load\n{sources}\nR1 in x 1\nC1 x 0 1f\n.tran 1n 250n\n.end\n"
+        ));
+        for flags in [&[][..], &["--vdd", width]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 1);
+            let hit = &d["checks"].array()[1];
+            assert!((hit["t_s"].number() - 8e-9).abs() < 1e-12);
+            assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+        }
+    }
+    // A single width cannot disambiguate two different low levels.
+    for sources in [
+        "VDD vdd 0 1.8\nVin in 0 sin(0 0.9 1meg)",
+        "VDD vdd 0 0.9\nVin in 0 -0.9",
+    ] {
+        let f = Fixture::new(&format!(
+            "mixed drivers\n{sources}\nR1 in x 1k\nR2 vdd x 1k\n.tran 1n 250n\n.end\n",
+        ));
+        for flags in [&[][..], &["--vdd", "1.8"]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 5);
+            assert!(d["checks"].array()[0]["reason"]
+                .string()
+                .contains("Ambiguous slew reference on x"));
+        }
+    }
+
+    // Both domains must retain their own thresholds in one unfiltered run.
+    let f = Fixture::new(
+        "mixed logic\nVDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)\n\
+         Vx x 0 pwl(0 3.3 20n 3.3 21n 0)\n.tran 1n 250n\n.end\n",
+    );
+    let d = f.deterministic(&args[..5], 1);
+    assert_eq!(d["summary"]["violations"].number(), 1.);
+    let hit = &d["checks"].array()[1];
+    assert_eq!(hit["object"].string(), "in");
+    assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+}
