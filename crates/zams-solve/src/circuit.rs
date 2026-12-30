@@ -17334,6 +17334,14 @@ impl Circuit {
             .fold(0., f64::max)
     }
 
+    pub(crate) fn stepped_voltage_pins(&self) -> impl Iterator<Item = Node> + '_ {
+        self.core
+            .stepped_voltages
+            .iter()
+            .flat_map(|&(_, p, n)| [p, n])
+            .filter(|&pin| pin != GROUND)
+    }
+
     pub(crate) fn voltage_steps<'a>(
         &'a self,
         first: &'a [f64],

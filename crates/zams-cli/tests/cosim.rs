@@ -235,6 +235,33 @@ mod boundary {
     }
 
     #[test]
+    fn behavioral_jump_stays_inside_solved_levels_at_receiver_and_probes() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(input a, output reg q); initial q=0; always @(negedge a) q=1; endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}],
+            "a2d":[{"port":"a","node":"o","vdiff_low":0.95,"vdiff_high":0.98,"ref_node":"0"}]}},
+            "observe":{"probes":["o"]}}"#,
+        );
+        b.put(
+            "dut.sp",
+            "level source\nVdd vdd 0 3.3\nRq q 0 1meg\nV1 c 0 PULSE(0 1 1u 1u 1u 4u 20u)\n\
+             B1 o 0 V={v(c)>0.681?3.3:1.0}\nR1 o 0 1k\n.tran 10n 20u\n\
+             .meas tran hi max v(o)\n.meas tran lo min v(o)\n.end\n",
+        );
+        let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "d(a),d(q)"]);
+        assert!(edges(&b.bytes("cosim.events"), "a").is_empty(), "{out}");
+        assert_eq!(scalar(&out, "d(a)"), 1.);
+        assert_eq!(scalar(&out, "d(q)"), 0.);
+        assert_eq!(scalar(&out, "hi"), 3.3);
+        assert_eq!(scalar(&out, "lo"), 1.);
+    }
+
+    #[test]
     fn bare_defines_have_numeric_values_in_cli_and_filelists() {
         let b = Bench::new();
         b.put(

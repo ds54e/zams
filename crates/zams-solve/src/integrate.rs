@@ -8337,6 +8337,17 @@ impl Simulator {
                 method: step_method,
             };
             self.circuit.recycle_endpoint(last);
+            // Trap and Gear history can ring even on the first flat step
+            // after a jump. Replace only curves that escape the solved
+            // levels, before guards, replay and measurements share them.
+            for pin in self.circuit.stepped_voltage_pins() {
+                let q = s.polynomial(pin);
+                let u = -0.5 * q.b / q.a;
+                if (0. ..1.).contains(&u) && s.node_at(pin, u) != s.bounded_node_at(pin, u) {
+                    let i = pin.0;
+                    s.stage[i] = s.first[i] + middle * (s.last[i] - s.first[i]);
+                }
+            }
             if voltage_step && self.circuit.has_storage() {
                 // Euler's branch current is the average that transfers the
                 // charge. Hold it over this interval, then recover the finite
