@@ -55,6 +55,16 @@ fn isolated(b: &Bench, args: &[&str]) -> Command {
     cmd
 }
 
+fn mock_mos4(b: &Bench) {
+    let dir = b.0.join("engines");
+    fs::create_dir(&dir).unwrap();
+    native::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c"),
+        &dir.join("other.osdi"),
+        &[],
+    );
+}
+
 fn run(b: &Bench, analysis: &str, extra: &[&str], exit: i32) -> String {
     let mut cmd = isolated(
         b,
@@ -607,6 +617,88 @@ M1 d g 0 0 n l=.18u w=1u
     }
 }
 
+fn current_row<'a>(header: &'a str, row: &str) -> std::collections::BTreeMap<&'a str, f64> {
+    header
+        .split(',')
+        .zip(row.split(',').map(|s| s.parse().unwrap()))
+        .collect()
+}
+
+#[test]
+fn builtin_bsim4_savecurrents_follow_polarity_and_reversed_vds_at_all_worker_counts() {
+    let b = Bench::new();
+    // Independent rail points can run concurrently. Each gate sweep reuses
+    // the same circuit after sampling the previous bias.
+    b.deck(
+        ".model n nmos level=54 vth0=.45
+.model p pmos level=14 vth0=-.45
+.param rail=1.8
+.step param rail list 1.65 1.7 1.75 1.8 1.85 1.9 1.95 2
+Vdd dd 0 {rail}
+Vg g 0 .85
+Vnf nf 0 1.2
+Vnr nr 0 1.2
+Vpf pf 0 .4
+Vpr pr 0 .4
+Mnf nf g 0 0 n l=.18u w=1u
+Mpf pf g dd dd p l=.18u w=2u
+Mnr 0 g nr 0 n l=.18u w=1u
+Mpr dd g pr dd p l=.18u w=2u
+.options savecurrents
+.dc Vg .75 .95 .1",
+    );
+    let run = |threads| b.ok(&["dc", "case.sp", "--threads", threads]);
+    let dc = run("1");
+    for threads in ["4", "8"] {
+        assert_eq!(dc, run(threads));
+    }
+    let mut lines = dc.lines();
+    let header = lines.next().unwrap();
+    assert_eq!(lines.clone().count(), 8 * 3);
+    for row in lines {
+        let x = current_row(header, row);
+        for (device, sign, sensed) in [("nf", 1., 0), ("pf", -1., 0), ("nr", -1., 2), ("pr", 1., 2)]
+        {
+            let pins = ["id", "ig", "is", "ib"].map(|p| x[format!("i(@m{device}[{p}])").as_str()]);
+            assert!(
+                sign * pins[0] > 1e-6 && sign * pins[2] < -1e-6,
+                "{device}: {row}"
+            );
+            assert!(pins.iter().sum::<f64>().abs() < 1e-15, "{device}: {row}");
+            assert!(
+                (pins[sensed] + x[format!("i(v{device})").as_str()]).abs() < 1e-11,
+                "{device}: {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn builtin_bsim4_tran_rejects_gate_current_without_displacement_current() {
+    let b = Bench::new();
+    b.deck(
+        ".model n nmos level=54 vth0=.45
+Vd d 0 1.2
+Vg g 0 PWL(0 0 1n 1.2)
+M1 d g 0 0 n l=.18u w=1u
+.options savecurrents
+.tran .1n 2n",
+    );
+    let err = b.error(&[
+        "sim",
+        "case.sp",
+        "--probe",
+        "i(@m1[ig])",
+        "--raw-out",
+        "tran.raw",
+    ]);
+    assert!(
+        err.contains("@m1[ig]") && err.contains("displacement current"),
+        "{err}"
+    );
+    assert!(!b.0.join("tran.raw").exists());
+}
+
 #[test]
 fn builtin_bsim4_rejects_bad_bins_at_the_device() {
     let b = Bench::new();
@@ -675,14 +767,9 @@ fn installed_descriptor_takes_precedence() {
 #[test]
 fn mixed_deck_keeps_osdi_instance_order_and_rejects_a_misnamed_provider() {
     let b = Bench::new();
+    mock_mos4(&b);
     let dir = b.0.join("engines");
-    fs::create_dir(&dir).unwrap();
     let lib = dir.join("other.osdi");
-    native::compile(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c"),
-        &lib,
-        &[],
-    );
     b.deck(
         ".model mn nmos level=54
 .model mm mos4
@@ -734,4 +821,43 @@ M2 out g 0 0 mm
     );
     fs::rename(lib, dir.join("bsim4_ecl.osdi")).unwrap();
     assert!(run(&b, "sim", &[], 3).contains("requires loaded OSDI descriptor bsim4_ecl"));
+}
+
+#[test]
+fn mixed_mos1_osdi_and_builtin_bsim4_currents_match_each_hierarchical_drain() {
+    let b = Bench::new();
+    mock_mos4(&b);
+    b.deck(
+        ".model simple nmos level=1 vto=.4 kp=100u
+.model native mos4
+.model built nmos level=54 vth0=.45
+.subckt cell a b c d e g
+M1 a g 0 0 simple l=1u w=1u
+M2 b g 0 0 native l=1u w=1u
+M3 c g 0 0 built l=.18u w=1u
+M4 d g 0 0 native l=1u w=2u
+M5 e g 0 0 built l=.18u w=3u
+.ends
+X1 a b c d e g cell
+V1 a 0 1.2
+V2 b 0 1.2
+V3 c 0 .25
+V4 d 0 1.2
+V5 e 0 1.2
+Vg g 0 .9
+.options savecurrents
+.save @m.x1.m4[ids] @m.x1.m2[ids]
+.op",
+    );
+    let op = b.ok(&["op", "case.sp", "--osdi", "engines/other.osdi"]);
+    let (header, row) = op.trim().split_once('\n').unwrap();
+    let x = current_row(header, row);
+    for i in 1..=5 {
+        let param = if matches!(i, 2 | 4) { "ids" } else { "id" };
+        let id = x[format!("i(@m.x1.m{i}[{param}])").as_str()];
+        assert!(
+            id > 1e-6 && (id + x[format!("i(v{i})").as_str()]).abs() < 1e-11,
+            "{op}"
+        );
+    }
 }

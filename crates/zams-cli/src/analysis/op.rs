@@ -396,7 +396,11 @@ impl DeviceIndex {
                     DeviceSlot::Element(slot, None)
                 };
                 names.insert(e.name.clone(), entry);
-                if matches!(e.kind, 'm' | 'n') {
+                if matches!(
+                    entry,
+                    DeviceSlot::Element(_, Some(_)) | DeviceSlot::BuiltinBsim4(_)
+                ) || e.kind == 'm'
+                {
                     names.entry(raw_device_name(deck, &e.name)).or_insert(entry);
                 }
             }
