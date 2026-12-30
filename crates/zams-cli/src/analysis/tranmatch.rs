@@ -140,11 +140,12 @@ pub(super) fn start(
         .map(|e| [&e.nodes[0], &e.nodes[1]])
         .chain(deck.extra.iter().filter_map(winding_pins));
     let winding = windings.next();
+    let multiple_windings = windings.next().is_some();
     // With only current sources at one terminal, KCL sets the winding
     // current. Refining L di/dt near zero amplifies subtraction noise
     // when there is no other storage.
     let forced = winding.is_some_and(|pins| {
-        windings.next().is_none()
+        !multiple_windings
             && deck.parasitics.is_none()
             && deck.typed.is_empty()
             && deck.extra.iter().all(|e| winding_pins(e).is_some())
@@ -158,10 +159,16 @@ pub(super) fn start(
                         .all(|e| matches!(e.kind, 'i' | 'l') || !e.nodes.contains(pin))
             })
     });
-    // A prescribed winding current has no independent dynamics. All
-    // other networks, including linear RLC ladders, need error control.
     if forced {
         crate::sim::limit_measurement_step(&mut config, &c);
+    }
+    // Coupled windings and their equivalent T network have different
+    // internal currents. Use a common grid for linear winding networks
+    // so the paired solves and the adjoint differentiate the same times.
+    // Capacitive storage, including RLC ladders, needs adaptive control.
+    let fixed_linear = c.is_purely_linear_for_lu_reuse()
+        && (!c.has_storage() || (multiple_windings && c.fixed_capacitors().is_empty()));
+    if forced || fixed_linear {
         config.adaptive = false;
         config.initial_step = config.max_step;
     }
