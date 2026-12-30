@@ -583,7 +583,13 @@ impl Parser<'_> {
             }
             Ok(Vector::scalar(0.))
         };
-        for axis in ["v-sweep", "i-sweep", "res-sweep", "temp-sweep"] {
+        for axis in [
+            "v-sweep",
+            "i-sweep",
+            "res-sweep",
+            "temp-sweep",
+            "param-sweep",
+        ] {
             if core::take(&mut self.s, axis) {
                 return lookup(axis);
             }

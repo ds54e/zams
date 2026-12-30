@@ -2285,3 +2285,62 @@ print vp(out)
         assert!((phases[0] + 45.).abs() < 1e-10 && (phases[1] - phase).abs() < 1e-10);
     }
 }
+
+#[test]
+fn issue_1477_all_reads_hyphenated_sensitivities_literally() {
+    let deck = "sensitivity
+V1 in 0 1
+R1 in out 1k
+R1-2 out 0 1k
+.control
+sens v(out)
+print all > values
+wrdata table all
+set filetype=ascii
+write signals.raw all
+let difference = r1-2
+print difference
+.endc
+.end";
+    both_modes(deck, |b, out| {
+        let raw = b.read("signals.raw");
+        let (header, data) = raw.split_once("Values:").unwrap();
+        assert!(header.contains("\tr1-2\t"), "{header}");
+        for value in [
+            printed(&b.read("values"), "r1-2")[0],
+            *b.numbers("table").last().unwrap(),
+            data.split_whitespace().last().unwrap().parse().unwrap(),
+        ] {
+            assert!((value - 2.5e-4).abs() < 1e-15, "{value}");
+        }
+        assert!((printed(out, "difference")[0] + 2.00025).abs() < 1e-14);
+    });
+}
+
+#[test]
+fn issue_1477_parameter_sweep_axis_in_all_and_expressions() {
+    let deck = "simulator lang=spectre
+parameters rp=1k
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=rp
+r2 (out 0) resistor r=1k
+d1 dc param=rp start=1k stop=3k step=1k
+simulator lang=spice
+.control
+run
+print all > values
+let g = v(out)*param-sweep
+print g
+.endc";
+    both_modes(deck, |b, out| {
+        assert_eq!(
+            printed(&b.read("values"), "param-sweep"),
+            [1000., 2000., 3000.]
+        );
+        let g = printed(out, "g");
+        assert_eq!(g.len(), 3);
+        for (value, expected) in g.iter().zip([500., 2000. / 3., 750.]) {
+            assert!((value - expected).abs() < 1e-10, "{out}");
+        }
+    });
+}
