@@ -1108,7 +1108,10 @@ impl Timeline {
                     && protected_time((binding.part, binding.slot))
                         .is_some_and(|time| time > dense.start)
                 {
-                    protected_slopes.push(id);
+                    let port = &sim.circuit.norton_ports()[id];
+                    if let Some(tolerance) = port.replay_tolerance(&dense, sim.config.rtol) {
+                        protected_slopes.push((id, tolerance));
+                    }
                 }
             }
             for (index, g) in sim
@@ -1138,9 +1141,9 @@ impl Timeline {
             if dense.end == end {
                 // Use the last *shortened* step, before applying the host
                 // drive. The original polynomial supplied the delivered side.
-                for &id in &protected_slopes {
+                for &(id, tolerance) in &protected_slopes {
                     let port = &sim.circuit.norton_ports()[id];
-                    sim.norton[id].replayed_slope = port.replay_slope(&dense, sim.config.rtol);
+                    sim.norton[id].replayed_slope = port.replay_slope(&dense, tolerance);
                 }
             }
             // Filter a simultaneous batch once. Replay only the portion
@@ -2647,10 +2650,9 @@ impl AmsBridge for AnalogSolverBridge {
             }
             // A real feedback step can be smaller than the interpolation
             // error. Check both one-sided RC rates at exactly the drive time.
-            for (binding, incoming_rate) in rates {
-                if binding.rc_slope(&sim).is_some_and(|rate| {
-                    (rate - incoming_rate).abs()
-                        > 64. * f64::EPSILON * rate.abs().max(incoming_rate.abs())
+            for (binding, (incoming_rate, incoming_scale)) in rates {
+                if binding.rc_slope(&sim).is_some_and(|(rate, scale)| {
+                    (rate - incoming_rate).abs() > 64. * f64::EPSILON * scale.max(incoming_scale)
                 }) {
                     sim.norton[binding.port.0].replayed_slope = None;
                 }

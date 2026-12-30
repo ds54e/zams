@@ -6838,6 +6838,79 @@ endmodule"
 }
 
 #[test]
+fn issue_1691_isolated_drive_does_not_repeat_a_zero_slope_crossing() {
+    isolated_slope_crossing(0., 1., "102p");
+    // At this bias the TR-BDF2 charge projection rounds the pad voltage
+    // by one ulp, enough to perturb the nearly cancelled RC current.
+    isolated_slope_crossing(0., 1.7, "181p");
+}
+
+#[test]
+fn issue_1691_isolated_drive_does_not_repeat_a_low_slope_crossing() {
+    isolated_slope_crossing(-1e4, 1., "102p");
+}
+
+fn isolated_slope_crossing(slope: f64, peak: f64, step: &str) {
+    let b = Bench::new();
+    b.put(
+        "map.json",
+        &format!(
+            r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":1.0}},
+            "ports":{{"a2d_real":[{{"port":"v","node":"a","slope":{slope}}}],
+                      "d2a":[{{"port":"q","node":"q"}}]}}}}}}"#
+        ),
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(input real v, output reg q);
+  initial q = 0;
+  always @(v) if ($realtime > 0) q <= 1;
+endmodule",
+    );
+    // On the falling ramp, with u measured in 10 ns from the corner,
+    // dv/dt = peak * 1e8 ((2 - exp(-1)) exp(-u) - 1). The load on q
+    // forces a replay at the next tick without changing this solution.
+    let expected_ps = 10_000. * (1. + ((2. - (-1_f64).exp()) / (1. + slope / (peak * 1e8))).ln());
+    // Allow for the first-order Euler error on the 10 ns time constant.
+    for (method, tolerance_ps) in [("trbdf2", 0.25), ("be", 60.)] {
+        b.put(
+            "dut.sp",
+            &format!(
+                "isolated slope replay
+Vc ck 0 pwl(0 0 10n {peak} 20n 0)
+R1 ck a 1k
+C1 a 0 10p
+Rq q 0 1k
+.option method={method}
+.tran {step} 20n
+.end"
+            ),
+        );
+        b.compare_recordings(
+            &["--sv", "dut.sv", "--digital-backend", "icarus"],
+            &["--tick", "10fs"],
+            &["4", "8"],
+        );
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        let ticks = |port: &str| {
+            log.lines()
+                .filter_map(|line| line.split_once(port))
+                .map(|(stamp, _)| event_time_ps(stamp))
+                .filter(|&t| t > 0.)
+                .collect::<Vec<_>>()
+        };
+        let sensed = ticks("\ta2d_real\tv\t");
+        assert_eq!(sensed.len(), 1, "{method} {slope} {step}\n{log}");
+        assert!(
+            (sensed[0] * 0.01 - expected_ps).abs() < tolerance_ps,
+            "{method} {slope} {step}\n{log}"
+        );
+        assert_eq!(ticks("\td2a\tq\t"), [sensed[0].ceil()], "{log}");
+    }
+}
+
+#[test]
 fn issue_1691_coupled_slope_reverses_at_the_returned_drive() {
     let b = Bench::new();
     for (initial, target, slope) in [(1, 0, "3e7"), (0, 1, "-3e7")] {

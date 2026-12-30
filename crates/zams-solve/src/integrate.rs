@@ -513,12 +513,20 @@ pub struct Stats {
     pub last_lte: f64,
     pub last_linear: Metrics,
 }
+
+/// Incoming differential dv/dt and the delivered step's restart allowance (V/s).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReplayedSlope {
+    pub rate: f64,
+    /// Absent only for a pending crossing restored from a tag 3 checkpoint.
+    pub tolerance: Option<f64>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct NortonObservation {
     pub band: usize,
     pub slope_above: Option<bool>,
-    /// Incoming differential dv/dt (V/s) when replaying a delivered crossing.
-    pub replayed_slope: Option<f64>,
+    pub replayed_slope: Option<ReplayedSlope>,
     pub v_pub: f64,
     pub i_pub: f64,
     pub charge: f64,

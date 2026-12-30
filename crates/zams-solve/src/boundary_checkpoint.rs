@@ -49,16 +49,19 @@ impl PortableCheckpoint {
             }
             if port.slope.is_some() {
                 // Tags 0 and 1 retain the original absent/present encoding.
-                w.0.push(if n.replayed_slope.is_some() {
-                    3
-                } else {
-                    u8::from(n.slope_above.is_some())
+                w.0.push(match n.replayed_slope {
+                    Some(replay) if replay.tolerance.is_some() => 4,
+                    Some(_) => 3,
+                    None => u8::from(n.slope_above.is_some()),
                 });
                 if let Some(above) = n.slope_above {
                     w.flag(above);
                 }
-                if let Some(rate) = n.replayed_slope {
-                    w.float(rate);
+                if let Some(replay) = n.replayed_slope {
+                    w.float(replay.rate);
+                    if let Some(tolerance) = replay.tolerance {
+                        w.float(tolerance);
+                    }
                 }
             }
         }
@@ -137,11 +140,18 @@ impl PortableCheckpoint {
                 let tag =
                     r.0.split_off_first()
                         .copied()
-                        .filter(|&t| t <= 3)
+                        .filter(|&t| t <= 4)
                         .ok_or_else(invalid)?;
                 n.slope_above = (tag != 0).then(|| r.flag()).transpose()?;
-                // Legacy tag 2 has no incoming rate to justify a hold.
-                n.replayed_slope = (tag == 3).then(|| r.finite()).transpose()?;
+                // Tag 2 has no rate to justify a hold. Tag 3 has only the rate.
+                n.replayed_slope = if tag >= 3 {
+                    Some(ReplayedSlope {
+                        rate: r.finite()?,
+                        tolerance: (tag == 4).then(|| r.nonnegative()).transpose()?,
+                    })
+                } else {
+                    None
+                };
             }
         }
         if !r.0.is_empty() {
@@ -170,15 +180,20 @@ mod tests {
             Some(3e7),
         )?;
         let mut sim = Simulator::new(c.build()?, Config::default(), vec![], true)?;
-        for (above, rate) in [(true, 2.99e7), (false, 3.01e7)] {
+        for (above, rate, tolerance) in [
+            (true, 2.99e7, Some(8e5)),
+            (false, 3.01e7, Some(8e5)),
+            (true, 2.99e7, None),
+        ] {
             sim.norton[id.0].slope_above = Some(above);
-            sim.norton[id.0].replayed_slope = Some(rate);
+            let replay = ReplayedSlope { rate, tolerance };
+            sim.norton[id.0].replayed_slope = Some(replay);
             let image = sim.save_bridge_group()?;
             sim.norton[id.0].slope_above = None;
             sim.norton[id.0].replayed_slope = None;
             sim.restore_bridge_group(&image, &mut Decoder(&[]))?;
             assert_eq!(sim.norton[id.0].slope_above, Some(above));
-            assert_eq!(sim.norton[id.0].replayed_slope, Some(rate));
+            assert_eq!(sim.norton[id.0].replayed_slope, Some(replay));
             assert_eq!(sim.save_bridge_group()?, image);
         }
         Ok(())

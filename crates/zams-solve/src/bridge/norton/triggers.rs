@@ -1,5 +1,5 @@
 use super::*;
-use crate::integrate::NortonObservation;
+use crate::integrate::{NortonObservation, ReplayedSlope};
 
 /// The difference of the two dense polynomials is itself quadratic. Form it
 /// from the three paired samples so common-mode motion cancels before fitting.
@@ -76,16 +76,30 @@ fn slope_tolerance(rtol: f64, slope: f64, scale: f64) -> f64 {
 }
 
 impl NortonPort {
-    pub(in crate::bridge) fn replay_slope(&self, step: &DenseStep, rtol: f64) -> Option<f64> {
+    // The interpolation error belongs to the step that delivered the
+    // crossing. Its replay can be arbitrarily short near the left end.
+    pub(in crate::bridge) fn replay_tolerance(&self, step: &DenseStep, rtol: f64) -> Option<f64> {
+        let slope = self.slope?;
+        let trace = Trace::new(step, self.node, self.ref_node);
+        let excursion = 2. * trace.poly.a / (step.end - step.start);
+        Some(slope_tolerance(rtol, slope, excursion))
+    }
+
+    pub(in crate::bridge) fn replay_slope(
+        &self,
+        step: &DenseStep,
+        tolerance: f64,
+    ) -> Option<ReplayedSlope> {
         let slope = self.slope?;
         let trace = Trace::new(step, self.node, self.ref_node);
         let h = step.end - step.start;
         let fitted = (2. * trace.poly.a + trace.poly.b) / h;
-        // Only a clipped step still near the delivered crossing can need
-        // a hold. Use the local slope excursion for a zero threshold.
-        let tolerance = slope_tolerance(rtol, slope, 2. * trace.poly.a / h);
         let rate = trace.end_slope();
-        (rate.is_finite() && (fitted - slope).abs() <= tolerance).then_some(rate)
+        (rate.is_finite() && tolerance.is_finite() && (fitted - slope).abs() <= tolerance)
+            .then_some(ReplayedSlope {
+                rate,
+                tolerance: Some(tolerance),
+            })
     }
 
     /// A jump can pass multiple thresholds at one time. Publish the settled
@@ -142,28 +156,34 @@ impl NortonPort {
             // A capacitive pad can keep its voltage while feedback steps
             // dv/dt. Compare one-sided rates in V/s across the restart. Only
             // bridge a small fitting mismatch while returning to the side
-            // already delivered. A flat Euler restart gets the same check.
+            // already delivered. Keep the original step's tolerance even
+            // when the threshold is zero or an Euler restart has no curvature.
             let h = trace.step.end - trace.step.start;
-            let approaching = state.replayed_slope.is_some_and(|before| {
+            let approaching = state.replayed_slope.filter(|before| {
                 let after = p.b / h;
-                let tolerance = slope_tolerance(rtol, slope, before);
+                // A tag 3 checkpoint must finish its old hold with the
+                // original rule to reproduce the peer's saved deadline.
+                let tolerance = before
+                    .tolerance
+                    .unwrap_or_else(|| slope_tolerance(rtol, slope, before.rate));
                 let chord = trace.step.method == crate::Method::BackwardEuler
                     && p.a.abs() <= 8. * f64::EPSILON * p.c.abs();
-                (after - before).abs() <= tolerance
+                (after - before.rate).abs() <= tolerance
                     && start != 0.
                     && state.slope_above.is_some_and(|old| {
                         (start > 0.) != old
-                            && (p.a != 0. && (p.a > 0.) == old || chord && (before > slope) == old)
+                            && (p.a != 0. && (p.a > 0.) == old
+                                || chord && (before.rate > slope) == old)
                     })
             });
-            if approaching {
+            if let Some(before) = approaching {
                 // Check continuity again until the solved endpoint catches
                 // up. A partial observation cannot consume a future catch-up.
                 if included(1.)? {
                     let rate = trace.end_slope();
                     state.replayed_slope =
                         (rate.is_finite() && rate != slope && (rate > slope) == (start > 0.))
-                            .then_some(rate);
+                            .then_some(ReplayedSlope { rate, ..before });
                 }
             } else if outgoing != 0. {
                 state.replayed_slope = None;

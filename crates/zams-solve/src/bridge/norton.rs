@@ -71,17 +71,23 @@ pub(super) struct Binding {
 impl Binding {
     // At a grounded linear storage row, KCL gives the instantaneous
     // voltage derivative even when the dense interpolant is only a chord.
-    // Coupled plates require the outgoing solution instead.
-    pub(super) fn rc_slope(self, sim: &Simulator) -> Option<f64> {
+    // Coupled plates rely on the dense fit alone, so a reversal smaller
+    // than the restart tolerance can go undetected there.
+    pub(super) fn rc_slope(self, sim: &Simulator) -> Option<(f64, f64)> {
         let port = &sim.circuit.norton_ports()[self.port.0];
         let rate = |node: Node| {
             if node == crate::GROUND {
-                return Some(0.);
+                return Some((0., 0.));
             }
-            let (cap, _) = sim.circuit.startup_rc(node.0)?;
-            Some(sim.accepted_qdot()[node.0] / cap)
+            let (cap, tau) = sim.circuit.startup_rc(node.0)?;
+            let rate = sim.accepted_qdot()[node.0] / cap;
+            // KCL can nearly cancel. Rounding the pad voltage still
+            // perturbs the rate on the scale of |V| G / C = |V| / tau.
+            Some((rate, rate.abs().max(sim.x[node.0].abs() / tau)))
         };
-        Some(rate(port.node)? - rate(port.ref_node)?)
+        let (pad, pad_scale) = rate(port.node)?;
+        let (reference, ref_scale) = rate(port.ref_node)?;
+        Some((pad - reference, pad_scale + ref_scale))
     }
 
     pub(super) fn needs_outgoing_step(self, sim: &Simulator) -> bool {
