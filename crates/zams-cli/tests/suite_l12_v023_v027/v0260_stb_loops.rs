@@ -180,6 +180,27 @@ fn behavioral_passives_and_mos_capacitor_close_the_three_pole_loop() {
 }
 
 #[test]
+fn typed_amplifier_in_the_return_path_is_disclosed() {
+    let c = Case::new(&UNSTABLE.replace("G1 a 0 fb 0 .01", ""));
+    std::fs::write(
+        c.0.join("amp.vams"),
+        "module ea(inout electrical fb,a);
+         analog I(a) <+ 0.01*V(fb);
+         endmodule",
+    )
+    .unwrap();
+    let r = c.identical(
+        &["stb", "--loops", "--typed-vams", "amp.vams", "--top", "ea"],
+        5,
+    );
+    assert_eq!(r["status"].string(), "INCONCLUSIVE");
+    let skipped = r["summary"]["not_analyzed"].array();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["device"].string(), "ea");
+    assert!(skipped[0]["reason"].string().contains("typed"));
+}
+
+#[test]
 fn remote_control_in_a_passive_law_is_disclosed() {
     let deck = UNSTABLE.replace("Rfb out fb 1k", "Rfb out fb r={1k+v(a)}");
     let r = Case::new(&deck).identical(&["stb", "--loops"], 5);
