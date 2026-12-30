@@ -156,6 +156,7 @@ impl Request<'_> {
             .map(|p| self.objective(deck, &c, p))
             .collect::<Result<Vec<_>>>()?;
         let mut config = deck.transient_config()?;
+        config.uic = deck.uic;
         config.osdi_workers = self.workers;
         let axes = keys.map(|_| transient_parameters(deck, &c)).transpose()?;
         let resistances = deck.resistances(&c)?;

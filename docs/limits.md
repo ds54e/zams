@@ -159,7 +159,9 @@ fallback. Errors on the retry propagate. A restart retains the saved state.
 
 Both full-tape and checkpointed transient adjoints reject `uic` startup
 at time zero. The initial charge projection can depend on the parameters
-being differentiated. The CLI also rejects `uic` with transient sensitivity.
+being differentiated. Plain transient `sens` rejects `uic`. With `--design`,
+Zams applies the specified initial conditions and uses paired forward solves
+for derivatives.
 
 - **Backward Euler with switches.** Some voltage-controlled switch decks
   still fail to converge with `--method be`, with TRAL enabled or disabled.

@@ -919,3 +919,35 @@ RL out 0 10k"
         assert!((d / fd - 1.).abs() < 1e-8, "{body}: {d} vs {fd}");
     }
 }
+
+#[test]
+fn design_uic_precharges_nonlinear_and_ddt_storage() {
+    let solve = |storage| {
+        let deck = Temp::write(&format!(
+            "* discharge
+.param r=1k
+{storage}
+R1 o 0 {{r}}
+.ic v(o)=2
+.tran 1n 1u uic
+.end\n"
+        ));
+        let args = ["r", "--analysis", "tran", "--probe", "v(o)"];
+        let (r, _) = design(&deck, &args);
+        let (values, _) = design(&deck, &[&args[..], &["--values"]].concat());
+        assert_eq!(r.y, values.y);
+        assert_eq!(r.methods, ["central_fd"]);
+        [r.y[0], r.columns[0][0]]
+    };
+    for (storage, equivalent) in [
+        ("C1 o 0 C='1n*(1+2*v(o))'", "C1 o 0 Q='1n*(x+x*x)'"),
+        ("B1 o 0 I={1n*ddt(v(o))}", "C1 o 0 1n"),
+    ] {
+        for (actual, expected) in solve(storage).into_iter().zip(solve(equivalent)) {
+            assert!(
+                (actual / expected - 1.).abs() < 1e-3,
+                "{storage}: {actual} vs {expected}"
+            );
+        }
+    }
+}
