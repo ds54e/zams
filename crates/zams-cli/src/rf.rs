@@ -16,6 +16,7 @@ pub struct Port {
     pub dc: f64,
     pub noise: Option<bool>,
     pub noisetemp_k: f64,
+    pub spectre: bool,
     // Voltage-source ports retain their named drive outside SP sweeps.
     pub source_ac: Option<PortDrive>,
 }
@@ -28,6 +29,14 @@ pub struct PortDrive {
 }
 
 impl Port {
+    pub fn noise_temperature(&self, enabled: bool) -> f64 {
+        if self.noise.unwrap_or(enabled) {
+            self.noisetemp_k
+        } else {
+            0.
+        }
+    }
+
     pub fn ac_phasor(&self) -> zams_solve::Complex64 {
         self.source_ac
             .and_then(|drive| drive.polar)
@@ -302,11 +311,7 @@ impl Deck {
             }
             let polar = port.source_ac.and_then(|drive| drive.polar);
             let ac = port.ac_phasor();
-            let kelvin = if port.noise.unwrap_or(self.port_noise) {
-                port.noisetemp_k
-            } else {
-                0.
-            };
+            let kelvin = port.noise_temperature(self.port_noise);
             if p == n {
                 return Err(format!("{}: RF port requires distinct terminals", port.name).into());
             }
@@ -791,6 +796,7 @@ pub fn spice_port(
         dc: eval("dc", fields.dc).map_err(|e| format!("{name}: RF port dc: {e}"))?,
         noise,
         noisetemp_k,
+        spectre: false,
         source_ac: None,
     })
 }

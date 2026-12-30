@@ -1479,6 +1479,7 @@ impl Declarations {
         name: &str,
         port: crate::rf::SpicePort<'_>,
         pac: Option<String>,
+        spectre: bool,
     ) -> String {
         let tag = self.grid_name("port");
         let mut model = format!(".model {tag} __cli_port");
@@ -1489,7 +1490,7 @@ impl Declarations {
             model.push_str(&phasor);
         }
         self.grid_card = Some(model);
-        self.device = Some(super::Device::Port);
+        self.device = Some(super::Device::Port { spectre });
         let [p, n] = port.pins;
         let mut card = format!("{} {p} {n} {tag}", self.name(name, 'n'));
         let enabled = port
@@ -2369,8 +2370,11 @@ impl Declarations {
                     };
                     let mut p = Params::read_with(rest, crate::rf::port_parameter)
                         .map_err(|e| format!("{name}: RF port: {e}"))?;
-                    if p.contains("noisetemp") {
-                        return Err(format!("{name}: {}", crate::rf::BARE_NOISETEMP).into());
+                    if p.contains("noisetemp") && p.contains("noisetemp_k") {
+                        return Err(format!(
+                            "{name}: specify either noisetemp in Celsius or noisetemp_k in Kelvin"
+                        )
+                        .into());
                     }
                     let number = p.contains("num").then(|| p.expr("num")).transpose()?;
                     let z0 = p.optional("r", "50")?;
@@ -2385,10 +2389,14 @@ impl Declarations {
                                 }
                             })
                             .transpose()?;
-                    let kelvin = p
-                        .contains("noisetemp_k")
-                        .then(|| p.expr("noisetemp_k"))
-                        .transpose()?;
+                    let kelvin = if p.contains("noisetemp") {
+                        let celsius = expression(&p.raw("noisetemp")?)?;
+                        Some(format!("{{({celsius})+273.15}}"))
+                    } else {
+                        p.contains("noisetemp_k")
+                            .then(|| p.expr("noisetemp_k"))
+                            .transpose()?
+                    };
                     if let Some(ty) = p.0.remove("type") {
                         if !matches!(ty.as_str(), "dc" | "sine") {
                             return Err(format!("unsupported port type {ty}").into());
@@ -2409,7 +2417,7 @@ impl Declarations {
                             kelvin: kelvin.as_deref(),
                         },
                     };
-                    return spice(self.port_instance(name, port, pac));
+                    return spice(self.port_instance(name, port, pac, true));
                 }
                 if *master == "iprobe" {
                     if !rest.is_empty() || pins.split_whitespace().count() != 2 {

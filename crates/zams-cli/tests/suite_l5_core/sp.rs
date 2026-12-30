@@ -476,7 +476,11 @@ fn port_noise_rejects_ambiguous_units_and_invalid_settings_at_the_card() {
         ),
     ] {
         for bad in [
-            "noisetemp=27",
+            if file == "bad.scs" {
+                "noisetemp=27 noisetemp_k=290"
+            } else {
+                "noisetemp=27"
+            },
             "noisetemp_k=-1",
             "noisetemp_k=NaN",
             "noisetemp_k=inf",
@@ -490,7 +494,7 @@ fn port_noise_rejects_ambiguous_units_and_invalid_settings_at_the_card() {
                 "{bad}: {err}"
             );
             assert!(err.contains(&format!("{file}:2")), "{bad}: {err}");
-            if bad == "noisetemp=27" {
+            if bad.starts_with("noisetemp=27") {
                 assert!(
                     err.contains("noisetemp_k") && err.contains("Kelvin"),
                     "{err}"
@@ -3826,8 +3830,8 @@ simulator lang=spice
 O1 a 0 x 0 cable
 .model cable LTRA(len=1 r=10 l=250n g=0.004 c=100p)
 simulator lang=spectre
-pa (a 0) port num=1 r=50
-py (y 0) port num=2 r=50
+pa (a 0) port num=1 r=50 noisy=0
+py (y 0) port num=2 r=50 noisy=0
 delay (x 0 y 0) tline z0=50 td=1n
 pump (pump 0) vsource type=sine ampl=1 freq=1M
 tone hb fund=1M harms=2
@@ -3884,11 +3888,12 @@ Vlo lo 0 SIN(0 1 1meg)
 .hb 1meg 2
 .pnoise V(c) LIN 2 10k 20k"
     );
+    // Isolate the coupled line in both dialects for the top contributor check.
     let spectre = "simulator lang=spectre
-p1 (a 0) port num=1
-p2 (b 0) port num=2
-p3 (c 0) port num=3
-p4 (d 0) port num=4
+p1 (a 0) port num=1 noisy=0
+p2 (b 0) port num=2 noisy=0
+p3 (c 0) port num=3 noisy=0
+p4 (d 0) port num=4 noisy=0
 vlo (lo 0) vsource type=sine ampl=1 freq=1M
 w1 (a c b d 0 0) mtline len=0.1 r=[3 1 4] l=[250n 40n 250n] c=[100p -10p 100p]
 tone hb fund=1M harms=2
@@ -6233,6 +6238,46 @@ fn issue_1508_nport_resolves_milliohm_supply_impedance() {
             let expected = impedance(row[0]);
             let error = (Z::new(row[1], row[2]) - expected).abs() / expected.abs();
             assert!(error < 0.01, "Z0={reference} row={row:?} error={error}");
+        }
+    }
+}
+
+#[test]
+fn issue_1626_spectre_port_noise_temperature_is_independent_of_ambient() {
+    let b = Bench::new();
+    for (ambient, setting, kelvin) in [
+        (125., "", 290.),
+        (-40., "", 290.),
+        (125., "noisetemp=16.85", 290.),
+        (125., "noisetemp=tc", 233.15),
+        (125., "noisetemp=tc noisy=0", 0.),
+    ] {
+        let circuit = format!(
+            "simulator lang=spectre
+parameters tc=-40
+o options temp={ambient} tnom=27
+p1 (a 0) port r=50 num=1 {setting}
+r1 (a b) resistor r=50
+r2 (b 0) resistor r=1M"
+        );
+        let t = ambient + 273.15;
+        let expected = 4. * 1.380649e-23 * (50. * (kelvin + t) + 100_f64.powi(2) * t / 1e6)
+            / 1.0001_f64.powi(2);
+        for (cmd, cards) in [
+            ("noise", "n1 (b 0) noise freq=1k iprobe=p1"),
+            (
+                "hb",
+                "vlo (l 0) vsource type=sine ampl=1 freq=1M
+rl (l 0) resistor r=1k
+h1 hb fund=1M harms=2
+n1 (b 0) hbnoise start=1k stop=1k lin=1 maxsideband=0",
+            ),
+        ] {
+            let text = success(b.analysis(cmd, "noise.scs", &format!("{circuit}\n{cards}"), &[]));
+            close(cell(&text, 0, "output_psd") / expected, 1.);
+            if cmd == "hb" {
+                close(cell(&text, 0, "half_band_psd") / expected, 1.);
+            }
         }
     }
 }

@@ -669,7 +669,9 @@ enum Device {
         current: Option<String>,
         input: Option<String>,
     },
-    Port,
+    Port {
+        spectre: bool,
+    },
     Relay {
         lo: f64,
         hi: f64,
@@ -768,6 +770,7 @@ fn bind_port(
     name: String,
     element: &zams_solve::SpiceElement,
     origin: Option<SourceLine>,
+    spectre: bool,
 ) -> Result<crate::rf::Port> {
     let (params, remaining) = element.args[1..].as_chunks::<2>();
     if !remaining.is_empty() {
@@ -786,6 +789,7 @@ fn bind_port(
         dc: 0.,
         noise: None,
         noisetemp_k: zams_solve::RF_T0_K,
+        spectre,
         source_ac: None,
     };
     for [key, raw] in params {
@@ -2342,7 +2346,7 @@ impl Template {
                 } else if name.starts_with(['p', 'P']) && !name.eq_ignore_ascii_case("pre_osdi") {
                     let port = crate::rf::spice_port_fields(name, args)
                         .map_err(|e| located(Some(&line.origin), e))?;
-                    card.text = declarations.port_instance(name, port, None);
+                    card.text = declarations.port_instance(name, port, None, false);
                     changed = true;
                 } else if name.eq_ignore_ascii_case(".xf") {
                     let (probe, sweep) = args
@@ -2854,11 +2858,11 @@ impl Template {
                         )
                         .map_err(|e| located(origin.as_ref(), e))?
                     }
-                    Device::Port => {
+                    Device::Port { spectre } => {
                         let name = self
                             .original(line, &element.name)
                             .unwrap_or_else(|| element.name.clone());
-                        let port = bind_port(name, element, origin.clone())
+                        let port = bind_port(name, element, origin.clone(), *spectre)
                             .map_err(|e| located(origin.as_ref(), e))?;
                         rf.ports.push(port);
                         continue;
