@@ -530,7 +530,7 @@ impl Job<'_> {
                 result
                     .values
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&c.probe))
+                    .find(|(name, _)| crate::cosim::scalar_matches(name, &c.probe))
                     .map(|(_, v)| v.unwrap_or(f64::NAN))
                     .ok_or_else(|| format!("unknown cosim scalar {}", c.probe).into())
             })

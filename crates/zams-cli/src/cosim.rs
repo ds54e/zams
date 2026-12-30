@@ -37,7 +37,7 @@ use zams_cli::publish;
 mod recording;
 mod scalar;
 use scalar::ScalarSink;
-pub(crate) use scalar::{check_columns, qualified};
+pub(crate) use scalar::{check_columns, qualified, scalar_matches};
 mod controller;
 pub(crate) mod rnm;
 mod tick;

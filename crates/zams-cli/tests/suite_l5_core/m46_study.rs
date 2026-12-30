@@ -499,6 +499,68 @@ fn study_cosim_keeps_same_named_island_overrides_on_resume_and_sweep() {
     }
 }
 
+fn digital_study(f: &Case, level: char) -> String {
+    f.write(
+        "pad.sp",
+        "loads\nVdd vdd 0 1\n.subckt cell a b\nR1 a 0 1k\nR2 b 0 1k\n.ends\nXdut x y cell\n.tran 1p 20p\n.end\n",
+    );
+    f.write(
+        "dut.sv",
+        format!("`timescale 1ps/1ps\nmodule dut(output q, output logic Q); assign q=1; initial Q=1'b{level}; endmodule\n"),
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"x"},{"port":"Q","node":"y"}]}}}"#,
+    );
+    manifest(
+        r#"{"name":"t","netlist":"pad.sp","analysis":{"kind":"cosim","top":"dut",
+        "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+        "capture":["d(q)","d(Q)"]}"#,
+        r#"{"name":"high","test":"t","calc":"d(Q)","min":0.5}"#,
+        1,
+    )
+}
+
+fn digital_mc(f: &Case, probes: &str, code: i32) -> Output {
+    f.check(
+        &[
+            "mc",
+            "--analysis",
+            "cosim",
+            "--digital-backend",
+            "icarus",
+            "--netlist",
+            "pad.sp",
+            "--sv",
+            "dut.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "map.json",
+            "--runs",
+            "1",
+            "--min-yield",
+            "100",
+            "--probe",
+            probes,
+            "--spec",
+            "d(Q) > 0.5",
+        ],
+        code,
+    )
+}
+
+#[test]
+fn cosim_limits_distinguish_hdl_port_case_in_mc_and_study() {
+    let f = Case::new();
+    let study = digital_study(&f, '0');
+    let report = f.run(&study, "out", 1);
+    assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), 0.);
+    digital_mc(&f, "d(q),d(Q)", 1);
+    let unknown = digital_mc(&f, "d(q)", 2);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown --spec measurement"));
+}
+
 fn fopen_study(f: &Case) -> String {
     f.write(
         "pad.sp",

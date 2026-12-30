@@ -1,6 +1,16 @@
 //! Ordered final probes and streaming transient measurements for one trial.
 use super::*;
 
+// Keep HDL port spelling through capture, spec binding and per-draw column
+// remapping. SPICE probes and measurement names retain case folding.
+pub(crate) fn scalar_matches(label: &str, requested: &str) -> bool {
+    if label.starts_with("d(") || label.starts_with("r(") {
+        label == requested
+    } else {
+        label.eq_ignore_ascii_case(requested)
+    }
+}
+
 pub(crate) fn qualified(island: &str, name: &str) -> String {
     if island.is_empty() {
         name.into()
