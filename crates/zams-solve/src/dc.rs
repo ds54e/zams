@@ -2336,6 +2336,10 @@ impl Circuit {
             return direct;
         }
         check_reference(&direct)?;
+        // A converged block seed already selected a basin.
+        if seeded && direct.is_ok() {
+            return direct;
+        }
         if let Some(root) = search.bjt_feedback(guess, direct.as_deref().ok())? {
             return Ok(root);
         }
@@ -3391,30 +3395,39 @@ impl<'a> DcSearch<'a> {
     }
 
     // Near cutoff, a current servo can close through the two GMIN shunts
-    // alone. Try the forward-active tangent before starting continuation,
-    // or before accepting a root with appreciable reverse shunt current.
+    // alone. Try forward transport on cold failure or an unhinted cold
+    // solution with implausible reverse bias on both intrinsic junctions.
     fn bjt_feedback(&self, guess: &[f64], direct: Option<&[f64]>) -> Result<Option<Vec<f64>>> {
         let c = self.circuit;
-        if c.core.controlled_sources == 0
+        if !self.terms.cold_init
             || c.core.bjts.is_empty()
-            || (direct.is_none() && !self.terms.cold_init)
+            || (c.core.controlled_sources == 0 && !c.core.has_behavioral_sources)
         {
             return Ok(None);
         }
-        let [reltol, abstol, _] = c.newton_tolerances();
-        let leakage = |q: &Bjt, x: &[f64]| {
-            // Both junctions must be reversed, with GMIN currents large
-            // enough for relative rather than absolute current tolerance.
+        // Explicit guesses (including --all-op seeds) are warm. Nodesets
+        // and initial conditions can also select a root on a cold solve.
+        if direct.is_some()
+            && (!c.core.nodeset.is_empty()
+                || !c.dc_clamps().is_empty()
+                || c.core.init.iter().any(|&v| v != 0.))
+        {
+            return Ok(None);
+        }
+        let excessive_reverse = |q: &Bjt, x: &[f64]| {
+            // Keep the threshold far beyond ordinary off-state voltages,
+            // independent of GMIN, device multiplicity and Newton tolerances.
+            const REVERSE_FLOOR_V: f64 = 10_000.;
             let [(b, e), (_, collector), _] = q.junction_pairs();
-            [e, collector].into_iter().all(|pin| {
-                let reverse = q.polarity() * (voltage(x, pin) - voltage(x, b));
-                reverse * q.netlist_leakage * reltol > abstol
-            })
+            q.netlist_leakage > 0.
+                && [e, collector]
+                    .into_iter()
+                    .all(|pin| q.polarity() * (voltage(x, pin) - voltage(x, b)) > REVERSE_FLOOR_V)
         };
         let mut seed = None;
         for q in &c.core.bjts {
             let [(b, e), (_, collector), _] = q.junction_pairs();
-            if b == GROUND || b == e || direct.is_some_and(|x| !leakage(q, x)) {
+            if b == GROUND || b == e || direct.is_some_and(|x| !excessive_reverse(q, x)) {
                 continue;
             }
             // Bias the intrinsic junctions, including behind RB/RC/RE.
@@ -3429,12 +3442,26 @@ impl<'a> DcSearch<'a> {
             }
         }
         let Some(mut x) = seed else { return Ok(None) };
+        // newton() resumes the pre-solve history. On rejection we need the
+        // converged device and limiter image instead. Opaque external laws
+        // have no rollback API, so never speculate past their direct root.
+        if direct.is_some()
+            && c.core
+                .external_devices
+                .iter()
+                .any(|&i| c.core.devices[i].0.checkpoint_fingerprint().is_none())
+        {
+            return Ok(None);
+        }
+        let fallback = direct.and_then(|_| c.sweep_snapshot());
         c.limit_dc_seed(&mut x);
         match c.record_stage("bjt_feedback", || self.newton(&x, self.terms)) {
-            Ok(root) if !c.core.bjts.iter().any(|q| leakage(q, &root)) => Ok(Some(root)),
+            Ok(root) if !c.core.bjts.iter().any(|q| excessive_reverse(q, &root)) => Ok(Some(root)),
             Err(e) if is_fatal_osdi_error(&e) => Err(e),
             _ => {
-                self.resume()?;
+                if direct.is_some() {
+                    c.native_restore(&fallback)?;
+                }
                 Ok(None)
             }
         }

@@ -131,6 +131,47 @@ impl Fixture {
 }
 
 #[test]
+fn two_terminal_osdi_only_deck_has_captab_but_no_transistor_margins() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "idle",
+        r#"`include "disciplines.vams"
+module idle(p,n); inout p,n; electrical p,n,x;
+  parameter real en=0;
+  analog begin
+    V(x) <+ idt(en*(0.3-V(x))/1n, 0.3);
+    I(p,n) <+ V(p,n)/1k;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let info = |kind| {
+        json::parse(
+            &f.repeatable(&["op", "bench.sp", "--osdi", "idle.osdi", "--info", kind])
+                .0,
+        )
+    };
+    for en in ["0", "1u"] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "integrator\nV1 a 0 0.5\nR1 a o 1k\nN1 o 0 q\n.model q idle en={en}\n.op\n.end"
+            ),
+        )
+        .unwrap();
+        assert!(info("oppoint")["rows"].array().is_empty());
+        let caps = info("captab");
+        let rows = caps["rows"].array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path"].string(), "n1");
+        let matrix = rows[0]["caps"]["c"].array();
+        assert_eq!(matrix.len(), 4);
+        assert!(matrix.iter().all(|v| v.number() == 0.));
+    }
+}
+
+#[test]
 fn idle_integrator_has_no_terminal_capacitance_and_driven_rows_stay_singular() {
     let f = Fixture::new();
     // A separate control pin keeps this model eligible for both margin
