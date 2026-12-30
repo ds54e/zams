@@ -2787,7 +2787,7 @@ a and b waveform paths relative to the manifest or absolute, and optional proces
 voltage_v and temp_c. Name and process are nonempty strings of at most 256 bytes.
 Exit 0 if all pass, 1 for mismatch, 3 for invalid input. The first corner with the
 highest nonzero exit is worst_corner (null on success).
-Each file must contain one time_s run and one corresponding signal.
+Each file must contain one time_s run and one voltage signal.
 Tube mode requires equal spans. --delta-t bounds the shift of the whole recording
 given by the difference in start times. With a common start, compare at zero shift.
 On identical time axes each sample pair must agree within --epsilon-v.
