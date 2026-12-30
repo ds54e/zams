@@ -560,6 +560,7 @@ impl Symbolic {
             }
             first = end;
         }
+        PanelPattern::verify_supernode_chains(&mut levels, &position);
         let leaf = panels.max(1).next_power_of_two();
         for (i, p) in levels.iter_mut().flatten().enumerate() {
             p.tree_index = leaf + i;
