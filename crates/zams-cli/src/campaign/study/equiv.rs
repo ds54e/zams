@@ -270,14 +270,13 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
         }
         return r;
     }
-    // Hold the RNM side. On the analog grid only a full transition
-    // between the same two levels at a corresponding edge inherits the
-    // step attribute. Resolved ramps retain all their linear segments.
+    // Hold the RNM side. Only a full transition within the time tolerance
+    // can share its edge. Two widely spaced knots can define an entire ramp.
     let steps = |x: Trace<'_>, y: Trace<'_>, rnm: bool| {
         let mut mask = vec![rnm; x.t.len() - 1];
         if !rnm && mode != Mode::Linear {
             for (i, p) in x.v.windows(2).enumerate() {
-                if p[0] == p[1] {
+                if p[0] == p[1] || x.t[i + 1] > x.t[i] + l.delta {
                     continue;
                 }
                 let t = x.t[i + 1];
@@ -312,7 +311,8 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
                 && (before - y.at(t + d, sy, true)).abs() <= l.epsilon
         })
     };
-    let ordered = if r.time_axes_identical {
+    // With a held signal even identical knots can disagree just before an edge.
+    let ordered = if r.time_axes_identical && mode == Mode::Linear {
         a.v.iter().zip(b.v).all(|(x, y)| (x - y).abs() <= l.epsilon)
     } else {
         shift.abs() <= l.delta

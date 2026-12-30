@@ -274,6 +274,9 @@ inside a ramp of 0.1 V/ns therefore needs 2 mV of voltage tolerance when
 both recordings start together, even with `--delta-t 100p`.
 
 Use `--rnm-side a` or `--rnm-side b` for a held signal.
+An analog transition can share a matching held edge only if it spans a
+single sample interval no longer than `--delta-t`. Longer ramps remain
+linear even when the recordings have identical sample times and values.
 Alternatively, `--autonomous metrics-only` compares period and RMS jitter
 within `--delta-t` and the first three harmonic RMS voltages within
 `--epsilon-v`. It needs at least three rising mid-swing crossings.

@@ -262,8 +262,8 @@ fn zoh_declared_on_paired_step_avoids_boundary_ramp() {
     check(compare(a, b, L, Mode::RnmA, true), "PASS", 0);
     check(compare(a, b, L, Mode::Linear, true), "TUBE_EXCEEDED", 1);
     let late = Trace {
-        t: &[0., 11., 20.],
-        ..a
+        t: &[0., 10., 11., 20.],
+        ..b
     };
     check(compare(a, late, L, Mode::RnmA, true), "ORDER_VIOLATED", 1);
     let end = Trace {
@@ -275,6 +275,34 @@ fn zoh_declared_on_paired_step_avoids_boundary_ramp() {
         "EVENT_COUNT_MISMATCH",
         1,
     );
+}
+
+#[test]
+fn long_analog_ramp_stays_linear_with_or_without_interior_knots() {
+    let limits = Limits {
+        epsilon: 1e-3,
+        delta: 10e-12,
+        width: 100e-12,
+        amplitude: 0.05,
+    };
+    let held = Trace {
+        t: &[0., 10e-9, 40e-9],
+        v: &[0., 1., 1.],
+    };
+    let ramp = Trace {
+        t: &[0., 1e-9, 10e-9, 40e-9],
+        v: &[0., 0., 1., 1.],
+    };
+    let dense = Trace {
+        t: &[0., 1e-9, 5.5e-9, 10e-9, 40e-9],
+        v: &[0., 0., 0.5, 1., 1.],
+    };
+    check(compare(ramp, dense, limits, Mode::Linear, true), "PASS", 0);
+    for (a, b) in [(held, ramp), (held, dense), (ramp, ramp)] {
+        for (x, y, mode) in [(a, b, Mode::RnmA), (b, a, Mode::RnmB)] {
+            check(compare(x, y, limits, mode, true), "TUBE_EXCEEDED", 1);
+        }
+    }
 }
 
 #[test]
@@ -423,19 +451,20 @@ fn autonomous_harmonics_include_narrow_excursions_between_uniform_samples() {
 
 #[test]
 fn exhaustive_binary_traces_are_symmetric_and_reflexive() {
-    let bits = |n: usize| std::array::from_fn::<_, 5, _>(|i| ((n >> i) & 1) as f64);
+    // Bracket each binary transition with a sample one delta before it.
+    let bits = |n: usize| std::array::from_fn::<_, 9, _>(|i| ((n >> (i / 2)) & 1) as f64);
     for mode in [Mode::Linear, Mode::RnmA] {
         for i in 0..32 {
             let v = bits(i);
             let a = Trace {
-                t: &[0., 3., 8., 10., 20.],
+                t: &[0., 2., 3., 7., 8., 9., 10., 19., 20.],
                 v: &v,
             };
             check(compare(a, a, L, mode, true), "PASS", 0);
             for j in 0..32 {
                 let w = bits(j);
                 let b = Trace {
-                    t: &[1., 4., 9., 11., 21.],
+                    t: &[1., 3., 4., 8., 9., 10., 11., 20., 21.],
                     v: &w,
                 };
                 let x = compare(a, b, L, mode, true);
