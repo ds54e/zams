@@ -339,10 +339,13 @@ impl Plan {
         }
         let mut samples = Vec::new();
         let original = inputs.0.lines.len();
+        // A scalar override also writes through to matching .data columns.
+        let rows = inputs.0.rows.clone();
         for f in &self.faults {
             let cards = &mut inputs.0;
             cards.lines.truncate(original);
             cards.sets.clear();
+            cards.rows.clone_from(&rows);
             match &f.injection {
                 // The card reader stops at .end, so appending here preserves include origins.
                 Injection::Resistor(a, b) => cards.lines.push(zams_solve::SpiceLine {

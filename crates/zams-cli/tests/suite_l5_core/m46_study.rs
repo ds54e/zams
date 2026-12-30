@@ -2908,3 +2908,37 @@ fn faults_dc_requires_a_dc_card() {
     c.write("plan.json", plan);
     c.check(&["study", "faults", "plan.json", "--json"], 0);
 }
+
+#[test]
+fn issue_1457_faults_restore_data_columns_between_injections() {
+    let c = Case::new();
+    c.write(
+        "d.sp",
+        "one data row
+.param r=1k g=1
+V1 in 0 1
+R1 in out {r}
+R2 out 0 1k
+R3 out 0 {1meg*g}
+.data d r
+1k
+.enddata
+.dc V1 0 1 0.5 sweep data=d
+.end\n",
+    );
+    c.write(
+        "plan.json",
+        r#"{"deck":"d.sp","analysis":"dc","probe":"v(out)",
+        "detect_delta":0.1,"min_coverage":0.6,"faults":[
+        {"name":"before","kind":"param","param":"g","value":2},
+        {"name":"r3k","kind":"param","param":"r","value":3000},
+        {"name":"after","kind":"param","param":"g","value":2}]}"#,
+    );
+    let out = c.check(&["study", "faults", "plan.json", "--json"], 1);
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let summary = &doc["summary"];
+    let rows = summary["faults"].array();
+    assert_eq!(rows[0]["value"].number(), rows[2]["value"].number());
+    assert_eq!(rows[1]["status"].string(), "detected");
+    assert_eq!(summary["fault_summary"]["coverage"].number(), 1. / 3.);
+}
