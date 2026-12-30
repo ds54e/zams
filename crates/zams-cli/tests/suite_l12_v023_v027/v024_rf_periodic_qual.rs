@@ -743,13 +743,23 @@ Ydut a 0 b 0 nport file=\"dut.s2p\"
 .sp lin 5 1meg 3meg
 .end";
 
-fn accepted_network(data: &str) -> Table {
+fn accepted_network(data: &str, fmax: f64) -> Table {
     let out = run(NPORT, Some(data), &["sp"]);
-    assert!(
-        out.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let err = std::str::from_utf8(&out.stderr).unwrap();
+    if fmax < 3e6 {
+        // Even a constant fit is extrapolated beyond the last measurement.
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.starts_with("warning: "), "{err}");
+        assert!(err.contains("test.sp:4: nport ydut extrapolates "), "{err}");
+        assert!(
+            err.trim_end().ends_with(&format!(
+                "dut.s2p to 3e6 Hz beyond Touchstone fmax {fmax:e} Hz"
+            )),
+            "{err}"
+        );
+    } else {
+        assert!(err.is_empty(), "{err}");
+    }
     let sp = Table::read(out);
     assert_eq!(sp.rows().len(), 5);
     sp
@@ -763,7 +773,7 @@ fn passive_causal_two_port_interpolates_complex_s_parameters() {
 1 0.05 -0.05 0.35 -0.35 0.35 -0.35 0.05 -0.05
 2 0.02 -0.04 0.14 -0.28 0.14 -0.28 0.02 -0.04
 3 0.01 -0.03 0.07 -0.21 0.07 -0.21 0.01 -0.03";
-    let sp = accepted_network(data);
+    let sp = accepted_network(data, 3e6);
     for i in 0..5 {
         let x = 1. + i as f64 / 2.;
         close(sp.value(i, "frequency_hz"), x * 1e6, 1e-8);
@@ -786,7 +796,7 @@ fn passive_causal_two_port_interpolates_complex_s_parameters() {
 fn lossless_transformer_is_accepted_at_the_passivity_boundary() {
     // Both singular values of this orthogonal scattering matrix are one.
     let data = "# MHz S RI R 50\n1 0.6 0 0.8 0 0.8 0 -0.6 0";
-    let sp = accepted_network(data);
+    let sp = accepted_network(data, 1e6);
     for i in 0..sp.rows().len() {
         for (port, gain) in [("s11", 0.6), ("s21", 0.8), ("s12", 0.8), ("s22", -0.6)] {
             close(sp.value(i, &format!("{port}_re")), gain, 1e-14);
@@ -799,7 +809,7 @@ fn lossless_transformer_is_accepted_at_the_passivity_boundary() {
 fn rounded_four_and_six_digit_lossless_two_ports_fit_passively() {
     // For [[r, t], [t, -r]] both singular values equal hypot(r, t).
     for (r, t) in [("0.7071", "0.7072"), ("0.707107", "0.707107")] {
-        let sp = accepted_network(&format!("# MHz S RI R 50\n1 {r} 0 {t} 0 {t} 0 -{r} 0"));
+        let sp = accepted_network(&format!("# MHz S RI R 50\n1 {r} 0 {t} 0 {t} 0 -{r} 0"), 1e6);
         let (r, t) = (r.parse::<f64>().unwrap(), t.parse::<f64>().unwrap());
         let sigma = r.hypot(t);
         assert!(sigma > 1.);
@@ -814,13 +824,13 @@ fn rounded_four_and_six_digit_lossless_two_ports_fit_passively() {
 
 #[test]
 fn dc_roundoff_is_accepted_for_static_and_sampled_two_ports() {
-    for records in [
-        "0 0 0 0.5 1e-6 0 0 0 0",
-        "0 0 0 0.5 1e-6 0 0 0 0\n1 0 0 0.5 0 0 0 0 0",
-        "0 0 0 0.5 -0.02 0 0 0 0",
-        "0 0 0 0.5 0.02 0 0 0 0\n1 0 0 0.5 0 0 0 0 0",
+    for (records, fmax) in [
+        ("0 0 0 0.5 1e-6 0 0 0 0", 0.),
+        ("0 0 0 0.5 1e-6 0 0 0 0\n1 0 0 0.5 0 0 0 0 0", 1e6),
+        ("0 0 0 0.5 -0.02 0 0 0 0", 0.),
+        ("0 0 0 0.5 0.02 0 0 0 0\n1 0 0 0.5 0 0 0 0 0", 1e6),
     ] {
-        let sp = accepted_network(&format!("# MHz S RI R 50\n{records}"));
+        let sp = accepted_network(&format!("# MHz S RI R 50\n{records}"), fmax);
         for i in 0..sp.rows().len() {
             close(sp.value(i, "s21_re"), 0.5, 1e-12);
             close(sp.value(i, "s21_im"), 0., 1e-12);
@@ -830,7 +840,7 @@ fn dc_roundoff_is_accepted_for_static_and_sampled_two_ports() {
 
 #[test]
 fn passivity_rounding_allowance_includes_the_upper_bound() {
-    let sp = accepted_network("# MHz S RI R 50\n1 0 0 1.0005 0 0 0 0 0");
+    let sp = accepted_network("# MHz S RI R 50\n1 0 0 1.0005 0 0 0 0 0", 1e6);
     close(sp.value(0, "s21_re"), 1., 1e-12);
 }
 
