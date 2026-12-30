@@ -13,6 +13,7 @@ preserves driver strengths through bidirectional switches (#2088).
 [xezim.patch](xezim.patch) preserves signed array elements, loop index
 widths and the full expression width around shifts (#2101–#2103). It also
 keeps unsigned conversions after signed bitwise operations (#2028).
+Array queries use the function's own arguments and locals (#1858).
 The [memory comment patch](readmem-comments.patch) handles comments in both
 memory readers. All three patches contribute to the runner cache key.
 The modified checkout accounts for the `-dirty` suffix on the Git revision

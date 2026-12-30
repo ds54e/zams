@@ -211,3 +211,33 @@ fn bitwise_results_obey_the_return_type_before_widening() {
         0x1d,
     );
 }
+
+#[test]
+fn function_array_queries_use_the_innermost_declaration() {
+    let Some(exe) = xezim::binary() else { return };
+    for stmt in ["assign q = ones(data);", "initial q = ones(data);"] {
+        check_byte(
+            &exe,
+            &format!(
+                "logic [3:0] n = 0;
+                 logic [7:0] data = 8'hff;
+                 function automatic logic [7:0] ones(input logic [7:0] n);
+                     ones = 0;
+                     for (int i = 0; i < $size(n); i++) ones = ones + n[i];
+                 endfunction
+                 {stmt}"
+            ),
+            8,
+        );
+    }
+    check_byte(
+        &exe,
+        "logic [3:0] n = 0, y = 0;
+         function automatic logic [7:0] bounds(input logic [7:0] n);
+             logic [5:0] y;
+             return (n[$left(n)] << 7) | ($high(y) << 4) | $size(y);
+         endfunction
+         assign q = bounds(8'h80);",
+        0xd6,
+    );
+}
