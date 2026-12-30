@@ -330,6 +330,11 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
     let mut ports = Vec::new();
     let mut inputs = Vec::new();
     for var in vars {
+        // The analyzer also lists function arguments (including those of
+        // imported package functions) as ports of the enclosing module.
+        if var.affiliation == veryl_analyzer::symbol::Affiliation::Function {
+            continue;
+        }
         let name = var.path.to_string();
         let ty = &var.r#type;
         if var.path.0.len() != 1 || !ty.array.is_empty() || !ty.kind.is_bit_sized() {
