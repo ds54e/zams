@@ -20,14 +20,28 @@ module zams_cosim_harness;
     @BINDINGS@
     @OBSERVER@
 
+    // Keep four changes local to the peer. Only an exhausted delta limit
+    // sends them to the host, before the existing UNSETTLED frame.
+    reg [@DRIVE_MSB@:0] osc_0, osc_1, osc_2, osc_3;
+    task remember_drives;
+        begin
+            osc_0 = osc_1;
+            osc_1 = osc_2;
+            osc_2 = osc_3;
+            osc_3 = @DRIVES@;
+        end
+    endtask
+
     always @(@WATCH@) begin
         if ($time == tick * quantum_fs) begin
+            remember_drives;
             drive_changes = drive_changes + 1;
             if (drive_changes == max_drive_changes) begin
                 `ifdef ZAMS_VPI
                 $zams_unsettled;
                 `else
-                $display("\nZAMS_COSIM %0d UNSETTLED", tick);
+                $display("\nZAMS_COSIM_OSC %b\nZAMS_COSIM_OSC %b\nZAMS_COSIM_OSC %b\nZAMS_COSIM_OSC %b", osc_0, osc_1, osc_2, osc_3);
+                $display("ZAMS_COSIM %0d UNSETTLED", tick);
                 $fflush();
                 $fatal(1, "cosim drives did not settle at %0t", $time);
                 `endif

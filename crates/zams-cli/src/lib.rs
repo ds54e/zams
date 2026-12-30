@@ -17,6 +17,9 @@ pub mod json_envelope;
 pub mod map_v4;
 pub mod mfmc_driver;
 pub mod numeric;
+#[doc(hidden)]
+#[path = "cosim/oscillation.rs"]
+pub mod oscillation;
 mod paths;
 pub mod pdk_cards;
 pub mod pdk_install;

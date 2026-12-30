@@ -70,8 +70,19 @@ impl Schema {
             return Ok(());
         }
         let body = line
-            .strip_prefix("ZAMS_COSIM ")
+            .strip_prefix("ZAMS_COSIM")
             .ok_or("expected ZAMS_COSIM")?;
+        if let Some(bits) = body.strip_prefix("_OSC ") {
+            return if self.drives > 0
+                && bits.len() == self.drives
+                && bits.bytes().all(|b| b"01xz".contains(&b))
+            {
+                Ok(())
+            } else {
+                Err("invalid oscillation sample")
+            };
+        }
+        let body = body.strip_prefix(' ').ok_or("missing frame separator")?;
         let (time, payload) = body
             .split_once(' ')
             .map_or((body, None), |(t, p)| (t, Some(p)));

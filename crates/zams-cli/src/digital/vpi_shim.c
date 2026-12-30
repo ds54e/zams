@@ -281,6 +281,13 @@ static int unsettled(char *data) {
     (void)data;
     if (!tx) start();
     uint64_t fs = now_fs();
+    if (DRIVES) {
+        for (int i=0; i<4; i++) {
+            fputs("ZAMS_COSIM_OSC", tx);
+            logic(signal_handle("osc", i, DRIVES), DRIVES);
+            fputc('\n', tx);
+        }
+    }
     fprintf(tx, "ZAMS_COSIM %" PRIu64 " UNSETTLED\n", fs / QUANTUM + (fs % QUANTUM != 0));
     fflush(tx);
     _Exit(1);

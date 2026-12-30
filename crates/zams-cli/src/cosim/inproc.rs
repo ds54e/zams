@@ -229,7 +229,9 @@ impl InProcScratch<'_> {
                 return Err("V4 Drive before settlement".into());
             }
         }
-        Err(format!("COSIM-OSC: cosim drives did not settle at tick {}", tick.0).into())
+        let time = format!("tick {}", tick.0);
+        let detail = crate::oscillation::detail(&time, MAX_DELTAS, host.oscillation_samples());
+        Err(format!("COSIM-OSC: cosim drives did not settle at {time}\n{detail}").into())
     }
 }
 
@@ -244,6 +246,12 @@ pub enum Delta {
 pub const MAX_DELTAS: u32 = 64;
 
 pub trait InProcDigitalHost {
+    /// Called only on exhaustion. Hosts can supply the recent 01xz sequence
+    /// for each named pin without publishing an intermediate Drive frame.
+    fn oscillation_samples(&self) -> Vec<(&str, String)> {
+        Vec::new()
+    }
+
     /// Deliver the simultaneous input vector on delta zero. Further calls at
     /// this tick settle internal events without reapplying clock edges.
     fn step(

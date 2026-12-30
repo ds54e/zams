@@ -122,10 +122,32 @@ impl Circuit<'_> {
             self.detector
                 .observe(tick.0, *self.feedback_gap.end(), state, causal)
         {
-            let detail = format!(
-                "period-{period} recurrence at {}",
-                self.quantum.display(tick.0)
-            );
+            let time = self.quantum.display(tick.0);
+            let samples = self
+                .labels
+                .iter()
+                .take(self.drives.len() + self.senses.len())
+                .enumerate()
+                .map(|(i, name)| {
+                    let values = self
+                        .detector
+                        .history
+                        .iter()
+                        .rev()
+                        .take(period)
+                        .rev()
+                        .map(|s| match s.state[i] {
+                            0 => '0',
+                            1 => '1',
+                            2 => 'x',
+                            3 => 'z',
+                            _ => '?',
+                        })
+                        .collect();
+                    (name.as_str(), values)
+                });
+            let diagnostics = zams_cli::oscillation::detail(&time, 0, samples);
+            let detail = format!("period-{period} recurrence at {time}\n{diagnostics}");
             if known {
                 return Err(format!("COSIM-OSC: sustained pad feedback, {detail}").into());
             }

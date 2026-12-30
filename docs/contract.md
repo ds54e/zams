@@ -273,6 +273,13 @@ The host reports `COSIM-OSC` for repeated causal pad feedback. Ordinary
 ports can also repeat under an external clock, so they produce one warning.
 The recurrence history starts empty after restore.
 
+On a delta limit, the generated SV and VPI harnesses report the last four
+logic drive samples. The second diagnostic line lists up to 16 changing pins
+in name order, their recent values and the time. `x_toggle` records a
+transition to or from X, so a constant X does not count. Peers that send
+only `UNSETTLED` supply no pin history. For feedback detected across
+settled exchanges, `delta_iterations=0` means no delta limit was reached.
+
 ## RUNNER_V4 wire protocol
 
 External cmd, Veryl and Celox runners must answer `--protocol` with exactly
