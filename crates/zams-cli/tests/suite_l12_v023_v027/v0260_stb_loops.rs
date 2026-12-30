@@ -1200,3 +1200,72 @@ Rf out fb 1k
     assert_eq!(loops[0]["break_pin"]["node"].string(), "fb");
     assert!((loops[0]["dc_gain"].number() - 10.).abs() < 1e-4);
 }
+
+#[test]
+fn resonant_loop_with_subunity_dc_gain_keeps_positive_entry_margin() {
+    // T = 0.8 / (1 + sRC + s²LC). The two unity roots have phases
+    // -11.14 and -147.38 degrees, both on the initial lag branch.
+    let deck = "resonant feedback
+V1 in 0 0 ac 1
+E1 e 0 in fb 0.8
+L1 e x 10u
+R1 x out 33.333
+C1 out 0 1n
+Vprobe out fb 0
+.stb Vprobe dec 200 1k 100meg
+.end";
+    let c = Case::new(deck);
+    let csv = c.cli(&["stb", "test.sp"], 0);
+    let pm: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|row| row.split(',').nth(6)?.parse().ok())
+        .collect();
+    assert_eq!(pm.len(), 2);
+    assert!((pm[0] - 168.86).abs() < 0.02, "{pm:?}");
+    assert!((pm[1] - 32.62).abs() < 0.02, "{pm:?}");
+    let report = c.report(&["stb", "--loops"], 0);
+    let l = &report["summary"]["loops"].array()[0];
+    assert!((l["phase_margin_deg"].number() - pm[1]).abs() < 1e-8);
+    assert!((l["unity_gain_hz"].number() - 2.059e6).abs() < 1e3);
+
+    let varied = Case::new(&deck.replace("33.333", "{agauss(33.333,1,3)}"));
+    let report =
+        wave_b::json::parse(&varied.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
+    assert!((report["rows"].array()[1].at(1) - 32.62).abs() < 0.02);
+    let mc = varied.cli(
+        &[
+            "mc",
+            "test.sp",
+            "--analysis",
+            "stb",
+            "--runs",
+            "4",
+            "--seed",
+            "1",
+            "--spec",
+            "phase_margin_deg > 20",
+        ],
+        0,
+    );
+    assert!(mc.lines().last().unwrap().ends_with(",4,1"), "{mc}");
+    // Design sensitivities use the first refined crossing, including
+    // the sign of its derivative with respect to the damping resistor.
+    let param = Case::new(&deck.replace("R1 x out 33.333", ".param r=33.333\nR1 x out {r}"));
+    let design = wave_b::json::parse(&param.cli(
+        &[
+            "sens",
+            "test.sp",
+            "--design",
+            "r",
+            "--probe",
+            "pm",
+            "--analysis",
+            "stb",
+        ],
+        0,
+    ));
+    let payload = &design["payload"];
+    assert!((payload["values"].at(0) - pm[0]).abs() < 0.001);
+    assert!((payload["parameters"].array()[0]["derivatives"].at(0) + 0.364312).abs() < 1e-5);
+}
