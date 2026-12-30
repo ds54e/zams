@@ -61,7 +61,16 @@ impl NortonPort {
     /// A jump can pass multiple thresholds at one time. Publish the settled
     /// value once and consume the entire jump, including an exact landing.
     pub(super) fn jump(&self, state: &mut NortonObservation, before: f64, v: f64) -> bool {
+        // A charge projection can round a held voltage to an adjacent
+        // float. Preserve the observed side only if no level was touched.
+        if (before - v).abs() <= 8. * f64::EPSILON * before.abs().max(v.abs())
+            && self.levels.partition_point(|&l| l < before.min(v))
+                == self.levels.partition_point(|&l| l <= before.max(v))
+        {
+            return false;
+        }
         state.slope_above = None;
+        state.replayed_slope = false;
         let rising = v > before;
         let next = self
             .levels
@@ -94,7 +103,22 @@ impl NortonPort {
             // Equality has no side. Carry the incoming side over a plateau,
             // and let its first strict outgoing side own a boundary crossing.
             let outgoing = if start == 0. { p.a } else { start };
-            if outgoing != 0. {
+            // Restarting on a shortened prefix can put the derivative back
+            // on the incoming side. Backward Euler has no reliable curvature.
+            // Retain the delivery until the derivative catches up or turns away.
+            let approaching = state.replayed_slope
+                && state.slope_above.is_some_and(|old| {
+                    start != 0.
+                        && (start > 0.) != old
+                        && (trace.step.method == crate::Method::BackwardEuler
+                            || p.a != 0. && (p.a > 0.) == old)
+                });
+            if approaching {
+                if end != 0. && (end > 0.) != (start > 0.) && included(-start / (2. * p.a))? {
+                    state.replayed_slope = false;
+                }
+            } else if outgoing != 0. {
+                state.replayed_slope = false;
                 let above = outgoing > 0.;
                 if state
                     .slope_above
@@ -115,19 +139,6 @@ impl NortonPort {
         if self.levels.is_empty() {
             return Ok(());
         }
-        // Reconcile a replayed prefix with the electrical solution at its new
-        // breakpoint. An exact equality retains the previous side.
-        let first = trace.at(0.);
-        let lo = self.levels.partition_point(|&l| l < first);
-        let hi = lo + usize::from(self.levels.get(lo) == Some(&first));
-        let next = state.band.clamp(lo, hi);
-        if next != state.band {
-            if self.direction.accepts(next > state.band) {
-                emit(0.)?;
-            }
-            state.band = next;
-        }
-
         let mut left = 0.;
         for right in trace.arc_ends() {
             let begin = trace.at(left);
@@ -136,6 +147,20 @@ impl NortonPort {
             if end == begin {
                 left = right;
                 continue;
+            }
+            // A shortened prefix can land behind a published level. Keep
+            // that band while catching up, but reconcile at a reversal.
+            let lo = self.levels.partition_point(|&l| l < begin);
+            let hi = lo + usize::from(self.levels.get(lo) == Some(&begin));
+            let next = state.band.clamp(lo, hi);
+            if next != state.band && (next > state.band) == rising {
+                if !included(left)? {
+                    return Ok(());
+                }
+                if self.direction.accepts(rising) {
+                    emit(left)?;
+                }
+                state.band = next;
             }
             let slope = 2. * p.a + p.b;
             let outward = right == 1. && !corner && slope != 0. && (slope > 0.) == rising;

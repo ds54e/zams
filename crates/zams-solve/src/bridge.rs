@@ -1090,6 +1090,8 @@ impl Timeline {
         if let Some(right) = right {
             let dense = right.dense.unwrap();
             for binding in self.bindings.values() {
+                let id = binding.port.0;
+                let previous = sim.norton[id].slope_above;
                 // Use the original polynomial and physical-time rounding, including a
                 // crossing already consumed at precisely this input's timestamp.
                 binding.observe(
@@ -1100,6 +1102,13 @@ impl Timeline {
                     &mut norton_events,
                     norton::MAX_DENSE_PUBLICATIONS,
                 )?;
+                if sim.norton[id].slope_above.is_some()
+                    && previous != sim.norton[id].slope_above
+                    && protected_time((binding.part, binding.slot))
+                        .is_some_and(|time| time > dense.start)
+                {
+                    sim.norton[id].replayed_slope = true;
+                }
             }
             for (index, g) in sim
                 .guards
@@ -2005,6 +2014,7 @@ impl AnalogSolverBridge {
         }
         group.sim.norton[port.0].band = band;
         group.sim.norton[port.0].slope_above = None;
+        group.sim.norton[port.0].replayed_slope = false;
         group.bindings.insert(slot, binding);
         group.anchor.state = group.sim.snapshot()?;
         self.add_producer(part);
@@ -2590,18 +2600,20 @@ impl AmsBridge for AnalogSolverBridge {
             }
             let before = sim.guards.clone();
             let mut crossings = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?;
-            // At a threshold the open interval determines the new level.
-            // Re-sampling the equality during an unrelated drive must not
-            // undo that delivery. A real pad or rail jump still takes effect.
+            // A fractional crossing may already have reached the host when
+            // it returns a drive at the next tick. The shortened solve can
+            // still be on the incoming side. Only a change to the observed
+            // pad or rails can undo that delivery during the jump.
             for (index, guard) in before.iter().enumerate() {
                 if guard.can_enter_x()
-                    && group
-                        .delivered
-                        .get(&(guard.part, guard.slot))
-                        .is_some_and(|d| d.at == phi)
+                    && (guard.replaying_delivery()
+                        || group
+                            .delivered
+                            .get(&(guard.part, guard.slot))
+                            .is_some_and(|d| d.at == phi || (d.at >= left.at && d.recorded > phi)))
                     && guard.same_sample(&seed.x_minus, &sim.x)
                 {
-                    sim.guards[index].restore(guard.memory());
+                    sim.guards[index].restore_delivery(guard.memory());
                     crossings.retain(|e| {
                         (e.part, e.slot, e.driver) != (guard.part, guard.slot, guard.driver)
                     });

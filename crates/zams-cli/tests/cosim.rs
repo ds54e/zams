@@ -6762,6 +6762,76 @@ module dut(output reg q); initial begin q=0; #{edge} q=1; end endmodule"
 }
 
 #[test]
+fn issue_1691_reactive_output_does_not_repeat_a_fractional_rc_crossing() {
+    let b = Bench::new();
+    let clock = "monotone clock edges
+Vc ck 0 pulse(0 1 100n 10n 10n 90n 200n)
+R1 ck a 1k
+C1 a 0 10p
+Vd d 0 1
+Rq q 0 10k
+.tran 2n 1.05u
+.end";
+    let fast = clock
+        .replace("100n 10n 10n 90n 200n", "1n 100p 100p 900p 2n")
+        .replace("0 10p", "0 100f")
+        .replace("2n 1.05u", "20p 10.5n");
+    for (input, trigger, port, edges) in [
+        (
+            "hi",
+            "posedge (hi === 1'b1)",
+            r#""a2d":[{"port":"hi","node":"a","x_policy":"x"}]"#,
+            5,
+        ),
+        (
+            "real v",
+            "posedge (v >= 0.6)",
+            r#""a2d_real":[{"port":"v","node":"a","levels":[0.4,0.6]}]"#,
+            5,
+        ),
+        (
+            "real v",
+            "v",
+            r#""a2d_real":[{"port":"v","node":"a","slope":3e7}]"#,
+            10,
+        ),
+        (
+            "hi",
+            "hi",
+            r#""a2d":[{"port":"hi","node":"d","vdd":"a","min_span_v":0.6}]"#,
+            10,
+        ),
+    ] {
+        b.put("map.json", &format!(r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":1.0,"low_ratio":0.4,"high_ratio":0.6}},
+        "ports":{{{port},"d2a":[{{"port":"q","node":"q"}}]}}}}}}"#));
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ps/1fs
+module sar(input {input}, output reg q);
+  initial q = 0;
+  always @({trigger}) if ($realtime > 0) q <= ~q;
+endmodule"
+            ),
+        );
+        for (deck, tick) in [(clock, "1ps"), (fast.as_str(), "10fs")] {
+            if tick == "10fs" && !trigger.starts_with("posedge") {
+                continue;
+            }
+            b.put("dut.sp", deck);
+            b.compare_recordings(
+                &["--sv", "dut.sv", "--digital-backend", "icarus"],
+                &["--tick", tick],
+                &["4", "8"],
+            );
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            let changes = log.lines().filter(|l| l.contains("\td2a\tq\t")).count();
+            assert_eq!(changes, 1 + edges, "{port} {tick}\n{log}");
+        }
+    }
+}
+
+#[test]
 fn issue_969_feedback_preserves_x_band_and_supply_lockout_crossings() {
     let b = Bench::new();
     let ramp = "Vdd vdd 0 1\nVd d 0 pwl(0 0 1.1n 1 2.2n 0)";

@@ -48,7 +48,12 @@ impl PortableCheckpoint {
                 w.word(n.band as u64);
             }
             if port.slope.is_some() {
-                w.flag(n.slope_above.is_some());
+                // Tags 0 and 1 retain the original absent/present encoding.
+                w.0.push(if n.replayed_slope {
+                    2
+                } else {
+                    u8::from(n.slope_above.is_some())
+                });
                 if let Some(above) = n.slope_above {
                     w.flag(above);
                 }
@@ -126,7 +131,13 @@ impl PortableCheckpoint {
                 }
             }
             if port.slope.is_some() {
-                n.slope_above = r.flag()?.then(|| r.flag()).transpose()?;
+                let tag =
+                    r.0.split_off_first()
+                        .copied()
+                        .filter(|&t| t <= 2)
+                        .ok_or_else(invalid)?;
+                n.replayed_slope = tag == 2;
+                n.slope_above = (tag != 0).then(|| r.flag()).transpose()?;
             }
         }
         if !r.0.is_empty() {
