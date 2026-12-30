@@ -19,6 +19,56 @@ fn run(deck: &str, args: &[&str]) -> Output {
 }
 
 #[test]
+fn ranked_shooting_noise_tracks_a_fast_input_pole() {
+    // The input RC settles in 2 ps, over 200 times within one tank period.
+    let deck = "LC oscillator with filtered feedback
+Vdd vdd 0 1.2
+L1 vdd tank 5n
+L2 vdd n 5n
+C1 tank 0 1p
+C2 n 0 1p
+R1 tank vdd 800
+R2 n vdd 800
+Ik 0 tank dc 0 pwl(0 0 10p 1m 100p 1m 120p 0)
+R0 tank b 50
+C0 b 0 40f
+R3 n bn 50
+C3 bn 0 40f
+B1 tank n I={-3m*v(b,bn)+1m*v(b,bn)**3}
+.tran 5p 60n
+.end";
+    let dir = crate::test_dir::create("ranked-osc");
+    let file = dir.join("tank.sp");
+    std::fs::write(&file, deck).unwrap();
+    let solve = |args: &[&str]| {
+        let out = run(
+            file.to_str().unwrap(),
+            &[&["--frequency", "1meg"][..], args].concat(),
+        );
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ranked = solve(&[]);
+    let total = solve(&["--top-k", "0"]);
+    std::fs::remove_dir_all(dir).unwrap();
+    let reference: Vec<_> = total.lines().nth(1).unwrap().split(',').collect();
+    // Independent 15-harmonic HB gives -128.34674 dBc/Hz.
+    assert!((reference[1].parse::<f64>().unwrap() + 128.34674).abs() < 0.002);
+    let mut parts = std::collections::BTreeMap::new();
+    for line in ranked.lines().skip(1) {
+        let row: Vec<_> = line.split(',').collect();
+        assert_eq!(row[..5], reference[..5]);
+        parts.insert(row[6].trim_matches('"'), row[7].parse::<f64>().unwrap());
+    }
+    assert_eq!(parts.len(), 4);
+    let variance = reference[4].parse::<f64>().unwrap().powi(2);
+    assert!((parts.values().sum::<f64>() / variance - 1.).abs() < 1e-12);
+    for (a, b) in [("r1", "r2"), ("r0", "r3")] {
+        assert!((parts[a] / parts[b] - 1.).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn leeson_rlc_and_ranked_period_variance() {
     let output = run(
         "leeson_rlc.sp",

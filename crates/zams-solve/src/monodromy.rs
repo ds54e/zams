@@ -2166,21 +2166,35 @@ impl AutonomousOrbit {
             .map_err(Clone::clone)
     }
 
+    /// Visit the white-noise quadrature in reverse chronological order.
+    /// Each visit receives the TR stage time, interval duration, stage bias
+    /// and timing gain per MNA row for a constant drive over that interval.
+    pub fn visit_phase_weights(
+        &self,
+        mut visit: impl FnMut(f64, f64, &[f64], &[f64]) -> Result<()>,
+    ) -> Result<()> {
+        let shot = &self.fine;
+        let mut current = vec![0.; shot.initial.len()];
+        for (step, weights) in shot.steps.iter().rev().zip(self.phase_weights()?) {
+            current.copy_from_slice(&weights.end);
+            axpy(&mut current, 2., &weights.tr);
+            let t = step.middle.as_ref().expect("autonomous TR-BDF2 stage").time;
+            visit(t, step.end - step.start, &step.bias, &current)?;
+        }
+        Ok(())
+    }
+
     /// White timing diffusion on the refined shooting mesh. Each independent
     /// one-sided source is sampled at the intermediate stage's time and bias.
     /// For a spectrum including flicker use [Self::phase_noise_at].
     pub fn phase_diffusion(&self) -> Result<PhaseDiffusion> {
         let shot = &self.fine;
-        let mut current = vec![0.; shot.initial.len()];
         let mut variance = 0.;
-        for (step, weights) in shot.steps.iter().rev().zip(self.phase_weights()?) {
-            current.copy_from_slice(&weights.end);
-            axpy(&mut current, 2., &weights.tr);
-            let t = step.middle.as_ref().expect("autonomous TR-BDF2 stage").time;
-            let power = self.circuit.phase_noise_power(t, &step.bias, &current)?;
-            // reverse already integrated a constant current through both stages.
-            variance += power / (2. * (step.end - step.start));
-        }
+        self.visit_phase_weights(|t, h, bias, current| {
+            let power = self.circuit.phase_noise_power(t, bias, current)?;
+            variance += power / (2. * h);
+            Ok(())
+        })?;
         let c = variance / shot.period + 0.5 * self.lumped_phase_power(0.)?;
         if !c.is_finite() {
             return Err(error("non-finite phase diffusion"));
