@@ -1553,7 +1553,14 @@ pub fn stamp(
                     transient && current_law && delay.is_none() && b.has_inductors();
                 if winding_drive && parameters.is_empty() {
                     if let Some(points) = pwl_current(&expr, &nodes, b) {
-                        b.current(nodes[0], nodes[1], Source::Pwl(points));
+                        // Sense the total current from p to n on a zero-volt
+                        // branch so i(B1) sees the same scaled PWL as the coil.
+                        let tap = b.aux_unknown();
+                        let branch = b.dependent_voltage(name, nodes[0], tap)?;
+                        if let Some(loc) = loc {
+                            b.record_source_line(branch, loc.clone());
+                        }
+                        b.current(tap, nodes[1], Source::Pwl(points));
                         continue;
                     }
                 }
@@ -1787,6 +1794,9 @@ fn pwl_current(expr: &Expr, nodes: &[Node], b: &CircuitBuilder) -> Option<Vec<(f
     }
     if let Expr::Pwl(points, input) = expr {
         // Expression PWL extrapolates, whereas a source holds its ends.
+        if points.len() < 2 {
+            return None;
+        }
         let last = points.len() - 1;
         return (matches!(**input, Expr::Time)
             && points[0].0 == 0.

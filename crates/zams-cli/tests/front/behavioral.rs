@@ -1861,6 +1861,37 @@ fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
 }
 
 #[test]
+fn scaled_pwl_current_probe_matches_the_inductor_drive() {
+    let deck = Deck::new(
+        "scaled coil drive
+B1 0 x I={pwl(time,0,0,100n,0,200n,1m,1m,1m)} m=3
+L1 x 0 1u
+.tran 7n 600n
+.end",
+    );
+    let probes = "v(x),i(B1),i(L1)";
+    let serial = deck.run_exact("sim", &["--probe", probes]);
+    assert_eq!(
+        serial,
+        deck.run("sim", &["--probe", probes, "--threads", "8"])
+    );
+    let csv = output(serial);
+    for row in csv.lines().skip(1) {
+        let values: Vec<f64> = row.split(',').map(|v| v.parse().unwrap()).collect();
+        let t = values[0];
+        let current = 3e-3 * ((t - 100e-9) / 100e-9).clamp(0., 1.);
+        let voltage = if (100e-9..200e-9).contains(&t) {
+            0.03
+        } else {
+            0.
+        };
+        close(values[1], voltage, 1e-9);
+        close(values[2], current, 1e-12);
+        close(values[3], current, 1e-12);
+    }
+}
+
+#[test]
 fn behavioral_current_corners_preserve_inductor_voltage() {
     let ramp = "B1 0 x I={pwl(time,0,0,100n,0,200n,1m,1m,1m)}";
     for (source, series) in [
