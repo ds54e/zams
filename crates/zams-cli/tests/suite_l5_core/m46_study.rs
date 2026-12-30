@@ -426,10 +426,10 @@ fn study_run_binds_digital_probes_to_declared_packed_indices() {
     }
 }
 
-fn island_study(f: &Case) -> String {
+fn island_study(f: &Case, bias: &str) -> String {
     f.write(
         "a.sp",
-        "load\n.param ra=9k\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut out cell\nVdd vdd 0 1\nR2 vdd x 1k\nR3 x 0 {ra}\n.tran 1p 20p\n.end\n",
+        format!("load\n.param {bias}=9k\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut out cell\nVdd vdd 0 1\nR2 vdd x 1k\nR3 x 0 {{{bias}}}\n.tran 1p 20p\n.end\n"),
     );
     f.write(
         "b.sp",
@@ -457,7 +457,7 @@ fn island_study(f: &Case) -> String {
 #[test]
 fn study_cosim_sweeps_the_product_of_island_points() {
     let f = Case::new();
-    let study = island_study(&f).replace(r#""sets":{}"#, r#""sets":{"rl":["10k","100"]}"#);
+    let study = island_study(&f, "ra").replace(r#""sets":{}"#, r#""sets":{"rl":["10k","100"]}"#);
     let report = f.run(&study, "second", 1);
     assert_eq!(report["points"].array().len(), 2);
     assert_eq!(report["overall"]["joint_yield"].number(), 0.5);
@@ -472,6 +472,31 @@ fn study_cosim_sweeps_the_product_of_island_points() {
         ],
         0,
     );
+}
+
+#[test]
+fn study_cosim_keeps_same_named_island_overrides_on_resume_and_sweep() {
+    let f = Case::new();
+    let study =
+        island_study(&f, "rl").replace(r#""sets":{}"#, r#""sets":{"ia.rl":"9k","ib.rl":"10k"}"#);
+    f.run(&study, "out", 0);
+    let resume = ["study", "run", "study.json", "--out", "out", "--resume"];
+    let unchanged = f.check(&resume, 0);
+    assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
+    f.write("study.json", study.replace("9k", "1k"));
+    let changed = f.check(&resume, 1);
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("solved_chunks=1"));
+    let report = json::parse(std::str::from_utf8(&changed.stdout).unwrap());
+    assert_eq!(report["overall"]["specs"].array()[1]["mean"].number(), 0.5);
+
+    let sweep = study.replace(r#""9k""#, r#"["9k","1k"]"#);
+    let report = f.run(&sweep, "sweep", 1);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.5);
+    for (point, expected) in report["points"].array().iter().zip(["9000", "1000"]) {
+        let sets = &point["coordinate"]["sets"];
+        assert_eq!(sets["ia.rl"].string(), expected);
+        assert_eq!(sets["ib.rl"].string(), "10000");
+    }
 }
 
 fn fopen_study(f: &Case) -> String {

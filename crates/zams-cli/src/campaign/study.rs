@@ -394,11 +394,15 @@ fn prepare<'a>(
         .options
         .get("temp")
         .map_or(Ok(27.), |v| crate::expr::scalar(v))?;
-    let mut overrides = BTreeMap::new();
+    // Let a sweep replace only its own island's initial value.
+    let mut values = BTreeMap::<_, BTreeMap<_, _>>::new();
     for (i, ((name, (source, _)), (_, deck))) in b.inputs.iter().zip(&decks).enumerate() {
         for set in &source.sets {
             if !t.params.contains_key(&set.name) {
-                overrides.insert(set.name.clone(), set.initial.to_string());
+                values
+                    .entry(&set.name)
+                    .or_default()
+                    .insert(name, set.initial);
             }
         }
         for (key, value) in &deck.coordinates {
@@ -409,13 +413,22 @@ fn prepare<'a>(
                     .dc_curve(indices[i])?
                     .is_some_and(|(axis, _)| key == axis)
             {
-                let key = if key == "temp" {
-                    crate::cosim::qualified(name, key)
-                } else {
-                    key.clone()
-                };
-                overrides.insert(key, value.to_string());
+                values.entry(key).or_default().insert(name, *value);
             }
+        }
+    }
+    let mut overrides = BTreeMap::new();
+    for (key, islands) in values {
+        // Unique unqualified axes still join with ordinary analog tests.
+        let shared = islands.len() > 1;
+        for (name, value) in islands {
+            let qualified = crate::cosim::qualified(name, key);
+            let label = if shared || key == "temp" || s.sets.contains_key(&qualified) {
+                qualified
+            } else {
+                key.clone()
+            };
+            overrides.insert(label, value.to_string());
         }
     }
     let (_, (source, _)) = &b.inputs[0];
