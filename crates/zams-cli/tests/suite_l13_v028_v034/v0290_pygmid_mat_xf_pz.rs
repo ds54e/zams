@@ -482,6 +482,62 @@ M1 d g 0 0 nm w=20u l=2u
 }
 
 #[test]
+fn lut_reports_the_selected_device_temperature_in_kelvin() {
+    let grid = |deck: &str| {
+        let f = Fixture::new(deck);
+        export(&f, "grid.npy", "1", "m1");
+        let meta = parse(&String::from_utf8(f.bytes("grid.axes.json")).unwrap());
+        assert_eq!(meta["TEMP"].number(), 400.15);
+        read_grid(&f).1
+    };
+    let reference = grid(&MOS.replace(".dc", ".temp 127\n.dc"));
+    for local in ["temp=127", "dtemp=100", "temp=127 dtemp=10"] {
+        let deck = MOS.replace("l={len}", &format!("l={{len}} {local}"));
+        assert_eq!(grid(&deck), reference, "{local}");
+    }
+    let lib = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if model_available(&lib) {
+        let deck = MOS
+            .replace(
+                "MOS grid",
+                &format!("MOS grid\npre_osdi \"{}\"", lib.display()),
+            )
+            .replace(
+                ".model dut nmos level=1 vto=0.55 kp=100u cgso=2.3e-10 cgdo=1.1e-10 cgbo=0",
+                ".model dut nmos level=54",
+            );
+        assert_eq!(
+            grid(&deck.replace("l={len}", "l={len} temp=127")),
+            grid(&deck.replace(".dc", ".temp 127\n.dc"))
+        );
+    }
+}
+
+#[test]
+fn lut_rejects_temperature_changes_across_body_slices() {
+    let f = Fixture::new(&MOS.replace("l={len}", "l={len} dtemp={body}"));
+    f.run(
+        &[
+            "dc",
+            "--gm-id",
+            "--netlist",
+            "test.sp",
+            "--set",
+            "len=1u,500n",
+            "--set",
+            "body=0,0.2",
+            "--lut-axes",
+            "len,vg,vd,body",
+            "-o",
+            "grid.npy",
+        ],
+        3,
+    );
+    assert!(!f.0.join("grid.axes.json").exists());
+    assert!(!f.0.join("grid.npy").exists());
+}
+
+#[test]
 fn pmos_vsb_tracks_terminal_bias_and_reorders_the_curves() {
     let nmos = MOS.replace("vto=0.55", "vto=0.4 gamma=0.4 phi=0.7");
     let pmos = nmos

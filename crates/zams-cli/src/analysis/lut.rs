@@ -206,10 +206,13 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         }
         let l = length_m * 1e6;
         let nf = attr("nf")?.unwrap_or(1.);
-        let temp = deck
-            .options
-            .get("temp")
-            .map_or(Ok(27.), |s| crate::expr::scalar(s))?
+        // The assembled MOS1 has already been referred to its operating
+        // temperature. Use the same setup value as the solver for native models.
+        let temp = match index {
+            Some(k) => c.osdi_temperature_c(k),
+            None => mos1.as_ref().and_then(|mos| mos.model().tnom),
+        }
+        .ok_or("missing MOS operating temperature")?
             + 273.15;
         if !(w.is_finite() && w > 0. && nf > 0. && temp > 0. && l > 0.) {
             return Err("invalid LUT geometry or temperature".into());

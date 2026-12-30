@@ -466,7 +466,10 @@ their name before the extension, for example `nch_ss.mat`.
 The first variable is a MATLAB Level 5 struct named after the output stem,
 adjusted to form a valid identifier (for example, `nch-1.mat` gives `nch_1`).
 L varies fastest, followed by VGS, VDS and VSB. L and W are in micrometers
-and TEMP is in kelvin. W includes the instance multiplier (`w * m`).
+and TEMP is the selected device's setup temperature in kelvin. For MOS1,
+`temp` overrides the ambient temperature and `dtemp`. Without `temp`, the
+device uses the ambient temperature plus `dtemp`.
+W includes the instance multiplier (`w * m`).
 VGS, VDS and VSB follow device polarity. Positive VSB means reverse
 body bias for either polarity. For a grounded PMOS source, use
 `VB b 0 {body}` with positive `body` for reverse bias. With `VB 0 b {body}`

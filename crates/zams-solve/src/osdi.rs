@@ -2763,6 +2763,11 @@ impl Circuit {
         recipe.build()
     }
 
+    /// Temperature passed to setup_instance, including SPICE BSIM overrides.
+    pub fn osdi_temperature_c(&self, instance: usize) -> Option<f64> {
+        Some(self.core.recipes.get(instance)?.0.temp_c)
+    }
+
     /// Descriptor selected at assembly, including resolution of generic BSIM cards.
     /// Instance indices follow the same order as [Self::dc_opvars].
     pub fn osdi_model_info(&self, instance: usize) -> Option<zams_osdi::ModelInfo<'_>> {
