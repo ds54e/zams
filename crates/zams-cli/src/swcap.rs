@@ -59,9 +59,11 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         .filter(|n| (1..=20).contains(n))
         .ok_or("expected --threads 1..20")?;
     let objective = arg("--objective");
-    let load = || {
+    let load = || -> Result<LoadedDeck> {
         outcome::phase(Exit::Input);
-        deck::load_transient_deck(path, &flags)
+        let deck = deck::load_transient_deck(path, &flags)?;
+        crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+        Ok(deck)
     };
     match arg("--mode").unwrap_or("saltation") {
         "saltation" => {

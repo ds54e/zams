@@ -120,6 +120,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             .unwrap_or_else(|| deck.ac.as_ref().map_or(1e9, |ac| ac.stop));
         prima::run(&deck, &request, ports, fmax)
     } else {
+        crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
         pod::run(&deck, &request)
     }
 }

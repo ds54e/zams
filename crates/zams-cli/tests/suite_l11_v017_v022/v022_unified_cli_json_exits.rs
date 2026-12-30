@@ -2679,3 +2679,80 @@ fn issue_1278_failed_checkpoint_and_large_raw_writes_preserve_previous_output() 
         assert_eq!(b.read(file), "existing");
     }
 }
+
+#[test]
+fn issue_1775_oscillator_and_pll_enforce_transient_limits() {
+    let b = Case::new();
+    let vco = include_str!("../v0300/vc30.sp");
+    b.write("vc30.sp", &vco.replace(".end", ".assert v(out) 0.1\n.end"));
+    b.write("pll.json", include_str!("../v0300/plla.json"));
+    b.write("pllf.sp", include_str!("../v0300/pllf.sp"));
+    b.write("pllp.sp", include_str!("../v0300/pllp.sp"));
+    for args in [
+        &["osc", "vc30.sp", "--sens", "C1", "--probe", "v(out)"][..],
+        &["rf", "--pll-noise", "pll.json"],
+    ] {
+        let doc = b.doc(args, 1);
+        assert!(doc["checks"].array().iter().any(|check| {
+            check["kind"].string() == "assert"
+                && check["status"].string() == "FAIL"
+                && check["value"].number().abs() > 0.9
+        }));
+    }
+
+    // The nominal deck and the first bias pass. Only the second bias fails.
+    b.write(
+        "vc30.sp",
+        &vco.replace(".end", ".biaschk v(tune) 0.05\n.end"),
+    );
+    let doc = b.doc(
+        &[
+            "study",
+            "pss",
+            "--corner",
+            "TT=vc30.sp",
+            "--probe",
+            "v(out)",
+            "--vctrl",
+            "0.04,0.1",
+        ],
+        1,
+    );
+    let message = doc["diagnostics"].array()[0]["message"].string();
+    assert!(
+        message.contains("Vctrl=0.1") && message.contains(".assert"),
+        "{message}"
+    );
+}
+
+#[test]
+fn issue_1775_swcap_and_pod_check_the_input_waveform() {
+    let b = Case::new();
+    for (args, devices) in [
+        (
+            &["swcap", "rc.sp"][..],
+            "S1 out 0 in 0 sw\n.model sw sw vt=0.5 vh=0.1 ron=10k roff=1meg",
+        ),
+        (
+            &["rom", "rc.sp", "--method", "pod-deim", "--order", "2"][..],
+            "D1 out b dm\nR2 b 0 10k\nC2 b 0 100p\n.model dm d is=1e-14",
+        ),
+    ] {
+        for (limit, exit) in [(0.5, 1), (1.1, 0)] {
+            b.write("rc.sp", &format!(
+                "ramp\nV1 in 0 PWL(0 0 1u 1)\nR1 in out 1k\nC1 out 0 100p\n{devices}\n.assert v(in) {limit}\n.tran 5n 1u\n.end"
+            ));
+            let doc = b.doc(args, exit);
+            let check = doc["checks"]
+                .array()
+                .iter()
+                .find(|c| c["kind"].string() == "assert")
+                .unwrap();
+            assert!((check["value"].number() - 1.).abs() < 1e-9);
+            assert_eq!(
+                check["status"].string(),
+                if exit == 1 { "FAIL" } else { "PASS" }
+            );
+        }
+    }
+}

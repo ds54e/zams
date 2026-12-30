@@ -100,6 +100,7 @@ impl Spec {
                 return Err("duplicate filter inputs".into());
             }
             let deck = crate::deck::load_single_deck(&root.join(path), flags, false, Some("ac"))?;
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
             let c = deck.circuit()?;
             let out = deck.resolve_pair(&name("filter_probe", "v(ctrl)"), &c)?;
             let input = name("filter_source", "itest");
@@ -125,6 +126,7 @@ impl Spec {
                 return Err("duplicate pump inputs".into());
             }
             let deck = crate::deck::load_forced_deck(&root.join(path), flags, "pnoise")?;
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(1))?;
             periodic::noise::validate_models(&deck)?;
             let c = deck.circuit()?;
             // Read the short-circuit current through a 0 V sense source.
@@ -152,6 +154,7 @@ impl Spec {
                 return Err("duplicate VCO inputs".into());
             }
             let mut deck = crate::deck::load_transient_deck(&root.join(path), flags)?;
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(2))?;
             periodic::noise::validate_models(&deck)?;
             let src = name("control_source", "vctrl").to_ascii_lowercase();
             let bias = deck
