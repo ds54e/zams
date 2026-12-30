@@ -8,6 +8,7 @@ use crate::sparse_lu::{CscPattern, SparseLuBackend};
 use crate::{adjoint::AdjointLu, error, Complex64 as Z, Result};
 use std::borrow::Cow;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use zams_osdi::{abi, OsdiArena, OsdiError, ParamScope};
 
 #[path = "sens/ac_mismatch.rs"]
@@ -1239,7 +1240,9 @@ impl Circuit {
         Ok(())
     }
 
-    fn transistors(&self) -> impl Iterator<Item = (Cow<'_, str>, &dyn TransistorSensitivity)> {
+    pub(super) fn transistors(
+        &self,
+    ) -> impl Iterator<Item = (Cow<'_, str>, Arc<dyn TransistorSensitivity>)> {
         let names = &self.core.sens_devices;
         self.core
             .bjts
@@ -1248,13 +1251,13 @@ impl Circuit {
             .map(|(i, b)| {
                 (
                     card_name(&names.bjts, "bjt", i),
-                    b.as_ref() as &dyn TransistorSensitivity,
+                    b.clone() as Arc<dyn TransistorSensitivity>,
                 )
             })
             .chain(self.core.jfets.iter().enumerate().map(|(i, j)| {
                 (
                     card_name(&names.jfets, "jfet", i),
-                    j.as_ref() as &dyn TransistorSensitivity,
+                    j.clone() as Arc<dyn TransistorSensitivity>,
                 )
             }))
     }

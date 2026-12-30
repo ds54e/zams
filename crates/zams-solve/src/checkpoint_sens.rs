@@ -1015,6 +1015,7 @@ type LinearColumn = (f64, Arc<[super::sens::Stamp]>);
 struct Catalog<'a> {
     linear: HashMap<String, Option<LinearColumn>>,
     nonlinear: HashMap<String, Option<(&'a str, &'a Device)>>,
+    transistors: HashMap<String, Arc<dyn crate::device::TransistorSensitivity>>,
 }
 impl<'a> Catalog<'a> {
     fn new(c: &'a Circuit, params: &[TransientParameter]) -> Result<Self> {
@@ -1054,7 +1055,15 @@ impl<'a> Catalog<'a> {
                 .and_modify(|v| *v = None)
                 .or_insert(Some((value, stamps.into())));
         }
-        Ok(Self { linear, nonlinear })
+        let transistors = c
+            .transistors()
+            .map(|(name, d)| (name.to_ascii_lowercase(), d))
+            .collect();
+        Ok(Self {
+            linear,
+            nonlinear,
+            transistors,
+        })
     }
 }
 
@@ -1361,6 +1370,28 @@ impl Column {
             .single_stamp(true));
         }
 
+        if let Some(device) = catalog.transistors.get(base) {
+            let (axis, nominal) = device
+                .parameters()
+                .into_iter()
+                .find(|&(key, _)| key == axis)
+                .ok_or_else(unknown)?;
+            let device = device.clone();
+            let rows: Vec<_> = device.nodes().iter().map(|&n| c.residual_row(n)).collect();
+            let mut local = vec![0.; rows.len()];
+            let mut stamp = LocalStamp::default();
+            return Ok(Self::new(nominal, move |s, sum| {
+                for (value, &node) in local.iter_mut().zip(device.nodes()) {
+                    *value = voltage(&s.x, node);
+                }
+                device.partial(axis, &local, &mut stamp)?;
+                for (i, &row) in rows.iter().enumerate() {
+                    let (wf, wq) = s.weight(row);
+                    *sum += wf * stamp.f[i] + wq * stamp.q[i];
+                }
+                Ok(())
+            }));
+        }
         if let Some(entry) = catalog.nonlinear.get(base).filter(|_| axis != "rs") {
             let (name, device) = entry.ok_or_else(ambiguous)?;
             match device {

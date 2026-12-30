@@ -22,6 +22,12 @@ same derivative. Connecting both pins to the same node gives a zero
 derivative. Transient tables include the gains of Spectre `vccs`, `vcvs`,
 `cccs` and `ccvs` sources and their SPICE equivalents.
 
+Transient tables also include diode `rs` when a series branch exists,
+JFET `vto`, `beta`, `lambda` and `is`, and BJT `is`, `bf`, `br` and active
+Early voltage and series resistances. Voltage- and current-controlled
+switches expose `ron` and `roff`. A discrete switch must stay in the same
+state throughout the recorded transient. Omit `--checkpoints` for switches.
+
 For SPICE R, C, L, F and G cards, the value and derivative refer to the nominal card value before parallel copies are merged. For example, `C1 out 0 1n m=3` reports a value of 1 nF. Changing that card by 1 pF changes the total capacitance by 3 pF. The derivative includes this factor and any scaling from enclosing subcircuit calls.
 
 For scalar R, C and L cards in Spectre and embedded SPICE, `sens` and

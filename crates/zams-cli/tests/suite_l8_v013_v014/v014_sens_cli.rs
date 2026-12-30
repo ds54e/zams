@@ -943,3 +943,76 @@ Cload out 0 100f
         success(src, &["--probe", "tran(v(out))", "--preset", "ax"])
     );
 }
+
+#[test]
+fn transient_sens_includes_switch_series_and_transistor_axes() {
+    for (load, axes, expected) in [
+        (
+            "S1 b 0 in 0 sm\n.model sm sw(ron=500 roff=1g vt=1 vh=0)",
+            &["s1.ron", "s1.roff"][..],
+            8.88889e-4,
+        ),
+        (
+            "S1 b 0 in 0 sm\n.model sm sw(ron=500 roff=2k vt=3 vh=0)\n.option switch=branch",
+            &["s1.roff", "s1.ron"],
+            2.22222e-4,
+        ),
+        (
+            "S1 b 0 in 0 sm\n.model sm sw(ron=500 roff=2k vt=2 vh=-0.5)",
+            &["s1.ron", "s1.roff"],
+            7.90123e-4,
+        ),
+        (
+            "W1 b 0 Vctrl sm\nVctrl c 0 0\nIctl 0 c 2m\n.model sm csw(ron=500 roff=1g it=1m ih=0)",
+            &["w1.ron", "w1.roff"],
+            8.88889e-4,
+        ),
+        (
+            "D1 b 0 dm\n.model dm d(is=1e-14 rs=200)",
+            &["d1.rs", "d1.is", "d1.vt"],
+            9.143e-4,
+        ),
+        (
+            "J1 b g 0 jm\n.model jm njf(vto=-2 beta=0.3m)",
+            &["j1.vto", "j1.beta", "j1.lambda", "j1.is"],
+            0.7273,
+        ),
+        (
+            "Q1 b q 0 qm\nRb in q 200k\n.model qm npn(is=1e-16 bf=100)",
+            &["q1.bf", "q1.is", "q1.br"],
+            -6.06e-3,
+        ),
+    ] {
+        let deck = format!(
+            "* steady transient
+V1 in 0 DC 2
+R1 in b 1k
+C1 b 0 1p
+{load}
+Vg g 0 -0.5
+Rg g 0 1k
+.tran 1n 20n
+.sens v(b)
+.end"
+        );
+        let report = |threads| success(&deck, &["--analysis", "tran", "--threads", threads]);
+        let csv = report("1");
+        for axis in axes {
+            assert!(csv.contains(&format!("\"{axis}\",")), "{load}: {csv}");
+        }
+        let d = sensitivity_row(&csv, axes[0])[1];
+        assert!((d / expected - 1.).abs() < 0.002, "{load}: {csv}");
+        if load.starts_with(['S', 'W']) {
+            let ranked = success(&deck, &["--analysis", "tran", "--top-k", "3"]);
+            assert!(ranked.contains(axes[0]), "{ranked}");
+        } else {
+            assert_eq!(
+                csv,
+                success(&deck, &["--analysis", "tran", "--checkpoints", "4"])
+            );
+        }
+        for threads in ["4", "8"] {
+            assert_eq!(report(threads), csv);
+        }
+    }
+}
