@@ -303,6 +303,22 @@ impl Plan {
         }))
     }
 
+    // Bind only for a full symmetric interior. Its CSC slots are also
+    // the CSR slots used for grounding, before any AMD permutation.
+    pub(crate) fn grounding_slots(&self, row_idx: &[usize]) -> GroundingSlots {
+        let diagonal = self
+            .input_col_ptr
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                (w[0]..w[1])
+                    .find(|&p| row_idx[p] == i)
+                    .unwrap_or(usize::MAX)
+            })
+            .collect();
+        GroundingSlots { diagonal }
+    }
+
     #[inline]
     pub fn dim(&self) -> usize {
         self.n
@@ -314,6 +330,17 @@ impl Plan {
     #[inline]
     pub fn expected_values(&self) -> usize {
         self.input_col_ptr[self.n]
+    }
+}
+
+pub(crate) struct GroundingSlots {
+    diagonal: Box<[usize]>,
+}
+
+impl GroundingSlots {
+    // Match Matrix::get for a missing diagonal, including its zero sign.
+    pub(crate) fn diagonal(&self, values: &[f64], i: usize) -> f64 {
+        values.get(self.diagonal[i]).copied().unwrap_or(0.)
     }
 }
 
@@ -1387,6 +1414,19 @@ mod tests {
         let mut x = b.clone();
         plan.apply_into(&ws, &mut x).unwrap();
         assert!(a.backward_error(&x, &b) < 1e-15);
+    }
+
+    #[test]
+    fn grounding_diagonals_keep_caller_slots_and_zero_signs() {
+        let rows = [0, 1, 2, 0, 0, 2];
+        let plan = Plan::build_interior(3, &[0, 3, 4, 6], &rows).unwrap();
+        let slots = plan.grounding_slots(&rows);
+        for d in [-0., 0.125, -1.] {
+            let values = [d, 2., 3., 2., 3., -d];
+            for (i, expected) in [d, 0., -d].into_iter().enumerate() {
+                assert_eq!(slots.diagonal(&values, i).to_bits(), expected.to_bits());
+            }
+        }
     }
 
     #[test]

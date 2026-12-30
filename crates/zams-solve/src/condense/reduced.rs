@@ -1767,7 +1767,7 @@ impl NetOrigins {
     fn pack_sums(&self, matrix: &Matrix, values: &mut Vec<f64>) {
         for (i, &port) in self.ports.iter().enumerate() {
             let (mut sum, mut tail) = (0., 0.);
-            for &(j, a) in matrix.row(i) {
+            for (&(j, _), &a) in matrix.row(i).iter().zip(&values[matrix.row_slots(i)]) {
                 if self.ports[j] == port {
                     let (next, low) = crate::linear::two_sum(sum, a);
                     sum = next;
@@ -1990,13 +1990,34 @@ impl TriangularUpdates {
     }
 }
 
+struct CompiledSpd {
+    plan: Arc<ldl_railless::Plan>,
+    ws: LdlWorkspace,
+    slots: ldl_railless::GroundingSlots,
+    sets: Components,
+}
+
+impl CompiledSpd {
+    // The full symmetric pattern is fixed, but cancellations can split
+    // components at every new coefficient. Reuse storage, never the joins.
+    fn grounded(&mut self, matrix: &Matrix, ii: &[f64]) -> bool {
+        self.sets.reset(self.plan.dim() + 1);
+        check_grounding(
+            matrix,
+            Some(ii),
+            |i| self.slots.diagonal(ii, i),
+            &mut self.sets,
+        )
+    }
+}
+
 struct CompiledInterior {
     updates: Option<TriangularUpdates>,
     short_rows: Option<ShortRows>,
     origins: Option<NetOrigins>,
     // A block belongs exclusively to one worker during a build. Only
     // immutable plans and packed numeric data survive the cache merge.
-    spd: Option<(Arc<ldl_railless::Plan>, LdlWorkspace)>,
+    spd: Option<CompiledSpd>,
     matrix: Matrix,
     plan: PlanSlot,
     // At DC or exact cancellation Matrix::add omitted the zero slots.
@@ -2179,8 +2200,12 @@ impl Block {
                 let a = map.pattern;
                 let plan = ldl_railless::Plan::build_interior(n, &a.col_ptr, &a.row_idx).ok()?;
                 updates = TriangularUpdates::bind(&a, &plan);
-                let ws = LdlWorkspace::new(&plan);
-                Some((plan, ws))
+                Some(CompiledSpd {
+                    ws: LdlWorkspace::new(&plan),
+                    slots: plan.grounding_slots(&a.row_idx),
+                    sets: Components::new(n + 1),
+                    plan,
+                })
             });
             let transpose = spd.is_none().then(|| {
                 let mut slots: Vec<_> = (0..self.ii.len()).collect();
@@ -2227,9 +2252,9 @@ impl Block {
             2 => 4,
             _ => {
                 let compiled = self.sparse.as_ref().unwrap();
-                compiled.spd.as_ref().map_or(0, |(plan, _)| {
+                compiled.spd.as_ref().map_or(0, |spd| {
                     let sums = if compiled.origins.is_some() { n } else { 0 };
-                    plan.factor_nnz() + n + sums
+                    spd.plan.factor_nnz() + n + sums
                 })
             }
         };
@@ -2272,7 +2297,7 @@ impl Block {
         let columns = groups(&self.ib, &values[self.ib_slots.clone()]);
         if let InteriorFactor::Spd(plan) = &factor {
             let compiled = self.sparse.as_mut().unwrap();
-            let (_, ws) = compiled.spd.as_mut().unwrap();
+            let ws = &mut compiled.spd.as_mut().unwrap().ws;
             let ii = &values[..self.ii.len()];
             let columns: Vec<_> = columns.collect();
             let count = workers.min(columns.len());
@@ -2526,26 +2551,38 @@ enum InteriorFactor {
 // leaving two copies of G. Each strongly connected resistive component
 // must be diagonally dominant with a resolved path to a strict row.
 fn grounded_interior(a: &Matrix) -> bool {
-    check_grounding::<false>(a)
-}
-
-fn check_grounding<const SYMMETRIC: bool>(a: &Matrix) -> bool {
     let n = a.dim();
     let diagonal: Vec<_> = (0..n).map(|i| a.get(i, i)).collect();
-    let mut sets = Components::new(n + 1);
+    check_grounding(a, None, |i| diagonal[i], &mut Components::new(n + 1))
+}
+
+fn check_grounding(
+    a: &Matrix,
+    symmetric: Option<&[f64]>,
+    diagonal: impl Fn(usize) -> f64,
+    sets: &mut Components,
+) -> bool {
+    let n = a.dim();
     let limit = crate::linear::schur_warning_threshold(n);
-    for (i, &d) in diagonal.iter().enumerate() {
+    for i in 0..n {
+        let d = diagonal(i);
         let mut branches = 0.;
-        for &(j, v) in a.row(i) {
+        let packed = symmetric.map(|ii| &ii[a.row_slots(i)]);
+        for (p, &(j, stored)) in a.row(i).iter().enumerate() {
             if i == j {
                 continue;
             }
-            if !SYMMETRIC && v != a.get(j, i) {
+            let v = if let Some(row) = packed {
+                row[p]
+            } else if stored == a.get(j, i) {
+                stored
+            } else {
                 return false;
-            }
-            if d.is_sign_positive() == diagonal[j].is_sign_positive() {
+            };
+            let other = diagonal(j);
+            if d.is_sign_positive() == other.is_sign_positive() {
                 branches += v.abs();
-                if j < i && v.abs() > limit * d.abs().max(diagonal[j].abs()) {
+                if j < i && v.abs() > limit * d.abs().max(other.abs()) {
                     sets.join(j, i);
                 }
             }
@@ -2585,22 +2622,19 @@ impl InteriorFactor {
             }
             _ => {
                 let compiled = block.sparse.as_mut().unwrap();
-                for (entry, &v) in compiled.matrix.entries_mut().iter_mut().zip(ii) {
-                    entry.1 = v;
-                }
                 // Retain the grounding certificate even if roundoff would
                 // give a floating island a tiny positive final pivot.
-                if let Some((plan, ws)) = &mut compiled.spd {
+                if let Some(spd) = &mut compiled.spd {
                     // The SPD plan was bound only after checking both G and C
                     // against their transposes, including every off-diagonal.
-                    if plan.factor_into(ii, ws).is_ok()
-                        && (grounded || check_grounding::<true>(&compiled.matrix))
+                    if spd.plan.factor_into(ii, &mut spd.ws).is_ok()
+                        && (grounded || spd.grounded(&compiled.matrix, ii))
                     {
-                        ws.pack(values);
+                        spd.ws.pack(values);
                         if let Some(origins) = &compiled.origins {
                             origins.pack_sums(&compiled.matrix, values);
                         }
-                        return Ok(Self::Spd(plan.clone()));
+                        return Ok(Self::Spd(spd.plan.clone()));
                     }
                 }
                 let mut subset;
@@ -2611,6 +2645,10 @@ impl InteriorFactor {
                     }
                     (&subset, &mut compiled.subset)
                 } else {
+                    // Only the full LU fallback needs a materialized stamp.
+                    for (entry, &v) in compiled.matrix.entries_mut().iter_mut().zip(ii) {
+                        entry.1 = v;
+                    }
                     (&compiled.matrix, &mut compiled.plan)
                 };
                 let mut lu = SparseFactor::analyze_with(matrix, slot)?;
@@ -3294,6 +3332,67 @@ mod tests {
         assert!(grounded_interior(&a));
         a.add(3, 1, 0.1);
         assert!(!grounded_interior(&a));
+    }
+
+    #[test]
+    fn packed_grounding_rechecks_signed_islands_in_caller_order() -> Result<()> {
+        let mut g = Matrix::new(5);
+        branch(&mut g, 1, 2, 1.);
+        branch(&mut g, 3, 4, -1.);
+        g.add(2, 4, -0.5);
+        g.add(4, 2, -0.5);
+        g.add(1, 1, 0.25);
+        let mut c = Matrix::new(5);
+        c.add(3, 3, -1.);
+        let mut schur = PassiveSchur::new(g, c, 1, 1)?;
+        let block = &mut schur.blocks[0];
+        let compiled = block.sparse.as_mut().unwrap();
+        let spd = compiled.spd.as_mut().unwrap();
+        for (k, expected) in [(1., true), (0., false), (1e-12, false), (0.25, true)] {
+            let ii = block
+                .ii
+                .iter()
+                .map(|s| s.value(k))
+                .collect::<Result<Vec<_>>>()?;
+            let mut reference = compiled.matrix.clone();
+            for (entry, &v) in reference.entries_mut().iter_mut().zip(&ii) {
+                entry.1 = v;
+            }
+            assert_eq!(grounded_interior(&reference), expected);
+            assert_eq!(spd.grounded(&compiled.matrix, &ii), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_grounding_preserves_worker_bits_without_restamping() -> Result<()> {
+        let (g, c) = partition(MIN_CENTER_ROWS, 8);
+        let b = vec![0.125; g.dim() - M];
+        let mut reference = None;
+        for workers in [1, 4, 8] {
+            let mut schur = PassiveSchur::new(g.clone(), c.clone(), M, workers)?;
+            schur.prepare_endpoint_origins();
+            assert_eq!(schur.partitions.len(), workers);
+            let mut bits = Vec::new();
+            for k in [1., 0., 0.375, 1.] {
+                let h = schur.prepare_for_k(k)?;
+                for i in 0..M {
+                    bits.extend((0..M).map(|j| h.get(i, j).to_bits()));
+                }
+                let x = schur.expand_passive_endpoint(k, &[0.3, -0., 1., -0.1], &b)?;
+                bits.extend(x.iter().map(|v| v.to_bits()));
+                let system = &schur.cache.last().unwrap().1;
+                for (block, numeric) in schur.blocks.iter().zip(&system.blocks) {
+                    let compiled = block.sparse.as_ref().unwrap();
+                    assert!(compiled.origins.is_some());
+                    assert!(matches!(numeric.factor, InteriorFactor::Spd(_)));
+                    assert!(compiled.matrix.value_bits().all(|v| v == 1_f64.to_bits()));
+                    bits.extend(numeric.values.iter().map(|v| v.to_bits()));
+                }
+            }
+            assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
+        }
+        Ok(())
     }
 
     #[test]
