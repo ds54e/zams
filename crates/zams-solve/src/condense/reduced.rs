@@ -203,6 +203,7 @@ pub struct PassiveSchur<const TIMED: bool = false> {
     // Packed interior offset -> caller's interior offset.
     order: Vec<usize>,
     ordered_interior: bool,
+    build_by_column: bool,
     workers: usize,
     partitions: Vec<Partition>,
     cache: Vec<(u64, System)>,
@@ -246,6 +247,30 @@ fn partition_blocks(blocks: &[Block], n: usize, workers: usize) -> Vec<Partition
         start = end;
     }
     partitions
+}
+
+// Estimate one factorization and one solve per structural boundary column.
+// A single wide SPD block can dominate even with a full set of partitions.
+// Decide once per partition layout, before numeric cancellations at a given k.
+fn build_by_column(blocks: &[Block], lanes: usize) -> bool {
+    if lanes <= 1 {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut largest = 0;
+    for block in blocks {
+        let n = block.range.len();
+        let columns = block.ib.chunk_by(|a, b| a.i == b.i).count();
+        let work = n.saturating_mul(1 + columns);
+        total = total.saturating_add(work);
+        if n >= PAR_MIN_COLUMN_ROWS
+            && columns > 1
+            && block.sparse.as_ref().is_some_and(|p| p.spd.is_some())
+        {
+            largest = largest.max(work);
+        }
+    }
+    largest > total / 2
 }
 
 impl PassiveSchur {
@@ -371,6 +396,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         Ok(Self {
             boundary,
             bb,
+            build_by_column: build_by_column(&blocks, lanes),
             blocks,
             ordered_interior: order.iter().copied().eq(0..n),
             order,
@@ -474,18 +500,10 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
     fn build_system(&mut self, k: f64) -> Result<System> {
         let mut timer = PhaseTimer::<TIMED>::start();
         let mut results: Vec<_> = self.blocks.iter().map(|_| None).collect();
-        // Dispatch on one axis only. Keep balanced components factoring in
-        // parallel. For a dominant block with more columns than partitions,
-        // spend the otherwise idle worker budget on its boundary solves.
+        // Dispatch on only one axis. In column mode the outer loop runs
+        // serially, so the current block can use the entire worker budget.
         let lanes = self.partitions.len();
-        let by_column = lanes == 1
-            || (lanes < self.workers
-                && self.blocks.iter().any(|b| {
-                    b.range.len() > self.order.len() / 2
-                        && b.range.len() >= PAR_MIN_COLUMN_ROWS
-                        && b.sparse.as_ref().is_some_and(|p| p.spd.is_some())
-                        && b.ib.chunk_by(|a, b| a.i == b.i).nth(lanes).is_some()
-                }));
+        let by_column = self.build_by_column;
         let column_workers = if by_column { self.workers } else { 1 };
         let mut plans = &mut self.blocks[..];
         let mut output = &mut results[..];
@@ -1495,6 +1513,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         s.x.truncate(n);
         s.work.resize(n, 0.);
         s.partitions = partition_blocks(&s.blocks, n, s.workers);
+        s.build_by_column = build_by_column(&s.blocks, s.partitions.len());
         Ok(rows)
     }
 
@@ -2242,7 +2261,9 @@ impl Block {
     ) -> Result<Built> {
         let before = log.attempts;
         log.combined = self.refined[RefinePhase::Build as usize];
-        log.row_workers = workers;
+        // Workers split columns only. Even a singleton or a cancelled
+        // batch must take the same row certificate as a serial build.
+        log.row_workers = 1;
         let n = self.range.len();
         // The LDL layout is fixed by the symbolic plan. Reserve its tail
         // up front so packing the factor need not relocate the stamps.
@@ -3025,6 +3046,55 @@ mod tests {
         assert!(schur.prepare_for_k(0.).is_err());
         assert_eq!(schur.cache_len(), 0);
         assert_eq!(schur.stats().fallbacks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dominant_block_with_full_partitions_is_zero_ulp() -> Result<()> {
+        // Half the rows but most of the solves. The other eight blocks
+        // share boundary entries with the wide block and with each other.
+        const PORTS: usize = 9;
+        const N: usize = 2048;
+        let mut g = Matrix::new(PORTS + 2 * N);
+        let mut c = Matrix::new(g.dim());
+        for i in 0..2 * N {
+            let row = PORTS + i;
+            g.add(row, row, 0.01);
+            if i == 0 || (i >= N && i % 256 == 0) {
+                branch(&mut g, 0, row, 0.7);
+            } else {
+                branch(&mut g, row - 1, row, 1. + (i % 7) as f64 * 0.03);
+            }
+            if (7..N).contains(&i) && i % 3 == 0 {
+                branch(&mut g, row - 7, row, 0.125);
+            }
+        }
+        for j in 1..PORTS {
+            branch(&mut c, j, PORTS + j * N / PORTS, 0.13);
+        }
+        let trace = |workers| -> Result<_> {
+            let mut schur = PassiveSchur::new(g.clone(), c.clone(), PORTS, workers)?;
+            assert_eq!(schur.partitions.len(), workers);
+            let mut bits = Vec::new();
+            for k in [0., 0.375] {
+                let h = schur.prepare_for_k(k)?;
+                for i in 0..PORTS {
+                    bits.extend((0..PORTS).map(|j| h.get(i, j).to_bits()));
+                }
+                // Only one column is live at DC. The next build must
+                // actually split columns even with no spare partitions.
+                let count = if k == 0. { 1 } else { workers };
+                assert_eq!(schur.partitions[0].columns.len(), count);
+                for part in &schur.partitions {
+                    assert_eq!(part.log.row_workers, 1);
+                }
+            }
+            Ok((bits, schur.refinement_stats()))
+        };
+        let serial = trace(1)?;
+        for workers in [4, 8] {
+            assert_eq!(serial, trace(workers)?);
+        }
         Ok(())
     }
 
