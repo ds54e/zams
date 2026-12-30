@@ -214,6 +214,7 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
 #[derive(Default)]
 pub(super) struct Libraries {
     native_bsim4: NativeBsim4,
+    pub(super) bsim4_batches: Vec<Arc<Bsim4Device>>,
     warned_bsim4: Mutex<std::collections::BTreeSet<String>>,
     pub(super) last_instance: Option<InstanceBinding>,
     regroup: bool,
@@ -386,13 +387,18 @@ impl CircuitBuilder {
         let pending = std::mem::take(&mut self.libraries.native_bsim4.pending);
         let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
         for group in pending.chunks(Lane8::WIDTH) {
-            let batch = Bsim4Device::new(group, gmin, self.libraries.native_bsim4.counts.clone());
-            self.register_device(None, Arc::new(batch), true);
+            let batch = Arc::new(Bsim4Device::new(
+                group,
+                gmin,
+                self.libraries.native_bsim4.counts.clone(),
+            ));
+            self.register_device(None, batch.clone(), true);
+            self.libraries.bsim4_batches.push(batch);
         }
     }
 }
 
-struct Bsim4Device {
+pub(super) struct Bsim4Device {
     nodes: Vec<Node>,
     lanes: Vec<[usize; 9]>,
     sparse_slots: Option<Vec<usize>>,
@@ -409,6 +415,37 @@ struct Bsim4Device {
 struct Bsim4Scratch {
     tile: Bsim4Tile<Lane8>,
     unlimited: bool,
+}
+
+impl std::fmt::Debug for Bsim4Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bsim4Device")
+            .field("nodes", &self.nodes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Circuit {
+    /// Signed currents into D, G, S and B in built-in BSIM4 assembly order.
+    /// Sample the converged bias before scattering shared or grounded pins.
+    pub fn builtin_bsim4_currents<'a>(
+        &'a self,
+        x: &'a [f64],
+    ) -> Result<impl Iterator<Item = [f64; 4]> + 'a> {
+        if x.len() != self.core.init.len() {
+            return Err(error("BSIM4 bias has the wrong dimension"));
+        }
+        Ok(self.core.bsim4_batches.iter().flat_map(move |batch| {
+            let inputs = batch.inputs(|i| voltage(x, batch.nodes[i]));
+            let mut scratch = batch.scratch.lock().unwrap();
+            scratch.unlimited = false;
+            let count = batch.lanes.len();
+            scratch.tile.eval_residual_batch(&inputs[..count]);
+            // The evaluator already folds inactive private rows into the pins.
+            let pins = [0, 1, 2, 3].map(|pin| scratch.tile.current[pin]);
+            (0..count).map(move |lane| pins.map(|pin| pin.lane(lane)))
+        }))
+    }
 }
 
 impl Bsim4Device {
@@ -508,7 +545,7 @@ impl Bsim4Device {
         }
     }
 
-    fn inputs(&self, x: &[f64]) -> [Bsim4Input; 8] {
+    fn inputs(&self, read: impl Fn(usize) -> f64) -> [Bsim4Input; 8] {
         let mut inputs = [Bsim4Input {
             v: [0.; 9],
             gmin: self.gmin,
@@ -517,7 +554,7 @@ impl Bsim4Device {
             init: false,
         }; 8];
         for (input, lane) in inputs.iter_mut().zip(&self.lanes) {
-            input.v = lane.map(|i| x[i]);
+            input.v = lane.map(&read);
         }
         inputs
     }
@@ -597,7 +634,7 @@ impl DeviceEval for Bsim4Device {
         scratch.unlimited = !init;
         let tile = &mut scratch.tile;
         if init {
-            let mut inputs = self.inputs(point.x);
+            let mut inputs = self.inputs(|i| point.x[i]);
             let inputs = &mut inputs[..self.lanes.len()];
             for input in &mut *inputs {
                 input.init = true;
@@ -657,7 +694,7 @@ impl DeviceEval for Bsim4Device {
         let unlimited = std::mem::take(&mut scratch.unlimited);
         let tile = &mut scratch.tile;
         let count = self.lanes.len();
-        let mut inputs = self.inputs(old);
+        let mut inputs = self.inputs(|i| old[i]);
         let inputs = &mut inputs[..count];
         if !unlimited
             || inputs.iter().enumerate().any(|(i, input)| {

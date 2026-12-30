@@ -557,6 +557,57 @@ op1 dc"
 }
 
 #[test]
+fn builtin_bsim4_savecurrents_reports_each_pin_before_node_merging() {
+    let b = Bench::new();
+    let body = ".model n nmos level=54 vth0=.45
+Vdd dd 0 1.8
+Vg g 0 .9
+Rd dd d 5k
+M1 d g 0 0 n l=.18u w=1u
+.options savecurrents
+.op";
+    b.deck(body);
+    let op = b.ok(&["op", "case.sp"]);
+    let (header, row) = op.trim().split_once('\n').unwrap();
+    assert_eq!(
+        header,
+        "v(d),v(dd),v(g),i(vdd),i(vg),i(@m1[id]),i(@m1[ig]),i(@m1[is]),i(@m1[ib])"
+    );
+    let values: Vec<f64> = row.split(',').map(|s| s.parse().unwrap()).collect();
+    assert!((values[5] - 104.927e-6).abs() < 1e-9, "{op}");
+    assert!((values[5] + values[3]).abs() < 1e-11, "{op}");
+    assert_eq!(values[6], -values[4]);
+    assert!(values[7] < 0.);
+    assert!(values[5..].iter().sum::<f64>().abs() < 1e-15, "{op}");
+
+    // Include a short final SIMD group and private access nodes. The
+    // source current must balance all drains at each bias, including M9.
+    let mut array = String::from(".model n nmos level=14 vth0=.45 rsh=10\nVd d 0 1.2\nVg g 0 .8\n");
+    for i in 1..=9 {
+        array.push_str(&format!("M{i} d g 0 0 n l=.18u w=1u m={i} nrd=1 nrs=1\n"));
+    }
+    b.deck(&format!("{array}.options savecurrents\n.dc Vg .7 .9 .1"));
+    let dc = b.ok(&["dc", "case.sp"]);
+    let mut lines = dc.lines();
+    let names = lines.next().unwrap().split(',').collect::<Vec<_>>();
+    let col = |key: &str| names.iter().position(|&n| n == key).unwrap();
+    let rows = lines.collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let x: Vec<f64> = row.split(',').map(|s| s.parse().unwrap()).collect();
+        let drain = |i| x[col(&format!("i(@m{i}[id])"))];
+        assert!(
+            drain(1) > 0. && (drain(9) - 9. * drain(1)).abs() < 1e-11,
+            "{row}"
+        );
+        assert!(
+            (x[col("i(vd)")] + (1..=9).map(drain).sum::<f64>()).abs() < 1e-10,
+            "{row}"
+        );
+    }
+}
+
+#[test]
 fn cold_home_rejects_unsupported_model_and_instance_inputs() {
     let b = Bench::new();
     fs::create_dir(b.0.join("engines")).unwrap();
