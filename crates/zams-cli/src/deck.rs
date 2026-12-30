@@ -60,7 +60,7 @@ pub(super) fn voltage_terminals(label: &str) -> Result<(&str, Option<&str>)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Probe {
+pub enum Probe {
     /// Canonical observable label, bound by the waveform or bias sampler.
     Device(String),
     Voltage(String),
@@ -168,7 +168,7 @@ impl fmt::Display for Probe {
 // Workers cache their own networks and builders. All native handles and
 // their receipt checks belong to the plan that loads them.
 #[derive(Default)]
-pub(super) struct ModelCache {
+pub struct ModelCache {
     pub builder: Arc<Mutex<zams_solve::DeckModelCache>>,
     networks: crate::touchstone::Cache,
 }
@@ -267,15 +267,15 @@ pub(crate) enum TransientProbes {
     Verify(OnceLock<Option<crate::wave::raw::PublicState>>),
 }
 
-pub(super) struct LoadedDeck {
-    pub info: Option<crate::analysis::info::Request>,
+pub struct LoadedDeck {
+    pub(crate) info: Option<crate::analysis::info::Request>,
     pub geometry_scale: f64,
-    pub selected_cells: Vec<crate::front::BinCell>,
+    pub(crate) selected_cells: Vec<crate::front::BinCell>,
     pub instance_cells: BTreeMap<String, String>,
     probe_tnom: BTreeMap<String, f64>,
-    pub stitched: crate::rc::stitch::Origins,
+    pub(crate) stitched: crate::rc::stitch::Origins,
     pub rc_range: std::sync::OnceLock<std::ops::Range<usize>>,
-    pub saves: crate::cards::SaveSet,
+    pub(crate) saves: crate::cards::SaveSet,
     pub base: SpiceDeck,
     /// Library verification, PDK resolution and loading during elaboration.
     pub osdi_load: Duration,
@@ -283,14 +283,14 @@ pub(super) struct LoadedDeck {
     pub osdi_libraries: Vec<Arc<zams_osdi::OsdiLibrary>>,
     pub uic: bool,
     pub(super) line_domain: crate::mtline::Domain,
-    pub rf: crate::rf::Deck,
+    pub(crate) rf: crate::rf::Deck,
     // These describe the element arguments. Keep them out of the
     // non-element state compared by design and optimization stencils.
     pub sensitivity_nominals: BTreeMap<String, (f64, f64)>,
     pub(super) nports: Vec<crate::touchstone::Bound>,
     pub(crate) typed: Vec<(Arc<TypedLaw>, PathBuf)>,
-    pub four: Vec<crate::four::Request>,
-    pub soa: Vec<crate::soa::Monitor>,
+    pub(crate) four: Vec<crate::four::Request>,
+    pub(crate) soa: Vec<crate::soa::Monitor>,
     pub measures: Vec<crate::measure::Measure>,
     pub inputs: BTreeSet<std::path::PathBuf>,
     pub(super) extra: Vec<crate::devices::LocatedExtra>,
@@ -304,12 +304,12 @@ pub(super) struct LoadedDeck {
     display_names: OnceLock<BTreeMap<String, String>>,
     spice_spellings: OnceLock<BTreeMap<String, String>>,
     probe_index: OnceLock<zams_solve::Result<ProbeIndex>>,
-    pub device_index: OnceLock<crate::analysis::op::DeviceIndex>,
-    pub op_bias: OnceLock<crate::analysis::op::AcBias>,
-    pub transient_probes: Option<TransientProbes>,
-    pub grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
+    pub(crate) device_index: OnceLock<crate::analysis::op::DeviceIndex>,
+    pub(crate) op_bias: OnceLock<crate::analysis::op::AcBias>,
+    pub(crate) transient_probes: Option<TransientProbes>,
+    pub(crate) grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
     pub coordinates: BTreeMap<String, f64>,
-    pub dc_list: Option<DcList>,
+    pub(crate) dc_list: Option<DcList>,
     pub standalone_dc_table: bool,
     current_multipliers: BTreeMap<String, f64>,
 }
@@ -341,7 +341,7 @@ pub(super) fn first_numeric(card: &zams_solve::ModelCard, key: &str) -> Option<f
 
 // Built-in MOS1 and BSIM4 stamps consume no OSDI slots. In mixed decks
 // the next loaded device must retain its own OP variables and trial edits.
-pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
+pub fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
     if !matches!(e.kind, 'm' | 'n') {
         return false;
     }
@@ -1021,7 +1021,7 @@ impl LoadedDeck {
         Ok(builder)
     }
 
-    pub fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
+    pub(crate) fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
         let (builder, noise) = self.assemble(true, None, None)?;
         Ok((self.finish_circuit(builder)?, noise))
     }
@@ -1142,7 +1142,7 @@ impl LoadedDeck {
         }))
     }
 
-    pub(super) fn builder_with_drives(
+    pub fn builder_with_drives(
         &self,
         drives: &mut BTreeMap<Node, crate::devices::VoltageDrive>,
     ) -> Result<zams_solve::CircuitBuilder> {
@@ -1429,7 +1429,7 @@ impl LoadedDeck {
     }
 }
 
-pub(super) fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
+pub fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
     load_single_deck(path, flags, false, None)
 }
 
@@ -1490,13 +1490,13 @@ pub(super) fn single_point(
     plan.point(0, &plan.models)
 }
 
-pub(super) struct DeckPlan<'a> {
+pub struct DeckPlan<'a> {
     #[cfg(feature = "embedded")]
     embedded: bool,
     stitched: &'a crate::rc::stitch::Origins,
     requested: String,
     deferred_sources: Option<Mutex<BTreeSet<PathBuf>>>,
-    pub saves: crate::cards::SaveSet,
+    pub(crate) saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
     draw_island: &'a str,
     phase_units: Option<&'a crate::cards::PhaseUnits>,
@@ -1522,7 +1522,7 @@ pub(super) struct DeckPlan<'a> {
     flags: &'a BTreeMap<String, String>,
 }
 pub(crate) type Inputs = (crate::cards::Cards, Option<Arc<crate::rc::Network>>);
-pub(super) fn load_inputs(
+pub fn load_inputs(
     path: &Path,
     flags: &BTreeMap<String, String>,
     meters: bool,
@@ -1908,7 +1908,7 @@ impl<'a> DeckPlan<'a> {
         Self::with_grid_ledger(cards, flags, parasitics, None, "tran")
     }
 
-    pub fn with_grid_ledger(
+    pub(crate) fn with_grid_ledger(
         cards: &'a crate::cards::Cards,
         flags: &'a BTreeMap<String, String>,
         parasitics: Option<Arc<crate::rc::Network>>,
@@ -2117,7 +2117,7 @@ impl<'a> DeckPlan<'a> {
     }
 
     /// Campaign adjoints must perturb the same draw families sampled by MC.
-    pub fn frozen_trial(
+    pub(crate) fn frozen_trial(
         &self,
         index: usize,
         ledger: &crate::front::DrawLedger,
@@ -2146,7 +2146,7 @@ impl<'a> DeckPlan<'a> {
         )
     }
 
-    pub fn latent_trial(
+    pub(crate) fn latent_trial(
         &self,
         index: usize,
         ledger: &crate::front::DrawLedger,
@@ -2159,7 +2159,7 @@ impl<'a> DeckPlan<'a> {
         )
     }
 
-    pub fn frozen_point(
+    pub(crate) fn frozen_point(
         &self,
         index: usize,
         ledger: &crate::front::DrawLedger,

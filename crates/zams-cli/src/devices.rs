@@ -1061,7 +1061,7 @@ fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
 
 // At a print time inside a step, a grounded ideal source fixes its node
 // exactly. Sample the bound controls, not a polynomial fit to the output.
-pub(crate) struct VoltageDrive {
+pub struct VoltageDrive {
     expr: Expr,
     nodes: Vec<Node>,
     sign: f64,

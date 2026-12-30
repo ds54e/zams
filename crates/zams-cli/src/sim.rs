@@ -1550,7 +1550,7 @@ mod rc_startup {
     }
 }
 
-pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+pub fn run(mut args: Vec<String>) -> Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--dwr-audit") {
         args.remove(i);
         return dwr::run(args, "--json-out");
@@ -3588,7 +3588,7 @@ pub(super) fn configure_measurements(
 }
 
 #[derive(PartialEq, Clone, Copy)]
-pub(super) enum Landing {
+pub enum Landing {
     Regular,
     Replay,
     ModulationJump,
@@ -3613,7 +3613,7 @@ fn flight_record_path(path: &str, point: usize, points: usize) -> Result<std::pa
     Ok(path.with_file_name(name))
 }
 
-pub(super) fn start_transient(
+pub fn start_transient(
     deck: &LoadedDeck,
     circuit: zams_solve::Circuit,
     mut config: zams_solve::Config,
@@ -3651,7 +3651,7 @@ pub(super) fn start_transient(
     Ok(sim)
 }
 
-pub(super) fn prepare_transient(
+pub fn prepare_transient(
     sim: &mut Simulator,
     deck: &LoadedDeck,
     resistances: &crate::devices::resistance::Resistances,
@@ -3678,7 +3678,7 @@ fn measurement_projection(deck: &LoadedDeck, sim: &Simulator) -> Projection {
         })
 }
 
-pub(super) fn advance(
+pub fn advance(
     sim: &mut Simulator,
     deck: &LoadedDeck,
     stop: f64,

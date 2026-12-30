@@ -107,9 +107,11 @@ jobs:
           fi
           python3 scripts/check_workspace_dag.py --base "$BASE_SHA"
           python3 scripts/check_test_migration_ledger.py "$BASE_SHA"
+      - name: Check Rust source links and Cargo target roots
+        run: python3 scripts/check_source_links.py
       - name: Test charter gates, baseline manifests and workspace governance
         run: |
-          python3 -m unittest scripts/tests/test_charter_gates.py \
+          python3 -m unittest scripts/tests/test_charter_gates.py scripts/tests/test_source_links.py \
             scripts/tests/test_baseline_manifest.py scripts/tests/test_workspace_governance.py
       - name: Test Linux ELF verification, OSDI archives and release signing
         run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_build_osdi_archive.py scripts/tests/test_sign_osdi_manifest.py scripts/tests/test_public_workflows.py
@@ -118,6 +120,26 @@ jobs:
       - name: Reject external tool calls that bypass the test oracles
         run: python3 scripts/ci_mirror.py --lint-oracles --strict
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+
+  embedded:
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
+    timeout-minutes: 75
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+      - name: Install CLI build tools, simulators and FST dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc lld iverilog verilator zlib1g-dev
+          test -f /usr/share/verilator/include/gtkwave/fstapi.c
+      - run: cargo fetch --locked
+      - name: Test embedded CLI analyses
+        run: cargo test --offline --locked -p zams-cli --lib --features embedded --no-fail-fast
 
   check-windows-cross:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -601,7 +623,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() && github.repository == 'ds54e/zams' }}
-    needs: [docs, lint, check-windows-cross, test, test-windows, test-macos, cosim-runners, release]
+    needs: [docs, lint, embedded, check-windows-cross, test, test-windows, test-macos, cosim-runners, release]
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
@@ -610,6 +632,7 @@ jobs:
           DOCS_RES: ${{ needs.docs.result }}
           RUN_CODE: ${{ needs.docs.outputs.run_code }}
           LINT_RES: ${{ needs.lint.result }}
+          EMBEDDED_RES: ${{ needs.embedded.result }}
           WIN_CROSS_RES: ${{ needs.check-windows-cross.result }}
           TEST_RES: ${{ needs.test.result }}
           MAC_RES: ${{ needs.test-macos.result }}
@@ -621,6 +644,7 @@ jobs:
           test "$DOCS_RES" = "success"
           if [[ "$RUN_CODE" == "false" ]]; then
             test "$LINT_RES" = "skipped"
+            test "$EMBEDDED_RES" = "skipped"
             test "$WIN_CROSS_RES" = "skipped"
             test "$TEST_RES" = "skipped"
             test "$WIN_RES" = "skipped"
@@ -629,6 +653,7 @@ jobs:
             test "$REL_RES" = "skipped"
           else
             test "$LINT_RES" = "success"
+            test "$EMBEDDED_RES" = "success"
             test "$WIN_CROSS_RES" = "success"
             test "$TEST_RES" = "success"
             test "$WIN_RES" = "success"

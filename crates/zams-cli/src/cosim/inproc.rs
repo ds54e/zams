@@ -22,6 +22,8 @@ pub mod layout;
 pub(crate) mod wire;
 #[path = "../../../../tools/zams-cosim-runner-core/src"]
 mod runner {
+    // Shared codec sources inherit this host's Send + Sync error type.
+    use super::Result;
     // The standalone transport is exercised only by the parity tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) mod bridge;

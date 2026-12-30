@@ -1079,7 +1079,7 @@ pub struct RawPlot<'a> {
 /// Rows contain Hz, output and input amplitude densities, then one output
 /// density per source in the supplied order. Source names omit `onoise_`.
 #[allow(dead_code, reason = "In-memory RAW builder")]
-pub(crate) fn noise_plot<'a>(
+pub fn noise_plot<'a>(
     title: &'a str,
     encoding: Encoding,
     contributors: &'a [&'a str],
@@ -1099,7 +1099,7 @@ pub(crate) fn noise_plot<'a>(
 /// Supply Hz and the complex return ratio. Magnitude and principal phase
 /// in degrees are derived while writing, without duplicating the sweep.
 #[allow(dead_code, reason = "In-memory RAW builder")]
-pub(crate) fn stb_plot<'a>(title: &'a str, encoding: Encoding, rows: Rows<'a>) -> RawPlot<'a> {
+pub fn stb_plot<'a>(title: &'a str, encoding: Encoding, rows: Rows<'a>) -> RawPlot<'a> {
     RawPlot {
         title,
         encoding,
@@ -1112,7 +1112,7 @@ pub(crate) fn stb_plot<'a>(title: &'a str, encoding: Encoding, rows: Rows<'a>) -
 /// Each row starts with Hz, followed by the square scattering matrix in
 /// input-port order (S11, S21, ..., S12, S22, ...).
 #[allow(dead_code, reason = "In-memory RAW builder")]
-pub(crate) fn sp_plot<'a>(
+pub fn sp_plot<'a>(
     title: &'a str,
     encoding: Encoding,
     ports: usize,
@@ -1129,7 +1129,7 @@ pub(crate) fn sp_plot<'a>(
 
 /// Harmonic frequency in Hz, then Fourier coefficients in probe order.
 #[allow(dead_code, reason = "In-memory RAW builder")]
-pub(crate) fn hb_plot<'a>(
+pub fn hb_plot<'a>(
     title: &'a str,
     encoding: Encoding,
     probes: &'a [&'a str],
@@ -1146,7 +1146,7 @@ pub(crate) fn hb_plot<'a>(
 
 /// Time in seconds, then steady-state waveforms in probe order.
 #[allow(dead_code, reason = "In-memory RAW builder")]
-pub(crate) fn pss_plot<'a>(
+pub fn pss_plot<'a>(
     title: &'a str,
     encoding: Encoding,
     probes: &'a [&'a str],
@@ -1163,7 +1163,7 @@ pub(crate) fn pss_plot<'a>(
 
 /// Offset in Hz, one-sided phase PSD in rad²/Hz and SSB level in dBc/Hz.
 #[allow(dead_code, reason = "In-memory RAW builder")]
-pub(crate) fn pnoise_plot<'a>(title: &'a str, encoding: Encoding, rows: Rows<'a>) -> RawPlot<'a> {
+pub fn pnoise_plot<'a>(title: &'a str, encoding: Encoding, rows: Rows<'a>) -> RawPlot<'a> {
     RawPlot {
         title,
         encoding,
@@ -1236,7 +1236,7 @@ enum Publication {
 /// Publish all trials in one transaction, numbered from zero in CLI run order.
 /// Each trial keeps its own title, analysis schema, encoding and point count.
 #[allow(dead_code, reason = "In-memory RAW builder")]
-pub(crate) fn mc_multi_plot(path: impl AsRef<Path>, trials: &[RawPlot<'_>]) -> io::Result<()> {
+pub fn mc_multi_plot(path: impl AsRef<Path>, trials: &[RawPlot<'_>]) -> io::Result<()> {
     mc_multi_plot_from(path, trials, 0)
 }
 

@@ -1,9 +1,10 @@
 //! V4 transport. The layout is authenticated before the first public Sense.
+use super::Result;
 use crate::{
     portable_sha::{hex, sha256_bytes},
     wire,
     wire_v4_batch::BinaryFrameCodec,
-    FrameV4, ProtocolCapabilities, Result,
+    FrameV4, ProtocolCapabilities,
 };
 use std::io::{BufRead, Write};
 pub fn digest(offer: &str) -> String {

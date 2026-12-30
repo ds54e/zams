@@ -2,7 +2,9 @@
 //! probes use the same deck loader, OP/DC solver and typed SPICE3 writer
 //! as the CLI, through a small standalone host built only for live runs.
 #[cfg(not(test))]
-include!("../src/main.rs");
+use std::{collections::BTreeMap, env, path::Path};
+#[cfg(not(test))]
+use zams_cli::test_support::{analysis, deck, wave, Result};
 
 #[cfg(not(test))]
 #[forbid(unsafe_code)]
@@ -131,9 +133,7 @@ mod live {
         }
     }
 
-    // Including main.rs in the test harness would register every CLI unit
-    // test, including tests requiring PSP103 whenever ZAMS_OSDI_DIR is set.
-    // Compile it as a library instead. Ask Cargo for the exact dependency
+    // Compile the export helper as a library. Ask Cargo for the exact dependency
     // paths so stale artifacts from other profiles are never selected.
     fn build_host(dir: &Path) -> PathBuf {
         use zams_cli::cosim_config::reader::Json;

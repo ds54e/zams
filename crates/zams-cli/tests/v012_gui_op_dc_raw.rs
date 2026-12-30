@@ -1,5 +1,11 @@
 //! Exercise the binary's deck loader and OP/DC writer with real solver biases.
-include!("../src/main.rs");
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::Command,
+};
+use zams_cli::test_support::{analysis, deck, Result, Scratch};
 
 #[path = "../../zams-osdi/tests/support/bsim4_ecl.rs"]
 mod bsim4;

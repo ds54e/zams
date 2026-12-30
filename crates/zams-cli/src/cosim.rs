@@ -16,13 +16,11 @@ mod held;
 pub(super) mod help;
 mod ie_report;
 mod incremental;
+pub mod inproc;
 mod io;
 mod islands;
 mod jitter;
-#[cfg(feature = "embedded")]
-mod layout;
-#[cfg(not(feature = "embedded"))]
-use zams_cli::cosim::inproc::layout;
+use inproc::layout;
 mod observe;
 mod output;
 mod pipe;

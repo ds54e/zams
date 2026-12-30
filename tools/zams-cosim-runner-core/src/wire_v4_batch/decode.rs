@@ -1,11 +1,12 @@
 //! Read and validate a complete envelope before exposing its first tick.
+use super::Result;
 use super::{
     check_legacy_size,
     framing::{header, is_extension, payload, Packet},
     values::{list, take},
     BinaryFrameCodec, FrameKind, Tick, Values, HEADER, MAX_BATCH,
 };
-use crate::{wire_v4::CHECKPOINT_VERSION, FrameV4, Result};
+use crate::{wire_v4::CHECKPOINT_VERSION, FrameV4};
 use std::io::Read;
 use FrameKind::*;
 
