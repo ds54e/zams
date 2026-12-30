@@ -211,6 +211,28 @@ pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
     (capture, reports)
 }
 
+// Report files are removed from argv before the deck is loaded. Check
+// their canonical destinations again as the reader discovers dependencies.
+pub(crate) fn protect_reports(is_input: impl Fn(&Path) -> bool) -> Result<()> {
+    if !outcome::json() {
+        return Ok(());
+    }
+    let mut report = outcome::report();
+    if let Some(path) = report
+        .csv_files
+        .iter()
+        .chain(&report.json_files)
+        .find(|p| is_input(p))
+    {
+        let error = outcome::output(format!("output would overwrite input {}", path.display()));
+        // JSON can also be published on failure, including a failed trial.
+        report.json_files.clear();
+        report.csv_files.clear();
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn prepare(args: &mut Vec<String>) -> Result<()> {
     if let Some(i) = power_fsm_input(args) {
         match args.get(i).map(String::as_str) {
@@ -990,11 +1012,31 @@ fn publish(command: &str, text: &str) -> Result<()> {
     crate::batch_plan::publish_staged(staged, recheck)
 }
 
-pub fn finish(command: &str) -> String {
+pub fn finish(command: &str, args: &[String]) -> String {
     let (bytes, exit, artifacts) = {
         let mut r = outcome::report();
         (std::mem::take(&mut r.body), r.exit, r.artifacts.len())
     };
+    // Usage errors can precede the regular deck load. Use the batch
+    // reader's partial input inventory before replacing an existing report.
+    if exit == Exit::Usage && !outcome::report().json_files.is_empty() {
+        let positional = args
+            .iter()
+            .filter(|a| *a != "--json")
+            .nth(1)
+            .filter(|arg| crate::DECK_GRAMMAR.positional(command, arg).is_some());
+        if let Some(name) = args
+            .windows(2)
+            .find(|p| p[0] == "--netlist")
+            .map(|p| &p[1])
+            .or(positional)
+        {
+            crate::batch_plan::protect_existing_reports(&crate::cards::deck_path(
+                Path::new("."),
+                name,
+            ));
+        }
+    }
     let text = String::from_utf8_lossy(&bytes);
     if exit != Exit::Output {
         if let Err(e) = publish(command, &text) {

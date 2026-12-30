@@ -161,6 +161,20 @@ impl Options {
 fn deck_inputs(path: &Path) -> BTreeSet<PathBuf> {
     let mut cards = Cards::default();
     let _ = Cards::load_root(&mut cards, path, Some("tran"), None);
+    // A usage error can precede nport binding. Reserve file operands
+    // from the available SPICE cards without fitting any networks.
+    for line in &cards.lines {
+        let (name, args) = cards::split(&line.text);
+        if name.starts_with(['y', 'Y']) {
+            if let (Some(origin), Ok(port)) = (&line.source, crate::touchstone::spice_args(args)) {
+                if let Ok(path) =
+                    cards::nport_path(port.file, origin).and_then(|p| Ok(p.canonicalize()?))
+                {
+                    cards.inputs.insert(path);
+                }
+            }
+        }
+    }
     // Guarded SPICE includes are opened only during point selection.
     if cards
         .lines
@@ -191,7 +205,7 @@ fn protect_reports(inputs: &BTreeSet<PathBuf>) {
 }
 
 // Argument errors can publish JSON before the normal deck load records inputs.
-fn protect_existing_reports(path: &Path) {
+pub(super) fn protect_existing_reports(path: &Path) {
     if path.as_os_str().is_empty() {
         outcome::report().json_files.retain(|file| !file.exists());
     } else if outcome::report().json_files.iter().any(|f| f.exists()) {

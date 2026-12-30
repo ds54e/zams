@@ -1,6 +1,6 @@
 //! Cold, same-binary transient replays on sim's lossless print grid.
 use crate::{
-    cards::Cards, compile::digest, deck, help, machine, outcome, parse_flags_with_inputs,
+    compile::digest, deck, help, machine, outcome, parse_flags_with_inputs,
     probe_core::crossing_coordinate, quoted, regular_output_path, Exit, Result, Scratch,
 };
 use std::{
@@ -438,10 +438,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .map(|s| regular_output_path(Path::new(s)))
         .transpose()
         .map_err(outcome::output)?;
-    if let Some(path) = &out {
-        let cards = Cards::load_for_analysis(deck, false, Some("tran"), false, None)?;
-        if cards.inputs.contains(path) {
-            return Err(outcome::output("certificate would overwrite a deck input"));
+    if let Some(path) = out.as_ref().filter(|path| path.exists()) {
+        // The child solves bind external networks after parsing the cards.
+        let loaded = deck::load_transient_deck(deck, &flags)?;
+        if loaded.inputs.contains(path) {
+            return Err(outcome::output(format!(
+                "output would overwrite input {}",
+                path.display()
+            )));
         }
     }
     let deck_id = digest(BufReader::new(File::open(deck)?))?;

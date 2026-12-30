@@ -1952,7 +1952,10 @@ impl Cards {
             check_ie_invariance,
             ..self
         };
-        Self::load_root(&mut cards, path, analysis, None)?;
+        let loaded = Self::load_root(&mut cards, path, analysis, None);
+        // Protect already-read inputs even if a later card was malformed.
+        crate::machine::protect_reports(|path| cards.inputs.contains(path))?;
+        loaded?;
         // The frequency override selects AC rows and Spectre epochs. Once
         // selected, keep the ordinary sensitivity elaboration and axes.
         if analysis == Some("ac-sens") {

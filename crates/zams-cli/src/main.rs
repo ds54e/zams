@@ -537,7 +537,7 @@ fn main() -> ExitCode {
         }
     }
     if outcome::json() && (sim_csv || writer.is_some()) {
-        let doc = machine::finish(command);
+        let doc = machine::finish(command, &args);
         if let Some(out) = writer.as_mut().filter(|_| json) {
             if let Err(e) = writeln!(out, "{doc}").and_then(|_| out.flush()) {
                 if e.kind() != io::ErrorKind::BrokenPipe {

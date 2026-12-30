@@ -53,6 +53,7 @@ impl Files {
     }
 
     fn read(&self, path: &Path, spectre: bool) -> Result<Points> {
+        crate::machine::protect_reports(|output| output == path)?;
         let key = (path.to_owned(), spectre);
         if let Some(points) = self.data.read().unwrap().get(&key) {
             return Ok(points.clone());

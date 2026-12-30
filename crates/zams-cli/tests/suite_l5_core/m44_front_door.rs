@@ -48,6 +48,80 @@ impl Bench {
 }
 
 #[test]
+fn issue_1559_reports_and_cert_protect_deck_inputs() {
+    let b = Bench::new();
+    b.write(
+        "test.sp",
+        "external inputs
+.include models.inc
+V1 a 0 dc 1 ac 1 pwl file=stim.csv
+R1 a b {rx}
+C1 b 0 1n
+.tran 100n 10u
+.ac dec 1 1k 1meg
+.noise v(b) V1 dec 1 1k 1k
+.end",
+    );
+    b.write("models.inc", ".param rx=1k\n");
+    b.write("stim.csv", "0,0\n1u,1\n10u,1\n");
+    let reject = |args: &[&str], file: &str| {
+        let path = b.0.join(file);
+        let before = fs::read(&path).unwrap();
+        let (code, _, err) = b.run(args);
+        assert!(
+            code != 0 && err.contains("output would overwrite input"),
+            "{args:?} {code} {err}"
+        );
+        assert_eq!(fs::read(path).unwrap(), before, "{args:?}");
+    };
+    for cmd in ["ac", "op", "dc", "noise", "mc"] {
+        let mut args = vec![cmd, "--netlist", "test.sp", "-o", "stim.csv"];
+        if cmd != "op" {
+            args.extend(["--probe", "v(b)"]);
+        }
+        if cmd == "mc" {
+            args.extend(["--runs", "2"]);
+        }
+        reject(&args, "stim.csv");
+    }
+    for cmd in ["op", "sim"] {
+        reject(
+            &[cmd, "--netlist", "test.sp", "--json-out", "models.inc"],
+            "models.inc",
+        );
+    }
+    b.write(
+        "port.sp",
+        "two-port
+V1 a 0 pulse(0 1 0 100p 100p 5n 10n)
+R1 a b 50
+Y1 b 0 c 0 nport file=p.s2p
+R2 c 0 50
+.tran 100p 10n
+.end",
+    );
+    b.write(
+        "p.s2p",
+        "# GHz S RI R 50\n0.001 0.3 0 0.7 0 0.7 0 0.3 0\n100 0.3 0 0.7 0 0.7 0 0.3 0\n",
+    );
+    reject(
+        &["cert", "port.sp", "--probe", "c", "--out", "p.s2p"],
+        "p.s2p",
+    );
+    // Failed commands also publish JSON diagnostics by default.
+    for (deck, file) in [("test.sp", "stim.csv"), ("port.sp", "p.s2p")] {
+        b.write(file, "bad data");
+        reject(&["op", deck, "--json-out", file], file);
+    }
+    let (exit, _, _) = b.run(&["op", "test.sp", "--bogus", "--json-out", "models.inc"]);
+    assert_eq!(exit, 2);
+    assert_eq!(
+        fs::read_to_string(b.0.join("models.inc")).unwrap(),
+        ".param rx=1k\n"
+    );
+}
+
+#[test]
 fn spice_titles_and_macros_match_the_equivalent_subcircuit() {
     let b = Bench::new();
     let divider = "divider

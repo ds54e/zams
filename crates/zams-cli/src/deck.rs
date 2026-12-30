@@ -2605,6 +2605,8 @@ impl<'a> DeckPlan<'a> {
             .drain(..)
             .map(|instance| networks.bind(instance, &mut inputs, self.campaign_sources, lumped))
             .collect::<Result<_>>()?;
+        // A selected include or a bound nport can add inputs at this point.
+        crate::machine::protect_reports(|path| inputs.contains(path))?;
         // File sources are registered directly with named_current, outside
         // SpiceDeck. Their nominal samples and phasors already include M.
         for (device, _) in &extra {
