@@ -2501,6 +2501,11 @@ impl Cards {
         let scope = Cards {
             invocation: self.invocation,
             lines,
+            // Output selection precedes finish_overrides on the full deck.
+            sets: self
+                .pending_overrides
+                .as_ref()
+                .map_or_else(Vec::new, |cli| cli.sets.clone()),
             preloaded: CardCache {
                 control_sources: Some(sources),
                 ..cache.clone()
@@ -2864,7 +2869,7 @@ pub(crate) struct CardCache {
     // Deferred includes must lower control sweeps and measurements in
     // the same mode as eager includes, including during batch planning.
     invocation: Invocation,
-    control_sources: Option<crate::front::Sources>,
+    pub(crate) control_sources: Option<crate::front::Sources>,
     // The batch planner has already copied selected top-level analysis
     // and measurement cards out of deferred includes in declaration order.
     pub(crate) batch_scheduled: bool,

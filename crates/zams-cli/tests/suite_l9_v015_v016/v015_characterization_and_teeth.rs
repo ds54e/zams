@@ -198,6 +198,40 @@ fn set_uses_spice_scalars_and_requires_a_parameter_or_reference() {
 }
 
 #[test]
+fn set_selects_conditional_output_cards() {
+    for output in [".save", ".print tran"] {
+        let f = Fixture::new(&format!(
+            "Conditional outputs
+.param q=0
+V1 a 0 {{supply}}
+R1 a o 1k
+R2 o 0 1k
+.tran 1n 1n
+.if (q==1)
+{output} v(o)
+.else
+{output} v(a)
+.endif
+.end"
+        ));
+        let run = |flag, code| f.run(&["sim", "dut.sp", "--set", "supply=2", "--set", flag], code);
+        for (flag, column, value) in [("q=1", "v(o)", 1.), ("q=0", "v(a)", 2.)] {
+            let csv = run(flag, 0).0;
+            let (header, row) = csv.trim().split_once('\n').unwrap();
+            assert_eq!(header, format!("time_s,{column}"));
+            assert_eq!(
+                row.split_once(',').unwrap().1.parse::<f64>().unwrap(),
+                value
+            );
+        }
+        assert!(run("q=0,1", 3)
+            .1
+            .contains("conditional output cards change"));
+        assert!(run("missing=1", 3).1.contains("unknown --set parameter"));
+    }
+}
+
+#[test]
 fn set_preserves_a_same_named_independent_source_sweep() {
     let f = Fixture::new(
         "separate namespaces

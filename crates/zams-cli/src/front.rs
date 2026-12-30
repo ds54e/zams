@@ -6624,7 +6624,9 @@ impl<'a> Block<'a> {
         let (known, sources) = self.set_targets(cards, seed, prior)?;
         for set in sets {
             let name = &set.name;
-            if !known.contains(name.as_str()) {
+            // The control projection omits device expressions. Only the
+            // complete deck can reject a name used exclusively by a device.
+            if cards.preloaded.control_sources.is_none() && !known.contains(name.as_str()) {
                 return Err(format!("unknown --set parameter {name:?}").into());
             }
         }
