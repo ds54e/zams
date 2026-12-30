@@ -2319,3 +2319,80 @@ echo count=$&count
         assert_eq!(out.matches("count=1\n").count(), 1, "{out}");
     });
 }
+
+#[test]
+fn control_rejects_conflicting_sweep_decisions_before_branching_or_editing() {
+    let deck = "limit
+.param rr=9k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 9k 1k
+.control
+op
+COMMAND
+.endc
+.end";
+    let cases = [
+        deck.to_owned(),
+        deck.replace("list 9k 1k", "list 1k 9k"),
+        deck.replace(".step param rr list 9k 1k", "")
+            .replace("\n.endc", "\n.endc\n.alter low\n.param rr=1k"),
+    ];
+    for case in cases {
+        for command in [
+            "if v(out) > 0.8\necho FAIL $&v(out)\nelse\necho PASS $&v(out)\nend",
+            "while $&v(out) > 0.8\nquit\nend",
+            "dowhile v(out) > 0.8\nend",
+            "foreach value $&v(out)\necho $value\nend",
+            "alter v1 = 1/v(out)\nop\nprint v(out)",
+            "alter v1 = 1/$&v(out)\nop\nprint v(out)",
+        ] {
+            for flags in [&[][..], &["-b"]] {
+                let b = Bench::new();
+                let out = b
+                    .command(&case.replace("COMMAND", command))
+                    .args(flags)
+                    .arg("bench.sp")
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(3), "{command}: {out:?}");
+                let message = String::from_utf8(out.stderr).unwrap();
+                assert!(
+                    message.contains("differs across") && message.contains("setplot"),
+                    "{message}"
+                );
+                assert!(!String::from_utf8_lossy(&out.stdout).contains("PASS"));
+            }
+        }
+    }
+}
+
+#[test]
+fn control_accepts_agreeing_sweep_decisions_and_explicit_plot_selection() {
+    let deck = "limit
+.param rr=9k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 9k 1k
+.control
+op
+if v(out) > 0.4
+print v(out)
+end
+alter v1=2*v(in)
+op
+print v(in)
+setplot op2
+if v(out) < 0.8
+echo LOW
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(out)"), [0.9, 0.5]);
+        assert_eq!(printed(out, "v(in)"), [2., 2.]);
+        assert_eq!(out.matches("LOW\n").count(), 1);
+    });
+}

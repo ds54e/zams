@@ -1440,9 +1440,6 @@ impl State {
         plots: &mut Vec<Plot>,
     ) -> Result<()> {
         match cmd.to_ascii_lowercase().as_str() {
-            "alter" | "alterparam" | "altermod" => {
-                self.alter(origin, &cmd.to_ascii_lowercase(), args)?
-            }
             "reset" => {
                 self.reset();
                 // Build every analysis between resets from the same draw.
@@ -1797,6 +1794,10 @@ impl Session<'_> {
                 }
                 if cmd.eq_ignore_ascii_case("print") || cmd.eq_ignore_ascii_case("echo") {
                     return vm.display(cmd.eq_ignore_ascii_case("echo"), args, self.plan);
+                }
+                let command = cmd.to_ascii_lowercase();
+                if matches!(command.as_str(), "alter" | "alterparam" | "altermod") {
+                    return vm.alter(origin, &command, args);
                 }
                 let expanded = vm.expand(args)?;
                 let args = expanded.as_str();
