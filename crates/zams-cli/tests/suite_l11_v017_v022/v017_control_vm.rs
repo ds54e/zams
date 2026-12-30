@@ -2344,3 +2344,61 @@ print g
         }
     });
 }
+
+#[test]
+fn issue_1478_setscale_and_unlet_apply_to_each_live_plot() {
+    for cases in [".step param rr list 1k 3k", ".alter load\n.param rr=3k"] {
+        let deck = format!(
+            "divider
+.param rr=1k
+V1 in 0 1
+R1 in out {{rr}}
+R2 out 0 1k
+.control
+op
+setscale out
+wrdata currents i(v1)
+dc v1 0 1 0.5
+let tmp = v(out)*1000
+let mv = tmp*2
+unlet tmp
+wrdata values all
+.endc
+{cases}
+.end"
+        );
+        both_modes(&deck, |b, _| {
+            assert_eq!(b.numbers("currents"), [0.5, -0.0005, 0.25, -0.00025]);
+            let values = b.read("values");
+            assert_eq!(values.lines().count(), 6);
+            for (row, mv) in values.lines().zip([0., 500., 1000., 0., 250., 500.]) {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                assert_eq!(fields.len(), 8, "{row}");
+                assert_eq!(fields[7].parse::<f64>().unwrap(), mv);
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1478_destroy_respects_sweep_and_explicit_selection() {
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.step R2 list 1k 3k
+.control
+op
+destroy
+setplot op1
+print v(out)
+.endc
+.end";
+    let err = Bench::new().fail(deck);
+    assert!(err.contains("unknown plot op1"), "{err}");
+    for command in ["destroy op2", "setplot op2\ndestroy"] {
+        both_modes(&deck.replace("destroy", command), |_, out| {
+            assert_eq!(printed(out, "v(out)"), [0.5]);
+        });
+    }
+}

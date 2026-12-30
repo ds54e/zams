@@ -1480,7 +1480,14 @@ impl State {
             }
             "setplot" if args.eq_ignore_ascii_case("new") => self.set(origin, "curplot=new")?,
             "setplot" => self.set_plot(args)?,
-            "setscale" => self.set_scale(args)?,
+            "setscale" => {
+                let current = self.current.clone();
+                for plot in self.sweep_plots(&current) {
+                    self.current = plot;
+                    self.set_scale(args)?;
+                }
+                self.current = current;
+            }
             "setcs" => self.set_metadata(args)?,
             "settype" => self.set_type(args)?,
             // Unit abbreviations affect interactive display only.
@@ -1491,21 +1498,18 @@ impl State {
                 if args.is_empty() {
                     return Err("unlet requires a vector name".into());
                 }
-                for key in args.split_whitespace() {
-                    let p = self.plots.get_mut(&self.current).unwrap();
-                    let key = key.to_ascii_lowercase();
-                    p.vars.remove(&key);
-                    p.let_names.remove(&key);
-                    p.saved.retain(|name| !name.eq_ignore_ascii_case(&key));
+                let names = args.to_ascii_lowercase();
+                for plot in self.sweep_plots(&self.current) {
+                    let p = self.plots.get_mut(&plot).unwrap();
+                    for key in names.split_whitespace() {
+                        p.vars.remove(key);
+                        p.let_names.remove(key);
+                        p.saved.retain(|name| !name.eq_ignore_ascii_case(key));
+                    }
                 }
             }
             "destroy" => {
-                let target = if args.is_empty() {
-                    self.current.clone()
-                } else {
-                    args.to_ascii_lowercase()
-                };
-                if target == "all" {
+                if args.eq_ignore_ascii_case("all") {
                     self.plots.retain(|name, plot| {
                         if name == "const" {
                             return true;
@@ -1513,12 +1517,19 @@ impl State {
                         self.budget.samples -= plot.samples;
                         false
                     });
-                } else if target != "const" {
-                    let plot = self
-                        .plots
-                        .remove(&target)
-                        .ok_or_else(|| format!("unknown plot {target}"))?;
-                    self.budget.samples -= plot.samples;
+                } else {
+                    let targets = if args.is_empty() {
+                        self.sweep_plots(&self.current)
+                    } else {
+                        vec![args.to_ascii_lowercase()]
+                    };
+                    for target in targets.into_iter().filter(|name| name != "const") {
+                        let plot = self
+                            .plots
+                            .remove(&target)
+                            .ok_or_else(|| format!("unknown plot {target}"))?;
+                        self.budget.samples -= plot.samples;
+                    }
                 }
                 if !self.plots.contains_key(&self.current) {
                     self.current = "const".into()
