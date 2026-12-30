@@ -717,13 +717,14 @@ pub(crate) struct ChargeKnee {
     rising: bool,
 }
 
-/// Quantity compared across a discrete predicate in a derivative law.
+/// Quantity compared across a discrete predicate in a behavioral law.
 #[derive(Clone, Copy, Debug)]
 pub enum DerivativeLaw {
     /// The private rate row owns the charge or flux allowance.
     Argument(Node),
     Current,
     Voltage,
+    Resistance,
 }
 
 // A behavioral derivative has two private unknowns, z = argument and

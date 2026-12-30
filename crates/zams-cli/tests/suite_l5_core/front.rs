@@ -18566,6 +18566,45 @@ Rl out 0 1k
 }
 
 #[test]
+fn short_time_windows_in_voltage_sources_and_resistors() {
+    for source in [
+        "B1 p 0 V='(time>3300n && time<3302n) ? 1 : 0'",
+        "E1 p 0 VALUE={(3300n<time && 3302n>time) ? 1 : 0}",
+        "Vs s 0 1\nB1 p 0 V='(time>=3300n && time<=3302n) ? v(s) : 0'",
+    ] {
+        let deck = Deck::new(&format!(
+            "Charge delivered by a two-nanosecond window
+{source}
+Rp p 0 1
+G1 0 q p 0 1m
+C1 q 0 100p
+R1 q 0 1t
+.tran 50n 5u
+.meas tran vend find v(q) at=5u
+.end"
+        ));
+        // 1 mA for 2 ns into 100 pF.
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            close(measured_transient(&deck, method, "vend"), 0.02, 1e-5);
+        }
+    }
+    let deck = Deck::new(
+        "Short load pulse
+Vs s 0 1
+Rs s o 10
+C1 o 0 1n
+RL o 0 R='(time>2.013u && time<2.053u) ? 10 : 1k'
+.tran 50n 5u
+.meas tran vmin min v(o)
+.end",
+    );
+    // The divider approaches 0.5 V for eight time constants.
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        close(measured_transient(&deck, method, "vmin"), 0.5, 0.001);
+    }
+}
+
+#[test]
 fn issue_2150_capacitor_current_monitor_follows_the_outgoing_ramp() {
     for resistance in [1., 1.0001] {
         let deck = Deck::new(&format!(
