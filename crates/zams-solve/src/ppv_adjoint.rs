@@ -791,6 +791,15 @@ mod tests {
     }
 
     fn stuart_landau(a: f64, eps: f64, r: f64) -> Result<(Simulator, AutonomousShooting)> {
+        stuart_landau_with(a, eps, r, |_, _, _| {})
+    }
+
+    fn stuart_landau_with(
+        a: f64,
+        eps: f64,
+        r: f64,
+        extend: impl FnOnce(&mut CircuitBuilder, Node, Node),
+    ) -> Result<(Simulator, AutonomousShooting)> {
         let mut b = CircuitBuilder::new();
         let [x, y] = ["x", "y"].map(|name| b.node(name));
         b.capacitor(x, GROUND, 1.);
@@ -800,6 +809,7 @@ mod tests {
             a,
             eps,
         }));
+        extend(&mut b, x, y);
         b.ic(x, r);
         let sim = Simulator::new(
             b.build()?,
@@ -956,6 +966,201 @@ mod tests {
                 let mu2 = (-2. * TAU * eps).exp();
                 assert!((orbit.transverse_radius()? / mu2 - 1.).abs() < 0.002);
                 check_band_jitter(diffusion, c0 * gain)?;
+            }
+        }
+        Ok(())
+    }
+
+    type Dense3 = [[f64; 3]; 3];
+
+    fn row_product(v: [f64; 3], m: Dense3) -> [f64; 3] {
+        std::array::from_fn(|j| v[0] * m[0][j] + v[1] * m[1][j] + v[2] * m[2][j])
+    }
+
+    fn cross(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    }
+
+    // Cofactors keep the oracle independent of the sparse LU and its transpose.
+    fn inverse(m: Dense3) -> Dense3 {
+        let cols = [cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])];
+        let det = dot(&m[0], &cols[0]);
+        std::array::from_fn(|i| std::array::from_fn(|j| cols[j][i] / det))
+    }
+
+    #[test]
+    fn dense_monodromy_matches_both_ppvs_on_a_singular_charge_dae() -> Result<()> {
+        // z = y is algebraic, but its residual drives x. The cycle is
+        // unchanged and v_z = -0.6 v_x even though C = diag(1, 1, 0).
+        let (mut sim, cfg) = stuart_landau_with(0.75, 0.25, 1., |b, x, y| {
+            let z = b.node("z");
+            b.vccs(z, GROUND, z, y, 1.);
+            b.vccs(x, GROUND, z, y, 0.6);
+        })?;
+        let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
+        let adj = PpvAdjoint::from_orbit(&sim, cfg, &orbit, &[])?;
+        assert!((adj.phase_multiplier - 1.).abs() < 1e-10);
+        let path: Vec<_> = orbit.samples().collect();
+        let n = path.len() - 1;
+        assert_eq!(n, 2 * cfg.intervals);
+        let h = orbit.period / n as f64;
+        let mut m = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let mut steps = Vec::new();
+        let w = 1. / (GAMMA * (2. - GAMMA));
+        sim.x = path[0].1.into();
+        for &(time, _) in &path[1..] {
+            let s = sim.fixed_mesh_step(time)?;
+            let a = 2. / (GAMMA * (s.end - s.start));
+            let pencil = |time, state: &[f64], sign: f64| -> Result<Dense3> {
+                let (g, _) = sim.circuit.transient_jacobians(time, state)?;
+                Ok(std::array::from_fn(|i| {
+                    std::array::from_fn(|j| {
+                        let ac = if i == j && i < 2 { a } else { 0. };
+                        ac + sign * g.get(i, j)
+                    })
+                }))
+            };
+            // Forward maps from the two stage drives to the endpoint.
+            // E = (aC+Ge)^-1, D = E a w C (aC+Gm)^-1.
+            let left = pencil(s.start, &s.first, -1.)?;
+            let mid = inverse(pencil(s.time_at(GAMMA), &s.stage, 1.)?);
+            let end = inverse(pencil(time, &s.last, 1.)?);
+            let tr = end.map(|[x, y, _]| row_product([a * w * x, a * w * y, 0.], mid));
+            // M_k = E a(1-w) C + D (aC-G0). Multiply in time order.
+            let step: Dense3 = std::array::from_fn(|i| {
+                let row = row_product(tr[i], left);
+                [
+                    row[0] + a * (1. - w) * end[i][0],
+                    row[1] + a * (1. - w) * end[i][1],
+                    row[2],
+                ]
+            });
+            m = step.map(|row| row_product(row, m));
+            steps.push((step, tr, end, s.stage));
+        }
+
+        // Rotational symmetry fixes the neutral eigenvalue at one. Take
+        // the null vector of (M-I)^T using the radial and algebraic columns.
+        let mut p = cross(
+            [m[0][0] - 1., m[1][0], m[2][0]],
+            [m[0][2], m[1][2], m[2][2] - 1.],
+        );
+        let scale = p[1] + p[2];
+        p = p.map(|x| x / scale);
+        for (x, y) in row_product(p, m).into_iter().zip(p) {
+            assert!((x - y).abs() < 1e-10);
+        }
+        let mut dense = Vec::new();
+        let mut period_gain = 0.;
+        for (i, (step, tr, end, mid)) in steps.into_iter().enumerate().rev() {
+            let (d, e) = (row_product(p, tr), row_product(p, end));
+            let (left, right) = (path[i].1, path[i + 1].1);
+            // Contract with the log-period perturbation. Only x and y
+            // contribute to the two charge differences.
+            for j in 0..2 {
+                let dm = mid[j] - left[j];
+                let de = right[j] - left[j];
+                period_gain += 2. / (GAMMA * h) * (d[j] * dm + e[j] * (de - w * dm));
+            }
+            dense.push((d, e));
+            p = row_product(p, step);
+        }
+
+        let scale = orbit.period / period_gain;
+        let weights = orbit.phase_stage_weights()?;
+        assert_eq!(weights.len(), n);
+        assert_eq!(adj.ppv.len(), n);
+        let mut endpoint_power = 0.;
+        let mut stage_power = 0.;
+        for (i, ((tr, end), (d, e))) in weights.zip(dense.into_iter().rev()).enumerate() {
+            let (left, right) = (path[i].1, path[i + 1].1);
+            let qdot = [(right[0] - left[0]) / h, (right[1] - left[1]) / h, 0.];
+            let norm = dot(&e, &qdot);
+            assert!(norm > 0.);
+            let v = &adj.ppv[i];
+            assert!((dot(v, &qdot) - 1.).abs() < 1e-12);
+            let end_norm = dot(end, &qdot);
+            assert!(end_norm > 0.);
+            for j in 0..3 {
+                assert!((v[j] - e[j] / norm).abs() < 1e-9, "endpoint {i}, row {j}");
+                assert!((v[j] - end[j] / end_norm).abs() < 1e-9, "PPV {i}, row {j}");
+                assert!((tr[j] - scale * d[j]).abs() < 1e-9 * h, "TR {i}, row {j}");
+                assert!((end[j] - scale * e[j]).abs() < 1e-9 * h, "BDF {i}, row {j}");
+            }
+            for j in 0..2 {
+                endpoint_power += WHITE * (e[j] / norm).powi(2) / n as f64;
+                stage_power += WHITE * (scale * (2. * d[j] + e[j]) / h).powi(2) / n as f64;
+            }
+        }
+        // Positive y crossing is the seam, stored at the last endpoint.
+        let seam = &adj.ppv[n - 1];
+        assert!((OMEGA * seam[0] + 0.75).abs() < 0.01 && (OMEGA * seam[1] - 1.).abs() < 0.01);
+        assert!((seam[2] + 0.6 * seam[0]).abs() < 1e-12);
+        assert!(orbit.phase_normalization_error()? < 1e-4);
+        assert!((2. * adj.c / endpoint_power - 1.).abs() < 1e-9);
+        let diffusion = orbit.phase_diffusion()?;
+        assert!((2. * diffusion.c / stage_power - 1.).abs() < 1e-9);
+        let offset = 1e-3;
+        let point = orbit.phase_noise_at(offset)?;
+        let psd = stage_power / (orbit.period * offset).powi(2);
+        assert!((point.phase_psd / psd - 1.).abs() < 1e-9);
+        assert!((point.l_dbc_per_hz - 10. * (psd / 2.).log10()).abs() < 1e-8);
+        // Well outside the linewidth, the endpoint and stage quadratures
+        // differ by the first-order backward charge normalization.
+        let endpoint = crate::floquet::PhaseDiffusion {
+            c: adj.c,
+            f0_hz: adj.f0_hz,
+        };
+        assert!((endpoint.l_dbc_per_hz(offset)? - point.l_dbc_per_hz).abs() < 0.02);
+        Ok(())
+    }
+
+    #[test]
+    fn ppv_resolves_slow_decay_and_rejects_indistinguishable_phase_modes() -> Result<()> {
+        // The extra RC pole stays exactly at zero bias. Move its multiplier
+        // through the separation guard without perturbing cycle closure.
+        let intervals = 128;
+        let tolerance = 8. * f64::EPSILON * (2 * intervals) as f64;
+        for gap in [0.002, 4. * tolerance, 0.375 * tolerance] {
+            let (sim, mut cfg) = stuart_landau_with(0.75, 1., 1., |b, _, _| {
+                let z = b.node("z");
+                b.capacitor(z, GROUND, 1.);
+                b.vccs(z, GROUND, z, GROUND, -(-gap).ln_1p() * OMEGA / TAU);
+            })?;
+            cfg.intervals = intervals;
+            let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
+            // Measure the decoupled pole on this exact discrete mesh.
+            let decay = sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |trial| {
+                let mesh = Mesh::replay(trial, &orbit, cfg, false)?;
+                let mut z = [0., 0., 1.];
+                Sweep::new(3).product(&mesh.steps, &mut z);
+                Ok(1. - z[2])
+            })?;
+            let result = PpvAdjoint::from_orbit(&sim, cfg, &orbit, &[]);
+            if gap < tolerance {
+                assert!(decay > 0. && decay < tolerance, "decay={decay:e}");
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("unresolved oscillator phase or unstable cycle"),
+                    "{err}"
+                );
+            } else {
+                let ppv = result?;
+                let drift = (ppv.phase_multiplier - 1.).abs();
+                assert!(
+                    decay > tolerance + drift,
+                    "decay={decay:e}, drift={drift:e}"
+                );
+                assert!(ppv.normalization_error < 1e-12 && ppv.floquet_residual < 1e-10);
+                if gap == 0.002 {
+                    let mu2 = orbit.transverse_radius()?;
+                    assert!((mu2 - (1. - gap)).abs() < 1e-7, "{mu2}");
+                }
             }
         }
         Ok(())

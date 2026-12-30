@@ -3478,6 +3478,20 @@ mod tests {
         }
     }
 
+    impl AutonomousOrbit {
+        // Expose the private reverse sweep in endpoint order for the dense
+        // PPV cross-check, without putting stage factors in the public API.
+        pub(crate) fn phase_stage_weights(
+            &self,
+        ) -> Result<impl ExactSizeIterator<Item = (&[f64], &[f64])>> {
+            Ok(self
+                .phase_weights()?
+                .iter()
+                .rev()
+                .map(|w| (w.tr.as_slice(), w.end.as_slice())))
+        }
+    }
+
     // Unit-radius attracting cycle with angular frequency 1 rad/s. Capacitors
     // supply storage; this device stamps the two autonomous current equations.
     struct Hopf([Node; 2], f64, fn(&[f64]) -> crate::PowerLaw);
