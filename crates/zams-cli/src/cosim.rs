@@ -920,6 +920,7 @@ impl<'a> Circuit<'a> {
             adc: map.adc.as_ref().map(adc::Aperture::new),
             probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
             groups: Vec::new(),
+            modulation_jumps: Vec::new(),
             four: Vec::new(),
         };
         let mut ac_stb = ac_stb::bind(flags, &mut groups, &scalars, map, stop, mode, quantum)?;
@@ -957,11 +958,10 @@ impl<'a> Circuit<'a> {
                 group.builder.current(
                     zams_solve::GROUND,
                     zams_solve::GROUND,
-                    zams_solve::Source::Pwl(
-                        jumps.into_iter().map(|td| (td.next_down(), 0.)).collect(),
-                    ),
+                    zams_solve::Source::Pwl(jumps.iter().map(|td| (td.next_down(), 0.)).collect()),
                 );
             }
+            scalars.modulation_jumps.push(jumps);
             if let Some(fmax) = config.noise_fmax.filter(|_| config.noise_scale == 0.) {
                 let cell = 0.5 / fmax;
                 if cell < stop.0 as f64 * quantum.seconds() {

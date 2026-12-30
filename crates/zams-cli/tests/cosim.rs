@@ -350,6 +350,27 @@ mod boundary {
     }
 
     #[test]
+    fn ramp_derivative_at_modulation_delay_uses_incoming_slope() {
+        let b = with_unrelated_output();
+        for (source, delay) in [
+            ("SFFM(0 1 1 0 1 1.3u 0 90)", "1.3"),
+            ("AM(1 0 1k 1meg 0 0.7u)", "0.7"),
+        ] {
+            b.put(
+                "dut.sp",
+                &format!("ramp\nVdd vdd 0 1\nRq q 0 1meg\nV2 b 0 PWL(0 0 10u 10)\nR2 b 0 1k\n\
+                          V1 a 0 {source}\nR1 a 0 1k\n.tran 100n 10u\n\
+                          .meas tran da deriv v(b) at={delay}u\n.meas tran dw deriv v(b) when v(b)={delay}\n\
+                          .meas tran early deriv v(b) at=1.2u\n.end\n"),
+            );
+            let out = repeat(&b, &["--digital-backend", "icarus"]);
+            for name in ["da", "dw", "early"] {
+                assert!((scalar(&out, name) - 1e6).abs() < 1., "{source}: {out}");
+            }
+        }
+    }
+
+    #[test]
     fn bare_defines_have_numeric_values_in_cli_and_filelists() {
         let b = Bench::new();
         b.put(
