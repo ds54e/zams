@@ -2422,6 +2422,125 @@ meas tran slope max deriv(v(in))
 }
 
 #[test]
+fn issue_1460_fourier_expands_foreach_probes_after_tran() {
+    let deck = "choose a divider
+V1 in 0 sin(0 1 1k)
+R1 in out1 1k
+R2 out1 0 1k
+R3 in out2 1k
+R4 out2 0 3k
+.control
+tran 1u 3m
+foreach n out1 out2
+  fourier 1k v($n)
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(out1))"), [0.5], "{out}");
+        assert_eq!(printed(out, "h1(v(out2))"), [0.75], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_uses_late_set_on_the_selected_plot() {
+    let deck = "change the selection
+V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.control
+set n=in
+tran 1u 3m
+alter r2=3k
+tran 1u 3m
+set n=out
+set freq=1k
+four $freq v($n)
+setplot tran1
+set ref=in
+fourier 1k v($n) v($ref,$n)
+meas tran pk max v(out)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(out))"), [0.75, 0.5], "{out}");
+        assert_eq!(printed(out, "h1(v(in,out))"), [0.5], "{out}");
+        assert_eq!(printed(out, ".meas pk"), [0.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_uses_the_measured_period_of_each_transient() {
+    let deck = "measure the tone after a coarse print run
+.param hz=1k
+V1 in 0 sin(0 1 {hz})
+R1 in out 1k
+R2 out 0 1k
+.step param hz list 1k 2k
+.control
+tran 1m 4m
+meas tran per trig v(out) val=0 rise=1 targ v(out) val=0 rise=2
+let f0 = 1/per
+alter r2=3k
+fourier $&f0 v(out)
+print length(v(out))
+.endc
+.end";
+    let cases = deck
+        .replace(".step param hz list 1k 2k", "")
+        .replace(".endc\n.end", ".endc\n.alter faster\n.param hz=2k\n.end");
+    for input in [deck, &cases] {
+        both_modes(input, |_, out| {
+            assert_eq!(printed(out, "length(v(out))"), [5., 5.], "{out}");
+            let periods = printed(out, ".meas per");
+            let peaks = printed(out, "h1(v(out))");
+            assert_eq!(periods.len(), 2, "{out}");
+            assert_eq!(peaks.len(), 2, "{out}");
+            for (i, period) in [0.001, 0.0005].into_iter().enumerate() {
+                assert!((periods[i] - period).abs() < 1e-10, "{out}");
+                assert!((peaks[i] - 0.5).abs() < 1e-6, "{out}");
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1460_late_frequencies_clip_the_dense_trace_to_the_final_period() {
+    let deck = "two print samples, both at zero crossings
+V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.control
+tran 1m 3m 2m
+set n=out
+foreach freq 1k 2k
+  fourier $freq v($n) i(v1)
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        // The second window covers only the negative half-cycle.
+        let pi = std::f64::consts::PI;
+        for (key, expected) in [
+            ("h0(v(out))", [0., -1. / pi]),
+            ("h1(v(out))", [0.5, 2. / (3. * pi)]),
+            ("h1(i(v1))", [0.0005, 2e-3 / (3. * pi)]),
+        ] {
+            let actual = printed(out, key);
+            assert_eq!(actual.len(), 2, "{out}");
+            for (value, reference) in actual.into_iter().zip(expected) {
+                assert!(
+                    (value - reference).abs() < 1e-7 * expected[1].abs(),
+                    "{out}"
+                );
+            }
+        }
+    });
+    let err = Bench::new().fail(&deck.replace("freq 1k 2k", "freq 500"));
+    assert!(err.contains("complete fundamental period"), "{err}");
+}
+
+#[test]
 fn issue_1460_fourier_uses_selected_transient_after_edits_and_reset() {
     let deck = "stored divider
 v1 in 0 sin(0 1 1k)

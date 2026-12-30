@@ -2641,8 +2641,7 @@ R1 x 0 1k
             circuit,
             config,
             &mut readings,
-            |_, _| Ok(()),
-            |_| (),
+            |_| Ok(()),
             |time, _, read| {
                 if time == 2e-9 || time == 4e-9 {
                     resets.push(read(x));

@@ -2171,25 +2171,20 @@ fn solve<'a>(
                 .then(|| circuit.initial());
             let mut config = control::transient_config(deck, &circuit, trial.unwrap_or(0))?;
             let mut projections = vm
-                .as_ref()
+                .as_mut()
                 .map(|vm| vm.projections(deck, &circuit, &mut config))
+                .transpose()?
                 .unwrap_or_default();
-            let accepted = |time, read: &dyn Fn(zams_solve::Node) -> f64| {
-                if let Some(state) = &mut vm {
-                    state.accepted_sample(time, read)?;
-                }
-                Ok(())
-            };
             control::transient(
                 deck,
                 circuit,
                 config,
                 &mut readings,
-                accepted,
-                |step| {
-                    for reading in projections.values_mut().flatten().flatten() {
-                        reading.observe(step);
+                |observation| {
+                    if let Some(state) = &mut vm {
+                        state.observe(observation, &mut projections)?;
                     }
+                    Ok(())
                 },
                 |time, c, read| {
                     run.points += 1;
@@ -2227,7 +2222,7 @@ fn solve<'a>(
                 },
             )?;
             if let Some(state) = vm {
-                state.finish_projections(projections)?;
+                state.finish_projections(projections);
             }
         }
         Analysis::Op | Analysis::Dc => {

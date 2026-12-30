@@ -2,6 +2,7 @@
 //! currently elaborated circuit and stage all files until the program exits.
 mod expr;
 mod flow;
+mod fourier;
 mod output;
 use super::*;
 use crate::measure::{MeasOutcome, Operand};
@@ -51,8 +52,48 @@ struct Data {
     source: Option<Metadata>,
 }
 
-type Projections = BTreeMap<String, Result<Vec<crate::four::Reading>>>;
-type Spectra = std::result::Result<Vec<crate::four::Spectrum>, (Exit, String)>;
+// A probe can be chosen after the solve by a literal set or foreach.
+// Enumerate independent names in v($a,$b) lazily. Repeated occurrences of
+// the same variable always select the same value.
+fn probe_choices<'a>(
+    mut key: &'a str,
+    choices: &'a BTreeMap<String, BTreeSet<String>>,
+) -> Result<impl Iterator<Item = String> + 'a> {
+    let mut parts = Vec::new();
+    let mut vars = BTreeMap::new();
+    let mut count = 1usize;
+    while let Some((before, tail)) = key.split_once('$') {
+        let n = tail
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            .count();
+        let (var, rest) = tail.split_at(n);
+        let Some(values) = choices.get(var) else {
+            // The caller can still try a value already defined at solve time.
+            count = 0;
+            break;
+        };
+        let braced = usize::from(before.ends_with('{') && rest.starts_with('}'));
+        parts.push((&before[..before.len() - braced], var));
+        key = &rest[braced..];
+        vars.entry(var).or_insert_with(|| {
+            let stride = count;
+            count = count.saturating_mul(values.len());
+            (stride, values.iter().collect::<Vec<_>>())
+        });
+    }
+    crate::limits::points("control probe choices", count)?;
+    Ok((0..count).map(move |i| {
+        let mut name = String::new();
+        for &(prefix, var) in &parts {
+            let (stride, values) = &vars[var];
+            name.push_str(prefix);
+            name.push_str(values[(i / stride) % values.len()]);
+        }
+        name.push_str(key);
+        name
+    }))
+}
 
 // Named limits can change after the solve. Retain just the native operands
 // of those commands on a shared time axis, separate from the print grid.
@@ -60,7 +101,7 @@ type Spectra = std::result::Result<Vec<crate::four::Spectrum>, (Exit, String)>;
 struct Accepted {
     start: f64,
     scale: Rc<Scale>,
-    spectra: BTreeMap<String, Spectra>,
+    fourier: fourier::Fourier,
     columns: BTreeMap<String, (raw::BoundSignal, Vec<Operand>)>,
 }
 
@@ -98,7 +139,7 @@ impl Accepted {
         deck: &LoadedDeck,
         c: &Circuit,
         choices: &BTreeMap<String, BTreeSet<String>>,
-    ) {
+    ) -> Result<()> {
         // A placeholder lets the measurement grammar identify probes even
         // before a loop variable or an earlier measurement has a value. A
         // WHEN expression containing a second probe still needs both inputs.
@@ -111,7 +152,7 @@ impl Accepted {
         };
         if let Ok(spec) = native_tran(text, limit) {
             for signal in spec.signals().into_iter().flatten() {
-                self.bind_key(&signal.label(), deck, c, choices);
+                self.bind_key(&signal.label(), deck, c, choices)?;
             }
         } else if let Ok(spec) = measure::Measure::control("tran", cards::split(text).1, limit) {
             // Visit the leaves of inline expressions, leaving let vectors
@@ -126,9 +167,10 @@ impl Accepted {
                 }
             }
             for key in keys.into_inner() {
-                self.bind_key(&key, deck, c, choices);
+                self.bind_key(&key, deck, c, choices)?;
             }
         }
+        Ok(())
     }
 
     fn bind_key(
@@ -137,7 +179,7 @@ impl Accepted {
         deck: &LoadedDeck,
         c: &Circuit,
         choices: &BTreeMap<String, BTreeSet<String>>,
-    ) {
+    ) -> Result<()> {
         let key = key
             .split_once('.')
             .filter(|(prefix, _)| {
@@ -146,27 +188,16 @@ impl Accepted {
                     .is_some_and(|n| n.parse::<usize>().is_ok())
             })
             .map_or(key, |(_, tail)| tail);
-        let mut bind = |name: &str| {
-            if self.columns.contains_key(name) {
-                return;
+        for name in probe_choices(key, choices)? {
+            if self.columns.contains_key(&name) {
+                continue;
             }
-            if let Some(probe) = saved_vector(name, |label| raw::bind_signal(deck, c, label).ok()) {
-                self.columns.insert(name.into(), (probe, Vec::new()));
+            if let Some(probe) = saved_vector(&name, |label| raw::bind_signal(deck, c, label).ok())
+            {
+                self.columns.insert(name, (probe, Vec::new()));
             }
-        };
-        if let Some((_, suffix)) = key.split_once('$') {
-            let var = suffix
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .next()
-                .unwrap();
-            if let Some(values) = choices.get(var) {
-                for value in values {
-                    bind(&key.replace(&format!("${var}"), value));
-                }
-            }
-        } else {
-            bind(key);
         }
+        Ok(())
     }
 
     fn replay(&self, mut spec: measure::Measure) -> Option<MeasOutcome> {
@@ -604,80 +635,6 @@ impl State {
         self.units == Units::Radians
     }
 
-    // Accumulate each requested spectrum once on the transient's dense
-    // steps. A command may be skipped or target a different plot, so defer
-    // reporting a binding or projection error until it actually executes.
-    pub(super) fn projections(
-        &self,
-        deck: &LoadedDeck,
-        c: &Circuit,
-        config: &mut zams_solve::Config,
-    ) -> Projections {
-        let mut bind = |args: &str| -> Result<Vec<crate::four::Reading>> {
-            let fields = crate::front::tokens(args)?;
-            let (freq, probes) = fields
-                .split_first()
-                .ok_or("expected fourier FREQ PROBE ...")?;
-            if probes.is_empty() {
-                return Err("missing fourier probe".into());
-            }
-            let hz = crate::front::bound_value(freq, &deck.parameters)?;
-            let (_, stop) = deck.tran.ok_or("missing .tran")?;
-            probes
-                .iter()
-                .map(|probe| {
-                    let request = crate::four::Request::new(
-                        hz,
-                        probe,
-                        str::to_ascii_lowercase,
-                        str::to_ascii_lowercase,
-                    )?;
-                    crate::four::Reading::start(
-                        &request,
-                        crate::four::DEFAULT_HARMONICS,
-                        false,
-                        deck,
-                        stop,
-                        c,
-                        config,
-                    )
-                })
-                .collect()
-        };
-        self.four_commands
-            .iter()
-            .map(|text| {
-                let args = self.expand(text).unwrap_or_else(|_| text.clone());
-                let readings = bind(&args);
-                (args, readings)
-            })
-            .collect()
-    }
-
-    pub(super) fn finish_projections(&mut self, projections: Projections) -> Result<()> {
-        for (args, readings) in projections {
-            if let Ok(v) = &readings {
-                self.budget.reserve(
-                    0,
-                    v.len() * 2 * (crate::four::DEFAULT_HARMONICS + 1),
-                    args.len(),
-                )?;
-            }
-            let spectra = readings
-                .map_err(|e| (Exit::Input, e.to_string()))
-                .and_then(|v| {
-                    v.into_iter()
-                        .map(|r| {
-                            r.finish_committed()
-                                .map_err(|e| (Exit::Exec, e.to_string()))
-                        })
-                        .collect()
-                });
-            self.accepted.spectra.insert(args, spectra);
-        }
-        Ok(())
-    }
-
     pub(super) fn prepare_tran(
         &mut self,
         deck: &mut LoadedDeck,
@@ -701,16 +658,20 @@ impl State {
             if body.contains('$') {
                 let template = Accepted::template(body)?;
                 self.accepted
-                    .bind(&format!("tran {template}"), deck, c, &self.probe_choices);
+                    .bind(&format!("tran {template}"), deck, c, &self.probe_choices)?;
                 if let Ok(expanded) = self.expand(&template) {
-                    self.accepted
-                        .bind(&format!("tran {expanded}"), deck, c, &self.probe_choices);
+                    self.accepted.bind(
+                        &format!("tran {expanded}"),
+                        deck,
+                        c,
+                        &self.probe_choices,
+                    )?;
                 }
                 continue;
             }
             let text = format!("tran {body}");
             let Ok(mut spec) = native_tran(&text, crate::expr::measurement_scalar) else {
-                self.accepted.bind(&text, deck, c, &self.probe_choices);
+                self.accepted.bind(&text, deck, c, &self.probe_choices)?;
                 continue;
             };
             if spec.signals().iter().all(Option::is_none)
@@ -1839,25 +1800,19 @@ impl Plot {
 
 impl Session<'_> {
     fn fourier(&mut self, vm: &mut State, args: &str, step: usize) -> Result<()> {
-        let selected = vm.sweep_plots(&vm.current);
+        let current = vm.current.clone();
+        let selected = vm.sweep_plots(&current);
         vm.begin_step();
         for name in selected {
-            let source = &vm.plots[&name];
+            // Measurements and let bindings can differ at each sweep point.
+            vm.current = name;
+            let expanded = vm.expand(args)?;
+            let source = &vm.plots[&vm.current];
             let meta = source
                 .source
                 .as_ref()
                 .filter(|s| s.analysis == RawAnalysis::Tran)
                 .ok_or("fourier requires a current transient plot")?;
-            let spectra = source
-                .accepted
-                .spectra
-                .get(args)
-                .ok_or("fourier request was not bound on the selected transient")?
-                .as_ref()
-                .map_err(|(exit, message)| {
-                    self.plan.failure = *exit;
-                    message.clone()
-                })?;
             let mut run = Run {
                 analysis: "four",
                 coordinates: meta.coordinates.clone(),
@@ -1870,7 +1825,7 @@ impl Session<'_> {
                 ..Plot::empty_raw(RawAnalysis::Four)
             };
             let mut plot = empty();
-            record_spectra(spectra, &mut run, std::slice::from_mut(&mut plot));
+            source.record_fourier(&expanded, &mut run, &mut plot, &mut self.plan.failure)?;
             let mut data = Data {
                 run: self.report.runs.len(),
                 output,
@@ -1914,6 +1869,7 @@ impl Session<'_> {
             vm.sweeps.last_mut().unwrap().push(key);
             self.report.runs.push(run);
         }
+        vm.current = current;
         Ok(())
     }
 
@@ -2075,13 +2031,16 @@ impl Session<'_> {
                 if cmd.eq_ignore_ascii_case("print") || cmd.eq_ignore_ascii_case("echo") {
                     return vm.display(cmd.eq_ignore_ascii_case("echo"), args, self.plan);
                 }
-                let expanded = vm.expand(args)?;
-                let args = expanded.as_str();
                 let site = (origin.file.clone(), origin.line);
-                if let Some(range) = self.plan.cases[self.index].dispatch.get(&site).cloned() {
+                let dispatch = self.plan.cases[self.index].dispatch.get(&site).cloned();
+                if let Some(range) = &dispatch {
                     if cmd.eq_ignore_ascii_case("fourier") || cmd.eq_ignore_ascii_case("four") {
                         return self.fourier(vm, args, range.start);
                     }
+                }
+                let expanded = vm.expand(args)?;
+                let args = expanded.as_str();
+                if let Some(range) = dispatch {
                     // Keep the deck points of earlier sweeps together for
                     // meas dc after op. Explicit plot selection still isolates a point.
                     vm.group_start = self.report.runs.len();
