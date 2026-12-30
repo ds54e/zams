@@ -298,7 +298,7 @@ impl Job<'_> {
                 }
                 let mut request = ScalarRequest::new(a, &deck, &options)?;
                 if a == "dc" {
-                    request.dc_grid(&self.plans[0], self.index, params)?
+                    request.dc_grid(&self.plans[0], self.indices[0], params)?
                 }
                 let bound = request.bind(&deck, &c)?;
                 let names = request.labels(&deck);
@@ -469,12 +469,8 @@ impl Job<'_> {
             .plans
             .iter()
             .zip(&self.bench.inputs)
-            .map(|(plan, (name, _))| {
-                let index = if plan.template.point_count() == 1 {
-                    0
-                } else {
-                    self.index
-                };
+            .zip(&self.indices)
+            .map(|((plan, (name, _)), &index)| {
                 let deck = plan.study_trial(index, run, &params, &Default::default())?;
                 if deck
                     .inputs

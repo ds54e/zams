@@ -426,6 +426,54 @@ fn study_run_binds_digital_probes_to_declared_packed_indices() {
     }
 }
 
+fn island_study(f: &Case) -> String {
+    f.write(
+        "a.sp",
+        "load\n.param ra=9k\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut out cell\nVdd vdd 0 1\nR2 vdd x 1k\nR3 x 0 {ra}\n.tran 1p 20p\n.end\n",
+    );
+    f.write(
+        "b.sp",
+        "divider\n.param rl=1k\nVdd vdd 0 1\nR1 vdd in 1k\nR2 in 0 {rl}\n.tran 1p 20p\n.end\n",
+    );
+    f.write(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule dut(input a, output q); assign q=a; endmodule\n",
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"islands":{"ia":"a.sp","ib":"b.sp"},
+        "ports":{"a2d":[{"port":"a","node":"ib.in"}],"d2a":[{"port":"q","node":"ia.out"}]}}}"#,
+    );
+    manifest(
+        r#"{"name":"t","netlist":"a.sp","analysis":{"kind":"cosim","top":"dut",
+        "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+        "capture":["v(ia.out)","v(ia.x)"]}"#,
+        r#"{"name":"high","test":"t","calc":"v(ia.out)","min":0.8},
+        {"name":"bias","test":"t","calc":"v(ia.x)","min":0.8}"#,
+        1,
+    )
+}
+
+#[test]
+fn study_cosim_sweeps_the_product_of_island_points() {
+    let f = Case::new();
+    let study = island_study(&f).replace(r#""sets":{}"#, r#""sets":{"rl":["10k","100"]}"#);
+    let report = f.run(&study, "second", 1);
+    assert_eq!(report["points"].array().len(), 2);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.5);
+
+    let product = study.replace(r#""rl":"#, r#""ra":["9k","1k"],"rl":"#);
+    let report = f.run(&product, "both", 1);
+    assert_eq!(report["points"].array().len(), 4);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.25);
+    f.check(
+        &[
+            "study", "replay", "both", "--test", "t", "--point", "3", "--run", "0",
+        ],
+        0,
+    );
+}
+
 fn fopen_study(f: &Case) -> String {
     f.write(
         "pad.sp",

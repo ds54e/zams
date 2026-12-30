@@ -89,7 +89,7 @@ struct Job<'a> {
     test: &'a Test,
     bench: &'a Bench,
     plans: &'a [DeckPlan<'a>],
-    index: usize,
+    indices: Vec<usize>,
     grids: Grids,
     sweep: Sweep,
     params: storage::Parameters,
@@ -355,7 +355,7 @@ fn prepare<'a>(
     t: &'a Test,
     b: &'a Bench,
     plans: &'a [DeckPlan<'a>],
-    index: usize,
+    indices: Vec<usize>,
     sites: &mut Option<Sites>,
 ) -> Result<(Job<'a>, Location)> {
     let mut decks = vec![];
@@ -364,12 +364,7 @@ fn prepare<'a>(
     let mut found = Sites::new();
     let prefix = format!("{}.", s.dut);
     let mut has_dut = false;
-    for (plan, (name, (cards, _))) in plans.iter().zip(&b.inputs) {
-        let at = if plan.template.point_count() == 1 {
-            0
-        } else {
-            index
-        };
+    for ((plan, (name, (cards, _))), &at) in plans.iter().zip(&b.inputs).zip(&indices) {
         let ledger = crate::front::DrawLedger::default();
         let params = defaults(cards, plan, at)?;
         let deck = plan.frozen_study_trial(at, &ledger, &params)?;
@@ -400,21 +395,26 @@ fn prepare<'a>(
         .get("temp")
         .map_or(Ok(27.), |v| crate::expr::scalar(v))?;
     let mut overrides = BTreeMap::new();
-    for ((_, (source, _)), (_, deck)) in b.inputs.iter().zip(&decks) {
+    for (i, ((name, (source, _)), (_, deck))) in b.inputs.iter().zip(&decks).enumerate() {
         for set in &source.sets {
             if !t.params.contains_key(&set.name) {
                 overrides.insert(set.name.clone(), set.initial.to_string());
             }
         }
         for (key, value) in &deck.coordinates {
-            if key != "temp"
+            if (key != "temp" || i != 0)
                 && !t.params.contains_key(key)
-                && !plans[0]
+                && !plans[i]
                     .template
-                    .dc_curve(index)?
+                    .dc_curve(indices[i])?
                     .is_some_and(|(axis, _)| key == axis)
             {
-                overrides.insert(key.clone(), value.to_string());
+                let key = if key == "temp" {
+                    crate::cosim::qualified(name, key)
+                } else {
+                    key.clone()
+                };
+                overrides.insert(key, value.to_string());
             }
         }
     }
@@ -442,7 +442,7 @@ fn prepare<'a>(
     let location = Location {
         corner: b.corner.name.clone(),
         temperature,
-        probe_temp: dc_probe_temperature(&plans[0], index)?,
+        probe_temp: dc_probe_temperature(&plans[0], indices[0])?,
         overrides,
         files: fp.input_hashes().to_vec(),
         sv_sha256,
@@ -465,7 +465,7 @@ fn prepare<'a>(
             test: t,
             bench: b,
             plans,
-            index,
+            indices,
             grids,
             sweep,
             params: Default::default(),
@@ -525,10 +525,25 @@ fn execute(
         let mut snapshot = Snapshot::default();
         for b in benches {
             let p = plans.next().unwrap();
-            let indices = p[0].template.scalar_points()?;
-            crate::limits::trials(jobs.len() + indices.len(), s.runs)?;
-            for index in indices {
-                let (job, location) = prepare(s, test, b, p, index, &mut sites)?;
+            let axes = p
+                .iter()
+                .map(|plan| plan.template.scalar_points())
+                .collect::<Result<Vec<_>>>()?;
+            let count = axes
+                .iter()
+                .fold(1usize, |n, axis| n.saturating_mul(axis.len()));
+            crate::limits::trials(jobs.len().saturating_add(count), s.runs)?;
+            // Match cosim --sweep order, with the first island varying fastest.
+            for mut point in 0..count {
+                let indices = axes
+                    .iter()
+                    .map(|axis| {
+                        let index = axis[point % axis.len()];
+                        point /= axis.len();
+                        index
+                    })
+                    .collect();
+                let (job, location) = prepare(s, test, b, p, indices, &mut sites)?;
                 if jobs.is_empty() {
                     snapshot.grids = job.grids.clone()
                 } else if snapshot.grids != job.grids {
