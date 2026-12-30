@@ -3,7 +3,7 @@
 //! columns (or to an external potential) survive multiplication by P^T.
 use super::{
     circuit_components::{Components, Stamp},
-    voltage, Backend, Circuit, DcTerms, Node, GROUND,
+    evaluate, voltage, Backend, Circuit, DcTerms, EvalMode, LocalStamp, Mos1, Node, GROUND,
 };
 use crate::{error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +31,10 @@ pub(super) struct Component {
     pub(super) nodes: Vec<Node>,
     // Oriented from this component towards the other plate.
     pub(super) cuts: Vec<(Node, Node, f64)>,
-    q0: f64,
+    // One target per island. DC uses sum Q_i(0). Explicit .ic holds
+    // supersede this plan and UIC samples its own initial charge.
+    pub(super) q_neutral: f64,
+    pub(super) gates: Vec<Arc<Mos1>>,
 }
 
 #[derive(Debug)]
@@ -45,6 +48,35 @@ struct Pivot {
     index: usize,
     d: f64,
     column: Vec<(usize, f64)>,
+}
+
+impl Component {
+    fn gate_charge(&self, x: &[f64]) -> (f64, f64) {
+        let mut local = Vec::new();
+        let mut out = LocalStamp::default();
+        let (mut q, mut slope) = (0., 0.);
+        for gate in &self.gates {
+            evaluate(gate.as_ref(), 0., x, EvalMode::SAMPLE, &mut local, &mut out);
+            q += out.q[1];
+            slope += out.jq[5];
+        }
+        (q, slope)
+    }
+
+    fn balance(&self, x: &[f64]) -> (f64, f64, f64) {
+        // Internal plates cancel exactly. Subtract the island target once,
+        // outside both the terminal sum and the cut loop.
+        let (q, mut slope) = self.gate_charge(x);
+        let mut residual = q - self.q_neutral;
+        let mut scale = q.abs() + self.q_neutral.abs();
+        for &(p, n, c) in &self.cuts {
+            let (a, b) = (x[p.0], voltage(x, n));
+            residual += c * (a - b);
+            slope += c;
+            scale += c.abs() * (1. + a.abs() + b.abs());
+        }
+        (residual, slope, scale)
+    }
 }
 
 impl Closure {
@@ -114,7 +146,7 @@ impl Closure {
                 group
                     .cuts
                     .iter()
-                    .fold(group.q0, |q, &(_, n, c)| q + c * voltage(x, n))
+                    .fold(group.q_neutral, |q, &(_, n, c)| q + c * voltage(x, n))
             })
             .collect();
         for p in &self.factor {
@@ -131,18 +163,26 @@ impl Closure {
                 x[node.0] = v[p.index];
             }
         }
+        // A certified insulated gate is a singleton with only external
+        // plates. Its scalar charge law can be nonlinear.
+        for group in self.components.iter().filter(|g| !g.gates.is_empty()) {
+            for _ in 0..32 {
+                let (r, slope, scale) = group.balance(x);
+                if !slope.is_finite() || slope <= 0. {
+                    return Err(error("non-positive floating gate capacitance"));
+                }
+                if r.abs() <= 1e-13 * scale {
+                    break;
+                }
+                x[group.nodes[0].0] -= r / slope;
+            }
+        }
         self.check(x)
     }
 
     fn check(&self, x: &[f64]) -> Result<()> {
         for group in &self.components {
-            let mut residual = -group.q0;
-            let mut scale = group.q0.abs();
-            for &(p, n, c) in &group.cuts {
-                let (a, b) = (x[p.0], voltage(x, n));
-                residual += c * (a - b);
-                scale += c.abs() * (1. + a.abs() + b.abs());
-            }
+            let (residual, _, scale) = group.balance(x);
             // Scale by incident charge at a one-volt floor, so even a
             // sub-fF island is checked independently of global chgtol.
             if !residual.is_finite() || !scale.is_finite() || residual.abs() > 1e-8 * scale {
@@ -156,7 +196,30 @@ impl Closure {
     }
 }
 
+// Only the registered MOS1 stamp is exempt. A behavioral element
+// with identical terminal numbers must still veto the projection.
+fn gate_stamp(models: &[Arc<Mos1>], pins: &[Node]) -> bool {
+    models.iter().any(|m| std::ptr::eq(pins, m.terminals.as_slice()))
+}
+
 impl Circuit {
+    /// The immutable core can be shared with a strict worker. Filter at
+    /// every consumer of its shunt list, including the series-only ladder.
+    pub(super) fn is_charge_row(&self, row: usize) -> bool {
+        self.charge_closure.as_ref().is_some_and(|p| {
+            p.components
+                .binary_search_by_key(&row, |g| g.nodes[0].0)
+                .is_ok()
+        })
+    }
+
+    pub(super) fn dc_shunts(&self, terms: DcTerms) -> impl Iterator<Item = &Node> {
+        terms
+            .shunts(&self.core)
+            .iter()
+            .filter(|n| !self.is_charge_row(n.0))
+    }
+
     /// Bind a plan on this analysis worker only. All other analyses start
     /// strict. A veto leaves the ordinary DC solver and its witnesses intact.
     pub fn plan_floats(&mut self, policy: FloatPolicy, probes: &[Node]) -> Result<()> {
@@ -174,7 +237,12 @@ impl Circuit {
     pub fn charge_closure_note(&self) -> Option<String> {
         let groups = &self.charge_closure.as_ref()?.components;
         let name = self.diagnostic_row_name(groups[0].nodes[0].0);
-        Some(format!("passive charge closure at {name} ({} floating component(s), Q_0 = 0, artificial shunt 0.0 S)", groups.len()))
+        let neutral = if groups.iter().all(|g| g.q_neutral == 0.) {
+            "0"
+        } else {
+            "sum Q_i(0)"
+        };
+        Some(format!("passive charge closure at {name} ({} floating component(s), Q_0 = {neutral}, artificial shunt 0.0 S)", groups.len()))
     }
 
     fn passive_closure(&self, probes: &[Node]) -> Result<Option<Closure>> {
@@ -190,6 +258,32 @@ impl Circuit {
             .copied()
             .filter(|n| sets.root(n.0) != reference)
             .collect();
+        // The general DC connectivity witness treats every device pin as
+        // potentially conductive. Narrow that rule only for a MOS capacitor:
+        // with D=S the channel cannot feed back into the external solve,
+        // and MOS1 has identically zero gate current for every bias.
+        let mut gates = BTreeMap::<Node, Vec<Arc<Mos1>>>::new();
+        for (_, m) in &core.mos1_group {
+            let [d, g, s, b] = m.terminals;
+            if d == s && g != GROUND && g != d && g != b && m.meyer_cox == 0. {
+                gates.entry(g).or_default().push(m.clone());
+            }
+        }
+        if !gates.is_empty() {
+            self.visit_connections(|stamp, pins| {
+                if matches!(stamp, Stamp::Capacitor) {
+                    return;
+                }
+                for pin in pins {
+                    if let Some(models) = gates.get(pin) {
+                        if !gate_stamp(models, pins) {
+                            gates.remove(pin);
+                        }
+                    }
+                }
+            });
+            nodes.extend(gates.keys().copied());
+        }
         if nodes.is_empty() {
             return Ok(None);
         }
@@ -199,11 +293,14 @@ impl Circuit {
         let mut ids = BTreeMap::new();
         let mut components = Vec::new();
         for node in nodes {
-            let i = *ids.entry(sets.root(node.0)).or_insert_with(|| {
+            let gate = gates.contains_key(&node);
+            let key = (gate, if gate { node.0 } else { sets.root(node.0) });
+            let i = *ids.entry(key).or_insert_with(|| {
                 components.push(Component {
                     nodes: vec![],
                     cuts: vec![],
-                    q0: 0.,
+                    q_neutral: 0.,
+                    gates: gates.get(&node).cloned().unwrap_or_default(),
                 });
                 components.len() - 1
             });
@@ -262,6 +359,8 @@ impl Circuit {
                         veto = true;
                     }
                 }
+                Stamp::Other if pins.get(1).and_then(|g| gates.get(g))
+                    .is_some_and(|models| gate_stamp(models,pins)) => {}
                 Stamp::Source(_) | Stamp::Other => veto = true,
             }
         });
@@ -281,6 +380,10 @@ impl Circuit {
             if i == j || c == 0. {
                 continue;
             }
+            if i != external && j != external && (gates.contains_key(&p) || gates.contains_key(&n))
+            {
+                return Ok(None);
+            }
             signed |= c < 0.;
             graph.join(i, j);
             for (i, j, p, n) in [(i, j, p, n), (j, i, n, p)] {
@@ -293,6 +396,12 @@ impl Circuit {
                         *rows[i].entry(j).or_default() -= c;
                     }
                 }
+            }
+        }
+        if !gates.is_empty() {
+            let zero = vec![0.; dim];
+            for group in &mut components {
+                group.q_neutral = group.gate_charge(&zero).0;
             }
         }
         // A pure floating C network still has an unconstrained common mode.
@@ -386,7 +495,10 @@ mod tests {
                 BTreeMap::from([(0, -1.), (1, b)]),
             ]
         };
-        assert_eq!(Closure::factor(matrix(1., 3.), vec![1., 3.], true)?[0].index, 1);
+        assert_eq!(
+            Closure::factor(matrix(1., 3.), vec![1., 3.], true)?[0].index,
+            1
+        );
         assert!(Closure::factor(matrix(1., 1.), vec![1., 1.], true).is_err());
         assert!(Closure::factor(matrix(0.5, 1.), vec![1.5, 1.], true).is_err());
         let mut signed = parse_netlist("V1 in 0 1\nC1 x in -1p\nC2 x 0 3p")?;
@@ -475,7 +587,7 @@ mod tests {
             let mut worker = c.worker_clone()?;
             worker.plan_floats(FloatPolicy::PassiveChargeClosure, &[Node(out)])?;
             let plan = Arc::get_mut(worker.charge_closure.as_mut().unwrap()).unwrap();
-            plan.components[0].q0 = q0;
+            plan.components[0].q_neutral = q0;
             let cfg = Config {
                 osdi_workers: workers,
                 adaptive: false,
@@ -507,6 +619,90 @@ mod tests {
                     assert!((p[i] - r[i] - q / 3e-12).abs() < 1e-11);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_charge_target_for_three_nodes_and_ic_precedence() -> Result<()> {
+        let deck = "V1 vdd 0 1.8\nC1 vdd a 2p\nR1 a b 10\nR2 b c 30\nC2 c 0 1p\nC3 a c 8p";
+        let mut c = parse_netlist(deck)?;
+        let rows = ["a", "b", "c"].map(|s| c.node(s).unwrap().0);
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        let plan = Arc::get_mut(c.charge_closure.as_mut().unwrap()).unwrap();
+        plan.components[0].q_neutral = 0.6e-12;
+        let x = c.ac_bias(&Backend::Sparse)?;
+        // 2p (v - 1.8) + 1p v = 0.6p. Three copies would give 1.8 V.
+        assert!(rows.iter().all(|&i| (x[i] - 1.4).abs() < 1e-12));
+        let q = c.charges_at(0., &x)?;
+        assert!((rows.iter().map(|&i| q[i]).sum::<f64>() - 0.6e-12).abs() < 1e-25);
+
+        let mut held = parse_netlist(&format!("{deck}\n.ic v(b)=1.5"))?;
+        held.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        let s = Simulator::new(held, Config::default(), vec![], true)?;
+        assert!(rows.iter().all(|&i| (s.x[i] - 1.5).abs() < 1e-12));
+        Ok(())
+    }
+
+    #[test]
+    fn floating_mos_gate_matches_slow_supply_ramp_and_capacitive_divider() -> Result<()> {
+        use crate::{MosType, Source};
+        let build = |source, mos: bool| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let vdd = b.node("vdd");
+            let g = b.node("gate");
+            b.voltage(vdd, GROUND, source);
+            b.capacitor(g, vdd, 2e-14);
+            b.capacitor(g, GROUND, 1e-14);
+            if mos {
+                let mut m = Mos1::new(MosType::Nmos, GROUND, g, GROUND, GROUND);
+                m.cox = 3e-3;
+                m.vth = -0.1;
+                b.mos1(m);
+            }
+            let mut c = b.build()?;
+            c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert!(c.is_charge_row(g.0));
+            assert!(c.dc_shunts(DcTerms::CLEAN).all(|n| *n != g));
+            Ok((c, g))
+        };
+        for mos in [false, true] {
+            let (mut c, g) = build(Source::Dc(1.8), mos)?;
+            let bias = c.ac_bias(&Backend::Sparse)?[g.0];
+            if mos {
+                assert!(bias > 0.1 && bias < 1.1, "gate = {bias}");
+                assert!(
+                    c.charge_closure.as_ref().unwrap().components[0]
+                        .q_neutral
+                        .abs()
+                        > 1e-18
+                );
+            } else {
+                assert!((bias - 1.2).abs() < 1e-13);
+            }
+            // Start the independent integration at zero, with no bias
+            // projection of the final voltage or use of the DC target.
+            let (mut ramp, _) = build(Source::Pwl(vec![(0., 0.), (1e-6, 1.8)]), mos)?;
+            ramp.plan_floats(FloatPolicy::StrictConductive, &[])?;
+            let mut s = Simulator::new(
+                ramp,
+                Config {
+                    adaptive: false,
+                    initial_step: 1e-9,
+                    max_step: 1e-9,
+                    ..Config::default()
+                },
+                vec![],
+                false,
+            )?;
+            while s.time < 1e-6 {
+                s.step(1e-6)?;
+            }
+            assert!(
+                (s.voltage(g) - bias).abs() < 1e-6,
+                "ramp = {}, bias = {bias}",
+                s.voltage(g)
+            );
         }
         Ok(())
     }

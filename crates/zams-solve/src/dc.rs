@@ -2771,7 +2771,7 @@ impl GroundedMesh {
             let mut active = vec![false; x.len()];
             dc_local::mark_pins(core, &mut active);
             for &Node(i) in &core.gmin_nodes {
-                if active[i] && local[i] != usize::MAX {
+                if active[i] && local[i] != usize::MAX && !c.is_charge_row(i) {
                     shunts.push(i);
                 }
             }
@@ -3828,7 +3828,7 @@ impl<'a> DcSearch<'a> {
             self.resume()?;
             let cap = c.capacitance(self.t, &x)?;
             for i in 0..x.len() {
-                if self.terms.clamp_ic && c.dc_clamps().contains(&Node(i)) {
+                if c.is_charge_row(i) || (self.terms.clamp_ic && c.dc_clamps().contains(&Node(i))) {
                     continue;
                 }
                 let mut dq = q[i] - q0[i];
