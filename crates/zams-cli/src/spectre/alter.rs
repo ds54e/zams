@@ -723,6 +723,60 @@ fn replace_section(
     Ok(())
 }
 
+// Rebuild each analysis from its pristine cards, so reset restores the
+// original expressions and options can be applied in the same pass.
+pub(super) fn control_devices(
+    lines: &mut [Line],
+    edits: &BTreeMap<String, crate::batch_plan::DeviceEdits>,
+) -> Result<()> {
+    let masters = top_masters(lines)?;
+    let mut scope = ScopeDepth::default();
+    let mut found = BTreeSet::new();
+    for line in lines.iter_mut().filter(|l| scope.top_level(l)) {
+        let name = line.name().to_ascii_lowercase();
+        let Some(edit) = edits.get(&name) else {
+            continue;
+        };
+        if !found.insert(name.clone()) {
+            return Err(format!("ambiguous top-level alter target {name}").into());
+        }
+        if line.spice {
+            let card = zams_solve::SpiceLine {
+                text: std::mem::take(&mut line.text),
+                source: Some(line.origin.clone()),
+            };
+            line.text = edit.apply(&card, false, |_, _| false)?.text;
+            continue;
+        }
+        let words = fields(&line.text)?;
+        let header = device_header(&words, &masters)
+            .filter(|h| !masters.contains(&h.master.to_ascii_lowercase()))
+            .ok_or_else(|| edit.missing(&name))?;
+        let field = match header.master {
+            "vsource" | "isource" => "dc",
+            "resistor" => "r",
+            "capacitor" => "c",
+            "inductor" => "l",
+            _ => return Err(format!("unsupported Spectre alter target {name}").into()),
+        };
+        let mut params = Params::read(header.args)?;
+        params
+            .0
+            .insert(field.into(), edit.spectre_value(field)?.to_string());
+        line.text = format!(
+            "{} {}",
+            header.grouped(words[0]),
+            params.ordered_assignments(header.args)?
+        );
+    }
+    for (name, edit) in edits {
+        if !found.contains(name) {
+            return Err(edit.missing(name).into());
+        }
+    }
+    Ok(())
+}
+
 fn top_lines(state: &mut [Chunk]) -> impl Iterator<Item = &mut Line> {
     let mut depth = ScopeDepth::default();
     state

@@ -673,7 +673,7 @@ impl State {
         let options = self.options.iter().chain(temp);
         if !cards.spectre.is_empty() {
             let replace_temp = matches!(self.temp, Some(Temperature::Set(..)));
-            return crate::spectre::Template::with_batch_options(cards, options, replace_temp);
+            return crate::spectre::Template::with_batch_edits(cards, options, replace_temp);
         }
         if matches!(self.temp, Some(Temperature::Option(_))) {
             // Keep an earlier deck temperature from shadowing the VM

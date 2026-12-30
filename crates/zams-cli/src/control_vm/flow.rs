@@ -206,6 +206,21 @@ impl DeviceEdits {
         self.0.push(edit);
     }
 
+    pub(crate) fn spectre_value(&self, field: &str) -> Result<f64> {
+        for edit in &self.0 {
+            if !edit.param.is_empty()
+                && edit.param != field
+                && !matches!(
+                    (field, edit.param.as_str()),
+                    ("r", "resistance") | ("c", "capacitance") | ("l", "inductance")
+                )
+            {
+                return Err(format!("{}: expected Spectre parameter {field}", edit.command).into());
+            }
+        }
+        Ok(self.0.last().unwrap().value)
+    }
+
     pub(crate) fn missing(&self, name: &str) -> String {
         format!("{}: unknown alter target {name}", self.0[0].command)
     }

@@ -2283,3 +2283,48 @@ echo $curplot >> names
         ["dc3", "unknown3", "dc1"]
     );
 }
+
+#[test]
+fn issue_1388_mixed_control_edits_apply_to_the_next_analysis() {
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k tc1=10m
+r2 (out 0) resistor r=1k
+simulator lang=spice
+.control
+op
+print v(out)
+alter r2 = 4k
+op
+print v(out)
+reset
+alter v1 = 4
+op
+print v(out)
+reset
+option temp=77
+op
+print v(out)
+.endc";
+    both_modes(deck, |_, out| {
+        let values = printed(out, "v(out)");
+        assert_eq!(values.len(), 4, "{out}");
+        for (got, want) in values.into_iter().zip([0.5, 0.8, 2., 0.4]) {
+            assert!((got - want).abs() < 1e-12, "{out}");
+        }
+    });
+    let b = Bench::new();
+    success(
+        b.command(deck)
+            .args(["compat", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+    let bad = b
+        .command(&deck.replace("alter r2", "alter nosuch"))
+        .arg("bench.sp")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("nosuch"));
+}
