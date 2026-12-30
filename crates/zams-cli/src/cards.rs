@@ -1202,9 +1202,7 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
                     }
                 }
             }
-            if matches!(cmd.as_ref(), ".noise" | ".sens") {
-                normalize_frequency_units(&mut line.text);
-            } else if cmd == ".model" && args.ends_with('\\') {
+            if cmd == ".model" && args.ends_with('\\') {
                 // IP62 leaves a continuation marker before commented-out
                 // fields. Only this empty continuation denotes a default D.
                 // A plain "diode" can be an explicit OSDI descriptor.
@@ -1231,57 +1229,6 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
         cards.check_guarded_fields(&deferred)?;
     }
     Ok(())
-}
-
-// Noise and AC sensitivity use the native AC sweep parser too. Normalize
-// only START and STOP, leaving the output, input source and count intact.
-fn normalize_frequency_units(card: &mut String) {
-    use zams_solve::expr;
-    let (_, args) = split(card);
-    if !args
-        .as_bytes()
-        .windows(2)
-        .any(|s| s.eq_ignore_ascii_case(b"hz"))
-    {
-        return;
-    }
-    let Ok(fields) = crate::front::comma_fields(args) else {
-        return;
-    };
-    let Some([_, _, start, stop]) = fields
-        .windows(4)
-        .skip(2)
-        .find(|w| matches!(lowercase(w[0]).as_ref(), "lin" | "dec" | "oct"))
-    else {
-        return;
-    };
-    let begin = start.as_ptr() as usize - card.as_ptr() as usize;
-    let end = stop.as_ptr() as usize - card.as_ptr() as usize + stop.len();
-    let mut rest = &card[begin..end];
-    let mut normalized = String::with_capacity(rest.len());
-    while let Some(c) = rest.chars().next() {
-        let len = if c.is_ascii_digit() || c == '.' {
-            expr::numeric_token_len(rest)
-        } else if c.is_ascii_alphabetic() || c == '_' {
-            expr::identifier_len(rest)
-        } else {
-            c.len_utf8()
-        };
-        let (mut token, tail) = rest.split_at(len);
-        // Strip exactly Hz after the decimal and any scale. A valid bound
-        // must not legitimize a typo in the other bound or a malformed unit.
-        if let Some((number, power, 1)) = expr::scale(token) {
-            let (scaled, unit) = token.split_at(number.len() + expr::scale_len(power));
-            if unit.eq_ignore_ascii_case("hz") {
-                token = scaled;
-            }
-        }
-        normalized.push_str(token);
-        rest = tail;
-    }
-    if normalized.len() != end - begin {
-        card.replace_range(begin..end, &normalized);
-    }
 }
 
 // Lightweight scans only need the depth after the current SPICE card.

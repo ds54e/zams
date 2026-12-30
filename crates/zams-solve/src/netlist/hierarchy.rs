@@ -2131,6 +2131,35 @@ pub(super) fn tline_ic(text: &str, eval: impl Fn(&str) -> Result<f64>) -> Result
     Ok(values)
 }
 
+// Only the two bounds are frequencies. Strip units after splitting complete
+// expressions so identifiers, source names and the summary interval survive.
+fn frequency_bound(mut rest: &str, noise: bool) -> String {
+    use crate::expr;
+    let mut normalized = String::with_capacity(rest.len());
+    while let Some(c) = rest.chars().next() {
+        let len = if c.is_ascii_digit() || c == '.' {
+            expr::numeric_token_len(rest)
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            expr::identifier_len(rest)
+        } else {
+            c.len_utf8()
+        };
+        let (mut token, tail) = rest.split_at(len);
+        // Noise accepts trailing letters after a SPICE scale, as in 5Gig.
+        // Keep explicit Hz units strict so 1MegHzX still reports a typo.
+        if let Some((number, power, _)) = expr::scale(token) {
+            let (scaled, unit) = token.split_at(number.len() + expr::scale_len(power));
+            let hertz = unit.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("hz"));
+            if unit.eq_ignore_ascii_case("hz") || (noise && power != 0 && !hertz) {
+                token = scaled;
+            }
+        }
+        normalized.push_str(token);
+        rest = tail;
+    }
+    normalized
+}
+
 fn frequency_sweep(
     scale: &str,
     mut fields: &[&str],
@@ -2143,10 +2172,15 @@ fn frequency_sweep(
         "oct" => AcScale::Oct,
         _ => return Err(error("expected LIN, DEC or OCT for AC sweep")),
     };
-    let mut read = |field: &str| {
+    let mut read = |field: &str, bound: bool| {
         let expr = next_expression(&mut fields)
             .map_err(|_| error("expected AC count, start and stop frequencies"))?;
-        scope.num(&expr).map_err(|e| match e {
+        let value = if bound && expr.bytes().any(|b| b.is_ascii_alphabetic()) {
+            scope.num(&frequency_bound(&expr, noise))
+        } else {
+            scope.num(&expr)
+        };
+        value.map_err(|e| match e {
             crate::api::AmsError::ProtocolViolation(msg) => error(format!(
                 "invalid AC frequency sweep: {field}={expr} (scale={}): {msg}",
                 scale.name()
@@ -2154,9 +2188,9 @@ fn frequency_sweep(
             e => e,
         })
     };
-    let points = read("point count")?;
-    let start = read("start")?;
-    let stop = read("stop")?;
+    let points = read("point count", false)?;
+    let start = read("start", true)?;
+    let stop = read("stop", true)?;
     // The optional ngspice summary interval affects only the per-source listing.
     // Check it after consuming all three expressions, which may span fields.
     match fields {
@@ -3303,6 +3337,24 @@ mod tests {
     use super::{Path, SpiceTemplate, MAX_DEFINITION_DEPTH, MAX_EXPANSION_DEPTH};
     use crate::{linear::Backend, parse_spice_str, Result};
     use std::fmt::Write;
+
+    #[test]
+    fn noise_frequency_scales_apply_only_to_bound_literals() -> Result<()> {
+        let parse = |range: &str| {
+            parse_spice_str(
+                &format!("noise\n.param gain1gig=2\n.noise v(out) Vin lin {range}"),
+                None,
+            )
+        };
+        let expected = parse("2 1g 5g")?.noise.unwrap();
+        for range in ["2 1gig * 1 5Gig", "2 500MegHz * gain1gig 5000000kohm 1"] {
+            assert_eq!(parse(range)?.noise.unwrap(), expected);
+        }
+        for range in ["2Hz 1gig 5Gig", "2 1gig 5Gig 1Hz", "2 1gig 5Gig2"] {
+            assert!(parse(range).is_err(), "{range}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn noise_summary_interval_leaves_the_sweep_unchanged() -> Result<()> {
