@@ -987,7 +987,17 @@ struct SlewBand {
 struct Transition {
     rising: bool,
     start: f64,
-    inferred_from: Option<(zams_solve::Node, f64)>,
+    node: zams_solve::Node,
+    inferred_from: Option<f64>,
+}
+
+impl Transition {
+    // Without a threshold crossing, require a monotone excursion large
+    // enough to distinguish an incomplete edge from small bias ripple.
+    fn significant(&self, end: f64, swing: f64) -> bool {
+        self.inferred_from
+            .is_none_or(|initial| (end - initial).abs() >= 0.01 * swing)
+    }
 }
 
 struct Active<'a> {
@@ -1469,14 +1479,9 @@ impl SlewBand {
         out: &mut Report,
     ) {
         for (name, edge) in &self.transitions {
-            if let Some((node, initial)) = edge.inferred_from {
-                // Neither threshold was observed. Do not turn small bias
-                // fluctuations into a digital edge solely because time passed.
-                if (voltage(&sim.x, node) - initial).abs() < 0.01 * l.vdd {
-                    continue;
-                }
+            if edge.significant(voltage(&sim.x, edge.node), l.vdd) {
+                out.slew_interval(parts, name, edge.start, sim.time, l.slew, false);
             }
-            out.slew_interval(parts, name, edge.start, sim.time, l.slew, false);
         }
     }
 
@@ -1515,14 +1520,24 @@ impl SlewBand {
                         .get(name)
                         .is_none_or(|edge| edge.inferred_from.is_some() && edge.rising != rising)
                 {
-                    self.transitions.insert(
-                        name.into(),
-                        Transition {
-                            rising,
-                            start: step.time_at(u),
-                            inferred_from: (left != entry).then_some((node, left)),
-                        },
-                    );
+                    let next = Transition {
+                        node,
+                        rising,
+                        start: step.time_at(u),
+                        inferred_from: (left != entry).then_some(left),
+                    };
+                    if let Some(edge) = self.transitions.insert(name.into(), next) {
+                        if edge.significant(left, l.vdd) {
+                            out.slew_interval(
+                                parts,
+                                name,
+                                edge.start,
+                                step.time_at(u),
+                                l.slew,
+                                false,
+                            );
+                        }
+                    }
                 }
                 for (start, target) in [(true, entry), (false, exit)] {
                     if !(if rising {
@@ -1546,6 +1561,7 @@ impl SlewBand {
                         self.transitions.insert(
                             name.into(),
                             Transition {
+                                node,
                                 rising,
                                 start: t,
                                 inferred_from: None,

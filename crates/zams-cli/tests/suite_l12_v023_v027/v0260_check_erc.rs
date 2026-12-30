@@ -1244,3 +1244,21 @@ fn slew_follows_reversed_and_stacked_supplies() {
         f.deterministic(&[&args[..], &["--vdd", "1.2"]].concat(), 0);
     }
 }
+
+#[test]
+fn slew_grades_an_inferred_edge_before_a_reversal() {
+    for (peak, sag) in [("1.5", "1.49"), ("0.3", "0.31")] {
+        let f = Fixture::new(&format!(
+            "reversal\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 100n {peak} 102n {sag} 130n {sag})\n\
+             R1 n 0 1k\n.tran 1n 130n\n.end\n"
+        ));
+        let args = [
+            "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+        ];
+        let d = f.deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!((hit["value"].number() - 100e-9).abs() < 1e-15);
+        // With neither threshold observed, this is only a lower bound.
+        f.deterministic(&[&args[..], &["--slew-max", "110n"]].concat(), 5);
+    }
+}
