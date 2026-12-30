@@ -18219,12 +18219,37 @@ R1 a out rm l=10u w=1u {instance}
 .sens v(out)
 .end"
         ));
-        let csv = output(deck.run_exact("sens", &[]));
-        assert_eq!(csv, output(deck.run("sens", &["--threads", "8"])));
+        let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
         let row = sensitivity_row(&csv, "r1");
         close(row[0], 1000., 1e-12);
         // d[R2 / (R2 + factor * R)] / dR, at R = R2 = 1 kOhm.
         close(row[1], -factor / (1000. * (1_f64 + factor).powi(2)), 1e-15);
+    }
+}
+
+#[test]
+fn nested_resistor_sensitivity_retains_fixed_and_sheet_nominals_after_scaling() {
+    for (geometry, model) in [("", "res=1k"), ("l=11 w=2", "rsh=100 dl=1u dw=1u")] {
+        let deck = Deck::new(&format!(
+            "nested parallel resistors
+V1 a 0 1
+R2 out 0 1k
+.subckt film p n
+R1 p n rm {geometry} m=2
+.model rm r({model} tc1=5m)
+.ends
+X1 a out film m=3
+.temp 127
+.options scale=1u
+.sens v(out)
+.end"
+        ));
+        let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
+        let row = sensitivity_row(&csv, "x1.r1");
+        // Temperature scales each 1 kOhm copy by 1.5. Six copies give
+        // 250 ohms in the stamp and a factor of 0.25 in the derivative.
+        close(row[0], 1000., 1e-12);
+        close(row[1], -0.00016, 1e-15);
     }
 }
 
