@@ -1994,6 +1994,13 @@ impl CircuitBuilder {
         }
     }
 
+    // The nodal DC solver already balances stiff islands. Split only
+    // leads whose return is within a few rounding errors of disappearing
+    // from the diagonal.
+    fn masks_dc_return(lead: f64, shunt: f64) -> bool {
+        lead >= Self::DC_SERIES_LIMIT.recip() && shunt > 0. && shunt <= 8. * f64::EPSILON * lead
+    }
+
     fn weak_return_links(&self, junctions: Option<&std::collections::BTreeSet<Node>>) -> Vec<bool> {
         // Only a diagonal conductance can mask a return in the same KCL row.
         // Compare separate stamps: subtracting the link from the assembled
@@ -2074,11 +2081,19 @@ impl CircuitBuilder {
         // diagonal. Recheck both ends to protect a series chain all the way
         // back to a strong return. Comparable mesh neighbours stop the walk.
         let mut promote = vec![false; self.linear_branches.len()];
-        // For DC and transient returns start only at a real, nonzero
-        // shunt. An unloaded leaf in an ordinary RC grid stays nodal.
+        // Only a physical shunt to ground starts a DC return walk. A
+        // device's GMIN, a feedback transconductance or synthetic RSHUNT
+        // must not change the dimension of a nodal Newton block.
         let returns_only =
             junctions.is_none() && self.series_branch_mode != SeriesBranchMode::SmallSignal;
-        let mut pending: Vec<_> = (0..incident.len()).map(|i| (i, false)).collect();
+        let mut pending: Vec<_> = if returns_only {
+            self.resistors.iter().filter_map(|&(p, n, r)| {
+                let (rail, _) = circuit_components::grounded_rail(p, n)?;
+                (r > 0. && rail.0 < incident.len()).then_some((rail.0, false))
+            }).collect()
+        } else {
+            (0..incident.len()).map(|i| (i, false)).collect()
+        };
         while let Some((i, following)) = pending.pop() {
             let terms = &mut incident[i];
             let Some(term) = std::iter::from_fn(|| terms.pop()).find(|&t| !promote[t]) else {
@@ -2096,7 +2111,11 @@ impl CircuitBuilder {
             let series = junctions.is_some()
                 && self.series_branch_mode == SeriesBranchMode::Standard
                 && terms.last().is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
-            let weak = g(term) >= 1e9 * other && (!returns_only || following || other > 0.);
+            let weak = if returns_only && !following {
+                Self::masks_dc_return(g(term), other)
+            } else {
+                g(term) >= 1e9 * other && (!returns_only || g(term) >= Self::DC_SERIES_LIMIT.recip())
+            };
             if series || weak {
                 promote[term] = true;
                 let (p, n, ..) = self.linear_branches[term];
@@ -2130,9 +2149,9 @@ impl CircuitBuilder {
                 .iter()
                 .map(|&(_, t, _)| self.linear_branches[t].4)
                 .fold(0., f64::max);
-            self.linear_branches
-                .iter()
-                .any(|&(_, _, _, _, g)| g != 0. && peak >= 1e9 * g.abs())
+            self.resistors.iter().any(|&(p, n, r)| {
+                (p == GROUND || n == GROUND) && Self::masks_dc_return(peak, r.recip())
+            })
         };
         let returns = masked.then(|| self.weak_return_links(None));
         // A nonlinear terminal couples the link into the HB Krylov product.
