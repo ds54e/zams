@@ -5058,10 +5058,25 @@ fn release_tarballs_include_libloading_isc_notice() {
 #[test]
 fn release_workflow_verifies_both_linux_archives_before_publication() {
     let release = include_str!("../../../.github/workflows/release.yml");
-    let (build, publish) = release.split_once("\n  publish:\n").unwrap();
-    assert!(build.contains("on:\n  push:\n    tags: ['v*']\n"));
+    let (before_publish, publish) = release.split_once("\n  publish:\n").unwrap();
+    let (before_verify, verify) = before_publish.split_once("\n  verify:\n").unwrap();
+    let (build, smoke) = before_verify.split_once("\n  linux-smoke:\n").unwrap();
+    assert!(build.contains("on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
-    assert!(!build.contains("contents: write"));
+    assert!(!before_publish.contains("contents: write"));
+    assert!(!before_publish.contains("gh release"));
+    assert!(!before_publish.contains("secrets."));
+    assert!(verify.contains("needs: [preflight, build, linux-smoke]"));
+    assert!(!verify.contains("if:"));
+    let (download, archive_checks) = verify.split_once("      - &verify-archives\n").unwrap();
+    assert!(
+        download.contains("      - &download-archives\n        uses: actions/download-artifact@")
+    );
+    let (_, assets) = archive_checks.split_once("assets=(").unwrap();
+    let (assets, _) = assets.split_once(')').unwrap();
+    let assets: Vec<_> = assets.split_whitespace().collect();
+    assert_eq!(assets.len(), 7);
+    assert!(assets.contains(&r#""zams-$RELEASE_TAG-macos-aarch64.tar.gz""#));
     for (os, arch, runner) in [
         ("linux", "x86_64", "ubuntu-24.04"),
         ("linux", "aarch64", "ubuntu-24.04-arm"),
@@ -5079,7 +5094,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             assert!(digest.bytes().all(|c| c.is_ascii_hexdigit()));
         }
         assert_eq!(lines.next().unwrap(), format!("runner: {runner}"));
-        assert!(publish.contains(&format!("{os}-{arch}")));
+        let ext = if os == "windows" { "zip" } else { "tar.gz" };
+        for package in ["zams", "zams-cosim-runners"] {
+            let asset = format!(r#""{package}-$RELEASE_TAG-{os}-{arch}.{ext}""#);
+            assert!(assets.contains(&asset.as_str()), "{asset}");
+        }
     }
     let mut actions = Vec::new();
     for line in release.lines() {
@@ -5099,12 +5118,13 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         actions,
         [
             "actions/checkout",
-            "actions/upload-artifact",
-            "actions/upload-artifact",
-            "actions/download-artifact",
-            "actions/download-artifact",
             "actions/checkout",
-            "actions/download-artifact"
+            "actions/upload-artifact",
+            "actions/upload-artifact",
+            "actions/download-artifact",
+            "actions/download-artifact",
+            "actions/download-artifact",
+            "actions/checkout"
         ]
     );
     assert!(build.contains("needs: preflight"));
@@ -5122,20 +5142,46 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
     assert!(checks.contains("scripts/archive_smoke.py --zams"));
     assert!(checks.contains("ZAMS_BIN=") && checks.contains("./scripts/check_docs.sh"));
-    let (_, smoke) = build.split_once("\n  linux-smoke:\n").unwrap();
-    assert!(smoke.contains("needs: build"));
+    assert!(smoke.contains("needs: [preflight, build]"));
     for image in ["almalinux:8", "ubuntu:22.04", "debian:12", "almalinux:9"] {
         assert!(smoke.contains(image));
     }
     assert!(smoke.contains("./zams pdk inspect --osdi ./resistor.osdi"));
-    assert!(publish.contains("needs: [build, linux-smoke]") && publish.contains("contents: write"));
-    let (verify, upload) = publish.split_once("gh release create").unwrap();
-    assert!(verify.contains("sha256sum --check --strict SHA256SUMS"));
-    assert!(verify.contains("windows-x86_64.zip"));
+    for job in [build, smoke, verify, publish] {
+        assert!(job.contains("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}"));
+    }
+    for marker in [
+        "set -euo pipefail",
+        "shopt -s dotglob nullglob",
+        r#"test "${#files[@]}" -eq 14"#,
+        r#"sha256sum "${assets[@]}" > SHA256SUMS"#,
+        r#"cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS"#,
+        "sha256sum --check --strict SHA256SUMS",
+    ] {
+        assert!(
+            archive_checks.lines().any(|line| line.trim() == marker),
+            "{marker}"
+        );
+    }
+    assert!(
+        publish.starts_with("    if: github.event_name == 'push' && github.ref_type == 'tag'\n")
+    );
+    assert!(publish.contains("needs: [preflight, verify]"));
+    assert!(publish.contains("permissions:\n      contents: write"));
+    let (before_upload, upload) = publish
+        .split_once(r#"gh release create "$RELEASE_TAG""#)
+        .unwrap();
+    let (before_signing, _) = before_upload.split_once("secrets.").unwrap();
+    assert!(before_signing.contains("      - *download-archives\n      - *verify-archives\n"));
     assert!(upload.contains("--draft --verify-tag --notes-file .github/release-notes/v${VER}.md"));
     assert!(!upload.contains("--generate-notes"));
-    let (_, downloaded) = upload.split_once("gh release download").unwrap();
-    let (verified, publish) = downloaded.split_once("gh release edit").unwrap();
+    let (_, downloaded) = upload
+        .split_once(r#"gh release download "$RELEASE_TAG""#)
+        .unwrap();
+    let (verified, publish) = downloaded
+        .split_once(r#"gh release edit "$RELEASE_TAG""#)
+        .unwrap();
+    assert!(verified.contains(r#"cmp dist/SHA256SUMS "$downloaded/SHA256SUMS""#));
     assert!(verified.contains("sha256sum --check --strict SHA256SUMS"));
     assert!(publish.contains("--draft=false"));
 }
