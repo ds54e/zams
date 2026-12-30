@@ -241,3 +241,34 @@ fn function_array_queries_use_the_innermost_declaration() {
         0xd6,
     );
 }
+
+#[test]
+fn indexed_fields_and_words_keep_their_expression_widths() {
+    let Some(exe) = xezim::binary() else { return };
+    for (stmt, expected) in [
+        ("assign q = ch[1].g << 2;", 28),
+        ("always_ff @(posedge clk) q <= ch[i].g << 2;", 28),
+        ("assign q = (ch[1].g + ch[1].g) >> 1;", 7),
+        ("assign q = (ch[1].g << 2) == 8'd28;", 1),
+    ] {
+        check_byte(
+            &exe,
+            &format!(
+                "typedef struct packed {{ logic en; logic [2:0] g; logic [3:0] d; }} ch_t;
+                 ch_t ch [2];
+                 int i = 1;
+                 initial begin ch[0] = 0; ch[1] = 8'hf0; end
+                 {stmt}"
+            ),
+            expected,
+        );
+    }
+    check_byte(
+        &exe,
+        "logic [1:0][3:0] m [2];
+         logic sel = 0;
+         initial m[1] = 8'ha6;
+         assign q = {sel ? 4'd3 : m[1]};",
+        0xa6,
+    );
+}

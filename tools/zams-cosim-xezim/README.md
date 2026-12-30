@@ -14,6 +14,7 @@ preserves driver strengths through bidirectional switches (#2088).
 widths and the full expression width around shifts (#2101–#2103). It also
 keeps unsigned conversions after signed bitwise operations (#2028).
 Array queries use the function's own arguments and locals (#1858).
+Expressions retain the widths of indexed fields and whole array words (#1857).
 The [memory comment patch](readmem-comments.patch) handles comments in both
 memory readers. All three patches contribute to the runner cache key.
 The modified checkout accounts for the `-dirty` suffix on the Git revision
