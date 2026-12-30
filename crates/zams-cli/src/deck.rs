@@ -2034,6 +2034,7 @@ impl<'a> DeckPlan<'a> {
             transient: cards.analysis.as_deref() == Some("tran"),
             linearize_sources: matches!(analysis, "sens" | "tranmatch")
                 || cards.invocation.command == Some("pac")
+                || flags.contains_key("--actimes")
                 || flags.contains_key("--design"),
             batch_has_tran: false,
             standalone_dc_table: cards.rows.as_ref().is_some_and(|r| r.standalone_dc_table),

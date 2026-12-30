@@ -858,6 +858,17 @@ pub(super) fn run(
     let mut measured = Vec::new();
     let mut skipped = Vec::new();
     let cuts = find_cuts(&deck, &devices, &c, &bias, &mut skipped)?;
+    // Typed laws participate in the bias and Tian solves, but their ports
+    // have no editable control pins in the automatic probe graph.
+    for (_, path) in &deck.typed {
+        let file = path.to_string_lossy();
+        let name = flags.get("--top").map_or(file.as_ref(), String::as_str);
+        skipped.push(format!(
+            r#"{{"device":{},"file":{},"reason":"automatic probing of typed Verilog-AMS controls is unsupported"}}"#,
+            quoted(name),
+            quoted(&file)
+        ));
+    }
     for (id, cut) in cuts.iter().enumerate() {
         let e = &devices[cut.device];
         let pin = match (e.kind, cut.pin) {

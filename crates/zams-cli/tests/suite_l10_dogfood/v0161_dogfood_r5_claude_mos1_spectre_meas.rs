@@ -150,6 +150,141 @@ M1 d g s b nm w=100u l=2u
 }
 
 #[test]
+fn mos1_meyer_uic_checks_unrelated_rc() {
+    let rc = Deck::new(
+        "RC sharing only the ideal supply with the gate
+Vin in 0 1
+Rz in z 1k
+Cz z 0 10p ic=0
+.model n nmos(level=1 vto=0.6 tox=10n)
+M1 0 in 0 0 n W=10u L=1u
+.tran 2u 100u uic
+.meas tran v10 find v(z) at=10n
+.end
+",
+    );
+    for method in ["trap", "gear", "trbdf2", "be"] {
+        let result = json::parse(&rc.run(&["sim", "--method", method, "--json"]));
+        let v10 = result["runs"].array()[0]["measurements"]["v10"].number();
+        close(v10, 1. - (-1_f64).exp(), 0.01);
+    }
+}
+
+#[test]
+fn mos1_meyer_uic_checks_rc_on_gate_and_drain() {
+    // A steady load puts the RC current below the supply's relative
+    // tolerance. Only the MOS terminal can reliably limit the first step.
+    for pins in ["0 z 0", "z 0 0"] {
+        let rc = Deck::new(&format!(
+            "RC on a Meyer terminal
+Vin in 0 1
+Iload in 0 10
+Rz in z 1k
+Cz z 0 10p ic=0
+.model n nmos(level=1 vto=0.6 tox=10n)
+M1 {pins} 0 n W=10u L=1u
+.tran 2u 100u uic
+.meas tran v10 find v(z) at=10n
+.end
+"
+        ));
+        for method in ["trap", "gear", "trbdf2", "be"] {
+            let result = json::parse(&rc.run(&["sim", "--method", method, "--json"]));
+            let v10 = result["runs"].array()[0]["measurements"]["v10"].number();
+            close(v10, 1. - (-1_f64).exp(), 0.01);
+        }
+    }
+}
+
+fn meyer_drain(load: &str, probe: &str, first: f64, later: f64, other: f64) {
+    let deck = Deck::new(&format!(
+        "Meyer charge sharing on the physical drain
+Vdd v 0 3
+Vi g 0 2
+MN d g v 0 nm w=10u l=1u
+{load}
+.model nm nmos level=1 vto=0.6 kp=100u tox=10n
+.tran 5p 5n uic
+.meas tran first find v(d) at=50f
+.meas tran other find v({probe}) at=50f
+.meas tran later find v(d) at=1n
+.end
+"
+    ));
+    for method in ["trap", "gear", "trbdf2", "be"] {
+        let result = json::parse(&deck.run(&["sim", "--method", method, "--json"]));
+        let values = &result["runs"].array()[0]["measurements"];
+        close(values["first"].number(), first, 2e-6);
+        close(values["other"].number(), other, 4e-6);
+        close(values["later"].number(), later, 5e-5);
+    }
+}
+
+#[test]
+fn mos1_meyer_uic_drain_ammeter_and_coupled_nodes() {
+    // Each load presents 50 fF and 10 kohm at d. The two series capacitors
+    // split the jump equally, as do the resistors sensing the drain.
+    for (load, ratio) in [
+        ("R1 d 0 10k\nVd d d2 0\nC1 d2 0 50f", 1.),
+        ("R1 d 0 10k\nC1 d d2 100f\nC2 d2 0 100f", 0.5),
+        ("R1 d d2 5k\nR2 d2 0 5k\nC1 d 0 50f", 0.5),
+        ("R1 d 0 10k\nE1 d2 0 d 0 2\nC1 d 0 50f", 2.),
+    ] {
+        meyer_drain(load, "d2", 0.374658, 0.961246, ratio * 0.374658);
+    }
+}
+
+#[test]
+fn mos1_meyer_uic_capacitor_ic_across_drain_and_gate() {
+    // The branch IC sets Qdg. With the gate driven to 2 V the capacitor
+    // alone would put d at 0.5 V. Include the intrinsic Meyer impulse.
+    meyer_drain(
+        "R1 d 0 10k\nC1 d g 50f ic=-1.5",
+        "g",
+        0.780788,
+        0.961387,
+        2.,
+    );
+}
+
+#[test]
+fn mos1_meyer_uic_initializes_switch_controls_and_supply() {
+    let switches = Deck::new(
+        "controls inside the hysteresis band
+V1 v 0 1
+Vc c 0 0.5
+Vs v sense 0
+Rs sense 0 1k
+S1 v a c 0 sw on
+W1 v b Vs cs on
+Ra a 0 1k
+Rb b 0 1k
+Ca a 0 1p
+Cb b 0 1p
+M1 d g 0 0 n W=10u L=1u
+Rg g 0 1k
+Rd d v 10k
+.model n nmos(level=1 vto=0.6 tox=10n)
+.model sw sw vt=.5 vh=.2 ron=1k roff=1meg
+.model cs csw it=1m ih=.2m ron=1k roff=1meg
+.tran 1n 100n uic
+.assert v(v) min=0.9
+.meas tran va find v(a) at=50n
+.meas tran vb find v(b) at=50n
+.end
+",
+    );
+    let result = json::parse(&switches.run(&["sim", "--json"]));
+    for name in ["va", "vb"] {
+        close(
+            result["runs"].array()[0]["measurements"][name].number(),
+            0.5,
+            1e-6,
+        );
+    }
+}
+
+#[test]
 fn mos1_meyer_uic_ideal_gate_and_initial_charge() {
     let follower = "Meyer charge sharing at startup
 Vdd v 0 3

@@ -559,7 +559,7 @@ impl Circuit {
 
     pub(super) fn uic_projection_sources(&self, event_trial: bool) -> Result<UicSources> {
         let core = &self.core;
-        if core.kvl.is_empty() || core.q.pat.nnz() == 0 {
+        if (core.kvl.is_empty() && !self.has_meyer_gates()) || core.q.pat.nnz() == 0 {
             return Ok(UicSources::default());
         }
         let ground = core.init.len();
@@ -610,20 +610,21 @@ impl Circuit {
                     connect(pin, GROUND, true);
                 }
             }
-            // The private Meyer rates are zero at a stationary bias.
-            // Holding those auxiliary unknowns replaces their Q targets
-            // without constraining any of the physical gate differences.
-            for gate in self.meyer_gates() {
-                for &rate in &gate.nodes[4..] {
-                    connect(rate, GROUND, true);
-                }
-            }
-            holds.floating = floating_caps(ground, &holds.branches);
         } else {
             for source in self.uic_voltages() {
                 let (p, n, _) = source?;
                 connect(p, n, false);
             }
+        }
+        // Hold the private Meyer rates at zero while solving the initial
+        // source and switch bias. Their Q targets would clamp Vg - Vpin.
+        for gate in self.meyer_gates() {
+            for &rate in &gate.nodes[4..] {
+                connect(rate, GROUND, true);
+            }
+        }
+        if event_trial {
+            holds.floating = floating_caps(ground, &holds.branches);
         }
         let grounded = sets.root(ground);
         let mut floating = BTreeMap::<_, Vec<_>>::new();

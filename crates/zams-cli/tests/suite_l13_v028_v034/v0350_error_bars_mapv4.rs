@@ -1406,6 +1406,33 @@ I1 0 out PWL(0 0 3u 0 4u 10p)
 }
 
 #[test]
+fn actimes_keeps_ac_derivatives_of_ideal_source_nodes() {
+    for (source, law, scale) in [
+        ("DC 1", "0 out I={1n*ddt(v(a))}", 1.),
+        ("DC 0 PWL(0 0 1n 1)", "0 out I={1n*ddt(v(a))}", 1.),
+        ("DC 1", "out 0 V={1u*ddt(v(a))}", 1.),
+        ("DC 1", "0 out I={1n*ddt(v(a)*v(a))}", 2.),
+    ] {
+        let deck = format!(
+            "* derivative
+V1 a 0 {source} AC 1
+B1 {law}
+R1 out 0 1k
+.ac lin 1 100k 100k
+.tran 1n 100n
+.end
+"
+        );
+        let stdout = frozen_deck("derivative.sp", &deck, "50n", 0);
+        let gain = actimes_tables(&stdout)[0][0].1;
+        let expected = scale * std::f64::consts::TAU * 1e5 * 1e-6;
+        assert!((gain - expected).abs() < 1e-10, "{deck}\n{stdout}");
+        let phase: f64 = stdout.trim().rsplit_once(',').unwrap().1.parse().unwrap();
+        assert!((phase - 90.).abs() < 1e-10, "{deck}\n{stdout}");
+    }
+}
+
+#[test]
 fn actimes_recaptures_held_waveform_over_explicit_dc() {
     let stdout = frozen_deck(
         "held.sp",

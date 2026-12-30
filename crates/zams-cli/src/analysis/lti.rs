@@ -1138,9 +1138,10 @@ pub(super) struct StabilityTrace {
     // Frequency, linear magnitude and unwrapped phase on the requested grid.
     previous: Option<(f64, f64, f64)>,
     phase: Option<f64>,
-    // Include hidden warm-up samples when locating the first unity crossing.
+    // Include hidden samples when locating each passband entry.
     last_magnitude: f64,
     phase_origin: Option<f64>,
+    reentered: bool,
     last_point: Option<PhasePoint<1, ()>>,
     negative_start: Option<(f64, Complex64)>,
 }
@@ -1475,7 +1476,8 @@ impl StabilityTrace {
 
     fn unwrap_phase(&mut self, gain: Complex64) -> f64 {
         let mut phase = gain.im.atan2(gain.re).to_degrees();
-        if gain.abs() <= self.phase_floor {
+        let mut mag = gain.abs();
+        if mag <= self.phase_floor {
             self.phase = None;
             self.phase_origin = None;
             self.last_magnitude = 0.;
@@ -1486,12 +1488,15 @@ impl StabilityTrace {
         } else if phase == 180. {
             phase = -180.;
         }
-        // An AC-coupled loop has no phase at DC. Its initial low-gain
-        // phase can wind onto another turn before entering the passband.
-        // Anchor once at entry, then keep every subsequent turn, including
-        // lag beyond 360 degrees. Leave the continuous trace intact for GM.
-        let mag = gain.abs();
-        if self.phase_origin.is_none() && mag >= 1. {
+        // Below unity the trace can wind around zero without encircling -1.
+        // Anchor each passband at entry, retaining all turns within it and
+        // leaving the continuous phase trace intact for gain margins.
+        // A unit phasor can round just below unity. Do not start a new
+        // passband for that dip. The reported magnitude remains untouched.
+        if (mag - 1.).abs() <= 2. * f64::EPSILON {
+            mag = 1.;
+        }
+        if self.last_magnitude < 1. && mag >= 1. {
             let entry = match self.phase {
                 Some(last) if self.last_magnitude > 0. => {
                     let left = self.last_magnitude.ln();
@@ -1500,6 +1505,7 @@ impl StabilityTrace {
                 }
                 _ => phase,
             };
+            self.reentered = self.phase_origin.is_some();
             self.phase_origin = Some(360. * ((entry + 180.) / 360.).floor());
         }
         self.last_magnitude = mag;
@@ -1507,21 +1513,38 @@ impl StabilityTrace {
         phase
     }
 
-    fn margin(raw: f64, origin: Option<f64>) -> f64 {
-        // raw = 180 + unwrapped phase. A refined unity point can land
-        // just below 1 on entry, in which case it supplies its own origin.
-        let margin = raw - origin.unwrap_or_else(|| 360. * (raw / 360.).floor());
-        // Measure phase lead from +180 on the same turn as phase lag.
-        if margin > 180. {
-            margin - 360.
+    // Return the margin and whether it decreases with increasing phase.
+    fn margin(&self, raw: f64, origin: Option<f64>, rising: bool) -> (f64, bool) {
+        // A refined entry can land just below unity, before unwrap_phase
+        // has recorded its turn. Use the crossing itself in that case.
+        let pending = rising && self.last_magnitude < 1.;
+        let turn = origin
+            .filter(|_| !pending)
+            .unwrap_or_else(|| 360. * (raw / 360.).floor());
+        let margin = raw - turn;
+        let reentered = if pending {
+            origin.is_some()
         } else {
-            margin
+            self.reentered
+        };
+        if reentered {
+            // After a gap, either side of the positive real axis can be
+            // the start of the next arc. Measure from the nearer critical
+            // ray on its entry turn. Successive turns still count on exit.
+            return if margin > 180. {
+                (360. - margin, true)
+            } else {
+                (margin, false)
+            };
         }
+        // Preserve the directed crossing convention on the initial arc.
+        let margin = if margin > 180. { margin - 360. } else { margin };
+        (if rising { -margin } else { margin }, rising)
     }
 
-    pub(super) fn margin_at_unity(&self) -> Result<f64> {
+    pub(super) fn margin_at_unity(&self, rising: bool) -> Result<(f64, bool)> {
         let phase = self.phase.ok_or("undefined phase at unity gain")?;
-        Ok(Self::margin(180. + phase, self.phase_origin))
+        Ok(self.margin(180. + phase, self.phase_origin, rising))
     }
 
     pub(super) fn sample(&mut self, hz: f64, gain: Complex64) -> Result<[Option<f64>; 8]> {
@@ -1601,14 +1624,8 @@ impl StabilityTrace {
             Some(phase),
             unity,
             pm.map(|raw| {
-                let margin = Self::margin(raw, self.phase_origin.or(previous_origin));
-                // Crossing outward reverses the orientation of
-                // the angular distance to the negative real axis.
-                if mag > last_mag {
-                    -margin
-                } else {
-                    margin
-                }
+                self.margin(raw, self.phase_origin.or(previous_origin), mag > last_mag)
+                    .0
             }),
             crossing,
             gm,
