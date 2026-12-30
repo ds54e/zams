@@ -308,6 +308,17 @@ impl CircuitBuilder {
         self.libraries.native_bsim4.force = enabled;
     }
 
+    /// Zero-bias threshold magnitudes in built-in BSIM4 assembly order,
+    /// after geometry binning and instance shifts, before tile packing.
+    pub fn native_bsim4_thresholds(&self) -> Vec<f64> {
+        self.libraries
+            .native_bsim4
+            .pending
+            .iter()
+            .map(|d| d.params.threshold())
+            .collect()
+    }
+
     /// Observe full and residual-only tile evaluations, respectively. Counts
     /// include worker clones of this build and never enter the numerical state.
     pub fn track_native_bsim4(&mut self) -> impl Fn() -> (u64, u64) {

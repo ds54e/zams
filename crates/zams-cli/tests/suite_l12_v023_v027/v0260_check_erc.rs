@@ -1287,3 +1287,43 @@ RL out 0 10k
         assert_eq!(doc["checks"].array()[1]["object"].string(), "mrecv");
     }
 }
+
+#[test]
+fn level_shifter_uses_binned_bsim4_threshold() {
+    for (model, exit) in [
+        ("vth0=-0.4", 1),
+        ("vth0=-0.7 lvth0=0.3", 1),
+        ("vth0=-0.7 wvth0=3", 1),
+        ("vth0=-0.7 pvth0=3", 1),
+        ("vtho=-0.7 lvtho=0.15 lint=0.25u", 1),
+        ("vth0=-0.7 binunit=2 wvth0=3u", 1),
+        ("vth0=-0.7", 0),
+        ("vth0=-0.4 lvth0=-0.3", 0),
+    ] {
+        let deck = format!(
+            ".model p pmos level=54 toxe=5n {model}
+VH vh 0 1.8
+VG g 0 1.2
+MP out g vh vh p w=10u l=1u
+RL out 0 10k"
+        );
+        let doc = check("level_shifter", &deck, &[], exit);
+        if exit == 1 {
+            let hit = &doc["checks"].array()[1];
+            assert_eq!(hit["object"].string(), "mp");
+            assert!((hit["max"].number() - 0.4).abs() < 1e-12);
+        }
+    }
+    // The same model can supply different thresholds in one circuit.
+    let mixed = ".model p pmos level=54 toxe=5n vth0=-0.7 lvth0=0.3
+.model n nmos level=54 toxe=5n vth0=0.8
+VH vh 0 1.8
+VG g 0 1.2
+MN out g 0 0 n w=2u l=1u
+Mlong d g vh vh p w=10u l=4u
+Mshort out g vh vh p w=10u l=1u
+Mshift y g vh vh p w=10u l=1u delvt0=-0.3";
+    let doc = check("level_shifter", mixed, &[], 1);
+    assert_eq!(doc["summary"]["violations"].number(), 1.);
+    assert_eq!(doc["checks"].array()[1]["object"].string(), "mshort");
+}

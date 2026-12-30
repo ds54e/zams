@@ -374,7 +374,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     check_geometry(&deck)?;
     crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
-    let c = deck.circuit()?;
+    let builder = deck.builder()?;
+    let thresholds = builder.native_bsim4_thresholds();
+    let c = deck.finish_circuit(builder)?;
     if c.initial().is_empty() {
         return Err("ERC requires circuit elements".into());
     }
@@ -387,7 +389,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     c.set_osdi_workers(workers);
     let wires = extracted_wires(&deck)?;
-    let mut parts = inventory::parts(&deck, Some(&c));
+    let mut parts = inventory::parts(&deck, Some(&c), thresholds.into_iter());
     // Only the ideal LTRA realization exposes a line branch. W-lines live
     // outside the primitive inventory ('w' there is a current switch).
     for p in &mut parts {

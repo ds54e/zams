@@ -30,35 +30,20 @@ pub struct Mos {
 }
 
 impl Mos {
-    fn bsim4(deck: &LoadedDeck, e: &SpiceElement) -> Self {
+    fn bsim4(deck: &LoadedDeck, e: &SpiceElement, threshold: Option<f64>) -> Self {
         let kind = if model_polarity(deck, e) < 0. {
             MosType::Pmos
         } else {
             MosType::Nmos
         };
-        // Use the declared zero-bias threshold for the static domain check.
-        // Respect BSIM4 aliases and last assignment within each scope.
-        let param = |names: &[&str]| {
+        // Retain the inconclusive verdict for an undeclared threshold.
+        let threshold = threshold.filter(|_| {
             deck.models[&e.args[0]]
                 .numeric
                 .iter()
-                .rev()
-                .find(|(k, _)| names.contains(&k.as_str()))
-                .map(|(_, v)| *v)
-        };
-        let shifts = ["delvto", "delvt0"];
-        let (params, _) = e.args[1..].as_chunks::<2>();
-        let shift = params
-            .iter()
-            .rev()
-            .find(|[key, _]| shifts.contains(&key.as_str()))
-            .and_then(|[_, value]| crate::expr::scalar(value).ok())
-            .or_else(|| param(&shifts))
-            .unwrap_or_default();
-        Self {
-            kind,
-            threshold: param(&["vth0", "vtho"]).map(|v| (v + shift).abs()),
-        }
+                .any(|(key, _)| matches!(key.as_str(), "vth0" | "vtho"))
+        });
+        Self { kind, threshold }
     }
 }
 
@@ -94,7 +79,11 @@ fn ltra_resistance(deck: &LoadedDeck, e: &SpiceElement) -> Option<f64> {
     (r.is_finite() && r > 0.).then_some(r)
 }
 
-pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
+pub fn parts<'a>(
+    deck: &'a LoadedDeck,
+    c: Option<&Circuit>,
+    mut bsim4_thresholds: impl Iterator<Item = f64>,
+) -> Vec<Part<'a>> {
     let mut counts = BTreeMap::new();
     let mut models = c.into_iter().flat_map(Circuit::mos_models);
     let mut primitive = |kind: char| {
@@ -119,7 +108,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
     for e in deck.elements() {
         let (stamp, mos) = if deck.builtin_bsim4_instance(e) {
             // Share a four-terminal probe for identical expanded cards.
-            let mos = Mos::bsim4(deck, e);
+            let mos = Mos::bsim4(deck, e, bsim4_thresholds.next());
             let probe = probes.entry(e.args.as_slice()).or_insert_with(|| {
                 Rc::new(Bsim4Probe {
                     deck,

@@ -452,6 +452,10 @@ fields!(Params {
 }, junction:Junction[2]);
 
 impl Params<f64> {
+    pub(super) fn threshold(&self) -> f64 {
+        self.vth0.abs()
+    }
+
     /// Active private rows in tile order (D', S', B', SB, DB).
     pub(super) fn private_rows(&self) -> [bool; 5] {
         let body = self.body == 1.;
