@@ -1519,6 +1519,44 @@ fn issue_1190_nested_dc_requires_an_explicit_outer_step() {
 }
 
 #[test]
+fn settling_uses_the_last_band_entry_on_both_sides_of_a_jump() {
+    let f = Case::new();
+    let plan = manifest(
+        r#"{"name":"t","netlist":"step.sp","analysis":"tran",
+            "capture":[{"name":"s","kind":"settling","probe":"v(out)","initial":0,"final":1,"bits":3}],
+            "calc":[{"name":"ts","input":"s","op":"settling"}]}"#,
+        r#"{"name":"ts","test":"t","calc":"ts","max":1e-7}"#,
+        1,
+    );
+    for (name, edge, expected_ns) in [
+        ("jump", "600n 0.93 600n 1", 600.),
+        ("deep", "600n 0.90 600n 1", 600.),
+        ("ramp", "600n 0.93 601n 1", 600. + (0.9375 - 0.93) / 0.07),
+    ] {
+        f.write(
+            "step.sp",
+            format!(
+                "sag
+V1 out 0 PWL(0 0 10n 1 500n 1 {edge})
+Xdut out cell
+.subckt cell o
+Rl o 0 1meg
+.ends
+.tran 20n 1u
+.end"
+            ),
+        );
+        let report = f.run(&plan, name, 1);
+        let spec = &report["overall"]["specs"].array()[0];
+        assert_eq!(spec["yield"].number(), 0.);
+        assert!(
+            (spec["mean"].number() * 1e9 - expected_ns).abs() < 1e-8,
+            "{spec:?}"
+        );
+    }
+}
+
+#[test]
 fn m46_calculator_oracles_and_refusals() {
     let f = Case::new();
     f.write("tone.sp", tone());

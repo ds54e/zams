@@ -359,6 +359,7 @@ impl Job<'_> {
                         r.advance(&mut sim, cap.start)?;
                         let mut settling =
                             calc::Settling::new(cap, voltage_difference(&sim.x, pair));
+                        let mut left = sim.snapshot()?;
                         crate::sim::advance(
                             &mut sim,
                             &deck,
@@ -366,8 +367,17 @@ impl Job<'_> {
                             &jumps,
                             &r,
                             &mut [],
-                            |sim, _, _, _| {
-                                settling.sample(sim.time, voltage_difference(&sim.x, pair));
+                            |sim, step, _, _| {
+                                let mut sample = |t, x: &[f64]| {
+                                    settling.sample(t, voltage_difference(x, pair));
+                                };
+                                sample(step.start, &step.first);
+                                sim.visit_peak_samples(&left, step, &[pair], &mut sample)?;
+                                // At a jump the incoming and outgoing states
+                                // share a time. Never interpolate across it.
+                                sample(step.end, &step.last);
+                                sample(sim.time, &sim.x);
+                                left = sim.snapshot()?;
                                 Ok(())
                             },
                         )?;
