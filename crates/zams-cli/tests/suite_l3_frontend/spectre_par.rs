@@ -5191,6 +5191,42 @@ model nf nmos level=1 vto=.3 kp=1m"
 }
 
 #[test]
+fn xf_inherits_spectre_ac_sweeps_and_alter_epochs() {
+    let divider = "simulator lang=spectre
+parameters rr=2k
+v1 (in 0) vsource dc=1 mag=1
+r1 (in out) resistor r=1k
+r2 (out 0) resistor r=rr";
+    let ac = "a1 ac start=1k stop=1k lin=1";
+    let sweep = format!("{divider}\ns1 sweep param=rr values=[1k 3k] {{\n{ac}\n}}");
+    let alter = format!(
+        "{}\n{ac}\nal alter param=rr value=3k\na2 ac freq=1k",
+        divider.replace("rr=2k", "rr=1k")
+    );
+    for (deck, axis, values) in [(&sweep, "rr", [1000, 3000]), (&alter, "alter", [0, 1])] {
+        for (args, hz) in [
+            (&["--probe", "v(out)"][..], 1000),
+            (&["--probe", "v(out)", "--start", "2k"], 2000),
+        ] {
+            let csv = success(run("xf", deck, args));
+            assert!(csv.starts_with(&format!("{axis},frequency_hz,")), "{csv}");
+            let rows: Vec<_> = csv.lines().skip(1).collect();
+            assert_eq!(rows.len(), 2, "{csv}");
+            for ((row, value), gain) in rows.iter().zip(values).zip([0.5, 0.75]) {
+                assert!(row.starts_with(&format!("{value},{hz},")), "{csv}");
+                assert!(row.contains(&format!("\"V/V\",{gain},0,")), "{csv}");
+            }
+        }
+    }
+
+    // A dedicated XF grid takes precedence over an unrelated AC axis.
+    let own = format!("{sweep}\ngain (out 0) xf freq=3k");
+    let csv = success(run("xf", &own, &[]));
+    assert_eq!(csv.lines().count(), 2, "{csv}");
+    assert!(csv.contains("\"V/V\",0.666666"), "{csv}");
+}
+
+#[test]
 fn xf_resolves_relative_paths_even_with_a_literal_dotted_net() {
     let circuit = "simulator lang=spectre
 subckt divider (p)

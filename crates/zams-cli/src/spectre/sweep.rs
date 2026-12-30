@@ -1120,8 +1120,9 @@ fn take_spice_table(
     Ok(rows)
 }
 
-pub(super) fn requested<'a>(lines: &[Line], wanted: Option<&'a str>) -> Option<&'a str> {
-    match wanted {
+pub(super) fn requested<'a>(lines: &[Line], wanted: Option<&'a str>) -> Result<Option<&'a str>> {
+    Ok(match wanted {
+        Some("xf") if !super::alter::has_xf(lines)? => Some("ac"),
         Some("sens")
             if lines.iter().any(|line| {
                 let (cmd, args) = split(&line.text);
@@ -1137,7 +1138,7 @@ pub(super) fn requested<'a>(lines: &[Line], wanted: Option<&'a str>) -> Option<&
         Some("sens") => Some("dc"),
         Some("ac-sens") => Some("ac"),
         other => other,
-    }
+    })
 }
 
 pub(super) fn take(
@@ -1150,7 +1151,7 @@ pub(super) fn take(
 ) -> Result<(Option<RowAxis>, bool)> {
     // None means inventory all analyses. Keep OP distinct until inline DC
     // scans have been separated from explicit sweep blocks.
-    let wanted = requested(lines, wanted);
+    let wanted = requested(lines, wanted)?;
     let mut changed = false;
     // Bind each parameter value before elaboration, but keep the inline
     // analysis distinct from an explicit sweep around an operating point.
