@@ -71,12 +71,16 @@ pub(crate) fn key(deck: &LoadedDeck, mode: &str, name: &str) -> String {
             .unwrap_or("(devices)")
             .into();
     }
+    // An inline subckt's primary device shares its instance path, including
+    // when the inline call is itself nested in a different master.
+    let cell = |n: &str| {
+        deck.instance_cells.get_key_value(n).or_else(|| {
+            let (path, _) = n.rsplit_once('.')?;
+            deck.instance_cells.get_key_value(path)
+        })
+    };
     // Rser and Rpar can be ordinary resistors. Only look through a parameter
     // suffix when the full name has no enclosing instance.
-    let cell = |n: &str| {
-        n.rsplit_once('.')
-            .and_then(|(path, _)| deck.instance_cells.get_key_value(path))
-    };
     let parent = cell(name).or_else(|| match name.rsplit_once('.')? {
         (owner, "rser" | "rpar") => cell(owner),
         _ => None,
