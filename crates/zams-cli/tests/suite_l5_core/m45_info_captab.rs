@@ -952,14 +952,18 @@ fn issue_1709_ft_uses_the_same_intrinsic_ports_with_series_resistance() {
         let doc = json::parse(&case.ok(&["op", "m.sp", "--info", "oppoint"]));
         doc["rows"].array()[0]["ft"].number()
     };
-    for (param, pins, resistor) in [
-        ("rb=100", "c bi 0", "Rb b bi 100"),
-        ("re=5", "c b ei", "Re ei 0 5"),
-        ("rc=10", "ci b 0", "Rc c ci 10"),
+    for (param, pins, resistor, model, tolerance) in [
+        ("rb=100", "c bi 0", "Rb b bi 100", "", 1e-5),
+        ("rb=100", "c bi 0", "Rb b bi 100", "xcjc=0.5", 1e-5),
+        // Constant CJC removes the bias dependence of the external
+        // depletion capacitance on the DC drop across RB.
+        ("rb=100", "c bi 0", "Rb b bi 100", "xcjc=0.5 mjc=0", 1e-12),
+        ("re=5", "c b ei", "Re ei 0 5", "", 1e-5),
+        ("rc=10", "ci b 0", "Rc c ci 10", "", 1e-5),
     ] {
         let bjt = |extra, nodes, card| {
             format!(
-                "current driven BJT\n.model qm npn(is=1e-16 bf=100 vaf=50 cje=100f cjc=50f tf=10p {extra})\n\
+                "current driven BJT\n.model qm npn(is=1e-16 bf=100 vaf=50 cje=100f cjc=50f tf=10p {extra} {model})\n\
                  Q1 {nodes} qm\n{card}\nVc c 0 2\nIb 0 b dc 100u ac 1\n.end"
             )
         };
@@ -967,8 +971,8 @@ fn issue_1709_ft_uses_the_same_intrinsic_ports_with_series_resistance() {
         let internal = ft(&bjt(param, "c b 0", ""));
         assert!((external / 15.1e9 - 1.).abs() < 0.01);
         assert!(
-            (internal / external - 1.).abs() < 1e-5,
-            "{param}: {internal} vs {external}"
+            (internal / external - 1.).abs() < tolerance,
+            "{param} {model}: {internal} vs {external}"
         );
     }
     let mos = |extra, source, card| {

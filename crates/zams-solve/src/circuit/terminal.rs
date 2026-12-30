@@ -752,11 +752,18 @@ impl Circuit {
         let mut scratch = AcScratch::default();
         scratch.sample(b.as_ref(), x, 0.);
         let AcScratch { local, out: mut s } = scratch;
-        // Rows 0..3 always belong to C', B', E' and substrate. Pair the
-        // intrinsic collector derivative with the unreduced base diagonal.
+        // Rows 0..3 belong to C', B', E' and substrate. Bypass RB for
+        // the small signal: drive B and B' together and sum both charges.
+        // XCJC can put part of the depletion charge on the external base.
         let gm = s.jf[1];
-        let ft = DevicePoint::transition_frequency(gm, s.jq[local.len() + 1]);
         let ext = b.external_pins();
+        let n = local.len();
+        let base = ext[1];
+        let mut cbb = s.jq[n + 1];
+        if base != 1 {
+            cbb += s.jq[n + base] + s.jq[base * n + 1] + s.jq[base * n + base];
+        }
+        let ft = DevicePoint::transition_frequency(gm, cbb);
         // An external collector resistor contributes to the diagonal.
         // Recover the intrinsic derivative by voltage translation invariance.
         let gds = if ext[0] == 0 {
