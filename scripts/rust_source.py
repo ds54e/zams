@@ -378,6 +378,7 @@ PRELUDE = set("""
     Iterator Option Ord PartialEq PartialOrd Result Send Sized String Sync ToOwned
     ToString TryFrom TryInto Unpin Vec
 """.split())
+PRELUDE_VALUES = {"drop", "Some", "None", "Ok", "Err", "size_of", "size_of_val", "align_of", "align_of_val"}
 STD_ITEMS = {
     "std::collections::HashSet": TYPE, "std::collections::HashMap": TYPE,
     "std::collections::BTreeMap": TYPE, "std::collections::BTreeSet": TYPE,
@@ -548,7 +549,7 @@ class WrapperCheck:
             return False
         names = self.names(self.root, root.parent)
         names.update((TYPE, word) for word in PRELUDE | self.dependencies[package])
-        names.update((VALUE, word) for word in ("drop", "Some", "None", "Ok", "Err"))
+        names.update((VALUE, word) for word in PRELUDE_VALUES)
         return names.isdisjoint(self.names(outer, wrapper.parent, wrapper=True, skip=skip))
 
     def self_alias(self, path, *, unconditional=False):

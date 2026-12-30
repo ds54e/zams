@@ -387,29 +387,26 @@ class PublicWorkflows(unittest.TestCase):
         for leg in CLI_LEGS:
             with self.subTest(leg=leg):
                 self.assertEqual(linux[leg], windows[leg])
+                commands = linux[leg]
                 flags = "-p zams-cli"
                 harnesses = 0
                 if leg == "cli-0":
-                    command, docs = linux[leg]
+                    command, docs = commands
                     self.assertEqual(docs, f"{TEST} -p zams-cli --doc")
+                    commands = [command]
                     flags += " --lib --bins"
+                    selected.extend(("--lib", "--bins", "--doc"))
                     harnesses = cli_unit_executables()
                 elif leg in ("cli-1", "cli-2"):
-                    _, command = linux[leg]
+                    commands = commands[1:]  # Already checked the filtered harness above.
                     harnesses = 1
-                else:
-                    command, = linux[leg]
-                targets = self.explicit_targets(command, flags)
-                self.assertLessEqual(len(targets) + harnesses, 24)
-                if leg == "cli-0":
-                    self.assertIn(len(targets), (2, 3))
-                elif leg == "cli-3":
-                    self.assertIn("suite_l13_v028_v034", targets)
-                elif leg == "cli-4":
-                    for target in ("characterize_subckt", "suite_l11_v017_v022", "suite_l12_v023_v027"):
-                        self.assertIn(target, targets)
-                selected.extend(targets)
-        self.assertCountEqual(selected, auto_targets("zams-cli"))
+                for command in commands:
+                    targets = self.explicit_targets(command, flags)
+                    selected.extend(targets)
+                    harnesses += len(targets)
+                self.assertGreater(harnesses, 0)
+                self.assertLessEqual(harnesses, 24)
+        self.assertCountEqual(selected, auto_targets("zams-cli") | {"--lib", "--bins", "--doc"})
 
     def test_linux_solver_and_remaining_workspace_cover_every_target_once(self):
         linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)

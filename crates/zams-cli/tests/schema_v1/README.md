@@ -51,7 +51,7 @@ For additional reports, run `cargo test -p zams-cli --test wave` for
 postprocessing and `cargo test -p zams-cli --test pdk_certification offline_pdk_install_and_doctor`
 for PDK diagnostics.
 
-Run `cargo test -p zams-cli --bin zams analysis::op::tests` without a model bundle
+Run `cargo test -p zams-cli --lib analysis::op::tests` without a model bundle
 to check the `gm-id` header, signed values, escaping and missing cells for NaN
 and both infinities. With the OSDI bundle, run
 `cargo test -p zams-cli --test pdk_certification gm_id_bsim4_schema` to check

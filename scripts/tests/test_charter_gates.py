@@ -375,6 +375,12 @@ class CrateRootCopies(GateTest):
                 self.write(self.wrapper, self.include + item)
                 self.verify(self.remove_wrapper(), fail=True)
 
+    def test_prelude_size_and_alignment_functions(self):
+        for name in ("size_of", "size_of_val", "align_of", "align_of_val"):
+            with self.subTest(name=name):
+                self.write(self.wrapper, self.include + f"fn {name}() {{}}")
+                self.verify(self.remove_wrapper(), fail=True)
+
     def test_anonymous_trait_import(self):
         self.write(self.root, "mod extra { pub trait Extra {} }" + self.case)
         self.write(self.wrapper, self.include + "use extra::Extra as _;")
