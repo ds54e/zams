@@ -15,6 +15,7 @@ mod coupled_precond;
 #[path = "hb/drive.rs"]
 mod drive;
 pub use coupled_precond::HbKrylov;
+pub(super) use drive::pwl_term;
 #[path = "hb/gcro_dr.rs"]
 mod gcro_dr;
 pub use gcro_dr::{GcroDr, GcroError, KrylovWork};

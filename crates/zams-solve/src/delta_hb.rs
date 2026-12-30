@@ -675,26 +675,10 @@ fn excitation(c: &Circuit, f0: f64, k: usize) -> Result<Spectrum> {
                 let cycles = source
                     .pwl_cycles(f0)
                     .ok_or_else(|| error("nonperiodic HB drive"))?;
-                for (h, z) in tone.iter_mut().step_by(cycles).enumerate() {
-                    let mut sum = ComplexSum::default();
-                    for segment in w.points[w.repeat..].windows(2) {
-                        let (t, a) = segment[0];
-                        let (u, b) = segment[1];
-                        let width = (u - t) / w.period;
-                        if width == 0. {
-                            continue;
-                        }
-                        let x = std::f64::consts::PI * h as f64 * width;
-                        let (sinc, slope) = if x.abs() < 1e-4 {
-                            (1. - x * x / 6., x * (x * x / 30. - 1. / 3.))
-                        } else {
-                            let sinc = x.sin() / x;
-                            (sinc, (x.cos() - sinc) / x)
-                        };
-                        let rot = phasor(-TAU * h as f64 * (t / w.period + 0.5 * width));
-                        sum.add(rot * Z::new((a + b) * sinc, (b - a) * slope) * (0.5 * width));
-                    }
-                    *z = sum.value();
+                // Certify against the same projection as the cold solve,
+                // including exact zeros at integral ramp harmonics.
+                for (h, z) in tone.iter_mut().enumerate().step_by(cycles) {
+                    *z = super::hb::pwl_term(w, cycles, h);
                 }
             }
             Source::Pwl(_) => return Err(error("HB needs a periodic source")),

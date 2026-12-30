@@ -87,17 +87,31 @@ fn pwl_kernel(x: f64) -> (f64, f64) {
 // Integral over each affine segment in coordinates centered at its midpoint.
 // The constant and linear terms transform to sinc and i*sinc' respectively.
 // Zero-width steps have zero area, including at the periodic seam.
-fn pwl_term(w: &crate::RepeatingPwl, cycles: usize, k: usize) -> Z {
+pub(in crate::circuit) fn pwl_term(w: &crate::RepeatingPwl, cycles: usize, k: usize) -> Z {
     if !k.is_multiple_of(cycles) {
         return Z::default();
     }
     let h = (k / cycles) as f64;
+    let points = &w.points[w.repeat..];
+    // Over an integral number of harmonic cycles the constant part of
+    // each ramp integrates to zero and the rest is proportional to b-a.
+    // These differences telescope for a continuous, closed waveform.
+    // Avoid forcing Newton to resolve trig roundoff in such a null bin.
+    if k != 0
+        && points[0].1 == points.last().unwrap().1
+        && points.windows(2).all(|pair| {
+            let dt = pair[1].0 - pair[0].0;
+            dt > 0. && crate::circuit::whole_cycles(h * (dt / w.period))
+        })
+    {
+        return Z::default();
+    }
     let mut sum = ComplexSum::default();
     // Sampled waveforms often have long runs of identical widths. Only
     // reuse the kernel for an exact match, keeping every midpoint phase.
     let mut width = 0.;
     let mut kernel = (0., 0.);
-    for pair in w.points[w.repeat..].windows(2) {
+    for pair in points.windows(2) {
         let [(t, a), (u, b)] = [pair[0], pair[1]];
         let dt = (u - t) / w.period;
         if dt == 0. {
@@ -1381,6 +1395,34 @@ mod tests {
         }
         let weak = circuit(0., 180. + 1e-10)?.harmonic_balance(1., 1)?;
         assert!((weak.harmonics[1][0].re + 0.5 * 1e-10_f64.to_radians()).abs() < 1e-15);
+        Ok(())
+    }
+
+    #[test]
+    fn triangular_pwl_nulls_do_not_force_the_diode_balance() -> Result<()> {
+        for (peak, spacing) in [(50, 2), (40, 5)] {
+            let c = crate::parse_netlist(&format!(
+                "V1 in 0 0.8
+                 R1 in b 2k
+                 V3 p 0 PWL(0 0 {peak}n 0.2 100n 0) r=0
+                 Rp p b 1k
+                 D1 b 0 dd
+                 Cb b 0 20p
+                 .model dd d is=1e-14 n=1.2"
+            ))?;
+            let (_, [drive]) = c.hb_drives([10e6], [20])?;
+            for (i, bin) in drive.iter().enumerate() {
+                assert_eq!(
+                    bin.iter().all(|&z| z == Z::default()),
+                    (i + 1) % spacing == 0
+                );
+            }
+            let hb = c.harmonic_balance(10e6, 20)?;
+            if peak == 50 {
+                let v = 2. * hb.harmonics[1][c.node("b").unwrap().0].abs();
+                assert!((v - 0.0414224).abs() < 1e-6, "{v}");
+            }
+        }
         Ok(())
     }
 
