@@ -2203,9 +2203,16 @@ impl Cards {
     }
 
     pub fn has_spice_draws(&self) -> bool {
+        self.has_spice_draws_in(self.lines.iter())
+    }
+
+    pub(crate) fn has_spice_draws_in<'a>(
+        &self,
+        mut lines: impl Iterator<Item = &'a SpiceLine>,
+    ) -> bool {
         self.preloaded.bins.values().any(|b| b.random)
             || self.spectre.iter().any(|t| t.has_spice_draws())
-            || self.lines.iter().any(|line| {
+            || lines.any(|line| {
                 let (cmd, args) = split(&line.text);
                 is_include(cmd) || crate::front::statistical_expression(args)
             })
