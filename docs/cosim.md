@@ -60,6 +60,14 @@ to record waveforms and the event log.
 
 Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declared), abs(actual))`. Larger errors give `COSIM-DC-MISMATCH`. Omit DC fields to start released.
 
+Logic outputs start released during the DC operating point. The first
+digital exchange applies the DUT drives at time zero while preserving
+capacitor charge and inductor flux. For example, a PMOS gate can float
+low during DC and charge the output capacitor even if the DUT starts high.
+`COSIM-DC-RELEASED` lists active time-zero logic outputs on decks with
+storage. Set `pull_up_ohm` or `pull_down_ohm` to bias the pin during DC,
+or use `.ic` to specify the intended initial voltage.
+
 ## Pin map
 
 `zams cosim --connect pins.json` reads one JSON object. See `zams cosim --help map` and the [parser](../crates/zams-cli/src/cosim/map.rs). Map version, runner protocol and [check manifest](checks.md#check-manifest-v2) are independent.

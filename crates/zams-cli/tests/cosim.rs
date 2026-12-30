@@ -371,6 +371,40 @@ mod boundary {
     }
 
     #[test]
+    fn released_dc_logic_pin_reports_load_switch_startup() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(output wire gp); assign gp=1'b1; endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"gp","node":"gp"}]}}}"#,
+        );
+        b.put(
+            "dut.sp",
+            "PMOS load switch\nVdd vdd 0 1.8\nMp out gp vdd vdd pm w=100u l=0.5u\n\
+             .model pm pmos level=1 vto=-0.5 kp=80u\nCout out 0 1n\nRl out 0 1meg\n.tran 1n 1u\n.end\n",
+        );
+        let out = b.cosim(
+            "dut.sp",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--no-wave",
+                "--probe",
+                "v(out)",
+            ],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("COSIM-DC-RELEASED") && err.contains("gp"),
+            "{out:?}"
+        );
+        success(out);
+    }
+
+    #[test]
     fn bare_defines_have_numeric_values_in_cli_and_filelists() {
         let b = Bench::new();
         b.put(
