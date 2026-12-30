@@ -124,6 +124,11 @@ fn rows(
         {
             let i = native;
             native += 1;
+            // A two-terminal device has no independent control terminal.
+            // Count its native slot and keep its charge in captab.
+            if kind == Kind::Oppoint && e.nodes.len() < 3 {
+                continue;
+            }
             let info = c.osdi_model_info(i).ok_or("missing OSDI model")?;
             if time.is_some_and(|t| t > 0.) && info.uses_abstime {
                 return Err(

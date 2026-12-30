@@ -133,13 +133,15 @@ impl Fixture {
 #[test]
 fn idle_integrator_has_no_terminal_capacitance_and_driven_rows_stay_singular() {
     let f = Fixture::new();
+    // A separate control pin keeps this model eligible for both margin
+    // and capacitance reports. Tie it to p for the original excitation.
     if !f.compile_osdi(
         "idle",
         r#"`include "disciplines.vams"
-module idle(p,n); inout p,n; electrical p,n,x;
+module idle(p,n,ctrl); inout p,n,ctrl; electrical p,n,ctrl,x;
   parameter real en=0, feed=0;
   analog begin
-    V(x) <+ idt((feed*V(p,n)+en*(0.3-V(x)))/1n, 0.3);
+    V(x) <+ idt((feed*V(ctrl,n)+en*(0.3-V(x)))/1n, 0.3);
     I(p,n) <+ V(p,n)/1k;
   end
 endmodule"#,
@@ -149,7 +151,7 @@ endmodule"#,
     let write = |params: &str, other: &str| {
         fs::write(
             f.0.join("bench.sp"),
-            format!("integrator\nV1 a 0 0.5\nR1 a o 1k\nN1 o 0 q\n.model q idle {params}\n{other}\n.op\n.end"),
+            format!("integrator\nV1 a 0 0.5\nR1 a o 1k\nN1 o 0 o q\n.model q idle {params}\n{other}\n.op\n.end"),
         )
         .unwrap();
     };
@@ -160,7 +162,9 @@ endmodule"#,
             f.repeatable(&args)
         });
         assert_eq!(idle, weak);
-        assert!(idle.0.contains(r#""c":[0.0, 0.0, 0.0, 0.0]"#));
+        assert!(idle
+            .0
+            .contains(r#""c":[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]"#));
 
         write("feed=1", "");
         assert_eq!(f.run(&args).status.code(), Some(3));
