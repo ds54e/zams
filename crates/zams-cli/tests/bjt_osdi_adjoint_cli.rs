@@ -611,3 +611,49 @@ fn reject_invalid_axes_probes_and_modes_without_partial_output() {
     b.deck(&BANDGAP.replace(".sens v(bg)", ".sens v(bg) AC LIN 2 1 10"));
     reject(&["--compact", "bjt"]);
 }
+
+#[test]
+fn hb_delvto_spread_survives_cancellation_on_both_phase_grids() {
+    let Some(library) = installed_model("bsim4_ecl.osdi") else {
+        eprintln!("optional BSIM4 library absent");
+        return;
+    };
+    let b = Bench::new();
+    for (drive, expected) in [("10m", -2.57115e-4), ("1m", -2.57376e-5)] {
+        b.deck(&format!(
+            ".model nch bsim4_ecl type=1 vth0=0.4
+Vdd dd 0 1.2
+Vg g 0 SIN(0.65 {drive} 10meg)
+N1 o g 0 0 nch w=5u l=0.2u delvto='agauss(0,5m,1)'
+Rl dd o 1k
+Cl o 0 100f"
+        ));
+        for k in ["5", "9", "15"] {
+            let result = b.ok(&[
+                "mismatch",
+                "hb",
+                "--netlist",
+                "case.sp",
+                "--probe",
+                "v(o)",
+                "--fund",
+                "10meg",
+                "--osdi",
+                library.to_str().unwrap(),
+                "--harmonics",
+                k,
+            ]);
+            // Imaginary part of the normalized fundamental per sigma.
+            let im: f64 = result
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(7)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((im / expected - 1.).abs() < 1e-5, "{drive} K={k}: {im}");
+        }
+    }
+}

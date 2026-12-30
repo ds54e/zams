@@ -202,6 +202,7 @@ impl PhaseGrid {
 struct Projection {
     sum: [Z; 2],
     magnitude: [Z; 2],
+    roundoff: [Z; 2],
 }
 
 impl Projection {
@@ -225,11 +226,16 @@ impl Projection {
             let left = base.sum[i] * a;
             let right = check.sum[i] * b;
             let scale = base.magnitude[i] * a + check.magnitude[i] * b;
-            for (x, y, s) in [(left.re, right.re, scale.re), (left.im, right.im, scale.im)] {
-                if !s.is_finite()
+            let floor = base.roundoff[i] * a + check.roundoff[i] * b;
+            for (x, y, s, noise) in [
+                (left.re, right.re, scale.re, floor.re),
+                (left.im, right.im, scale.im, floor.im),
+            ] {
+                if !noise.is_finite()
+                    || !s.is_finite()
                     || !x.is_finite()
                     || !y.is_finite()
-                    || (x - y).abs() > 1e-8 * y.abs() + 1e-12 * s
+                    || (x - y).abs() > 1e-8 * y.abs() + 1e-12 * s + noise
                 {
                     let kind = ["flow", "charge"][i];
                     return Err(error(format!(
@@ -701,7 +707,21 @@ impl Circuit {
                     for (j, &row) in dest.iter().enumerate() {
                         let df = (p.f[j] - m.f[j]) / pair.span;
                         let dq = (p.q[j] - m.q[j]) / pair.span;
-                        grid.add_terminal(&mut sum, i, row, df, dq);
+                        // The model rounds each terminal evaluation before
+                        // subtraction. Propagate that uncertainty through the
+                        // same adjoints, separately for both quadratures.
+                        let uncertainty = |hi: f64, lo: f64| {
+                            (f64::EPSILON * hi.abs() + f64::EPSILON * lo.abs()) / pair.span
+                        };
+                        let ef = uncertainty(p.f[j], m.f[j]);
+                        let eq = uncertainty(p.q[j], m.q[j]);
+                        for (acc, dual) in sum.iter_mut().zip(&grid.duals) {
+                            let flow = quadratures(dual, |d| grid.terminal(&d.lambda, i, row));
+                            let rate = quadratures(dual, |d| grid.terminal(&d.rate, i, row));
+                            acc.add(flow * df, rate * -dq);
+                            acc.roundoff[0] += Z::new(flow.re.abs(), flow.im.abs()) * ef;
+                            acc.roundoff[1] += Z::new(rate.re.abs(), rate.im.abs()) * eq;
+                        }
                     }
                 }
                 Ok(sum)
