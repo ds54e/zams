@@ -479,7 +479,7 @@ fn finger(name: &str) -> &str {
         .filter(|(_, suffix)| suffix.parse::<usize>().is_ok())
         .map_or(name, |(base, _)| base)
 }
-fn geometry(d: &Device, path: &Path) -> Result<(f64, f64)> {
+fn geometry(d: &Device, path: &Path) -> Result<(f64, f64, [f64; 2])> {
     let bad = |k: &str| {
         error(
             path,
@@ -500,17 +500,18 @@ fn geometry(d: &Device, path: &Path) -> Result<(f64, f64)> {
     if nf.fract() != 0. {
         return Err(bad("nf"));
     }
-    let width = value("w", None)? * nf * value("m", Some(1.))?;
+    let m = value("m", Some(1.))?;
+    let width = value("w", None)? * nf * m;
     if !width.is_finite() || width <= 0. {
         return Err(bad("width"));
     }
-    Ok((width, value("l", None)?))
+    Ok((width, value("l", None)?, [nf, m]))
 }
 
 fn reconcile_mos(path: &Path, original: &Device, d: &Device, line: &mut SpiceLine) -> Result<f64> {
     let bad = |msg: &str| error(path, d.line, 5, &d.name, msg);
-    let (width, length) = geometry(d, path)?;
-    let (expected, original_length) = geometry(original, path)?;
+    let (width, length, factors) = geometry(d, path)?;
+    let (expected, original_length, original_factors) = geometry(original, path)?;
     if length != original_length {
         return Err(bad("conflicting device length"));
     }
@@ -528,7 +529,10 @@ fn reconcile_mos(path: &Path, original: &Device, d: &Device, line: &mut SpiceLin
     // every draw. Copying an inline random call to multiple fingers would
     // turn one sample into independent samples. Likewise we cannot infer
     // per-finger junction geometry or source/drain resistance from a total.
-    let split = d.name != original.name || (width - expected).abs() > 1e-10 * expected;
+    // Equal total widths can still represent different numbers of devices.
+    let split = d.name != original.name
+        || factors != original_factors
+        || (width - expected).abs() > 1e-10 * expected;
     for (key, value) in &original.params {
         if matches!(key.as_str(), "w" | "l" | "nf" | "m" | "sa" | "sb" | "sd") {
             continue;

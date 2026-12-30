@@ -522,6 +522,24 @@ fn mos_mismatch_survives_geometry_only_extraction() {
 }
 
 #[test]
+fn issue_1489_changed_multiplicity_requires_explicit_junctions_and_squares() {
+    let c = Case::new(DECK);
+    for (host, layout) in [("2u", "1u m=2"), ("1u m=2", "2u m=1"), ("2u", "1u nf=2")] {
+        for key in ["ad", "as", "pd", "ps", "nrd", "nrs"] {
+            c.write("d.sp", &DECK.replace("2u", &format!("{host} {key}=1p")));
+            c.write("x.dspf", &DSPF.replace("w=2u", &format!("w={layout}")));
+            let bad = c.run(DC, 3);
+            let d = &bad["diagnostics"].array()[0];
+            assert_eq!(d["code"].string(), "STITCH-005");
+            assert!(d["message"].string().contains(key));
+        }
+    }
+    c.write("d.sp", &DECK.replace("2u", "2u ad=2p"));
+    c.write("x.dspf", &DSPF.replace("w=2u", "w=1u m=2 ad=1p"));
+    c.run(DC, 0);
+}
+
+#[test]
 fn mos_electrical_parameters_are_inherited_and_conflicts_are_named() {
     let deck = DECK.replace("vto=0.4", "vto=0.4 rsh=100");
     let c = Case::new(&deck);
