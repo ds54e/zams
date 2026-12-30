@@ -298,6 +298,7 @@ pub(super) fn device_header<'a, 's>(
 pub(super) struct SweepSources {
     scope_at: Vec<usize>,
     names: Vec<SourceNames>,
+    pub(super) inline_dc: BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -355,6 +356,10 @@ impl SweepSources {
         let primitives_only = BTreeSet::new();
         let mut inline = BTreeMap::new();
         let mut forwarding = BTreeSet::new();
+        let mut has_dc = BTreeSet::new();
+        let assigns_dc =
+            |args: &[&str]| assignment_keys(args).any(|(_, k)| k.eq_ignore_ascii_case("dc"));
+        let mut rebuild = BTreeSet::new();
         // Sweep delimiters are not complete statements for the field scanner.
         let statements = || {
             lines.iter().enumerate().filter(|(_, line)| {
@@ -364,6 +369,9 @@ impl SweepSources {
         for (i, line) in statements() {
             let id = declarations.scope_at[i];
             let scope = &mut names[id];
+            if inline.contains_key(&id) && super::sweep::declares(line, "dc") {
+                has_dc.insert(id);
+            }
             if line.spice {
                 let name = split(&line.text).0;
                 if name.starts_with(['v', 'V', 'i', 'I']) {
@@ -372,6 +380,9 @@ impl SweepSources {
             } else if let Some(master) = &line.inline {
                 if let Some(Master::Cell(child)) = declarations.master(id, master) {
                     inline.insert(child, (master.as_str(), i));
+                    if assigns_dc(&tokens(&line.text)?) {
+                        has_dc.insert(child);
+                    }
                 }
             } else {
                 let words =
@@ -383,15 +394,20 @@ impl SweepSources {
                     let name = words[0];
                     scope.spectre.insert(name.to_owned());
                     if let Some(&(master, start)) = inline.get(&id) {
-                        if master == name && forwards_dc(&lines[start..], i - start, header.args)? {
-                            forwarding.insert(id);
+                        if master == name {
+                            if forwards_dc(&lines[start..], i - start, header.args)? {
+                                forwarding.insert(id);
+                            } else {
+                                rebuild.insert(id);
+                            }
                         }
                     }
                 }
             }
         }
         // Calls may precede their inline declaration.
-        if !forwarding.is_empty() {
+        let mut inline_dc = BTreeSet::new();
+        if !forwarding.is_empty() || !rebuild.is_empty() {
             for (i, line) in statements() {
                 if line.spice {
                     continue;
@@ -401,19 +417,27 @@ impl SweepSources {
                 let Some((name, tail)) = words.split_first() else {
                     continue;
                 };
-                let Some((_, master, _)) = instance_parts(tail) else {
+                let Some((_, master, args)) = instance_parts(tail) else {
                     continue;
                 };
                 let id = declarations.scope_at[i];
-                if matches!(declarations.master(id, master), Some(Master::Cell(child)) if forwarding.contains(&child))
-                {
+                let Some(Master::Cell(child)) = declarations.master(id, master) else {
+                    continue;
+                };
+                if forwarding.contains(&child) {
                     names[id].spectre.insert((*name).to_owned());
+                } else if id == 0
+                    && rebuild.contains(&child)
+                    && (has_dc.contains(&child) || assigns_dc(&super::parameter_fields(args)?))
+                {
+                    inline_dc.insert((*name).to_owned());
                 }
             }
         }
         Ok(Self {
             scope_at: declarations.scope_at,
             names,
+            inline_dc,
         })
     }
 

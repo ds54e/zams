@@ -904,14 +904,38 @@ fn dc_operating_point(line: &Line) -> Result<bool> {
 }
 
 pub(super) fn inline_dc(line: &Line) -> Result<Option<Params>> {
-    let (kind, args) = split(split(&line.text).1);
-    if line.spice || kind != "dc" || !args.to_ascii_lowercase().contains("param") {
+    direct_dc(line, &BTreeSet::new())
+}
+
+// Only an inline primary shares its instance name. A nontrivial binding
+// needs a parameter curve so every read of dc sees the new argument.
+fn direct_dc(line: &Line, instances: &BTreeSet<String>) -> Result<Option<Params>> {
+    let (cmd, tail) = split(&line.text);
+    if line.spice && cmd.eq_ignore_ascii_case(".dc") {
+        let (name, _) = crate::cards::positional(tail);
+        return Ok(instances
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .map(|n| Params(BTreeMap::from([("dev".into(), n.clone())]))));
+    }
+    let (kind, args) = split(tail);
+    if line.spice
+        || kind != "dc"
+        || (instances.is_empty() && !args.to_ascii_lowercase().contains("param"))
+    {
         return Ok(None);
     }
-    let p = fields(args)
+    let mut p = fields(args)
         .and_then(|w| Params::read(&w))
         .map_err(|e| located(Some(&line.origin), e))?;
-    Ok((p.contains("param") && !p.contains("dev")).then_some(p))
+    if let Some(name) = p.0.get("dev") {
+        if !instances.contains(name) || p.0.get("param").is_some_and(|v| v != "dc") {
+            return Ok(None);
+        }
+        p.annotate().map_err(|e| located(Some(&line.origin), e))?;
+        return Ok(Some(p));
+    }
+    Ok(p.contains("param").then_some(p))
 }
 
 fn parameter_axis(
@@ -946,6 +970,43 @@ struct Device {
     at: SourceLine,
 }
 
+fn device_axis(
+    p: &mut Params,
+    defs: &BTreeMap<String, String>,
+    outer: Option<&RowAxis>,
+    line: &Line,
+) -> Result<(RowAxis, Device)> {
+    let name = p.raw("dev")?;
+    let param = p.0.remove("param").unwrap_or_else(|| "dc".into());
+    let key = format!("{name}_{param}").to_ascii_lowercase();
+    if defs.contains_key(&key) {
+        return Err(format!("duplicate sweep parameter {key}").into());
+    }
+    let at = &line.origin;
+    let axis = if line.spice {
+        // Keep SPICE suffixes and expression grouping on a mixed .dc card.
+        let (_, args) = crate::cards::positional(split(&line.text).1);
+        let mut grid = zams_solve::SweepGrid::default();
+        grid.take_card(".step", &format!("param {key} {args}"), |v| {
+            crate::front::sweep_grid_value(v, defs, outer)
+                .map_err(|e| zams_api::AmsError::ProtocolViolation(e.to_string()))
+        })?;
+        let mut axis = RowAxis::new(None, &[&key], at)?;
+        axis.rows = grid.axes()[0].1.iter().map(|&v| vec![v]).collect();
+        axis
+    } else {
+        scalar_axis(p, &key, defs, outer, at)?
+    };
+    let device = Device {
+        name,
+        param,
+        key,
+        first: axis.rows[0][0],
+        at: at.clone(),
+    };
+    Ok((axis, device))
+}
+
 impl Sweep {
     // The existing single source range lowers directly to a solver DC
     // curve. A source inside a product instead binds its value per row.
@@ -975,24 +1036,12 @@ impl Sweep {
                 .ok_or_else(|| format!("unknown paramset {name}"))?
                 .bind(defs, outer)?
         } else if p.contains("dev") {
-            let name = p.raw("dev")?;
-            let param = p.0.remove("param").unwrap_or_else(|| "dc".into());
-            let key = format!("{name}_{param}").to_ascii_lowercase();
-            if defs.contains_key(&key) {
-                return Err(format!("duplicate sweep parameter {key}").into());
-            }
-            let mut axis = scalar_axis(&mut p, &key, defs, outer, at)?;
-            if self.source && param.eq_ignore_ascii_case("dc") {
-                axis.dc_source = Some(name.clone());
+            let (mut axis, device) = device_axis(&mut p, defs, outer, &self.line)?;
+            if self.source && device.param.eq_ignore_ascii_case("dc") {
+                axis.dc_source = Some(device.name.clone());
                 axis.dc_operating_points = self.dc_operating_points;
             }
-            devices.push(Device {
-                name,
-                param,
-                key,
-                first: axis.rows[0][0],
-                at: at.clone(),
-            });
+            devices.push(device);
             axis
         } else {
             let key = p.raw("param")?.to_ascii_lowercase();
@@ -1106,12 +1155,19 @@ pub(super) fn take(
     // Bind each parameter value before elaboration, but keep the inline
     // analysis distinct from an explicit sweep around an operating point.
     let mut dc = None;
+    let instances = if lines.iter().any(|l| l.inline.is_some()) {
+        super::front::SweepSources::collect(lines)?.inline_dc
+    } else {
+        BTreeSet::new()
+    };
     let mut depth = ScopeDepth::default();
     for line in lines.iter_mut() {
         if !depth.top_level(line) {
             continue;
         }
-        let Some(p) = inline_dc(line)? else { continue };
+        let Some(p) = direct_dc(line, &instances)? else {
+            continue;
+        };
         changed = true;
         if wanted.is_some_and(|k| k != "dc") {
             line.text.clear();
@@ -1124,8 +1180,12 @@ pub(super) fn take(
             )
             .into());
         }
-        dc = Some((p, line.origin.clone()));
-        line.text = format!("{} dc", split(&line.text).0);
+        dc = Some((p, line.clone()));
+        line.text = if line.spice {
+            ".op".into()
+        } else {
+            format!("{} dc", split(&line.text).0)
+        };
     }
     if changed {
         lines.retain(|l| !l.text.is_empty());
@@ -1163,14 +1223,24 @@ pub(super) fn take(
     let sources = super::front::SweepSources::collect(lines)?;
     changed |= original_len != lines.len();
     let independent_temper = declares_temper(lines);
-    let mut selected = if let Some((p, at)) = dc {
-        let mut axis = parameter_axis(p, &defs, None, &at).map_err(|e| located(Some(&at), e))?;
+    let mut devices = Vec::new();
+    let mut selected = if let Some((mut p, line)) = dc {
+        let at = &line.origin;
+        let mut axis = if p.contains("dev") {
+            let (mut axis, device) =
+                device_axis(&mut p, &defs, None, &line).map_err(|e| located(Some(at), e))?;
+            devices.push(device);
+            p.finish().map_err(|e| located(Some(at), e))?;
+            axis.dc_parameter = true;
+            axis
+        } else {
+            parameter_axis(p, &defs, None, at).map_err(|e| located(Some(at), e))?
+        };
         axis.independent_temper = independent_temper;
         Some(axis)
     } else {
         None
     };
-    let mut devices = Vec::new();
     let mut scope = ScopeDepth::default();
     let mut blocks = Blocks::default();
     let mut path = Vec::new();

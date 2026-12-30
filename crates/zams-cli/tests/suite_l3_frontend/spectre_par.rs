@@ -5842,6 +5842,46 @@ simulator lang=spectre";
 }
 
 #[test]
+fn issue_2045_direct_dc_rebinds_the_inline_instance_parameter() {
+    let deck = "simulator lang=spectre
+src (out 0) driver dc=0
+load (out 0) resistor r=1k
+inline subckt driver (p n) dc=0
+  driver (p n) vsource dc=2*dc
+ends driver";
+    let curve =
+        |card: &str| deterministic("dc", &format!("{deck}\n{card}"), &["--probe", "v(out)"]);
+    for card in [
+        "d1 dc dev=src param=dc start=0 stop=1 step=0.5",
+        "d1 dc dev=src param=dc values=[0 0.5 1]",
+        "simulator lang=spice\n.dc SRC 0 1 0.5",
+    ] {
+        assert_eq!(
+            curve(card).lines().skip(1).collect::<Vec<_>>(),
+            ["0,0", "0.5,1", "1,2"],
+            "{card}"
+        );
+    }
+    assert_eq!(
+        curve("d1 dc dev=src values=[1 0.5 1]")
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>(),
+        ["1,2", "0.5,1", "1,2"]
+    );
+    // The declaration default alone exposes the argument. SPICE M is milli.
+    let default = deck.replace(") driver dc=0", ") driver");
+    assert_eq!(
+        deterministic(
+            "dc",
+            &format!("{default}\nsimulator lang=spice\n.dc src 0 1M 0.5M"),
+            &["--probe", "v(out)"]
+        ),
+        "src_dc,v(out)\n0,0\n0.0005,0.001\n0.001,0.002\n"
+    );
+}
+
+#[test]
 fn inline_dc_sweep_rebuilds_a_shunt_that_reads_the_source_parameter() {
     let deck = "simulator lang=spectre
 inline subckt driver (p n) dc=1
