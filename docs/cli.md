@@ -166,6 +166,10 @@ For DC decks, use `zams opt` with one of these `--mode` values. Omit
 | `pareto` | Give two objectives and use `--weights` to sample trade-offs. The summary selects the smallest first objective. |
 | `multifidelity` | Supply a reduced model with `--low-deck`. Zams checks feasibility and stationarity on the original deck. |
 
+The WCD search checks the point opposite each candidate across the process
+mean. If it crosses the limit, Zams searches that side for a closer boundary.
+Other disconnected failure regions can still escape this local search.
+
 For a [deck-driven centering plan](schemas.md#deck-driven-centering), use
 `zams study center plan.json --adjoint`. Check `summary.center.gradient_provenance`
 for the gradient method and any finite-difference fallback. To screen a

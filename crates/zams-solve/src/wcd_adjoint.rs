@@ -540,7 +540,35 @@ pub fn find_wcp(
     let at = |u| Iterate::new(process, design, u, &evaluate);
     let start = at(vec![0.; process.mean.len()])?;
     let nominal = start.spec.g;
-    let solve = |p| search(p, nominal, &at);
+    let best = local_minimum(start, nominal, &at)?;
+    if nominal == 0. {
+        return Ok(best);
+    }
+
+    // A strict minimum on one branch says nothing about the opposite
+    // tail. Reflect in independent normal coordinates, where equal radii
+    // have equal distance even for correlated physical parameters.
+    let opposite = at(best.u.iter().map(|u| -u).collect())?;
+    if opposite.spec.g.signum() != nominal.signum()
+        && opposite.spec.g.abs() / opposite.scale > 2. * KKT_TOL
+    {
+        let other = local_minimum(opposite, nominal, &at)?;
+        if other.beta.abs() < best.beta.abs() {
+            return Ok(other);
+        }
+        // The opposite sample already crossed the limit inside this radius.
+        // Do not certify the old distance if refinement lost that branch.
+        return Err(error("WCD could not isolate the closer opposite boundary"));
+    }
+    Ok(best)
+}
+
+fn local_minimum(
+    start: Iterate,
+    nominal: f64,
+    at: &impl Fn(Vec<f64>) -> Result<Iterate>,
+) -> Result<Wcp> {
+    let solve = |p| search(p, nominal, at);
     let (u, direction, curvature) = match solve(start)? {
         Candidate::Minimum(p) => return Ok(p),
         Candidate::Restart {
@@ -1020,9 +1048,9 @@ mod tests {
                     grad_s: vec![1., 2.],
                 })
             })?;
-            // Four tangent probes at nonzero distance. The envelope
-            // gradient still uses the original boundary evaluation.
-            assert_eq!(calls.get(), if x == 5. { 1 } else { 6 });
+            // Four tangent probes and one opposite-tail check at nonzero
+            // distance. The gradient uses the original boundary evaluation.
+            assert_eq!(calls.get(), if x == 5. { 1 } else { 7 });
             assert_eq!(p.min_tangent_curvature, 1.);
             assert!((p.beta - (x - 5.) / 10_f64.sqrt()).abs() < 1e-14);
             assert!((p.gradient[0] - 1. / 10_f64.sqrt()).abs() < 1e-14);

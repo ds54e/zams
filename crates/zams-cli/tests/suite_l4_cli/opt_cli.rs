@@ -2525,3 +2525,54 @@ fn pareto_and_multifidelity_reject_invalid_specs_decks_and_budgets() {
         assert!(matches!(&doc["summary"], Json::Object(fields) if fields.is_empty()));
     }
 }
+
+#[test]
+fn issue_1685_wcd_selects_the_closer_opposite_failure_boundary() {
+    let c = Case::new(
+        "two diode paths
+.param vs=0.9 rl=10k r1=10k
+V1 a 0 {vs}
+V2 b 0 {-3*vs}
+R1 a c {r1}
+D1 c o dm
+D2 b o dm
+RL o 0 {rl}
+.model dm d is=1e-14
+.op
+.end\n",
+    );
+    let run = |threads| {
+        c.run(
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                "wcd",
+                "--param",
+                "rl=8k:12k",
+                "--process",
+                "vs,r1",
+                "--covariance",
+                "0.16,0;0,1e4",
+                "--objective",
+                "v(o)<=1.5",
+                "--sigma",
+                "6",
+                "--threads",
+                threads,
+                "--json",
+            ],
+            1,
+        )
+        .replace(&format!(r#""threads":{threads}"#), r#""threads":1"#)
+    };
+    let raw = run("1");
+    assert_eq!(raw, run("4"));
+    assert_eq!(raw, run("8"));
+    let doc = parse(&raw);
+    let s = &doc["summary"];
+    // D2 alone reaches the limit near vs = -0.704 V, about 4 sigma below 0.9 V.
+    assert!((s["min_beta_sigma"].number() - 4.01).abs() < 0.01, "{raw}");
+    assert!((s["wcp"].array()[0]["s"]["vs"].number() + 0.704).abs() < 0.002);
+    assert!(s["constraint_margins"]["beta>=6"].number() < 0.);
+}
