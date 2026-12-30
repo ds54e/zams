@@ -6847,6 +6847,7 @@ impl Layout {
                     ))
                     .then_some(i as u32)
                 })
+                .chain(arena.implicit_equation_slots())
                 .collect(),
             thermal_slots: map
                 .slot_class
@@ -7027,9 +7028,18 @@ impl BoundLayout {
         for (i, j, react) in self.entries() {
             if react {
                 stamp(pat, i, j, 1.);
+                // A flux linkage or implicit ddt has its own continuity
+                // equation. Its derivatives couple unknowns in the Jacobian,
+                // but do not transfer plate charge between those rows.
+                let independent = self.layout.non_electrical_slots.iter().any(|&s| {
+                    self.rows[s as usize] == i.0
+                        && (self.layout.internal[s as usize] || self.layout.flow_slots.contains(&s))
+                });
                 // dQ/dT belongs in the Jacobian, but connecting it to the
                 // heat store would ground floating electrical junctions.
-                if !self.is_thermal_row(j.0) || heat_capacity[j.0] == 0. {
+                if independent {
+                    caps.push((i, GROUND));
+                } else if !self.is_thermal_row(j.0) || heat_capacity[j.0] == 0. {
                     caps.push((i, j));
                 }
             }

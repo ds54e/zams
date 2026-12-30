@@ -842,6 +842,114 @@ fn switch_jump_keeps_diode_charge_and_bipolar_kcl_on_sparse_retry() {
 }
 
 #[test]
+fn issue_1458_coupled_osdi_flux_survives_steps_uic_and_switches() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "windings",
+        r#"`include "disciplines.vams"
+module windings(a,ar,b,br); inout a,ar,b,br; electrical a,ar,b,br;
+  parameter real r=0;
+  branch (a,ar) p1;
+  branch (b,br) p2;
+  analog begin
+    V(p1) <+ ddt(20u*I(p1)+18u*I(p2))+r*I(p1);
+    V(p2) <+ ddt(18u*I(p1)+20u*I(p2))+r*I(p2);
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let run = |elements: &str, test: &str| {
+        let deck = format!("windings\nR1 in a 1k\nR2 b 0 500\n{elements}\n{test}\n.end\n");
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let (_, log) = f.repeatable(&["sim", "bench.sp", "--osdi", "windings.osdi"]);
+        let volts = |field| log_field(&log, field).parse::<f64>().unwrap();
+        if test.contains("post_a") {
+            // One femtosecond after the step both winding currents are
+            // still within 1 nA of zero through the external resistors.
+            assert!((volts("post_a = ") - 1.).abs() < 1e-6, "{log}");
+            assert!(volts("post_b = ").abs() < 5e-7, "{log}");
+        }
+        volts("result = ")
+    };
+    let step = "V1 in 0 PWL(0 0 0.2u 0 0.2u 1)
+.tran 1n 0.5u
+.meas tran post_a find v(a) at=0.200000001u
+.meas tran post_b find v(b) at=0.200000001u
+.meas tran result find v(a) at=0.201u";
+    let uic = "V1 in 0 1
+C2 b 0 100p
+C3 a 0 20p
+.ic v(b)=0.3 v(a)=0.5 v(in)=1
+.tran 10n 2u uic
+.meas tran result find v(a) at=10n";
+    let switch = "V1 in 0 SIN(0 1 1meg)
+C1 a 0 100p
+C2 b 0 100p
+Vc c 0 PULSE(0 1 1.1u 1n 1n 10u 20u)
+S1 b d c 0 sm
+R3 d 0 1k
+.model sm sw ron=1 roff=1g vt=0.5 vh=0
+.tran 10n 3u
+.meas tran result max v(b) from=1.2u to=3u";
+    for (test, r, native) in [
+        (step, 0, "L1 a 0 20u\nL2 b 0 20u"),
+        (uic, 2, "Ra a a1 2\nRb b b1 2\nL1 a1 0 20u\nL2 b1 0 20u"),
+        (switch, 0, "L1 a 0 20u\nL2 b 0 20u"),
+    ] {
+        let expected = run(&format!("{native}\nK1 L1 L2 0.9"), test);
+        let value = run(&format!("N1 a 0 b 0 mo\n.model mo windings r={r}"), test);
+        // The native and OSDI solvers choose different adaptive samples.
+        assert!(
+            (value / expected - 1.).abs() < 1e-3,
+            "{test}: {value} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn issue_1458_implicit_ddt_survives_an_unrelated_switch() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "caps",
+        r#"`include "disciplines.vams"
+module cv(p,n); inout p,n; electrical p,n; real v;
+  analog begin v=V(p,n); I(p,n) <+ 200p*(1+0.2*v)*ddt(v); end
+endmodule
+module cq(p,n); inout p,n; electrical p,n; real v;
+  analog begin v=V(p,n); I(p,n) <+ ddt(200p*(v+0.1*v*v)); end
+endmodule"#,
+    ) {
+        return;
+    }
+    let sample = |model| {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "capacitor
+V1 in 0 SIN(0.5 0.8 1meg)
+R1 in a 1k
+N1 a b mo
+R2 b 0 500
+.model mo {model}
+Vc c 0 PULSE(0 1 0.5u 1n 1n 10u 20u)
+S1 in z c 0 sm
+R9 z 0 1k
+.model sm sw ron=1 roff=1g vt=0.5 vh=0
+.tran 10n 2u
+.meas tran vb find v(b) at=1u
+.end\n"
+            ),
+        )
+        .unwrap();
+        let (_, log) = f.repeatable(&["sim", "bench.sp", "--osdi", "caps.osdi"]);
+        log_field(&log, "vb = ").parse::<f64>().unwrap()
+    };
+    let (actual, expected) = (sample("cv"), sample("cq"));
+    assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+}
+
+#[test]
 fn issue_1108_inductor_flux_survives_cold_and_warm_steps() {
     let f = Fixture::new();
     if !f.compile_osdi(

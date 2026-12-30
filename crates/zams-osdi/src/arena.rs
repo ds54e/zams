@@ -2055,6 +2055,18 @@ impl OsdiArena {
             .iter()
             .map(|&off| off != u32::MAX)
     }
+    /// Dimensionless implicit equations can store a derivative of a
+    /// terminal voltage without contributing a plate charge to that terminal.
+    pub fn implicit_equation_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.model()
+            .implicit_states
+            .iter()
+            .map(|&node| self.scatter.node_mapping[node])
+            .filter(|&s| {
+                self.scatter.slot_class.get(s as usize) == Some(&crate::SlotClass::Internal)
+            })
+    }
+
     /// Whether a cached transient stamp needs revalidation at a new time.
     /// Older descriptors have no module flags and a delayed current or slope
     /// can evade every finite purity probe, even with no charge slots.
