@@ -294,7 +294,7 @@ fn install_inputs(dir: &Path) -> PathBuf {
             "ZAMS_REQUIRE_PDK_BUNDLES=1 missing {}",
             path.display()
         );
-        link(path.canonicalize().unwrap(), dir.join(name)).unwrap();
+        link(zams_api::clean_canonicalize(&path).unwrap(), dir.join(name)).unwrap();
     }
     for model in [BSIM, PSP] {
         assert!(dir.join(model).is_file(), "missing required model {model}");

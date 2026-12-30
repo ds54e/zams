@@ -12,7 +12,7 @@ pub fn binary() -> Option<PathBuf> {
         &env::var_os("PATH").unwrap_or_default(),
         Path::new(env!("CARGO_MANIFEST_DIR")),
     ) {
-        let path = path.canonicalize().expect("resolve Xezim executable");
+        let path = zams_api::clean_canonicalize(&path).expect("resolve Xezim executable");
         // Older Xezim builds only accept -V and print full usage for --version.
         for flag in ["--version", "-V"] {
             match std::process::Command::new(&path).arg(flag).output() {

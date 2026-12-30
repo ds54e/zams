@@ -8,7 +8,7 @@ use zams_solve::{parse_spice_str, Simulator};
 #[test]
 #[ignore = "requires third_party/osdi bipolar models and ngspice-47"]
 fn default_bipolar_transients() -> Result<(), Box<dyn std::error::Error>> {
-    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let root = zams_api::clean_canonicalize(&osdi_dir::osdi_dir())?;
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("bipolar-{}", std::process::id()));
     fs::create_dir_all(&dir)?;

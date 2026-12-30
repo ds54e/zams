@@ -335,10 +335,8 @@ fn thermal_rc_variance_matches_kt_over_c() {
 fn clocked_psp103_decisions_follow_input_referred_ngspice_noise() {
     use std::process::Command;
     let b = Bench::new();
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     let lib = bundle.join("osdi/psp103.osdi");
     let ng = bundle.join("bin/ngspice");
     assert!(success(Command::new(&ng).arg("--version").output().unwrap()).contains("ngspice-47"));

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 pub(super) fn resolve(path: &Path, _: Option<&str>) -> io::Result<(PathBuf, Option<String>)> {
-    Ok((path.canonicalize()?, None))
+    Ok((crate::canonical::clean_canonicalize(path)?, None))
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -61,7 +61,7 @@ mod x86 {
         path: &Path,
         expected: Option<&str>,
     ) -> io::Result<(PathBuf, Option<String>)> {
-        let path = path.canonicalize()?;
+        let path = crate::canonical::clean_canonicalize(path)?;
         if path.extension().is_none_or(|ext| ext != "osdi") {
             return Ok((path, None));
         }
@@ -101,12 +101,15 @@ mod x86 {
             return Ok((path, None));
         }
         let digest = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-        Ok((fast.canonicalize()?, Some(digest.to_owned())))
+        Ok((
+            crate::canonical::clean_canonicalize(&fast)?,
+            Some(digest.to_owned()),
+        ))
     }
 
     #[test]
     fn paired_image_selects_v3_only_with_cpu_support_and_matching_receipt() -> io::Result<()> {
-        let dir = crate::mock::build_dir().canonicalize()?;
+        let dir = crate::canonical::clean_canonicalize(&crate::mock::build_dir())?;
         let path = dir.join("model.osdi");
         let fast = path.with_extension("x86-64-v3.osdi");
         let digest = "a".repeat(64);

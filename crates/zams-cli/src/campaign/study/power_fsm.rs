@@ -208,7 +208,7 @@ pub(super) fn run(input: &Path, args: &[String], help: &str) -> crate::Result<Ex
         Some(p) => {
             let dest =
                 zams_cli::publish::regular_output_path(Path::new(p)).map_err(outcome::output)?;
-            if input.canonicalize().is_ok_and(|src| src == dest) {
+            if zams_api::clean_canonicalize(input).is_ok_and(|src| src == dest) {
                 return Err(Exit::Usage.error("output would overwrite input"));
             }
             Some(dest)

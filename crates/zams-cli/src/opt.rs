@@ -1250,7 +1250,9 @@ impl Problem {
 
 impl Problem {
     fn low_deck(&self, high: &Path, low: &Path) -> Result<Self> {
-        if !low.is_file() || low.canonicalize()? == high.canonicalize()? {
+        if !low.is_file()
+            || zams_api::clean_canonicalize(low)? == zams_api::clean_canonicalize(high)?
+        {
             return Err(Exit::Usage.error("--low-deck requires a separate SPICE deck"));
         }
         let template = load_template(low, None)?;

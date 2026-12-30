@@ -46,7 +46,7 @@ fn sources(path: &Path, identity: &mut String) -> Result<(Metadata, Vec<PathBuf>
     if !metadata.dependencies.is_empty() {
         return Err("external Veryl dependencies are unsupported".into());
     }
-    let manifest = manifest.canonicalize()?;
+    let manifest = zams_cosim_runner_core::clean_canonicalize(&manifest)?;
     let root = manifest.parent().ok_or("missing Veryl project directory")?;
     let dirs = if metadata.build.source.as_os_str().is_empty() {
         metadata.build.sources.as_slice()

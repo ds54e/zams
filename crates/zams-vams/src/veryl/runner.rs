@@ -148,7 +148,7 @@ mod tests {
     fn sv_free_elaboration() -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("zams-veryl-contract-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = zams_api::clean_canonicalize(&root)?;
         fs::write(
             root.join("Veryl.toml"),
             "[project]\nname='demo'\nversion='0.6.1'",

@@ -63,8 +63,7 @@ impl Scratch {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();
-        let path = env::temp_dir()
-            .canonicalize()?
+        let path = crate::canonical::clean_canonicalize(&env::temp_dir())?
             .join(format!("fair-bench-{}-{stamp}", std::process::id()));
         fs::create_dir(&path)?;
         Ok(Self(path))

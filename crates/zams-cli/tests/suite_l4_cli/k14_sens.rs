@@ -183,7 +183,7 @@ fn nonlinear_bias_resolves_submicrovolt_curvature() {
 fn psp103_geometry_matches_independent_dc_and_ac_solves() {
     use zams_solve::Complex64 as Z;
 
-    let root = osdi_dir::osdi_dir().canonicalize().unwrap();
+    let root = zams_api::clean_canonicalize(&osdi_dir::osdi_dir()).unwrap();
     let library = root.join("osdi/psp103.osdi");
     let model = root.join("oracle/models/ihp_sg13g2_lv_flat_tt.mod");
     let csv = |gate, command, [w, l]: [f64; 2], card, flags: &[&str]| {
@@ -267,10 +267,8 @@ Vgate in 0 DC {gate} AC 1 23
 #[test]
 #[ignore = "requires third_party/osdi PSP103 library"]
 fn psp103_rejects_a_geometry_dependent_node_collapse() {
-    let library = osdi_dir::osdi_dir()
-        .join("osdi/psp103.osdi")
-        .canonicalize()
-        .unwrap();
+    let library =
+        zams_api::clean_canonicalize(&osdi_dir::osdi_dir().join("osdi/psp103.osdi")).unwrap();
     // Rgate = max(0, RINT / (W * L) + RGO). At the nominal geometry the
     // internal gate collapses, while a narrower channel has a finite Rgate.
     for sweep in ["DC", "AC LIN 1 1meg 1meg"] {

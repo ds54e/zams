@@ -834,13 +834,15 @@ R1 q 0 10k
 
     let files = doc["artifacts"].array();
     assert_eq!(files.len(), 6);
-    let out = out.canonicalize().unwrap();
+    let out = zams_api::clean_canonicalize(&out).unwrap();
     for name in ["pulse", "idle"] {
         for ext in ["events", "xwf2", "fst"] {
             let path = out.join(name).join(format!("cosim.{ext}"));
             let file = files
                 .iter()
-                .find(|f| case.0.join(f["path"].string()).canonicalize().unwrap() == path)
+                .find(|f| {
+                    zams_api::clean_canonicalize(&case.0.join(f["path"].string())).unwrap() == path
+                })
                 .unwrap();
             let hash = zams_cli::pdk_install::sha256_file(&path).unwrap();
             assert_eq!(file["sha256"].string(), hash);

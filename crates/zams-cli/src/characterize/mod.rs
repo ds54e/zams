@@ -33,10 +33,7 @@ mod verify;
 use crate::{Exit, Result};
 pub(super) use oracle::segment_crossing;
 pub(super) use spec::Spec;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use zams_cli::{
     json_envelope::Status,
     publish::{regular_output_path, write_atomic_synced},
@@ -198,7 +195,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         let point = context
             .map(|p| -> Result<_> {
-                if p.canonicalize()? == dest {
+                if zams_api::clean_canonicalize(p)? == dest {
                     return Err("output overwrites context".into());
                 }
                 external::Context::parse(
@@ -217,11 +214,11 @@ pub fn run(args: &[String]) -> Result<()> {
         spec.threads = threads;
         spec.cold = cold;
         spec.audit = audit;
-        if dest == fs::canonicalize(path)?
+        if dest == zams_api::clean_canonicalize(Path::new(path))?
             || spec
                 .deck
                 .as_ref()
-                .is_some_and(|p| p.canonicalize().ok().as_ref() == Some(&dest))
+                .is_some_and(|p| zams_api::clean_canonicalize(p).ok().as_ref() == Some(&dest))
         {
             return Err("output overwrites input".into());
         }
@@ -245,7 +242,8 @@ pub fn run(args: &[String]) -> Result<()> {
             power: power_mode,
             json: format == "json",
         };
-        let mut inputs = std::collections::BTreeSet::from([fs::canonicalize(path)?]);
+        let mut inputs =
+            std::collections::BTreeSet::from([zams_api::clean_canonicalize(Path::new(path))?]);
         let mut files = vec![];
         let mut summaries = vec![];
         let corners = std::mem::take(&mut spec.corners);

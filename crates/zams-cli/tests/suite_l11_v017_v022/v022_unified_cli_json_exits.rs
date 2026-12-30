@@ -517,7 +517,7 @@ fn input_diagnostics_locate_deck_cards_including_nested_files() {
     ] {
         let doc = b.doc(args, 3);
         let d = &doc["diagnostics"].array()[0];
-        let path = b.0.join(file).canonicalize().unwrap();
+        let path = zams_api::clean_canonicalize(&b.0.join(file)).unwrap();
         assert_eq!(d["file"].string(), path.to_str().unwrap());
         assert_eq!(d["line"].number(), f64::from(line));
         assert!(d["message"]
@@ -2185,10 +2185,12 @@ impl Case {
         let artifacts = doc["artifacts"].array();
         assert_eq!(artifacts.len(), files.len(), "{artifacts:?} vs {files:?}");
         for file in files {
-            let path = self.0.join(file).canonicalize().unwrap();
+            let path = zams_api::clean_canonicalize(&self.0.join(file)).unwrap();
             let artifact = artifacts
                 .iter()
-                .find(|a| self.0.join(a["path"].string()).canonicalize().unwrap() == path)
+                .find(|a| {
+                    zams_api::clean_canonicalize(&self.0.join(a["path"].string())).unwrap() == path
+                })
                 .unwrap_or_else(|| panic!("missing {file} in {artifacts:?}"));
             let bytes = path.metadata().unwrap().len();
             assert!(bytes > 0);

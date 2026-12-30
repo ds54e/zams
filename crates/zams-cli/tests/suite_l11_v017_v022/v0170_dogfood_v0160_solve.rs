@@ -185,7 +185,7 @@ R2 out 0 1k
 .model rmod r3_cmc rsh=260 kfn=1e-10 afn=2 bfn=1
 .noise v(out) V1 dec 1 1 1meg
 .end",
-        lib.canonicalize().unwrap().display()
+        zams_api::clean_canonicalize(&lib).unwrap().display()
     );
     let noise = |text: &str| rows(&run(text, &["noise"], true).0);
     let a = noise(&deck);
@@ -231,8 +231,8 @@ XN d g s 0 sg13_lv_nmos w=5u l=0.13u ng=1 m=1
 Rs s 0 100
 .tran 1p 2n
 .end",
-        corner.canonicalize().unwrap().display(),
-        lib.canonicalize().unwrap().display()
+        zams_api::clean_canonicalize(&corner).unwrap().display(),
+        zams_api::clean_canonicalize(&lib).unwrap().display()
     );
     let out = run(&deck, &["pss", "--probe", "v(d)", "--period", "1n"], true).0;
     let points = rows(&out);

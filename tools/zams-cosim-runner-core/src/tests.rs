@@ -967,7 +967,7 @@ fn filelist_redefinitions_precede_direct_definitions() -> Result<()> {
             assert_eq!(design.defines, ["N=1", "N=2", "EXPR=1+2", "N=3"]);
             assert_eq!(
                 design.sources,
-                [list.canonicalize()?.with_file_name("rtl dir/top.sv")]
+                [crate::clean_canonicalize(&list)?.with_file_name("rtl dir/top.sv")]
             );
             Sar::load(design)
         },

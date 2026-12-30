@@ -21,7 +21,7 @@ pub(super) fn import(mut args: impl Iterator<Item = String>) -> Result<()> {
         flags.get("--out").ok_or("missing --out")?,
     ))
     .map_err(crate::outcome::output)?;
-    if dest == Path::new(&path).canonicalize()? {
+    if dest == zams_api::clean_canonicalize(Path::new(&path))? {
         return Err("output would overwrite input waveform".into());
     }
     let stage =

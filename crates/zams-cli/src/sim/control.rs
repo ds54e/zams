@@ -131,20 +131,20 @@ pub(crate) fn destination(
             dir = dir.parent().ok_or(e)?;
         }
     }
-    let parent = dir.canonicalize()?;
-    if !parent.starts_with(root) {
+    let parent = zams_api::clean_canonicalize(dir)?;
+    if crate::canonical_relative(&parent, root).is_none() {
         return Err("output outside the allowed directory".into());
     }
     let dest = parent.join(path.strip_prefix(dir)?);
     match dest.symlink_metadata() {
         Ok(meta) => {
-            let target = match dest.canonicalize() {
+            let target = match zams_api::clean_canonicalize(&dest) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && meta.is_symlink() => {
                     return Err("output must be a regular file".into());
                 }
                 result => result?,
             };
-            if !target.starts_with(root) {
+            if crate::canonical_relative(&target, root).is_none() {
                 return Err("output outside the allowed directory".into());
             }
             if inputs.contains(&target) {
@@ -270,11 +270,12 @@ fn collect(
     }
     let validate_only = !cards.spectre.is_empty() && cards.control.outputs.is_empty();
     let root = if overridden || validate_only {
-        let netlist =
-            Path::new(flags.get("--netlist").ok_or("missing --netlist")?).canonicalize()?;
+        let netlist = zams_api::clean_canonicalize(Path::new(
+            flags.get("--netlist").ok_or("missing --netlist")?,
+        ))?;
         netlist.parent().ok_or("missing deck directory")?.to_owned()
     } else {
-        std::env::current_dir()?.canonicalize()?
+        zams_api::clean_canonicalize(&std::env::current_dir()?)?
     };
     if validate_only {
         mixed_destinations(cards, &root, &mut outputs.declared)?;

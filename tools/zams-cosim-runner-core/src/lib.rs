@@ -4,6 +4,9 @@
 //!
 //! HDL executables implement TypedBackend for host-scheduled delivery.
 mod bridge;
+#[path = "../../../crates/zams-api/src/canonical.rs"]
+mod canonical;
+pub use canonical::clean_canonicalize;
 mod cli;
 #[cfg(test)]
 #[path = "tests/event_fixture.rs"]

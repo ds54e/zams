@@ -20,6 +20,8 @@ pub mod abi;
 mod arena;
 pub use arena::opvars::PinStamp;
 pub mod binning;
+#[path = "../../zams-api/src/canonical.rs"]
+mod canonical;
 mod error;
 mod library;
 mod lifecycle;

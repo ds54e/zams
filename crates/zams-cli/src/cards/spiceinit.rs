@@ -79,8 +79,9 @@ fn operand(dir: &Path, text: &str, kit: Option<&Kit>) -> Result<PathBuf> {
 
 fn trusted(path: &Path, kit: Option<&Kit>) -> Result<bool> {
     let inside = |dir: PathBuf| {
-        dir.canonicalize()
-            .is_ok_and(|root| root.parent().is_some() && path.starts_with(root))
+        zams_api::clean_canonicalize(&dir).is_ok_and(|root| {
+            root.parent().is_some() && crate::canonical_relative(path, &root).is_some()
+        })
     };
     if kit.is_some_and(|k| inside(k.dir())) || OSDI_DIR.absolute_path()?.is_some_and(inside) {
         return Ok(true);
@@ -91,7 +92,7 @@ fn trusted(path: &Path, kit: Option<&Kit>) -> Result<bool> {
     for engine in Engine::ALL {
         if path.ends_with(engine.filename()) {
             if let Some(file) = store.engine(engine)? {
-                if file.path.canonicalize()? == path && !file.path.is_symlink() {
+                if zams_api::clean_canonicalize(&file.path)? == path && !file.path.is_symlink() {
                     return Ok(true);
                 }
             }
@@ -114,8 +115,7 @@ fn osdi_card(name: &str, path: &Path, kit: Option<&Kit>) -> Result<String> {
 // Both ordinary cards and .control commands have already been resolved
 // relative to their physical file. Pass only the checked path to the loader.
 pub(super) fn confined_osdi(name: &str) -> Result<String> {
-    let path = Path::new(name)
-        .canonicalize()
+    let path = zams_api::clean_canonicalize(Path::new(name))
         .map_err(|e| format!("cannot resolve osdi {name}: {e}"))?;
     osdi_card(name, &path, Kit::active()?.as_ref())
 }
@@ -207,7 +207,7 @@ impl Startup {
                     return Err("expected one osdi path".into());
                 }
                 let requested = operand(dir, name, kit)?;
-                let path = match requested.canonicalize() {
+                let path = match zams_api::clean_canonicalize(&requested) {
                     Ok(path) => path,
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound

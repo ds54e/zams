@@ -50,7 +50,7 @@ impl<'a> Fixture<'a> {
                 path.display()
             );
         }
-        let bundle = bundle.canonicalize().unwrap();
+        let bundle = zams_api::clean_canonicalize(&bundle).unwrap();
         render_deck(b, &bundle, name, "dut.sp");
         Self {
             b,
@@ -381,10 +381,8 @@ fn psp103_ctdsm_signoff() {
     let b = Bench::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let example = root.join("examples/ctdsm");
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     let xezim = super::xezim::binary().expect("set XEZIM_BIN for CTDSM signoff");
     let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(&b.0)

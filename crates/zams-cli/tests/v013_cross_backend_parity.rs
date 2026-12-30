@@ -479,16 +479,14 @@ fn on_path(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
-        .map(|p| p.canonicalize().unwrap())
+        .map(|p| zams_api::clean_canonicalize(&p).unwrap())
 }
 
 fn runner(backend: &str) -> Option<PathBuf> {
     let key = format!("ZAMS_{}_RUNNER", backend.to_ascii_uppercase());
     if let Some(bin) = env::var_os(&key).filter(|b| !b.is_empty()) {
         return Some(
-            PathBuf::from(bin)
-                .canonicalize()
-                .expect("resolve configured runner"),
+            zams_api::clean_canonicalize(&PathBuf::from(bin)).expect("resolve configured runner"),
         );
     }
     let zams = Path::new(env!("CARGO_BIN_EXE_zams"));

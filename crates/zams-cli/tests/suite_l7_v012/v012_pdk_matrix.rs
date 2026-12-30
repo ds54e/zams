@@ -226,12 +226,12 @@ fn installed(data: &Json) -> Option<Bench> {
     fs::create_dir(&dir).unwrap();
     let bench = Bench(dir);
     symlink_dir(
-        tier3.join("pdks").canonicalize().unwrap(),
+        zams_api::clean_canonicalize(&tier3.join("pdks")).unwrap(),
         bench.0.join("pdks"),
     )
     .unwrap();
     symlink_dir(
-        bundle.join("osdi").canonicalize().unwrap(),
+        zams_api::clean_canonicalize(&bundle.join("osdi")).unwrap(),
         bench.0.join("osdi"),
     )
     .unwrap();

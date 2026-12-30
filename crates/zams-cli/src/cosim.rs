@@ -1900,12 +1900,14 @@ fn sv_project(
         return Err("missing --sv source or nonempty -f filelist".into());
     }
     for path in &mut project.sources {
-        *path = path
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        *path =
+            zams_api::clean_canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     for path in project.sources.iter_mut().chain(&mut project.includes) {
-        filelist::tool_path(path);
+        let tool_path = crate::compile::tool_path(path);
+        if tool_path.as_os_str() != path.as_os_str() {
+            *path = tool_path.into_owned();
+        }
     }
     if !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
         filelist::add_source_dirs(&mut project.includes, &project.sources);
@@ -1970,7 +1972,7 @@ fn read_map(
             .map_err(|e| format!("{}: {e}", file.display()))
         })
         .transpose()?;
-    let connect = Path::new(path).canonicalize()?;
+    let connect = zams_api::clean_canonicalize(Path::new(path))?;
     let dir = connect.parent().unwrap();
     let map_text =
         crate::source_text::read_input_text(&connect, crate::source_text::MAX_CONFIG_BYTES)?;
@@ -2708,7 +2710,7 @@ impl Session {
         let mut inputs = output::digital_inputs(flags, &[], manifest.as_deref())?;
         inputs.retain(|p| p.is_file());
         inputs.extend(sv_files(flags, &[])?.filelists);
-        let connect = Path::new(&flags["--connect"]).canonicalize()?;
+        let connect = zams_api::clean_canonicalize(Path::new(&flags["--connect"]))?;
         let dir = connect.parent().ok_or("missing connect map directory")?;
         let read =
             |p: &Path| crate::source_text::read_input_text(p, crate::source_text::MAX_CONFIG_BYTES);
@@ -4393,7 +4395,9 @@ mod tests {
             fs::write(&config, src)?;
             let (_, decks) = standalone(&flags, &[])?;
             let deck = &decks[0].1;
-            assert!(deck.inputs.contains(&config.canonicalize()?));
+            assert!(deck
+                .inputs
+                .contains(&zams_api::clean_canonicalize(&config)?));
             assert_eq!(
                 crate::expr::scalar(&deck.elements()[0].args[0])?,
                 resistance

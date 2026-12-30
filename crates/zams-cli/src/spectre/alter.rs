@@ -1226,7 +1226,10 @@ include "Model Kits 回路/./Corners.scs" section=ff
 }"#;
         let mut inputs = BTreeSet::new();
         let flat = super::super::input::read(src, &dir.join("deck.scs"), dir, &mut inputs)?;
-        assert_eq!(inputs, BTreeSet::from([lib.canonicalize()?]));
+        assert_eq!(
+            inputs,
+            BTreeSet::from([zams_api::clean_canonicalize(&lib)?])
+        );
         let mut runs = Vec::new();
         epochs(flat, Some("dc"), None, |index, lines, _| {
             let defs = super::super::sweep::top_defaults(&lines)?;

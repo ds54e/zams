@@ -670,10 +670,15 @@ fn export(
     if let Some(dest) = dest {
         let dest = zams_cli::publish::regular_output_path(Path::new(dest))
             .map_err(crate::outcome::output)?;
-        if dest == path.canonicalize()? {
+        if dest == zams_api::clean_canonicalize(path)? {
             return Err("output would overwrite input waveform".into());
         }
-        if events.map(Path::canonicalize).transpose()?.as_ref() == Some(&dest) {
+        if events
+            .map(zams_api::clean_canonicalize)
+            .transpose()?
+            .as_ref()
+            == Some(&dest)
+        {
             return Err("output would overwrite input event log".into());
         }
         let stage = Scratch::in_dir(dest.parent().ok_or("missing output directory")?)

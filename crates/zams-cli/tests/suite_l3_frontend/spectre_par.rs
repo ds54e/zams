@@ -239,7 +239,7 @@ fn included_diode_accepts_rs_alone_and_locates_unknown_parameters() {
     let valid = run("dc", &deck, &args);
     write_model("rs99");
     let invalid = run("dc", &deck, &args);
-    let model_canon = model.canonicalize().unwrap();
+    let model_canon = zams_api::clean_canonicalize(&model).unwrap();
     fs::remove_file(&model).unwrap();
 
     assert_eq!(success(valid), success(run("dc", reference, &args)));
@@ -2817,7 +2817,7 @@ three altergroup {{
         &deck.replace("dc=shared+k+section_value", "dc=tt_only"),
         "tt_only",
     );
-    let lib_canon = lib.canonicalize().unwrap();
+    let lib_canon = zams_api::clean_canonicalize(&lib).unwrap();
     err(
         &deck.replace("section=ff", "section=bad"),
         &format!("{}:10:", lib_canon.display()),

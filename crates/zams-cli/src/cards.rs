@@ -3713,8 +3713,8 @@ V1 Out 0
 .end"#;
         std::fs::write(&deck, continued)?;
         let cards = super::Cards::load(&deck)?;
-        let deck = deck.canonicalize()?;
-        let model = model.canonicalize()?;
+        let deck = zams_api::clean_canonicalize(&deck)?;
+        let model = zams_api::clean_canonicalize(&model)?;
         let actual: Vec<_> = cards
             .lines
             .iter()
@@ -3782,7 +3782,7 @@ V1 Out 0
         let cards = super::Cards::load(&deck)?;
         assert_eq!(cards.title, "title");
         let origin = cards.lines[0].source.as_ref().unwrap();
-        assert_eq!(origin.file.as_ref(), lib.canonicalize()?);
+        assert_eq!(origin.file.as_ref(), zams_api::clean_canonicalize(&lib)?);
         assert_eq!(origin.line, 3);
         Ok(())
     }
@@ -3853,7 +3853,7 @@ V1 Out 0
                 err,
                 format!(
                     "{}:2: cyclic include or .lib: deck.sp -> deck.sp",
-                    deck.canonicalize()?.display()
+                    zams_api::clean_canonicalize(&deck)?.display()
                 )
             );
         }
@@ -3874,7 +3874,7 @@ V1 Out 0
             err,
             format!(
                 "{}:2: cyclic include or .lib: a.inc -> {} -> a.inc",
-                last.canonicalize()?.display(),
+                zams_api::clean_canonicalize(&last)?.display(),
                 std::path::Path::new("nested").join("a.inc").display()
             )
         );
@@ -3895,7 +3895,7 @@ V1 Out 0
         let err = super::Cards::load(&deck).err().unwrap().to_string();
         assert_eq!(
             err,
-            format!("{}:5: cyclic include or .lib: models.lib[tt] -> link.inc -> models.lib[ff] -> models.lib[tt]", lib.canonicalize()?.display())
+            format!("{}:5: cyclic include or .lib: models.lib[tt] -> link.inc -> models.lib[ff] -> models.lib[tt]", zams_api::clean_canonicalize(&lib)?.display())
         );
         Ok(())
     }
@@ -3950,7 +3950,7 @@ V1 Out 0
             "* corners\r\n\r\n.LIB 'Tt' $ typical\r\n* body\r\n.ENDL ss extra $ stale",
         )?;
         let err = super::Cards::load(&deck).err().unwrap().to_string();
-        let lib = lib.canonicalize()?;
+        let lib = zams_api::clean_canonicalize(&lib)?;
         let path = lib.display();
         assert_eq!(
             err,
@@ -3970,7 +3970,7 @@ V1 Out 0
             "* corners\n.lib tt\n.endl\n.lib ss\n.endl SS\n.lib TT $ duplicate\n.endl",
         )?;
         let err = super::Cards::load(&deck).err().unwrap().to_string();
-        let lib = lib.canonicalize()?;
+        let lib = zams_api::clean_canonicalize(&lib)?;
         let path = lib.display();
         assert_eq!(
             err,
@@ -3996,8 +3996,8 @@ V1 Out 0
             err,
             format!(
                 "{}:4: missing .lib section Fast in {}",
-                caller.canonicalize()?.display(),
-                target.canonicalize()?.display()
+                zams_api::clean_canonicalize(&caller)?.display(),
+                zams_api::clean_canonicalize(&target)?.display()
             )
         );
         Ok(())
@@ -4016,7 +4016,7 @@ V1 Out 0
                 err,
                 format!(
                     "{}:3: unclosed .lib section tt",
-                    lib.canonicalize()?.display()
+                    zams_api::clean_canonicalize(&lib)?.display()
                 )
             );
         }
@@ -4068,7 +4068,9 @@ InClUdE 'device wrapper.spice' $wrapper
             lines,
             ["Iinclude n1 n2 1m", ".model nfet nmos", "include n1 n2 1m"]
         );
-        assert!(cards.inputs.contains(&model.canonicalize()?));
+        assert!(cards
+            .inputs
+            .contains(&zams_api::clean_canonicalize(&model)?));
         assert!(!cards.has_deferred_cards());
         Ok(())
     }

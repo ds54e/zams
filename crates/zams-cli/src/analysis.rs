@@ -1166,8 +1166,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         if let Some(file) = flags.get("--parasitics").filter(|_| transient_sens) {
             // The ordinary tran loader stamps anonymous RCs. Keep the extracted
             // branches as sensitivity parameters while elaborating transient drives.
-            let extraction = Path::new(file).canonicalize().map_err(|e| {
-                crate::outcome::context(format!("--parasitics {file}"), Box::new(e))
+            let extraction = zams_api::clean_canonicalize(Path::new(file)).map_err(|error| {
+                crate::outcome::context(format!("--parasitics {file}"), Box::new(error))
             })?;
             let mut rc = crate::rc::Network::load_for_sens(&extraction)
                 .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;

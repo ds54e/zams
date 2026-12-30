@@ -29,6 +29,7 @@ pub mod rpc_core;
 #[cfg(not(feature = "embedded"))]
 mod scaled;
 pub mod source_text;
+use zams_api::clean_canonicalize;
 pub mod vams;
 pub mod xwf2;
 

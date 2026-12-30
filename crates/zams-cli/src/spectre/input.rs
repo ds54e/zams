@@ -1810,7 +1810,10 @@ ends b"
         )?;
         assert!(flat.translated);
         assert_eq!(flat.lines[0].text, "parameters x=1");
-        assert_eq!(flat.lines[0].origin.file.as_ref(), part.canonicalize()?);
+        assert_eq!(
+            flat.lines[0].origin.file.as_ref(),
+            zams_api::clean_canonicalize(&part)?
+        );
         assert_eq!(flat.lines[0].origin.line, 2);
         Ok(())
     }
@@ -1872,7 +1875,7 @@ ends b"
     #[test]
     fn repeated_includes_match_expanded_deck_and_keep_origins() -> Result<()> {
         let scratch = crate::Scratch::new()?;
-        let dir = scratch.0.canonicalize()?;
+        let dir = zams_api::clean_canonicalize(&scratch.0)?;
         let deck = dir.join("deck.scs");
         let lib = dir.join("models/lib.scs");
         std::fs::create_dir(dir.join("models"))?;
@@ -1934,7 +1937,7 @@ include "models/lib.scs" section=tt"#;
     #[test]
     fn repeated_include_reports_exact_section_cycle_and_line_numbers() -> Result<()> {
         let scratch = crate::Scratch::new()?;
-        let dir = scratch.0.canonicalize()?;
+        let dir = zams_api::clean_canonicalize(&scratch.0)?;
         let deck = dir.join("deck.scs");
         let lib = dir.join("lib.scs");
         std::fs::write(

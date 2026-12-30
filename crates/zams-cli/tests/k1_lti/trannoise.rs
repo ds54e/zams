@@ -381,10 +381,7 @@ fn rc_kt_over_c_and_two_held_spectra() {
 #[ignore = "requires third_party/osdi with ngspice-47 and PSP103"]
 fn white_psp103_drain_current_matches_ngspice47_noise() {
     let bench = Bench::new("trannoise-psp");
-    let lib = osdi_dir::osdi_dir()
-        .join("osdi/psp103.osdi")
-        .canonicalize()
-        .unwrap();
+    let lib = zams_api::clean_canonicalize(&osdi_dir::osdi_dir().join("osdi/psp103.osdi")).unwrap();
     let base = "PSP103 clamped drain\nVg g 0 dc 1 ac 1\nVd d 0 dc 1\nNmn d g 0 0 nch w=1u l=0.13u\n.model nch PSP103VA swign=1";
     // Eight native devices exercise the parallel OSDI scatter threshold.
     let base = base.replace(

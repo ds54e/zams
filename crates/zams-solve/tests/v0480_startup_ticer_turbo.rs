@@ -226,7 +226,10 @@ fn paired_startup() {
     }
     let baseline = env::var_os("V0480_BASELINE").expect("build the reference test at 8f8bfa2fa9c6");
     let current = env::current_exe().unwrap();
-    assert_ne!(fs::canonicalize(&baseline).unwrap(), current);
+    assert_ne!(
+        zams_api::clean_canonicalize(std::path::Path::new(&baseline)).unwrap(),
+        current
+    );
     let path = env::temp_dir().join(format!("v0480-{}.sp", std::process::id()));
     std::io::Write::write_all(
         &mut fs::File::create_new(&path).unwrap(),

@@ -208,7 +208,7 @@ fn forced_pss_osdi_bsim4_with_a_low_resistance_supply_lead() {
     if !lib.is_file() {
         return;
     }
-    let lib = lib.canonicalize().unwrap();
+    let lib = zams_api::clean_canonicalize(&lib).unwrap();
     for r in ["1u", "100u", "1m", "10m"] {
         let deck = format!(
             "Common source

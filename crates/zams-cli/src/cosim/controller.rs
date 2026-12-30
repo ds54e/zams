@@ -245,8 +245,7 @@ fn source_args(
     projects: &BTreeSet<&PathBuf>,
 ) -> Result<(Vec<OsString>, bool)> {
     let canonical = |path: PathBuf| -> Result<OsString> {
-        Ok(path
-            .canonicalize()
+        Ok(zams_api::clean_canonicalize(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .into_os_string())
     };
@@ -761,7 +760,7 @@ mod tests {
     #[test]
     fn mixed_selects_celox_and_orders_sv_sources_before_veryl() -> Result<()> {
         let dir = Scratch::new()?;
-        let base = dir.0.canonicalize()?;
+        let base = zams_api::clean_canonicalize(&dir.0)?;
         for file in ["a.sv", "b.sv", "last.sv", "core.veryl"] {
             std::fs::write(base.join(file), "")?;
         }

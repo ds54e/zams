@@ -67,8 +67,7 @@ pub(crate) fn inspect(flags: &super::Flags) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
     for file in crate::osdi_paths(super::required(flags, "--osdi")?) {
-        let path = Path::new(file)
-            .canonicalize()
+        let path = zams_api::clean_canonicalize(Path::new(file))
             .map_err(|e| format!("OSDI library {file}: {e}"))?;
         if seen.insert(path.clone()) {
             crate::compile::verify_osdi_digest(&path, false)?;

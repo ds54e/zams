@@ -504,7 +504,7 @@ impl<'a> Evaluation<'a> {
         match result {
             Ok(r) => {
                 self.ledger.charge(phase, k, r.work, None);
-                let path = cold.unwrap_or(&c.deck).canonicalize().unwrap();
+                let path = zams_api::clean_canonicalize(cold.unwrap_or(&c.deck)).unwrap();
                 let mut deps = r.inputs.clone();
                 let hash = if cold.is_some() {
                     sha256_file(&path).unwrap()

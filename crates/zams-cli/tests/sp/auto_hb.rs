@@ -468,7 +468,7 @@ fn psp103_ngspice47_shooting_and_floquet() {
         .current_dir(&bench.0)
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_zams"))
-        .arg(bundle.canonicalize().unwrap())
+        .arg(zams_api::clean_canonicalize(&bundle).unwrap())
         .output()
         .unwrap();
     eprint!("{}", success(output));
@@ -830,7 +830,7 @@ fn hb_pnoise_checks_configured_bsim4_flicker() {
     if zams_cli::env_compat::OSDI_DIR.get().is_none() && !lib.try_exists().unwrap() {
         return;
     }
-    let lib = lib.canonicalize().unwrap();
+    let lib = zams_api::clean_canonicalize(&lib).unwrap();
     let bench = Bench::new();
     let run = |kf, flicker| {
         let deck = format!("BSIM4 LC
@@ -884,7 +884,7 @@ fn hb_pnoise_rejects_psp103_flicker_declaration_before_startup() {
     if zams_cli::env_compat::OSDI_DIR.get().is_none() && !root.try_exists().unwrap() {
         return;
     }
-    let root = root.canonicalize().unwrap();
+    let root = zams_api::clean_canonicalize(&root).unwrap();
     let lib = root.join("osdi/psp103.osdi");
     let deck = include_str!("../analysis/lc_vco.sp.in")
         .replace(

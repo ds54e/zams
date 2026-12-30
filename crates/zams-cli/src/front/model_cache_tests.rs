@@ -908,7 +908,7 @@ X.C c FET vt={.2+.2}
     // when the expansion pass has already reused an earlier wrapper.
     let (mut deck, _, _, _, _, router, ..) =
         Template::with_pins(&input, 0, None, DrawKey::default())?.elaborate(0, &mut inputs)?;
-    assert!(inputs.contains(&models.canonicalize()?));
+    assert!(inputs.contains(&zams_api::clean_canonicalize(&models)?));
     assert_eq!(router.wrapper_hits, 1);
     assert_eq!(router.bin_bindings, 2);
     assert_eq!(router.cards.len(), 6);
@@ -1705,7 +1705,7 @@ M1 d g 0 0 family w={w} l={l} m={mult} nf={mult} as={w} ad={l} dtemp={mult}
     let template = Template::new(&input, 0)?;
     let mut inputs = BTreeSet::new();
     let (deck, _, _, _, _, router, ..) = template.elaborate(0, &mut inputs)?;
-    assert!(inputs.contains(&inc.canonicalize()?));
+    assert!(inputs.contains(&zams_api::clean_canonicalize(&inc)?));
     assert_eq!(deck.models.len(), 2);
     assert_eq!(router.cards.len(), 2);
     assert_eq!(deck.elements().len(), 400);

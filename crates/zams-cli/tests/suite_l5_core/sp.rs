@@ -3622,7 +3622,7 @@ fn hb_readouts_psp103_s2p_vs_ngspice47_and_shooting() {
         .current_dir(&bench.0)
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_zams"))
-        .arg(bundle.canonicalize().unwrap())
+        .arg(zams_api::clean_canonicalize(&bundle).unwrap())
         .output()
         .unwrap();
     eprint!("{}", success(output));

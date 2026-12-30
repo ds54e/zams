@@ -178,7 +178,11 @@ fn sg13g2_psp103_ldo_loop_response_and_load_step() {
         return;
     }
     let b = Bench::new("typed-ldo");
-    symlink_dir(bundle.canonicalize().unwrap(), b.0.join("bundle")).unwrap();
+    symlink_dir(
+        zams_api::clean_canonicalize(&bundle).unwrap(),
+        b.0.join("bundle"),
+    )
+    .unwrap();
     let preload = "pre_osdi ./bundle/osdi/psp103.osdi";
     let core = format!(
         "compensated PMOS LDO

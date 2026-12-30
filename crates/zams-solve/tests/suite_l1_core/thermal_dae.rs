@@ -10,7 +10,7 @@ use zams_solve::{parse_spice_str, Quadratic, Simulator};
 #[test]
 #[ignore = "requires third_party/osdi PSP103T model and ngspice-47"]
 fn psp103t_self_heating_waveform() -> Result<(), Box<dyn std::error::Error>> {
-    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let root = zams_api::clean_canonicalize(&osdi_dir::osdi_dir())?;
     let library = psp103t::library()?;
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("thermal-dae-{}", std::process::id()));

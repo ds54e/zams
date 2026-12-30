@@ -103,7 +103,7 @@ impl Sources {
             .map_err(|_| "AHDL source cache unavailable")?;
         let State { files, units } = &mut *state;
         if files.root.as_os_str().is_empty() {
-            files.root = self.dir.canonicalize()?;
+            files.root = zams_api::clean_canonicalize(&self.dir)?;
         }
         let root = if caller == self.deck {
             file
@@ -111,7 +111,7 @@ impl Sources {
             // Spectre includes already carry canonical physical origins.
             let dir = caller
                 .parent()
-                .and_then(|dir| dir.strip_prefix(&files.root).ok())
+                .and_then(|dir| crate::canonical_relative(dir, &files.root))
                 .ok_or("ahdl_include origin outside the pinned deck root")?;
             relative(dir.join(file).to_str().ok_or("non-UTF-8 AHDL path")?)?
         };

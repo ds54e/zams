@@ -272,8 +272,7 @@ fn read<T: AsRef<str>>(
                     });
                     continue;
                 }
-                let path = path
-                    .canonicalize()
+                let path = zams_api::clean_canonicalize(&path)
                     .map_err(|e| error(format!("{}: {e}", path.display())))?;
                 // Foundry corners commonly include other sections of the same file.
                 let key = (path.clone(), section);

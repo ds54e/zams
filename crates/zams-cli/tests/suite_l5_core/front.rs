@@ -2268,10 +2268,8 @@ fn rc_import_scales_units_resolves_names_and_stamps_the_circuit() {
 #[test]
 #[ignore = "requires the unmodified IHP SG13G2 model bundle and ngspice-47"]
 fn original_ihp_library() {
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     let lib = bundle.join("ihp_sg13g2/models/cornerMOSlv.lib");
     let osdi = bundle.join("osdi/psp103.osdi");
     let d = Deck::new("");
@@ -6920,7 +6918,7 @@ fn sky130_tt_reports_the_unbundled_cell_at_its_include_line() {
     assert!(run.stdout.is_empty());
     let missing =
         d.0.join("cells/nfet_01v8_lvt/sky130_fd_pr__nfet_01v8_lvt__tt.corner.spice");
-    let cause = missing.canonicalize().unwrap_err();
+    let cause = zams_api::clean_canonicalize(&missing).unwrap_err();
     assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
     assert!(
         err.contains("sky130.lib.spice:21: cannot open include")
