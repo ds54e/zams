@@ -513,6 +513,7 @@ pub(super) struct PairedValues {
 
 pub(super) struct Projection {
     pub rank: Option<DeviceRank>,
+    mesh: Option<tranmatch::Mesh>,
     // Whole-draw differences for devices without a solver parameter axis.
     pub paired: Vec<(usize, PairedValues)>,
     pub lower: Option<Vec<Vec<f64>>>,
@@ -830,6 +831,7 @@ pub(super) fn run(
     }
     // Resolve the requested measurement before launching any perturbations.
     // Reuse this nominal circuit for the projection at the starting bias.
+    let mut mesh = None;
     let nominal = if let Some(request) = &rank {
         let c = deck.circuit()?;
         if let Err(e) = deck.resolve_pair(readout.probe, &c) {
@@ -840,6 +842,12 @@ pub(super) fn run(
             );
             return Ok(());
         }
+        Some(Ok(c))
+    } else if command == "tranmatch" && !ledger.is_empty() {
+        // A draw can move a pole across a step subdivision boundary.
+        // Hold the nominal RL mesh fixed on both sides of the difference.
+        let c = deck.circuit()?;
+        mesh = Some(tranmatch::mesh(deck, &c)?);
         Some(Ok(c))
     } else if command == "dcmatch" && !ledger.is_empty() {
         // A draw can change model bins even when the nominal model cannot
@@ -1021,8 +1029,8 @@ pub(super) fn run(
             }
             let mut values = PairedValues::default();
             scalar_points(&mut shifted, dc.as_ref(), None, |d, mut point, _, _| {
-                let value = if command == "tranmatch" {
-                    transient_measure(d, point.circuit, readout, None, 1)?.0
+                let value = if let Some(mesh) = &mesh {
+                    transient_measure(d, point.circuit, mesh, readout, None, 1)?.0
                 } else {
                     point.operating_value(d, readout.probe)?
                 };
@@ -1191,6 +1199,7 @@ pub(super) fn run(
     };
     let draws = Projection {
         rank,
+        mesh,
         paired,
         lower,
         parameters,
@@ -1359,6 +1368,7 @@ fn scalar_points(
 fn transient_measure(
     deck: &LoadedDeck,
     c: Circuit,
+    mesh: &tranmatch::Mesh,
     readout: Readout<'_>,
     draws: Option<&Projection>,
     workers: usize,
@@ -1367,7 +1377,7 @@ fn transient_measure(
     let draws = draws.filter(|d| !d.parameters.is_empty());
     if flags.contains_key("--threshold") {
         let params = draws.map_or(&[][..], |d| d.parameters.as_slice());
-        let t = tranmatch::measure(deck, c, readout, params, workers)?;
+        let t = mesh.measure(deck, c, readout, params, workers)?;
         return Ok((
             t.time,
             draws
@@ -1382,7 +1392,7 @@ fn transient_measure(
         return Err("crossing options require --threshold".into());
     }
     let target = tranmatch::voltage_probe(deck, &c, readout.probe)?;
-    let (mut sim, resistances, stop) = tranmatch::start(deck, c, workers)?;
+    let (mut sim, resistances, stop) = mesh.start(deck, c, workers)?;
     let Some(draws) = draws else {
         resistances
             .advance(&mut sim, stop)
@@ -1419,8 +1429,8 @@ fn scalar_report(
     point: usize,
 ) -> Result<()> {
     let correlation = draws.correlation.as_deref();
-    let (output, result) = if readout.command == "tranmatch" {
-        transient_measure(deck, bias.circuit, readout, Some(draws), workers)?
+    let (output, result) = if let Some(mesh) = &draws.mesh {
+        transient_measure(deck, bias.circuit, mesh, readout, Some(draws), workers)?
     } else if draws.parameters.is_empty() {
         (bias.operating_value(deck, readout.probe)?, None)
     } else {

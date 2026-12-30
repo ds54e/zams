@@ -11,8 +11,18 @@ const MC: &[&str] = &["mc"];
 const RAILS: &str = "two rails\nV1 in 0 1\nV2 out 0 2\n.end";
 const VARIED: &str = "two rails\nV1 in 0 1\nV2 out 0 {agauss(2,0.2,1)}\n.end";
 
-// Keep paths identical across both invocations, including in trial diagnostics.
 fn run(deck: &str, command: &[&str], args: &[&str], code: i32) -> (String, String) {
+    run_parallel(deck, command, args, code, &["4"])
+}
+
+// Keep paths identical across invocations, including in trial diagnostics.
+fn run_parallel(
+    deck: &str,
+    command: &[&str],
+    args: &[&str],
+    code: i32,
+    workers: &[&str],
+) -> (String, String) {
     let dir = test_dir::create("dcmatch-mc");
     let name = if deck.starts_with("simulator") {
         "dut.scs"
@@ -21,26 +31,27 @@ fn run(deck: &str, command: &[&str], args: &[&str], code: i32) -> (String, Strin
     };
     fs::write(dir.join(name), deck).unwrap();
     let invoke = |threads| {
-        Command::new(env!("CARGO_BIN_EXE_zams"))
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
             .args(command)
             .args(["--netlist", name, "--threads", threads])
             .args(args)
             .output()
-            .unwrap()
-    };
-    let serial = invoke("1");
-    let parallel = invoke("4");
-    fs::remove_dir_all(dir).unwrap();
-    for output in [&serial, &parallel] {
+            .unwrap();
         assert_eq!(
             output.status.code(),
             Some(code),
             "{command:?} {args:?}: {output:?}"
         );
+        output
+    };
+    let serial = invoke("1");
+    for &threads in workers {
+        let parallel = invoke(threads);
+        assert_eq!(serial.stdout, parallel.stdout, "{threads}T {args:?}");
+        assert_eq!(serial.stderr, parallel.stderr, "{threads}T {args:?}");
     }
-    assert_eq!(serial.stdout, parallel.stdout, "{args:?}");
-    assert_eq!(serial.stderr, parallel.stderr, "{args:?}");
+    fs::remove_dir_all(dir).unwrap();
     let err = String::from_utf8(serial.stderr).unwrap();
     assert!(!err.contains("panicked"), "{err}");
     (String::from_utf8(serial.stdout).unwrap(), err)
@@ -948,5 +959,62 @@ RL o 0 50
     relative(sigma(&tee), k, 1e-10);
     for coupling in ["0.01", "0.5", "1"] {
         assert!(sigma(&deck.replace("L2 0.9", &format!("L2 {coupling}"))) > 0.);
+    }
+}
+
+#[test]
+fn stiff_winding_delay_and_sigma_resolve_the_fast_differential_mode() {
+    let deck = "fast differential mode
+.param r={100+agauss(0,3,1)+agauss(0,4,1)}
+V1 a 0 PWL(0 0 1n 0 1.001n 1)
+R1 a p {r}
+R2 o 0 {r}
+L1 p 0 2n
+L2 o 0 2n
+K1 L1 L2 0.5
+.tran 1n 2n
+.end";
+    let tee = deck.replace(
+        "L1 p 0 2n\nL2 o 0 2n\nK1 L1 L2 0.5",
+        "La p t 1n\nLb o t 1n\nLm t 0 1n",
+    );
+    // Equal loads isolate tau = (L - M)/R = 10 ps in v(p,o). After the
+    // ramp, measured from its midpoint, v = exp(-t/tau) sinh(x)/x,
+    // x = rise/(2 tau). Differentiate the half-height delay for sigma_R = 5.
+    let tau = 10e-12;
+    let x: f64 = 1e-12 / (2. * tau);
+    let delay = tau * (2. * x.sinh() / x).ln();
+    let sigma = 0.05 * (delay + tau * (1. - x / x.tanh()));
+    let measure = |net: &str| {
+        let args = [
+            "--probe",
+            "v(p,o)",
+            "--threshold",
+            "0.5",
+            "--direction",
+            "falling",
+            "--trigger",
+            "v(a)",
+            "--trigger-direction",
+            "rising",
+            "--format",
+            "json",
+        ];
+        let (output, _) = run_parallel(net, &["mismatch", "tran"], &args, 0, &["4", "8"]);
+        let t = json::parse(&output);
+        let time = field(&t, "nominal").number();
+        let spread = field(&t, "sigma").number();
+        relative(time, delay, 1e-4);
+        relative(spread, sigma, 1e-4);
+        (time, spread)
+    };
+    // At 1.28 ns, dividing by 4096 lands exactly on tau/32. The two
+    // resistance perturbations straddle this boundary.
+    for step in ["1n", "1.28n"] {
+        let run = |net: &str| measure(&net.replace(".tran 1n", &format!(".tran {step}")));
+        let (time, spread) = run(deck);
+        let (tee_time, tee_spread) = run(&tee);
+        relative(tee_time, time, 1e-10);
+        relative(tee_spread, spread, 1e-8);
     }
 }

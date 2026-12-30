@@ -2,7 +2,7 @@
 use super::{dcmatch::Readout, *};
 use crate::devices::{BehaviorKind, Extra, LocatedExtra};
 use zams_solve::adjoint::{CrossingDirection, CrossingSpec, TimingSensitivity};
-use zams_solve::Node;
+use zams_solve::{Config, Node, GROUND};
 
 pub(super) const HELP: &str = "Project mismatch on the nominal TR-BDF2 mesh of a .tran deck.
 Waveform sources start at their time-zero values, even with an explicit DC bias.
@@ -67,13 +67,7 @@ pub(super) fn measure(
     parameters: &[zams_solve::DcMismatchParameter],
     workers: usize,
 ) -> Result<TimingSensitivity> {
-    let (target, trigger) = crossings(deck, &c, readout.probe, readout.flags)?;
-    let (mut sim, resistances, stop) = start(deck, c, workers)?;
-    let tape = resistances.record(&mut sim, stop)?;
-    Ok(match trigger {
-        Some(t) => tape.delay_gradient(&t, &target, parameters, workers)?,
-        None => tape.crossing_gradient(&target, parameters, workers)?,
-    })
+    mesh(deck, &c)?.measure(deck, c, readout, parameters, workers)
 }
 
 pub(super) fn voltage_probe(deck: &LoadedDeck, c: &Circuit, expr: &str) -> Result<(Node, Node)> {
@@ -121,15 +115,32 @@ fn winding_pins((device, _): &LocatedExtra) -> Option<[&String; 2]> {
     }
 }
 
-pub(super) fn start(
-    deck: &LoadedDeck,
-    c: Circuit,
-    workers: usize,
-) -> Result<(
-    zams_solve::Simulator,
-    crate::devices::resistance::Resistances,
-    f64,
-)> {
+// The poles-only solve eliminates the algebraic constraints of a T
+// equivalent and retains modes invisible at the probe. Keep adaptive
+// control when there is no usable finite rate.
+fn rl_step(c: &Circuit, config: &Config) -> Option<f64> {
+    let spectrum = c.pole_zero_with_workers(None, (GROUND, GROUND), 1).ok()?;
+    let fastest = spectrum.poles.iter().map(|p| p.abs()).reduce(f64::max)?;
+    if !fastest.is_finite() || fastest == 0. {
+        return None;
+    }
+    // Halve the measurement step to resolve the fastest mode. Round
+    // near-ties down so equivalent pencils choose the same subdivision.
+    let limit = (fastest.recip() * (1. - 1e-12) / 32.).max(config.min_step);
+    let mut step = config.max_step;
+    while step > limit {
+        step = (step * 0.5).max(config.min_step);
+    }
+    Some(step)
+}
+
+pub(super) struct Mesh {
+    config: Config,
+    stop: f64,
+    jump: bool,
+}
+
+pub(super) fn mesh(deck: &LoadedDeck, c: &Circuit) -> Result<Mesh> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let mut config = deck.transient_config()?;
     config.method = zams_solve::Method::TrBdf2;
@@ -141,13 +152,18 @@ pub(super) fn start(
         .chain(deck.extra.iter().filter_map(winding_pins));
     let winding = windings.next();
     let multiple_windings = windings.next().is_some();
+    // fixed_capacitors only lists primitive stamps. LU reuse excludes
+    // native transmission lines and device models. Check deck inputs too.
+    let lumped = deck.parasitics.is_none()
+        && deck.typed.is_empty()
+        && deck.rf.lines.is_empty()
+        && deck.nports.is_empty();
     // With only current sources at one terminal, KCL sets the winding
     // current. Refining L di/dt near zero amplifies subtraction noise
     // when there is no other storage.
     let forced = winding.is_some_and(|pins| {
         !multiple_windings
-            && deck.parasitics.is_none()
-            && deck.typed.is_empty()
+            && lumped
             && deck.extra.iter().all(|e| winding_pins(e).is_some())
             && elements
                 .iter()
@@ -159,31 +175,75 @@ pub(super) fn start(
                         .all(|e| matches!(e.kind, 'i' | 'l') || !e.nodes.contains(pin))
             })
     });
-    if forced {
-        crate::sim::limit_measurement_step(&mut config, &c);
+    let linear = c.is_purely_linear_for_lu_reuse();
+    let memoryless = linear && !c.has_storage();
+    let rl =
+        multiple_windings && lumped && linear && !memoryless && c.fixed_capacitors().is_empty();
+    if forced || rl {
+        crate::sim::limit_measurement_step(&mut config, c);
     }
-    // Coupled windings and their equivalent T network have different
-    // internal currents. Use a common grid for linear winding networks
-    // so the paired solves and the adjoint differentiate the same times.
-    // Capacitive storage, including RLC ladders, needs adaptive control.
-    let fixed_linear = c.is_purely_linear_for_lu_reuse()
-        && (!c.has_storage() || (multiple_windings && c.fixed_capacitors().is_empty()));
-    if forced || fixed_linear {
+    let fixed = if forced || memoryless {
+        Some(config.max_step)
+    } else if rl {
+        rl_step(c, &config).filter(|&step| crate::limits::transient(step, stop).is_ok())
+    } else {
+        None
+    };
+    if let Some(step) = fixed {
         config.adaptive = false;
-        config.initial_step = config.max_step;
+        config.max_step = step;
+        config.initial_step = step;
     }
-    config.osdi_workers = workers;
-    let resistances = deck.resistances(&c)?;
-    // As in sim, the waveform at t=0 supplies the transient operating point.
-    let mut sim = resistances
-        .start(c, config, vec![])
-        .map_err(crate::outcome::execution)?;
-    if winding.is_some() {
-        // A forced inductor current can have a nonzero slope at t=0+. Starting
-        // TR from the DC voltage instead doubles L di/dt at the first stage.
-        // Project the whole circuit, including the drive seen by continuous
-        // downstream probes. The tape retains the DC bias for sensitivities.
-        sim.jump()?;
+    Ok(Mesh {
+        config,
+        stop,
+        jump: winding.is_some(),
+    })
+}
+
+type Transient = (
+    zams_solve::Simulator,
+    crate::devices::resistance::Resistances,
+    f64,
+);
+
+pub(super) fn start(deck: &LoadedDeck, c: Circuit, workers: usize) -> Result<Transient> {
+    mesh(deck, &c)?.start(deck, c, workers)
+}
+
+impl Mesh {
+    pub(super) fn measure(
+        &self,
+        deck: &LoadedDeck,
+        c: Circuit,
+        readout: Readout<'_>,
+        parameters: &[zams_solve::DcMismatchParameter],
+        workers: usize,
+    ) -> Result<TimingSensitivity> {
+        let (target, trigger) = crossings(deck, &c, readout.probe, readout.flags)?;
+        let (mut sim, resistances, stop) = self.start(deck, c, workers)?;
+        let tape = resistances.record(&mut sim, stop)?;
+        Ok(match trigger {
+            Some(t) => tape.delay_gradient(&t, &target, parameters, workers)?,
+            None => tape.crossing_gradient(&target, parameters, workers)?,
+        })
     }
-    Ok((sim, resistances, stop))
+
+    pub(super) fn start(&self, deck: &LoadedDeck, c: Circuit, workers: usize) -> Result<Transient> {
+        let mut config = self.config.clone();
+        config.osdi_workers = workers;
+        let resistances = deck.resistances(&c)?;
+        // As in sim, the waveform at t=0 supplies the transient operating point.
+        let mut sim = resistances
+            .start(c, config, vec![])
+            .map_err(crate::outcome::execution)?;
+        if self.jump {
+            // A forced inductor current can have a nonzero slope at t=0+. Starting
+            // TR from the DC voltage instead doubles L di/dt at the first stage.
+            // Project the whole circuit, including the drive seen by continuous
+            // downstream probes. The tape retains the DC bias for sensitivities.
+            sim.jump()?;
+        }
+        Ok((sim, resistances, self.stop))
+    }
 }
