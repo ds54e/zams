@@ -191,6 +191,7 @@ struct Trial {
 fn discover(
     mode: &Mode<'_>,
     l: &Cholesky,
+    single_mode: bool,
     mut adjoint: impl FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
 ) -> Result<Mpp> {
     let mut solves = 0;
@@ -250,6 +251,17 @@ fn discover(
         if p.length <= MPP_TOL {
             if p.projection >= 0. || !beta.is_finite() || beta == 0. {
                 return Err(error("AIS MPP must face the safe origin"));
+            }
+            // A lone search from nominal can follow the tangent away from
+            // the nearer tail. Check the other side before spending the
+            // sampling budget. Explicit multi-mode starts own their coverage.
+            if single_mode && mode.start == [0.] && beta > MPP_TOL {
+                let opposite = -(beta - MPP_TOL).copysign(p.u[0]);
+                if evaluate(&[opposite])?.0 <= 0. {
+                    return Err(error(
+                        "AIS proposal missed a closer failure on the opposite side",
+                    ));
+                }
             }
             return Ok(Mpp {
                 spec: mode.spec,
@@ -458,7 +470,7 @@ impl<'a> AisConfig<'a> {
         let l = Cholesky::new(self.correlation, d)?;
         let mut mpps = Vec::with_capacity(self.modes.len());
         for mode in self.modes {
-            let mpp = discover(mode, &l, |z| adjoint(mode.spec, z))?;
+            let mpp = discover(mode, &l, self.modes.len() == 1, |z| adjoint(mode.spec, z))?;
             if mpp.u_star.iter().any(|&v| v + mode.scale == v) {
                 return Err(error("AIS component scale lost to rounding"));
             }
