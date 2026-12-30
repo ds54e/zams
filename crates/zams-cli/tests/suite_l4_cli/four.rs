@@ -654,3 +654,32 @@ V2 out a PWL(0 0 .16666666666666666 1 .3333333333333333 0 .5 1 .6666666666666666
     close(h1["amplitude"].number(), 1e-7);
     close(h1["phase_deg"].number(), -90.);
 }
+
+#[test]
+fn issue_1413_fft_excludes_folded_nonlinear_mixing_products() {
+    // At 4096 samples, twice the upper tone aliases onto harmonic two.
+    for (offset, amplitude, device, h2) in [
+        ("0", "1", "B1 out 0 v={(1+v(h))^2}", 0.5),
+        (
+            "0",
+            "1",
+            "B1 out 0 v={exp(sin(2*pi*1k*time)+sin(2*pi*2.047meg*time))}",
+            0.3437,
+        ),
+        ("0.6", "20m", "D1 h out dm\n.model dm d is=1e-14", 20.9e-6),
+    ] {
+        let deck = Deck::new("mixing", &format!(
+            "two tones\nVs s 0 sin({offset} {amplitude} 1k)\nVh h s sin(0 {amplitude} 2.047meg)\n{device}\nR1 out 0 1\n.tran 10n 1m\n.four 1k v(out)\n.end"
+        ));
+        let measure = |method| {
+            let csv = deck.run(method, &[]).unwrap();
+            let row = csv.lines().find(|r| r.contains(",2,2000,")).unwrap();
+            [4, 6].map(|i| row.split(',').nth(i).unwrap().parse::<f64>().unwrap())
+        };
+        let [amplitude, thd] = measure("fft");
+        assert!((amplitude / h2 - 1.).abs() < 0.01, "{device}: {amplitude}");
+        let reference = measure("four");
+        close(amplitude, reference[0]);
+        close(thd, reference[1]);
+    }
+}

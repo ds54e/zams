@@ -339,6 +339,8 @@ still apply. Use `--cross` to request a specific level even on a quiet node.
 
 `wave meas` evaluates `temper` in °C using the selected run's `temp` coordinate. Transient ZWF recordings preserve a specified temperature even for a single `.temp` or `.options temp=` value and across `.alter` runs. Recordings without a temperature coordinate use 27 °C.
 
-`wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
+For a transient deck, `wave fft --netlist` checks for folding from nonlinear mixing, behavioral sources, switches and pulse or PWL edges. It compares the requested harmonics with a dense Fourier projection on the same accepted steps. If they disagree, it reports amplitudes, phases and THD from the dense projection.
+
+For a recording, `wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
 
 See [eye measurements and clock recovery](analyses.md#eye-measurements-and-clock-recovery) for phase, jitter, lock intervals and BER estimates.

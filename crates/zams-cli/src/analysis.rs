@@ -1523,16 +1523,15 @@ pub(super) fn four_spectra(
     // Reading budgets eight samples per half-period of the specified band.
     // A polynomial source can generate sums up to degree * highest input.
     let mut sampling = config.clone();
-    let mut unbounded = false;
+    let mut behavioral = false;
     if fft {
         for (device, _) in &deck.extra {
             let crate::devices::Extra::Behavior { expr, .. } = device else {
                 continue;
             };
+            behavioral = true;
             let order = expr.forcing_harmonic_order();
-            if order == usize::MAX {
-                unbounded = true;
-            } else if order > 1 {
+            if order > 1 && order != usize::MAX {
                 let mut tones = Vec::new();
                 expr.forcing_tones(&mut tones);
                 let band = tones.into_iter().fold(0., f64::max) * order as f64;
@@ -1542,10 +1541,16 @@ pub(super) fn four_spectra(
             }
         }
     }
-    // Non-polynomial powers and PULSE/PWL corners can exceed any Nyquist limit.
-    // Check the requested band against the same accepted steps, without
-    // resampling them or changing the solver mesh.
-    let check_folding = fft && (unbounded || circuit.min_source_interval().is_finite());
+    // Explicit forcing tones cannot bound mixing through node voltages,
+    // nonlinear device laws or switches. Check these against the dense
+    // projection on the same accepted steps, as for PULSE/PWL corners.
+    let traits = circuit.traits();
+    let check_folding = fft
+        && (behavioral
+            || traits.nl_static
+            || traits.nl_charge
+            || circuit.has_discrete_switches()
+            || circuit.min_source_interval().is_finite());
     let mut readings = requests
         .iter()
         .map(|r| {
