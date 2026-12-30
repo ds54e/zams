@@ -6,7 +6,7 @@ use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
@@ -1117,7 +1117,12 @@ impl OsdiLibrary {
         let image = &snapshot.path;
         // Report the selected canonical source and the actual image receipt
         // before any constructor can run, including inside a probe process.
-        eprintln!("OSDI realpath={} SHA-256={}", path.display(), digest.sha256);
+        let _ = writeln!(
+            std::io::stderr(),
+            "OSDI realpath={} SHA-256={}",
+            crate::diagnostic_path(path),
+            digest.sha256
+        );
         #[cfg(target_os = "linux")]
         preload_libm()?;
         #[cfg(unix)]

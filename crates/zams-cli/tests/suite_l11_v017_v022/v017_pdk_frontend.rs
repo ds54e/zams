@@ -109,15 +109,17 @@ fn startup_is_data_and_the_deck_overrides_defaults() {
 fn startup_rejects_untrusted_native_paths_before_load() {
     let d = Deck::new("V1 a 0 1\nR1 a 0 1k");
     d.write("kits/ihp-sg13g2/ok", "ok");
+    d.write("kits/ihp-sg13g2-other/untrusted.osdi", "invalid");
     d.write("kits-other/untrusted.osdi", "invalid");
-    let bad = d.0.join("kits-other/untrusted.osdi");
+    let bad = d.0.join("kits/ihp-sg13g2-other/untrusted.osdi");
     for name in [
         bad.display().to_string(),
+        "$PDK_ROOT/$PDK/../ihp-sg13g2-other/untrusted.osdi".into(),
         "$PDK_ROOT/$PDK/../../kits-other/untrusted.osdi".into(),
     ] {
         d.write(
             "home/.spiceinit",
-            &format!("set sourcepath=( kits-other )\nosdi '{name}'"),
+            &format!("set sourcepath=( ../kits/ihp-sg13g2-other )\nosdi '{name}'"),
         );
         let (_, log) = d.run("dc", false);
         assert!(log.contains(".spiceinit:2: untrusted osdi"), "{log}");
@@ -128,6 +130,48 @@ fn startup_rejects_untrusted_native_paths_before_load() {
         d.write("home/.spiceinit", "osdi $PDK_ROOT/$PDK/escape.osdi");
         let (_, log) = d.run("dc", false);
         assert!(log.contains(".spiceinit:1: untrusted osdi"), "{log}");
+    }
+}
+
+#[test]
+fn pdk_root_alone_never_trusts_a_library() {
+    let d = Deck::new("V1 a 0 1\nR1 a 0 1k");
+    d.write("kits/untrusted.osdi", "invalid");
+    d.write("home/.spiceinit", "osdi '$PDK_ROOT/untrusted.osdi'");
+    for kit in [None, Some(".")] {
+        let mut cmd = d.command("dc");
+        cmd.env_remove("PDK");
+        if let Some(name) = kit {
+            cmd.env("PDK", name);
+        }
+        let (_, log) = result(cmd.args(["--probe", "i(v1)"]).output().unwrap(), false);
+        assert!(
+            log.contains("untrusted osdi") && !log.contains("OSDI realpath="),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn skipped_kit_startup_explains_the_absolute_root_requirement() {
+    let d = Deck::new("V1 a 0 1\nR1 a 0 1k");
+    d.write("kits/ihp-sg13g2/.spiceinit", "osdi missing.osdi");
+    for absolute in [false, true] {
+        let mut cmd = d.command("dc");
+        if absolute {
+            cmd.env_remove("PDK_ROOT")
+                .env("PDK", d.0.join("kits/ihp-sg13g2"));
+        } else {
+            cmd.env("PDK_ROOT", "kits");
+        }
+        let (_, log) = result(cmd.args(["--probe", "i(v1)"]).output().unwrap(), true);
+        assert!(
+            log.lines().any(|line| line.starts_with("note: ignored ")
+                && line.contains(".spiceinit")
+                && line.contains("absolute PDK_ROOT")),
+            "{log}"
+        );
+        assert!(!log.contains("missing.osdi"), "{log}");
     }
 }
 
@@ -339,7 +383,7 @@ __attribute__((constructor)) static void where(void) {
         if explicit {
             cmd.args(["--spiceinit", "settings/init"]);
         } else {
-            cmd.env("PDK_ROOT", d.0.join("settings"));
+            cmd.env("PDK_ROOT", &d.0).env("PDK", "settings");
         }
         let (data, log) = result(cmd.args(["--probe", "i(v1)"]).output().unwrap(), true);
         close(data.lines().last().unwrap().parse().unwrap(), -1e-3);

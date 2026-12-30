@@ -130,10 +130,11 @@ impl Plan {
             .args(["--json", "--phase-counters"])
             .args(crate::cards::startup_args())
             .output()?;
+        let diagnostics = outcome::child_diagnostics(&output.stderr);
         if !output.status.success() {
             return Err(Exit::from_code(output.status.code()).error(format!(
                 "{threads}-worker transient failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(diagnostics).trim()
             )));
         }
         let stats = TrialStats::parse(std::str::from_utf8(&output.stdout)?, threads)?;

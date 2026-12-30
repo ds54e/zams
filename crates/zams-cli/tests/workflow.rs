@@ -2885,6 +2885,113 @@ fn build_mock_resistor(f: &Fixture) {
 }
 
 #[cfg(unix)]
+fn resistor_fixture() -> Fixture {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
+    fs::write(
+        f.0.join("bench.sp"),
+        DECK.replace("load_analog", "resistor"),
+    )
+    .unwrap();
+    f
+}
+
+#[cfg(unix)]
+#[test]
+fn pvt_labels_the_error_after_startup_notes_and_osdi_receipts() {
+    let f = resistor_fixture();
+    fs::write(f.0.join(".spiceinit"), "osdi missing.osdi").unwrap();
+    for probe in ["v(missing)", "v(rail)"] {
+        let run = f.run(&[
+            "study",
+            "sim",
+            "--corner",
+            "ff=bench.sp",
+            "--osdi",
+            "resistor.osdi",
+            "--preset",
+            "cx",
+            "--probe",
+            probe,
+        ]);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            log.lines().any(|s| s.starts_with("note: ignored ")),
+            "{log}"
+        );
+        assert!(
+            log.lines().any(|s| s.starts_with("OSDI realpath=")),
+            "{log}"
+        );
+        if probe == "v(missing)" {
+            assert_eq!(run.status.code(), Some(3), "{log}");
+            assert!(
+                log.lines()
+                    .any(|s| s == "zams: [ff] v(missing): unknown probe v(missing)"),
+                "{log}"
+            );
+        } else {
+            assert!(run.status.success(), "{log}");
+        }
+        assert!(
+            !log.contains("[ff] note:") && !log.contains("[ff] OSDI"),
+            "{log}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn check_and_cert_label_the_child_error_without_repeating_receipts() {
+    let f = resistor_fixture();
+    fs::write(f.0.join(".spiceinit"), "osdi missing.osdi").unwrap();
+    fs::write(f.0.join("init"), "osdi resistor.osdi").unwrap();
+    for (cmd, prefix) in [
+        ("check", "sim with 1 thread(s) failed (exit status: 3)"),
+        ("cert", "1-worker transient failed"),
+    ] {
+        let run = f.run(&[
+            cmd,
+            "bench.sp",
+            "--probe",
+            "v(missing)",
+            "--spiceinit",
+            "init",
+        ]);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{log}");
+        assert!(
+            log.contains(&format!("{prefix}: zams: v(missing): unknown probe")),
+            "{log}"
+        );
+        assert_eq!(log.matches("OSDI realpath=").count(), 1, "{log}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn osdi_receipt_keeps_control_characters_on_one_line() {
+    let f = resistor_fixture();
+    let name = "load\nOSDI realpath=forged\r\t\x1b.osdi";
+    let run = |success| {
+        let output = f.run(&[SIM, &["--osdi", name]].concat());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.success(), success, "{log}");
+        assert!(!log.contains("\nOSDI realpath=forged"), "{log}");
+        assert!(!log.contains(['\r', '\t', '\x1b']), "{log}");
+        log
+    };
+    run(false);
+    fs::write(f.0.join(name), "invalid").unwrap();
+    run(false);
+    fs::rename(f.0.join("resistor.osdi"), f.0.join(name)).unwrap();
+    let log = run(true);
+    let mut receipts = log.lines().filter(|s| s.starts_with("OSDI realpath="));
+    assert!(receipts.next().unwrap().contains(" SHA-256="), "{log}");
+    assert!(receipts.next().is_none(), "{log}");
+}
+
+#[cfg(unix)]
 fn phase_counter_fixture() -> Fixture {
     let f = Fixture::new();
     build_mock_resistor(&f);

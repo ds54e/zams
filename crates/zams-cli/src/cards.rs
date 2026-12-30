@@ -2807,6 +2807,7 @@ impl Cards {
 #[derive(Clone, Default)]
 pub(crate) struct SourcePath {
     approved: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    trusted_kit: Option<PathBuf>,
     dirs: Vec<PathBuf>,
     confined: BTreeSet<IncludeSite>,
 }

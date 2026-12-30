@@ -87,6 +87,9 @@ specific domain or when a source has no finite high level.
 
 Use `--rules pex_ports` for two opt-in static checks on SPICE subcircuits.
 `disconnected_port` reports a port with only capacitors or no elements.
+Voltage references in B, E and G source expressions and the control pairs
+of E/G `POLY` sources count as connections. Unknown devices are opaque,
+so ERC counts their positional terminals without inferring paths between them.
 `isolated_rail` checks any port, including signals like `VCTRL`, for extracted
 fragments named `VCTRL.t2` or `VCTRL.n3` with no R/L/V path to a port, ground
 or global. A MOS channel does not restore that path. ERC checks each reachable

@@ -62,7 +62,7 @@ static void fail(const char *reason) {
     _Exit(1);
 }
 
-static Handle signal_handle(const char *name, int index, int width) {
+static Handle lookup_signal(const char *name, int index, int width, int required) {
     char path[96];
     snprintf(path, sizeof path, "zams_cosim_harness.%s", name);
     if (index >= 0) {
@@ -70,8 +70,15 @@ static Handle signal_handle(const char *name, int index, int width) {
         snprintf(path+n, sizeof path-n, "_%d", index);
     }
     Handle h = vpi_handle_by_name(path, NULL);
-    if (!h || vpi_get(vpiSize, h) != width) fail(path);
+    if (!h || vpi_get(vpiSize, h) != width) {
+        if (required) fail(path);
+        return NULL;
+    }
     return h;
+}
+
+static Handle signal_handle(const char *name, int index, int width) {
+    return lookup_signal(name, index, width, 1);
 }
 
 static Word *read_vector(Handle h);
@@ -277,17 +284,25 @@ static int sample(char *data) {
     return 0;
 }
 
+static void oscillation_samples(void) {
+    /* An optimizer may prune write-only registers. Never send a partial set. */
+    Handle samples[4];
+    for (int i=0; i<4; i++) {
+        samples[i] = lookup_signal("osc", i, DRIVES, 0);
+        if (!samples[i]) return;
+    }
+    for (int i=0; i<4; i++) {
+        fputs("ZAMS_COSIM_OSC", tx);
+        logic(samples[i], DRIVES);
+        fputc('\n', tx);
+    }
+}
+
 static int unsettled(char *data) {
     (void)data;
     if (!tx) start();
     uint64_t fs = now_fs();
-    if (DRIVES) {
-        for (int i=0; i<4; i++) {
-            fputs("ZAMS_COSIM_OSC", tx);
-            logic(signal_handle("osc", i, DRIVES), DRIVES);
-            fputc('\n', tx);
-        }
-    }
+    if (DRIVES) oscillation_samples();
     fprintf(tx, "ZAMS_COSIM %" PRIu64 " UNSETTLED\n", fs / QUANTUM + (fs % QUANTUM != 0));
     fflush(tx);
     _Exit(1);
@@ -298,7 +313,7 @@ static int watch_dirty(char *data) {
     static int changes;
     uint64_t fs = now_fs();
     if (fs != last) { last = fs; changes = 0; }
-    if (++changes == 64) return unsettled(data);
+    if (++changes == MAX_DELTAS) return unsettled(data);
     if (armed) wake();
     return 0;
 }

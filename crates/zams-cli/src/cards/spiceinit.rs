@@ -52,6 +52,17 @@ impl Kit {
     fn dir(&self) -> PathBuf {
         self.root.join(&self.name)
     }
+
+    // Keep variable expansion separate from native trust. PDK_ROOT by
+    // itself, PDK=. and aliases of the root must never authorize all kits.
+    fn trusted_dir(&self) -> Option<PathBuf> {
+        if self.name.as_os_str().is_empty() {
+            return None;
+        }
+        let root = pdk_root()?;
+        let dir = self.dir().canonicalize().ok()?;
+        (dir != root && dir.starts_with(root) && dir.is_dir()).then_some(dir)
+    }
 }
 
 fn operand(dir: &Path, text: &str, kit: Option<&Kit>) -> Result<PathBuf> {
@@ -132,14 +143,14 @@ fn pdk_root() -> Option<PathBuf> {
         .filter(|root| root.parent().is_some())
 }
 
-fn trusted(path: &Path, digest: &str) -> Result<bool> {
+fn trusted(path: &Path, digest: &str, kit: Option<&Path>) -> Result<bool> {
     if OPTIONS.get().is_some_and(|o| {
         o.libraries.iter().any(|p| p == path)
             || o.file
                 .as_deref()
                 .and_then(Path::parent)
                 .is_some_and(|root| root.parent().is_some() && path.starts_with(root))
-    }) || pdk_root().is_some_and(|root| path.starts_with(root))
+    }) || kit.is_some_and(|dir| path.starts_with(dir))
     {
         return Ok(true);
     }
@@ -183,7 +194,7 @@ impl super::SourcePath {
             }
         }
         let digest = crate::compile::digest(std::io::BufReader::new(file))?;
-        if path.canonicalize()? != path || !trusted(path, &digest)? {
+        if path.canonicalize()? != path || !trusted(path, &digest, self.trusted_kit.as_deref())? {
             return Err(untrusted().into());
         }
         let text = path.to_str().ok_or("non-UTF-8 osdi path")?;
@@ -210,7 +221,7 @@ impl super::SourcePath {
     }
 }
 
-fn startup_file(deck: &Path, kit: Option<&Kit>) -> Result<Option<PathBuf>> {
+fn startup_file(deck: &Path, trusted_kit: Option<&Path>) -> Result<Option<PathBuf>> {
     let explicit = OPTIONS.get().and_then(|o| o.file.as_ref());
     let cwd = env::current_dir()?.canonicalize()?;
     let deck_dir = deck.parent().ok_or("missing deck directory")?;
@@ -225,7 +236,7 @@ fn startup_file(deck: &Path, kit: Option<&Kit>) -> Result<Option<PathBuf>> {
             let _ = writeln!(
                 std::io::stderr(),
                 "note: ignored {} (use --spiceinit PATH to opt in)",
-                local.display()
+                zams_osdi::diagnostic_path(&local)
             );
         }
     }
@@ -244,16 +255,25 @@ fn startup_file(deck: &Path, kit: Option<&Kit>) -> Result<Option<PathBuf>> {
             }
         }
     }
-    if let (Some(kit), Some(root)) = (kit, pdk_root()) {
-        for dir in [kit.dir().join("libs.tech/ngspice"), kit.dir()] {
-            let file = dir.join(".spiceinit");
+    if let Some(kit) = trusted_kit {
+        for file in [
+            kit.join("libs.tech/ngspice/.spiceinit"),
+            kit.join(".spiceinit"),
+        ] {
             if file.is_file() {
                 let path = file.canonicalize()?;
-                if allowed(&path) && path.starts_with(&root) {
+                if allowed(&path) && path.starts_with(kit) {
                     return Ok(Some(path));
                 }
             }
         }
+    } else if setting("PDK").is_some_and(|pdk| {
+        setting("PDK_ROOT").map_or(pdk.is_absolute(), |root| !root.is_absolute())
+    }) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "note: ignored kit .spiceinit (set an absolute PDK_ROOT containing the active PDK)"
+        );
     }
     Ok(None)
 }
@@ -262,7 +282,8 @@ impl Startup {
     pub fn read(deck: &Path) -> Result<Self> {
         let kit = Kit::active()?;
         let mut init = Self::default();
-        let Some(file) = startup_file(deck, kit.as_ref())? else {
+        init.paths.trusted_kit = kit.as_ref().and_then(Kit::trusted_dir);
+        let Some(file) = startup_file(deck, init.paths.trusted_kit.as_deref())? else {
             return Ok(init);
         };
         let dir = file.parent().unwrap();

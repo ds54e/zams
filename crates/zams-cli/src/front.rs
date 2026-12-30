@@ -9574,7 +9574,7 @@ impl ModelRouter {
                 .model_names()
                 .any(|n| n.eq_ignore_ascii_case("bsim4va"))
             {
-                return Err(format!("{}: legacy bsim4va is unsupported. Build bsim4_ecl.osdi with crates/zams-osdi/pdk/prepare_bsim4_ecl.py and load it with --osdi", path.display()).into());
+                return Err(format!("{}: legacy bsim4va is unsupported. Build bsim4_ecl.osdi with crates/zams-osdi/pdk/prepare_bsim4_ecl.py and load it with --osdi", zams_osdi::diagnostic_path(path)).into());
             }
             libraries.push(library);
         }

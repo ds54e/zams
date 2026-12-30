@@ -2,6 +2,9 @@
 //! for tools that recognize a particular scheduler or transport failure.
 use std::collections::BTreeMap;
 
+/// Drive-change limit for the in-process host, SV harnesses and VPI watcher.
+pub const MAX_DELTAS: u32 = 64;
+
 pub fn detail<'a>(
     time: impl std::fmt::Display,
     deltas: u32,

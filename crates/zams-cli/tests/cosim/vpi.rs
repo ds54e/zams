@@ -637,6 +637,55 @@ fn delta_case(dut: &str, expected: Option<&str>) {
 }
 
 #[test]
+fn delta_missing_last_vpi_sample_still_reports_unsettled() {
+    let b = Bench::new();
+    inverter(&b);
+    b.put(
+        "dut.sv",
+        r#"`timescale 1fs/1fs
+module sar(input cmp,rail,zero, output reg drv=0);
+    initial #1 drv <= 1;
+    always @(drv) if ($time != 0) drv <= ~drv;
+endmodule"#,
+    );
+    // Hide only the fourth register from VPI to catch partial sample frames.
+    executable::write(
+        &b.0.join("compiler"),
+        r#"#!/bin/sh
+set -e
+for src do
+    case "$src" in
+        */cosim.sv)
+            sed 's/osc_3/hidden_sample/g' "$src" > "$src.tmp"
+            mv "$src.tmp" "$src"
+            ;;
+    esac
+done
+exec iverilog "$@"
+"#,
+    )
+    .unwrap();
+    let out = b.cosim(
+        "inverter.cir",
+        &[
+            "--sync",
+            "vpi",
+            "--sv-backend",
+            "icarus",
+            "--sv-bin",
+            "./compiler",
+        ],
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{log}");
+    assert!(
+        log.contains("COSIM-OSC: cosim drives did not settle at 1 ps"),
+        "{log}"
+    );
+    assert!(log.contains("oscillating_pins=[] recent=[]"), "{log}");
+}
+
+#[test]
 fn delta_nand_feedback_after_enable() {
     // At en=0 the unconditional primitive establishes q=1. The other
     // output remains X throughout the oscillation.

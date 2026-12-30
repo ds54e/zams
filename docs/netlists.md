@@ -71,11 +71,12 @@ Use `.include "models.sp"` for a file or `.lib "models.lib" tt` for a section. N
 
 Zams ignores local `.spiceinit` files in the working and deck directories.
 Use `--spiceinit PATH` to select a trusted startup file explicitly. Otherwise
-Zams checks `$HOME/.spiceinit` and then the active kit under an absolute
-`$PDK_ROOT`. Relative `osdi` paths start in the startup file's own directory.
+Zams checks `$HOME/.spiceinit` and then the active `$PDK` kit under an absolute
+`$PDK_ROOT`. A relative root or an absolute kit path without a root skips
+kit startup with a note. Relative `osdi` paths start in the startup file's own directory.
 After resolving symlinks, each library must be named by `--osdi`, be inside
-the explicit startup directory or the absolute PDK root, or match a verified
-installed engine. A `sourcepath` entry grants no additional trust.
+the explicit startup directory or the active kit, or match a verified
+installed engine. Neither `$PDK_ROOT` alone nor a `sourcepath` entry grants trust.
 
 Zams reports the canonical path and SHA-256 on stderr before loading a
 private copy. Linux seals the copy in memory. Only use trusted models and

@@ -1729,7 +1729,8 @@ fn simulate(
         sim.stdout(File::create(path)?);
     }
     let output = sim.output()?;
-    io::stderr().write_all(&output.stderr)?;
+    let diagnostics = crate::outcome::child_diagnostics(&output.stderr);
+    io::stderr().write_all(diagnostics)?;
     if analysis == Analysis::Tran && matches!(output.status.code(), Some(0 | 1 | 5)) {
         results.transient(&fs::read_to_string(path.with_extension("json"))?)?;
     }
@@ -1755,7 +1756,7 @@ fn simulate(
             }
         }
         let workers = &flags["--threads"];
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        let diagnostic = String::from_utf8_lossy(diagnostics);
         return Err(crate::Exit::from_code(output.status.code()).error(format!(
             "{command} with {workers} thread(s) failed ({}): {}",
             output.status,
@@ -1764,7 +1765,7 @@ fn simulate(
     }
     results.missing_measurement = output.status.code() == Some(5);
     if measure && analysis != Analysis::Tran {
-        results.sweep(&output.stderr, analysis)?;
+        results.sweep(diagnostics, analysis)?;
     }
     Ok(results)
 }

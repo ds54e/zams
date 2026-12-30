@@ -11,7 +11,7 @@ module zams_cosim_harness;
     reg [@SENSE_MSB@:0] senses, reply;
     integer drive_changes;
     time tick;
-    localparam integer max_drive_changes = 64;
+    localparam integer max_drive_changes = @MAX_DELTAS@;
     reg [511:0] layout_sha;
     integer stdin_fd;
     time delay_ticks;

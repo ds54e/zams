@@ -242,8 +242,7 @@ pub enum Delta {
     Settled,
 }
 
-/// As in the SV event harness, fail a tick that is still changing after 64 deltas.
-pub const MAX_DELTAS: u32 = 64;
+pub use crate::oscillation::MAX_DELTAS;
 
 pub trait InProcDigitalHost {
     /// Called only on exhaustion. Hosts can supply the recent 01xz sequence

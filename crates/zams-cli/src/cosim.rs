@@ -71,6 +71,7 @@ pub(crate) use tick::Tick;
 use zams_api::*;
 use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
+    oscillation::MAX_DELTAS,
     phase_counters::PhaseCounters,
     xwf2,
 };
@@ -578,6 +579,7 @@ fn harness(
         .replace("@OFFER@", &map.peer_offer(quantum))
         .replace("@DIGEST@", &layout_digest(&map.peer_offer(quantum)))
         .replace("@QUANTUM_FS@", &quantum.fs().to_string())
+        .replace("@MAX_DELTAS@", &MAX_DELTAS.to_string())
         .replace("@STOP@", &stop.0.to_string())
         .replace("@PERIOD@", &period.to_string())
 }
@@ -2850,6 +2852,7 @@ impl Session {
                         format!("-DOFFER=\"{}\"", map.peer_offer(quantum)),
                         format!("-DDIGEST=\"{}\"", layout_digest(&map.peer_offer(quantum))),
                         format!("-DEVENT={}", u8::from(schema.event)),
+                        format!("-DMAX_DELTAS={MAX_DELTAS}"),
                         map.capture.as_ref().map_or_else(
                             || "-UADC_CODE".into(),
                             |adc| format!("-DADC_CODE=\"zams_cosim_harness.dut.{}\"", adc.code),
@@ -3732,7 +3735,7 @@ fn exchange(
                             .collect();
                         (label.as_str(), values)
                     });
-                let detail = zams_cli::oscillation::detail(&time, 64, samples);
+                let detail = zams_cli::oscillation::detail(&time, MAX_DELTAS, samples);
                 return Err(
                     format!("COSIM-OSC: cosim drives did not settle at {time}\n{detail}").into(),
                 );

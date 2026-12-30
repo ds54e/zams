@@ -1,7 +1,7 @@
 //! Static port checks on the unflattened SPICE hierarchy. A child's private
 //! names never become extraction evidence in its parent.
 use super::{link, reach, Check, Exit, Graph, Located, Report, DEFAULT_RULES};
-use crate::{cards, front, outcome, Result};
+use crate::{cards, devices, expr, front, outcome, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -49,9 +49,39 @@ fn lineage(node: &str) -> Option<&str> {
     }
 }
 
-fn device(line: &zams_solve::SpiceLine) -> Result<(char, Vec<String>)> {
-    let (cmd, args) = cards::split(&line.text);
+// Read probes without evaluating the law or expanding local parameters.
+// The expression scanner skips whole branch probes and preserves bus indices.
+fn voltage_references(mut law: &str, pins: &mut Vec<String>) {
+    while let Some(start) = law.find(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        let rest = &law[start..];
+        let (token, tail) = rest.split_at(expr::identifier_or_probe_len(rest));
+        if let Some(pair) = token.strip_prefix(['v', 'V']).map(str::trim_start) {
+            if pair.starts_with('(') {
+                pins.extend(front::terminal_fields(pair).map(str::to_ascii_lowercase));
+            }
+        }
+        law = tail;
+    }
+}
+
+fn device(text: &str) -> Result<(char, Vec<String>)> {
+    let (cmd, args) = cards::split(text);
     let kind = cmd.chars().next().unwrap_or('.').to_ascii_lowercase();
+    if matches!(kind, 'b' | 'e' | 'g') {
+        let (p, n, tail) = devices::source_pair(cmd, args, "output")?;
+        let mut pins = vec![p.to_ascii_lowercase(), n.to_ascii_lowercase()];
+        if kind != 'b' {
+            pins.extend(
+                devices::eg_control_pins(cmd, tail)?
+                    .into_iter()
+                    .map(str::to_ascii_lowercase),
+            );
+        }
+        if pins.len() == 2 {
+            voltage_references(tail, &mut pins);
+        }
+        return Ok((kind, pins));
+    }
     let fields = front::comma_fields(args)?;
     let (pos, _) = front::parameters::split_assignments(&fields);
     let mut pins: Vec<_> = pos
@@ -61,14 +91,54 @@ fn device(line: &zams_solve::SpiceLine) -> Result<(char, Vec<String>)> {
         .collect();
     let count = match kind {
         'k' | '.' => 0,
-        'm' | 's' | 't' | 'o' | 'e' | 'g' => 4,
+        'm' | 's' | 't' => 4,
         'j' => 3,
         'q' => pins.len().saturating_sub(1).min(4),
-        'n' => pins.len().saturating_sub(1),
-        _ => 2,
+        'n' | 'o' => pins.len().saturating_sub(1),
+        'y' if pins.last().is_some_and(|s| s == "nport") => pins.len() - 1,
+        'r' | 'c' | 'l' | 'd' | 'v' | 'i' | 'f' | 'h' | 'p' | 'w' => 2,
+        // Like an unresolved X, an unknown device can use any positional pin.
+        _ => return Ok(('x', pins)),
     };
     pins.truncate(count);
     Ok((kind, pins))
+}
+
+#[test]
+fn behavioral_source_attaches_a_control_only_port() -> Result<()> {
+    let (kind, pins) = device("B1 out 0 V=V(in)")?;
+    let mut net = Network::default();
+    net.add(kind, &pins);
+    assert!(net.attached.contains("in"));
+    assert!(net.wires["in"].is_empty());
+    Ok(())
+}
+
+#[test]
+fn source_controls_exclude_functions_branches_and_poly_coefficients() -> Result<()> {
+    for source in [
+        "B1 out 0 I={abs(V(A, b))+v (C(2))-i(Vsense)+myV(other)}",
+        "E1 out 0 VALUE={V(a,b) + v(C(2))}",
+        "G1 out 0 VALUE='v(a) + v(b,c(2))'",
+    ] {
+        assert_eq!(device(source)?.1, ["out", "0", "a", "b", "c(2)"]);
+    }
+    assert_eq!(device("E1 p 0 POLY(1) a b 0 1")?.1, ["p", "0", "a", "b"]);
+    assert_eq!(
+        device("G1 p 0 poly (2) (a,b) c d 0 1 2")?.1,
+        ["p", "0", "a", "b", "c", "d"]
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_device_preserves_later_opaque_terminals() -> Result<()> {
+    let (kind, pins) = device("Z1 a b c model m=1")?;
+    let mut net = Network::default();
+    net.add(kind, &pins);
+    assert!(net.attached.contains("c") && net.unresolved.contains("c"));
+    assert!(net.wires["c"].is_empty());
+    Ok(())
 }
 
 // Representatives refer to other formals, never to a private child net.
@@ -111,6 +181,7 @@ impl<'a> Network<'a> {
             }
         }
         match (kind, pins) {
+            ('x', _) => self.unresolved.extend(pins.iter().map(String::as_str)),
             ('r' | 'l' | 'v', [a, b]) => {
                 link(&mut self.wires, a, b);
                 if kind != 'v' && a != b {
@@ -126,7 +197,6 @@ impl<'a> Network<'a> {
         let Some(child) = child.filter(|c| c.len() == pins.len()) else {
             // Unresolved wrappers are opaque. Do not guess which pin is bulk.
             self.add('x', pins);
-            self.unresolved.extend(pins.iter().map(String::as_str));
             return;
         };
         for (pin, info) in pins.iter().zip(child) {
@@ -298,7 +368,7 @@ fn evaluate<'a>(
                 message.push_str(" (note: MOS D/S bridge)");
             }
             if nodes.iter().any(|n| unresolved.contains(wire[n])) {
-                message.push_str(" (note: unresolved X terminal roles)");
+                message.push_str(" (note: unresolved terminal roles)");
             }
         }
         let code = names[0];
@@ -331,7 +401,7 @@ pub(super) fn check(path: &Path, ignored: &[String], report: &mut Report) -> Res
         let devices = scope
             .devices
             .iter()
-            .map(|line| device(line))
+            .map(|line| device(&line.text))
             .collect::<Result<Vec<_>>>()?;
         let mut net = Network::default();
         for (kind, pins) in &devices {

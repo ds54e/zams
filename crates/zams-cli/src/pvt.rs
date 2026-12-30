@@ -279,6 +279,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         .and_then(Iterator::next)
                         .ok_or("missing corner report")?,
                 };
+                let diagnostics = crate::outcome::child_diagnostics(&output.stderr);
                 let report = (json && !output.stdout.is_empty())
                     .then(|| std::str::from_utf8(&output.stdout))
                     .transpose()?
@@ -335,22 +336,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     }
                     crate::outcome::stdout().write_all(&output.stdout)?;
                 }
-                if !output.stderr.is_empty() {
-                    let message = String::from_utf8_lossy(&output.stderr);
+                if !diagnostics.is_empty() {
+                    let message = String::from_utf8_lossy(diagnostics);
                     if output.status.success() {
-                        // Native load receipts precede the corner report, just
-                        // as they do when shared::reports loads in-process.
-                        let mut lines = message.as_ref();
-                        while lines.starts_with("OSDI realpath=") {
-                            let Some((receipt, rest)) = lines.split_once('\n') else {
-                                break;
-                            };
-                            writeln!(io::stderr(), "{receipt}")?;
-                            lines = rest;
-                        }
-                        if !lines.is_empty() {
-                            writeln!(io::stderr(), "[{name}] {lines}")?;
-                        }
+                        writeln!(io::stderr(), "[{name}] {message}")?;
                     } else {
                         let detail = message.strip_prefix("zams: ").unwrap_or(&message);
                         writeln!(io::stderr(), "zams: [{name}] {}", detail.trim_end())?;
