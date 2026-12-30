@@ -59,7 +59,10 @@ pub(super) fn bosma_modes(s: &[C], n: usize, amplitude: f64) -> Result<Vec<Vec<C
         if !rotated {
             // lambda_min(I - S S^H) = 1 - ||S||_2^2.
             let min = (0..n).map(|i| loss[i][i].re).fold(f64::INFINITY, f64::min);
-            let tol = 16. * n as f64 * f64::EPSILON * (1. - min).max(1.);
+            // The fitted response is certified up to GAIN_LIMIT in amplitude.
+            // Allow the same slack in power, plus Gram/Jacobi roundoff.
+            let gain = super::passivity::GAIN_LIMIT;
+            let tol = (gain * gain - 1.) + 16. * n as f64 * f64::EPSILON * (1. - min).max(1.);
             if min < -tol || !min.is_finite() {
                 return Err(error(format!(
                     "non-passive scattering matrix: minimum loss eigenvalue {min}"
@@ -97,6 +100,24 @@ mod tests {
         assert_eq!(mode(1. + f64::EPSILON)?[0][0], C::default());
         assert!(mode(1. - f64::EPSILON)?[0][0].re > 0.);
         assert!(mode(1. + 1e-12).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shunt_preserves_even_mode_noise_at_a_lossless_odd_mode() -> Result<()> {
+        // S11 + S12 = 1/2, S11 - S12 = -1 up to fit roundoff.
+        let modes = |delta| {
+            let r = C::new(-0.25 - delta, 0.);
+            let t = C::new(0.75 + delta, 0.);
+            bosma_modes(&[r, t, t, r], 2, 1.)
+        };
+        let waves = modes(16. * f64::EPSILON)?;
+        for wave in &waves {
+            assert_eq!(wave[0], wave[1]);
+        }
+        let variance: f64 = waves.iter().map(|w| w[0].norm2()).sum();
+        assert!((variance - 0.375).abs() < 1e-14);
+        assert!(modes(1e-12).is_err());
         Ok(())
     }
 
