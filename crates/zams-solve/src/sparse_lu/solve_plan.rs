@@ -113,6 +113,10 @@ impl Subtrees {
         }
     }
 
+    pub(super) fn range(&self) -> (usize, usize) {
+        (self.first, self.first + self.order.len())
+    }
+
     fn local(&self, k: usize) -> usize {
         let i = k - self.first;
         self.slot.get(i).copied().unwrap_or(i)
@@ -123,6 +127,7 @@ impl Subtrees {
         x: &mut [f64],
         workers: usize,
         column: &(impl Fn(usize) -> Column<'a, I> + Sync),
+        flat: Option<(&super::panel::FlatSolvePlan, &[Vec<super::panel::Panel>])>,
     ) {
         let cut = self.first + self.order.len();
         let workers = workers_for(workers, self.order.len(), ROWS_PER_LANE);
@@ -173,14 +178,18 @@ impl Subtrees {
                 }
             }
         }
-        solve_tail(x, self.first, cut, column, |i| self.local(i));
+        if let Some((plan, levels)) = flat {
+            plan.sweep_tail(levels, x, self.first, cut, |i| self.local(i), None);
+        } else {
+            solve_tail(x, self.first, cut, column, |i| self.local(i));
+        }
         branches(x, false);
     }
 }
 
 // Solve the remaining pivots after all earlier forward updates. The
 // backward sweep can also write into the permuted subtree prefix.
-fn solve_tail<'a, I: SolveRow + 'a>(
+pub(super) fn solve_tail<'a, I: SolveRow + 'a>(
     x: &mut [f64],
     first: usize,
     cut: usize,
@@ -414,6 +423,10 @@ impl SolvePlan {
         self.segment_count
     }
 
+    pub(super) fn subtree_cut(&self) -> Option<(usize, usize)> {
+        self.tree.as_ref().map(Subtrees::range)
+    }
+
     #[cfg(test)]
     pub(super) fn sparse_rhs(&self, lu: &HelixLu, rhs: &[f64]) -> bool {
         self.prepare(
@@ -433,6 +446,7 @@ impl SolvePlan {
         work: &mut [f64],
         reach: &mut Reach,
     ) -> bool {
+        reach.clear_scheduled();
         // Compact has a contiguous zero solution, so it avoids the
         // final diagonal walk and can afford more reachable events.
         let limit = rhs.len() / if lu.is_compact() { 8 } else { 16 };
@@ -442,35 +456,58 @@ impl SolvePlan {
         // the one in `dense`. Count scaled values as the loop below does,
         // since a nonzero product may underflow to zero.
         let nonzero = |count: usize| {
-            rhs[..count]
-                .iter()
-                .zip(&lu.row_scale)
-                .filter(|&(&v, &scale)| v * scale != 0.)
-                .count()
+            if lu.unit_scaling {
+                rhs[..count].iter().filter(|&&v| v != 0.).count()
+            } else {
+                rhs[..count]
+                    .iter()
+                    .zip(&lu.row_scale)
+                    .filter(|&(&v, &scale)| v * scale != 0.)
+                    .count()
+            }
         };
         if nonzero(8) >= 4 && nonzero(limit) * 2 >= limit {
             return false;
         }
         let mut cost = 0;
-        for (k, (&i, dst)) in lu.symbolic.row_perm.iter().zip(work).enumerate() {
-            let scale = lu.row_scale[i];
-            if rhs[i].to_bits() == 0 && scale.is_finite() && scale > 0. {
-                *dst = 0.;
-                continue;
-            }
-            *dst = rhs[i] * scale;
-            if *dst != 0. {
-                cost += self.forward_work[k];
-                if cost >= limit {
-                    // The dense gather overwrites the partial work vector.
-                    reach.pending.fill(0);
-                    return false;
+        if lu.unit_scaling {
+            for (k, (&i, dst)) in lu.symbolic.row_perm.iter().zip(work).enumerate() {
+                let v = rhs[i];
+                *dst = v;
+                if v.to_bits() == 0 {
+                    continue;
                 }
-                reach.schedule(self.forward[k]);
-            } else if dst.is_sign_negative() {
-                // No L updates, but the final sign depends on the pivot
-                // and on any incoming contributions before this U event.
-                reach.schedule(self.backward[k]);
+                if v != 0. {
+                    cost += self.forward_work[k];
+                    if cost >= limit {
+                        reach.clear_scheduled();
+                        return false;
+                    }
+                    reach.schedule(self.forward[k]);
+                } else {
+                    // v is -0.0: no L updates, but the final sign depends on
+                    // the pivot and on any incoming contributions before U.
+                    reach.schedule(self.backward[k]);
+                }
+            }
+        } else {
+            for (k, (&i, dst)) in lu.symbolic.row_perm.iter().zip(work).enumerate() {
+                let scale = lu.row_scale[i];
+                if rhs[i].to_bits() == 0 && scale.is_finite() && scale > 0. {
+                    *dst = 0.;
+                    continue;
+                }
+                *dst = rhs[i] * scale;
+                if *dst != 0. {
+                    cost += self.forward_work[k];
+                    if cost >= limit {
+                        reach.clear_scheduled();
+                        return false;
+                    }
+                    reach.schedule(self.forward[k]);
+                } else if dst.is_sign_negative() {
+                    reach.schedule(self.backward[k]);
+                }
             }
         }
         true
@@ -484,11 +521,21 @@ impl SolvePlan {
         column: impl Fn(usize) -> Column<'a, I> + Sync,
     ) {
         let budget = lu.solve_workers();
+        let flat_view = lu
+            .symbolic
+            .flat
+            .as_ref()
+            .filter(|_| !lu.levels.is_empty())
+            .map(|f| (f, lu.levels.as_slice()));
         // Without coupling or parallel branches, one pivot-order sweep
         // visits each destination in exactly the same order as the schedule.
         if budget == 1 && lu.symbolic.off_count == 0 {
             gather(lu, rhs, work);
-            solve_tail(work, 0, 0, &column, |i| i);
+            if let Some((flat, levels)) = flat_view {
+                flat.sweep_tail(levels, work, 0, 0, |i| i, None);
+            } else {
+                solve_tail(work, 0, 0, &column, |i| i);
+            }
             return;
         }
         let mut offset = 0;
@@ -530,15 +577,27 @@ impl SolvePlan {
                     out = tail;
                     let branch = self.tree.as_ref().filter(|t| t.first == b.first);
                     let order = branch.map_or(&[][..], |t| &t.order[..]);
-                    for (v, &k) in x.iter_mut().zip(order) {
-                        let i = lu.symbolic.row_perm[k];
-                        *v = rhs[i] * lu.row_scale[i];
-                    }
-                    for (v, &i) in x[order.len()..]
-                        .iter_mut()
-                        .zip(&lu.symbolic.row_perm[b.first + order.len()..b.end])
-                    {
-                        *v = rhs[i] * lu.row_scale[i];
+                    if lu.unit_scaling {
+                        for (v, &k) in x.iter_mut().zip(order) {
+                            *v = rhs[lu.symbolic.row_perm[k]];
+                        }
+                        for (v, &i) in x[order.len()..]
+                            .iter_mut()
+                            .zip(&lu.symbolic.row_perm[b.first + order.len()..b.end])
+                        {
+                            *v = rhs[i];
+                        }
+                    } else {
+                        for (v, &k) in x.iter_mut().zip(order) {
+                            let i = lu.symbolic.row_perm[k];
+                            *v = rhs[i] * lu.row_scale[i];
+                        }
+                        for (v, &i) in x[order.len()..]
+                            .iter_mut()
+                            .zip(&lu.symbolic.row_perm[b.first + order.len()..b.end])
+                        {
+                            *v = rhs[i] * lu.row_scale[i];
+                        }
                     }
                     for &(i, j, s) in &b.incoming {
                         let a = prev[j];
@@ -557,7 +616,14 @@ impl SolvePlan {
                     }
                     if let Some(t) = branch {
                         // Never recursively borrow the caller's worker pool.
-                        t.solve(x, if parallel_blocks { 1 } else { workers }, &column);
+                        t.solve(
+                            x,
+                            if parallel_blocks { 1 } else { workers },
+                            &column,
+                            flat_view,
+                        );
+                    } else if let Some((flat, levels)) = flat_view {
+                        flat.sweep_tail(levels, x, b.first, b.first, |i| i - b.first, None);
                     } else {
                         solve_tail(x, b.first, b.first, &column, |i| i - b.first);
                     }
@@ -588,18 +654,30 @@ impl SolvePlan {
 
     pub(super) fn unpermute(&self, lu: &HelixLu, work: &[f64], rhs: &mut [f64]) {
         if lu.solve_workers() == 1 && lu.symbolic.off_count == 0 && self.tree.is_some() {
-            for (&j, &v) in lu.symbolic.perm.iter().zip(work) {
-                rhs[j] = v * lu.col_scale[j];
+            if lu.unit_scaling {
+                for (&j, &v) in lu.symbolic.perm.iter().zip(work) {
+                    rhs[j] = v;
+                }
+            } else {
+                for (&j, &v) in lu.symbolic.perm.iter().zip(work) {
+                    rhs[j] = v * lu.col_scale[j];
+                }
             }
             return;
         }
         let unpermute = |start: usize, out: &mut [f64]| {
-            for ((v, &src), &scale) in out
-                .iter_mut()
-                .zip(&self.solution_slot[start..])
-                .zip(&lu.col_scale[start..])
-            {
-                *v = work[src] * scale;
+            if lu.unit_scaling {
+                for (v, &src) in out.iter_mut().zip(&self.solution_slot[start..]) {
+                    *v = work[src];
+                }
+            } else {
+                for ((v, &src), &scale) in out
+                    .iter_mut()
+                    .zip(&self.solution_slot[start..])
+                    .zip(&lu.col_scale[start..])
+                {
+                    *v = work[src] * scale;
+                }
             }
         };
         let workers = lu.solve_workers();
@@ -621,7 +699,8 @@ impl SolvePlan {
         scratch: &mut Reach,
         column: impl Fn(usize) -> Column<'a, I>,
     ) {
-        let mut word = 0;
+        let unit = lu.unit_scaling;
+        let mut word = scratch.first_word;
         while let Some(event) = scratch.pop(&mut word) {
             let k = self.events[event];
             let c = column(k);
@@ -639,7 +718,7 @@ impl SolvePlan {
             } else {
                 let v = work[k] / c.values[c.diagonal];
                 let j = lu.symbolic.perm[k];
-                out[j] = v * lu.col_scale[j];
+                out[j] = if unit { v } else { v * lu.col_scale[j] };
                 if v != 0. {
                     for (i, u) in c.upper() {
                         work[i] -= u * v;
@@ -664,10 +743,19 @@ impl SolvePlan {
         // Unreached pivots have no backward event. Match the dense
         // diagonal solve even for signed zero and a negative pivot.
         // Use the final work value since updates can cancel to zero.
-        for (k, &j) in lu.symbolic.perm.iter().enumerate() {
-            if work[k] == 0. {
-                let c = column(k);
-                out[j] = (work[k] / c.values[c.diagonal]) * lu.col_scale[j];
+        if unit {
+            for (k, &j) in lu.symbolic.perm.iter().enumerate() {
+                if work[k] == 0. {
+                    let c = column(k);
+                    out[j] = work[k] / c.values[c.diagonal];
+                }
+            }
+        } else {
+            for (k, &j) in lu.symbolic.perm.iter().enumerate() {
+                if work[k] == 0. {
+                    let c = column(k);
+                    out[j] = (work[k] / c.values[c.diagonal]) * lu.col_scale[j];
+                }
             }
         }
     }
@@ -678,21 +766,42 @@ impl SolvePlan {
 // arrivals and preserves the dense arithmetic order without a heap.
 pub(crate) struct Reach {
     pending: Vec<u64>,
+    first_word: usize,
+    last_word: usize,
 }
 impl Reach {
     pub(crate) fn new(n: usize) -> Self {
         let n = if n < SPARSE_MIN { 0 } else { n };
         Self {
             pending: vec![0; (2 * n).div_ceil(64)],
+            first_word: usize::MAX,
+            last_word: 0,
         }
     }
 
+    #[inline(always)]
     fn schedule(&mut self, event: usize) {
-        self.pending[event / 64] |= 1 << (event % 64);
+        let word = event / 64;
+        self.pending[word] |= 1 << (event % 64);
+        if word < self.first_word {
+            self.first_word = word;
+        }
+        if word > self.last_word {
+            self.last_word = word;
+        }
+    }
+
+    fn clear_scheduled(&mut self) {
+        if self.first_word <= self.last_word {
+            self.pending[self.first_word..=self.last_word].fill(0);
+            self.first_word = usize::MAX;
+            self.last_word = 0;
+        }
     }
 
     fn pop(&mut self, word: &mut usize) -> Option<usize> {
-        while let Some(bits) = self.pending.get_mut(*word) {
+        while *word <= self.last_word {
+            let bits = &mut self.pending[*word];
             if *bits != 0 {
                 let event = *word * 64 + bits.trailing_zeros() as usize;
                 *bits &= *bits - 1;
@@ -700,6 +809,8 @@ impl Reach {
             }
             *word += 1;
         }
+        self.first_word = usize::MAX;
+        self.last_word = 0;
         None
     }
 }

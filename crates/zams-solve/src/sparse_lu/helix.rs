@@ -47,7 +47,7 @@ pub(crate) struct Symbolic {
     solve_plan: super::solve_plan::SolvePlan,
     branches: Option<Branches>,
     level_work: Vec<usize>,
-    flat: Option<FlatSolvePlan>,
+    pub(super) flat: Option<FlatSolvePlan>,
     block_ends: Vec<usize>,
     pub(super) off_block: Vec<Vec<(usize, usize)>>,
     col_order: Vec<usize>,
@@ -114,7 +114,7 @@ pub struct HelixLu {
     fill_limit: usize,
     pub(super) row_scale: Vec<f64>,
     pub(super) col_scale: Vec<f64>,
-    levels: Vec<Vec<Panel>>,
+    pub(super) levels: Vec<Vec<Panel>>,
     dirty: BinaryHeap<Reverse<usize>>,
     // Keep serial updates independent of partially evaluated columns.
     scatter: Scatter,
@@ -652,7 +652,16 @@ impl Symbolic {
         // Compact factors already have a contiguous solve schedule.
         let flat = fill
             .filter(|_| compact.is_none() && n >= SPARSE_MIN)
-            .and_then(|size| FlatSolvePlan::new(&position, &levels, size));
+            .and_then(|size| {
+                FlatSolvePlan::new(
+                    &position,
+                    &levels,
+                    size,
+                    &block_ends,
+                    solve_plan.subtree_cut(),
+                    off_count,
+                )
+            });
 
         Ok(Self {
             flat,
@@ -2549,17 +2558,30 @@ impl HelixLu {
             );
         } else if let Some(flat) = &self.symbolic.flat {
             if self.serial_flat() {
-                return serial(
-                    self,
-                    &self.symbolic.block_ends,
-                    rhs,
-                    work,
-                    |k| flat.column(&self.levels, k).lower(),
-                    |k| {
-                        let c = flat.column(&self.levels, k);
-                        (c.values[c.diagonal], c.upper())
-                    },
-                );
+                let coupled = self.symbolic.off_count != 0;
+                let rows = &self.symbolic.row_perm;
+                if !coupled && self.symbolic.block_ends.len() == rows.len() {
+                    return serial(
+                        self,
+                        &self.symbolic.block_ends,
+                        rhs,
+                        work,
+                        |k| flat.column(&self.levels, k).lower(),
+                        |k| {
+                            let c = flat.column(&self.levels, k);
+                            (c.values[c.diagonal], c.upper())
+                        },
+                    );
+                }
+                super::solve_plan::gather(self, rhs, work);
+                let ends = &self.symbolic.block_ends;
+                let off =
+                    coupled.then_some((self.symbolic.off_block.as_slice(), self.input.as_slice()));
+                for (id, &end) in ends.iter().enumerate().rev() {
+                    let first = if id == 0 { 0 } else { ends[id - 1] };
+                    flat.sweep_tail(&self.levels, &mut work[..end], 0, first, |i| i, off);
+                }
+                return;
             }
             self.symbolic
                 .solve_plan
@@ -3315,7 +3337,15 @@ mod tests {
             Ok(bits)
         };
         let baseline = run(1, false)?;
-        for (workers, candidate) in [(20, false), (1, true), (6, true), (12, true), (20, true)] {
+        for (workers, candidate) in [
+            (20, false),
+            (1, true),
+            (4, true),
+            (6, true),
+            (8, true),
+            (12, true),
+            (20, true),
+        ] {
             let actual = run(workers, candidate)?;
             assert_eq!(baseline.len(), actual.len());
             for (i, (a, b)) in baseline.iter().zip(actual).enumerate() {

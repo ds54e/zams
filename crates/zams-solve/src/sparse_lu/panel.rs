@@ -4,6 +4,7 @@ use super::{compact::tile, NONE};
 use std::sync::Arc;
 
 pub(super) const WIDTH: usize = 32;
+const MIN_FLAT_DENSE_UPPER: usize = 6;
 
 struct Header {
     start: usize,
@@ -90,12 +91,32 @@ impl<'a, I: SolveRow> Column<'a, I> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatLower {
+    Single,
+    Dense,
+    Pair,
+    Tile,
+    DenseTile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatUpper {
+    Single,
+    Tile,
+    TileWithScatter,
+}
+
 struct FlatColumn {
     level: u32,
     panel: u32,
-    values: std::ops::Range<u32>,
-    rows: std::ops::Range<u32>,
+    val_start: u32,
+    row_start: u32,
+    len: u32,
     diagonal: u32,
+    dense_upper: u16,
+    forward: FlatLower,
+    backward: FlatUpper,
 }
 
 // One immutable copy per symbolic analysis, in triangular solve order.
@@ -112,6 +133,9 @@ impl FlatSolvePlan {
         position: &[(usize, usize)],
         levels: &[Vec<PanelPattern>],
         fill: usize,
+        block_ends: &[usize],
+        subtree_cut: Option<(usize, usize)>,
+        off_count: usize,
     ) -> Option<Self> {
         let narrow = |i| u32::try_from(i).ok();
         narrow(position.len())?;
@@ -130,7 +154,8 @@ impl FlatSolvePlan {
             let panel = p / WIDTH;
             let pattern = levels.get(level)?.get(panel)?;
             let c = pattern.cols.get(p % WIDTH)?;
-            let values = narrow(c.start)?..narrow(c.end)?;
+            let val_start = narrow(c.start)?;
+            narrow(c.end)?;
             let diagonal = narrow(c.diagonal)?;
             let src = pattern.rows.get(c.start..c.end)?;
             let start = rows.len();
@@ -141,25 +166,345 @@ impl FlatSolvePlan {
             columns.push(FlatColumn {
                 level: narrow(level)?,
                 panel: narrow(panel)?,
-                values,
-                rows: narrow(start)?..narrow(end)?,
+                val_start,
+                row_start: narrow(start)?,
+                len: narrow(src.len())?,
                 diagonal,
+                dense_upper: 0,
+                forward: FlatLower::Single,
+                backward: FlatUpper::Single,
             });
             for &row in src {
                 rows.push(narrow(row)?);
             }
         }
-        (rows.len() == fill).then_some(Self { columns, rows })
+        if rows.len() != fill {
+            return None;
+        }
+        if block_ends.last().copied() != Some(position.len()) {
+            return None;
+        }
+        // A tile must stay inside its block and on one side of the
+        // subtree cut. Rows before the cut may use permuted storage.
+        let mut first = 0;
+        for &end in block_ends {
+            let cut = subtree_cut
+                .filter(|&(start, cut)| start == first && cut > first && cut < end)
+                .map_or(end, |(_, cut)| cut);
+            for (seg_start, seg_end) in [(first, cut), (cut, end)] {
+                for k in seg_start..seg_end {
+                    let lower_slice = |idx: usize| -> &[u32] {
+                        let col = &columns[idx];
+                        let s = (col.row_start + col.diagonal + 1) as usize;
+                        let e = (col.row_start + col.len) as usize;
+                        &rows[s..e]
+                    };
+                    let lower = lower_slice(k);
+                    let shares = |i: usize| k + i < seg_end && lower[i..] == *lower_slice(k + i);
+                    columns[k].forward =
+                        if lower.len() < 4 || lower[0] as usize != k + 1 || !shares(1) {
+                            if lower.len() >= 6
+                                && lower.last().copied() == Some((k + lower.len()) as u32)
+                            {
+                                FlatLower::Dense
+                            } else {
+                                FlatLower::Single
+                            }
+                        } else if lower.len() >= 7
+                            && lower[1] as usize == k + 2
+                            && lower[2] as usize == k + 3
+                            && shares(2)
+                            && shares(3)
+                        {
+                            if lower.last().copied() == Some((k + lower.len()) as u32) {
+                                FlatLower::DenseTile
+                            } else {
+                                FlatLower::Tile
+                            }
+                        } else {
+                            FlatLower::Pair
+                        };
+                    let col = &columns[k];
+                    let upper =
+                        &rows[col.row_start as usize..(col.row_start + col.diagonal) as usize];
+                    let run = upper
+                        .iter()
+                        .rev()
+                        .take(k - seg_start)
+                        .enumerate()
+                        .take_while(|&(i, &r)| r as usize + i + 1 == k)
+                        .count();
+                    if run >= MIN_FLAT_DENSE_UPPER && run <= u16::MAX as usize {
+                        columns[k].dense_upper = run as u16;
+                    }
+                }
+                let mut end = seg_end;
+                while end >= seg_start + 4 {
+                    let group = &mut columns[end - 4..end];
+                    let common = group
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (s.dense_upper as usize).saturating_sub(i))
+                        .min()
+                        .unwrap();
+                    if common < MIN_FLAT_DENSE_UPPER {
+                        end -= 1;
+                        continue;
+                    }
+                    for (i, c) in group.iter_mut().enumerate() {
+                        c.dense_upper = (common + i) as u16;
+                    }
+                    group[3].backward = if off_count == 0
+                        && group.iter().all(|c| c.diagonal == c.dense_upper as u32)
+                    {
+                        FlatUpper::Tile
+                    } else {
+                        FlatUpper::TileWithScatter
+                    };
+                    end -= 4;
+                }
+            }
+            first = end;
+        }
+        Some(Self { columns, rows })
     }
 
     #[inline(always)]
     pub fn column<'a>(&'a self, levels: &'a [Vec<Panel>], k: usize) -> Column<'a, u32> {
         let c = &self.columns[k];
         let panel = &levels[c.level as usize][c.panel as usize];
+        let r_start = c.row_start as usize;
+        let v_start = c.val_start as usize;
+        let len = c.len as usize;
         Column {
-            rows: &self.rows[c.rows.start as usize..c.rows.end as usize],
-            values: &panel.values[c.values.start as usize..c.values.end as usize],
+            rows: &self.rows[r_start..r_start + len],
+            values: &panel.values[v_start..v_start + len],
             diagonal: c.diagonal as usize,
+        }
+    }
+
+    #[inline(never)]
+    fn dense_column(work: &mut [f64], column: &[f64], v: f64) {
+        for (dst, &l) in work.iter_mut().zip(column) {
+            *dst -= l * v;
+        }
+    }
+
+    #[inline]
+    fn forward_tile(&self, k: usize, first: usize, levels: &[Vec<Panel>], x: &mut [f64]) -> bool {
+        let c0 = &self.columns[k];
+        let n = (c0.len - c0.diagonal - 1) as usize - 3;
+        let [a, b, c, d] = std::array::from_fn(|i| {
+            let col = &self.columns[k + i];
+            let vals = &levels[col.level as usize][col.panel as usize].values;
+            let start = (col.val_start + col.diagonal + 1) as usize;
+            &vals[start..start + n + 3 - i]
+        });
+        let x4 = x[k - first..].first_chunk_mut::<4>().unwrap();
+        if !tile::lower::<true>(x4, a, b, c) {
+            return false;
+        }
+        let val = *x4;
+        let mult = [&a[3..], &b[2..], &c[1..], d];
+        if c0.forward == FlatLower::DenseTile {
+            tile::update(&mut x[k + 4 - first..k + 4 + n - first], mult, val);
+        } else {
+            let r_start = (c0.row_start + c0.diagonal + 4) as usize;
+            for (i, &row) in self.rows[r_start..r_start + n].iter().enumerate() {
+                let dst = &mut x[row as usize - first];
+                for j in 0..4 {
+                    *dst -= mult[j][i] * val[j];
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn backward_tile(&self, k: usize, first: usize, levels: &[Vec<Panel>], x: &mut [f64]) -> bool {
+        let n = self.columns[k].dense_upper as usize - 3;
+        let [a, b, c, d] = std::array::from_fn(|i| {
+            let col = &self.columns[k - i];
+            let vals = &levels[col.level as usize][col.panel as usize].values;
+            let end = (col.val_start + col.diagonal) as usize;
+            &vals[end - (n + 3 - i)..=end]
+        });
+        let u = x[k - first];
+        let v = (x[k - 1 - first] - a[n + 2] * u) / b[n + 2];
+        if v == 0. {
+            return false;
+        }
+        let w = ((x[k - 2 - first] - a[n + 1] * u) - b[n + 1] * v) / c[n + 1];
+        if w == 0. {
+            return false;
+        }
+        let z = (((x[k - 3 - first] - a[n] * u) - b[n] * v) - c[n] * w) / d[n];
+        if z == 0. {
+            return false;
+        }
+        x[k - 3 - first..k - first].copy_from_slice(&[z, w, v]);
+        tile::update(
+            &mut x[k - 3 - n - first..k - 3 - first],
+            [a, b, c, d],
+            [u, v, w, z],
+        );
+        true
+    }
+
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn sweep_tail(
+        &self,
+        levels: &[Vec<Panel>],
+        x: &mut [f64],
+        first: usize,
+        cut: usize,
+        slot: impl Fn(usize) -> usize,
+        off_block: Option<(&[Vec<(usize, usize)>], &[f64])>,
+    ) {
+        let end = first + x.len();
+        let mut next = cut;
+        while next + 1 < end {
+            let k = next;
+            next += 1;
+            let v = x[k - first];
+            if v == 0. {
+                continue;
+            }
+            let c = &self.columns[k];
+            let panel_vals = &levels[c.level as usize][c.panel as usize].values;
+            let mut v_start = (c.val_start + c.diagonal + 1) as usize;
+            let v_end = (c.val_start + c.len) as usize;
+            let lower_len = v_end - v_start;
+            let mut r_start = (c.row_start + c.diagonal + 1) as usize;
+            let r_end = (c.row_start + c.len) as usize;
+            if lower_len < 4 {
+                for (&i, &m) in self.rows[r_start..r_end]
+                    .iter()
+                    .zip(&panel_vals[v_start..v_end])
+                {
+                    x[i as usize - first] -= m * v;
+                }
+                continue;
+            }
+            if c.forward != FlatLower::Single {
+                if c.forward == FlatLower::Dense {
+                    Self::dense_column(
+                        &mut x[k + 1 - first..k + 1 + lower_len - first],
+                        &panel_vals[v_start..v_end],
+                        v,
+                    );
+                    continue;
+                }
+                if c.forward != FlatLower::Pair && self.forward_tile(k, first, levels, x) {
+                    next += 3;
+                    continue;
+                }
+                next += 1;
+                x[k + 1 - first] -= panel_vals[v_start] * v;
+                v_start += 1;
+                r_start += 1;
+                let w = x[k + 1 - first];
+                if w != 0. {
+                    let c1 = &self.columns[k + 1];
+                    let p1_vals = &levels[c1.level as usize][c1.panel as usize].values;
+                    let p1_start = (c1.val_start + c1.diagonal + 1) as usize;
+                    let b = &p1_vals[p1_start..p1_start + (v_end - v_start)];
+                    for ((&i, &l), &r) in self.rows[r_start..r_end]
+                        .iter()
+                        .zip(&panel_vals[v_start..v_end])
+                        .zip(b)
+                    {
+                        let dst = &mut x[i as usize - first];
+                        *dst -= l * v;
+                        *dst -= r * w;
+                    }
+                    continue;
+                }
+            }
+            let (groups, rem) = self.rows[r_start..r_end].as_chunks::<4>();
+            let (mult, tail) = panel_vals[v_start..v_end].as_chunks::<4>();
+            for (indices, l) in groups.iter().zip(mult) {
+                for j in 0..4 {
+                    x[indices[j] as usize - first] -= l[j] * v;
+                }
+            }
+            for (&i, &l) in rem.iter().zip(tail) {
+                x[i as usize - first] -= l * v;
+            }
+        }
+
+        let scatter_prefix =
+            |col_idx: usize, c: &FlatColumn, panel_vals: &[f64], v: f64, x: &mut [f64]| {
+                let upper_len = c.diagonal as usize;
+                let run = c.dense_upper as usize;
+                if upper_len != run {
+                    let split = upper_len - run;
+                    let r_base = c.row_start as usize;
+                    let v_base = c.val_start as usize;
+                    let (groups, rem) = self.rows[r_base..r_base + split].as_chunks::<4>();
+                    let (mult, tail) = panel_vals[v_base..v_base + split].as_chunks::<4>();
+                    for (indices, u) in groups.iter().zip(mult) {
+                        for j in 0..4 {
+                            x[slot(indices[j] as usize)] -= u[j] * v;
+                        }
+                    }
+                    for (&i, &u) in rem.iter().zip(tail) {
+                        x[slot(i as usize)] -= u * v;
+                    }
+                }
+                if let Some((off, input)) = off_block {
+                    for &(i, s) in &off[col_idx] {
+                        x[slot(i)] -= input[s] * v;
+                    }
+                }
+            };
+
+        let mut next = end;
+        while next > cut {
+            next -= 1;
+            let k = next;
+            let c = &self.columns[k];
+            let panel_vals = &levels[c.level as usize][c.panel as usize].values;
+            let diag_idx = (c.val_start + c.diagonal) as usize;
+            let v = x[k - first] / panel_vals[diag_idx];
+            x[k - first] = v;
+            if v == 0. {
+                continue;
+            }
+            if (c.diagonal as usize) < MIN_FLAT_DENSE_UPPER && off_block.is_none() {
+                let r_base = c.row_start as usize;
+                let v_base = c.val_start as usize;
+                let u_len = c.diagonal as usize;
+                for (&i, &m) in self.rows[r_base..r_base + u_len]
+                    .iter()
+                    .zip(&panel_vals[v_base..v_base + u_len])
+                {
+                    x[slot(i as usize)] -= m * v;
+                }
+                continue;
+            }
+            if c.backward != FlatUpper::Single && self.backward_tile(k, first, levels, x) {
+                next -= 3;
+                if c.backward == FlatUpper::TileWithScatter {
+                    for j in (next..=k).rev() {
+                        let cj = &self.columns[j];
+                        let pj_vals = &levels[cj.level as usize][cj.panel as usize].values;
+                        let vj = x[j - first];
+                        scatter_prefix(j, cj, pj_vals, vj, x);
+                    }
+                }
+                continue;
+            }
+            let run = c.dense_upper as usize;
+            if run != 0 {
+                Self::dense_column(
+                    &mut x[k - run - first..k - first],
+                    &panel_vals[diag_idx - run..diag_idx],
+                    v,
+                );
+            }
+            scatter_prefix(k, c, panel_vals, v, x);
         }
     }
 }
@@ -716,29 +1061,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flat_sweeps_match_scalar_tiles_pairs_and_dense_runs() -> crate::Result<()> {
+        use super::super::solve_plan::solve_tail;
+        const N: usize = 24;
+        let mut pattern = PanelPattern::default();
+        let mut values = Vec::new();
+        for k in 0..N {
+            // The last tile has a gapped upper prefix. The preceding one
+            // has no scatter at all. The first ten pivots exercise two
+            // different lower tiles and a pair, followed by a dense column.
+            let mut rows: Vec<_> = if k >= 20 {
+                std::iter::once(1).chain(14..k).collect()
+            } else {
+                (0..k).collect()
+            };
+            let diag = rows.len();
+            rows.push(k);
+            match k {
+                0..=3 => {
+                    rows.extend(k + 1..4);
+                    rows.extend([5, 7, 9, 10, 12]);
+                }
+                4..=7 => rows.extend(k + 1..12),
+                8 => rows.extend([9, 11, 13, 16]),
+                9 => rows.extend([11, 13, 16]),
+                10 => rows.extend(11..19),
+                _ => {}
+            }
+            pattern.push(&rows, diag, k, &[0; N], None, 1);
+            for &i in &rows {
+                values.push(if i == k {
+                    -2.3
+                } else {
+                    (1 + (i * 13 + k * 7) % 17) as f64 / 151.
+                });
+            }
+        }
+        let position: Vec<_> = (0..N).map(|i| (0, i)).collect();
+        let mut patterns = [vec![pattern]];
+        let plan = FlatSolvePlan::new(&position, &patterns, values.len(), &[N], None, 0).unwrap();
+        assert!(plan.columns[0].forward == FlatLower::Tile);
+        assert!(plan.columns[4].forward == FlatLower::DenseTile);
+        assert!(plan.columns[8].forward == FlatLower::Pair);
+        assert!(plan.columns[10].forward == FlatLower::Dense);
+        assert!(plan.columns[19].backward == FlatUpper::Tile);
+        assert!(plan.columns[23].backward == FlatUpper::TileWithScatter);
+        let mut panel = Panel::new(&Arc::new(patterns[0].pop().unwrap()));
+        panel.values = values;
+        let levels = [vec![panel]];
+        let mut rhs: Vec<_> = (0..N * 16).map(|i| (i + 1) as f64 / 19.).collect();
+        rhs[N..2 * N].fill(-0.);
+        rhs[2 * N] = 1.;
+        rhs[2 * N + 1] = levels[0][0].values[1]; // exact cancellation in the first tile
+        rhs[3 * N..4 * N].fill(0.);
+        rhs[3 * N + 8] = -0.;
+        let mut expected = rhs.clone();
+        for x in expected.chunks_mut(N) {
+            solve_tail(x, 0, 0, &|k| levels[0][0].column(k), |i| i);
+        }
+        for workers in [1, 4, 8] {
+            let mut actual = rhs.clone();
+            crate::linear::parallel_chunks(&mut actual, N, workers, |_, x| {
+                plan.sweep_tail(&levels, x, 0, 0, |i| i, None);
+            })?;
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "workers {workers}, slot {i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn flat_plan_declines_oversized_storage_and_indices() {
         let mut pattern = PanelPattern::default();
         pattern.push(&[0], 0, 0, &[0], None, 1);
         let mut levels = [vec![pattern]];
         let position = [(0, 0)];
-        assert!(FlatSolvePlan::new(&position, &levels, 1).is_some());
+        assert!(FlatSolvePlan::new(&position, &levels, 1, &[1], None, 0).is_some());
         for fill in [0, FlatSolvePlan::MAX_BYTES / size_of::<u32>(), usize::MAX] {
-            assert!(FlatSolvePlan::new(&position, &levels, fill).is_none());
+            assert!(FlatSolvePlan::new(&position, &levels, fill, &[1], None, 0).is_none());
         }
         #[cfg(target_pointer_width = "64")]
         {
             let overflow = 1_usize << 32;
             for pos in [(overflow, 0), (0, overflow)] {
-                assert!(FlatSolvePlan::new(&[pos], &levels, 1).is_none());
+                assert!(FlatSolvePlan::new(&[pos], &levels, 1, &[1], None, 0).is_none());
             }
             levels[0][0].rows[0] = overflow;
-            assert!(FlatSolvePlan::new(&position, &levels, 1).is_none());
+            assert!(FlatSolvePlan::new(&position, &levels, 1, &[1], None, 0).is_none());
             levels[0][0].rows[0] = 0;
             levels[0][0].cols[0].diagonal = overflow;
-            assert!(FlatSolvePlan::new(&position, &levels, 1).is_none());
+            assert!(FlatSolvePlan::new(&position, &levels, 1, &[1], None, 0).is_none());
             levels[0][0].cols[0].diagonal = 0;
             levels[0][0].cols[0].end = overflow;
-            assert!(FlatSolvePlan::new(&position, &levels, 1).is_none());
+            assert!(FlatSolvePlan::new(&position, &levels, 1, &[1], None, 0).is_none());
         }
     }
 
