@@ -2592,13 +2592,15 @@ impl AmsBridge for AnalogSolverBridge {
             let mut crossings = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?;
             // At a threshold the open interval determines the new level.
             // Re-sampling the equality during an unrelated drive must not
-            // undo that delivery. A real pad or rail jump still takes effect.
+            // undo that delivery. The root can round just before phi while
+            // its original dense interval still covers the exchange.
+            // A real pad or rail jump still takes effect.
             for (index, guard) in before.iter().enumerate() {
                 if guard.can_enter_x()
                     && group
                         .delivered
                         .get(&(guard.part, guard.slot))
-                        .is_some_and(|d| d.at == phi)
+                        .is_some_and(|d| d.at <= phi && phi <= d.recorded)
                     && guard.same_sample(&seed.x_minus, &sim.x)
                 {
                     sim.guards[index].restore(guard.memory());
