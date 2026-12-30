@@ -490,6 +490,43 @@ Re x 0 {{agauss(1k,10,1)}}
         let (time, sigma) = crossing("v(x)");
         assert!((time - 3.105e-6).abs() < 1e-18, "{time:e}");
         assert!((sigma - 0.95e-9).abs() < 1e-17, "{sigma:e}");
+        // The jump is 1.0 -> 0.9 V. Each limit moves by 10 mV rms.
+        // A 5 mV margin at either end cannot support zero timing spread.
+        for (threshold, reason) in [
+            ("0.9", "grazing"),
+            ("0.905", "voltage margin"),
+            ("0.995", "voltage margin"),
+        ] {
+            let [one, four, eight] = ["1", "4", "8"].map(|workers| {
+                Command::new(env!("CARGO_BIN_EXE_zams"))
+                    .current_dir(&f.0)
+                    .args([
+                        "mismatch",
+                        "tran",
+                        "test.sp",
+                        "--probe",
+                        "v(e)",
+                        "--threshold",
+                        threshold,
+                        "--direction",
+                        "falling",
+                        "--format",
+                        "json",
+                        "--threads",
+                        workers,
+                    ])
+                    .output()
+                    .unwrap()
+            });
+            assert_eq!(one, four);
+            assert_eq!(one, eight);
+            assert_eq!(one.status.code(), Some(5), "{threshold} {one:?}");
+            assert!(one.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&one.stderr).contains(reason),
+                "{one:?}"
+            );
+        }
     }
 }
 

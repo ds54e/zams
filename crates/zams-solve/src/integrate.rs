@@ -5520,7 +5520,7 @@ impl Simulator {
             || (self.at_initial_dc() && c.initial_source_jump())
             // A fixed TR stage also needs the outgoing L di/dt after a
             // current corner, both in its history and in the dense step.
-            || (self.config.adaptive || (t > 0. && method == Method::TrBdf2 && c.has_inductors()))
+            || (self.config.adaptive || (method == Method::TrBdf2 && c.has_inductors()))
                 && c.active_spans().is_none()
                 && c.storage_source_corner(t, self.config.adaptive)
                 && (matches!(method, Method::BackwardEuler | Method::TrBdf2)

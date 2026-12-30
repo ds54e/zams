@@ -1,6 +1,6 @@
 //! Implicit differentiation of threshold times on the recorded dense trajectory.
 use super::{
-    AdjointTape, CrossingSeed, DcMismatchDerivative, HalfStep, Measurement, Midpoint,
+    AdjointTape, CrossingSeed, DcMismatchDerivative, HalfStep, JumpAdjoints, Measurement, Midpoint,
     TransientMismatch, TransientParameter,
 };
 use crate::api::AmsError::CrossingUnresolved;
@@ -32,13 +32,55 @@ pub struct CrossingSpec {
 
 pub(super) struct CrossingPoint<'a> {
     pub time: f64,
-    /// Time shift whose linearized voltage reaches the local extremum.
-    pub headroom_s: f64,
+    /// Smooth edges have time headroom. A fixed jump instead has two
+    /// voltage margins. Earlier counted jumps must also keep their signs.
+    pub headroom_s: Option<f64>,
+    pub jumps: Vec<JumpMargin>,
     // Independent dense solves are not stages of the time-stepping recurrence.
     half: Option<HalfStep<'a>>,
 }
 
+pub(super) struct JumpMargin {
+    parent: usize,
+    pub voltage: [f64; 2],
+}
+
+impl JumpMargin {
+    pub fn seed(
+        &self,
+        spec: &CrossingSpec,
+        outgoing: bool,
+        rhs: &mut [Vec<f64>],
+        jumps: &mut JumpAdjoints,
+    ) -> Result<()> {
+        let row = if outgoing {
+            &mut jumps
+                .points
+                .get_mut(&self.parent)
+                .ok_or(CrossingUnresolved(
+                    "unresolved voltage margin at a source jump",
+                ))?
+                .rhs
+        } else {
+            &mut rhs[self.parent]
+        };
+        spec.add_seed(row, 1.)
+    }
+}
+
 impl CrossingSpec {
+    fn add_seed(&self, row: &mut [f64], scale: f64) -> Result<()> {
+        for &(node, weight) in &self.terms {
+            if node != GROUND {
+                row[node.0] += scale * weight;
+                if !row[node.0].is_finite() {
+                    return Err(error("non-finite crossing weight"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// First matching crossing of a single node.
     pub fn new(node: Node, threshold: f64, direction: CrossingDirection) -> Self {
         Self {
@@ -56,6 +98,9 @@ pub struct TimingSensitivity {
     pub time: f64,
     /// Signed derivatives in seconds per native parameter unit, in request order.
     pub parameters: Vec<DcMismatchDerivative>,
+    // Per-limit guard distances and physical voltage gradients, before
+    // the caller supplies the draw columns and their correlations.
+    margins: Vec<(f64, Vec<DcMismatchDerivative>)>,
 }
 
 impl TimingSensitivity {
@@ -66,6 +111,16 @@ impl TimingSensitivity {
         draws: &[impl AsRef<[(usize, f64)]>],
         correlation: Option<&[Vec<f64>]>,
     ) -> Result<TransientMismatch> {
+        for (margin, gradient) in self.margins {
+            let spread = TransientMismatch::project(gradient.len(), draws, correlation, || {
+                Ok((margin, gradient))
+            })?;
+            if spread.variance.sqrt() >= margin {
+                return Err(CrossingUnresolved(
+                    "grazing crossing: mismatch sigma reaches the voltage margin at a source jump",
+                ));
+            }
+        }
         TransientMismatch::project(self.parameters.len(), draws, correlation, || {
             Ok((self.time, self.parameters))
         })
@@ -418,16 +473,37 @@ impl AdjointTape {
         workers: usize,
     ) -> Result<TimingSensitivity> {
         let mut rhs = vec![vec![0.; self.injectable.len()]; self.biases.len()];
-        let target = self.seed_crossing(target, 1., &mut rhs)?;
+        let mut jumps = self.jump_adjoints()?;
+        let target_spec = target;
+        let trigger_spec = trigger;
+        let target = self.seed_crossing(target, 1., &mut rhs, &mut jumps)?;
         let trigger = trigger
-            .map(|spec| self.seed_crossing(spec, -1., &mut rhs))
+            .map(|spec| self.seed_crossing(spec, -1., &mut rhs, &mut jumps))
             .transpose()?;
         let time = target.time - trigger.as_ref().map_or(0., |p| p.time);
+        let mut margins = Vec::new();
         if params.is_empty() && workers > 0 {
             return Ok(TimingSensitivity {
                 time,
                 parameters: Vec::new(),
+                margins,
             });
+        }
+        // A zero time seed cannot measure whether a jump survives a draw.
+        // Differentiate each guard separately, before delay cancellation.
+        for (spec, point) in
+            std::iter::once((target_spec, &target)).chain(trigger_spec.zip(trigger.as_ref()))
+        {
+            for jump in &point.jumps {
+                for (i, &margin) in jump.voltage.iter().enumerate() {
+                    let mut voltage = vec![vec![0.; self.injectable.len()]; self.biases.len()];
+                    let mut limits = self.jump_adjoints()?;
+                    jump.seed(spec, i == 1, &mut voltage, &mut limits)?;
+                    let gradient =
+                        self.derivatives_with_halves(voltage, params, workers, None, limits)?;
+                    margins.push((margin, gradient));
+                }
+            }
         }
         // Combine the signed seeds before factoring a shared half-step.
         let (half, extra) = match (target.half, trigger.and_then(|p| p.half)) {
@@ -439,9 +515,18 @@ impl AdjointTape {
             }
             pair => pair,
         };
-        let parameters =
-            self.derivatives_with_halves(rhs, params, workers, half.into_iter().chain(extra))?;
-        Ok(TimingSensitivity { time, parameters })
+        let parameters = self.derivatives_with_halves(
+            rhs,
+            params,
+            workers,
+            half.into_iter().chain(extra),
+            jumps,
+        )?;
+        Ok(TimingSensitivity {
+            time,
+            parameters,
+            margins,
+        })
     }
 
     pub(super) fn seed_crossing(
@@ -449,6 +534,7 @@ impl AdjointTape {
         spec: &CrossingSpec,
         sign: f64,
         rhs: &mut [Vec<f64>],
+        projections: &mut JumpAdjoints,
     ) -> Result<CrossingPoint<'_>> {
         if spec.occurrence == 0
             || !spec.threshold.is_finite()
@@ -476,6 +562,7 @@ impl AdjointTape {
             }
         };
         let mut remaining = spec.occurrence;
+        let mut jumps = Vec::new();
         let mut start = 0;
         let mut left = guard(&self.biases[start].x);
         let mut previous = None;
@@ -484,6 +571,9 @@ impl AdjointTape {
             if let Some(first) = self.outgoing.get(&index) {
                 let outgoing = guard(first);
                 if outgoing != left {
+                    if index > 0 && left.abs().min(outgoing.abs()) <= self.atol {
+                        return Err(CrossingUnresolved("grazing crossing at a source jump"));
+                    }
                     // A strict straddle moves with the fixed source corner.
                     // It contributes a time but no voltage seed, including
                     // when it is one end of a delay measurement.
@@ -491,14 +581,16 @@ impl AdjointTape {
                         && left.signum() != outgoing.signum()
                         && spec.direction.matches(outgoing - left)
                     {
-                        if left.abs().min(outgoing.abs()) <= self.atol {
-                            return Err(CrossingUnresolved("grazing crossing at a source jump"));
-                        }
+                        jumps.push(JumpMargin {
+                            parent: start,
+                            voltage: [left.abs(), outgoing.abs()],
+                        });
                         remaining -= 1;
                         if remaining == 0 {
                             return Ok(CrossingPoint {
                                 time: self.biases[start].t,
-                                headroom_s: f64::INFINITY,
+                                headroom_s: None,
+                                jumps,
                                 half: None,
                             });
                         }
@@ -593,6 +685,9 @@ impl AdjointTape {
                     if edge.pending.is_none() {
                         break;
                     }
+                    if self.outgoing.get(&i).is_some_and(|x| guard(x) != last) {
+                        return Err(CrossingSpan::GRAZING);
+                    }
                     let y = guard(&self.biases[self.steps[i].endpoint].x);
                     let q =
                         Quadratic::through(last, middle_guard(i), y, self.dense[i].0.fraction());
@@ -612,7 +707,7 @@ impl AdjointTape {
                     u,
                     -sign * step.h / slope,
                 )?;
-                let half = self.scatter_crossing(index, spec, seed, rhs)?;
+                let half = self.scatter_crossing(index, spec, seed, rhs, projections)?;
                 let time = if u == 1. {
                     self.biases[end].t
                 } else {
@@ -628,7 +723,8 @@ impl AdjointTape {
                 };
                 return Ok(CrossingPoint {
                     time,
-                    headroom_s,
+                    headroom_s: Some(headroom_s),
+                    jumps,
                     half,
                 });
             }
@@ -645,24 +741,18 @@ impl AdjointTape {
         spec: &CrossingSpec,
         seed: CrossingSeed,
         rhs: &mut [Vec<f64>],
+        projections: &mut JumpAdjoints,
     ) -> Result<Option<HalfStep<'_>>> {
-        let add = |row: &mut [f64], scale: f64| -> Result<()> {
-            for &(node, weight) in &spec.terms {
-                if node != GROUND {
-                    row[node.0] += scale * weight;
-                    if !row[node.0].is_finite() {
-                        return Err(error("non-finite crossing weight"));
-                    }
-                }
-            }
-            Ok(())
-        };
         let start_of = |i: usize| self.steps[..i].last().map_or(0, |s| s.endpoint);
         let end = self.steps[index].endpoint;
         let start = start_of(index);
         let [left, mid, right] = seed.weights;
-        add(&mut rhs[start], left)?;
-        add(&mut rhs[end], right)?;
+        let first = projections
+            .points
+            .get_mut(&start)
+            .map_or(&mut rhs[start], |p| &mut p.rhs);
+        spec.add_seed(first, left)?;
+        spec.add_seed(&mut rhs[end], right)?;
         // History before the tape is fixed. The previous accepted endpoint
         // can itself follow a TR-BDF2 stage, so count steps, not samples.
         if let Some((_, w)) = seed.older {
@@ -687,14 +777,14 @@ impl AdjointTape {
                 }
             }
             if let Some(older) = older {
-                add(&mut rhs[older], w)?;
+                spec.add_seed(&mut rhs[older], w)?;
             }
         }
         match seed.midpoint {
-            Midpoint::TrBdf2 => add(&mut rhs[end - 1], mid)?,
+            Midpoint::TrBdf2 => spec.add_seed(&mut rhs[end - 1], mid)?,
             Midpoint::Half { alpha, flow } if mid != 0. => {
                 let mut half = self.half_step(index, start, alpha, flow);
-                add(&mut half.lambda, mid)?;
+                spec.add_seed(&mut half.lambda, mid)?;
                 return Ok(Some(half));
             }
             _ => {}
@@ -1078,6 +1168,90 @@ C1 out 0 {cap}"
                 (delay.parameters[0].derivative - 0.5).abs() < 1e-13,
                 "{method:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jump_voltage_margins_use_correlated_draws_at_each_limit() -> Result<()> {
+        let c = parse_netlist(
+            "* at 1 s the feed jumps from R to R - L
+I1 0 e PWL(0 1 1 1 2 0)
+L1 e x 0.1
+R1 x 0 1",
+        )?;
+        let e = c.node("e").unwrap();
+        let config = Config {
+            method: Method::TrBdf2,
+            adaptive: false,
+            initial_step: 0.25,
+            max_step: 0.25,
+            ..Default::default()
+        };
+        let tape = AdjointTape::record(&mut Simulator::new(c, config, vec![], true)?, 2.)?;
+        let params = ["r1", "l1"].map(|p| TransientParameter::Primitive(p.into()));
+        let edge = |v| CrossingSpec::new(e, v, CrossingDirection::Falling);
+        let draws = [[(0, 0.004)], [(1, 0.004)]];
+        let target = edge(0.905);
+        // Independent 4 mV shifts give 5.66 mV rms at the outgoing
+        // limit. Equal correlated shifts cancel in R - L.
+        let timing = || tape.crossing_gradient(&target, &params, 1);
+        assert!(timing()?.project(&draws, None).is_err());
+        let common = [vec![1., 1.], vec![1., 1.]];
+        let stable = timing()?.project(&draws, Some(&common))?;
+        assert_eq!((stable.output, stable.variance), (1., 0.));
+        let (time, gradient) = tape.objective_gradient(
+            crate::adjoint::TransientObjective::Crossing {
+                node: e,
+                threshold: target.threshold,
+                direction: target.direction,
+            },
+            &params,
+            1,
+        )?;
+        assert_eq!(time, stable.output);
+        assert!(gradient.iter().all(|p| p.derivative == 0.));
+        // L alone cannot move the incoming limit, even with 10 mV rms.
+        tape.crossing_gradient(&edge(0.995), &params, 1)?
+            .project(&[[(1, 0.01)]], None)?;
+        // Identical delay endpoints cancel in time, but both must exist.
+        let delay = tape.delay_gradient(&target, &target, &params, 1)?;
+        assert!(delay.project(&draws, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn jump_contacts_from_either_side_reject_both_limits_within_one_ulp() -> Result<()> {
+        for sign in [1., -1.] {
+            let c = parse_netlist(&format!(
+                "* two opposing jumps with a nonzero bias
+I1 0 e PWL(0 0 1 0 2 {sign} 3 {sign})
+L1 e x 1
+R1 x b 1
+Vb b 0 4"
+            ))?;
+            let e = c.node("e").unwrap();
+            let config = Config {
+                method: Method::TrBdf2,
+                adaptive: false,
+                initial_step: 1.,
+                max_step: 1.,
+                ..Default::default()
+            };
+            let tape = AdjointTape::record(&mut Simulator::new(c, config, vec![], true)?, 3.)?;
+            // The first jump lands on 4 + sign. The second leaves 4 + 2*sign.
+            for limit in [
+                tape.outgoing[&1][e.0],
+                tape.biases[tape.steps[1].endpoint].x[e.0],
+            ] {
+                for level in [limit.next_down(), limit, limit.next_up()] {
+                    for direction in [CrossingDirection::Rising, CrossingDirection::Falling] {
+                        let spec = CrossingSpec::new(e, level, direction);
+                        let err = tape.crossing_gradient(&spec, &[], 1).unwrap_err();
+                        assert!(err.to_string().contains("grazing"), "{sign} {level} {err}");
+                    }
+                }
+            }
         }
         Ok(())
     }
