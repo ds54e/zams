@@ -25,7 +25,13 @@ pub(super) fn named_terminal(kind: u8, term: &str) -> Option<usize> {
         b'n' => return None,
         b'j' => &["d", "g", "s"],
         b'q' => &["c", "b", "e", "s"],
-        b'd' => &["a", "k"],
+        b'd' => {
+            return match term {
+                "a" | "p" | "anode" => Some(0),
+                "k" | "n" | "c" | "cathode" => Some(1),
+                _ => None,
+            }
+        }
         b'e' | b'g' | b's' => &["p", "n", "cp", "cn"],
         _ => &["p", "n"],
     };
@@ -993,6 +999,47 @@ impl PinBindings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diode_extraction_aliases_preserve_polarity_and_tap_names() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("host.sp");
+        std::fs::write(&host, "* diode\nV1 mid 0 1\nD1 mid 0 dm\n.model dm d\n.end")?;
+        let path = dir.0.join("wire.dspf");
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        let nodes = |a: &str, k: &str| -> Result<_> {
+            std::fs::write(
+                &path,
+                format!(
+                    "*|NET mid 0\n*|I (D1:p D1 {a} I 0 0)\nRw1 mid D1:p 10\n\
+                     *|NET 0 0\n*|I (D1:n D1 {k} I 0 0)\nRw2 D1:n 0 1"
+                ),
+            )?;
+            let deck = crate::deck::load_deck(&host, &flags)?;
+            Ok(deck
+                .elements()
+                .iter()
+                .find(|e| e.name == "d1")
+                .unwrap()
+                .nodes
+                .clone())
+        };
+        for (a, k) in [
+            ("P", "N"),
+            ("a", "c"),
+            ("Anode", "Cathode"),
+            ("a", "k"),
+            ("1", "2"),
+            ("+", "-"),
+        ] {
+            assert_eq!(nodes(a, k)?, ["d1:p", "d1:n"]);
+        }
+        assert!(nodes("p", "b")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown extraction pin"));
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
