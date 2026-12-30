@@ -28,6 +28,14 @@ pub struct PortDrive {
 }
 
 impl Port {
+    pub fn ac_phasor(&self) -> zams_solve::Complex64 {
+        self.source_ac
+            .and_then(|drive| drive.polar)
+            .map_or_else(Default::default, |(mag, phase)| {
+                zams_solve::Complex64::unit_degrees(phase) * mag
+            })
+    }
+
     fn check_reference(&self) -> Result<()> {
         if !self.noisetemp_k.is_finite() || self.noisetemp_k < 0. {
             return Err(located_at(
@@ -293,9 +301,7 @@ impl Deck {
                 continue;
             }
             let polar = port.source_ac.and_then(|drive| drive.polar);
-            let ac = polar.map_or_else(Default::default, |(mag, phase)| {
-                zams_solve::Complex64::unit_degrees(phase) * mag
-            });
+            let ac = port.ac_phasor();
             let kelvin = if port.noise.unwrap_or(self.port_noise) {
                 port.noisetemp_k
             } else {
