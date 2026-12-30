@@ -61,7 +61,8 @@ jobs:
             "cosim-runners (ubuntu-latest)" "cosim-runners (ubuntu-24.04-arm)" "cosim-runners (windows-latest)"
           require_run windows-full.yml "$repo/actions/workflows/windows-full.yml/runs?head_sha=$sha&status=success&per_page=100" \
             "test-windows (cli-0)" "test-windows (cli-1)" "test-windows (cli-2)" \
-            "test-windows (cli-3)" "test-windows (cli-4)" "test-windows (remaining-workspace)"
+            "test-windows (cli-3)" "test-windows (cli-4)" "test-windows (solve-lib)" \
+            "test-windows (solve-int-a)" "test-windows (solve-int-b)"
 
   build:
     needs: preflight

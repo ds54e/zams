@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       # Keep the CLI targets and complementary suite filters in sync with Public CI.
       matrix:
-        leg: [cli-0, cli-1, cli-2, cli-3, cli-4, remaining-workspace]
+        leg: [cli-0, cli-1, cli-2, cli-3, cli-4, solve-lib, solve-int-a, solve-int-b]
     steps:
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -151,9 +151,31 @@ jobs:
             --test v012_cosim_fst_vectors `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test remaining workspace crates on Windows x64
-        if: matrix.leg == 'remaining-workspace'
+      # Keep the cfg(test) library build separate from the integration and doc tests.
+      - name: Test zams-solve library on Windows x64
+        if: matrix.leg == 'solve-lib'
         shell: pwsh
         run: |
-          cargo test --offline --locked --no-fail-fast --workspace --exclude zams-cli -- --test-threads=4
+          cargo test --offline --locked --no-fail-fast -p zams-solve --lib -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test zams-solve integration shard A on Windows x64
+        if: matrix.leg == 'solve-int-a'
+        shell: pwsh
+        run: |
+          python scripts/windows_full_shards.py run solve-int-a -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test zams-solve integration shard B, doctests and other crates on Windows x64
+        if: matrix.leg == 'solve-int-b'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $rc = 0
+          python scripts/windows_full_shards.py run solve-int-b -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          cargo test --offline --locked --no-fail-fast -p zams-solve --doc -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --lib --tests -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --doc -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+          exit $rc

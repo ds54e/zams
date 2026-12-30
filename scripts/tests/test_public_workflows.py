@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 WORKFLOWS = SCRIPTS.parent / ".github/workflows"
@@ -20,10 +20,19 @@ TEST = "cargo test --offline --locked --no-fail-fast"
 CLI_LEGS = ("cli-0", "cli-1", "cli-2", "cli-3", "cli-4")
 LINUX_LEGS = ("solve-a", "solve-b", "solve-c", "solve-d", *CLI_LEGS)
 FAST_WINDOWS_LEGS = ("curated", "static-release-smoke")
-FULL_WINDOWS_LEGS = (*CLI_LEGS, "remaining-workspace")
-spec = importlib.util.spec_from_file_location("ci_mirror", SCRIPTS / "ci_mirror.py")
-ci_mirror = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ci_mirror)
+FULL_WINDOWS_LEGS = (*CLI_LEGS, "solve-lib", "solve-int-a", "solve-int-b")
+SHARD_RUN = "python scripts/windows_full_shards.py run"
+
+
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ci_mirror = load_script("ci_mirror")
+windows_full_shards = load_script("windows_full_shards")
 
 
 def workflow_jobs(text):
@@ -52,10 +61,16 @@ def cargo_test_commands(script):
     return [" ".join(cmd.split()) for cmd in re.findall(r"\bcargo +test\b[^\n|;&]*", script)]
 
 
+def matrix_commands(script):
+    """Count the shard runner like the single cargo test invocation it wraps."""
+    runners = re.findall(r"^ +(" + re.escape(SHARD_RUN) + r" .+)$", script, re.MULTILINE)
+    return runners + cargo_test_commands(script)
+
+
 def leg_commands(job, leg):
     steps = [step for step in re.split(r"^      - ", job, flags=re.MULTILINE)
              if f"if: matrix.leg == '{leg}'\n" in step]
-    return cargo_test_commands("\n".join(steps))
+    return matrix_commands("\n".join(steps))
 
 
 def auto_targets(crate, directory="tests"):
@@ -126,7 +141,9 @@ class PublicWorkflows(unittest.TestCase):
     def test_public_ci_workflow_has_docs_fastpath_and_gate(self):
         ci_text = (SCRIPTS.parent / ".github/workflows/public-ci.yml").read_text()
         self.assertIn("CARGO_INCREMENTAL: \"0\"", ci_text)
-        self.assertIn("branches: [main, 'release/**']", ci_text)
+        triggers = ci_text.split("on:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("  push:\n    branches: [main, 'release/**']\n", triggers)
+        self.assertNotIn("rc/**", triggers)
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
         jobs = workflow_jobs(ci_text)
@@ -188,8 +205,8 @@ class PublicWorkflows(unittest.TestCase):
                     if "    strategy:\n" in body:
                         self.assertIn("      fail-fast: false\n", body)
                     for step in body.split("\n      - "):
-                        commands = cargo_test_commands(step)
-                        for cmd in commands:
+                        commands = matrix_commands(step)
+                        for cmd in cargo_test_commands(step):
                             self.assertIn("--no-fail-fast", cmd.partition(" -- ")[0].split(), cmd)
                         if len(commands) < 2:
                             continue
@@ -323,7 +340,7 @@ class PublicWorkflows(unittest.TestCase):
         body = workflow_jobs((WORKFLOWS / workflow).read_text())[job]
         commands = {leg: leg_commands(body, leg) for leg in legs}
         # Catch unguarded cargo commands and tests assigned to a nonexistent leg.
-        all_commands = cargo_test_commands(body)
+        all_commands = matrix_commands(body)
         self.assertCountEqual(all_commands, [cmd for group in commands.values() for cmd in group])
         if job == "test-windows":
             threads = " --test-threads=4"
@@ -376,10 +393,28 @@ class PublicWorkflows(unittest.TestCase):
         for marker in ("cargo build --release", "zams-bench.exe --verify", "SAR code 101", "ExtractToFile"):
             self.assertIn(marker, smoke)
 
+    def test_windows_solver_compile_modes_and_workspace(self):
+        windows = self.matrix_tests("windows-full.yml", "test-windows", FULL_WINDOWS_LEGS)
+        self.assertEqual(windows["solve-lib"], [f"{TEST} -p zams-solve --lib"])
+        self.assertEqual(windows["solve-int-a"], [f"{SHARD_RUN} solve-int-a"])
+        workspace = f"{TEST} --workspace --exclude zams-solve --exclude zams-cli"
+        self.assertEqual(windows["solve-int-b"], [
+            f"{SHARD_RUN} solve-int-b", f"{TEST} -p zams-solve --doc",
+            f"{workspace} --lib --tests", f"{workspace} --doc",
+        ])
+        full = (WORKFLOWS / "windows-full.yml").read_text()
+        self.assertNotIn("python3", full)
+        step, = [s for s in full.split("\n      - ") if "if: matrix.leg == 'solve-int-b'" in s]
+        self.assertIn("shell: pwsh", step)
+        lines = textwrap.dedent(step.split("run: |\n")[1]).strip().splitlines()
+        self.assertEqual(lines[:2], ["$PSNativeCommandUseErrorActionPreference = $false", "$rc = 0"])
+        self.assertEqual(lines[2:-1:2], [f"{cmd} -- --test-threads=4" for cmd in windows["solve-int-b"]])
+        self.assertEqual(lines[3:-1:2], ["if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }"] * 4)
+        self.assertEqual(lines[-1], "exit $rc")
+
     def test_cli_legs_cover_every_target_once(self):
         linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)
         windows = self.matrix_tests("windows-full.yml", "test-windows", FULL_WINDOWS_LEGS)
-        self.assertEqual(windows["remaining-workspace"], [f"{TEST} --workspace --exclude zams-cli"])
         self.assert_split(linux["cli-1"][0], linux["cli-2"][0], "-p zams-cli --test suite_l5_core",
                           ("front", "m45_info_captab", "m46_study"))
         # The two complementary commands above account for one complete integration target.
@@ -448,6 +483,74 @@ class PublicWorkflows(unittest.TestCase):
         cli = (SCRIPTS.parent / "crates/zams-cli/src/sim/summary.rs").read_text()
         schema = re.search(r"zams\.result/\d+", cli)[0]
         self.assertEqual(re.findall(r"zams\.result/\d+", smoke), [schema])
+
+
+class WindowsFullShards(unittest.TestCase):
+    def test_partition_covers_cargo_and_tracked_test_roots(self):
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"],
+            encoding="utf-8",
+        ))
+        package, = (p for p in metadata["packages"] if p["name"] == "zams-solve")
+        tests = [t for t in package["targets"] if "test" in t["kind"]]
+        targets = {t["name"]: Path(t["src_path"]) for t in tests if t.get("test", True)}
+        disabled = {t["name"] for t in tests if not t.get("test", True)}
+        self.assertIn("mono_solve_a", disabled)
+
+        root = SCRIPTS.parent / "crates/zams-solve/tests"
+        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, encoding="utf-8")
+        tracked = {}
+        for path in map(Path, files.rstrip("\0").split("\0")):
+            if len(path.parts) == 1 and path.suffix == ".rs":
+                tracked[path.stem] = root / path
+            elif len(path.parts) == 2 and path.name == "main.rs":
+                tracked[path.parent.name] = root / path
+        self.assertEqual(targets, tracked)
+        self.assertEqual(set(targets), auto_targets("zams-solve"))
+
+        shards = windows_full_shards.shards()
+        a, b = shards["solve-int-a"], shards["solve-int-b"]
+        self.assertEqual(a, ("suite_l1_core", "suite_l3_speed"))
+        self.assertLessEqual(set(a), set(targets))
+        self.assertTrue(b)
+        self.assertEqual(b, sorted(set(targets) - set(a)))
+        self.assertTrue(set(a).isdisjoint(b))
+        self.assertTrue(disabled.isdisjoint((*a, *b)))
+        self.assertCountEqual((*a, *b), targets.keys())
+
+    def test_partition_rejects_unrunnable_or_unassigned_targets(self):
+        a = [dict(name=name, kind=["test"]) for name in windows_full_shards.INT_A]
+        b = dict(name="new", kind=["test"])
+        package = dict(targets=[*a, b], features={})
+        for targets, message in (
+            (a, "empty"), ([a[0], b], "missing"),
+            ([*a, {**b, "required-features": ["opt-in"]}], "required-features"),
+            ([*a, b, dict(name="tool", kind=["bin"], test=True)], "bin"),
+            ([*a, b, dict(name="demo", kind=["example"], test=True)], "example"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                windows_full_shards.partition(dict(package, targets=targets), {})
+        with self.assertRaisesRegex(ValueError, "harness = false"):
+            windows_full_shards.partition(package, {"test": [{"name": "new", "harness": False}]})
+        b["required-features"] = ["available"]
+        package["features"] = {"default": ["alias"], "alias": ["available"], "available": []}
+        self.assertEqual(windows_full_shards.partition(package, {})["solve-int-b"], ["new"])
+
+    def test_list_and_run_preserve_libtest_argv_and_exit_code(self):
+        shards = {"solve-int-b": ["a", "b"]}
+        with mock.patch.object(windows_full_shards, "shards", return_value=shards), \
+                mock.patch.object(subprocess, "run") as run:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                windows_full_shards.main(["list", "solve-int-b"])
+            self.assertEqual(output.getvalue().splitlines(), ["a", "b"])
+            run.assert_not_called()
+            for extra in ([], ["--", "--test-threads=4", "--skip", "a b", "--", "-x"]):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit) as result:
+                    run.return_value.returncode = 101
+                    windows_full_shards.main(["run", "solve-int-b", *extra])
+                self.assertEqual(result.exception.code, 101)
+                run.assert_called_once_with([*TEST.split(), "-p", "zams-solve", "--test", "a", "--test", "b", *extra])
+                run.reset_mock()
 
 
 class CiMirror(unittest.TestCase):
