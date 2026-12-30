@@ -841,6 +841,20 @@ fn forest_cuts(
         }) {
             continue;
         }
+        // A grounded linear component whose assembled rows sum to zero
+        // has lost its entire common-mode stamp. Rebuilding that cut from
+        // the cards would increase the rank of the frozen pencil.
+        if !circuit.core.traits.nl_charge && first_weight > 0. {
+            let mut common = RowSum::default();
+            for &(i, _, _) in branch {
+                for &(j, value) in c.row(i) {
+                    common.add(j, value);
+                }
+            }
+            if common.matches(&[]) {
+                continue;
+            }
+        }
         for &(i, parent, _) in branch.iter().rev() {
             size[parent] += size[i];
         }
