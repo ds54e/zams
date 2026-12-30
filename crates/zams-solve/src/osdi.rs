@@ -387,13 +387,18 @@ impl CircuitBuilder {
         let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
         for group in pending.chunks(Lane8::WIDTH) {
             let batch = Bsim4Device::new(group, gmin, self.libraries.native_bsim4.counts.clone());
-            self.register_device(None, Arc::new(batch), true);
+            let ports = batch.ports;
+            let index = self.register_device(None, Arc::new(batch), true);
+            if ports >= 2 {
+                self.record_charge_device("built-in BSIM4", index, ports);
+            }
         }
     }
 }
 
 struct Bsim4Device {
     nodes: Vec<Node>,
+    ports: usize,
     lanes: Vec<[usize; 9]>,
     sparse_slots: Option<Vec<usize>>,
     resist: Vec<bool>,
@@ -414,6 +419,16 @@ struct Bsim4Scratch {
 impl Bsim4Device {
     fn new(group: &[Bsim4Instance], gmin: f64, counts: Option<Arc<[AtomicU64; 2]>>) -> Self {
         let mut nodes = Vec::new();
+        // Terminal charge reduction expects all public pins before the
+        // private access and body rows, even across lanes of one batch.
+        for device in group {
+            for &node in &device.rows[..4] {
+                if !nodes.contains(&node) {
+                    nodes.push(node);
+                }
+            }
+        }
+        let ports = nodes.len();
         let mut params = Vec::with_capacity(group.len());
         let mut digest = crate::fingerprint::Digest::new();
         digest.bytes(b"BSIM4.8.3 Lane8");
@@ -494,6 +509,7 @@ impl Bsim4Device {
         }
         Self {
             nodes,
+            ports,
             lanes,
             sparse_slots,
             resist,

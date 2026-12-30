@@ -1042,30 +1042,12 @@ fn add_caps(values: &mut [f64], caps: &TerminalCaps) {
 }
 
 fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>> {
-    // The full Jacobian includes direct Q stamps, but C= and behavioral
-    // ddt currents put their charge on private derivative rows. Refer those
-    // rows back to the public terminals with the same reduction as captab.
-    let full = parts
-        .iter()
-        .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
-    let mut values = if full {
-        c.node_capacitances(t, x)?
-    } else {
-        vec![0.; x.len()]
-    };
+    // Refer each device to its public pins before summing. A diagonal
+    // of the global Jacobian would miss charge behind series resistance.
+    let mut values = vec![0.; x.len()];
     for (name, caps) in c.charge_caps(x, t) {
         let caps = caps.map_err(|e| format!("{name}: {e}"))?;
-        if !full || caps.reduction == zams_solve::Reduction::Schur1 {
-            add_caps(&mut values, &caps);
-        }
-    }
-    if full {
-        // The channel and junctions are already in the diagonal. Only
-        // the intrinsic Meyer gate uses separate rate equations.
-        for caps in c.meyer_caps(x) {
-            add_caps(&mut values, &caps?);
-        }
-        return Ok(values);
+        add_caps(&mut values, &caps);
     }
     for &(p, n, cap) in c.fixed_capacitors() {
         if p != n {
@@ -1077,6 +1059,7 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
         }
     }
     let mut mos = c.mos1_points(x);
+    let mut jfet = 0;
     for p in parts {
         let caps = match p.stamp {
             Stamp::Osdi(i) => {
@@ -1091,6 +1074,13 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
                 mos.next().ok_or("missing MOS1 stamp")?.map(|p| p.caps)
             }
             Stamp::Primitive(i) if p.kind == 'q' => c.bjt_point(i, x).map(|p| p.caps),
+            Stamp::Primitive(i) if p.kind == 'd' => c.diode_caps(i, x),
+            // Both probed and series-resistance JFETs consume a slot.
+            Stamp::Jfet(_) | Stamp::Primitive(_) if p.kind == 'j' => {
+                let caps = c.jfet_caps(jfet, x);
+                jfet += 1;
+                caps
+            }
             _ => continue,
         };
         let caps = caps.map_err(|e| format!("{}: {e}", p.name))?;

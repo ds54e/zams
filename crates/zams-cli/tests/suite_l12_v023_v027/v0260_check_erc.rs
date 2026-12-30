@@ -552,6 +552,40 @@ fn dyn_nodecap() {
     );
 }
 #[test]
+fn dyn_nodecap_refers_series_junctions_to_external_pins() {
+    for (device, limit, expected) in [
+        ("D1 a 0 dd\n.model dd d cjo=10p rs=5", "5p", 10e-12),
+        (
+            "J1 a 0 0 jj\n.model jj njf vto=-0.1 beta=1u cgd=10p rd=5",
+            "5p",
+            10e-12,
+        ),
+        (
+            "Q1 vdd a 0 qq\n.model qq npn is=1e-18 cje=1p cjc=5p rb=100",
+            "2p",
+            4.78e-12,
+        ),
+        (
+            "M1 a 0 0 0 nn w=1u l=1u\n.model nn nmos level=1 cbd=10p rd=5",
+            "5p",
+            10e-12,
+        ),
+    ] {
+        for extra in ["", "D9 0 vdd dz\n.model dz d"] {
+            let body = format!("R1 a 0 1k\n{device}\n{extra}");
+            let doc = check(
+                "dyn_nodecap",
+                &body,
+                &["--node", "a", "--cap-max", limit],
+                1,
+            );
+            let hit = &doc["checks"].array()[1];
+            let cap = hit["value"].number();
+            assert!((cap - expected).abs() < 0.01e-12, "{body}: {cap:e}");
+        }
+    }
+}
+#[test]
 fn dyn_nodecap_keeps_meyer_storage_in_mixed_decks() {
     for extra in [
         "",
@@ -1033,7 +1067,7 @@ fn nodecap_reduces_derivative_rows_at_each_bias() {
         assert!(hit["t_s"].number() > 1e-9);
         assert!((1.5e-12..1.6e-12).contains(&hit["value"].number()));
     }
-    // A diode selects the full Jacobian. Count each direct Q stamp only once.
+    // Count each direct Q stamp only once in a mixed deck.
     let mixed = deck.replace(
         law,
         &format!("{law}\nC3 b 0 0.2p\nC4 b 0 q='0.3p*v(b)'\nD1 0 in d\n.model d d"),
