@@ -234,10 +234,9 @@ impl Mesh {
         config.osdi_workers = workers;
         let resistances = deck.resistances(&c)?;
         // As in sim, the waveform at t=0 supplies the transient operating point.
-        let mut sim = resistances
-            .start(c, config, vec![])
+        let mut sim = crate::sim::start_transient(deck, c, config, &resistances)
             .map_err(crate::outcome::execution)?;
-        if self.jump {
+        if self.jump && !deck.uic {
             // A forced inductor current can have a nonzero slope at t=0+. Starting
             // TR from the DC voltage instead doubles L di/dt at the first stage.
             // Project the whole circuit, including the drive seen by continuous

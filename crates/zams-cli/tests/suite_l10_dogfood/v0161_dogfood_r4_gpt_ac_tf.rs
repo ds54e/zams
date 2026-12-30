@@ -774,3 +774,42 @@ R2 b 0 1
     // Two parallel 1k branches drive the 1 ohm load: 1 / (500 + 1).
     close(rows[0][1], 1. / 501., 1e-14);
 }
+
+#[test]
+fn issue_1487_weak_return_survives_a_low_resistance_lead() {
+    for lead in ["Rs a b 1m", "Rs a b 100u", "Rs a c 1m\nRt c b 100u"] {
+        let c = Case::new(&format!(
+            "* weak return\nI1 0 a dc 1p ac 1p\n{lead}\nR1 b 0 1t\n.op\n.tran 1u 10u\n.sens v(b)\n.end\n"
+        ));
+        let run = |args: &[&str]| {
+            let solve = |threads| c.success(&[args, &["--threads", threads]].concat());
+            let serial = solve("1");
+            for workers in ["4", "8"] {
+                assert_eq!(serial, solve(workers));
+            }
+            serial
+        };
+        // All the applied current flows through R1, so dV(b)/dR1 = I1.
+        let op = run(&["op", "dut.sp"]);
+        let b = op
+            .lines()
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|v| v == "v(b)")
+            .unwrap();
+        close(numeric_rows(&op)[0][b], 1., 1e-13);
+        let wave = numeric_rows(&run(&["sim", "dut.sp", "--probe", "v(b)"]));
+        close(wave.last().unwrap()[1], 1., 1e-13);
+        let sens = run(&["sens", "dut.sp"]);
+        let row = sens
+            .lines()
+            .find(|line| line.starts_with("\"r1\","))
+            .unwrap();
+        close(
+            row.rsplit(',').next().unwrap().parse().unwrap(),
+            1e-12,
+            1e-25,
+        );
+    }
+}

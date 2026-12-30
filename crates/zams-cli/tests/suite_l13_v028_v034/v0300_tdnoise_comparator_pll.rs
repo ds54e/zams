@@ -488,3 +488,70 @@ fn analytical_loop_shares_and_limit() {
     assert!((value(&s, "rms_jitter_s") - 50. / (tau * 4e5)).abs() < 1e-15);
     assert!(value(&s, "margin") < 0.);
 }
+
+#[test]
+fn issue_1456_transient_noise_starts_from_uic_charge() {
+    let b = Bench::new();
+    let rc = "V1 in 0 PULSE(1 0 4n 1p 1p 4n 100n)\nR1 in o 1k";
+    let diode = "V1 in 0 1\nR1 in o 10k\nD1 o 0 dm\n.model dm d is=1e-14";
+    for (body, ic, mode, nominal, key, sigma) in [
+        (
+            rc,
+            0.,
+            &["--tdnoise", "--threshold", "0.5", "--direction", "rising"][..],
+            1e-9 * std::f64::consts::LN_2,
+            "jitter_s",
+            1.1143e-13,
+        ),
+        (
+            rc,
+            0.,
+            &["--sample-phase", "0.7n"],
+            1. - (-0.7_f64).exp(),
+            "sigma_v",
+            5.587e-5,
+        ),
+        (
+            rc,
+            0.25,
+            &["--sample-phase", "0.7n"],
+            1. - 0.75 * (-0.7_f64).exp(),
+            "sigma_v",
+            5.587e-5,
+        ),
+        (
+            diode,
+            0.,
+            &["--sample-phase", "2n"],
+            0.18127,
+            "sigma_v",
+            36.96e-6,
+        ),
+    ] {
+        b.write(
+            "uic.sp",
+            &format!("* cold start\n{body}\nC1 o 0 1p ic={ic}\n.tran 5p 12n uic\n.end\n"),
+        );
+        let run = |threads| {
+            let args = [
+                "noise",
+                "--netlist",
+                "uic.sp",
+                "--probe",
+                "v(o)",
+                "--threads",
+                threads,
+            ];
+            b.run(&[&args[..], mode].concat(), 0)
+        };
+        let one = run("1");
+        assert!(
+            (value(&one, "nominal") / nominal - 1.).abs() < 1e-4,
+            "{one}"
+        );
+        assert!((value(&one, key) / sigma - 1.).abs() < 0.005, "{one}");
+        for workers in ["4", "8"] {
+            assert_eq!(one, run(workers));
+        }
+    }
+}

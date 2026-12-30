@@ -5532,9 +5532,10 @@ impl Simulator {
         // A PWL reset can supply an impulse of charge to a MOS gate.
         // In that case let the first finite step resolve the jump, without
         // imposing the incoming charge at the new source voltage.
-        let outgoing = c
-            .after_pwl_jump(t)
-            .filter(|_| !self.defer_clock_projection && !c.nonlinear_nodal_charge());
+        let outgoing = c.after_pwl_jump(t).filter(|_| {
+            !(self.defer_clock_projection
+                || c.nonlinear_nodal_charge() && c.pwl_reset_drives_charge(t))
+        });
         let trap_currents = self.config.method == Method::SpiceTrap && self.adaptive_analog();
         let (exp_corner, project_exp) = if trap_currents {
             c.exp_projection(t)
@@ -6718,8 +6719,9 @@ impl Simulator {
                     // A prescribed mesh (min == max) has no startup step
                     // to select. Keep its ordinary history LTE diagnostics.
                     // A delayed current edge can jump a winding's voltage
-                    // at fixed mutual flux. A resistively driven voltage
-                    // ramp also resets history, but leaves that rate continuous.
+                    // at fixed mutual flux. Even with continuous voltage,
+                    // a coupled winding can have a fast leakage transient
+                    // after a ramp. Check its assembled flux like self flux.
                     let startup_trap = adaptive_trap_start
                         && (t == 0.
                             || !c.traits().nl_charge
@@ -6755,13 +6757,6 @@ impl Simulator {
                     }
                     let qdot = dense_rate.as_deref().unwrap_or(&qdot);
                     let limit_bias = self.limit_dc_bias();
-                    let continuous_winding = |i| {
-                        t > 0.
-                            && !corner
-                            && !switched
-                            && c.has_mutual_flux(i)
-                            && c.inductor_branches().any(|b| b.0 == i)
-                    };
                     let startup = |rows: Range<usize>| {
                         rows.map(row)
                             .filter(|&i| {
@@ -6769,7 +6764,7 @@ impl Simulator {
                                     && (check_differential
                                         || (adaptive_trap_start && c.derivative(i).is_some())
                                         || !c.differential(i)
-                                        || (check_trap_row(i) && !continuous_winding(i))
+                                        || check_trap_row(i)
                                         || (switched && qdot[i].abs() > fe[i].abs()))
                             })
                             .map(|i| {

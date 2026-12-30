@@ -23,6 +23,19 @@ pub struct TransientNoise {
 }
 
 impl AdjointTape {
+    /// Record noise about a deterministic initial state. A UIC projection
+    /// is held fixed, so this tape cannot give parameter sensitivities
+    /// through startup. Use `record` for parameter gradients.
+    pub fn record_noise(sim: &mut Simulator, strobe: f64) -> Result<Self> {
+        Self::record_noise_with_stops(sim, &[strobe])
+    }
+
+    fn record_noise_with_stops(sim: &mut Simulator, stops: &[f64]) -> Result<Self> {
+        sim.circuit.check_wire_adjoint()?;
+        let steps = AdjointSteps::from_bias(sim, stops[0])?;
+        Self::record_with_stops(sim, stops, steps)
+    }
+
     /// Re-record from the same initial state, bisecting every accepted step.
     /// Refine further before a sharp decrease in step size so that the
     /// reverse sweep also resolves the approach to a switching edge.
@@ -65,7 +78,7 @@ impl AdjointTape {
         }
         // Keep only the schedule while recording the larger tape.
         drop(self);
-        Self::record_with_stops(sim, &stops)
+        Self::record_noise_with_stops(sim, &stops)
     }
 
     pub fn crossing_noise(

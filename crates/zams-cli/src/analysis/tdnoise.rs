@@ -30,7 +30,7 @@ fn on_meshes(
     evaluate: impl Fn(&AdjointTape) -> Result<Estimate>,
 ) -> Result<(Estimate, Estimate)> {
     let initial = sim.snapshot()?;
-    let tape = AdjointTape::record(sim, end)?;
+    let tape = AdjointTape::record_noise(sim, end)?;
     let coarse = evaluate(&tape)?;
     sim.restore(&initial)?;
     let fine = evaluate(&tape.refine_noise(sim)?)?;
@@ -225,6 +225,12 @@ pub(super) fn run(deck: LoadedDeck, f: &Flags, workers: usize) -> Result<()> {
     };
     let has = |k: &str| f.contains_key(k);
     if has("--comparator") {
+        // Input gain differentiates the DC source, including its startup bias.
+        if deck.uic {
+            return Err(
+                "comparator input gain requires DC initialization and does not support UIC".into(),
+            );
+        }
         if has("--sample-phase") != has("--sample-probe") {
             return Err("select both --sample-phase and --sample-probe".into());
         }

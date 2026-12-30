@@ -626,6 +626,55 @@ impl Circuit {
         if event_trial {
             holds.floating = floating_caps(ground, &holds.branches);
         }
+        // Independent voltage laws alone need only the supernode sums
+        // below. Current controls and private ddt outputs can transfer
+        // charge beyond the terminals of those laws.
+        let private_rate = !core.q.derivatives.is_empty()
+            || core.layouts.iter().any(|layout| {
+                layout.rows().iter().any(|&i| {
+                    core.native_storage[i]
+                        && self.differential(i)
+                        && !core.q.pat.row(i).iter().any(|&(j, _)| j == i)
+                })
+            });
+        if !event_trial
+            && (private_rate
+                || ((core.controlled_sources != 0 || self.has_behavioral_sources())
+                    && released
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &active)| active && !holds.nodes.contains(&i))))
+        {
+            // A column occurring in Q cannot carry an impulse. A rate
+            // row can have storage even though its column does not.
+            let mut impulse_columns = vec![true; ground];
+            // Meyer rates stay held through this projection. Their impulse
+            // belongs to the first finite step, even alongside a ddt law.
+            for &i in &holds.nodes {
+                impulse_columns[i] = false;
+            }
+            for i in 0..ground {
+                for &(j, _) in core.q.pat.row(i) {
+                    impulse_columns[j] = false;
+                }
+            }
+            let workspace = self.workspace.lock().unwrap();
+            for (i, active) in released.iter_mut().enumerate() {
+                *active = holds.nodes.contains(&i)
+                    || (self.differential(i)
+                        && workspace
+                            .matrix
+                            .row(i)
+                            .iter()
+                            .any(|&(j, _)| impulse_columns[j]));
+            }
+            return Ok(UicSources {
+                holds,
+                impulse_columns,
+                released,
+                ..Default::default()
+            });
+        }
         let grounded = sets.root(ground);
         let mut floating = BTreeMap::<_, Vec<_>>::new();
         for (i, &active) in released.iter().enumerate() {
@@ -649,6 +698,7 @@ impl Circuit {
         }
         Ok(UicSources {
             holds,
+            impulse_columns: Vec::new(),
             released,
             supernodes: floating.into_values().collect(),
         })

@@ -278,3 +278,64 @@ fn sinusoidal_current_starts_secondary_at_mutual_voltage() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn issue_1444_trap_resolves_secondary_voltage_after_a_source_corner() -> Result<()> {
+    // Two-pole step response of the winding equations, averaged over the
+    // 200 ns rise time for the ramp.
+    // Sample dense output so the observation times cannot shorten a trial step.
+    for (edge, k, samples) in [
+        (
+            10e-6,
+            0.95,
+            &[(10.01e-6, 0.8010), (10.02e-6, 0.7309), (10.1e-6, 0.3511)][..],
+        ),
+        (
+            10e-6,
+            0.5,
+            &[(10.01e-6, 0.3422), (10.02e-6, 0.3975), (10.1e-6, 0.1980)],
+        ),
+        (10.2e-6, 0.95, &[(10.3e-6, 0.1609)]),
+    ] {
+        let run = |workers, tight| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [input, a, z] = ["in", "a", "z"].map(|name| b.node(name));
+            b.voltage(
+                input,
+                GROUND,
+                Source::Pwl(vec![(0., 0.), (10e-6, 0.), (edge, 1.)]),
+            );
+            b.resistor(input, a, 100.);
+            let la = b.inductor(a, GROUND, 10e-6);
+            let lb = b.inductor(z, GROUND, 10e-6);
+            b.mutual_inductance("kx", (la, lb), (10e-6, 10e-6), k);
+            b.resistor(z, GROUND, 1e3);
+            let mut config =
+                parse_spice_str("* transformer\n.tran 2u 100u", None)?.transient_config()?;
+            config.osdi_workers = workers;
+            if tight {
+                config.rtol = 1e-6;
+            }
+            let tolerance = if tight { 2e-4 } else { 3e-3 };
+            let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+            let mut step = sim.step(100e-6)?.0;
+            let mut trace = Vec::new();
+            for &(time, expected) in samples {
+                while step.end < time {
+                    step = sim.step(100e-6)?.0;
+                }
+                let v = step.node_at(z, (time - step.start) / (step.end - step.start));
+                assert!((v - expected).abs() < tolerance, "k={k} t={time} v={v}");
+                trace.push((v.to_bits(), sim.trajectory_hash));
+            }
+            Ok(trace)
+        };
+        for tight in [false, true] {
+            let reference = run(1, tight)?;
+            for workers in [4, 8] {
+                assert_eq!(reference, run(workers, tight)?);
+            }
+        }
+    }
+    Ok(())
+}

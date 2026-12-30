@@ -2074,8 +2074,12 @@ impl CircuitBuilder {
         // diagonal. Recheck both ends to protect a series chain all the way
         // back to a strong return. Comparable mesh neighbours stop the walk.
         let mut promote = vec![false; self.linear_branches.len()];
-        let mut pending: Vec<_> = (0..incident.len()).collect();
-        while let Some(i) = pending.pop() {
+        // For DC and transient returns start only at a real, nonzero
+        // shunt. An unloaded leaf in an ordinary RC grid stays nodal.
+        let returns_only =
+            junctions.is_none() && self.series_branch_mode != SeriesBranchMode::SmallSignal;
+        let mut pending: Vec<_> = (0..incident.len()).map(|i| (i, false)).collect();
+        while let Some((i, following)) = pending.pop() {
             let terms = &mut incident[i];
             let Some(term) = std::iter::from_fn(|| terms.pop()).find(|&t| !promote[t]) else {
                 continue;
@@ -2089,12 +2093,14 @@ impl CircuitBuilder {
             // In a transient, retain a series contact even with a finite
             // shunt. Peel chains of small resistors, stopping at a mesh
             // with competing low-resistance paths on both ends.
-            let series = self.series_branch_mode == SeriesBranchMode::Standard
+            let series = junctions.is_some()
+                && self.series_branch_mode == SeriesBranchMode::Standard
                 && terms.last().is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
-            if series || g(term) >= 1e9 * other {
+            let weak = g(term) >= 1e9 * other && (!returns_only || following || other > 0.);
+            if series || weak {
                 promote[term] = true;
                 let (p, n, ..) = self.linear_branches[term];
-                pending.extend([p.0, n.0]);
+                pending.extend([(p.0, true), (n.0, true)]);
             } else {
                 terms.push(term);
             }
@@ -2113,6 +2119,22 @@ impl CircuitBuilder {
         }
         let weak = (self.series_branch_mode == SeriesBranchMode::SmallSignal)
             .then(|| self.weak_return_links(None));
+        // Skip the return walk on ordinary meshes. A diagonal can lose a
+        // shunt only when the individual stamps are widely separated.
+        let masked = matches!(
+            self.series_branch_mode,
+            SeriesBranchMode::Standard | SeriesBranchMode::Dc
+        ) && {
+            let peak = self
+                .stiff_links
+                .iter()
+                .map(|&(_, t, _)| self.linear_branches[t].4)
+                .fold(0., f64::max);
+            self.linear_branches
+                .iter()
+                .any(|&(_, _, _, _, g)| g != 0. && peak >= 1e9 * g.abs())
+        };
+        let returns = masked.then(|| self.weak_return_links(None));
         // A nonlinear terminal couples the link into the HB Krylov product.
         // Subtracting two megasiemens terms there can swamp the correction
         // even when the time-domain residual uses the voltage difference.
@@ -2284,6 +2306,7 @@ impl CircuitBuilder {
             let nonlinear = terminals.contains(&p) || terminals.contains(&n);
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
+                None if returns.as_ref().is_some_and(|links| links[term]) => true,
                 None if (r <= Self::NONLINEAR_SERIES_LIMIT
                     || r <= Self::DC_SERIES_LIMIT && supply_link(p, n))
                     && nonlinear
@@ -18788,6 +18811,21 @@ impl Circuit {
         self.source_limit = SourceLimit::Normal;
     }
 
+    // A reset can supply an impulse only if its voltage reaches a storage
+    // terminal through ideal constraints. Meyer charge lives on private
+    // rate rows, so include its physical pins in the same connectivity walk.
+    pub(crate) fn pwl_reset_drives_charge(&self, t: f64) -> bool {
+        let rows = (0..self.core.init.len()).filter(|&i| self.differential(i));
+        let pins = self
+            .meyer_gates()
+            .flat_map(|gate| &gate.nodes[..4])
+            .filter(|&&pin| pin != GROUND)
+            .map(|&pin| self.core.representative(pin).0);
+        self.capacitive_drives_for(rows.chain(pins)).into_iter().any(|i| {
+            matches!(&self.core.sources[i].2, Source::RepeatingPwl(p) if p.reset_level(t).is_some())
+        })
+    }
+
     // Only the projection launching the next interval needs the repeat level.
     pub(crate) fn after_pwl_jump(&self, t: f64) -> Option<Self> {
         self.pwl_resets_at(t).next().map(|_| Self {
@@ -22588,6 +22626,43 @@ impl Circuit {
         }
     }
 
+    // Integrate the DAE across startup: Q+ - Q- + G_alg * impulse = 0.
+    // A source current may also drive a controlled source, or a private
+    // derivative may deliver current to both plates. The left nullspace
+    // eliminates all impulse amplitudes, retaining the weighted charge
+    // constraints without mixing impulses into the finite state or rates.
+    fn impulse_constraints(
+        g: &Matrix,
+        sources: &UicSources,
+        charge: impl Fn(&[usize]) -> JumpEquation,
+    ) -> Result<Vec<JumpEquation>> {
+        let mut transpose = Matrix::new(g.dim());
+        for i in 0..g.dim() {
+            for &(j, value) in g.row(i) {
+                if sources.impulse_columns[j] {
+                    transpose.add(j, i, value);
+                }
+            }
+        }
+        let weights = crate::linear::jump_nullspace(&transpose)?;
+        let mut constraints = BTreeMap::new();
+        for (i, &released) in sources.released.iter().enumerate() {
+            if !released || sources.holds.nodes.contains(&i) {
+                continue;
+            }
+            let (row, rhs, atol) = charge(&[i]);
+            for &(k, w) in weights.row(i) {
+                let (sum, b, floor) = constraints.entry(k).or_insert_with(JumpEquation::default);
+                for (&j, &value) in &row {
+                    *sum.entry(j).or_default() += w * value;
+                }
+                *b += w * rhs;
+                *floor += w.abs() * atol;
+            }
+        }
+        Ok(constraints.into_values().collect())
+    }
+
     fn solve_jump_trial(
         &self,
         t: f64,
@@ -22741,6 +22816,9 @@ impl Circuit {
             (r, rhs, atol)
         };
         if let Some(sources) = target.sources {
+            if !sources.impulse_columns.is_empty() {
+                equations.extend(Self::impulse_constraints(g, sources, charge_equation)?);
+            }
             for rows in &sources.supernodes {
                 equations.push(charge_equation(rows));
             }
@@ -23403,9 +23481,13 @@ struct UicHolds {
     floating: Vec<Vec<usize>>,
 }
 
+type JumpEquation = (BTreeMap<usize, f64>, f64, f64);
+
 #[derive(Default)]
 pub(crate) struct UicSources {
     holds: UicHolds,
+    // Columns that can carry impulses in a coupled source network.
+    impulse_columns: Vec<bool>,
     // Differential rows whose individual charge may change by an impulse.
     released: Vec<bool>,
     // Ungrounded components still conserve the sum of their nodal charges.
