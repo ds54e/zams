@@ -1312,6 +1312,15 @@ fn transfer_includes_rshunt_in_current_gain_and_port_resistances() {
 }
 
 #[test]
+fn transfer_rejects_zero_rshunt_before_classifying_open_ports() {
+    let deck = Deck::new("open\nVin in 0 1\n.options rshunt=0\nC1 in 0 1p\n.tf i(Vin) Vin\n.end");
+    let run = deck.run("tf", &[]);
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(run.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("rshunt must be finite and positive"));
+}
+
+#[test]
 fn open_transfer_ports_have_valid_csv_and_json_outputs() {
     let deck = Deck::new("open\nV1 in 0 1\n.tf I(V1) V1");
     assert_eq!(output(deck.run("tf", &[])), "gain,rin,rout\n0,inf,inf\n");
