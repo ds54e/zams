@@ -2,7 +2,9 @@
 //! forward, including the two ends of the sliding tolerance window.
 use super::{Crossings, Errors, Options, Range, Recording, Result, Window};
 use std::collections::VecDeque;
-use zams_cli::crossing_contract::{crossing_coordinate, crossings, validate_axis, Direction};
+use zams_cli::crossing_contract::{
+    crossing_coordinate, crossings, validate_axis, ArcKind, Direction,
+};
 
 struct Axis {
     rows: Range<u64>,
@@ -222,7 +224,13 @@ pub(super) fn compare(
                     errors.observe(residuals, t, options.atol, options.rtol);
                 }
             }
-            let level = options.level.unwrap_or_else(|| low.midpoint(high));
+            // A quiet overlap has no meaningful midpoint. Even the chord
+            // entering the window can otherwise register a spurious arrival.
+            let level = match options.level {
+                Some(level) => level,
+                None if high - low <= ArcKind::Tran.roundoff(low.abs().max(high.abs())) => continue,
+                None => low.midpoint(high),
+            };
             errors.crossings.aligned_run(&a, &b, level, start, end)?;
         }
     }

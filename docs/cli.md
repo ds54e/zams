@@ -322,6 +322,11 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 
 Query and find default to run 0. Diff and CSV/RAW export default to all runs. Specify a run for multi-run meas, four, fft or soa. For diagnostics see [limits](limits.md).
 
+Aligned diff uses the midpoint of the combined swing for each probe and run.
+It skips automatic crossings when the swing spans at most 16 floating-point
+steps at the largest absolute amplitude in the overlap. Amplitude checks
+still apply. Use `--cross` to request a specific level even on a quiet node.
+
 `wave meas` evaluates `temper` in °C using the selected run's `temp` coordinate. Transient ZWF recordings preserve a specified temperature even for a single `.temp` or `.options temp=` value and across `.alter` runs. Recordings without a temperature coordinate use 27 °C.
 
 `wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.

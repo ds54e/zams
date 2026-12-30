@@ -896,6 +896,48 @@ fn aligned_diff_retains_amplitude_and_unmatched_edges_in_either_direction() {
 }
 
 #[test]
+fn aligned_diff_ignores_roundoff_only_for_automatic_crossings() {
+    let f = Fixture::new();
+    let bias = 0.600272_f64;
+    let ripple = 4. * (bias.next_up() - bias);
+    for (name, initial, delta) in [("a", 0., ripple), ("b", bias, 0.)] {
+        let mut w = f.writer(name, &["time_s", "v(clk)", "v(ref)"]);
+        for row in [
+            [0., 0., initial],
+            [1., 0., bias],
+            [2., 1e-12, bias + delta],
+            [3., 0., bias],
+        ] {
+            w.row(&row).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    // The bias is quiet over the overlap, including the first knot.
+    // The small clock still has two real edges despite the loose --atol.
+    let args = ["a", "b", "--start", "1", "--ttol", "20p"];
+    let report = f.diff_json(&[&args[..], &["--atol", "1m"]].concat(), 0);
+    let probes = report["probes"].array();
+    for key in ["crossings_left", "crossings_right"] {
+        assert_eq!(probes[0][key].number(), 2.);
+        assert_eq!(probes[1][key].number(), 0.);
+    }
+    assert_eq!(probes[1]["max_abs_err"].number(), ripple);
+    assert!(matches!(probes[1]["timing_mismatch"], json::Json::False));
+
+    // Zero amplitude tolerance still detects the ripple. A requested
+    // threshold still sees the arrival at the inclusive window boundary.
+    let strict = f.diff_json(&args, 1);
+    assert_eq!(strict["probes"].array()[1]["mismatches"].number(), 1.);
+    let fixed = f.diff_json(
+        &[&args[..], &["--atol", "1m", "--cross", "0.600272"]].concat(),
+        1,
+    );
+    let reference = &fixed["probes"].array()[1];
+    assert_eq!(reference["crossings_left"].number(), 1.);
+    assert!(matches!(reference["timing_mismatch"], json::Json::True));
+}
+
+#[test]
 fn aligned_diff_pairs_only_like_directions_within_the_selected_run() {
     let f = Fixture::new();
     for (name, sign) in [("a", 1.), ("b", -1.)] {
