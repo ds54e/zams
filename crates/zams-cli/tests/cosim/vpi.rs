@@ -600,3 +600,63 @@ send(b"ZAMS_COSIM 0 1")"#,
         }
     }
 }
+
+#[test]
+fn issue_1373_vpi_runs_delays_started_by_a_receiver_edge() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "One receiver edge\nVdd vdd 0 1\nVa a 0 PWL(0 0 100p 0 101p 1)\nRq q 0 1k\n.tran 10p 1n\n.end",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    for (backend, bin) in peers() {
+        let sources = [
+            "dut.sv",
+            "--digital-backend",
+            backend,
+            "--digital-bin",
+            bin.to_str().unwrap(),
+        ];
+        for (process, delay, count) in [
+            ("always @(posedge a) #3 q = 1;", 3, 1),
+            (
+                "initial begin @(posedge a); forever #100 q = ~q; end",
+                100,
+                8,
+            ),
+        ] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1fs
+module sar(input logic a, output logic q);
+  initial q = 0;
+  {process}
+endmodule"
+                ),
+            );
+            for (flags, start, scale) in [
+                (["--sync", "vpi"], 101, 1),
+                (["--tick", "1fs"], 100667, 1000),
+            ] {
+                b.compare_recordings(&sources, &flags, &["4", "8"]);
+                let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+                let edges: Vec<_> = log
+                    .lines()
+                    .filter(|s| s.contains("\td2a\tq\t") && !s.starts_with("0."))
+                    .collect();
+                let expected: Vec<_> = (1..=count)
+                    .map(|i| {
+                        let tick = start + i * delay * scale;
+                        format!("{tick}.0000000000000000\td2a\tq\t{}", i % 2)
+                    })
+                    .collect();
+                assert_eq!(edges, expected, "{backend} {flags:?} {process}\n{log}");
+            }
+        }
+    }
+}
