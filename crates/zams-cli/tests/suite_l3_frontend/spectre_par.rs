@@ -2607,6 +2607,92 @@ R9 y 0 1k
 }
 
 #[test]
+fn issue_1471_spectre_alter_keeps_the_spice_model_when_assigning_resistance() {
+    for instance in ["rm 1k", "rm r=1k", "rm l=10u w=1u"] {
+        let deck = format!(
+            "simulator lang=spice
+.options temp=77
+V1 in 0 1
+R1 in y {instance}
+R9 y 0 1k
+.model RM r tc1=10m rsh=100
+simulator lang=spectre
+d1 dc
+a1 alter dev=R1 param=r value=2k
+d2 dc"
+        );
+        let csv = success(run_with_extension("dc", &deck, "scs", &["--probe", "v(y)"]));
+        // Ten squares at 100 ohms give the same 1k nominal as the explicit
+        // cards. The model's 50% temperature increase applies to both runs.
+        let rows: Vec<_> = csv.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{csv}");
+        for (row, (case, expected)) in rows.iter().zip([("0", 0.4), ("1", 0.25)]) {
+            let (index, volts) = row.split_once(',').unwrap();
+            assert_eq!(index, case);
+            assert!(
+                (volts.parse::<f64>().unwrap() - expected).abs() < 1e-14,
+                "{csv}"
+            );
+        }
+        let sweep = deck.replace(
+            "d1 dc\na1 alter dev=R1 param=r value=2k\nd2 dc",
+            "sw sweep dev=R1 param=r values=[1k 2k] {\nd1 dc\n}",
+        );
+        let csv = success(run_with_extension(
+            "dc",
+            &sweep,
+            "scs",
+            &["--probe", "v(y)"],
+        ));
+        assert_eq!(csv, "r1_r,v(y)\n1000,0.4\n2000,0.25\n");
+    }
+}
+
+#[test]
+fn issue_1471_spectre_capacitor_override_retains_the_model_temperature_factor() {
+    let deck = "simulator lang=spice
+.options temp=77
+V1 in 0 dc 0 ac 1
+C1 in 0 cm
+.model cm c cap=1n tc1=10m
+simulator lang=spectre
+d1 ac freq=1k
+a1 alter dev=C1 param=c value=2n
+d2 ac freq=1k";
+    let stepped = |instance: &str| {
+        let (circuit, _) = deck.split_once("simulator lang=spectre").unwrap();
+        let circuit = circuit.replace("C1 in 0 cm", &format!("C1 in 0 {instance}"));
+        format!("{circuit}.step C1 list 1n 2n\n.ac lin 1 1k 1k")
+    };
+    for input in [
+        deck.to_owned(),
+        deck.replace(
+            ".model cm c cap=1n",
+            "simulator lang=spectre\nmodel cm capacitor c=1n",
+        ),
+        stepped("cm 1n"),
+        stepped("cm cap=1n"),
+    ] {
+        let csv = success(run_with_extension(
+            "ac",
+            &input,
+            "scs",
+            &["--probe", "i(v1)"],
+        ));
+        let currents: Vec<_> = csv
+            .lines()
+            .skip(1)
+            .map(|row| row.split(',').nth(3).unwrap().parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(currents.len(), 2, "{csv}");
+        for (current, cap) in currents.into_iter().zip([1e-9, 2e-9]) {
+            let expected = -std::f64::consts::TAU * 1e3 * cap * 1.5;
+            assert!((current - expected).abs() < 1e-16, "{csv}");
+        }
+    }
+}
+
+#[test]
 fn issue_1473_spectre_tran_distinguishes_start_from_outputstart() {
     let deck = "simulator lang=spectre
 R1 (a 0) resistor r=1k
