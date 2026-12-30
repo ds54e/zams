@@ -11,17 +11,28 @@ use crate::{
     Result,
 };
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
 use zams_solve::{SourceLine, SpiceConditions};
+
+// A deck without a native top-level guard needs just one read. Otherwise
+// collect unconditional declarations first, leaving all arm bodies unopened.
+#[derive(Default)]
+pub(super) enum Declarations {
+    #[default]
+    Unseen,
+    Collecting,
+    Selecting(VecDeque<Line>),
+}
 
 #[derive(Default)]
 pub(super) struct Conditions {
     pub ahdl: super::ahdl::Sources,
     pub bindings: BTreeMap<String, String>,
     pub defaults: Option<BTreeMap<String, String>>,
+    pub declarations: Declarations,
     // The evaluated predicates identify a selected path through the source,
     // including conditional includes. Skipped predicates stay unevaluated.
     pub path: Vec<bool>,
@@ -1441,13 +1452,21 @@ impl Branches {
                     out.push(Line::directive(format!("{directive} {expr}"), at.clone()));
                 } else {
                     self.choices.select(directive, || -> Result<_> {
+                        let Declarations::Selecting(later) = &conditions.declarations else {
+                            conditions.declarations = Declarations::Collecting;
+                            return Ok(0.);
+                        };
                         if conditions.defaults.is_none() {
-                            let mut defs = super::sweep::top_defaults(out)?;
+                            // The prefix includes declarations in already selected
+                            // arms. Later unconditional overrides still win.
+                            let mut defs =
+                                sweep::defaults_with_temperature(out.iter().chain(later))?.0;
                             defs.extend(conditions.bindings.clone());
                             // Resolve the alias only after reading the declarations
                             // in this branch. A Spectre parameter may shadow it.
                             if conditions.bindings.contains_key("temp")
                                 && !sweep::declares_temper(out)
+                                && !later.iter().any(|line| sweep::declares(line, "temper"))
                             {
                                 defs.insert("temper".into(), "temp".into());
                             }
@@ -1492,7 +1511,10 @@ impl Branches {
             if !card.is_empty() {
                 conditions.record(card, at, false);
             }
-            if !card.is_empty() && self.choices.select("", || -> Result<_> { Ok(0.) })? {
+            if !card.is_empty()
+                && !matches!(conditions.declarations, Declarations::Collecting)
+                && self.choices.select("", || -> Result<_> { Ok(0.) })?
+            {
                 if let Some(rest) = card.strip_prefix('+').filter(|_| block.local) {
                     // Local guards emit their cards directly into the hierarchy,
                     // bypassing the outer reader's continuation handling.

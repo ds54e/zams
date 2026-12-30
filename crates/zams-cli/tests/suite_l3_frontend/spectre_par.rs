@@ -4478,6 +4478,42 @@ corners sweep param=temp values=[-40 45 85] {
 }
 
 #[test]
+fn issue_1387_structural_if_uses_final_unconditional_defaults() {
+    for (early, guard, late) in [
+        ("", "temp > 40", "opt options temp=50"),
+        ("", "temper > 40", "opt options temp=50"),
+        ("parameters hot=(temp>40)?1:0", "hot", "opt options temp=50"),
+        ("parameters k=1", "k > 1.5", "parameters k=2"),
+        ("", "k > 1.5", "parameters k=2"),
+        (
+            "parameters k=1\nif (1) { parameters k=2 }",
+            "k > 1.5",
+            "if (0) { parameters k=0 }\nsubckt cell (a b)\nparameters k=0\nends",
+        ),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+{early}
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k
+if ({guard}) {{
+  r2 (out 0) resistor r=3k
+}} else {{
+  r2 (out 0) resistor r=1k
+}}
+{late}
+op1 dc"
+        );
+        let probe = ["--probe", "v(out)"];
+        assert_eq!(
+            deterministic("dc", &deck, &probe),
+            "v(out)\n0.75\n",
+            "{deck}"
+        );
+    }
+}
+
+#[test]
 fn structural_if_tracks_operating_temperature() {
     let branch = "if (temper > 100) { drive (out 0) vsource dc=5 }
 else { drive (out 0) vsource dc=2 }";
