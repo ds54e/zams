@@ -167,6 +167,8 @@ pub struct Cards {
     pub rows: Option<crate::rows::RowAxis>,
     pub(crate) pending_tables: Option<Box<crate::rows::Tables>>,
     pub analysis: Option<String>,
+    // Bind sources for the initial solve without filtering Spectre sweeps.
+    pub(crate) inventory_sweeps: bool,
     // A batch analysis absent from the base runs only where declared.
     pub(crate) alter_analysis: Option<Analysis>,
     // A case-local .control program selects one original .alter ordinal.
