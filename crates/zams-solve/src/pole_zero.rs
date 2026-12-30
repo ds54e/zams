@@ -725,8 +725,17 @@ fn charge_cuts(
     devices: &[PreparedDevice],
     transfer: Option<&mut Transfer>,
 ) -> SummedRows {
-    if !circuit.core.traits.nl_charge || devices.is_empty() {
-        return SummedRows::new();
+    // A large linear coupling capacitor can hide a small linear shunt
+    // just as easily as it can hide a nonlinear junction derivative.
+    if !circuit.core.traits.nl_charge {
+        let caps = circuit.fixed_capacitors();
+        let scale = caps.iter().map(|(_, _, c)| c.abs()).fold(0., f64::max);
+        if !caps
+            .iter()
+            .any(|&(_, _, c)| c != 0. && below_xf_precision(c, scale))
+        {
+            return SummedRows::new();
+        }
     }
     let edges = charge_edges(circuit, devices, c.dim());
     if !edges.iter().any(|e| e.coupling) {
@@ -1550,10 +1559,15 @@ fn direct_fast_roots(
 ) -> Result<Vec<Z>> {
     let largest = |values: &[Z]| values.iter().map(|z| z.abs()).fold(0., f64::max);
     let max_inverse = largest(inverse);
+    // Use the same dimension-dependent QR error bound here and when
+    // merging the spectra. Otherwise a fast cluster can lose precision
+    // in the shifted inverse before we even try the direct solve.
+    let order = forward.as_ref().map_or(g.dim(), |(g, _)| g.dim());
+    let resolution = rank_threshold(order).sqrt();
     let mut unresolved = inverse
         .iter()
         .enumerate()
-        .filter(|(_, z)| z.abs() < f64::EPSILON.sqrt() * max_inverse);
+        .filter(|(_, z)| z.abs() < resolution * max_inverse);
     let Some((missing, _)) = unresolved.next() else {
         return Ok(Vec::new());
     };
@@ -1587,11 +1601,7 @@ fn direct_fast_roots(
     let cutoff = max_direct.sqrt() / max_inverse.sqrt();
     // Reserve half the significand for relative accuracy, including
     // the dimension dependence of the QR roundoff bound.
-    let floor = if forward.is_some() {
-        rank_threshold(g.dim()).sqrt()
-    } else {
-        0.
-    };
+    let floor = if forward.is_some() { resolution } else { 0. };
     let direct_min = cutoff.max(floor * max_direct);
     let inverse_min = cutoff.recip().max(floor * max_inverse);
     direct.retain(|&s| s != Z::default() && (s - Z::new(sigma, 0.)).abs() > direct_min);

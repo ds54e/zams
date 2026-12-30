@@ -1322,6 +1322,78 @@ fn common_emitter_retains_resolvable_collector_storage() -> Result<()> {
 }
 
 #[test]
+fn ac_coupled_stages_keep_fast_poles_and_repeated_zeros() -> Result<()> {
+    // Reference poles from the tridiagonal determinant recurrence in high
+    // precision. Each coupling capacitor adds an origin zero and each
+    // gate-drain feedforward path adds a zero at gm / Cgd.
+    for (coupling, poles, gain) in [
+        (
+            "10n",
+            [
+                -2.92233889419547e9,
+                -4.82417348637653e8,
+                -1.56462912433110e8,
+                -9090.97745027301,
+                -99.9799224955161,
+                -99.8957199287328,
+                -99.8347936398765,
+            ],
+            0.1999480107179012,
+        ),
+        (
+            "12n",
+            [
+                -2.92233144732996e9,
+                -4.82398075658661e8,
+                -1.56453108347557e8,
+                -7575.80504960617,
+                -83.3194060706105,
+                -83.2491752933093,
+                -83.2025794367635,
+            ],
+            0.1999566741098965,
+        ),
+    ] {
+        let mut deck = String::new();
+        let mut input = "in".to_owned();
+        for i in 1..=3 {
+            deck.push_str(&format!(
+                "C{i} {input} g{i} {coupling}\nRg{i} g{i} 0 1meg\nCgs{i} g{i} 0 1p\n\
+                 Cgd{i} g{i} d{i} 1p\nG{i} d{i} 0 g{i} 0 1m\nR{i} d{i} 0 1k\n"
+            ));
+            input = format!("d{i}");
+        }
+        deck.push_str(&format!("C4 d3 out {coupling}\nRo out 0 10k"));
+        let mut zeros = [Z::default(); 7];
+        zeros[4..].fill(Z::new(1e9, 0.));
+        oracle(&deck, &poles.map(|p| Z::new(p, 0.)), &zeros, gain)?;
+    }
+    for (coupling, poles, gain) in [
+        (
+            "10u",
+            [-1.10000000111091e12, -9.09090909173722, -0.0999999998798989],
+            0.9999999999,
+        ),
+        (
+            "12u",
+            [-1.10000000092576e12, -7.57575757633266, -0.0833333332499298],
+            0.9999999999166667,
+        ),
+    ] {
+        oracle(
+            &format!(
+                "C1 in g {coupling}\nRg g 0 1meg\nCgs g 0 1f\nCgd g d 1f\n\
+                      G1 d 0 g 0 10m\nR1 d 0 1k\nC2 d out {coupling}\nRo out 0 10k"
+            ),
+            &poles.map(|p| Z::new(p, 0.)),
+            &[Z::default(), Z::default(), Z::new(1e13, 0.)],
+            gain,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn amplifier_wire_keeps_fast_zeros_in_both_node_orders() -> Result<()> {
     // Roots of the system and bordered determinants with exact card values.
     // At high frequency the gain tends to -gm1 Rc / (1 - gm1 Rc).
