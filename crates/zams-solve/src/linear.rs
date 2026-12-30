@@ -5618,10 +5618,6 @@ impl Factorization {
             m.rail_solve = start.elapsed();
             return Ok((x, m));
         }
-        // Check dense solutions against the original stamp and RHS. A rounded
-        // dot product can hide the entire residual of a cancelling KCL row.
-        let mut residual =
-            a.measure_rows::<false>(&x, b, dense.then_some(&mut scratch), |_, v| v, workers);
         // Schur cancellation can leave a small backward error but a
         // resolvable voltage offset. Try a compensated correction first.
         let schur = matches!(
@@ -5629,8 +5625,18 @@ impl Factorization {
             Factors::Bordered(_) | Factors::Star(_) | Factors::Direct(Lu::Star(_))
         );
         let refine = weak_reference || (warning && schur);
-        let mut alternate = None;
-        let needs_refinement = residual.refine() || refine;
+        // Forced refinement starts by measuring the compensated residual
+        // into its own buffer. Keep the unconditional pass in the unscreened
+        // test reference and the original gate for all other solutions.
+        let accepted = if PRESCREEN && refine {
+            None
+        } else {
+            // A rounded dot can hide the entire residual of a dense KCL row.
+            let check =
+                a.measure_rows::<false>(&x, b, dense.then_some(&mut scratch), |_, v| v, workers);
+            (!check.refine() && !refine).then_some(check)
+        };
+        let needs_refinement = accepted.is_none();
         // Temporarily move the buffers out so correction solves can borrow
         // the factor. Keep them across RHS changes and dense refactors.
         let mut refinement = if needs_refinement || warning {
@@ -5638,15 +5644,17 @@ impl Factorization {
         } else {
             Refinement::default()
         };
-        if needs_refinement {
-            (residual, alternate) = refine_solution(
+        let (residual, alternate) = if let Some(check) = accepted {
+            (check, None)
+        } else {
+            refine_solution(
                 &mut x,
                 &mut refinement,
                 refine,
                 |x, r| a.measure_rows::<false>(x, b, Some(r), |_, v| v, workers),
                 |r, buffer| self.apply_into(a, r, buffer),
-            )?;
-        }
+            )?
+        };
         let verified = if residual.score() > 1.
             || warning
             || weak_reference
@@ -5690,6 +5698,81 @@ impl Factorization {
         m.rail_solve = start.elapsed();
         Ok((x, m))
     }
+}
+
+#[test]
+fn forced_refinement_matches_unscreened_solution_and_certificate() -> Result<()> {
+    let mut a = Matrix::new(3);
+    for (i, g) in [(0, 3.), (1, 5.)] {
+        a.add(i, i, g);
+        a.add(i + 1, i + 1, g);
+        a.add(i, i + 1, -g);
+        a.add(i + 1, i, -g);
+    }
+    a.add(2, 2, 2_f64.powi(-26));
+    a.freeze();
+    let b = [1., -0., -1.];
+    assert!(weak_reference_warning(
+        |i| a.row(i).iter().copied(),
+        &mut [0.; 3],
+        &mut [0.; 3],
+    ));
+    let run = |workers, screened| -> Result<_> {
+        let mut results = Vec::new();
+        for backend in [
+            Backend::Auto,
+            Backend::Sparse,
+            Backend::Schur {
+                border: vec![1],
+                num_workers: workers,
+            },
+        ] {
+            let mut f = Factorization::with_workers(&a, &backend, workers)?;
+            // Direct factors see a weak reference. The Schur pivot instead
+            // triggers the warning that also forces the first correction.
+            let schur = matches!(backend, Backend::Schur { .. });
+            assert_eq!(f.rank_warning(a.dim()), schur);
+            assert_eq!(matches!(f.factors, Factors::Star(_)), schur);
+            let mut profile = crate::profiling::StageTimings::default();
+            let (x, m) = profile.measure(|| {
+                if screened {
+                    f.solve_checked(&a, &b)
+                } else {
+                    f.solve_checked_impl::<false>(&a, &b, Vec::new(), RankPolicy::Strict)
+                }
+            })?;
+            let mut r = [0.; 3];
+            let check = a.residual_check(&x, &b, Some(&mut r), |_, v| v, workers);
+            let c = profile.counters;
+            results.push((
+                x.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                r.map(f64::to_bits),
+                [check.eta, check.scaled_residual, check.scaled_rhs].map(f64::to_bits),
+                (
+                    m.gamma_dim,
+                    m.structural_nnz,
+                    m.rail_row_nnz,
+                    m.sparse_fallback,
+                    m.reused_factor,
+                    m.factor_nnz,
+                    m.off_block_nnz,
+                ),
+                (
+                    c.chord_hits,
+                    c.reduced_solves,
+                    c.helix_gp_fallbacks,
+                    c.watchdog_backtracks,
+                    c.scc_evals,
+                ),
+            ));
+        }
+        Ok(results)
+    };
+    let reference = run(1, false)?;
+    for workers in [1, 4, 8] {
+        assert_eq!(run(workers, true)?, reference);
+    }
+    Ok(())
 }
 
 pub fn solve(a: &Matrix, b: &[f64], backend: &Backend) -> Result<(Vec<f64>, Metrics)> {
