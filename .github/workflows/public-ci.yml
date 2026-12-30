@@ -410,6 +410,10 @@ jobs:
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
+          if ! command -v iverilog >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install icarus-verilog
+          fi
+          iverilog -V
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor \
             --test v014_pdk_install --test v032_finfet_gan_osdi --test v0440_rom_export \

@@ -16,6 +16,7 @@ else:
 
 ELF = "zams:     file format elf64-x86-64"
 COMPRESS = "_RNvNtNtCsaU3jlx11vsc_4zams7compile6sha25612compress_sha"
+CLI_COMPRESS = "_RNvNtNtCsaU3jlx11vsc_8zams_cli7compile6sha25612compress_sha"
 SHA = "  0: 0f 38 cb ca    sha256rnds2 %xmm0,%xmm2,%xmm1"
 VEX = "  0: c5 f8 77       vzeroupper"
 
@@ -23,13 +24,15 @@ VEX = "  0: c5 f8 77       vzeroupper"
 class BinaryTests(unittest.TestCase):
     def test_only_dispatched_instructions_in_exact_rust_symbol(self):
         check = checker.check_binary_disassembly
-        check([ELF, f"0 <{COMPRESS}>:", SHA])
+        for symbol in (COMPRESS, CLI_COMPRESS):
+            with self.subTest(symbol=symbol):
+                check([ELF, f"0 <{symbol}>:", SHA])
+                with self.assertRaisesRegex(ValueError, "vzeroupper"):
+                    check([ELF, f"0 <{symbol}>:", VEX])
         for symbol in (COMPRESS + ".cold", COMPRESS + "@plt", COMPRESS.replace("4zams", "4spam"),
-                       COMPRESS.replace("12compress_sha", "8compress")):
+                       COMPRESS.replace("12compress_sha", "8compress"), CLI_COMPRESS + ".cold"):
             with self.subTest(symbol=symbol), self.assertRaisesRegex(ValueError, "sha256rnds2"):
                 check([ELF, f"0 <{symbol}>:", SHA])
-        with self.assertRaisesRegex(ValueError, "vzeroupper"):
-            check([ELF, f"0 <{COMPRESS}>:", VEX])
 
     def test_unparsed_label_and_section_end_symbol_scope(self):
         for boundary in ("0x10 <other>:", "Disassembly of section .init:"):

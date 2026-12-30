@@ -310,6 +310,15 @@ class CrateRootCopies(GateTest):
         self.write(self.root, "#[cfg(windows)] " + self.case)
         self.verify(base, fail=True)
 
+    def test_changed_sibling_must_be_excluded_by_the_include_guard(self):
+        for guard, fail in (("test", False), ("not(test)", True), ("unix", True)):
+            with self.subTest(guard=guard):
+                sibling = f"#[cfg({guard})] mod live {{ use std::io::Read; }}"
+                self.write(self.wrapper, "#[cfg(not(test))] " + self.include + sibling)
+                base = self.commit()
+                self.write(self.wrapper, sibling.replace("Read", "Write"))
+                self.verify(base, count=1, fail=fail)
+
     def test_survivor_must_run_by_default(self):
         base = self.remove_wrapper()
         for setting in ('required-features = ["extra"]', 'test = false', 'harness = false'):
@@ -332,7 +341,8 @@ class CrateRootCopies(GateTest):
 
     def test_no_survivor_or_new_ignore_or_edited_body(self):
         base = self.remove_wrapper()
-        for replacement in ("", "#[ignore]" + self.case, self.case.replace("true", "false"),
+        edited = self.case.replace("true", "false")
+        for replacement in ("", "#[ignore]" + self.case, "mod moved {" + edited + "}",
                             "#[should_panic]" + self.case):
             with self.subTest(replacement=replacement):
                 self.write(self.root, replacement)

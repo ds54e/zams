@@ -518,6 +518,9 @@ class WrapperCheck:
         # names into the included code (including tests in child modules).
         skip = {("#", "[", "cfg", "(", "not", "(", *a[2:-1], ")", ")", "]")
                 for a in attributes if a[:2] == ("cfg", "(")}
+        # A cfg(not(P)) include also excludes a sibling guarded by cfg(P).
+        skip.update(("#", "[", "cfg", "(", *a[4:-2], ")", "]") for a in attributes
+                    if a[:4] == ("cfg", "(", "not", "(") and group_end(a, 3) == len(a) - 1)
         alias = self.self_alias(wrapper)
         if alias:
             # The self reference is retained in situ, never removed. Its
@@ -540,7 +543,9 @@ class WrapperCheck:
             current = read_source(wrapper, self.destinations[wrapper])
             retained = set(declarations(tuple(t.removeprefix("r#") for t in tokens(current))))
         for item in declarations(outer):
-            _, head, body = item
+            attrs, head, body = item
+            if attrs in skip:
+                continue
             if head and head[0] in ("trait", "type"):
                 return False
             if item not in retained and {"use", "impl", "type", "trait"}.intersection(body):
