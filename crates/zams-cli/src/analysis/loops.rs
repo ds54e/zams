@@ -83,19 +83,59 @@ fn find_cuts(
                 }
             }
         };
+        let unsupported = |reason: &str| {
+            format!(
+                r#"{{"device":{},"reason":{}}}"#,
+                quoted(&e.name),
+                quoted(reason)
+            )
+        };
         // Test the individual stamp before summation. A feedback resistor
         // can cancel the entire forward transconductance in the Jacobian.
         let mut edge_kind = e.kind;
+        let mut body_control = true;
         let gm = match e.kind {
             'm' | 'n' if crate::deck::osdi_instance(deck, e) && device < deck.elements().len() => {
                 let i = native;
                 native += 1;
-                edge_kind = if let Some(pins) = c.osdi_mos_terminals(i) {
-                    check_gate_caps(pins);
-                    'm'
-                } else {
-                    'n'
+                let Some(pins) = c.osdi_mos_terminals(i) else {
+                    // A Verilog-A voltage input has a zero current row but
+                    // drives other rows through its G or C column. Never
+                    // assume a MOS pin order for an arbitrary descriptor.
+                    let n = nodes.len();
+                    let stamp = c.osdi_pin_stamp(i, &bias.x);
+                    let Some(stamp) = stamp
+                        .ok()
+                        .filter(|s| s.nodes.len() == n && s.g.len() == n * n)
+                    else {
+                        skipped.push(unsupported(
+                            "unsupported OSDI internal or collapsed terminals",
+                        ));
+                        continue;
+                    };
+                    let coupled =
+                        |r: usize, k: usize| stamp.g[r * n + k] != 0. || stamp.c[r * n + k] != 0.;
+                    let mut control = false;
+                    for (k, &from) in nodes.iter().enumerate() {
+                        let input = !(0..n).any(|j| coupled(k, j));
+                        for (r, &to) in nodes.iter().enumerate() {
+                            if from != to && coupled(r, k) {
+                                link(from, to, 'n', Some(device), input.then_some(k));
+                                control |= input;
+                            }
+                        }
+                    }
+                    if !control {
+                        skipped.push(unsupported("no identifiable OSDI voltage control"));
+                    }
+                    continue;
                 };
+                if nodes.as_slice() != pins {
+                    skipped.push(unsupported("nonstandard OSDI MOS terminal order"));
+                    continue;
+                }
+                check_gate_caps(pins);
+                edge_kind = 'm';
                 // Some descriptors expose no gm. Retain the structural edge
                 // and let the measured return ratio account for the model.
                 c.info_opvars(i, &bias.x, ["gm"])?[0]
@@ -125,6 +165,18 @@ fn find_cuts(
                         continue;
                     }
                 }
+                if nodes
+                    .get(3)
+                    .is_some_and(|&b| live(b) && b != nodes[0] && b != nodes[2])
+                {
+                    body_control = c.mos1_probe(&e.name).is_none_or(|probe| {
+                        let m = probe.model();
+                        let pins = m
+                            .terminals
+                            .map(|p| if p == GROUND { 0. } else { bias.x[p.0] });
+                        m.channel_drive(&pins).gmbs != 0.
+                    });
+                }
                 Some(point.gm)
             }
             'q' => {
@@ -133,13 +185,6 @@ fn find_cuts(
             }
             'e' | 'g' => e.args.first().map(|g| crate::expr::scalar(g)).transpose()?,
             _ => None,
-        };
-        let unsupported = |reason: &str| {
-            format!(
-                r#"{{"device":{},"reason":{}}}"#,
-                quoted(&e.name),
-                quoted(reason)
-            )
         };
         let mut add =
             |i: usize, j: usize, pin| link(nodes[i], nodes[j], edge_kind, Some(device), pin);
@@ -195,6 +240,15 @@ fn find_cuts(
                     channels.push((device, nodes[0], nodes[2]));
                     add(1, 0, Some(1));
                     add(1, 2, Some(1));
+                }
+                if edge_kind == 'm'
+                    && body_control
+                    && nodes.len() >= 4
+                    && nodes[3] != nodes[0]
+                    && nodes[3] != nodes[2]
+                {
+                    add(3, 0, Some(3));
+                    add(3, 2, Some(3));
                 }
             }
             // Independent current drives and non-stamping placeholders
@@ -386,6 +440,7 @@ struct Cut {
     port: Option<Vec<(usize, usize)>>,
     device: usize,
     pin: usize,
+    kind: char,
     group: usize,
     members: BTreeSet<usize>,
 }
@@ -505,7 +560,7 @@ fn cuts(
     let n = input_nets.len();
     let mut result = Vec::new();
     let mut groups = original.to_vec();
-    let gate = |e: &Edge| matches!(e.kind, 'm' | 'j');
+    let gate = |e: &Edge| e.mos_gate() || e.kind == 'j';
     // Prefer a gate sharing a VCVS input over the downstream buffered
     // gate, regardless of transistor order in the deck.
     let buffer_inputs: BTreeSet<_> = edges
@@ -544,15 +599,20 @@ fn cuts(
             }
         }
         let port = gate_port(devices, &parallel, &edges, c, n);
+        let (device, pin) = port.as_ref().map_or(control, |p| p[0]);
+        let kind = edges
+            .iter()
+            .find(|e| e.control() == Some((device, pin)))
+            .map_or(devices[device].kind, |e| e.kind);
         edges.retain(|e| {
             e.control()
                 .is_none_or(|control| !parallel.contains(&control))
         });
-        let (device, pin) = port.as_ref().map_or(control, |p| p[0]);
         result.push(Cut {
             port,
             device,
             pin,
+            kind,
             group,
             members,
         });
@@ -861,6 +921,8 @@ pub(super) fn run(
     for (id, cut) in cuts.iter().enumerate() {
         let e = &devices[cut.device];
         let pin = match (e.kind, cut.pin) {
+            ('m' | 'n', _) if cut.kind == 'n' => "control",
+            ('m' | 'n', 3) => "bulk",
             ('m' | 'n' | 'j', _) => "gate",
             ('q', _) => "base",
             ('r' | 'l' | 'v' | 'd' | 'c' | 's', 0) => "positive",
