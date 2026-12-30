@@ -199,6 +199,71 @@ impl HybridOrbit {
         Ok((diffusion, variance.sqrt()))
     }
 
+    /// White phase noise from the section-to-section transfer. For
+    /// x' = A x + B e and dT = h x + d e, the noise gain at z is
+    /// d + h (zI - A)^-1 B. Keep the linewidth set by long-term diffusion.
+    pub fn phase_noise_level(
+        &self,
+        diffusion: PhaseDiffusion,
+        sources: &[ThresholdNoise],
+        hz: f64,
+    ) -> Result<f64> {
+        let level = diffusion.l_dbc_per_hz(hz)?;
+        if hz == 0. {
+            return Ok(level);
+        }
+        let tape = &self.section;
+        let n = self.p0.len();
+        let mut weights = vec![0.; tape.path().events.len()];
+        let (mut h, _) = tape.section_trace(&vec![0.; n], 1., &mut weights)?;
+        h.resize(2 * n, 0.);
+        let (sin, cos) = (std::f64::consts::TAU * (hz * self.period).fract()).sin_cos();
+        // Pack real and imaginary parts. Each reverse pass applies A^T
+        // without materializing the full section map.
+        let state = gmres(
+            &h,
+            8. * f64::EPSILON * tape.step_count() as f64,
+            1e-10,
+            |v, out| {
+                let (re, im) = v.split_at(n);
+                let (Ok(a), Ok(b)) = (
+                    tape.backward(re, tape.path()),
+                    tape.backward(im, tape.path()),
+                ) else {
+                    out.fill(f64::NAN);
+                    return;
+                };
+                for i in 0..n {
+                    out[i] = cos * re[i] - sin * im[i] - a[i];
+                    out[i + n] = sin * re[i] + cos * im[i] - b[i];
+                }
+            },
+        )?;
+        let mut c = 0.;
+        for (part, seed) in [(&state[..n], 1.), (&state[n..], 0.)] {
+            let (_, intervals) = tape.section_trace(part, seed, &mut weights)?;
+            let threshold = tape
+                .path()
+                .events
+                .iter()
+                .zip(&weights)
+                .map(|(event, w)| {
+                    sources
+                        .iter()
+                        .find(|s| matches!(event, Event::Guard { id, .. } if id == &s.guard))
+                        .map_or(0., |s| (w * s.rms_v).powi(2))
+                })
+                .sum();
+            c += Self::grid_diffusion(tape, self.period, &intervals, threshold)?
+                .diffusion
+                .c;
+        }
+        if diffusion.c == 0. {
+            return Ok(PhaseDiffusion { c, ..diffusion }.l_dbc_per_hz(hz)?);
+        }
+        Ok(level + 10. * (c.log10() - diffusion.c.log10()))
+    }
+
     fn diffusion(&self, sources: &[ThresholdNoise]) -> Result<(PhaseDiffusion, f64)> {
         let fine = Self::grid_diffusion(
             &self.tape,

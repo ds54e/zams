@@ -112,12 +112,16 @@ up to N = 8192. If the check still fails, reduce the maximum step on
 `.tran` to resolve short noise pulses.
 
 Autonomous HB and smooth shooting evaluate the timing sensitivity at each
-offset, including with `--flicker`. The near-carrier approximation follows
+offset, including with `--flicker`. The white noise and jitter reported by
+`osc --sens` use the same smooth shooting response. With built-in MOS1,
+`osc --sens` warns and uses its native zero-offset PPV projection. The near-carrier approximation follows
 the mean charges and fluxes of the bias network while treating the carrier
 harmonics as quasi-static. A tuning capacitor can suppress the contribution
 of a bias resistor above its pole. A coupling capacitor can admit noise
 from a path that has no DC response. Smooth shooting uses up to 31
-harmonics of the verified orbit for this correction.
+harmonics of the verified orbit for this correction when the slowest
+transverse decay rate is below half the carrier frequency. Otherwise
+it retains the full shooting adjoint to preserve fast edges.
 
 `diffusion_s` describes long-term white noise. The white `sigma_dT_s`
 estimate integrates the fractional-frequency spectrum up to half the
@@ -164,7 +168,12 @@ section. The threshold samples at the start and end are independent. An
 interior crossing contributes the same sample to both adjoining intervals.
 The solver follows the effect of earlier samples through the section map
 and reports an error if the sensitivity fails to decay within 1024 cycles.
-Device white noise uses the timing diffusion projection.
+When a transverse mode decays below half the carrier frequency, the
+phase spectrum uses the section map at each positive offset. This includes
+filtering of device and threshold noise across successive returns.
+The device contribution to `sigma_dT_s` still uses the zero-offset
+diffusion projection. It can overestimate or underestimate jitter in
+the presence of slow bias networks.
 
 `diffusion_s` includes the long-term threshold contribution
 `threshold_diffusion_s`. For many periods N, the accumulated RMS timing
@@ -185,6 +194,9 @@ The fundamental must be at or above the first measured frequency. Include
 low-frequency data to constrain the fit near the carrier. The highest HB
 harmonic and its upper noise sideband must fit below or at the last sample.
 Timing noise includes correlated thermal emission from the network.
+The thermal modes follow the timing adjoint's frequency convention.
+The bias response uses the offset at baseband and the unshifted carrier
+harmonics for the other bands.
 HB rankings group each network's thermal modes by signed sideband.
 Labels such as `nport[0]` use zero-based network order.
 

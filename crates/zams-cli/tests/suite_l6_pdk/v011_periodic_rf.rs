@@ -371,3 +371,41 @@ fn spectre_port_rejects_pacdbm_with_voltage_guidance() {
         "{err}"
     );
 }
+
+#[test]
+fn issue_1486_pac_includes_voltage_port_phasor() {
+    for (ac, extra, re, im) in [
+        ("1", "I2 0 in dc 0 ac 0.02", 1., 0.),
+        ("1", "", 0.5, 0.),
+        ("2 90", "", 0., 1.),
+    ] {
+        let deck = format!(
+            "Matched port mixer
+V1 in 0 dc 0 ac {ac} portnum 1 z0 50
+Vlo lo 0 sin(0 1 1meg)
+R1 in 0 50
+B1 out 0 V=v(in)*(1+v(lo))
+RL out 0 1k
+{extra}
+.hb 1meg 3
+.tran 10n 2u
+.end"
+        );
+        for args in [
+            ["hb", "--pac", "10k", "--sideband", "0", "--probe", "v(out)"],
+            [
+                "pac",
+                "--period",
+                "1u",
+                "--frequency",
+                "10k",
+                "--probe",
+                "v(out)",
+            ],
+        ] {
+            let table = report(&deck, &args);
+            close(field(&table, "real"), re, 1e-10);
+            close(field(&table, "imag"), im, 1e-10);
+        }
+    }
+}

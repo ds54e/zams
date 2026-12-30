@@ -107,6 +107,23 @@ impl Circuit {
         )
     }
 
+    /// Check the retained lattice before reporting a PAC or PXF sweep.
+    /// Use the same center-independent Parseval test as QP noise. The
+    /// low-level conversion APIs also allow deliberately truncated grids.
+    pub fn check_qp_conversion_energy(&self, orbit: &QpHarmonicBalance) -> Result<()> {
+        self.prepare_qp_conversion(orbit, None, 0)
+            .map(|_| ())
+            .map_err(|e| {
+                if super::super::HbInputDiagnostic::from_error(&e)
+                    == Some(super::super::HbInputDiagnostic::NoiseTruncation)
+                {
+                    error("QP PAC/PXF conversion energy outside retained lattice exceeds 1%, increase harmonic order")
+                } else {
+                    e
+                }
+            })
+    }
+
     // Conjugate overlap is legal for a noise covariance. PAC and PXF
     // retain the disjoint deterministic probe requirement.
     pub(in super::super) fn prepare_qp_conversion(

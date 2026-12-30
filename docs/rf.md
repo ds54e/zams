@@ -53,9 +53,12 @@ to change the deck default. An explicit setting on a port takes precedence.
 
 For example, `P1 in 0 z0=50 noise=on noisetemp_k=77` has an open-circuit
 voltage PSD of `4 k · 77 K · 50 Ω`. The temperature must be finite and at
-least 0 K. It stays fixed across `.temp` sweeps. Bare `noisetemp` is rejected
-because Celsius and Kelvin differ by 273.15 degrees. Silencing a port leaves
-its impedance, DC bias and signal gain unchanged.
+least 0 K. It stays fixed across `.temp` sweeps. SPICE requires the Kelvin
+suffix. Spectre `port` also accepts `noisetemp` in Celsius, so
+`noisetemp=16.85` sets 290 K. Specify only one temperature per port.
+Single-tone Spectre `hbnoise` includes port noise in both the one-sided
+output PSD and its half-band check. Set `noisy=0` for DUT-only noise.
+Silencing a port leaves its impedance, DC bias and signal gain unchanged.
 
 For a matched two-port, the linear noise factor is
 `F = 1 + N_DUT,out / (k · 290 K · B · G_T)`. Here `B` is the bandwidth,
@@ -85,6 +88,11 @@ For a broadband resistive load, run each real Gamma (−1 < Gamma ≤ 1) separat
 ### Harmonic balance noise
 
 `rf --nf --engine hb` reports white noise only. If a device declares model flicker, omit `--top-k` to get the total noise figure. The reference sideband still selects the signal gain.
+
+Driven `hb --pac` and `hb --pxf` check the conversion derivatives before
+reporting gains. More than 1% of the mean square of any conductance or
+charge derivative outside the retained harmonics or two-tone lattice
+requires a higher harmonic order. Check gain convergence separately.
 
 For single-tone `hb --pnoise` and `rf --nf --engine hb`, matching full and half-band powers can miss a conversion harmonic above K. An independent oversampled grid checks the fraction of each flow and charge derivative's mean square outside ±K. `--noise-truncation-tol` limits both this fraction and the relative difference between the two PSD folds (default 0.01). Increase `--harmonics` if either check reports truncation. Both checks precede sideband filtering and ranking.
 

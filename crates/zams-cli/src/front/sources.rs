@@ -648,6 +648,7 @@ pub(super) fn voltage_port(
         dc,
         noise,
         noisetemp_k,
+        spectre: false,
         source_ac: Some(crate::rf::PortDrive { polar }),
     }))
 }

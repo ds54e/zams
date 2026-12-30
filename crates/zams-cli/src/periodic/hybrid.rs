@@ -74,8 +74,18 @@ pub(super) fn run(
                 .split(',')
                 .map(String::from),
         )?;
-        for df in noise_grid(deck, flags)? {
-            let level = diffusion.l_dbc_per_hz(df)?;
+        let offsets = noise_grid(deck, flags)?;
+        let radius = orbit.multipliers.iter().map(|m| m.abs()).fold(0., f64::max);
+        let decay = -radius.ln() * f0 / std::f64::consts::TAU;
+        if offsets.iter().any(|&df| df > decay) {
+            table.phase_warning = Some(format!("Phase noise offset exceeds the slowest transverse Floquet decay rate ({decay:e} Hz). Event spectra include section dynamics. Device sigma_dT_s uses zero-offset diffusion and may misestimate jitter."));
+        }
+        for df in offsets {
+            let level = if decay < 0.5 * f0 {
+                orbit.phase_noise_level(diffusion, &sources, df)?
+            } else {
+                diffusion.l_dbc_per_hz(df)?
+            };
             let db = if table.json && level == f64::NEG_INFINITY {
                 "null".into()
             } else {

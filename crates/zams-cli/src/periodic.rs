@@ -321,12 +321,13 @@ pub(super) fn drive(
         }
     }
     for port in &deck.rf.ports {
-        stamp(
-            &port.name,
-            &port.pins,
-            Drive::Port(port.z0),
-            Complex64::default(),
-        )?;
+        // Voltage-source ports have a named branch behind the termination.
+        let kind = if port.source_ac.is_some() {
+            Drive::Voltage
+        } else {
+            Drive::Port(port.z0)
+        };
+        stamp(&port.name, &port.pins, kind, port.ac_phasor())?;
     }
     if selected.is_some() && !found {
         return Err(UNKNOWN_SOURCE.into());
