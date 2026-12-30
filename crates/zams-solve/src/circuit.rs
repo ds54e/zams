@@ -18691,9 +18691,9 @@ impl Circuit {
         self.pulse_resets_after(time.next_down()).any(|t| t == time)
     }
 
-    // Only the incoming trial sees the left limit. Keep the actual time for
-    // all other sources, device evaluations and coincident events.
-    pub(crate) fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {
+    /// Return the incoming source view for a step landing on a jump.
+    /// Keep the actual time for other sources and device evaluations.
+    pub fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {
         let jumps = &self.core.source_jumps;
         let fixed = jumps.get(jumps.partition_point(|&t| t <= start)).copied();
         let periodic = self

@@ -233,6 +233,48 @@ fn pod_deim_replays_diode_and_mos1_transients_with_identical_worker_reports() {
 }
 
 #[test]
+fn pod_deim_full_rank_lands_on_the_incoming_pwl_step() {
+    let b = Bench::new();
+    let voltage = "Vin in 0 PWL(0 0 10u 0 10u 1 50u 1)\nR1 in a 1k";
+    let current = "Iin 0 a PWL(0 0 10u 0 10u 1m 50u 1m)\nR1 a 0 1k";
+    for (source, stop) in [(voltage, "10.2u"), (voltage, "50u"), (current, "50u")] {
+        b.deck(&format!(
+            "{source}
+C1 a 0 1n
+R2 a b 1k
+C2 b 0 1n
+D1 b 0 dd
+.model dd d is=1e-14
+.tran 0.5u {stop}"
+        ));
+        let run = |workers| {
+            b.ok(&[
+                "rom",
+                "case.sp",
+                "--method",
+                "pod-deim",
+                "--order",
+                "2",
+                "--threads",
+                workers,
+                "--json",
+            ])
+        };
+        let report = run("1");
+        assert_eq!(report, run("4"));
+        assert_eq!(report, run("8"));
+        let s = &json::parse(&report)["summary"];
+        assert_eq!(s["reduced_order"].number(), 2.);
+        assert!(s["max_voltage_error_v"].number() < 1e-9, "{report}");
+        if stop == "10.2u" {
+            // Independent tight-tolerance transient, 0.2 us into the step.
+            assert!((s["reduced_final_v"].at(0) - 0.1659).abs() < 1e-4);
+            assert!((s["reduced_final_v"].at(1) - 0.0165).abs() < 1e-4);
+        }
+    }
+}
+
+#[test]
 fn pod_deim_current_drive_and_junction_charge_replay_at_full_rank() {
     let b = Bench::new();
     for method in ["be", "gear", "trap", "trbdf2"] {
