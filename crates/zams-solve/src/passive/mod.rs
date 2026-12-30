@@ -16,6 +16,9 @@
 //! [`crate::CircuitBuilder::passive_nport`] connects the model to MNA.
 //! For undelayed resonant nports, MNA uses trapezoidal endpoint waves
 //! with a common bilinear map, prewarped for a lone conjugate pole pair.
+//! For stiff current-driven ports, shift the midpoint weight slightly
+//! toward the new endpoint and restart with backward Euler after a
+//! source corner to avoid ringing from an imposed current slope change.
 //! In noise and RF port sweeps the model emits correlated power waves with
 //! one-sided covariance `k_B T (I - S S^H)` at the circuit temperature.
 //! Simulator snapshots share delay cells. Each branch prunes its history at

@@ -351,7 +351,7 @@ enum WaveRule {
     Projected,
     Filtered,
     Linear,
-    Trapezoidal { energy_step: f64 },
+    Theta { energy_step: f64, theta: f64 },
 }
 
 #[derive(Clone, Debug)]
@@ -855,33 +855,34 @@ impl WaveState {
     // (1 - p k)x1 = (1 + p k)x0 - Re(p) k (u0 + u1), k = step/2.
     // For Re(p) < 0 the propagation factor stays inside the unit disk.
     fn resonant_trial(&self, end: f64) -> Trial {
-        self.driven_trial(end, &self.last_input)
+        self.driven_trial(end, &self.last_input, 0.5)
     }
 
-    fn driven_trial(&self, end: f64, previous: &[f64]) -> Trial {
+    // Use one theta rule for all residues, including the incident wave.
+    // For theta >= 1/2 the common map remains passive. A lone pair can
+    // still prewarp its notch except on a backward Euler restart.
+    fn driven_trial(&self, end: f64, previous: &[f64], theta: f64) -> Trial {
         let h = end - self.time;
-        // Bounded realness applies to the sum of residues evaluated at
-        // one s = (2/step) (z-1)/(z+1). Warping individual terms can
-        // destroy their cancellation. A lone pair can still align its notch.
         let energy_step = match self.model.modes.as_slice() {
-            [m] => Self::resonant_step(m.pole, h),
+            [m] if theta != 1. => Self::resonant_step(m.pole, h),
             _ => h,
         };
+        let ratio = (1. - theta) / theta;
         let n = self.model.ports();
         let mut output = Affine::zero(n);
         output.gain.copy_from_slice(&self.model.direct);
         let mut states = Vec::with_capacity(self.states.len());
         let mut slopes = Vec::with_capacity(self.states.len());
         for (m, x) in self.model.modes.iter().zip(self.states.chunks_exact(n)) {
-            let z = m.pole * (0.5 * energy_step);
+            let z = m.pole * (theta * energy_step);
             let one = C::new(1., 0.);
             let inv = one / (one - z);
-            let propagate = inv * 2. - one;
+            let propagate = inv * (1. + ratio) - one * ratio;
             let force = inv * -z.re;
             let mult = if m.pole.im == 0. { 1. } else { 2. };
             let start = states.len();
             for (j, &state) in x.iter().enumerate() {
-                let base = propagate * state + force * previous[j];
+                let base = propagate * state + force * (ratio * previous[j]);
                 states.push(base);
                 slopes.push(force);
             }
@@ -898,7 +899,7 @@ impl WaveState {
         }
         Trial {
             end,
-            rule: WaveRule::Trapezoidal { energy_step },
+            rule: WaveRule::Theta { energy_step, theta },
             output,
             subcells: vec![],
             states,
@@ -947,7 +948,7 @@ impl WaveState {
             // Integrate on the receiver's mesh. Both endpoints sample the
             // linear launch, with the outgoing limit at the previous time.
             let (_, previous) = sample(self.time);
-            let mut trial = self.driven_trial(end, &previous[..n]);
+            let mut trial = self.driven_trial(end, &previous[..n], 0.5);
             trial.rule = WaveRule::Filtered;
             // Substitute the received wave (wave + gain * u) into both
             // the stamp and the state update, including steps spanning td.
@@ -1309,7 +1310,8 @@ impl WaveState {
                 WaveRule::Held => b * b,
                 WaveRule::Projected | WaveRule::Filtered => ((a + 2. * b) / 3.).powi(2),
                 WaveRule::Linear => (a * a + a * b + b * b) / 3.,
-                WaveRule::Trapezoidal { .. } => (0.5 * (a + b)).powi(2),
+                WaveRule::Theta { theta: 0.5, .. } => (0.5 * (a + b)).powi(2),
+                WaveRule::Theta { theta, .. } => ((1. - theta) * a + theta * b).powi(2),
             }
         };
         let power: f64 = (0..u.len())
@@ -1319,7 +1321,7 @@ impl WaveState {
             })
             .sum();
         let dt = match trial.rule {
-            WaveRule::Trapezoidal { energy_step } => energy_step,
+            WaveRule::Theta { energy_step, .. } => energy_step,
             _ => trial.end - self.time,
         };
         let energy = self.supplied_energy + dt * power;
@@ -1412,6 +1414,7 @@ pub(crate) fn arrival_roundoff(t: f64) -> f64 {
 #[derive(Clone, Debug)]
 pub(crate) struct Channel {
     pub waves: Arc<[Node]>,
+    pub(crate) current_ports: Arc<[usize]>,
     pub(crate) dc_chord: bool,
     state: WaveState,
     // Keep the construction grid for fresh runs and pre-refinement disk images.
@@ -1435,6 +1438,7 @@ impl Channel {
     pub fn new(waves: Vec<Node>, energy_divisor: f64, model: Arc<PassiveModel>) -> Self {
         Self {
             waves: waves.into(),
+            current_ports: Default::default(),
             dc_chord: false,
             arrivals: model.arrival_delays().into(),
             original_model: model.clone(),
@@ -1485,11 +1489,58 @@ impl Channel {
         } else {
             self.state.trial(time, true)
         };
+        // A current drive fixes u-y. When the dynamic change in the
+        // diagonal reflection exceeds 1-D, the termination can turn a
+        // resolved pole into a stiff mode. Damp the alternating component
+        // with at most a 1% shift of the midpoint weight. The shift tends
+        // to zero with h, retaining second order on smooth segments.
+        let model = &self.state.model;
+        let trial = if time > self.state.time
+            && !self.current_ports.is_empty()
+            && model.local_resonator()
+        {
+            let excess = self
+                .current_ports
+                .iter()
+                .map(|&i| {
+                    let k = i * (model.ports() + 1);
+                    let d = model.direct[k];
+                    d - trial.output.gain[k] - (1. - d)
+                })
+                .fold(0., f64::max);
+            let theta = 0.5 + 0.5 * excess.min(0.01);
+            if theta > 0.5 {
+                self.state.driven_trial(time, &self.state.last_input, theta)
+            } else {
+                trial
+            }
+        } else {
+            trial
+        };
         let t = Arc::new(trial);
         cache[1] = cache[0].replace(t.clone());
         t
     }
-    pub fn stamp(&self, time: f64, dc: bool, mut f: impl FnMut(&Affine)) {
+    // At a source corner a prescribed current slope can change abruptly.
+    // Restart stiff modes with backward Euler so the incoming derivative
+    // does not contribute to the first voltage on the new segment.
+    fn endpoint_trial(&self, time: f64, corner: impl FnOnce(f64) -> bool) -> Arc<Trial> {
+        let trial = self.at(time);
+        if matches!(trial.rule, WaveRule::Theta {theta, ..} if theta > 0.5)
+            && corner(self.state.time)
+        {
+            return Arc::new(self.state.driven_trial(time, &self.state.last_input, 1.));
+        }
+        trial
+    }
+
+    pub fn stamp(
+        &self,
+        time: f64,
+        dc: bool,
+        corner: impl FnOnce(f64) -> bool,
+        mut f: impl FnMut(&Affine),
+    ) {
         let n = self.waves.len();
         if dc || self.steady {
             f(self.state.dc.get_or_init(|| {
@@ -1503,7 +1554,7 @@ impl Channel {
             || self.state.model.transport_taps().is_some()
             || self.state.model.interpolated_flight().is_some()
         {
-            f(&self.at(time).output);
+            f(&self.endpoint_trial(time, corner).output);
         } else {
             let mut law = Affine::zero(n);
             law.bias.copy_from_slice(&self.state.last_output);
@@ -1806,7 +1857,7 @@ impl Channel {
                     && self.jump_arrives(self.state.time))
             {
                 let mut y = Vec::new();
-                self.stamp(self.state.time, false, |law| y = law.eval(&u));
+                self.stamp(self.state.time, false, |_| false, |law| y = law.eval(&u));
                 let reflected = model.through.is_some_and(|line| line.mismatch != 0.)
                     && y.as_slice() != self.state.last_output.as_ref();
                 self.state.last_input = u.into();
@@ -2045,7 +2096,7 @@ impl Channel {
                 return Err(error("nonfinite passive channel input"));
             }
         }
-        let t = self.at(time);
+        let t = self.endpoint_trial(time, |_| previous_source);
         let transport = if let Some((td, taps)) = self.state.model.transport_taps() {
             let max_delay = taps.last().unwrap().0;
             // Detect changes in the accepted incident wave, including the
@@ -2250,7 +2301,7 @@ mod tests {
                     if baseline {
                         record(reference.at(t, delay));
                     } else {
-                        channel.stamp(t, false, record);
+                        channel.stamp(t, false, |_| false, record);
                     }
                 }
                 if baseline {
@@ -2571,7 +2622,7 @@ mod tests {
                 accept_waves(c, arrival, &u)?;
                 assert!(c.state.last_output.iter().all(|&x| x == 0.));
                 assert_eq!(c.supplied_energy(), delay);
-                c.stamp(arrival, false, |law| assert_eq!(law.eval(&u), y));
+                c.stamp(arrival, false, |_| false, |law| assert_eq!(law.eval(&u), y));
                 c.accept_jump(&u);
                 assert_eq!(&*c.state.last_output, y);
                 assert_eq!(c.at(arrival.next_up()).output.eval(&u), y);

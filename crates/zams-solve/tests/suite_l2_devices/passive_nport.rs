@@ -445,6 +445,53 @@ fn check_delayed_pole(loads_ff: &[f64], clamps: bool) -> Result<()> {
 }
 
 #[test]
+fn prescribed_current_restarts_the_inductive_port_at_each_corner() -> Result<()> {
+    // At Z0=1, a series 10 mOhm + 1 nH has S=1-2/(1.01+s*1e-9).
+    let model = PassiveModel::from_modes(
+        vec![0.],
+        vec![1.],
+        vec![passive::Mode {
+            pole: C::new(-1.01e9, 0.),
+            residue: vec![C::new(-2. / 1.01, 0.)],
+        }],
+    )?;
+    let mut b = CircuitBuilder::new();
+    let port = b.node("a");
+    b.current(
+        port,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (1e-9, 0.), (2e-9, 1.), (4e-9, 1.)]),
+    );
+    let id = b.passive_nport(&[(port, GROUND, 1.)], Arc::new(model))?;
+    let c = b.build()?;
+    for method in [Method::SpiceTrap, Method::Gear2] {
+        let config = Config {
+            method,
+            initial_step: 50e-12,
+            max_step: 50e-12,
+            ..Config::default()
+        };
+        let mut sim = Simulator::new(c.clone(), config, vec![], true)?;
+        while sim.time < 4e-9 {
+            sim.step(4e-9)?;
+            let t = sim.time;
+            // The voltage includes -L di/dt only during the ramp.
+            let expected = if t > 1e-9 && t <= 2e-9 {
+                -1. - 0.01 * (t - 1e-9) / 1e-9
+            } else if t > 2e-9 {
+                -0.01
+            } else {
+                0.
+            };
+            let v = sim.voltage(port);
+            assert!((v - expected).abs() < 1e-5, "{method:?} t={t} v={v}");
+            assert!(sim.passive_channel_energy(id) >= -1e-20);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn mismatched_resonant_one_port_stays_passive_on_coarse_steps() -> Result<()> {
     // S = d (s² - 2s + 2)/(s² + 2s + 2) has constant magnitude d.
     // With 100 ohms in series, Vport/Vsrc = (1 + S)/(101 - 99 S).

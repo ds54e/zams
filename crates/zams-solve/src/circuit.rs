@@ -4564,6 +4564,32 @@ impl CircuitBuilder {
                     .filter(|&i| sets.root(i) == dim),
             );
         }
+        if !self.channels.is_empty() {
+            // A current source drives a terminal row, a voltage source its
+            // own branch row. Apart from its diagonal, an incident wave
+            // row contains only the two physical terminals of that port.
+            let mut driven = vec![false; dim];
+            for &(p, n, _) in &laws.sources {
+                for node in [p, n] {
+                    if node != GROUND {
+                        driven[node.0] = true;
+                    }
+                }
+            }
+            for channel in &mut self.channels {
+                channel.current_ports = channel
+                    .waves
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, wave)| {
+                        g.row(wave.0)
+                            .iter()
+                            .any(|&(j, _)| j != wave.0 && driven[j])
+                            .then_some(i)
+                    })
+                    .collect();
+            }
+        }
         let norton_drives = vec![NortonRamp::default(); self.norton_ports.len()].into();
         let line_history =
             vec![LineHistory::default(); self.tlines.len() + self.delay_taps.len()].into();
@@ -12739,7 +12765,8 @@ impl Workspace {
                 }
             }
             for (channel, slots) in circuit.channels.iter().zip(&self.wave_slots) {
-                channel.stamp(t, matches!(eq, Equation::Dc(_)), |law| {
+                let corner = |start| circuit.source_corner(start);
+                channel.stamp(t, matches!(eq, Equation::Dc(_)), corner, |law| {
                     for (&slot, &gain) in slots.iter().zip(&law.gain) {
                         entries[slot].1 += gain;
                     }
@@ -19659,7 +19686,7 @@ impl Circuit {
             }
         }
         for channel in self.channels.iter() {
-            channel.stamp(t, !tran, |law| {
+            channel.stamp(t, !tran, |start| self.source_corner(start), |law| {
                 for ((&row, &bias), gains) in channel
                     .waves
                     .iter()
