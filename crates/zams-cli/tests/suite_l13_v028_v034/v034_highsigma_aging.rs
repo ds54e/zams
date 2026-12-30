@@ -1013,16 +1013,23 @@ fn native_aging_preserves_card_defaults_and_instance_aliases() {
     let f = Fixture::new();
     let mocks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
     // Exercise the native BSIM alias table with the synthetic square-law MOS.
-    let source = fs::read_to_string(mocks.join("mock_mos4.c")).unwrap();
-    f.write("native.c", &source.replace("\"mos4\"", "\"bsim4_ecl\""));
-    assert!(Command::new("cc")
-        .current_dir(&f.0)
-        .args(["-shared", "-fPIC", "-I"])
-        .arg(mocks)
-        .args(["native.c", "-lm", "-o", "native.osdi"])
-        .status()
+    let source = fs::read_to_string(mocks.join("mock_mos4.c"))
         .unwrap()
-        .success());
+        .replace("\"mos4\"", "\"bsim4_ecl\"");
+    // This square-law fixture has no explicit time dependence. Build it both
+    // with and without the stamp declaration that lets SOA rely on that fact.
+    let marked = format!("{source}\nMOCK_EXPORT uint32_t ZAMS_OSDI_TIME_INDEPENDENT_STAMP = 1;\n");
+    for (library, code) in [("native.osdi", &marked), ("opaque.osdi", &source)] {
+        f.write("native.c", code);
+        assert!(Command::new("cc")
+            .current_dir(&f.0)
+            .args(["-shared", "-fPIC", "-I"])
+            .arg(&mocks)
+            .args(["native.c", "-lm", "-o", library])
+            .status()
+            .unwrap()
+            .success());
+    }
     for (model, instance) in [
         ("delvto=0.3", ""),
         ("", "delvt0=0.3"),
@@ -1039,8 +1046,23 @@ fn native_aging_preserves_card_defaults_and_instance_aliases() {
             .replace("l=1u", &format!("l=1u {instance}"))
             .replace("10k", "2k");
         let j = json::parse(&check(f.soa(&deck, Some(PARAMS), HISTORY), true));
-        assert!((j["fresh"]["value"].number() - 0.2).abs() < 1e-6, "{j:?}");
-        assert!((j["aged"]["value"].number() - 0.9).abs() < 1e-6, "{j:?}");
+        let opaque = deck.replace("native.osdi", "opaque.osdi");
+        let out = f.soa(&opaque, Some(PARAMS), HISTORY);
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        let unknown = json::parse(&check(out, false));
+        for (stage, expected) in [("fresh", 0.2), ("aged", 0.9)] {
+            assert!(matches!(j[stage]["violated"], Json::False), "{j:?}");
+            assert!(
+                matches!(unknown[stage]["violated"], Json::Null),
+                "{unknown:?}"
+            );
+            for report in [&j, &unknown] {
+                assert!(
+                    (report[stage]["value"].number() - expected).abs() < 1e-6,
+                    "{report:?}"
+                );
+            }
+        }
     }
 }
 

@@ -222,13 +222,14 @@ fn non_utf8_source_location_remains_valid_json() {
     };
     let b = Bench::new();
     b.deck("Bfault out 0 v=if(v(out)>0.5,0,1)\n.op");
-    let target = b.0.join(OsStr::from_bytes(b"device-\xff.sp"));
-    let path = b.0.join("case.sp");
-    fs::rename(&path, &target).unwrap();
-    symlink(&target, &path).unwrap();
-    let doc = convergence(&b, &[], 4);
+    // Root diagnostics name the entry symlink, so exercise lossy JSON
+    // conversion in the entry directory itself.
+    let entry = Bench(b.0.join(OsStr::from_bytes(b"entry-\xff")));
+    fs::create_dir(&entry.0).unwrap();
+    symlink(b.0.join("case.sp"), entry.0.join("case.sp")).unwrap();
+    let doc = convergence(&entry, &[], 4);
     let cause = &doc["summary"]["causes"].array()[0];
-    assert!(cause["file"].string().ends_with("device-\u{fffd}.sp"));
+    assert!(cause["file"].string().ends_with("entry-\u{fffd}/case.sp"));
     assert_eq!(
         cause["file"].string(),
         doc["diagnostics"].array()[0]["file"].string()
