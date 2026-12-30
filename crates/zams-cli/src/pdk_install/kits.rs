@@ -627,7 +627,7 @@ impl Pin {
             require_file(&src)?;
             fs::copy(&src, dest)?;
         }
-        Ok(src.display().to_string())
+        Ok(std::path::absolute(&src)?.display().to_string())
     }
 
     // Older local trees and prebuilt bundles may omit upstream sources

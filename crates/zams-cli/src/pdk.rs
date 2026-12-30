@@ -338,10 +338,46 @@ struct Layout {
     index: PathBuf,
 }
 
+fn exact_entry_case(root: &Path, path: &Path) -> PathBuf {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return path.to_path_buf();
+    };
+    let mut cur = root.to_path_buf();
+    for part in rel.components() {
+        let std::path::Component::Normal(target) = part else {
+            cur.push(part);
+            continue;
+        };
+        let actual = fs::read_dir(&cur)
+            .ok()
+            .and_then(|entries| {
+                let mut ci = None;
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name == target {
+                        return Some(name);
+                    }
+                    if ci.is_none()
+                        && name
+                            .to_str()
+                            .zip(target.to_str())
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    {
+                        ci = Some(name);
+                    }
+                }
+                ci
+            })
+            .unwrap_or_else(|| target.to_os_string());
+        cur.push(actual);
+    }
+    cur
+}
+
 impl Layout {
     fn stage(self, root: &Path, cards: &Path, kit: Kit) -> Result<PathBuf> {
-        let src = self.tree.join(self.dir);
-        let index = src.join(&self.index);
+        let src = exact_entry_case(&self.tree, &self.tree.join(self.dir));
+        let index = std::path::absolute(exact_entry_case(&src, &src.join(&self.index)))?;
         let license = kit.spec().license;
         // A project containing models/ may have its own, unrelated license.
         // Check the model directory and recognized kit roots only.
@@ -405,7 +441,7 @@ fn stage_layout(root: &Path, cards: &Path, kit: Kit, requested: &str) -> Result<
             trees.push((rank, profile, variant));
         }
     }
-    trees.sort_by_key(|entry| entry.0);
+    trees.sort_by_key(|entry| (entry.0, entry.1 != requested));
 
     let parent = Path::new(index).parent().unwrap();
     let indices = layout_indices(kit, index, aliases, wanted);
@@ -414,12 +450,13 @@ fn stage_layout(root: &Path, cards: &Path, kit: Kit, requested: &str) -> Result<
     let mut variants = BTreeSet::new();
     let mut selected = None;
     for (_, profile, variant) in trees {
-        let tree = root.join(profile);
+        let mut tree = root.join(profile);
         if !profile.is_empty() {
             check_dir_path(&root, &tree)?;
             if !tree.is_dir() {
                 continue;
             }
+            tree = exact_entry_case(&root, &tree);
         }
         // Search all directories in this tree before relaxing the index rank.
         for candidates in indices.chunk_by(|a, b| a.0 == b.0) {
