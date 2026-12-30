@@ -2864,9 +2864,24 @@ struct SparseSlots {
     long_rows: Vec<(usize, std::ops::Range<usize>)>,
     residual_segments: Vec<std::ops::Range<usize>>,
     diagonal: Vec<usize>,
+    // Row-relative slots work for both frozen and unpacked CSR stamps.
+    csr_diagonal: Vec<Option<usize>>,
 }
 
 impl SparseSlots {
+    fn first_diagonal(i: usize, row: &[(usize, f64)]) -> Option<usize> {
+        row.iter().position(|&(j, _)| j == i)
+    }
+
+    fn weak_rows(&self, a: &Matrix, diagonal: &mut [f64], queue: &mut [f64]) -> bool {
+        // Only the locations are invariant. Read the current numeric stamp,
+        // including stored zeros, before the original ordered component walk.
+        for (i, (d, &slot)) in diagonal.iter_mut().zip(&self.csr_diagonal).enumerate() {
+            *d = slot.map_or(0., |p| a.row(i)[p].1);
+        }
+        visit_components(|i| a.row(i).iter().copied(), diagonal, queue, |_| true)
+    }
+
     // The pattern was just analyzed or belongs to the frozen transient
     // workspace. A column refresh may already have copied a prefix.
     fn gather_frozen(
@@ -2986,13 +3001,6 @@ impl SparseSlots {
         for (csr, &dst) in csr_to_csc.iter().enumerate() {
             csc_to_csr[dst] = csr;
         }
-        let diagonal = (0..a.dim())
-            .map(|j| {
-                (pattern.col_ptr[j]..pattern.col_ptr[j + 1])
-                    .find(|&s| pattern.row_idx[s] == j)
-                    .unwrap_or(usize::MAX)
-            })
-            .collect();
         let residual_slots = if a.dim() <= u16::MAX as usize + 1
             && pattern.row_idx.len() <= u16::MAX as usize + 1
             && csr_to_csc.len() <= u16::MAX as usize + 1
@@ -3022,8 +3030,13 @@ impl SparseSlots {
         // identical segment boundaries for all worker counts.
         let mut long_rows = Vec::new();
         let mut residual_segments = Vec::new();
+        let mut diagonal = Vec::with_capacity(a.dim());
+        let mut csr_diagonal = Vec::with_capacity(a.dim());
         let mut offset = 0;
         for (i, row) in a.rows().enumerate() {
+            let slot = Self::first_diagonal(i, row);
+            csr_diagonal.push(slot);
+            diagonal.push(slot.map_or(usize::MAX, |p| csr_to_csc[offset + p]));
             let end = offset + row.len();
             if row.len() >= 2048 {
                 let first = residual_segments.len();
@@ -3044,8 +3057,46 @@ impl SparseSlots {
             long_rows,
             residual_segments,
             diagonal,
+            csr_diagonal,
         }))
     }
+}
+
+#[test]
+fn csr_diagonal_slots_read_live_values_at_zero_ulp() -> Result<()> {
+    // Match the first occurrence even in a raw row with repeated indices.
+    let row = [(2, 1.), (1, -0.), (1, 3.)];
+    assert_eq!(SparseSlots::first_diagonal(1, &row), Some(1));
+    assert_eq!(SparseSlots::first_diagonal(0, &row), None);
+
+    let trace = |workers| -> Result<_> {
+        let mut a = Matrix::new(4);
+        a.replace_row(0, vec![(0, 1.25), (1, -1.)]);
+        a.replace_row(1, vec![(0, -1.), (1, 1.)]);
+        a.replace_row(2, vec![(3, 1.)]);
+        a.replace_row(3, vec![(2, 1.), (3, 1.)]);
+        let mut f = SparseFactor::analyze_limited(&a, workers, usize::MAX)?;
+        assert_eq!(f.map.plan.csr_diagonal, [Some(0), Some(1), None, Some(1)]);
+        let mut bits = Vec::new();
+        for weak in [false, true] {
+            if weak {
+                a.freeze();
+                a.add(0, 0, 1e-9 - 0.25);
+                a.add(3, 3, -1.);
+            }
+            f.factor(&a)?;
+            let mut x = [0.; 4];
+            f.solve_rows(&a, &[1., -0.5, 0.25, 2.], &mut x);
+            assert_eq!(f.row_warnings, Some((false, weak)));
+            bits.extend(x.map(f64::to_bits));
+        }
+        Ok(bits)
+    };
+    let serial = trace(1)?;
+    for workers in [4, 8] {
+        assert_eq!(serial, trace(workers)?);
+    }
+    Ok(())
 }
 
 // Shared by recovery lanes for one frozen normal matrix. Scaling, pivots,
@@ -4096,8 +4147,7 @@ impl SparseFactor {
         // Borrow the solution as the component queue before loading b.
         self.row_warnings.get_or_insert_with(|| {
             let rank = self.backend.rank_warning(a.dim());
-            let weak =
-                !rank && weak_reference_warning(|i| a.row(i).iter().copied(), &mut self.work, x);
+            let weak = !rank && self.map.plan.weak_rows(a, &mut self.work, x);
             (rank, weak)
         });
         self.backend
