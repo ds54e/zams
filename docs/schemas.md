@@ -293,6 +293,13 @@ A flat segment cannot confirm a missing event. Glitches are checked
 separately and must meet both `--glitch-min-amp` and `--glitch-min-width`,
 even inside the voltage tolerance.
 
+An overshoot above a clock high or an undershoot below a clock low can
+count as a separate glitch. The samples on each side of the peak must
+settle within a voltage range of 1% of `--glitch-min-amp` for at least
+`--glitch-min-width`. When the minimum width is zero, the required
+settling time is `--delta-t`. The comparison measures the excursion from
+these levels and checks the width of analog pulses at half prominence.
+
 | Reason code | Meaning |
 | --- | --- |
 | `PASS` | All applicable checks passed. |
