@@ -287,6 +287,36 @@ fn repeated_sv_paths_preserve_compilation_order_and_checkpoint_identity() {
 }
 
 #[test]
+fn inverted_reductions_are_one_bit_before_context_sizing() {
+    let dir = std::env::temp_dir().join(format!("celox-reductions-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("dut.sv"),
+        "`define NOR(x) ~|x
+module dut(input logic [3:0] x, output logic [3:0] a,b,c,d,e,f,g);
+    assign a = `NOR(x);
+    assign b = ~&x;
+    assign c = ~^x;
+    assign d = 4'd5 & ~|x;
+    assign e = ^~(x[3:0]);
+    assign f = x ~^ 4'b0011;
+    assign g = ~(|x);
+endmodule",
+    )
+    .unwrap();
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let args = format!("--standalone --engine {engine} -s dut dut.sv");
+        let out = invoke_in(&dir, &args, "step x=9\nstep x=0\n");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "outputs a=0 b=1 c=1 d=0 e=1 f=5 g=14\noutputs a=1 b=1 c=1 d=1 e=1 f=12 g=15\n"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn native_preprocessing_handles_relative_includes_builtins_and_options() {
     assert_eq!(
         run_fixture("-s Word include.sv", "step a=9\n"),
