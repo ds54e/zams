@@ -4032,6 +4032,33 @@ Rq q 0 1k
 }
 
 #[test]
+fn short_spice_pulse_limits_reject_a_ten_ps_drive() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule sar(output reg d); initial begin d=0; #5 d=1; #10 d=0; end endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"d"}]}}}"#,
+    );
+    b.put(
+        "dut.sp",
+        "pulse\nVdd vdd 0 1\nR1 d 0 1k\n.tran 1p 40p\n.end",
+    );
+    for limit in ["50p", "0.05n"] {
+        let out = b.cosim("dut.sp", &["--min-pulse-ps", limit]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("pulse below --min-pulse-ps"));
+    }
+    let saved = success(b.cosim(
+        "dut.sp",
+        &["--min-pulse-ps", "10p", "--save-at", "20p", "pulse.ckp"],
+    ));
+    assert!(saved.lines().any(|line| line == "branch.t_requested=20"));
+}
+
+#[test]
 fn pulse_failure_leaves_all_cosim_destinations_unpublished() {
     let b = Bench::new();
     b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg q=0); initial begin #1 q=1; #1 q=0; end endmodule");

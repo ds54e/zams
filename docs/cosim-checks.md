@@ -67,7 +67,12 @@ An empty selection succeeds. Unknown literal names and malformed logs
 give exit 3, invalid options give exit 2 and output failures give exit 6.
 
 Use `--min-pulse-ps` to check complete logic pulses during cosimulation or
-event export. An `a2d` edge completes when the receiver reaches the opposite
+event export. Both this option and `cosim --save-at` accept plain picoseconds
+and short SPICE durations with `f`, `p`, `n` or `u`. For example, `50`, `50p`,
+`50ps`, `0.05n` and `0.05ns` all mean 50 ps. A bare `m` still scales
+picoseconds by 0.001. Write `ms` for milliseconds.
+
+An `a2d` edge completes when the receiver reaches the opposite
 known level. For example, `0 → X → 1 → X → 0` measures from the 1 to the final
 0. Returning through X to the same level adds no edge. Z interrupts the pulse.
 No complete pulse gives exit 5. A short pulse gives exit 1 and recording

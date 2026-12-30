@@ -19,11 +19,16 @@ pub fn integer<T: FromStr<Err = std::num::ParseIntError>>(
 pub fn picoseconds(s: &str) -> Option<(String, i64)> {
     let (digits, power) = decimal(s.strip_prefix('+').unwrap_or(s))?;
     let unit = &s[s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len()..];
-    let explicit = unit.get(1..).is_some_and(|suffix| {
-        ["s", "sec", "second", "seconds"]
-            .iter()
-            .any(|name| suffix.eq_ignore_ascii_case(name))
-    });
+    // Short SPICE durations use seconds as their base. Keep the existing
+    // milli- and kilo-picosecond scales (1000m = 1 ps, 1k = 1000 ps).
+    let explicit = ["f", "p", "n", "u"]
+        .iter()
+        .any(|scale| unit.eq_ignore_ascii_case(scale))
+        || unit.get(1..).is_some_and(|suffix| {
+            ["s", "sec", "secs", "second", "seconds"]
+                .iter()
+                .any(|name| suffix.eq_ignore_ascii_case(name))
+        });
     Some((digits, power.saturating_add(if explicit { 12 } else { 0 })))
 }
 
@@ -79,6 +84,18 @@ mod tests {
         }
         assert!(whole_ps("999fs").is_err());
         assert!(whole_ps("18446744073709551.616k").is_err());
+    }
+
+    #[test]
+    fn short_spice_durations_use_the_same_decimal_picoseconds() {
+        for s in [
+            "50", "50ps", "0.05ns", "50p", "5E1P", "0.05N", "5e4f", ".00005u",
+        ] {
+            assert_eq!(picoseconds(s), picoseconds("50"), "{s}");
+            assert_eq!(whole_ps(s), Ok(50), "{s}");
+        }
+        assert_eq!(picoseconds(".125p"), picoseconds("125fs"));
+        assert!(whole_ps("999f").is_err());
     }
 
     #[test]

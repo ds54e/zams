@@ -2195,7 +2195,7 @@ fn vcd_pulse_limit_accepts_long_picosecond_units() {
         "--min-pulse-ps",
     ];
     f.success(&[&args[..], &["10psec"]].concat());
-    for limit in ["50ps", "50psec", "0.05NSEC"] {
+    for limit in ["50ps", "50psec", "0.05NSEC", "50p", "0.05n"] {
         let run = f.run(&[&args[..], &[limit]].concat());
         assert!(
             !run.status.success() && String::from_utf8_lossy(&run.stderr).contains("pulse below"),
