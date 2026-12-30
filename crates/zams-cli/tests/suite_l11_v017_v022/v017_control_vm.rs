@@ -2296,3 +2296,81 @@ L1 l 0 L='1u*{expr}'
     };
     assert_eq!(ac("2**-v(x)^2"), ac("2^(-(v(x)^2))"));
 }
+
+#[test]
+fn issue_1454_control_device_measurements_match_accepted_card_readings() {
+    let b = Bench::new();
+    let circuit = "edge
+V1 a 0 PULSE(0 5 1.03u 10n 10n 2u 5u)
+V2 a b 0
+R1 b c 100
+C1 c 0 100p
+M1 d c 0 0 nm W=10u L=1u
+Vd dd 0 5
+V3 dd d 0
+.model nm NMOS(level=1 vto=0.6 kp=2e-4)
+.save all @r1[i] @r1[p] @m1[id]
+.tran 0.1u 5u";
+    let commands = "meas tran peak max @r1[i]
+meas tran charge integ @r1[i] from=0 to=2u
+meas tran drain find @m1[id] at=1.045u
+meas tran power max @r1[p]";
+    let cards = b.run(&format!(
+        "{circuit}\n{}\n.end",
+        commands.replace("meas ", ".meas ")
+    ));
+    assert!(printed(&cards, ".meas peak")[0] > 0.031);
+    both_modes(
+        &format!("{circuit}\n.control\nrun\n{commands}\n.endc\n.end"),
+        |_, out| {
+            for name in ["peak", "charge", "drain", "power"] {
+                let label = format!(".meas {name}");
+                assert_eq!(printed(out, &label), printed(&cards, &label), "{out}");
+            }
+        },
+    );
+}
+
+#[test]
+fn issue_1454_named_and_inline_probes_see_pulses_between_print_samples() {
+    let deck = "coarse grid
+v1 in 0 pwl(0 0 1.03u 0 1.04u 5 1.06u 5 1.07u 0)
+r1 in out1 1k
+r2 out1 x 1k
+v2 x 0 0
+r3 in out2 1k
+r4 out2 0 3k
+r5 in out3 3k
+r6 out3 0 1k
+.control
+tran 0.1u 5u
+set target=out3
+meas tran late max v($target)
+foreach n out1 out2
+  meas tran var_$n max v($n)
+end
+meas tran branch max v2#branch
+meas tran bare max out1
+meas tran quoted max 'v(out1)'
+meas tran plot max tran1.v(out1)
+meas tran diff max v(in)-v(out1)
+let sampled=v(out1)
+meas tran grid max sampled
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        for (key, expected) in [
+            ("late", 1.25),
+            ("var_out1", 2.5),
+            ("var_out2", 3.75),
+            ("branch", 0.0025),
+            ("bare", 2.5),
+            ("quoted", 2.5),
+            ("plot", 2.5),
+            ("diff", 2.5),
+            ("grid", 0.),
+        ] {
+            assert_eq!(printed(out, &format!(".meas {key}")), [expected], "{out}");
+        }
+    });
+}

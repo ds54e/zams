@@ -88,27 +88,80 @@ impl Accepted {
         Ok(fields.join(" "))
     }
 
-    fn bind(&mut self, text: &str, deck: &LoadedDeck, c: &Circuit) {
+    fn bind(
+        &mut self,
+        text: &str,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        choices: &BTreeMap<String, BTreeSet<String>>,
+    ) {
         // A placeholder lets the measurement grammar identify probes even
         // before a loop variable or an earlier measurement has a value. A
         // WHEN expression containing a second probe still needs both inputs.
-        let Ok(spec) = native_tran(text, |term| {
+        let limit = |term: &str| {
             let term = term.to_ascii_lowercase();
             if term.contains("v(") || term.contains("i(") {
                 return Err("expected a scalar limit".into());
             }
             Ok(0.)
-        }) else {
-            return;
         };
-        for signal in spec.signals().into_iter().flatten() {
-            let key = signal.label();
-            if self.columns.contains_key(&key) {
-                continue;
+        if let Ok(spec) = native_tran(text, limit) {
+            for signal in spec.signals().into_iter().flatten() {
+                self.bind_key(&signal.label(), deck, c, choices);
             }
-            if let Ok(probe) = raw::bind_signal(deck, c, &key) {
-                self.columns.insert(key, (probe, Vec::new()));
+        } else if let Ok(spec) = measure::Measure::control("tran", cards::split(text).1, limit) {
+            // Visit the leaves of inline expressions, leaving let vectors
+            // and other computed results on their original plot grid.
+            let keys = std::cell::RefCell::new(BTreeSet::new());
+            for signal in spec.signals().into_iter().flatten() {
+                if let crate::deck::Probe::Voltage(expr) = &signal.probe {
+                    let _ = check_expression(expr, |key| {
+                        keys.borrow_mut().insert(key.to_owned());
+                        Ok(())
+                    });
+                }
             }
+            for key in keys.into_inner() {
+                self.bind_key(&key, deck, c, choices);
+            }
+        }
+    }
+
+    fn bind_key(
+        &mut self,
+        key: &str,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        choices: &BTreeMap<String, BTreeSet<String>>,
+    ) {
+        let key = key
+            .split_once('.')
+            .filter(|(prefix, _)| {
+                prefix
+                    .strip_prefix("tran")
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+            })
+            .map_or(key, |(_, tail)| tail);
+        let mut bind = |name: &str| {
+            if self.columns.contains_key(name) {
+                return;
+            }
+            if let Some(probe) = saved_vector(name, |label| raw::bind_signal(deck, c, label).ok()) {
+                self.columns.insert(name.into(), (probe, Vec::new()));
+            }
+        };
+        if let Some((_, suffix)) = key.split_once('$') {
+            let var = suffix
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap();
+            if let Some(values) = choices.get(var) {
+                for value in values {
+                    bind(&key.replace(&format!("${var}"), value));
+                }
+            }
+        } else {
+            bind(key);
         }
     }
 
@@ -214,6 +267,7 @@ pub(super) struct State {
     wr: raw::Wrdata,
     devices: BTreeSet<String>,
     tran_commands: BTreeSet<String>,
+    probe_choices: BTreeMap<String, BTreeSet<String>>,
     tran_readings_only: bool,
     pub(super) analyses_only: bool,
     tran_samples_before: usize,
@@ -426,6 +480,7 @@ impl State {
         // solver drops the circuit, using the same sampler as .save.
         let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
+        let mut probe_choices = BTreeMap::<String, BTreeSet<String>>::new();
         let mut tran_readings_only = true;
         let mut analyses_only = true;
         for (_, text) in program {
@@ -445,6 +500,28 @@ impl State {
                     "meas" | "measure" => cards::split(args).0.eq_ignore_ascii_case("tran"),
                     _ => false,
                 };
+            // A script can select its probe after the transient has finished.
+            // Keep the literal choices so only those columns need recording.
+            if cmd == "foreach" {
+                let (var, list) = cards::split(args);
+                if let Ok(values) = crate::front::tokens(list) {
+                    probe_choices
+                        .entry(var.to_ascii_lowercase())
+                        .or_default()
+                        .extend(values.into_iter().map(str::to_ascii_lowercase));
+                }
+            } else if cmd == "set" {
+                if let Ok(fields) = crate::front::comma_fields(args) {
+                    for assignment in fields.windows(3) {
+                        if let [var, "=", value] = assignment {
+                            probe_choices
+                                .entry(var.to_ascii_lowercase())
+                                .or_default()
+                                .insert(value.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
             if matches!(cmd.as_str(), "meas" | "measure") {
                 let (analysis, body) = cards::split(args);
                 if analysis.eq_ignore_ascii_case("tran") {
@@ -505,6 +582,7 @@ impl State {
             wr: Default::default(),
             devices,
             tran_commands,
+            probe_choices,
             tran_readings_only,
             analyses_only,
             tran_samples_before: 0,
@@ -534,19 +612,22 @@ impl State {
             // parameter can be shadowed by a let before the command runs.
             if body.contains('$') {
                 let template = Accepted::template(body)?;
-                let expanded = self.expand(&template).unwrap_or(template);
-                let text = format!("tran {expanded}");
-                self.accepted.bind(&text, deck, c);
+                self.accepted
+                    .bind(&format!("tran {template}"), deck, c, &self.probe_choices);
+                if let Ok(expanded) = self.expand(&template) {
+                    self.accepted
+                        .bind(&format!("tran {expanded}"), deck, c, &self.probe_choices);
+                }
                 continue;
             }
             let text = format!("tran {body}");
             let Ok(mut spec) = native_tran(&text, crate::expr::measurement_scalar) else {
-                self.accepted.bind(&text, deck, c);
+                self.accepted.bind(&text, deck, c, &self.probe_choices);
                 continue;
             };
             if spec.signals().iter().all(Option::is_none)
                 || spec.bind_names(deck).is_err()
-                || spec.start(c).is_err()
+                || spec.start_in_deck(deck, c).is_err()
             {
                 continue;
             }
@@ -1231,8 +1312,31 @@ impl State {
         &self,
         p: &Data,
         spec: &measure::Measure,
-        publish: impl FnMut(Option<f64>, MeasOutcome),
+        mut publish: impl FnMut(Option<f64>, MeasOutcome),
     ) -> Result<()> {
+        if !p.accepted.columns.is_empty() && spec.signals().iter().any(Option::is_some) {
+            // A let vector requires the print grid. Propagate actual evaluation
+            // errors instead of retrying the expression at different times.
+            let measured = spec.on_vectors(
+                &p.accepted.times,
+                &[],
+                |key, _| {
+                    let v = self.eval_accepted(key)?;
+                    Ok(v.data
+                        .iter()
+                        .map(|z| Operand {
+                            value: z.re,
+                            scale: 0.,
+                        })
+                        .collect())
+                },
+                &mut publish,
+            );
+            match measured {
+                Err(e) if e.is::<expr::UnknownVector>() => (),
+                result => return result,
+            }
+        }
         spec.on_vectors(
             &p.scale.axis,
             &p.scale.outer,

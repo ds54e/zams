@@ -361,6 +361,26 @@ impl State {
             _ => Err(UnknownVector(format!("unknown vector {name} in {plot}")).into()),
         }
     }
+    pub(super) fn eval_accepted(&self, s: &str) -> Result<Vector> {
+        Context::Accepted(self).eval(s)
+    }
+
+    fn accepted_vector(&self, name: &str) -> Result<Vector> {
+        let p = &self.plots[&self.current];
+        let key = name
+            .strip_prefix(&self.current)
+            .and_then(|s| s.strip_prefix('.'))
+            .unwrap_or(name);
+        if p.restricted_saves {
+            self.lookup(name)?;
+        }
+        if !p.let_names.contains(key) && !self.plots["const"].vars.contains_key(key) {
+            if let Some((_, values)) = p.accepted.columns.get(key) {
+                return Ok(Vector::real(values.iter().map(|v| v.value).collect()));
+            }
+        }
+        Err(UnknownVector(format!("{name} requires plot samples")).into())
+    }
     pub(super) fn eval(&self, s: &str) -> Result<Vector> {
         Context::Plot(self).eval(s)
     }
@@ -460,6 +480,7 @@ pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> 
 
 enum Context<'a> {
     Plot(&'a State),
+    Accepted(&'a State),
     Limit(&'a State),
     Check(&'a dyn Fn(&str) -> Result<()>),
 }
@@ -510,7 +531,7 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn units(&self) -> Units {
         match self.context {
-            Context::Plot(state) | Context::Limit(state) => state.units,
+            Context::Plot(state) | Context::Accepted(state) | Context::Limit(state) => state.units,
             Context::Check(_) => Units::Native,
         }
     }
@@ -578,8 +599,9 @@ impl Parser<'_> {
             match self.context {
                 Context::Limit(state) if active => return state.lookup_limit(name),
                 Context::Plot(state) if active => return state.lookup(name),
+                Context::Accepted(state) if active => return state.accepted_vector(name),
                 Context::Check(check) => check(name)?,
-                Context::Plot(_) | Context::Limit(_) => (),
+                Context::Plot(_) | Context::Accepted(_) | Context::Limit(_) => (),
             }
             Ok(Vector::scalar(0.))
         };
