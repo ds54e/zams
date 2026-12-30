@@ -217,18 +217,25 @@ pub(crate) fn protect_reports(is_input: impl Fn(&Path) -> bool) -> Result<()> {
     if !outcome::json() {
         return Ok(());
     }
-    let mut report = outcome::report();
+    check_report_inputs(&mut outcome::report(), is_input)
+}
+
+fn check_report_inputs(report: &mut Outcome, is_input: impl Fn(&Path) -> bool) -> Result<()> {
+    if let Some(message) = &report.report_conflict {
+        return Err(outcome::output(message));
+    }
     if let Some(path) = report
         .csv_files
         .iter()
         .chain(&report.json_files)
         .find(|p| is_input(p))
     {
-        let error = outcome::output(format!("output would overwrite input {}", path.display()));
+        let message = format!("output would overwrite input {}", path.display());
         // JSON can also be published on failure, including a failed trial.
         report.json_files.clear();
         report.csv_files.clear();
-        return Err(error);
+        report.report_conflict = Some(message.clone());
+        return Err(outcome::output(message));
     }
     Ok(())
 }
@@ -963,6 +970,12 @@ fn publish(command: &str, text: &str) -> Result<()> {
     }
     let (csv_files, json_files, no_clobber, complete, data) = {
         let mut report = outcome::report();
+        // A best-effort dependency scan may have discarded the load error.
+        if report.exit == Exit::Ok {
+            if let Some(message) = &report.report_conflict {
+                return Err(outcome::output(message));
+            }
+        }
         let csv_files = std::mem::take(&mut report.csv_files);
         let json_files = std::mem::take(&mut report.json_files);
         let complete = !matches!(report.exit, Exit::Input | Exit::Exec);
@@ -1017,24 +1030,28 @@ pub fn finish(command: &str, args: &[String]) -> String {
         let mut r = outcome::report();
         (std::mem::take(&mut r.body), r.exit, r.artifacts.len())
     };
-    // Usage errors can precede the regular deck load. Use the batch
-    // reader's partial input inventory before replacing an existing report.
-    if exit == Exit::Usage && !outcome::report().json_files.is_empty() {
-        let positional = args
-            .iter()
-            .filter(|a| *a != "--json")
-            .nth(1)
-            .filter(|arg| crate::DECK_GRAMMAR.positional(command, arg).is_some());
-        if let Some(name) = args
-            .windows(2)
-            .find(|p| p[0] == "--netlist")
-            .map(|p| &p[1])
-            .or(positional)
-        {
-            crate::batch_plan::protect_existing_reports(&crate::cards::deck_path(
-                Path::new("."),
-                name,
-            ));
+    // An invalid flag can precede the positional deck. Check every possible
+    // deck operand, skipping the output paths themselves. With no operands
+    // a usage diagnostic can still replace a stale report.
+    if exit == Exit::Usage && outcome::report().json_files.iter().any(|p| p.exists()) {
+        let mut words = args.iter().filter(|a| *a != "--json").skip(1);
+        while let Some(arg) = words.next() {
+            if presentation(command, arg) || arg == "--json-out" {
+                words.next();
+                continue;
+            }
+            let name = if arg == "--netlist" {
+                let Some(name) = words.next() else { break };
+                name
+            } else if crate::DECK_GRAMMAR.positional(command, arg).is_some() {
+                arg
+            } else {
+                continue;
+            };
+            let path = crate::cards::deck_path(Path::new("."), name);
+            if path.is_file() {
+                crate::batch_plan::protect_existing_reports(&path);
+            }
         }
     }
     let text = String::from_utf8_lossy(&bytes);
@@ -1051,6 +1068,20 @@ pub fn finish(command: &str, args: &[String]) -> String {
         r.record(Exit::Exec, &e.to_string());
         render(command, "", &r, true).expect("empty report")
     })
+}
+
+#[test]
+fn issue_1559_swallowed_load_error_still_blocks_later_reports() {
+    let mut report = Outcome {
+        json_files: vec!["models.inc".into()],
+        csv_files: vec!["results.csv".into()],
+        ..Default::default()
+    };
+    let first =
+        check_report_inputs(&mut report, |path| path == Path::new("models.inc")).unwrap_err();
+    assert!(report.json_files.is_empty() && report.csv_files.is_empty());
+    let later = check_report_inputs(&mut report, |_| false).unwrap_err();
+    assert_eq!(later.to_string(), first.to_string());
 }
 
 #[test]

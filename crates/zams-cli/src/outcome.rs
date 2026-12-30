@@ -286,6 +286,7 @@ pub struct Outcome {
     pub no_clobber: bool,
     pub json_files: Vec<std::path::PathBuf>,
     pub csv_files: Vec<std::path::PathBuf>,
+    pub report_conflict: Option<String>,
 }
 impl Outcome {
     pub fn internal_failure(&mut self) {

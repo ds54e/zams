@@ -113,11 +113,23 @@ R2 c 0 50
         b.write(file, "bad data");
         reject(&["op", deck, "--json-out", file], file);
     }
-    let (exit, _, _) = b.run(&["op", "test.sp", "--bogus", "--json-out", "models.inc"]);
-    assert_eq!(exit, 2);
-    assert_eq!(
-        fs::read_to_string(b.0.join("models.inc")).unwrap(),
-        ".param rx=1k\n"
+    for args in [
+        ["op", "test.sp", "--bogus", "--json-out", "models.inc"],
+        ["op", "--bogus", "test.sp", "--json-out", "models.inc"],
+    ] {
+        assert_eq!(b.run(&args).0, 2);
+        assert_eq!(
+            fs::read_to_string(b.0.join("models.inc")).unwrap(),
+            ".param rx=1k\n"
+        );
+    }
+    b.write(
+        "broken.sp",
+        "partial load\n.include missing.inc\n.include models.inc\n.end",
+    );
+    reject(
+        &["op", "broken.sp", "--json-out", "models.inc"],
+        "models.inc",
     );
 }
 
