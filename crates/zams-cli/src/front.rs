@@ -3056,7 +3056,8 @@ impl<'a> Template<'a> {
                     let header = step_header(split(&line.text).1).unwrap();
                     let name = header.name.to_ascii_lowercase();
                     let binding = if sources::step_source(split(&line.text).1).is_some()
-                        && sources::step_target(root, &name) != sources::StepTarget::Parameter
+                        && sources::checked_step_target(root, &name, line)?
+                            != sources::StepTarget::Parameter
                     {
                         ParamBinding::Root
                     } else {
@@ -5229,6 +5230,35 @@ fn parse_bound_lines(
     };
     deck.parameters.append(&mut params);
     Ok(deck)
+}
+
+// Keep symbolic bias, timing and multiplicity on the same side of the
+// restored PWL clause as on an ordinary inline source.
+pub(crate) fn inline_file_waveform(
+    text: &str,
+    points: &crate::spectre::pwl::Points,
+) -> Result<String> {
+    let (text, multiplier) = if text.starts_with(['i', 'I']) {
+        crate::cards::take_scalar_option(text, "m")?
+    } else {
+        (Cow::Borrowed(text), None)
+    };
+    let (name, args) = split(&text);
+    let source = sources::Clauses::file(name, args)?;
+    let [p, n] = source.pins;
+    let prefix = format!(
+        "{name} {p} {n} {} {}",
+        source.dc.join(" "),
+        source.ac.join(" ")
+    );
+    let mut line = crate::spectre::pwl::Files::inline(&prefix, points)?;
+    if !source.pwl_options.is_empty() {
+        write!(line, " {}", source.pwl_options.join(" "))?;
+    }
+    if let Some(m) = multiplier {
+        write!(line, " m={m}")?;
+    }
+    Ok(line)
 }
 
 // The native reader accepts scale factors but not trailing unit labels.
@@ -12105,7 +12135,8 @@ impl<'a> Expansion<'a> {
                     };
                     let name = name.to_ascii_lowercase();
                     if sources::step_target(b, &name) == sources::StepTarget::Deferred
-                        && sources::step_target(&block, &name) == sources::StepTarget::Parameter
+                        && sources::checked_step_target(&block, &name, line)?
+                            == sources::StepTarget::Parameter
                         && !matches!(block.binding(&name), ParamBinding::Root)
                         && !matches!(b.binding(&name), ParamBinding::Root)
                     {

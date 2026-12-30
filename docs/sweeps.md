@@ -8,7 +8,9 @@ to read the transient measurements. For deck syntax, see the
 
 ## Element and temperature sweeps
 
-`.step R1 1k 3k 1k` runs the analysis at 1, 2 and 3 kΩ. A bare name selects a top-level independent source or scalar R/C/L instance before a parameter of the same name. When a passive uses its own declared parameter, as in `CL out 0 {cl/2}`, `.step CL` sweeps that parameter. Use `.step param R1 ...` to select the parameter explicitly. Unknown targets stop the run.
+`.step R1 1k 3k 1k` runs the analysis at 1, 2 and 3 kΩ. A bare name selects a top-level independent source or scalar R/C/L instance before a parameter of the same name. Unknown targets stop the run.
+
+If a passive depends on a parameter of the same name, the bare step sweeps the parameter. For example, with `.param cl=1p ceff={cl/2}` and `CL out 0 {ceff}`, `.step CL list 6p` gives 3 pF. If only other expressions use the parameter, a SPICE deck stops with an ambiguity error. In a mixed Spectre deck the device step keeps that parameter independent. Use `.step param CL list 6p` to select the parameter explicitly.
 
 Each column in a SPICE `.data` sweep must name a top-level parameter or a free parameter in an expression. A declaration local to a `.subckt` does not qualify.
 
@@ -53,6 +55,10 @@ For `zams -b circuit.sp`, put solver options first. Issue analyses inside `.cont
 ```
 
 Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` computes a separate vector for each plot. `print p` and `echo "result = $&p"` report each plot in run order, including when redirected with `>` or `>>`. A literal message or a list of explicitly named vectors such as `print op1.p op2.p` prints once. `write` saves every RAW plot and `wrdata` concatenates text rows in run order. Use `setplot` to select one plot. A nested `dc` keeps all curves in one plot, including resistor and temperature sweeps. The vector `outer_value` gives the outer coordinate of each sample.
+
+A sweep shares one control flow and one set of circuit edits. After an analysis, `if`, `while` and `dowhile` evaluate the condition on every active plot. If the truth values differ, the script stops before taking a branch or continuing a loop. The same check applies to `foreach` lists and to the targets and values of `alter`, `alterparam` and `altermod`. Use `setplot op1` to decide from one plot, or run the points separately for independent decisions.
+
+Substitutions in `set` and writes to shared `const` variables must also agree across plots. For example, `let count=count+1` increments a shared counter once. If any plot has its own vector or measurement named `count`, an unqualified `let count=...` writes a local value on every plot and leaves `const.count` unchanged.
 
 In direct and batch runs, a `.control` block inside an `.alter` case runs only for that case. Cases without a local block inherit the base script or the deck analyses. Use `run` in a local block to execute the deck analyses with that case's changes.
 

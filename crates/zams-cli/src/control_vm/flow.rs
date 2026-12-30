@@ -132,10 +132,9 @@ impl Flow {
     ) -> Result<Option<usize>> {
         let (cmd, args) = cards::split(&program[pc].1);
         let target = self.target[pc];
-        let condition = |s: &str| -> Result<bool> { Ok(vm.scalar(&vm.expand(s)?)? != 0.) };
         Ok(Some(match cmd.to_ascii_lowercase().as_str() {
             "if" | "while" => {
-                if condition(args)? {
+                if vm.condition(args)? {
                     pc + 1
                 } else {
                     target + 1
@@ -146,7 +145,8 @@ impl Flow {
             "foreach" => {
                 let (name, list) = cards::split(args);
                 let name = name.to_ascii_lowercase();
-                let mut values = crate::front::tokens(&vm.expand(list)?)?
+                let list = vm.shared_expansion("foreach list", list)?;
+                let mut values = crate::front::tokens(&list)?
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
@@ -165,7 +165,7 @@ impl Flow {
                 let (start, expr) = cards::split(&program[target].1);
                 match start.to_ascii_lowercase().as_str() {
                     "while" => target,
-                    "dowhile" if condition(expr)? => target + 1,
+                    "dowhile" if vm.condition(expr)? => target + 1,
                     "foreach" => {
                         let frame = self.stack.last_mut().ok_or("missing foreach frame")?;
                         if let Some(value) = frame.values.next() {
@@ -463,10 +463,60 @@ pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
 }
 
 impl State {
+    // A sweep shares its program counter and circuit edits. Compare the
+    // actual decision (including substitutions) before committing either.
+    // Keep the current plot's provenance without requiring identical
+    // spellings for expressions that evaluate to the same decision.
+    pub(super) fn shared_value<T: PartialEq, P>(
+        &mut self,
+        what: &str,
+        evaluate: impl Fn(&Self) -> Result<(T, P)>,
+    ) -> Result<(T, P)> {
+        let (value, provenance) = evaluate(self)?;
+        for mut plot in self.sweep_plots(&self.current) {
+            if plot == self.current {
+                continue;
+            }
+            std::mem::swap(&mut self.current, &mut plot);
+            let other = evaluate(self);
+            std::mem::swap(&mut self.current, &mut plot);
+            if other?.0 != value {
+                return Err(format!(
+                    "{what} differs across .step or .alter plots {plot} and {}. Use setplot to select one run",
+                    self.current
+                ).into());
+            }
+        }
+        Ok((value, provenance))
+    }
+
+    pub(super) fn shared_expansion(&mut self, what: &str, text: &str) -> Result<String> {
+        if !text.contains('$') {
+            return self.expand(text);
+        }
+        let (expanded, ()) = self.shared_value(what, |vm| Ok((vm.expand(text)?, ())))?;
+        Ok(expanded)
+    }
+
+    fn condition(&mut self, expr: &str) -> Result<bool> {
+        let (decision, _) = self.shared_value("condition", |vm| {
+            let expanded = vm.expand(expr)?;
+            Ok((vm.scalar(&expanded)? != 0., expanded))
+        })?;
+        Ok(decision)
+    }
+
     pub fn alter(&mut self, origin: &SourceLine, cmd: &str, args: &str) -> Result<()> {
-        let (target, param, rhs) = alter_args(args)?;
-        let value = self.scalar(rhs)?;
-        let name = target.to_ascii_lowercase();
+        let ((name, param, value), expanded) = self.shared_value(cmd, |vm| {
+            let expanded = vm.expand(args)?;
+            let (target, param, rhs) = alter_args(&expanded)?;
+            let edit = (
+                target.to_ascii_lowercase(),
+                param.to_ascii_lowercase(),
+                vm.scalar(rhs)?,
+            );
+            Ok((edit, expanded))
+        })?;
         if cmd == "alterparam" {
             if !param.is_empty() {
                 return Err("expected alterparam NAME=VALUE".into());
@@ -482,9 +532,9 @@ impl State {
                     .or_default()
             };
             edits.push(Edit {
-                param: param.to_ascii_lowercase(),
+                param,
                 value,
-                command: format!("{origin}: .control {cmd} {args}"),
+                command: format!("{origin}: .control {cmd} {expanded}"),
             });
         }
         Ok(())

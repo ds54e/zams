@@ -2305,7 +2305,20 @@ impl Template {
                 // Check embedded SPICE in the selected instance scope. The
                 // solver still owns the .ic clamp and its source location.
                 let name = SpiceTemplate::spice_card_name(name, args);
-                if name.eq_ignore_ascii_case(".tran") {
+                if name.eq_ignore_ascii_case(".step") {
+                    // bind_steps already chose the device operand or parameter.
+                    // Only V/I biases still need native element binding.
+                    if let Some(step) = crate::front::step_header(args)
+                        .filter(|s| !s.explicit_param && !s.name.starts_with(['v', 'V', 'i', 'I']))
+                    {
+                        let (first, rest) = crate::cards::positional(args);
+                        card.text = if first == step.name {
+                            format!(".step param {args}")
+                        } else {
+                            format!(".step {first} param {rest}")
+                        };
+                    }
+                } else if name.eq_ignore_ascii_case(".tran") {
                     let window = declarations
                         .startup
                         .spice(args, Some(&line.origin))

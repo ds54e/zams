@@ -2250,3 +2250,261 @@ V1 x 0 4
         assert_eq!(out.matches("op  1 point").count(), 4);
     }
 }
+
+#[test]
+fn let_updates_the_visible_vector_before_a_same_named_constant() {
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.op
+.meas dc pk find v(out) at=0
+.control
+let out=0
+let pk=0
+run
+let out=v(out)*2
+let pk=pk*3
+print out pk const.out const.pk
+if out > 0.9
+echo PASS
+else
+echo FAIL
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "out"), [1.]);
+        assert_eq!(printed(out, "pk"), [1.5]);
+        assert_eq!(printed(out, "const.out"), [0.]);
+        assert_eq!(printed(out, "const.pk"), [0.]);
+        assert!(out.contains("PASS") && !out.contains("FAIL"), "{out}");
+    });
+    let plots = "user vector
+V1 out 0 0.5
+.control
+op
+let gain=v(out)
+setplot const
+let gain=0
+setplot op1
+let gain=v(out)*10
+print gain const.gain
+.endc
+.end";
+    both_modes(plots, |_, out| {
+        assert_eq!(printed(out, "gain"), [5.]);
+        assert_eq!(printed(out, "const.gain"), [0.]);
+    });
+}
+
+#[test]
+fn let_updates_each_shadowing_plot_but_a_shared_counter_only_once() {
+    let deck = "stepped
+.param vs=1
+V1 out 0 {vs}
+.step param vs list 1 2
+.control
+let out=0
+let count=0
+op
+let out=v(out)*2
+let count=count+1
+print out
+echo count=$&count
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "out"), [2., 4.]);
+        assert_eq!(out.matches("count=1\n").count(), 1, "{out}");
+    });
+}
+
+#[test]
+fn let_shadows_const_on_every_plot_when_only_one_measurement_resolves() {
+    let deck = "uneven measurement
+.param rr=9k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 9k 1k
+.dc V1 0 1 0.5
+.meas dc pk find v(in) when v(out)=0.9
+.control
+let pk=7
+run
+let pk=pk+1
+print dc1.pk dc2.pk const.pk
+.endc
+.end";
+    let measure = "meas dc pk find v(in) when v(out)=0.9";
+    let control = deck
+        .replace(&format!(".{measure}\n"), "")
+        .replace("run\n", &format!("run\n{measure}\n"));
+    for deck in [deck, &control] {
+        for (order, expected) in [("9k 1k", [2., 8.]), ("1k 9k", [8., 2.])] {
+            for flags in [&[][..], &["-b"]] {
+                let b = Bench::new();
+                let out = b
+                    .command(&deck.replace("9k 1k", order))
+                    .args(flags)
+                    .arg("bench.sp")
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(5), "{out:?}");
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(
+                    err.matches("measurement pk did not resolve").count(),
+                    1,
+                    "{err}"
+                );
+                let text = String::from_utf8(out.stdout).unwrap();
+                assert_eq!(printed(&text, "dc1.pk"), [expected[0]], "{text}");
+                assert_eq!(printed(&text, "dc2.pk"), [expected[1]], "{text}");
+                assert_eq!(printed(&text, "const.pk"), [7.], "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn control_rejects_conflicting_sweep_decisions_before_branching_or_editing() {
+    let deck = "limit
+.param rr=9k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 9k 1k
+.control
+let flag=0
+let x=0
+let slots=vector(2)
+op
+COMMAND
+.endc
+.end";
+    let cases = [
+        deck.to_owned(),
+        deck.replace("list 9k 1k", "list 1k 9k"),
+        deck.replace(".step param rr list 9k 1k", "")
+            .replace("\n.endc", "\n.endc\n.alter low\n.param rr=1k"),
+    ];
+    for case in cases {
+        for command in [
+            "if v(out) > 0.8\necho FAIL $&v(out)\nelse\necho PASS $&v(out)\nend",
+            "let flag = v(out) > 0.8\nif flag\necho PASS\nelse\necho FAIL\nend",
+            "let x=1/v(out)\nalter v1=x\nop\nprint v(out)",
+            "let const.flag=$&v(out)\nif flag\necho PASS\nend",
+            "let slots[v(out)>0.8]=1\nif slots[1]\necho PASS\nend",
+            "set x=$&v(out)\nif $x > 0.8\necho PASS\nend",
+            "meas op flag max v(out)\nif flag > 0.8\necho PASS\nend",
+            "set temp=v(out)\nop",
+            "while $&v(out) > 0.8\nquit\nend",
+            "dowhile v(out) > 0.8\nend",
+            "foreach value $&v(out)\necho $value\nend",
+            "alter v1 = 1/v(out)\nop\nprint v(out)",
+            "alter v1 = 1/$&v(out)\nop\nprint v(out)",
+        ] {
+            for flags in [&[][..], &["-b"]] {
+                let b = Bench::new();
+                let out = b
+                    .command(&case.replace("COMMAND", command))
+                    .args(flags)
+                    .arg("bench.sp")
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(3), "{command}: {out:?}");
+                let message = String::from_utf8(out.stderr).unwrap();
+                assert!(
+                    message.contains("differs across") && message.contains("setplot"),
+                    "{message}"
+                );
+                assert!(!String::from_utf8_lossy(&out.stdout).contains("PASS"));
+            }
+        }
+    }
+}
+
+#[test]
+fn alter_errors_identify_the_expanded_foreach_command() {
+    let deck = "bad target
+V1 out 0 1
+.control
+foreach value 2k 3k
+alter missing = $value
+op
+end
+.endc
+.end";
+    for flags in [&[][..], &["-b"]] {
+        let b = Bench::new();
+        let out = b
+            .command(deck)
+            .args(flags)
+            .arg("bench.sp")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            message.contains(".control alter missing = 2k: unknown alter target"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn control_accepts_agreeing_sweep_decisions_and_explicit_plot_selection() {
+    let deck = "limit
+.param rr=9k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 9k 1k
+.control
+op
+if v(out) > 0.4
+print v(out)
+end
+alter v1=2*v(in)
+op
+print v(in)
+setplot op2
+if v(out) < 0.8
+echo LOW
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(out)"), [0.9, 0.5]);
+        assert_eq!(printed(out, "v(in)"), [2., 2.]);
+        assert_eq!(out.matches("LOW\n").count(), 1);
+    });
+}
+
+#[test]
+fn shared_assignments_accept_equal_values_at_different_biases() {
+    let deck = "agreeing assignments
+.param drive=1
+V1 out 0 {drive}
+.step param drive list 1 2
+.control
+let flag=0
+op
+let flag=v(out)>0.4
+set enabled=$&flag
+if $enabled
+alter v1=3+0*$&v(out)
+op
+print v(out)
+end
+setplot op1
+let flag=v(out)>1.5
+print const.flag
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(out)"), [3., 3.]);
+        assert_eq!(printed(out, "const.flag"), [0.]);
+    });
+}

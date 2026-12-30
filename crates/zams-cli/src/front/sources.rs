@@ -678,6 +678,35 @@ pub(super) enum StepTarget {
     Deferred,
 }
 
+fn declared_passive_parameter(block: &Block<'_>, name: &str) -> bool {
+    name.starts_with(['r', 'c', 'l'])
+        && !block.dc_resistors.contains(name)
+        && (block.params.defs.contains_key(name)
+            || block
+                .literals
+                .as_ref()
+                .is_some_and(|env| env.contains_key(name)))
+}
+
+// Check only authored bare steps, once the passive and its parameter
+// definitions are both visible. A .dc resistor axis always names a device.
+pub(super) fn checked_step_target(
+    block: &Block<'_>,
+    name: &str,
+    line: &zams_solve::SpiceLine,
+) -> Result<StepTarget> {
+    let target = step_target(block, name);
+    if target == StepTarget::Source
+        && declared_passive_parameter(block, name)
+        && block.reads_parameter(name)
+    {
+        return Err(super::located(line, format!(
+            "ambiguous .step target {name}: both a passive and a parameter used elsewhere. Use .step param {name} to sweep the parameter"
+        )).into());
+    }
+    Ok(target)
+}
+
 // The grid and point passes must agree on bare names. Only a top-level
 // element can claim a step, and guards or includes can defer that decision.
 pub(super) fn step_target(block: &Block<'_>, name: &str) -> StepTarget {
@@ -693,23 +722,28 @@ pub(super) fn step_target(block: &Block<'_>, name: &str) -> StepTarget {
             if depth == 0 {
                 // Preserve parameterized loads such as CL out 0 {cl/2}.
                 // An unrelated declaration must not hide a scalar element.
-                if name.starts_with(['r', 'c', 'l', 'R', 'C', 'L'])
-                    && !block
-                        .dc_resistors
-                        .contains(crate::cards::lowercase(name).as_ref())
-                    && crate::expr::references_name(crate::cards::positional_pair(args).2, name)
-                {
-                    let key = name.to_ascii_lowercase();
-                    if block.params.defs.contains_key(&key)
-                        || block
-                            .literals
-                            .as_ref()
-                            .is_some_and(|env| env.contains_key(&key))
-                    {
-                        return StepTarget::Parameter;
-                    }
+                let key = crate::cards::lowercase(name);
+                if key.starts_with(['r', 'c', 'l']) && !block.dc_resistors.contains(key.as_ref()) {
                     if block.has_deferred_parameters() {
                         return StepTarget::Deferred;
+                    }
+                    if declared_passive_parameter(block, &key) {
+                        if zams_solve::expr::references_parameter(
+                            crate::cards::positional_pair(args).2,
+                            &key,
+                            &block.params.defs,
+                        ) {
+                            return StepTarget::Parameter;
+                        }
+                        // Only selected consumers can make a literal passive ambiguous.
+                        if block
+                            .lines
+                            .iter()
+                            .chain(&block.changes)
+                            .any(|l| split(&l.text).0.eq_ignore_ascii_case(".if"))
+                        {
+                            return StepTarget::Deferred;
+                        }
                     }
                 }
                 return StepTarget::Source;

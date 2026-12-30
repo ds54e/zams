@@ -695,6 +695,48 @@ C2 b 0 {cl/2}
 }
 
 #[test]
+fn bare_spice_steps_follow_aliases_and_diagnose_conflicting_passives() {
+    let circuit = "indirect load
+.param cl=1p ceff={cl/2}
+V1 in 0 1 ac 1
+R1 in b 1k
+CL b 0 {ceff}
+.step CL list 6p
+.ac lin 1 1e8 1e8
+.end";
+    let bare = Deck::new(circuit);
+    let explicit = Deck::new(&circuit.replace(".step CL", ".step param CL"));
+    assert_eq!(bare.batch_csv(), explicit.batch_csv());
+    assert_eq!(
+        bare.deterministic_sweep("ac", "v(b)"),
+        explicit.deterministic_sweep("ac", "v(b)")
+    );
+
+    let circuit = "ambiguous load
+.param rl=1k
+V1 a 0 1
+RL a 0 1k
+R4 a out 1k
+R5 out 0 {rl}
+.step rl list 1k 3k
+.op
+.save v(out)
+.end";
+    Deck::new(circuit).input_error(&[&[], &["-b"], &["dc"]], ".step param rl");
+    for csv in Deck::new(&circuit.replace(".step rl", ".step param rl")).dc_and_batch() {
+        check(&csv, "v(out)", &[0.5, 0.75]);
+    }
+    let guarded = circuit.replace(
+        "R5 out 0 {rl}",
+        ".if 0\nR5 out 0 {rl}\n.else\nR5 out 0 1k\n.endif",
+    );
+    for csv in Deck::new(&guarded).dc_and_batch() {
+        check(&csv, "v(out)", &[0.5, 0.5]);
+    }
+    Deck::new(&guarded.replace(".if 0", ".if 1")).input_error(&[&[], &["dc"]], ".step param rl");
+}
+
+#[test]
 fn batch_runs_ac_from_shipped_acmatch_example() {
     let example = include_str!("../../examples/acmatch.scs");
     let full = Deck::new(example).output(&[]);

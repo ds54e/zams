@@ -263,16 +263,16 @@ impl PartialEq for Frame {
 }
 impl Eq for Frame {}
 
-// A bare source sweep binds a DC literal on the element. Only the other
+// A bare element sweep binds the literal on the device. Only the other
 // axes participate in parameter lookup and dependency resolution.
 pub(super) fn sweep_bindings(
     coordinates: &Values,
-    sources: &[String],
+    elements: &[String],
 ) -> (Definitions, Definitions) {
     coordinates
         .iter()
         .map(|(name, value)| (name.clone(), value.to_string()))
-        .partition(|(name, _)| sources.contains(name))
+        .partition(|(name, _)| elements.contains(name))
 }
 
 fn finite(v: f64) -> Result<f64> {

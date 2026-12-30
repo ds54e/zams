@@ -316,18 +316,20 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
 // Keep symbolic .param cards for repeated elaboration. The CLI reader
 // resolves includes and continuations and consumes .save/.print directives.
 fn load_template(path: &Path, corners: Option<&str>) -> Result<SpiceTemplate> {
-    let (cards, _) = crate::deck::load_inputs(path, &BTreeMap::new(), false, None)?;
+    let (mut cards, _) = crate::deck::load_inputs(path, &BTreeMap::new(), false, None)?;
     if cards.rows.is_some() {
         return Err("opt does not support data-table sweeps".into());
     }
-    let mut lines = cards.spice_lines()?.to_vec();
-    lines.retain(|line| !cards::study_output(line));
-    for line in &mut lines {
-        if cards::is_include(cards::split(&line.text).0) {
-            return Err("opt does not support deferred includes".into());
-        }
-        crate::front::normalize_spice_units(line)?;
+    if cards
+        .lines
+        .iter()
+        .any(|line| cards::is_include(cards::split(&line.text).0))
+    {
+        return Err("opt does not support deferred includes".into());
     }
+    cards.prepare_spice_study("opt")?;
+    let mut lines = cards.lines;
+    lines.retain(|line| !cards::study_output(line));
     if let Some(grid) = corners {
         lines.splice(..0, corner_axes(&lines, grid)?);
     }
