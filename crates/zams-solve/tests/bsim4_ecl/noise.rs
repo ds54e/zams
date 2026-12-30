@@ -184,7 +184,7 @@ fn bsim4_ecl_forward_reverse_ngspice47_1t_20t_zero_ulp(
     let Some(lib) = library() else {
         return Ok(());
     };
-    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let root = zams_api::clean_canonicalize(&osdi_dir::osdi_dir())?;
     let bench = scratch_bench(&root, "ecl-noise")?;
     bench.verify(PAIR, ["ma", "mb"], &lib, 0.005)?;
 
@@ -205,7 +205,7 @@ fn bsim4_ecl_forward_reverse_ngspice47_1t_20t_zero_ulp(
 fn bsim4_ecl_nondefault_keta_noise_matches_ngspice47(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let Some(lib) = library() else { return Ok(()) };
-    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let root = zams_api::clean_canonicalize(&osdi_dir::osdi_dir())?;
     let bench = scratch_bench(&root, "ecl-noise-keta")?;
     let pair = PAIR
         .replace("version=4.5", "version=4.83")
@@ -236,7 +236,7 @@ fn sky130_bench(tag: &str) -> std::io::Result<Option<(Bench, PathBuf)>> {
         return Ok(None);
     }
     let lib = library().expect("SKY130 requires the Berkeley BSIM4 bundle");
-    let bench = scratch_bench(&osdi_dir::osdi_dir().canonicalize()?, tag)?;
+    let bench = scratch_bench(&zams_api::clean_canonicalize(&osdi_dir::osdi_dir())?, tag)?;
     Ok(Some((bench, lib)))
 }
 
@@ -557,7 +557,7 @@ fn mode_two_bench() -> String {
 fn tnoimod2_berkeley_descriptor_names_match_ngspice47(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let Some(lib) = library() else { return Ok(()) };
-    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let root = zams_api::clean_canonicalize(&osdi_dir::osdi_dir())?;
     let bench = scratch_bench(&root, "mode-two")?;
     // The CLI compatibility entry point builds the same pinned Berkeley
     // sources with only the descriptor's public name changed.
@@ -1069,7 +1069,7 @@ fn open_pdk_tran_matches_ngspice_and_thread_bits(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let have_sky130 = sky130_available()?;
     let Some(bsim) = library() else { return Ok(()) };
-    let root = osdi_dir::osdi_dir().canonicalize()?;
+    let root = zams_api::clean_canonicalize(&osdi_dir::osdi_dir())?;
     let bench = scratch_bench(&root, "pdk-tran")?;
     // ngspice uses its built-in level 54 for SKY130 and the same pinned
     // PSP103 descriptor as the solver for the flattened SG13G2 TT cards.

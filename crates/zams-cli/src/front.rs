@@ -60,7 +60,9 @@ use crate::spectre::{
 };
 pub(crate) use sources::{has_pattern, is_voltage_port, prefix as source_prefix, Sources};
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
-pub(crate) use subcircuits::{global_node_devices, lexical_scopes, ReferenceHierarchy};
+pub(crate) use subcircuits::{
+    global_node_devices, lexical_scopes, port_scopes, PortScope, ReferenceHierarchy,
+};
 mod instance;
 pub(crate) use instance::parasitics::{Kind as ParasiticKind, Lexer as ParasiticLexer};
 pub(crate) mod views;
@@ -477,7 +479,7 @@ pub(crate) struct ParameterCurve<'a> {
 }
 
 /// Enabled only by sim, and only for points requesting a topology change.
-pub(super) struct TransientOptions {
+pub struct TransientOptions {
     fold: bool,
     pub(super) prune_stubs: bool,
     pub(super) has_cmin: bool,
@@ -495,7 +497,7 @@ pub(super) struct TransientOptions {
 }
 
 #[derive(Default)]
-pub(super) struct OptimizationStats {
+pub struct OptimizationStats {
     pub cap_count: usize,
     pub caps: usize,
     pub parallel_caps: usize,
@@ -506,7 +508,7 @@ pub(super) struct OptimizationStats {
     pub eliminated: usize,
     pub branches: (usize, usize),
     pub network: Option<crate::rc::Network>,
-    pub noise: Option<NoiseReductionStats>,
+    pub(crate) noise: Option<NoiseReductionStats>,
 }
 
 #[derive(Default)]
@@ -821,7 +823,7 @@ impl Observations {
 }
 
 impl Template<'_> {
-    pub(super) fn enable_optimizations(&mut self, options: TransientOptions) -> Result<()> {
+    pub fn enable_optimizations(&mut self, options: TransientOptions) -> Result<()> {
         self.configure_transient(Arc::new(options))
     }
 
@@ -848,7 +850,7 @@ impl Template<'_> {
         Ok(())
     }
 
-    pub(super) fn take_optimizations(&self, point: usize) -> Result<OptimizationStats> {
+    pub fn take_optimizations(&self, point: usize) -> Result<OptimizationStats> {
         let (case, _, _) = self.case(point)?;
         Ok(std::mem::take(
             &mut *case.transient.as_ref().unwrap().result.lock().unwrap(),
@@ -2919,7 +2921,7 @@ impl<'a> Template<'a> {
     pub fn new(cards: &'a Cards, seed: u64) -> Result<Self> {
         Self::build(cards, seed, None, DrawKey::new(seed, 0), false)
     }
-    pub fn with_pins(
+    pub(crate) fn with_pins(
         cards: &'a Cards,
         seed: u64,
         pins: Option<Arc<crate::rc::Network>>,
@@ -3038,12 +3040,7 @@ impl<'a> Template<'a> {
         // each physical card across the cases that actually inherit it.
         let mut bindings = BTreeMap::new();
         let mut columns = BTreeMap::new();
-        let cases = match &self.body {
-            Body::Alter { cases, .. } => cases.as_slice(),
-            _ => &[],
-        };
-        let cases = || std::iter::once(self).chain(cases.iter().map(|(_, case)| case));
-        for case in cases() {
+        for (_, case) in self.cases() {
             if let Body::Specialized { root, .. } = &case.body {
                 // Only the columns of the selected HSPICE table bind parameters.
                 // Its row index and bare device names are not parameter bindings.
@@ -3086,7 +3083,7 @@ impl<'a> Template<'a> {
         // A selected .param or include may be the only declaration or
         // use. Inspect these only for names the static pass couldn't bind.
         columns.retain(|_, (_, b)| !matches!(b, ParamBinding::Root));
-        for case in cases() {
+        for (_, case) in self.cases() {
             if columns.is_empty() {
                 break;
             }
@@ -3458,12 +3455,9 @@ impl<'a> Template<'a> {
         // A scalar .temp in an alternate section can also replace a list.
         // Keep scalar-only validation in the point pass.
         let inherited_list = temperature_list(&axes, seed)?.is_some();
-        root.guarded_temperature_list |= inherited_list
-            && root.deferred_temperature
-            && root
-                .changes
-                .iter()
-                .any(|line| split(&line.text).0.eq_ignore_ascii_case(".temp"));
+        // A guarded scalar can conflict with this list in the same section,
+        // or replace it when selected by .alter. Keep both until selection.
+        root.guarded_temperature_list |= inherited_list && root.deferred_temperature;
         // Select declarations before scheduling the Cartesian grid, using
         // the same parameter and include processing as the point pass.
         let selected;
@@ -3753,11 +3747,14 @@ impl<'a> Template<'a> {
         cards: &'a Cards,
         seed: u64,
         pins: Option<Arc<crate::rc::Network>>,
-        cases: Vec<(usize, Self)>,
+        mut cases: Vec<(usize, Self)>,
     ) -> Result<Self> {
         let mut ends = Vec::with_capacity(cases.len());
         let mut count = 0usize;
-        for (_, case) in &cases {
+        for (ordinal, case) in &mut cases {
+            if let Some(net) = pins.as_ref().and_then(|rc| rc.alter_returns.get(ordinal)) {
+                case.pins = Some(net.clone());
+            }
             if let Some(rows) = case.rows.filter(|r| r.labels().any(|k| k == "alter")) {
                 return Err(
                     format!("{}: the alter sweep axis is already in use", rows.origin).into(),
@@ -3787,6 +3784,22 @@ impl<'a> Template<'a> {
             pins,
             seed,
         })
+    }
+
+    pub(super) fn cases(&self) -> impl Iterator<Item = (usize, &Self)> {
+        let cases = match &self.body {
+            Body::Alter { cases, .. } => cases.as_slice(),
+            _ => &[],
+        };
+        cases
+            .is_empty()
+            .then_some((0, self))
+            .into_iter()
+            .chain(cases.iter().map(|(ordinal, case)| (*ordinal, case)))
+    }
+
+    pub(super) fn pins_at(&self, index: usize) -> Result<Option<&Arc<crate::rc::Network>>> {
+        Ok(self.case(index)?.0.pins.as_ref())
     }
 
     fn case(&self, index: usize) -> Result<(&Self, usize, Option<usize>)> {
@@ -4421,11 +4434,15 @@ impl<'a> Template<'a> {
         Ok(data.scale.unwrap_or(1.))
     }
 
-    pub fn elaborate(&self, index: usize, inputs: &mut BTreeSet<PathBuf>) -> Result<ParsedDeck> {
+    pub(crate) fn elaborate(
+        &self,
+        index: usize,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<ParsedDeck> {
         self.elaborate_run(index, 0, inputs)
     }
 
-    pub fn elaborate_run(
+    pub(crate) fn elaborate_run(
         &self,
         index: usize,
         run: u64,
@@ -4855,7 +4872,12 @@ impl<'a> Template<'a> {
                     scale_geometry(&mut out, scale)?;
                     data.router.geometry_scale = Some(scale);
                 }
-                if let Some(rc) = &self.cards.sens_rc {
+                if let Some(rc) = self
+                    .pins
+                    .as_ref()
+                    .and_then(|net| net.alter_sens_rc.as_ref())
+                    .or(self.cards.sens_rc.as_ref())
+                {
                     let start = out.len();
                     rc.append_to(&mut out);
                     if let Some(network) = pins {
@@ -5601,15 +5623,26 @@ fn temperature_list<'a>(
     lines: &[&'a SpiceLine],
     seed: DrawKey,
 ) -> Result<Option<(&'a str, Option<&'a SourceLine>)>> {
+    let mut list = None;
+    let mut scalar = false;
     for line in lines {
         let (cmd, args) = split(&line.text);
-        if cmd.eq_ignore_ascii_case(".temp")
-            && !scalar_temperature(args, seed).map_err(|e| located(line, e))?
-        {
-            return Ok(Some((args, line.source.as_ref())));
+        if !cmd.eq_ignore_ascii_case(".temp") {
+            continue;
+        }
+        let is_scalar = scalar_temperature(args, seed).map_err(|e| located(line, e))?;
+        // Scalars retain their precedence, but a list must be the only
+        // active .temp card after guard selection and .alter replacement.
+        if list.is_some() || (scalar && !is_scalar) {
+            return Err(located(line, "duplicate sweep axis temp").into());
+        }
+        if is_scalar {
+            scalar = true;
+        } else {
+            list = Some((args, line.source.as_ref()));
         }
     }
-    Ok(None)
+    Ok(list)
 }
 
 pub(super) fn operating_temperature(cmd: &str, args: &str) -> Result<Option<String>> {
@@ -8808,7 +8841,7 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
         return Err(located(line, format!(".model {name}: missing model type")).into());
     }
     let mut seen = HashSet::new();
-    visit_model_params(params, |key, expr| {
+    visit_typed_model_params(kind, params, |key, expr| {
         if !parameter_name_start(key) || expr.contains(&"=") {
             return Err(format!("expected model parameter and value near {key}").into());
         }
@@ -8832,7 +8865,12 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
     .map_err(|e| located(line, format!(".model {name}: {e}")).into())
 }
 
-fn visit_model_params(
+fn visit_model_params(params: &str, visit: impl FnMut(&str, &[&str]) -> Result<()>) -> Result<()> {
+    visit_typed_model_params("", params, visit)
+}
+
+fn visit_typed_model_params(
+    kind: &str,
     params: &str,
     mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
 ) -> Result<()> {
@@ -8852,7 +8890,11 @@ fn visit_model_params(
         if group.is_empty() {
             return Err("expected model parameter and value".into());
         }
-        visit_param_fields(group, false, &mut visit)?;
+        visit_param_fields(
+            group,
+            |key| SpiceTemplate::is_ltra_flag(kind, key),
+            &mut visit,
+        )?;
     }
     Ok(())
 }
@@ -8869,13 +8911,12 @@ fn continues_operand(prev: &str) -> bool {
 
 fn visit_param_fields(
     mut rest: &[&str],
-    allow_off: bool,
+    is_flag: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
 ) -> Result<()> {
     while let Some((&key, tail)) = rest.split_first() {
-        // Only a bare MOS instance key requests the default Newton start.
-        // Preserve OFF as a value in alternating pairs such as W off L 1u.
-        if allow_off && key.eq_ignore_ascii_case("off") && tail.first() != Some(&"=") {
+        // Preserve flag names as values in alternating pairs such as W off L 1u.
+        if is_flag(key) && tail.first() != Some(&"=") {
             rest = tail;
             continue;
         }
@@ -9151,8 +9192,10 @@ impl ModelCache {
         if scope.local_tnom && (!materializes_local_tnom(kind) || routed) {
             return;
         }
+        // The dependency cache keys only on parameter text. Bare LTRA
+        // flags need the model kind to distinguish them from operands.
         if passive::model_kind(kind).is_some()
-            || matches!(kind.to_ascii_lowercase().as_str(), "csw" | "w")
+            || matches!(kind.to_ascii_lowercase().as_str(), "csw" | "w" | "ltra")
         {
             return;
         }
@@ -9544,7 +9587,7 @@ impl ModelRouter {
                     Some(hash) => hash.clone(),
                     None => OsdiLibrary::file_sha256(path)?,
                 };
-                if !cfg!(test)
+                if crate::CLI_PROCESS.get().is_some()
                     && !std::env::args_os()
                         .nth(1)
                         .is_some_and(|s| s == "__osdi-probe" || s == "__pdk-probe")
@@ -9572,7 +9615,7 @@ impl ModelRouter {
                 .model_names()
                 .any(|n| n.eq_ignore_ascii_case("bsim4va"))
             {
-                return Err(format!("{}: legacy bsim4va is unsupported. Build bsim4_ecl.osdi with crates/zams-osdi/pdk/prepare_bsim4_ecl.py and load it with --osdi", path.display()).into());
+                return Err(format!("{}: legacy bsim4va is unsupported. Build bsim4_ecl.osdi with crates/zams-osdi/pdk/prepare_bsim4_ecl.py and load it with --osdi", zams_osdi::diagnostic_path(path)).into());
             }
             libraries.push(library);
         }
@@ -9832,7 +9875,7 @@ fn native_model(
     let mut text = format!(".model {model} {kind}");
     let mut level = 1.;
     let mut version = None;
-    visit_model_params(params, |name, expr| {
+    visit_typed_model_params(kind, params, |name, expr| {
         if name.eq_ignore_ascii_case("tnom") {
             local_tnom = None;
         }

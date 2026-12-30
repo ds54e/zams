@@ -1,5 +1,9 @@
 //! Exercise the real CLI deck loader, transient driver and binding checks.
-include!("../src/main.rs");
+use std::{env, fs, path::Path, process::Command};
+use zams_cli::{
+    quote_json as quoted,
+    test_support::{outcome, sim, Exit, Result, Scratch},
+};
 
 mod frozen_stb {
     use super::*;

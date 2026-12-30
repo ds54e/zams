@@ -66,7 +66,7 @@ impl Peer {
         ] {
             if let Some(path) = flags
                 .get(flag)
-                .and_then(|s| Path::new(s).canonicalize().ok())
+                .and_then(|s| zams_api::clean_canonicalize(Path::new(s)).ok())
             {
                 inputs.remove(&path);
             }

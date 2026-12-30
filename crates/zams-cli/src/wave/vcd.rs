@@ -426,6 +426,7 @@ impl Value {
 pub(crate) struct Outputs<'a> {
     pub vcd: Option<&'a mut dyn Write>,
     pub fst: Option<BufWriter<File>>,
+    pub complete: bool,
 }
 
 struct Vcd<'a> {
@@ -816,6 +817,7 @@ pub(super) fn export_with_layout(
     if start > end {
         return Err("trace start exceeds end".into());
     }
+    let complete = outputs.complete;
     let pwl = outputs.fst.is_some();
     let tracing = pwl || outputs.vcd.is_some();
     let mut signals = Signals::declare(&labels, quantum, r.time_column()?, cols, tracing)?;
@@ -883,7 +885,10 @@ pub(super) fn export_with_layout(
         }
         first = end;
     }
-    if next.is_some() {
+    // OPEN can publish a crossing before the DUT stops without a DRIVE.
+    // For interrupted runs only, end traces and pulse checks at the last
+    // recorded row. Keep the raw event log for diagnosis.
+    if complete && next.is_some() {
         return Err("boundary event after the final waveform row".into());
     }
     if let Some(mut t) = trace {

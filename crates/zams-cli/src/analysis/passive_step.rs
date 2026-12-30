@@ -220,7 +220,7 @@ fn read_input(path: &Path) -> Result<(PathBuf, String, usize)> {
 pub(super) fn protect_input(out: &Path, input: &Path, flag: &str) -> Result<()> {
     // Resolve links first, so a link to the input is a collision rather
     // than a generic irregular destination.
-    let same = std::fs::canonicalize(out).is_ok_and(|p| p == input) || same_file(out, input);
+    let same = zams_api::clean_canonicalize(out).is_ok_and(|p| p == input) || same_file(out, input);
     if same {
         return Err(outcome::input(format!(
             "{flag} {} would overwrite the Touchstone input",

@@ -67,8 +67,7 @@ pub(crate) fn inspect(flags: &super::Flags) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
     for file in crate::osdi_paths(super::required(flags, "--osdi")?) {
-        let path = Path::new(file)
-            .canonicalize()
+        let path = zams_api::clean_canonicalize(Path::new(file))
             .map_err(|e| format!("OSDI library {file}: {e}"))?;
         if seen.insert(path.clone()) {
             crate::compile::verify_osdi_digest(&path, false)?;
@@ -135,6 +134,7 @@ pub(crate) struct Signals {
     nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, DeviceOutput)>>,
     mos1: BTreeMap<String, MosProbe>,
+    bsim4: BTreeMap<usize, Vec<(usize, usize)>>,
     polarity: BTreeMap<usize, f64>,
 }
 
@@ -370,6 +370,7 @@ pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
 #[derive(Clone, Copy)]
 pub(crate) enum DeviceSlot {
     Element(usize, Option<usize>),
+    BuiltinBsim4(usize),
     SpectreMos1(usize),
 }
 
@@ -380,15 +381,25 @@ impl DeviceIndex {
         let index = deck.device_index.get_or_init(|| {
             let mut names = BTreeMap::new();
             let mut instances = 0;
+            let mut bsim4 = 0;
             for (slot, e) in deck.elements().iter().enumerate() {
-                let native = osdi_instance(deck, e).then(|| {
-                    let i = instances;
+                let entry = if osdi_instance(deck, e) {
+                    let entry = DeviceSlot::Element(slot, Some(instances));
                     instances += 1;
-                    i
-                });
-                let entry = DeviceSlot::Element(slot, native);
+                    entry
+                } else if deck.builtin_bsim4_instance(e) {
+                    let entry = DeviceSlot::BuiltinBsim4(bsim4);
+                    bsim4 += 1;
+                    entry
+                } else {
+                    DeviceSlot::Element(slot, None)
+                };
                 names.insert(e.name.clone(), entry);
-                if native.is_some() || e.kind == 'm' {
+                if matches!(
+                    entry,
+                    DeviceSlot::Element(_, Some(_)) | DeviceSlot::BuiltinBsim4(_)
+                ) || e.kind == 'm'
+                {
                     names.entry(raw_device_name(deck, &e.name)).or_insert(entry);
                 }
             }
@@ -415,7 +426,7 @@ pub(crate) fn check_mos_current(deck: &LoadedDeck, c: &Circuit, probe: &Observab
     // Resolve the instance first so bipolar base current (ib) remains valid.
     let key = deck.element_name(device)?;
     if DeviceIndex::get(deck, c, key).is_some_and(|slot| match slot {
-        DeviceSlot::SpectreMos1(_) => true,
+        DeviceSlot::SpectreMos1(_) | DeviceSlot::BuiltinBsim4(_) => true,
         DeviceSlot::Element(i, native) => {
             deck.elements()[i].kind == 'm'
                 || native
@@ -569,14 +580,25 @@ impl Signals {
                     let name = deck.extra[i].0.mos1_name().ok_or("missing Spectre MOS1")?;
                     return self.bind_mos1(c, name, param, &observable);
                 }
+                Some(DeviceSlot::BuiltinBsim4(index)) => {
+                    let pin = match param.as_str() {
+                        "id" => 0,
+                        "ig" => 1,
+                        "is" => 2,
+                        "ib" => 3,
+                        _ => {
+                            return Err(format!(
+                                "BSIM4 device probe {label} requires bsim4_ecl.osdi"
+                            )
+                            .into())
+                        }
+                    };
+                    self.bsim4.entry(index).or_default().push((column, pin));
+                    self.names.push(observable.canonical_name());
+                    return Ok(());
+                }
                 Some(DeviceSlot::Element(i, None)) if deck.elements()[i].kind == 'm' => {
-                    let e = &deck.elements()[i];
-                    if deck.builtin_bsim4_instance(e) {
-                        return Err(
-                            format!("BSIM4 device probe {label} requires bsim4_ecl.osdi").into(),
-                        );
-                    }
-                    return self.bind_mos1(c, &e.name, param, &observable);
+                    return self.bind_mos1(c, &deck.elements()[i].name, param, &observable);
                 }
                 Some(DeviceSlot::Element(i, Some(index))) => {
                     let e = &deck.elements()[i];
@@ -705,6 +727,20 @@ impl Signals {
         for mos in self.mos1.values() {
             mos.sample(x, values)?;
         }
+        if !self.bsim4.is_empty() {
+            // Read each requested instance once, in the solver's assembly order.
+            let mut currents = c.builtin_bsim4_currents(x)?;
+            let mut next = 0;
+            for (&index, fields) in &self.bsim4 {
+                let pins = currents
+                    .nth(index - next)
+                    .ok_or("missing built-in BSIM4 instance")?;
+                next = index + 1;
+                for &(column, pin) in fields {
+                    values[column] = pins[pin];
+                }
+            }
+        }
         for (&index, bindings) in &self.devices {
             // opvars_at takes a fixed-size array. Empty names have no output.
             const N: usize = MOS_PARAMS.len();
@@ -795,6 +831,7 @@ impl StreamOpvars {
         let signals = Signals::bind(deck, circuit, defaults, &labels)?;
         if signals.devices.is_empty()
             && signals.mos1.is_empty()
+            && signals.bsim4.is_empty()
             && defaults.len() <= probes.len()
             && !labels.iter().any(|v| v.contains('@'))
         {
@@ -807,8 +844,10 @@ impl StreamOpvars {
             .nodes
             .iter()
             .any(|(_, raw::BoundSignal(p, n, _))| !nodes.contains(p) || !nodes.contains(n))
-            || (0..x.len())
-                .any(|i| !nodes.contains(&Node(i)) && circuit.osdi_node_name(i).is_some());
+            || (0..x.len()).any(|i| {
+                !nodes.contains(&Node(i))
+                    && (!signals.bsim4.is_empty() || circuit.osdi_node_name(i).is_some())
+            });
         let (circuit, state) = if private {
             let mut worker = circuit.worker_clone()?;
             let state = match analysis {
@@ -904,7 +943,7 @@ impl StreamOpvars {
 
 /// Solve one elaborated deck using its original bias for OP, even when it
 /// contains a .dc card. Publish only after all bias and measurement checks.
-pub(crate) fn write_raw(
+pub fn write_raw(
     mut deck: LoadedDeck,
     command: &str,
     flags: &super::Flags,

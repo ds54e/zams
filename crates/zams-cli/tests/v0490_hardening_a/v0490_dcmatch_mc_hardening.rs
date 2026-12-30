@@ -12,7 +12,12 @@ const RAILS: &str = "two rails\nV1 in 0 1\nV2 out 0 2\n.end";
 const VARIED: &str = "two rails\nV1 in 0 1\nV2 out 0 {agauss(2,0.2,1)}\n.end";
 
 fn run(deck: &str, command: &[&str], args: &[&str], code: i32) -> (String, String) {
-    run_parallel(deck, command, args, code, &["4"])
+    let workers: &[&str] = if command == ["mismatch", "ac"] {
+        &["4", "8"]
+    } else {
+        &["4"]
+    };
+    run_parallel(deck, command, args, code, workers)
 }
 
 // Keep paths identical across invocations, including in trial diagnostics.
@@ -596,6 +601,106 @@ Vtap tap 0 2
     let (envelope, errors) = run(deck, MC, &[&args[..], &["--json"]].concat(), 4);
     assert_eq!(json::parse(&envelope)["exit_code"].number(), 4.);
     assert!(errors.contains("MC solver failures: 6"));
+}
+
+#[test]
+fn builtin_mos_threshold_matches_an_opposite_gate_shift() {
+    let deck = "* common source
+.param dv=agauss(0,10m,1)
+.model mn nmos(level=1 vto={0.4+dv} kp=120u lambda=0.05)
+Vdd dd 0 1.8
+Vg g 0 0.8 ac 1
+Rload dd out 5k
+M1 out g 0 0 mn w=2u l=1u
+.ac lin 1 1k 1k
+.tran 1n 10n
+.end";
+    let gate = deck
+        .replace("{0.4+dv}", "0.4")
+        .replace("0.8 ac", "{0.8-dv} ac");
+    for (mode, column) in [
+        ("dc", "sensitivity"),
+        ("ac", "sensitivity_real"),
+        ("tran", "sensitivity"),
+    ] {
+        let slope = |circuit| {
+            let (_, t) = tables(circuit, &["mismatch", mode], &["--probe", "v(out)"], 0);
+            field(&t, column).number()
+        };
+        let value = slope(deck);
+        assert!(
+            value > 0. && (value - slope(&gate)).abs() < 1e-7,
+            "{mode}: {value}"
+        );
+        if mode == "dc" {
+            assert!((value - 0.00518213).abs() < 1e-8);
+        }
+    }
+
+    // At fixed overdrive, KP and W/L multiply the same channel current.
+    let fixed = deck.replace("{0.4+dv}", "0.4");
+    let dc = |net: &str| {
+        let (_, t) = tables(net, DC, &["--probe", "v(out)"], 0);
+        field(&t, "sensitivity").number()
+    };
+    let width = dc(&fixed.replace("w=2u", "w={2u*(1+dv)}"));
+    let length = dc(&fixed.replace("l=1u", "l={1u*(1+dv)}"));
+    let kp = dc(&fixed.replace("kp=120u", "kp={120u*(1+dv)}"));
+    assert!(width < 0. && (width + length).abs() < 1e-9 && (width - kp).abs() < 1e-9);
+    // A shared draw must move both terms in the same pair of solves.
+    assert!(dc(&gate.replace("vto=0.4", "vto={0.4-dv}")).abs() < 1e-9);
+    let bjt = "* BJT\n.model np npn(bf={agauss(100,1,1)})\nV1 dd 0 5\n\
+               R1 dd out 1k\nR2 dd b 500k\nQ1 out b 0 np\n.end";
+    assert!(dc(bjt) < 0.);
+}
+
+#[test]
+fn builtin_bsim4_mismatch_pairs_threshold_and_independent_load_draws() {
+    let deck = "* common source
+.model mn nmos(level=54 vth0={agauss(0.4,10m,1)})
+Vdd dd 0 1.8
+Vg g 0 0.8 ac 1
+Rload dd out {agauss(5k,50,1)}
+M1 out g 0 0 mn w=2u l=1u
+.ac lin 1 1k 1k
+.tran 1n 10n
+.end";
+    let probe = ["--probe", "v(out)"];
+    for (mode, spread) in [("dc", "sigma"), ("ac", "rms"), ("tran", "sigma")] {
+        let (_, t) = tables(deck, &["mismatch", mode], &probe, 0);
+        assert_eq!(t["rows"].array().len(), 2);
+        assert!(field(&t, spread).number() > 0.);
+    }
+    let ptf = deck.replace(".end", ".model q npn(tf=1p ptf=30)\nQ1 dd 0 0 q\n.end");
+    reject(&ptf, &["mismatch", "ac"], &probe, 3, "BJT PTF");
+}
+
+#[test]
+fn builtin_bsim4_ac_mismatch_multiplier_matches_parallel_devices() {
+    // Seven parallel loads and one threshold give eight independent
+    // paired draws, enough to exercise all eight workers.
+    let deck = "* common source
+.model mn nmos(level=54 vth0={agauss(0.4,10m,1)})
+Vdd dd 0 1.8
+Vg g 0 0.8 ac 1
+R1 dd out {agauss(35k,50,1)}
+R2 dd out {agauss(35k,100,1)}
+R3 dd out {agauss(35k,150,1)}
+R4 dd out {agauss(35k,200,1)}
+R5 dd out {agauss(35k,250,1)}
+R6 dd out {agauss(35k,300,1)}
+R7 dd out {agauss(35k,350,1)}
+M1 out g 0 0 mn w=2u l=1u m=2
+.ac dec 2 1k 1G
+.end";
+    let parallel = deck.replace(" m=2", "\nM2 out g 0 0 mn w=2u l=1u");
+    let ac = |net| tables(net, &["mismatch", "ac"], &["--probe", "v(out)"], 0);
+    // Both copies share the model draw. Compare every round-trip CSV
+    // field across the two circuits as well as across worker counts.
+    let (csv, table) = ac(deck);
+    assert_eq!(table["rows"].array().len(), 13 * 8);
+    assert!(field(&table, "rms").number() > 0.);
+    assert_eq!(csv, ac(&parallel).0);
 }
 
 #[test]

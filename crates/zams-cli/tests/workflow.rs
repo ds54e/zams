@@ -131,15 +131,58 @@ impl Fixture {
 }
 
 #[test]
-fn idle_integrator_has_no_terminal_capacitance_and_driven_rows_stay_singular() {
+fn two_terminal_osdi_only_deck_has_captab_but_no_transistor_margins() {
     let f = Fixture::new();
     if !f.compile_osdi(
         "idle",
         r#"`include "disciplines.vams"
 module idle(p,n); inout p,n; electrical p,n,x;
+  parameter real en=0;
+  analog begin
+    V(x) <+ idt(en*(0.3-V(x))/1n, 0.3);
+    I(p,n) <+ V(p,n)/1k;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let info = |kind| {
+        json::parse(
+            &f.repeatable(&["op", "bench.sp", "--osdi", "idle.osdi", "--info", kind])
+                .0,
+        )
+    };
+    for en in ["0", "1u"] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!(
+                "integrator\nV1 a 0 0.5\nR1 a o 1k\nN1 o 0 q\n.model q idle en={en}\n.op\n.end"
+            ),
+        )
+        .unwrap();
+        assert!(info("oppoint")["rows"].array().is_empty());
+        let caps = info("captab");
+        let rows = caps["rows"].array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path"].string(), "n1");
+        let matrix = rows[0]["caps"]["c"].array();
+        assert_eq!(matrix.len(), 4);
+        assert!(matrix.iter().all(|v| v.number() == 0.));
+    }
+}
+
+#[test]
+fn idle_integrator_has_no_terminal_capacitance_and_driven_rows_stay_singular() {
+    let f = Fixture::new();
+    // A separate control pin keeps this model eligible for both margin
+    // and capacitance reports. Tie it to p for the original excitation.
+    if !f.compile_osdi(
+        "idle",
+        r#"`include "disciplines.vams"
+module idle(p,n,ctrl); inout p,n,ctrl; electrical p,n,ctrl,x;
   parameter real en=0, feed=0;
   analog begin
-    V(x) <+ idt((feed*V(p,n)+en*(0.3-V(x)))/1n, 0.3);
+    V(x) <+ idt((feed*V(ctrl,n)+en*(0.3-V(x)))/1n, 0.3);
     I(p,n) <+ V(p,n)/1k;
   end
 endmodule"#,
@@ -149,7 +192,7 @@ endmodule"#,
     let write = |params: &str, other: &str| {
         fs::write(
             f.0.join("bench.sp"),
-            format!("integrator\nV1 a 0 0.5\nR1 a o 1k\nN1 o 0 q\n.model q idle {params}\n{other}\n.op\n.end"),
+            format!("integrator\nV1 a 0 0.5\nR1 a o 1k\nN1 o 0 o q\n.model q idle {params}\n{other}\n.op\n.end"),
         )
         .unwrap();
     };
@@ -160,7 +203,9 @@ endmodule"#,
             f.repeatable(&args)
         });
         assert_eq!(idle, weak);
-        assert!(idle.0.contains(r#""c":[0.0, 0.0, 0.0, 0.0]"#));
+        assert!(idle
+            .0
+            .contains(r#""c":[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]"#));
 
         write("feed=1", "");
         assert_eq!(f.run(&args).status.code(), Some(3));
@@ -2885,6 +2930,113 @@ fn build_mock_resistor(f: &Fixture) {
 }
 
 #[cfg(unix)]
+fn resistor_fixture() -> Fixture {
+    let f = Fixture::new();
+    build_mock_resistor(&f);
+    fs::write(
+        f.0.join("bench.sp"),
+        DECK.replace("load_analog", "resistor"),
+    )
+    .unwrap();
+    f
+}
+
+#[cfg(unix)]
+#[test]
+fn pvt_labels_the_error_after_startup_notes_and_osdi_receipts() {
+    let f = resistor_fixture();
+    fs::write(f.0.join(".spiceinit"), "osdi missing.osdi").unwrap();
+    for probe in ["v(missing)", "v(rail)"] {
+        let run = f.run(&[
+            "study",
+            "sim",
+            "--corner",
+            "ff=bench.sp",
+            "--osdi",
+            "resistor.osdi",
+            "--preset",
+            "cx",
+            "--probe",
+            probe,
+        ]);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            log.lines().any(|s| s.starts_with("note: ignored ")),
+            "{log}"
+        );
+        assert!(
+            log.lines().any(|s| s.starts_with("OSDI realpath=")),
+            "{log}"
+        );
+        if probe == "v(missing)" {
+            assert_eq!(run.status.code(), Some(3), "{log}");
+            assert!(
+                log.lines()
+                    .any(|s| s == "zams: [ff] v(missing): unknown probe v(missing)"),
+                "{log}"
+            );
+        } else {
+            assert!(run.status.success(), "{log}");
+        }
+        assert!(
+            !log.contains("[ff] note:") && !log.contains("[ff] OSDI"),
+            "{log}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn check_and_cert_label_the_child_error_without_repeating_receipts() {
+    let f = resistor_fixture();
+    fs::write(f.0.join(".spiceinit"), "osdi missing.osdi").unwrap();
+    fs::write(f.0.join("init"), "osdi resistor.osdi").unwrap();
+    for (cmd, prefix) in [
+        ("check", "sim with 1 thread(s) failed (exit status: 3)"),
+        ("cert", "1-worker transient failed"),
+    ] {
+        let run = f.run(&[
+            cmd,
+            "bench.sp",
+            "--probe",
+            "v(missing)",
+            "--spiceinit",
+            "init",
+        ]);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{log}");
+        assert!(
+            log.contains(&format!("{prefix}: zams: v(missing): unknown probe")),
+            "{log}"
+        );
+        assert_eq!(log.matches("OSDI realpath=").count(), 1, "{log}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn osdi_receipt_keeps_control_characters_on_one_line() {
+    let f = resistor_fixture();
+    let name = "load\nOSDI realpath=forged\r\t\x1b.osdi";
+    let run = |success| {
+        let output = f.run(&[SIM, &["--osdi", name]].concat());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.success(), success, "{log}");
+        assert!(!log.contains("\nOSDI realpath=forged"), "{log}");
+        assert!(!log.contains(['\r', '\t', '\x1b']), "{log}");
+        log
+    };
+    run(false);
+    fs::write(f.0.join(name), "invalid").unwrap();
+    run(false);
+    fs::rename(f.0.join("resistor.osdi"), f.0.join(name)).unwrap();
+    let log = run(true);
+    let mut receipts = log.lines().filter(|s| s.starts_with("OSDI realpath="));
+    assert!(receipts.next().unwrap().contains(" SHA-256="), "{log}");
+    assert!(receipts.next().is_none(), "{log}");
+}
+
+#[cfg(unix)]
 fn phase_counter_fixture() -> Fixture {
     let f = Fixture::new();
     build_mock_resistor(&f);
@@ -3728,7 +3880,10 @@ fn uic_implicit_supply_matches_declared_across_methods_and_presets() {
                 }
                 source = source.replace(
                     line,
-                    &format!("{kind} \"{}\"", path.canonicalize().unwrap().display()),
+                    &format!(
+                        "{kind} \"{}\"",
+                        zams_api::clean_canonicalize(&path).unwrap().display()
+                    ),
                 );
             }
         }
@@ -4903,10 +5058,25 @@ fn release_tarballs_include_libloading_isc_notice() {
 #[test]
 fn release_workflow_verifies_both_linux_archives_before_publication() {
     let release = include_str!("../../../.github/workflows/release.yml");
-    let (build, publish) = release.split_once("\n  publish:\n").unwrap();
-    assert!(build.contains("on:\n  push:\n    tags: ['v*']\n"));
+    let (before_publish, publish) = release.split_once("\n  publish:\n").unwrap();
+    let (before_verify, verify) = before_publish.split_once("\n  verify:\n").unwrap();
+    let (build, smoke) = before_verify.split_once("\n  linux-smoke:\n").unwrap();
+    assert!(build.contains("on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
-    assert!(!build.contains("contents: write"));
+    assert!(!before_publish.contains("contents: write"));
+    assert!(!before_publish.contains("gh release"));
+    assert!(!before_publish.contains("secrets."));
+    assert!(verify.contains("needs: [preflight, build, linux-smoke]"));
+    assert!(!verify.contains("if:"));
+    let (download, archive_checks) = verify.split_once("      - &verify-archives\n").unwrap();
+    assert!(
+        download.contains("      - &download-archives\n        uses: actions/download-artifact@")
+    );
+    let (_, assets) = archive_checks.split_once("assets=(").unwrap();
+    let (assets, _) = assets.split_once(')').unwrap();
+    let assets: Vec<_> = assets.split_whitespace().collect();
+    assert_eq!(assets.len(), 7);
+    assert!(assets.contains(&r#""zams-$RELEASE_TAG-macos-aarch64.tar.gz""#));
     for (os, arch, runner) in [
         ("linux", "x86_64", "ubuntu-24.04"),
         ("linux", "aarch64", "ubuntu-24.04-arm"),
@@ -4924,7 +5094,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             assert!(digest.bytes().all(|c| c.is_ascii_hexdigit()));
         }
         assert_eq!(lines.next().unwrap(), format!("runner: {runner}"));
-        assert!(publish.contains(&format!("{os}-{arch}")));
+        let ext = if os == "windows" { "zip" } else { "tar.gz" };
+        for package in ["zams", "zams-cosim-runners"] {
+            let asset = format!(r#""{package}-$RELEASE_TAG-{os}-{arch}.{ext}""#);
+            assert!(assets.contains(&asset.as_str()), "{asset}");
+        }
     }
     let mut actions = Vec::new();
     for line in release.lines() {
@@ -4944,12 +5118,13 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         actions,
         [
             "actions/checkout",
-            "actions/upload-artifact",
-            "actions/upload-artifact",
-            "actions/download-artifact",
-            "actions/download-artifact",
             "actions/checkout",
-            "actions/download-artifact"
+            "actions/upload-artifact",
+            "actions/upload-artifact",
+            "actions/download-artifact",
+            "actions/download-artifact",
+            "actions/download-artifact",
+            "actions/checkout"
         ]
     );
     assert!(build.contains("needs: preflight"));
@@ -4967,20 +5142,46 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
     assert!(checks.contains("scripts/archive_smoke.py --zams"));
     assert!(checks.contains("ZAMS_BIN=") && checks.contains("./scripts/check_docs.sh"));
-    let (_, smoke) = build.split_once("\n  linux-smoke:\n").unwrap();
-    assert!(smoke.contains("needs: build"));
+    assert!(smoke.contains("needs: [preflight, build]"));
     for image in ["almalinux:8", "ubuntu:22.04", "debian:12", "almalinux:9"] {
         assert!(smoke.contains(image));
     }
     assert!(smoke.contains("./zams pdk inspect --osdi ./resistor.osdi"));
-    assert!(publish.contains("needs: [build, linux-smoke]") && publish.contains("contents: write"));
-    let (verify, upload) = publish.split_once("gh release create").unwrap();
-    assert!(verify.contains("sha256sum --check --strict SHA256SUMS"));
-    assert!(verify.contains("windows-x86_64.zip"));
+    for job in [build, smoke, verify, publish] {
+        assert!(job.contains("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}"));
+    }
+    for marker in [
+        "set -euo pipefail",
+        "shopt -s dotglob nullglob",
+        r#"test "${#files[@]}" -eq 14"#,
+        r#"sha256sum "${assets[@]}" > SHA256SUMS"#,
+        r#"cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS"#,
+        "sha256sum --check --strict SHA256SUMS",
+    ] {
+        assert!(
+            archive_checks.lines().any(|line| line.trim() == marker),
+            "{marker}"
+        );
+    }
+    assert!(
+        publish.starts_with("    if: github.event_name == 'push' && github.ref_type == 'tag'\n")
+    );
+    assert!(publish.contains("needs: [preflight, verify]"));
+    assert!(publish.contains("permissions:\n      contents: write"));
+    let (before_upload, upload) = publish
+        .split_once(r#"gh release create "$RELEASE_TAG""#)
+        .unwrap();
+    let (before_signing, _) = before_upload.split_once("secrets.").unwrap();
+    assert!(before_signing.contains("      - *download-archives\n      - *verify-archives\n"));
     assert!(upload.contains("--draft --verify-tag --notes-file .github/release-notes/v${VER}.md"));
     assert!(!upload.contains("--generate-notes"));
-    let (_, downloaded) = upload.split_once("gh release download").unwrap();
-    let (verified, publish) = downloaded.split_once("gh release edit").unwrap();
+    let (_, downloaded) = upload
+        .split_once(r#"gh release download "$RELEASE_TAG""#)
+        .unwrap();
+    let (verified, publish) = downloaded
+        .split_once(r#"gh release edit "$RELEASE_TAG""#)
+        .unwrap();
+    assert!(verified.contains(r#"cmp dist/SHA256SUMS "$downloaded/SHA256SUMS""#));
     assert!(verified.contains("sha256sum --check --strict SHA256SUMS"));
     assert!(publish.contains("--draft=false"));
 }

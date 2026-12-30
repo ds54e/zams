@@ -16,13 +16,11 @@ mod held;
 pub(super) mod help;
 mod ie_report;
 mod incremental;
+pub mod inproc;
 mod io;
 mod islands;
 mod jitter;
-#[cfg(feature = "embedded")]
-mod layout;
-#[cfg(not(feature = "embedded"))]
-use zams_cli::cosim::inproc::layout;
+use inproc::layout;
 mod observe;
 mod output;
 mod pipe;
@@ -71,6 +69,7 @@ pub(crate) use tick::Tick;
 use zams_api::*;
 use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
+    oscillation::MAX_DELTAS,
     phase_counters::PhaseCounters,
     xwf2,
 };
@@ -578,6 +577,7 @@ fn harness(
         .replace("@OFFER@", &map.peer_offer(quantum))
         .replace("@DIGEST@", &layout_digest(&map.peer_offer(quantum)))
         .replace("@QUANTUM_FS@", &quantum.fs().to_string())
+        .replace("@MAX_DELTAS@", &MAX_DELTAS.to_string())
         .replace("@STOP@", &stop.0.to_string())
         .replace("@PERIOD@", &period.to_string())
 }
@@ -1456,10 +1456,12 @@ impl<'a> Circuit<'a> {
                 before,
                 self.senses[watch.sense],
             ) {
+                let name = &self.labels[self.drives.len() + watch.sense];
+                let time = self.quantum.display(tick.0);
+                let values = format!("{}{}", digit(before), digit(self.senses[watch.sense]));
+                let detail = zams_cli::oscillation::detail(&time, 0, [(name.as_str(), values)]);
                 return Err(format!(
-                    "COSIM-OSC: {} at {} after sustained feedback (maximum interval {})",
-                    self.labels[self.drives.len() + watch.sense],
-                    self.quantum.display(tick.0),
+                    "COSIM-OSC: {name} at {time} after sustained feedback (maximum interval {})\n{detail}",
                     self.quantum.display(*self.feedback_gap.end())
                 )
                 .into());
@@ -1900,12 +1902,14 @@ fn sv_project(
         return Err("missing --sv source or nonempty -f filelist".into());
     }
     for path in &mut project.sources {
-        *path = path
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        *path =
+            zams_api::clean_canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     for path in project.sources.iter_mut().chain(&mut project.includes) {
-        filelist::tool_path(path);
+        let tool_path = crate::compile::tool_path(path);
+        if tool_path.as_os_str() != path.as_os_str() {
+            *path = tool_path.into_owned();
+        }
     }
     if !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
         filelist::add_source_dirs(&mut project.includes, &project.sources);
@@ -1970,7 +1974,7 @@ fn read_map(
             .map_err(|e| format!("{}: {e}", file.display()))
         })
         .transpose()?;
-    let connect = Path::new(path).canonicalize()?;
+    let connect = zams_api::clean_canonicalize(Path::new(path))?;
     let dir = connect.parent().unwrap();
     let map_text =
         crate::source_text::read_input_text(&connect, crate::source_text::MAX_CONFIG_BYTES)?;
@@ -2710,7 +2714,7 @@ impl Session {
         let mut inputs = output::digital_inputs(flags, &[], manifest.as_deref())?;
         inputs.retain(|p| p.is_file());
         inputs.extend(sv_files(flags, &[])?.filelists);
-        let connect = Path::new(&flags["--connect"]).canonicalize()?;
+        let connect = zams_api::clean_canonicalize(Path::new(&flags["--connect"]))?;
         let dir = connect.parent().ok_or("missing connect map directory")?;
         let read =
             |p: &Path| crate::source_text::read_input_text(p, crate::source_text::MAX_CONFIG_BYTES);
@@ -2850,6 +2854,7 @@ impl Session {
                         format!("-DOFFER=\"{}\"", map.peer_offer(quantum)),
                         format!("-DDIGEST=\"{}\"", layout_digest(&map.peer_offer(quantum))),
                         format!("-DEVENT={}", u8::from(schema.event)),
+                        format!("-DMAX_DELTAS={MAX_DELTAS}"),
                         map.capture.as_ref().map_or_else(
                             || "-UADC_CODE".into(),
                             |adc| format!("-DADC_CODE=\"zams_cosim_harness.dut.{}\"", adc.code),
@@ -3454,6 +3459,7 @@ fn exchange(
             checkpoint::RestoreError::Diverged(e.to_string()).into()
         }
     };
+    let mut recent = Vec::<String>::new();
     let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let mut dut = |bytes: &[u8], whole_line: bool| -> Result<()> {
             // Compiled Xezim images print engine messages even in quiet
@@ -3556,6 +3562,23 @@ fn exchange(
         }
         if handshake != 2 {
             return Err("runner protocol mismatch before first Sense".into());
+        }
+        if let Some(bits) = line
+            .strip_prefix(SV_TAG)
+            .and_then(|s| s.strip_prefix("_OSC "))
+        {
+            if recent.len() >= 4
+                || bits.len() != width(&map.d2a).max(1)
+                || !bits.bytes().all(|b| b"01xz".contains(&b))
+            {
+                return Err("invalid oscillation sample".into());
+            }
+            recent.push(bits.into());
+            pending_blank = b"";
+            return Ok(());
+        }
+        if !recent.is_empty() && (recent.len() != 4 || !line.ends_with(" UNSETTLED")) {
+            return Err("expected UNSETTLED after oscillation samples".into());
         }
         if line == "ZAMS_COSIM_RENEW_V4" {
             if mode != Mode::Event || advertised || awaiting_drives || ipc_exchanges != 0 {
@@ -3702,11 +3725,22 @@ fn exchange(
         }
         if let Some(bits) = drives {
             if bits == "UNSETTLED" {
-                return Err(format!(
-                    "COSIM-OSC: cosim drives did not settle at {}",
-                    quantum.display(tick)
-                )
-                .into());
+                let time = quantum.display(tick);
+                let width = width(&map.d2a);
+                let samples = circuit.labels[..width]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        let values = recent
+                            .iter()
+                            .map(|bits| bits.as_bytes()[width - 1 - i] as char)
+                            .collect();
+                        (label.as_str(), values)
+                    });
+                let detail = zams_cli::oscillation::detail(&time, MAX_DELTAS, samples);
+                return Err(
+                    format!("COSIM-OSC: cosim drives did not settle at {time}\n{detail}").into(),
+                );
             }
             let deliver_next = if let Some(prefix) = &mut replay {
                 if save.as_ref().is_some_and(|s| s.target < tick) {
@@ -4397,7 +4431,9 @@ mod tests {
             fs::write(&config, src)?;
             let (_, decks) = standalone(&flags, &[])?;
             let deck = &decks[0].1;
-            assert!(deck.inputs.contains(&config.canonicalize()?));
+            assert!(deck
+                .inputs
+                .contains(&zams_api::clean_canonicalize(&config)?));
             assert_eq!(
                 crate::expr::scalar(&deck.elements()[0].args[0])?,
                 resistance

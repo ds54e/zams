@@ -5756,3 +5756,175 @@ fn issue_1354_implicit_step_shunts_private_potentials() -> Result<()> {
     assert!((r[internal] + (q1[internal] - q[internal]) / h + shunt).abs() < 1e-12);
     Ok(())
 }
+
+#[test]
+fn bjt_collector_current_feedback_uses_forward_transport() -> Result<()> {
+    for (reference, gain, series) in [
+        (1e-3, 1000., false),
+        (1e-4, 10., false),
+        (5e-3, 1000., true),
+    ] {
+        for (model, sign) in [("npn", 1.), ("pnp", -1.)] {
+            let (base, choke) = if series {
+                ("drive", "L1 drive b 1")
+            } else {
+                ("b", "")
+            };
+            let parasitics = if series { "rb=15 re=1.2 rc=8" } else { "" };
+            let mut c = crate::parse_netlist(&format!(
+                "Vce rail 0 {}\nVs rail c 0\nF1 0 {base} Vs -{gain}\n{choke}\nIc 0 c {}\nQ1 c b 0 q\n.model q {model} (is=1e-16 bf=100 {parasitics})",
+                sign * 3., sign * reference,
+            ))?;
+            c.enable_convergence_trace();
+            let root = c.operating_point(None, None, &Backend::Auto)?;
+            let trace = c.convergence_trace();
+            assert_eq!(trace.attempts[0].stage, "newton");
+            assert_eq!(trace.attempts[0].success, !series);
+            let retry = trace.attempts.last().unwrap();
+            assert_eq!(retry.stage, "bjt_feedback");
+            assert!(retry.success);
+            // Ic = Iref - Ib/gain. Add the series drops to intrinsic Vbe.
+            let ic = reference / (1. + 1. / (100. * gain));
+            let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+            let drop = if series {
+                ic * (1.01 * 1.2 + 15. / 100.)
+            } else {
+                0.
+            };
+            let expected = vt * (ic / 1e-16_f64).ln() + drop;
+            let base = sign * root[c.node("b").unwrap().0];
+            assert!((base - expected).abs() < 1e-7, "{model} {base} {expected}");
+            assert!(c.dc_stats().iterations < 200);
+        }
+    }
+    Ok(())
+}
+
+fn assert_no_bjt_retry(c: &Circuit) {
+    let trace = c.convergence_trace();
+    assert!(
+        trace.attempts.iter().all(|a| a.stage != "bjt_feedback"),
+        "{trace:?}"
+    );
+}
+
+#[test]
+fn bjt_feedback_respects_explicit_seeds_even_above_the_reverse_floor() -> Result<()> {
+    // The servo also has an unstable mathematical root. An explicit
+    // request for its basin takes precedence over cold-start recovery.
+    for hint in ["", ".nodeset v(b)=-1e9", ".ic v(b)=-1e9"] {
+        let mut c = crate::parse_netlist(&format!(
+            "Vce rail 0 3\nVs rail c 0\nF1 0 b Vs -1000\nIc 0 c 1m\nQ1 c b 0 q\n.model q npn (is=1e-16 bf=100)\n{hint}"
+        ))?;
+        c.enable_convergence_trace();
+        let base = c.node("b").unwrap().0;
+        let mut seed = c.initial();
+        seed[base] = -1e9;
+        let root = c.operating_point(hint.is_empty().then_some(&seed), None, &Backend::Auto)?;
+        assert!(root[base] < -1e9);
+        assert_no_bjt_retry(&c);
+    }
+    Ok(())
+}
+
+#[test]
+fn bjt_feedback_preserves_both_schmitt_roots() -> Result<()> {
+    // Efb drives the second base 4 V below the first collector. Either
+    // transistor can take the tail current, leaving the other >1 V off.
+    let deck = ".options reltol=1e-3 abstol=1e-15
+Vdd d 0 10
+Vin in 0 4
+Vmid mid 0 8
+Efb b in c1 mid 1
+R1 d c1 2k
+R2 d c2 2k
+It e 0 2m
+Q1 c1 in e q
+Q2 c2 b e q
+.model q npn (is=1e-16 bf=100)";
+    for (hint, off_base, off_collector) in [(6., "b", "c2"), (10., "in", "c1")] {
+        let mut hinted = crate::parse_netlist(&format!("{deck}\n.nodeset v(c1)={hint}"))?;
+        hinted.enable_convergence_trace();
+        let root = hinted.operating_point(None, None, &Backend::Auto)?;
+        let v = |name| root[hinted.node(name).unwrap().0];
+        assert!(v("e") - v(off_base) > 1. && v(off_collector) - v(off_base) > 1.);
+        assert_eq!(hinted.dc_root_sign(&root)?, 1);
+        assert_no_bjt_retry(&hinted);
+
+        // Replay the selected root without the hint, both as an independent
+        // search seed and as the previous point of a source sweep.
+        let mut c = crate::parse_netlist(deck)?;
+        c.enable_convergence_trace();
+        for bias in [None, Some(("vin", 4.))] {
+            let x = c.operating_point(Some(&root), bias, &Backend::Auto)?;
+            assert!(x.iter().zip(&root).all(|(a, b)| (a - b).abs() < 1e-10));
+            assert_no_bjt_retry(&c);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bjt_feedback_does_not_retry_normal_cutoff() -> Result<()> {
+    // Keep both nodes in one block so only the reverse-voltage guard
+    // protects this unseeded cold solution.
+    for option in ["abstol=1e-15", "gmin=1e-9"] {
+        let mut c = crate::parse_netlist(&format!(
+            ".options reltol=1e-3 {option}\nI1 0 c 3m\nR1 c 0 1k\nR2 b 0 1k\nG1 b 0 c 0 1m\nQ1 c b 0 q\n.model q npn"
+        ))?;
+        assert_eq!(c.dc_blocks()?.len(), 1);
+        c.enable_convergence_trace();
+        let x = c.operating_point(None, None, &Backend::Auto)?;
+        assert!((x[c.node("b").unwrap().0] + 3.).abs() < 1e-4);
+        assert_no_bjt_retry(&c);
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_bjt_feedback_restores_direct_device_history() -> Result<()> {
+    for (model, name) in [("limiter", "limiter"), ("limit_history", "resistor")] {
+        let mut b = CircuitBuilder::with_mock_model(model)?;
+        let base = b.node("b");
+        let collector = b.node("c");
+        // The ideal supply forces even the retry back to excessive reverse
+        // bias. The native load must retain its converged 0.2 V history.
+        b.voltage(base, GROUND, Source::Dc(-20_000.));
+        b.vcvs(collector, GROUND, base, GROUND, -1e-5);
+        b.netlist_bjt(
+            Bjt::new(
+                crate::BjtType::Npn,
+                [collector, base, GROUND, GROUND],
+                crate::BjtModel::default(),
+                300.15,
+            )?,
+            1.,
+        )?;
+        b.add_osdi_instance(name, &[], &[], &[], &[collector, GROUND], 27.)?;
+        let mut c = b.build()?;
+        c.enable_convergence_trace();
+        let stop = AtomicBool::new(false);
+        let terms = DcTerms {
+            cold_init: true,
+            ..DcTerms::CLEAN
+        };
+        let search = DcSearch::new(&c, 0., &Backend::Auto, terms, &stop);
+        // Start at the forced voltage so the direct solve doesn't spend
+        // its iteration budget walking the native trust radius.
+        let mut seed = c.initial();
+        seed[base.0] = -20_000.;
+        let direct = search.newton(&seed, terms)?;
+        let before = c.sweep_snapshot().unwrap();
+        assert_ne!(
+            before[0].1.epoch(),
+            search.history.as_ref().unwrap()[0].1.epoch()
+        );
+        assert!(search.bjt_feedback(&seed, Some(&direct))?.is_none());
+        assert_eq!(c.convergence_trace().attempts[0].stage, "bjt_feedback");
+        let after = c.sweep_snapshot().unwrap();
+        assert_eq!(after[0].1.epoch(), before[0].1.epoch());
+        assert_eq!(after[0].1.prev_solve(), before[0].1.prev_solve());
+        assert_eq!(after[0].1.state_values(), before[0].1.state_values());
+    }
+    Ok(())
+}

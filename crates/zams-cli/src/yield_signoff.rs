@@ -186,10 +186,12 @@ fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
     if cards.rows.is_some() || cards.control.present {
         return Err("yield requires a single SPICE point without .control blocks".into());
     }
+    // Keep source positions intact, including offsets of inactive control blocks.
+    let lines = cards.lines.iter().filter(|line| !cards::study_output(line));
     // The shared draw check covers Gaussian and uniform calls, including
     // cached model bins. Also exclude the mc() spelling used by other decks.
-    if cards.has_spice_draws()
-        || cards.lines.iter().any(|line| {
+    if cards.has_spice_draws_in(lines.clone())
+        || lines.clone().any(|line| {
             front::function_sites(cards::split(&line.text).1)
                 .any(|(name, _)| name.eq_ignore_ascii_case("mc"))
         })
@@ -197,7 +199,7 @@ fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
         return Err("specify all random variations on the yield command line".into());
     }
     let mut netlist = String::new();
-    for line in &cards.lines {
+    for line in lines {
         netlist.push_str(&line.text);
         netlist.push('\n');
     }

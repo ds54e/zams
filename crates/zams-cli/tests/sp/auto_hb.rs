@@ -468,7 +468,7 @@ fn psp103_ngspice47_shooting_and_floquet() {
         .current_dir(&bench.0)
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_zams"))
-        .arg(bundle.canonicalize().unwrap())
+        .arg(zams_api::clean_canonicalize(&bundle).unwrap())
         .output()
         .unwrap();
     eprint!("{}", success(output));
@@ -830,7 +830,7 @@ fn hb_pnoise_checks_configured_bsim4_flicker() {
     if zams_cli::env_compat::OSDI_DIR.get().is_none() && !lib.try_exists().unwrap() {
         return;
     }
-    let lib = lib.canonicalize().unwrap();
+    let lib = zams_api::clean_canonicalize(&lib).unwrap();
     let bench = Bench::new();
     let run = |kf, flicker| {
         let deck = format!("BSIM4 LC
@@ -884,7 +884,7 @@ fn hb_pnoise_rejects_psp103_flicker_declaration_before_startup() {
     if zams_cli::env_compat::OSDI_DIR.get().is_none() && !root.try_exists().unwrap() {
         return;
     }
-    let root = root.canonicalize().unwrap();
+    let root = zams_api::clean_canonicalize(&root).unwrap();
     let lib = root.join("osdi/psp103.osdi");
     let deck = include_str!("../analysis/lc_vco.sp.in")
         .replace(
@@ -993,5 +993,51 @@ fn hb_single_offset_explicit_band_includes_the_lorentzian_core() {
             String::from_utf8_lossy(&out.stderr).contains(reason),
             "{out:?}"
         );
+    }
+}
+
+#[test]
+fn hb_integrates_a_narrow_tuning_resonance_inside_the_jitter_band() {
+    let bench = Bench::new();
+    let deck = "LC VCO with a Q=50 tuning filter
+L1 a 0 100n
+C1 a 0 8p
+B1 a 0 I='-2m*v(a)+4m*v(a)*v(a)*v(a)'
+R1 a 0 2k
+Dv a t dv
+.model dv d(is=1e-18 cjo=40p vj=0.8 m=0.5)
+Vt vt 0 3
+Rn vt n 10k
+E1 y 0 n 0 1
+Rf y x 2
+Lf x t 10u
+Cf t 0 1n
+I0 a 0 PWL(0 0 1n 1m 5n 1m 6n 0)
+.tran 50p 4u
+.end";
+    // Independent log-grid integration of the offset spectrum (801 points
+    // in the jitter band, 2001 points from 100 Hz to f0/2 for sigma_dT).
+    let mut previous = 0.;
+    for band in ["100k,10meg", "100k,11meg", "100k,20meg"] {
+        let args = [
+            "--autonomous",
+            "--probe",
+            "v(a)",
+            "--fund",
+            "100meg",
+            "--harmonics",
+            "9",
+            "--pnoise",
+            "1meg",
+            "--jitter-band",
+            band,
+        ];
+        let csv = success(bench.analysis("hb", "vco.sp", deck, &args));
+        let jitter = cell(&csv, 0, "integrated_rms_jitter_s") * 1e15;
+        let period = cell(&csv, 0, "sigma_dT_s") * 1e15;
+        assert!((period - 66.5).abs() < 0.2, "{period} fs");
+        assert!((jitter - 717.1).abs() < 0.5, "{band}: {jitter} fs");
+        assert!(jitter >= previous, "{band}: {jitter} < {previous}");
+        previous = jitter;
     }
 }

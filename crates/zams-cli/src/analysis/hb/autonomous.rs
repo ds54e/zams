@@ -105,7 +105,7 @@ pub(crate) fn solve_mc(
                 ("--probe".into(), label),
                 ("--threads".into(), "1".into()),
             ]))?;
-            let (shot, _) = startup.shoot_circuit(deck, circuit.clone())?;
+            let (shot, _) = startup.shoot_circuit(deck, circuit.clone(), false)?;
             orbit = find_mode(
                 circuit,
                 options,

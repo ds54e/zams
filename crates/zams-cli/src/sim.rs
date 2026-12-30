@@ -124,6 +124,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --info-out FILE      Write zams.info/1 JSON for Spectre tran infotimes and infoname
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --flight-record FILE Write a binary step trace (.zfr) for reproducibility diagnostics
   --error-bars 'NAME <= X[, ...]'
                        Grade .meas tran results against limits with numerical error bars.
@@ -941,6 +942,11 @@ fn differential(probe: &Probe) -> Option<(&str, &str)> {
 // comparison key, keeping the resolved path intact for staging and publication.
 fn case_insensitive_key(path: &Path) -> PathBuf {
     if let Some(name) = path.to_str() {
+        let name = if cfg!(windows) {
+            zams_api::verbatim_drive(name).unwrap_or(name)
+        } else {
+            name
+        };
         return name.to_lowercase().into();
     }
     let mut key = path.to_owned();
@@ -1550,7 +1556,7 @@ mod rc_startup {
     }
 }
 
-pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+pub fn run(mut args: Vec<String>) -> Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--dwr-audit") {
         args.remove(i);
         return dwr::run(args, "--json-out");
@@ -1881,7 +1887,9 @@ fn run_with_output(
         .into_iter()
         .chain(flags.get("--typed-vams"))
     {
-        outputs.insert(output_collision_key(&fs::canonicalize(src)?));
+        outputs.insert(output_collision_key(&zams_api::clean_canonicalize(
+            Path::new(src),
+        )?));
     }
     if crate::outcome::active() {
         for path in &crate::outcome::report().json_files {
@@ -3588,7 +3596,7 @@ pub(super) fn configure_measurements(
 }
 
 #[derive(PartialEq, Clone, Copy)]
-pub(super) enum Landing {
+pub enum Landing {
     Regular,
     Replay,
     ModulationJump,
@@ -3613,7 +3621,7 @@ fn flight_record_path(path: &str, point: usize, points: usize) -> Result<std::pa
     Ok(path.with_file_name(name))
 }
 
-pub(super) fn start_transient(
+pub fn start_transient(
     deck: &LoadedDeck,
     circuit: zams_solve::Circuit,
     mut config: zams_solve::Config,
@@ -3651,7 +3659,7 @@ pub(super) fn start_transient(
     Ok(sim)
 }
 
-pub(super) fn prepare_transient(
+pub fn prepare_transient(
     sim: &mut Simulator,
     deck: &LoadedDeck,
     resistances: &crate::devices::resistance::Resistances,
@@ -3678,7 +3686,7 @@ fn measurement_projection(deck: &LoadedDeck, sim: &Simulator) -> Projection {
         })
 }
 
-pub(super) fn advance(
+pub fn advance(
     sim: &mut Simulator,
     deck: &LoadedDeck,
     stop: f64,

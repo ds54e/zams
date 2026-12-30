@@ -182,9 +182,9 @@ pub fn check_data_size(name: &str, len: usize) -> io::Result<()> {
 /// still show up as a changed dependency. A real deletion remains an error.
 pub fn canonicalize_input(path: &Path) -> io::Result<PathBuf> {
     if cfg!(windows) {
-        resolve_live(path, Path::canonicalize)
+        resolve_live(path, crate::clean_canonicalize)
     } else {
-        path.canonicalize()
+        crate::clean_canonicalize(path)
     }
 }
 

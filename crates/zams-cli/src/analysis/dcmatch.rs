@@ -28,7 +28,7 @@ Physical axes include resistances, controlled gains, independent DC sources, SIN
 diode Is/Vt (including model Is/N) and Rs, switch Ron/Roff, and real OSDI instance
 and model parameters.
 Capacitance, inductance, mutual coupling and diode charge have zero DC sensitivity.
-Draws affecting Spectre MOS1 parameters use paired solves.
+Paired solves cover Spectre MOS1, built-in MOS threshold, gain and geometry, and BJT BF.
 Both perturbations must preserve the selected bins, connectivity, and native node topology.";
 
 // OSDI's insertion order is the flattened deck order. Model perturbations
@@ -172,6 +172,7 @@ fn changes(
     hz: Option<f64>,
 ) -> Result<Changes> {
     let dynamic = command != "dcmatch";
+    let supports_pairs = matches!(command, "dcmatch" | "acmatch" | "tranmatch");
     let gain_supported = matches!(command, "acmatch" | "stbmatch" | "hbmatch");
     let mut drives = Vec::new();
     let elements = center.elements();
@@ -210,7 +211,7 @@ fn changes(
             _ => false,
         };
         if changed {
-            if !matches!(command, "dcmatch" | "acmatch" | "tranmatch") {
+            if !supports_pairs {
                 return Err(format!(
                     "unsupported mismatch auxiliary device variation for {command}"
                 )
@@ -248,7 +249,7 @@ fn changes(
         // Independent current arguments already include M. Other parallel
         // copies affect the whole device law, with no primitive M axis.
         if e.multiplier != f.multiplier && e.kind != 'i' {
-            if !matches!(command, "dcmatch" | "acmatch" | "tranmatch") {
+            if !supports_pairs {
                 return Err(format!(
                     "unsupported multiplier variation at {} for {command}",
                     e.name
@@ -336,7 +337,7 @@ fn changes(
                     // A temperature draw changes setup itself. There is no
                     // descriptor slot to perturb on the nominal instance.
                     if crate::native::instance_temperature(&model.model_type, &a[0]) {
-                        if !matches!(command, "dcmatch" | "acmatch" | "tranmatch") {
+                        if !supports_pairs {
                             return Err(
                                 format!("unsupported temperature draw for {command}").into()
                             );
@@ -389,6 +390,20 @@ fn changes(
                     continue;
                 }
                 let (field, scale) = match (e.kind, model.model_type.as_str(), key.as_str()) {
+                    // Re-elaborate the entire draw, including all instances
+                    // sharing this model and any co-varying primitive axes.
+                    (
+                        'm' | 'n',
+                        _,
+                        "vto" | "vt0" | "vth" | "vth0" | "delvto" | "delvt0" | "kp" | "lambda"
+                        | "u0",
+                    )
+                    | ('q', "npn" | "pnp", "bf")
+                        if supports_pairs =>
+                    {
+                        changes.paired = true;
+                        continue;
+                    }
                     ('d', "d", k @ ("is" | "rs")) => (k, 1.),
                     ('d', "d", k @ ("cjo" | "vj" | "m")) => {
                         if !dynamic {
@@ -430,6 +445,20 @@ fn changes(
             .filter(|(_, (a, b))| a != b)
         {
             let parameter = match e.kind {
+                // The model name precedes key/value pairs. Only a value
+                // may move, never a key, model bin or terminal.
+                'm' | 'n'
+                    if supports_pairs
+                        && i > 0
+                        && i.is_multiple_of(2)
+                        && matches!(
+                            args[i - 1].as_str(),
+                            "w" | "l" | "ad" | "as" | "pd" | "ps" | "delvto" | "delvt0"
+                        ) =>
+                {
+                    changes.paired = true;
+                    continue;
+                }
                 // Storage has no DC stamp. Leave the draw column present
                 // so shared resistive loadings and correlations still apply.
                 'c' | 'l' if i == 0 && (args.len() == 1 || e.kind == 'l') => {
@@ -810,6 +839,13 @@ pub(super) fn run(
         hidden_waves(d, &other)
     };
     let hidden = bind(deck, &ledger)?;
+    // Built-in BSIM4 has an AC stamp but no analytic bias gradient. Even
+    // independent load draws can move that bias, so pair the whole sweep.
+    let paired_ac = command == "acmatch"
+        && deck
+            .elements()
+            .iter()
+            .any(|e| deck.builtin_bsim4_instance(e));
     // The startup adjoint cannot reverse the coupled flux projection.
     // Differentiate the complete trajectory for each active draw, since
     // even a load change can affect both winding currents at startup.
@@ -965,7 +1001,7 @@ pub(super) fn run(
             return Err("draw changes transient mesh or initial conditions".into());
         }
         let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
-        delta.paired |= coupled_start && !delta.axes.is_empty();
+        delta.paired |= paired_ac || coupled_start && !delta.axes.is_empty();
         if let Some(grid) = &dc {
             // A sweep replaces the card bias but retains M. A zero
             // start hides multiplier changes in the clamped source.
@@ -1214,7 +1250,9 @@ pub(super) fn run(
     if let Some(grid) = frequencies {
         deck.resistances(&c)?.check_implicit_dc(&c)?;
         // With no analytic axes the CLI uses ordinary sweeps directly.
-        if draws.parameters.is_empty() {
+        if paired_ac {
+            c.check_paired_ac_mismatch_devices()?;
+        } else if draws.parameters.is_empty() {
             c.check_ac_sensitivity_devices()?;
         }
         c.set_osdi_workers(workers);

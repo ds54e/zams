@@ -1194,3 +1194,181 @@ fn slew_keeps_slow_excursions_that_return_through_the_entry_threshold() {
     run(&pass.replace("110n", "200n"), "out", 1);
     run(&long.replace("100n", "1n").replace("200n", "2n"), "n", 5);
 }
+
+fn ports(body: &str, rules: &str, code: i32) -> Json {
+    let deck = format!("port integrity\n.subckt S P G\n{body}\n.ends\nX1 p g S\n.end\n");
+    Fixture::new(&deck).deterministic(&["check", "--erc", "test.sp", "--rules", rules], code)
+}
+
+fn port_message(d: &Json) -> &str {
+    assert_eq!(d["summary"]["violations"].number(), 1.);
+    let hit = d["checks"]
+        .array()
+        .iter()
+        .find(|c| matches!(c["object"], Json::String(_)))
+        .unwrap();
+    let message = hit["reason"].string();
+    assert!(message.contains("not connected in this netlist (extractor_name)"));
+    message
+}
+
+#[test]
+fn broken_rail_groups_fragments_and_rules() {
+    let d = ports(
+        "C1 P 0 1f\nM1 P.t9 G P.N2 0 NM\nR1 P.n2 P.n1 1",
+        "pex_ports",
+        1,
+    );
+    let msg = port_message(&d);
+    assert!(
+        msg.contains("2 fragments") && msg.contains("p.n1, p.n2, p.t9"),
+        "{msg}"
+    );
+    assert!(d["checks"]
+        .array()
+        .iter()
+        .all(|c| c["status"].string() == "FAIL"));
+    let single = ports("R1 P P.t1 1\nM1 P.n1 G 0 0 NM", "isolated_rail", 1);
+    port_message(&single);
+    // A capacitor can be a non-MOS terminal on the orphan side.
+    port_message(&ports("R1 P P.t1 1\nC1 P.n1 0 1f", "isolated_rail", 1));
+}
+
+#[test]
+fn cap_only_port_proves_severed_rail_by_itself() {
+    port_message(&ports("C1 P 0 1f\nM1 P.t1 G 0 0 NM", "isolated_rail", 1));
+}
+
+#[test]
+fn severed_rail_keeps_only_bulk_or_one_terminal() {
+    for body in [
+        "M1 P.t1 G 0 P NM",
+        "M1 P G P.t1 0 NM\nL1 P.t1 P.n2 1n",
+        ".subckt Wire a b\nR1 a b 1\n.ends\nM1 P G P.t1 0 NM\nX1 P.t1 P.n2 Wire",
+        "M1 P G P.t1 0 NM\nR1 G G.n2 1",
+    ] {
+        port_message(&ports(body, "isolated_rail", 1));
+    }
+}
+
+#[test]
+fn bulk_only_island_is_suppressed() {
+    ports("R1 P P.t1 1\nM1 P G 0 P.t2 NM", "pex_ports", 0);
+}
+
+#[test]
+fn parallel_pmos_finger_reports_mos_bridge() {
+    let d = ports(
+        "R1 P P.t1 1\nM1 d G P.t1 P PM\nM2 d G P.t2 P PM",
+        "pex_ports",
+        1,
+    );
+    assert!(port_message(&d).contains("MOS D/S bridge"));
+}
+
+#[test]
+fn island_tied_to_a_port_ground_or_global_is_suppressed() {
+    for anchor in ["G", "0", "bias"] {
+        ports(
+            &format!(".global bias\nR1 P P.t1 1\nV1 P.t2 {anchor} 0\nM1 P.t2 G 0 0 NM"),
+            "pex_ports",
+            0,
+        );
+    }
+}
+
+#[test]
+fn lineage_requires_the_whole_local_port_name() {
+    let f = Fixture::new("local\n.subckt S VDD G\nR1 VDD VDD.n1 1\nM1 VVDD.t1 G x.VDD.t2 VDD NM\n.ends\nX1 a b S\n.end");
+    f.deterministic(&["check", "--erc", "test.sp", "--rules", "pex_ports"], 0);
+}
+
+#[test]
+fn wrapped_mos_uses_the_inner_terminal_order() {
+    let wrapper = ".subckt W B S G D\nM1 D G S B NM\n.ends\nR1 P P.t1 1";
+    ports(&format!("{wrapper}\nX1 P.t2 0 G P W"), "pex_ports", 0);
+    port_message(&ports(
+        &format!("{wrapper}\nX1 P 0 G P.t2 W"),
+        "pex_ports",
+        1,
+    ));
+    let d = ports("R1 P P.t1 1\nX1 0 0 G P.t2 missing", "isolated_rail", 1);
+    assert!(port_message(&d).contains("unresolved"));
+}
+
+#[test]
+fn nested_pex_checked_once_with_no_testbench_connections() {
+    let f = Fixture::new(
+        "bench
+.subckt unused p
+.ends
+.subckt dut VCTRL g
+C1 VCTRL 0 1f
+M1 VCTRL.t2 g 0 0 NM
+.ends
+.subckt bench p g
+R1 p 0 1
+X1 p g dut
+X2 p g dut
+.ends
+Xt 0 0 bench
+.end",
+    );
+    let d = f.deterministic(&["check", "--erc", "test.sp", "--rules", "pex_ports"], 1);
+    assert!(port_message(&d).contains("dut.vctrl"));
+}
+
+#[test]
+fn handwritten_dotted_node_has_unproven_lineage() {
+    let f =
+        Fixture::new("handwritten\n.subckt S out g\nM1 out g out.t1 0 NM\n.ends\nX1 a b S\n.end");
+    let d = f.deterministic(&["check", "--erc", "test.sp", "--rules", "pex_ports"], 0);
+    assert!(d["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("lineage unproven"));
+}
+
+#[test]
+fn ignore_port_waives_both_and_notes_unmatched_globs() {
+    let f = Fixture::new(
+        "waive\n.subckt S VDD G\nC1 VDD 0 1f\nM1 VDD.t1 G 0 0 NM\n.ends\nX1 a b S\n.end",
+    );
+    let d = f.deterministic(
+        &[
+            "check",
+            "--erc",
+            "test.sp",
+            "--rules",
+            "pex_ports",
+            "--ignore-port",
+            "V?d*",
+            "--ignore-port",
+            "unused*",
+        ],
+        0,
+    );
+    let notes = d["diagnostics"].array();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0]["message"].string().contains("unused*"));
+}
+
+#[test]
+fn default_erc_remains_the_original_eight_rules() {
+    let f = Fixture::new(
+        "defaults\n.subckt S p\nC1 p 0 1f\n.ends\nX1 a S\nV1 a 0 1\n.tran 100p 3n\n.end",
+    );
+    let rules = "floating_gate,level_shifter,bulk_diode,dyn_highz,dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew";
+    for extra in [vec![], vec!["--json"]] {
+        let run = |selection: &[&str]| {
+            f.run(
+                &[&["check", "--erc", "test.sp"][..], selection, &extra].concat(),
+                0,
+            )
+        };
+        let default = run(&[]);
+        assert_eq!(default, run(&["--rules", rules]));
+        for name in rules.split(',') {
+            assert!(default.contains(name));
+        }
+    }
+}

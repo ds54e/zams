@@ -118,6 +118,7 @@ const COMMON_HELP: &str =
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
   --threads auto|N      Worker budget, 1 through 256 (default 20).
@@ -1166,8 +1167,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         if let Some(file) = flags.get("--parasitics").filter(|_| transient_sens) {
             // The ordinary tran loader stamps anonymous RCs. Keep the extracted
             // branches as sensitivity parameters while elaborating transient drives.
-            let extraction = Path::new(file).canonicalize().map_err(|e| {
-                crate::outcome::context(format!("--parasitics {file}"), Box::new(e))
+            let extraction = zams_api::clean_canonicalize(Path::new(file)).map_err(|error| {
+                crate::outcome::context(format!("--parasitics {file}"), Box::new(error))
             })?;
             let mut rc = crate::rc::Network::load_for_sens(&extraction)
                 .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;
@@ -1178,7 +1179,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             }
             .load_with_options(path, meters, analysis, None, &[], false)?;
             crate::rc::stitch::substitute(&mut cards, &flags)?;
-            rc.bind_ground(&extraction, &mut cards, None)?;
+            rc.bind_ground(&extraction, &mut cards, &flags)?;
             rc.prepare_import(&extraction, &flags, &cards)?;
             if rc.needs_binding() {
                 cards.spice_lines()?;
@@ -1712,7 +1713,7 @@ fn distinct_probes(flags: &Flags, probes: &[impl std::fmt::Display]) -> Result<(
 // Stage one point at a time for ordered sweep publication.
 // Some analyses retain complete rows within a failed point.
 #[derive(Default)]
-pub(crate) struct Table {
+pub struct Table {
     groups: Option<String>,
     pub(crate) stable_orbit: bool,
     summaries: Vec<(&'static str, String)>,
@@ -2039,6 +2040,11 @@ fn write_numbers(out: &mut String, values: impl IntoIterator<Item = Option<f64>>
 // Prove this from connectivity before interpreting a tiny LU residual as a
 // conductance. A magnitude cutoff would erase real high-impedance loads.
 fn open_dc_port(deck: &LoadedDeck, c: &Circuit, source: &str) -> Option<bool> {
+    // The builder stamps a return from every named node to ground. These
+    // resistors are absent from the element cards traversed below.
+    if deck.options.contains_key("rshunt") {
+        return Some(false);
+    }
     if !deck.typed.is_empty()
         || !deck.nports.is_empty()
         || !deck.rf.lines.is_empty()

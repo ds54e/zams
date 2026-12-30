@@ -20,6 +20,8 @@ pub mod abi;
 mod arena;
 pub use arena::opvars::PinStamp;
 pub mod binning;
+#[path = "../../zams-api/src/canonical.rs"]
+mod canonical;
 mod error;
 mod library;
 mod lifecycle;
@@ -44,6 +46,17 @@ pub use error::{OsdiError, OsdiInitErrorReport, Result};
 pub use library::{AbiVersion, ModelInfo, OpvarInfo, OsdiLibrary};
 pub use purity::{Purity, PurityReport};
 pub use scatter::{ScatterMap, SlotClass};
+
+/// Keep receipts and load errors on one line, preserving ordinary paths.
+#[doc(hidden)]
+pub fn diagnostic_path(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if text.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        format!("{path:?}").into()
+    } else {
+        text
+    }
+}
 
 pub const VBIC_GENERIC: &str = "vbic";
 pub const VBIC_4T: &str = "vbic13_4t";

@@ -473,25 +473,41 @@ const INSTANCE_PARAMETERS: &[&str] = &[
     "trnqsmod", "acnqsmod", "rbodymod", "rgatemod", "geomod", "rgeomod", "mult_i", "mult_q",
 ];
 
-/// Model and instance inputs have already been expanded by the deck parser.
-/// Resolve aliases before applying the adapter's last-assignment semantics.
+pub(super) enum CardError {
+    Unsupported,
+    Invalid(&'static str, f64),
+}
+
+// Descriptor-backed batches can decline the fast path without diagnosing
+// the card. Standalone built-in devices report the failed setup check.
 pub(crate) fn qualify_bsim4_soa(
     model: &[(String, f64)],
     instance: &[(String, f64)],
     temp_c: f64,
     tnom_c: Option<f64>,
 ) -> Option<Params<f64>> {
+    checked_params(model, instance, temp_c, tnom_c).ok()
+}
+
+/// Model and instance inputs have already been expanded by the deck parser.
+/// Resolve aliases before applying the adapter's last-assignment semantics.
+pub(super) fn checked_params(
+    model: &[(String, f64)],
+    instance: &[(String, f64)],
+    temp_c: f64,
+    tnom_c: Option<f64>,
+) -> Result<Params<f64>, CardError> {
     let mut card = Card::default();
     // Check both scopes. A supported override cannot make an unsupported
     // model safe, and the final instance values must also be supported.
     for (is_instance, scope) in [(false, model), (true, instance)] {
         for &(ref name, value) in scope {
             if !value.is_finite() {
-                return None;
+                return Err(CardError::Unsupported);
             }
             let name = name.to_ascii_lowercase();
             let name = match name.as_str() {
-                "m" | "$mfactor" if value <= 0. => return None,
+                "m" | "$mfactor" if value <= 0. => return Err(CardError::Unsupported),
                 // Hierarchy expansion already merged any subcircuit multiplier.
                 "$mfactor" => "m".into(),
                 "minsd" => "min".into(),
@@ -503,7 +519,7 @@ pub(crate) fn qualify_bsim4_soa(
                 _ => name,
             };
             if is_instance && !INSTANCE_PARAMETERS.contains(&name.as_str()) {
-                return None;
+                return Err(CardError::Unsupported);
             }
             let value = match name.trim_start_matches(['l', 'w', 'p']) {
                 "ndep" if value > 1e20 => value * 1e-6,
@@ -526,7 +542,7 @@ pub(crate) fn qualify_bsim4_soa(
             ("mtrlmod", 0.),
         ] {
             if val(selector, expected) != expected {
-                return None;
+                return Err(CardError::Unsupported);
             }
         }
         if !matches!(val("rbodymod", 0.), 0. | 1.)
@@ -539,7 +555,7 @@ pub(crate) fn qualify_bsim4_soa(
             || !matches!(val("tnoimod", 0.), 0. | 1. | 2.)
             || !matches!(val("fnoimod", 1.), 0. | 1.)
         {
-            return None;
+            return Err(CardError::Unsupported);
         }
     }
     card.nf = card.get("nf", 1.);
@@ -552,7 +568,7 @@ pub(crate) fn qualify_bsim4_soa(
         || card.temp <= 0.
         || card.tnom <= 0.
     {
-        return None;
+        return Err(CardError::Unsupported);
     }
     let sa = card.z("sa");
     let sb = card.z("sb");
@@ -565,7 +581,9 @@ pub(crate) fn qualify_bsim4_soa(
     let supported = card.values.iter().all(|(key, v)| {
         v.read.get() || inactive_sky130_input(key, v.value, params.body, card.stress.is_some())
     });
-    (supported && params.finite()).then_some(params)
+    (supported && params.finite())
+        .then_some(params)
+        .ok_or(CardError::Unsupported)
 }
 
 // Checked by dropping each input separately from the complete TT cards in
@@ -579,12 +597,9 @@ fn inactive_sky130_input(key: &str, value: f64, body: f64, stress: bool) -> bool
         // TNOIMOD is deliberately absent: mode 1 creates D' and S' even
         // without diffusion resistance. The descriptor has no NOIMOD.
         "kf" => value == 0.,
-        "lintnoi" => value <= 0., // positive values can fail the Leff check
         "af" | "ef" | "em" | "noia" | "noib" | "noic" | "ntnoi" | "tnoia" | "tnoib" | "rnoia"
         | "rnoib" => value >= 0.,
-        // IGCMOD=IGBMOD=0. Restrict disabled options to the measured TT
-        // values, since some (e.g. TOXREF) still participate in setup checks.
-        "toxref" => matches!(value, 4.148e-9 | 4.23e-9),
+        // IGCMOD=IGBMOD=0. Restrict disabled options to the measured TT values.
         "aigbacc" => matches!(value, 0.43 | 1.),
         "bigbacc" => matches!(value, 0. | 0.054),
         "cigbacc" => matches!(value, 0. | 0.075),
@@ -756,8 +771,8 @@ impl Card {
             + term("p") * s.inverse[2]
     }
 
-    fn setup(&self, sign: f64, body: f64) -> Option<Params<f64>> {
-        let s = self.dimensions()?;
+    fn setup(&self, sign: f64, body: f64) -> Result<Params<f64>, CardError> {
+        let s = self.dimensions().ok_or(CardError::Unsupported)?;
         let Size {
             l, w, lc, wc, wj, ..
         } = s;
@@ -806,6 +821,7 @@ impl Card {
         } else {
             b("ndep", 1.7e17)
         };
+        let nsub = b("nsub", 6e16);
         let phi = vt0 * log64(ndep / ni) + p("phin") + 0.4;
         let sqrt_phi = phi.sqrt();
         let xdep0 = (2. * EPS_SI / (Q_E * ndep * 1e6)).sqrt() * sqrt_phi;
@@ -840,7 +856,7 @@ impl Card {
             let gamma2 = if self.has("gamma2") {
                 p("gamma2")
             } else {
-                5.753e-12 * b("nsub", 6e16).sqrt() / coxe
+                5.753e-12 * nsub.sqrt() / coxe
             };
             let k2 = (gamma1 - gamma2) * ((phi - vbx).sqrt() - sqrt_phi)
                 / (2. * ((phi * (phi - vbm)).sqrt() - phi) + vbm);
@@ -859,12 +875,68 @@ impl Card {
             vth0 = sign * (vfb + phi + k1 * sqrt_phi);
         }
         let dvt0 = b("dvt0", 2.2);
-        let dvt1 = b("dvt1", 0.53) * l;
+        let dvt1 = b("dvt1", 0.53);
         let dvt0w = p("dvt0w");
-        let dvt1w = b("dvt1w", 5.3e6) * w * l;
+        let dvt1w = b("dvt1w", 5.3e6);
+        let dsub = b("dsub", g("drout", 0.56));
+        let drout = b("drout", 0.56);
+        let lpe0 = b("lpe0", 1.74e-7);
+        let lpeb = p("lpeb");
+        let delta = b("delta", 0.01);
+        let fprout = p("fprout");
+        let pclm = b("pclm", 1.3);
+        let pdits = p("pdits");
+        let pditsl = z("pditsl");
+        let clc = b("clc", 1e-7);
+        // Fatal checks use the effective geometry, before DVT scaling and
+        // exponential transforms. PARAMCHK only controls advisory corrections.
+        for (key, value) in [
+            ("ndep", ndep),
+            ("nsub", nsub),
+            ("phi", phi),
+            ("xj", xj),
+            ("toxe", toxe),
+            ("toxp", toxp),
+            ("toxm", toxm),
+            ("toxref", g("toxref", 3e-9)),
+            ("pclm", pclm),
+        ] {
+            if !value.is_finite() || value <= 0. {
+                return Err(CardError::Invalid(key, value));
+            }
+        }
+        for (key, value) in [
+            ("dvt1", dvt1),
+            ("dvt1w", dvt1w),
+            ("dsub", dsub),
+            ("drout", drout),
+            ("delta", delta),
+            ("fprout", fprout),
+            ("pdits", pdits),
+            ("pditsl", pditsl),
+            ("clc", clc),
+        ] {
+            if !value.is_finite() || value < 0. {
+                return Err(CardError::Invalid(key, value));
+            }
+        }
+        let lintnoi = z("lintnoi");
+        if 2. * lintnoi > l {
+            return Err(CardError::Invalid("lintnoi", lintnoi));
+        }
+        if !(0. ..=1e25).contains(&ngate) {
+            return Err(CardError::Invalid("ngate", ngate));
+        }
+        for (key, value) in [("lpe0", lpe0), ("lpeb", lpeb)] {
+            if value < -l {
+                return Err(CardError::Invalid(key, value));
+            }
+        }
+        let dvt1 = dvt1 * l;
+        let dvt1w = dvt1w * w * l;
         let lt = factor * xdep0.sqrt();
         let narrow = toxe * phi / (w + b("w0", 2.5e-6));
-        let rolloff = k1ox * ((1. + b("lpe0", 1.74e-7) / l).sqrt() - 1.) * sqrt_phi;
+        let rolloff = k1ox * ((1. + lpe0 / l).sqrt() - 1.) * sqrt_phi;
         let kt = b("kt1", -0.11) + p("kt1l") / l;
         let k3 = b("k3", 80.);
         let shift = if mode < 2. {
@@ -878,9 +950,8 @@ impl Card {
             - phi
             - k1 * sqrt_phi;
         let lt = (EPS_SI / (epsrox * EPS0) * toxe * xdep0).sqrt();
-        let theta0 = theta(b("dsub", g("drout", 0.56)) * l / lt);
-        let theta_out =
-            b("pdiblc1", 0.39) * theta(b("drout", 0.56) * l / lt) + b("pdiblc2", 0.0086);
+        let theta0 = theta(dsub * l / lt);
+        let theta_out = b("pdiblc1", 0.39) * theta(drout * l / lt) + b("pdiblc2", 0.0086);
 
         let mut eta0 = b("eta0", 0.08) + p("teta0") * dt / self.tnom;
         let mut u0 = b("u0", if sign > 0. { 0.067 } else { 0.025 });
@@ -951,19 +1022,26 @@ impl Card {
             "cf",
             2. * epsrox * EPS0 / BSIM_PI * log64(1. + 0.4e-6 / toxe),
         );
-        if vsat <= 0.
-            || u0 <= 0.
-            || toxe <= 0.
-            || toxp <= 0.
-            || toxm <= 0.
-            || phi <= 0.
-            || xj <= 0.
-            || w + b("w0", 2.5e-6) == 0.
-            || w + p("b1") == 0.
-        {
-            return None;
+        for (key, value) in [("vsat", vsat), ("u0", u0)] {
+            if value <= 0. {
+                return Err(CardError::Invalid(key, value));
+            }
         }
-        Some(Params {
+        if w + b("w0", 2.5e-6) == 0. || w + p("b1") == 0. {
+            return Err(CardError::Unsupported);
+        }
+        let junction = [false, true].map(|drain| self.junction(&s, drain, coxe, cf));
+        for (side, names) in junction
+            .iter()
+            .zip([["vtss", "vtssws", "vtsswgs"], ["vtsd", "vtsswd", "vtsswgd"]])
+        {
+            for (component, key) in side.component.iter().zip(names) {
+                if component.trap < 0. {
+                    return Err(CardError::Invalid(key, component.trap));
+                }
+            }
+        }
+        Ok(Params {
             sign,
             mi: g("mult_i", 1.) * g("m", 1.),
             mq: g("mult_q", 1.) * g("m", 1.),
@@ -998,7 +1076,7 @@ impl Card {
             k1,
             k1ox,
             k2ox: k2 * toxe / toxm,
-            lpe: (1. + p("lpeb") / l).sqrt(),
+            lpe: (1. + lpeb / l).sqrt(),
             narrow,
             k3,
             k3b: p("k3b"),
@@ -1056,7 +1134,7 @@ impl Card {
             uc: mobility(b("uc", -0.0465e-9), b("uc1", -0.056e-9)),
             ud: mobility(p("ud"), p("ud1")),
             vsat,
-            delta: b("delta", 0.01),
+            delta,
             lambda: if z("lambda") > 0. { p("lambda") } else { 0. },
             vtl: if z("vtl") > 0. {
                 p("vtl") * ((1. - t) / (1. + t))
@@ -1066,13 +1144,13 @@ impl Card {
             vtfbphi2: (4. * (sign * vth0 - vfb - phi)).max(0.),
             ados: g("ados", 1.),
             bdos: g("bdos", 1.),
-            fprout: p("fprout"),
+            fprout,
             pvag: p("pvag"),
-            pclm: b("pclm", 1.3),
+            pclm,
             pdiblb: p("pdiblcb"),
-            pdits: p("pdits"),
+            pdits,
             pditsd: p("pditsd"),
-            pditsl: z("pditsl"),
+            pditsl,
             pscbe1: b("pscbe1", 4.24e8),
             pscbe2: b("pscbe2", 1e-5),
             alpha0: p("alpha0"),
@@ -1090,10 +1168,10 @@ impl Card {
             acde: b("acde", 1.) * pow(ndep / 2e16, -0.25),
             ldeb: (EPS_SI * vt0 / (Q_E * ndep * 1e6)).sqrt() / 3.,
             moin: b("moin", 15.),
-            abulkcv: 1. + pow(b("clc", 1e-7) / lc, b("cle", 0.6)),
+            abulkcv: 1. + pow(clc / lc, b("cle", 0.6)),
             xpart: z("xpart"),
             cgbo: g("cgbo", 2. * g("dwc", z("wint")) * coxe) * lc * nf,
-            junction: [false, true].map(|drain| self.junction(&s, drain, coxe, cf)),
+            junction,
         })
     }
 
@@ -4260,6 +4338,71 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
     }
 
     #[test]
+    fn fatal_bsim4_oxide_and_noise_length_checks_report_the_parameter() {
+        for checked in [0, 1] {
+            let check = |params: &str| {
+                checked_params(
+                    &parse(&format!("paramchk={checked} {params}")),
+                    &parse("l=2e-7 w=1e-6"),
+                    27.,
+                    None,
+                )
+            };
+            for value in [0., -1e-9] {
+                assert!(matches!(
+                    check(&format!("toxref={value}")),
+                    Err(CardError::Invalid("toxref", x)) if x == value
+                ));
+            }
+            // Exactly zero noise length is allowed. LINT then reduces
+            // effective channel length without changing the drawn length.
+            assert!(check("toxref=3e-9 lintnoi=1e-7").is_ok());
+            assert!(matches!(
+                check("lint=1e-8 lintnoi=1e-7"),
+                Err(CardError::Invalid("lintnoi", 1e-7))
+            ));
+        }
+    }
+
+    #[test]
+    fn fatal_bsim4_checks_use_effective_values_even_without_paramchk() {
+        let accepts = |params: &str, geometry: &str| {
+            qualify_bsim4_soa(&parse(params), &parse(geometry), 27., None).is_some()
+        };
+        let short = "l=1.8e-7 w=1e-6";
+        for key in [
+            "ngate", "dvt1", "dvt1w", "dsub", "drout", "delta", "fprout", "pdits", "pditsl", "clc",
+            "vtss", "vtsd", "vtssws", "vtsswd", "vtsswgs", "vtsswgd",
+        ] {
+            assert!(!accepts(&format!("paramchk=0 {key}=-1"), short), "{key}");
+            assert!(accepts(&format!("{key}=0"), short), "{key}");
+        }
+        for params in [
+            "pclm=0",
+            "pclm=-1",
+            "ngate=1.1e31",
+            "nsub=0 k1=0.5 k2=-0.02",
+            "clc=-1e-9 cle=1",
+            "drout=-1 dsub=1",
+            "lpe0=-2e-7",
+            "lpeb=-2e-7",
+        ] {
+            assert!(!accepts(params, short), "{params}");
+        }
+        for params in [
+            "pclm=0.3 lpclm=-0.08",
+            "dvt1=0.5 ldvt1=-0.1",
+            "pclm=0.3 wpclm=-0.4",
+            "pclm=0.3 ppclm=-0.08",
+            "binunit=2 pclm=0.3 lpclm=-8e-8",
+        ] {
+            assert!(!accepts(params, short), "{params}");
+            assert!(accepts(params, "l=1e-6 w=2e-6"), "{params}");
+        }
+        assert!(accepts("pclm=-0.1 lpclm=0.08 ngate=1e31", short));
+    }
+
+    #[test]
     fn qualification_fails_closed() {
         for s in [
             "mobMod=1",
@@ -4640,7 +4783,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             eprintln!("{} unavailable, using recorded vectors", lib.display());
             return;
         }
-        let lib = lib.canonicalize().unwrap();
+        let lib = zams_api::clean_canonicalize(&lib).unwrap();
         let dir = (0..)
             .find_map(|i| {
                 let path =

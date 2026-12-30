@@ -307,10 +307,8 @@ fn parameterized_cross_on_a_falling_input() -> zams_solve::Result<()> {
 fn psp103_sar_reports_both_driver_lines_on_eight_bits() {
     let f = Fixture::new("psp103");
     let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
-    let deck = bundle
-        .join("oracle/kt5/kt5_psp103_comp_dac.sp")
-        .canonicalize()
-        .unwrap();
+    let deck =
+        zams_api::clean_canonicalize(&bundle.join("oracle/kt5/kt5_psp103_comp_dac.sp")).unwrap();
     let source = fs::read_to_string(&deck).unwrap();
     for bit in 0..8 {
         let card = format!("Vb{bit} ");

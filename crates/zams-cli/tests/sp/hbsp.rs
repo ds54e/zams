@@ -11,7 +11,7 @@ fn oracle(bench: &Bench, case: &str) {
         let bundle = zams_cli::env_compat::osdi_dir(None).unwrap();
         let ng = zams_cli::env_compat::bundled_ngspice(&bundle);
         if ng.is_file() || zams_cli::env_compat::OSDI_DIR.get().is_some() {
-            cmd.arg(ng.canonicalize().unwrap());
+            cmd.arg(zams_api::clean_canonicalize(&ng).unwrap());
         }
     }
     eprint!("{}", success(cmd.output().unwrap()));

@@ -481,7 +481,7 @@ fn companion(name: &str, setting: &str) -> Option<PathBuf> {
     if path.is_none() {
         eprintln!("Skipping {name} integration because the companion is unavailable");
     }
-    path.map(|p| p.canonicalize().unwrap())
+    path.map(|p| zams_api::clean_canonicalize(&p).unwrap())
 }
 
 #[test]

@@ -735,7 +735,10 @@ mod tests {
                 .set(Disk::open_directory(self.cache.0.clone()))
                 .unwrap();
             let mut cards = Cards::default();
-            cards.read_root(&self.pdk.0.join("deck.sp").canonicalize()?, &mut cache)?;
+            cards.read_root(
+                &zams_api::clean_canonicalize(&self.pdk.0.join("deck.sp"))?,
+                &mut cache,
+            )?;
             cards.preloaded = cache;
             Ok(cards)
         }
@@ -1081,7 +1084,7 @@ M1 d g 0 0 nch l=1u w=1u
     #[test]
     fn v2_random_flags_are_outside_the_cache_namespace() -> Result<()> {
         let fixture = Fixture::new()?;
-        let path = fixture.pdk.0.join("kit.lib").canonicalize()?;
+        let path = zams_api::clean_canonicalize(&fixture.pdk.0.join("kit.lib"))?;
         let hash = digest(&fs::read(&path)?[..])?;
         let cards = fixture.read_cards()?;
         let disk = &cards.preloaded.disk;
@@ -1118,7 +1121,7 @@ M1 d g 0 0 nch l=1u w=1u
         assert!(
             error.contains(&format!(
                 ".lib \"{}\" TT",
-                library.canonicalize()?.display()
+                zams_api::clean_canonicalize(&library)?.display()
             )),
             "{error}"
         );
@@ -1177,7 +1180,7 @@ M1 d g 0 0 nch l=1u w=1u
             .set(Some(fixture.cache.0.clone()))
             .unwrap();
         let root = (
-            fixture.pdk.0.join("kit.lib").canonicalize()?,
+            zams_api::clean_canonicalize(&fixture.pdk.0.join("kit.lib"))?,
             Some("tt".into()),
         );
         cache.source(&root.0)?;
@@ -1204,7 +1207,7 @@ M1 d g 0 0 nch l=1u w=1u
         let cards = fixture.read_cards()?;
         let disk = &cards.preloaded.disk;
         let root = (
-            fixture.pdk.0.join("kit.lib").canonicalize()?,
+            zams_api::clean_canonicalize(&fixture.pdk.0.join("kit.lib"))?,
             Some("tt".into()),
         );
         let key = disk.identity(&root).unwrap();

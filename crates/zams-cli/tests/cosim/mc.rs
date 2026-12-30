@@ -93,7 +93,7 @@ fn issue_1004_failing_dut_assertion_is_visible_in_cosim_and_mc() {
         peers.push(("verilator", "verilator".into()));
     }
     if let Some(bin) = std::env::var_os("ZAMS_CELOX_RUNNER").filter(|p| !p.is_empty()) {
-        let path = std::fs::canonicalize(bin).unwrap();
+        let path = zams_api::clean_canonicalize(std::path::Path::new(&bin)).unwrap();
         peers.push(("celox", path.to_str().unwrap().into()));
     }
     for (backend, bin) in peers {

@@ -42,7 +42,7 @@ impl Scanner {
         let paths = project
             .sources
             .iter()
-            .map(|p| p.canonicalize())
+            .map(|p| zams_api::clean_canonicalize(p))
             .collect::<std::io::Result<Vec<_>>>()?;
         let mut scan = Self {
             dirs: project.includes,
@@ -84,8 +84,8 @@ impl Scanner {
             .chain(self.dirs.iter().map(PathBuf::as_path))
             .map(|dir| dir.join(name))
             .find(|file| file.is_file())
-            .ok_or("header not found")?
-            .canonicalize()?;
+            .ok_or("header not found")?;
+        let file = zams_api::clean_canonicalize(&file)?;
         if self.stack.contains(&file) {
             // A guarded include can refer back to an enclosing file.
             return Ok(None);

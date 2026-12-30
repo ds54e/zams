@@ -1,4 +1,7 @@
 //! Time, boundary protocol and deterministic test support for zams.
+mod canonical;
+#[doc(hidden)]
+pub use canonical::{clean_canonicalize, plain_drive_path, verbatim_drive};
 pub mod env;
 pub use env::{AdapterMode, GearLte, SolverPolicy, ZamsEnv};
 pub mod manifest;

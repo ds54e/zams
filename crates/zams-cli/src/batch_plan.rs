@@ -175,7 +175,7 @@ fn deck_inputs(path: &Path) -> BTreeSet<PathBuf> {
 }
 
 pub fn log_conflict(path: &Path, log: &Path) -> bool {
-    if path.canonicalize().is_ok_and(|p| p == log) {
+    if zams_api::clean_canonicalize(path).is_ok_and(|p| p == log) {
         return true;
     }
     if !log.exists() {
@@ -2765,7 +2765,7 @@ fn publish(
     text: &BTreeMap<PathBuf, control_vm::Text>,
     complete: bool,
 ) -> Result<()> {
-    let root = env::current_dir()?.canonicalize()?;
+    let root = zams_api::clean_canonicalize(&env::current_dir()?)?;
     let cli = opts
         .output
         .iter()

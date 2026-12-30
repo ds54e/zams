@@ -263,6 +263,175 @@ class Invariants(GateTest):
         self.invariants(base)
 
 
+class CrateRootCopies(GateTest):
+    """The exception is for redundant routes, never for a missing definition."""
+
+    manifest = "crates/demo/Cargo.toml"
+    cargo = '[package]\nname = "demo"\n[[bin]]\nname = "demo"\npath = "entry.rs"\n'
+    root = "crates/demo/entry.rs"
+    wrapper = "crates/demo/tests/a.rs"
+    include = 'include!("../entry.rs");'
+    case = "#[test] fn check() { assert!(true); }"
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.manifest, self.cargo)
+        self.write(self.root, self.case)
+        self.write(self.wrapper, self.include)
+
+    def verify(self, base, *, count=None, fail=False):
+        result = subprocess.run([sys.executable, SCRIPTS / "check_test_migration_ledger.py", base],
+                                cwd=self.repo, env=self.env, text=True, capture_output=True,
+                                timeout=30)
+        self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
+        if fail:
+            self.assertIn("lost test", result.stderr)
+        elif count:
+            self.assertIn(f"deduplicated {count} crate-root include copies", result.stdout)
+        else:
+            self.assertNotIn("deduplicated", result.stdout)
+
+    def remove_wrapper(self):
+        base = self.commit()
+        self.write(self.wrapper, "")
+        return base
+
+    def test_direct_and_unchanged_include_first(self):
+        self.verify(self.commit())
+        self.verify(self.remove_wrapper(), count=1)
+
+    def test_cfg_subsumption(self):
+        self.write(self.wrapper, "#[cfg(unix)] " + self.include)
+        self.verify(self.remove_wrapper(), count=1)
+
+    def test_disjoint_cfg(self):
+        self.write(self.wrapper, "#[cfg(unix)] " + self.include)
+        base = self.remove_wrapper()
+        self.write(self.root, "#[cfg(windows)] " + self.case)
+        self.verify(base, fail=True)
+
+    def test_changed_sibling_must_be_excluded_by_the_include_guard(self):
+        for guard, fail in (("test", False), ("not(test)", True), ("unix", True)):
+            with self.subTest(guard=guard):
+                sibling = f"#[cfg({guard})] mod live {{ use std::io::Read; }}"
+                self.write(self.wrapper, "#[cfg(not(test))] " + self.include + sibling)
+                base = self.commit()
+                self.write(self.wrapper, sibling.replace("Read", "Write"))
+                self.verify(base, count=1, fail=fail)
+
+    def test_survivor_must_run_by_default(self):
+        base = self.remove_wrapper()
+        for setting in ('required-features = ["extra"]', 'test = false', 'harness = false'):
+            with self.subTest(setting=setting):
+                self.write(self.manifest, self.cargo + setting)
+                self.verify(base, fail=True)
+
+    def test_shared_non_root_include(self):
+        self.write("crates/demo/common.rs", self.case)
+        self.write(self.root, 'include!("common.rs");')
+        self.write(self.wrapper, 'include!("../common.rs");')
+        self.verify(self.remove_wrapper(), fail=True)
+
+    def test_identical_body_in_another_file_cannot_disappear(self):
+        other = "crates/demo/src/lib.rs"
+        self.write(other, self.case)
+        base = self.remove_wrapper()
+        self.write(other, "")
+        self.verify(base, fail=True)
+
+    def test_no_survivor_or_new_ignore_or_edited_body(self):
+        base = self.remove_wrapper()
+        edited = self.case.replace("true", "false")
+        for replacement in ("", "#[ignore]" + self.case, "mod moved {" + edited + "}",
+                            "#[should_panic]" + self.case):
+            with self.subTest(replacement=replacement):
+                self.write(self.root, replacement)
+                self.verify(base, fail=True)
+        self.write(self.root, self.case)
+        base = self.commit()
+        self.write(self.root, "")
+        self.verify(base, fail=True)
+
+    def test_permutation_and_second_bin_cannot_cover_itself(self):
+        other = "crates/demo/src/bin/bin2.rs"
+        self.write(other, 'include!("../../entry.rs");')
+        base = self.commit()
+        for removed, kept, source in ((self.wrapper, other, 'include!("../../entry.rs");'),
+                                      (other, self.wrapper, self.include)):
+            self.write(removed, "")
+            self.write(kept, source)
+            self.verify(base, count=1)
+        self.write(other, 'include!("../../entry.rs");')
+        self.write(self.wrapper, "")
+        self.write(self.manifest, self.cargo.split("[[bin]]")[0])
+        self.verify(base, fail=True)
+
+    def test_in_crate_glob_shadowing_and_distinct_namespaces(self):
+        self.write(self.root, "mod support { pub fn limit() {} } use support::*;" + self.case)
+        self.write(self.wrapper, self.include + "fn limit() {}")
+        self.verify(self.remove_wrapper(), fail=True)
+        self.write(self.wrapper, self.include + "mod limit {}")
+        self.verify(self.remove_wrapper(), count=1)
+
+    def test_external_glob(self):
+        self.write(self.root, "use other::*;" + self.case)
+        self.verify(self.remove_wrapper(), fail=True)
+
+    def test_prelude_and_dependency_shadowing(self):
+        self.write(self.manifest, self.cargo + '\n[dependencies]\nother-crate = "1"')
+        for item in ("type String = u8;", "struct String;", "mod std {}", "struct u8;",
+                     "fn drop() {}", "mod other_crate {}"):
+            with self.subTest(item=item):
+                self.write(self.wrapper, self.include + item)
+                self.verify(self.remove_wrapper(), fail=True)
+
+    def test_prelude_size_and_alignment_functions(self):
+        for name in ("size_of", "size_of_val", "align_of", "align_of_val"):
+            with self.subTest(name=name):
+                self.write(self.wrapper, self.include + f"fn {name}() {{}}")
+                self.verify(self.remove_wrapper(), fail=True)
+
+    def test_anonymous_trait_import(self):
+        self.write(self.root, "mod extra { pub trait Extra {} }" + self.case)
+        self.write(self.wrapper, self.include + "use extra::Extra as _;")
+        self.verify(self.remove_wrapper(), fail=True)
+
+    def test_named_trait_import_affects_child_module(self):
+        self.write(self.root, "mod extra; mod child;")
+        self.write("crates/demo/extra.rs", "pub trait Extra {}")
+        self.write("crates/demo/child.rs", "use super::*;" + self.case)
+        self.write(self.wrapper, self.include + "use extra::Extra;")
+        self.verify(self.remove_wrapper(), fail=True)
+
+    def test_unchanged_include_cannot_hide_a_shadowing_wrapper(self):
+        self.write("crates/demo/tests/b.rs", self.include)
+        self.write(self.wrapper, self.include + "use std::io::Read;")
+        self.verify(self.remove_wrapper(), fail=True)
+
+    def test_library_self_alias_must_remain_in_place(self):
+        lib = "crates/demo/src/lib.rs"
+        alias = "extern crate self as demo;"
+        self.write(self.root, "mod child;")
+        self.write("crates/demo/child.rs", self.case)
+        self.write(self.wrapper, "")
+        self.write(lib, alias + self.include)
+        base = self.commit()
+        self.write(lib, "")
+        self.verify(base, fail=True)
+        self.write(self.root, "")
+        self.write(lib, alias + '#[path = "../child.rs"] mod child;')
+        self.verify(base, count=1)
+
+    def test_unproven_wrapper_effects(self):
+        for item in ("macro_rules! m { () => {} }", "#[macro_use] mod m {}",
+                     "#[global_allocator] static A: X = X;", "extern crate other;",
+                     "trait Extra {}", "use foo::*;", "use unresolved::Type;",
+                     "use std::io::Read;", "impl Other {}", "struct X; impl Extra for X {}"):
+            with self.subTest(item=item):
+                self.write(self.wrapper, self.include + item)
+                self.verify(self.remove_wrapper(), fail=True)
+
+
 class DocsLock(GateTest):
     def setUp(self):
         super().setUp()

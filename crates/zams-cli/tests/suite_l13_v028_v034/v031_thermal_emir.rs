@@ -616,7 +616,7 @@ fn bundle(paths: &[&str]) -> Option<PathBuf> {
         ] {
             let base = root.join(sub);
             for path in paths {
-                if let Ok(p) = base.join(path).canonicalize() {
+                if let Ok(p) = zams_api::clean_canonicalize(&base.join(path)) {
                     return Some(p);
                 }
                 if let Some(example) = path.strip_prefix("pdk_models/examples/") {

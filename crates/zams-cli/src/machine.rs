@@ -85,7 +85,7 @@ fn power_fsm_input(args: &[String]) -> Option<usize> {
 fn conflicts(args: &[String], skip: Option<usize>, reserved: impl Fn(&Path) -> bool) -> bool {
     let matches = |name: &str, file: bool| {
         let path = Path::new(name);
-        match path.canonicalize() {
+        match zams_api::clean_canonicalize(path) {
             Ok(key) => reserved(&key),
             Err(e) if file && e.kind() == std::io::ErrorKind::NotFound => {
                 regular_output_path(path).is_ok_and(|key| reserved(&key))

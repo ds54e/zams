@@ -129,6 +129,7 @@ impl Batch {
             .arg(&b.stim)
             .args(["--fst-out", "cosim.fst"])
             .args(self.options.iter().flat_map(|(k, v)| [k, v]))
+            .args(crate::cards::startup_args())
             .output()
             .map_err(outcome::execution)?;
         fs::write(dir.join("stderr.log"), &output.stderr).map_err(outcome::output)?;
@@ -177,7 +178,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         .get();
     let out = PathBuf::from(flags.get("--out").ok_or(USAGE)?);
     outcome::phase(Exit::Input);
-    let manifest = Path::new(manifest).canonicalize()?;
+    let manifest = zams_api::clean_canonicalize(Path::new(manifest))?;
     let base = manifest.parent().ok_or("invalid manifest path")?;
     let Plan {
         image,

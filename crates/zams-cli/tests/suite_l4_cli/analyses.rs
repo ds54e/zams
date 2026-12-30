@@ -1165,7 +1165,7 @@ fn control_destination_cannot_replace_an_input_selected_at_a_later_point() {
             let err = String::from_utf8_lossy(&out.stderr);
             let expected = format!(
                 "output would overwrite input {}",
-                late.canonicalize().unwrap().display()
+                zams_api::clean_canonicalize(&late).unwrap().display()
             );
             assert!(
                 !out.status.success() && err.trim_end().ends_with(&expected),

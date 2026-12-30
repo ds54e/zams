@@ -232,7 +232,7 @@ impl State {
         }
         let prior = std::mem::replace(&mut plan.failure, Exit::Output);
         let path = control::destination(
-            &env::current_dir()?.canonicalize()?,
+            &zams_api::clean_canonicalize(&env::current_dir()?)?,
             file,
             &plan.inputs,
             write && !plan.options.output.is_empty(),

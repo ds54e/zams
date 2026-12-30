@@ -1,7 +1,6 @@
 //! The Xschem RAW cases use in-memory samples and OSDI metadata.
-// The writer lives in the binary alongside the deck and probe types.
-// Include its root as in v015_b01_multirate_profile to use the real bindings.
-include!("../src/main.rs");
+use std::{fs, path::PathBuf};
+use zams_cli::test_support::wave;
 
 #[path = "support/test_dir.rs"]
 mod test_dir;

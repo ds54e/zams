@@ -307,7 +307,10 @@ mod tests {
         let (_, spice) = files.source(&line, &mut inputs)?.unwrap();
         assert_eq!(&*spectre, &[(0., 0.), (1., 2.)]);
         assert_eq!(spice, spectre);
-        assert_eq!(inputs, BTreeSet::from([path.canonicalize()?]));
+        assert_eq!(
+            inputs,
+            BTreeSet::from([zams_api::clean_canonicalize(&path)?])
+        );
         Ok(())
     }
 }

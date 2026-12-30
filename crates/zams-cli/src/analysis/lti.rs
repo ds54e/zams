@@ -1056,6 +1056,12 @@ fn periodic_stb(
                     .stb_sweep_with_workers(frequencies, probe, workers, &Backend::Auto)?;
         }
 
+        // A fast growing mode can appear to decay on the TR-BDF2 mesh.
+        // Require the independent forced PSS check before publishing decay.
+        // Keep growing multipliers visible for unstable-loop analysis.
+        if report.multipliers.iter().all(|mu| mu.abs() < 1.) {
+            orbit.require_stable()?;
+        }
         if !report.complete {
             writeln!(
                 table.diagnostics,

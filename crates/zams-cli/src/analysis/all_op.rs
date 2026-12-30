@@ -39,6 +39,7 @@ pub(super) fn run(
         return Err("--all-op requires one bias without .dc".into());
     }
     let circuit = deck.circuit()?;
+    let resistances = deck.resistances(&circuit)?;
     outcome::phase(Exit::Exec);
     let mut roots: Vec<Root> = Vec::new();
     let mut converged = 0;
@@ -46,6 +47,7 @@ pub(super) fn run(
     let solve = |seed: Option<Vec<f64>>| -> Result<Root> {
         let mut c = deck.circuit()?;
         let x = c.operating_point_at(0., seed.as_deref(), None, &Backend::Auto)?;
+        resistances.check(0., &x)?;
         let sign = c.dc_root_sign(&x)?;
         Ok(Root { x, sign, hits: 1 })
     };

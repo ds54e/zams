@@ -5422,7 +5422,7 @@ fn configure_real_runner(cmd: &mut Command, name: &str, design: &str) {
     // Without an override, exercise actual sibling/PATH discovery.
     if let Some(path) = runner.and_then(std::env::var_os).filter(|v| !v.is_empty()) {
         cmd.arg("--digital-bin")
-            .arg(PathBuf::from(path).canonicalize().unwrap());
+            .arg(zams_api::clean_canonicalize(&PathBuf::from(path)).unwrap());
     }
 }
 
@@ -6840,4 +6840,64 @@ module dut(input d, output q); assign {delay} q = d; endmodule"
         .filter_map(|line| line.strip_prefix("660.0000000000000000\ta2d\td\t"))
         .collect();
     assert_eq!(edges, ["x", "1"], "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_crossing_exports_only_the_recorded_prefix() {
+    let b = Bench::new();
+    inverter(&b);
+    // Stop after receiving the comparator edge, before settling tick 2.
+    executable::write(
+        &b.0.join("peer"),
+        &handshaking_peer(
+            r#"#!/bin/sh
+for t in 0 1 2; do
+    echo "ZAMS_COSIM $t"
+    read -r senses
+    if [ "$senses" = 011 ]; then exit 0; fi
+    echo "ZAMS_COSIM $t 0"
+    read -r deadline
+done
+"#,
+        ),
+    )
+    .unwrap();
+    for options in [
+        &["-o", "pins.vcd", "-o", "pins.fst"][..],
+        &["--min-pulse-ps", "50"],
+    ] {
+        let report = ["-o", "run.json"];
+        success(b.cosim(
+            "inverter.cir",
+            &["--sv-backend", "icarus", "-o", "run.json"],
+        ));
+        let peer = ["--sv-backend", "cmd", "--sv-bin", "./peer"];
+        let out = b.cosim("inverter.cir", &[&peer[..], &report, options].concat());
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("SV stopped before exchange at 2 ps"));
+        let doc = json::parse(std::str::from_utf8(&b.bytes("run.json")).unwrap());
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(doc["exit_code"].number(), 4.);
+        let files = doc["artifacts"].array();
+        assert_eq!(files.len(), if options.len() == 4 { 4 } else { 2 });
+        for file in files {
+            assert!(matches!(file["complete"], json::Json::False));
+            assert!(file["bytes"].number() > 0.);
+        }
+    }
+    let trace = String::from_utf8(b.bytes("pins.vcd")).unwrap();
+    assert_eq!(trace.lines().rfind(|s| s.starts_with('#')), Some("#1000"));
+    // Offline export must still flag an unmatched event in a supplied log.
+    let offline = b.run(&[
+        "wave",
+        "export",
+        "cosim.xwf2",
+        "--format",
+        "vcd",
+        "--events",
+        "cosim.events",
+    ]);
+    assert!(!offline.status.success());
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("boundary event after"));
 }

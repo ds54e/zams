@@ -198,9 +198,10 @@ fn floating_dac_and_pump_replay_ngspice47() {
         .map(|((t, p), n)| format!("{t:e} {p:e} {n:e}\n"))
         .collect::<String>();
     b.put("samples", &samples);
-    let ng = zams_cli::env_compat::bundled_ngspice(&zams_cli::env_compat::osdi_dir(None).unwrap())
-        .canonicalize()
-        .unwrap();
+    let ng = zams_api::clean_canonicalize(&zams_cli::env_compat::bundled_ngspice(
+        &zams_cli::env_compat::osdi_dir(None).unwrap(),
+    ))
+    .unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cosim/floating_replay.py");
     let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(&b.0)

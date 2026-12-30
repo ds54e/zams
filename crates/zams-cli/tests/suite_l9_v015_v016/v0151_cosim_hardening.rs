@@ -245,7 +245,7 @@ fn runner(backend: &str) -> Option<PathBuf> {
                 .map(|dir| dir.join(&name))
                 .find(|bin| bin.is_file())
         })
-        .map(|bin| bin.canonicalize().unwrap())
+        .map(|bin| zams_api::clean_canonicalize(&bin).unwrap())
 }
 
 #[test]

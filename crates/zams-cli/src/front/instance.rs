@@ -233,10 +233,14 @@ pub(super) fn mos_header(
         .map(str::to_ascii_lowercase)
         .collect();
     let mut defs = Vec::new();
-    super::visit_param_fields(&fields[i + 1..], cmd.starts_with('m'), |key, value| {
-        defs.push((key.to_ascii_lowercase(), value.join(" ")));
-        Ok(())
-    })?;
+    super::visit_param_fields(
+        &fields[i + 1..],
+        |key| cmd.starts_with('m') && key.eq_ignore_ascii_case("off"),
+        |key, value| {
+            defs.push((key.to_ascii_lowercase(), value.join(" ")));
+            Ok(())
+        },
+    )?;
     Ok((pos, defs))
 }
 

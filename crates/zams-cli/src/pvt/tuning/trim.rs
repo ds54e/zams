@@ -74,6 +74,7 @@ fn point(file: &str, flags: &Flags, voltage: Option<f64>) -> Result<Point> {
     } else {
         None
     };
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Campaign)?;
     let circuit = deck.circuit().map_err(outcome::input_source)?;
     let (_, orbit, _) =
         hb::solve(&deck, &circuit, flags, 1, &mut std::io::stderr()).map_err(|e| {

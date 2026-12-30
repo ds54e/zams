@@ -16,25 +16,6 @@ pub(super) fn add_source_dirs(dirs: &mut Vec<PathBuf>, sources: &[PathBuf]) {
     );
 }
 
-// Keep canonical paths for filesystem operations and recursion checks. HDL
-// tools expect ordinary drive paths or a UNC path with both leading slashes.
-pub(super) fn tool_path(path: &mut PathBuf) {
-    if cfg!(windows) {
-        if let Some(plain) = path.to_str().and_then(without_verbatim_prefix) {
-            *path = plain;
-        }
-    }
-}
-
-fn without_verbatim_prefix(path: &str) -> Option<PathBuf> {
-    let rest = path.strip_prefix(r"\\?\")?;
-    if let Some(share) = rest.strip_prefix(r"UNC\") {
-        Some(format!(r"\\{share}").into())
-    } else {
-        Some(rest.into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{parse::words, *};
@@ -46,16 +27,19 @@ mod tests {
         for (input, expected) in [
             (r"\\?\C:\RTL dir\top.sv", r"C:\RTL dir\top.sv"),
             (r"\\?\UNC\server\share\inc", r"\\server\share\inc"),
+            (r"\\server\share\inc", r"\\server\share\inc"),
         ] {
-            assert_eq!(without_verbatim_prefix(input).unwrap(), Path::new(expected));
+            assert_eq!(
+                crate::compile::windows_tool_path(input).as_ref(),
+                Path::new(expected)
+            );
         }
-        assert!(without_verbatim_prefix(r"\\server\share\inc").is_none());
     }
 
     #[test]
     fn nested_paths_and_options_follow_the_declaring_list() -> Result<()> {
         let dir = crate::Scratch::new()?;
-        let base = dir.0.canonicalize()?;
+        let base = zams_api::clean_canonicalize(&dir.0)?;
         fs::create_dir(base.join("rtl"))?;
         fs::write(
             base.join("project.f"),
@@ -81,7 +65,7 @@ mod tests {
     #[test]
     fn windows_filelists_preserve_quoted_paths_and_backslashes() -> Result<()> {
         let dir = crate::Scratch::new()?;
-        let base = dir.0.canonicalize()?;
+        let base = zams_api::clean_canonicalize(&dir.0)?;
         fs::write(base.join("project.f"), "\u{feff}-f \"nested list.f\"\r\n")?;
         fs::write(
             base.join("nested list.f"),
@@ -121,7 +105,7 @@ mod tests {
     #[test]
     fn escaped_paths_and_literal_plus_signs_survive_nested_lists() -> Result<()> {
         let dir = crate::Scratch::new()?;
-        let base = dir.0.canonicalize()?;
+        let base = zams_api::clean_canonicalize(&dir.0)?;
         fs::create_dir(base.join("rtl dir"))?;
         fs::write(base.join("root.f"), r#"-DW=1 -F rtl\ dir/child.f -D W=3"#)?;
         fs::write(

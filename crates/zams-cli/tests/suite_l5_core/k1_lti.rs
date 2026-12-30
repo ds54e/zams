@@ -75,7 +75,7 @@ impl Bench {
             .collect()
     }
     fn oracle(&self, body: &str, setup: &str, analysis: &str, vectors: &str) -> Vec<Vec<f64>> {
-        let ng = ngspice().canonicalize().unwrap();
+        let ng = zams_api::clean_canonicalize(&ngspice()).unwrap();
         assert!(
             success(Command::new(&ng).arg("--version").output().unwrap()).contains("ngspice-47")
         );
@@ -498,10 +498,7 @@ fn ngspice47_ac_internal_flicker_noise_and_two_port_return_ratio() {
         compare(real(a[0]), real(b[0]));
         worst = worst.max(compare(phasor(a), phasor(&b)));
     }
-    let lib = osdi_dir::osdi_dir()
-        .join("osdi/psp103.osdi")
-        .canonicalize()
-        .unwrap();
+    let lib = zams_api::clean_canonicalize(&osdi_dir::osdi_dir().join("osdi/psp103.osdi")).unwrap();
     let setup = format!("pre_osdi {}", lib.display());
     let psp = "PSP103 short-circuit drain noise
 Vg g 0 dc 1 ac 1

@@ -122,6 +122,7 @@ SHA256 = {(None, "sha256msg1"), (None, "sha256msg2"), (None, "sha256rnds2")}
 FMA = "compiler_builtins::math::libm_math::arch::x86::fma::"
 DISPATCH = {
     rust_symbol("zams::compile::sha256::compress_sha"): SHA256,
+    rust_symbol("zams_cli::compile::sha256::compress_sha"): SHA256,
     rust_symbol("zams_osdi::library::sha256::compress_sha"): SHA256,
     rust_symbol("zams_solve::circuit::circuit_fork::sha256::compress_sha"): SHA256,
     rust_symbol("zams_solve::circuit::incremental_cache::sha256::compress_sha"): SHA256,

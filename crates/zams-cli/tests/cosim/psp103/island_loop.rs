@@ -161,10 +161,8 @@ fn isolated_replay(b: &Bench, osdi: &Path, baseline: &str) {
 #[ignore = "requires third_party/osdi with SG13G2 PSP103 and Xezim"]
 fn psp103_ring_vco_pass_ldo_islands() {
     let b = Bench::new();
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     let osdi = bundle.join("osdi/psp103.osdi");
     render_deck(&b, &bundle, "pll", "dut.sp");
     render_deck(&b, &bundle, "island_ldo", "ldo.sp");

@@ -148,7 +148,9 @@ pub(super) fn query(mut args: impl Iterator<Item = String>) -> Result<()> {
         let path =
             zams_cli::publish::regular_output_path(Path::new(file)).map_err(outcome::output)?;
         for k in ["--events", "--observe"] {
-            if get(k).is_some_and(|p| Path::new(p).canonicalize().is_ok_and(|src| src == path)) {
+            if get(k).is_some_and(|p| {
+                zams_api::clean_canonicalize(Path::new(p)).is_ok_and(|src| src == path)
+            }) {
                 return Err(outcome::output("output would overwrite event input"));
             }
         }

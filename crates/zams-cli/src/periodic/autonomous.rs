@@ -68,7 +68,7 @@ impl Options {
     }
 
     pub fn shoot(&self, deck: &LoadedDeck) -> Result<(AutonomousOrbit, Node)> {
-        let (orbit, probe) = self.shoot_circuit(deck, deck.circuit()?)?;
+        let (orbit, probe) = self.shoot_circuit(deck, deck.circuit()?, false)?;
         orbit.require_stable()?;
         Ok((orbit, probe))
     }
@@ -77,6 +77,7 @@ impl Options {
         &self,
         deck: &LoadedDeck,
         circuit: Circuit,
+        white_noise: bool,
     ) -> Result<(AutonomousOrbit, Node)> {
         let mut config = deck.transient_config()?;
         let stop = deck.tran.ok_or("missing .tran")?.1;
@@ -117,7 +118,7 @@ impl Options {
         };
         let shoot = |v_cross, crossings, period| {
             let cfg = self.section(intervals, period, probe, v_cross, swing * 0.25);
-            self.shoot_mesh(&sim, cfg, crossings)
+            self.shoot_mesh(&sim, cfg, crossings, white_noise)
         };
         let mut count = crossings;
         let orbit = loop {
@@ -135,6 +136,12 @@ impl Options {
             // of the period. Retry only a proper divisor identified by the
             // full-state return check, with fresh solves on both meshes.
             if let Err(e) = &result {
+                // White-noise refinement can now reach the transverse
+                // stability check before shooting_phase_response does.
+                // Keep its execution error classification in both paths.
+                if matches!(e, zams_api::AmsError::FloquetUnresolved(_)) {
+                    return Err(crate::outcome::execution(e));
+                }
                 if let Some(shorter) = shorter_return(e, count) {
                     count = shorter;
                     continue;
@@ -177,19 +184,39 @@ impl Options {
         sim: &Simulator,
         mut cfg: AutonomousShooting,
         crossings: usize,
+        white_noise: bool,
     ) -> zams_solve::Result<AutonomousOrbit> {
         loop {
             // A stiff internal link can lose digits when GMRES propagates
             // corrections scaled by very different endpoint voltages. Move
             // toward uniform scaling only on that stall.
             let relative = cfg.shooting.rtol;
-            let mut result = AutonomousOrbit::shoot_with_crossings(sim, cfg, crossings);
+            // One percent in diffusion bounds the mesh change in the
+            // white phase-noise skirt to about 0.044 dB. Reuse startup while
+            // refining the shooting mesh independently of the print grid.
+            let solve = |mut cfg: AutonomousShooting| loop {
+                let result = AutonomousOrbit::shoot_checked(
+                    sim,
+                    cfg,
+                    crossings,
+                    white_noise.then_some(0.01),
+                );
+                if white_noise
+                    && cfg.intervals < 8192
+                    && matches!(result, Err(zams_api::AmsError::NoiseUnresolved(_)))
+                {
+                    cfg.intervals *= 2;
+                    continue;
+                }
+                break result;
+            };
+            let mut result = solve(cfg);
             for rtol in [relative / 8., relative / 64., 0.] {
                 if !result.as_ref().is_err_and(gmres_stalled) {
                     break;
                 }
                 cfg.shooting.rtol = rtol;
-                result = AutonomousOrbit::shoot_with_crossings(sim, cfg, crossings);
+                result = solve(cfg);
             }
             // Both solves closed but disagreed. Keep the same startup
             // state and section and repeat both grids at tighter closure.

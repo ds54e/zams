@@ -386,9 +386,12 @@ dependencies.
   response includes the prompt reflection and subsequent round trips.
 - For delayed rational nports and unequal reflection paths the simulator
   lands on source arrivals and limits the step to one sixteenth of the
-  shortest positive PULSE or PWL interval. The delay history stores cell
-  waves weighted one third at the start and two thirds at the end.
-  Supplied energy uses those same weights before squaring each wave.
+  shortest positive PULSE or PWL interval. For reflection-free rational
+  nports with one positive flight time per active input, the simulator
+  interpolates launches and drives the filter at both ends of each step.
+  With reflections or multiple flight times from one input, delay history
+  uses cell waves weighted one third at the start and two thirds at the
+  end. Supplied energy uses those weights before squaring each wave.
   Regenerate checkpoints made with the earlier endpoint history.
 - A finite-band test can reject inconsistent data but cannot establish
   causality outside the file. A subtracted Kramers–Kronig check on the

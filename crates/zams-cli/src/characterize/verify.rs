@@ -243,7 +243,7 @@ pub(super) fn check(
         let (lib, model) = if let Some(dir) = replay {
             let read = |name: &str| -> Result<String> {
                 let path = dir.join(name);
-                if path.canonicalize()? == out {
+                if zams_api::clean_canonicalize(&path)? == out {
                     return Err("report overwrites view".into());
                 }
                 Ok(fs::read_to_string(path)?)

@@ -526,8 +526,7 @@ impl Overrides {
             (None, None) => {}
             (Some(file), Some(name)) if !file.trim().is_empty() && !name.is_empty() => {
                 let path = dir.join(file);
-                let path = path
-                    .canonicalize()
+                let path = zams_api::clean_canonicalize(&path)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 if !path.is_file() {
                     return Err(format!("{}: expected a regular VAMS file", path.display()).into());
@@ -1909,7 +1908,7 @@ X1 a cell",
         use std::fs;
         let root = std::env::temp_dir().join(format!("zams-veryl-bindings-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = zams_api::clean_canonicalize(&root)?;
         fs::create_dir(root.join("decks"))?;
         fs::write(
             root.join("Veryl.toml"),
@@ -1952,7 +1951,7 @@ X1 a cell",
         use std::fs;
         let root = std::env::temp_dir().join(format!("zams-veryl-views-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = fs::canonicalize(&root)?;
+        let root = zams_api::clean_canonicalize(&root)?;
         let dir = root.join("decks");
         fs::create_dir(&dir)?;
         let manifest = root.join("Veryl.toml");

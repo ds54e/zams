@@ -14,7 +14,16 @@ fn op(deck: &str, args: &[&str]) -> String {
         .unwrap();
     fs::remove_dir_all(dir).unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    let mut expected = String::new();
+    for pair in args.windows(2).filter(|pair| pair[0] == "--osdi") {
+        let path = zams_api::clean_canonicalize(std::path::Path::new(pair[1])).unwrap();
+        let digest = zams_cli::pdk_install::sha256_file(&path).unwrap();
+        expected.push_str(&format!(
+            "OSDI realpath={} SHA-256={digest}\n",
+            path.display()
+        ));
+    }
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
     String::from_utf8(output.stdout).unwrap()
 }
 

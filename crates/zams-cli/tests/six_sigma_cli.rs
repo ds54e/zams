@@ -261,7 +261,8 @@ fn nonlinear_mos1_tail_and_mpp_are_bit_exact_across_workers() {
 
 #[test]
 fn window_grades_the_sampled_union_and_counts_both_edge_searches() {
-    let deck = ".param supply=1
+    let deck = "Supply variation in a voltage divider
+.param supply=1
 Vin in 0 {supply}
 R1 in out 1k
 R2 out 0 1k

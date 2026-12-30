@@ -9,6 +9,7 @@ mod portable_sha;
 // Load the codecs from their source directory so Rust finds wire_v4_batch's submodules.
 #[path = "../../../tools/zams-cosim-runner-core/src"]
 mod runner {
+    use super::Result;
     pub mod wire_v4;
     pub mod wire_v4_batch;
 }

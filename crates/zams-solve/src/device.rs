@@ -469,6 +469,10 @@ pub trait DeviceEval: Send + Sync {
     fn check_ac_sensitivity(&self) -> crate::Result<()> {
         Ok(())
     }
+    /// Validate mismatch evaluated by differencing two complete AC sweeps.
+    fn check_paired_ac_mismatch(&self) -> crate::Result<()> {
+        self.check_ac_sensitivity()
+    }
     /// Independent white current sources (positive terminal, negative terminal,
     /// one-sided A²/Hz) at the supplied terminal voltages.
     fn white_noise_sources(&self, _bias: &[f64]) -> crate::Result<Vec<(Node, Node, f64)>> {

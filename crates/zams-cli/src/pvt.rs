@@ -232,7 +232,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         child.env("ZAMS_NGSPICE_COMPAT", "native");
         child
             .args([&analysis, "--netlist", &corner.file])
-            .args(corner.args());
+            .args(corner.args())
+            .args(crate::cards::startup_args());
         if let Some(dir) = &scratch {
             let path = dir.0.join(format!("{}.json", corner.name));
             // Even when publication fails, stdout carries the child's diagnostics.
@@ -278,6 +279,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         .and_then(Iterator::next)
                         .ok_or("missing corner report")?,
                 };
+                let diagnostics = crate::outcome::child_diagnostics(&output.stderr);
                 let report = (json && !output.stdout.is_empty())
                     .then(|| std::str::from_utf8(&output.stdout))
                     .transpose()?
@@ -334,8 +336,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     }
                     crate::outcome::stdout().write_all(&output.stdout)?;
                 }
-                if !output.stderr.is_empty() {
-                    let message = String::from_utf8_lossy(&output.stderr);
+                if !diagnostics.is_empty() {
+                    let message = String::from_utf8_lossy(diagnostics);
                     if output.status.success() {
                         writeln!(io::stderr(), "[{name}] {message}")?;
                     } else {
@@ -554,7 +556,7 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
             for index in 0..template.point_count() {
                 let (deck, _, _, _, _, _, rf, ..) = template.elaborate(index, &mut inputs)?;
                 for instance in rf.nports {
-                    match instance.file.canonicalize() {
+                    match zams_api::clean_canonicalize(&instance.file) {
                         Ok(path) => {
                             inputs.insert(path);
                         }
@@ -576,13 +578,13 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
                     }
                 }
                 for path in deck.libraries {
-                    inputs.insert(path.canonicalize()?);
+                    inputs.insert(zams_api::clean_canonicalize(&path)?);
                 }
             }
         } else {
             for (cmd, path) in cards.lines.iter().map(|l| crate::cards::split(&l.text)) {
                 if cmd.eq_ignore_ascii_case("pre_osdi") {
-                    inputs.insert(Path::new(path).canonicalize()?);
+                    inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
                 }
             }
         }
@@ -590,12 +592,12 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
             match flag.as_str() {
                 "--osdi" => {
                     for path in crate::osdi_paths(value) {
-                        inputs.insert(Path::new(path).canonicalize()?);
+                        inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
                     }
                 }
                 "--parasitics" | "--dspf" | "--vams" | "--typed-vams" | "--restart"
                 | "--restore" => {
-                    inputs.insert(Path::new(value).canonicalize()?);
+                    inputs.insert(zams_api::clean_canonicalize(Path::new(value))?);
                 }
                 _ => {}
             }

@@ -58,6 +58,9 @@ For MOS1, BSIM and PSP devices, look for `i(@m1[id])`, `i(@m1[ig])`,
 prefix, for example `i(@m.x1.xm1.msky130_fd_pr__nfet_01v8[id])`.
 An explicit save of the same current adds only one column.
 
+Built-in BSIM4 reports signed currents into the four external pins in
+operating-point and DC sweep output. This includes any access resistances.
+
 Spectre `options currents=all` includes the same four MOS1 terminal currents in operating-point and DC sweep output. Use `save M1:d` or `save M1:1` to select the drain. Transient device saves include only the instantaneous drain current because the other terminal currents require charge history.
 
 A shared Xschem `.save` file can also request device outputs such as

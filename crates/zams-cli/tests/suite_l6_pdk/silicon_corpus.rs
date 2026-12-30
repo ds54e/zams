@@ -156,8 +156,7 @@ impl Drop for TestDir {
 }
 
 fn compare(family: &Family, case: &str) {
-    let bundle = osdi_dir::osdi_dir()
-        .canonicalize()
+    let bundle = zams_api::clean_canonicalize(&osdi_dir::osdi_dir())
         .expect("missing third_party/osdi or ZAMS_OSDI_DIR");
     let version = Command::new(zams_cli::env_compat::bundled_ngspice(&bundle))
         .arg("--version")

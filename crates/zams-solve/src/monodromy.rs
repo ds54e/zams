@@ -1619,10 +1619,10 @@ impl Shot {
         )))
     }
 
-    fn period_sensitivity_scale(&self) -> Result<f64> {
+    fn period_sensitivity_scale(&self, scale: &[f64]) -> Result<f64> {
         // Balance the period unknown in units of fractional period change.
         let mut sensitivity = 0_f64;
-        for (i, (c, s)) in self.period_column.iter().zip(&self.scale).enumerate() {
+        for (i, (c, s)) in self.period_column.iter().zip(scale).enumerate() {
             let scaled = (c / s).abs();
             if !scaled.is_finite() {
                 return Err(error(format!(
@@ -1646,7 +1646,7 @@ impl Shot {
         sweep: &mut StepWorkspace,
     ) -> Result<&'a [f64]> {
         let n = self.initial.len();
-        let sensitivity = self.period_sensitivity_scale()?;
+        let sensitivity = self.period_sensitivity_scale(&self.scale)?;
         let dx = krylov.solve(
             &self.residual,
             8. * f64::EPSILON * self.steps.len() as f64,
@@ -1731,13 +1731,36 @@ impl Shot {
         Ok(radius)
     }
 
+    fn phase_adjoint(&self, probe: Node) -> Result<Vec<f64>> {
+        let result = self.scaled_phase_adjoint(probe, &self.scale);
+        if !matches!(&result, Err(crate::api::AmsError::ProtocolViolation(s))
+            if s == "periodic GMRES failed to converge")
+        {
+            return result;
+        }
+        // At the phase crossing the closure tolerance can assign nearly
+        // equal scales to volts and amperes. Retry with full-cycle swings
+        // to balance the transpose, keeping the same true-residual test.
+        let mut scale = self.scale.clone();
+        for step in &self.steps {
+            for ((s, x), x0) in scale
+                .iter_mut()
+                .zip(step.state.iter())
+                .zip(self.initial.iter())
+            {
+                *s = s.max((x - x0).abs());
+            }
+        }
+        self.scaled_phase_adjoint(probe, &scale)
+    }
+
     // Transpose the same equilibrated border used by correction. With D =
     // diag(scale) and a = sensitivity, the upper block is D(I-Phi^T)D^-1,
     // and the bottom row is -period_column^T D^-1/a. Undo the scaling
     // so p0^T period_column / T = 1 in physical units.
-    fn phase_adjoint(&self, probe: Node) -> Result<Vec<f64>> {
+    fn scaled_phase_adjoint(&self, probe: Node, scale: &[f64]) -> Result<Vec<f64>> {
         let n = self.initial.len();
-        let a = self.period_sensitivity_scale()?;
+        let a = self.period_sensitivity_scale(scale)?;
         let mut rhs = vec![0.; n + 1];
         rhs[n] = -1.;
         let mut sweep = StepWorkspace::default();
@@ -1747,7 +1770,7 @@ impl Shot {
             1e-10,
             |v, out| {
                 let bar = &mut out[..n];
-                for ((b, x), s) in bar.iter_mut().zip(v).zip(&self.scale) {
+                for ((b, x), s) in bar.iter_mut().zip(v).zip(scale) {
                     *b = x / s;
                 }
                 let border = -self
@@ -1758,16 +1781,74 @@ impl Shot {
                     .sum::<f64>();
                 apply_steps(&self.steps, bar, true, &mut sweep);
                 for i in 0..n {
-                    bar[i] = v[i] - self.scale[i] * bar[i];
+                    bar[i] = v[i] - scale[i] * bar[i];
                 }
                 bar[probe.0] += v[n];
                 out[n] = border;
             },
         )?;
         Ok(z.iter()
-            .zip(&self.scale)
+            .zip(scale)
             .map(|(v, s)| (v / s) * (self.period / a))
             .collect())
+    }
+
+    fn phase_stages(&self, probe: Node) -> Result<(Vec<DriveWeights>, f64)> {
+        let mut bar = self.phase_adjoint(probe)?;
+        let normalization = bar
+            .iter()
+            .zip(&self.period_column)
+            .map(|(p, d)| p * d)
+            .sum::<f64>()
+            / self.period;
+        if !normalization.is_finite() || (normalization - 1.).abs() > 1e-6 {
+            return Err(error("unresolved shooting phase normalization"));
+        }
+        let mut work = vec![0.; bar.len()];
+        let mut weights = Vec::with_capacity(self.steps.len());
+        let mut normalization_error = 0_f64;
+        let n = self.steps.len();
+        let h = self.period / n as f64;
+        for (i, step) in self.steps.iter().enumerate().rev() {
+            let (left, w) = step.reverse_stages(bar, &mut work, None);
+            let x = |k: usize| match k % n {
+                0 => &self.initial,
+                j => &self.steps[j - 1].state,
+            };
+            let norm = left
+                .iter()
+                .enumerate()
+                .map(|(j, p)| {
+                    let dx = 8. * (x(i + 1)[j] - x(i + n - 1)[j]) - (x(i + 2)[j] - x(i + n - 2)[j]);
+                    p * (dx / (12. * h))
+                })
+                .sum::<f64>();
+            if !norm.is_finite() {
+                return Err(error("non-finite shooting phase normalization"));
+            }
+            normalization_error = normalization_error.max((norm - 1.).abs());
+            weights.push(w);
+            bar = left;
+        }
+        Ok((weights, normalization_error))
+    }
+
+    fn device_diffusion(&self, circuit: &crate::Circuit, weights: &[DriveWeights]) -> Result<f64> {
+        let mut current = vec![0.; self.initial.len()];
+        let mut variance = 0.;
+        for (step, weights) in self.steps.iter().rev().zip(weights) {
+            current.copy_from_slice(&weights.end);
+            axpy(&mut current, 2., &weights.tr);
+            let t = step.middle.as_ref().expect("autonomous TR-BDF2 stage").time;
+            let power = circuit.phase_noise_power(t, &step.bias, &current)?;
+            // reverse already integrated a constant current through both stages.
+            variance += power / (2. * (step.end - step.start));
+        }
+        let c = variance / self.period;
+        if !c.is_finite() {
+            return Err(error("non-finite phase diffusion"));
+        }
+        Ok(c)
     }
 
     fn interpolate(&self, m: usize, u: f64, i: usize) -> f64 {
@@ -1916,13 +1997,14 @@ impl AutonomousOrbit {
     /// Both meshes must close and contain one resolved crossing. The returned
     /// samples come from a fresh one-period integration on the 2N mesh.
     pub fn shoot(sim: &Simulator, cfg: AutonomousShooting) -> Result<Self> {
-        Self::shoot_with_crossings(sim, cfg, 1)
+        Self::shoot_with_crossings(sim, cfg, 1, None)
     }
 
     pub(super) fn shoot_with_crossings(
         sim: &Simulator,
         cfg: AutonomousShooting,
         crossings: usize,
+        diffusion_rtol: Option<f64>,
     ) -> Result<Self> {
         sim.circuit.reject_osdi_delay()?;
         let tol = cfg.shooting;
@@ -1964,7 +2046,9 @@ impl AutonomousOrbit {
         {
             return Err(error("autonomous shooting requires unforced smooth deterministic memoryless TR-BDF2 stages without Norton drives"));
         }
-        with_native_entry(sim, || Self::shoot_meshes(sim, cfg, refined, crossings))
+        with_native_entry(sim, || {
+            Self::shoot_meshes(sim, cfg, refined, crossings, diffusion_rtol)
+        })
     }
 
     fn shoot_meshes(
@@ -1972,6 +2056,7 @@ impl AutonomousOrbit {
         cfg: AutonomousShooting,
         fine_cfg: AutonomousShooting,
         crossings: usize,
+        diffusion_rtol: Option<f64>,
     ) -> Result<Self> {
         let tol = cfg.shooting;
         let mark = sim.snapshot()?;
@@ -2009,6 +2094,14 @@ impl AutonomousOrbit {
         let coarse_period = coarse.period;
         let coarse_initial = coarse.initial.clone();
         let waveform: Vec<_> = coarse.steps.iter().map(|s| s.state[p]).collect();
+        // The probe can converge even when a short transconductance pulse
+        // is missed. Project device noise before releasing the N-grid factors.
+        let coarse_noise = if let Some(rtol) = diffusion_rtol {
+            let (weights, _) = coarse.phase_stages(cfg.probe)?;
+            Some((coarse.device_diffusion(&sim.circuit, &weights)?, rtol))
+        } else {
+            None
+        };
         drop(coarse);
         let (fine, fine_iters, swing) = solve(fine_cfg, coarse_initial.clone(), coarse_period)?;
         sim.circuit
@@ -2071,7 +2164,7 @@ impl AutonomousOrbit {
             )
         }))?
         .unwrap_or(1.);
-        Ok(Self {
+        let orbit = Self {
             crossings,
             probe_harmonic: fine.probe_harmonic(p, crossings, cfg.mesh_rtol * swing),
             period: fine.period,
@@ -2087,7 +2180,18 @@ impl AutonomousOrbit {
             phase_bands: Default::default(),
             probe: cfg.probe,
             circuit,
-        })
+        };
+        if let Some((a, rtol)) = coarse_noise {
+            let b = orbit
+                .fine
+                .device_diffusion(&orbit.circuit, orbit.phase_weights()?)?;
+            if (a - b).abs() > rtol * a.max(b) {
+                return Err(crate::api::AmsError::NoiseUnresolved(format!(
+                    "autonomous phase noise N/2N mesh disagreement in device diffusion: {a:e} vs {b:e} s, reduce the .tran maximum step"
+                )));
+            }
+        }
+        Ok(orbit)
     }
 
     /// Require decay on the rising section of the refined shooting mesh.
@@ -2122,40 +2226,7 @@ impl AutonomousOrbit {
                 let shot = &self.fine;
                 let transverse_radius =
                     shot.check_transverse_stability(self.probe, self.damping)?;
-                let mut bar = shot.phase_adjoint(self.probe)?;
-                let normalization = bar
-                    .iter()
-                    .zip(&shot.period_column)
-                    .map(|(p, d)| p * d)
-                    .sum::<f64>()
-                    / shot.period;
-                if !normalization.is_finite() || (normalization - 1.).abs() > 1e-6 {
-                    return Err(error("unresolved shooting phase normalization"));
-                }
-                let mut work = vec![0.; bar.len()];
-                let mut weights = Vec::with_capacity(shot.steps.len());
-                let mut normalization_error = 0_f64;
-                let n = shot.steps.len();
-                let h = shot.period / n as f64;
-                for (i, step) in shot.steps.iter().enumerate().rev() {
-                    let (left, w) = step.reverse_stages(bar, &mut work, None);
-                    let x = |k: usize| &self.samples[k % n].1;
-                    let norm = left
-                        .iter()
-                        .enumerate()
-                        .map(|(j, p)| {
-                            let dx = 8. * (x(i + 1)[j] - x(i + n - 1)[j])
-                                - (x(i + 2)[j] - x(i + n - 2)[j]);
-                            p * (dx / (12. * h))
-                        })
-                        .sum::<f64>();
-                    if !norm.is_finite() {
-                        return Err(error("non-finite shooting phase normalization"));
-                    }
-                    normalization_error = normalization_error.max((norm - 1.).abs());
-                    weights.push(w);
-                    bar = left;
-                }
+                let (weights, normalization_error) = shot.phase_stages(self.probe)?;
                 Ok(PhaseWeights {
                     stages: weights,
                     normalization_error,
@@ -2189,13 +2260,8 @@ impl AutonomousOrbit {
     /// For a spectrum including flicker use [Self::phase_noise_at].
     pub fn phase_diffusion(&self) -> Result<PhaseDiffusion> {
         let shot = &self.fine;
-        let mut variance = 0.;
-        self.visit_phase_weights(|t, h, bias, current| {
-            let power = self.circuit.phase_noise_power(t, bias, current)?;
-            variance += power / (2. * h);
-            Ok(())
-        })?;
-        let c = variance / shot.period + 0.5 * self.lumped_phase_power(0.)?;
+        let c = shot.device_diffusion(&self.circuit, self.phase_weights()?)?
+            + 0.5 * self.lumped_phase_power(0.)?;
         if !c.is_finite() {
             return Err(error("non-finite phase diffusion"));
         }
@@ -3637,7 +3703,7 @@ mod tests {
         // Exercise both an aligned return and one between mesh points.
         for intervals in [96, 97] {
             cfg.intervals = intervals;
-            let err = AutonomousOrbit::shoot_with_crossings(&sim, cfg, 2)
+            let err = AutonomousOrbit::shoot_with_crossings(&sim, cfg, 2, None)
                 .err()
                 .expect("accepted twice the fundamental period");
             assert!(err.to_string().contains("shorter period"), "{err}");

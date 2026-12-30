@@ -74,7 +74,7 @@ pub(super) fn load_error(path: &std::path::Path, error: OsdiError) -> LoadError 
         ),
         _ => {
             return LoadError {
-                message: format!("{}: {error}", path.display()),
+                message: format!("{}: {error}", zams_osdi::diagnostic_path(path)),
                 diagnostic: None,
             }
         }

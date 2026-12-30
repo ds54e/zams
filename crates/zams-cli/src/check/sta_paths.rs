@@ -107,8 +107,7 @@ fn prepare<'a>(
     }
     let rc = Extraction::bind(Network::load_wires(&d.files["spef"])?, &terminals)?;
     let scratch = Scratch::new()?;
-    // Scope ngspice startup files to its own working directory. The
-    // Zams loader also looks beside its deck for a .spiceinit file.
+    // Scope ngspice startup files to its own working directory.
     let reference = scratch.0.join("ngspice");
     fs::create_dir(&reference)?;
     let ng = crate::ngspice_binary(None)?;
@@ -131,8 +130,8 @@ fn prepare<'a>(
         fs::write(reference.join(".spiceinit"), init)?;
         flags.insert("--osdi".into(), paths.clone());
     }
-    let models = d.files["models"].canonicalize()?;
-    let cells = d.files["cells"].canonicalize()?;
+    let models = zams_api::clean_canonicalize(&d.files["models"])?;
+    let cells = zams_api::clean_canonicalize(&d.files["cells"])?;
     let ports = circuit::subckts(&read_regular_string(&cells)?)?;
     let mut header = format!("OpenSTA path\n.lib \"{}\" {}\n.include \"{}\"\n.temp {}\n.option reltol=1e-5\nVrail vdd 0 {}\n",
         models.display(), d.section, cells.display(), d.corner["nom_temperature"], d.vdd()
@@ -305,7 +304,7 @@ fn execute(opts: Options) -> Result<Status> {
             .map(PathBuf::as_path)
             .chain([Path::new(&opts.file)])
             .chain(models)
-            .any(|path| path.canonicalize().is_ok_and(|p| p == target))
+            .any(|path| zams_api::clean_canonicalize(path).is_ok_and(|p| p == target))
         {
             return Err(crate::Exit::Usage.error("--sdf would overwrite a signoff input"));
         }

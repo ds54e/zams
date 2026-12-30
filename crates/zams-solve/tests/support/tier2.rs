@@ -35,7 +35,7 @@ pub fn check_bundle(root: &Path, inputs: &[&str]) {
     let mut seen = HashSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        if !seen.insert(dir.canonicalize().unwrap()) {
+        if !seen.insert(zams_api::clean_canonicalize(&dir).unwrap()) {
             continue;
         }
         for entry in fs::read_dir(dir).unwrap() {
@@ -43,7 +43,7 @@ pub fn check_bundle(root: &Path, inputs: &[&str]) {
             let path = entry.path();
             reject_legacy(&path);
             if entry.file_type().unwrap().is_symlink() {
-                reject_legacy(&path.canonicalize().unwrap());
+                reject_legacy(&zams_api::clean_canonicalize(&path).unwrap());
             }
             if path.metadata().unwrap().is_dir() {
                 pending.push(path);

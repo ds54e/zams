@@ -8,7 +8,8 @@
 //! Lists start with a u32 count, in agreed binding order. Each value is
 //! `L` + u32 width + aval then bval (each ceil(width/64) u64 words, low word
 //! first), `R` + one f64, or `N` + five f64s (Gup, Gdn, G, J, C).
-use crate::{wire, Result};
+use super::Result;
+use crate::wire;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 

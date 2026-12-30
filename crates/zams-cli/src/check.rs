@@ -63,7 +63,10 @@ The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--
 
        zams check --erc DECK [--rules LIST] [--threads N] [--json] [--osdi PATH]
   --rules LIST  Comma-separated floating_gate,level_shifter,bulk_diode,dyn_highz,
-                dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default all).
+                dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default these eight).
+                Opt in to disconnected_port,isolated_rail or both with pex_ports.
+                Check any declared port (e.g. VCTRL.t2), including signal nets.
+  --ignore-port GLOB  Waive both port rules by local name (* and ?, repeatable).
   --g-min S     Minimum equivalent DC conductance G_th to clamped drives (1n).
                 dyn_highz fails below g_min * (1 - 1e-9) for at least --t-min.
                 Uses passive branches and small-signal gds, excluding GMIN and
@@ -1710,7 +1713,7 @@ fn simulate(
     let command = analysis.command();
     let mut sim = Command::new(std::env::current_exe()?);
     sim.env("ZAMS_NGSPICE_COMPAT", "native");
-    sim.arg(command);
+    sim.arg(command).args(crate::cards::startup_args());
     for (key, value) in flags {
         sim.args([key, value]);
     }
@@ -1726,7 +1729,8 @@ fn simulate(
         sim.stdout(File::create(path)?);
     }
     let output = sim.output()?;
-    io::stderr().write_all(&output.stderr)?;
+    let diagnostics = crate::outcome::child_diagnostics(&output.stderr);
+    io::stderr().write_all(diagnostics)?;
     if analysis == Analysis::Tran && matches!(output.status.code(), Some(0 | 1 | 5)) {
         results.transient(&fs::read_to_string(path.with_extension("json"))?)?;
     }
@@ -1752,7 +1756,7 @@ fn simulate(
             }
         }
         let workers = &flags["--threads"];
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        let diagnostic = String::from_utf8_lossy(diagnostics);
         return Err(crate::Exit::from_code(output.status.code()).error(format!(
             "{command} with {workers} thread(s) failed ({}): {}",
             output.status,
@@ -1761,7 +1765,7 @@ fn simulate(
     }
     results.missing_measurement = output.status.code() == Some(5);
     if measure && analysis != Analysis::Tran {
-        results.sweep(&output.stderr, analysis)?;
+        results.sweep(diagnostics, analysis)?;
     }
     Ok(results)
 }

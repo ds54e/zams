@@ -243,6 +243,41 @@ pub(crate) fn eg_value(tail: &str) -> Option<&str> {
     eg_assignment(tail).map(|(_, rhs)| rhs)
 }
 
+// Share E/G pin recognition between extraction and port ERC. Rewriting
+// requires slices of the original card, including when TD precedes a pin.
+pub(crate) fn eg_control_pins<'a>(name: &str, tail: &'a str) -> Result<Vec<&'a str>> {
+    let delay = crate::cards::scalar_option(tail, "TD")?;
+    let tail = match delay {
+        Some((before, _, after)) if before.trim().is_empty() => {
+            after.trim_start_matches(|c: char| c.is_whitespace() || c == ',')
+        }
+        _ => tail,
+    };
+    if let Some(card) = laplace::Card::recognize(tail)? {
+        return Ok(card.input.into());
+    }
+    if let Some(args) = poly::arguments(tail) {
+        return Ok(poly::parse(args)?.controls.into_iter().flatten().collect());
+    }
+    if eg_value(tail).is_some() {
+        return Ok(Vec::new());
+    }
+    if let Some(card) = table::Card::recognize(tail) {
+        return Ok(card.control_pins());
+    }
+    // A TD assignment can also sit between the two control pins.
+    let (cp, cn, _) = match delay {
+        Some((before, _, after))
+            if positional(before).1.is_empty() && !before.trim().is_empty() =>
+        {
+            let (cn, rest) = positional(after);
+            (positional(before).0, cn, rest)
+        }
+        _ => source_pair(name, tail, "control")?,
+    };
+    Ok(vec![cp, cn])
+}
+
 fn freq_table(law: &str) -> bool {
     let law = law.trim_start();
     law.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("freq"))
@@ -1061,7 +1096,7 @@ fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
 
 // At a print time inside a step, a grounded ideal source fixes its node
 // exactly. Sample the bound controls, not a polynomial fit to the output.
-pub(crate) struct VoltageDrive {
+pub struct VoltageDrive {
     expr: Expr,
     nodes: Vec<Node>,
     sign: f64,

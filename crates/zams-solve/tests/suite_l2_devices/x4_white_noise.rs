@@ -82,7 +82,7 @@ fn resistor_equilibrium_through_rejected_trials() -> Result<()> {
 fn psp103_source_spectra_against_ngspice() {
     use zams_osdi::{abi, OsdiLibrary, ParamScope::*};
     let root = osdi_dir::osdi_dir();
-    let library = root.join("osdi/psp103.osdi").canonicalize().unwrap();
+    let library = zams_api::clean_canonicalize(&root.join("osdi/psp103.osdi")).unwrap();
     let lib = unsafe { OsdiLibrary::load(&library) }.unwrap();
     let mut b = lib.instance("PSP103VA").unwrap();
     b.set_param_numeric(Model, "swign", 1.).unwrap();

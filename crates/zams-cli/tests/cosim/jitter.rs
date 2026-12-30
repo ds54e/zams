@@ -266,10 +266,8 @@ fn jitter_short_aperture_is_unresolved_in_mc() {
 fn jitter_psp103_cp_pll_ngspice47() {
     let b = Bench::new();
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cosim/psp103");
-    let bundle = zams_cli::env_compat::osdi_dir(None)
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let bundle =
+        zams_api::clean_canonicalize(&zams_cli::env_compat::osdi_dir(None).unwrap()).unwrap();
     let output = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .current_dir(&b.0)

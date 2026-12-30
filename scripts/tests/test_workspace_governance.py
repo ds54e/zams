@@ -399,6 +399,29 @@ class MigrationLedger(GateTest):
         self.move(CASE.replace("text()", "text2()"))
         self.ledger("--allow-body-edits", error="lost test")
 
+    def test_deduplicated_include_allows_only_in_place_body_edits(self):
+        main = "crates/zams-api/src/main.rs"
+        self.write(main, "mod tests;")
+        self.write(API, '#[cfg(feature = "embedded")] include!("main.rs");')
+        self.write(TESTS, CASE)
+        self.base = self.commit()
+
+        self.write(main, "")
+        self.write(API, "mod tests;")
+        edited = CASE.replace("text()", "text2()")
+        self.write(TESTS, edited)
+        self.ledger()
+        self.ledger("--no-allow-body-edits", error="check: lost test")
+        for attr in ("#[ignore]", "#[cfg(unix)]", "#[should_panic]"):
+            with self.subTest(attr=attr):
+                self.write(TESTS, attr + edited)
+                self.ledger(error="check: lost test")
+        self.write(API, "mod moved;")
+        for body in (CASE, edited):
+            with self.subTest(body=body):
+                self.write("crates/zams-api/src/moved.rs", body)
+                self.ledger(error="check: lost test")
+
     def test_unchanged_destination_cannot_cover_a_deletion(self):
         self.write(OTHER, CASE)
         self.base = self.commit()

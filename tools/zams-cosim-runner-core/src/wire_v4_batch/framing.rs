@@ -1,6 +1,7 @@
 //! Size bounds and CRC checks common to tick and negotiated extension frames.
+use super::Result;
 use super::{BinaryFrameCodec, FrameKind, EXTENSION, HEADER, MAGIC_VERSION, MAX_BINARY};
-use crate::{FrameV4, Result};
+use crate::FrameV4;
 use std::io::{ErrorKind, Read};
 use FrameKind::*;
 

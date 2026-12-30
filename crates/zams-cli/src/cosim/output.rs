@@ -103,14 +103,17 @@ fn destination(name: &str) -> Result<PathBuf> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    Ok(parent.canonicalize()?.join(filename))
+    Ok(zams_api::clean_canonicalize(parent)?.join(filename))
 }
 
 // Windows path equality is case-insensitive on ordinary volumes, including
 // for new destinations that do not yet have a canonical filename.
 #[cfg(windows)]
 fn path_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
+    let name = path.to_string_lossy();
+    zams_api::verbatim_drive(&name)
+        .unwrap_or(&name)
+        .to_lowercase()
 }
 
 #[cfg(not(windows))]
@@ -323,7 +326,7 @@ impl Recordings {
         if files.outputs().any(|f| f.prior.is_some()) {
             let mut inputs = digital_inputs(flags, include_dirs, None)?;
             if let Some(path) = flags.get("--branch-stim") {
-                inputs.insert(Path::new(path).canonicalize()?);
+                inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
             }
             files.check_inputs(&inputs)?;
         }
@@ -365,7 +368,7 @@ impl Recordings {
         self.events.file()
     }
 
-    fn stage_traces(&self) -> Result<()> {
+    fn stage_traces(&self, complete: bool) -> Result<()> {
         if self.vcd.is_none() && self.fst.is_none() && self.min_pulse.is_none() {
             return Ok(());
         }
@@ -378,6 +381,7 @@ impl Recordings {
             vcd::Outputs {
                 vcd: vcd.as_mut().map(|w| w as &mut dyn Write),
                 fst,
+                complete,
             },
             &mut recording,
             &cols,
@@ -401,7 +405,7 @@ impl Recordings {
         crate::outcome::artifact(&self.wave.path, &self.wave.path, complete)?;
         self.events.publish_after_wave(&self.wave.path)?;
         crate::outcome::artifact(&self.events.path, &self.events.path, complete)?;
-        self.stage_traces()?;
+        self.stage_traces(complete)?;
         for file in self.outputs().skip(2) {
             file.publish_after_wave(&self.wave.path)?;
             crate::outcome::artifact(&file.path, &file.path, complete)?;
@@ -430,7 +434,7 @@ pub(super) fn source_inputs(
     let mut inputs = BTreeSet::new();
     if let Some(manifest) = manifest {
         inputs.extend(zams_vams::VerylProject::source_files(manifest)?);
-        inputs.insert(manifest.canonicalize()?);
+        inputs.insert(zams_api::clean_canonicalize(manifest)?);
     }
     for key in [
         "--netlist",
@@ -446,7 +450,10 @@ pub(super) fn source_inputs(
         "--parasitics",
         "--dspf",
     ] {
-        if let Some(path) = flags.get(key).and_then(|p| fs::canonicalize(p).ok()) {
+        if let Some(path) = flags
+            .get(key)
+            .and_then(|p| zams_api::clean_canonicalize(Path::new(p)).ok())
+        {
             inputs.insert(path);
         }
     }
@@ -455,7 +462,10 @@ pub(super) fn source_inputs(
         env_compat::SV_BIN,
         env_compat::VERYL_RUNNER,
     ] {
-        if let Some(path) = setting.get().and_then(|p| fs::canonicalize(p).ok()) {
+        if let Some(path) = setting
+            .get()
+            .and_then(|p| zams_api::clean_canonicalize(Path::new(&p)).ok())
+        {
             inputs.insert(path);
         }
     }
@@ -473,7 +483,7 @@ pub(super) fn source_inputs(
     let mut sources = project.sources;
     let mut seen = BTreeSet::new();
     while let Some(path) = sources.pop() {
-        let path = path.canonicalize()?;
+        let path = zams_api::clean_canonicalize(&path)?;
         if !seen.insert(path.clone()) {
             continue;
         }
@@ -498,7 +508,7 @@ pub(super) fn source_inputs(
                 .into_iter()
                 .chain(dirs.iter().map(PathBuf::as_path))
             {
-                if let Ok(file) = dir.join(name).canonicalize() {
+                if let Ok(file) = zams_api::clean_canonicalize(&dir.join(name)) {
                     if include && file.is_file() {
                         sources.push(file.clone());
                     }

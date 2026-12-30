@@ -474,6 +474,33 @@ fn probe_aliases_preserve_signal_selection_and_validate_both_operands() {
 }
 
 #[test]
+fn noise_frequency_scales_match_for_cards_and_control_commands() {
+    let b = Bench::new();
+    for (start, stop, reference) in [
+        ("1gig", "5Gig", "1g 5g"),
+        ("1gig * 1", "5Gig", "1g 5g"),
+        ("1GHz", "5Tera", "1g 5t"),
+        ("{0.5Gig * 2}", "5000000kohm", "1g 5g"),
+    ] {
+        let run = |range: &str, control: bool| {
+            let command = format!("noise v(out,0) Vin lin 2 {range}");
+            let card = if control {
+                format!(".control\n{command}\n.endc")
+            } else {
+                format!(".{command}")
+            };
+            batch_csv(&b, &card, "1")
+        };
+        for control in [false, true] {
+            assert_eq!(
+                run(&format!("{start} {stop}"), control),
+                run(reference, control)
+            );
+        }
+    }
+}
+
+#[test]
 fn noise_and_sensitivity_frequency_units_preserve_sweep_bytes() {
     let b = Bench::new();
     let plain = ".noise v(out,0) Vin lin 2 1k 1meg

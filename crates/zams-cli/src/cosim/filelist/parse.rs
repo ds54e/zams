@@ -18,8 +18,7 @@ impl FileList {
     }
 
     fn expand(&mut self, path: &Path, stack: &mut Vec<PathBuf>) -> Result<()> {
-        let path = path
-            .canonicalize()
+        let path = crate::source_text::canonicalize_input(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         if stack.contains(&path) || stack.len() >= 64 {
             return Err(

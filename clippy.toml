@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: zams contributors
+# SPDX-License-Identifier: Apache-2.0
+
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "Use clean_canonicalize for consistent Windows paths" },
+    { path = "std::path::Path::canonicalize", reason = "Use clean_canonicalize for consistent Windows paths" },
+]

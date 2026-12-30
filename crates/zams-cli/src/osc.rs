@@ -140,6 +140,7 @@ fn differentiate(
     config.adaptive = false;
     config.initial_step = config.max_step;
     outcome::phase(Exit::Exec);
+    crate::soa::check_assertions(deck, crate::soa::Scope::Point(0))?;
     let (mut orbit, probe) = options.shoot(deck)?;
     let swing = periodic::autonomous::swing(&orbit, probe);
     let checks = deck.resistances(&circuit)?;
@@ -166,6 +167,7 @@ fn differentiate(
             &sim,
             options.section(2 * intervals, orbit.period, probe, cross, swing * 0.5),
             orbit.crossings,
+            false,
         )?;
         checks.check_orbit(orbit.samples())?;
     }

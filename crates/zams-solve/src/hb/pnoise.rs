@@ -197,6 +197,26 @@ impl Band {
     }
 }
 
+#[derive(Default)]
+struct PhaseIntegral {
+    white: f64,
+    colored: f64,
+    parts: BTreeMap<Arc<str>, f64>,
+}
+
+// Positive half of the 15-point Kronrod rule, including the center.
+// The third column embeds the seven-point Gauss rule on the same nodes.
+const PHASE_RULE: [(f64, f64, f64); 8] = [
+    (0., 0.20948214108472782, 0.4179591836734694),
+    (0.20778495500789848, 0.20443294007529889, 0.),
+    (0.4058451513773972, 0.19035057806478542, 0.3818300505051189),
+    (0.5860872354676911, 0.1690047266392679, 0.),
+    (0.7415311855993945, 0.14065325971552592, 0.27970539148927664),
+    (0.8648644233597691, 0.10479001032225019, 0.),
+    (0.9491079123427585, 0.06309209262997855, 0.1294849661688697),
+    (0.9914553711208126, 0.022935322010529224, 0.),
+];
+
 impl PhaseResponse<'_> {
     fn band(&self, hz: f64, projection: Projection) -> Result<Band> {
         if !hz.is_finite() || hz < 0. {
@@ -241,56 +261,93 @@ impl PhaseResponse<'_> {
         Ok((level, band.parts))
     }
 
-    // Six-point Gauss-Legendre on octave panels. Resolve the slowest
-    // transverse decay even when the requested grid starts well above it.
-    // Use the same positive weights for totals and individual sources.
+    // Start with octave panels down to the slowest decay or linewidth.
+    // Refine on the requested variance, since the transfer to a tuning
+    // node can have a narrow resonance anywhere inside an octave.
     fn integrate(
         &self,
         lo: f64,
         mut hi: f64,
         corner: f64,
         ranked: bool,
-        mut add: impl FnMut(f64, f64, Band),
-    ) -> Result<()> {
-        let floor = self.decay_hz.min(corner).min(self.orbit.frequency_hz / 32.);
+        measure: impl Fn(f64, f64, &Band) -> [f64; 2],
+    ) -> Result<PhaseIntegral> {
+        let f0 = self.orbit.frequency_hz;
+        let floor = self.decay_hz.min(corner).min(f0 / 32.);
         if !(lo >= 0. && hi > lo && hi.is_finite() && floor > 0.) {
             return Err(error("invalid phase noise integration interval"));
         }
+        let mut total = PhaseIntegral::default();
+        let mut pending = Vec::new();
+        let mut splits = 0;
         while hi > lo {
             let left = if hi <= floor { lo } else { (hi * 0.5).max(lo) };
-            let mid = left.midpoint(hi);
-            let half = (hi - left) * 0.5;
-            for (x, w) in [
-                (0.2386191860831969, 0.46791393457269104),
-                (0.6612093864662645, 0.3607615730481386),
-                (0.932469514203152, 0.17132449237917036),
-            ] {
-                for hz in [mid - half * x, mid + half * x] {
-                    add(hz, w * half, self.band(hz, Projection::for_report(ranked))?);
+            pending.push((left, hi));
+            hi = left;
+            while let Some((a, b)) = pending.pop() {
+                let mid = a.midpoint(b);
+                let half = (b - a) * 0.5;
+                let mut panel = PhaseIntegral::default();
+                let mut gauss = [0.; 2];
+                for (x, wk, wg) in PHASE_RULE {
+                    let mut sample = |hz| -> Result<()> {
+                        let band = self.band(hz, Projection::for_report(ranked))?;
+                        let w = half * wk;
+                        let [white, colored] = measure(hz, w, &band);
+                        panel.white += white;
+                        panel.colored += colored;
+                        if wg != 0. {
+                            let [white, colored] = measure(hz, half * wg, &band);
+                            gauss[0] += white;
+                            gauss[1] += colored;
+                        }
+                        // Only period variance requests individual sources.
+                        for part in band.parts {
+                            *panel.parts.entry(part.contributor).or_default() +=
+                                (w / f0 / f0) * part.power;
+                        }
+                        Ok(())
+                    };
+                    sample(mid - half * x)?;
+                    if x != 0. {
+                        sample(mid + half * x)?;
+                    }
+                }
+                let resolved = [panel.white, panel.colored]
+                    .into_iter()
+                    .zip(gauss)
+                    .all(|(k, g)| k.is_finite() && (k - g).abs() <= 1e-6 * k);
+                if !resolved {
+                    if splits >= 1024 || mid == a || mid == b {
+                        return Err(crate::api::AmsError::NoiseUnresolved(format!(
+                            "phase noise quadrature did not converge between {a:e} and {b:e} Hz"
+                        )));
+                    }
+                    splits += 1;
+                    pending.extend([(a, mid), (mid, b)]);
+                    continue;
+                }
+                total.white += panel.white;
+                total.colored += panel.colored;
+                for (id, value) in panel.parts {
+                    *total.parts.entry(id).or_default() += value;
                 }
             }
-            hi = left;
         }
-        Ok(())
+        Ok(total)
     }
 
     /// White period variance integrated over the Nyquist band of successive
     /// periods. Each density is one-sided and fractional, so divide by f0².
     pub fn period_variance(&self, ranked: bool) -> Result<(f64, BTreeMap<Arc<str>, f64>)> {
         let f0 = self.orbit.frequency_hz;
-        let mut total = 0.;
-        let mut parts = BTreeMap::new();
-        self.integrate(0., 0.5 * f0, f0, ranked, |_, w, band| {
-            let weight = w / f0 / f0;
-            total += weight * band.white.powers()[0];
-            for part in band.parts {
-                *parts.entry(part.contributor).or_default() += weight * part.power;
-            }
+        let integral = self.integrate(0., 0.5 * f0, f0, ranked, |_, w, band| {
+            [(w / f0 / f0) * band.white.powers()[0], 0.]
         })?;
-        if !total.is_finite() {
+        if !integral.white.is_finite() {
             return Err(error("non-finite period variance"));
         }
-        Ok((total, parts))
+        Ok((integral.white, integral.parts))
     }
 
     /// RMS timing jitter over a continuous offset band. Regularize only the
@@ -307,19 +364,20 @@ impl PhaseResponse<'_> {
         }
         let f0 = self.orbit.frequency_hz;
         let width = std::f64::consts::PI * diffusion.c * f0 * f0;
-        let mut white = 0.;
-        let mut colored = 0.;
-        self.integrate(
+        let PhaseIntegral { white, colored, .. } = self.integrate(
             lo,
             hi,
             if width > 0. { width } else { f0 },
             false,
             |hz, w, band| {
                 let d = hz.hypot(width);
-                white += (w / d) * (band.white.powers()[0] / d);
-                if flicker {
-                    colored += (w / hz) * (band.colored.powers()[0] / hz);
-                }
+                let white = (w / d) * (band.white.powers()[0] / d);
+                let colored = if flicker {
+                    (w / hz) * (band.colored.powers()[0] / hz)
+                } else {
+                    0.
+                };
+                [white, colored]
             },
         )?;
         if !colored.is_finite() || colored.sqrt() * f0 > 0.1_f64.sqrt() {

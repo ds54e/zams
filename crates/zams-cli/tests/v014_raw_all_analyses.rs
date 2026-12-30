@@ -1,5 +1,6 @@
-//! Exercise the crate-private RAW API with the same deck bindings as the CLI.
-include!("../src/main.rs");
+//! Exercise the RAW API with the same deck bindings as the CLI.
+use std::{fs, io};
+use zams_cli::test_support::{wave, Scratch};
 
 use wave::raw::{
     append_raw_plot_atomic, hb_plot, mc_multi_plot, noise_plot, pnoise_plot, pss_plot, sp_plot,

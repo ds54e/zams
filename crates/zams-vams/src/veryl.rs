@@ -54,7 +54,7 @@ impl VerylProject {
                 path.display()
             ));
         };
-        let manifest_path = manifest.canonicalize().map_err(io_error(&manifest))?;
+        let manifest_path = zams_api::clean_canonicalize(&manifest).map_err(io_error(&manifest))?;
         Ok(Self {
             manifest: VerylManifest::read(&manifest_path)?,
             manifest_path,
@@ -116,9 +116,8 @@ impl VerylProject {
     /// An invalid local manifest must never be masked by a parent project.
     pub fn discover(start: impl AsRef<Path>) -> Result<Option<Self>, String> {
         let start = start.as_ref();
-        let path = start
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", start.display()))?;
+        let path =
+            zams_api::clean_canonicalize(start).map_err(|e| format!("{}: {e}", start.display()))?;
         let dir = if path.is_dir() {
             path.as_path()
         } else {
@@ -424,7 +423,7 @@ mod tests {
         use std::fs;
         let root = std::env::temp_dir().join(format!("zams-veryl-project-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = zams_api::clean_canonicalize(&root)?;
         let nested = root.join("nested");
         let src = nested.join("src");
         fs::create_dir_all(&src)?;
@@ -465,7 +464,7 @@ mod tests {
     {
         let root = std::env::temp_dir().join(format!("zams-veryl-explicit-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = zams_api::clean_canonicalize(&root)?;
         let child = root.join("child");
         fs::create_dir(&child)?;
         let manifest = root.join("Veryl.toml");
@@ -502,12 +501,12 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("zams-veryl-nonfile-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = zams_api::clean_canonicalize(&root)?;
         fs::write(
             root.join("Veryl.toml"),
             "[project]\nname='outer'\nversion='1.0.0'",
         )?;
-        let nearest = root.join("child/Veryl.toml");
+        let nearest = root.join("child").join("Veryl.toml");
         fs::create_dir_all(&nearest)?;
         let err = VerylProject::discover(root.join("child")).unwrap_err();
         assert!(
@@ -522,7 +521,7 @@ mod tests {
     fn sorted_project_inputs() -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("zams-veryl-inputs-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = zams_api::clean_canonicalize(&root)?;
         fs::write(
             root.join("Veryl.toml"),
             "[project]\nname='ctrl'\nversion='0.6.1'",
@@ -554,7 +553,7 @@ mod tests {
     fn invalid_source_reports_its_path() -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("zams-veryl-error-{}", std::process::id()));
         fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let root = zams_api::clean_canonicalize(&root)?;
         fs::write(
             root.join("Veryl.toml"),
             "[project]\nname='ctrl'\nversion='0.6.1'",

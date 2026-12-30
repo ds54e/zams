@@ -689,8 +689,11 @@ fn cold_archive_binds_native_engine_and_selects_generation_compiler() {
         f.cli(&["pdk", "compile", "load.vams"])
             .env("XDG_CACHE_HOME", "rel"),
     );
-    assert!(Path::new(result.trim())
-        .starts_with(f.root.canonicalize().unwrap().join(".cache/zams/osdi")));
+    assert!(Path::new(result.trim()).starts_with(
+        zams_api::clean_canonicalize(&f.root)
+            .unwrap()
+            .join(".cache/zams/osdi")
+    ));
     fs::write(bundle.join("osdi/bsim4_ecl.osdi"), b"changed").unwrap();
     let bad = f.cli(&dc).output().unwrap();
     assert!(

@@ -465,45 +465,43 @@ impl PassiveModel {
             .then_some(2. * td)
     }
 
-    // With no reflection, both transmissions carry exp(-s (td1 + td2)).
-    // Factor out that flight even when S12 and S21 differ. Interpolating
-    // the launch before the filter keeps the received wave continuous on
-    // step refinement, including at a nonlinear termination.
-    fn filtered_flight(&self) -> Option<f64> {
-        let [0., _, _, 0.] = self.direct[..] else {
+    // Each input drives one state per pole, shared across output rows.
+    // Move the entire flight before that filter if every active path from
+    // this input has the same delay. Keep the projected energy and ringing
+    // treatment for reflections. Isolated ports impose no constraint.
+    fn interpolated_flights(&self) -> Option<Arc<[f64]>> {
+        if let Some(td) = self.static_flight() {
+            return Some(vec![td; self.ports()].into());
+        }
+        if self.modes.is_empty() || !self.delayed_nport() {
             return None;
-        };
-        let td = self.delays[0] + self.delays[1];
-        (td.is_finite()
-            && !self.modes.is_empty()
-            && self.delayed_nport()
-            && self
-                .modes
-                .iter()
-                .all(|m| m.residue[0] == C::default() && m.residue[3] == C::default()))
-        .then_some(td)
+        }
+        let mut flights = vec![0.; self.ports()];
+        for (i, j, td) in self.active_paths() {
+            if i == j || td == 0. || !td.is_finite() || (flights[j] != 0. && flights[j] != td) {
+                return None;
+            }
+            flights[j] = td;
+        }
+        flights.iter().any(|&td| td > 0.).then(|| flights.into())
     }
 
-    fn interpolated_flight(&self) -> Option<f64> {
-        self.static_flight().or_else(|| self.filtered_flight())
+    fn active_paths(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        let n = self.ports();
+        (0..n * n)
+            .filter(|&k| {
+                self.direct[k] != 0. || self.modes.iter().any(|m| m.residue[k] != C::default())
+            })
+            .map(move |k| (k / n, k % n, self.delays[k / n] + self.delays[k % n]))
     }
 
     fn arrival_delays(&self) -> Vec<f64> {
         let mut delays = Vec::new();
         if self.delayed_nport() && self.static_flight().is_none() {
-            for (i, &di) in self.delays.iter().enumerate() {
-                for (j, &dj) in self.delays.iter().enumerate() {
-                    let k = i * self.ports() + j;
-                    let td = di + dj;
-                    if td > 0.
-                        && td.is_finite()
-                        && (self.direct[k] != 0.
-                            || self.modes.iter().any(|m| m.residue[k] != C::default()))
-                    {
-                        delays.push(td);
-                    }
-                }
-            }
+            delays.extend(
+                self.active_paths()
+                    .filter_map(|(_, _, td)| (td > 0. && td.is_finite()).then_some(td)),
+            );
             delays.sort_by(f64::total_cmp);
             delays.dedup_by(|a, b| a.to_bits().abs_diff(b.to_bits()) <= 4);
         }
@@ -541,6 +539,7 @@ pub struct WaveState {
     time: f64,
     supplied_energy: f64,
     states: Arc<[C]>,
+    flights: Option<Arc<[f64]>>,
     input: History,
     core: History,
     initial_input: Arc<[f64]>,
@@ -572,6 +571,7 @@ impl WaveState {
         let ports = model.ports();
         let input_width = model.input_width();
         Self {
+            flights: model.interpolated_flights(),
             model,
             time: 0.,
             supplied_energy: 0.,
@@ -929,17 +929,26 @@ impl WaveState {
         (start, left, right)
     }
 
-    fn flight_trial(&self, end: f64, delay: f64) -> Trial {
+    fn filtered_flight(&self) -> bool {
+        self.flights.is_some() && !self.model.modes.is_empty()
+    }
+
+    fn flight_trial(&self, end: f64, flights: &[f64]) -> Trial {
         let n = self.model.ports();
         let input = self.input.read();
         let jumps = self.core.read();
         let sample = |t| {
-            let k = input.arrival_cell(t, delay, t == self.time);
-            let knot = self.flight_knot(&input, &jumps, k);
-            let (gain, received) = input.linear_flight(self.time, t, delay, k, knot);
+            let mut gain = [0.; MAX_PORTS];
             let mut wave = [0.; MAX_PORTS];
-            for (slot, v) in wave.iter_mut().zip(received) {
-                *slot = v;
+            for (j, &delay) in flights.iter().enumerate() {
+                if delay == 0. {
+                    continue;
+                }
+                let k = input.arrival_cell(t, delay, t == self.time);
+                let knot = self.flight_knot(&input, &jumps, k);
+                let (g, mut received) = input.linear_flight(self.time, t, delay, k, knot);
+                gain[j] = g;
+                wave[j] = received.nth(j).unwrap();
             }
             (gain, wave)
         };
@@ -953,21 +962,21 @@ impl WaveState {
             // Substitute the received wave (wave + gain * u) into both
             // the stamp and the state update, including steps spanning td.
             trial.output.bias = trial.output.eval(&wave[..n]);
-            for g in &mut trial.output.gain {
-                *g *= gain;
+            for (k, g) in trial.output.gain.iter_mut().enumerate() {
+                *g *= gain[k % n];
             }
             for (j, (base, slope)) in trial.states.iter_mut().zip(&mut trial.slopes).enumerate() {
                 *base += *slope * wave[j % n];
-                *slope = *slope * gain;
+                *slope = *slope * gain[j % n];
             }
             return trial;
         }
         let mut output = Affine::zero(n);
         for (i, row) in self.model.direct.chunks_exact(n).enumerate() {
             let mut bias = 0.;
-            for ((g, &d), &v) in output.gain[i * n..][..n].iter_mut().zip(row).zip(&wave) {
-                bias += d * v;
-                *g = d * gain;
+            for (j, (g, &d)) in output.gain[i * n..][..n].iter_mut().zip(row).enumerate() {
+                bias += d * wave[j];
+                *g = d * gain[j];
             }
             output.bias[i] = bias;
         }
@@ -1133,8 +1142,8 @@ impl WaveState {
             return self.transport_trial(taps, end, endpoints, end);
         }
         if endpoints && self.model.delayed_nport() {
-            if let Some(delay) = self.model.interpolated_flight() {
-                return self.flight_trial(end, delay);
+            if let Some(flights) = &self.flights {
+                return self.flight_trial(end, flights);
             }
             return self.delayed_trial(end);
         }
@@ -1357,9 +1366,10 @@ impl WaveState {
             let launches = [u[0], u[1], self.last_input[0], self.last_input[1]];
             self.input.push(self.time, trial.end, &launches)?;
             self.input.prune_launches(delay, trial.end);
-        } else if let (WaveRule::Linear | WaveRule::Filtered, Some(delay)) =
-            (trial.rule, self.model.interpolated_flight())
+        } else if let (WaveRule::Linear | WaveRule::Filtered, Some(flights)) =
+            (trial.rule, &self.flights)
         {
+            let delay = flights.iter().copied().fold(0., f64::max);
             let jumped = {
                 let input = self.input.read();
                 let (_, left) = input.left_limit(input.ends().len(), &self.initial_input);
@@ -1552,7 +1562,7 @@ impl Channel {
         } else if time > self.state.time
             || self.state.model.through.is_some()
             || self.state.model.transport_taps().is_some()
-            || self.state.model.interpolated_flight().is_some()
+            || self.state.flights.is_some()
         {
             f(&self.endpoint_trial(time, corner).output);
         } else {
@@ -1631,7 +1641,7 @@ impl Channel {
     // the chord of the full trial instead. Only correct prescribed waves:
     // keep the actual stamp for feedthrough and resolved changes in forcing.
     pub(crate) fn correct_ringing_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) {
-        if self.arrivals.is_empty() || self.steady || self.state.model.filtered_flight().is_some() {
+        if self.arrivals.is_empty() || self.steady || self.state.filtered_flight() {
             return;
         }
         let full = self.at(end);
@@ -1662,7 +1672,7 @@ impl Channel {
             || self.steady
             || mid <= state.time
             || mid >= end
-            || state.model.filtered_flight().is_some()
+            || state.filtered_flight()
         {
             return false;
         }
@@ -1732,7 +1742,7 @@ impl Channel {
         let model = &self.state.model;
         // A lone resonant pair already uses its own prewarped clock.
         if matches!(&model.modes[..], [m] if m.pole.im != 0.)
-            && (model.local_resonator() || model.filtered_flight().is_some())
+            && (model.local_resonator() || self.state.filtered_flight())
         {
             return f64::INFINITY;
         }
@@ -1853,7 +1863,7 @@ impl Channel {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
             let changed = u.as_slice() != self.state.last_input.as_ref();
             if changed
-                || ((model.through.is_some() || model.filtered_flight().is_some())
+                || ((model.through.is_some() || self.state.filtered_flight())
                     && self.jump_arrives(self.state.time))
             {
                 let mut y = Vec::new();
@@ -1939,12 +1949,14 @@ impl Channel {
             let (start, left, right) = self.state.dispersive_knot(line, &core, k);
             return start + line.td == time && left != right;
         }
-        if let Some(delay) = self.state.model.interpolated_flight() {
+        if let Some(flights) = &self.state.flights {
             let input = self.state.input.read();
             let jumps = self.state.core.read();
-            let k = input.arrival_cell(time, delay, true);
-            let (start, left, right) = self.state.flight_knot(&input, &jumps, k);
-            return start + delay == time && left != right;
+            return flights.iter().enumerate().any(|(j, &delay)| {
+                let k = input.arrival_cell(time, delay, true);
+                let (start, left, right) = self.state.flight_knot(&input, &jumps, k);
+                delay > 0. && start + delay == time && left[j] != right[j]
+            });
         }
         self.next_echo(time.next_down()) == Some(time)
     }
@@ -2579,6 +2591,46 @@ mod tests {
         // from 1 to 1.5 with a trapezoidal forcing coefficient of 1/5.
         accept_waves(&mut channel, 1.25, &[2., 0.])?;
         assert!((channel.state.last_output[1] - 0.625).abs() <= f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn multiport_filtered_ramps_match_the_single_pole_response() -> Result<()> {
+        // The extra port is isolated in the three-port case. In the
+        // four-port case it launches a second ramp with a longer flight.
+        for n in [3, 4] {
+            let mut residue = vec![C::default(); n * n];
+            residue[n] = C::new(0.5, 0.);
+            residue[1] = residue[n];
+            if n == 4 {
+                residue[3 * n + 2] = residue[n];
+            }
+            let mode = crate::passive::Mode {
+                pole: C::new(-2., 0.),
+                residue,
+            };
+            let mut previous = f64::INFINITY;
+            for intervals in [16, 32, 64] {
+                let delays = [0.25, 0.75, 0.5, 1.][..n].to_vec();
+                let mut channel = delayed_channel(delays, vec![0.; n * n], vec![mode.clone()])?;
+                let mut peak = 0_f64;
+                for k in 1..=2 * intervals {
+                    let t = f64::from(k) / f64::from(intervals);
+                    accept_waves(&mut channel, t, &[t, 0., -t, 0.][..n])?;
+                    let exact = |u: f64| 0.5 * (u + 0.5 * (-2. * u).exp_m1());
+                    let y = &channel.state.last_output;
+                    peak = peak.max((y[1] - exact((t - 1.).max(0.))).abs());
+                    if n == 4 {
+                        peak = peak.max((y[3] + exact((t - 1.5).max(0.))).abs());
+                    }
+                }
+                assert!(
+                    peak < 1.3e-4 && peak < previous / 3.9,
+                    "{n} ports: {peak:e}"
+                );
+                previous = peak;
+            }
+        }
         Ok(())
     }
 

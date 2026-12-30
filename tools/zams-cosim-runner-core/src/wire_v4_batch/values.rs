@@ -1,5 +1,6 @@
+use super::Result;
 use super::{HEADER, MAX_BINARY};
-use crate::{LogicVector, NortonNet, PortValue, Result};
+use crate::{LogicVector, NortonNet, PortValue};
 use std::ops::Range;
 
 pub(super) fn put_values(out: &mut Vec<u8>, values: &[PortValue]) -> Result<usize> {

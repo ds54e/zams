@@ -33,7 +33,7 @@ pub(super) fn executable(key: &str, names: &[&str]) -> Option<PathBuf> {
             .iter()
             .map(|name| executable_path(dir.join(name)))
             .find(|p| p.is_file())
-            .and_then(|p| p.canonicalize().ok())
+            .and_then(|p| zams_api::clean_canonicalize(&p).ok())
     })
 }
 

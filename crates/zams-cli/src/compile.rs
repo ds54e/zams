@@ -39,11 +39,14 @@ pub(super) fn tool_path(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
-fn windows_tool_path(path: &str) -> Cow<'_, Path> {
+// Short network paths need a conventional UNC root at this boundary only.
+pub(crate) fn windows_tool_path(path: &str) -> Cow<'_, Path> {
     if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
-        return Cow::Owned(PathBuf::from(format!(r"\\{share}")));
+        if 2 + share.encode_utf16().count() < 260 {
+            return Cow::Owned(PathBuf::from(format!(r"\\{share}")));
+        }
     }
-    Cow::Borrowed(Path::new(path.strip_prefix(r"\\?\").unwrap_or(path)))
+    Cow::Borrowed(Path::new(zams_api::plain_drive_path(path).unwrap_or(path)))
 }
 
 fn compiler(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
@@ -52,7 +55,7 @@ fn compiler(flags: &BTreeMap<String, String>) -> Result<PathBuf> {
         Some(bin) => env_compat::executable_path(bin),
         None => zams_cli::pdk_install::ModelStore::open(dir)?.compiler(),
     };
-    path.canonicalize()
+    zams_api::clean_canonicalize(&path)
         .map_err(|e| format!("compiler {}: {e}", path.display()).into())
 }
 
@@ -103,7 +106,7 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
     .fold(FNV_OFFSET, fnv1a);
     let cache = cache_dir(flags)?;
     fs::create_dir_all(&cache)?;
-    let dir = cache.canonicalize()?.join(format!("{hash:016x}"));
+    let dir = zams_api::clean_canonicalize(&cache)?.join(format!("{hash:016x}"));
     let artifact = Artifact {
         path: dir.join("model.osdi"),
         model: out.analog_ir.module_name,
@@ -331,8 +334,14 @@ mod tests {
             (r"\\?\UNC\host\Shared Models", r"\\host\Shared Models"),
             (r"\\host\share", r"\\host\share"),
             (r".\local", r".\local"),
+            (r"\\?\Volume{abc}\a", r"\\?\Volume{abc}\a"),
+            (r"\\?\C:\a.", r"\\?\C:\a."),
         ] {
             assert_eq!(windows_tool_path(input).as_os_str(), expected);
+        }
+        for root in [r"\\?\C:\", r"\\?\UNC\host\share\"] {
+            let path = format!("{root}{}part.sp", r"dir\".repeat(65));
+            assert_eq!(windows_tool_path(&path).as_os_str(), path.as_str());
         }
     }
 }

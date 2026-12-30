@@ -158,6 +158,41 @@ fn bilateral_tian_and_unobserved_growing_mode_without_crossings() {
 }
 
 #[test]
+fn periodic_stb_rejects_mesh_damping_that_hides_a_growing_pair() {
+    let bench = Bench::new("pstb-damping");
+    // The unmodulated loop has gain 8.24 and three 1 ns poles. The
+    // complex pair grows at 9.9e6/s, but a 1 ns mesh damps it to zero.
+    let deck = "Modulated three-stage loop
+Vck ck 0 SIN(0 1 1meg)
+Vin in 0 0.1
+Vprobe y fb 0
+B1 0 a I='2.06m*(v(in)-v(fb))*(1+0.01*v(ck))'
+R1 a 0 1k
+C1 a 0 1p
+G2 0 b a 0 2m
+R2 b 0 1k
+C2 b 0 1p
+G3 0 y b 0 2m
+R3 y 0 1k
+C3 y 0 1p
+.tran 1n 2u
+.stb Vprobe LIN 2 1meg 450meg";
+    let args = ["--periodic", "--period", "1u"];
+    let out = bench.output(deck, "stb", &args);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Floquet stability: UNKNOWN"));
+    for (control, grows) in [
+        (deck.replace("2.06m", "1.2m"), false),
+        (deck.replace(".tran 1n", ".tran 0.5n"), true),
+    ] {
+        let csv = success(bench.output(&control, "stb", &args));
+        let radius = records(&csv, MODE).next().unwrap()[3];
+        assert_eq!(radius > 1., grows, "{radius}");
+    }
+}
+
+#[test]
 fn rejects_invalid_periodic_requests_without_partial_results() {
     let bench = Bench::new("pstb-errors");
     let deck = format!("{THREE_POLES}\n.tran 1u 50u");

@@ -4,9 +4,10 @@ version = 1
 # including Apache-2.0 OR MIT on the Berkeley adapter and its tests.
 [[annotations]]
 path = [
-    ".github/actions/setup-zams/action.yml", ".github/workflows/public-ci.yml",
-    ".github/workflows/release.yml", ".gitignore", "Cargo.lock", "Cargo.toml",
-    "AGENTS.md",
+    ".github/actions/setup-zams/action.yml", ".github/workflows/*.yml",
+    ".github/release-notes/*.md", ".gitattributes", ".gitignore",
+    "Cargo.lock", "Cargo.toml", "AGENTS.md", "VERSION",
+    "bench/**", "ci/**", "examples/cosim-norton/**", "python/**", "tests/**",
     "CHANGELOG.md", "CONTRIBUTING.md", "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
     "crates/**", "scripts/**", "tests_icarus_vpi/**", "tools/**",
     "docs/**",  # Includes docs/cli-help.txt and docs/benchmarks.json

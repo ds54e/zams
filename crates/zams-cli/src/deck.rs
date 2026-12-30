@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) use typed::TypedLaw;
+use zams_osdi::diagnostic_path;
 use zams_solve::{linear::SparseFactor, Circuit, Node, SpiceDeck};
 use zams_vams::Diagnostic;
 
@@ -60,7 +61,7 @@ pub(super) fn voltage_terminals(label: &str) -> Result<(&str, Option<&str>)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Probe {
+pub enum Probe {
     /// Canonical observable label, bound by the waveform or bias sampler.
     Device(String),
     Voltage(String),
@@ -168,7 +169,7 @@ impl fmt::Display for Probe {
 // Workers cache their own networks and builders. All native handles and
 // their receipt checks belong to the plan that loads them.
 #[derive(Default)]
-pub(super) struct ModelCache {
+pub struct ModelCache {
     pub builder: Arc<Mutex<zams_solve::DeckModelCache>>,
     networks: crate::touchstone::Cache,
 }
@@ -188,7 +189,9 @@ impl LibraryRequest {
                 Ok(text) => Some(text.trim_end().to_owned()),
                 Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
-                    return Err(format!("cannot verify OSDI {}: {e}", sidecar.display()).into())
+                    return Err(
+                        format!("cannot verify OSDI {}: {e}", diagnostic_path(&sidecar)).into(),
+                    )
                 }
             };
         Ok(Self {
@@ -200,7 +203,9 @@ impl LibraryRequest {
     pub fn check(&self, library: &zams_osdi::OsdiLibrary) -> Result<()> {
         if let Some(expected) = &self.expected {
             if library.sha256() != Some(expected.as_str()) {
-                return Err(format!("OSDI SHA-256 mismatch for {}", self.path.display()).into());
+                return Err(
+                    format!("OSDI SHA-256 mismatch for {}", diagnostic_path(&self.path)).into(),
+                );
             }
         }
         Ok(())
@@ -267,15 +272,15 @@ pub(crate) enum TransientProbes {
     Verify(OnceLock<Option<crate::wave::raw::PublicState>>),
 }
 
-pub(super) struct LoadedDeck {
-    pub info: Option<crate::analysis::info::Request>,
+pub struct LoadedDeck {
+    pub(crate) info: Option<crate::analysis::info::Request>,
     pub geometry_scale: f64,
-    pub selected_cells: Vec<crate::front::BinCell>,
+    pub(crate) selected_cells: Vec<crate::front::BinCell>,
     pub instance_cells: BTreeMap<String, String>,
     probe_tnom: BTreeMap<String, f64>,
-    pub stitched: crate::rc::stitch::Origins,
+    pub(crate) stitched: crate::rc::stitch::Origins,
     pub rc_range: std::sync::OnceLock<std::ops::Range<usize>>,
-    pub saves: crate::cards::SaveSet,
+    pub(crate) saves: crate::cards::SaveSet,
     pub base: SpiceDeck,
     /// Library verification, PDK resolution and loading during elaboration.
     pub osdi_load: Duration,
@@ -283,14 +288,14 @@ pub(super) struct LoadedDeck {
     pub osdi_libraries: Vec<Arc<zams_osdi::OsdiLibrary>>,
     pub uic: bool,
     pub(super) line_domain: crate::mtline::Domain,
-    pub rf: crate::rf::Deck,
+    pub(crate) rf: crate::rf::Deck,
     // These describe the element arguments. Keep them out of the
     // non-element state compared by design and optimization stencils.
     pub sensitivity_nominals: BTreeMap<String, (f64, f64)>,
     pub(super) nports: Vec<crate::touchstone::Bound>,
     pub(crate) typed: Vec<(Arc<TypedLaw>, PathBuf)>,
-    pub four: Vec<crate::four::Request>,
-    pub soa: Vec<crate::soa::Monitor>,
+    pub(crate) four: Vec<crate::four::Request>,
+    pub(crate) soa: Vec<crate::soa::Monitor>,
     pub measures: Vec<crate::measure::Measure>,
     pub inputs: BTreeSet<std::path::PathBuf>,
     pub(super) extra: Vec<crate::devices::LocatedExtra>,
@@ -304,12 +309,12 @@ pub(super) struct LoadedDeck {
     display_names: OnceLock<BTreeMap<String, String>>,
     spice_spellings: OnceLock<BTreeMap<String, String>>,
     probe_index: OnceLock<zams_solve::Result<ProbeIndex>>,
-    pub device_index: OnceLock<crate::analysis::op::DeviceIndex>,
-    pub op_bias: OnceLock<crate::analysis::op::AcBias>,
-    pub transient_probes: Option<TransientProbes>,
-    pub grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
+    pub(crate) device_index: OnceLock<crate::analysis::op::DeviceIndex>,
+    pub(crate) op_bias: OnceLock<crate::analysis::op::AcBias>,
+    pub(crate) transient_probes: Option<TransientProbes>,
+    pub(crate) grids: BTreeMap<String, crate::spectre::FrequencyGrid<f64>>,
     pub coordinates: BTreeMap<String, f64>,
-    pub dc_list: Option<DcList>,
+    pub(crate) dc_list: Option<DcList>,
     pub standalone_dc_table: bool,
     current_multipliers: BTreeMap<String, f64>,
 }
@@ -341,7 +346,7 @@ pub(super) fn first_numeric(card: &zams_solve::ModelCard, key: &str) -> Option<f
 
 // Built-in MOS1 and BSIM4 stamps consume no OSDI slots. In mixed decks
 // the next loaded device must retain its own OP variables and trial edits.
-pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
+pub fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
     if !matches!(e.kind, 'm' | 'n') {
         return false;
     }
@@ -641,13 +646,8 @@ impl LoadedDeck {
                 if !info.is_some_and(crate::analysis::op::mos_outputs) {
                     return None;
                 }
-            } else if e.kind != 'm'
-                || !e
-                    .args
-                    .first()
-                    .and_then(|name| self.models.get(name))
-                    .is_some_and(|card| card.is_mos1())
-            {
+            } else if !matches!(e.kind, 'm' | 'n') {
+                // The only non-OSDI M/N stamps are MOS1 and built-in BSIM4.
                 return None;
             }
             Some(e.name.as_str())
@@ -1021,7 +1021,7 @@ impl LoadedDeck {
         Ok(builder)
     }
 
-    pub fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
+    pub(crate) fn noise_circuit(&self) -> Result<(Circuit, Option<TypedNoise>)> {
         let (builder, noise) = self.assemble(true, None, None)?;
         Ok((self.finish_circuit(builder)?, noise))
     }
@@ -1142,7 +1142,7 @@ impl LoadedDeck {
         }))
     }
 
-    pub(super) fn builder_with_drives(
+    pub fn builder_with_drives(
         &self,
         drives: &mut BTreeMap<Node, crate::devices::VoltageDrive>,
     ) -> Result<zams_solve::CircuitBuilder> {
@@ -1429,7 +1429,7 @@ impl LoadedDeck {
     }
 }
 
-pub(super) fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
+pub fn load_deck(path: &Path, flags: &BTreeMap<String, String>) -> Result<LoadedDeck> {
     load_single_deck(path, flags, false, None)
 }
 
@@ -1490,13 +1490,13 @@ pub(super) fn single_point(
     plan.point(0, &plan.models)
 }
 
-pub(super) struct DeckPlan<'a> {
+pub struct DeckPlan<'a> {
     #[cfg(feature = "embedded")]
     embedded: bool,
     stitched: &'a crate::rc::stitch::Origins,
     requested: String,
     deferred_sources: Option<Mutex<BTreeSet<PathBuf>>>,
-    pub saves: crate::cards::SaveSet,
+    pub(crate) saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
     draw_island: &'a str,
     phase_units: Option<&'a crate::cards::PhaseUnits>,
@@ -1514,6 +1514,7 @@ pub(super) struct DeckPlan<'a> {
     pub(super) variation: crate::spectre::statistics::Variation,
     inputs: BTreeSet<PathBuf>,
     pub models: ModelCache,
+    sourcepath: &'a crate::cards::SourcePath,
     campaign_sources: Option<&'a crate::cards::CampaignSources>,
     parasitics: Option<Arc<crate::rc::Network>>,
     sens_rc: Option<Arc<SensRc>>,
@@ -1522,7 +1523,7 @@ pub(super) struct DeckPlan<'a> {
     flags: &'a BTreeMap<String, String>,
 }
 pub(crate) type Inputs = (crate::cards::Cards, Option<Arc<crate::rc::Network>>);
-pub(super) fn load_inputs(
+pub fn load_inputs(
     path: &Path,
     flags: &BTreeMap<String, String>,
     meters: bool,
@@ -1610,8 +1611,7 @@ fn load_inputs_with(
         _ => (None, source.as_slice()),
     };
     let (mut network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
-        let path = Path::new(file)
-            .canonicalize()
+        let path = zams_api::clean_canonicalize(Path::new(file))
             .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), Box::new(e)))?;
         let mut rc = if let Some(name) = island {
             crate::rc::Network::load_island(&path, name)
@@ -1688,8 +1688,7 @@ fn load_inputs_with(
         )
     };
     let mut cards = if let Some(file) = flags.get("--config") {
-        let config_path = Path::new(file)
-            .canonicalize()
+        let config_path = zams_api::clean_canonicalize(Path::new(file))
             .map_err(|e| format!("--config {file}: {e}"))?;
         let src = crate::source_text::read_bounded_regular_string(
             &config_path,
@@ -1725,7 +1724,7 @@ fn load_inputs_with(
             || flags.contains_key("--sideband");
     }
     if let (Some(rc), Some(path)) = (&mut network, &extraction) {
-        rc.bind_ground(path, &mut cards, flags.get("--source").map(String::as_str))?;
+        rc.bind_ground(path, &mut cards, flags)?;
         rc.prepare_import(path, flags, &cards)?;
     }
     let network = network.map(Arc::new);
@@ -1908,7 +1907,7 @@ impl<'a> DeckPlan<'a> {
         Self::with_grid_ledger(cards, flags, parasitics, None, "tran")
     }
 
-    pub fn with_grid_ledger(
+    pub(crate) fn with_grid_ledger(
         cards: &'a crate::cards::Cards,
         flags: &'a BTreeMap<String, String>,
         parasitics: Option<Arc<crate::rc::Network>>,
@@ -1978,7 +1977,7 @@ impl<'a> DeckPlan<'a> {
                 flags.get("--top").cloned(),
                 analysis,
             )?;
-            inputs.insert(Path::new(path).canonicalize()?);
+            inputs.insert(zams_api::clean_canonicalize(Path::new(path))?);
             Some(Arc::new(law))
         } else {
             None
@@ -2043,6 +2042,7 @@ impl<'a> DeckPlan<'a> {
             )?,
             inputs,
             models: Default::default(),
+            sourcepath: &cards.preloaded.sourcepath,
             campaign_sources: cards.preloaded.campaign.as_deref(),
             // The template keeps the network for pin binding. Once the RC
             // cards are named primitives only the anonymous ties need stamps.
@@ -2117,7 +2117,7 @@ impl<'a> DeckPlan<'a> {
     }
 
     /// Campaign adjoints must perturb the same draw families sampled by MC.
-    pub fn frozen_trial(
+    pub(crate) fn frozen_trial(
         &self,
         index: usize,
         ledger: &crate::front::DrawLedger,
@@ -2146,7 +2146,7 @@ impl<'a> DeckPlan<'a> {
         )
     }
 
-    pub fn latent_trial(
+    pub(crate) fn latent_trial(
         &self,
         index: usize,
         ledger: &crate::front::DrawLedger,
@@ -2159,7 +2159,7 @@ impl<'a> DeckPlan<'a> {
         )
     }
 
-    pub fn frozen_point(
+    pub(crate) fn frozen_point(
         &self,
         index: usize,
         ledger: &crate::front::DrawLedger,
@@ -2251,6 +2251,10 @@ impl<'a> DeckPlan<'a> {
         bindings: crate::front::PointBindings<'_>,
     ) -> Result<LoadedDeck> {
         let spectre = self.template.spectre_at(index)?;
+        let pins = self.template.pins_at(index)?;
+        let sens_rc = pins
+            .and_then(|net| net.alter_sens_rc.as_ref())
+            .or(self.sens_rc.as_ref());
         let dc_values = spectre.and_then(|t| t.dc_values.as_ref());
         let saves = spectre
             .and_then(|t| t.batch_saves.as_deref())
@@ -2385,8 +2389,12 @@ impl<'a> DeckPlan<'a> {
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
-            *lib = crate::source_text::canonicalize_input(lib)
-                .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
+            let canonical = crate::source_text::canonicalize_input(lib)
+                .map_err(|e| format!("OSDI library {}: {e}", diagnostic_path(lib)))?;
+            if canonical != *lib && self.sourcepath.approved_digest(lib).is_some() {
+                return Err(format!("startup OSDI path changed: {}", diagnostic_path(lib)).into());
+            }
+            *lib = canonical;
         }
         deck.libraries.retain(|lib| libraries.insert(lib.clone()));
         if let Some(artifact) = &self.artifact {
@@ -2411,7 +2419,16 @@ impl<'a> DeckPlan<'a> {
             .iter()
             .map(|path| {
                 let required = self.artifact.as_ref().is_some_and(|a| a.path == *path);
-                LibraryRequest::from_sidecar(path, required)
+                let mut request = LibraryRequest::from_sidecar(path, required)?;
+                if let Some(digest) = self.sourcepath.approved_digest(path) {
+                    if request.expected.as_ref().is_some_and(|sha| sha != &digest) {
+                        return Err(
+                            format!("OSDI SHA-256 mismatch for {}", diagnostic_path(path)).into(),
+                        );
+                    }
+                    request.expected = Some(digest);
+                }
+                Ok(request)
             })
             .collect::<Result<Vec<_>>>()?;
         let mut loaded_libraries = self.libraries(&requests, cache, |_, _| {})?;
@@ -2495,7 +2512,7 @@ impl<'a> DeckPlan<'a> {
 
         inputs.extend(deck.libraries.iter().cloned());
         let mut aliases = spectre.map(|t| t.aliases(&deck)).unwrap_or_default();
-        if let (Some(_), Some(rc)) = (spectre, &self.sens_rc) {
+        if let (Some(_), Some(rc)) = (spectre, sens_rc) {
             rc.spectre_aliases(&deck, &mut aliases);
         }
         if let Some(template) = spectre {
@@ -2688,8 +2705,11 @@ impl<'a> DeckPlan<'a> {
             measures: Vec::new(),
             four,
             soa,
-            parasitics: self.parasitics.clone(),
-            sens_rc: self.sens_rc.clone(),
+            parasitics: self
+                .parasitics
+                .as_ref()
+                .map(|net| pins.unwrap_or(net).clone()),
+            sens_rc: sens_rc.cloned(),
             cache: cache.builder.clone(),
             coordinates,
             inputs,
@@ -3036,7 +3056,9 @@ X1 out cell
             "config c; design top; instance top.X1 use rtl; endconfig",
         )?;
         let deck = load_cosim_deck(&file, &flags)?;
-        assert!(deck.inputs.contains(&config.canonicalize()?));
+        assert!(deck
+            .inputs
+            .contains(&zams_api::clean_canonicalize(&config)?));
         assert_eq!(crate::expr::scalar(&deck.elements()[0].args[0])?, 42.);
         std::fs::write(&config, "invalid")?;
         let err = load_cosim_deck(&file, &flags).err().unwrap().to_string();
@@ -3535,7 +3557,7 @@ X1 out cell";
             .arg(&path)
             .status()?
             .success());
-        let path = path.canonicalize()?;
+        let path = zams_api::clean_canonicalize(&path)?;
         let file = dir.0.join("test.sp");
         std::fs::write(
             &file,
@@ -3580,7 +3602,7 @@ X1 out cell";
                 .arg(&path)
                 .status()?
                 .success());
-            Ok(path.canonicalize()?)
+            Ok(zams_api::clean_canonicalize(&path)?)
         };
         let resistor = build("resistor")?;
         let diode = build("diode")?;

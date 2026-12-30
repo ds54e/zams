@@ -78,7 +78,7 @@ impl Bench {
 }
 
 fn resolve_bundle(path: &Path, explicit: bool) -> std::io::Result<Option<PathBuf>> {
-    match path.canonicalize() {
+    match zams_api::clean_canonicalize(path) {
         Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         result => result.map(Some),
     }

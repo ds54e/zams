@@ -469,9 +469,9 @@ impl Reader<'_> {
                     }
                     previous = None;
                 }
-                _ if spice && cmd.eq_ignore_ascii_case(".endc") => {
+                _ if spice && super::SpiceTemplate::is_control_end(cmd) => {
                     if control.take().is_none() {
-                        return Err(at(error("unmatched .endc")));
+                        return Err(at(error(format!("unmatched {cmd}"))));
                     }
                     previous = None;
                 }
@@ -558,8 +558,7 @@ impl Reader<'_> {
             .unwrap_or(file)
             .trim_matches('\'');
         let path = dir.join(name);
-        let path = path
-            .canonicalize()
+        let path = zams_api::clean_canonicalize(&path)
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
         let section = section.map(|s| {
             if cmd.eq_ignore_ascii_case(".lib") {
@@ -605,7 +604,10 @@ pub(super) fn read(
 ) -> Result<Vec<Line>> {
     let mut reader = Reader {
         stack: if inputs.is_some() {
-            vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)]
+            vec![(
+                zams_api::clean_canonicalize(path).unwrap_or_else(|_| path.into()),
+                None,
+            )]
         } else {
             Vec::new()
         },

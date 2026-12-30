@@ -14,6 +14,7 @@ use crate::{
 pub(crate) use control::{
     ControlBlock, ControlState, Directive, Output as ControlOutput, PhaseUnits,
 };
+pub(crate) use spiceinit::{configure_startup, startup_args};
 use std::io::Write as _;
 use std::{
     borrow::Cow,
@@ -27,6 +28,18 @@ use zams_solve::{SourceLine, SpiceComments, SpiceLine};
 pub(crate) type IncludeTarget = (PathBuf, Option<String>);
 pub(crate) type IncludeSite = (Arc<Path>, usize);
 pub(crate) type IncludePaths = BTreeMap<IncludeSite, Vec<IncludeTarget>>;
+
+// Yield and optimization supply their own objectives to the symbolic solver.
+// Drop only reporting directives, keeping analysis cards and assertions.
+pub(crate) fn study_output(line: &SpiceLine) -> bool {
+    use vocabulary::{spice, Disposition, Scope};
+    let Some(name) = split(&line.text).0.strip_prefix('.') else {
+        return false;
+    };
+    let name = lowercase(name);
+    matches!(name.as_ref(), "meas" | "measure")
+        || spice(&name, Scope::Card) == Some(Disposition::Advisory)
+}
 
 /// Charge a repeated include for its lines and its own overhead. A short
 /// chain of files that each include the next one twice grows exponentially.
@@ -153,18 +166,18 @@ impl SourceMode {
 pub struct Cards {
     #[cfg(feature = "embedded")]
     pub(crate) embedded: bool,
-    pub stitched: crate::rc::stitch::Origins,
-    pub stitches: Vec<crate::rc::stitch::Request>,
+    pub(crate) stitched: crate::rc::stitch::Origins,
+    pub(crate) stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
     pub(crate) sets: Vec<ParameterOverride>,
     pub(crate) pending_overrides: Option<Box<crate::deck::Overrides>>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.
     pub(crate) view_errors: Vec<String>,
-    pub cosim_config: Option<crate::front::views::Config>,
+    pub(crate) cosim_config: Option<crate::front::views::Config>,
     /// Stable local draw namespace for a named analog island.
     pub(crate) draw_island: String,
-    pub rows: Option<crate::rows::RowAxis>,
+    pub(crate) rows: Option<crate::rows::RowAxis>,
     pub(crate) pending_tables: Option<Box<crate::rows::Tables>>,
     pub analysis: Option<String>,
     // A batch analysis absent from the base runs only where declared.
@@ -185,13 +198,13 @@ pub struct Cards {
     // also be an instance name until the deck has been elaborated.
     pub sampled_sources: Vec<String>,
     pub hb_spectrum: bool,
-    pub mismatch: crate::spectre::MatchCard,
+    pub(crate) mismatch: crate::spectre::MatchCard,
     pub meter_native_lines: bool,
-    pub waves: crate::spectre::pwl::Files,
+    pub(crate) waves: crate::spectre::pwl::Files,
     pub title: String,
     pub(crate) original_cards: Vec<crate::compat::Card>,
-    pub statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
-    pub spectre: Vec<crate::spectre::Template>,
+    pub(crate) statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
+    pub(crate) spectre: Vec<crate::spectre::Template>,
     pub(crate) spectre_batch: Vec<crate::spectre::BatchAnalysis>,
     pub(crate) spectre_templates: Vec<Cards>,
     pub(crate) batch_source: Option<Box<crate::spectre::BatchSource>>,
@@ -1202,9 +1215,7 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
                     }
                 }
             }
-            if matches!(cmd.as_ref(), ".noise" | ".sens") {
-                normalize_frequency_units(&mut line.text);
-            } else if cmd == ".model" && args.ends_with('\\') {
+            if cmd == ".model" && args.ends_with('\\') {
                 // IP62 leaves a continuation marker before commented-out
                 // fields. Only this empty continuation denotes a default D.
                 // A plain "diode" can be an explicit OSDI descriptor.
@@ -1233,57 +1244,6 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
     Ok(())
 }
 
-// Noise and AC sensitivity use the native AC sweep parser too. Normalize
-// only START and STOP, leaving the output, input source and count intact.
-fn normalize_frequency_units(card: &mut String) {
-    use zams_solve::expr;
-    let (_, args) = split(card);
-    if !args
-        .as_bytes()
-        .windows(2)
-        .any(|s| s.eq_ignore_ascii_case(b"hz"))
-    {
-        return;
-    }
-    let Ok(fields) = crate::front::comma_fields(args) else {
-        return;
-    };
-    let Some([_, _, start, stop]) = fields
-        .windows(4)
-        .skip(2)
-        .find(|w| matches!(lowercase(w[0]).as_ref(), "lin" | "dec" | "oct"))
-    else {
-        return;
-    };
-    let begin = start.as_ptr() as usize - card.as_ptr() as usize;
-    let end = stop.as_ptr() as usize - card.as_ptr() as usize + stop.len();
-    let mut rest = &card[begin..end];
-    let mut normalized = String::with_capacity(rest.len());
-    while let Some(c) = rest.chars().next() {
-        let len = if c.is_ascii_digit() || c == '.' {
-            expr::numeric_token_len(rest)
-        } else if c.is_ascii_alphabetic() || c == '_' {
-            expr::identifier_len(rest)
-        } else {
-            c.len_utf8()
-        };
-        let (mut token, tail) = rest.split_at(len);
-        // Strip exactly Hz after the decimal and any scale. A valid bound
-        // must not legitimize a typo in the other bound or a malformed unit.
-        if let Some((number, power, 1)) = expr::scale(token) {
-            let (scaled, unit) = token.split_at(number.len() + expr::scale_len(power));
-            if unit.eq_ignore_ascii_case("hz") {
-                token = scaled;
-            }
-        }
-        normalized.push_str(token);
-        rest = tail;
-    }
-    if normalized.len() != end - begin {
-        card.replace_range(begin..end, &normalized);
-    }
-}
-
 // Lightweight scans only need the depth after the current SPICE card.
 // Leave unmatched boundary diagnostics to the full hierarchy reader.
 #[derive(Default)]
@@ -1302,6 +1262,15 @@ impl SpiceDepth {
 
 pub fn is_include(cmd: &str) -> bool {
     zams_solve::SpiceTemplate::is_include(cmd, "")
+}
+
+fn is_protection_marker(cmd: &str) -> bool {
+    matches!(cmd, ".protect" | ".unprotect" | ".prot" | ".unprot")
+}
+
+pub(crate) fn is_root_directive(cmd: &str) -> bool {
+    let cmd = lowercase(cmd);
+    is_include(&cmd) || cmd == ".title" || is_protection_marker(&cmd)
 }
 
 pub(crate) fn is_bare_include(cmd: &str, args: &str) -> bool {
@@ -1737,7 +1706,7 @@ impl Cards {
     }
 
     /// Read a selected include in the directory of the physical card.
-    pub fn included(
+    pub(crate) fn included(
         include: &Include<'_>,
         cache: &mut CardCache,
         replay: &mut IncludeReplay,
@@ -1989,10 +1958,7 @@ impl Cards {
         let init = spiceinit::Startup::read(&path)?;
         cards.inputs.extend(init.file);
         let mut cache = CardCache {
-            sourcepath: SourcePath {
-                dirs: init.paths,
-                ..Default::default()
-            },
+            sourcepath: init.paths,
             ..Default::default()
         };
         // A campaign corner is a SPICE include before the root's first card.
@@ -2191,9 +2157,16 @@ impl Cards {
     }
 
     pub fn has_spice_draws(&self) -> bool {
+        self.has_spice_draws_in(self.lines.iter())
+    }
+
+    pub(crate) fn has_spice_draws_in<'a>(
+        &self,
+        mut lines: impl Iterator<Item = &'a SpiceLine>,
+    ) -> bool {
         self.preloaded.bins.values().any(|b| b.random)
             || self.spectre.iter().any(|t| t.has_spice_draws())
-            || self.lines.iter().any(|line| {
+            || lines.any(|line| {
                 let (cmd, args) = split(&line.text);
                 is_include(cmd) || crate::front::statistical_expression(args)
             })
@@ -2320,7 +2293,9 @@ impl Cards {
             for line in &mut self.lines[start..] {
                 let (cmd, args) = split(&line.text);
                 if cmd.eq_ignore_ascii_case("pre_osdi") {
-                    line.text = spiceinit::confined_osdi(args)
+                    line.text = cache
+                        .sourcepath
+                        .confined_osdi(args)
                         .map_err(|e| crate::front::located(line, e))?;
                 } else if is_include(cmd) {
                     let origin = line.source.as_ref().ok_or("missing include origin")?;
@@ -2763,15 +2738,13 @@ impl Cards {
                 return Ok(());
             }
         }
-        if split(src.lines().next().unwrap_or_default())
-            .0
-            .eq_ignore_ascii_case("simulator")
-            && header.is_none()
-        {
+        let first = lowercase(split(src.lines().next().unwrap_or_default()).0);
+        if first == "simulator" && header.is_none() {
             return Err(format!("{}:1: unsupported simulator directive, use simulator lang=spice or simulator lang=spectre",path.display()).into());
         }
-        // A directive at the very start is never disposable title text.
-        if header.is_some() || !src.trim_start_matches([' ', '\t']).starts_with('.') {
+        // Only the root deck has a title. Keep file directives visible
+        // so an encrypted block is diagnosed at its opening marker.
+        if header.is_some() || !is_root_directive(&first) {
             self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         }
         let mut parsed = ParsedCards::default();
@@ -2806,6 +2779,8 @@ impl Cards {
 
 #[derive(Clone, Default)]
 pub(crate) struct SourcePath {
+    approved: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    trusted_kit: Option<PathBuf>,
     dirs: Vec<PathBuf>,
     confined: BTreeSet<IncludeSite>,
 }
@@ -3331,7 +3306,7 @@ impl ParsedCards {
                     )
                     .into());
                 }
-                ".protect" | ".unprotect" | ".prot" | ".unprot" => {
+                _ if is_protection_marker(&cmd) => {
                     return Err(format!("{}: unsupported protected or encrypted {cmd} block, provide a plaintext netlist without protection markers",source()).into());
                 }
                 ".sweep" => {
@@ -3358,7 +3333,7 @@ impl ParsedCards {
                         conditional_depth > 0,
                     ));
                 }
-                ".endc" => {
+                _ if zams_solve::SpiceTemplate::is_control_end(&cmd) => {
                     return Err(format!("{}:{}: invalid {raw}", path.display(), i + 1).into())
                 }
                 ".model" if bins::base(split(args).0).is_some() => {
@@ -3713,8 +3688,8 @@ V1 Out 0
 .end"#;
         std::fs::write(&deck, continued)?;
         let cards = super::Cards::load(&deck)?;
-        let deck = deck.canonicalize()?;
-        let model = model.canonicalize()?;
+        let deck = zams_api::clean_canonicalize(&deck)?;
+        let model = zams_api::clean_canonicalize(&model)?;
         let actual: Vec<_> = cards
             .lines
             .iter()
@@ -3782,7 +3757,7 @@ V1 Out 0
         let cards = super::Cards::load(&deck)?;
         assert_eq!(cards.title, "title");
         let origin = cards.lines[0].source.as_ref().unwrap();
-        assert_eq!(origin.file.as_ref(), lib.canonicalize()?);
+        assert_eq!(origin.file.as_ref(), zams_api::clean_canonicalize(&lib)?);
         assert_eq!(origin.line, 3);
         Ok(())
     }
@@ -3853,7 +3828,7 @@ V1 Out 0
                 err,
                 format!(
                     "{}:2: cyclic include or .lib: deck.sp -> deck.sp",
-                    deck.canonicalize()?.display()
+                    zams_api::clean_canonicalize(&deck)?.display()
                 )
             );
         }
@@ -3874,7 +3849,7 @@ V1 Out 0
             err,
             format!(
                 "{}:2: cyclic include or .lib: a.inc -> {} -> a.inc",
-                last.canonicalize()?.display(),
+                zams_api::clean_canonicalize(&last)?.display(),
                 std::path::Path::new("nested").join("a.inc").display()
             )
         );
@@ -3895,7 +3870,7 @@ V1 Out 0
         let err = super::Cards::load(&deck).err().unwrap().to_string();
         assert_eq!(
             err,
-            format!("{}:5: cyclic include or .lib: models.lib[tt] -> link.inc -> models.lib[ff] -> models.lib[tt]", lib.canonicalize()?.display())
+            format!("{}:5: cyclic include or .lib: models.lib[tt] -> link.inc -> models.lib[ff] -> models.lib[tt]", zams_api::clean_canonicalize(&lib)?.display())
         );
         Ok(())
     }
@@ -3950,7 +3925,7 @@ V1 Out 0
             "* corners\r\n\r\n.LIB 'Tt' $ typical\r\n* body\r\n.ENDL ss extra $ stale",
         )?;
         let err = super::Cards::load(&deck).err().unwrap().to_string();
-        let lib = lib.canonicalize()?;
+        let lib = zams_api::clean_canonicalize(&lib)?;
         let path = lib.display();
         assert_eq!(
             err,
@@ -3970,7 +3945,7 @@ V1 Out 0
             "* corners\n.lib tt\n.endl\n.lib ss\n.endl SS\n.lib TT $ duplicate\n.endl",
         )?;
         let err = super::Cards::load(&deck).err().unwrap().to_string();
-        let lib = lib.canonicalize()?;
+        let lib = zams_api::clean_canonicalize(&lib)?;
         let path = lib.display();
         assert_eq!(
             err,
@@ -3996,8 +3971,8 @@ V1 Out 0
             err,
             format!(
                 "{}:4: missing .lib section Fast in {}",
-                caller.canonicalize()?.display(),
-                target.canonicalize()?.display()
+                zams_api::clean_canonicalize(&caller)?.display(),
+                zams_api::clean_canonicalize(&target)?.display()
             )
         );
         Ok(())
@@ -4016,7 +3991,7 @@ V1 Out 0
                 err,
                 format!(
                     "{}:3: unclosed .lib section tt",
-                    lib.canonicalize()?.display()
+                    zams_api::clean_canonicalize(&lib)?.display()
                 )
             );
         }
@@ -4068,7 +4043,9 @@ InClUdE 'device wrapper.spice' $wrapper
             lines,
             ["Iinclude n1 n2 1m", ".model nfet nmos", "include n1 n2 1m"]
         );
-        assert!(cards.inputs.contains(&model.canonicalize()?));
+        assert!(cards
+            .inputs
+            .contains(&zams_api::clean_canonicalize(&model)?));
         assert!(!cards.has_deferred_cards());
         Ok(())
     }
