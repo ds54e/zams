@@ -670,6 +670,31 @@ fn data_bounds_apply_only_to_paths_in_the_same_launch_domain() {
 }
 
 #[test]
+fn additional_driver_on_path_net_precludes_signoff() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.replace("top.v", "wire n;", "wire n; BUF off(.A(ag),.Y(n));");
+    f.replace("top.sdc", "0.22", "0.11");
+    f.replace("cells.lib", "pin (Y) {", "pin (Y) { capacitance : 0.1;");
+    f.replace("top.spef", "*I u1:Y O", "*I u1:Y O\n*I off:Y O");
+    f.replace("top.spef", "u2:A 2000", "u2:A 2000\n2 u1:Y off:Y 100");
+    f.replace("top.spef", "*I u3:A I", "*I u3:A I\n*I off:A I");
+    f.replace("top.spef", "ag u3:A 20", "ag u3:A 20\n2 ag off:A 100");
+    f.dump("max");
+    let r = f.check(5);
+    assert_eq!(first(&r)["status"].string(), "INCONCLUSIVE");
+    assert!(first(&r)["reason"]
+        .string()
+        .contains("multiple drivers on path net n"));
+    assert!(matches!(first(&r)["timing_met"], Json::Null));
+    assert!(!f.read("out.sdf").contains("IOPATH"));
+
+    // The same capacitance on an off-path sink is supported.
+    f.edit("next(pin for pin in d['pins'] if pin['pin']=='off/Y')['driver'] = 0");
+    f.check(0);
+}
+
+#[test]
 fn inout_endpoint_and_cell_driven_neighbour_keep_their_loads() {
     let Some(f) = Fixture::new() else { return };
     // Couple to u3's output and give both pads nonzero external loads.

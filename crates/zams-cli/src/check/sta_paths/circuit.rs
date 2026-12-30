@@ -381,6 +381,17 @@ impl<'a> PathCircuit<'a> {
             {
                 return Err("invalid driver/receiver sequence".into());
             }
+            // The dump gives no enable state or off-state model for a
+            // second driver. Neither an open pin nor a fixed capacitance
+            // establishes its load. Keep inout receivers as ordinary loads.
+            let net = &pts[driver].net;
+            if matches!(design.drivers.get(net.as_str()), Some(None))
+                && d.pins.values().any(|pin| {
+                    &pin.net == net && pin.name != pts[driver].pin && design.drives(pin, path)
+                })
+            {
+                return Err(format!("multiple drivers on path net {net}").into());
+            }
             design.rc.connected(&pts[driver].pin, &pts[end].pin)?;
             let cell = if start == driver {
                 None
