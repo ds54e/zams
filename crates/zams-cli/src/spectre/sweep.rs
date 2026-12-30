@@ -131,14 +131,14 @@ pub(super) fn spice_device_value(
     } else if cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L'])
         && cmd[..1].eq_ignore_ascii_case(param)
     {
-        return spice_passive(cmd, args, value);
+        return spice_passive(cmd, args, value, &[]);
     }
     Err(format!("unsupported parameter {param} for SPICE device {cmd}").into())
 }
 
 // Keep the nominal operand separate from TC, IC and parallel copies. These
 // modifiers must be applied to every stepped value in the ordinary binder.
-fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
+fn spice_passive(cmd: &str, args: &str, operand: &str, lines: &[Line]) -> Result<String> {
     let fields = crate::front::comma_fields(args)?;
     let pins = if fields.first().is_some_and(|s| s.starts_with('(')) {
         1
@@ -156,9 +156,42 @@ fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
         return Err(format!("cannot .step table value of {cmd}").into());
     }
     let mut text = format!("{cmd} {} {{{operand}}}", pins.join(" "));
-    // A spaced expression is one nominal value. Otherwise keep positional
-    // operands after the value (e.g. the model in "R1 a b 1k rmod").
-    if value.len() > 1 && crate::expr::Expr::check_syntax(&value.join(" ")).is_err() {
+    // As in the SPICE binder, either positional field can be the model.
+    // A model alone still needs an explicit r= before it can be swept.
+    let spaced = value.len() > 1 && crate::expr::Expr::check_syntax(&value.join(" ")).is_ok();
+    let is_model = |name: &str| {
+        if spaced || !cmd.starts_with(['r', 'R']) {
+            return false;
+        }
+        let name = name.to_ascii_lowercase();
+        let bare = zams_solve::SpiceTemplate::spice_passive_value(tail).is_some();
+        let mut depth = ScopeDepth::default();
+        let mut found = false;
+        for line in lines.iter().filter(|l| depth.top_level(l)) {
+            if bare && declares(line, &name) {
+                return false;
+            }
+            if line.spice
+                && super::front::model_name(line).is_some_and(|m| m.eq_ignore_ascii_case(&name))
+            {
+                let kind = crate::front::model_parts(split(&line.text).1).0;
+                found = kind.eq_ignore_ascii_case("r") || kind.eq_ignore_ascii_case("res");
+            }
+        }
+        found
+    };
+    let (value, model) = match value {
+        [nominal @ .., name] if is_model(name) => (nominal, Some(name)),
+        [name, nominal @ ..] if is_model(name) => (nominal, Some(name)),
+        _ => (value, None),
+    };
+    if let Some(name) = model {
+        if !value.is_empty() {
+            crate::expr::Expr::check_syntax(&value.join(" "))?;
+        }
+        text.push(' ');
+        text.push_str(name);
+    } else if value.len() > 1 && !spaced {
         text.push(' ');
         text.push_str(&value[1..].join(" "));
     }
@@ -175,6 +208,13 @@ fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
         Ok(())
     })?;
     if value.is_empty() && !assigned {
+        if model.is_some() {
+            return Err(format!(
+                "cannot .step geometry-derived value of {}",
+                cmd.to_ascii_lowercase()
+            )
+            .into());
+        }
         return Err(format!("missing nominal value of {cmd}").into());
     }
     Ok(text)
@@ -237,7 +277,7 @@ fn device_step(
     masters: &BTreeSet<String>,
     resistor: bool,
     aliases: &BTreeSet<String>,
-    operand: Option<&str>,
+    operand: Option<(&str, &[Line])>,
     mode: SourceMode,
 ) -> Result<Option<DeviceStep>> {
     let (cmd, args) = split(&line.text);
@@ -254,7 +294,7 @@ fn device_step(
             return Ok(None);
         }
         let text = operand
-            .map(|key| spice_passive(cmd, args, key))
+            .map(|(key, lines)| spice_passive(cmd, args, key, lines))
             .transpose()
             .map_err(at)?;
         return Ok(Some(DeviceStep::Operand(text)));
@@ -296,7 +336,7 @@ fn device_step(
     {
         return Ok(None);
     }
-    let text = if let Some(operand) = operand {
+    let text = if let Some((operand, _)) = operand {
         params.0.insert(key.into(), operand.into());
         Some(format!(
             "{} {}",
@@ -321,16 +361,22 @@ pub(super) fn bind_devices(
     }
     let masters = super::front::top_masters(lines)?;
     let mut scope = ScopeDepth::default();
-    for line in lines {
+    for i in 0..lines.len() {
+        let line = &lines[i];
         if !scope.top_level(line) {
             continue;
         }
         let name = line.name().to_ascii_lowercase();
         if let Some(operand) = devices.get(&name) {
-            if let Some(DeviceStep::Operand(Some(text))) =
-                device_step(line, &masters, false, &BTreeSet::new(), Some(operand), mode)?
-            {
-                line.text = text;
+            if let Some(DeviceStep::Operand(Some(text))) = device_step(
+                line,
+                &masters,
+                false,
+                &BTreeSet::new(),
+                Some((operand, lines)),
+                mode,
+            )? {
+                lines[i].text = text;
             }
         }
     }

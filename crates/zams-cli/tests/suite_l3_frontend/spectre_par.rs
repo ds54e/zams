@@ -2572,6 +2572,41 @@ d dc
 }
 
 #[test]
+fn issue_1471_spice_resistor_sweeps_in_scs_keep_the_model_and_require_a_value() {
+    for analysis in [".step R1 list 1k 2k\n.op", ".dc R1 1k 2k 1k"] {
+        let deck = format!(
+            "simulator lang=spice
+.options temp=77
+V1 in 0 1
+R1 in y 1k rm
+R9 y 0 1k
+.model RM r tc1=10m rsh=100
+{analysis}"
+        );
+        let dc = |s: &str| run_with_extension("dc", s, "scs", &["--probe", "v(y)"]);
+        let geometry = dc(&deck.replace("1k rm", "rm l=10u w=1u"));
+        assert_eq!(geometry.status.code(), Some(3), "{geometry:?}");
+        assert!(geometry.stdout.is_empty());
+        let err = String::from_utf8_lossy(&geometry.stderr);
+        assert!(
+            err.contains("cannot .step geometry-derived value of r1"),
+            "{err}"
+        );
+        let bare = deck
+            .replace("1k rm", "rm")
+            .replace(".model", ".param rm=1k\n.model");
+        assert_eq!(
+            success(dc(&bare)),
+            "r1,v(y)\n1000,0.5\n2000,0.3333333333333333\n"
+        );
+        for nominal in ["1k rm", "rm 1k", "rm r=1k"] {
+            let csv = success(dc(&deck.replace("1k rm", nominal)));
+            assert_eq!(csv, "r1,v(y)\n1000,0.4\n2000,0.25\n");
+        }
+    }
+}
+
+#[test]
 fn issue_1918_spice_alter_and_sweep_preserve_the_positional_resistor_model() {
     let deck = "simulator lang=spice
 V1 in 0 1
