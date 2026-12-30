@@ -53,7 +53,10 @@ impl VoltageForest {
             if uses[row] != 3 {
                 continue;
             }
-            let value = c.source_value(terms, index, t, false);
+            let mut value = c.source_value(terms, index, t, false);
+            if let Some(i) = c.transition_index(law.row) {
+                value += c.transitions[i].value(t);
+            }
             if !value.is_finite() {
                 return Err(error(format!("non-finite source at branch row {row}")));
             }

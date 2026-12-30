@@ -3,6 +3,8 @@
 use super::*;
 #[path = "dc_local.rs"]
 mod dc_local;
+#[path = "circuit/dc_root.rs"]
+mod dc_root;
 use crate::api::AmsError;
 use crate::integrate::NativeImage;
 use std::cmp::Reverse;
@@ -37,13 +39,23 @@ impl Circuit {
 pub(super) struct DcScratch {
     components: circuit_components::Components,
     block: BlockScratch,
+    audit: Option<Box<dc_root::DiagonalSweep>>,
 }
 
 impl DcScratch {
+    pub(super) fn begin_sweep(&mut self, circuit: &Circuit) {
+        self.audit = dc_root::DiagonalSweep::new(circuit);
+    }
+
+    pub(super) fn end_sweep(&mut self) {
+        self.audit = None;
+    }
+
     pub(super) fn new() -> Self {
         Self {
             components: circuit_components::Components::new(0),
             block: BlockScratch::new(),
+            audit: None,
         }
     }
 }
@@ -934,6 +946,81 @@ impl Circuit {
             .zip(scale)
             .enumerate()
             .all(|(i, (&r, &s))| self.search_row_balanced(i, r, s))
+    }
+
+    // Only the source selections and explicit physical IC holds belong
+    // to the endpoint. Search shunts, stepping and limiting end upstream.
+    fn accept_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) -> dc_root::Check<dc_root::Report> {
+        assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
+        assert_eq!(terms.alpha, 1.);
+        assert!(!terms.clamp_nodeset);
+        let clean = DcTerms {
+            swept: terms.swept,
+            swept2: terms.swept2,
+            waveform_bias: terms.waveform_bias,
+            clamp_ic: terms.clamp_ic,
+            ..DcTerms::CLEAN
+        };
+        // A state snapshot is owned by its native arena. Memoryless
+        // unlimited laws (including limiter-only models) can use a cold
+        // private worker. Preserve true model history in its owning arena
+        // with separate numerical storage and unconditional rollback.
+        let history = self.stateful() && !self.core.disk_limiters;
+        let mut sample = if history {
+            self.replay_circuit()
+        } else {
+            self.worker_without_probes(&[])
+        }
+        .map_err(|_| "clean workspace setup")?;
+        if !history {
+            sample
+                .disable_adjoint_bypass()
+                .map_err(|_| "clean bypass reset")?;
+            return dc_root::check(&sample, t, x, clean);
+        }
+        if sample
+            .workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_mut()
+            .is_some_and(|n| !n.disable_sample_bypass())
+        {
+            return Err("cannot disable shared native adapter for DC audit");
+        }
+        let entry = sample.sweep_snapshot();
+        let bypass = sample.snapshot_bypass();
+        let verdict = dc_root::check(&sample, t, x, clean);
+        let restored = sample.native_restore(&entry);
+        sample.restore_bypass(bypass.as_deref());
+        restored.map_err(|_| "clean native rollback")?;
+        verdict
+    }
+
+    pub(super) fn audit_dc_root(&self, t: f64, x: &[f64], terms: DcTerms) {
+        self.audit_dc_endpoint(t, x, terms, None);
+    }
+
+    pub(super) fn audit_dc_endpoint(
+        &self,
+        t: f64,
+        x: &[f64],
+        terms: DcTerms,
+        scratch: Option<&mut DcScratch>,
+    ) {
+        assert_eq!(terms.g, 0.0, "permanent DC shunt must be 0.0 S");
+        let result = scratch
+            .and_then(|s| s.audit.as_mut())
+            .filter(|_| t == 0. && terms.clean() && terms.swept.is_some())
+            .and_then(|s| s.check(x, terms))
+            .unwrap_or_else(|| self.accept_dc_root(t, x, terms));
+        let mut w = self.workspace.lock().unwrap();
+        w.dc_stats.clean_open_modes = result.as_ref().map_or(0, |r| r.open);
+        w.dc_stats.clean_warning = match &result {
+            Ok(r) if r.index_two => Some("regular index-two L/I cutset"),
+            Ok(_) => None,
+            Err(reason) => Some(*reason),
+        };
     }
 
     pub(super) fn dc_balanced(&self, t: f64, x: &[f64], terms: DcTerms) -> Result<bool> {
@@ -2156,7 +2243,14 @@ impl Circuit {
                 result
             }
         };
-        result.inspect(|_| self.clear_dc_failure())
+        result.inspect(|root| {
+            self.clear_dc_failure();
+            // The closure worker still has artificial coordinate holds.
+            // Verify once, after it installs the physical charge solution.
+            if !(terms.clamp_ic && self.charge_closure.is_some()) {
+                self.audit_dc_endpoint(t, root, terms, Some(scratch));
+            }
+        })
     }
 
     fn large_dc_recovery(&self) -> bool {

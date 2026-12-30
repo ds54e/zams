@@ -80,6 +80,10 @@ impl Component {
 }
 
 impl Closure {
+    pub(super) fn certify_storage(rows: Vec<BTreeMap<usize, f64>>, scale: Vec<f64>) -> Result<()> {
+        Self::factor(rows, scale, true).map(drop)
+    }
+
     // Symmetric elimination in component coordinates. For a signed matrix
     // pivot on the largest remaining diagonal and certify every D entry.
     // The positive grounded Laplacian already has a graph certificate.
@@ -199,7 +203,9 @@ impl Closure {
 // Only the registered MOS1 stamp is exempt. A behavioral element
 // with identical terminal numbers must still veto the projection.
 fn gate_stamp(models: &[Arc<Mos1>], pins: &[Node]) -> bool {
-    models.iter().any(|m| std::ptr::eq(pins, m.terminals.as_slice()))
+    models
+        .iter()
+        .any(|m| std::ptr::eq(pins, m.terminals.as_slice()))
 }
 
 impl Circuit {
@@ -359,8 +365,11 @@ impl Circuit {
                         veto = true;
                     }
                 }
-                Stamp::Other if pins.get(1).and_then(|g| gates.get(g))
-                    .is_some_and(|models| gate_stamp(models,pins)) => {}
+                Stamp::Other
+                    if pins
+                        .get(1)
+                        .and_then(|g| gates.get(g))
+                        .is_some_and(|models| gate_stamp(models, pins)) => {}
                 Stamp::Source(_) | Stamp::Other => veto = true,
             }
         });
@@ -439,11 +448,13 @@ impl Circuit {
         };
         held.extend(plan.components.iter().map(|g| g.nodes[0]));
         let previous = self.active_clamps.replace(held.into());
+        let physical = terms;
         terms.clamp_ic = true;
         let result = solve(self, terms);
         self.active_clamps = previous;
         let mut x = result?;
         plan.project(&mut x)?;
+        self.audit_dc_root(0., &x, physical);
         Ok(x)
     }
 

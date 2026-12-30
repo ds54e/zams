@@ -11388,6 +11388,10 @@ pub struct DcSteps {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DcStats {
+    /// CLEAN audit of the selected root, including regular index-two warnings.
+    pub clean_warning: Option<&'static str>,
+    /// Independent, charge-certified open coordinates at the selected root.
+    pub clean_open_modes: usize,
     pub steps: DcSteps,
     /// 0 for Newton, 1 for Gmin, 2 for sources, 3 for PTA, 4 for arclength,
     /// 5 for SCC, 6 for nested source stepping, 7 for implicit PTC, 8 for latch SCC.

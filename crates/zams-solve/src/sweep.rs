@@ -963,7 +963,7 @@ impl Circuit {
         if !self.can_predict_dc() {
             return Ok(None);
         }
-        self.predicted_bias(seed, backend, terms)
+        self.predicted_bias(seed, backend, terms, &mut DcScratch::new())
     }
 
     // A purity probe may never have visited a speculative bias. Save
@@ -988,6 +988,7 @@ impl Circuit {
         seed: &[f64],
         backend: &Backend,
         terms: DcTerms,
+        scratch: &mut DcScratch,
     ) -> Result<Option<Vec<f64>>> {
         #[cfg(any(test, feature = "profiling-counters"))]
         let _profile = self.profile_dc();
@@ -995,7 +996,10 @@ impl Circuit {
         let image = self.sweep_snapshot();
         let probe = terms.sweep_probe();
         match self.dc_newton(0., seed, backend, probe, &AtomicBool::new(false)) {
-            Ok(x) => Ok(Some(x)),
+            Ok(x) => {
+                self.audit_dc_endpoint(0., &x, terms, Some(scratch));
+                Ok(Some(x))
+            }
             Err(e) => {
                 self.native_restore(&image)?;
                 match &e {
@@ -1031,6 +1035,7 @@ impl Circuit {
             let _profile = self.profile_dc();
             self.workspace.lock().unwrap().dc_stats = Default::default();
             if let Ok(x) = self.dc_newton(0., guess, backend, terms, &AtomicBool::new(false)) {
+                self.audit_dc_endpoint(0., &x, terms, Some(scratch));
                 return Ok(x);
             }
             // Let the ordinary path diagnose a failed solve.
@@ -1038,7 +1043,7 @@ impl Circuit {
         // Try one direct solve before continuation. An overshoot must not
         // change the limiter history used by the last accepted bias.
         let predicted = match seed {
-            Some(seed) => self.predicted_bias(seed, backend, terms)?,
+            Some(seed) => self.predicted_bias(seed, backend, terms, scratch)?,
             None => None,
         };
         self.seed_nodeset_switches(0., backend, terms)?;
@@ -1066,7 +1071,14 @@ impl Circuit {
         &self,
         run: impl FnOnce(&mut Circuit, &mut DcScratch) -> Result<T>,
     ) -> Result<T> {
-        self.with_sweep_state(|c| c.with_dc_scratch(run))
+        self.with_sweep_state(|c| {
+            c.with_dc_scratch(|c, scratch| {
+                scratch.begin_sweep(c);
+                let result = run(c, scratch);
+                scratch.end_sweep();
+                result
+            })
+        })
     }
 
     /// Sweep a named independent source at time zero on the assembled circuit.
