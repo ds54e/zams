@@ -16776,7 +16776,7 @@ impl Circuit {
 
     // A voltage source carries the quantization error of k*Q on either
     // incident KCL row. Its own KVL row has voltage units.
-    fn voltage_source_pins(&self, i: usize) -> Option<[Node; 2]> {
+    pub(crate) fn voltage_source_pins(&self, i: usize) -> Option<[Node; 2]> {
         let index = self
             .core
             .kvl

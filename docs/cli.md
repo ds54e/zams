@@ -120,6 +120,11 @@ Each entry in `summary.metrics` ranks its `sensitivities` by decreasing
 `|p × dF/dp|`, where `p` is the nominal parameter value and `F` is the figure
 of merit. The `derivative` and `scaled` fields retain their signs.
 
+For `fom ldo`, a grounded supply can use either terminal order.
+`Vin in 0 2` and `Vin 0 in -2` give the same quiescent current, line
+regulation and dropout voltage. Derivatives with respect to the source
+parameter follow the signed value on the card.
+
 ## Sizing, edits and RPC
 
 Use `opt` to minimize a DC or terminal transient expression. Repeat `--param`

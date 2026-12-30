@@ -567,15 +567,6 @@ fn regulator(deck: &LoadedDeck, opt: &Options) -> Result<Report> {
     let c = deck.circuit()?;
     let supply = opt.get("--supply", "vin");
     let load = opt.get("--load", "iload");
-    if opt.flags.contains_key("--dropout")
-        && !deck.elements().iter().any(|e| {
-            e.kind == 'v'
-                && e.name.eq_ignore_ascii_case(supply)
-                && e.nodes.get(1).is_some_and(|n| c.node(n) == Some(GROUND))
-        })
-    {
-        return Err("dropout requires an input voltage source referenced to ground".into());
-    }
     let output = node(&c, opt.get("--output", "out"))?;
     let frequencies_hz = numbers(opt.get("--freq", "1k,1meg"))?;
     let load_step = opt
@@ -720,7 +711,10 @@ fn dropout(
     mut lo: f64,
     mut hi: f64,
 ) -> Result<()> {
-    let sweep = |vin| c.sweep_worker(&[(spec.supply, vin)], &[]);
+    let polarity = spec
+        .grounded_supply_polarity(c)
+        .ok_or("dropout requires an input voltage source referenced to ground")?;
+    let sweep = |vin| c.sweep_worker(&[(spec.supply, polarity * vin)], &[]);
     let vout = |vin| -> Result<f64> {
         Ok(sweep(vin)?.operating_point(None, None, &Backend::Sparse)?[spec.output.0])
     };

@@ -258,6 +258,41 @@ fn amplifier_bias_and_moving_unity_crossing() {
 }
 
 #[test]
+fn ldo_supply_polarity_preserves_delivered_current_and_line_slope() {
+    for supply in ["Vin in 0 2", "Vin 0 in -2"] {
+        let deck = format!(
+            "resistive regulator
+{supply}
+R1 in out 100
+RL out 0 300
+C1 out 0 100p
+Iload out 0 1m
+.end"
+        );
+        let doc = certify(
+            "ldo",
+            &deck,
+            &[
+                "--param",
+                "Iload",
+                "--freq",
+                "1k",
+                "--dropout",
+                "1.425,1.8,2.2",
+            ],
+            ("iload", "1m", 1e-3),
+            &["i_q", "v_out_dc", "dropout_v"],
+        );
+        // Vout = 0.75 Vin - 75 Iload. Iq = (Vin - Vout)/100 - Iload.
+        assert!((metric(&doc, "dropout_v")["value"].number() - 0.575).abs() < 1e-12);
+        let iq = metric(&doc, "i_q");
+        assert!((iq["value"].number() - 0.00475).abs() < 1e-14);
+        assert!((iq["sensitivities"].array()[0]["derivative"].number() + 0.25).abs() < 1e-12);
+        assert!((metric(&doc, "line_regulation")["value"].number() - 0.75).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn closed_loop_regulation_and_dropout() {
     certify(
         "ldo",

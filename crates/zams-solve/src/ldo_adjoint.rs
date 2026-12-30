@@ -31,8 +31,9 @@ use std::f64::consts::{LN_10, TAU};
 mod portable_sha;
 
 /// Independent source names are case insensitive. The input voltage source
-/// feeds the regulator at its positive terminal. The load sinks current from
-/// `output` to ground. All source parameters are total DC values in SI units.
+/// feeds the regulator at its non-ground terminal, or its positive terminal
+/// for a floating supply. The load sinks current from `output` to ground.
+/// Source parameters retain the signed DC values on the cards, in SI units.
 #[derive(Clone, Copy, Debug)]
 pub struct LdoSpec<'a> {
     pub supply: &'a str,
@@ -128,6 +129,16 @@ struct Ports {
 }
 
 impl LdoSpec<'_> {
+    /// Convert a grounded regulator input voltage to the signed source value.
+    /// A floating source has no ground-referenced sweep direction.
+    pub fn grounded_supply_polarity(&self, c: &Circuit) -> Option<f64> {
+        match c.voltage_source_pins(c.branch(self.supply)?.0)? {
+            [GROUND, _] => Some(-1.),
+            [_, GROUND] => Some(1.),
+            _ => None,
+        }
+    }
+
     fn validate(&self, c: &Circuit) -> Result<Ports> {
         if self.frequencies_hz.is_empty()
             || self
@@ -735,15 +746,18 @@ pub fn analyze(circuit: &Circuit, spec: &LdoSpec<'_>, parameters: &[&str]) -> Re
     let n = bias.x.len();
     let h = bias.transpose(selector(n, output, 1.), &mut counts)?;
     let v_out_dc = bias.metric(bias.x[output.0], bias.dc_gradient(&h)?)?;
-    let iq_dual = bias.transpose(selector(n, input, -1.), &mut counts)?;
+    // Branch current enters the positive pin. Orient both delivered
+    // current and the line perturbation toward the regulator input.
+    let polarity = spec.grounded_supply_polarity(&c).unwrap_or(1.);
+    let iq_dual = bias.transpose(selector(n, input, -polarity), &mut counts)?;
     let mut iq_grad = bias.dc_gradient(&iq_dual)?;
     for (g, axis) in iq_grad.iter_mut().zip(&bias.axes) {
         if matches!(axis, Axis::Source { load: true, .. }) {
             *g -= 1.;
         }
     }
-    let i_q = bias.metric(-bias.x[input.0] - load_dc, iq_grad)?;
-    let line_regulation = bias.regulation(selector(n, input, 1.), &h, &mut counts)?;
+    let i_q = bias.metric(-polarity * bias.x[input.0] - load_dc, iq_grad)?;
+    let line_regulation = bias.regulation(selector(n, input, polarity), &h, &mut counts)?;
     let load_regulation = bias.regulation(selector(n, output, -1.), &h, &mut counts)?;
     let sweep = bias.sweep(spec, &mut counts)?;
     let worst_psrr_db = extreme(sweep.iter().map(|p| &p.psrr_db), f64::min);
