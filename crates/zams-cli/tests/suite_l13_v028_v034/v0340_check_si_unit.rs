@@ -602,6 +602,29 @@ fn channel_tight_masks_fail_and_edges_are_inconclusive() {
 }
 
 #[test]
+fn channel_voltage_masks_scale_each_path_by_its_port_impedances() {
+    let dir = Case::new();
+    // Flat S21 = 0.8 and S23 = 0.2. The two 1 V launches have different
+    // reference impedances, so the receiver sees 0.8 * 2 and 0.2 / 2 V.
+    let matrix = "0 0 .8 0 0 0\n.8 0 0 0 .2 0\n0 0 .2 0 0 0";
+    std::fs::write(
+        dir.0.join("link.s3p"),
+        format!("# Hz S RI R 50 200 800\n0 {matrix}\n5e9 {matrix}\n"),
+    )
+    .unwrap();
+    let spec = r#""channel":"../link.s3p","bit_rate_hz":1e10,"aggressors":[[2,3]],
+        "masks":{"pulse_peak_v":{"upper":1.2},"eye_height_v":{"lower":0.5},
+        "il_nyquist_db":{"upper":3}}"#;
+    let text = result_v2(&check_channel(&dir, spec, &[]), 1, "FAIL");
+    assert_exact(&text, "pulse_peak_v", 1.6, 0.01);
+    assert_exact(&text, "eye_height_v", 1.5, 0.01);
+    assert_exact(&text, "il_nyquist_db", -20. * 0.8_f64.log10(), 0.05);
+    // The fit uncertainty scales with the pulse, too.
+    let (lo, hi) = finding(&text, "pulse_peak_v");
+    assert!(hi - lo >= 2. * 1.6 * 1e-3);
+}
+
+#[test]
 fn channel_crosstalk_closes_the_eye() {
     let dir = Case::new();
     let (own, cross) = (0.8, 0.15);

@@ -709,6 +709,8 @@ pub(crate) fn fit_standalone(path: &Path, text: &str, ports: usize) -> Result<Pa
 /// A fitted network with the measured band and the accuracy of the fit there.
 pub(crate) struct BoundedFit {
     pub model: PassiveModel,
+    /// Reference resistance in ohms for each physical port.
+    pub references: Vec<f64>,
     /// First and last measured frequency.
     pub band: (f64, f64),
     /// Row-major error magnitude of each scattering entry: the largest error
@@ -765,6 +767,7 @@ pub(crate) fn fit_standalone_bounded(path: &Path, text: &str, ports: usize) -> R
         .collect();
     Ok(BoundedFit {
         model,
+        references: data.references,
         band: (first, last),
         error,
     })
