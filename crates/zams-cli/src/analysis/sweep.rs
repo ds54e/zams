@@ -633,6 +633,7 @@ pub(super) fn run(
     let writer = crate::result_output()?;
     let points = match command {
         "mc" => Some(plan.template.scalar_points()?),
+        "dcmatch" => plan.template.parameter_starts()?,
         "dc" if !super::dc_override(flags) => plan.template.parameter_starts()?,
         _ => None,
     };
@@ -770,6 +771,34 @@ pub(super) fn run(
                     command,
                 };
                 if command == "dcmatch" {
+                    if let Some(curve) = plan.template.parameter_curve(i, false)? {
+                        let mut history = super::dcmatch::CurveHistory::default();
+                        let mut sample = |j, mut deck: super::LoadedDeck, ledger| {
+                            table.run = j;
+                            let at = *deck
+                                .coordinates
+                                .get(curve.axis)
+                                .ok_or("missing DC coordinate")?;
+                            table.rebuilt_dc = [None, Some(at)];
+                            super::dcmatch::run_point(
+                                &mut deck,
+                                ledger,
+                                readout,
+                                &mut table,
+                                inner,
+                                |side| plan.frozen_point(j, side, cache),
+                                Some(&mut history),
+                            )
+                        };
+                        sample(i, deck, ledger)?;
+                        for j in curve.points.skip(1) {
+                            let ledger = crate::front::DrawLedger::default();
+                            let point = plan.frozen_point(j, &ledger, cache)?;
+                            crate::soa::check_assertions(&point, crate::soa::Scope::Point(j))?;
+                            sample(j, point, ledger)?;
+                        }
+                        return Ok(());
+                    }
                     if super::temperature_axis(&deck)
                         || deck
                             .dc2

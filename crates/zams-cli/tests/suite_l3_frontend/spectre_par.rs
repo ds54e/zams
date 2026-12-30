@@ -6812,3 +6812,57 @@ fn issue_0944_mixed_spice_axes_follow_each_spectre_trial() {
         }
     }
 }
+
+#[test]
+fn issue_1428_mc_measures_one_parameter_curve_per_corner() {
+    let deck = "simulator lang=spectre
+parameters vin=0 dr=0
+statistics { mismatch { vary dr dist=gauss std=0.01 } }
+V1 (in 0) vsource dc=vin
+R1 (in out) resistor r=1k*(1+dr)
+R2 (out 0) resistor r=1k
+d1 dc param=vin start=0.5 stop=2 step=0.5";
+    let args = ["--runs", "4", "--probe", "v(out)"];
+    assert_eq!(
+        success(run("mc", deck, &args)),
+        success(run("mc", deck.split(" param=").next().unwrap(), &args))
+    );
+    let measured = format!("{deck}\nsimulator lang=spice\n.meas dc span pp v(out)");
+    let grade = |deck| {
+        let out = run(
+            "mc",
+            deck,
+            &[
+                "--analysis",
+                "dc",
+                "--runs",
+                "4",
+                "--spec",
+                "span < 0.5",
+                "--min-yield",
+                "90",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        grade(&measured),
+        grade(&measured.replace("param=vin", "dev=V1"))
+    );
+}
+
+#[test]
+fn issue_1428_mismatch_parameter_curve_keeps_switch_history() {
+    let deck = SWITCH
+        .replace(
+            "parameters level=0",
+            "parameters level=0 dr=0\nstatistics { mismatch { vary dr dist=gauss std=0.01 } }",
+        )
+        .replace("Rload out 0 1k", "Rload out 0 {1k*(1+dr)}")
+        + "\nbias dc param=level values=[0 1 0.5]";
+    let rows = |deck| success(run("dcmatch", deck, &["--probe", "v(out)"]));
+    let actual = rows(&deck);
+    assert_eq!(actual.lines().count(), 4);
+    assert_eq!(actual, rows(&deck.replace("param=level", "dev=gate")));
+}

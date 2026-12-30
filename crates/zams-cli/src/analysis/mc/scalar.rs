@@ -200,7 +200,10 @@ impl<'a> ScalarRequest<'a> {
     ) -> Result<()> {
         self.params = params;
         self.dc_row = plan.template.dc_row(index)?;
-        self.rebuilt = if let Some(curve) = plan.template.parameter_curve(index, true)? {
+        self.rebuilt = if let Some(curve) = plan
+            .template
+            .parameter_curve(index, !plan.template.reduce_parameter_curve())?
+        {
             Some((plan, RebuiltCurve::Parameter(curve)))
         } else {
             plan.template
@@ -349,8 +352,11 @@ impl<'a> ScalarRequest<'a> {
                         }
                         Ok(point)
                     },
-                    |at, x, c, _| {
-                        crate::measure::sample_at(&mut measures, &c, at, x)?;
+                    |at, x, c, point| {
+                        for m in &mut measures {
+                            m.sample_rebuilt(point, &c, at, x)?;
+                        }
+                        let nodes = point.resolve_probes(&self.probes, &c)?;
                         for (v, &node) in probes.iter_mut().zip(&nodes) {
                             *v = Some(voltage(x, node));
                         }
