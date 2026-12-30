@@ -1488,6 +1488,51 @@ print v(b)
 }
 
 #[test]
+fn issue_1399_guarded_analysis_cards_share_one_control_sweep() {
+    for (kind, first, second, expected) in [
+        ("dc", ".dc v1 0 1 0.5", ".dc v1 0 0.5 0.25", [0.75, 0.25]),
+        ("tran", ".tran 1n 2n", ".tran 2n 4n", [0.75, 0.5]),
+    ] {
+        let deck = format!(
+            "guarded {kind}
+.param k=1
+V1 a 0 1
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list 1 3
+.if (k>2)
+{second}
+.else
+{first}
+.endif
+.control
+run
+meas {kind} m max v(b)
+print m
+wrdata w.txt v(b)
+.endc
+.end"
+        );
+        both_modes(&deck, |b, out| {
+            assert_eq!(printed(out, "m"), expected);
+            assert_eq!(printed(out, ".meas m"), expected);
+            let rows = b.numbers("w.txt");
+            assert_eq!(rows.len(), 12);
+            assert_eq!([rows[5], rows[11]], expected);
+        });
+        // Revisit the first arm, with a second same-kind card in each
+        // selection. Only the last analysis of each point is current.
+        let repeated = deck
+            .replace("list 1 3", "list 1 3 1")
+            .replace(".if (k>2)", &format!("{first}\n.if (k>2)"));
+        both_modes(&repeated, |b, out| {
+            assert_eq!(printed(out, "m"), [expected[0], expected[1], expected[0]]);
+            assert_eq!(b.numbers("w.txt").len(), 18);
+        });
+    }
+}
+
+#[test]
 fn issue_909_reset_restores_deck_temperature_and_shunt() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");

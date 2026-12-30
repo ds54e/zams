@@ -1663,21 +1663,60 @@ impl Session<'_> {
         }
     }
 
-    fn implicit(&mut self, vm: &mut State) -> Result<()> {
-        self.implicit_at = None;
-        for i in self.plan.cases[self.index].implicit.clone() {
-            // Unscripted points use their own deck outputs. Implicit .alter
-            // cases still share the VM's batch RAW file with scripted cases.
-            if self.plan.cards.alter_case.is_none()
-                && self.plan.cases[self.index].program.is_empty()
-            {
-                self.plan
-                    .execute_step(i, self.lines, self.report, self.plots, None)?;
-            } else {
+    fn dispatch(&mut self, range: std::ops::Range<usize>, vm: &mut State) -> Result<()> {
+        if self.plan.cases.len() != 1 || self.plan.schedule.ends.len() <= 1 {
+            for i in range {
                 self.step(i, vm)?;
             }
+            return Ok(());
         }
+        // A shared command can dispatch different cards at each point.
+        // Solve in grid order and collect the corresponding plots together.
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for i in range {
+            let group = self.plan.schedule.group(self.plan.steps[i].index);
+            groups.entry(group).or_default().push(i);
+        }
+        let mut sweeps = BTreeMap::<_, Vec<_>>::new();
+        let mut next = 0;
+        while next < self.plan.schedule.points.len() {
+            let group = self.plan.schedule.select_span(&mut next);
+            let Some(steps) = groups.get(&group) else {
+                continue;
+            };
+            let start = vm.sweeps.len();
+            for &i in steps {
+                self.step(i, vm)?;
+            }
+            // Repeated analyses are distinct. Match the latest of each
+            // kind first, just as meas selects the latest matching plot.
+            let mut counts = BTreeMap::new();
+            for (&i, plots) in steps.iter().zip(vm.sweeps.drain(start..)).rev() {
+                let kind = self.plan.steps[i].analysis.name();
+                let count = counts.entry(kind).or_insert(0usize);
+                sweeps.entry((kind, *count)).or_default().extend(plots);
+                *count += 1;
+            }
+        }
+        self.plan.schedule.active = None;
+        vm.sweeps.extend(sweeps.into_values());
         Ok(())
+    }
+
+    fn implicit(&mut self, vm: &mut State) -> Result<()> {
+        self.implicit_at = None;
+        let case = &self.plan.cases[self.index];
+        let range = case.implicit.clone();
+        // Unscripted points use their own deck outputs. Implicit .alter
+        // cases still share the VM's batch RAW file with scripted cases.
+        if self.plan.cards.alter_case.is_none() && case.program.is_empty() {
+            for i in range {
+                self.plan
+                    .execute_step(i, self.lines, self.report, self.plots, None)?;
+            }
+            return Ok(());
+        }
+        self.dispatch(range, vm)
     }
 
     fn finish(&mut self, vm: &mut State) -> Result<()> {
@@ -1818,10 +1857,7 @@ impl Session<'_> {
                     // Keep the deck points of earlier sweeps together for
                     // meas dc after op. Explicit plot selection still isolates a point.
                     vm.group_start = self.report.runs.len();
-                    for i in range {
-                        self.step(i, vm)?;
-                    }
-                    return Ok(());
+                    return self.dispatch(range, vm);
                 }
                 vm.command(origin, cmd, args, self.plan, self.report, self.plots)
             };
