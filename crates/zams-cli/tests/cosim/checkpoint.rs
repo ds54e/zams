@@ -634,6 +634,42 @@ fn active_controller_profile_and_private_cuts_match_the_legacy_peer() {
 }
 
 #[test]
+fn i2c_restore_during_clock_stretch_preserves_arbitration_and_bus_state() {
+    let b = Bench::new();
+    b.put("dut.sv", include_str!("i2c.sv"));
+    b.put("dut.sp", include_str!("i2c.sp"));
+    b.put("map.json", include_str!("i2c.json"));
+    let probes = concat!(
+        "v(sda),v(scl),d(a_sda),d(a_scl),d(b_sda),d(b_scl),",
+        "d(ad),d(ad_en),d(ac),d(ac_en),d(bd),d(bd_en_n),d(bc),d(bc_en)"
+    );
+    let common = ["--digital-backend", "icarus", "--probe", probes];
+    let execute = |name, flags: &[&str]| success(run(&b, name, &[&common[..], flags].concat()));
+    let cold = execute("cold", &[]);
+    assert!(cold.contains("SCL stretched") && cold.contains("A lost arbitration"));
+
+    // A checks SCL at 52 ps. B holds both lines low until it releases
+    // SCL at 70 ps. Check the actual sealed exchange falls in that window.
+    let saved = execute("saved", &["--save-at", "52", "bus.ckpt"]);
+    let cut: u64 = saved
+        .lines()
+        .find_map(|s| s.strip_prefix("branch.t_actual="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((52..70).contains(&cut), "checkpoint at {cut} ps");
+    let restored = execute("restored", &["--restore", "bus.ckpt"]);
+    for (name, report) in [("saved", saved), ("restored", restored)] {
+        assert!(report.contains("A lost arbitration"), "{name}: {report}");
+        parity(&b, name, &report, &cold);
+        for probe in probes.split(',') {
+            let value = |text| super::boundary::scalar(text, probe).to_bits();
+            assert_eq!(value(&report), value(&cold), "{name}: {probe}");
+        }
+    }
+}
+
+#[test]
 fn mid_norton_ramp_restore_preserves_every_sample_and_crossing() {
     let b = Bench::new();
     b.put(
