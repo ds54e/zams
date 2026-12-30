@@ -1790,12 +1790,61 @@ impl Cards {
 
     // Studies pass symbolic cards straight to the solver. Apply the same
     // value-only unit conversion as sim before building any text or template.
-    pub(crate) fn prepare_spice_study(&mut self) -> Result<()> {
+    pub(crate) fn prepare_spice_study(&mut self, command: &str) -> Result<()> {
         self.materialize_runs();
         self.spice_lines()?;
+        if self.has_deferred_cards() {
+            let lines = std::mem::take(&mut self.lines);
+            self.resolve_study_includes(command, lines, &mut Vec::new())?;
+        }
         self.lines
             .iter_mut()
             .try_for_each(crate::front::normalize_spice_units)
+    }
+
+    // Includes inside guards and subcircuits still need their physical
+    // origins here. Resolve them before the text APIs discard those origins,
+    // keeping .param expressions symbolic for subsequent study points.
+    fn resolve_study_includes(
+        &mut self,
+        command: &str,
+        lines: Vec<SpiceLine>,
+        active: &mut Vec<IncludeTarget>,
+    ) -> Result<()> {
+        use crate::front::{located, MixedCard, MixedConditions};
+        let mut conditions = MixedConditions::default();
+        for line in lines {
+            let (cmd, args) = split(&line.text);
+            match conditions.select(&lowercase(cmd), args)? {
+                MixedCard::Skip => continue,
+                MixedCard::StartGuard => {
+                    return Err(located(
+                        &line,
+                        format!("{command} requires constant .if conditions"),
+                    )
+                    .into());
+                }
+                MixedCard::Keep => {}
+            }
+            if !is_include(cmd) {
+                self.lines.push(line);
+                continue;
+            }
+            let origin = line.source.as_ref().ok_or("missing include origin")?;
+            let include = Include::search(&line.text, origin, &self.preloaded.sourcepath)?;
+            if let Some(message) = include_cycle(active, &include.target) {
+                return Err(located(&line, message).into());
+            }
+            if active.len() >= 128 {
+                return Err(located(&line, "include depth exceeds 128").into());
+            }
+            let selected = Self::included(&include, &mut self.preloaded, &mut self.replay)?;
+            self.control.present |= selected.control.present;
+            active.push(include.target);
+            self.resolve_study_includes(command, selected.lines, active)?;
+            active.pop();
+        }
+        conditions.finish()
     }
 
     // Call before editing individual cards or replaying a mutable deck.

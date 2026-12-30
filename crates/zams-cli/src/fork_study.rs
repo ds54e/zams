@@ -171,7 +171,7 @@ struct Deck {
 impl Deck {
     fn load(path: &Path) -> Result<Self> {
         let mut cards = Cards::load(path)?;
-        cards.prepare_spice_study()?;
+        cards.prepare_spice_study("fork")?;
         // Use the same expanded, continuation-folded cards for the campaign
         // text API and the safe parameterized builder, including local includes.
         let mut text = String::from("Fork study\n");

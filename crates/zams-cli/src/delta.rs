@@ -104,7 +104,7 @@ fn load(path: &Path) -> Result<(String, SaveSet)> {
             "delta requires a single SPICE analysis point",
         ));
     }
-    cards.prepare_spice_study()?;
+    cards.prepare_spice_study("delta")?;
     let lines = &cards.lines;
     // The CLI has already lowered control options and analyses into cards.
     // Select the same transient as sim before discarding its ordering markers.

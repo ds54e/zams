@@ -175,6 +175,44 @@ impl Drop for Case {
 }
 
 #[test]
+fn delta_and_fork_resolve_subcircuit_includes_beside_the_library() {
+    let deck = "* nested include
+.param top=2k
+.include models/flat.inc
+V1 in 0 1.2
+R2 in out {top}
+X1 out 0 rx
+C1 out 0 1p
+.tran 100p 5n
+.end";
+    let case = Case::new(deck);
+    let models = case.0.join("models");
+    fs::create_dir(&models).unwrap();
+    fs::write(
+        models.join("flat.inc"),
+        ".subckt rx a b\n.include 'parm.lib'\nR1 a b {rr}\n.ends\n",
+    )
+    .unwrap();
+    fs::write(models.join("parm.lib"), ".param rr=1kohm\n").unwrap();
+    for stale_copy in [false, true] {
+        if stale_copy {
+            fs::write(case.0.join("parm.lib"), ".param rr=3k\n").unwrap();
+        }
+        let delta = case.delta(&deck.replace("1p", "2p"));
+        let cmd =
+            "fork campaign base.sp --at 1n --branch top=2k --probe v(out) --verify-cold --json";
+        let fork = case.run(&cmd.split_whitespace().collect::<Vec<_>>(), 0);
+        // A stale 3k copy would give 0.72 V even with successful cold parity.
+        for voltage in [
+            delta["summary"]["endpoints"]["v(out)"].number(),
+            json::parse(&fork)["runs"].array()[0]["final_v"].number(),
+        ] {
+            assert!((voltage - 0.4).abs() < 1e-12, "{voltage}");
+        }
+    }
+}
+
+#[test]
 fn localized_resistor_edit_reuses_the_other_island() {
     let case = Case::new(BASE);
     let doc = case.delta(&BASE.replace("out divider top=1k", "out divider top=2k"));

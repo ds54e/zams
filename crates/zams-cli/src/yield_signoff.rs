@@ -1,7 +1,7 @@
 //! Rare-event yield of a single parameterized SPICE operating point or transient.
 use crate::{
     analysis::worker_count,
-    cards::{self, Cards, Include, IncludeTarget},
+    cards::{self, Cards},
     deck::voltage_terminals,
     expr::measurement_scalar,
     front, integer, json_number, limits, outcome, parse_flags_with, quoted, sample_number, Exit,
@@ -11,7 +11,6 @@ use std::{io::Write, path::Path};
 use zams_solve::six_sigma_e2e::{
     Objective, SixSigmaConfig, SixSigmaDesignAnalyzer, SixSigmaReport, Spec, Variation,
 };
-use zams_solve::SpiceLine;
 
 const HELP: &str = "Usage: zams yield FILE.sp --node NODE --vary NAME=SD [OPTIONS]
        zams six-sigma --netlist FILE.sp --node NODE --vary NAME=SD [OPTIONS]
@@ -181,52 +180,9 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     .execute(path)
 }
 
-// The reader expands top-level files eagerly but defers includes inside guards
-// and subcircuits. Resolve those before checking for draws. Full elaboration
-// would replace the symbolic .param bindings needed by the analyzer.
-fn resolve_includes(
-    cards: &mut Cards,
-    lines: Vec<SpiceLine>,
-    active: &mut Vec<IncludeTarget>,
-) -> Result<()> {
-    let mut conditions = front::MixedConditions::default();
-    for line in lines {
-        let (cmd, args) = cards::split(&line.text);
-        match conditions.select(&cards::lowercase(cmd), args)? {
-            front::MixedCard::Skip => continue,
-            front::MixedCard::StartGuard => {
-                return Err(front::located(&line, "yield requires constant .if conditions").into());
-            }
-            front::MixedCard::Keep => {}
-        }
-        if !cards::is_include(cmd) {
-            cards.lines.push(line);
-            continue;
-        }
-        let origin = line.source.as_ref().ok_or("missing include origin")?;
-        let include = Include::search(&line.text, origin, &cards.preloaded.sourcepath)?;
-        if let Some(message) = cards::include_cycle(active, &include.target) {
-            return Err(front::located(&line, message).into());
-        }
-        if active.len() >= 128 {
-            return Err(front::located(&line, "include depth exceeds 128").into());
-        }
-        let selected = Cards::included(&include, &mut cards.preloaded, &mut cards.replay)?;
-        cards.control.present |= selected.control.present;
-        active.push(include.target);
-        resolve_includes(cards, selected.lines, active)?;
-        active.pop();
-    }
-    conditions.finish()
-}
-
 fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
     let mut cards = Cards::load_for_analysis(path, false, Some(analysis), false, None)?;
-    if cards.has_deferred_cards() {
-        cards.materialize_runs();
-        let lines = std::mem::take(&mut cards.lines);
-        resolve_includes(&mut cards, lines, &mut Vec::new())?;
-    }
+    cards.prepare_spice_study("yield")?;
     if cards.rows.is_some() || cards.control.present {
         return Err("yield requires a single SPICE point without .control blocks".into());
     }
@@ -240,7 +196,6 @@ fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
     {
         return Err("specify all random variations on the yield command line".into());
     }
-    cards.prepare_spice_study()?;
     let mut netlist = String::new();
     for line in &cards.lines {
         netlist.push_str(&line.text);
