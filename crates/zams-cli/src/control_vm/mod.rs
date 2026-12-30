@@ -1486,11 +1486,12 @@ impl State {
             "setplot" => self.set_plot(args)?,
             "setscale" => {
                 let current = self.current.clone();
-                for plot in self.sweep_plots(&current) {
+                let result = self.sweep_plots(&current).into_iter().try_for_each(|plot| {
                     self.current = plot;
-                    self.set_scale(args)?;
-                }
+                    self.set_scale(args)
+                });
                 self.current = current;
+                result?;
             }
             "setcs" => self.set_metadata(args)?,
             "settype" => self.set_type(args)?,
