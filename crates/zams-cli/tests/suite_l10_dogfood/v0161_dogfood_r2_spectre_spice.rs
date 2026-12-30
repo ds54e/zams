@@ -457,13 +457,14 @@ R1 in 0 1k
             },
         );
     }
-    let deck = Deck::new(
-        "simulator lang=spectre
+    let text = "simulator lang=spectre
 V1 (in 0) vsource type=pulse val0=0 val1=1 delay=1u rise=1n width=1u
 R1 (in 0) resistor r=1k
 t1 tran step=1u stop=4u
-",
-    );
+";
+    // The omitted fall copies the 1 ns rise, even for a one-shot pulse.
+    check(&Deck::new(text).csv(), "v(in)", &[0., 0., 1., 0., 0.]);
+    let deck = Deck::new(&text.replace("rise=1n", "rise=1n fall=0"));
     check(&deck.csv(), "v(in)", &[0., 0., 1., 0.001, 0.]);
 }
 

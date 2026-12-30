@@ -12,6 +12,18 @@ use std::{
 };
 
 impl SpiceTemplate {
+    /// Spectre pulse and PRBS sources copy a single specified transition
+    /// time to the other edge. Preserve explicit zeros and symbolic times.
+    pub fn spectre_edges<T: Clone>(
+        rise: Option<T>,
+        fall: Option<T>,
+        default: impl FnOnce() -> T,
+    ) -> [T; 2] {
+        let rise = rise.or_else(|| fall.clone()).unwrap_or_else(default);
+        let fall = fall.unwrap_or_else(|| rise.clone());
+        [rise, fall]
+    }
+
     /// Circuit names after decoding Spectre escapes.
     pub fn spectre_circuit_name(s: &str) -> bool {
         !matches!(s, "" | "+" | "-")
@@ -592,12 +604,17 @@ fn source(p: &mut Params) -> Result<String> {
             format!("pwl ({})", points.join(" "))
         }
         "pulse" => {
+            let [rise, fall] =
+                SpiceTemplate::spectre_edges(p.0.remove("rise"), p.0.remove("fall"), || {
+                    p.0.get("period")
+                        .map_or("0".into(), |t| format!("({t})*0.01").into())
+                });
             let mut args = vec![
                 p.take("val0")?,
                 p.take("val1")?,
                 p.optional("delay", "0")?,
-                p.optional("rise", "0")?,
-                p.optional("fall", "0")?,
+                expression(&rise)?,
+                expression(&fall)?,
             ];
             if p.0.contains_key("width") || p.0.contains_key("period") {
                 args.push(p.take("width")?);

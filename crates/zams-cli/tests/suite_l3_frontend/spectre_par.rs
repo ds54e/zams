@@ -2630,6 +2630,46 @@ t1 tran start=1u stop=2u step=0.5u";
 }
 
 #[test]
+fn issue_1474_spectre_pulse_and_prbs_default_edges_follow_the_source_timing() {
+    let wave = |source: &str| {
+        let deck = format!(
+            "simulator lang=spectre
+parameters cycle=100n
+V1 (a 0) vsource {source}
+C1 (a sense) capacitor c=1p
+VM (sense 0) vsource dc=0
+t1 tran stop=100n step=0.25n maxstep=0.25n"
+        );
+        success(run_with_extension(
+            "sim",
+            &deck,
+            "scs",
+            &["--probe", "v(a),i(vm)"],
+        ))
+    };
+    let check = |source: &str, expected: &str| {
+        let actual = wave(source);
+        assert_eq!(actual.lines().count(), expected.lines().count(), "{source}");
+        for (row, reference) in actual.lines().zip(expected.lines()) {
+            assert_eq!(row, reference, "{source}");
+        }
+    };
+    for extra in ["", "dc=0"] {
+        let pulse = format!("type=pulse val0=0 val1=1 delay=10n width=20n period=cycle {extra}");
+        let explicit = wave(&format!("{pulse} rise=10n fall=10n"));
+        check(&format!("{pulse} rise=10n"), &explicit);
+        check(&format!("{pulse} fall=10n"), &explicit);
+        check(&pulse, &wave(&format!("{pulse} rise=1n fall=1n")));
+    }
+    let prbs = "type=prbs period=10n order=7 val0=0 val1=1";
+    check(prbs, &wave(&format!("{prbs} rise=1n fall=1n")));
+    check(
+        &format!("{prbs} fall=2n"),
+        &wave(&format!("{prbs} rise=2n fall=2n")),
+    );
+}
+
+#[test]
 fn issue_1918_spice_alter_and_sweep_preserve_the_positional_resistor_model() {
     let deck = "simulator lang=spice
 V1 in 0 1

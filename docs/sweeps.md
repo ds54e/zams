@@ -26,6 +26,8 @@ Spectre `d1 dc param=vin start=0 stop=2 step=1` also produces one DC curve per c
 
 Spectre waveform sources use `dc` for DC and AC bias. For `type=sine`, `sinedc` sets the transient and harmonic-balance offset, defaulting to `dc`. Direct execution sweeps only analyses inside the `sweep` braces. Others retain nominal values. Interleaved `alter` cards affect subsequent analyses.
 
+For Spectre `type=pulse` and `type=prbs`, specifying only `rise` or `fall` sets both transition times. If both are omitted, a periodic pulse uses 1% of its period and PRBS uses 10% of its bit duration. Explicit zero times give ideal edges.
+
 For a Spectre independent source, `sweep dev=drive param=dc values=[1 0.5 0 0.5]` around a DC operating point follows the list in order. Both direct execution and `zams dc` continue from the preceding solution, so a hysteretic switch can have different states on the two visits to 0.5 V.
 
 In a mixed Spectre deck, a SPICE `.four` card uses the preceding transient and its sweep, or the first transient if the card comes first. Run `dcmatch`, `acmatch` and `hbmatch` separately with `zams mismatch dc`, `zams mismatch ac` and `zams mismatch hb` respectively. Direct execution and `zams compat` report these cards as unsupported in batch mode.
