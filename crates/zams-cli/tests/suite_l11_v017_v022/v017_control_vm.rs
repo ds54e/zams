@@ -1318,6 +1318,38 @@ echo $&bias $&mag[0] > source
 }
 
 #[test]
+fn issue_1462_alter_preserves_bare_ac_neighbors_and_pat() {
+    let b = Bench::new();
+    for (spec, edit, expected) in [
+        ("dc 0 ac sin(0 1 1meg)", "ac = 3", [0., 3., 2.]),
+        ("AC SIN (0.2 1 1meg)", "ac = 3", [0.2, 3., 2.]),
+        ("ac dc 1", "ac = 3", [1., 3., 0.]),
+        ("dc 1 ac", "ac = 3", [1., 3., 0.]),
+        ("dc 0 ac 1 sin(0 1 1meg)", "ac = 3", [0., 3., 2.]),
+        ("PAT(1 0 0 1n 1n 0.1u b1010)", "= 0.3", [0.3, 0., 1.]),
+    ] {
+        b.run(&format!(
+            "* source clauses
+V1 x 0 {spec}
+Vref ref 0 AC 1
+R1 x 0 1k
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let mag=vm(x)
+tran 10n 4u
+let bias=op1.v(x)
+let swing=maximum(v(x))-minimum(v(x))
+echo $&bias $&ac1.mag[0] $&swing > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
 fn alter_preserves_source_clauses() {
     let b = Bench::new();
     for spec in ["dc=1", "ac 1 dc 5", "PULSE (0 1 1n 1n 1n 10n 20n)"] {

@@ -324,21 +324,29 @@ fn replace(
                 }
             }
         }
-        if let Some(i) = position(&tokens, clause) {
-            *tokens.get_mut(i + 1).ok_or("missing source value")? = &number;
+        let end = tokens
+            .windows(2)
+            .position(|w| w[1] == "=")
+            .unwrap_or(tokens.len());
+        let starts_wave = |i: usize| {
+            let name = tokens[i].split('(').next().unwrap();
+            crate::front::positional_waveform(&tokens[..end], i)
+                || name.eq_ignore_ascii_case("trnoise")
+                || name.eq_ignore_ascii_case("trrandom")
+        };
+        if let Some(i) = position(&tokens[..end], clause) {
+            // A bare AC implies unity. The next field can already belong
+            // to the bias, transient waveform or instance options.
+            if clause == "ac"
+                && (i + 1 == end || tokens[i + 1].eq_ignore_ascii_case("dc") || starts_wave(i + 1))
+            {
+                tokens.insert(i + 1, &number);
+            } else {
+                *tokens.get_mut(i + 1).ok_or("missing source value")? = &number;
+            }
         } else if clause == "ac" {
-            let at = tokens
-                .windows(2)
-                .position(|w| w[1] == "=")
-                .unwrap_or(tokens.len());
-            tokens.splice(at..at, ["ac", &number]);
-        } else if tokens.first().is_none_or(|v| {
-            v.eq_ignore_ascii_case("ac")
-                || matches!(
-                    v.split('(').next().unwrap().to_ascii_lowercase().as_str(),
-                    "pulse" | "pwl" | "sin" | "exp" | "sffm" | "am" | "trnoise" | "trrandom"
-                )
-        }) {
+            tokens.splice(end..end, ["ac", &number]);
+        } else if end == 0 || tokens[0].eq_ignore_ascii_case("ac") || starts_wave(0) {
             tokens.splice(0..0, ["dc", &number]);
         } else {
             tokens[0] = &number;

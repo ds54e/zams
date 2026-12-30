@@ -160,7 +160,7 @@ fn check_discarded_waveform(
 
 // SIN and EXP also name unary functions. Check the source fields before
 // trying a scalar parse, which would read SIN(0 -1) as subtraction.
-fn positional_waveform(fields: &[&str], i: usize) -> bool {
+pub(crate) fn positional_waveform(fields: &[&str], i: usize) -> bool {
     let word = fields[i];
     let (name, call) = match word.find('(') {
         Some(start) => (&word[..start], Some(&word[start..])),
