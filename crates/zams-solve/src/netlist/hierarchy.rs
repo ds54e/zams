@@ -1187,7 +1187,7 @@ impl SpiceTemplate {
             let at = |e| super::located(card.source.as_ref(), e);
             let mut reads = super::expr::TemperatureReads::default();
             if grid
-                .take_card_with_taint(&card.cmd, &card.args, |s, tainted| {
+                .take_card_with_taint(&card.cmd, &card.args, declared_temp, |s, tainted| {
                     super::expr::definition_value(s, &root.params, tainted, &mut reads)
                 })
                 .map_err(at)?
@@ -1214,7 +1214,7 @@ impl SpiceTemplate {
             (
                 "temper",
                 reads_temper,
-                grid.is_temperature("temper") && grid.sweeps("temp"),
+                grid.is_temperature("temper") && grid.sweeps("temper"),
             ),
             (
                 "temp",
@@ -1305,6 +1305,7 @@ impl SpiceTemplate {
     ) -> Result<SpiceDeck> {
         let (mut coordinates, mut tainted) = self.grid.coordinates_with_taint(index)?;
         let aliases_temper = self.grid.is_temperature("temper");
+        let ambient_temp = self.grid.is_temperature("temp");
         let expose_temp = coordinates.contains_key("temp");
         for &(name, value) in values {
             let name = name.to_ascii_lowercase();
@@ -1320,7 +1321,7 @@ impl SpiceTemplate {
             }
             // An explicit override replaces the entire axis, including its
             // provenance, even when the grid used the other spelling.
-            if temperature && aliases_temper {
+            if temperature && aliases_temper && ambient_temp {
                 let other = if name == "temp" { "temper" } else { "temp" };
                 coordinates.remove(other);
                 tainted.remove(other);
@@ -1330,7 +1331,7 @@ impl SpiceTemplate {
         }
         // Defaults already resolve an implicit temp through temper. Only
         // restore a missing temp if an override replaced that grid label.
-        if aliases_temper {
+        if aliases_temper && ambient_temp {
             if let Some(&t) = coordinates.get("temp") {
                 coordinates.insert("temper".into(), t);
                 if tainted.contains("temp") {
@@ -1345,7 +1346,7 @@ impl SpiceTemplate {
         }
         let (source_steps, mut overrides) =
             super::expr::sweep_bindings(&coordinates, &self.grid.source_steps);
-        if self.declared_temp {
+        if self.declared_temp && ambient_temp {
             overrides.remove("temp");
         }
         // Sweep values become decimal literals here. Preserve provenance for
@@ -1398,6 +1399,7 @@ impl SpiceTemplate {
         }
         if let Some(v) = coordinates
             .get("temp")
+            .filter(|_| ambient_temp)
             .or_else(|| coordinates.get("temper").filter(|_| aliases_temper))
         {
             deck.options.insert("temp".into(), v.to_string());
