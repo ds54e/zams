@@ -1,5 +1,5 @@
 //! Geometry metadata belongs to the lexical model declaration, not the OSDI card.
-use super::{error, ModelBinding, ModelCard, Result, Scope};
+use super::{error, Instance, ModelBinding, ModelCard, Result};
 use crate::circuit::Bsim;
 use std::collections::BTreeMap;
 use zams_osdi::binning::{select_bin, BinBounds, ModelBin};
@@ -96,7 +96,7 @@ impl BinFamily {
         base: &str,
         params: &[(String, String)],
         wnflag: bool,
-        scope: &Scope,
+        scope: &Instance,
     ) -> Result<(&str, f64)> {
         let value = |key: &str| params.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v);
         let dimension = |key: &str| -> Result<f64> {
@@ -345,7 +345,7 @@ mod tests {
                     "m",
                     &[("l".into(), l.to_string()), ("w".into(), w.to_string())],
                     true,
-                    &Scope::default(),
+                    &Instance::default(),
                 )
                 .map(|(name, _)| name)
         };

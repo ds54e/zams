@@ -1,8 +1,8 @@
 //! Point-local interning. Syntax belongs to a declaration, evaluated values
 //! to a call, and only the validated immutable payload can cross scopes.
 use super::{
-    bins, dotted_release, error, fields, model_assignments, model_string, Bin, Card, ModelBinding,
-    ModelCard, Result, Scope, SourceLine, SpiceDeck,
+    bins, dotted_release, error, fields, model_assignments, model_string, Bin, Card, Instance,
+    ModelBinding, ModelCard, Result, SourceLine, SpiceDeck,
 };
 use crate::netlist::{expr::model_value, located, parameter_error};
 use std::{
@@ -163,6 +163,15 @@ impl Declaration {
         })
     }
 
+    pub(super) fn instance_dependent(&self) -> bool {
+        self.bounds
+            .iter()
+            .any(|(_, v)| super::instance_dependent(v))
+            || self.params.iter().any(
+                |(_, input)| matches!(input, Input::Expression(v) if super::instance_dependent(v)),
+            )
+    }
+
     pub(super) fn reads_argument(&self, name: &str) -> bool {
         use crate::expr::references_name;
         self.bounds.iter().any(|(_, v)| references_name(v, name))
@@ -174,7 +183,7 @@ impl Declaration {
 
     fn evaluate(
         &self,
-        scope: &Scope,
+        scope: &Instance,
         tnom: Option<f64>,
         tainted: &mut bool,
         scratch: &mut Scratch,
@@ -276,7 +285,7 @@ pub(super) fn declare(
     mut pool: Option<&mut ModelPool>,
     deck: &mut SpiceDeck,
     models: &[Declaration],
-    scope: &Scope,
+    scope: &Instance,
     local_tnom: Option<(f64, bool)>,
 ) -> Result<Declarations> {
     let mut declarations = Declarations::new();

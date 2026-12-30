@@ -120,7 +120,7 @@ fn multibin_bsim4_savings_and_bitwise_dc_transient() -> Result<()> {
 
 #[test]
 fn folded_literals_and_model_expressions_match_scope_bits() -> Result<()> {
-    let scope = Scope::default();
+    let scope = Instance::default();
     for text in [
         "-0.0",
         "+0",

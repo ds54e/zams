@@ -1,8 +1,8 @@
 //! Point-local primitive templates. All slots are local to a template until
 //! replay. In particular, indexing a terminal here never allocates an MNA row.
 use super::{
-    error, fields_with_pins, pin_limit, primitive, BTreeMap, BTreeSet, Card, ParsedPrimitive,
-    Result, Scope, ScopedValues, SourceLine, SpiceDeck, SpiceElement,
+    error, fields_with_pins, pin_limit, primitive, BTreeMap, BTreeSet, Card, Instance,
+    ParsedPrimitive, Result, SourceLine, SpiceDeck, SpiceElement,
 };
 use crate::{escape_spice_name, CircuitBuilder, Complex64, Node};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
@@ -151,7 +151,7 @@ impl RcColumns {
             self.location(i),
         )
     }
-    pub(super) fn models(&self, scope: &Scope) -> bool {
+    pub(super) fn models(&self, scope: &Instance) -> bool {
         scope.lexical.iter().any(|f| f.numeric_models)
             && (0..self.len()).any(|i| scope.lookup_model(self.text(i)).is_some())
     }
@@ -163,17 +163,21 @@ fn index(n: usize) -> Result<u32> {
 
 // Path 0 is the top level. Each call stores only its final component.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Paths(Vec<(u32, Box<str>)>);
+pub(super) struct Paths(Vec<(u32, Arc<str>)>);
 
 impl Paths {
-    pub(super) fn child(&mut self, parent: u32, component: &str) -> Result<u32> {
+    pub(super) fn child(&mut self, parent: u32, component: &Arc<str>) -> Result<u32> {
         let id = index(self.0.len() + 1)?;
-        self.0.push((
-            parent,
+        let name = if component.contains(['.', '%'])
+            || component.bytes().any(|c| c.is_ascii_uppercase())
+        {
             escape_spice_name(&component.to_ascii_lowercase())
                 .into_owned()
-                .into(),
-        ));
+                .into()
+        } else {
+            component.clone()
+        };
+        self.0.push((parent, name));
         Ok(id)
     }
 
@@ -225,7 +229,7 @@ enum Terminal {
 #[derive(Clone, Debug, Default)]
 struct SubcktTemplate {
     rc: Option<Arc<RcColumns>>,
-    ports: Vec<String>,
+    ports: Vec<usize>,
     terminals: Vec<Terminal>,
     // Connectivity is a contiguous array of u32 terminal slots in card order.
     offsets: Vec<u32>,
@@ -249,7 +253,7 @@ struct Parameters {
 impl SubcktTemplate {
     fn new(
         elements: &[ParsedPrimitive],
-        scope: &Scope,
+        scope: &Instance,
         globals: &BTreeSet<String>,
     ) -> Result<Self> {
         let count = elements.len();
@@ -273,9 +277,9 @@ impl SubcktTemplate {
                     slots.insert(name.as_str(), slot);
                     let terminal = if name == "0" {
                         Terminal::Global("0".into())
-                    } else if scope.ports.contains_key(name) {
+                    } else if let Some(&formal) = scope.ports.get(name) {
                         let binding = index(t.ports.len())?;
-                        t.ports.push(name.clone());
+                        t.ports.push(formal);
                         Terminal::Port(binding)
                     } else {
                         let (path, label) = scope.terminal(name, globals);
@@ -300,7 +304,7 @@ impl SubcktTemplate {
 }
 
 // Card addresses identify immutable lexical definitions during a single elaboration.
-type Specialization = (*const Card, u32, u64, ScopedValues);
+type Specialization = (*const Card, u32);
 
 #[derive(Default)]
 pub(super) struct Compiler {
@@ -313,56 +317,61 @@ impl Compiler {
     pub(super) fn emit_rc(
         &mut self,
         deck: &mut SpiceDeck,
-        scope: &Scope,
+        scope: &Instance,
         card: &Card,
         rc: &Arc<RcColumns>,
         globals: &BTreeSet<String>,
     ) -> Result<()> {
         let start = std::ptr::from_ref(card);
         let plan = &mut deck.expansion;
-        let params =
-            match self
-                .specializations
-                .entry((start, 0, 1f64.to_bits(), ScopedValues::default()))
-            {
-                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let mut t = SubcktTemplate {
-                        rc: Some(rc.clone()),
-                        terminals: Vec::with_capacity(rc.nodes.len()),
-                        ..Default::default()
+        let template = match self.templates.entry((start, Vec::new())) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut t = SubcktTemplate {
+                    rc: Some(rc.clone()),
+                    terminals: Vec::with_capacity(rc.nodes.len()),
+                    ..Default::default()
+                };
+                for (name, id) in rc.nodes.iter() {
+                    let term = if name == "0" {
+                        Terminal::Global("0".into())
+                    } else if let Some(&formal) = scope.ports.get(name) {
+                        let slot = index(t.ports.len())?;
+                        t.ports.push(formal);
+                        Terminal::Port(slot)
+                    } else if globals.contains(name) {
+                        Terminal::Global(escape_spice_name(name).into_owned())
+                    } else {
+                        match scope.local_terminal(name) {
+                            Cow::Borrowed(_) => Terminal::Interned(id),
+                            Cow::Owned(s) => Terminal::Local(s),
+                        }
                     };
-                    for (name, id) in rc.nodes.iter() {
-                        let term = if name == "0" {
-                            Terminal::Global("0".into())
-                        } else if scope.ports.contains_key(name) {
-                            let slot = index(t.ports.len())?;
-                            t.ports.push(name.into());
-                            Terminal::Port(slot)
-                        } else if globals.contains(name) {
-                            Terminal::Global(escape_spice_name(name).into_owned())
-                        } else {
-                            match scope.local_terminal(name) {
-                                Cow::Borrowed(_) => Terminal::Interned(id),
-                                Cow::Owned(s) => Terminal::Local(s),
-                            }
-                        };
-                        t.terminals.push(term);
-                    }
-
-                    let template = index(plan.templates.len())?;
-                    plan.templates.push(t);
-                    let id = index(plan.parameters.len())?;
-                    plan.parameters.push(Parameters {
-                        template,
-                        args: vec![],
-                        ac: vec![],
-                        polar: vec![],
-                        multipliers: vec![],
-                    });
-                    *e.insert(id)
+                    t.terminals.push(term);
                 }
-            };
+
+                let template = index(plan.templates.len())?;
+                plan.templates.push(t);
+                *e.insert(template)
+            }
+        };
+        let key = scope.prototype.map(|id| (start, id));
+        let params = if let Some(&id) = key.and_then(|k| self.specializations.get(&k)) {
+            id
+        } else {
+            let id = index(plan.parameters.len())?;
+            plan.parameters.push(Parameters {
+                template,
+                args: vec![],
+                ac: vec![],
+                polar: vec![],
+                multipliers: vec![],
+            });
+            if let Some(key) = key {
+                self.specializations.insert(key, id);
+            }
+            id
+        };
         plan.bind(
             params,
             scope,
@@ -374,87 +383,89 @@ impl Compiler {
     pub(super) fn emit(
         &mut self,
         deck: &mut SpiceDeck,
-        scope: &Scope,
+        scope: &Instance,
         cards: &[Card],
         globals: &BTreeSet<String>,
     ) -> Result<()> {
         let start = std::ptr::from_ref(&cards[0]);
-        let key = (
-            start,
-            // Equal-valued siblings may bind different instance-local models.
-            scope
-                .lexical
-                .iter()
-                .rev()
-                .find(|f| !f.models.is_empty())
-                .map_or(0, |f| f.prefix),
-            scope.multiplier.to_bits(),
-            scope.values.clone(),
-        );
         let plan = &mut deck.expansion;
-        let params = match self.specializations.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let mut elements = Vec::with_capacity(cards.len());
-                for card in cards {
-                    let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
-                    let w = fields_with_pins(&card.args, 0..pin_limit(kind))
-                        .map_err(|e| super::super::located(card.source.as_ref(), e))?;
-                    let at = |e| {
-                        let e = if card.kind.is_none() {
-                            error(format!("{} {}: {e}", card.cmd, card.args))
-                        } else {
-                            e
-                        };
-                        super::super::located(card.source.as_ref(), e)
+        // A private call must not probe or populate the prototype cache.
+        // Its pin layout can still use the immutable card template.
+        let key = scope.prototype.map(|id| (start, id));
+        let params = if let Some(&id) = key.and_then(|k| self.specializations.get(&k)) {
+            id
+        } else {
+            let mut elements = Vec::with_capacity(cards.len());
+            for card in cards {
+                let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
+                let w = fields_with_pins(&card.args, 0..pin_limit(kind))
+                    .map_err(|e| super::super::located(card.source.as_ref(), e))?;
+                let at = |e| {
+                    let e = if card.kind.is_none() {
+                        error(format!("{} {}: {e}", card.cmd, card.args))
+                    } else {
+                        e
                     };
-                    let parsed = primitive(
-                        scope,
-                        &deck.models,
-                        &card.cmd,
-                        card.kind,
-                        &w,
-                        card.source.as_ref(),
-                        None,
-                    )
-                    .map_err(at)?;
-                    elements.push(parsed);
-                }
-                // In a five-field Q card a parameter can select the area form,
-                // changing the fourth pin from an explicit substrate to ground.
-                let q_with_area = elements
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, (e, _))| {
-                        (e.kind == 'q' && e.args.len().is_multiple_of(2)).then_some(i)
-                    })
-                    .collect();
-                let template = match self.templates.entry((start, q_with_area)) {
-                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let id = index(plan.templates.len())?;
-                        plan.templates
-                            .push(SubcktTemplate::new(&elements, scope, globals)?);
-                        *e.insert(id)
-                    }
+                    super::super::located(card.source.as_ref(), e)
                 };
-                let id = index(plan.parameters.len())?;
-                let polar = elements
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, (_, p))| p.map(|v| (i, v)))
-                    .collect();
-                let multipliers = elements.iter().map(|(e, _)| e.multiplier).collect();
-                let (args, ac) = elements.into_iter().map(|(e, _)| (e.args, e.ac)).unzip();
-                plan.parameters.push(Parameters {
-                    template,
-                    args,
-                    ac,
-                    polar,
-                    multipliers,
-                });
-                *e.insert(id)
+                let parsed = primitive(
+                    scope,
+                    &deck.models,
+                    &card.cmd,
+                    card.kind,
+                    &w,
+                    card.source.as_ref(),
+                    None,
+                )
+                .map_err(at)?;
+                let (mut element, polar) = parsed;
+                if key.is_some() && !scope.lexical.last().unwrap().models.is_empty() {
+                    // Only deterministic MOS wrappers with no enclosing local
+                    // model reach here. Root model components are escaped, so
+                    // the only raw dot separates this invocation's path.
+                    if let Some((_, local)) = element.args[0].rsplit_once('.') {
+                        element.args[0] = format!(".{local}");
+                    }
+                }
+                elements.push((element, polar));
             }
+            // In a five-field Q card a parameter can select the area form,
+            // changing the fourth pin from an explicit substrate to ground.
+            let q_with_area = elements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (e, _))| {
+                    (e.kind == 'q' && e.args.len().is_multiple_of(2)).then_some(i)
+                })
+                .collect();
+            let template = match self.templates.entry((start, q_with_area)) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let id = index(plan.templates.len())?;
+                    plan.templates
+                        .push(SubcktTemplate::new(&elements, scope, globals)?);
+                    *e.insert(id)
+                }
+            };
+            let id = index(plan.parameters.len())?;
+            let polar = elements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, p))| p.map(|v| (i, v)))
+                .collect();
+            let multipliers = elements.iter().map(|(e, _)| e.multiplier).collect();
+            let (args, ac) = elements.into_iter().map(|(e, _)| (e.args, e.ac)).unzip();
+            plan.parameters.push(Parameters {
+                template,
+                args,
+                ac,
+                polar,
+                multipliers,
+            });
+            if let Some(key) = key {
+                self.specializations.insert(key, id);
+            }
+            id
         };
         plan.bind(
             params,
@@ -487,6 +498,7 @@ pub(in crate::netlist) struct Expansion {
 }
 
 pub(in crate::netlist) struct ElementView<'a> {
+    pub path: u32,
     pub literal: Option<f64>,
     pub name: &'a str,
     pub kind: char,
@@ -554,19 +566,33 @@ impl Expansion {
 
     pub(in crate::netlist) fn kinds_and_args(
         &self,
-    ) -> impl Iterator<Item = (char, &[String])> + '_ {
+    ) -> impl Iterator<Item = (char, &[String], u32)> + '_ {
         self.runs.iter().flat_map(|run| {
             let params = &self.parameters[run.parameters as usize];
             let t = &self.templates[params.template as usize];
-            (0..t.len())
-                .map(move |i| (t.kind(i), params.args.get(i).map_or(&[][..], Vec::as_slice)))
+            (0..t.len()).map(move |i| {
+                (
+                    t.kind(i),
+                    params.args.get(i).map_or(&[][..], Vec::as_slice),
+                    run.path,
+                )
+            })
         })
+    }
+
+    // A component beginning with a literal dot was already escaped by the
+    // reader. An unescaped leading dot on a MOS model is a relocation.
+    pub(in crate::netlist) fn mos_model<'a>(&self, path: u32, model: &'a str) -> Cow<'a, str> {
+        match model.strip_prefix('.') {
+            Some(local) if path != 0 => self.paths.terminal(path, local).into(),
+            _ => model.into(),
+        }
     }
 
     fn bind(
         &mut self,
         parameters: u32,
-        scope: &Scope,
+        scope: &Instance,
         flat_before: usize,
         symbols: &mut HashMap<Arc<str>, u32>,
         ac: &mut BTreeMap<usize, (f64, f64)>,
@@ -574,8 +600,8 @@ impl Expansion {
         let params = &self.parameters[parameters as usize];
         let t = &self.templates[params.template as usize];
         let bindings = index(self.bindings.len())?;
-        for port in &t.ports {
-            let (path, label) = &scope.ports[port];
+        for &port in &t.ports {
+            let (path, label) = &scope.actuals[port];
             let name = label.as_str();
             let symbol = if let Some(&id) = symbols.get(name) {
                 id
@@ -651,6 +677,15 @@ impl Expansion {
                         })
                         .collect();
                     for (i, pins) in t.devices() {
+                        let mut args = t
+                            .rc
+                            .as_ref()
+                            .map_or_else(|| params.args[i].clone(), |rc| vec![rc.text(i).into()]);
+                        if matches!(t.kind(i), 'm' | 'n') {
+                            if let Cow::Owned(model) = self.mos_model(run.path, &args[0]) {
+                                args[0] = model;
+                            }
+                        }
                         out.push(SpiceElement {
                             name: format!("{prefix}{}", t.name(i)),
                             kind: t.kind(i),
@@ -658,10 +693,7 @@ impl Expansion {
                                 .iter()
                                 .map(|&pin| terminals[pin as usize].to_string())
                                 .collect(),
-                            args: t.rc.as_ref().map_or_else(
-                                || params.args[i].clone(),
-                                |rc| vec![rc.text(i).into()],
-                            ),
+                            args,
                             location: t.location(i),
                             ac: params.ac.get(i).copied().flatten(),
                             multiplier: params.multipliers.get(i).copied().unwrap_or(1.),
@@ -705,6 +737,7 @@ impl Expansion {
                     f(
                         builder,
                         ElementView {
+                            path: 0,
                             literal: None,
                             name: &e.name,
                             kind: e.kind,
@@ -780,6 +813,7 @@ impl Expansion {
                         f(
                             builder,
                             ElementView {
+                                path: run.path,
                                 literal: t.rc.as_ref().map(|rc| rc.value[i]),
                                 name: &name,
                                 kind: t.kind(i),
@@ -1033,8 +1067,10 @@ mod tests {
         )?;
         let compiled = t.point(0)?;
         let flat = t.point_flat(0)?;
-        // Two distinct frame keys, each used twice, with a flat card between runs.
-        assert_eq!(compiled.expansion.parameters.len(), 2);
+        // Only the two literals share. Both MC arguments evaluate to the
+        // same bits, but each must retain a private specialization.
+        assert_eq!(compiled.expansion.parameters.len(), 3);
+        assert_eq!(prototype_ids(&compiled), [0, 1, 2, 0]);
         assert_eq!(compiled.expansion.runs.len(), 4);
         assert_eq!(compiled.ac_sources, flat.ac_sources);
         assert_eq!(compiled.elements().len(), flat.elements().len());
@@ -1043,6 +1079,201 @@ mod tests {
                 (&a.name, &a.nodes, &a.args, a.ac),
                 (&b.name, &b.nodes, &b.args, b.ac)
             );
+        }
+        Ok(())
+    }
+
+    fn prototype_ids(deck: &SpiceDeck) -> Vec<u32> {
+        deck.expansion
+            .runs
+            .iter()
+            .map(|run| run.parameters)
+            .collect()
+    }
+
+    fn assert_same_elements(actual: &SpiceDeck, flat: &SpiceDeck) {
+        assert_eq!(actual.elements().len(), flat.elements().len());
+        for (a, b) in actual.elements().iter().zip(flat.elements()) {
+            assert_eq!(
+                (
+                    &a.name,
+                    &a.nodes,
+                    &a.args,
+                    &a.location,
+                    a.kind,
+                    a.multiplier.to_bits()
+                ),
+                (
+                    &b.name,
+                    &b.nodes,
+                    &b.args,
+                    &b.location,
+                    b.kind,
+                    b.multiplier.to_bits()
+                )
+            );
+            let bits = |z: Complex64| (z.re.to_bits(), z.im.to_bits());
+            assert_eq!(a.ac.map(bits), b.ac.map(bits));
+        }
+    }
+
+    #[test]
+    fn mos_prototypes_key_geometry_nested_bindings_and_signed_zero_by_bits() -> Result<()> {
+        let t = located_template(
+            ".subckt fet d g w=1 l=1
+             .model local.n __cli_nmos1 vto=0.4 kp=100u
+             M0 d g 0 0 local.n w={w} l={l} ad={offset}
+             .ends
+             .subckt bit d g width=1 length=1 delta=0
+             .param offset={delta}
+             Xf d g fet w={width} l={length}
+             .ends
+             Xa a g bit
+             Xb b g bit width=1.0000000000000002
+             Xc c g bit length=2
+             Xd d g bit m=2
+             Xe e g bit delta=-0.0
+             Xf f g bit delta=+0.0
+             Xg g g bit width={2/2}
+             Xh h g bit m=2",
+        )?;
+        let deck = t.point(0)?;
+        assert_eq!(deck.expansion.templates.len(), 1);
+        assert_eq!(prototype_ids(&deck), [0, 1, 2, 3, 4, 0, 0, 3]);
+        assert_same_elements(&deck, &t.point_flat(0)?);
+        assert_eq!(deck.elements()[4].args.last().unwrap(), "-0");
+        assert_eq!(deck.elements()[5].args[0], "xf.xf.local%2en");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_mos_geometry_stamps_the_edited_local_model_only() -> Result<()> {
+        let t = located_template(
+            ".subckt fet d g
+             .model n __cli_nmos1 vto=0.4 kp=100u
+             M0 d g 0 0 n w=2u l=1u
+             .ends
+             Xa a g fet
+             Xb b g fet
+             Vg g 0 1
+             Vs supply 0 1.8
+             Ra supply a 1k
+             Rb supply b 1k",
+        )?;
+        let mut compact = t.point(0)?;
+        let mut flat = t.point_flat(0)?;
+        assert_eq!(prototype_ids(&compact), [0, 0]);
+        for deck in [&mut compact, &mut flat] {
+            deck.mutate_model("xb.n", |card| {
+                card.numeric.iter_mut().find(|(k, _)| k == "vto").unwrap().1 = 0.6;
+            })?;
+        }
+        let solve = |deck: &SpiceDeck, workers| -> Result<_> {
+            let circuit = deck.builtin_builder()?.build()?;
+            circuit.set_osdi_workers(workers);
+            let bias = circuit.dc(0., &Backend::Auto)?;
+            assert!(bias[circuit.node("a").unwrap().0] < bias[circuit.node("b").unwrap().0]);
+            Ok(bias.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+        };
+        let reference = solve(&flat, 1)?;
+        for workers in [1, 4, 8] {
+            assert_eq!(solve(&compact, workers)?, reference);
+        }
+        assert!(compact.flat_view.get().is_none());
+        assert_same_elements(&compact, &flat);
+        Ok(())
+    }
+
+    #[test]
+    fn stochastic_calls_never_reuse_even_equal_nominal_values() -> Result<()> {
+        // The nominal reader checks agauss arguments with mismatch disabled.
+        // The MC front end supplies the actual sample on each invocation.
+        let draws = [1, 2].map(|path| crate::vams::VamsRng::new(93, path).gaussian());
+        assert_ne!(draws[0].to_bits(), draws[1].to_bits());
+        let t = template(&format!(
+            ".param sw_stat_mismatch=0
+             .subckt sample p draw=0
+             .param local={{aGaUsS(draw,1,1)}}
+             I1 p 0 {{local}}
+             .ends
+             Xa a sample draw={0}
+             Xb b sample draw={1}
+             Xc c sample draw={0}",
+            draws[0], draws[1]
+        ))?;
+        let deck = t.point(0)?;
+        assert_eq!(prototype_ids(&deck), [0, 1, 2]);
+        for (element, expected) in deck.elements().iter().zip([draws[0], draws[1], draws[0]]) {
+            assert_eq!(
+                element.args[0].parse::<f64>().unwrap().to_bits(),
+                expected.to_bits()
+            );
+        }
+        // Reject unsupported raw draw functions before any prototype can
+        // hide the error. The seeded CLI reader handles these expressions.
+        for expr in [
+            "Gauss(1,2,3)",
+            "aunif(1,2)",
+            "unif(1,2)",
+            "mc(1,2)",
+            "rand(1)",
+        ] {
+            let t = template(&format!(
+                ".subckt cell p\nI1 p 0 {{{expr}}}\n.ends\nXa a cell\nXb b cell"
+            ))?;
+            assert!(!t.root.children["cell"].reusable, "{expr}");
+            assert!(t.point(0).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_child_makes_its_caller_and_packed_runs_private() -> Result<()> {
+        let t = SpiceTemplate::from_stream(
+            ".param sw_stat_mismatch=0
+             .subckt pair p
+             R1 p 0 1k
+             Xd p sample
+             .ends
+             .subckt sample p
+             I1 p 0 {agauss(1,1,1)}
+             .ends
+             Xa a pair
+             Xb b pair"
+                .lines()
+                .map(|line| (line, None)),
+        )?;
+        let deck = t.point(0)?;
+        assert_eq!(prototype_ids(&deck), [0, 1, 2, 3]);
+        assert_eq!(deck.expansion.templates.len(), 2);
+        assert!(deck.expansion.templates[0].rc.is_some());
+        assert_same_elements(&deck, &t.point_flat(0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn private_state_reaches_direct_primitives_descendants_and_implicit_m() -> Result<()> {
+        for (body, arg) in [
+            ("I1 p 0 {aGauss(1,1,1)}", ""),
+            ("I1 p 0 {limit(1,0,2)}", ""),
+            ("I1 p 0 1", "m={agauss(1,1,1)}"),
+            (".param draw={agauss(1,1,1)}\nX1 p leaf", ""),
+            (".ic v(p)=1\nI1 p 0 1", ""),
+        ] {
+            let t = template(&format!(
+                ".param sw_stat_mismatch=0
+                 .subckt leaf p
+                 I1 p 0 1
+                 .ends
+                 .subckt cell p
+                 {body}
+                 .ends
+                 Xa a cell {arg}
+                 Xb b cell {arg}"
+            ))?;
+            let deck = t.point(0)?;
+            assert_eq!(prototype_ids(&deck), [0, 1], "{body} {arg}");
+            assert_same_elements(&deck, &t.point_flat(0)?);
         }
         Ok(())
     }
@@ -1395,7 +1626,13 @@ mod tests {
             Ok(trace)
         };
         let expected = solve(&flat, 1)?;
-        for (deck, workers) in [(&compact, 1), (&compact, 20), (&flat, 20)] {
+        for (deck, workers) in [
+            (&compact, 1),
+            (&compact, 4),
+            (&compact, 8),
+            (&compact, 20),
+            (&flat, 20),
+        ] {
             let actual = solve(deck, workers)?;
             assert_eq!(actual.len(), expected.len());
             for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
@@ -1403,6 +1640,7 @@ mod tests {
             }
         }
         assert!(compact.flat_view.get().is_none());
+        assert_same_elements(&compact, &flat);
         Ok(())
     }
 
