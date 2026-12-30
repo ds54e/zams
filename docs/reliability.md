@@ -119,6 +119,9 @@ the fresh DC operating point determines both shifts.
 
 * BTI adds `delta_vth = A_bti exp(-Ea/(kB T)) t^n S(|Vgs| - Vth)^gamma`.
   This makes signed PMOS VTO more negative under NBTI.
+  For symmetric MOS1 devices, both this calculation and transient BTI use
+  the lower-potential terminal as the NMOS source and the higher-potential
+  terminal as the PMOS source. The choice follows the bias at each sample.
 * HCI changes mobility by `delta_kp_over_kp = -A_hci t^n_hci |Id| S(|Vds| - Vds_min)^beta`.
   For parallel copies specified with `m`, use the total drain conduction
   current divided by `m` for `Id`. The aged KP must remain positive.
