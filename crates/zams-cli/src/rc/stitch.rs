@@ -107,29 +107,7 @@ impl Network {
                     "wire provenance requires original resistors",
                 ));
             }
-            // Host terminals, including an independently driven return, may
-            // also appear as ordinary unannotated DSPF endpoints.
-            let mut protect = |name: &str| {
-                if let Some(&node) = self.names.get(crate::cards::lowercase(name).as_ref()) {
-                    self.ports.insert(node);
-                }
-            };
-            for line in &cards.lines {
-                for (text, _) in cards.stream_line(line) {
-                    let args = split(text).1;
-                    args.split_whitespace().for_each(&mut protect);
-                    // A voltage probe can occur inside a quoted expression.
-                    // Keep both terminals, including indices such as bus(3).
-                    for (i, _) in args.match_indices(['v', 'V']) {
-                        let tail = &args[i..];
-                        if tail[1..].trim_start().starts_with('(') {
-                            let len = crate::expr::identifier_or_probe_len(tail);
-                            crate::front::terminal_fields(tail[1..len].trim_start())
-                                .for_each(&mut protect);
-                        }
-                    }
-                }
-            }
+            self.protect_probes(cards, flags, None);
             self.collapse(cards, flags);
         }
         if flags.contains_key("--erc") {
@@ -140,6 +118,58 @@ impl Network {
         }
         Ok(())
     }
+
+    // Imported networks use deck names. A replacement cell owns local
+    // names, so a probe of x1.y:2 must keep y:2 in the shared master.
+    fn protect_probes(
+        &mut self,
+        cards: &Cards,
+        flags: &BTreeMap<String, String>,
+        mut stitched: Option<&mut BTreeSet<String>>,
+    ) {
+        let import = stitched.is_none();
+        let mut protect = |name: &str| {
+            let name = crate::cards::lowercase(name);
+            if let Some(&node) = self.names.get(name.as_ref()) {
+                self.ports.insert(node);
+            }
+            let Some(paths) = &mut stitched else { return };
+            let Some((_, tap)) = name.rsplit_once('.') else {
+                return;
+            };
+            if let Some(&node) = self.names.get(tap) {
+                self.ports.insert(node);
+                if tap.contains(':') {
+                    paths.insert(name.into_owned());
+                }
+            }
+        };
+        let mut scan = |args: &str, host: bool| {
+            if host {
+                args.split_whitespace().for_each(&mut protect);
+            }
+            // A voltage probe can occur inside a quoted expression.
+            // Keep both terminals, including indices such as bus(3).
+            for (i, _) in args.match_indices(['v', 'V']) {
+                let tail = &args[i..];
+                if tail[1..].trim_start().starts_with('(') {
+                    let len = crate::expr::identifier_or_probe_len(tail);
+                    crate::front::terminal_fields(tail[1..len].trim_start()).for_each(&mut protect);
+                }
+            }
+        };
+        for line in &cards.lines {
+            for (text, _) in cards.stream_line(line) {
+                let args = split(text).1;
+                // Imported networks may also share unannotated host terminals.
+                scan(args, import);
+            }
+        }
+        if let Some(probes) = flags.get("--probe") {
+            scan(probes, false);
+        }
+    }
+
     fn collapse(&mut self, cards: &Cards, flags: &BTreeMap<String, String>) {
         const LIMIT: f64 = 1e-6;
         // Shunts are stamped once per named node after elaboration. Keep the
@@ -243,6 +273,7 @@ use zams_solve::{SourceLine, SpiceLine};
 
 #[derive(Default, Clone)]
 pub(crate) struct Origins {
+    pub probe_paths: BTreeSet<String>,
     pub masters: BTreeMap<String, String>,
     pub wires: BTreeMap<String, Vec<(usize, String)>>,
 }
@@ -991,6 +1022,9 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
             .filter(|l| l.text.starts_with('.'))
             .cloned()
             .collect();
+        let mut paths = BTreeSet::new();
+        cell.rc.protect_probes(cards, flags, Some(&mut paths));
+        cards.stitched.probe_paths.extend(paths);
         if flags.contains_key("--collapse-shorts") {
             cell.rc.collapse(cards, flags);
         }
