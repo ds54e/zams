@@ -76,6 +76,7 @@ pub fn support(e: Element<'_>, analysis: &str) -> Result<(), Refusal> {
         (BjtExcessPhase,"tran" | "trannoise" | "pz" | "hb" | "pss" | "pac" | "pnoise") => ("BJT_PTF_UNSUPPORTED","nonzero BJT PTF excess phase is unsupported"),
         (TransmissionLine, "pz") => ("TLINE_UNSUPPORTED", "pole-zero analysis requires a lumped G+sC model without delays or scattering channels"),
         (TransmissionLine, "sens") => ("TLINE_UNSUPPORTED", "Tline parameter sensitivity is unsupported"),
+        (TransmissionLine, "noise-sens") => ("TLINE_UNSUPPORTED", "transmission lines are unsupported in noise sensitivity"),
         (DiscreteSwitch | SmoothSwitch,"hb" | "hbmatch") => ("SWITCH_UNSUPPORTED", "harmonic balance does not support switches"),
         (Delay, _) => ("LAPLACE_TD_UNSUPPORTED", "TD on LAPLACE is unsupported"),
         (Improper, _) => ("LAPLACE_IMPROPER", "LAPLACE requires a proper transfer with degree 0 <= m <= n <= 8"),

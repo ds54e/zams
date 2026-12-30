@@ -70,7 +70,9 @@ port across the output nodes, in either polarity. All enabled ports contribute
 to the total output PSD. An ordinary voltage or current input keeps the
 50 Ω default at circuit temperature even with an RF load. With an explicit
 source resistor, `--rs Rs` tracks its resistance and temperature when computing
-the noise figure and its derivatives.
+the noise figure and its derivatives. Noise sensitivity rejects passive
+`nport` elements and transmission lines. Use ordinary `noise` for their
+total PSD and repeat the sweep at perturbed parameter values to estimate slopes.
 
 ### Floquet stability and load-pull
 

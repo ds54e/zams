@@ -126,7 +126,7 @@ impl Circuit {
         if output.0 == output.1 {
             return Err(error("noise output nodes must be distinct"));
         }
-        self.check_channels("noise adjoint")?;
+        self.check_channels("noise-sens")?;
         self.check_ac_sensitivity_devices()?;
         self.check_full_sensitivity()?;
         let core = &self.core;
