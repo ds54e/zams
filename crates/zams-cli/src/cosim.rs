@@ -2508,6 +2508,7 @@ pub(crate) struct Session {
     mode: Mode,
     vpi: bool,
     adaptive: bool,
+    sweep: bool,
 }
 
 impl Session {
@@ -2579,6 +2580,7 @@ impl Session {
             mode,
             vpi,
             adaptive,
+            sweep: flags.contains_key("--sweep"),
         };
         session.set_end(end)?;
         Ok(session)
@@ -4007,7 +4009,9 @@ fn exchange(
             // vvp can exit between a frame and our reply. The same failed
             // die can surface at the write or the next read, at different
             // exchange times. Store one stable diagnostic for trial replay.
+            // A standalone sweep reports the peer failure and deadline.
             if scalar_only
+                && !session.sweep
                 && runner.is_icarus_harness()
                 && (error.is::<ClosedReply>() || error.is::<PeerEof>())
             {
