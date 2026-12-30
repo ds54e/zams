@@ -47,6 +47,9 @@ impl Deck {
         self.command(name, cmd, args).output().unwrap()
     }
     fn run_exact(&self, cmd: &str, args: &[&str]) -> Output {
+        self.run_exact_workers(cmd, args, &["4"])
+    }
+    fn run_exact_workers(&self, cmd: &str, args: &[&str], workers: &[&str]) -> Output {
         let run = |n| {
             self.command("test.sp", cmd, args)
                 .args(["--threads", n])
@@ -56,7 +59,9 @@ impl Deck {
         };
         // CSV uses round-trip precision. Compare every field and diagnostic.
         let serial = run("1");
-        assert_eq!(serial, run("4"));
+        for &n in workers {
+            assert_eq!(serial, run(n));
+        }
         serial
     }
 }
@@ -10551,8 +10556,7 @@ R2 b 0 1k
 .end",
     );
     deck.write("w.txt", "0 2\n1u 2\n2u 3\n");
-    let csv = output(deck.run_exact("sens", &[]));
-    assert_eq!(csv, output(deck.run("sens", &["--threads", "8"])));
+    let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
     assert_eq!(sensitivity_row(&csv, "v1.dc"), [2., 0.5]);
     assert_eq!(sensitivity_row(&csv, "i1.dc"), [0.001, 500.]);
     let direct = output(
