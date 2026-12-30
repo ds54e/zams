@@ -516,7 +516,8 @@ fn difference(a: &LoadedDeck, b: &LoadedDeck, span: f64) -> Option<Column> {
             };
             let mut delta = scalar(hi).ok()? - scalar(lo).ok()?;
             // Hierarchy expansion divides scalar R by the inherited M, but
-            // the solver differentiates the resistance of one copy.
+            // the solver differentiates the resistance of one copy. Both
+            // sides must match the nominal M above or the column uses FD.
             if x.kind == 'r' && x.args.len() == 1 {
                 delta *= x.multiplier;
             }

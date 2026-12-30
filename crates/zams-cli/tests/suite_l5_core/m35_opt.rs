@@ -1037,3 +1037,22 @@ C1 out 0 1p
     assert!(String::from_utf8_lossy(&out.stderr)
         .contains("unresolved transient finite difference for p"));
 }
+
+#[test]
+fn design_resistor_with_variable_inherited_copies_uses_full_difference() {
+    // At rr=1k the series resistance is rr / (1 + rr/1k). Its slope
+    // includes the change in the number of copies and is 1/4, not 1/2.
+    let (r, fd) = resistor_fd(
+        "V1 in 0 1
+X1 in out outer m={1+rr/1000}
+.subckt outer a b
+R1 a b {rr}
+.ends
+RL out 0 1k",
+        &["rr", "--probe", "v(out)"],
+    );
+    assert_eq!(r.methods, ["central_fd"]);
+    let d = r.columns[0][0];
+    assert!((d * 9000. + 1.).abs() < 1e-8, "{r:?}");
+    assert_eq!(d, fd);
+}
