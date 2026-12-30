@@ -157,8 +157,7 @@ impl Circuit<'_> {
                 meter.sample(group, segment, events)?;
             }
             self.resistances[group].check_segment(segment)?;
-            self.scalars.sample_segment(group, segment, quantum);
-            Ok(())
+            self.scalars.sample_segment(group, segment, quantum)
         };
         let end = PhysTime::at(tick);
         let groups = self.resistances.len();

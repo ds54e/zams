@@ -3666,7 +3666,7 @@ pub(super) fn prepare_transient(
     crate::measure::modulation_jumps(deck)
 }
 
-fn measurement_projection(deck: &LoadedDeck, sim: &Simulator) -> Projection {
+pub(super) fn measurement_projection(deck: &LoadedDeck, sim: &Simulator) -> Projection {
     deck.tran
         .filter(|_| {
             let curved = curved_waveforms(sim);

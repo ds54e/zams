@@ -6841,3 +6841,44 @@ module dut(input d, output q); assign {delay} q = d; endmodule"
         .collect();
     assert_eq!(edges, ["x", "1"], "{log}");
 }
+
+#[test]
+fn issue_1434_algebraic_peak_between_steps_is_measured_on_the_print_grid() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule sar(output reg q); initial begin q=0; #1000 q=1; end endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    // The decimal stop also rounds up to the last digital tick.
+    b.put(
+        "dut.sp",
+        "Algebraic peak
+Vdd vdd 0 1
+Rq q 0 1meg
+V1 a 0 PWL(0 0 1u 1)
+B1 y 0 V=10*exp(-((v(a)-0.251)/0.001)^2)
+R1 y 0 1k
+.tran 1n 9.999999999999997e-7 0 100n
+.meas tran pk max v(y)
+.meas tran sample find v(y) at=251n
+.meas tran offgrid find v(y) at=251.5n
+.meas tran prior find v(q) at=0.55n
+.end",
+    );
+    let out = b.compare_recordings(&["dut.sv", "--digital-backend", "icarus"], &[], &["4", "8"]);
+    for (name, expected) in [
+        ("pk", 10.),
+        ("sample", 10.),
+        ("offgrid", 10. * (-0.25_f64).exp()),
+        ("prior", 0.),
+    ] {
+        assert!(
+            (boundary::scalar(&out, name) - expected).abs() < 1e-8,
+            "{out}"
+        );
+    }
+}
