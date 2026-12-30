@@ -324,6 +324,13 @@ pub(crate) fn saved_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Opt
         })
 }
 
+fn probe_argument(arg: &str) -> &str {
+    let arg = arg.trim();
+    arg.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(arg)
+}
+
 impl State {
     pub(super) fn lookup(&self, name: &str) -> Result<Vector> {
         let (plot, key) = name
@@ -621,9 +628,9 @@ impl Parser<'_> {
                 .ok_or("missing closing parenthesis")?;
             self.s = tail;
             let probe = |node: &str| {
-                let v = lookup(&format!("{prefix}{}({})", &func[..1], node.trim()));
+                let v = lookup(&format!("{prefix}{}({node})", &func[..1]));
                 if func == "vdb" {
-                    v.or_else(|_| lookup(&format!("{prefix}{}", node.trim())))
+                    v.or_else(|_| lookup(&format!("{prefix}{node}")))
                 } else {
                     v
                 }
@@ -631,15 +638,11 @@ impl Parser<'_> {
             let v = if let Some((a, b)) = args.split_once(',') {
                 // A deck may save just the differential waveform. Its two
                 // individual node voltages need not be present in the plot.
-                lookup(&format!(
-                    "{prefix}{}({},{})",
-                    &func[..1],
-                    a.trim(),
-                    b.trim()
-                ))
-                .or_else(|_| probe(a)?.binary("-", probe(b)?))?
+                let (a, b) = (probe_argument(a), probe_argument(b));
+                lookup(&format!("{prefix}{}({a},{b})", &func[..1]))
+                    .or_else(|_| probe(a)?.binary("-", probe(b)?))?
             } else {
-                probe(args)?
+                probe(probe_argument(args))?
             };
             if func.len() == 1 {
                 return Ok(v);

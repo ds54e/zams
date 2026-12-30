@@ -314,6 +314,27 @@ print v(z)
 }
 
 #[test]
+fn issue_2073_control_accepts_quoted_probe_arguments() {
+    let deck = r#"Quoted probes
+V1 /net 0 3.25
+R1 /net 0 1k
+.control
+op
+let z = v("/net")*2
+print z v("/net") op1.v("/net","0") i("V1")
+.endc
+.end"#;
+    let report = deterministic_deck(deck, &[], 0);
+    let console = report["summary"]["console"].string();
+    let values: Vec<f64> = console
+        .lines()
+        .map(|line| line.split_once(" = ").unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(&values[..3], &[6.5, 3.25, 3.25]);
+    close(values[3], -0.00325, 1e-15);
+}
+
+#[test]
 fn issue_2043_dc_units_apply_only_to_values_on_both_axes() {
     for name in ["V:5V", "V#5V", "V:5ohm"] {
         let short = &name[..3];
