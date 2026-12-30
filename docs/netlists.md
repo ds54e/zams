@@ -112,6 +112,10 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   node voltage saves, nominal resistor and capacitor models, diodes, MOS1
   and inline subcircuits. A passive model reads parameters from its declaring
   scope. An instance override reads parameters from the instance scope.
+  For a modeled capacitor, instance `scale` overrides the option of the same
+  name for drawn `w` and `l`. An explicit `c` is independent of geometry.
+  Use `m` for parallel copies. Zams does not accept capacitor instance
+  parameters `area` or `perim`.
   In `simulator lang=spice` sections, use SPICE syntax for coupled inductors,
   charge and flux laws, parasitics, polynomial sources and parameterized `.if` guards.
   `zams op` honors explicit `sweep ... { dc }` blocks

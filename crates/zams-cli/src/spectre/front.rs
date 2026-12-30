@@ -2283,7 +2283,11 @@ impl Declarations {
                 }
                 if matches!(*master, "capacitor" | "inductor") {
                     let mut params = Params::read(rest)?;
-                    if params.contains("ic") {
+                    // Keep the Spectre scale with the capacitor until its
+                    // instance parameters are evaluated in the native scope.
+                    if params.contains("ic")
+                        && !(*master == "capacitor" && params.contains("scale"))
+                    {
                         if pins.split_whitespace().count() != 2 {
                             return Err(format!("{master} requires two terminals").into());
                         }

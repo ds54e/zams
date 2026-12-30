@@ -2728,6 +2728,32 @@ fn scale_geometry(params: &mut [String], scale: f64) -> Result<()> {
     Ok(())
 }
 
+// Spectre scale overrides the local geometry scale, even when an explicit
+// capacitance makes the dimensions irrelevant. SPICE scale multiplies C.
+fn capacitor_geometry(
+    scope: &Scope,
+    name: &str,
+    args: &mut Vec<String>,
+    spectre: bool,
+) -> Result<()> {
+    let start = args.len() % 2;
+    let mut scale = scope.geometry_scale();
+    if spectre {
+        if let Some(i) = args[start..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|[key, _]| key == "scale")
+        {
+            let i = start + 2 * i;
+            scale = super::number(&args[i + 1])?;
+            crate::device::positive_parameter(name, "scale", scale)?;
+            args.drain(i..i + 2);
+        }
+    }
+    scale_geometry(&mut args[start..], scope.geometry_factor(scale))
+}
+
 // Model-backed devices take an instance parameter. Merge it with a local
 // multiplier, leaving model parameters (e.g. diode grading coefficient M) alone.
 fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
@@ -3078,23 +3104,7 @@ fn primitive(
             e.push(scope.model(model)?.into());
             model_instance_args(kind, rest, &mut e, |s| scope.num(s))?;
             if kind == b'c' {
-                // Spectre scale overrides the local geometry scale. Consume
-                // it here so setup only sees a capacitance multiplier on SPICE cards.
-                let mut scale = scope.geometry_scale();
-                if explicit_kind.is_some() {
-                    if let Some(i) = e[1..]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .position(|[key, _]| key == "scale")
-                    {
-                        let start = 1 + 2 * i;
-                        scale = super::number(&e[start + 1])?;
-                        crate::device::positive_parameter(cmd, "scale", scale)?;
-                        e.drain(start..start + 2);
-                    }
-                }
-                scale_geometry(&mut e[1..], scope.geometry_factor(scale))?;
+                capacitor_geometry(scope, cmd, &mut e, explicit_kind.is_some())?;
             }
             model_multiplier(&mut e, m, kind)?;
         }
@@ -3116,6 +3126,9 @@ fn primitive(
                 e.push(numeric_text(&pos.join(" "), scope)?);
             }
             model_instance_args(kind, fields, &mut e, |s| scope.num(s))?;
+            if explicit_kind == Some(b'c') {
+                capacitor_geometry(scope, cmd, &mut e, true)?;
+            }
             model_multiplier(&mut e, m, kind)?;
         }
         (b's' | b'd', params) if params.contains(&"=") => {
