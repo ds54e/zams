@@ -20671,11 +20671,14 @@ impl Circuit {
             && matches!(eq, Equation::Transient(..))
             && w.shorts.is_empty()
             && self.implicit_rows().is_empty();
-        if let Some(mesh) = self.star_mesh.as_ref().filter(|_| {
-            eq.positive_transient() && w.floating.is_none() && w.shorts.is_empty() && !ordered
-        }) {
-            w.prepare_stars(mesh);
-        } else {
+        let stars = self.star_mesh.as_ref().is_some_and(|mesh| {
+            eq.positive_transient()
+                && w.floating.is_none()
+                && w.shorts.is_empty()
+                && !ordered
+                && w.prepare_stars(mesh)
+        });
+        if !stars {
             w.prepare_condense(self, direct);
         }
         // Rapid motion can skip a configured TRAL trial. In that case

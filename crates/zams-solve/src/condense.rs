@@ -3071,11 +3071,16 @@ impl Workspace {
         self.bind_condense(plan);
     }
 
-    pub(super) fn prepare_stars(&mut self, mesh: &star_mesh::Mesh) {
+    pub(super) fn prepare_stars(&mut self, mesh: &star_mesh::Mesh) -> bool {
         let plan = mesh
             .transient
             .get_or_init(|| Plan::capacitor_stars(&self.matrix, mesh));
+        if plan.is_none() {
+            // Keep any ordinary plan bound for prepare_condense to reuse.
+            return false;
+        }
         self.bind_condense(plan);
+        self.stars_active()
     }
 
     fn bind_condense(&mut self, plan: &Option<Arc<Plan>>) {
@@ -3343,6 +3348,26 @@ pub(super) mod tests {
 
     fn bits(x: &[f64]) -> Vec<u64> {
         x.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn unavailable_star_mesh_keeps_ordinary_condensation() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let mid = b.node("mid");
+        b.capacitor(input, mid, 2e-12);
+        b.capacitor(mid, GROUND, 1e-12);
+        let mut c = network(b, 512, false, false)?;
+        c.condense = true;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        assert_eq!(c.enable_star_mesh(), 1);
+        // Simulate a cached failure of the structural star analysis.
+        c.star_mesh.as_ref().unwrap().transient.set(None).unwrap();
+        c.stage(1e-10, &c.initial(), 1e10, &[], &Backend::Sparse)?;
+        let w = c.workspace.lock().unwrap();
+        assert!(w.condense_active());
+        assert!(!w.stars_active());
+        Ok(())
     }
 
     #[test]

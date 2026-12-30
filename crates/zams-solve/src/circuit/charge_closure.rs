@@ -51,9 +51,12 @@ impl Closure {
     // Symmetric elimination in component coordinates. For a signed matrix
     // pivot on the largest remaining diagonal and certify every D entry.
     // The positive grounded Laplacian already has a graph certificate.
-    fn factor(mut rows: Vec<BTreeMap<usize, f64>>, signed: bool) -> Result<Vec<Pivot>> {
+    fn factor(
+        mut rows: Vec<BTreeMap<usize, f64>>,
+        mut scale: Vec<f64>,
+        signed: bool,
+    ) -> Result<Vec<Pivot>> {
         let mut order: Vec<_> = (0..rows.len()).collect();
-        let scale: Vec<_> = rows.iter().enumerate().map(|(i, r)| r[&i].abs()).collect();
         let mut factor = Vec::with_capacity(order.len());
         for k in 0..order.len() {
             if signed {
@@ -84,7 +87,10 @@ impl Closure {
                 for (&j, &b) in row.range(i..) {
                     let v = l * b;
                     *rows[i].entry(j).or_default() -= v;
-                    if i != j {
+                    if i == j {
+                        // Include diagonal Schur updates in the cancellation bound.
+                        scale[i] += v.abs();
+                    } else {
                         *rows[j].entry(i).or_default() -= v;
                     }
                 }
@@ -206,15 +212,10 @@ impl Circuit {
         }
         let component = |n: Node| index[n.0.min(dim)];
         let touches = |n: &Node| component(*n).is_some();
-        // An IC clamp would hide the missing path during the ordinary
-        // startup solve. Refuse it before applying temporary constraints.
-        if let Some(node) = core.ic_nodes.iter().copied().find(touches) {
-            let name = self.diagnostic_row_name(node.0);
-            return Err(error(format!(
-                "singular matrix: no DC path to ground at {name} (.ic on floating component)"
-            )));
-        }
-        if probes.iter().any(touches)
+        // The ordinary transient startup can clamp .ic even on a floating
+        // component. Leave its specified charge to that solve.
+        if core.ic_nodes.iter().any(touches)
+            || probes.iter().any(touches)
             || core.nodeset.iter().any(|(n, _)| touches(n))
             || core
                 .capacitor_ic
@@ -223,9 +224,12 @@ impl Circuit {
         {
             return Ok(None);
         }
-        // Match physical R cards by multiplicity, including promoted series
-        // branches. Even a VCCS sensing its own output is not a resistor.
+        // Consume each physical stamp once. A promoted resistor contributes
+        // terminal KCL and Vp - Vn - R I = 0. A CCCS can reuse its current row.
         let mut resistors = BTreeMap::<_, usize>::new();
+        let mut expect = |p, n, a, b, gain: f64| {
+            *resistors.entry((p, n, a, b, gain.to_bits())).or_default() += 1;
+        };
         let mut series = BTreeSet::new();
         for (i, &(p, n, r)) in core.resistors.iter().enumerate() {
             if touches(&p) || touches(&n) {
@@ -234,41 +238,40 @@ impl Circuit {
                 }
                 if let Some(&row) = core.resistor_branches.get(&i) {
                     series.insert(row);
+                    expect(p, n, row, GROUND, 1.);
+                    expect(row, GROUND, p, n, 1.);
+                    expect(row, GROUND, row, GROUND, -r);
                 } else {
-                    *resistors.entry((p, n)).or_default() += 1;
+                    expect(p, n, p, n, r.recip());
                 }
             }
         }
-        let mut veto = false;
+        let mut veto = probes.iter().any(|p| series.contains(p));
         self.visit_connections(|stamp, pins| {
-            if !pins.iter().any(touches) {
+            if !pins.iter().any(|p| touches(p) || series.contains(p)) {
                 return;
             }
             match stamp {
-                Stamp::Capacitor => (),
+                Stamp::Capacitor => veto |= pins.iter().any(|p| series.contains(p)),
                 Stamp::Linear(i) => {
-                    let (p, n, a, b, _) = core.linear_branches[i];
-                    if (series.contains(&a) && b == GROUND) || (series.contains(&p) && n == GROUND)
-                    {
-                        return;
+                    let (p, n, a, b, gain) = core.linear_branches[i];
+                    let key = (p, n, a, b, gain.to_bits());
+                    if let Some(count) = resistors.get_mut(&key).filter(|n| **n > 0) {
+                        *count -= 1;
+                    } else {
+                        veto = true;
                     }
-                    if (p, n) == (a, b) {
-                        if let Some(count) = resistors.get_mut(&(p, n)).filter(|n| **n > 0) {
-                            *count -= 1;
-                            return;
-                        }
-                    }
-                    veto = true;
                 }
                 Stamp::Source(_) | Stamp::Other => veto = true,
             }
         });
-        if veto {
+        if veto || resistors.values().any(|&count| count != 0) {
             return Ok(None);
         }
         let external = components.len();
         let mut graph = Components::new(external + 1);
         let mut rows = vec![BTreeMap::new(); external];
+        let mut incident = vec![0.; external];
         let mut signed = false;
         for &(p, n, c) in &core.capacitors {
             let (i, j) = (
@@ -283,6 +286,8 @@ impl Circuit {
             for (i, j, p, n) in [(i, j, p, n), (j, i, n, p)] {
                 if i != external {
                     components[i].cuts.push((p, n, c));
+                    // Measure the cut before parallel signed terms cancel.
+                    incident[i] += c.abs();
                     *rows[i].entry(i).or_default() += c;
                     if j != external {
                         *rows[i].entry(j).or_default() -= c;
@@ -295,7 +300,7 @@ impl Circuit {
         if (0..external).any(|i| graph.root(i) != ground) {
             return Ok(None);
         }
-        let factor = Closure::factor(rows, signed)?;
+        let factor = Closure::factor(rows, incident, signed)?;
         Ok(Some(Closure { components, factor }))
     }
 
@@ -347,7 +352,7 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_netlist, Config, Simulator};
+    use crate::{parse_netlist, CircuitBuilder, Config, Simulator};
 
     #[test]
     fn projected_bias_and_released_resistor_dynamics() -> Result<()> {
@@ -381,14 +386,55 @@ mod tests {
                 BTreeMap::from([(0, -1.), (1, b)]),
             ]
         };
-        assert_eq!(Closure::factor(matrix(1., 3.), true)?[0].index, 1);
-        assert!(Closure::factor(matrix(1., 1.), true).is_err());
-        assert!(Closure::factor(matrix(0.5, 1.), true).is_err());
+        assert_eq!(Closure::factor(matrix(1., 3.), vec![1., 3.], true)?[0].index, 1);
+        assert!(Closure::factor(matrix(1., 1.), vec![1., 1.], true).is_err());
+        assert!(Closure::factor(matrix(0.5, 1.), vec![1.5, 1.], true).is_err());
         let mut signed = parse_netlist("V1 in 0 1\nC1 x in -1p\nC2 x 0 3p")?;
         signed.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
         assert!(
             (signed.ac_bias(&Backend::Sparse)?[signed.node("x").unwrap().0] + 0.5).abs() < 1e-14
         );
+        Ok(())
+    }
+
+    #[test]
+    fn signed_pivots_reject_cancellation_on_one_and_two_islands() -> Result<()> {
+        // The signed shunt on x is positive by only a few ulps. With y
+        // present its larger diagonal pivots first, leaving x in the Schur block.
+        for extra in ["", "C3 x y 1e-28\nC4 y 0 1e-28"] {
+            let mut c = parse_netlist(&format!(
+                "V1 in 0 1\nC1 x in 1e-13\nC2 x 0 -9.999999999999995e-14\n{extra}"
+            ))?;
+            let err = c
+                .plan_floats(FloatPolicy::PassiveChargeClosure, &[])
+                .unwrap_err();
+            assert!(err.to_string().contains("projected island capacitance"));
+            assert!(c.charge_closure.is_none());
+        }
+        // A much smaller, well-resolved signed cut must still pass.
+        let mut c = parse_netlist("V1 in 0 1\nC1 x in -1e-30\nC2 x 0 3e-30")?;
+        c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        assert!(c.charge_closure.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn cccs_sensing_a_promoted_resistor_vetoes_closure() -> Result<()> {
+        for output in [None, Some("0"), Some("z")] {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let z = b.node("z");
+            b.stamp_series_resistor(a, z, 1e-7, 1e-6);
+            b.capacitor(a, GROUND, 1e-12);
+            if let Some(name) = output {
+                // Include an exact duplicate of the resistor's terminal KCL.
+                let n = b.node(name);
+                b.vccs(a, n, b.resistor_branches[&0], GROUND, 1.);
+            }
+            let mut c = b.build()?;
+            c.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+            assert_eq!(c.charge_closure.is_some(), output.is_none());
+        }
         Ok(())
     }
 
@@ -407,11 +453,11 @@ mod tests {
             assert!(c.charge_closure.is_none(), "{extra}");
         }
         let mut held = parse_netlist("V1 in 0 1\nC1 a in 2p\nR1 a b 1k\n.ic v(b)=0")?;
-        assert!(held
-            .plan_floats(FloatPolicy::PassiveChargeClosure, &[])
-            .unwrap_err()
-            .to_string()
-            .contains("no DC path to ground at b"));
+        held.plan_floats(FloatPolicy::PassiveChargeClosure, &[])?;
+        assert!(held.charge_closure.is_none());
+        let b = held.node("b").unwrap();
+        let sim = Simulator::new(held, Config::default(), vec![], true)?;
+        assert_eq!(sim.voltage(b), 0.);
         let mut c = parse_netlist("V1 in 0 1\nC1 a in 2p\nR1 a b 1k")?;
         c.plan_floats(FloatPolicy::PassiveChargeClosure, &[c.node("b").unwrap()])?;
         assert!(c.charge_closure.is_none());
