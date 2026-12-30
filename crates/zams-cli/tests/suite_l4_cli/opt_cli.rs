@@ -2220,6 +2220,8 @@ fn pareto_replays_nondominated_power_voltage_frontier_and_dc_adjoints() {
             let [vm, im] = dc(r - 0.01);
             assert!((dp / (-1.2 * (ip - im) / 0.02) - 1.).abs() < 1e-6);
             assert!((dv / (-(vp - vm) / 0.02) - 1.).abs() < 1e-6);
+            // The reported multipliers balance W/ohm and V/ohm derivatives.
+            assert!((alpha.at(0) * dp + alpha.at(1) * dv).abs() < 1e-15);
             assert!((p["tradeoff"].number() - dv / dp).abs() < 1e-7);
         }
         pairs.push([power, neg_v]);

@@ -1042,6 +1042,20 @@ fn response_scale(value: f64, unit_gradient: &[f64]) -> f64 {
     }
 }
 
+fn normalize_pareto_constraint(plane: &mut Metric, scale: f64) -> Solve<()> {
+    if !scale.is_finite() || scale <= 0. {
+        return Err(invalid("invalid Pareto constraint scale"));
+    }
+    for x in std::iter::once(&mut plane.value).chain(&mut plane.gradient) {
+        let normalized = *x / scale;
+        if !normalized.is_finite() || (normalized == 0. && *x != 0.) {
+            return Err(invalid("unrepresentable Pareto constraint scale"));
+        }
+        *x = normalized;
+    }
+    Ok(())
+}
+
 impl Problem {
     fn named(&self, values: &[f64]) -> String {
         let parameters: BTreeMap<_, _> = self
@@ -1108,15 +1122,8 @@ impl Problem {
             } else {
                 measure(x)?
             };
-            for (g, scale) in eval.constraints.iter_mut().zip(&scales) {
-                let value = g.value / scale;
-                if !scale.is_finite() || (value == 0. && g.value != 0.) {
-                    return Err(invalid("unrepresentable Pareto constraint scale"));
-                }
-                g.value = value;
-                for d in &mut g.gradient {
-                    *d /= scale;
-                }
+            for (g, &scale) in eval.constraints.iter_mut().zip(&scales) {
+                normalize_pareto_constraint(g, scale)?;
             }
             Ok(eval)
         };
@@ -1150,8 +1157,8 @@ impl Problem {
             ..Default::default()
         };
         let front = pareto_adjoint::optimize(initial, &bounds, &config, evaluate)?;
-        // Certify in the sweep's unit box and normalized objectives. Keep the
-        // original multipliers and tradeoff for the physical gradients below.
+        // Only the residual uses normalized objectives and the unit box.
+        // Report objective gradients, alpha and tradeoff from the physical KKT solve.
         let unit_bounds = vec![[0., 1.]; bounds.len()];
         let mut residuals = Vec::with_capacity(front.pareto_points);
         for p in &front.points {
@@ -2241,6 +2248,29 @@ impl Solution {
         }
         Ok(())
     }
+}
+
+#[test]
+fn pareto_constraint_scaling_checks_values_and_derivatives() {
+    let scaled = |value, derivative, scale| {
+        let mut plane = Metric {
+            value,
+            gradient: vec![derivative],
+        };
+        normalize_pareto_constraint(&mut plane, scale).map(|()| plane)
+    };
+    assert_eq!(response_scale(0., &[0.]), 1.);
+    for scale in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(scaled(0., 0., scale).is_err());
+    }
+    let tiny = f64::from_bits(1);
+    for (x, scale) in [(1., tiny), (tiny, 2.)] {
+        assert!(scaled(x, 0., scale).is_err());
+        assert!(scaled(0., x, scale).is_err());
+    }
+    let plane = scaled(tiny, -tiny, tiny).unwrap();
+    assert_eq!(plane.value, 1.);
+    assert_eq!(plane.gradient, [-1.]);
 }
 
 #[test]
