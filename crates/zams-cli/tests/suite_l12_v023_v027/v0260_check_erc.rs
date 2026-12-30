@@ -1704,3 +1704,425 @@ Mshift y g vh vh p w=10u l=1u delvt0=-0.3";
     assert_eq!(doc["summary"]["violations"].number(), 1.);
     assert_eq!(doc["checks"].array()[1]["object"].string(), "mshort");
 }
+
+#[test]
+fn slew_measures_the_swing_from_a_negative_low() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for levels in ["-1.2 0", "0 -1.2", "-0.6 0.6", "0 1.2"] {
+        let f = Fixture::new(&format!(
+            "shifted logic\nVin in 0 pulse({levels} 5n 30n 30n 100n 300n)\n\
+             R1 in x 1\nC1 x 0 1f\n.tran 1n 250n\n.end\n"
+        ));
+        for flags in [&["--vdd", "1.2"][..], &[]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 1);
+            assert_eq!(d["summary"]["vdd"].number(), 1.2);
+            let hit = &d["checks"].array()[1];
+            assert!((hit["t_s"].number() - 8e-9).abs() < 1e-12);
+            assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+        }
+    }
+    let mixed = Fixture::new(
+        "mixed rails\nVneg n 0 pwl(0 -1.2 30n 0)\nVpos x 0 pwl(0 0 30n 1.2)\n.tran 1n 40n\n.end\n",
+    );
+    let d = mixed.deterministic(&args[..5], 1);
+    assert_eq!(d["summary"]["violations"].number(), 2.);
+}
+
+#[test]
+fn slew_follows_reversed_and_stacked_supplies() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "o",
+    ];
+    for supply in [
+        "Vdd 0 vdd -3.3",
+        "Va va 0 1.2\nVdd vdd va 2.1",
+        "Vdd va vdd -2.1\nVa 0 va -1.2",
+        "Vdd vdd 0 3.3",
+    ] {
+        let f = Fixture::new(&format!(
+            "inverter\n{supply}\nVin in 0 pulse(0 1.2 20n 0.1n 0.1n 100n 300n)\n\
+             M1 o in 0 0 nm w=1000u l=1u\nRl vdd o 5k\nCl o 0 1p\n\
+             .model nm nmos level=1 vto=0.5 kp=200u\n.tran 0.5n 250n\n.end\n"
+        ));
+        let d = f.deterministic(&args, 1);
+        assert!((d["summary"]["vdd"].number() - 3.3).abs() < 1e-12);
+        // The pull-up charges the output through 5 kohm and 1 pF.
+        let rise = d["checks"].array()[1]["value"].number();
+        assert!((rise - 5e-9 * 9_f64.ln()).abs() < 0.05e-9);
+        f.deterministic(&[&args[..], &["--vdd", "1.2"]].concat(), 0);
+    }
+}
+
+#[test]
+fn slew_grades_an_inferred_edge_before_a_reversal() {
+    for (peak, sag) in [("1.5", "1.49"), ("0.3", "0.31")] {
+        let f = Fixture::new(&format!(
+            "reversal\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 100n {peak} 102n {sag} 130n {sag})\n\
+             R1 n 0 1k\n.tran 1n 130n\n.end\n"
+        ));
+        let args = [
+            "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+        ];
+        let d = f.deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!((hit["value"].number() - 100e-9).abs() < 1e-15);
+        // With neither threshold observed, this is only a lower bound.
+        f.deterministic(&[&args[..], &["--slew-max", "110n"]].concat(), 5);
+    }
+}
+
+#[test]
+fn slew_tracks_midband_motion_below_the_per_step_voltage_tolerance() {
+    // Scale vntol and the step cap together to keep the 1 ms ramp inexpensive.
+    // Each step moves at most 0.45 mV, below the 1 mV Newton tolerance.
+    for end in ["1.8", "0"] {
+        let f = Fixture::new(&format!(
+            "slow ramp\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 10u 0.9 1.01m {end})\n\
+             R1 n 0 1k\n.options vntol=1m\n.tran 1u 1.01m\n.end\n"
+        ));
+        let d = f.deterministic(
+            &[
+                "check", "--erc", "test.sp", "--rules", "slew", "--node", "n", "--t-min", "1u",
+            ],
+            1,
+        );
+        let hit = &d["checks"].array()[1];
+        // The last sample within 1 mV precedes departure by at most one step.
+        let start = hit["t_s"].number();
+        let departure = 10e-6 + 1e-3 / 900.;
+        assert!((departure - 0.5e-6..=departure).contains(&start));
+        assert!((start + hit["value"].number() - 810e-6).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn dyn_highz_dates_hysteretic_switches_at_the_control_crossing() {
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "dyn_highz",
+        "--node",
+        "x",
+        "--t-min",
+        "100n",
+    ];
+    for mesh in ["", " 0 1n"] {
+        let run = |model: &str, control: &str, exit| {
+            Fixture::new(&format!(
+                "switched load\n.model sw sw {model} ron=100 roff=1e13\nVDD vdd 0 1\n\
+                 Vc c 0 pwl({control})\nS1 x vdd c 0 sw\nC1 x 0 1p\n.tran 1u 1u{mesh}\n.end\n"
+            ))
+            .deterministic(&args, exit)
+        };
+        // Both closing thresholds are 0.6 V, reached at 130 ns.
+        for model in ["vt=0.6 vh=0", "vt=0.5 vh=0.1"] {
+            run(model, "0 0 260n 1.2", 1);
+        }
+        // Open at 300 ns, then either reclose after 70 ns or stay open.
+        let model = "vt=0.6 vh=0";
+        run(model, "0 1.2 150n 1.2 370n 0.32 370.2n 1.2", 0);
+        let d = run(model, "0 1.2 150n 1.2 370n 0.32", 1);
+        assert!((d["checks"].array()[1]["t_s"].number() - 300e-9).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn slew_counts_crossings_at_pwl_and_switch_jumps() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    let pwl = |points: &str| format!("VDD vdd 0 1\nV1 x 0 pwl({points})\nR1 x 0 1k");
+    let deck = |body: &str| Fixture::new(&format!("jump\n{body}\n.tran 1n 300n\n.end\n"));
+    for body in [
+        pwl("0 0 100n 0.8 100n 1 200n 1 201n 0 300n 0"),
+        ".model sw sw vt=0.5 vh=0 ron=1 roff=1e12\n\
+         VDD vdd 0 pwl(0 1 250n 1 251n 0 300n 0)\n\
+         Va a 0 pwl(0 0 100n 0.8 300n 0.8)\nR1 a x 1k\n\
+         Vc c 0 pwl(0 0 99.9n 0 100.1n 1 300n 1)\nS1 vdd x c 0 sw"
+            .into(),
+    ] {
+        let d = deck(&body).deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!((hit["t_s"].number() - 12.5e-9).abs() < 1e-12);
+        assert!((hit["value"].number() - 87.5e-9).abs() < 1e-12);
+    }
+    deck(&pwl("0 1 100n 1 101n 0.5 101n 0 300n 0")).deterministic(&args, 0);
+    // A single jump through both thresholds takes zero time.
+    let minimum = [&args[..], &["--slew-min", "1p"]].concat();
+    let run = |time: &str, stop: &str, exit| {
+        let wave = pwl(&format!("0 0 {time} 0 {time} 1 300n 1"));
+        Fixture::new(&format!("step\n{wave}\n.tran 1n {stop}\n.end\n"))
+            .deterministic(&minimum, exit)
+    };
+    for stop in ["300n", "100n"] {
+        let d = run("100n", stop, 1);
+        assert_eq!(d["checks"].array()[1]["value"].number(), 0.);
+    }
+    // A distinct knot just beyond the requested window must stay excluded.
+    run("1.0000000000000001e-7", "100n", 0);
+}
+
+#[test]
+fn slew_keeps_ground_referenced_logic_separate_from_bipolar_sources() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for (points, exit) in [
+        ("0 1.8 20n 1.8 21n 0", 0),
+        ("0 0 20n 0 21n 0.8 121n 1.8", 1),
+    ] {
+        let signal = format!("V1 x 0 pwl({points})");
+        let mut sources = ["VDD vdd 0 1.8", "Vin in 0 sin(0 0.9 1meg)", &signal];
+        for _ in 0..2 {
+            let deck = format!(
+                "mixed reference\n{}\nR1 x 0 1k\n.tran 1n 250n\n.end\n",
+                sources.join("\n")
+            );
+            let f = Fixture::new(&deck);
+            for flags in [&[][..], &["--vdd", "1.8"]] {
+                let cmd = [&args[..], flags].concat();
+                let d = f.deterministic(&cmd, exit);
+                assert_eq!(d["summary"]["vdd"].number(), 1.8);
+                if exit == 0 {
+                    // A tighter minimum proves the clean fall was actually measured.
+                    let d = f.deterministic(&[&cmd[..], &["--slew-min", "0.81n"]].concat(), 1);
+                    let hit = &d["checks"].array()[1];
+                    assert!((hit["t_s"].number() - 20.1e-9).abs() < 1e-15);
+                    assert!((hit["value"].number() - 0.8e-9).abs() < 1e-15);
+                } else {
+                    // 0.18 V at 20.225 ns and 1.62 V at 103 ns.
+                    let hit = &d["checks"].array()[1];
+                    assert!((hit["t_s"].number() - 20.225e-9).abs() < 1e-15);
+                    assert!((hit["value"].number() - 82.775e-9).abs() < 1e-15);
+                }
+            }
+            sources.reverse();
+        }
+    }
+}
+
+#[test]
+fn slew_selects_the_local_reference_across_a_passive_load() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    for (sources, width) in [
+        (
+            "VDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)",
+            "1.2",
+        ),
+        (
+            "Vin in 0 pulse(0 1.8 5n 30n 30n 100n 300n)\nVa a 0 sin(0 2 1meg)",
+            "1.8",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "mixed load\n{sources}\nR1 in x 1\nC1 x 0 1f\n.tran 1n 250n\n.end\n"
+        ));
+        for flags in [&[][..], &["--vdd", width]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 1);
+            let hit = &d["checks"].array()[1];
+            assert!((hit["t_s"].number() - 8e-9).abs() < 1e-12);
+            assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+        }
+    }
+    // A single width cannot disambiguate two different low levels.
+    for sources in [
+        "VDD vdd 0 1.8\nVin in 0 sin(0 0.9 1meg)",
+        "VDD vdd 0 0.9\nVin in 0 -0.9",
+    ] {
+        let f = Fixture::new(&format!(
+            "mixed drivers\n{sources}\nR1 in x 1k\nR2 vdd x 1k\n.tran 1n 250n\n.end\n",
+        ));
+        for flags in [&[][..], &["--vdd", "1.8"]] {
+            let d = f.deterministic(&[&args[..], flags].concat(), 5);
+            assert!(d["checks"].array()[0]["reason"]
+                .string()
+                .contains("Ambiguous slew reference on x"));
+        }
+    }
+
+    // Both domains must retain their own thresholds in one unfiltered run.
+    let mixed = "mixed logic\nVDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)\n\
+                 Vx x 0 pwl(0 3.3 20n 3.3 21n 0)\n.tran 1n 250n\n.end\n";
+    let d = Fixture::new(mixed).deterministic(&args[..5], 1);
+    assert_eq!(d["summary"]["violations"].number(), 1.);
+    let hit = &d["checks"].array()[1];
+    assert_eq!(hit["object"].string(), "in");
+    assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+
+    // A violation on one drive could mask an ambiguous reference elsewhere.
+    let clean = Fixture::new(&mixed.replace("30n 30n", "1n 1n"));
+    let d = clean.deterministic(&args[..5], 0);
+    assert_eq!(d["summary"]["violations"].number(), 0.);
+    assert!(d["checks"]
+        .array()
+        .iter()
+        .all(|c| c["status"].string() == "PASS"));
+}
+
+fn check_noisy_hold(points: &str) {
+    let f = Fixture::new(&format!(
+        "noisy hold\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
+    ));
+    // The entry threshold is unobserved, so the short edge is inconclusive.
+    let d = f.deterministic(
+        &[
+            "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+        ],
+        5,
+    );
+    assert_eq!(d["summary"]["violations"].number(), 0., "{points}");
+}
+
+#[test]
+fn slew_excludes_noisy_holds_before_motion_and_at_turns() {
+    for points in [
+        "0 0.9 1n 0.9000001 2n 0.9 20n 0.9 21n 1.8",
+        "0 0.9 1n 0.8999999 2n 0.9 20n 0.9 21n 0",
+        "0 0.9 1n 1.5 2n 1.4999999 20n 1.4999999 21n 0",
+        "0 0.9 1n 0.3 2n 0.3000001 20n 0.3000001 21n 1.8",
+        "0 0.9 1n 1.5 18n 1.5 19n 1.5000001 20n 1.5 21n 0",
+    ] {
+        check_noisy_hold(points);
+    }
+}
+
+// Each sample is within 1 uV of the bias, but the pair spans 1.2 uV.
+#[test]
+fn slew_two_sided_noise_before_fall() {
+    check_noisy_hold("0 0.9 1n 0.9000006 2n 0.8999994 3n 0.9 20n 0.9 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_held_at_lower_bias_before_fall() {
+    check_noisy_hold("0 0.9 1n 0.9000006 2n 0.8999994 20n 0.8999994 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_before_rise() {
+    check_noisy_hold("0 0.9 1n 0.8999994 2n 0.9000006 3n 0.9 20n 0.9 21n 1.8");
+}
+
+#[test]
+fn slew_two_sided_noise_at_peak() {
+    check_noisy_hold("0 0.9 1n 1.5000006 2n 1.4999994 3n 1.5 20n 1.5 21n 0");
+}
+
+#[test]
+fn slew_two_sided_noise_at_trough() {
+    check_noisy_hold("0 0.9 1n 0.2999994 2n 0.3000006 3n 0.3 20n 0.3 21n 1.8");
+}
+
+#[test]
+fn slew_ignores_sub_tolerance_retreats_from_an_inferred_extremum() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+    ];
+    for points in [
+        "0 0.9 4n 1.2 30n 1.1999999 34n 1.8",
+        "0 0.9 4n 0.6 30n 0.6000001 34n 0",
+    ] {
+        let f = Fixture::new(&format!(
+            "small sag\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
+        ));
+        let d = f.deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!(hit["t_s"].number() < 1e-15);
+        assert!((hit["value"].number() - 32.8e-9).abs() < 1e-15);
+    }
+    // The retreat reaches 1 uV at 14 ns. The last sample within that
+    // tolerance starts the falling edge, which crosses 0.18 V at 32.8 ns.
+    let f = Fixture::new(
+        "slow reversal\nVDD vdd 0 1.8\nV1 n 0 pwl(0 1.2 4n 1.5 24n 1.499998 34n 0)\n\
+         R1 n 0 1k\n.tran 1n 40n\n.end\n",
+    );
+    for t_min in ["1n", "0.1n"] {
+        let d = f.deterministic(&[&args[..], &["--t-min", t_min]].concat(), 1);
+        let hit = &d["checks"].array()[1];
+        let step = d["summary"]["max_step"].number();
+        let start = hit["t_s"].number();
+        let duration = hit["value"].number();
+        assert!((14e-9 - step..=14e-9).contains(&start));
+        assert!((duration - 18.8e-9).abs() <= step);
+        assert!((start + duration - 32.8e-9).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn slew_tracks_a_slow_midband_rc_ramp_through_a_small_sag() {
+    // At 0.9 V/ms and a step cap of at most 1 us, every step moves
+    // less than vntol. The 100 uV sag must not split the ramp in two.
+    for ramp in [
+        "410u 1.26 450u 1.2599 1.05m 1.7999",
+        "410u 0.54 450u 0.5401 1.05m 0.0001",
+    ] {
+        let f = Fixture::new(&format!(
+            "RC ramp\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 10u 0.9 {ramp})\n\
+             R1 n x 1k\nC1 x 0 1n\n.options vntol=1m\n.tran 1u 1.05m\n.end\n",
+        ));
+        for t_min in ["0.5u", "1u", "2u"] {
+            let d = f.deterministic(
+                &[
+                    "check",
+                    "--erc",
+                    "test.sp",
+                    "--rules",
+                    "slew",
+                    "--node",
+                    "x",
+                    "--t-min",
+                    t_min,
+                    "--slew-max",
+                    "600u",
+                ],
+                1,
+            );
+            let hit = &d["checks"].array()[1];
+            // After 400 time constants the RC output lags the ramp by 1 us.
+            let crossing = 450e-6 + 0.3601 / 900. + 1e-6;
+            // The output moves 1 mV about 2 us into the ramp. Allow one
+            // step (at most 1 us) for the last sample inside the deadband.
+            let start = hit["t_s"].number();
+            assert!((11e-6..=12e-6).contains(&start));
+            assert!((start + hit["value"].number() - crossing).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn slew_grades_a_tstop_jump_with_a_capacitive_mos_load() {
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "slew",
+        "--node",
+        "x",
+        "--slew-min",
+        "1p",
+    ];
+    // Vmark forces a stop at exactly 1e-7 s. The rounded 100n PWL
+    // jump then needs a final step of one ulp to reach the same bound.
+    for (time, exit) in [("100n", 1), ("1.0000000000000001e-7", 0)] {
+        let f = Fixture::new(&format!(
+            "loaded gate\nVDD vdd 0 1\nV1 x 0 pwl(0 0 {time} 0 {time} 1 300n 1)\n\
+             .model n nmos level=1 vto=0.4 kp=200u\nM1 out x 0 0 n w=10u l=1u\n\
+             R1 vdd out 1k\nC1 out 0 1p\nVmark mark 0 pwl(0 0 1e-7 0 2e-7 0.1)\n\
+             .tran 1n 100n\n.end\n"
+        ));
+        let d = f.deterministic(&args, exit);
+        if exit == 1 {
+            let hit = &d["checks"].array()[1];
+            assert_eq!(hit["t_s"].number(), 1e-7_f64.next_up());
+            assert_eq!(hit["value"].number(), 0.);
+        }
+        // No time has elapsed for the output capacitance to discharge.
+        f.deterministic(&[&args[..6], &["out"]].concat(), 0);
+    }
+}

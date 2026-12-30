@@ -187,7 +187,12 @@ impl AnalyticWaveform {
     /// EXP levels and the AM envelope, independent of the simulation window.
     /// A growing sinusoid has no finite full-swing reference.
     pub fn high_level(&self) -> Option<f64> {
-        let high = match self.shape {
+        self.levels().map(|(_, high)| high)
+    }
+
+    pub(crate) fn levels(&self) -> Option<(f64, f64)> {
+        let bounds = |base: f64, span: f64| (base - span, base + span);
+        let (low, high) = match self.shape {
             Shape::Sin {
                 offset,
                 amplitude,
@@ -197,11 +202,11 @@ impl AnalyticWaveform {
                 if damping < 0. && amplitude != 0. {
                     return None;
                 }
-                offset + amplitude.abs()
+                bounds(offset, amplitude.abs())
             }
             Shape::Exp {
                 initial, pulsed, ..
-            } => initial.max(pulsed),
+            } => (initial.min(pulsed), initial.max(pulsed)),
             Shape::Sffm {
                 offset,
                 amplitude,
@@ -209,9 +214,9 @@ impl AnalyticWaveform {
                 ..
             } => {
                 if carrier.hz == 0. {
-                    self.sample(self.delays[0]).0
+                    bounds(self.sample(self.delays[0]).0, 0.)
                 } else {
-                    offset + amplitude.abs()
+                    bounds(offset, amplitude.abs())
                 }
             }
             Shape::Am {
@@ -228,13 +233,14 @@ impl AnalyticWaveform {
                 };
                 if carrier.hz == 0. {
                     let s = carrier.phase.sin();
-                    offset + base * s + swing * s.abs()
+                    bounds(offset + base * s, swing * s.abs())
                 } else {
-                    offset + (base.abs() + swing)
+                    bounds(offset, base.abs() + swing)
                 }
             }
         };
-        high.is_finite().then_some(high.max(self.sample(0.).0))
+        let initial = self.sample(0.).0;
+        (low.is_finite() && high.is_finite()).then_some((low.min(initial), high.max(initial)))
     }
 
     pub(crate) fn absolute_bound(&self) -> Option<f64> {

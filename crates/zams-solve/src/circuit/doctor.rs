@@ -309,6 +309,17 @@ impl Circuit {
         let off = s.roff.recip();
         Some(off + (ron.recip() - off) * fraction)
     }
+    /// Sample discrete contacts from their incoming hysteresis state without
+    /// changing the accepted circuit or using its post-event switch word.
+    pub fn with_switch_bias(&self, incoming: &[bool], bias: &[f64]) -> Result<Self> {
+        if bias.len() != self.core.init.len() {
+            return Err(error("switch bias has the wrong dimension"));
+        }
+        let mut sample = self.clone();
+        sample.seed_switch_state(incoming)?;
+        sample.update_switches(bias);
+        Ok(sample)
+    }
     /// Evaluate G and F cards using the assembled control nodes, including
     /// resolved branch references and delay taps.
     pub fn controlled_currents<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = (&'a str, f64)> {
@@ -327,13 +338,20 @@ impl Circuit {
     }
 
     pub fn source_high(&self, name: &str) -> Option<f64> {
+        self.source_levels(name).map(|(_, high)| high)
+    }
+    /// Transient low and high levels, independent of an explicit DC bias.
+    pub fn source_levels(&self, name: &str) -> Option<(f64, f64)> {
         let i = self.sweep_source(name).ok()?.index;
         Some(match &self.core.sources[i].2 {
-            Source::Pulse(p) => p.lo.max(p.hi),
+            Source::Pulse(p) => (p.lo.min(p.hi), p.lo.max(p.hi)),
             Source::Pwl(p) | Source::RepeatingPwl(RepeatingPwl { points: p, .. }) => {
-                p.iter().map(|(_, v)| *v).reduce(f64::max)?
+                let first = p.first()?.1;
+                p.iter()
+                    .fold((first, first), |(lo, hi), &(_, v)| (lo.min(v), hi.max(v)))
             }
-            s => s.value(0.),
+            Source::Analytic(w) => w.levels()?,
+            Source::Dc(v) => (*v, *v),
         })
     }
     pub fn source_bias(&self, name: &str, t: f64, tran: bool) -> Option<f64> {
