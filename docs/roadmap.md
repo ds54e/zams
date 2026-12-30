@@ -4,12 +4,6 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. We reserve about 30% of capacity for fixes. The CLI,
 schemas and runner protocols may change before 1.0.
 
-## v0.66.0
-
-Check the baseline manifest for extracted circuits, including accuracy,
-phase timings and the scope of independent comparisons. Check the workspace
-dependency graph and track test migrations before moving code between packages.
-
 ## v0.67.0
 
 Extract shared packages behind the interfaces checked by the workspace

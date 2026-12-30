@@ -2,6 +2,14 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.66.0 (2026-12-30)
+
+Zams adds three checks for contributors preparing changes to the workspace. See the [release notes](.github/release-notes/v0.66.0.md) for the scope of each check.
+
+- `scripts/check_baseline_manifest.py` checks the manifest records used for accuracy and phase-timing comparisons.
+- `scripts/check_workspace_dag.py` checks workspace dependencies against the allowed package boundaries, along with external pins and restricted Rust constructs.
+- `scripts/check_test_migration_ledger.py` compares Rust tests against a Git base and reports tests that were dropped or changed during a move.
+
 ## 0.65.0 (2026-12-30)
 
 Sparse direct solver updates for extracted circuits. See the [release notes](.github/release-notes/v0.65.0.md) for verification guidance.
