@@ -14,6 +14,7 @@ pub(super) struct Location {
     pub probe_temp: Option<f64>,
     pub overrides: Flags,
     pub files: Vec<(PathBuf, String)>,
+    pub sv_sha256: Option<String>,
     pub libraries: usize,
 }
 
@@ -43,8 +44,11 @@ impl Location {
         let probe = self
             .probe_temp
             .map_or_else(String::new, |v| format!(r#","probe_temp":{v}"#));
+        let sv = self.sv_sha256.as_ref().map_or_else(String::new, |hash| {
+            format!(r#","sv_sha256":{}"#, quoted(hash))
+        });
         format!(
-            r#"{{"coordinate":{}{probe},"files":[{files}],"libraries":{}}}"#,
+            r#"{{"coordinate":{}{probe},"files":[{files}]{sv},"libraries":{}}}"#,
             self.coordinate(),
             self.libraries
         )
@@ -66,6 +70,7 @@ impl Location {
                     Ok(())
                 })?,
                 "probe_temp" => p.probe_temp = Some(j.finite()?),
+                "sv_sha256" => p.sv_sha256 = Some(j.string()?),
                 "libraries" => p.libraries = j.number()?.parse()?,
                 "files" => {
                     p.files = j.array(|j| {
@@ -171,6 +176,10 @@ impl Snapshot {
         settings.insert("temps".into(), format!("{:?}", s.temps));
         settings.insert("sets".into(), format!("{:?}", s.sets));
         if t.analysis == "cosim" {
+            let hashes = join(self.points.iter().filter_map(|p| p.sv_sha256.clone()));
+            if !hashes.is_empty() {
+                settings.insert("sv_sha256".into(), hex(&sha256_bytes(hashes.as_bytes())));
+            }
             settings.insert(
                 "sv_backend".into(),
                 format!("{:?}", crate::env_compat::SV_BACKEND.get()),

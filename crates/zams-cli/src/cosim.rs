@@ -2686,7 +2686,7 @@ impl Session {
     }
 
     /// Bind the actual peer toolchain as well as the ordered HDL project.
-    pub(crate) fn study_inputs(&self, flags: &Flags) -> Result<Vec<PathBuf>> {
+    pub(crate) fn study_inputs(&self, flags: &Flags) -> Result<(Vec<PathBuf>, Option<String>)> {
         use zams_cli::cosim_config::reader::Json;
 
         let controller = self.map.controller.as_ref();
@@ -2719,10 +2719,10 @@ impl Session {
             inputs.extend(views.module_inputs().cloned());
         }
 
-        // Unlike map paths, the simulator opens memory files in its working
+        // Unlike map paths, the simulator opens runtime files in its working
         // directory. Inspect active tokens, including preprocessed headers.
         let top = flags.get("--top").map(String::as_str);
-        let mut memories = |words: &[&str], top: Option<&str>| -> Result<()> {
+        let mut reads = |words: &[&str], top: Option<&str>| -> Result<()> {
             for (task, path) in ports::readmem::study_memories(words, top)? {
                 let path = std::env::current_dir()?.join(path);
                 if !path.is_file() {
@@ -2732,18 +2732,29 @@ impl Session {
             }
             Ok(())
         };
+        let mut sv_sha256 = None;
         let program = if let Some(ctrl) = controller {
             let texts = ports::read_sources(&sv_files(flags, &[])?.sources)?;
             let words: Vec<_> = texts.iter().flat_map(|src| ports::tokens(src)).collect();
             // The controller receives raw sources. An unexpanded macro can
             // override a filename even when its guarded default is empty.
             let top = top.filter(|_| !ports::needs_preprocessing(&words));
-            memories(&words, top)?;
+            if words.windows(3).any(|w| w == ["`", "include", "`"]) {
+                return Err("study requires a literal `include path for raw SV controllers".into());
+            }
+            reads(&words, top)?;
             ctrl.program.clone()
         } else {
             let backend = Backend::select(flags)?;
             let (project, args) = sv_project(flags, &[], &backend)?;
-            ports::inspect_sources(&project, &backend, args, |_, words, _| memories(words, top))?;
+            ports::inspect_sources(&project, &backend, args, |_, words, _| {
+                reads(words, top)?;
+                // A macro can choose a header whose path never occurs in
+                // the raw include directive. Bind the active compilation
+                // unit, excluding comments with temporary source paths.
+                sv_sha256 = Some(crate::compile::digest(words.join("\0").as_bytes())?);
+                Ok(())
+            })?;
             match backend {
                 Backend::Sv(DigitalBackend::Icarus(bin)) => {
                     inputs.insert(
@@ -2764,7 +2775,7 @@ impl Session {
             program
         };
         inputs.insert(bin);
-        Ok(inputs.into_iter().collect())
+        Ok((inputs.into_iter().collect(), sv_sha256))
     }
 
     pub(crate) fn prepare_sv(&self, flags: &Flags, include_dirs: &[PathBuf]) -> Result<PreparedSv> {

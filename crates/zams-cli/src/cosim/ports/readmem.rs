@@ -1,4 +1,4 @@
-//! Resolve study memory inputs from the preprocessed HDL. Follow only string
+//! Resolve study file reads from the preprocessed HDL. Follow only string
 //! literals and direct parameter references, never a procedural initializer.
 use super::{
     after_parameters, boundary,
@@ -293,7 +293,8 @@ pub(in crate::cosim) fn study_memories<'a>(
         match task {
             "module" | "macromodule" => owner = module_name(rest),
             "endmodule" => owner = None,
-            "$readmemh" | "$readmemb" => {
+            "$fopen" if !fopen_reads(rest)? => continue,
+            "$readmemh" | "$readmemb" | "$fopen" => {
                 let unresolved =
                     || format!("study requires a statically resolved {task} file path");
                 let ["(", arg, ",", ..] = rest else {
@@ -370,6 +371,8 @@ mod tests {
         let words = tokens(
             r#"
             module rom #(parameter INIT="");
+                integer fd;
+                initial if (INIT != "") fd = $fopen(INIT, "r");
                 initial if (INIT != "") begin $readmemh(INIT, mem); end
             endmodule
             module top;
@@ -380,7 +383,10 @@ mod tests {
         );
         assert_eq!(
             study_memories(&words, Some("top"))?,
-            BTreeSet::from([("$readmemh", "active.hex".into())])
+            BTreeSet::from([
+                ("$fopen", "active.hex".into()),
+                ("$readmemh", "active.hex".into()),
+            ])
         );
         Ok(())
     }

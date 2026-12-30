@@ -426,6 +426,129 @@ fn study_run_binds_digital_probes_to_declared_packed_indices() {
     }
 }
 
+fn fopen_study(f: &Case) -> String {
+    f.write(
+        "pad.sp",
+        "pad\nVdd vdd 0 1\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut pad cell\n.tran 1p 10p\n.end\n",
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"pad"}]}}}"#,
+    );
+    manifest(
+        r#"{"name":"pad","netlist":"pad.sp","analysis":{"kind":"cosim","top":"driver",
+        "sv":"driver.sv","connect":"map.json","digital_backend":"icarus"},"capture":["v(pad)"]}"#,
+        r#"{"name":"high","test":"pad","calc":"v(pad)","min":0.8}"#,
+        1,
+    )
+}
+
+#[test]
+fn study_run_allows_computed_fopen_outputs() {
+    let f = Case::new();
+    let study = fopen_study(&f);
+    f.write(
+        "driver.sv",
+        r#"`timescale 1ps/1ps
+module driver(output wire d);
+    localparam NAME = "test", ID = 7;
+    integer fd;
+    initial begin
+        fd = $fopen({"run_", NAME, ".log"}, "w");
+        $fclose(fd);
+        fd = $fopen($sformatf("trace_%0d.log", ID), "w");
+        $fclose(fd);
+        fd = $fopen({NAME, ".log"});
+        $fclose(fd);
+    end
+    assign d = 1'b1;
+endmodule
+"#,
+    );
+    f.run(&study, "out", 0);
+    for path in ["run_test.log", "trace_7.log", "test.log"] {
+        assert!(f.0.join(path).is_file(), "{path}");
+    }
+}
+
+#[test]
+fn study_run_requires_resolved_fopen_inputs() {
+    let f = Case::new();
+    f.write("study.json", fopen_study(&f));
+    for mode in ["r", "rb", "r+", "a+"] {
+        f.write(
+            "driver.sv",
+            format!(
+                r#"module driver(output wire d);
+                    integer fd;
+                    initial fd = $fopen($sformatf("stim_%0d.txt", 1), "{mode}");
+                    assign d = 1'b1;
+                endmodule"#
+            ),
+        );
+        let out = f.check(&["study", "run", "study.json", "--out", "bad"], 3);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("statically resolved $fopen file path"),
+            "{err}"
+        );
+        assert!(!f.0.join("bad").exists());
+    }
+}
+
+#[test]
+fn study_resume_tracks_indirect_fopen_and_macro_include_inputs() {
+    let f = Case::new();
+    let study = fopen_study(&f);
+    let read = r#"`timescale 1ps/1ps
+module driver(output reg d);
+    parameter F="stim.txt";
+    integer f, n, k;
+    initial begin
+        f = $fopen(F, "r");
+        n = $fscanf(f, "%d", k);
+        $fclose(f);
+        d = k[0];
+    end
+endmodule
+"#;
+    let mac = read
+        .replace("parameter F=\"stim.txt\";", "`define F \"stim.txt\"")
+        .replace("$fopen(F", "$fopen(`F");
+    let inc = r#"`define H "val.vh"
+module driver(output wire d);
+    `include `H
+    assign d = K;
+endmodule
+"#;
+    for (name, source) in [("param", read), ("macro", &mac), ("include", inc)] {
+        f.write("driver.sv", source);
+        f.write("stim.txt", "1\n");
+        f.write("val.vh", "localparam K = 1'b1;\n");
+        f.run(&study, name, 0);
+        f.check(&["study", "report", name], 0);
+        let resume = ["study", "run", "study.json", "--out", name, "--resume"];
+        let unchanged = f.check(&resume, 0);
+        assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
+        if name == "include" {
+            f.write("val.vh", "localparam K = 1'b0;\n");
+        } else {
+            f.write("stim.txt", "0\n");
+        }
+        let resumed = f.check(&resume, 1);
+        assert!(String::from_utf8_lossy(&resumed.stderr).contains("solved_chunks=1"));
+        let cold = format!("{name}-cold");
+        let fresh = f.check(&["study", "run", "study.json", "--out", &cold], 1);
+        assert_eq!(resumed.stdout, fresh.stdout);
+    }
+    f.write("driver.sv", read.replace("parameter F", "string F"));
+    let error = f.check(
+        &["study", "run", "study.json", "--out", "param", "--resume"],
+        3,
+    );
+    assert!(String::from_utf8_lossy(&error.stderr).contains("$fopen"));
+}
+
 #[test]
 fn study_resume_rediscovers_map_and_parameterized_memory_inputs() {
     let f = Case::new();

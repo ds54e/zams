@@ -99,8 +99,11 @@ In `study run`, a failed or inconclusive
 binding map check prevents that trial from passing joint yield. Each
 individual spec still uses its captured measurement. See
 `points[].cosim_checks` in `report.json` for affected tests, verdicts,
-check names and trial counts. `study report` and `study run --resume`
-reuse the stored verdicts.
+check names and trial counts. `study report` reads stored verdicts.
+Before reusing them, `study run --resume` checks the preprocessed SV and
+files read with `$readmemh`, `$readmemb` or `$fopen`. Use a literal path or
+a string parameter that resolves after preprocessing. Relative runtime
+paths start in the directory where you invoke Zams.
 
 ## Map migration
 

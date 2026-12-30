@@ -427,9 +427,13 @@ fn prepare<'a>(
         t.sweep(deck)?
     };
     let flags = &b.corner.flags;
-    if let Some(session) = &b.session {
-        files.extend(session.study_inputs(flags)?);
-    }
+    let sv_sha256 = if let Some(session) = &b.session {
+        let (inputs, digest) = session.study_inputs(flags)?;
+        files.extend(inputs);
+        digest
+    } else {
+        None
+    };
     let fp =
         PointFingerprint::compute(&files, &libraries, &b.corner.name, temperature, &overrides)?;
     for (_, (source, _)) in &b.inputs {
@@ -441,6 +445,7 @@ fn prepare<'a>(
         probe_temp: dc_probe_temperature(&plans[0], index)?,
         overrides,
         files: fp.input_hashes().to_vec(),
+        sv_sha256,
         libraries: libraries.len(),
     };
     let peer = if let Some(settings) = &b.session {
