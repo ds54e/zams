@@ -15848,9 +15848,6 @@ impl Circuit {
             let trial = self.worker_clone()?;
             let mut seed = state.to_vec();
             trial.seed_uic_devices(&mut seed);
-            if !event_trial && trial.has_meyer_gates() {
-                return Ok(seed);
-            }
             let sources = trial.uic_projection_sources(event_trial)?;
             let (jump, _, _) = trial.initial_uic_jump(&seed, followed, &sources, backend)?;
             Ok(jump.x)
@@ -15992,19 +15989,28 @@ impl Circuit {
             .then(|| core.mos1_group.len() + self.meyer_gates().count() + core.diode_charge_count)
     }
 
-    pub(crate) fn meyer_start(&self, x: &[f64]) -> Result<(Self, Vec<f64>)> {
-        // The first Newton tangent needs the driven gate bias, especially
-        // for a common source node with no independent storage. Only the
-        // guess sees these voltages. History still uses the declared IC.
-        let mut guess = x.to_vec();
-        self.seed_uic_supplies(&mut guess, &mut vec![false; x.len()])?;
+    pub(crate) fn restore_meyer_history(&self, q: &mut [f64], initial: &[f64]) {
+        for gate in self.meyer_gates() {
+            for rate in &gate.nodes[4..] {
+                q[rate.0] = initial[rate.0];
+            }
+        }
+    }
+
+    pub(crate) fn meyer_start(&self) -> (Self, Vec<bool>) {
+        let mut impulse = vec![false; self.core.init.len()];
         let mut start = self.clone();
         let core = &mut Arc::make_mut(&mut start.core).laws;
         for gate in self.meyer_gates() {
-            core.devices[gate.index] = Device(Arc::new(gate.at_start(x)));
+            core.devices[gate.index] = Device(Arc::new(gate.at_start(&self.core.init)));
             core.damping_devices.push(gate.index);
+            for &node in &gate.nodes {
+                if node != GROUND {
+                    impulse[node.0] = true;
+                }
+            }
         }
-        Ok((start, guess))
+        (start, impulse)
     }
 
     pub(crate) fn initial_charge(&self, x: &[f64]) -> Result<Vec<f64>> {

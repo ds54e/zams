@@ -2757,12 +2757,7 @@ impl Simulator {
             circuit.seed_uic_devices(&mut x);
         }
         let mut initial_charge = Vec::new();
-        // The three Meyer rate histories are voltage differences, not
-        // independent conserved charges. Projecting each at t=0 would
-        // clamp even an ideal gate source to its pre-step voltage. Keep
-        // the declared state for the first implicit UIC interval instead.
-        let meyer_start = config.uic && circuit.has_meyer_gates();
-        let sources = if dc || meyer_start {
+        let sources = if dc {
             Default::default()
         } else {
             circuit.uic_sources()?
@@ -2773,7 +2768,7 @@ impl Simulator {
         for iter in 0..32 {
             if dc {
                 x = circuit.initial_dc(&x, iter == 0, &config.backend)?;
-            } else if !meyer_start {
+            } else {
                 // Keep the first successful charge fixed across switch events.
                 let jump = if iter == 0 {
                     let (jump, charge, retried) = circuit.initial_uic_jump(
@@ -2860,6 +2855,11 @@ impl Simulator {
         circuit.native_exact_step(false);
         let mut accepted = accepted?;
         accepted.initial_dc = dc;
+        // Publish the solved bias, but integrate the initial gate impulse
+        // from the declared voltage differences on the first Euler step.
+        if config.uic && circuit.has_meyer_gates() {
+            circuit.restore_meyer_history(Arc::make_mut(&mut accepted.q), &initial_charge);
+        }
         let norton: Vec<_> = circuit
             .norton_ports()
             .iter()
@@ -5377,9 +5377,7 @@ impl Simulator {
             .unwrap_or(&self.circuit);
         // Average the two endpoint partitions only in the startup solve.
         // The accepted endpoint and all later steps use the ordinary law.
-        let startup = (t == 0. && self.config.uic && c.has_meyer_gates())
-            .then(|| c.meyer_start(&self.x))
-            .transpose()?;
+        let startup = (t == 0. && self.config.uic && c.has_meyer_gates()).then(|| c.meyer_start());
         let cell = self.controller.noise_cell.as_ref();
         let mut max_c_igid_squared = cell.map_or(0., |c| c.max_c2);
         // An auxiliary solve can end at the same time as the adopted step
@@ -5475,7 +5473,7 @@ impl Simulator {
                 }
             }
             let (circuit, guess) = match &startup {
-                Some((circuit, guess)) => (circuit, guess.as_slice()),
+                Some((circuit, _)) => (circuit, self.x.as_ref()),
                 None => (c, prediction.unwrap_or(base)),
             };
             let _newton = Integrate::Newton.enter();
@@ -5484,11 +5482,7 @@ impl Simulator {
                 .map_err(|failure| TrialFailure::newton(time, prediction.is_some(), failure))
         };
         let sample = self.current_sample()?;
-        let initial = startup
-            .as_ref()
-            .map(|_| c.initial_charge(&self.x))
-            .transpose()?;
-        let q = initial.as_deref().unwrap_or(&sample.q);
+        let q = sample.q.as_ref();
         let linear_charge = match &mut scratch.linear_charge {
             Some((topology, plan)) if Arc::ptr_eq(topology, &c.topology) => plan.as_ref(),
             cache => cache
@@ -6875,6 +6869,11 @@ impl Simulator {
                 };
                 let embedded = |rows: Range<usize>| {
                     rows.map(row).filter_map(|i| {
+                        // The first Meyer impulse has no smooth quadrature
+                        // estimate. Keep checking all unrelated rows.
+                        if startup.as_ref().is_some_and(|(_, impulse)| impulse[i]) {
+                            return None;
+                        }
                         // A device on another row must not introduce a charge
                         // floor or change the linear row's voltage stencil.
                         let scale = if c.integrator_storage(i) {
@@ -6950,7 +6949,13 @@ impl Simulator {
                                 let interval = (mid[i] - last[i]).abs();
                                 defect = defect.min(interval.max(defect - relief));
                             }
-                            if jump || native_pins.get(i) == Some(&true) {
+                            // A Meyer impulse can also step a supply current
+                            // through a resistive load. Check the plateau
+                            // instead of interpolating across that jump.
+                            if jump
+                                || native_pins.get(i) == Some(&true)
+                                || (startup.is_some() && c.source_branch(i))
+                            {
                                 let plateau =
                                     (mid[i] - first[i]).abs().min((mid[i] - last[i]).abs());
                                 if !c.trap_storage(i) {
@@ -8069,7 +8074,7 @@ impl Simulator {
                 }
             }
             // Require Newton convergence on the short impulse step.
-            let waive_lte = (meyer_start || escaping || impulse) && euler;
+            let waive_lte = (escaping || impulse) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
                 self.stats.failures.record(end, h, Failure::Lte(top));
@@ -8924,7 +8929,7 @@ impl Simulator {
                 let recovery = 1.25;
                 self.controller.next_h = self.controller.next_h.min((recovery * h).max(floor));
             }
-            if waive_lte {
+            if waive_lte || meyer_start {
                 self.controller.finish_uic_escape(h);
             }
             self.controller.next_h = self.controller.next_h.min(self.accepted.bound_step);

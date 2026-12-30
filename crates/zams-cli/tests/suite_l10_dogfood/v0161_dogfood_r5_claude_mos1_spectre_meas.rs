@@ -150,6 +150,64 @@ M1 d g s b nm w=100u l=2u
 }
 
 #[test]
+fn mos1_meyer_uic_checks_unrelated_rc() {
+    let rc = Deck::new(
+        "RC sharing only the ideal supply with the gate
+Vin in 0 1
+Rz in z 1k
+Cz z 0 10p ic=0
+.model n nmos(level=1 vto=0.6 tox=10n)
+M1 0 in 0 0 n W=10u L=1u
+.tran 2u 100u uic
+.meas tran v10 find v(z) at=10n
+.end
+",
+    );
+    for method in ["trap", "gear", "trbdf2", "be"] {
+        let result = json::parse(&rc.run(&["sim", "--method", method, "--json"]));
+        let v10 = result["runs"].array()[0]["measurements"]["v10"].number();
+        close(v10, 1. - (-1_f64).exp(), 0.01);
+    }
+}
+
+#[test]
+fn mos1_meyer_uic_initializes_switch_controls_and_supply() {
+    let switches = Deck::new(
+        "controls inside the hysteresis band
+V1 v 0 1
+Vc c 0 0.5
+Vs v sense 0
+Rs sense 0 1k
+S1 v a c 0 sw on
+W1 v b Vs cs on
+Ra a 0 1k
+Rb b 0 1k
+Ca a 0 1p
+Cb b 0 1p
+M1 d g 0 0 n W=10u L=1u
+Rg g 0 1k
+Rd d v 10k
+.model n nmos(level=1 vto=0.6 tox=10n)
+.model sw sw vt=.5 vh=.2 ron=1k roff=1meg
+.model cs csw it=1m ih=.2m ron=1k roff=1meg
+.tran 1n 100n uic
+.assert v(v) min=0.9
+.meas tran va find v(a) at=50n
+.meas tran vb find v(b) at=50n
+.end
+",
+    );
+    let result = json::parse(&switches.run(&["sim", "--json"]));
+    for name in ["va", "vb"] {
+        close(
+            result["runs"].array()[0]["measurements"][name].number(),
+            0.5,
+            1e-6,
+        );
+    }
+}
+
+#[test]
 fn mos1_meyer_uic_ideal_gate_and_initial_charge() {
     let follower = "Meyer charge sharing at startup
 Vdd v 0 3
