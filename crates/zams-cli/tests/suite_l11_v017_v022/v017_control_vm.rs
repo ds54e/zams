@@ -2519,3 +2519,29 @@ print v(in)
 .end";
     both_modes(deck, |_, out| assert_eq!(printed(out, "v(in)"), [1., 2.]));
 }
+
+#[test]
+fn issue_1482_altermod_does_not_override_a_same_named_device_step() {
+    let deck = "separate model and device edits
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.model r2 R r=2k
+R3 in tap 1k
+R4 tap 0 r2
+.step R2 list 1k 3k
+.control
+altermod r2 r=4k
+op
+print v(out) v(tap)
+alter r2=9k
+altermod r2 r=1k
+op
+print v(out) v(tap)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(out)"), [0.5, 0.75, 0.9, 0.9]);
+        assert_eq!(printed(out, "v(tap)"), [0.8, 0.8, 0.5, 0.5]);
+    });
+}
