@@ -302,7 +302,7 @@ Use numeric MOS geometry and unit scale. Finger suffixes such as `@2` are folded
 
 Keep extracted RC branches before the Instance Section. R and C cards can continue on lines beginning with `+`. A named `*|GROUND_NET` connects extracted RC to node 0 unless it names a formal port or a driven global return. As with `--parasitics`, a resistor to ground alone or in parallel with a current source does not establish a voltage drive. Ownership, geometry, connectivity and dialect errors produce `STITCH-001` through `STITCH-007` and exit 3.
 
-`--collapse-shorts` contracts eligible taps below 1 µΩ, with a cumulative limit of 1 µΩ per connected component. Check `collapsed_count` and `max_component_ohm`. Analyses requiring the original segments reject this option with `STITCH-008`.
+`--collapse-shorts` contracts eligible taps below 1 µΩ, with a cumulative limit of 1 µΩ per connected component. With `rshunt`, positive `cshunt` or `--cmin`, the simulator keeps all taps for their individual shunts. Check `collapsed_count` and `max_component_ohm`. Analyses requiring the original segments reject this option with `STITCH-008`.
 
 Qualification covers extracted SPICE cases from Magic and KLayout and a Zams DSPF round trip derived from OpenRCX SPEF. Commercial DSPF coverage uses synthetic dialect fixtures only.
 

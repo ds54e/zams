@@ -569,6 +569,69 @@ fn mos_electrical_parameters_are_inherited_and_conflicts_are_named() {
 }
 
 #[test]
+fn issue_1585_collapsing_taps_keeps_each_numerical_shunt() {
+    let deck = "shunted divider
+V1 a 0 dc 1 pulse(0 1 0 1n 1n 50n 100n)
+X1 a y cell
+Rl y 0 5k
+.subckt cell a y
+R1 a y 5k
+.ends
+.tran 1n 40n
+.meas tran m avg v(y)
+.end";
+    let c = Case::new(deck);
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.3
+.subckt cell a y
+*|NET y 1f
+*|P (y X 0 0 0)
+*|I (R1:2 R1 2 X 0 0 0)
+Ra y y:1 1e-8
+Rb y:1 y:2 1e-8
+Rw y:2 R1:2 1e-8
+* Instance Section
+R1 a R1:2 5000
+.ends",
+    );
+    for (opts, flags) in [
+        (".options rshunt=20k", &[][..]),
+        (".option cshunt = 1p", &[][..]),
+        ("", &["--cmin", "1p"][..]),
+    ] {
+        c.write("d.sp", &deck.replace(".tran", &format!("{opts}\n.tran")));
+        let args = [&["sim", "d.sp", "--dspf", "x.dspf"][..], flags].concat();
+        let measure = |j: &Json| j["runs"].array()[0]["measurements"]["m"].number();
+        let reference = c.run(&args, 0);
+        let collapsed = c.run(&[&args[..], &["--collapse-shorts"]].concat(), 0);
+        assert_eq!(measure(&reference), measure(&collapsed), "{opts} {flags:?}");
+        assert_eq!(collapsed["summary"]["collapsed_count"].number(), 0.);
+    }
+    c.write(
+        "wire.dspf",
+        "*|NET y 0\nRa y y:1 1e-8\nRb y:1 y:2 1e-8\nRw y:2 0 1k",
+    );
+    for (opts, count) in [("RSHUNT=20k", 0.), ("cshunt=0", 2.)] {
+        c.write(
+            "d.sp",
+            &format!("tap shunts\nV1 y 0 1\n.options {opts}\n.end"),
+        );
+        let out = c.run(
+            &[
+                "op",
+                "d.sp",
+                "--parasitics",
+                "wire.dspf",
+                "--collapse-shorts",
+            ],
+            0,
+        );
+        assert_eq!(out["summary"]["collapsed_count"].number(), count);
+    }
+}
+
+#[test]
 fn cosim_and_mc_apply_the_same_stitch_as_the_include_card() {
     const HOST: &str = include_str!("../../../../tests/fixtures/issues/1321/host.sp");
     const CELL: &str = include_str!("../../../../tests/fixtures/issues/1321/cell.dspf");

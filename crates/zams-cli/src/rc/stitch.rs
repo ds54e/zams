@@ -130,7 +130,7 @@ impl Network {
                     }
                 }
             }
-            self.collapse();
+            self.collapse(cards, flags);
         }
         if flags.contains_key("--erc") {
             // Keep ties between distinct host ports visible to ERC. A SPICE
@@ -140,8 +140,26 @@ impl Network {
         }
         Ok(())
     }
-    fn collapse(&mut self) {
+    fn collapse(&mut self, cards: &Cards, flags: &BTreeMap<String, String>) {
         const LIMIT: f64 = 1e-6;
+        // Shunts are stamped once per named node after elaboration. Keep the
+        // original taps if any point could enable one, including expressions
+        // whose values are not known until the sweep is bound.
+        if flags.contains_key("--cmin")
+            || cards.lines.iter().any(|line| {
+                let (cmd, args) = split(&line.text);
+                (cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options"))
+                    && ["rshunt", "cshunt"].iter().any(|key| {
+                        match crate::cards::scalar_option(args, key) {
+                            Ok(None) => false,
+                            Ok(Some((_, value, _))) => scalar(value).ok().is_none_or(|v| v > 0.),
+                            Err(_) => true,
+                        }
+                    })
+            })
+        {
+            return Self::report_collapse(0, 0.);
+        }
         // Charge even disjoint contractions to the original component. Otherwise
         // alternating links in a long chain could bypass the resistance budget.
         let mut component = self.resistor_roots(&self.boundary_shorts);
@@ -203,6 +221,10 @@ impl Network {
                 p != n
             },
         );
+        Self::report_collapse(count, max);
+    }
+
+    fn report_collapse(count: usize, max: f64) {
         outcome::field("collapsed_count", count.to_string());
         outcome::field("max_component_ohm", max.to_string());
         if !outcome::json() {
@@ -970,7 +992,7 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
             .cloned()
             .collect();
         if flags.contains_key("--collapse-shorts") {
-            cell.rc.collapse();
+            cell.rc.collapse(cards, flags);
         }
         let mut rc = Vec::new();
         cell.rc.write_spice(&mut rc)?;
