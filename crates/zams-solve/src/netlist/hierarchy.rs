@@ -85,6 +85,48 @@ impl Block {
         Ok(())
     }
 
+    fn reads_free_parameter(&self, name: &str) -> bool {
+        !self.params.contains_key(name)
+            && (self.reads_argument(name)
+                || self
+                    .children
+                    .values()
+                    .any(|child| child.reads_free_parameter(name)))
+    }
+
+    fn step_element(&self, name: &str) -> Result<bool> {
+        if !name.starts_with(['r', 'c', 'l', 'v', 'i']) {
+            return Ok(false);
+        }
+        for card in &self.cards {
+            if let Some(rc) = &card.rc {
+                if rc.contains(name) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if card.cmd != name {
+                continue;
+            }
+            let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
+            if matches!(kind, b'v' | b'i') {
+                return Ok(true);
+            }
+            if matches!(kind, b'r' | b'c' | b'l') {
+                // CL out 0 {cl/2} still sweeps the declared parameter cl.
+                if !self.params.contains_key(name) {
+                    return Ok(true);
+                }
+                let fields = fields_with_pins(&card.args, 0..2)?;
+                let (args, _) = instance_fields(kind, &fields)?;
+                return Ok(!args
+                    .get(2..)
+                    .is_some_and(|rhs| references_name(&rhs.join(" "), name)));
+            }
+        }
+        Ok(false)
+    }
+
     // Check this body only. A free argument is inherited by instantiated
     // descendants, never by an unused subcircuit definition.
     fn reads_argument(&self, name: &str) -> bool {
@@ -784,7 +826,7 @@ fn terminal_name(name: &str, spectre: bool) -> &str {
 #[derive(Default)]
 struct Scope<'a> {
     local_temp: Option<f64>,
-    source_steps: Definitions,
+    element_steps: Definitions,
     // Spectre terminal spelling survives lowering to SPICE device syntax.
     spectre: bool,
     multiplier: f64,
@@ -1287,16 +1329,16 @@ impl SpiceTemplate {
                 ));
             }
         }
-        // A bare axis such as "vth" can also be a parameter when no
-        // top-level independent source has that name.
-        grid.source_steps.retain(|name| {
-            ordinary
-                .iter()
-                .any(|card| card.cmd == *name && matches!(card.kind, None | Some(b'v' | b'i')))
-        });
         // Apply the same precedence to device options as to expression bindings.
         ordinary.extend(temperatures);
         root.cards = ordinary;
+        for name in std::mem::take(&mut grid.element_steps) {
+            if root.step_element(&name)? {
+                grid.element_steps.push(name);
+            } else if !root.params.contains_key(&name) && !root.reads_free_parameter(&name) {
+                return Err(error(format!("unknown .step target {name}")));
+            }
+        }
         Ok(Self {
             root,
             spectre,
@@ -1399,16 +1441,16 @@ impl SpiceTemplate {
                 }
             }
         }
-        let (source_steps, mut overrides) =
-            super::expr::sweep_bindings(&coordinates, &self.grid.source_steps);
+        let (element_steps, mut overrides) =
+            super::expr::sweep_bindings(&coordinates, &self.grid.element_steps);
         if self.declared_temp {
             overrides.remove("temp");
         }
         // Sweep values become decimal literals here. Preserve provenance for
-        // parameter bindings only, since a source step cannot shadow a parameter.
+        // parameter bindings only, since an element step cannot shadow a parameter.
         tainted.retain(|name| overrides.contains_key(name));
         let scope = Scope {
-            source_steps,
+            element_steps,
             spectre: self.spectre,
             ports: self
                 .root
@@ -1652,7 +1694,11 @@ impl<'a> Elaborator<'a> {
             if let Some(rc) = &first.rc {
                 current.remaining = rest;
                 self.charge(rc.len())?;
-                if self.compact && scope.multiplier == 1. && !rc.models(scope) {
+                if self.compact
+                    && scope.multiplier == 1.
+                    && !rc.models(scope)
+                    && !scope.element_steps.keys().any(|name| rc.contains(name))
+                {
                     self.compiler.emit_rc(deck, scope, first, rc, globals)?;
                 } else {
                     for i in 0..rc.len() {
@@ -1831,7 +1877,7 @@ impl<'a> Elaborator<'a> {
                     .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
                 let child = Scope {
                     local_temp: scope.local_temp,
-                    source_steps: Definitions::new(),
+                    element_steps: Definitions::new(),
                     spectre: scope.spectre,
                     multiplier,
                     prefix: deck.expansion.paths.child(scope.prefix, cmd)?,
@@ -2584,6 +2630,12 @@ fn element(
         source,
         Some((&deck.expansion.paths, globals)),
     )?;
+    if matches!(element.kind, 'v' | 'i')
+        && scope.element_steps.contains_key(cmd)
+        && element.args.iter().any(|arg| super::is_waveform(arg))
+    {
+        deck.stepped_waveform.get_or_insert_with(|| cmd.to_owned());
+    }
     if let Some(polar) = polar {
         deck.ac_sources
             .insert(deck.elements.len() + deck.expansion.element_count(), polar);
@@ -2815,6 +2867,50 @@ pub(super) fn multiplied_current(w: &[&str], multiplier: f64) -> Result<ParsedPr
     primitive(&scope, &Default::default(), w[0], None, &w[1..], None, None)
 }
 
+// Replace only a scalar nominal, keeping modifiers and initial conditions.
+// A model alone, a table or a charge/flux law has no scalar to sweep.
+fn stepped_passive<'a>(
+    cmd: &str,
+    kind: u8,
+    args: &[&'a str],
+    value: &'a str,
+    model: impl Fn(&str) -> bool,
+) -> Result<Vec<&'a str>> {
+    let invalid = || error(format!("cannot .step {cmd} without a scalar nominal value"));
+    let mut keys = args
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[1] == "=")
+        .peekable();
+    let positional = keys.peek().map_or(args.len(), |(i, _)| *i);
+    let mut nominal = None;
+    while let Some((i, pair)) = keys.next() {
+        let key = pair[0].to_ascii_lowercase();
+        if key == "q" || key == "flux" {
+            return Err(invalid());
+        }
+        if key.as_bytes() == [kind] || (kind == b'c' && key == "cap") {
+            let end = keys.peek().map_or(args.len(), |(j, _)| *j);
+            if i + 2 >= end || nominal.replace(i + 2..end).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    let range = match (&args[..positional], nominal) {
+        ([], Some(range)) => range,
+        ([name], Some(range)) if model(name) => range,
+        ([name], None) if model(name) => return Err(invalid()),
+        ([a, _], None) if kind == b'r' && model(a) => 1..2,
+        ([_, b], None) if kind == b'r' && model(b) => 0..1,
+        ([first, ..], None) if !first.eq_ignore_ascii_case("table") => 0..positional,
+        _ => return Err(invalid()),
+    };
+    super::expr::check_syntax(&args[range.clone()].join(" "))?;
+    let mut stepped = args.to_vec();
+    stepped.splice(range, [value]);
+    Ok(stepped)
+}
+
 fn primitive(
     scope: &Scope,
     models: &super::models::ModelTable,
@@ -2954,13 +3050,20 @@ fn primitive(
     let mut args = poly.as_ref().map_or(&w[count..], |poly| &poly.coefficients);
     let mut bias;
     let mut excitation = None;
+    let stepped;
+    if matches!(kind, b'r' | b'c' | b'l') {
+        if let Some(value) = scope.element_steps.get(cmd) {
+            stepped = stepped_passive(cmd, kind, args, value, |key| lookup_model(key).is_some())?;
+            args = &stepped;
+        }
+    }
 
     if matches!(kind, b'v' | b'i') {
         let (source, fields) = split_ac(args);
         bias = source;
         // Use the sweep coordinate as the DC expression before applying
         // current multiplicity. Leave AC and transient clauses intact.
-        if let Some(dc) = scope.source_steps.get(cmd) {
+        if let Some(dc) = scope.element_steps.get(cmd) {
             let end = bias
                 .iter()
                 .position(|v| super::is_waveform(v))

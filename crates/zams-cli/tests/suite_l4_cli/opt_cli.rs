@@ -2590,3 +2590,47 @@ M1 out g 0 0 nb w=2u l=0.6u
     );
     assert!(report.contains("strictly safe nominal"), "{report}");
 }
+
+#[test]
+fn study_commands_apply_element_sweeps_to_each_corner() {
+    let deck = "divider
+.param ra=1k vs=1
+V1 in 0 {vs}
+R1 in out {ra}
+R2 out 0 1k
+.step R2 list 1k 3k
+.op
+.end";
+    let args = "opt case.sp --mode minimax-pvt --param ra=900:1100 --objective v(out) --json";
+    let report = parse(&Case::new(deck).run(&args.split_whitespace().collect::<Vec<_>>(), 0));
+    let summary = &report["summary"];
+    let ra = summary["parameters"]["ra"].number();
+    let corners = summary["corners"].array();
+    assert_eq!(corners.len(), 2);
+    for (row, r) in corners.iter().zip([1000., 3000.]) {
+        assert!((row["objective"].number() - r / (ra + r)).abs() < 1e-14);
+    }
+    let case = Case::new(
+        &deck
+            .replace("1k 3k", "3k")
+            .replace(".op", "C1 out 0 1p\n.tran 0.1n 20n"),
+    );
+    let cmd =
+        "yield case.sp --node out --vary vs=10m --upper 0.53 --samples 512 --target-sigma 3 --json";
+    assert!(case
+        .run(&cmd.split_whitespace().collect::<Vec<_>>(), 4)
+        .contains("strictly safe nominal"));
+    for cmd in [
+        "delta case.sp case.sp",
+        "fork campaign case.sp --at 10n --branch vs=1 --probe v(out)",
+    ] {
+        let args = format!("{cmd} --json");
+        let doc = parse(&case.run(&args.split_whitespace().collect::<Vec<_>>(), 0));
+        let out = if cmd.starts_with("delta") {
+            doc["summary"]["endpoints"]["v(out)"].number()
+        } else {
+            doc["runs"].array()[0]["final_v"].number()
+        };
+        assert!((out - 0.75).abs() < 1e-12, "{cmd}: {out}");
+    }
+}

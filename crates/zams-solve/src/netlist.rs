@@ -2866,6 +2866,8 @@ pub struct SpiceDeck {
     /// The transient analysis requests a charge-based cold start.
     pub tran_uic: bool,
     tran_max_step: Option<f64>,
+    // A direct source step replaces DC only. Its waveform remains intact.
+    stepped_waveform: Option<String>,
     // Original print interval and the initial integration step bound into
     // legacy checkpoints. A caller may replace the public tran interval.
     tran_seed: Option<(f64, f64)>,
@@ -3795,6 +3797,11 @@ impl SpiceDeck {
     pub fn transient_config(&self) -> Result<crate::Config> {
         let (step, stop) = self.tran.ok_or_else(|| error("missing .tran"))?;
         validate_tran_window(step, stop, self.tran_start, self.tran_max_step)?;
+        if let Some(name) = &self.stepped_waveform {
+            return Err(error(format!(
+                "cannot .step waveform source {name} directly, use .step param with a parameterized waveform"
+            )));
+        }
         Ok(crate::Config {
             uic: self.tran_uic,
             method: match self
