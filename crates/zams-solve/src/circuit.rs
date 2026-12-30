@@ -4333,7 +4333,13 @@ impl CircuitBuilder {
             // mesh for opaque devices with their own time dependence.
             memoryless_nonlinear_ramp: traits.nl_static
                 && !storage_rows.contains(&true)
-                && self.devices.iter().any(Device::can_bend_ramp)
+                && (self.devices.iter().any(Device::can_bend_ramp)
+                    || self.arenas.iter().any(|a| {
+                        !a.model_uses_abstime()
+                            && !a.has_accept()
+                            && !a.has_events()
+                            && !a.has_absdelay()
+                    }))
                 && self.sources.iter().any(|(_, _, source)| {
                     matches!(
                         source,
@@ -14584,6 +14590,20 @@ impl Circuit {
     pub fn osdi_node_name(&self, index: usize) -> Option<&str> {
         self.core.layouts.iter().find_map(|l| l.node_name(index))
     }
+    /// Can an interior sample be solved without advancing native history?
+    /// The caller must also exclude storage and delayed circuit elements.
+    pub fn can_project_osdi(&self) -> bool {
+        !self.core.stateful
+            && !self.core.osdi_accept
+            && !self.core.osdi_events
+            && !self.core.osdi_absdelay
+            && self
+                .core
+                .recipes
+                .iter()
+                .all(|(_, report)| report.time_independent && report.periodic_memoryless())
+    }
+
     /// Native terminal voltages without native charge history. A static
     /// output law can jump within a dense step, even with an external load.
     pub fn algebraic_osdi_pins(&self) -> &[bool] {
@@ -18323,6 +18343,11 @@ impl Circuit {
     // the ordinary PWL mesh for prescribed voltages and affine feedthrough.
     // Branch currents aren't part of the algebraic voltage error estimate.
     fn needs_ramp_samples(&self, start: f64, end: f64) -> bool {
+        // A compiled I(V) law can be nonlinear even without a charge row.
+        // Its stamp at the initial bias cannot prove an affine transfer.
+        if self.algebraic_osdi_pins().contains(&true) {
+            return true;
+        }
         let mut bias = self.core.init.clone();
         let mut rails = BTreeMap::new();
         for (law, index) in self.startup_voltage_sources() {

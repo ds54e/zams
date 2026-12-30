@@ -19516,3 +19516,51 @@ endmodule"#,
         }
     }
 }
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1707_memoryless_osdi_divider_samples_the_source_ramp() {
+    let deck = Deck::new("");
+    deck.write(
+        "vcr.va",
+        r#"`include "disciplines.vams"
+module vcr(p,n,c);
+  inout p,n,c;
+  electrical p,n,c;
+  analog I(p,n) <+ V(p,n)/(100+3k*V(c));
+endmodule"#,
+    );
+    compile_osdi_fixture(&deck, &deck.0.join("vcr.va"));
+    for edge in [
+        "PWL(0 0 97n 0 107n 1 500n 1)",
+        "PULSE(0 1 97n 10n 10n 500n 1u)",
+    ] {
+        deck.write(
+            "test.sp",
+            &format!(
+                "static divider\nV1 in 0 {edge}\nN1 in out in m\n.model m vcr\nR2 out 0 1k\n\
+             .tran 100n 500n\n.meas tran v100 find v(out) at=100n\n.end"
+            ),
+        );
+        for method in ["trap", "gear"] {
+            let run = deck.run(
+                "sim",
+                &[
+                    "--osdi",
+                    "model.osdi",
+                    "--probe",
+                    "v(out)",
+                    "--method",
+                    method,
+                ],
+            );
+            let log = String::from_utf8_lossy(&run.stderr).into_owned();
+            let csv = output(run);
+            let measured = log.lines().find_map(|s| s.strip_prefix("v100 = ")).unwrap();
+            // At 100 ns the source is at 0.3 V and both resistors are 1 kOhm.
+            close(measured.parse().unwrap(), 0.15, 1e-4);
+            let printed = csv.lines().nth(1).unwrap().split_once(',').unwrap().1;
+            close(printed.parse().unwrap(), 0.15, 1e-4);
+        }
+    }
+}

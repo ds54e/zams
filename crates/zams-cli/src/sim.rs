@@ -3853,9 +3853,10 @@ fn can_project_algebraic(deck: &LoadedDeck, sim: &Simulator) -> bool {
         && deck.typed.is_empty()
         && deck.rf.lines.is_empty()
         && deck.nports.is_empty()
+        && sim.circuit.can_project_osdi()
         && deck
             .element_kinds()
-            .all(|kind| matches!(kind, 'r' | 'v' | 'i'))
+            .all(|kind| matches!(kind, 'r' | 'v' | 'i' | 'n'))
         && deck.extra.iter().all(|(device, _)| {
             matches!(
                 device,
