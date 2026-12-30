@@ -2913,19 +2913,31 @@ impl Circuit {
         }
     }
 
-    /// Copies still missing from native small-signal outputs. BSIM4 and
+    /// Copies still missing from native small-signal outputs. Berkeley BSIM and
     /// VBIC already include them, as do terminal currents and AC stamps.
     pub fn osdi_opvar_scale(&self, instance: usize) -> Result<f64> {
         let model = self.op_model(instance)?;
-        if zams_osdi::mos::is_psp103(model)
-            || ["bsimbulk", "bsimcmg_va", "bsimsoi_va", "bjt505_va"]
+        if zams_osdi::mos::is_bsim4(model)
+            || zams_osdi::mos::is_bsim3(model)
+            || zams_osdi::vbic_module(model).is_some()
+        {
+            Ok(1.)
+        } else {
+            self.instance_factor(instance, "$mfactor")
+        }
+    }
+
+    /// Custom MOS outputs can include the multiplier themselves. For
+    /// parallel copies use the same unambiguous terminal stamp in all tables.
+    /// Keep the native intrinsic quantities for known per-copy descriptors.
+    pub fn osdi_use_mos_stamp(&self, instance: usize, scale: f64) -> Result<bool> {
+        let model = self.op_model(instance)?;
+        Ok(scale != 1.
+            && !zams_osdi::mos::is_psp103(model)
+            && !["bsimbulk", "bsimcmg_va", "bsimsoi_va"]
                 .iter()
                 .any(|name| model.eq_ignore_ascii_case(name))
-        {
-            self.instance_factor(instance, "$mfactor")
-        } else {
-            Ok(1.)
-        }
+            && self.osdi_mos_terminals(instance).is_some())
     }
 
     /// PSP103 exports vdss and ide (active drain current per copy). Its
@@ -2950,7 +2962,16 @@ impl Circuit {
                 "vsat",
             ],
         )?;
-        let [gm, gds, cgg] = [gm, gds, cgg].map(|v| v.map(|v| v * scale));
+        let [gm, gds, cgg] = if self.osdi_use_mos_stamp(instance, scale)? {
+            let (caps, gm_total, gds_total) = self.osdi_mos_admittance(instance, x)?;
+            [
+                gm.map(|_| gm_total),
+                gds.map(|_| gds_total),
+                cgg.and(Some(caps.cgg()?)),
+            ]
+        } else {
+            [gm, gds, cgg].map(|v| v.map(|v| v * scale))
+        };
         let id = if psp { id.map(|v| v * scale) } else { id };
         let region = if psp {
             vgt.zip(vsat).map(|(drive, margin)| {

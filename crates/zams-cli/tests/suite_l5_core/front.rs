@@ -19417,3 +19417,55 @@ t tran stop=1m step=100u"
         close(voltage(csv.lines().last().unwrap()), last, 1e-12);
     }
 }
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1497_device_tables_count_osdi_copies_once() {
+    let deck = Deck::new(
+        "parallel copies
+.model mm custom_mos
+Vg g 0 0.9
+Vd d 0 1
+N1 d g 0 0 mm
+N3 d g 0 0 mm m=3
+.dc Vg 0.9 0.9 1
+.end",
+    );
+    let model = r#"`include "disciplines.vams"
+module custom_mos(d,g,s,b);
+  inout d,g,s,b;
+  electrical d,g,s,b;
+  (* desc="gm" *) real gm;
+  (* desc="gds" *) real gds;
+  (* desc="cgg" *) real cgg;
+  real ids;
+  analog begin
+    ids = 1m*(V(g,s)-0.4)*(V(g,s)-0.4)*(1+0.1*V(d,s));
+    gm = ddx(ids,V(g));
+    gds = ddx(ids,V(d));
+    cgg = 1f;
+    I(d,s) <+ ids;
+    I(g,s) <+ ddt(1f*V(g,s));
+  end
+endmodule"#;
+    for factor in ["", "$mfactor*"] {
+        let src = model
+            .replace("= ddx", &format!("= {factor}ddx"))
+            .replace("= 1f", &format!("= {factor}1f"));
+        deck.write("mos.va", &src);
+        compile_osdi_fixture(&deck, &deck.0.join("mos.va"));
+        for (cmd, extra) in [("op", "--devices"), ("dc", "--gm-id")] {
+            let csv = output(deck.run(cmd, &[extra, "--osdi", "model.osdi"]));
+            assert_eq!(csv.lines().count(), 3, "{csv}");
+            for (row, m) in csv.lines().skip(1).zip([1., 3.]) {
+                let fields: Vec<_> = row.rsplit(',').collect();
+                let value = |i: usize| fields[i].parse().unwrap();
+                close(value(7), m * 1.1e-3, 1e-17);
+                close(value(6), m * 25e-6, 1e-18);
+                close(value(3), m * 1e-15, 1e-28);
+                close(value(1), m * 0.275e-3, 1e-17);
+                close(value(0), 4., 1e-13);
+            }
+        }
+    }
+}

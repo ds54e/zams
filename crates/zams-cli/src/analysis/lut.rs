@@ -317,24 +317,23 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
                     let mut fields = c.dc_opvars(k, &p.x, keys)?;
                     // The terminal stamp includes overlaps, fringing and all
                     // parallel copies. Only descriptor outputs need scaling.
-                    fields[3] = if family == Some(op::ModelFamily::Psp103) {
-                        Some(c.osdi_caps(k, &p.x)?.cgg()?)
+                    if c.osdi_use_mos_stamp(k, small_signal_scale)? {
+                        let (caps, gm, gds) = c.osdi_mos_admittance(k, &p.x)?;
+                        fields[1..4].copy_from_slice(&[Some(gm), Some(gds), Some(caps.cgg()?)]);
                     } else {
-                        fields[3].map(|v| small_signal_scale * v)
-                    };
+                        for value in fields[1..4].iter_mut().flatten() {
+                            *value *= small_signal_scale;
+                        }
+                        if family == Some(op::ModelFamily::Psp103) {
+                            fields[3] = Some(c.osdi_caps(k, &p.x)?.cgg()?);
+                        }
+                    }
                     let mut values = [0.; 6];
                     for (v, opt) in values.iter_mut().zip(fields) {
                         *v = opt.ok_or("missing MOS operating point field")?
                     }
                     let [id, gm, gds, cgg, vt, vdsat] = values;
-                    [
-                        id,
-                        small_signal_scale * gm,
-                        small_signal_scale * gds,
-                        cgg,
-                        vt_sign * vt,
-                        sat_sign * vdsat,
-                    ]
+                    [id, gm, gds, cgg, vt_sign * vt, sat_sign * vdsat]
                 } else {
                     // Like oppoint, refer all three small-signal quantities to
                     // the outer pins. SPICE saves report intrinsic gm and gds.

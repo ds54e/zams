@@ -132,13 +132,7 @@ fn rows(
             }
             let family = op::ModelFamily::classify(info.name);
             let scale = c.osdi_opvar_scale(i)?;
-            // A custom model can export gm/gds per copy or already
-            // scaled. Compare like quantities with the assembled Cgg.
-            let stamp = if matches!(family, op::ModelFamily::Other | op::ModelFamily::OtherPsp)
-                && scale == 1.
-                && c.osdi_mos_terminals(i).is_some()
-                && c.osdi_width_multiplier(i)? != 1.
-            {
+            let stamp = if c.osdi_use_mos_stamp(i, scale)? {
                 c.osdi_mos_admittance(i, x)
                     .map(|(caps, gm, gds)| (caps, Some((gm, gds))))
             } else {
