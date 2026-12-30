@@ -3630,12 +3630,14 @@ impl CircuitBuilder {
     // nonzero harmonic this is the same row divided by jω.
     // At DC (including HB bin zero) it selects the otherwise undetermined
     // current split. Shooting has no neutral mode.
-    fn constrain_parallel_flux(&mut self) -> Result<BTreeMap<Node, FluxLoop>> {
+    fn constrain_parallel_flux(
+        &mut self,
+        laws: &BTreeMap<Node, (Node, Node, usize)>,
+    ) -> Result<BTreeMap<Node, FluxLoop>> {
         let mut first = BTreeMap::new();
         let mut loops = BTreeMap::new();
         // Prefer a scalar tree, including its mutual terms. For two
         // behavioral windings bind_flux_constraint sets the scale.
-        let laws = self.winding_laws();
         let behavioral = laws.iter().map(|(&row, &(p, n, _))| (p, n, row, 0.));
         for (p, n, row, l) in self.inductors.iter().copied().chain(behavioral) {
             let (pin, tree, other) = *first.entry((p.min(n), p.max(n))).or_insert((p, row, l));
@@ -3887,7 +3889,8 @@ impl CircuitBuilder {
         let numerical_shunts = shunt_start..self.linear_branches.len();
         self.stamp_stiff_links();
         self.constrain_jumper_loops();
-        let flux_loops = self.constrain_parallel_flux()?;
+        let winding_laws = self.winding_laws();
+        let flux_loops = self.constrain_parallel_flux(&winding_laws)?;
         // A parallel chord already has an integrated flux constraint in place of KVL.
         self.ideal_turns
             .retain(|s, (p, _)| !flux_loops.contains_key(p) && !flux_loops.contains_key(s));
@@ -4350,6 +4353,7 @@ impl CircuitBuilder {
                     )
                 }),
             has_behavioral_sources: !behavioral_sources.is_empty(),
+            has_winding_laws: !winding_laws.is_empty(),
             difference_inputs: self.difference_inputs,
             aperiodic_behavioral_sources: behavioral_sources
                 .iter()
@@ -5075,6 +5079,7 @@ struct DeviceLaws {
     flux_loops: BTreeMap<Node, FluxLoop>,
     die: thermal::Die,
     has_behavioral_sources: bool,
+    has_winding_laws: bool,
     difference_inputs: BTreeMap<Node, [Node; 2]>,
     aperiodic_behavioral_sources: Vec<usize>,
     passive_rlc: bool,
@@ -18072,7 +18077,9 @@ impl Circuit {
             .get_or_init(|| self.capacitive_drives())
             .iter()
             .any(|&index| changed(&self.core.sources[index].2))
-            || (!self.core.inductors.is_empty()
+            // L(i) uses a derivative auxiliary instead of a scalar winding
+            // stamp, but the same current slope fixes its outgoing voltage.
+            || ((!self.core.inductors.is_empty() || self.core.has_winding_laws)
                 && self.core.sources.iter().any(|(p, n, source)| {
                     // Voltage sources inject into a branch row. Independent
                     // currents inject into nodal KCL (in either orientation).

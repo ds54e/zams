@@ -313,6 +313,43 @@ mod boundary {
     }
 
     #[test]
+    fn forced_winding_starts_at_outgoing_voltage_before_receiver_sampling() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(input a); endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"a","node":"b",
+            "vdiff_low":0.64,"vdiff_high":0.65,"ref_node":"0"}]}}}"#,
+        );
+        // The zero coefficient folds to a scalar winding. Keep a live L(i)
+        // too. At 1 mA its variation is at most 1 ppm (< 1 uV at the peak).
+        for law in [
+            "L='100u*(1+0.001*i(L1))'",
+            "L='100u*(1+0*i(L1))'",
+            "100u",
+            "flux='100u*x'",
+        ] {
+            b.put(
+                "dut.sp",
+                &format!(
+                    "choke\nVdd vdd 0 1\nI1 0 b SIN(0 1m 1meg)\nL1 b x {law}\nR1 x 0 50\n\
+                          .tran 1n 2u\n.meas tran mx max v(b)\n.end\n"
+                ),
+            );
+            let out = repeat(&b, &["--digital-backend", "icarus"]);
+            let peak = 0.05_f64.hypot(std::f64::consts::TAU * 0.1);
+            let edges = edges(&b.bytes("cosim.events"), "a");
+            assert!(
+                edges.is_empty() && (scalar(&out, "mx") - peak).abs() < 1e-5,
+                "{law}: {edges:?} {out}"
+            );
+        }
+    }
+
+    #[test]
     fn bare_defines_have_numeric_values_in_cli_and_filelists() {
         let b = Bench::new();
         b.put(
