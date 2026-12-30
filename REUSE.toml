@@ -6,7 +6,7 @@ version = 1
 path = [
     ".github/actions/setup-zams/action.yml", ".github/workflows/public-ci.yml",
     ".github/workflows/release.yml", ".gitignore", "Cargo.lock", "Cargo.toml",
-    "AGENTS.md", "llms.txt",
+    "AGENTS.md",
     "CHANGELOG.md", "CONTRIBUTING.md", "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
     "crates/**", "scripts/**", "tests_icarus_vpi/**", "tools/**",
     "docs/**",  # Includes docs/cli-help.txt and docs/benchmarks.json

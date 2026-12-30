@@ -128,10 +128,16 @@ for crate, dep in parse_toml(read(capi_manifest)).get("dependencies", {}).items(
     if not isinstance(dep, dict) or "path" not in dep:
         fail(f"{capi_manifest}: expected a path dependency for {crate}")
 
-# README.md parity
-readme = open("README.md", encoding="utf-8").read()
-if f"Zams v{ver} is pre-1.0." not in readme:
+# The latest measured SAR ADC release stays pinned until the next AWS run.
+sar_version = "0.42.0"
+readme = read("README.md")
+if f"pin Zams v{ver} for automation." not in readme:
     fail(f"README.md missing v{ver} parity")
+unexpected = set(re.findall(r"v\d+\.\d+\.\d+", readme)) - {f"v{ver}", f"v{sar_version}"}
+if unexpected:
+    fail(f"README.md: unexpected versions {sorted(unexpected)}")
+if "signoff" in readme.lower():
+    fail("README.md must not claim signoff")
 if f"zams {ver}" not in open("docs/cli.md", encoding="utf-8").read():
     fail(f"docs/cli.md missing 'zams {ver}' parity")
 if "developed in the open" in readme.lower():
@@ -152,6 +158,7 @@ if os.path.exists(public_ci_path):
 
 # Match each release pin exactly, including both examples and defaults.
 pins = {
+    "README.md": (r"(?:download/|zams-|pin Zams |release-notes/)(v\d+\.\d+\.\d+)", [f"v{ver}"] * 5),
     "scripts/check_release.sh": (r"^[ \t]*version=(.*)$", [ver]),
     ".github/actions/setup-zams/action.yml": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 2),
     ".github/workflows/release.yml": (r'Expected a release tag such as (\S+) or (\S+)"',
@@ -233,7 +240,6 @@ for path, phrases in {
     "docs/cosim.md": (f"Veryl `{veryl}` runner with Rust {rust}",
                       f"Celox `{celox}` runner uses Rust {celox_rust}",
                       f"rustup toolchain install {rust} {celox_rust}", f"Celox pins Rust {celox_rust}"),
-    "llms.txt": (f"Celox {celox} companion uses Rust {celox_rust}",),
 }.items():
     body = " ".join(read(path).split())
     for phrase in phrases:
@@ -287,15 +293,15 @@ for rel in ("docs/cli-help.txt", "docs/benchmarks.json", notes):
         fail(f"missing tracked public reference: {rel}")
 if {f for f in tracked if posixpath.basename(f) == "cli-help.txt"} != {"docs/cli-help.txt"}:
     fail("docs/cli-help.txt must be the only CLI help transcript")
-docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md") or f == "llms.txt"}
+docs = {f: read(f) for f in sorted(tracked) if f.endswith(".md")}
 if not docs[notes].startswith(f"# Zams v{ver}\n"):
     fail(f"{notes}: expected heading for Zams v{ver}")
 provenance = "docs/provenance.md"
 reports = {"docs/status.md", "docs/subsystems.md"}
 sealed = reports | {provenance}
 history_page = "docs/benchmarks-history.md"
-pages = {f for f in docs if f.startswith("docs/")} - sealed - {"docs/CHANGELOG.md"}
-roots = {"README.md", "llms.txt", "AGENTS.md"}
+roots = {"README.md", "docs/README.md", "AGENTS.md"}
+pages = {f for f in docs if f.startswith("docs/")} - sealed - {"docs/CHANGELOG.md", "docs/README.md"}
 active = roots | pages
 examples = "crates/zams-cli/examples/"
 checked_docs = set(docs) - reports
@@ -504,14 +510,11 @@ for rel, body in prose.items():
 repo_url = "https://github.com/ds54e/zams"
 required_badges = {
     repo_url + "/actions/workflows/public-ci.yml/badge.svg": repo_url + "/actions/workflows/public-ci.yml",
-    "https://img.shields.io/github/v/release/ds54e/zams": repo_url + "/releases",
-    "https://img.shields.io/badge/License-Apache%202.0-blue": "LICENSE",
 }
-badges = {src.split("?")[0]: link for src, link in
-          re.findall(r"\[!\[[^\]]*\]\(([^)]+)\)\]\(([^)]+)\)", readme)}
-for src, link in required_badges.items():
-    if badges.get(src) != link:
-        fail(f"missing or misdirected badge {src}")
+badges = [(src.split("?")[0], link) for src, link in
+          re.findall(r"\[!\[[^\]]*\]\(([^)]+)\)\]\(([^)]+)\)", readme)]
+if len(badges) != 1 or dict(badges) != required_badges or "img.shields.io" in readme:
+    fail("README.md: expected only the Public CI badge linked to its workflow")
 
 # G2. Preserve both sides of the permanent links from the sealed evidence.
 for fragment, target in (("published-evidence", "benchmarks.md#published-evidence"),
@@ -521,38 +524,41 @@ for fragment, target in (("published-evidence", "benchmarks.md#published-evidenc
     if len(rows) != 1 or links_in(rows[0]) != [target]:
         fail(f"{provenance}#{fragment} must link to {target}")
 
-# Each index must link directly to the same pages in the same order.
+# The documentation index links directly to each sibling guide in order.
 groups = {
     "Guides": ("cli checks netlists sweeps analyses rf sensitivity oscillators pmic emir "
                "sta-paths reliability pdk cosim cosim-checks integrations"),
     "Reference": "contract schemas limits",
     "Project & Evidence": "benchmarks benchmarks-history verification roadmap",
 }
+index = prose["docs/README.md"]
 indexed = set()
 for title, names in groups.items():
-    expected = [f"docs/{name}.md" for name in names.split()]
-    indexed.update(expected)
-    for rel in ("llms.txt", "README.md"):
-        section = prose[rel].partition(f"\n## {title}\n")[2].split("\n## ", 1)[0]
-        linked = [unquote(urlsplit(link.strip("<>")).path) for link in links_in(section)]
-        if linked != expected:
-            fail(f"{rel}: {title} should link directly to {expected}, found {linked}")
+    expected = [f"{name}.md" for name in names.split()]
+    indexed.update(f"docs/{name}" for name in expected)
+    section = index.partition(f"\n## {title}\n")[2].split("\n## ", 1)[0]
+    linked = links_in(section)
+    if linked != expected:
+        fail(f"docs/README.md: {title} should link directly to {expected}, found {linked}")
 if indexed != pages:
-    fail(f"llms.txt: active page inventory mismatch: {sorted(pages ^ indexed)}")
+    fail(f"docs/README.md: active page inventory mismatch: {sorted(pages ^ indexed)}")
+siblings = [link for link in links_in(index) if "/" not in link and link.endswith(".md")]
+if len(siblings) != len(pages):
+    fail("docs/README.md: link to each sibling guide exactly once")
 
 # G3. Only indexed Markdown pages count toward the guide limit. This excludes
 # sealed status/subsystems reports, timings.json, cli-help.txt and changelogs.
 # The benchmark archive retains its separate history budget.
-for rel, cap in {"README.md": 130, "AGENTS.md": 30, "llms.txt": 80, provenance: 15}.items():
+for rel, cap in {"README.md": 70, "AGENTS.md": 30, "docs/README.md": 80, provenance: 15}.items():
     if len(docs[rel].splitlines()) > cap:
         fail(f"{rel}: exceeds {cap} lines")
-for rel in sorted(pages | {"llms.txt"}):
+for rel in sorted(pages | {"docs/README.md"}):
     size = Path(rel).stat().st_size
-    cap_kib = {"llms.txt": 8, history_page: 64}.get(rel, 32)
+    cap_kib = {"docs/README.md": 8, history_page: 64}.get(rel, 32)
     if size > cap_kib * 1024:
         fail(f"{rel}: {size} bytes exceeds {cap_kib} KiB")
 raw_root = "https://raw.githubusercontent.com/ds54e/zams/"
-for page in ("README.md", "llms.txt", "docs/checks.md"):
+for page in ("docs/checks.md",):
     urls = re.findall(re.escape(raw_root) + r"[^\s)]*", docs[page])
     if not urls or any(not url.startswith(f"{raw_root}v{ver}/") for url in urls):
         fail(f"{page} must pin raw links to the package release tag")
@@ -574,9 +580,8 @@ if primary != {name for name, _ in rows} or any(f"{cmd} --help" not in topics fo
 if "zams study equiv --pvt MANIFEST.json" not in topics["study --help"]:
     fail("study --help must expose PVT equivalence")
 help_header = f"# Zams v{ver} Verbatim CLI Help (Generated from release binary)\n"
-if (not help_text.startswith(help_header) or topics["--version"] != f"zams {ver}\n"
-        or not docs["llms.txt"].startswith(f"# Zams {ver}\n")):
-    fail("CLI transcript or llms.txt version mismatch")
+if not help_text.startswith(help_header) or topics["--version"] != f"zams {ver}\n":
+    fail("CLI transcript version mismatch")
 
 # Freeze the topic inventory even in the docs-only job. A flag belonging to
 # another command (or a mention in a different mode) is not sufficient.
@@ -619,7 +624,7 @@ if retired.search(help_text):
 # also describe standalone options belonging to a companion tool.
 cli_docs = active | {"CONTRIBUTING.md", notes} | {f for f in docs if f.startswith(examples)}
 external_tool = re.compile(
-    r"(?:^|[\s/|])(?:ngspice|cargo|rustup|git|tar|sha256sum|celox-cosim|zams-bench(?:\.sh)?|"
+    r"(?:^|[\s/|])(?:ngspice|cargo|rustup|git|curl|tar|sha256sum|celox-cosim|zams-bench(?:\.sh)?|"
     r"flight_diff\.py|pdk_diff\.py|setup_osdi_toolchain\.sh|check_char\.sh|stage\.py|prepare_bsim4_ecl\.py)(?=\s)"
 )
 peer_flags = {
@@ -663,10 +668,14 @@ def check_invocation(rel, line, args):
     if unknown:
         fail(f"{rel}: unknown {cmd} flag {sorted(unknown)} in {line}")
 
+def shell_fences(rel):
+    for block in fences.finditer(docs[rel]):
+        if block[2].strip().lower() in ("bash", "sh", "shell", "console", "zsh"):
+            yield block
+
 def shell_blocks(rel):
-    for _, language, body in fences.findall(docs[rel]):
-        if language.strip().lower() in ("bash", "sh", "shell", "console", "zsh"):
-            yield body.replace("\\\n", " ")
+    for block in shell_fences(rel):
+        yield block[3].replace("\\\n", " ")
 
 def check_example(rel, line):
     # Check shell commands even in pipelines with external tools. In prose,
@@ -723,8 +732,6 @@ for row in table[2:]:
 
 # G6. Check each baseline separately. Missing measurements must stay null.
 data = json.loads(read("docs/benchmarks.json"))
-# The latest measured SAR ADC release stays pinned until the next AWS run.
-sar_version = "0.42.0"
 history = docs[history_page]
 b01 = data["b01"]
 ng = b01["ngspice_47_klu_s"]
@@ -912,23 +919,47 @@ def check_aws_run(label, run, previous, evidence, unified, version):
 
 def check_readme_benchmarks(aws, overview):
     summary = benchmark_section("README.md", "## Benchmarks")
-    expected = ["| Case | ngspice-47 | Zams | Speedup |", "| --- | ---: | ---: | ---: |"]
-    for extraction, preset, ng_time, zams_time, speedup, *_ in overview[1:]:
-        mode = "signoff" if preset == "ax" else "fast"
-        case = f"{extraction.partition(' PEX')[0]} (`{preset}` {mode})"
-        expected.append(f"| {case} | {ng_time} | {zams_time} | **{speedup}** |")
-    if [line for line in summary.splitlines() if line.startswith("|")] != expected:
-        fail("README.md: expected four-column SAR ADC table matching benchmarks.json")
+    if re.search(r"\*\*|__|<(?:strong|b)\b", summary, re.I):
+        fail("README.md: no bold text in Benchmarks")
+    expected = ["| Extraction | Simulator (8T) | Wall | vs ngspice | Max edge Δ / RMSE |",
+                "| --- | --- | ---: | ---: | ---: |"]
+    reltol = f"(`reltol={aws['reltol']}`)"
+    mx = f"(`reltol ≥ {aws['mx_reltol_min']}`, {aws['mx_ticer_ghz']} GHz TICER)"
+    for label, deck in (("Full-RC", aws["full_rc"]), ("C-only", aws["c_only"])):
+        ng = deck["ngspice"]["wall_median_s"]
+        expected.append(f"| {label} | {aws['reference']} {reltol} | {ng:.2f} s | 1.0× | reference |")
+        for run in deck["runs"]:
+            preset, zams = run["preset"], run["wall_median_s"]
+            settings = reltol if preset == "ax" else mx
+            speedup = f"{run['wall_speedup']:.1f}"
+            if f"{round(ng, 2) / round(zams, 2):.1f}" != speedup:
+                fail(f"README.md: {label} {preset} speedup disagrees with displayed wall times")
+            expected.append(f"| {label} | Zams `{preset}` {settings} | {zams:.2f} s | {speedup}× | "
+                            f"{run['max_abs_edge_ps']:.2f} ps / {run['rmse_mv']:.3f} mV |")
+
+    def check_table(page, section, allowed):
+        rows = [line for line in section.splitlines() if line.lstrip().startswith("|")]
+        if rows not in allowed or "\n".join(rows) not in section:
+            fail(f"{page}: expected a single SAR ADC table matching benchmarks.json")
+
+    check_table("README.md", summary, [expected])
     release_summary = benchmark_section(notes, f"## Benchmarks (unchanged since v{sar_version})")
-    release_rows = [line for line in release_summary.splitlines() if line.startswith("|")]
-    if release_rows[:len(expected)] != expected:
-        fail(f"{notes}: expected four-column SAR ADC table matching README.md")
+    allowed = [expected]
+    if ver == "0.66.0":
+        # This release already shipped the four-column table.
+        legacy = ["| Case | ngspice-47 | Zams | Speedup |", "| --- | ---: | ---: | ---: |"]
+        for extraction, preset, ng_time, zams_time, speedup, *_ in overview[1:]:
+            mode = "signoff" if preset == "ax" else "fast"
+            case = f"{extraction.partition(' PEX')[0]} (`{preset}` {mode})"
+            legacy.append(f"| {case} | {ng_time} | {zams_time} | **{speedup}** |")
+        allowed.append(legacy)
+    check_table(notes, release_summary, allowed)
     anchor = f"docs/benchmarks.md#v{sar_version.replace('.', '')}-sky130-11-bit-sar-adc"
     for page, section in (("README.md", summary), (notes, release_summary)):
         if f"Zams v{sar_version}" not in section:
             fail(f"{page}: label the SAR ADC measurements with Zams v{sar_version}")
     for value in (aws["circuit"], aws["platform"], aws["instance"], "8 threads per simulator",
-                  "5 conversions (`976.5625 ns`)", "5/5 ngspice ADC codes", f"]({anchor})"):
+                  "5 conversions over `976.5625 ns`", "5/5 ngspice ADC codes", f"]({anchor})"):
         if value not in summary:
             fail(f"README.md: missing AWS benchmark value {value}")
     # Keep methodology and waveform details in the release notes and benchmark guide.
@@ -1246,10 +1277,16 @@ def literal_files(block):
         (work / name).write_text(body, encoding="utf-8")
 
 def invocation(block, prefix, env=os.environ):
-    matches = [line for line in block.splitlines() if line.startswith("zams " + prefix)]
+    matches = []
+    words = prefix.split()
+    for line in block.splitlines():
+        if re.match(r"^(?:\./)?zams(?=[ \t]|$)", line):
+            args = shlex.split(line.rstrip().removesuffix("&&"))[1:]
+            if args[:len(words)] == words:
+                matches.append(args)
     if len(matches) != 1:
         fail(f"expected one quickstart invocation for {prefix}")
-    return run(*shlex.split(matches[0])[1:], env=env)
+    return run(*matches[0], env=env)
 
 def near(actual, target, tolerance, label):
     if not math.isclose(float(actual), target, abs_tol=tolerance):
@@ -1266,9 +1303,18 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     if transcript != help_text:
         fail("unexpected transcript framing")
 
-    summary = invocation(next(shell_blocks("README.md")), "demo")
-    if "divider_v = 1.00000000e0" not in summary or "rc_at_1us_v" not in summary:
-        fail("unexpected demo result")
+    demo = next(shell_fences("README.md"), None)
+    output = demo and fences.match(readme[demo.end():].lstrip())
+    if not output or output[2].strip() != "text":
+        fail("README.md: follow the demo command with its text output")
+    summary = invocation(demo[3], "demo")
+    for name in ("divider_v", "rc_at_1us_v", "rc_final_v"):
+        pattern = rf"^ +\.meas {name} = (\S+)$"
+        actual = re.findall(pattern, summary, re.M)
+        if len(actual) != 1 or actual != re.findall(pattern, output[3], re.M):
+            fail(f"README.md: {name} differs from zams demo")
+    if "divider_v = 1.00000000e0" not in summary:
+        fail("unexpected demo divider voltage")
     near(re.search(r"rc_at_1us_v = (\S+)", summary)[1], 0.63, 0.01, "demo RC voltage")
     rc = next(b for b in shell_blocks("docs/netlists.md") if "cat > rc.sp " in b)
     literal_files(rc)

@@ -1,10 +1,10 @@
 AGENTS.md
-llms.txt
 README.md
 CHANGELOG.md
 CONTRIBUTING.md
 crates/zams-cli/examples/README.md
 crates/zams-cli/examples/characterization.md
+docs/README.md
 docs/analyses.md
 docs/benchmarks-history.md
 docs/benchmarks.md

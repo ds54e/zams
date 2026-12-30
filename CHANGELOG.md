@@ -123,7 +123,7 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 - **Yield and device models.** High-sigma analysis uses defensive mixture importance sampling to estimate the chance of failing any of several specifications. The solver batches eight Monte Carlo transients on a shared time grid and adds 8-lane SIMD evaluators for reduced FinFET and RF compact models.
 - **Interconnects.** Reduce passive RLC networks with SPRIM and audit or project sampled Touchstone data for up to 256 ports. Modal RC reduced-order model (ROM) certificates check passivity and step response.
 - **Power and memory.** The solver API certifies fixed-clock PMIC load-step envelopes. For 6T SRAM arrays, it folds dormant MOS1 cells into shared bitline loads and replays intervals that fail validation.
-- **Benchmarks and guides.** The standalone [fair benchmark harness](tools/zams-fair-bench) pairs timings with waveform accuracy checks. The [pre-1.0 guides](README.md#guides) now share a task index with [llms.txt](llms.txt). See the [release notes](.github/release-notes/v0.43.0.md) for examples and limits.
+- **Benchmarks and guides.** The standalone [fair benchmark harness](tools/zams-fair-bench) pairs timings with waveform accuracy checks. The [pre-1.0 guides](https://github.com/ds54e/zams/blob/04d2c8a1d29d2d9a430e693bbc62da4386c3c26b/README.md#guides) now share a task index with [llms.txt](https://github.com/ds54e/zams/blob/04d2c8a1d29d2d9a430e693bbc62da4386c3c26b/llms.txt). See the [release notes](.github/release-notes/v0.43.0.md) for examples and limits.
 
 ## 0.42.0 (2026-12-26)
 
@@ -719,7 +719,7 @@ The six Zams crates and the CLI shipped as `0.3.0`.
 
 ## [0.2.0] - 2026-12-11
 
-The six Zams crates and the CLI shipped as `0.2.0`. The standalone Icarus solver bridge stayed at `0.1.0` and used the `0.2.0` solver. See the [release scope](README.md#release-scope) for maturity levels.
+The six Zams crates and the CLI shipped as `0.2.0`. The standalone Icarus solver bridge stayed at `0.1.0` and used the `0.2.0` solver. See the [release scope](https://github.com/ds54e/zams/blob/33c3ec7b8997f28349b838d805af37b39a8b4d8f/README.md#release-scope) for maturity levels.
 
 - **RF and periodic analysis.** Added two-tone and autonomous harmonic balance, two-tone PAC and PXF, phase noise and jitter readouts, load-pull and large-signal scattering sweeps, and modulated carrier envelopes with adaptive stepping.
 - **Models and networks.** Added lossy modal transmission lines, typed Verilog-A Laplace filters, transient white noise, and solver APIs for flicker noise and finite pole-zero extraction.

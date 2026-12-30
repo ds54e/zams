@@ -1,81 +1,66 @@
 # Zams
 
 [![Public CI](https://github.com/ds54e/zams/actions/workflows/public-ci.yml/badge.svg?branch=main)](https://github.com/ds54e/zams/actions/workflows/public-ci.yml)
-[![Release](https://img.shields.io/github/v/release/ds54e/zams?label=release&color=informational)](https://github.com/ds54e/zams/releases)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-**Zams** is a fast, open-source circuit simulator for analog and mixed-signal design. Run SPICE and Spectre netlists, use [built-in BSIM4](docs/pdk.md#built-in-bsim4) or open-PDK models via OSDI, and co-simulate with SystemVerilog and Veryl.
+Zams is an open-source (Apache-2.0) circuit simulator for analog and mixed-signal design, written in Rust as a single offline binary. It complements ngspice (used as reference) by running subsets of SPICE and Spectre, providing a built-in BSIM4 model, loading compiled Verilog-A compact models through OSDI, and co-simulating with SystemVerilog and Veryl.
 
 ## Quickstart
 
-[Install Zams](docs/cli.md#install), then run the built-in circuit. It needs no files or model downloads.
+In a new, empty directory on Linux `x86_64`, download Zams and run the built-in demo (no input files or PDK required):
 
 ```sh
-zams demo
+curl -fsSLO https://github.com/ds54e/zams/releases/download/v0.66.0/zams-v0.66.0-linux-x86_64.tar.gz &&
+tar -xzf zams-v0.66.0-linux-x86_64.tar.gz zams &&
+./zams demo
 ```
 
-Look for a 1 V divider output and about 0.63 V on the capacitor after 1 µs. Next, [simulate an RC deck and find its first crossing](docs/netlists.md#standalone-rc-example).
+```text
+Zams demo · Voltage divider (2 V, equal resistors) and RC transient (τ = 1 μs)
+op  1 point
+  .meas divider_v = 1.00000000e0
+tran  501 points
+  .meas rc_at_1us_v = 6.31936796e-1
+  .meas rc_final_v = 9.93258962e-1
+```
 
-## Why Zams
+SHA-256 verification, Linux `aarch64`, macOS, Windows and Cargo builds: [Install guide](docs/cli.md#install). Next: [run an RC deck](docs/netlists.md#standalone-rc-example).
 
-- **Built for heavy netlists.** Run post-layout circuits and designs with thousands of transistors on multiple cores.
-- **Open-PDK support.** Simulate SKY130, GF180MCU and IHP SG13G2, with results checked against ngspice.
-- **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
-- **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
+## What it supports
 
-## Release scope
-
-Zams v0.66.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
-
-Use [`--preset vx`](docs/cli.md#presets-and-accuracy) to skip idle OSDI devices while conserving charge. On a 23.7k-node full-RC SKY130 SAR (standard BSIM4 OSDI, 8 threads, [raw data](docs/benchmarks-v0580-vx.json)), `vx` ran 1.589× as fast as `mx` and matched all five codes. The largest crossing shift was 68.6 ps. Check critical edges against `cx`.
-
-[Optimize across corners](docs/cli.md#sizing-edits-and-rpc), compare SPEF revisions, characterize CMOS cells or [sweep cloned C and Python sessions](tools/zams-capi/README.md#clone-sessions-and-sweep-in-parallel). See the [release notes](.github/release-notes/v0.66.0.md) for measurements and limits and the [changelog](CHANGELOG.md) for release history.
+| Area | Support |
+| --- | --- |
+| Netlists | SPICE and Spectre subsets; batch `.control`; JSON (`--json`) and ZWF/FST/RAW/NumPy outputs |
+| Models | Built-in quasi-static BSIM4.8.3 (levels 14 and 54); compiled Verilog-A compact models via OSDI |
+| Open PDKs | SKY130, GF180MCU and IHP SG13G2 (user-supplied model cards and OSDI libraries; see [PDKs](docs/pdk.md)) |
+| Analyses | OP, DC, AC, transient, noise, S-parameters, PSS, PNOISE, HB, STB, Monte Carlo, adjoint sensitivity |
+| Co-simulation | SystemVerilog (Xezim, Icarus Verilog, Verilator) and Veryl (Veryl, Celox) with transistor-level circuits |
+| Integrations | Xschem, CACE, GTKWave, Surfer, plus a C99 API (`libzams`) and Python wrapper (`pyzams`) |
 
 ## Benchmarks
 
-**SKY130 11-bit SAR ADC** · Zams v0.42.0 · 5 conversions (`976.5625 ns`) · AWS EC2 `c8a.2xlarge` · 8 threads per simulator
+SKY130 11-bit SAR ADC (Full-RC: 23,742 nodes, 606 BSIM4 OSDI devices; 5 conversions over `976.5625 ns`; AWS EC2 `c8a.2xlarge`; 8 threads per simulator). Measured with Zams v0.42.0 (3-run medians) against cached ngspice-47 KLU baselines (3 Full-RC runs, 2 C-only runs); not re-measured since v0.42.0.
 
-| Case | ngspice-47 | Zams | Speedup |
-| --- | ---: | ---: | ---: |
-| Full-RC (`ax` signoff) | 545.383 s | 55.628 s | **9.80×** |
-| Full-RC (`mx` fast) | 545.383 s | 16.494 s | **33.06×** |
-| C-only (`ax` signoff) | 359.525 s | 39.084 s | **9.20×** |
-| C-only (`mx` fast) | 359.525 s | 16.242 s | **22.13×** |
+| Extraction | Simulator (8T) | Wall | vs ngspice | Max edge Δ / RMSE |
+| --- | --- | ---: | ---: | ---: |
+| Full-RC | ngspice-47 KLU (`reltol=1e-4`) | 545.38 s | 1.0× | reference |
+| Full-RC | Zams `ax` (`reltol=1e-4`) | 55.63 s | 9.8× | 6.52 ps / 2.425 mV |
+| Full-RC | Zams `mx` (`reltol ≥ 2.5e-4`, 10 GHz TICER) | 16.49 s | 33.1× | 247.72 ps / 45.481 mV |
+| C-only | ngspice-47 KLU (`reltol=1e-4`) | 359.53 s | 1.0× | reference |
+| C-only | Zams `ax` (`reltol=1e-4`) | 39.08 s | 9.2× | 10.34 ps / 2.385 mV |
+| C-only | Zams `mx` (`reltol ≥ 2.5e-4`, 10 GHz TICER) | 16.24 s | 22.1× | 258.83 ps / 46.058 mV |
 
-Both presets match 5/5 ngspice ADC codes on each extraction. Full-RC maximum edge error is 6.52 ps with `ax` and 247.72 ps with `mx`. See the [three-run medians, cached baselines and waveform errors](docs/benchmarks.md#v0420-sky130-11-bit-sar-adc).
+All Zams runs matched 5/5 ngspice ADC codes. `mx` loosens tolerances and applies RC reduction, so its speedups are not equal-accuracy comparisons. Δ and RMSE measure `v(dv)` difference from ngspice, not silicon error. This is one circuit; speedups on other circuits will differ. See [full methodology, run spread and history](docs/benchmarks.md#v0420-sky130-11-bit-sar-adc).
 
-## Guides
+## Limits
 
-- [CLI](docs/cli.md) and [checks](docs/checks.md) — Install Zams, run decks, check results and query waveforms.
-- [Netlists](docs/netlists.md) and [sweeps](docs/sweeps.md) — Write SPICE or Spectre, measure signals, extract RC and restart transients.
-- [Analyses](docs/analyses.md) and [RF](docs/rf.md) — Run DC, AC and yield studies, characterize cells and measure eyes.
-- [Sensitivity](docs/sensitivity.md) — Differentiate shared parameters, rank wires and replay transient adjoints.
-- [Oscillators](docs/oscillators.md) — Check startup, trim frequency and measure phase noise or jitter.
-- [Power converters](docs/pmic.md) — Measure switching stability, loop gain and PMIC limits.
-- [EM and IR drop](docs/emir.md) — Check wire current, supply drop and self-heating.
-- [Timing paths](docs/sta-paths.md) — Verify frozen OpenSTA paths and write SDF.
-- [Reliability](docs/reliability.md) — Estimate rare failures, check assertions and model aging.
-- [Models and PDKs](docs/pdk.md) — Use built-in BSIM4, export passive RC or stage and qualify a kit.
-- [Co-simulation](docs/cosim.md) — Connect HDL, map pins, choose a runner and restore a run.
-- [Co-simulation checks](docs/cosim-checks.md) — Set timing limits, observe RTL, inspect supply rails and sample AC or loop gain.
-- [Integrations](docs/integrations.md) — Run SPICE from C or Python and use Xschem, CACE, GTKWave or Surfer.
+- **Pre-1.0, best-effort maintenance (no SLA):** CLI flags, JSON schemas and runner protocols may change between releases; pin Zams v0.66.0 for automation.
+- **Checked against ngspice, not silicon:** Comparisons check agreement with ngspice-47 on selected circuits, not foundry qualification or tapeout verification.
+- **Model and OSDI boundaries:** Built-in BSIM4.8.3 excludes device noise and parameter sensitivities (use `bsim4_ecl.osdi`; see [Open PDKs](docs/pdk.md)). OSDI libraries run as native in-process code — load only trusted builds ([SECURITY.md](SECURITY.md)).
+- **Preset and determinism scope:** `mx` loosens tolerances and applies RC reduction (do not use for tight edge timing; unsupported for checkpointed adjoints). Bitwise-identical results across thread counts (`zams cert`) hold only for the same host, Zams binary and OSDI build.
+- **Solver and dialect limits:** SPICE, Spectre and typed Verilog-AMS coverage is partial, and large sparse LU solves are subject to storage budgets — see [Simulation limits](docs/limits.md).
 
-## Reference
+## Documentation
 
-- [CLI and data contract](docs/contract.md) — Look up exit codes, JSON versions, waveforms and the runner protocol.
-- [Schemas](docs/schemas.md) — Build study plans, grade corners and interpret JSON reports.
-- [Limits](docs/limits.md) — Diagnose errors and check model, solver or platform restrictions.
-
-## Project & Evidence
-
-- [Benchmarks](docs/benchmarks.md) — Cite current measurements, methodology and sealed reports.
-- [Benchmark history](docs/benchmarks-history.md) — Compare earlier SAR ADC runs, profiles and waveform errors.
-- [Verification](docs/verification.md) — Compare solver traces and verify Linux releases and OSDI archives.
-- [Roadmap](docs/roadmap.md) — Review planned work and promotion criteria.
-
-## Working with Zams
-
-For an agent, start with [llms.txt](llms.txt) or its [release copy](https://raw.githubusercontent.com/ds54e/zams/v0.66.0/llms.txt).
-See [Contributing](CONTRIBUTING.md) to report a problem or run the checks.
-
-Licensed under [Apache-2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [Documentation index](docs/README.md) — full task index for analyses, RF, co-simulation, PDKs, benchmarks and schemas
+- [CLI reference & install](docs/cli.md) · [Open PDKs & models](docs/pdk.md) · [Benchmarks](docs/benchmarks.md) · [Limits](docs/limits.md)
+- [Release notes](.github/release-notes/v0.66.0.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Notices](THIRD_PARTY_NOTICES.md) · [Apache-2.0](LICENSE)

@@ -34,6 +34,7 @@ reject `above` and startup voltage reads. `UNSUPPORTED_VAMS` exits 3.
 
 ## Transient `.ic` and `uic` on foundry OSDI MOS circuits
 
+Nonzero node ICs trigger private-node bias before charge initialization.
 Zams recovers mixed-unit constraints when releasing DC `.ic` clamps
 and refines failed jumps for floating or weakly grounded charge groups.
 The [startup tests](../crates/zams-solve/tests/suite_l5_version/v0160_ic_osdi_jump.rs) cover
@@ -82,6 +83,8 @@ long measurement-only run, use `zams deck.sp` without `-b` to avoid the
 default RAW file.
 
 ## Interrupted recordings
+
+Use distinct regular files for outputs and checkpoints; avoid symlinks and FIFOs.
 
 On Unix, Ctrl-C or SIGTERM can end a run before its normal cleanup runs.
 If a recording was in progress, look for a directory named

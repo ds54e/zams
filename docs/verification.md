@@ -58,12 +58,12 @@ The `Exit::code()` method in `zams-cli` maps each variant to its
 ## Static checks
 
 Run `./scripts/check_docs.sh` with Bash, Git and Python 3.9 or newer.
-It checks the two indexes, local links and fragments, sealed report hashes,
+It checks the guide index, local links and fragments, sealed report hashes,
 CLI flags and modes, schema identifiers, dependency versions and benchmark
 tables. The changelog, release notes and sealed reports may mention retired
 schemas, map versions and options. Their links and fragments are still checked.
 
-Stage new pages before checking. Keep `llms.txt` within 80 lines and 8,192
+Stage new pages before checking. Keep `docs/README.md` within 80 lines and 8,192
 bytes. Keep each active guide at or below 28 KiB. The check fails above
 32 KiB. Sealed reports, generated files and changelogs are exempt from the
 guide limit. The [benchmark archive](benchmarks-history.md) retains its

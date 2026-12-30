@@ -80,8 +80,8 @@ continues. Inspect `summary.pulse_violations` and up to 20 examples alongside
 the minimum width in `checks`.
 
 Repeat `-o` for a native `.xwf2` or `.zwf` recording, `.events`, `.vcd` and
-`.fst`. Native files publish before conversion. A failed limit preserves
-the recordings. A failed cold verification discards unverified results.
+`.fst`. Native files publish before conversion. Recordings survive failed limits.
+A failed cold verification discards unverified results.
 Use `--no-wave` for scalars alone. A Monte Carlo run reports map violations
 separately from yield requirements. A quiet timing check leaves its slack
 column empty and the trial can still pass. An explicit numeric yield
