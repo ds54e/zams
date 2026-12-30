@@ -905,7 +905,11 @@ impl DeviceEval for MeyerGate {
         // D-S mode. On an unloaded drain, one ppm leaves the fastest
         // pole below the resolution of the private rates. The difference
         // of the two rates is C_ox W L dVds/dt, with no gate feedthrough.
-        if p.tran && m.cgdo == 0. && m.cgso == 0. {
+        // During the UIC jump a loaded drain already has a path. Charging
+        // the numerical D-S regularizer from its declared IC adds a 1/h
+        // current to all three startup probes and corrupts their LTE.
+        // Retain the regularizer for unloaded drains and subsequent steps.
+        if p.tran && m.cgdo == 0. && m.cgso == 0. && (self.initial.is_none() || self.unloaded) {
             let fraction = if self.unloaded { 5e-5 } else { 1e-6 };
             let current = fraction * (x[5] - x[4]);
             for (i, sign) in [(0, 1.), (2, -1.)] {
