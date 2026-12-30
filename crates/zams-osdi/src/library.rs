@@ -274,9 +274,37 @@ impl RegistryEntry {
 // snapshot before hashing it, then pass that same image to the loader.
 #[cfg(target_os = "linux")]
 struct SealedImage {
-    file: File,
+    file: Option<File>,
+    source: PathBuf,
     path: PathBuf,
-    source: FileStamp,
+}
+
+// glibc can retain a DF_1_NODELETE object after dlclose and look it up
+// again by its original /proc/self/fd/N string. Reserve exactly those
+// descriptors whose mappings survive, so N cannot name a different image.
+#[cfg(target_os = "linux")]
+static RETAINED: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+impl Drop for SealedImage {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let Some(file) = self.file.take() else { return };
+        let mapped = || -> io::Result<bool> {
+            let inode = file.metadata()?.ino().to_string();
+            let maps = fs::read("/proc/self/maps")?;
+            Ok(String::from_utf8_lossy(&maps).lines().any(|line| {
+                line.contains("/memfd:zams-osdi")
+                    && line.split_ascii_whitespace().nth(4) == Some(&inode)
+            }))
+        };
+        if mapped().unwrap_or(true) {
+            RETAINED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((std::mem::take(&mut self.source), file));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -309,6 +337,30 @@ impl SealedImage {
 
         let mut input = File::open(path)?;
         let source = FileStamp::read(input.metadata()?)?;
+        if !input.metadata()?.is_file() {
+            return Err(io::Error::other("OSDI requires a regular file"));
+        }
+        let image = |file: File| Self {
+            path: format!("/proc/self/fd/{}", file.as_raw_fd()).into(),
+            source: path.to_owned(),
+            file: Some(file),
+        };
+        let retained = {
+            let mut list = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+            list.iter()
+                .position(|(name, _)| name == path)
+                .map(|index| list.swap_remove(index).1)
+        };
+        if let Some(file) = retained {
+            let retained = image(file);
+            if sha256::digest(BufReader::new(&input))?
+                != sha256::digest(BufReader::new(File::open(&retained.path)?))?
+            {
+                return Err(io::Error::other("OSDI file changed while still mapped"));
+            }
+            source.check(input.metadata()?)?;
+            return Ok(retained);
+        }
         let mut file = Self::create_memfd(|flags| {
             // SAFETY: the name is NUL terminated and a successful call returns
             // a new descriptor owned solely by the File below.
@@ -328,11 +380,80 @@ impl SealedImage {
         if unsafe { fcntl(fd, F_ADD_SEALS, SEAL_WRITE_GROW_SHRINK_SEAL) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
-            file,
-            path: format!("/proc/self/fd/{fd}").into(),
-            source,
-        })
+        Ok(image(file))
+    }
+}
+
+// Other hosts load an exclusive copy in a fresh private directory. Retain
+// its name until the library has been closed (particularly on Windows).
+#[cfg(not(target_os = "linux"))]
+struct SealedImage {
+    path: PathBuf,
+    #[cfg(windows)]
+    guard: Option<File>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl SealedImage {
+    fn copy(path: &Path) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        let base = std::env::temp_dir().canonicalize()?;
+        let dir = loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("zams-osdi-{}-{n}", std::process::id()));
+            match builder.create(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let image = Self {
+            path: dir.join("model.osdi"),
+            #[cfg(windows)]
+            guard: None,
+        };
+        let mut input = File::open(path)?;
+        let source = FileStamp::read(input.metadata()?)?;
+        if !input.metadata()?.is_file() {
+            return Err(io::Error::other("OSDI requires a regular file"));
+        }
+        let mut file = File::create_new(&image.path)?;
+        if io::copy(&mut (&mut input).take(source.len), &mut file)? != source.len {
+            return Err(io::Error::other("OSDI file changed during copy"));
+        }
+        source.check(input.metadata()?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        }
+        drop(file);
+        #[cfg(windows)]
+        let image = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut image = image;
+            // FILE_SHARE_READ denies writes and replacement during verification and loading.
+            image.guard = Some(File::options().read(true).share_mode(1).open(&image.path)?);
+            image
+        };
+        Ok(image)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for SealedImage {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.guard.take());
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(self.path.parent().unwrap());
     }
 }
 
@@ -501,9 +622,8 @@ pub struct OsdiLibrary {
     pub(crate) models: Vec<Model>,
     pub(crate) configured: Mutex<crate::arena::ModelCache>,
     _library: Library,
-    // Keep the /proc/self/fd name unique until dlclose.
-    #[cfg(target_os = "linux")]
-    _image: Option<File>,
+    // Keep the loader's private name unique until dlclose.
+    _image: SealedImage,
     // Fields drop in declaration order. Keep the registry guard alive
     // through dlclose, even when this value moves out of its Arc.
     digest: Option<Arc<ImageDigest>>,
@@ -849,6 +969,13 @@ impl OsdiLibrary {
         self.digest.as_ref().map(|d| d.sha256.as_str())
     }
 
+    /// Reopen the private image read-only for legacy checkpoint verification.
+    /// Callers must still compare the digest with [Self::sha256].
+    #[doc(hidden)]
+    pub fn open_image(&self) -> io::Result<File> {
+        File::open(&self._image.path)
+    }
+
     /// Zero module flags alone supply no evidence of lifecycle freedom.
     pub fn lifecycle(&self) -> &'static str {
         self.lifecycle
@@ -877,7 +1004,8 @@ impl OsdiLibrary {
     /// Load native code and validate every descriptor without invoking model
     /// or instance callbacks. [InstanceBuilder::setup] and its variants run
     /// setup and qualification with the supplied parameters and connections.
-    /// On Linux, loading a new image from a canonical path requires readable
+    /// Every new library is loaded from a private copy. Bare names resolve
+    /// relative to the working directory. Linux requires readable
     /// `/proc/self/maps` to verify that its mapping matches the hashed file.
     /// The paired Linux BSIM4 build selects its digest-bound v3 companion
     /// on supported x86-64 hosts. The named v2 file works on its own.
@@ -958,64 +1086,38 @@ impl OsdiLibrary {
 
     unsafe fn load_inner(supplied: &Path, expected: Option<&str>) -> Result<Arc<Self>> {
         let load_error = |e: io::Error| OsdiError::LoadFailed(e.to_string());
-        // A bare loader search name need not refer to the file in cwd.
-        let explicit_path = supplied.parent().is_some_and(|p| !p.as_os_str().is_empty());
-        let (canonical, companion) = if expected.is_some() || explicit_path {
-            let (path, pin) = isa::resolve(supplied, expected).map_err(load_error)?;
-            (Some(path), pin)
-        } else {
-            (None, None)
-        };
+        // A bare name must designate a file too. Never search the dynamic
+        // loader's path or hand it the original pathname after verification.
+        let (canonical, companion) = isa::resolve(supplied, expected).map_err(load_error)?;
         let expected = expected.or(companion.as_deref());
-        let path = canonical.as_deref().unwrap_or(supplied);
-        let slot = canonical.as_ref().map(|p| registry_entry(p));
-        let mut entry = slot
-            .as_ref()
-            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()));
-        let live = entry.as_ref().and_then(|e| e.library.upgrade());
-        #[cfg(target_os = "linux")]
-        let sealed = (expected.is_some() && live.is_none())
+        let path = canonical.as_path();
+        let slot = registry_entry(path);
+        let mut entry = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let live = entry.library.upgrade();
+        let snapshot = live
+            .is_none()
             .then(|| SealedImage::copy(path))
             .transpose()
             .map_err(load_error)?;
-        #[cfg(target_os = "linux")]
-        let image = sealed.as_ref().map_or(path, |s| s.path.as_path());
-        #[cfg(not(target_os = "linux"))]
-        let image = path;
-        // Deny writes and replacement from before verification through LoadLibraryExW.
-        #[cfg(windows)]
-        let _guard = if expected.is_some() {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ: u32 = 1;
-            Some(
-                File::options()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ)
-                    .open(path)
-                    .map_err(load_error)?,
-            )
-        } else {
-            None
-        };
-        let mut lifecycle = "lifecycle unknown";
-        let (stamp, digest) = if let Some(entry) = &entry {
-            let (stamp, digest) = entry.verify(path, image, false).map_err(load_error)?;
-            if expected.is_some_and(|sha| sha != digest.sha256) {
-                return Err(OsdiError::LoadFailed("OSDI SHA-256 mismatch".into()));
+        let image = snapshot.as_ref().map_or(path, |s| s.path.as_path());
+        let (stamp, digest) = entry.verify(path, image, false).map_err(load_error)?;
+        if expected.is_some_and(|sha| sha != digest.sha256) {
+            return Err(OsdiError::LoadFailed("OSDI SHA-256 mismatch".into()));
+        }
+        let lifecycle = crate::Lifecycle::admit(path, &digest.sha256)?;
+        if let Some(library) = live {
+            if library.lifecycle != lifecycle {
+                return Err(load_error(io::Error::other(
+                    "OSDI lifecycle receipt changed while loaded",
+                )));
             }
-            lifecycle = crate::Lifecycle::admit(path, &digest.sha256)?;
-            if let Some(library) = live {
-                if library.lifecycle != lifecycle {
-                    return Err(load_error(io::Error::other(
-                        "OSDI lifecycle receipt changed while loaded",
-                    )));
-                }
-                return Ok(library);
-            }
-            (Some(stamp), Some(digest))
-        } else {
-            (None, None)
-        };
+            return Ok(library);
+        }
+        let snapshot = snapshot.expect("a new library has a private image");
+        let image = &snapshot.path;
+        // Report the selected canonical source and the actual image receipt
+        // before any constructor can run, including inside a probe process.
+        eprintln!("OSDI realpath={} SHA-256={}", path.display(), digest.sha256);
         #[cfg(target_os = "linux")]
         preload_libm()?;
         #[cfg(unix)]
@@ -1029,14 +1131,8 @@ impl OsdiLibrary {
                 LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
                 Library as WindowsLibrary,
             };
-            // LoadLibraryExW accepts native paths, including .osdi files. Search
-            // beside an absolute model for dependencies without changing PATH.
-            // Bare names retain the platform's usual loader search semantics.
-            let flags = if path.is_absolute() {
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
-            } else {
-                0
-            };
+            let path = image;
+            let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
             // SAFETY: the caller of load trusts this image and its dependencies.
             unsafe { WindowsLibrary::load_with_flags(path, flags) }.map(Library::from)
         };
@@ -1055,13 +1151,9 @@ impl OsdiLibrary {
                 _ => return Err(OsdiError::UnsupportedVersion { major, minor }),
             };
             #[cfg(target_os = "linux")]
-            if let (Some(entry), Some(stamp), Some(digest)) = (&entry, &stamp, &digest)
-                && (sealed.is_some() || entry.resident.strong_count() == 0)
-            {
-                stamp
-                    .check_mapping(minor_ptr.addr(), &digest.sha256)
-                    .map_err(load_error)?;
-            }
+            stamp
+                .check_mapping(minor_ptr.addr(), &digest.sha256)
+                .map_err(load_error)?;
             let count = *symbol::<u32>(&lib, "OSDI_NUM_DESCRIPTORS")?;
             if count == 0 {
                 return Err(OsdiError::NullDescriptor);
@@ -1154,18 +1246,9 @@ impl OsdiLibrary {
                 }
                 _ => None,
             };
-            #[cfg(target_os = "linux")]
-            if let Some(snapshot) = &sealed {
-                snapshot
-                    .source
-                    .check(fs::metadata(path).map_err(load_error)?)
-                    .map_err(load_error)?;
-            }
-            if let Some(stamp) = stamp {
-                stamp
-                    .check(fs::metadata(image).map_err(load_error)?)
-                    .map_err(load_error)?;
-            }
+            stamp
+                .check(fs::metadata(image).map_err(load_error)?)
+                .map_err(load_error)?;
             let (bypass_offset, bypass_words) = match models.as_slice() {
                 [m] if stateless_instance && eval_batch.is_some() => {
                     let (off, words) = match marker(b"ZAMS_OSDI_BYPASS_WORDS_V2") {
@@ -1223,18 +1306,15 @@ impl OsdiLibrary {
                 time_independent_charge: marker(b"ZAMS_OSDI_TIME_INDEPENDENT_CHARGE") == Some(1),
                 time_independent_stamp: marker(b"ZAMS_OSDI_TIME_INDEPENDENT_STAMP") == Some(1),
                 stateless_instance,
-                digest,
+                digest: Some(digest),
                 descriptor_stride,
                 models,
                 configured: Mutex::default(),
                 _library: lib,
-                #[cfg(target_os = "linux")]
-                _image: sealed.map(|s| s.file),
+                _image: snapshot,
             });
-            if let Some(entry) = &mut entry {
-                entry.resident = Arc::downgrade(library.digest.as_ref().unwrap());
-                entry.library = Arc::downgrade(&library);
-            }
+            entry.resident = Arc::downgrade(library.digest.as_ref().unwrap());
+            entry.library = Arc::downgrade(&library);
             Ok(library)
         }
     }
@@ -2040,7 +2120,7 @@ fn checked_image_is_immutable_across_source_replacement() -> io::Result<()> {
     fs::write(&path, b"verified")?;
     let mut image = SealedImage::copy(&path)?;
     fs::write(&path, b"replaced")?;
-    assert!(image.file.write_all(b"changed").is_err());
+    assert!(image.file.as_mut().unwrap().write_all(b"changed").is_err());
     assert_eq!(fs::read(&image.path)?, b"verified");
     assert_ne!(fs::read(&path)?, fs::read(&image.path)?);
     fs::remove_dir_all(dir)
@@ -2076,7 +2156,7 @@ fn checked_load_rejects_changed_receipt_before_dlopen_and_live_reuse() -> io::Re
     let lib = load(&second).unwrap();
     assert_eq!(lib.sha256(), Some(second.as_str()));
     #[cfg(target_os = "linux")]
-    assert!(lib._image.is_some());
+    assert_eq!(sha256::digest(File::open(&lib._image.path)?)?, second);
     rejected();
     assert!(Arc::ptr_eq(&lib, &load(&second).unwrap()));
     drop(lib);

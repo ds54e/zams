@@ -30,6 +30,7 @@ impl Deck {
     fn command(&self, cmd: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_zams"));
         c.current_dir(&self.0)
+            .env("HOME", self.0.join("home"))
             .env("PDK_ROOT", self.0.join("kits"))
             .env("PDK", "ihp-sg13g2")
             .env("ZAMS_CACHE_DIR", self.0.join("cache"))
@@ -72,8 +73,7 @@ fn close(x: f64, expected: f64) {
 #[test]
 fn ihp_setcs_sourcepath_resolves_library_and_deferred_include() {
     for init in [
-        ".spiceinit",
-        "deck/.spiceinit",
+        "home/.spiceinit",
         "kits/ihp-sg13g2/libs.tech/ngspice/.spiceinit",
     ] {
         let d =
@@ -96,7 +96,7 @@ fn ihp_setcs_sourcepath_resolves_library_and_deferred_include() {
 #[test]
 fn startup_is_data_and_the_deck_overrides_defaults() {
     let d = Deck::new("V1 a 0 1\nR1 a 0 {temper*10}\n.option temp=50");
-    d.write(".spiceinit","shell touch executed\nsource bad.inc\npre_osdi bad.osdi\nset other=1\noption temp=20\n.option gmin=0\noption temp=13; shell touch executed");
+    d.write("home/.spiceinit","shell touch executed\nsource bad.inc\npre_osdi bad.osdi\nset other=1\noption temp=20\n.option gmin=0\noption temp=13; shell touch executed");
     let (data, log) = d.run("dc", true);
     assert!(!d.0.join("executed").exists());
     for line in [1, 2, 3, 4, 7] {
@@ -109,15 +109,15 @@ fn startup_is_data_and_the_deck_overrides_defaults() {
 fn startup_rejects_untrusted_native_paths_before_load() {
     let d = Deck::new("V1 a 0 1\nR1 a 0 1k");
     d.write("kits/ihp-sg13g2/ok", "ok");
-    d.write("kits/ihp-sg13g2-other/untrusted.osdi", "invalid");
-    let bad = d.0.join("kits/ihp-sg13g2-other/untrusted.osdi");
+    d.write("kits-other/untrusted.osdi", "invalid");
+    let bad = d.0.join("kits-other/untrusted.osdi");
     for name in [
         bad.display().to_string(),
-        "$PDK_ROOT/$PDK/../ihp-sg13g2-other/untrusted.osdi".into(),
+        "$PDK_ROOT/$PDK/../../kits-other/untrusted.osdi".into(),
     ] {
         d.write(
-            ".spiceinit",
-            &format!("set sourcepath=( kits/ihp-sg13g2-other )\nosdi '{name}'"),
+            "home/.spiceinit",
+            &format!("set sourcepath=( kits-other )\nosdi '{name}'"),
         );
         let (_, log) = d.run("dc", false);
         assert!(log.contains(".spiceinit:2: untrusted osdi"), "{log}");
@@ -125,7 +125,7 @@ fn startup_rejects_untrusted_native_paths_before_load() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(bad, d.0.join("kits/ihp-sg13g2/escape.osdi")).unwrap();
-        d.write(".spiceinit", "osdi $PDK_ROOT/$PDK/escape.osdi");
+        d.write("home/.spiceinit", "osdi $PDK_ROOT/$PDK/escape.osdi");
         let (_, log) = d.run("dc", false);
         assert!(log.contains(".spiceinit:1: untrusted osdi"), "{log}");
     }
@@ -134,7 +134,7 @@ fn startup_rejects_untrusted_native_paths_before_load() {
 #[test]
 fn sourcepath_refuses_untrusted_pre_osdi_before_loading() {
     let d = Deck::new(".lib cornerMOSlv.lib mos_tt\nV1 a 0 1\nR1 a 0 1k");
-    d.write(".spiceinit", "set sourcepath=( ./evil )");
+    d.write("home/.spiceinit", "set sourcepath=( ../evil )");
     // Use inert files. A dynamic loader error would fail the diagnostic check.
     d.write("evil/evil.osdi", "invalid");
     d.write("evil/evil/evil.osdi", "invalid");
@@ -166,7 +166,7 @@ fn sourcepath_refuses_untrusted_pre_osdi_before_loading() {
 fn deferred_sourcepath_checks_a_previously_cached_local_target() {
     let d =
         Deck::new(".if 1\n.include local.inc\n.include wrapper.inc\n.endif\nV1 a 0 1\nR1 a 0 1k");
-    d.write(".spiceinit", "set sourcepath=( ./models )");
+    d.write("home/.spiceinit", "set sourcepath=( ../models )");
     d.write("deck/local.inc", "pre_osdi local.osdi");
     d.write("deck/local.osdi", "invalid");
     d.write(
@@ -195,20 +195,22 @@ fn startup_loads_trusted_pdk_and_store_osdi() {
         .status()
         .unwrap()
         .success());
-    d.write(".spiceinit", "osdi '$PDK_ROOT/$PDK/load.osdi'");
+    d.write("home/.spiceinit", "osdi '$PDK_ROOT/$PDK/load.osdi'");
     close(d.current(), -1e-3);
-    d.write(".spiceinit", "osdi '$PDK/load.osdi'");
+    d.write("home/.spiceinit", "osdi '$PDK/load.osdi'");
     let (data, _) = result(
         d.command("dc")
             .env("PDK", &kit)
             .env_remove("PDK_ROOT")
+            .arg("--osdi")
+            .arg(kit.join("load.osdi"))
             .args(["--probe", "i(v1)"])
             .output()
             .unwrap(),
         true,
     );
     close(data.lines().last().unwrap().parse().unwrap(), -1e-3);
-    d.write(".spiceinit", "set sourcepath=( ./models )");
+    d.write("home/.spiceinit", "set sourcepath=( ../models )");
     d.write("deck/test.sp", "trusted library\n.include load.inc\nV1 a 0 1\n.model load resistor resistance=1k\nN1 a 0 load\n.end");
     d.write("models/load.inc", "pre_osdi ../kits/ihp-sg13g2/load.osdi");
     close(d.current(), -1e-3);
@@ -217,16 +219,135 @@ fn startup_loads_trusted_pdk_and_store_osdi() {
         "trusted store\nV1 a 0 1\n.model load resistor resistance=1k\nN1 a 0 load\n.end",
     );
     fs::rename(kit.join("load.osdi"), store.join("load.osdi")).unwrap();
-    d.write(".spiceinit", "osdi store/load.osdi");
+    d.write("home/.spiceinit", "osdi ../store/load.osdi");
     let (data, _) = result(
         d.command("dc")
             .env("ZAMS_OSDI_DIR", &store)
+            .arg("--osdi")
+            .arg(store.join("load.osdi"))
             .args(["--probe", "i(v1)"])
             .output()
             .unwrap(),
         true,
     );
     close(data.lines().last().unwrap().parse().unwrap(), -1e-3);
+}
+
+#[test]
+fn local_startups_are_ignored_even_if_home_aliases_the_deck() {
+    let d = Deck::new("V1 a 0 1\nR1 a 0 1k");
+    d.write(".spiceinit", "osdi missing-cwd.osdi");
+    d.write("deck/.spiceinit", "osdi missing-deck.osdi");
+    let (_, log) = result(
+        d.command("dc")
+            .env("HOME", d.0.join("deck"))
+            .args(["--probe", "i(v1)"])
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(log.matches("ignored ").count(), 2, "{log}");
+    assert!(!log.contains("missing-"), "{log}");
+}
+
+#[test]
+fn relative_startup_paths_use_the_startup_directory() {
+    let d = Deck::new("V1 a 0 1\nR1 a 0 1k");
+    d.write("load.osdi", "wrong directory");
+    d.write("home/.spiceinit", "osdi load.osdi");
+    d.write("settings/init", "osdi load.osdi");
+    for extra in [&[][..], &["--spiceinit", "settings/init"]] {
+        let (_, log) = result(
+            d.command("dc")
+                .args(extra)
+                .args(["--probe", "i(v1)"])
+                .output()
+                .unwrap(),
+            false,
+        );
+        assert!(log.contains("cannot resolve osdi load.osdi"), "{log}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_symlinks_must_stay_inside_a_trusted_root() {
+    let d = Deck::new("V1 a 0 1\nR1 a 0 1k");
+    d.write("settings/init", "osdi escaped.osdi");
+    d.write("outside.osdi", "not a library");
+    std::os::unix::fs::symlink("../outside.osdi", d.0.join("settings/escaped.osdi")).unwrap();
+    let (_, log) = result(
+        d.command("dc")
+            .args(["--spiceinit", "settings/init", "--probe", "i(v1)"])
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(
+        log.contains("untrusted osdi") && !log.contains("OSDI realpath="),
+        "{log}"
+    );
+    d.write("home/.spiceinit", "osdi ../outside.osdi");
+    let (_, log) = result(
+        d.command("dc")
+            .env("PDK_ROOT", ".")
+            .args(["--probe", "i(v1)"])
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert!(log.contains("untrusted osdi"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_reports_private_image_hash_before_constructor() {
+    let d = Deck::new("V1 a 0 1\n.model load resistor resistance=1k\nN1 a 0 load");
+    d.write("settings/init", "osdi load.osdi");
+    d.write("load.osdi", "wrong directory");
+    d.write(
+        "where.c",
+        r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+__attribute__((constructor)) static void where(void) {
+    Dl_info info;
+    if (dladdr((void *)where, &info)) fprintf(stderr, "constructor image=%s\n", info.dli_fname);
+}
+"#,
+    );
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    let model = d.0.join("settings/load.osdi");
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(source)
+        .arg(d.0.join("where.c"))
+        .args(["-lm", "-ldl", "-o"])
+        .arg(&model)
+        .status()
+        .unwrap()
+        .success());
+    let sha = zams_cli::pdk_install::sha256_file(&model).unwrap();
+    let receipt = format!(
+        "OSDI realpath={} SHA-256={sha}",
+        model.canonicalize().unwrap().display()
+    );
+    d.write("home/.spiceinit", "osdi ../settings/load.osdi");
+    for explicit in [false, true] {
+        let mut cmd = d.command("dc");
+        if explicit {
+            cmd.args(["--spiceinit", "settings/init"]);
+        } else {
+            cmd.env("PDK_ROOT", d.0.join("settings"));
+        }
+        let (data, log) = result(cmd.args(["--probe", "i(v1)"]).output().unwrap(), true);
+        close(data.lines().last().unwrap().parse().unwrap(), -1e-3);
+        let (before, _) = log
+            .split_once("constructor image=/proc/self/fd/")
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(before.contains(&receipt), "{log}");
+    }
 }
 
 #[test]

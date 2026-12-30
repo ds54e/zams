@@ -69,6 +69,18 @@ Rlower out 0 {rload}
 
 Use `.include "models.sp"` for a file or `.lib "models.lib" tt` for a section. Nested paths resolve relative to their containing file. Match model family and geometry units before [loading a PDK](pdk.md). Native `pre_osdi` directives load executable code.
 
+Zams ignores local `.spiceinit` files in the working and deck directories.
+Use `--spiceinit PATH` to select a trusted startup file explicitly. Otherwise
+Zams checks `$HOME/.spiceinit` and then the active kit under an absolute
+`$PDK_ROOT`. Relative `osdi` paths start in the startup file's own directory.
+After resolving symlinks, each library must be named by `--osdi`, be inside
+the explicit startup directory or the absolute PDK root, or match a verified
+installed engine. A `sourcepath` entry grants no additional trust.
+
+Zams reports the canonical path and SHA-256 on stderr before loading a
+private copy. Linux seals the copy in memory. Only use trusted models and
+dependencies that can be found independently of the original model directory.
+
 Specify each parameter once per SPICE `.model` or Spectre `model` declaration.
 Names are case-insensitive across continuation lines. For example, `version`
 and `VERSION` on the same card conflict even if one value is quoted.

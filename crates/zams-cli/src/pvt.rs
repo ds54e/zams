@@ -232,7 +232,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         child.env("ZAMS_NGSPICE_COMPAT", "native");
         child
             .args([&analysis, "--netlist", &corner.file])
-            .args(corner.args());
+            .args(corner.args())
+            .args(crate::cards::startup_args());
         if let Some(dir) = &scratch {
             let path = dir.0.join(format!("{}.json", corner.name));
             // Even when publication fails, stdout carries the child's diagnostics.
@@ -337,7 +338,19 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 if !output.stderr.is_empty() {
                     let message = String::from_utf8_lossy(&output.stderr);
                     if output.status.success() {
-                        writeln!(io::stderr(), "[{name}] {message}")?;
+                        // Native load receipts precede the corner report, just
+                        // as they do when shared::reports loads in-process.
+                        let mut lines = message.as_ref();
+                        while lines.starts_with("OSDI realpath=") {
+                            let Some((receipt, rest)) = lines.split_once('\n') else {
+                                break;
+                            };
+                            writeln!(io::stderr(), "{receipt}")?;
+                            lines = rest;
+                        }
+                        if !lines.is_empty() {
+                            writeln!(io::stderr(), "[{name}] {lines}")?;
+                        }
                     } else {
                         let detail = message.strip_prefix("zams: ").unwrap_or(&message);
                         writeln!(io::stderr(), "zams: [{name}] {}", detail.trim_end())?;

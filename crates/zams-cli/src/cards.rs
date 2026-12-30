@@ -14,6 +14,7 @@ use crate::{
 pub(crate) use control::{
     ControlBlock, ControlState, Directive, Output as ControlOutput, PhaseUnits,
 };
+pub(crate) use spiceinit::{configure_startup, startup_args};
 use std::io::Write as _;
 use std::{
     borrow::Cow,
@@ -1989,10 +1990,7 @@ impl Cards {
         let init = spiceinit::Startup::read(&path)?;
         cards.inputs.extend(init.file);
         let mut cache = CardCache {
-            sourcepath: SourcePath {
-                dirs: init.paths,
-                ..Default::default()
-            },
+            sourcepath: init.paths,
             ..Default::default()
         };
         // A campaign corner is a SPICE include before the root's first card.
@@ -2320,7 +2318,9 @@ impl Cards {
             for line in &mut self.lines[start..] {
                 let (cmd, args) = split(&line.text);
                 if cmd.eq_ignore_ascii_case("pre_osdi") {
-                    line.text = spiceinit::confined_osdi(args)
+                    line.text = cache
+                        .sourcepath
+                        .confined_osdi(args)
                         .map_err(|e| crate::front::located(line, e))?;
                 } else if is_include(cmd) {
                     let origin = line.source.as_ref().ok_or("missing include origin")?;
@@ -2806,6 +2806,7 @@ impl Cards {
 
 #[derive(Clone, Default)]
 pub(crate) struct SourcePath {
+    approved: Arc<Mutex<BTreeMap<PathBuf, String>>>,
     dirs: Vec<PathBuf>,
     confined: BTreeSet<IncludeSite>,
 }

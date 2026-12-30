@@ -363,8 +363,17 @@ fn pdk_inspect_limits_structured_errors_to_json_mode() {
             "{out:?}"
         );
         assert!(err.contains("empty.osdi"), "{err}");
+        let model = c.0.join("empty.osdi").canonicalize().unwrap();
+        let receipt = format!(
+            "OSDI realpath={} SHA-256={}",
+            model.display(),
+            zams_cli::pdk_install::sha256_file(&model).unwrap()
+        );
+        let (first, diagnostic) = err.split_once('\n').unwrap();
+        assert!(first.ends_with(&receipt), "{err}");
+        assert!(diagnostic.contains("cannot load OSDI library"), "{err}");
         if !json {
-            assert_eq!(err.lines().count(), 1, "{err}");
+            assert_eq!(diagnostic.lines().count(), 1, "{err}");
             assert!(!err.contains("osdi_probe_failed"), "{err}");
         }
         assert_eq!(err.contains("osdi_load_failed"), json, "{err}");

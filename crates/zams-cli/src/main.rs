@@ -116,6 +116,7 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
             _ => message.into(),
         }
     })?;
+    cards::configure_startup(&mut args).map_err(usage_error)?;
     if personality::detected()
         && !matches!(
             args.first().map(String::as_str),

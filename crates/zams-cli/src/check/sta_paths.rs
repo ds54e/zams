@@ -107,8 +107,7 @@ fn prepare<'a>(
     }
     let rc = Extraction::bind(Network::load_wires(&d.files["spef"])?, &terminals)?;
     let scratch = Scratch::new()?;
-    // Scope ngspice startup files to its own working directory. The
-    // Zams loader also looks beside its deck for a .spiceinit file.
+    // Scope ngspice startup files to its own working directory.
     let reference = scratch.0.join("ngspice");
     fs::create_dir(&reference)?;
     let ng = crate::ngspice_binary(None)?;

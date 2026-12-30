@@ -128,6 +128,7 @@ impl Plan {
             .args(["--wave-grid", "print", "--wave-out"])
             .arg(&path)
             .args(["--json", "--phase-counters"])
+            .args(crate::cards::startup_args())
             .output()?;
         if !output.status.success() {
             return Err(Exit::from_code(output.status.code()).error(format!(

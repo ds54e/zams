@@ -7,13 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 use zams_cli::{
-    env_compat::{setting, ZamsPaths, OSDI_DIR},
+    env_compat::{setting, ZamsPaths},
     pdk_install::{Engine, ModelStore},
 };
 
 #[derive(Default)]
 pub(super) struct Startup {
-    pub paths: Vec<PathBuf>,
+    pub paths: super::SourcePath,
     pub cards: Vec<SpiceLine>,
     pub file: Option<PathBuf>,
 }
@@ -25,8 +25,7 @@ struct Kit {
 
 impl Kit {
     fn active() -> Result<Option<Self>> {
-        let cwd = env::current_dir()?;
-        let root = setting("PDK_ROOT").map(|r| cwd.join(r));
+        let root = pdk_root();
         let name = setting("PDK").unwrap_or_default();
         if name.is_absolute() {
             return Ok(Some(Self {
@@ -77,21 +76,86 @@ fn operand(dir: &Path, text: &str, kit: Option<&Kit>) -> Result<PathBuf> {
     Ok(dir.join(path))
 }
 
-fn trusted(path: &Path, kit: Option<&Kit>) -> Result<bool> {
-    let inside = |dir: PathBuf| {
-        dir.canonicalize()
-            .is_ok_and(|root| root.parent().is_some() && path.starts_with(root))
-    };
-    if kit.is_some_and(|k| inside(k.dir())) || OSDI_DIR.absolute_path()?.is_some_and(inside) {
+#[derive(Default)]
+struct Options {
+    file: Option<PathBuf>,
+    libraries: Vec<PathBuf>,
+}
+
+static OPTIONS: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
+
+// Startup selection belongs to the invocation, including commands that load
+// several decks or create worker threads. Never set process environment state.
+pub(crate) fn configure_startup(args: &mut Vec<String>) -> Result<()> {
+    let mut options = Options::default();
+    if let Some(i) = args.iter().position(|a| a == "--spiceinit") {
+        let file = args
+            .get(i + 1)
+            .filter(|s| !s.starts_with('-'))
+            .ok_or("missing value for --spiceinit")?;
+        options.file = Some(
+            Path::new(file)
+                .canonicalize()
+                .map_err(|e| format!("--spiceinit {file}: {e}"))?,
+        );
+        args.drain(i..i + 2);
+        if args.iter().any(|a| a == "--spiceinit") {
+            return Err("repeated option --spiceinit".into());
+        }
+    }
+    for pair in args.windows(2).filter(|p| p[0] == "--osdi") {
+        options
+            .libraries
+            .extend(crate::osdi_paths(&pair[1]).filter_map(|s| Path::new(s).canonicalize().ok()));
+    }
+    OPTIONS
+        .set(options)
+        .map_err(|_| "startup already configured".into())
+}
+
+// Child simulations may run in a different directory. Pass only the
+// canonical explicit selection. Each child checks its own library inputs.
+pub(crate) fn startup_args() -> impl Iterator<Item = &'static std::ffi::OsStr> {
+    OPTIONS
+        .get()
+        .and_then(|o| o.file.as_deref())
+        .map(|path| [std::ffi::OsStr::new("--spiceinit"), path.as_os_str()])
+        .into_iter()
+        .flatten()
+}
+
+fn pdk_root() -> Option<PathBuf> {
+    setting("PDK_ROOT")
+        .filter(|p| p.is_absolute())?
+        .canonicalize()
+        .ok()
+        .filter(|root| root.parent().is_some())
+}
+
+fn trusted(path: &Path, digest: &str) -> Result<bool> {
+    if OPTIONS.get().is_some_and(|o| {
+        o.libraries.iter().any(|p| p == path)
+            || o.file
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(|root| root.parent().is_some() && path.starts_with(root))
+    }) || pdk_root().is_some_and(|root| path.starts_with(root))
+    {
         return Ok(true);
     }
-    // A package/cache fallback is trusted only for installed engine files.
-    // In particular, never grant trust to an entire source checkout.
-    let store = ModelStore::open(None)?;
+    // A flat tool directory is not an install receipt. Authenticate the
+    // individual engine and compare the bytes with the installed digest.
     for engine in Engine::ALL {
         if path.ends_with(engine.filename()) {
+            let store = ModelStore::open(None)?;
             if let Some(file) = store.engine(engine)? {
-                if file.path.canonicalize()? == path && !file.path.is_symlink() {
+                let installed = store.is_archive()
+                    || file.path == store.cache()?.join(&file.digest).join(engine.filename());
+                if installed
+                    && !file.path.is_symlink()
+                    && file.path.canonicalize()? == path
+                    && file.digest == digest
+                {
                     return Ok(true);
                 }
             }
@@ -100,39 +164,105 @@ fn trusted(path: &Path, kit: Option<&Kit>) -> Result<bool> {
     Ok(false)
 }
 
-fn osdi_card(name: &str, path: &Path, kit: Option<&Kit>) -> Result<String> {
-    if !path.is_file() || path.extension().is_none_or(|ext| ext != "osdi") || !trusted(path, kit)? {
-        return Err(format!("untrusted osdi {name}: expected an .osdi file inside the active PDK or installed OSDI store").into());
+impl super::SourcePath {
+    fn osdi_card(&self, name: &str, path: &Path) -> Result<String> {
+        let untrusted =
+            || format!("untrusted osdi {name}: expected an .osdi file under a trusted root");
+        if !path.is_file() || path.extension().is_none_or(|ext| ext != "osdi") {
+            return Err(untrusted().into());
+        }
+        let file = crate::source_text::open_input_file(path)?;
+        // Bind root verification to this open file, not a later pathname
+        // lookup. Both the probe and the final private image must match.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let actual = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            if actual != path {
+                return Err(untrusted().into());
+            }
+        }
+        let digest = crate::compile::digest(std::io::BufReader::new(file))?;
+        if path.canonicalize()? != path || !trusted(path, &digest)? {
+            return Err(untrusted().into());
+        }
+        let text = path.to_str().ok_or("non-UTF-8 osdi path")?;
+        if text.contains(['\n', '\r']) {
+            return Err("invalid osdi path".into());
+        }
+        let mut approved = self.approved.lock().unwrap();
+        if approved.get(path).is_some_and(|prior| prior != &digest) {
+            return Err(format!("OSDI SHA-256 mismatch for {text}").into());
+        }
+        approved.insert(path.to_owned(), digest);
+        Ok(format!("pre_osdi {text}"))
     }
-    let path = path.to_str().ok_or("non-UTF-8 osdi path")?;
-    if path.contains(['\n', '\r']) {
-        return Err("invalid osdi path".into());
+
+    pub(super) fn confined_osdi(&self, name: &str) -> Result<String> {
+        let path = Path::new(name)
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve osdi {name}: {e}"))?;
+        self.osdi_card(name, &path)
     }
-    Ok(format!("pre_osdi {path}"))
+
+    pub(crate) fn approved_digest(&self, path: &Path) -> Option<String> {
+        self.approved.lock().unwrap().get(path).cloned()
+    }
 }
 
-// Both ordinary cards and .control commands have already been resolved
-// relative to their physical file. Pass only the checked path to the loader.
-pub(super) fn confined_osdi(name: &str) -> Result<String> {
-    let path = Path::new(name)
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve osdi {name}: {e}"))?;
-    osdi_card(name, &path, Kit::active()?.as_ref())
+fn startup_file(deck: &Path, kit: Option<&Kit>) -> Result<Option<PathBuf>> {
+    let explicit = OPTIONS.get().and_then(|o| o.file.as_ref());
+    let cwd = env::current_dir()?.canonicalize()?;
+    let deck_dir = deck.parent().ok_or("missing deck directory")?;
+    let mut ignored = std::collections::BTreeSet::new();
+    for dir in [cwd.as_path(), deck_dir] {
+        let local = dir.join(".spiceinit");
+        if !local.is_file() {
+            continue;
+        }
+        let path = local.canonicalize()?;
+        if explicit != Some(&path) && ignored.insert(path) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "note: ignored {} (use --spiceinit PATH to opt in)",
+                local.display()
+            );
+        }
+    }
+    if let Some(file) = explicit {
+        return Ok(Some(file.clone()));
+    }
+    let allowed = |path: &Path| {
+        !ignored.contains(path) && path.parent().is_some_and(|d| d != cwd && d != deck_dir)
+    };
+    if let Some(home) = setting("HOME").filter(|h| h.is_absolute()) {
+        let file = home.join(".spiceinit");
+        if file.is_file() {
+            let path = file.canonicalize()?;
+            if allowed(&path) {
+                return Ok(Some(path));
+            }
+        }
+    }
+    if let (Some(kit), Some(root)) = (kit, pdk_root()) {
+        for dir in [kit.dir().join("libs.tech/ngspice"), kit.dir()] {
+            let file = dir.join(".spiceinit");
+            if file.is_file() {
+                let path = file.canonicalize()?;
+                if allowed(&path) && path.starts_with(&root) {
+                    return Ok(Some(path));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl Startup {
     pub fn read(deck: &Path) -> Result<Self> {
         let kit = Kit::active()?;
-        let mut dirs = vec![env::current_dir()?, deck.parent().unwrap().to_owned()];
-        if let Some(k) = &kit {
-            dirs.extend([k.dir().join("libs.tech/ngspice"), k.dir()]);
-        }
         let mut init = Self::default();
-        let Some(file) = dirs
-            .into_iter()
-            .map(|d| d.join(".spiceinit"))
-            .find(|p| p.is_file())
-        else {
+        let Some(file) = startup_file(deck, kit.as_ref())? else {
             return Ok(init);
         };
         let dir = file.parent().unwrap();
@@ -185,7 +315,7 @@ impl Startup {
                 while !rest.is_empty() {
                     let (name, tail) = file_arg(rest)?;
                     if name == "$sourcepath" || name == "${sourcepath}" {
-                        for path in &self.paths {
+                        for path in &self.paths.dirs {
                             if !paths.contains(path) {
                                 paths.push(path.clone());
                             }
@@ -198,7 +328,7 @@ impl Startup {
                     }
                     rest = tail;
                 }
-                self.paths = paths;
+                self.paths.dirs = paths;
                 return Ok(());
             }
             "osdi" if !set => {
@@ -223,7 +353,7 @@ impl Startup {
                     }
                     Err(e) => return Err(format!("cannot resolve osdi {name}: {e}").into()),
                 };
-                osdi_card(name, &path, kit)?
+                self.paths.osdi_card(name, &path)?
             }
             "option" | ".option" if !set && !value.contains([';', '`', '$']) => {
                 format!(".option {value}")

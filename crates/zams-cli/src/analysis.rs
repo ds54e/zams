@@ -118,6 +118,7 @@ const COMMON_HELP: &str =
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
   --threads auto|N      Worker budget, 1 through 256 (default 20).

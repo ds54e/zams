@@ -179,6 +179,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --info-out FILE      Write zams.info/1 JSON for Spectre tran infotimes and infoname
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --flight-record FILE Write a binary step trace (.zfr) for reproducibility diagnostics
   --error-bars 'NAME <= X[, ...]'
                        Grade .meas tran results against limits with numerical error bars.
@@ -315,6 +316,7 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
   --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
@@ -359,6 +361,7 @@ Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs 
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
   --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
@@ -406,6 +409,7 @@ With ngspice voltage ports and no .ac card, use the .sp grid.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --batch-mode auto|solo  Use automatic OSDI batching (default) or scalar evaluation.
   --profile-phase0 [PATH] Write Phase-0 wall times in nanoseconds as JSON to a new file.
@@ -471,6 +475,7 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
@@ -530,6 +535,7 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
@@ -561,6 +567,7 @@ Use zams wave eye for an existing recording.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 20).
 
@@ -602,6 +609,7 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest |value * derivative| terms per transient point.
                        Break ties by ascending parameter name. DC and AC rank by derivative
@@ -848,6 +856,7 @@ and 2 F1. A .tran or .sp analysis card is optional.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
 Carrier envelopes: zams rf --engine envlp or zams hb --envelope
   --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
@@ -1143,6 +1152,7 @@ and negative probe grids. Total PNoise also supports DC and half harmonics.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
 Carrier envelopes: zams rf --engine envlp or zams hb --envelope
   --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
@@ -1236,6 +1246,7 @@ and null in JSON. For a noiseless DUT with forward gain, Gamma_opt is reported a
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
@@ -1408,6 +1419,7 @@ In tran and cosim, the draw replaces the selected waveform for the entire trial.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
                        Counts DC iterations, HB corrections, transient OSDI Newton iterations and
@@ -2347,6 +2359,7 @@ Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
                        Selects the device table even with .option savecurrents.
@@ -2369,6 +2382,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
@@ -2397,6 +2411,7 @@ A summary row preserves gain for a transfer with no finite roots.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
@@ -2427,6 +2442,7 @@ and null in JSON.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
@@ -2637,6 +2653,7 @@ Both perturbations must preserve the selected bins, connectivity, and native nod
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
@@ -2673,6 +2690,7 @@ Paired rows add linear rejection_floor, iq_gain_db and iq_phase_error_deg (+90°
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
@@ -2705,6 +2723,7 @@ With --threshold, nominal, sigma and sensitivities are in seconds and variance i
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
@@ -2733,6 +2752,7 @@ Missing crossings give empty CSV fields or JSON null.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
@@ -2764,6 +2784,7 @@ or a null and unavailable distortion metrics are empty in CSV and null in JSON.
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
@@ -2856,6 +2877,7 @@ and phases use a cosine reference at the beginning of the window. THD is a perce
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
 
 === zams wave four --help (exit=0) ===
@@ -2878,6 +2900,7 @@ and phases use a cosine reference at the beginning of the window. THD is a perce
   --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
 
 === zams wave zoom --help (exit=0) ===

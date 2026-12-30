@@ -1713,7 +1713,7 @@ fn simulate(
     let command = analysis.command();
     let mut sim = Command::new(std::env::current_exe()?);
     sim.env("ZAMS_NGSPICE_COMPAT", "native");
-    sim.arg(command);
+    sim.arg(command).args(crate::cards::startup_args());
     for (key, value) in flags {
         sim.args([key, value]);
     }

@@ -1514,6 +1514,7 @@ pub(super) struct DeckPlan<'a> {
     pub(super) variation: crate::spectre::statistics::Variation,
     inputs: BTreeSet<PathBuf>,
     pub models: ModelCache,
+    sourcepath: &'a crate::cards::SourcePath,
     campaign_sources: Option<&'a crate::cards::CampaignSources>,
     parasitics: Option<Arc<crate::rc::Network>>,
     sens_rc: Option<Arc<SensRc>>,
@@ -2043,6 +2044,7 @@ impl<'a> DeckPlan<'a> {
             )?,
             inputs,
             models: Default::default(),
+            sourcepath: &cards.preloaded.sourcepath,
             campaign_sources: cards.preloaded.campaign.as_deref(),
             // The template keeps the network for pin binding. Once the RC
             // cards are named primitives only the anonymous ties need stamps.
@@ -2385,8 +2387,12 @@ impl<'a> DeckPlan<'a> {
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
-            *lib = crate::source_text::canonicalize_input(lib)
+            let canonical = crate::source_text::canonicalize_input(lib)
                 .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
+            if canonical != *lib && self.sourcepath.approved_digest(lib).is_some() {
+                return Err(format!("startup OSDI path changed: {}", lib.display()).into());
+            }
+            *lib = canonical;
         }
         deck.libraries.retain(|lib| libraries.insert(lib.clone()));
         if let Some(artifact) = &self.artifact {
@@ -2411,7 +2417,14 @@ impl<'a> DeckPlan<'a> {
             .iter()
             .map(|path| {
                 let required = self.artifact.as_ref().is_some_and(|a| a.path == *path);
-                LibraryRequest::from_sidecar(path, required)
+                let mut request = LibraryRequest::from_sidecar(path, required)?;
+                if let Some(digest) = self.sourcepath.approved_digest(path) {
+                    if request.expected.as_ref().is_some_and(|sha| sha != &digest) {
+                        return Err(format!("OSDI SHA-256 mismatch for {}", path.display()).into());
+                    }
+                    request.expected = Some(digest);
+                }
+                Ok(request)
             })
             .collect::<Result<Vec<_>>>()?;
         let mut loaded_libraries = self.libraries(&requests, cache, |_, _| {})?;
