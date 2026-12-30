@@ -184,9 +184,12 @@ of sidebands must fit.
 Two additional PSS tables use the same autonomous HB options.
 
 - `--vswr 2 --load-port P1 --points 12` replaces the named RF termination
-  with a DC-blocked series load. The port must have zero DC drive. The sweep
-  reports the realized reflection at the oscillation frequency, shift from
-  the matched load and total load power in watts. Each point must pass the
+  with a series RLC load and a 1 GΩ resistor across the port pins. This gives
+  an AC-coupled port a DC return. The port must have zero DC drive. Tuning
+  and power include the resistor, so the target load conductance must exceed
+  1 nS. The sweep reports the realized reflection at the oscillation
+  frequency, shift from the matched load and total load power in watts.
+  Each point must pass the
   transverse Floquet test and reach a reflection error of at most 1e-9.
 - `--inject out,0 --inject-amps 1u --inject-hz 999meg` uses peak current
   and fundamental injection. The table gives the lock half-width in Hz and

@@ -161,6 +161,50 @@ fn vswr_rejects_ppv_before_overwriting_a_single_orbit() {
 }
 
 #[test]
+fn vswr_ac_coupled_port_tracks_the_four_load_angles() {
+    let b = Bench::new();
+    b.deck(
+        "AC-coupled oscillator
+R1 t 0 1k
+L1 t 0 1u
+C1 t 0 1n
+B1 t 0 I=-6m*v(t)+2m*v(t)*v(t)*v(t)
+Cc t out 50p
+P1 out 0 port=1 Z0=200
+.end",
+    );
+    let sweep = b.replay(
+        "pss",
+        &[
+            "--engine",
+            "hb",
+            "--fund",
+            "5meg",
+            "--harmonics",
+            "9",
+            "--probe",
+            "v(t)",
+            "--vswr",
+            "2",
+            "--load-port",
+            "P1",
+            "--points",
+            "4",
+        ],
+    );
+    // Frequencies to the nearest Hz from the same deck with a 1 Gohm DC return.
+    let reference = [4_938_648., 4_890_915., 4_907_087., 4_927_472.];
+    assert_eq!(sweep.lines().count(), 5);
+    for (line, hz) in sweep.lines().skip(1).zip(reference) {
+        let row: Vec<f64> = line.split(',').map(|s| s.parse().unwrap()).collect();
+        let (sin, cos) = row[0].to_radians().sin_cos();
+        assert!((row[1] - cos / 3.).hypot(row[2] - sin / 3.) <= 1e-9);
+        assert!((row[3] - hz).abs() < 1., "{line}");
+        assert!(row[5] > 0.);
+    }
+}
+
+#[test]
 fn load_and_injection_tables() {
     let b = Bench::new();
     b.deck(&format!("{OSC}{LOAD}"));

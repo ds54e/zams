@@ -4,6 +4,10 @@ use crate::{
 };
 use std::f64::consts::TAU;
 
+// Keep a DC reference between the original port pins even when the
+// oscillator drives the port through a coupling capacitor.
+const BLEED_OHMS: f64 = 1e9;
+
 #[derive(Clone, Copy, Debug)]
 pub struct SeriesLoad {
     pub resistance: f64,
@@ -15,6 +19,8 @@ impl SeriesLoad {
     fn new(z0: f64, gamma: Z, hz: f64) -> Result<Self> {
         let one = Z::new(1., 0.);
         let z = (one + gamma) * z0 / (one - gamma);
+        // The series branch supplies the target admittance less the bleed.
+        let z = z / (one - z * BLEED_OHMS.recip());
         let omega = TAU * hz;
         let load = Self {
             resistance: z.re,
@@ -33,6 +39,7 @@ impl SeriesLoad {
 
     /// The caller omits the original termination on this port.
     pub fn stamp(self, b: &mut CircuitBuilder, (p, n): (Node, Node)) {
+        b.resistor(p, n, BLEED_OHMS);
         let a = b.aux_unknown();
         b.resistor(p, a, self.resistance);
         let c = if self.inductance > 0. {
@@ -47,10 +54,11 @@ impl SeriesLoad {
 
     pub fn impedance(self, hz: f64) -> Z {
         let w = TAU * hz;
-        Z::new(
+        let series = Z::new(
             self.resistance,
             w * self.inductance - (w * self.capacitance).recip(),
-        )
+        );
+        series / (Z::new(1., 0.) + series * BLEED_OHMS.recip())
     }
 }
 
@@ -107,8 +115,9 @@ pub fn vswr_point<E: From<crate::api::AmsError>>(
                             .ok_or_else(|| error("invalid load terminal"))
                     }
                 };
-                let current = (v(p)? - v(n)?) / load.impedance(k as f64 * hz);
-                power_w += 2. * load.resistance * current.norm2();
+                let z = load.impedance(k as f64 * hz);
+                let current = (v(p)? - v(n)?) / z;
+                power_w += 2. * z.re * current.norm2();
             }
             if !power_w.is_finite() {
                 return Err(error("nonfinite load power").into());
