@@ -1481,6 +1481,29 @@ fn controller_reset_keeps_signed_zero_in_saved_increments() -> Result<()> {
 }
 
 #[test]
+fn pwl_voltage_step_preserves_nonzero_free_plate_charge() -> Result<()> {
+    use crate::GROUND;
+
+    let mut builder = crate::CircuitBuilder::new();
+    let input = builder.node("in");
+    let a = builder.node("a");
+    let edge = 1e-9;
+    let drive = crate::Source::Pwl(vec![(0., 0.25), (edge, 0.25), (edge, 1.25)]);
+    builder.voltage(input, GROUND, drive);
+    builder.capacitor(input, a, 1e-12);
+    builder.capacitor(a, GROUND, 1e-12);
+    builder.resistor(a, GROUND, 1e3);
+    let mut sim = Simulator::new(builder.build()?, Config::default(), vec![], true)?;
+    let initial = sim.accepted_charge()[a.0];
+    assert!((initial + 0.25e-12).abs() < 1e-24);
+    sim.advance(edge)?;
+    assert_eq!(sim.voltage(input), 1.25);
+    assert!((sim.voltage(a) - 0.5).abs() < 1e-12);
+    assert!((sim.accepted_charge()[a.0] - initial).abs() < 1e-24);
+    Ok(())
+}
+
+#[test]
 fn trajectory_observer_preserves_jump_and_step_bits() -> Result<()> {
     use crate::profiling::StageTimings;
 

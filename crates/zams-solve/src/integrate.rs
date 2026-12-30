@@ -1,7 +1,7 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
 use crate::circuit::{
-    ChargeKnee, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
+    JumpConstraints, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
 };
 use crate::noise::NoiseCell;
 use crate::postmortem::{Failure, LteKind, NewtonEvidence, StageFailure, TopFive};
@@ -2084,6 +2084,7 @@ struct Trial {
     floating_group: bool,
     smooth_mx: bool,
     source_jump: bool,
+    voltage_jump: bool,
     restart_after_decay: bool,
     max_c_igid_squared: f64,
     // The solver vectors return to Newton on either rejection or commit.
@@ -2216,9 +2217,9 @@ pub(crate) enum DriveChange {
 }
 
 enum JumpKind<'a> {
-    HoldCurrent(Option<&'a NoiseCell>, &'a [ChargeKnee]),
+    HoldCurrent(Option<&'a NoiseCell>, JumpConstraints<'a>),
     CellStart(Option<&'a NoiseCell>),
-    Event(Option<&'a NoiseCell>, &'a [ChargeKnee]),
+    Event(Option<&'a NoiseCell>, JumpConstraints<'a>),
 }
 
 // A VAMS guard may use the same (part, slot, driver) as an SV receiver.
@@ -2293,11 +2294,11 @@ fn settle_events(
     let mut previous = seed.x_minus.clone();
     let mut project = !matches!(kind, JumpKind::CellStart(_));
     let mut hold_noise = matches!(kind, JumpKind::HoldCurrent(..));
-    let (mut cell, knees) = match kind {
-        JumpKind::Event(held, knees) | JumpKind::HoldCurrent(held, knees) => {
-            (held.filter(|_| clock.is_some()).cloned(), knees)
+    let (mut cell, constraints) = match kind {
+        JumpKind::Event(held, constraints) | JumpKind::HoldCurrent(held, constraints) => {
+            (held.filter(|_| clock.is_some()).cloned(), constraints)
         }
-        JumpKind::CellStart(held) => (held.cloned(), &[][..]),
+        JumpKind::CellStart(held) => (held.cloned(), JumpConstraints::default()),
     };
     for _ in 0..32 {
         // A zero-time event changes the circuit under the previously held
@@ -2315,7 +2316,7 @@ fn settle_events(
                 )
             });
             let target = exact_seed.as_ref().unwrap_or(seed);
-            let result = circuit.settled_jump(t, target, current, knees, &config.backend);
+            let result = circuit.settled_jump(t, target, current, constraints, &config.backend);
             match (result, retry) {
                 (Err(e), Some((image, switches, floating_jump)))
                     if !crate::circuit::is_fatal_osdi_error(&e) =>
@@ -2330,7 +2331,7 @@ fn settle_events(
                         q_minus: q.into(),
                     });
                     circuit
-                        .settled_jump(t, target, current, knees, &config.backend)?
+                        .settled_jump(t, target, current, constraints, &config.backend)?
                         .into()
                 }
                 (result, _) => result?.into(),
@@ -2346,7 +2347,7 @@ fn settle_events(
                     &x,
                     &exact_seed.as_ref().unwrap_or(seed).q_minus,
                     &frozen.current,
-                    knees,
+                    constraints,
                     &config.backend,
                 )?;
                 if jump.floating_group {
@@ -3107,8 +3108,8 @@ impl Simulator {
         let held = self.controller.noise_cell.as_ref();
         let kind = match change {
             DriveChange::None => return Ok(vec![]),
-            DriveChange::Slope => JumpKind::HoldCurrent(held, &[]),
-            DriveChange::Jump => JumpKind::Event(held, &[]),
+            DriveChange::Slope => JumpKind::HoldCurrent(held, JumpConstraints::default()),
+            DriveChange::Jump => JumpKind::Event(held, JumpConstraints::default()),
         };
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
@@ -3260,7 +3261,10 @@ impl Simulator {
                 &seed,
                 true,
                 &self.config,
-                JumpKind::Event(self.controller.noise_cell.as_ref(), &[]),
+                JumpKind::Event(
+                    self.controller.noise_cell.as_ref(),
+                    JumpConstraints::default(),
+                ),
                 events,
             )?;
             self.restore_hysteresis(&mut accepted, switches);
@@ -5295,7 +5299,7 @@ impl Simulator {
     fn project_flux_corner(&self, c: &Circuit, q: &[f64]) -> Result<crate::circuit::JumpSolution> {
         let t = self.time;
         let backend = &self.config.backend;
-        let failure = match c.jump_with_current(t, &self.x, q, &[], &[], backend) {
+        let failure = match c.jump_with_current(t, &self.x, q, &[], Default::default(), backend) {
             Ok(right) => return Ok(right),
             Err(e) => e,
         };
@@ -5324,7 +5328,14 @@ impl Simulator {
         if storage.product(&shift).iter().any(|&v| v != 0.) {
             return Err(failure);
         }
-        let mut jump = c.jump_with_current(t, &self.x, q, &g.product(&shift), &[], backend)?;
+        let mut jump = c.jump_with_current(
+            t,
+            &self.x,
+            q,
+            &g.product(&shift),
+            Default::default(),
+            backend,
+        )?;
         let right = &mut jump.x;
         for (x, d) in right.iter_mut().zip(shift) {
             *x -= d;
@@ -5541,7 +5552,14 @@ impl Simulator {
                 self.project_flux_corner(c, q)?
             } else {
                 let project = |target: &[f64]| {
-                    c.jump_with_current(t, &self.x, target, &[], &[], &self.config.backend)
+                    c.jump_with_current(
+                        t,
+                        &self.x,
+                        target,
+                        &[],
+                        Default::default(),
+                        &self.config.backend,
+                    )
                 };
                 match project(q) {
                     Err(e)
@@ -6185,7 +6203,7 @@ impl Simulator {
                     &last,
                     &endpoint.charge,
                     &[],
-                    &[],
+                    Default::default(),
                     &self.config.backend,
                 )?;
                 for (i, (&x, y)) in right.x.iter().zip(&mut last).enumerate() {
@@ -7007,6 +7025,7 @@ impl Simulator {
             floating_group,
             smooth_mx,
             source_jump,
+            voltage_jump: source_jump && self.circuit.voltage_source_jump(c, end),
             restart_after_decay,
             max_c_igid_squared,
             first,
@@ -7850,6 +7869,7 @@ impl Simulator {
                 floating_group,
                 smooth_mx,
                 source_jump,
+                voltage_jump,
                 restart_after_decay,
                 max_c_igid_squared,
                 first,
@@ -8580,10 +8600,19 @@ impl Simulator {
                     let early_tap = end < cell_end
                         && held.is_some_and(|cell| cell.end_at(end) == end)
                         && self.circuit.tap_corner(end);
+                    // An ideal voltage step can supply impulse charge to its
+                    // own terminals. As at startup, conserve free plates and
+                    // floating supernode totals, without releasing them on
+                    // ordinary switch events or explicit charge projections.
+                    let sources = voltage_jump.then(|| circuit.uic_sources()).transpose()?;
+                    let constraints = JumpConstraints {
+                        knees: &knees,
+                        sources: sources.as_ref(),
+                    };
                     let kind = if slope_only || early_tap {
-                        JumpKind::HoldCurrent(held, &knees)
+                        JumpKind::HoldCurrent(held, constraints)
                     } else {
-                        JumpKind::Event(held, &knees)
+                        JumpKind::Event(held, constraints)
                     };
                     let (mut accepted, cell) = settle_events(
                         &mut circuit,

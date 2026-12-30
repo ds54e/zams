@@ -18723,6 +18723,15 @@ impl Circuit {
         })
     }
 
+    // Current steps and changes of slope also trigger a projection, but
+    // only a voltage discontinuity can require an ideal source impulse.
+    pub(crate) fn voltage_source_jump(&self, incoming: &Self, t: f64) -> bool {
+        self.core.q.pat.nnz() != 0 && self.startup_voltage_sources().any(|(_, i)| {
+            incoming.source_value(DcTerms::CLEAN, i, t, true)
+                != self.source_value(DcTerms::CLEAN, i, t, true)
+        })
+    }
+
     fn pwl_resets_at(&self, t: f64) -> impl Iterator<Item = f64> + '_ {
         self.core.pwl_resets.iter().filter_map(move |&i| {
             let Source::RepeatingPwl(p) = &self.core.sources[i].2 else { return None };
@@ -20095,7 +20104,7 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         Ok(self
-            .jump_with_current(t, guess, charge, &[], &[], backend)?
+            .jump_with_current(t, guess, charge, &[], Default::default(), backend)?
             .x)
     }
 
@@ -20118,11 +20127,12 @@ impl Circuit {
         guess: &[f64],
         charge: &[f64],
         current: &[f64],
-        knees: &[ChargeKnee],
+        constraints: JumpConstraints<'_>,
         backend: &Backend,
     ) -> Result<JumpSolution> {
         let target = JumpCharge {
-            knees,
+            knees: constraints.knees,
+            sources: constraints.sources.filter(|s| !s.released.is_empty()),
             ..JumpCharge::fixed(charge)
         };
         self.project_jump(t, guess, target, current, backend)
@@ -20605,7 +20615,7 @@ impl Circuit {
         } else {
             w.prepare_linear_stage(self, eq, plan)
         };
-        // UIC source impulses replace nodal charge constraints with KVL
+        // Ideal source impulses replace nodal charge constraints with KVL
         // and any floating supernode totals. Recover finite branch currents
         // from differentiated KCL in the same solve.
         // An internal clamp cannot set the common voltage of an inductive
@@ -22914,12 +22924,12 @@ impl Circuit {
         t: f64,
         seed: &JumpSeed,
         current: &[f64],
-        knees: &[ChargeKnee],
+        constraints: JumpConstraints<'_>,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         for _ in 0..32 {
             let JumpSolution { x, floating_group } =
-                self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, knees, backend)
+                self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, constraints, backend)
                     .inspect_err(|_| self.capture_event_failure(t, &seed.x_minus))?;
             if floating_group {
                 self.record_floating_jump(t);
@@ -23373,6 +23383,12 @@ struct ChargeComponent {
     rows: Vec<usize>,
     // Empty for a floating component. Otherwise only the small shunt survives.
     column_sums: BTreeMap<usize, f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JumpConstraints<'a> {
+    pub knees: &'a [ChargeKnee],
+    pub sources: Option<&'a UicSources>,
 }
 
 #[derive(Clone, Copy)]
