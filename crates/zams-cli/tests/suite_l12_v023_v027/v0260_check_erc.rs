@@ -1511,3 +1511,36 @@ fn slew_tracks_a_slow_midband_rc_ramp_through_a_small_sag() {
         }
     }
 }
+
+#[test]
+fn slew_grades_a_tstop_jump_with_a_capacitive_mos_load() {
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "slew",
+        "--node",
+        "x",
+        "--slew-min",
+        "1p",
+    ];
+    // Vmark forces a stop at exactly 1e-7 s. The rounded 100n PWL
+    // jump then needs a final step of one ulp to reach the same bound.
+    for (time, exit) in [("100n", 1), ("1.0000000000000001e-7", 0)] {
+        let f = Fixture::new(&format!(
+            "loaded gate\nVDD vdd 0 1\nV1 x 0 pwl(0 0 {time} 0 {time} 1 300n 1)\n\
+             .model n nmos level=1 vto=0.4 kp=200u\nM1 out x 0 0 n w=10u l=1u\n\
+             R1 vdd out 1k\nC1 out 0 1p\nVmark mark 0 pwl(0 0 1e-7 0 2e-7 0.1)\n\
+             .tran 1n 100n\n.end\n"
+        ));
+        let d = f.deterministic(&args, exit);
+        if exit == 1 {
+            let hit = &d["checks"].array()[1];
+            assert_eq!(hit["t_s"].number(), 1e-7_f64.next_up());
+            assert_eq!(hit["value"].number(), 0.);
+        }
+        // No time has elapsed for the output capacitance to discharge.
+        f.deterministic(&[&args[..6], &["out"]].concat(), 0);
+    }
+}
