@@ -6755,8 +6755,19 @@ impl Simulator {
                         && !self.config.reduced_newton
                         && c.reduced_preset.is_none())
                     .then(|| c.free_linear_storage());
-                    let check_trap_row =
-                        |i: usize| startup_trap || free.as_ref().is_some_and(|rows| rows[i]);
+                    // On a ramp from rest the step selector already bounds
+                    // the Euler area error by (h/ramp)^2. This only suffices
+                    // for winding flux when the ramp is faster than both
+                    // leakage modes. Keep the flux check on jumps and tails.
+                    let resolved_ramp = startup_trap
+                        && t > 0.
+                        && !corner
+                        && c.fast_winding_ramp(t, &first)
+                            .is_some_and(|ramp| h <= ramp * self.config.rtol.sqrt());
+                    let check_trap_row = |i: usize| {
+                        (startup_trap && !(resolved_ramp && c.has_mutual_flux(i)))
+                            || free.as_ref().is_some_and(|rows| rows[i])
+                    };
                     // Near Q=0 a nonlinear capacitor still has a voltage
                     // tolerance. Use dQ/dV to express it in charge units.
                     let capacitance = ((check_differential || switched || startup_trap)

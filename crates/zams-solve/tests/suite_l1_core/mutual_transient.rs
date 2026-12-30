@@ -339,3 +339,38 @@ fn issue_1444_trap_resolves_secondary_voltage_after_a_source_corner() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn fast_ramp_from_rest_tracks_both_transformer_modes() -> Result<()> {
+    // L/R is 20 ns on each side. In turns-normalized coordinates the
+    // sum and difference modes have time constants 37 ns and 3 ns.
+    let response = |tau: f64| -tau * (-0.5 / tau).exp_m1();
+    let (slow, fast) = (response(37.), response(3.));
+    for k in [-0.85_f64, 0.85] {
+        let mut b = CircuitBuilder::new();
+        let [drive, p, s] = ["drive", "p", "s"].map(|name| b.node(name));
+        b.voltage(
+            drive,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (1e-9, 0.), (2e-9, 1.)]),
+        );
+        b.resistor(GROUND, s, 200.);
+        b.resistor(p, drive, 50.);
+        let ls = b.inductor(s, GROUND, 4e-6);
+        let lp = b.inductor(p, GROUND, 1e-6);
+        b.mutual_inductance("k", (ls, lp), (4e-6, 1e-6), k);
+        b.set_newton_tolerances(1e-4, 1e-12, 1e-6)?;
+        let config = parse_spice_str("* ramp\n.tran 500p 24n 0 50p", None)?.transient_config()?;
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        loop {
+            let step = sim.step(24e-9)?.0;
+            if step.end >= 1.5e-9 {
+                let u = (1.5e-9 - step.start) / (step.end - step.start);
+                assert!((step.node_at(p, u) - (slow + fast) / 2.).abs() < 3e-6);
+                assert!((step.node_at(s, u) - k.signum() * (slow - fast)).abs() < 5e-6);
+                break;
+            }
+        }
+    }
+    Ok(())
+}

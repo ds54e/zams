@@ -18553,6 +18553,69 @@ impl Circuit {
             .filter(|&h| !self.core.memoryless_nonlinear_ramp || self.needs_ramp_samples(t, t + h))
     }
 
+    // For two resistively terminated windings, scaling currents by
+    // sqrt(L) gives a normalized inductance matrix with smallest eigenvalue
+    // 1 - |k|. Thus (1 - |k|) min(L/R) bounds both time constants from
+    // below. A faster voltage ramp from rest sets the shortest time scale.
+    pub(crate) fn fast_winding_ramp(&self, t: f64, first: &[f64]) -> Option<f64> {
+        let c = &self.core;
+        if !c.coupled_windings
+            || self.traits().nonlinear()
+            || c.controlled_sources != 0
+            || c.kvl.len() != 3
+            || !c.devices.is_empty()
+            || !c.capacitors.is_empty()
+            || !c.shorts.is_empty()
+            || !self.switches.is_empty()
+            || !self.drivers.is_empty()
+            || !self.transitions.is_empty()
+            || self.has_delay_history()
+            || !c.smooth.is_empty()
+            || !c.norton_ports.is_empty()
+            || !c.rf_ports.is_empty()
+            || !c.layouts.is_empty()
+        {
+            return None;
+        }
+        let ([wa, wb], [r1, r2], [(_, _, source)]) =
+            (&c.inductors[..], &c.resistors[..], &c.sources[..])
+        else {
+            return None;
+        };
+        let &(ap, an, Node(a), la) = wa;
+        let &(bp, bn, Node(b), lb) = wb;
+        if first[a] != 0. || first[b] != 0. || source.value(t) != 0. {
+            return None;
+        }
+        let duration = self.source_ramp_duration(t)?;
+        let (law, _) = self.startup_voltage_sources().next()?;
+        let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+        let (drive, _) = circuit_components::grounded_rail(p, n)?;
+        let (&(p, n, load), &(u, v, series)) = if r1.0 == GROUND || r1.1 == GROUND {
+            (r1, r2)
+        } else {
+            (r2, r1)
+        };
+        let (out, _) = circuit_components::grounded_rail(p, n)?;
+        let (x, _) = circuit_components::grounded_rail(ap, an)?;
+        let (y, _) = circuit_components::grounded_rail(bp, bn)?;
+        let (input, lp, ls) = if out == y {
+            (x, la, lb)
+        } else if out == x {
+            (y, lb, la)
+        } else {
+            return None;
+        };
+        if x == y || drive == out || drive == input || series <= 0. || load <= 0.
+            || ![(input, drive), (drive, input)].contains(&(u, v))
+        {
+            return None;
+        }
+        let k = c.q.lin.get(a, b).abs() / (lp.sqrt() * ls.sqrt());
+        let tau = (1. - k) * (lp / series).min(ls / load);
+        (duration <= tau).then_some(duration)
+    }
+
     // For a single grounded RC driven directly by a voltage ramp, the
     // full ramp supplies at most |ΔV| * duration / (2 R) incremental
     // charge. Use this reference only for small, fast edges. On a slow
