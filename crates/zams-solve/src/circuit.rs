@@ -18038,6 +18038,10 @@ impl Circuit {
     // charge. Dually, a current constraint on inductor flux can jump the
     // algebraic voltage across the winding. Project both at fixed Q.
     pub(crate) fn capacitive_source_corner(&self, t: f64) -> bool {
+        self.storage_source_corner(t, true)
+    }
+
+    pub(crate) fn storage_source_corner(&self, t: f64, include_voltage: bool) -> bool {
         // Match the rounding allowance used when landing on a stop a
         // few ulps beyond an independent source breakpoint.
         let before = (t - 8. * f64::EPSILON * t).next_down();
@@ -18055,12 +18059,13 @@ impl Circuit {
             let incoming = if t == 0. { 0. } else { source.slope(before) };
             source.slope(t) != incoming
         };
-        self.core
-            .plans
-            .capacitive_drives
-            .get_or_init(|| self.capacitive_drives())
-            .iter()
-            .any(|&index| changed(&self.core.sources[index].2))
+        (include_voltage
+            && self.core
+                .plans
+                .capacitive_drives
+                .get_or_init(|| self.capacitive_drives())
+                .iter()
+                .any(|&index| changed(&self.core.sources[index].2)))
             || (!self.core.inductors.is_empty()
                 && self.core.sources.iter().any(|(p, n, source)| {
                     // Voltage sources inject into a branch row. Independent

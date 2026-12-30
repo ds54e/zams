@@ -445,6 +445,55 @@ fn export_requires_a_single_ended_voltage_and_no_sweep_or_ax() {
 }
 
 #[test]
+fn mismatch_distinguishes_inductor_jumps_from_smooth_crossings() {
+    for limit in ["", " 0 0.5n"] {
+        let f = Fixture::new(&format!(
+            "* Forced winding current
+I1 0 e PULSE(0 1m 1u .1u .1u 2u 10u)
+L1 e x 10u
+Re x 0 {{agauss(1k,10,1)}}
+.tran 50n 10u{limit}
+.end"
+        ));
+        let crossing = |probe| {
+            let run = |threads| {
+                f.run(
+                    &[
+                        "mismatch",
+                        "tran",
+                        "test.sp",
+                        "--probe",
+                        probe,
+                        "--threshold",
+                        "950m",
+                        "--direction",
+                        "falling",
+                        "--format",
+                        "json",
+                        "--threads",
+                        threads,
+                    ],
+                    0,
+                )
+            };
+            let one = run("1");
+            assert_eq!(one, run("4"));
+            assert_eq!(one, run("8"));
+            let table = parse(&one);
+            let row = &table["rows"].array()[0];
+            (row.at(1), row.at(3))
+        };
+        // The fall in L di/dt crosses 950 mV only when the pulse starts falling.
+        let (time, sigma) = crossing("v(e)");
+        assert!((time - 3.1e-6).abs() < 1e-18, "{time:e}");
+        assert_eq!(sigma, 0.);
+        let (time, sigma) = crossing("v(x)");
+        assert!((time - 3.105e-6).abs() < 1e-18, "{time:e}");
+        assert!((sigma - 0.95e-9).abs() < 1e-17, "{sigma:e}");
+    }
+}
+
+#[test]
 fn documented_non_sens_commands_accept_top_k() {
     let ranked = |command: &str, deck: &str| {
         let mut args: Vec<_> = command.split_whitespace().collect();

@@ -713,6 +713,9 @@ pub struct AdjointTape {
     // TR-BDF2 already stores the stage in biases. Keep other dense samples
     // separate so they do not change the public stage or heatmap indexing.
     dense: Vec<(Midpoint, Vec<f64>, TralStage)>,
+    // At a source corner the outgoing dense step can start on a different
+    // algebraic solution from the preceding endpoint at the same time.
+    outgoing: std::collections::BTreeMap<usize, Arc<[f64]>>,
     injectable: Vec<bool>,
 }
 
@@ -876,6 +879,7 @@ impl AdjointTape {
             stages: vec![],
             steps: vec![],
             dense: vec![],
+            outgoing: Default::default(),
             injectable,
         };
         while let Some(&strobe) = stops.first() {
@@ -889,6 +893,9 @@ impl AdjointTape {
             let parent = tape.biases.len() - 1;
             let h = step.end - step.start;
             let kind = Midpoint::new(sim, &step, prior)?;
+            if !Arc::ptr_eq(&step.first, &tape.biases[parent].x) {
+                tape.outgoing.insert(tape.steps.len(), step.first);
+            }
             let middle = if step.method == Method::TrBdf2 {
                 tape.dense.push((kind, Vec::new(), TralStage::default()));
                 Some((step.start + GAMMA * h, step.stage.into(), tral.middle))

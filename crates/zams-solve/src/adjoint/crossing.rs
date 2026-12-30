@@ -481,6 +481,33 @@ impl AdjointTape {
         let mut previous = None;
         let mut span = CrossingSpan::default();
         for (index, step) in self.steps.iter().enumerate() {
+            if let Some(first) = self.outgoing.get(&index) {
+                let outgoing = guard(first);
+                if outgoing != left {
+                    // A strict straddle moves with the fixed source corner.
+                    // It contributes a time but no voltage seed, including
+                    // when it is one end of a delay measurement.
+                    if index > 0
+                        && left.signum() != outgoing.signum()
+                        && spec.direction.matches(outgoing - left)
+                    {
+                        if left.abs().min(outgoing.abs()) <= self.atol {
+                            return Err(CrossingUnresolved("grazing crossing at a source jump"));
+                        }
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return Ok(CrossingPoint {
+                                time: self.biases[start].t,
+                                headroom_s: f64::INFINITY,
+                                half: None,
+                            });
+                        }
+                    }
+                    left = outgoing;
+                    previous = None;
+                    span = CrossingSpan::default();
+                }
+            }
             let end = step.endpoint;
             let midpoint = self.dense[index].0;
             let m = midpoint.fraction();
