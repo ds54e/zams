@@ -788,7 +788,10 @@ impl SignalArc {
             residual = 0.;
         }
         if hit > to || (hit == to && residual > 0.) {
-            if self.y == level
+            // A DC grid point can round one ulp past a decimal TO even
+            // when its sample was snapped to the threshold. Apply the
+            // same bounded coordinate check as for an interpolated hit.
+            if (self.y == level && !matches!(self.kind, ArcKind::Dc))
                 || hit.next_down() > to
                 || !self.contains(to)
                 || (hit - to) + residual > roundoff(to)

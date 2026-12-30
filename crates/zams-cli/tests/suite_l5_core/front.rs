@@ -18488,6 +18488,32 @@ fn issue_0915_transient_export_perturbs_the_flattened_stamp_in_card_units() {
 }
 
 #[test]
+fn issue_1563_dc_when_includes_crossings_at_decimal_window_limits() {
+    let deck = Deck::new(
+        "absolute value
+V1 o 0 0
+R1 o 0 1k
+B1 q 0 V=abs(v(o)-0.5)
+.dc V1 0 1 0.1
+.meas dc last WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.7
+.meas dc second WHEN v(q)=0.2 CROSS=2 FROM=0 TO=0.7
+.meas dc first WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.3
+.meas dc before WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.699
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    for (name, expected) in [
+        ("last", 0.7),
+        ("second", 0.7),
+        ("first", 0.3),
+        ("before", 0.3),
+    ] {
+        close(m[name].number(), expected, 1e-15);
+    }
+}
+
+#[test]
 fn issue_948_signal_when_in_dc_and_control_measurements() {
     let deck = Deck::new(
         "divider
