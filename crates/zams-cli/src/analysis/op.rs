@@ -141,6 +141,7 @@ pub(crate) struct Signals {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModelFamily {
     Bsim4Ecl,
+    Bsim6,
     Psp103,
     OtherPsp,
     OtherMos,
@@ -152,6 +153,8 @@ impl ModelFamily {
     pub(crate) fn classify(name: &str) -> Self {
         if name.eq_ignore_ascii_case("bsim4_ecl") {
             Self::Bsim4Ecl
+        } else if name.eq_ignore_ascii_case("bsim6") {
+            Self::Bsim6
         } else if zams_osdi::vbic_module(name).is_some() {
             Self::Vbic13
         } else if zams_osdi::mos::is_bsim3(name) || name.eq_ignore_ascii_case("bsim4va") {
@@ -176,15 +179,17 @@ impl ModelFamily {
     fn mos_outputs(self, info: ModelInfo<'_>) -> bool {
         // Other PSP descriptors use the same terminal aliases only when
         // they qualify through the general id/vgs fallback.
-        matches!(self, Self::Bsim4Ecl | Self::Psp103 | Self::OtherMos)
-            || (info
+        matches!(
+            self,
+            Self::Bsim4Ecl | Self::Bsim6 | Self::Psp103 | Self::OtherMos
+        ) || (info
+            .opvars
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case("id"))
+            && info
                 .opvars
                 .iter()
-                .any(|v| v.name.eq_ignore_ascii_case("id"))
-                && info
-                    .opvars
-                    .iter()
-                    .any(|v| v.name.eq_ignore_ascii_case("vgs")))
+                .any(|v| v.name.eq_ignore_ascii_case("vgs")))
     }
 }
 
@@ -317,8 +322,6 @@ pub(super) fn mos_margins(
     values: [Option<f64>; MARGIN_KEYS.len()],
 ) -> Margins {
     let [vgs, vds, vth, vdsat, vgt, vsat, ng_gs, ng_ds, sdint] = values;
-    // Berkeley VON is normalized even on older engines whose terminal
-    // voltages are raw. A depletion threshold retains its negative sign.
     let sign = if vgt.is_some() { 1. } else { polarity };
     let ds = ng_ds.or_else(|| vds.map(|v| sign * v));
     let drive = ng_gs
@@ -328,11 +331,14 @@ pub(super) fn mos_margins(
     let family = c
         .osdi_model_info(index)
         .map(|info| ModelFamily::classify(info.name));
-    let berkeley = ng_gs.is_some() || family == Some(ModelFamily::Bsim4Ecl);
+    // BSIM6 VTH and Berkeley VON are already normalized even with raw
+    // terminal voltages. Keep the sign of a depletion threshold.
+    let normalized =
+        ng_gs.is_some() || matches!(family, Some(ModelFamily::Bsim4Ecl | ModelFamily::Bsim6));
     let overdrive = vgt.or_else(|| {
         drive
             .zip(vth)
-            .map(|(d, vt)| d - if berkeley { vt } else { sign * vt })
+            .map(|(d, vt)| d - if normalized { vt } else { sign * vt })
     });
     let headroom = vsat.or_else(|| ds.zip(vdsat).map(|(ds, sat)| ds.abs() - sat.abs()));
     let region = drive

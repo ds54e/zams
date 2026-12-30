@@ -19469,3 +19469,50 @@ endmodule"#;
         }
     }
 }
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1498_bsim6_threshold_is_already_polarity_normalized() {
+    let deck = Deck::new("");
+    deck.write(
+        "mos.va",
+        r#"`include "disciplines.vams"
+module bsim6(d,g,s,b);
+  inout d,g,s,b;
+  electrical d,g,s,b;
+  parameter integer TYPE=1;
+  (* desc="gate" *) real VGS;
+  (* desc="drain" *) real VDS;
+  (* desc="threshold" *) real VTH;
+  (* desc="saturation" *) real VDSAT;
+  analog begin
+    VGS = V(g,s);
+    VDS = V(d,s);
+    VTH = 0.3;
+    VDSAT = 0.2;
+    I(d,s) <+ 1u*V(d,s);
+  end
+endmodule"#,
+    );
+    compile_osdi_fixture(&deck, &deck.0.join("mos.va"));
+    for sign in [1., -1.] {
+        for (gate, region) in [(0., 0.), (0.5, 2.)] {
+            deck.write("test.sp", &format!(
+                "mirrored MOS\n.model mm bsim6 TYPE={sign}\nN1 d g 0 0 mm\nVd d 0 {}\nVg g 0 {}\n.end",
+                sign * 0.6, sign * gate
+            ));
+            let doc = json::parse(&output(
+                deck.run("op", &["--osdi", "model.osdi", "--info", "oppoint"]),
+            ));
+            let row = doc["rows"]
+                .array()
+                .iter()
+                .chain(doc["cutoff"].array())
+                .next()
+                .unwrap();
+            close(row["vov"].number(), gate - 0.3, 1e-15);
+            assert_eq!(row["region"].number(), region);
+            assert_eq!(row["status"].string().contains("cutoff"), gate == 0.);
+        }
+    }
+}

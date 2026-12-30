@@ -266,7 +266,7 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
                 keys[5] = "vdss";
                 (1., 1.)
             }
-            Some(op::ModelFamily::Bsim4Ecl) => (1., 1.),
+            Some(op::ModelFamily::Bsim4Ecl | op::ModelFamily::Bsim6) => (1., 1.),
             _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimsoi_va")) => (1., 1.),
             _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimbulk")) => (polarity, 1.),
             _ => (polarity, polarity),
