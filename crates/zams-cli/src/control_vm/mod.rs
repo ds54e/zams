@@ -51,12 +51,16 @@ struct Data {
     source: Option<Metadata>,
 }
 
+type Projections = BTreeMap<String, Result<Vec<crate::four::Reading>>>;
+type Spectra = std::result::Result<Vec<crate::four::Spectrum>, (Exit, String)>;
+
 // Named limits can change after the solve. Retain just the native operands
 // of those commands on a shared time axis, separate from the print grid.
 #[derive(Default)]
 struct Accepted {
     start: f64,
     times: Vec<f64>,
+    spectra: BTreeMap<String, Spectra>,
     columns: BTreeMap<String, (raw::BoundSignal, Vec<Operand>)>,
 }
 
@@ -267,6 +271,7 @@ pub(super) struct State {
     wr: raw::Wrdata,
     devices: BTreeSet<String>,
     tran_commands: BTreeSet<String>,
+    four_commands: BTreeSet<String>,
     probe_choices: BTreeMap<String, BTreeSet<String>>,
     tran_readings_only: bool,
     pub(super) analyses_only: bool,
@@ -480,6 +485,7 @@ impl State {
         // solver drops the circuit, using the same sampler as .save.
         let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
+        let mut four_commands = BTreeSet::new();
         let mut probe_choices = BTreeMap::<String, BTreeSet<String>>::new();
         let mut tran_readings_only = true;
         let mut analyses_only = true;
@@ -521,6 +527,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if matches!(cmd.as_str(), "fourier" | "four") {
+                four_commands.insert(args.to_owned());
             }
             if matches!(cmd.as_str(), "meas" | "measure") {
                 let (analysis, body) = cards::split(args);
@@ -582,6 +591,7 @@ impl State {
             wr: Default::default(),
             devices,
             tran_commands,
+            four_commands,
             probe_choices,
             tran_readings_only,
             analyses_only,
@@ -592,6 +602,80 @@ impl State {
 
     pub(super) fn phase_radians(&self) -> bool {
         self.units == Units::Radians
+    }
+
+    // Accumulate each requested spectrum once on the transient's dense
+    // steps. A command may be skipped or target a different plot, so defer
+    // reporting a binding or projection error until it actually executes.
+    pub(super) fn projections(
+        &self,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        config: &mut zams_solve::Config,
+    ) -> Projections {
+        let mut bind = |args: &str| -> Result<Vec<crate::four::Reading>> {
+            let fields = crate::front::tokens(args)?;
+            let (freq, probes) = fields
+                .split_first()
+                .ok_or("expected fourier FREQ PROBE ...")?;
+            if probes.is_empty() {
+                return Err("missing fourier probe".into());
+            }
+            let hz = crate::front::bound_value(freq, &deck.parameters)?;
+            let (_, stop) = deck.tran.ok_or("missing .tran")?;
+            probes
+                .iter()
+                .map(|probe| {
+                    let request = crate::four::Request::new(
+                        hz,
+                        probe,
+                        str::to_ascii_lowercase,
+                        str::to_ascii_lowercase,
+                    )?;
+                    crate::four::Reading::start(
+                        &request,
+                        crate::four::DEFAULT_HARMONICS,
+                        false,
+                        deck,
+                        stop,
+                        c,
+                        config,
+                    )
+                })
+                .collect()
+        };
+        self.four_commands
+            .iter()
+            .map(|text| {
+                let args = self.expand(text).unwrap_or_else(|_| text.clone());
+                let readings = bind(&args);
+                (args, readings)
+            })
+            .collect()
+    }
+
+    pub(super) fn finish_projections(&mut self, projections: Projections) -> Result<()> {
+        for (args, readings) in projections {
+            if let Ok(v) = &readings {
+                self.budget.reserve(
+                    0,
+                    v.len() * 2 * (crate::four::DEFAULT_HARMONICS + 1),
+                    args.len(),
+                )?;
+            }
+            let spectra = readings
+                .map_err(|e| (Exit::Input, e.to_string()))
+                .and_then(|v| {
+                    v.into_iter()
+                        .map(|r| {
+                            r.finish_committed()
+                                .map_err(|e| (Exit::Exec, e.to_string()))
+                        })
+                        .collect()
+                });
+            self.accepted.spectra.insert(args, spectra);
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_tran(
@@ -1492,20 +1576,8 @@ impl State {
             p.output = plots.len();
             plots.push(Plot {
                 file: file.clone(),
-                kind: FileKind::Raw,
                 append: p.output > 0,
-                title: String::new(),
-                analysis: src.analysis,
-                dc_label: None,
-                encoding: Encoding::Binary,
-                labels: vec![],
-                nodes: vec![],
-                bias: None,
-                values: vec![],
-                coordinates: Default::default(),
-                samples: vec![],
-                data: None,
-                custom: None,
+                ..Plot::empty_raw(src.analysis)
             });
         }
         let index = p.output;
@@ -1741,7 +1813,108 @@ struct Session<'a> {
     index: usize,
 }
 
+impl Plot {
+    fn empty_raw(analysis: RawAnalysis) -> Self {
+        Self {
+            file: PathBuf::new(),
+            kind: FileKind::Raw,
+            append: false,
+            title: String::new(),
+            analysis,
+            dc_label: None,
+            encoding: Encoding::Binary,
+            labels: vec![],
+            nodes: vec![],
+            bias: None,
+            values: vec![],
+            coordinates: Default::default(),
+            samples: vec![],
+            data: None,
+            custom: None,
+        }
+    }
+}
+
 impl Session<'_> {
+    fn fourier(&mut self, vm: &mut State, args: &str, step: usize) -> Result<()> {
+        let selected = vm.sweep_plots(&vm.current);
+        vm.begin_step();
+        for name in selected {
+            let source = &vm.plots[&name];
+            let meta = source
+                .source
+                .as_ref()
+                .filter(|s| s.analysis == RawAnalysis::Tran)
+                .ok_or("fourier requires a current transient plot")?;
+            let spectra = source
+                .accepted
+                .spectra
+                .get(args)
+                .ok_or("fourier request was not bound on the selected transient")?
+                .as_ref()
+                .map_err(|(exit, message)| {
+                    self.plan.failure = *exit;
+                    message.clone()
+                })?;
+            let mut run = Run {
+                analysis: "four",
+                coordinates: meta.coordinates.clone(),
+                ..Run::default()
+            };
+            let output = self.plots.len();
+            let empty = || Plot {
+                title: meta.title.clone(),
+                coordinates: meta.coordinates.clone(),
+                ..Plot::empty_raw(RawAnalysis::Four)
+            };
+            let mut plot = empty();
+            record_spectra(spectra, &mut run, std::slice::from_mut(&mut plot));
+            let mut data = Data {
+                run: self.report.runs.len(),
+                output,
+                samples: plot.samples.len(),
+                params: source.params.clone(),
+                saved: plot.labels.clone(),
+                source: Some(Metadata {
+                    analysis: RawAnalysis::Four,
+                    axes: 1,
+                    ..meta.clone()
+                }),
+                ..Data::default()
+            };
+            vm.budget.reserve(1, data.samples + data.params.len(), 0)?;
+            data.store_vectors(&plot, 1, false, false);
+            data.setup_axes(&plot, 1, "frequency".into());
+            for dest in &self.plan.steps[step].writes {
+                if !dest.request.all() {
+                    return Err("four requires the complete result".into());
+                }
+                vm.raw_budget.reserve(1, data.samples, 0)?;
+                let mut plot = Plot {
+                    labels: plot.labels.clone(),
+                    samples: plot.samples.clone(),
+                    ..empty()
+                };
+                plot.file.clone_from(&dest.request.file);
+                plot.kind = dest.kind;
+                plot.append = dest.request.append || output > 0;
+                plot.encoding = if vm.ascii || matches!(dest.request.format, Format::Raw(true)) {
+                    Encoding::Ascii
+                } else {
+                    Encoding::Binary
+                };
+                self.plots.push(plot);
+            }
+            let count = vm.counts.entry("four".into()).or_default();
+            *count += 1;
+            let key = format!("four{count}");
+            vm.plots.insert(key.clone(), data);
+            vm.sweeps.last_mut().unwrap().push(key);
+            self.report.runs.push(run);
+        }
+        Ok(())
+    }
+
     fn step(&mut self, i: usize, vm: &mut State) -> Result<()> {
         match self
             .plan
@@ -1904,6 +2077,9 @@ impl Session<'_> {
                 let args = expanded.as_str();
                 let site = (origin.file.clone(), origin.line);
                 if let Some(range) = self.plan.cases[self.index].dispatch.get(&site).cloned() {
+                    if cmd.eq_ignore_ascii_case("fourier") || cmd.eq_ignore_ascii_case("four") {
+                        return self.fourier(vm, args, range.start);
+                    }
                     // Keep the deck points of earlier sweeps together for
                     // meas dc after op. Explicit plot selection still isolates a point.
                     vm.group_start = self.report.runs.len();

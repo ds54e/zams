@@ -2045,6 +2045,22 @@ struct SolveContext<'a> {
     vm: Option<&'a mut control_vm::State>,
 }
 
+fn record_spectra(spectra: &[crate::four::Spectrum], run: &mut Run, plots: &mut [Plot]) {
+    for spectrum in spectra {
+        run.results
+            .push((format!("thd_percent({})", spectrum.label), spectrum.thd));
+        for (k, hz, amp, phase) in spectrum.harmonics() {
+            run.points += 1;
+            run.results.push((format!("h{k}({})", spectrum.label), amp));
+            for plot in &mut *plots {
+                plot.labels = vec!["amplitude".into(), "phase_deg".into(), "thd_percent".into()];
+                plot.samples
+                    .extend([hz, amp, phase, spectrum.thd].map(Sample::Real));
+            }
+        }
+    }
+}
+
 fn solve<'a>(
     deck: &'a LoadedDeck,
     mut circuit: Circuit,
@@ -2135,20 +2151,7 @@ fn solve<'a>(
             let spectra = four.spectra(index, point, || {
                 crate::analysis::four_spectra(deck, circuit, &BTreeMap::new(), false, stop)
             })?;
-            for spectrum in spectra {
-                run.results
-                    .push((format!("thd_percent({})", spectrum.label), spectrum.thd));
-                for (k, hz, amp, phase) in spectrum.harmonics() {
-                    run.points += 1;
-                    run.results.push((format!("h{k}({})", spectrum.label), amp));
-                    for plot in &mut *plots {
-                        plot.labels =
-                            vec!["amplitude".into(), "phase_deg".into(), "thd_percent".into()];
-                        plot.samples
-                            .extend([hz, amp, phase, spectrum.thd].map(Sample::Real));
-                    }
-                }
-            }
+            record_spectra(&spectra, run, plots);
         }
         Analysis::Tran => {
             // JSON uses the deck selection even when no waveform file is requested.
@@ -2166,19 +2169,28 @@ fn solve<'a>(
             };
             let mut state = (table.is_some() || plots.iter().any(|p| p.bias.is_some()))
                 .then(|| circuit.initial());
+            let mut config = control::transient_config(deck, &circuit, trial.unwrap_or(0))?;
+            let mut projections = vm
+                .as_ref()
+                .map(|vm| vm.projections(deck, &circuit, &mut config))
+                .unwrap_or_default();
             let accepted = |time, x: &[f64]| {
                 if let Some(state) = &mut vm {
                     state.accepted_sample(time, x)?;
                 }
                 Ok(())
             };
-            let run_index = trial.unwrap_or(0);
             control::transient(
                 deck,
                 circuit,
-                run_index,
+                config,
                 &mut readings,
                 accepted,
+                |step| {
+                    for reading in projections.values_mut().flatten().flatten() {
+                        reading.observe(step);
+                    }
+                },
                 |time, c, read| {
                     run.points += 1;
                     if json_file || run.points <= crate::machine::PREVIEW_ROWS {
@@ -2213,7 +2225,10 @@ fn solve<'a>(
                     }
                     Ok(())
                 },
-            )?
+            )?;
+            if let Some(state) = vm {
+                state.finish_projections(projections)?;
+            }
         }
         Analysis::Op | Analysis::Dc => {
             let resistances = deck.resistances(&circuit)?;

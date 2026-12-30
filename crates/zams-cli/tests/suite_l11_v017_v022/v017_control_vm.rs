@@ -2374,3 +2374,60 @@ meas tran grid max sampled
         }
     });
 }
+
+#[test]
+fn issue_1460_fourier_uses_selected_transient_after_edits_and_reset() {
+    let deck = "stored divider
+v1 in 0 sin(0 1 1k)
+r1 in out 1k
+r2 out 0 1k
+.control
+tran 1u 3m 0 1u
+alter r2=3k
+fourier 1k v(out)
+meas tran pk max v(out)
+tran 1u 3m 0 1u
+reset
+set temp=100
+fourier 1k v(out)
+setplot tran1
+fourier 1k v(out)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [0.5]);
+        assert_eq!(printed(out, "h1(v(out))"), [0.5, 0.75, 0.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_keeps_all_stepped_plots_for_later_commands() {
+    let deck = "stepped divider
+.param rr=1k
+V1 in 0 sin(0 1 10k)
+R1 in out {rr}
+R2 out 0 1k
+.step param rr list 1k 3k
+.save v(out)
+.control
+tran 1u 200u
+alter r2=3k
+fourier 10k v(out)
+meas tran pk max v(out)
+let m=maximum(v(out))
+print m
+wrdata step.txt v(out)
+.endc
+.end";
+    let cases = deck
+        .replace(".step param rr list 1k 3k", "")
+        .replace(".endc\n.end", ".endc\n.alter load\n.param rr=3k\n.end");
+    for input in [deck, &cases] {
+        both_modes(input, |b, out| {
+            for key in [".meas pk", "m", "h1(v(out))"] {
+                assert_eq!(printed(out, key), [0.5, 0.25], "{out}");
+            }
+            assert_eq!(b.read("step.txt").lines().count(), 402);
+        });
+    }
+}

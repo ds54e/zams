@@ -415,22 +415,32 @@ fn collect(
     Ok(outputs)
 }
 
+pub(crate) fn transient_config(
+    deck: &crate::deck::LoadedDeck,
+    circuit: &zams_solve::Circuit,
+    trial: u64,
+) -> Result<zams_solve::Config> {
+    let (dt, stop) = deck.tran.ok_or("missing .tran")?;
+    if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
+        return Err("expected a positive finite .tran interval and stop time".into());
+    }
+    let (mut config, _) = super::measurement_config(deck, circuit, &Default::default(), stop)?;
+    super::noise::seed_trial(&mut config, trial);
+    Ok(config)
+}
+
 // Use the same print grid and dense interpolation as sim. A summary-only
 // batch needs the point count and measurements, but no stored waveform.
 pub(crate) fn transient(
     deck: &crate::deck::LoadedDeck,
     circuit: zams_solve::Circuit,
-    trial: u64,
+    config: zams_solve::Config,
     readings: &mut [crate::measure::Reading],
     mut accepted: impl FnMut(f64, &[f64]) -> Result<()>,
+    mut observe: impl FnMut(&zams_solve::DenseStep),
     mut emit: impl FnMut(f64, &zams_solve::Circuit, &dyn Fn(zams_solve::Node) -> f64) -> Result<()>,
 ) -> Result<()> {
     let (dt, stop) = deck.tran.ok_or("missing .tran")?;
-    if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
-        return Err("expected a positive finite .tran interval and stop time".into());
-    }
-    let (mut config, _) = super::measurement_config(deck, &circuit, &Default::default(), stop)?;
-    super::noise::seed_trial(&mut config, trial);
     let resistances = deck.resistances(&circuit)?;
     let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
     crate::measure::sample_at(readings, &sim.circuit, 0., &sim.x)?;
@@ -452,6 +462,7 @@ pub(crate) fn transient(
         &resistances,
         readings,
         |sim, step, _, landing| {
+            observe(step);
             for (time, state) in crate::measure::accepted_samples(step, sim) {
                 accepted(time, state)?;
             }
