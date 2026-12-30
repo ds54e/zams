@@ -11,7 +11,8 @@ xezim-core revision for both Rust dependencies. The build applies three
 local patches to those checkouts. [xezim-core.patch](xezim-core.patch)
 preserves driver strengths through bidirectional switches (#2088).
 [xezim.patch](xezim.patch) preserves signed array elements, loop index
-widths and the full expression width around shifts (#2101–#2103).
+widths and the full expression width around shifts (#2101–#2103). It also
+keeps unsigned conversions after signed bitwise operations (#2028).
 The [memory comment patch](readmem-comments.patch) handles comments in both
 memory readers. All three patches contribute to the runner cache key.
 The modified checkout accounts for the `-dirty` suffix on the Git revision

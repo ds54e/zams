@@ -182,3 +182,32 @@ fn logical_shift_uses_full_signed_expression_width_before_truncation() {
         );
     }
 }
+
+#[test]
+fn bitwise_results_obey_the_return_type_before_widening() {
+    let Some(exe) = xezim::binary() else { return };
+    for (sign, expr, stmt, expected) in [
+        ("", "n ^ (n >> 1)", "assign q = gray(9);", 0x0d),
+        ("", "n ^ (n >> 1)", "assign q = 16 + gray(9);", 0x1d),
+        ("", "n & 15", "always_comb q = gray(k);", 0x09),
+        ("", "n | 9", "always_ff @(posedge clk) q <= gray(k);", 0x09),
+        ("signed", "n ^ (n >> 1)", "assign q = gray(9);", 0xfd),
+    ] {
+        check_byte(
+            &exe,
+            &format!(
+                "int k = 9;
+                 function automatic logic {sign} [3:0] gray(input int n);
+                     return {expr};
+                 endfunction
+                 {stmt}"
+            ),
+            expected,
+        );
+    }
+    check_byte(
+        &exe,
+        "logic signed [3:0] a = -3, b = -1; assign q = 16 + $unsigned(a & b);",
+        0x1d,
+    );
+}
