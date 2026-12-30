@@ -318,4 +318,60 @@ impl Circuit {
         let matrix = self.capacitance(t, x)?;
         Ok((0..matrix.dim()).map(|i| matrix.get(i, i)).collect())
     }
+
+    pub fn has_transistor_access_resistors(&self) -> bool {
+        self.core.bjts.iter().any(|b| b.external_pins() != [0, 1, 2, 3])
+            || self.core.sens_devices.ordinary().iter().any(|(_, device)| {
+                matches!(device, sens::Device::Mos1(_, _, parts) if !parts.series.is_empty())
+            })
+    }
+
+    /// Nodal storage at the solved bias, assigning intrinsic transistor
+    /// plates to their external pins across access resistors. Eliminating
+    /// those resistors in G+sC would mix transconductance into the load.
+    pub fn node_load_capacitances(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
+        let matrix = self.capacitance(t, x)?;
+        let mut pins: Vec<_> = (0..matrix.dim()).map(Node).collect();
+        for b in &self.core.bjts {
+            for (i, outer) in b.external_pins().into_iter().enumerate() {
+                if i != outer {
+                    pins[b.nodes()[i].0] = b.nodes()[outer];
+                }
+            }
+        }
+        for (_, device) in self.core.sens_devices.ordinary() {
+            if let sens::Device::Mos1(_, _, parts) = device {
+                for i in parts.series.clone() {
+                    let (outer, inner, _) = self.core.resistors[i];
+                    pins[inner.0] = outer;
+                }
+            }
+        }
+        // Tie both axes before taking the diagonal so a capacitor between
+        // two terminals on the same net contributes zero.
+        let mut loads = vec![0.; pins.len()];
+        let mut add = |row: Node, col: Node, value: f64| {
+            if row != GROUND && col != GROUND {
+                let pin = pins[row.0];
+                if pin != GROUND && pin == pins[col.0] {
+                    loads[pin.0] += value;
+                }
+            }
+        };
+        for i in 0..matrix.dim() {
+            for &(j, value) in matrix.row(i) {
+                add(Node(i), Node(j), value);
+            }
+        }
+        // Only the intrinsic Meyer rate equations need reduction here.
+        for caps in self.meyer_caps(x) {
+            let caps = caps?;
+            for (i, &row) in caps.nodes.iter().enumerate() {
+                for (j, &col) in caps.nodes.iter().enumerate() {
+                    add(row, col, caps.c[i * caps.nodes.len() + j]);
+                }
+            }
+        }
+        Ok(loads)
+    }
 }

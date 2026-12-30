@@ -1194,3 +1194,41 @@ fn slew_keeps_slow_excursions_that_return_through_the_entry_threshold() {
     run(&pass.replace("110n", "200n"), "out", 1);
     run(&long.replace("100n", "1n").replace("200n", "2n"), "n", 5);
 }
+
+#[test]
+fn dyn_nodecap_counts_intrinsic_storage_behind_access_resistors() {
+    for extra in ["", "D1 0 vdd dz\n.model dz d"] {
+        let body = format!(
+            "{extra}
+Vcc c 0 3.3
+Vb b 0 1.05
+Q1 c b e qn
+Re e 0 200
+.model qn npn is=1e-16 bf=120 cje=20f cjc=15f tf=15p rb=80"
+        );
+        let report = check(
+            "dyn_nodecap",
+            &format!("{body}\nCe e 0 3p"),
+            &["--node", "e", "--cap-max", "1p"],
+            1,
+        );
+        let cap = report["checks"].array()[1]["value"].number();
+        // 3 pF of fixed storage plus about 0.8 pF of base-emitter charge.
+        assert!((3.75e-12..3.85e-12).contains(&cap), "{cap}");
+        check("dyn_nodecap", &body, &[], 0);
+
+        let mos = format!(
+            "{extra}
+Vd d 0 3.3
+Vg g 0 1.5
+M1 d g s 0 n w=2000u l=1u
+Rs s 0 1k
+Cs s 0 3p
+.model n nmos level=1 vto=0.4 kp=100u tox=10n cgso=1n rs=100"
+        );
+        let report = check("dyn_nodecap", &mos, &["--node", "s", "--cap-max", "5p"], 1);
+        let cap = report["checks"].array()[1]["value"].number();
+        // 3 pF fixed + 2 pF overlap + 2/3 of the oxide capacitance.
+        assert!((9.5e-12..9.7e-12).contains(&cap), "{cap}");
+    }
+}

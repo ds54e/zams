@@ -1045,11 +1045,14 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
     // The full Jacobian includes direct Q stamps, but C= and behavioral
     // ddt currents put their charge on private derivative rows. Refer those
     // rows back to the public terminals with the same reduction as captab.
-    let full = parts
-        .iter()
-        .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
+    // A reduced terminal admittance can look inductive with access
+    // resistance. Use the actual charge plates for the load limit.
+    let full = c.has_transistor_access_resistors()
+        || parts
+            .iter()
+            .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
     let mut values = if full {
-        c.node_capacitances(t, x)?
+        c.node_load_capacitances(t, x)?
     } else {
         vec![0.; x.len()]
     };
@@ -1060,11 +1063,6 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
         }
     }
     if full {
-        // The channel and junctions are already in the diagonal. Only
-        // the intrinsic Meyer gate uses separate rate equations.
-        for caps in c.meyer_caps(x) {
-            add_caps(&mut values, &caps?);
-        }
         return Ok(values);
     }
     for &(p, n, cap) in c.fixed_capacitors() {
