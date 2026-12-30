@@ -299,14 +299,19 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
         assert!(gate.contains(&format!("needs.{job}.result")));
     }
     let release = fs::read_to_string(workflows.join("release.yml")).unwrap();
-    let (build, publish) = release.split_once("\n  publish:").unwrap();
+    let (build, rest) = release.split_once("\n  verify:\n").unwrap();
+    let (verify, publish) = rest.split_once("\n  publish:\n").unwrap();
+    let (_, checks) = verify.split_once("      - &verify-archives\n").unwrap();
     for target in [
         "linux-x86_64.tar.gz",
         "linux-aarch64.tar.gz",
         "windows-x86_64.zip",
         "macos-aarch64.tar.gz",
     ] {
-        assert!(publish.contains(&format!("zams-$GITHUB_REF_NAME-{target}")));
+        assert!(
+            checks.contains(&format!(r#""zams-$RELEASE_TAG-{target}""#)),
+            "{target}"
+        );
     }
     for marker in [
         MAC,
@@ -318,7 +323,9 @@ fn workflows_gate_native_tests_and_checksum_the_four_release_targets() {
     ] {
         assert!(build.contains(marker), "{marker}");
     }
-    assert!(publish.contains("sha256sum --check --strict SHA256SUMS"));
+    assert!(checks.contains("sha256sum --check --strict SHA256SUMS"));
+    let (before_upload, _) = publish.split_once("gh release create").unwrap();
+    assert!(before_upload.contains("      - *download-archives\n      - *verify-archives\n"));
     let archive = fs::read_to_string(workflows.join("osdi-archive.yml")).unwrap();
     let (_, mac) = archive.split_once("\n  archive-macos:").unwrap();
     for marker in [

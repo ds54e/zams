@@ -2,6 +2,7 @@ name: Release binaries
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,8 +17,30 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      release_tag: ${{ steps.tag.outputs.release_tag }}
     steps:
-      - name: Require Public CI and Windows Full on the tagged commit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Derive the archive tag and check the workspace version
+        id: tag
+        run: |
+          set -euo pipefail
+          workspace=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            RELEASE_TAG="v${workspace}-rc.0"
+          else
+            RELEASE_TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "Expected a release tag such as v0.67.0 or v0.67.0-rc.1" >&2
+            exit 1
+          fi
+          version=${RELEASE_TAG#v}
+          test "${version%%-rc.*}" = "$workspace"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - name: Require Public CI and Windows Full on the selected commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -91,6 +114,7 @@ jobs:
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 90
     env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       TARGET_OS: ${{ matrix.platform.os }}
       ARCH: ${{ matrix.platform.arch }}
     steps:
@@ -101,14 +125,10 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Check tag and prepare native toolchain
+      - name: Prepare native toolchain
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.67.0 or v0.67.0-rc.1" >&2
-            exit 1
-          fi
           if [[ "$TARGET_OS" == "linux" ]]; then
             test "$(uname -m)" = "$ARCH"
           elif [[ "$TARGET_OS" == "macos" ]]; then
@@ -159,7 +179,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag=$GITHUB_REF_NAME
+          tag=$RELEASE_TAG
           mkdir -p dist
           if [[ "$TARGET_OS" != "windows" ]]; then
             asset="zams-$tag-linux-$ARCH.tar.gz"
@@ -220,7 +240,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag=$GITHUB_REF_NAME
+          tag=$RELEASE_TAG
           mkdir -p dist bundle/crates/zams-detmath unpacked
           cp -R LICENSE LICENSES THIRD_PARTY_NOTICES.md bundle/
           cp crates/zams-detmath/LICENSE-libm.txt bundle/crates/zams-detmath/
@@ -287,7 +307,9 @@ jobs:
           if-no-files-found: error
 
   linux-smoke:
-    needs: build
+    needs: [preflight, build]
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -310,13 +332,13 @@ jobs:
           ARCH: ${{ matrix.platform.arch }}
         run: |
           set -euo pipefail
-          asset="zams-$GITHUB_REF_NAME-linux-$ARCH.tar.gz"
+          asset="zams-$RELEASE_TAG-linux-$ARCH.tar.gz"
           sha256sum --check --strict "$asset.sha256"
           tar -xzf "$asset" zams
           docker run --rm --network none -v "$PWD:/smoke:ro" -w /smoke \
-            -e GITHUB_REF_NAME "$IMAGE" sh -ec '
+            -e RELEASE_TAG "$IMAGE" sh -ec '
               version=$(./zams --version)
-              expected_ver=${GITHUB_REF_NAME#v}
+              expected_ver=${RELEASE_TAG#v}
               expected_ver=${expected_ver%%-*}
               test "$version" = "zams $expected_ver"
               ./zams demo
@@ -324,8 +346,45 @@ jobs:
               echo "$info" | grep resistor_2
             '
 
+  verify:
+    needs: [preflight, build, linux-smoke]
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+    steps:
+      - &download-archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - &verify-archives
+        name: Verify the seven archives
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          assets=(
+            "zams-$RELEASE_TAG-linux-x86_64.tar.gz"
+            "zams-$RELEASE_TAG-linux-aarch64.tar.gz"
+            "zams-$RELEASE_TAG-macos-aarch64.tar.gz"
+            "zams-$RELEASE_TAG-windows-x86_64.zip"
+            "zams-cosim-runners-$RELEASE_TAG-linux-x86_64.tar.gz"
+            "zams-cosim-runners-$RELEASE_TAG-linux-aarch64.tar.gz"
+            "zams-cosim-runners-$RELEASE_TAG-windows-x86_64.zip"
+          )
+          # Only the seven archives and their checksum sidecars belong in dist.
+          shopt -s dotglob nullglob
+          files=(*)
+          test "${#files[@]}" -eq 14
+          sha256sum "${assets[@]}" > SHA256SUMS
+          cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
   publish:
-    needs: [build, linux-smoke]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [preflight, verify]
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -333,27 +392,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: dist
-      - name: Verify the seven archives
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          assets=(
-            "zams-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
-            "zams-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
-            "zams-$GITHUB_REF_NAME-macos-aarch64.tar.gz"
-            "zams-$GITHUB_REF_NAME-windows-x86_64.zip"
-            "zams-cosim-runners-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
-            "zams-cosim-runners-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
-            "zams-cosim-runners-$GITHUB_REF_NAME-windows-x86_64.zip"
-          )
-          sha256sum "${assets[@]}" > SHA256SUMS
-          cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
+      - *download-archives
+      - *verify-archives
       - name: Sign checksums when a release key is pinned
         if: hashFiles('keys/zams-release.asc') != ''
         working-directory: dist
@@ -370,10 +410,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          VER=${GITHUB_REF_NAME#v}
+          VER=${RELEASE_TAG#v}
           VER=${VER%%-*}
           flags=()
-          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then flags+=(--prerelease); fi
+          if [[ "$RELEASE_TAG" == *-rc.* ]]; then flags+=(--prerelease); fi
           mapfile -t assets < <(awk '{print "dist/" $2}' dist/SHA256SUMS)
           assets+=(dist/SHA256SUMS)
           expected=8
@@ -382,14 +422,14 @@ jobs:
             assets+=(dist/SHA256SUMS.asc)
             expected=9
           fi
-          gh release create "$GITHUB_REF_NAME" --title "Zams $GITHUB_REF_NAME" \
+          gh release create "$RELEASE_TAG" --title "Zams $RELEASE_TAG" \
             --draft --verify-tag --notes-file .github/release-notes/v${VER}.md "${flags[@]}" "${assets[@]}"
           downloaded=$(mktemp -d)
-          gh release download "$GITHUB_REF_NAME" --dir "$downloaded"
+          gh release download "$RELEASE_TAG" --dir "$downloaded"
           test "$(find "$downloaded" -type f | wc -l)" -eq "$expected"
           cmp dist/SHA256SUMS "$downloaded/SHA256SUMS"
           if [[ -e keys/zams-release.asc ]]; then
             cmp dist/SHA256SUMS.asc "$downloaded/SHA256SUMS.asc"
           fi
           (cd "$downloaded" && sha256sum --check --strict SHA256SUMS)
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          gh release edit "$RELEASE_TAG" --draft=false

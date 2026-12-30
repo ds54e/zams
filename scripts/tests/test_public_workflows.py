@@ -1,5 +1,6 @@
 """Check the published release and CI workflows without a development checkout."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -105,7 +106,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertNotIn("--test v020_cross_os_paths", native)
         self.assertIn("scripts/archive_smoke.py --zams", release)
         self.assertIn("--test v020_cross_os_paths", (workflows / "public-ci.yml").read_text())
-        self.assertIn("zams-$GITHUB_REF_NAME-macos-aarch64.tar.gz", release)
+        self.assertIn("zams-$RELEASE_TAG-macos-aarch64.tar.gz", release)
         archive = (workflows / "osdi-archive.yml").read_text().split("  archive-macos:")[1]
         self.assertLess(archive.index("actions/download-artifact"), archive.index("osdi_release.py verify"))
         self.assertLess(archive.index("osdi_release.py verify"), archive.index("prepare_bsim4_ecl.py"))
@@ -247,6 +248,90 @@ class PublicWorkflows(unittest.TestCase):
                 self.assertIn(target, cache)
         self.assertNotIn("actions/cache", (WORKFLOWS / "release.yml").read_text())
 
+    def test_release_dispatch_can_only_verify(self):
+        release = (WORKFLOWS / "release.yml").read_text()
+        self.assertIn("  push:\n    tags: ['v*']\n  workflow_dispatch:\n\n", release)
+        self.assertNotIn("inputs:", release)
+        self.assertNotIn("dry_run", release)
+        jobs = workflow_jobs(release)
+        self.assertEqual(release.count("contents: write"), 1)
+        publish = jobs["publish"]
+        self.assertEqual(publish.splitlines()[0], "    if: github.event_name == 'push' && github.ref_type == 'tag'")
+        self.assertIn("needs: [preflight, verify]", publish)
+        self.assertIn("permissions:\n      contents: write", publish)
+        self.assertIn("gh release create", publish)
+        self.assertNotIn("gh release", release.split("\n  publish:\n")[0])
+        self.assertNotIn("secrets.", release.split("\n  publish:\n")[0])
+        self.assertIn("needs: [preflight, build, linux-smoke]", jobs["verify"])
+        self.assertNotIn("if:", jobs["verify"])
+        self.assertIn("release_tag: ${{ steps.tag.outputs.release_tag }}", jobs["preflight"])
+        for job in ("build", "linux-smoke", "verify", "publish"):
+            with self.subTest(job=job):
+                self.assertIn("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}", jobs[job])
+                self.assertNotIn("GITHUB_REF_NAME", jobs[job])
+        self.assertEqual(jobs["build"].count("tag=$RELEASE_TAG"), 2)
+        self.assertIn("expected_ver=${RELEASE_TAG#v}", jobs["linux-smoke"])
+        self.assertIn("sha256sum --check --strict SHA256SUMS", jobs["verify"])
+        self.assertIn("- *verify-archives", publish)
+
+    @unittest.skipUnless(shutil.which("bash"), "tag check requires Bash")
+    def test_release_tag_uses_workspace_for_dispatch_and_validates_pushes(self):
+        preflight = workflow_jobs((WORKFLOWS / "release.yml").read_text())["preflight"]
+        script = textwrap.dedent(preflight.split("        id: tag\n        run: |\n")[1].split("\n      - ")[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+            output = root / "output"
+            for event, ref, expected in (
+                ("workflow_dispatch", "main", "v1.2.3-rc.0"),
+                ("workflow_dispatch", "v9.9.9", "v1.2.3-rc.0"),
+                ("push", "v1.2.3", "v1.2.3"),
+                ("push", "v1.2.3-rc.2", "v1.2.3-rc.2"),
+                ("push", "v1.2.4-rc.0", None),
+                ("push", "v1.2.3-beta", None),
+            ):
+                with self.subTest(event=event, ref=ref):
+                    output.write_text("")
+                    env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF_NAME=ref, GITHUB_OUTPUT=str(output))
+                    result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                    self.assertEqual(output.read_text(), f"release_tag={expected}\n" if expected else "")
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "verification needs Bash and sha256sum")
+    def test_dispatch_verifies_exactly_seven_archives_and_their_checksums(self):
+        verify = workflow_jobs((WORKFLOWS / "release.yml").read_text())["verify"]
+        script = textwrap.dedent(verify.split("        run: |\n")[1])
+        tag = "v1.2.3-rc.0"
+        env = dict(os.environ, RELEASE_TAG=tag)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = ("linux-x86_64.tar.gz", "linux-aarch64.tar.gz", "windows-x86_64.zip")
+            for package, platforms in (("zams", (*shared, "macos-aarch64.tar.gz")), ("zams-cosim-runners", shared)):
+                for platform in platforms:
+                    asset = root / f"{package}-{tag}-{platform}"
+                    asset.write_bytes(asset.name.encode())
+                    digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+                    (root / f"{asset.name}.sha256").write_text(f"{digest}  {asset.name}\n")
+
+            def check(success):
+                sums = root / "SHA256SUMS"
+                sums.unlink(missing_ok=True)
+                result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                if success:
+                    self.assertEqual(len(sums.read_text().splitlines()), 7)
+
+            check(True)
+            extra = root / "unexpected.zip"
+            extra.touch()
+            check(False)
+            extra.unlink()
+            runner = root / f"zams-cosim-runners-{tag}-windows-x86_64.zip"
+            runner.write_bytes(b"corrupt")
+            check(False)
+            runner.unlink()
+            check(False)
+
     def test_release_preflight_requires_every_public_ci_job(self):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
         needs = re.search(r"needs: \[(.+)\]", jobs["ci-gate"])[1].split(", ")
@@ -269,7 +354,7 @@ class PublicWorkflows(unittest.TestCase):
     @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "preflight requires Bash and jq")
     def test_release_preflight_checks_the_tag_and_each_run(self):
         preflight = workflow_jobs((WORKFLOWS / "release.yml").read_text())["preflight"]
-        script = textwrap.dedent(preflight.split("        run: |\n")[1])
+        script = textwrap.dedent(preflight.rsplit("        run: |\n", 1)[1])
         # Exercise the actual pipeline, including tag resolution, without GitHub access.
         stub = r'''
         gh() {
