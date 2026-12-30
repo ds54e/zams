@@ -1419,6 +1419,40 @@ fn issue_894_hyperbolic_functions_keep_both_ac_components() {
 }
 
 #[test]
+fn issue_1396_only_reached_options_apply_to_each_control_program() {
+    let divider = "divider\nV1 a 0 1\nR1 a b 1k\nR2 b 0 1k";
+    for (script, expected) in [
+        ("let q=0\nif q\noption rshunt=1k\nend", 0.5),
+        (
+            "let q=1\nif q<2\noption rshunt=100\nelse\noption rshunt=1k\nend",
+            1. / 12.,
+        ),
+        ("let n=0\nwhile n>5\noption rshunt=500\nlet n=n+1\nend", 0.5),
+    ] {
+        let deck = format!("{divider}\n.control\n{script}\nop\nprint v(b)\n.endc\n.end");
+        both_modes(&deck, |_, out| assert_eq!(printed(out, "v(b)"), [expected]));
+    }
+    let base = ".control\noption rshunt=100\nop\nprint v(b)\n.endc";
+    let empty = format!("{divider}\n.op\n{base}\n.alter\nR2 b 0 3k\n.control\n.endc\n.end");
+    both_modes(&empty, |_, out| {
+        assert_eq!(printed(out, "v(b)"), [1. / 12.]);
+        assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+    });
+    for (options, expected) in [("", 0.75), ("option rshunt=1k", 3. / 7.)] {
+        let local = format!(".control\n{options}\nop\nprint v(b)\n.endc");
+        for block in [local.clone(), format!(".if 1\n{local}\n.endif")] {
+            let deck = format!("{divider}\n{base}\n.alter\nR2 b 0 3k\n{block}\n.end");
+            both_modes(&deck, |_, out| {
+                let values = printed(out, "v(b)");
+                assert_eq!(values.len(), 2, "{out}");
+                assert!((values[0] - 1. / 12.).abs() < 1e-14, "{out}");
+                assert!((values[1] - expected).abs() < 1e-14, "{out}");
+            });
+        }
+    }
+}
+
+#[test]
 fn issue_909_reset_restores_deck_temperature_and_shunt() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");

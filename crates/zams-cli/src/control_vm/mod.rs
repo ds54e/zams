@@ -1594,7 +1594,7 @@ pub(super) fn execute(
         }
         plan.cards.alter_case = scoped.then_some(ordinal);
         // With no local block, inherit the base program or its deck analyses.
-        let index = if scoped && plan.cases[ordinal].program.is_empty() {
+        let index = if scoped && !plan.cards.control.local_blocks.contains(&ordinal) {
             0
         } else {
             ordinal
