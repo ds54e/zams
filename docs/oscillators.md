@@ -79,6 +79,14 @@ select the pair directly. If a higher harmonic order reveals an orbit
 after a single-ended startup search failed, Monte Carlo counts a solver
 failure at the requested order.
 
+When an autonomous Monte Carlo trial finds an unstable HB orbit and the
+deck supplies a `.tran` startup, it retries from a stable shooting orbit.
+The retry keeps the original nominal frequency and must pass HB at the
+requested order and the transverse stability check. If its refined frequency
+is farther from the nominal frequency than the unstable orbit's frequency,
+the trial reports `wrong_mode` (state 2), even when both lie in the accepted
+band. An unresolved retry counts as a solver failure.
+
 Free-running HB rejects a detected unstable transverse mode. A plain
 spectrum can carry a `stability unverified` warning when the additional
 adjoint residual or timing normalization check is inconclusive. Increase

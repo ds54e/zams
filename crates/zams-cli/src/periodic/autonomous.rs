@@ -73,7 +73,7 @@ impl Options {
         Ok((orbit, probe))
     }
 
-    pub(super) fn shoot_circuit(
+    pub(crate) fn shoot_circuit(
         &self,
         deck: &LoadedDeck,
         circuit: Circuit,

@@ -379,6 +379,90 @@ fn dco_scan_flags_single_nonmonotonic_major_carry() {
         .any(|r| r.starts_with("tt,512,") && r.ends_with(",true,null")));
 }
 
+const QUADRATURE: &str = "quadrature LC oscillator
+R1 a 0 500
+L1 a 0 1u
+C1 a 0 1n
+B1 a 0 I=-4m*v(a)+2m*v(a)^3
+R2 b 0 500
+L2 b 0 1u
+C2 b 0 1n
+B2 b 0 I=-4m*v(b)+2m*v(b)^3
+G1 a 0 b 0 0.6m
+G2 b 0 a 0 -0.6m
+Ik 0 a PWL(0 0 1n 10m 20n 10m 21n 0)
+.tran 0.5n 40u
+.end";
+
+fn quadrature_mc(fund: &str) -> [&str; 12] {
+    [
+        "mc",
+        "--autonomous",
+        "--fund",
+        fund,
+        "--harmonics",
+        "9",
+        "--probe",
+        "v(a)",
+        "--runs",
+        "2",
+        "--seed",
+        "1",
+    ]
+}
+
+#[test]
+fn autonomous_mc_checks_the_startup_branch_of_quadrature_tanks() {
+    let b = Bench::new(QUADRATURE);
+    let args = quadrature_mc("5.08meg");
+    let rows = b.ok(&args);
+    for workers in ["4", "8"] {
+        assert_eq!(success(b.run(&args, workers)), rows);
+    }
+    for row in rows.lines().skip(1) {
+        // Independent startup integration and cubic conductance balance.
+        close(num(row, 2), 5.0796e6, 1e-4);
+        close(num(row, 4), (4.0_f64 / 3.).sqrt(), 1e-4);
+        assert_eq!(num(row, 6), 0.);
+    }
+    let report = b.ok(&[&args[..], &["--report", "summary"]].concat());
+    assert_eq!(field(&report, "osc_ok_count"), 2.);
+    assert_eq!(field(&report, "osc_squegging_count"), 0.);
+    assert_eq!(field(&report, "yield"), 1.);
+
+    // A startup window shorter than a cycle supplies no evidence for a die state.
+    b.write("case.sp", &QUADRATURE.replace("40u", "20n"));
+    let failed = b.run(&args, "1");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8(failed.stdout)
+        .unwrap()
+        .contains(",failed,"));
+}
+
+#[test]
+fn autonomous_mc_rejects_startup_in_the_opposite_quadrature_mode() {
+    // Both branches lie inside the default band. The same kick still
+    // selects 5.0796 MHz when we request the lower quadrature mode.
+    let args = quadrature_mc("4.985meg");
+    let b = Bench::new(&QUADRATURE.replace(".tran 0.5n 40u\n", ""));
+    assert_eq!(field(&b.ok(&args), "osc_state"), 4.);
+
+    b.write("case.sp", QUADRATURE);
+    let summary = [&args[..], &["--report", "summary"]].concat();
+    let report = b.ok(&summary);
+    assert_eq!(field(&report, "osc_ok_count"), 0.);
+    assert_eq!(field(&report, "osc_wrong_mode_count"), 2.);
+    assert_eq!(field(&report, "solver_failures"), 0.);
+    assert_eq!(field(&report, "yield"), 0.);
+    let rows = b.ok(&args);
+    for row in rows.lines().skip(1) {
+        assert!(row.ends_with(",,,,,2"), "{row}");
+    }
+    for workers in ["4", "8"] {
+        assert_eq!(success(b.run(&args, workers)), rows);
+    }
+}
+
 #[test]
 fn autonomous_mc_never_counts_nonoscillating_or_squegging_die_as_pass() {
     // Seed 42 sets the gain, resonant frequency and an independent

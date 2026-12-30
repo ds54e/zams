@@ -19,20 +19,34 @@ fn is_autonomous_hb_retryable(error: &AmsError) -> bool {
             || s == "periodic GMRES failed to converge")
 }
 
+#[derive(Clone, Copy)]
+enum ModeSearch<'a> {
+    FirstActive,
+    Targeted,
+    Startup(&'a HarmonicBalance, &'a AutonomousOrbit),
+}
+
 fn find_mode(
     circuit: &Circuit,
     options: AutoHb,
     fund: f64,
-    targeted: bool,
+    search: ModeSearch<'_>,
 ) -> zams_solve::Result<HarmonicBalance> {
-    let result = if targeted {
-        circuit.harmonic_balance_auto_mode(options, fund)
-    } else {
+    let solve_target = |options| match search {
+        ModeSearch::Startup(primary, shot) => {
+            circuit.harmonic_balance_auto_from_shooting(options, fund, primary, shot)
+        }
+        _ => circuit.harmonic_balance_auto_mode(options, fund),
+    };
+    let first_active = matches!(search, ModeSearch::FirstActive);
+    let result = if first_active {
         circuit.harmonic_balance_auto(options)
+    } else {
+        solve_target(options)
     };
     let Err(error) = result else { return result };
     let no_start = AutoHbDiagnostic::from_error(&error) == Some(AutoHbDiagnostic::NoStart);
-    if targeted && no_start && options.probe.1 == GROUND {
+    if matches!(search, ModeSearch::Targeted) && no_start && options.probe.1 == GROUND {
         // A passive single-ended port can still see an active differential
         // mode. The ordinary solver retries its peer and restores probe phase.
         return circuit.harmonic_balance_auto(options);
@@ -41,7 +55,7 @@ fn find_mode(
     let outside = matches!(&error, AmsError::ProtocolViolation(s)
         if s.starts_with("active resonance outside requested band")
             || s.ends_with("oscillation frequency left the search band"));
-    if !outside && (targeted || !no_start) {
+    if !(outside || first_active && no_start) {
         return Err(error);
     }
 
@@ -53,7 +67,7 @@ fn find_mode(
         frequency_band_hz: (lo / 4., hi * 4.),
         ..options
     };
-    let orbit = circuit.harmonic_balance_auto_mode(wide, fund)?;
+    let orbit = solve_target(wide)?;
     if !(lo..=hi).contains(&orbit.frequency_hz) {
         return Err(AmsError::ProtocolViolation(format!(
             "oscillation frequency {} Hz outside requested band [{lo}, {hi}] Hz [auto_hb reason=WrongMode]",
@@ -73,6 +87,40 @@ pub(crate) fn solve(
     solve_checked(deck, circuit, flags, workers, diagnostics, None)
 }
 
+pub(crate) fn solve_mc(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    flags: &Flags,
+    reference: f64,
+) -> Result<(HarmonicBalance, Probe, f64)> {
+    let (label, options, mut orbit) = solve_orbit(deck, circuit, flags, 1)?;
+    let resistances = deck.resistances(circuit)?;
+    resistances.check_auto_hb(&orbit)?;
+    let adj = match circuit.hb_auto_adjoint(&orbit) {
+        Err(e)
+            if deck.tran.is_some()
+                && AutoHbDiagnostic::from_error(&e) == Some(AutoHbDiagnostic::Squegging) =>
+        {
+            let startup = crate::periodic::autonomous::Options::parse(&Flags::from([
+                ("--probe".into(), label),
+                ("--threads".into(), "1".into()),
+            ]))?;
+            let (shot, _) = startup.shoot_circuit(deck, circuit.clone())?;
+            orbit = find_mode(
+                circuit,
+                options,
+                reference,
+                ModeSearch::Startup(&orbit, &shot),
+            )?;
+            resistances.check_auto_hb(&orbit)?;
+            circuit.hb_auto_adjoint(&orbit)?
+        }
+        other => other?,
+    };
+    adj.check_frequency()?;
+    Ok((orbit, options.probe, adj.df_unc_hz))
+}
+
 pub(super) fn solve_checked(
     deck: &LoadedDeck,
     circuit: &Circuit,
@@ -81,16 +129,37 @@ pub(super) fn solve_checked(
     diagnostics: &mut impl Write,
     noise_tolerance: Option<f64>,
 ) -> Result<(String, HarmonicBalance, Probe)> {
+    let (label, options, hb) = solve_orbit(deck, circuit, flags, workers)?;
+    // A converged orbit can have a much wider conversion spectrum at a
+    // quiet input. Verify the noise band before check can publish the PPV.
+    if let Some(tolerance) = noise_tolerance {
+        super::noise::check_conversion_energy(circuit, &hb, tolerance)?;
+    }
+    check(deck, circuit, flags, diagnostics, &hb, options.probe)?;
+    Ok((label, hb, options.probe))
+}
+
+fn solve_orbit(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    flags: &Flags,
+    workers: usize,
+) -> Result<(String, AutoHb, HarmonicBalance)> {
     let (label, options, fund) =
         setup(deck, circuit, flags, workers).map_err(crate::outcome::input_source)?;
     let probe = options.probe;
     let hb = if flags.contains_key("--resonator") {
         resonator(deck, circuit, options, flags, workers, false)?.orbit
     } else {
-        let targeted = flags.contains_key("--trim")
+        let search = if flags.contains_key("--trim")
             || flags.contains_key("--runs")
-            || flags.contains_key("--band");
-        let attempt = |options| find_mode(circuit, options, fund, targeted);
+            || flags.contains_key("--band")
+        {
+            ModeSearch::Targeted
+        } else {
+            ModeSearch::FirstActive
+        };
+        let attempt = |options| find_mode(circuit, options, fund, search);
         let mut result = attempt(options);
         // Changing the starting point shifts the doubling ladder and hence its
         // Newton brackets. This matters near very narrow crystal resonances.
@@ -130,13 +199,7 @@ pub(super) fn solve_checked(
             other => other?,
         }
     };
-    // A converged orbit can have a much wider conversion spectrum at a
-    // quiet input. Verify the noise band before check can publish the PPV.
-    if let Some(tolerance) = noise_tolerance {
-        super::noise::check_conversion_energy(circuit, &hb, tolerance)?;
-    }
-    check(deck, circuit, flags, diagnostics, &hb, probe)?;
-    Ok((label, hb, probe))
+    Ok((label, options, hb))
 }
 
 fn setup(

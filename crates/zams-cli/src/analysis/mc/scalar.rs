@@ -286,10 +286,8 @@ impl<'a> ScalarRequest<'a> {
             use zams_solve::AutoHbDiagnostic as Diagnostic;
             let bad = |state| vec![None, None, None, None, Some(state)];
             let sample = || -> Result<_> {
-                let (_, orbit, probe) =
-                    hb::autonomous::solve(deck, &c, self.flags, 1, &mut std::io::sink())?;
-                let adj = c.hb_auto_adjoint(&orbit)?;
-                adj.check_frequency()?;
+                let (orbit, probe, df_unc_hz) =
+                    hb::autonomous::solve_mc(deck, &c, self.flags, reference)?;
                 let amplitude = hb::autonomous::amplitude(&orbit, probe);
                 if amplitude > maximum {
                     return Ok(bad(3.));
@@ -299,7 +297,7 @@ impl<'a> ScalarRequest<'a> {
                     Some(hz),
                     Some(1e6 * (hz - reference) / reference),
                     Some(amplitude),
-                    Some(adj.df_unc_hz),
+                    Some(df_unc_hz),
                     Some(0.),
                 ])
             };

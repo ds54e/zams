@@ -754,6 +754,53 @@ impl Oscillator {
         Ok(())
     }
 
+    // A clamped amplitude ladder can follow a different branch from the
+    // startup transient. Use the complete shooting state as a predictor,
+    // excluding the repeated endpoint, then solve the free HB equations.
+    fn refine_shooting(
+        &mut self,
+        shot: &crate::floquet::AutonomousOrbit,
+        blocks: &mut Blocks,
+    ) -> Result<HarmonicBalance> {
+        let k = self.system.waves.len() - 1;
+        let dim = self.seed.shape.len();
+        let count = shot.samples().count().saturating_sub(1);
+        if count <= 2 * k || shot.samples().any(|(_, x)| x.len() != dim) {
+            return Err(error("incompatible shooting mesh for autonomous HB"));
+        }
+        let mut x = vec![vec![Z::default(); dim]; k + 1];
+        let mut bins = vec![Z::default(); count];
+        for i in 0..dim {
+            for (bin, (_, state)) in bins.iter_mut().zip(shot.samples()) {
+                *bin = Z::new(state[i], 0.);
+            }
+            fft(&mut bins, false);
+            for (row, &bin) in x.iter_mut().zip(&bins) {
+                row[i] = bin;
+            }
+        }
+        let p = self.probe.p;
+        let z = x[1][p] - x[1].get(self.probe.n.0).copied().unwrap_or_default();
+        let half = z.abs();
+        if !half.is_finite() || half <= 0. {
+            return Err(error("unresolved shooting fundamental for autonomous HB"));
+        }
+        x = shifted_harmonics(&x, -z.im.atan2(z.re));
+        x[1][p] = Z::new(half, (TAU / shot.period / self.seed.omega).ln());
+        // The small-signal conductance only scales the Newton row here.
+        // Check the actual tuned slope on the converged solution.
+        let stage = Stage::Free {
+            lo: 0.5 * half,
+            hi: 2. * half,
+            dg_dhalf: -self.seed.g / half,
+        };
+        blocks.extend(k)?;
+        let mut workspace = OscillatorWorkspace::default();
+        let x = self.newton(x, stage, blocks, &mut workspace)?;
+        self.check_kurokawa(&x, blocks, &mut workspace)?;
+        self.verify_orbit(&x, stage)
+    }
+
     fn orbit(
         &mut self,
         dc: Vec<f64>,
@@ -1121,7 +1168,7 @@ impl Circuit {
         &self,
         options: AutoHb,
     ) -> Result<(HarmonicBalance, usize)> {
-        self.solve_auto(options, None)
+        self.solve_auto(options, None, None)
     }
 
     /// Require one starting mode, at the resonance nearest the requested
@@ -1131,14 +1178,39 @@ impl Circuit {
         options: AutoHb,
         nominal_hz: f64,
     ) -> Result<HarmonicBalance> {
-        if !(nominal_hz > 0. && (TAU * nominal_hz).is_finite()) {
-            return Err(HbInputDiagnostic::InvalidFrequency.error("invalid nominal frequency"));
-        }
-        self.solve_auto(options, Some(nominal_hz)).map(|v| v.0)
+        self.solve_auto(options, Some(nominal_hz), None)
+            .map(|v| v.0)
     }
 
-    fn solve_auto(&self, options: AutoHb, target: Option<f64>) -> Result<(HarmonicBalance, usize)> {
-        let (orbit, steps) = self.solve_auto_full(options, target)?;
+    /// Retry an unstable primary orbit from stable startup. Keep the nominal
+    /// target for the resonance scan and compare the two verified HB frequencies.
+    pub fn harmonic_balance_auto_from_shooting(
+        &self,
+        options: AutoHb,
+        nominal_hz: f64,
+        primary: &HarmonicBalance,
+        shot: &crate::floquet::AutonomousOrbit,
+    ) -> Result<HarmonicBalance> {
+        shot.require_stable()?;
+        let (orbit, _) = self.solve_auto(options, Some(nominal_hz), Some(shot))?;
+        // Two saturated branches can share a single small-signal resonance.
+        // The shooting period seeds Newton but cannot select a farther mode.
+        if (orbit.frequency_hz - nominal_hz).abs() > (primary.frequency_hz - nominal_hz).abs() {
+            return Err(AutoHbDiagnostic::WrongMode.error("startup reached a different HB mode"));
+        }
+        Ok(orbit)
+    }
+
+    fn solve_auto(
+        &self,
+        options: AutoHb,
+        target: Option<f64>,
+        shot: Option<&crate::floquet::AutonomousOrbit>,
+    ) -> Result<(HarmonicBalance, usize)> {
+        if target.is_some_and(|hz| !(hz > 0. && (TAU * hz).is_finite())) {
+            return Err(HbInputDiagnostic::InvalidFrequency.error("invalid nominal frequency"));
+        }
+        let (orbit, steps) = self.solve_auto_full(options, target, shot)?;
         Ok((self.project_auto(orbit, options.harmonics), steps))
     }
 
@@ -1146,6 +1218,7 @@ impl Circuit {
         &self,
         options: AutoHb,
         target: Option<f64>,
+        shot: Option<&crate::floquet::AutonomousOrbit>,
     ) -> Result<(HarmonicBalance, usize)> {
         let k = options.harmonics;
         let samples = collocation_size(k)?;
@@ -1201,6 +1274,7 @@ impl Circuit {
                             ..options
                         },
                         target,
+                        shot,
                     ) {
                         let z = orbit.harmonics[1][p.0];
                         if z.abs() > 0. {
@@ -1281,6 +1355,11 @@ impl Circuit {
             band,
             zeros,
         };
+        if let Some(shot) = shot {
+            let orbit = oscillator.refine_shooting(shot, &mut blocks)?;
+            self.check_lumped_band(orbit.frequency_hz, k as f64 * orbit.frequency_hz)?;
+            return Ok((orbit, blocks.linear_solves));
+        }
         let half = 0.5 * options.initial_amplitude;
         let orbit = match oscillator.orbit(dc.clone(), first, half, &mut blocks) {
             Err(e) if k > 1 && !is_fatal_osdi_error(&e) => {
