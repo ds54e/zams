@@ -49,13 +49,16 @@ impl PortableCheckpoint {
             }
             if port.slope.is_some() {
                 // Tags 0 and 1 retain the original absent/present encoding.
-                w.0.push(if n.replayed_slope {
-                    2
+                w.0.push(if n.replayed_slope.is_some() {
+                    3
                 } else {
                     u8::from(n.slope_above.is_some())
                 });
                 if let Some(above) = n.slope_above {
                     w.flag(above);
+                }
+                if let Some(rate) = n.replayed_slope {
+                    w.float(rate);
                 }
             }
         }
@@ -134,10 +137,11 @@ impl PortableCheckpoint {
                 let tag =
                     r.0.split_off_first()
                         .copied()
-                        .filter(|&t| t <= 2)
+                        .filter(|&t| t <= 3)
                         .ok_or_else(invalid)?;
-                n.replayed_slope = tag == 2;
                 n.slope_above = (tag != 0).then(|| r.flag()).transpose()?;
+                // Legacy tag 2 has no incoming rate to justify a hold.
+                n.replayed_slope = (tag == 3).then(|| r.finite()).transpose()?;
             }
         }
         if !r.0.is_empty() {
@@ -150,6 +154,35 @@ impl PortableCheckpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replayed_slope_round_trips_with_the_incoming_rate() -> Result<()> {
+        let mut c = crate::CircuitBuilder::new();
+        let pad = c.node("pad");
+        c.resistor(pad, crate::GROUND, 1000.);
+        c.capacitor(pad, crate::GROUND, 1e-11);
+        let id = c.norton_port(pad, 1., f64::MAX, 0.)?;
+        c.set_norton_observer(
+            id,
+            crate::GROUND,
+            vec![],
+            crate::NortonDirection::Both,
+            Some(3e7),
+        )?;
+        let mut sim = Simulator::new(c.build()?, Config::default(), vec![], true)?;
+        for (above, rate) in [(true, 2.99e7), (false, 3.01e7)] {
+            sim.norton[id.0].slope_above = Some(above);
+            sim.norton[id.0].replayed_slope = Some(rate);
+            let image = sim.save_bridge_group()?;
+            sim.norton[id.0].slope_above = None;
+            sim.norton[id.0].replayed_slope = None;
+            sim.restore_bridge_group(&image, &mut Decoder(&[]))?;
+            assert_eq!(sim.norton[id.0].slope_above, Some(above));
+            assert_eq!(sim.norton[id.0].replayed_slope, Some(rate));
+            assert_eq!(sim.save_bridge_group()?, image);
+        }
+        Ok(())
+    }
 
     #[test]
     fn transition_origin_round_trips_signed_zero_and_rejects_nonfinite_values() -> Result<()> {

@@ -1087,6 +1087,7 @@ impl Timeline {
                 .map(|last| last.time)
         };
         let mut protected = Vec::new();
+        let mut protected_slopes = Vec::new();
         if let Some(right) = right {
             let dense = right.dense.unwrap();
             for binding in self.bindings.values() {
@@ -1107,7 +1108,7 @@ impl Timeline {
                     && protected_time((binding.part, binding.slot))
                         .is_some_and(|time| time > dense.start)
                 {
-                    sim.norton[id].replayed_slope = true;
+                    protected_slopes.push(id);
                 }
             }
             for (index, g) in sim
@@ -1134,6 +1135,14 @@ impl Timeline {
         }
         while sim.time < end {
             let (dense, mut fresh) = sim.step_reporting(end, CrossingReport::Boundary)?;
+            if dense.end == end {
+                // Use the last *shortened* step, before applying the host
+                // drive. The original polynomial supplied the delivered side.
+                for &id in &protected_slopes {
+                    let port = &sim.circuit.norton_ports()[id];
+                    sim.norton[id].replayed_slope = port.replay_slope(&dense, sim.config.rtol);
+                }
+            }
             // Filter a simultaneous batch once. Replay only the portion
             // after each consumed edge, in original guard order.
             if !protected.is_empty() {
@@ -2014,7 +2023,7 @@ impl AnalogSolverBridge {
         }
         group.sim.norton[port.0].band = band;
         group.sim.norton[port.0].slope_above = None;
-        group.sim.norton[port.0].replayed_slope = false;
+        group.sim.norton[port.0].replayed_slope = None;
         group.bindings.insert(slot, binding);
         group.anchor.state = group.sim.snapshot()?;
         self.add_producer(part);
@@ -2599,6 +2608,12 @@ impl AmsBridge for AnalogSolverBridge {
                 state.rounds = Some((phi, rounds));
             }
             let before = sim.guards.clone();
+            let rates: Vec<_> = group
+                .bindings
+                .values()
+                .filter(|b| sim.norton[b.port.0].replayed_slope.is_some())
+                .filter_map(|b| Some((*b, b.rc_slope(&sim)?)))
+                .collect();
             let mut crossings = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?;
             // A fractional crossing may already have reached the host when
             // it returns a drive at the next tick. The shortened solve can
@@ -2629,6 +2644,16 @@ impl AmsBridge for AnalogSolverBridge {
                     &mut events,
                     usize::MAX,
                 )?;
+            }
+            // A real feedback step can be smaller than the interpolation
+            // error. Check both one-sided RC rates at exactly the drive time.
+            for (binding, incoming_rate) in rates {
+                if binding.rc_slope(&sim).is_some_and(|rate| {
+                    (rate - incoming_rate).abs()
+                        > 64. * f64::EPSILON * rate.abs().max(incoming_rate.abs())
+                }) {
+                    sim.norton[binding.port.0].replayed_slope = None;
+                }
             }
             self.prepared.push(Prepared {
                 group: i,

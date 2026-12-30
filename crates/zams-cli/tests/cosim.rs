@@ -176,15 +176,17 @@ fn code(wave: &mut Reader<File>, labels: [&str; 3]) -> u8 {
         })
         .sum()
 }
+fn event_time_ps(stamp: &str) -> f64 {
+    let (ps, frac) = stamp.split_once('.').unwrap();
+    ps.parse::<f64>().unwrap() + u64::from_str_radix(frac, 16).unwrap() as f64 * 2f64.powi(-64)
+}
 fn edges(log: &[u8], port: &str) -> Vec<(f64, u8)> {
     std::str::from_utf8(log)
         .unwrap()
         .lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.split('\t').collect();
-            let (ps, frac) = fields[0].split_once('.').unwrap();
-            let t = ps.parse::<f64>().unwrap()
-                + u64::from_str_radix(frac, 16).unwrap() as f64 * 2f64.powi(-64);
+            let t = event_time_ps(fields[0]);
             (t > 0. && fields[1] == "a2d" && fields[2] == port)
                 .then(|| (t, fields[3].parse().unwrap()))
         })
@@ -6814,10 +6816,14 @@ module sar(input {input}, output reg q);
 endmodule"
             ),
         );
-        for (deck, tick) in [(clock, "1ps"), (fast.as_str(), "10fs")] {
-            if tick == "10fs" && !trigger.starts_with("posedge") {
-                continue;
-            }
+        let euler = clock.replace(".tran", ".option method=be\n.tran");
+        let mut cases = vec![(clock, "1ps")];
+        if trigger.starts_with("posedge") {
+            cases.push((fast.as_str(), "10fs"));
+        } else if trigger == "v" {
+            cases.push((euler.as_str(), "1ps"));
+        }
+        for (deck, tick) in cases {
             b.put("dut.sp", deck);
             b.compare_recordings(
                 &["--sv", "dut.sv", "--digital-backend", "icarus"],
@@ -6827,6 +6833,72 @@ endmodule"
             let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
             let changes = log.lines().filter(|l| l.contains("\td2a\tq\t")).count();
             assert_eq!(changes, 1 + edges, "{port} {tick}\n{log}");
+        }
+    }
+}
+
+#[test]
+fn issue_1691_coupled_slope_reverses_at_the_returned_drive() {
+    let b = Bench::new();
+    for (initial, target, slope) in [(1, 0, "3e7"), (0, 1, "-3e7")] {
+        b.put(
+            "map.json",
+            &format!(
+                r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":1.0}},
+            "ports":{{"a2d_real":[{{"port":"v","node":"a","slope":{slope}}}],
+                      "d2a":[{{"port":"q","node":"q","rhi":50,"rlo":50}}]}}}}}}"#
+            ),
+        );
+        // Let the initial drive settle before responding to the clock.
+        b.put(
+            "dut.sv",
+            &format!(
+                "`timescale 1ps/1fs
+module sar(input real v, output reg q);
+  initial q = {initial};
+  always @(v) if ($realtime > 100000) q <= {target};
+endmodule"
+            ),
+        );
+        for method in ["trbdf2", "be"] {
+            b.put(
+                "dut.sp",
+                &format!(
+                    "coupled slope feedback
+Vc ck 0 pulse({target} {initial} 100n 10n 10n 90n 200n)
+R1 ck a 1k
+C1 a 0 10p
+Rq q a 1k
+.option method={method}
+.tran 2n 180n
+.end"
+                ),
+            );
+            b.compare_recordings(
+                &["--sv", "dut.sv", "--digital-backend", "icarus"],
+                &["--tick", "1ps"],
+                &["4", "8"],
+            );
+            let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+            let times = |port: &str| {
+                log.lines()
+                    .filter(|line| line.contains(port))
+                    .map(|line| event_time_ps(line.split_once('\t').unwrap().0))
+                    .filter(|&t| t >= 100_000.)
+                    .collect::<Vec<_>>()
+            };
+            let sensed = times("\ta2d_real\tv\t");
+            let drives = times("\td2a\tq\t");
+            assert_eq!(drives.len(), 1, "{method} {slope}\n{log}");
+            assert_eq!(sensed.len(), 2, "{method} {slope}\n{log}");
+            // During the ramp |dv/dt| = 1e8 k (1 - exp(-t/tau)),
+            // k = 1050/2050 and tau = 10 ns k. Allow 0.1 ns for the
+            // first-order Euler fit, but the reversal must be immediate.
+            let k = 1050.0_f64 / 2050.;
+            let crossing = 100_000. - 10_000. * k * (1. - 0.3 / k).ln();
+            assert!((sensed[0] - crossing).abs() < 100., "{log}");
+            assert_eq!(drives[0], sensed[0].ceil(), "{log}");
+            assert!((sensed[1] - drives[0]).abs() < 1e-9, "{log}");
         }
     }
 }

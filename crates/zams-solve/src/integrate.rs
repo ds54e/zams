@@ -517,7 +517,8 @@ pub struct Stats {
 pub(crate) struct NortonObservation {
     pub band: usize,
     pub slope_above: Option<bool>,
-    pub replayed_slope: bool,
+    /// Incoming differential dv/dt (V/s) when replaying a delivered crossing.
+    pub replayed_slope: Option<f64>,
     pub v_pub: f64,
     pub i_pub: f64,
     pub charge: f64,

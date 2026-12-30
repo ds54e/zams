@@ -55,22 +55,57 @@ impl<'a> Trace<'a> {
             Ok,
         )
     }
+
+    fn end_slope(&self) -> f64 {
+        // Backward Euler uses the rate at the right endpoint for the
+        // entire step. Its independently solved half step can make the
+        // fitted quadratic overshoot that rate.
+        let delta = if self.step.method == crate::Method::BackwardEuler {
+            self.at(1.) - self.at(0.)
+        } else {
+            2. * self.poly.a + self.poly.b
+        };
+        delta / (self.step.end - self.step.start)
+    }
+}
+
+// Differentiating a quadratic loses an order of accuracy. Limit the
+// restart allowance to one percent even with a loose voltage tolerance.
+fn slope_tolerance(rtol: f64, slope: f64, scale: f64) -> f64 {
+    rtol.sqrt().min(0.01) * slope.abs().max(scale.abs())
 }
 
 impl NortonPort {
+    pub(in crate::bridge) fn replay_slope(&self, step: &DenseStep, rtol: f64) -> Option<f64> {
+        let slope = self.slope?;
+        let trace = Trace::new(step, self.node, self.ref_node);
+        let h = step.end - step.start;
+        let fitted = (2. * trace.poly.a + trace.poly.b) / h;
+        // Only a clipped step still near the delivered crossing can need
+        // a hold. Use the local slope excursion for a zero threshold.
+        let tolerance = slope_tolerance(rtol, slope, 2. * trace.poly.a / h);
+        let rate = trace.end_slope();
+        (rate.is_finite() && (fitted - slope).abs() <= tolerance).then_some(rate)
+    }
+
     /// A jump can pass multiple thresholds at one time. Publish the settled
     /// value once and consume the entire jump, including an exact landing.
     pub(super) fn jump(&self, state: &mut NortonObservation, before: f64, v: f64) -> bool {
         // A charge projection can round a held voltage to an adjacent
         // float. Preserve the observed side only if no level was touched.
-        if (before - v).abs() <= 8. * f64::EPSILON * before.abs().max(v.abs())
+        let ulps = if state.replayed_slope.is_some() {
+            32.
+        } else {
+            8.
+        };
+        if (before - v).abs() <= ulps * f64::EPSILON * before.abs().max(v.abs())
             && self.levels.partition_point(|&l| l < before.min(v))
                 == self.levels.partition_point(|&l| l <= before.max(v))
         {
             return false;
         }
         state.slope_above = None;
-        state.replayed_slope = false;
+        state.replayed_slope = None;
         let rising = v > before;
         let next = self
             .levels
@@ -85,6 +120,7 @@ impl NortonPort {
         trace: &Trace<'_>,
         state: &mut NortonObservation,
         corner: bool,
+        rtol: f64,
         include: impl Fn(f64) -> Result<bool>,
         mut emit: impl FnMut(f64) -> Result<()>,
     ) -> Result<()> {
@@ -103,22 +139,34 @@ impl NortonPort {
             // Equality has no side. Carry the incoming side over a plateau,
             // and let its first strict outgoing side own a boundary crossing.
             let outgoing = if start == 0. { p.a } else { start };
-            // Restarting on a shortened prefix can put the derivative back
-            // on the incoming side. Backward Euler has no reliable curvature.
-            // Retain the delivery until the derivative catches up or turns away.
-            let approaching = state.replayed_slope
-                && state.slope_above.is_some_and(|old| {
-                    start != 0.
-                        && (start > 0.) != old
-                        && (trace.step.method == crate::Method::BackwardEuler
-                            || p.a != 0. && (p.a > 0.) == old)
-                });
+            // A capacitive pad can keep its voltage while feedback steps
+            // dv/dt. Compare one-sided rates in V/s across the restart. Only
+            // bridge a small fitting mismatch while returning to the side
+            // already delivered. A flat Euler restart gets the same check.
+            let h = trace.step.end - trace.step.start;
+            let approaching = state.replayed_slope.is_some_and(|before| {
+                let after = p.b / h;
+                let tolerance = slope_tolerance(rtol, slope, before);
+                let chord = trace.step.method == crate::Method::BackwardEuler
+                    && p.a.abs() <= 8. * f64::EPSILON * p.c.abs();
+                (after - before).abs() <= tolerance
+                    && start != 0.
+                    && state.slope_above.is_some_and(|old| {
+                        (start > 0.) != old
+                            && (p.a != 0. && (p.a > 0.) == old || chord && (before > slope) == old)
+                    })
+            });
             if approaching {
-                if end != 0. && (end > 0.) != (start > 0.) && included(-start / (2. * p.a))? {
-                    state.replayed_slope = false;
+                // Check continuity again until the solved endpoint catches
+                // up. A partial observation cannot consume a future catch-up.
+                if included(1.)? {
+                    let rate = trace.end_slope();
+                    state.replayed_slope =
+                        (rate.is_finite() && rate != slope && (rate > slope) == (start > 0.))
+                            .then_some(rate);
                 }
             } else if outgoing != 0. {
-                state.replayed_slope = false;
+                state.replayed_slope = None;
                 let above = outgoing > 0.;
                 if state
                     .slope_above

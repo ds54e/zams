@@ -628,8 +628,8 @@ impl SsE2l {
     // A clipped replay can start strictly behind an already delivered
     // crossing. Keep the delivery while the signal approaches that same
     // surface. Equality and movement away remain ordinary observations.
-    fn approaching_delivery(&self, s: &DenseStep, u: f64) -> bool {
-        let first = |n| voltage(&s.first, n);
+    fn approaching_delivery(&self, s: &DenseStep, left: f64, u: f64) -> bool {
+        let first = |n| s.node_at(n, left);
         let sample = |n| s.node_at(n, u);
         if let Some((dd, ss)) = self.uvlo_rails() {
             let a = first(dd) - first(ss) - self.min_span;
@@ -984,6 +984,14 @@ impl SsE2l {
             out.extend(self.flush(through));
             return Ok(out);
         }
+        // A replay can reverse before reaching the delivered threshold.
+        // Split there so each comparison uses the current direction.
+        let split_turn = |p: Quadratic, cuts: &mut GuardCuts| {
+            let turn = -p.b / (2. * p.a);
+            if turn > 0. && turn < 1. {
+                cuts.push(turn);
+            }
+        };
         let mut cuts = GuardCuts::new();
         cuts.push(0.);
         cuts.push(1.);
@@ -1097,6 +1105,9 @@ impl SsE2l {
                 if !p.is_finite() {
                     return Err(error("non-finite guard"));
                 }
+                if self.replayed {
+                    split_turn(p, &mut cuts);
+                }
                 for u in p.unit_roots() {
                     cuts.push(u);
                 }
@@ -1120,6 +1131,9 @@ impl SsE2l {
         if let Some((p, _)) = supply {
             if !p.is_finite() {
                 return Err(error("non-finite supply guard"));
+            }
+            if self.replayed {
+                split_turn(p, &mut cuts);
             }
             for u in p.unit_roots() {
                 cuts.push(u);
@@ -1147,7 +1161,7 @@ impl SsE2l {
                 continue;
             }
             let u = (w[0] + w[1]) * 0.5;
-            if self.replayed && self.approaching_delivery(s, u) {
+            if self.replayed && self.approaching_delivery(s, w[0], u) {
                 continue;
             }
             self.request_sample(a.max(resume), |n| s.node_at(n, u));
@@ -1505,6 +1519,29 @@ mod tests {
         let edges = g.observe(&ramp(2., 0.76, 0.74))?;
         assert_eq!(edges.len(), 1);
         assert_eq!((edges[0].value, edges[0].time), (Logic::X, 2.5));
+        Ok(())
+    }
+
+    #[test]
+    fn replayed_x_receiver_reconciles_at_a_turn_below_the_threshold() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.policy = GuardPolicy::X;
+        g.initialize(&[0.76, 1., 0.]);
+        let delivered = g.memory();
+        g.jump(0., &[0.74, 1., 0.]);
+        g.restore_delivery(delivered);
+        let turn = DenseStep {
+            start: 0.,
+            end: 1.,
+            middle: 0.5,
+            method: crate::Method::TrBdf2,
+            first: [0.74, 1., 0.].into(),
+            stage: vec![0.745, 1., 0.],
+            last: [0.74, 1., 0.].into(),
+        };
+        let edges = g.observe(&turn)?;
+        assert_eq!(edges.len(), 1);
+        assert_eq!((edges[0].value, edges[0].time), (Logic::X, 0.5));
         Ok(())
     }
 
