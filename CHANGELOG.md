@@ -2,6 +2,16 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.64.0 (2026-12-30)
+
+Zams unifies model-engine selection across open foundry kits, verifies BSIM3 revisions before simulation and expands IHP SG13G2, SG13CMOS5L, OpenSUSI TR-1um and extracted SPICE support. See the [release notes](.github/release-notes/v0.64.0.md) for supported cards, kit installation and upgrade guidance.
+
+- **BSIM3 & model qualification.** Unified revision selection across PDK discovery and OSDI setup. Added an offline builder for the Berkeley 3.2.4 and 3.3.0 models and comparisons with ngspice-47 for DC, CV, AC, transient and noise. Refined the charge derivative check near zero body bias on TR-1um MNE devices while requiring two resolved probes to agree on the entire column.
+- **PDK registry & OpenSUSI TR-1um.** Shared kit definitions across installation and diagnostics. Added local SKY130B, GF180MCU-D and WaferSpace profiles, support for the IHP checkout layout, pinned OpenSUSI TR-1um IP62 cards with both BSIM3 engines on one receipt and an explicit `pdk build bsim3` command for trusted builders.
+- **IHP SG13CMOS5L & SG13G2.** Verified SG13CMOS5L cards separately from SG13G2 while sharing the PSP103 engine. Corrected VBIC routing and thermal connections and expanded RF checks for SG13G2.
+- **SPICE & extracted netlists.** Preserved quotes and paths across continued cards, checked nested subcircuit names, resolved instance arguments in the caller’s scope, preserved indexed taps and embedded dollar signs from kpex, resolved continued library paths before lookup and bound constant and linear terms on `POLY` sources.
+- **Solvers & built-in BSIM4.** Bounded harmonic balance roundoff at grounded internal contacts, allowed a full Newton solve when removing a weak DC shunt from a CMOS stack, gathered voltages directly into built-in BSIM4 device tiles when limiting is off, cleared sparse Jacobian entries by index and flagged new or expanded Rust target features in the invariant check.
+
 ## 0.63.0 (2026-12-30)
 
 This release corrects how Zams handles switching edges, periodic stability and mixed-language sweeps. See the [release notes](.github/release-notes/v0.63.0.md) for examples and upgrade guidance.

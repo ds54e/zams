@@ -4,23 +4,13 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. We reserve about 30% of capacity for fixes. The CLI,
 schemas and runner protocols may change before 1.0.
 
-## v0.64.0
-
-Check BSIM3 revisions, reject unsupported cards and compare locally built
-models against an independent simulator. Expand SPICE dialect coverage.
-
 ## v0.65.0
 
-Select model engines from one registry of kits and devices. Test the SKY130B,
-GF180MCU-D and WaferSpace kits and OpenSUSI TR-1um models.
+Reduce sparse LU refactorization, triangular-solve residual checking and
+linear-row assembly overhead on extracted circuits when individual measurements
+confirm faster runtime with unchanged results.
 
 ## v0.66.0
-
-Check IHP SG13G2 bipolar devices under self-heating and at radio frequencies.
-Test SG13CMOS5L models and netlists from kpex. Verify operating points and
-harmonic balance on complete open designs.
-
-## v0.67.0
 
 Record reproducible accuracy and phase-timing baselines across extracted
 circuit tiers, identifying the circuit portions and time intervals checked by
