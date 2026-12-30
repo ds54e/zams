@@ -1142,3 +1142,60 @@ C1 d 0 1n
     let r = Case::new(&no_feedback).identical(&["stb", "--loops"], 0);
     assert!(r["summary"]["loops"].array().is_empty());
 }
+
+#[test]
+fn issue_1383_margins_resolve_notches_and_subgrid_tank_peaks() {
+    let notch = "LC trap
+E1 n1 0 0 fb 2
+R1 n1 n2 1k
+Ltrap n2 ntrap 1m
+Ctrap ntrap 0 1n
+Cpole n2 0 10n
+E2 ret 0 n2 0 1
+Vprobe ret fb 0";
+    let report = Case::new(notch).report(&["stb", "--loops"], 0);
+    let l = &report["summary"]["loops"].array()[0];
+    assert!((l["phase_margin_deg"].number() - 120.).abs() < 0.1, "{l:?}");
+    assert!((l["unity_gain_hz"].number() - 25e3).abs() < 100.);
+
+    let manual = format!(
+        "{}\n.stb Vprobe dec 20 1e3 1e7",
+        notch.replace("fb 2", "fb 10")
+    );
+    let csv = Case::new(&manual).cli(&["stb", "test.sp"], 0);
+    assert_eq!(csv.lines().count(), 82);
+    let crossings: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split(',').skip(5);
+            Some((
+                fields.next()?.parse::<f64>().ok()?,
+                fields.next()?.parse::<f64>().ok()?,
+            ))
+        })
+        .collect();
+    assert_eq!(crossings.len(), 3);
+    let (hz, pm) = crossings[1];
+    assert!(
+        (hz - 163.1e3).abs() < 100. && (pm - 95.76).abs() < 0.1,
+        "{crossings:?}"
+    );
+
+    // Both unity crossings lie inside one coarse interval at Q = 150.
+    let tank = Case::new(
+        "positive feedback
+V1 in 0 dc 0 ac 1
+Rs in fb 1meg
+G1 0 out fb 0 2m
+L1 out 0 100n
+C1 out 0 25.8969p
+Rp out 0 9320.9
+E1 e 0 out 0 0.107288
+R1 e fb 1k",
+    );
+    let report = tank.report(&["stb", "--loops"], 0);
+    let l = &report["summary"]["loops"].array()[0];
+    assert!((l["gain_margin_db"].number() + 6.).abs() < 0.05, "{l:?}");
+    assert!((l["phase_margin_deg"].number() + 60.).abs() < 0.1, "{l:?}");
+}

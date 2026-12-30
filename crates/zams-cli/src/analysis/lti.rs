@@ -1021,6 +1021,10 @@ fn periodic_stb(
     let circuit = circuit(deck)?;
     let resistances = deck.resistances(&circuit)?;
     let sim = stb_simulator(circuit, config, flags, &resistances)?;
+    // For a fixed G+sC pencil use the same adaptive Tian brackets as
+    // ordinary STB. Shooting still validates the probe and supplies modes.
+    let linear =
+        sim.circuit.is_purely_linear_for_lu_reuse() || is_linear_mutual(deck, &sim.circuit);
     let (points, multipliers) = if sim.circuit.has_discrete_switches() {
         let orbit = crate::periodic::shoot_event(&sim, period, flags, &resistances)?;
         let report = orbit
@@ -1035,14 +1039,10 @@ fn periodic_stb(
         (report.points, orbit.refined_multipliers)
     } else {
         let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
-        let linear_mutual = is_linear_mutual(deck, &sim.circuit);
-        let mut report = orbit.pstb_with_workers(
-            if linear_mutual { &[] } else { frequencies },
-            probe,
-            workers,
-        )?;
+        let report =
+            orbit.pstb_with_workers(if linear { &[] } else { frequencies }, probe, workers)?;
 
-        if linear_mutual {
+        if linear {
             let max_hz = frequencies.iter().copied().fold(0., f64::max);
             let mut previous = None;
             for (time, _) in orbit.samples() {
@@ -1051,9 +1051,6 @@ fn periodic_stb(
                 }
                 previous = Some(time);
             }
-            report.points =
-                sim.circuit
-                    .stb_sweep_with_workers(frequencies, probe, workers, &Backend::Auto)?;
         }
 
         if !report.complete {
@@ -1065,7 +1062,7 @@ fn periodic_stb(
         }
         (report.points, report.multipliers)
     };
-    if points.len() != frequencies.len() {
+    if !linear && points.len() != frequencies.len() {
         return Err("incomplete periodic STB sweep".into());
     }
     table.columns(
@@ -1077,17 +1074,32 @@ fn periodic_stb(
     let mut trace = StabilityTrace::default();
     let output_file = raw_output(deck, flags)?;
     let mut samples = Vec::new();
-    for point in points {
-        let fields = trace.sample(point.frequency_hz, point.return_ratio)?;
+    let mut emit = |hz, fields: [Option<f64>; 8]| {
         if output_file.is_some() {
-            let gain = point.return_ratio;
-            samples.push([Real(point.frequency_hz), Complex(gain.re, gain.im)]);
+            samples.push([Real(hz), Complex(fields[0].unwrap(), fields[1].unwrap())]);
         }
         let missing = table.missing();
         table.row_with(|out| {
-            write!(out, "\"tian_sideband_0\",{},", point.frequency_hz).unwrap();
+            write!(out, "\"tian_sideband_0\",{hz},").unwrap();
             write_numbers(out, fields, missing);
         });
+    };
+    if linear {
+        trace.batch(
+            frequencies,
+            |grid| {
+                sim.circuit
+                    .stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)
+            },
+            emit,
+        )?;
+    } else {
+        for point in points {
+            emit(
+                point.frequency_hz,
+                trace.sample(point.frequency_hz, point.return_ratio)?,
+            );
+        }
     }
     // Each spectrum belongs to the same deck point and orbit as its trace.
     // Include algebraic (zero) modes, even for a sweep without any crossings.
@@ -1129,8 +1141,9 @@ pub(super) const STB_COLUMNS: [&str; 8] = [
 pub(super) struct StabilityTrace {
     // Single probes can resolve arbitrarily small nonzero gains.
     phase_floor: f64,
-    // Frequency, linear magnitude and unwrapped phase on the requested grid.
+    // Frequency, linear magnitude and unwrapped phase on the refined grid.
     previous: Option<(f64, f64, f64)>,
+    pending: Margins,
     phase: Option<f64>,
     // Include hidden warm-up samples when locating the first unity crossing.
     last_magnitude: f64,
@@ -1218,8 +1231,22 @@ fn needs_refinement(
     peak_slope > MAX_PHASE.max(resolution) || (curved && change > resolution)
 }
 
-// Refine once for all modes. Only requested samples contribute to margin
-// brackets or diagnostics. Extra data (mode conversion) travels with the gain.
+// A row can span several crossings. Keep each lowest signed margin paired
+// with its own frequency, retaining the earlier crossing on ties.
+#[derive(Default)]
+struct Margins([Option<f64>; 4]);
+
+impl Margins {
+    fn include(&mut self, row: &[Option<f64>; 8]) {
+        for i in [0, 2] {
+            if row[i + 5].is_some_and(|m| self.0[i + 1].is_none_or(|best| m < best)) {
+                self.0[i..i + 2].copy_from_slice(&row[i + 4..i + 6]);
+            }
+        }
+    }
+}
+
+// Refine once for all modes. Extra data (mode conversion) travels with the gain.
 #[derive(Clone, Copy)]
 struct PhasePoint<const N: usize, T> {
     frequency_hz: f64,
@@ -1370,6 +1397,10 @@ fn phase_batch<const N: usize, T: Copy>(
                 if right.gains.iter().any(|gain| gain.abs() > 0.) {
                     next.push((mid, right));
                 }
+            } else {
+                // At a leaf these probes won't reappear as child midpoints.
+                // Either can expose a crossing missed by both endpoints.
+                history.extend([quarter, three_quarters]);
             }
         }
         intervals = next;
@@ -1405,18 +1436,9 @@ impl StabilityTrace {
         hz: &[f64],
         sweep: impl FnMut(&[f64]) -> zams_solve::Result<Vec<zams_solve::StabilityPoint>>,
     ) -> Result<[Option<f64>; 4]> {
-        let mut phase = (None, None);
-        let mut gain = (None, None);
-        Self::default().batch(hz, sweep, |_, row| {
-            let [.., unity, pm, crossing, gm] = row;
-            if pm.is_some_and(|m| phase.1.is_none_or(|best| m < best)) {
-                phase = (unity, pm);
-            }
-            if gm.is_some_and(|m| gain.1.is_none_or(|best| m < best)) {
-                gain = (crossing, gm);
-            }
-        })?;
-        Ok([phase.0, phase.1, gain.0, gain.1])
+        let mut best = Margins::default();
+        Self::default().batch(hz, sweep, |_, row| best.include(&row))?;
+        Ok(best.0)
     }
 
     pub(super) fn directed_batch(
@@ -1452,18 +1474,41 @@ impl StabilityTrace {
         };
         phase_batch(hz, self.last_point, solve, |point, requested| {
             let gain = point.gains[0];
-            if requested {
+            if let Some(row) = self.refined_sample(point.frequency_hz, gain, requested)? {
                 // Check the first requested point only, across all frequency batches.
                 if self.last_point.is_none() && gain.re < 0. {
                     self.negative_start = Some((point.frequency_hz, gain));
                 }
-                emit(point.frequency_hz, self.sample(point.frequency_hz, gain)?);
+                emit(point.frequency_hz, row);
                 self.last_point = Some(point);
-            } else {
-                self.unwrap_phase(gain);
             }
             Ok(())
         })
+    }
+
+    fn refined_sample(
+        &mut self,
+        hz: f64,
+        gain: Complex64,
+        requested: bool,
+    ) -> Result<Option<[Option<f64>; 8]>> {
+        // Warm-up below the requested band only establishes the phase branch.
+        if !requested && self.previous.is_none() {
+            // A nominally open AC-coupled bridge can leave a tiny negative
+            // residue at DC. Do not anchor the entire sweep one turn below
+            // its first resolved sample. Explicit DC requests still count.
+            if hz > 0. || gain.abs() > BRIDGE_ROUNDOFF {
+                self.unwrap_phase(gain);
+            }
+            return Ok(None);
+        }
+        let mut row = self.sample(hz, gain)?;
+        self.pending.include(&row);
+        if !requested {
+            return Ok(None);
+        }
+        row[4..].copy_from_slice(&std::mem::take(&mut self.pending).0);
+        Ok(Some(row))
     }
 
     fn unwrap_phase(&mut self, gain: Complex64) -> f64 {

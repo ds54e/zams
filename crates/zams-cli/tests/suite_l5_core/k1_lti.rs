@@ -424,11 +424,13 @@ fn stb_and_mc_interpolate_crossings_from_dc() {
     let bench = Bench::new("dc-crossings");
     let deck = THREE_POLES.replace("dec 100 1 100k", "lin 2 0 1000");
     let rows = bench.cli(&deck, "stb", &[]);
-    let (dc, end) = (&rows[0], &rows[1]);
-    let unity = end[0] * dc[3].ln() / (dc[3].ln() - end[3].ln());
-    let phase = end[0] * -180. / end[4];
-    assert!((end[5] - unity).abs() < 1e-12);
-    assert!((end[7] - phase).abs() < 1e-12);
+    assert_eq!(rows.len(), 2);
+    let end = &rows[1];
+    // Both refined crossings of 4/(1+jw/1000)^3 belong to the second row.
+    let unity = (4_f64.powf(2. / 3.) - 1.).sqrt() * 1e3 / TAU;
+    let phase = 3_f64.sqrt() * 1e3 / TAU;
+    assert!((end[5] - unity).abs() < 0.005);
+    assert!((end[7] - phase).abs() < 0.005);
 
     let json =
         |threads| success(bench.output(&deck, "stb", &["--format", "json", "--threads", threads]));
@@ -964,10 +966,9 @@ fn stb_refines_q100_turn_inside_the_requested_grid() {
         assert!((row[4] - phase).abs() < 1e-7, "{row:?} vs {phase}");
         assert_eq!(row[7].is_finite(), i == 1);
     }
-    // Only the requested endpoints bracket the reported -180 degree crossing.
-    let u = (-180. - rows[0][4]) / (rows[1][4] - rows[0][4]);
-    let crossing = rows[0][0] * (rows[1][0] / rows[0][0]).powf(u);
-    assert!((rows[1][7] - crossing).abs() < 1e-9);
+    // Each LC stage contributes -90 degrees at the common resonance.
+    assert!((rows[1][7] - 1e4 / TAU).abs() < 1e-4);
+    assert!((rows[1][8] + 20. * 40000_f64.log10()).abs() < 0.01);
 }
 
 #[test]

@@ -186,7 +186,7 @@ fn m46_shared_draws_bit_identical_across_seven_analyses() {
 fn study_stb_grades_the_worst_signed_margin_with_its_own_crossing() {
     let f = Case::new();
     // High-pass entrance at +90.75 degrees, then three poles give a
-    // descending crossing near 7.2 kHz at -51.36 degrees.
+    // descending crossing near 7.2 kHz at -51.41 degrees.
     f.write(
         "loop.sp",
         "loop
@@ -236,8 +236,9 @@ Vprobe p n 0
         let result = json::parse(std::str::from_utf8(&out.stdout).unwrap());
         let specs = result["overall"]["specs"].array();
         assert_eq!(result["overall"]["joint_yield"].number(), 0.);
-        assert!((specs[0]["mean"].number() + 51.357029).abs() < 1e-5);
-        assert!((specs[1]["mean"].number() - 7212.268447).abs() < 1e-5);
+        // Falling root of 100 (s*1ms)/(1+s*1ms)/(1+s*100us)^3.
+        assert!((specs[0]["mean"].number() + 51.408298).abs() < 0.001);
+        assert!((specs[1]["mean"].number() - 7213.222967).abs() < 0.01);
         let bytes = (out.stdout, f.ledgers(threads, "loop"));
         assert_eq!(reference.get_or_insert_with(|| bytes.clone()), &bytes);
     }

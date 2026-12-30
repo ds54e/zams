@@ -157,6 +157,8 @@ Use `zams stb --loops amp.sp --json` to place Tian probes at E/G controls, MOS a
 
 The grid comes from CLI overrides, `.stb`, `.ac` or 1 Hz to 1 THz with 100 intervals per decade. Across rising and falling crossings, `stb --loops` reports the lowest signed phase margin and its unity-gain frequency. It independently reports the lowest gain margin and its phase-crossing frequency. Null margins indicate missing crossings. `mismatch stb` uses the same selection on its own sweep and evaluates sigma and sensitivities at the selected crossings.
 
+Linear `stb` uses adaptive samples between requested frequencies to bracket crossings. The printed grid stays unchanged. Each row reports the lowest signed phase and gain margins in the interval ending at that row, each with its own crossing frequency. Samples below the sweep start establish the phase branch only. Use a denser sweep around narrow resonances to check convergence.
+
 Each probe leaves companion loops closed. Individual margins cannot establish overall stability. For a manual comparison use `stb --tian --probe Vtest` with a zero-volt series source in either orientation and the same sweep. Both use (Y12 + Y21) / (Y11 + Y22).
 
 `.meas ac` uses continuous phase for `vp()` and `ip()`. Direct runs and `zams ac` use degrees. Batch runs (`-b` or `--batch`) default to radians. The unit applies to `FIND` and extrema as well as `WHEN` and `TRIG`/`TARG` thresholds. For example, a threshold of −45° is `vp(out)=-45` in a direct run and `vp(out)=-0.7853981633974483` in batch mode.
