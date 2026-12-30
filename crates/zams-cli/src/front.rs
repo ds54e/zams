@@ -5193,6 +5193,35 @@ fn parse_bound_lines(
     Ok(deck)
 }
 
+// Keep symbolic bias, timing and multiplicity on the same side of the
+// restored PWL clause as on an ordinary inline source.
+pub(crate) fn inline_file_waveform(
+    text: &str,
+    points: &crate::spectre::pwl::Points,
+) -> Result<String> {
+    let (text, multiplier) = if text.starts_with(['i', 'I']) {
+        crate::cards::take_scalar_option(text, "m")?
+    } else {
+        (Cow::Borrowed(text), None)
+    };
+    let (name, args) = split(&text);
+    let source = sources::Clauses::file(name, args)?;
+    let [p, n] = source.pins;
+    let prefix = format!(
+        "{name} {p} {n} {} {}",
+        source.dc.join(" "),
+        source.ac.join(" ")
+    );
+    let mut line = crate::spectre::pwl::Files::inline(&prefix, points)?;
+    if !source.pwl_options.is_empty() {
+        write!(line, " {}", source.pwl_options.join(" "))?;
+    }
+    if let Some(m) = multiplier {
+        write!(line, " m={m}")?;
+    }
+    Ok(line)
+}
+
 // The native reader accepts scale factors but not trailing unit labels.
 // Restrict rewriting to values so terminals, model names and probes survive.
 pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {

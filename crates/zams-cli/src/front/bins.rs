@@ -230,7 +230,7 @@ impl Card {
         Some(compiled)
     }
 
-    fn selected(&self) -> &SpiceLine {
+    pub(crate) fn selected(&self) -> &SpiceLine {
         match &self.body {
             None => &self.line,
             Some(body) => body.full.get_or_init(|| SpiceLine {

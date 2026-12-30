@@ -1797,9 +1797,27 @@ impl Cards {
             let lines = std::mem::take(&mut self.lines);
             self.resolve_study_includes(command, lines, &mut Vec::new())?;
         }
-        self.lines
-            .iter_mut()
-            .try_for_each(crate::front::normalize_spice_units)
+        // The study readers receive only SPICE cards. Restore the symbolic
+        // model tails and waveform samples held separately by the CLI.
+        for line in &mut self.lines {
+            let cmd = split(&line.text).0;
+            if cmd.eq_ignore_ascii_case(".model") {
+                if let Some(bin) = line
+                    .source
+                    .as_ref()
+                    .and_then(|loc| self.preloaded.bins.get(&(loc.line, loc.file.clone())))
+                {
+                    line.text.clone_from(&bin.selected().text);
+                }
+            } else if cmd.starts_with(['V', 'v', 'I', 'i']) {
+                if let Some((source, points)) = self.waves.source(line, &mut self.inputs)? {
+                    line.text = crate::front::inline_file_waveform(&source.text, &points)
+                        .map_err(|e| crate::front::located(line, e))?;
+                }
+            }
+            crate::front::normalize_spice_units(line)?;
+        }
+        Ok(())
     }
 
     // Includes inside guards and subcircuits still need their physical

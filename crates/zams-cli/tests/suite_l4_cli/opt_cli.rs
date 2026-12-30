@@ -2525,3 +2525,68 @@ fn pareto_and_multifidelity_reject_invalid_specs_decks_and_budgets() {
         assert!(matches!(&doc["summary"], Json::Object(fields) if fields.is_empty()));
     }
 }
+
+#[test]
+fn study_commands_preserve_file_waveform_samples() {
+    let deck = "* file drive
+.param r=1k
+V1 in 0 PWL FILE=\"drive.txt\"
+R1 in out {r}
+R2 out 0 1k
+C1 out 0 1p
+.tran 100p 10n
+.end";
+    let file = Case::new(deck);
+    fs::write(file.0.join("drive.txt"), "0 0\n1n 1\n").unwrap();
+    let inline = Case::new(&deck.replace("FILE=\"drive.txt\"", "(0 0 1n 1)"));
+    for cmd in [
+        "delta case.sp case.sp",
+        "fork campaign case.sp --at 2n --branch r=2k --probe v(out)",
+        "opt case.sp --objective v(out)=0.4 --param r=100:10k --budget 40",
+        "yield case.sp --analysis tran --node out --vary r=50 --upper 0.6 --samples 512 --target-sigma 2",
+    ] {
+        let args = format!("{cmd} --threads 1 --json");
+        let args: Vec<_> = args.split_whitespace().collect();
+        assert_eq!(file.run(&args, 0), inline.run(&args, 0), "{cmd}");
+    }
+    let current = deck
+        .replace("V1 in 0", "I1 0 in DC 0 AC 1")
+        .replace("drive.txt\"", "drive.txt\" td=1n m=2");
+    fs::write(file.0.join("case.sp"), &current).unwrap();
+    let plain = Case::new(&current.replace("FILE=\"drive.txt\"", "(0 0 1n 1)"));
+    let args = ["delta", "case.sp", "case.sp", "--json"];
+    assert_eq!(file.run(&args, 0), plain.run(&args, 0));
+}
+
+#[test]
+fn study_commands_preserve_parameters_after_model_bin_bounds() {
+    let case = Case::new(
+        "* binned MOS
+.param rl=10k
+Vdd dd 0 1.8
+Vg g 0 0.8
+Rl dd out {rl}
+M1 out g 0 0 nb w=2u l=0.6u
+.model nb.1 nmos level=1 lmin=0.1u lmax=5u wmin=0.05u wmax=3u
++ vto=0.6 kp=100u
+.model nb.2 nmos level=1 lmin=0.1u lmax=5u wmin=3u wmax=100u vto=0.55 kp=100u
+.end",
+    );
+    let report = case.run(
+        &[
+            "yield",
+            "case.sp",
+            "--node",
+            "out",
+            "--vary",
+            "rl=1k",
+            "--upper",
+            "1.7",
+            "--target-sigma",
+            "3",
+            "--json",
+        ],
+        4,
+    );
+    assert!(report.contains("strictly safe nominal"), "{report}");
+}
