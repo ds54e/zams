@@ -1041,6 +1041,7 @@ pub(crate) const ETA_FLOOR: f64 = f64::MIN_POSITIVE / f64::EPSILON;
 
 // A row divisor can round a nonzero residual or RHS to zero. Preserve a
 // nonzero signal for refinement. The final check lifts tiny systems below.
+#[inline(always)]
 pub(crate) fn scaled_magnitude(value: f64, scaled: f64) -> f64 {
     if scaled == 0. && value != 0. {
         f64::from_bits(1)
@@ -1050,19 +1051,24 @@ pub(crate) fn scaled_magnitude(value: f64, scaled: f64) -> f64 {
 }
 
 impl ResidualCheck {
+    #[inline(always)]
     fn row(&mut self, b: f64, r: f64, scale: f64, max: f64, rounded_ops: usize) {
         if !r.is_finite() || !scale.is_finite() {
             self.eta = f64::INFINITY;
             return;
         }
-        if scale > ETA_FLOOR {
-            self.eta = self.eta.max(r.abs() / scale);
+        let abs_r = r.abs();
+        // For a representable r strictly below the rounded product,
+        // monotonic rounding gives r < the exact product as well. The
+        // rounded quotient cannot exceed eta. Keep equality for round-down.
+        if scale > ETA_FLOOR && abs_r > 0. && abs_r >= self.eta * scale {
+            self.eta = self.eta.max(abs_r / scale);
         }
         let scaling = RowScale::from_max(max);
         // An ordinary dot product may round the entire residual away. If
         // its error bound matters, repeat with compensation before deciding.
         let bound = rounded_ops as f64 * f64::EPSILON * scale;
-        let upper = r.abs() + bound;
+        let upper = abs_r + bound;
         self.scaled_residual = self
             .scaled_residual
             .max(scaled_magnitude(upper, scaling.apply(upper)));
@@ -1962,6 +1968,7 @@ enum RowScale {
 }
 
 impl RowScale {
+    #[inline(always)]
     fn from_max(max: f64) -> Self {
         // The divisor of a normal row is its leading power of two.
         // Form its reciprocal directly unless it needs division.
@@ -1973,6 +1980,7 @@ impl RowScale {
         }
     }
 
+    #[inline(always)]
     fn new(divisor: f64) -> Self {
         let bits = divisor.to_bits();
         let exp = bits >> 52;
@@ -1983,6 +1991,7 @@ impl RowScale {
         }
     }
 
+    #[inline(always)]
     fn apply(&self, value: f64) -> f64 {
         match *self {
             Self::Multiply(reciprocal) => value * reciprocal,
@@ -2630,13 +2639,45 @@ thread_local! {
 }
 
 #[derive(Debug)]
+enum ResidualSlots {
+    None,
+    U16(Vec<[u16; 2]>),
+    U32(Vec<[u32; 2]>),
+}
+
+impl ResidualSlots {
+    #[inline(always)]
+    fn row_sum(
+        &self,
+        slots: std::ops::Range<usize>,
+        csc: &[f64],
+        x: &[f64],
+        scale: f64,
+    ) -> Option<[f64; 3]> {
+        match self {
+            Self::U16(pairs) => {
+                let terms = pairs[slots].iter().map(|&[s, j]| (s as usize, j as usize));
+                Some(csc_row_sum(terms, csc, x, scale))
+            }
+            Self::U32(pairs) => {
+                let terms = pairs[slots].iter().map(|&[s, j]| (s as usize, j as usize));
+                Some(csc_row_sum(terms, csc, x, scale))
+            }
+            Self::None => None,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct SparseSlots {
     pattern: CscPattern,
     csr_to_csc: Vec<usize>,
     csc_to_csr: Vec<usize>,
-    // Small reduced systems repeatedly check live CSC coefficients in
-    // CSR order. Bind both gather indices in one compact stream.
-    residual_slots: Vec<[u16; 2]>,
+    // Bind both gather indices (CSC slot and column index) in one compact
+    // CSR-ordered stream for both Full-MNA and Reduced Newton residual screens.
+    residual_slots: ResidualSlots,
+    #[cfg(test)]
+    residual_scans: AtomicUsize,
     long_rows: Vec<(usize, std::ops::Range<usize>)>,
     residual_segments: Vec<std::ops::Range<usize>>,
     diagonal: Vec<usize>,
@@ -2751,7 +2792,7 @@ impl SparseSlots {
         true
     }
 
-    fn analyze(a: &Matrix, reduced: bool) -> Result<Arc<Self>> {
+    fn analyze(a: &Matrix, _reduced: bool) -> Result<Arc<Self>> {
         #[cfg(test)]
         SPARSE_ANALYSES.set(SPARSE_ANALYSES.get() + 1);
         let crate::sparse_lu::PatternMap {
@@ -2769,15 +2810,30 @@ impl SparseSlots {
                     .unwrap_or(usize::MAX)
             })
             .collect();
-        let residual_slots = if reduced && a.dim() <= 4096 && csr_to_csc.len() <= u16::MAX as usize
+        let residual_slots = if a.dim() <= u16::MAX as usize + 1
+            && pattern.row_idx.len() <= u16::MAX as usize + 1
+            && csr_to_csc.len() <= u16::MAX as usize + 1
         {
-            csr_to_csc
-                .iter()
-                .zip(a.rows().flatten())
-                .map(|(&s, &(j, _))| [s as u16, j as u16])
-                .collect()
+            ResidualSlots::U16(
+                csr_to_csc
+                    .iter()
+                    .zip(a.rows().flatten())
+                    .map(|(&s, &(j, _))| [s as u16, j as u16])
+                    .collect(),
+            )
+        } else if a.dim() <= u32::MAX as usize
+            && pattern.row_idx.len() <= u32::MAX as usize
+            && csr_to_csc.len() <= u32::MAX as usize
+        {
+            ResidualSlots::U32(
+                csr_to_csc
+                    .iter()
+                    .zip(a.rows().flatten())
+                    .map(|(&s, &(j, _))| [s as u32, j as u32])
+                    .collect(),
+            )
         } else {
-            Vec::new()
+            ResidualSlots::None
         };
         // Split long rail rows once. Their dot products and absolute scales use
         // identical segment boundaries for all worker counts.
@@ -2800,6 +2856,8 @@ impl SparseSlots {
             csr_to_csc,
             csc_to_csr,
             residual_slots,
+            #[cfg(test)]
+            residual_scans: AtomicUsize::new(0),
             long_rows,
             residual_segments,
             diagonal,
@@ -2976,6 +3034,16 @@ fn project_homogeneous(flat: &FlatRows, map: &[usize], csc: &[f64], b: &[f64], x
     }
 }
 
+// Only refinement needs a mutable solution. Deferred candidates borrow
+// the stamp retained by the backend and keep the raw solution for replay.
+enum CscCandidate<'a> {
+    Existing {
+        stamp: &'a [f64],
+        x: &'a mut Vec<f64>,
+    },
+    Pending(&'a [f64]),
+}
+
 impl SparseFactor {
     pub fn analyze(a: &Matrix) -> Result<Self> {
         Self::analyze_limited(a, 1, usize::MAX)
@@ -3128,16 +3196,17 @@ impl SparseFactor {
 
     // Only for a numeric factor of this workspace's frozen pattern.
     pub(crate) fn same_values(&self, a: &Matrix) -> bool {
+        let stamp = self.backend.unscaled_input().unwrap_or(&self.values);
         self.backend.is_valid()
             && a.dim() == self.map.plan.pattern.n
-            && a.nnz() == self.values.len()
+            && a.nnz() == stamp.len()
             && a.flat
                 .as_ref()
                 .unwrap()
                 .entries
                 .iter()
                 .zip(&self.map.plan.csr_to_csc)
-                .all(|((_, v), &s)| v.to_bits() == self.values[s].to_bits())
+                .all(|((_, v), &s)| v.to_bits() == stamp[s].to_bits())
     }
 
     // Record only a successfully factored direct transient stamp. Pivoted
@@ -3440,20 +3509,8 @@ impl SparseFactor {
             return Ok(!owed);
         }
         let mut pending = std::mem::take(&mut self.csc_candidate);
-        let mut csc = std::mem::take(&mut self.values);
-        if let Some(stamp) = self.backend.unscaled_input() {
-            csc.clear();
-            csc.extend_from_slice(stamp);
-        }
         let (b, raw) = pending.split_at(pending.len() / 2);
-        let mut x = std::mem::take(&mut self.pending_x);
-        x.clear();
-        x.extend_from_slice(raw);
-        let result = self
-            .certify_csc_existing(a, &csc, b, workers, &mut x, policy)
-            .map(|()| crate::sparse_lu::same_stamp(&x, raw));
-        self.pending_x = x;
-        self.values = csc;
+        let result = self.certify_csc(a, b, workers, CscCandidate::Pending(raw), policy);
         // Keep the allocation for the next interior correction.
         pending.clear();
         self.csc_candidate = pending;
@@ -3489,57 +3546,87 @@ impl SparseFactor {
     }
 
     fn check_csc_warning(&mut self, a: &Matrix, csc: &[f64], workers: usize) -> bool {
+        Self::check_csc_warning_split(
+            &self.backend,
+            &self.map.plan,
+            &mut self.csc_warning,
+            &mut self.partition,
+            &mut self.work,
+            a,
+            csc,
+            workers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_csc_warning_split(
+        backend: &HelixLu,
+        plan: &Arc<SparseSlots>,
+        csc_warning: &mut Option<bool>,
+        partition: &mut weak_partition::ComponentPartition,
+        work: &mut [f64],
+        a: &Matrix,
+        csc: &[f64],
+        workers: usize,
+    ) -> bool {
         // The caller keeps the CSC stamp fixed until the next numeric
         // update. In particular an unlimited residual pass changes only b.
-        if let Some(warning) = self.csc_warning {
+        if let Some(warning) = *csc_warning {
             return warning;
         }
-        let warning = self.scan_csc_warning(a, csc, workers);
-        self.csc_warning = Some(warning);
+        let warning = Self::scan_csc_warning_split(backend, plan, partition, work, a, csc, workers);
+        *csc_warning = Some(warning);
         warning
     }
 
-    fn scan_csc_warning(&mut self, a: &Matrix, csc: &[f64], workers: usize) -> bool {
+    fn scan_csc_warning_split(
+        backend: &HelixLu,
+        plan: &Arc<SparseSlots>,
+        partition: &mut weak_partition::ComponentPartition,
+        work: &mut [f64],
+        a: &Matrix,
+        csc: &[f64],
+        workers: usize,
+    ) -> bool {
         // Successful LU already requires finite coefficients and pivots.
-        if self.backend.rank_warning(a.dim()) {
+        if backend.rank_warning(a.dim()) {
             return true;
         }
-        let plan = &self.map.plan;
         let mut peak = 0_f64;
-        for (d, &s) in self.work.iter_mut().zip(&plan.diagonal) {
+        for (d, &s) in work.iter_mut().zip(&plan.diagonal) {
             *d = csc.get(s).copied().unwrap_or(0.);
             peak = peak.max(*d);
         }
-        let cached = self
-            .partition
-            .partition_holds(plan, csc, &self.work, workers);
+        let cached = partition.partition_holds(plan, csc, work, workers);
         #[cfg(test)]
         if let Some(warning) = cached {
-            assert_eq!(warning, self.walk_components(csc), "stale partition");
+            assert_eq!(warning, Self::walk_components(plan, csc), "stale partition");
         }
         if let Some(warning) = cached {
             return warning;
         }
         let flat = a.flat.as_ref().unwrap();
-        if plan.rooted_columns(flat, csc, &self.work, peak) {
+        if plan.rooted_columns(flat, csc, work, peak) {
             return false;
         }
-        let recorded = self.partition.record(plan, csc, &self.work);
+        let recorded = partition.record(plan, csc, work);
         #[cfg(test)]
         if let Some(warning) = recorded {
-            assert_eq!(warning, self.walk_components(csc), "recorded partition");
+            assert_eq!(
+                warning,
+                Self::walk_components(plan, csc),
+                "recorded partition"
+            );
         }
-        recorded.unwrap_or_else(|| self.walk_components(csc))
+        recorded.unwrap_or_else(|| Self::walk_components(plan, csc))
     }
 
     // Reference walk from the live CSC diagonal, stopping at the first
     // component with an unresolved shunt.
     #[cold]
-    fn walk_components(&self, csc: &[f64]) -> bool {
-        let p = &self.map.plan.pattern;
-        let mut diagonal: Vec<_> = self
-            .map
-            .plan
+    fn walk_components(plan: &SparseSlots, csc: &[f64]) -> bool {
+        let p = &plan.pattern;
+        let mut diagonal: Vec<_> = plan
             .diagonal
             .iter()
             .map(|&s| csc.get(s).copied().unwrap_or(0.))
@@ -3553,6 +3640,76 @@ impl SparseFactor {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn measure_csc_residual(
+        plan: &SparseSlots,
+        flat: &FlatRows,
+        csc: &[f64],
+        b: &[f64],
+        x: &[f64],
+        workers: usize,
+        residual_segments: &mut [[f64; 3]],
+        chunk_errors: &mut [ResidualCheck],
+    ) -> Result<ResidualCheck> {
+        #[cfg(test)]
+        plan.residual_scans.fetch_add(1, Ordering::Relaxed);
+        let map = &plan.csr_to_csc;
+        let sum = |slots: std::ops::Range<usize>, scale: f64| {
+            if let Some(res) = plan.residual_slots.row_sum(slots.clone(), csc, x, scale) {
+                res
+            } else {
+                let indices = &map[slots.clone()];
+                let row = &flat.entries[slots];
+                let terms = indices.iter().zip(row).map(|(&s, &(j, _))| (s, j));
+                csc_row_sum(terms, csc, x, scale)
+            }
+        };
+        // With no segmented rails and a single lane the chunk maxima
+        // are identical to one ordered pass, including the finite gate.
+        if plan.long_rows.is_empty()
+            && b.len() <= 4096
+            && workers_for(workers, flat.entries.len(), 3 * CHUNK_CSC) == 1
+        {
+            let mut check = ResidualCheck::default();
+            match &plan.residual_slots {
+                ResidualSlots::U16(pairs) => {
+                    let mut rest = pairs.as_slice();
+                    for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
+                        let (row, next) = rest.split_at(offsets[1] - offsets[0]);
+                        rest = next;
+                        let terms = row.iter().map(|&[s, j]| (s as usize, j as usize));
+                        let [ax, scale, max] = csc_row_sum(terms, csc, x, rhs.abs());
+                        check.row(rhs, rhs - ax, scale, max, row.len() + 1);
+                    }
+                }
+                ResidualSlots::U32(pairs) => {
+                    let mut rest = pairs.as_slice();
+                    for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
+                        let (row, next) = rest.split_at(offsets[1] - offsets[0]);
+                        rest = next;
+                        let terms = row.iter().map(|&[s, j]| (s as usize, j as usize));
+                        let [ax, scale, max] = csc_row_sum(terms, csc, x, rhs.abs());
+                        check.row(rhs, rhs - ax, scale, max, row.len() + 1);
+                    }
+                }
+                ResidualSlots::None => {
+                    for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
+                        let row = offsets[0]..offsets[1];
+                        let len = row.len();
+                        let [ax, scale, max] = sum(row, rhs.abs());
+                        check.row(rhs, rhs - ax, scale, max, len + 1);
+                    }
+                }
+            }
+            if !check.eta.is_finite() {
+                return Err(error("non-finite CSC residual"));
+            }
+            Ok(check)
+        } else {
+            Self::segmented_check(flat, b, workers, sum, residual_segments, chunk_errors, plan)
+        }
+    }
+
     // Check an existing correction in original units. Only a failed residual
     // or rank screen can require additional triangular solves for refinement.
     pub(crate) fn certify_csc_existing(
@@ -3564,11 +3721,35 @@ impl SparseFactor {
         x: &mut Vec<f64>,
         policy: RankPolicy,
     ) -> Result<()> {
+        self.certify_csc(
+            a,
+            b,
+            workers,
+            CscCandidate::Existing { stamp: csc, x },
+            policy,
+        )
+        .map(|_| ())
+    }
+
+    fn certify_csc(
+        &mut self,
+        a: &Matrix,
+        b: &[f64],
+        workers: usize,
+        candidate: CscCandidate<'_>,
+        policy: RankPolicy,
+    ) -> Result<bool> {
         if !self.backend.is_valid() {
             return Err(error(
                 "CSC certification requires a successful factorization",
             ));
         }
+        let (csc, x) = match &candidate {
+            CscCandidate::Existing { stamp, x } => (*stamp, x.as_slice()),
+            CscCandidate::Pending(raw) => {
+                (self.backend.unscaled_input().unwrap_or(&self.values), *raw)
+            }
+        };
         if b.len() != a.dim()
             || a.dim() != self.map.plan.pattern.n
             || x.len() != b.len()
@@ -3577,114 +3758,90 @@ impl SparseFactor {
             return Err(error("wrong CSC correction dimensions"));
         }
         let flat = a.flat.as_ref().unwrap();
-        let warning = self.check_csc_warning(a, csc, workers);
+        let warning = Self::check_csc_warning_split(
+            &self.backend,
+            &self.map.plan,
+            &mut self.csc_warning,
+            &mut self.partition,
+            &mut self.work,
+            a,
+            csc,
+            workers,
+        );
         #[cfg(any(test, feature = "profiling-counters"))]
         let residual = crate::profiling::Phase::Residual.enter();
-        let map = &self.map.plan.csr_to_csc;
-        let pairs = &self.map.plan.residual_slots;
-        let sum = |slots: std::ops::Range<usize>, scale: f64| {
-            if !pairs.is_empty() {
-                let terms = pairs[slots].iter().map(|&[s, j]| (s as usize, j as usize));
-                csc_row_sum(terms, csc, x, scale)
-            } else {
-                let indices = &map[slots.clone()];
-                let row = &flat.entries[slots];
-                let terms = indices.iter().zip(row).map(|(&s, &(j, _))| (s, j));
-                csc_row_sum(terms, csc, x, scale)
-            }
-        };
-        // With no segmented rails and a single lane the chunk maxima
-        // are identical to one ordered pass, including the finite gate.
-        let check = if self.map.plan.long_rows.is_empty()
-            && b.len() <= 4096
-            && workers_for(workers, flat.entries.len(), 3 * CHUNK_CSC) == 1
-        {
-            let mut check = ResidualCheck::default();
-            if pairs.is_empty() {
-                for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
-                    let row = offsets[0]..offsets[1];
-                    let len = row.len();
-                    let [ax, scale, max] = sum(row, rhs.abs());
-                    check.row(rhs, rhs - ax, scale, max, len + 1);
-                }
-            } else {
-                // Consume each packed row once, without the segmented
-                // callback or repeated tests of the index width.
-                let mut rest = pairs.as_slice();
-                for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
-                    let (row, next) = rest.split_at(offsets[1] - offsets[0]);
-                    rest = next;
-                    let terms = row.iter().map(|&[s, j]| (s as usize, j as usize));
-                    let [ax, scale, max] = csc_row_sum(terms, csc, x, rhs.abs());
-                    check.row(rhs, rhs - ax, scale, max, row.len() + 1);
-                }
-            }
-            if !check.eta.is_finite() {
-                return Err(error("non-finite CSC residual"));
-            }
-            check
-        } else {
-            Self::segmented_check(
-                flat,
-                b,
-                workers,
-                sum,
-                &mut self.residual_segments,
-                &mut self.chunk_errors,
-                &self.map.plan,
-            )?
-        };
+        let check = Self::measure_csc_residual(
+            &self.map.plan,
+            flat,
+            csc,
+            b,
+            x,
+            workers,
+            &mut self.residual_segments,
+            &mut self.chunk_errors,
+        )?;
         #[cfg(any(test, feature = "profiling-counters"))]
         drop(residual);
-        if check.refine() || warning {
-            let map = &self.map.plan.csr_to_csc;
-            let value = |s: usize, _| csc[map[s]];
-            // A homogeneous constraint may have just one nonzero term
-            // after pivoting through a driven row. Its componentwise error
-            // is then one, no matter how small the spurious correction.
-            // Try exact zeros first, retaining the original solve if another
-            // equation needs the correction or the rank screen fired.
-            if !warning && check.eta == 1. {
-                self.work.copy_from_slice(x);
-                project_homogeneous(flat, map, csc, b, &mut self.work);
-                if !a
-                    .measure_rows::<false>(&self.work, b, None, value, workers)
-                    .refine()
-                {
-                    x.copy_from_slice(&self.work);
-                    return Ok(());
-                }
+        // Both rank warnings and failed screens use this same measurement.
+        if !warning && !check.refine() {
+            return Ok(true);
+        }
+        let (x, original) = match candidate {
+            CscCandidate::Existing { x, .. } => (x, None),
+            CscCandidate::Pending(raw) => {
+                self.pending_x.clear();
+                self.pending_x.extend_from_slice(raw);
+                (&mut self.pending_x, Some(raw))
             }
-            let mut solve = |r: &[f64], mut d: Vec<f64>| {
-                d.resize(r.len(), 0.);
-                self.backend
-                    .solve_activity(r, &mut d, &mut self.work, &mut self.reach);
-                Ok(d)
-            };
-            let (refined, alternate) = refine_solution(
-                x,
-                &mut self.refinement,
-                warning,
-                |x, r| a.measure_rows::<false>(x, b, Some(r), value, workers),
-                &mut solve,
-            )?;
-            if !warning && refined.score() <= 1. {
-                return Ok(());
-            }
-            if let Err(e) = verify_refined(
-                &live_matrix(a, value),
-                b,
-                x,
-                &mut self.refinement.residual,
-                alternate,
-                policy,
-                workers,
-                |r| solve(r, std::mem::take(&mut self.refinement.candidate)),
-            ) {
-                *x = fresh_solve(a, b, policy, workers, value).map_err(|_| e)?.0;
+        };
+        let unchanged = |x: &[f64]| original.is_none_or(|raw| crate::sparse_lu::same_stamp(x, raw));
+        let map = &self.map.plan.csr_to_csc;
+        let value = |s: usize, _| csc[map[s]];
+        // A homogeneous constraint may have just one nonzero term
+        // after pivoting through a driven row. Its componentwise error
+        // is then one, no matter how small the spurious correction.
+        // Try exact zeros first, retaining the original solve if another
+        // equation needs the correction or the rank screen fired.
+        if !warning && check.eta == 1. {
+            self.work.copy_from_slice(x);
+            project_homogeneous(flat, map, csc, b, &mut self.work);
+            if !a
+                .measure_rows::<false>(&self.work, b, None, value, workers)
+                .refine()
+            {
+                x.copy_from_slice(&self.work);
+                return Ok(unchanged(x));
             }
         }
-        Ok(())
+        let mut solve = |r: &[f64], mut d: Vec<f64>| {
+            d.resize(r.len(), 0.);
+            self.backend
+                .solve_activity(r, &mut d, &mut self.work, &mut self.reach);
+            Ok(d)
+        };
+        let (refined, alternate) = refine_solution(
+            x,
+            &mut self.refinement,
+            warning,
+            |x, r| a.measure_rows::<false>(x, b, Some(r), value, workers),
+            &mut solve,
+        )?;
+        if !warning && refined.score() <= 1. {
+            return Ok(unchanged(x));
+        }
+        if let Err(e) = verify_refined(
+            &live_matrix(a, value),
+            b,
+            x,
+            &mut self.refinement.residual,
+            alternate,
+            policy,
+            workers,
+            |r| solve(r, std::mem::take(&mut self.refinement.candidate)),
+        ) {
+            *x = fresh_solve(a, b, policy, workers, value).map_err(|_| e)?.0;
+        }
+        Ok(unchanged(x))
     }
 
     fn segmented_check(

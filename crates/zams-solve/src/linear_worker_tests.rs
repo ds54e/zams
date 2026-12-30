@@ -3035,7 +3035,9 @@ fn reduced_residual_slots_match_ordered_scalar_terms() -> Result<()> {
     }
     a.freeze();
     let plan = ReducedPlan::analyze(&a)?;
-    let pairs = &plan.slots.residual_slots;
+    let ResidualSlots::U16(pairs) = &plan.slots.residual_slots else {
+        panic!("expected narrow reduced slots");
+    };
     let x = [1e16, -1e16, 0.3, -0., -0.7, 1e-22, 1.];
     let values: Vec<_> = (0..a.nnz())
         .map(|s| 1. + (s % 3) as f64 * f64::EPSILON)
@@ -3059,6 +3061,139 @@ fn reduced_residual_slots_match_ordered_scalar_terms() -> Result<()> {
         assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
     }
     Ok(())
+}
+
+#[test]
+fn full_mna_residual_slots_and_zero_copy_certify_are_bit_exact() -> Result<()> {
+    // At 256 columns the last slot is exactly u16::MAX. Explicit zeros
+    // are still structural slots and take the next case over that limit.
+    for n in [256, 257] {
+        let mut a = Matrix::new(n);
+        for i in 0..n {
+            for j in 0..n {
+                a.add(i, j, if i == j { 2. } else { 1. });
+                if i != j {
+                    a.add(i, j, -1.);
+                }
+            }
+        }
+        a.freeze();
+        let mut factor = Factorization::symbolic_sparse(&a, 1, &OnceLock::new())?;
+        let lu = factor.sparse_numeric().unwrap();
+        let plan = &lu.map.plan;
+        assert!(matches!(
+            (n, &plan.residual_slots),
+            (256, ResidualSlots::U16(_)) | (257, ResidualSlots::U32(_))
+        ));
+        let values: Vec<_> = (0..a.nnz())
+            .map(|s| 1. + (s % 13) as f64 * f64::EPSILON)
+            .collect();
+        let x: Vec<_> = (0..n)
+            .map(|i| [1e16, -1e16, 0.3, -0., -0.7][i % 5])
+            .collect();
+        for i in 0..n {
+            let actual = plan
+                .residual_slots
+                .row_sum(a.row_slots(i), &values, &x, 0.125)
+                .unwrap();
+            let mut expected = [0., 0.125, 0_f64];
+            for (s, &(j, _)) in a.row_slots(i).zip(a.row(i)) {
+                let v = values[plan.csr_to_csc[s]];
+                let term = v * x[j];
+                expected[0] += term;
+                expected[1] += term.abs();
+                expected[2] = expected[2].max(v.abs());
+            }
+            assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+        let stamp = Csc::from(&a).values;
+        lu.factor_csc(&stamp)?;
+        assert!(lu.backend.unscaled_input().is_some());
+        lu.values.fill(-7.);
+        // Signed zero may change during elimination of structural zeros.
+        let mut reference = x.clone();
+        lu.solve(&mut reference, &mut vec![0.; n]);
+        let mut solution = Vec::new();
+        for workers in [1, 4, 8] {
+            lu.set_workers(workers);
+            lu.solve_csc_deferred(&a, &stamp, &x, workers, &mut solution)?;
+            assert!(lu.has_pending());
+            let scans = lu.map.plan.residual_scans.load(Ordering::Relaxed);
+            assert!(lu.certify_pending(&a, workers, RankPolicy::NonlinearNewton)?);
+            assert_eq!(
+                lu.map.plan.residual_scans.load(Ordering::Relaxed),
+                scans + 1
+            );
+            assert!(lu.values.iter().all(|&v| v == -7.));
+            assert!(lu.pending_x.is_empty());
+            assert!(lu.same_values(&a));
+            assert!(crate::sparse_lu::same_stamp(&solution, &reference));
+        }
+    }
+
+    // Exercise both ways to require refinement. Compare the decision and
+    // the final correction with immediate certification, including errors.
+    for workers in [1, 4, 8] {
+        for warning in [false, true] {
+            let (a, stamp) = directed_weak_pair(if warning { -0. } else { -1. });
+            let mut factor = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
+            let lu = factor.sparse_numeric().unwrap();
+            lu.factor_csc(&stamp)?;
+            let b = [2., if warning { 1. } else { 0. }, 0.];
+            let mut raw = Vec::new();
+            lu.solve_csc_deferred(&a, &stamp, &b, workers, &mut raw)?;
+            assert!(lu.has_pending());
+            if !warning {
+                raw[0] += 1e-3;
+                lu.csc_candidate[b.len()] = raw[0];
+            }
+            let policy = RankPolicy::NonlinearNewton;
+            let decision = lu.certify_pending(&a, workers, policy);
+            assert_eq!(lu.csc_warning, Some(warning));
+            assert_eq!(lu.map.plan.residual_scans.load(Ordering::Relaxed), 1);
+            assert!(!lu.has_pending());
+            let mut expected = raw.clone();
+            let reference = lu
+                .certify_csc_existing(&a, &stamp, &b, workers, &mut expected, policy)
+                .map(|()| crate::sparse_lu::same_stamp(&expected, &raw));
+            assert_eq!(
+                decision.map_err(|e| e.to_string()),
+                reference.map_err(|e| e.to_string())
+            );
+            assert!(crate::sparse_lu::same_stamp(&lu.pending_x, &expected));
+            if !warning {
+                assert!(!crate::sparse_lu::same_stamp(&expected, &raw));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn residual_division_guard_matches_rounded_quotient() {
+    for eta in [
+        0.,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::EPSILON,
+        0.1,
+        1.,
+        f64::MAX,
+    ] {
+        for scale in [ETA_FLOOR.next_up(), 0.3, 1., 1.7, 3., f64::MAX] {
+            let p = eta * scale;
+            for r in [-0., p.next_down(), p, p.next_up(), f64::MAX] {
+                if r.is_finite() {
+                    let mut check = ResidualCheck {
+                        eta,
+                        ..Default::default()
+                    };
+                    check.row(1., r, scale, 1., 1);
+                    assert_eq!(check.eta.to_bits(), eta.max(r.abs() / scale).to_bits());
+                }
+            }
+        }
+    }
 }
 
 #[test]
