@@ -3397,7 +3397,7 @@ impl SparseFactor {
                 self.backend
                     .update_active(v, iter, writers, &mut self.jacobian)
             } else {
-                self.backend.update(iter, None, |s| v[s])
+                self.backend.update_csc(iter, v)
             };
             return self.finish_csc_update(result, columns.is_none().then_some(v));
         }

@@ -344,7 +344,7 @@ impl super::Block {
                 for (v, &s) in f.values.iter_mut().zip(slots) {
                     *v = flat.entries[s].1;
                 }
-                f.backend.update(iter, None, |s| f.values[s])?;
+                f.backend.update_csc(iter, &f.values)?;
             }
             super::Lu::Chain(chain) => {
                 for (row, src) in chain.rows.iter_mut().zip(slots.as_chunks::<3>().0) {

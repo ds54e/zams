@@ -554,6 +554,7 @@ impl Symbolic {
                     diagonal,
                     perm[k],
                     &sources,
+                    zero_slot,
                     cache_offsets.then_some(products.as_slice()),
                     chain,
                 );
@@ -1747,16 +1748,23 @@ impl HelixLu {
         let (groups, tail) = dst.as_chunks_mut::<4>();
         let (src, rest) = source.as_chunks::<4>();
         for (slots, vals) in groups.iter_mut().zip(src) {
+            let mut d = 0;
             for i in 0..4 {
                 invalid |= !vals[i].is_finite();
-                diff |= slots[i].to_bits() ^ vals[i].to_bits();
+                d |= slots[i].to_bits() ^ vals[i].to_bits();
             }
-            *slots = *vals;
+            if d != 0 {
+                *slots = *vals;
+                diff |= d;
+            }
         }
         for (slot, &v) in tail.iter_mut().zip(rest) {
             invalid |= !v.is_finite();
-            diff |= slot.to_bits() ^ v.to_bits();
-            *slot = v;
+            let d = slot.to_bits() ^ v.to_bits();
+            if d != 0 {
+                *slot = v;
+                diff |= d;
+            }
         }
         (diff != 0, invalid)
     }
@@ -1798,13 +1806,19 @@ impl HelixLu {
         // Newton and reduced plans use unit scales. Avoid streaming a
         // second CSC of ones and testing for underflow on every entry.
         let load_unit = |start: usize, dst: &mut [f64]| {
+            if let Some(array) = csc {
+                return Self::load_csc_unit(dst, &array[start..start + dst.len()]);
+            }
             let mut diff = 0;
             let mut invalid = false;
             for (i, slot) in dst.iter_mut().enumerate() {
                 let x = value(start + i);
-                diff |= slot.to_bits() ^ x.to_bits();
                 invalid |= !x.is_finite();
-                *slot = x;
+                let d = slot.to_bits() ^ x.to_bits();
+                if d != 0 {
+                    *slot = x;
+                    diff |= d;
+                }
             }
             (diff != 0, invalid)
         };
@@ -1852,16 +1866,9 @@ impl HelixLu {
             let mut refresh = |range: std::ops::Range<usize>| {
                 let dst = &mut self.input[range.clone()];
                 let changed = if self.unit_scaling {
-                    if let Some(array) = csc {
-                        let source = &array[range];
-                        let (changed, invalid) = Self::load_csc_unit(dst, source);
-                        bad |= invalid;
-                        changed
-                    } else {
-                        let (diff, invalid) = load_unit(range.start, dst);
-                        bad |= invalid;
-                        diff
-                    }
+                    let (diff, invalid) = load_unit(range.start, dst);
+                    bad |= invalid;
+                    diff
                 } else {
                     let mut diff = 0;
                     let mut store = |(slot, &scale): (&mut f64, &f64), x: f64| {
@@ -1941,6 +1948,22 @@ impl HelixLu {
                     }
                 }
             }
+        } else if let (false, true, None, Some(csc)) =
+            (partial, self.unit_scaling, &self.raw_input, csc)
+        {
+            // Only unscaled panels own their stamp here. Weighted compact
+            // retries retain a separate raw copy in the compact path above.
+            // A full load retires the generation and recomputes every column.
+            self.same_static_input = false;
+            self.scaled_input_changed.fill(true);
+            let nnz = row.len();
+            let src = &csc[..nnz];
+            if !crate::linear::all_finite(src) {
+                self.bad_input
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.input[..nnz].copy_from_slice(src);
+            sparse_update = false;
         } else {
             let group = |first: usize, flags: &mut [bool], data: &mut [f64]| {
                 let offset = ptr[first];
@@ -2234,14 +2257,14 @@ impl HelixLu {
     ) -> Result<()> {
         self.check_len(values)?;
         let Some(bits) = changes.k_bits else {
-            return self.update(iter, None, |s| values[s]);
+            return self.update_csc(iter, values);
         };
         let k = f64::from_bits(bits);
         if iter == 0
             || !changes.matches(self, k, iter)
             || writers.len() >= self.symbolic.partial_limit
         {
-            return self.update(iter, None, |s| values[s]);
+            return self.update_csc(iter, values);
         }
         let raw = self.raw_input.as_ref().unwrap_or(&self.input);
         changes.columns.clear();
@@ -2351,6 +2374,13 @@ impl HelixLu {
         // integration coefficient or switch state.
         let columns = columns.filter(|cols| iter != 0 && cols.len() < self.symbolic.partial_limit);
         self.numeric::<false>(value, !full, full, columns, iter == 0, None)
+    }
+
+    pub(crate) fn update_csc(&mut self, iter: usize, values: &[f64]) -> Result<()> {
+        self.check_len(values)?;
+        let full = self.force_factor(iter);
+        self.column_maxima = false;
+        self.numeric_csc(values, !full, full, None, iter == 0)
     }
 
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
@@ -3264,6 +3294,63 @@ mod tests {
     }
 
     const BOUNDARIES: [usize; 9] = [31, 32, 33, 63, 64, 65, 127, 128, 129];
+
+    #[test]
+    fn unit_csc_diff_checks_unchanged_words_and_short_tails() {
+        for n in 1..=11 {
+            let mut dst = vec![0.; n];
+            let mut src = dst.clone();
+            for i in 0..n {
+                src[i] = -0.;
+                assert_eq!(HelixLu::load_csc_unit(&mut dst, &src), (true, false));
+                assert_eq!(HelixLu::load_csc_unit(&mut dst, &src), (false, false));
+                src[i] = f64::from_bits(0x7ff8_0000_0000_0042);
+                assert_eq!(HelixLu::load_csc_unit(&mut dst, &src), (true, true));
+                assert_eq!(HelixLu::load_csc_unit(&mut dst, &src), (false, true));
+                assert!(super::super::same_stamp(&dst, &src));
+                src[i] = 0.;
+                assert_eq!(HelixLu::load_csc_unit(&mut dst, &src), (true, false));
+            }
+        }
+    }
+
+    #[test]
+    fn unit_panel_csc_load_tracks_full_and_partial_stamps() -> Result<()> {
+        let a = dense_blocks(std::iter::repeat_n(8, 514));
+        let symbolic = Arc::new(Symbolic::build(&a, &(0..a.n).collect::<Vec<_>>()));
+        let mut stamp = vec![0.; a.row_idx.len()];
+        for j in 0..a.n {
+            stamp[a.col_ptr[j] + j % 8] = 2.;
+        }
+        let mut lu = HelixLu::from_newton_plan(symbolic, 4);
+        assert!(!lu.is_compact());
+        for (iter, slot, value, same) in [
+            (0, 1, 0., false),
+            (1, 1, 0., true),
+            (2, 1, -0., false),
+            (3, 1, -0., true),
+            (super::super::REPIVOT_ITER, 1, -0., false),
+            (1, 7, 0.125, false),
+            (2, 7, 0.125, true),
+        ] {
+            stamp[slot] = value;
+            lu.update_csc(iter, &stamp)?;
+            assert_eq!(lu.same_static_input(), same);
+            assert!(lu.raw_input.is_none());
+            assert!(super::super::same_stamp(
+                lu.unscaled_input().unwrap(),
+                &stamp
+            ));
+            assert_eq!(lu.input.last().unwrap().to_bits(), 0);
+            let mut rhs = vec![1.; a.n];
+            lu.solve(&mut rhs, &mut vec![0.; a.n]);
+            assert_eq!(rhs[7].to_bits(), ((1. - stamp[7] * 0.5) / 2.).to_bits());
+        }
+        stamp[7] = f64::INFINITY;
+        assert!(lu.update_csc(super::super::REPIVOT_ITER, &stamp).is_err());
+        assert!(!lu.is_valid());
+        Ok(())
+    }
 
     #[test]
     fn flat_solve_four_way_bit_parity() -> Result<()> {

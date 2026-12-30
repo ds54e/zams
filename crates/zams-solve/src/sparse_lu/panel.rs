@@ -13,6 +13,8 @@ struct Header {
     scatter: usize,
     original: usize,
     chain: usize,
+    input_start: usize,
+    input_end: usize,
 }
 
 #[derive(Default)]
@@ -20,6 +22,7 @@ pub(super) struct PanelPattern {
     cols: Vec<Header>,
     rows: Vec<usize>,
     sources: Vec<usize>,
+    inputs: Vec<(u32, u32)>,
     // Per cached U entry: distance to its earlier level, panel index,
     // start and length of L, then one destination per multiplier.
     scatter: Vec<u16>,
@@ -554,23 +557,53 @@ impl PanelPattern {
     }
 
     fn load(&self, p: usize, input: &[f64], x: &mut [f64]) {
-        for (v, &s) in x.iter_mut().zip(self.sources(p)) {
+        let c = &self.cols[p];
+        if c.input_start != NONE {
+            x.fill(0.);
+            for &(dst, src) in &self.inputs[c.input_start..c.input_end] {
+                x[dst as usize] = input[src as usize];
+            }
+            return;
+        }
+        let (dst_chunks, dst_rem) = x.as_chunks_mut::<4>();
+        let (src_chunks, src_rem) = self.sources(p).as_chunks::<4>();
+        for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+            *d = s.map(|idx| input[idx]);
+        }
+        for (v, &s) in dst_rem.iter_mut().zip(src_rem) {
             *v = input[s];
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
         rows: &[usize],
         diagonal: usize,
         original: usize,
         sources: &[usize],
+        zero_slot: usize,
         scatter: Option<&[u16]>,
         chain: usize,
     ) {
         let start = self.rows.len();
         self.rows.extend_from_slice(rows);
         self.sources.extend(rows.iter().map(|&i| sources[i]));
+        let mut input_start = NONE;
+        let mut input_end = NONE;
+        if rows.len() >= 16 && rows.len() <= u32::MAX as usize && zero_slot <= u32::MAX as usize {
+            let nz = rows.iter().filter(|&&i| sources[i] != zero_slot).count();
+            if nz <= rows.len() / 4 {
+                input_start = self.inputs.len();
+                for (offset, &i) in rows.iter().enumerate() {
+                    let src = sources[i];
+                    if src != zero_slot {
+                        self.inputs.push((offset as u32, src as u32));
+                    }
+                }
+                input_end = self.inputs.len();
+            }
+        }
         let offset = self.scatter.len();
         if let Some(indices) = scatter {
             self.scatter.extend_from_slice(indices);
@@ -582,6 +615,8 @@ impl PanelPattern {
             original,
             chain,
             scatter: if scatter.is_some() { offset } else { NONE },
+            input_start,
+            input_end,
         });
     }
 
@@ -669,6 +704,71 @@ pub(super) struct Scatter {
     values: Vec<f64>,
 }
 
+// Strictly increasing destinations make slot(i) - i nondecreasing.
+// Binary search for the first index with the final offset, after checking
+// that the suffix is long enough to make contiguous writes worthwhile.
+#[inline]
+fn suffix_start(n: usize, minimum: usize, slot: &impl Fn(usize) -> usize) -> usize {
+    if n < minimum {
+        return n;
+    }
+    let base = slot(n - 1) - (n - 1);
+    if slot(0) == base {
+        return 0;
+    }
+    let mut hi = n - minimum;
+    if slot(hi) != base + hi {
+        return n;
+    }
+    let mut lo = 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if slot(mid) == base + mid {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+#[inline]
+fn scatter_column(x: &mut [f64], slot: impl Fn(usize) -> usize, mult: &[f64], u: f64) {
+    let split = suffix_start(mult.len(), 8, &slot);
+    for (r, &m) in mult[..split].iter().enumerate() {
+        x[slot(r)] -= m * u;
+    }
+    if split < mult.len() {
+        let start = slot(split);
+        for (y, &m) in x[start..start + mult.len() - split]
+            .iter_mut()
+            .zip(&mult[split..])
+        {
+            *y -= m * u;
+        }
+    }
+}
+
+#[inline]
+fn scatter_tile(x: &mut [f64], slot: impl Fn(usize) -> usize, cols: [&[f64]; 4], u: [f64; 4]) {
+    let n = cols[3].len();
+    let split = suffix_start(n, 4, &slot);
+    for r in 0..split {
+        let y = &mut x[slot(r)];
+        for j in 0..4 {
+            *y -= cols[j][r] * u[j];
+        }
+    }
+    if split < n {
+        let start = slot(split);
+        tile::update(
+            &mut x[start..start + n - split],
+            cols.map(|col| &col[split..]),
+            u,
+        );
+    }
+}
+
 impl Scatter {
     pub fn prepare(
         &mut self,
@@ -753,15 +853,8 @@ impl Scatter {
                     if tail.len() == dst.len() {
                         tile::update(dst, cols, *u);
                     } else {
-                        let [a, b, c, d] = cols.map(|col| &col[..tail.len()]);
-                        let [u, v, w, z] = *u;
-                        for (r, &row) in tail.iter().enumerate() {
-                            let y = &mut x[slots[row]];
-                            *y -= a[r] * u;
-                            *y -= b[r] * v;
-                            *y -= c[r] * w;
-                            *y -= d[r] * z;
-                        }
+                        let values = *u;
+                        scatter_tile(x, |r| slots[tail[r]], cols, values);
                     }
                     i += 4;
                     continue;
@@ -774,9 +867,7 @@ impl Scatter {
                     *y -= m * u;
                 }
             } else {
-                for (&row, &m) in tail.iter().zip(mult) {
-                    x[slots[row]] -= m * u;
-                }
+                scatter_column(x, |r| slots[tail[r]], mult, u);
             }
             i += 1;
         }
@@ -934,19 +1025,7 @@ impl Panel {
                     if m != 0 {
                         let slots3 = &pattern.scatter[o3 + 4..o4];
                         let cols = [&a[3..], &b[2..], &cc[1..], dd];
-                        if m >= 4 && slots3[m - 1] as usize + 1 == slots3[0] as usize + m {
-                            let start = slots3[0] as usize;
-                            tile::update(&mut x[start..start + m], cols, [u, v, w, z]);
-                        } else {
-                            let [a, b, cc, dd] = cols;
-                            for (r, &dst) in slots3.iter().enumerate() {
-                                let y = &mut x[dst as usize];
-                                *y -= a[r] * u;
-                                *y -= b[r] * v;
-                                *y -= cc[r] * w;
-                                *y -= dd[r] * z;
-                            }
-                        }
+                        scatter_tile(x, |r| slots3[r] as usize, cols, [u, v, w, z]);
                     }
                     offset = o4;
                     d += 4;
@@ -966,21 +1045,7 @@ impl Panel {
                 offset += 4;
                 let slots = &pattern.scatter[offset..offset + len as usize];
                 offset += len as usize;
-                // Slots increase strictly within a predecessor, so the two
-                // endpoints certify a dense run. Skip this check on short
-                // scatters where the indexed loop costs less than the setup.
-                if slots.len() >= 8
-                    && slots[slots.len() - 1] as usize + 1 == slots[0] as usize + slots.len()
-                {
-                    let start = slots[0] as usize;
-                    for (v, &m) in x[start..start + mult.len()].iter_mut().zip(mult) {
-                        *v -= m * u;
-                    }
-                } else {
-                    for (&dst, &m) in slots.iter().zip(mult) {
-                        x[dst as usize] -= m * u;
-                    }
-                }
+                scatter_column(x, |r| slots[r] as usize, mult, u);
             } else {
                 // Earlier predecessors have finished updating this U slot.
                 let u = x[d];
@@ -1088,7 +1153,7 @@ mod tests {
                 10 => rows.extend(11..19),
                 _ => {}
             }
-            pattern.push(&rows, diag, k, &[0; N], None, 1);
+            pattern.push(&rows, diag, k, &[0; N], N, None, 1);
             for &i in &rows {
                 values.push(if i == k {
                     -2.3
@@ -1134,7 +1199,7 @@ mod tests {
     #[test]
     fn flat_plan_declines_oversized_storage_and_indices() {
         let mut pattern = PanelPattern::default();
-        pattern.push(&[0], 0, 0, &[0], None, 1);
+        pattern.push(&[0], 0, 0, &[0], 1, None, 1);
         let mut levels = [vec![pattern]];
         let position = [(0, 0)];
         assert!(FlatSolvePlan::new(&position, &levels, 1, &[1], None, 0).is_some());
@@ -1160,12 +1225,11 @@ mod tests {
 
     #[test]
     fn fused_four_column_supernode_scalar_updates_are_zero_ulp() {
-        // Build a 4-column predecessor supernode (pivots 0..4 sharing tail rows
-        // [5, 6, 8, 9, 10, 11, 12] — testing both gapped and contiguous scatter)
-        // and verify cached supernode fusion matches uncached column-by-column
-        // updates bit-for-bit (`to_bits()`).
-        let tail = [5usize, 6, 8, 9, 10, 11, 12];
-        let sources = [0usize; 16];
+        // Four pivots with a gap at row 7, then a long contiguous suffix.
+        let tail = [
+            5usize, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+        ];
+        let sources = [0usize; 22];
         let mut pred_pat = PanelPattern::default();
         for col in 0..4usize {
             let mut rows = Vec::new();
@@ -1173,9 +1237,9 @@ mod tests {
                 rows.push(r);
             }
             rows.extend_from_slice(&tail);
-            pred_pat.push(&rows, 0, col, &sources, None, col + 1);
+            pred_pat.push(&rows, 0, col, &sources, sources.len(), None, col + 1);
         }
-        let target_rows = [0usize, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12];
+        let target_rows: Vec<_> = (0..4).chain(5..22).collect();
         let diag = 4usize; // row 5 is pivot of target column
         let mut products = Vec::new();
         for col in 0..4usize {
@@ -1189,20 +1253,48 @@ mod tests {
         }
 
         let mut cached_pat = PanelPattern::default();
-        cached_pat.push(&target_rows, diag, 5, &sources, Some(&products), 1);
+        cached_pat.push(
+            &target_rows,
+            diag,
+            5,
+            &sources,
+            sources.len(),
+            Some(&products),
+            1,
+        );
         let mut uncached_pat = PanelPattern::default();
-        uncached_pat.push(&target_rows, diag, 5, &sources, None, 1);
+        uncached_pat.push(&target_rows, diag, 5, &sources, sources.len(), None, 1);
 
-        let position = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 0), (1, 0)];
+        let mut position = [(0, 0); 22];
+        for (k, pos) in position[..4].iter_mut().enumerate() {
+            *pos = (0, k);
+        }
+        position[5] = (1, 0);
         // Change just one tail destination to the unused row 7, keeping all
         // four lengths intact. Also exercise a shorter first record.
         let mut differing = PanelPattern::default();
         products[8] = 6;
-        differing.push(&target_rows, diag, 5, &sources, Some(&products), 1);
+        differing.push(
+            &target_rows,
+            diag,
+            5,
+            &sources,
+            sources.len(),
+            Some(&products),
+            1,
+        );
         let mut shorter = PanelPattern::default();
         products[3] -= 1;
         products.remove(8);
-        shorter.push(&target_rows, diag, 5, &sources, Some(&products), 1);
+        shorter.push(
+            &target_rows,
+            diag,
+            5,
+            &sources,
+            sources.len(),
+            Some(&products),
+            1,
+        );
         let mut levels = [vec![pred_pat], vec![cached_pat, differing, shorter]];
         PanelPattern::verify_supernode_chains(&mut levels, &position);
         let [mut predecessors, targets] = levels;
@@ -1243,6 +1335,27 @@ mod tests {
                     assert_eq!(a.to_bits(), b.to_bits());
                 }
             }
+            let mut x_scatter = init.clone();
+            Scatter::apply(
+                &mut Vec::new(),
+                &mut x_scatter,
+                &target_rows,
+                0..diag,
+                &previous,
+                &position,
+            );
+            let mut x_single = init.clone();
+            let mut slots = Vec::new();
+            for d in 0..diag {
+                Scatter::apply(
+                    &mut slots,
+                    &mut x_single,
+                    &target_rows,
+                    d..d + 1,
+                    &previous,
+                    &position,
+                );
+            }
             let mut x_fused = init.clone();
             let mut x_ref = init;
             let max_fused =
@@ -1251,7 +1364,30 @@ mod tests {
             assert_eq!(max_fused.to_bits(), max_ref.to_bits());
             for (i, (a, b)) in x_fused.iter().zip(&x_ref).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "seed {seed} slot {i}");
+                assert_eq!(x_scatter[i].to_bits(), b.to_bits());
+                assert_eq!(x_single[i].to_bits(), b.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn sparse_panel_load_preserves_signed_zero_and_fill_bits() {
+        let zero_slot = 4usize;
+        let input = [1.25, -0.0, -3.5, 0.0, 0.0];
+        let rows: Vec<usize> = (0..20).collect();
+        let mut sources = vec![zero_slot; 20];
+        sources[2] = 0;
+        sources[7] = 1; // -0.0 must be preserved!
+        sources[15] = 2;
+        sources[19] = 3;
+        let mut pat = PanelPattern::default();
+        pat.push(&rows, 5, 0, &sources, zero_slot, None, 1);
+        assert_ne!(pat.cols[0].input_start, NONE);
+        let mut x = vec![f64::NAN; 20];
+        pat.load(0, &input, &mut x);
+        for (i, &v) in x.iter().enumerate() {
+            let expected = input[sources[i]];
+            assert_eq!(v.to_bits(), expected.to_bits(), "row {i}");
         }
     }
 }
