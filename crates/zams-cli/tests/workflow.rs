@@ -5123,7 +5123,9 @@ fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
     }
     let release = include_str!("../../../.github/workflows/release.yml");
     assert!(release.contains("CARGO_INCREMENTAL: \"0\""));
-    assert!(!release.contains("sccache") && !release.contains("RUSTC_WRAPPER"));
+    for forbidden in ["sccache", "RUSTC_WRAPPER", "actions/cache"] {
+        assert!(!release.contains(forbidden), "{forbidden}");
+    }
 }
 
 #[test]
@@ -5160,12 +5162,13 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (before_publish, publish) = release.split_once("\n  publish:\n").unwrap();
     let (before_verify, verify) = before_publish.split_once("\n  verify:\n").unwrap();
     let (build, smoke) = before_verify.split_once("\n  linux-smoke:\n").unwrap();
+    let (build, package) = build.split_once("\n  package-cosim-runners:\n").unwrap();
     assert!(build.contains("on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
     assert!(!before_publish.contains("contents: write"));
     assert!(!before_publish.contains("gh release"));
     assert!(!before_publish.contains("secrets."));
-    assert!(verify.contains("needs: [preflight, build, linux-smoke]"));
+    assert!(verify.contains("needs: [preflight, build, package-cosim-runners, linux-smoke]"));
     assert!(!verify.contains("if:"));
     let (download, archive_checks) = verify.split_once("      - &verify-archives\n").unwrap();
     assert!(
@@ -5194,6 +5197,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         }
         assert_eq!(lines.next().unwrap(), format!("runner: {runner}"));
         let ext = if os == "windows" { "zip" } else { "tar.gz" };
+        assert!(package.contains(&format!("- {{os: {os}, arch: {arch}, runner: {runner}}}")));
         for package in ["zams", "zams-cosim-runners"] {
             let asset = format!(r#""{package}-$RELEASE_TAG-{os}-{arch}.{ext}""#);
             assert!(assets.contains(&asset.as_str()), "{asset}");
@@ -5220,6 +5224,11 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             "actions/checkout",
             "actions/upload-artifact",
             "actions/upload-artifact",
+            "actions/upload-artifact",
+            "actions/checkout",
+            "actions/download-artifact",
+            "actions/download-artifact",
+            "actions/upload-artifact",
             "actions/download-artifact",
             "actions/download-artifact",
             "actions/download-artifact",
@@ -5228,7 +5237,15 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     );
     assert!(build.contains("needs: preflight"));
     assert!(build.contains("actions/workflows/public-ci.yml/runs?head_sha="));
-    assert!(build.contains("package: [cli, cosim-runners]"));
+    assert!(build.contains("package: [cli, cosim-veryl, cosim-celox]"));
+    assert!(package.contains("needs: [preflight, build]"));
+    for backend in ["veryl", "celox"] {
+        assert!(package.contains(&format!("name: intermediate-cosim-{backend}-")));
+    }
+    assert!(package.contains("name: release-cosim-runners-"));
+    assert!(package.contains("ZAMS_COSIM_RUNNER_V4"));
+    assert!(package.contains("unpacked/zams-xezim -V"));
+    assert!(download.contains("pattern: release-*"));
     assert!(!release.contains("RELEASE_COSIM_RUNNERS"));
     assert!(build.contains("build --release --locked"));
     assert!(build.contains("+crt-static"));
@@ -5246,7 +5263,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         assert!(smoke.contains(image));
     }
     assert!(smoke.contains("./zams pdk inspect --osdi ./resistor.osdi"));
-    for job in [build, smoke, verify, publish] {
+    for job in [build, package, smoke, verify, publish] {
         assert!(job.contains("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}"));
     }
     for marker in [

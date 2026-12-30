@@ -91,7 +91,7 @@ jobs:
     needs: preflight
     strategy:
       matrix:
-        package: [cli, cosim-runners]
+        package: [cli, cosim-veryl, cosim-celox]
         platform:
           - os: linux
             arch: x86_64
@@ -115,7 +115,9 @@ jobs:
     timeout-minutes: 90
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      PACKAGE: ${{ matrix.package }}
       TARGET_OS: ${{ matrix.platform.os }}
+      PYTHON: ${{ matrix.platform.os == 'windows' && 'python' || 'python3' }}
       ARCH: ${{ matrix.platform.arch }}
     steps:
       - name: Preserve LF line endings for SHA-256 seals
@@ -131,22 +133,31 @@ jobs:
           set -euo pipefail
           if [[ "$TARGET_OS" == "linux" ]]; then
             test "$(uname -m)" = "$ARCH"
-          elif [[ "$TARGET_OS" == "macos" ]]; then
-            rustup toolchain install 1.100.0 --profile minimal
-            test "$(uname -m)" = arm64
-            rustc +1.100.0 -vV | grep -Fx 'host: aarch64-apple-darwin'
+            exit 0
+          fi
+          if [[ "$PACKAGE" == "cosim-celox" ]]; then
+            rustup toolchain install 1.100.1 --profile minimal
+            rustc +1.100.1 -Vv > rustc-version.txt
           else
             rustup toolchain install 1.100.0 --profile minimal
+            rustc +1.100.0 -Vv > rustc-version.txt
+          fi
+          if [[ "$TARGET_OS" == "macos" ]]; then
+            test "$(uname -m)" = arm64
+            grep -Fx 'host: aarch64-apple-darwin' rustc-version.txt
+          else
             msvc_link=$(ls "/c/Program Files/Microsoft Visual Studio/"*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/link.exe 2>/dev/null | sort -V | tail -n 1 || true)
             if [[ -n "$msvc_link" ]]; then
               echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$msvc_link")" >> "$GITHUB_ENV"
+            elif [[ "$PACKAGE" != "cli" ]]; then
+              echo "Missing MSVC x64 linker for $PACKAGE" >&2
+              exit 1
             fi
             echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
           fi
       - name: Build and verify dynamic Linux binaries on AlmaLinux 8 (glibc 2.28)
         if: matrix.platform.os == 'linux'
         env:
-          PACKAGE: ${{ matrix.package }}
           MANYLINUX_IMAGE: ${{ matrix.platform.manylinux_image }}
         run: |
           set -euo pipefail
@@ -227,68 +238,10 @@ jobs:
           python3 scripts/archive_smoke.py --zams "$bin"
           cold_home=$(mktemp -d)
           ZAMS_BIN="$bin" HOME="$cold_home" USERPROFILE="$cold_home" ./scripts/check_docs.sh
-      - name: Build Windows companion runners
-        if: matrix.platform.os == 'windows' && matrix.package == 'cosim-runners'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal
-          cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
-          cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
-      - name: Package and test the archived companion runners
-        if: matrix.package == 'cosim-runners'
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag=$RELEASE_TAG
-          mkdir -p dist bundle/crates/zams-detmath unpacked
-          cp -R LICENSE LICENSES THIRD_PARTY_NOTICES.md bundle/
-          cp crates/zams-detmath/LICENSE-libm.txt bundle/crates/zams-detmath/
-          ext=""
-          if [[ "$TARGET_OS" == "windows" ]]; then ext=".exe"; fi
-          cp "tools/zams-cosim-veryl/target/release/veryl-cosim$ext" "bundle/zams-veryl-cosim$ext"
-          cp "tools/zams-cosim-celox/target/release/celox-cosim$ext" "bundle/zams-celox-cosim$ext"
-          if [[ "$TARGET_OS" == "linux" ]]; then
-            cp target/release/zams-xezim bundle/
-            tools/zams-cosim-xezim/cache.sh --key > bundle/xezim-cache-key
-            mkdir -p bundle/LICENSES/xezim
-            cp target/release/xezim-LICENSE bundle/LICENSES/xezim/LICENSE
-            asset="zams-cosim-runners-$tag-linux-$ARCH.tar.gz"
-            (cd bundle && tar -czf "../dist/$asset" -- *)
-            tar -xzf "dist/$asset" -C unpacked
-            cmp target/release/xezim-LICENSE unpacked/LICENSES/xezim/LICENSE
-            banner=$(unpacked/zams-xezim -V)
-            test "${banner%%$'\n'*}" = "xezim version 0.11.8"
-          else
-            asset="zams-cosim-runners-$tag-windows-$ARCH.zip"
-            python -m zipfile -c "dist/$asset" bundle/*
-            python -m zipfile -e "dist/$asset" unpacked
-          fi
-          printf 'step rst=1\nstep rst=0 clk=1\nsave_state\n' > steps.txt
-          for runner in veryl celox; do
-            bin="unpacked/zams-$runner-cosim$ext"
-            python - "$bin" <<'PY'
-          import hashlib, subprocess, sys
-          binary = sys.argv[1]
-          version = b"ZAMS_COSIM_RUNNER_V4"
-          assert subprocess.check_output([binary, "--protocol"]) == version+b"\n"
-          cmd = [binary, "-s", "Bench", "--stdio", "tools/zams-cosim-veryl/tests/rtl/bench.veryl"]
-          offer = version+b" 07 1000 0 clk:I:L:1:0000000000000000 rst:I:L:1:0000000000000000 count:O:L:16:0000000000000000"
-          digest = hashlib.sha256(offer).hexdigest().encode()+b"\n"
-          assert subprocess.check_output(cmd, input=digest, timeout=60) == offer+b"\n"+digest
-          PY
-            args=(--standalone -s Bench tools/zams-cosim-veryl/tests/rtl/bench.veryl)
-            "$bin" "${args[@]}" < steps.txt > default.txt
-            "$bin" --engine interp "${args[@]}" < steps.txt > interp.txt
-            cmp default.txt interp.txt
-            if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then
-              "$bin" --engine jit "${args[@]}" < steps.txt > jit.txt
-              cmp default.txt jit.txt
-            fi
-          done
       - name: Checksum the tested archive
+        if: matrix.package == 'cli'
         shell: bash
-        run: |
+        run: &checksum-archive |
           set -euo pipefail
           cd dist
           for asset in *; do
@@ -301,8 +254,129 @@ jobs:
             printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
           done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: matrix.package == 'cli'
         with:
-          name: release-${{ matrix.package }}-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          name: release-cli-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Build native Veryl runner
+        if: matrix.platform.os == 'windows' && matrix.package == 'cosim-veryl'
+        shell: bash
+        run: cargo +1.100.0 build --release --locked --manifest-path tools/zams-cosim-veryl/Cargo.toml --bin veryl-cosim
+      - name: Build native Celox runner
+        if: matrix.platform.os == 'windows' && matrix.package == 'cosim-celox'
+        shell: bash
+        run: cargo +1.100.1 build --release --locked --manifest-path tools/zams-cosim-celox/Cargo.toml --bin celox-cosim
+      - name: Seal runner tarball with its checksum and provenance
+        if: matrix.package != 'cli'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          "$PYTHON" scripts/cosim_release.py pack "$PACKAGE" "$TARGET_OS-$ARCH" "$SOURCE_SHA"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: matrix.package != 'cli'
+        with:
+          name: intermediate-${{ matrix.package }}-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: intermediate/
+          if-no-files-found: error
+
+  package-cosim-runners:
+    needs: [preflight, build]
+    strategy:
+      matrix:
+        platform:
+          - {os: linux, arch: x86_64, runner: ubuntu-24.04}
+          - {os: linux, arch: aarch64, runner: ubuntu-24.04-arm}
+          - {os: windows, arch: x86_64, runner: windows-latest}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      TARGET_OS: ${{ matrix.platform.os }}
+      ARCH: ${{ matrix.platform.arch }}
+      PYTHON: ${{ matrix.platform.os == 'windows' && 'python' || 'python3' }}
+    steps:
+      - name: Preserve LF line endings for SHA-256 seals
+        if: matrix.platform.os == 'windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: intermediate-cosim-veryl-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: intermediate/cosim-veryl
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: intermediate-cosim-celox-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: intermediate/cosim-celox
+      - name: Verify both checksums and provenance before extracting runners
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          "$PYTHON" scripts/cosim_release.py unpack "$TARGET_OS-$ARCH" "$SOURCE_SHA"
+      - name: Package and test the archived companion runners
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$RELEASE_TAG
+          mkdir -p dist bundle/crates/zams-detmath unpacked
+          cp -R LICENSE LICENSES THIRD_PARTY_NOTICES.md bundle/
+          cp crates/zams-detmath/LICENSE-libm.txt bundle/crates/zams-detmath/
+          ext=""
+          if [[ "$TARGET_OS" == "windows" ]]; then ext=".exe"; fi
+          cp "runners/veryl-cosim$ext" "bundle/zams-veryl-cosim$ext"
+          cp "runners/celox-cosim$ext" "bundle/zams-celox-cosim$ext"
+          if [[ "$TARGET_OS" == "linux" ]]; then
+            cp runners/zams-xezim bundle/
+            tools/zams-cosim-xezim/cache.sh --key > bundle/xezim-cache-key
+            mkdir -p bundle/LICENSES/xezim
+            cp runners/xezim-LICENSE bundle/LICENSES/xezim/LICENSE
+            asset="zams-cosim-runners-$tag-linux-$ARCH.tar.gz"
+            (cd bundle && tar -czf "../dist/$asset" -- *)
+            tar -xzf "dist/$asset" -C unpacked
+            cmp runners/xezim-LICENSE unpacked/LICENSES/xezim/LICENSE
+            banner=$(unpacked/zams-xezim -V)
+            test "${banner%%$'\n'*}" = "xezim version 0.11.8"
+          else
+            asset="zams-cosim-runners-$tag-windows-$ARCH.zip"
+            python -m zipfile -c "dist/$asset" bundle/*
+            python -m zipfile -e "dist/$asset" unpacked
+          fi
+          printf 'step rst=1\nstep rst=0 clk=1\nsave_state\n' > steps.txt
+          for runner in veryl celox; do
+            bin="unpacked/zams-$runner-cosim$ext"
+            "$PYTHON" - "$bin" <<'PY'
+          import hashlib, subprocess, sys
+          binary = sys.argv[1]
+          version = b"ZAMS_COSIM_RUNNER_V4"
+          if subprocess.check_output([binary, "--protocol"]) != version+b"\n":
+              sys.exit(f"unexpected protocol from {binary}")
+          cmd = [binary, "-s", "Bench", "--stdio", "tools/zams-cosim-veryl/tests/rtl/bench.veryl"]
+          offer = version+b" 07 1000 0 clk:I:L:1:0000000000000000 rst:I:L:1:0000000000000000 count:O:L:16:0000000000000000"
+          digest = hashlib.sha256(offer).hexdigest().encode()+b"\n"
+          if subprocess.check_output(cmd, input=digest, timeout=60) != offer+b"\n"+digest:
+              sys.exit(f"unexpected V4 handshake from {binary}")
+          PY
+            args=(--standalone -s Bench tools/zams-cosim-veryl/tests/rtl/bench.veryl)
+            "$bin" "${args[@]}" < steps.txt > default.txt
+            "$bin" --engine interp "${args[@]}" < steps.txt > interp.txt
+            cmp default.txt interp.txt
+            if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then
+              "$bin" --engine jit "${args[@]}" < steps.txt > jit.txt
+              cmp default.txt jit.txt
+            fi
+          done
+      - name: Checksum the tested archive
+        shell: bash
+        run: *checksum-archive
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-cosim-runners-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: dist/
           if-no-files-found: error
 
@@ -347,7 +421,7 @@ jobs:
             '
 
   verify:
-    needs: [preflight, build, linux-smoke]
+    needs: [preflight, build, package-cosim-runners, linux-smoke]
     runs-on: ubuntu-24.04
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
@@ -376,6 +450,9 @@ jobs:
           shopt -s dotglob nullglob
           files=(*)
           test "${#files[@]}" -eq 14
+          for file in "${files[@]}"; do
+            [[ -f "$file" && ! -L "$file" && "$file" != intermediate-* ]]
+          done
           sha256sum "${assets[@]}" > SHA256SUMS
           cat "${assets[@]/%/.sha256}" | cmp - SHA256SUMS
           sha256sum --check --strict SHA256SUMS
