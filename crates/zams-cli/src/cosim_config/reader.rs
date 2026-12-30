@@ -33,6 +33,10 @@ pub struct IeOverrides {
 }
 
 impl IeOverrides {
+    pub fn threshold_ratios(&self) -> [Option<f64>; 2] {
+        [self.low, self.high]
+    }
+
     pub fn sets_rz(&self) -> bool {
         self.rz.is_some()
     }

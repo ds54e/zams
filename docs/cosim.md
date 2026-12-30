@@ -82,6 +82,11 @@ See [fields](cosim-checks.md#map-migration) and [AC and stability](cosim-checks.
 | `checks.setup_hold`, `checks.pulse`, `checks.non_overlap` | See [binding limits and report-only checks](cosim-checks.md) |
 | Measurement inputs | `jitter` with `node` and `period_ps`, `structure.captures.adc` with `code` and `strobe`, `report.adc_spectrum` with `samples` and coherent odd `bin`, `power_rails` array with `name`, `node` and `branch` |
 
+In an `amsd` configuration, `ie` cards inherit `vlo` and `vhi` in volts.
+For example, a child with `vsup=1.8` still uses a parent's `vhi=0.8` at
+0.8 V. Use `low_ratio` or `high_ratio` for a threshold that scales with
+the supply.
+
 Map at least one port or measurement. Here is a manual map.
 
 ```json

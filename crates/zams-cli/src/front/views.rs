@@ -763,9 +763,14 @@ pub(crate) fn resolve(mut config: Config) -> Result<Config> {
         s if s == config.root() => 1,
         s => 2 + config.relative(s).unwrap_or(s).matches('.').count(),
     });
+    // IeCard stores ratios. Keep the original voltage of each absolute
+    // threshold across scopes so a new supply can rebase it independently.
+    let mut voltages: BTreeMap<&str, [Option<f64>; 2]> = BTreeMap::new();
     for (scope, fields) in cards {
         let (parent, mut base) = config.ie_with_scope(scope);
+        let [mut vlo, mut vhi] = voltages.get(parent).copied().unwrap_or_default();
         if let Some((_, model)) = fields.module {
+            [vlo, vhi] = [None, None];
             base.vsup = Supply::Volts(model.vsup);
             // The IE layer owns timing after binding. A descendant may
             // explicitly reset either edge to zero.
@@ -781,7 +786,11 @@ pub(crate) fn resolve(mut config: Config) -> Result<Config> {
         }
         order_thresholds(&mut base.params.model, vsup, scope)?;
         let mut params = fields.params.clone();
-        if fields.vlo.is_some() || fields.vhi.is_some() {
+        let [low, high] = params.threshold_ratios();
+        vlo = fields.vlo.or(vlo.filter(|_| low.is_none()));
+        vhi = fields.vhi.or(vhi.filter(|_| high.is_none()));
+        voltages.insert(scope.as_str(), [vlo, vhi]);
+        if vlo.is_some() || vhi.is_some() {
             let model = &base.params.model;
             let rail = match vsup {
                 Supply::Volts(v) => v + model.vss,
@@ -790,7 +799,7 @@ pub(crate) fn resolve(mut config: Config) -> Result<Config> {
             if rail <= model.vss {
                 return Err(format!("IE card {scope}: require vsup above vss").into());
             }
-            for (key, voltage) in [("low_ratio", fields.vlo), ("high_ratio", fields.vhi)] {
+            for (key, voltage) in [("low_ratio", vlo), ("high_ratio", vhi)] {
                 if let Some(v) = voltage {
                     let ratio = (v - model.vss) / (rail - model.vss);
                     params.field(key, &mut Json::new(&ratio.to_string(), "amsd voltage"))?;
@@ -2130,6 +2139,29 @@ amsd { config inst=X1 view = "veryl" }"#,
         assert!(error.contains("grounded local return"), "{error}");
         model.continuous.as_mut().unwrap().inclusive = true;
         check_fixed_supply(&model, Some("ss"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_voltages_and_ratio_overrides_follow_their_own_units() -> Result<()> {
+        let config = parse(
+            "amsd {
+            ie scope=top.io.pad vsup=2
+            ie scope=top.io low_ratio=0.25
+            ie scope=* vsup=1.2 vlo=0.4 vhi=0.8
+            ie scope=top.core vsup=1.8
+            ie scope=top.core.pad high_ratio=0.75
+            ie scope=top.core.pad.rx vsup=2
+        }",
+        )?;
+        let limits = |scope| {
+            let model = config.ie_for(scope).params.model;
+            [model.low_ratio, model.high_ratio]
+        };
+        assert_eq!(limits("core"), [0.4 / 1.8, 0.8 / 1.8]);
+        assert_eq!(limits("io.pad"), [0.25, 0.4]);
+        assert_eq!(limits("core.pad.rx"), [0.2, 0.75]);
+        assert!(parse("amsd { ie vsup=1.2 vlo=0.4 vhi=0.8; ie scope=io vsup=0.7 }").is_err());
         Ok(())
     }
 
