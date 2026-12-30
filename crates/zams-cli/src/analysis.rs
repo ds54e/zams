@@ -1151,7 +1151,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let path = Path::new(required(&flags, "--netlist")?);
     let analysis = match command {
-        "mc" => mc_analysis,
+        "mc" => Some(mc_analysis.unwrap_or("op")),
         "op" => Some("op"),
         "gm-id" => Some("dc"),
         "noise" if transient_noise => Some("tran"),

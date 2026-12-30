@@ -141,8 +141,12 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   `reltol=1e-5 abstol=1e-13 vntol=1e-7` unless explicitly set. Output
   controls `post`, `probe` and `ingold` retain the selected Zams output format.
   A `.data` table applies only to the analysis that references it. For
-  example, `.dc data=cases` leaves the nominal parameters and temperature
-  in place for HB, RF and pole-zero analyses.
+  example, `.dc data=cases` supplies rows to `zams dc`, `zams sens` in DC
+  mode and `zams mismatch dc`. It leaves the nominal parameters and temperature
+  in place for `zams op`, HB, RF and pole-zero analyses. If a parameter
+  exists only in the DC table, `zams op` exits with code 3 when the circuit
+  needs it. Define a nominal value with `.param` or use `zams dc` to run
+  the rows. `zams sens --analysis noise` uses the table on the `.noise` card.
   Supply plaintext without `.protect` or `.unprotect` markers.
 * **LTspice** supports parameter list steps, measurements, coupled coils,
   `Q=` and `flux=` laws with `x` denoting capacitor voltage or winding current.

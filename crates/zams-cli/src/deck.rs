@@ -1675,7 +1675,11 @@ fn load_inputs_with(
             crate::cards::Cards::load_root(&mut cards, path, None, None)?;
             return Ok(cards);
         }
-        crate::cards::Cards {
+        // Noise sensitivity takes its rows from .noise. Keep sensitivity
+        // elaboration and parameter axes once the sweep has been selected.
+        let noise_sens =
+            analysis == Some("sens") && flags.get("--analysis").is_some_and(|a| a == "noise");
+        let mut cards = crate::cards::Cards {
             sens_rc,
             pending_overrides,
             ..Default::default()
@@ -1683,11 +1687,15 @@ fn load_inputs_with(
         .load_with_options(
             path,
             meters,
-            analysis,
+            if noise_sens { Some("noise") } else { analysis },
             source_override,
             sampled,
             check_ie_invariance,
-        )
+        )?;
+        if noise_sens {
+            cards.analysis = Some("sens".into());
+        }
+        Ok(cards)
     };
     let mut cards = if let Some(file) = flags.get("--config") {
         let config_path = zams_api::clean_canonicalize(Path::new(file))

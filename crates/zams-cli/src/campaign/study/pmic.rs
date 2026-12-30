@@ -42,7 +42,6 @@ fn device(j: &mut Json) -> Result<Device> {
 struct Plan {
     test: Test,
     kind: String,
-    devices: Vec<Device>,
     limits: BTreeMap<String, f64>,
     period: Option<f64>,
     band: f64,
@@ -54,6 +53,7 @@ fn plan(j: &mut Json) -> Result<Plan> {
     let mut p = Plan::default();
     let mut cap = Capture::default();
     let mut target = None;
+    let mut devices = None;
     j.object(|key, j| {
         match key {
             "name" => p.test.name = j.string()?,
@@ -68,7 +68,7 @@ fn plan(j: &mut Json) -> Result<Plan> {
             "target" => target = Some(value(j)?),
             "band" => p.band = value(j)?,
             "release" => p.release = Some(value(j)?),
-            "devices" => p.devices = j.array(device)?,
+            "devices" => devices = Some(j.array(device)?),
             "limits" => j.object(|k, j| {
                 p.limits.insert(k.into(), value(j)?);
                 Ok(())
@@ -85,6 +85,9 @@ fn plan(j: &mut Json) -> Result<Plan> {
     {
         return Err("invalid PMIC name, netlist or time".into());
     }
+    if devices.is_some() && p.kind != "soa" {
+        return Err(format!("PMIC test {}: devices requires kind soa", t.name).into());
+    }
     let metrics: &[&str] = match p.kind.as_str() {
         "psrr" => {
             if cap.grid.is_empty()
@@ -99,11 +102,9 @@ fn plan(j: &mut Json) -> Result<Plan> {
             &["min_db"]
         }
         "soa" => {
-            if p.devices.is_empty() {
-                return Err("missing devices".into());
-            }
+            let devices = devices.filter(|d| !d.is_empty()).ok_or("missing devices")?;
             let mut names = BTreeSet::new();
-            for d in &p.devices {
+            for d in &devices {
                 if !names.insert(&d.name) {
                     return Err("duplicate SOA device".into());
                 }

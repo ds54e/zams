@@ -172,6 +172,193 @@ fn aligned_ringing_keeps_matching_across_voltage_thresholds() {
     }
 }
 
+const CLOCK_LIMITS: Limits = Limits {
+    epsilon: 0.1,
+    amplitude: 0.05,
+    width: 0.02,
+    delta: 0.02,
+};
+
+#[test]
+fn glitches_on_both_clock_levels_bind_in_either_direction() {
+    let limits = CLOCK_LIMITS;
+    let clock = Trace {
+        t: &[
+            0., 1., 1.1, 3., 3.05, 3.15, 3.2, 5., 5.1, 7., 7.05, 7.15, 7.2, 9., 9.1, 13., 13.1, 16.,
+        ],
+        v: &[
+            0., 0., 1., 1., 1., 1., 1., 1., 0., 0., 0., 0., 0., 0., 1., 1., 0., 0.,
+        ],
+    };
+    for (i, outward) in [(4, 0.08), (10, -0.08)] {
+        for dv in [outward, -outward] {
+            let mut v = clock.v.to_vec();
+            v[i] += dv;
+            v[i + 1] += dv;
+            let pulse = Trace { v: &v, ..clock };
+            for (a, b) in [(clock, pulse), (pulse, clock)] {
+                check(
+                    compare(a, b, limits, Mode::Linear, true),
+                    "UNMATCHED_GLITCH",
+                    1,
+                );
+            }
+            check(compare(pulse, pulse, limits, Mode::Linear, true), "PASS", 0);
+            if dv == outward {
+                // The excursion is 0.15 ns wide at half its 80 mV prominence.
+                for loose in [
+                    Limits {
+                        width: 0.16,
+                        ..limits
+                    },
+                    Limits {
+                        amplitude: 0.09,
+                        ..limits
+                    },
+                ] {
+                    check(compare(clock, pulse, loose, Mode::Linear, true), "PASS", 0);
+                }
+            }
+        }
+    }
+}
+
+fn check_clock_pair(t: &[f64], a: &[f64], b: &[f64], reason: &str, exit: u8) {
+    check_clock_traces(Trace { t, v: a }, Trace { t, v: b }, reason, exit);
+}
+
+fn check_clock_traces(a: Trace<'_>, b: Trace<'_>, reason: &str, exit: u8) {
+    for sign in [1., -1.] {
+        let signed = |v: &[f64]| v.iter().map(|x| sign * x).collect::<Vec<_>>();
+        let x = Trace {
+            t: a.t,
+            v: &signed(a.v),
+        };
+        let y = Trace {
+            t: b.t,
+            v: &signed(b.v),
+        };
+        for (v, w) in [(x, y), (y, x)] {
+            for width in [CLOCK_LIMITS.width, 0.] {
+                let limits = Limits {
+                    width,
+                    ..CLOCK_LIMITS
+                };
+                let r = compare(v, w, limits, Mode::Linear, true);
+                assert_eq!(r.covered, [true; 2]);
+                check(r, reason, exit);
+            }
+        }
+    }
+}
+
+const CLOCK_TIMES: &[f64] = &[0., 1., 1.1, 3., 3.05, 3.15, 3.2, 5., 5.1, 7.];
+
+fn clock_with_glitch(ripple: f64) -> [f64; 10] {
+    [0., 0., 1., 1. - ripple, 1.08, 1.08, 1. + ripple, 1., 0., 0.]
+}
+
+#[test]
+fn residual_settling_does_not_hide_a_clock_glitch() {
+    let clock = [0., 0., 1., 1., 1., 1., 1., 1., 0., 0.];
+    for ripple in [1e-12, 1e-9, 1e-6] {
+        check_clock_pair(
+            CLOCK_TIMES,
+            &clock,
+            &clock_with_glitch(ripple),
+            "UNMATCHED_GLITCH",
+            1,
+        );
+    }
+
+    // The first sample on the rising edge takes the range just over
+    // 0.5 mV. The preceding 1.9 ns still form a settled section.
+    let t = [0., 1., 1.1, 3., 3.001, 3.05, 3.15, 3.2, 5., 5.1, 7.];
+    let clock = [0., 0., 1., 1., 1., 1., 1., 1., 1., 0., 0.];
+    let pulse = [0., 0., 1. - 1e-6, 1., 1.0004995, 1.08, 1.08, 1., 1., 0., 0.];
+    check_clock_pair(&t, &clock, &pulse, "UNMATCHED_GLITCH", 1);
+}
+
+#[test]
+fn exact_and_rippled_clock_glitches_match() {
+    for ripple in [1e-12, 1e-9, 1e-6] {
+        check_clock_pair(
+            CLOCK_TIMES,
+            &clock_with_glitch(0.),
+            &clock_with_glitch(ripple),
+            "PASS",
+            0,
+        );
+    }
+}
+
+#[test]
+fn repeated_samples_on_a_ramp_do_not_create_a_glitch() {
+    // Both sides of the peak have a repeated level for just 5 ps.
+    let t = [0., 1., 1.4, 1.405, 2., 2.595, 2.6, 3., 4.];
+    let clean = [0., 0., 0.4, 0.405, 1., 0.405, 0.4, 0., 0.];
+    let rounded = [0., 0., 0.4, 0.4, 1., 0.4, 0.4, 0., 0.];
+    check_clock_pair(&t, &clean, &rounded, "PASS", 0);
+}
+
+#[test]
+fn slow_triangle_samples_straddling_the_level_band_still_match() {
+    // Both 60 ps sections exceed the dwell, but only the 0.4 mV spans fit the band.
+    let t = [0., 90., 90.06, 100., 109.94, 110., 200.];
+    let a = [0., 0.9, 0.9006, 1., 0.9006, 0.9, 0.];
+    let b = [0., 0.9, 0.9004, 1., 0.9004, 0.9, 0.];
+    check_clock_pair(&t, &a, &b, "PASS", 0);
+
+    // Steepening just the approach from the base or just the climb to
+    // the peak still leaves a ramp at the other end of the section.
+    let steep_base = [0., 1., 1.06, 11., 20.94, 21., 22.];
+    let steep_peak = [0., 90., 90.06, 91., 91.94, 92., 182.];
+    check_clock_pair(&steep_base, &a, &b, "PASS", 0);
+    check_clock_pair(&steep_peak, &a, &b, "PASS", 0);
+}
+
+#[test]
+fn slow_triangle_matches_across_sampling_grids() {
+    let triangle = Trace {
+        t: &[0., 100., 200.],
+        v: &[0., 1., 0.],
+    };
+    // Extra knots on the same 10 mV/ns ramps span 0.4 mV in 40 ps.
+    let adaptive = Trace {
+        t: &[0., 90., 90.04, 100., 109.96, 110., 200.],
+        v: &[0., 0.9, 0.9004, 1., 0.9004, 0.9, 0.],
+    };
+    check_clock_traces(triangle, adaptive, "PASS", 0);
+}
+
+#[test]
+fn slow_clock_level_drift_preserves_a_real_glitch() {
+    // The high level drifts by 0.2 mV/ns on both sides of an 80 mV pulse.
+    let clock = [
+        0., 0., 1., 1.00038, 1.00039, 1.00041, 1.00042, 1.00078, 0., 0.,
+    ];
+    let mut pulse = clock;
+    pulse[4] += 0.08;
+    pulse[5] += 0.08;
+    check_clock_pair(CLOCK_TIMES, &clock, &pulse, "UNMATCHED_GLITCH", 1);
+}
+
+#[test]
+fn densely_sampled_levels_require_a_bounded_range_over_the_whole_dwell() {
+    // Three 8 ps intervals can establish a level. Each 0.4 mV ramp
+    // increment fits the 0.5 mV band, but together they exceed it.
+    let t = [
+        0.9, 1., 1.008, 1.016, 1.024, 1.1, 1.2, 1.3, 1.308, 1.316, 1.324, 1.424,
+    ];
+    let clock = [0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 0.];
+    let pulse = |d: f64| {
+        let (a, b, c) = (1. - 3. * d, 1. - 2. * d, 1. - d);
+        [0., a, b, c, 1., 1.08, 1.08, 1., c, b, a, 0.]
+    };
+    check_clock_pair(&t, &clock, &pulse(1e-6), "UNMATCHED_GLITCH", 1);
+    check_clock_pair(&t, &clock, &pulse(4e-4), "PASS", 0);
+}
+
 #[test]
 fn in_tube_pulse_must_also_meet_the_glitch_width_limit() {
     let limits = Limits {

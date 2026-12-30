@@ -1,4 +1,6 @@
 //! Single-probe correlation over the full declared observation window.
+use std::collections::VecDeque;
+
 #[derive(Clone, Copy)]
 pub struct Trace<'a> {
     pub t: &'a [f64],
@@ -107,15 +109,83 @@ impl Trace<'_> {
         turns
     }
 
+    // Scan out from the peak. Track the full voltage range in a sliding
+    // window so a series of small ramp steps cannot pass as a level.
+    fn settled_level(self, peak: usize, base: usize, l: Limits) -> Option<usize> {
+        let band = 0.01 * l.amplitude;
+        let dwell = if l.width > 0. { l.width } else { l.delta };
+        let (p, b) = (self.v[peak], self.v[base]);
+        let index = |offset: usize| {
+            if base < peak {
+                peak - offset
+            } else {
+                peak + offset
+            }
+        };
+        let voltage = |offset| self.v[index(offset)];
+        let (mut lows, mut highs) = (VecDeque::new(), VecDeque::new());
+        let mut first = 1;
+        for offset in 1..peak.abs_diff(base) {
+            let v = voltage(offset);
+            if v <= p.min(b)
+                || v >= p.max(b)
+                || (p - v).abs() < l.amplitude
+                || (b - v).abs() < l.amplitude
+            {
+                first = offset + 1;
+                lows.clear();
+                highs.clear();
+                continue;
+            }
+            // Each offset enters and leaves each queue at most once.
+            while lows.back().is_some_and(|&n| voltage(n) >= v) {
+                lows.pop_back();
+            }
+            while highs.back().is_some_and(|&n| voltage(n) <= v) {
+                highs.pop_back();
+            }
+            lows.push_back(offset);
+            highs.push_back(offset);
+            // Drop only through the older extreme. The rest of the window
+            // may already span a settled level next to an edge sample.
+            while voltage(highs[0]) - voltage(lows[0]) > band {
+                let older = if lows[0] < highs[0] {
+                    &mut lows
+                } else {
+                    &mut highs
+                };
+                first = older.pop_front().unwrap() + 1;
+            }
+            let (near, far) = (index(first), index(offset));
+            let duration = (self.t[near] - self.t[far]).abs();
+            if duration < dwell {
+                continue;
+            }
+            // A slow ramp can stay in band for the full dwell. Require the
+            // net slope to be at most 10% of each adjoining mean slope.
+            // Compare voltage and time ratios to avoid extreme slope values.
+            let drift = (self.v[near] - self.v[far]).abs();
+            let has_knee = |edge: usize, turn: usize| {
+                let swing = (self.v[edge] - self.v[turn]).abs();
+                let span = (self.t[edge] - self.t[turn]).abs();
+                drift / swing <= 0.1 * (duration / span)
+            };
+            if has_knee(near, peak) && has_knee(far, base) {
+                return Some(near);
+            }
+        }
+        None
+    }
+
     // Width at half prominence for analog pulses, edge to edge for steps.
-    fn pulses(self, turns: &[usize], steps: &[bool]) -> Vec<(f64, bool, f64, f64)> {
+    fn pulses(self, turns: &[usize], steps: &[bool], l: Limits) -> Vec<(f64, bool, f64, f64)> {
         let mut pulses = Vec::new();
-        for &[i, j, end] in turns.array_windows() {
+        let mut record = |i: usize, j: usize, end: usize| {
             let peak = self.v[j];
             let left = peak - self.v[i];
             let right = peak - self.v[end];
             if left.signum() != right.signum() {
-                continue;
+                return;
             }
             let amp = left.abs().min(right.abs());
             let half = peak - left.signum() * amp * 0.5;
@@ -138,6 +208,17 @@ impl Trace<'_> {
                 amp,
                 crossing(stop) - crossing(start),
             ));
+        };
+        for &[i, j, end] in turns.array_windows() {
+            record(i, j, end);
+            // An excursion beyond a settled level can share its extremum
+            // with the enclosing clock pulse. Measure it separately between
+            // the nearest settled sections on either side.
+            let before = self.settled_level(j, i, l);
+            let after = self.settled_level(j, end, l);
+            if let (Some(a), Some(b)) = (before, after) {
+                record(a, j, b);
+            }
         }
         pulses
     }
@@ -354,7 +435,7 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     // A narrower pulse inside the tube must not add two ordinary events.
     let qualified = |x: Trace<'_>, steps: &[bool]| {
         let turns = x.extrema(steps, l.amplitude);
-        x.pulses(&turns, steps)
+        x.pulses(&turns, steps, l)
             .into_iter()
             .filter(|&(_, _, amp, width)| amp >= l.amplitude && width >= l.width)
             .collect::<Vec<_>>()
