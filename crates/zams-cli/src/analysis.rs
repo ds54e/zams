@@ -1730,7 +1730,7 @@ pub(crate) struct Table {
     )>,
     counters: Option<PhaseCounters>,
     stb_warning: Option<String>,
-    phase_warning: Option<String>,
+    pub(crate) phase_warning: Option<String>,
     fra_checks: Vec<crate::outcome::Check>,
     diagnostics: Vec<u8>,
     measurements: Vec<crate::measure::Measurements>,

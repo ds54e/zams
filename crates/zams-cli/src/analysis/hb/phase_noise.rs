@@ -33,7 +33,7 @@ impl Table {
         }
     }
 
-    pub(in crate::analysis) fn emit_phase_warning(&mut self) -> Result<()> {
+    pub(crate) fn emit_phase_warning(&mut self) -> Result<()> {
         if let Some(message) = self.phase_warning.take() {
             if crate::outcome::json() {
                 crate::outcome::report().diagnostic("PHASE_NOISE_BAND", "warning", &message);

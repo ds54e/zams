@@ -107,7 +107,9 @@ The frequency uncertainty estimate projects the independent residual onto the ti
 For autonomous HB phase noise, `--top-k K` adds source and signed sideband ranks. Add the displayed parts and one copy of `others_psd` per offset. With `--flicker`, request `--jitter-band LO,HI` explicitly with positive LO. The near-carrier model retains each baseband power law and treats translated power as white. Integrated flicker phase variance above 0.1 rad² is rejected. Use `--allan TAU,...` for dimensionless fractional-frequency Allan deviation over averaging times in seconds spanning at least ten cycles. RAW contains one point per offset.
 
 Autonomous HB and smooth shooting evaluate the timing sensitivity at each
-offset, including with `--flicker`. The near-carrier approximation follows
+offset, including with `--flicker`. The white noise and jitter reported by
+`osc --sens` use the same smooth shooting response. With built-in MOS1,
+`osc --sens` warns and uses its native zero-offset PPV projection. The near-carrier approximation follows
 the mean charges and fluxes of the bias network while treating the carrier
 harmonics as quasi-static. A tuning capacitor can suppress the contribution
 of a bias resistor above its pole. A coupling capacitor can admit noise
@@ -158,7 +160,12 @@ section. The threshold samples at the start and end are independent. An
 interior crossing contributes the same sample to both adjoining intervals.
 The solver follows the effect of earlier samples through the section map
 and reports an error if the sensitivity fails to decay within 1024 cycles.
-Device white noise uses the timing diffusion projection.
+When a transverse mode decays below half the carrier frequency, the
+phase spectrum uses the section map at each positive offset. This includes
+filtering of device and threshold noise across successive returns.
+The device contribution to `sigma_dT_s` still uses the zero-offset
+diffusion projection. It can overestimate or underestimate jitter in
+the presence of slow bias networks.
 
 `diffusion_s` includes the long-term threshold contribution
 `threshold_diffusion_s`. For many periods N, the accumulated RMS timing

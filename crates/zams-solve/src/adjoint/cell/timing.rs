@@ -8,6 +8,7 @@ pub(super) enum Timing<'a> {
     Section {
         time_seed: f64,
         weights: &'a mut [f64],
+        trace: Option<&'a mut PhaseTrace>,
     },
 }
 
@@ -148,6 +149,31 @@ impl CellTape {
         Ok((trace.events, trace.intervals))
     }
 
+    /// Pull back a linear combination of landing time and landed state.
+    /// Unlike the phase trace, this section adjoint has no unit normalization.
+    pub(crate) fn section_trace(
+        &self,
+        state: &[f64],
+        time_seed: f64,
+        weights: &mut [f64],
+    ) -> Result<(Vec<f64>, Vec<HybridInterval>)> {
+        let mut trace = PhaseTrace::default();
+        let initial = self.reverse_with_pool(
+            state,
+            self.path(),
+            &mut |_, _, _, _| Ok(()),
+            None,
+            Some(&mut Timing::Section {
+                time_seed,
+                weights,
+                trace: Some(&mut trace),
+            }),
+            &mut AdjointPool::new(self.workers),
+        )?;
+        trace.intervals.reverse();
+        Ok((initial, trace.intervals))
+    }
+
     /// Reverse the return time once, then the state dependence of that
     /// return time through earlier, independent section-to-section tapes.
     /// For x' = A x + B e and dT = h x + d e, the noise weights are
@@ -167,6 +193,7 @@ impl CellTape {
                 Some(&mut Timing::Section {
                     time_seed: f64::from(lag == 0),
                     weights: &mut weights,
+                    trace: None,
                 }),
                 &mut pool,
             )?;

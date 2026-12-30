@@ -6380,3 +6380,68 @@ B2 a 0 I=1e-7*v(b)*v(a)
         assert!((cell(&text, 1, "l_dbc_per_hz") + 159.594).abs() < 0.002);
     }
 }
+
+#[test]
+fn issue_1720_filtered_bias_noise_in_osc_and_event_shooting() {
+    let b = Bench::new();
+    let rc = include_str!("../../../../tests/fixtures/issues/883/vco.sp");
+    let choke = include_str!("../../../../tests/fixtures/issues/883/choke.sp");
+    for (deck, expected) in [(rc, -154.21), (choke, -145.75)] {
+        let text = success(b.analysis(
+            "osc",
+            "tune.sp",
+            deck,
+            &[
+                "--probe",
+                "v(a)",
+                "--sens",
+                "Vtune",
+                "--frequency",
+                "10k",
+                "--format",
+                "json",
+            ],
+        ));
+        let doc = json::parse(&text);
+        let db = doc["phase_noise"].array()[0]["l_dbc_per_hz"].number();
+        assert!((db - expected).abs() < 0.05, "{text}");
+        if deck == rc {
+            assert!((doc["sigma_dT_s"].number() / 1.674e-14 - 1.).abs() < 0.02);
+        }
+    }
+
+    // The 1.6 Hz charging-current pole suppresses Rx noise by 76 dB at 10 kHz.
+    let deck = "relaxation oscillator with a filtered charging current
+Vb t 0 1
+Rx t x 1meg
+Cx x 0 100n
+G1 0 c x 0 1m
+Rc c 0 100k
+C1 c 0 1n
+S1 c 0 c 0 sm
+.model sm sw vt=0.5 vh=0.2 ron=50 roff=1e9
+.options method=trbdf2
+.tran 2n 20u uic
+.ic v(x)=1 v(c)=0
+.end";
+    let level = |deck: &str| {
+        let text = success(b.analysis(
+            "pnoise",
+            "event.sp",
+            deck,
+            &[
+                "--autonomous",
+                "--poincare",
+                "--period",
+                "0.45u",
+                "--frequency",
+                "10k",
+            ],
+        ));
+        cell(&text, 0, "l_dbc_per_hz")
+    };
+    let quiet = level(&deck.replace("1meg", "1meg noisy=0"));
+    let noisy = level(deck);
+    assert!((quiet + 137.17).abs() < 0.05, "{quiet}");
+    assert!((noisy - quiet).abs() < 0.01, "{noisy} vs {quiet}");
+}
