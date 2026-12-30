@@ -1,9 +1,9 @@
-# Zams 0.64.0
+# Zams 0.65.0
 
 Run `zams <cmd> --help` first, then mode help such as `zams mismatch dc --help`. If offline, read just the matching `=== zams ...` section of the [CLI help transcript](docs/cli-help.txt).
 
-Expect `zams 0.64.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
-Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.64.0/ and follow links relative to each source file.
+Expect `zams 0.65.0` from `zams --version`. Run `zams demo` for a 1 V divider and an RC transient without inputs.
+Without a clone, resolve relative paths under https://raw.githubusercontent.com/ds54e/zams/v0.65.0/ and follow links relative to each source file.
 
 ## Guides
 

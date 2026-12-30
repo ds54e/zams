@@ -4,18 +4,17 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. We reserve about 30% of capacity for fixes. The CLI,
 schemas and runner protocols may change before 1.0.
 
-## v0.65.0
-
-Reduce sparse LU refactorization, triangular-solve residual checking and
-linear-row assembly overhead on extracted circuits when individual measurements
-confirm faster runtime with unchanged results.
-
 ## v0.66.0
 
-Record reproducible accuracy and phase-timing baselines across extracted
-circuit tiers, identifying the circuit portions and time intervals checked by
-independent simulators. Update workspace boundary checks and introduce shared
-package interfaces while preserving existing results.
+Check the baseline manifest for extracted circuits, including accuracy,
+phase timings and the scope of independent comparisons. Check the workspace
+dependency graph and track test migrations before moving code between packages.
+
+## v0.67.0
+
+Extract shared packages behind the interfaces checked by the workspace
+dependency rules. Move tests with the code they cover and compare solver
+results with the recorded baselines after each move.
 
 ## Shared circuit equations
 

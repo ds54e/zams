@@ -2,6 +2,13 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.65.0 (2026-12-30)
+
+Sparse direct solver updates for extracted circuits. See the [release notes](.github/release-notes/v0.65.0.md) for verification guidance.
+
+- Fuse four-column supernode updates in cached sparse LU panels during refactorization. (`021d18deeb32`)
+- Accelerate flat sparse LU triangular solves and unit-scaled schedules with compact residual-slot indexing. (`50be54b97a0b`)
+
 ## 0.64.0 (2026-12-30)
 
 Zams unifies model-engine selection across open foundry kits, verifies BSIM3 revisions before simulation and expands IHP SG13G2, SG13CMOS5L, OpenSUSI TR-1um and extracted SPICE support. See the [release notes](.github/release-notes/v0.64.0.md) for supported cards, kit installation and upgrade guidance.
