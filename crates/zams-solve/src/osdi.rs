@@ -2152,6 +2152,98 @@ impl Circuit {
             .all(|(_, report)| report.periodic_memoryless())
     }
 
+    // Only forced shooting checks the prescribed period separately. Allow
+    // time dependence alone, keeping the history and replay requirements.
+    pub(crate) fn forced_shooting_memoryless(&self) -> bool {
+        !self.has_delay_history()
+            && !self.core.osdi_accept
+            && !self.core.osdi_events
+            && !self.core.osdi_absdelay
+            && self.core.recipes.iter().all(|(_, r)| {
+                r.periodic_memoryless()
+                    || (!r.time_independent
+                        && r.num_states == 0
+                        && r.repeatable
+                        && r.bias_independent
+                        && r.snapshot_replays
+                        && r.limiter_replays)
+            })
+    }
+
+    // Compare individual stamps before scatter so opposing currents cannot
+    // cancel. Use private instances and hold the bias fixed across each pair.
+    pub(super) fn osdi_forcing_repeats(&self, start: f64, period: f64, x: &[f64]) -> Result<bool> {
+        if !self.core.osdi_may_depend_on_time {
+            return Ok(true);
+        }
+        for (recipe, report) in self.core.recipes.iter() {
+            let mut arena = recipe.build()?;
+            if !arena.stamp_may_depend_on_time() {
+                continue;
+            }
+            let map = arena.scatter();
+            let local: Vec<_> = map
+                .local_to_external
+                .iter()
+                .map(|&i| x[i as usize])
+                .collect();
+            // Both the current and slope can vanish at the starting bias.
+            let mut excited = vec![0.; local.len()];
+            for (i, &class) in map.slot_class.iter().enumerate() {
+                if class == zams_osdi::SlotClass::Terminal {
+                    excited[i] = 0.05 / (1 + i) as f64;
+                }
+            }
+            let entry = arena.snapshot();
+            let mut sample =
+                |bias: &[f64], t: f64, reset: bool, values: &mut Vec<f64>| -> Result<()> {
+                    if reset {
+                        arena.restore(&entry).map_err(native_error)?;
+                    }
+                    let stamp = arena
+                        .eval_with_gmin(bias, t, abi::ANALYSIS_TRAN, self.core.gmin)
+                        .map_err(native_error)?;
+                    values.clear();
+                    for part in [stamp.f, stamp.q, stamp.jr, stamp.jq] {
+                        values.extend_from_slice(part);
+                    }
+                    values.push(stamp.bound_step.unwrap_or(0.));
+                    Ok(())
+                };
+            for bias in [&local, &excited] {
+                let (mut a, mut b, mut replay) = (Vec::new(), Vec::new(), Vec::new());
+                let mut errors = Vec::new();
+                // Midpoints avoid sampling opposite sides of a clock edge
+                // because of roundoff. Scale each coefficient independently.
+                for i in 0..64 {
+                    let t = start + period * ((i as f64 + 0.5) / 64.);
+                    sample(bias, t + period, true, &mut b)?;
+                    sample(bias, t, true, &mut a)?;
+                    if !report.time_independent {
+                        // A dependence on the previous evaluation time also
+                        // fails the purity time probe. Exclude that history.
+                        sample(bias, t + period, false, &mut replay)?;
+                        if replay != b {
+                            return Ok(false);
+                        }
+                    }
+                    errors.resize(a.len(), (0_f64, 0_f64));
+                    for ((scale, diff), (&u, &v)) in errors.iter_mut().zip(a.iter().zip(&b)) {
+                        if !u.is_finite() || !v.is_finite() {
+                            return Ok(false);
+                        }
+                        *scale = scale.max(u.abs()).max(v.abs());
+                        *diff = diff.max((u - v).abs());
+                    }
+                }
+                if errors.iter().any(|&(scale, diff)| diff > 1e-10 * scale) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn hash_noise_sources(&self, hash: &mut crate::fingerprint::Digest) {
         hash.numbers(&[self.core.temperature]);
         hash.word(self.core.resistors.len() as u64);

@@ -839,7 +839,7 @@ impl ForcedOrbit {
 impl ShootingMesh {
     fn shoot(sim: &Simulator, config: Shooting, end: f64) -> Result<Self> {
         if !matches!(sim.config.method, Method::BackwardEuler | Method::TrBdf2)
-            || !sim.circuit.periodic_memoryless()
+            || !sim.circuit.forced_shooting_memoryless()
             || !sim.circuit.norton_drives.is_empty()
             || !sim.guards.is_empty()
             || sim.circuit.switches.iter().any(|s| s.control.is_some())
@@ -866,7 +866,7 @@ impl ShootingMesh {
             return Err(error("shooting mesh exceeds memory budget"));
         }
         sim.circuit
-            .check_periodic_forcing(sim.time, config.period)?;
+            .check_periodic_forcing(sim.time, config.period, &sim.x)?;
         with_native_entry(sim, || {
             let direct = Self::shoot_period(sim, config, end, sim.x.clone());
             if direct.is_ok()

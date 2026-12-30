@@ -17643,8 +17643,8 @@ impl Circuit {
             })
     }
 
-    pub(crate) fn check_periodic_forcing(&self, start: f64, period: f64) -> Result<()> {
-        if !self.forcing_repeats(start, period) {
+    pub(crate) fn check_periodic_forcing(&self, start: f64, period: f64, x: &[f64]) -> Result<()> {
+        if !self.forcing_repeats(start, period) || !self.osdi_forcing_repeats(start, period, x)? {
             return Err(error(
                 "prescribed forcing does not repeat at the requested period",
             ));
@@ -17670,7 +17670,11 @@ impl Circuit {
     // A flat load permits clock skips only up to its next knot. Comparing
     // endpoint values alone would miss a pulse wholly inside a macro-step.
     pub(crate) fn periodic_until(&self, start: f64, period: f64) -> f64 {
-        if !self.core.smooth.is_empty() || !self.device_forcing_repeats(period) {
+        // Agreement on earlier cycles cannot bound a delayed OSDI pulse.
+        if self.core.osdi_may_depend_on_time
+            || !self.core.smooth.is_empty()
+            || !self.device_forcing_repeats(period)
+        {
             return start;
         }
         let mut limit = f64::INFINITY;
