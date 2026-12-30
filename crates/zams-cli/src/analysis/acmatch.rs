@@ -136,7 +136,7 @@ pub(super) fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Paramet
 }
 
 // The mismatch solver starts at the requested grid. Recover the phase
-// branch at its refined crossing without changing derivatives.
+// branch and orientation at its refined crossing.
 pub(super) fn align_phase_margin(
     c: &Circuit,
     probe: &str,
@@ -164,8 +164,13 @@ pub(super) fn align_phase_margin(
                     p.return_ratio.abs() < 1.
                 }
             });
-        let margin = trace.margin_at_unity()?;
-        let margin = if rising { -margin } else { margin };
+        let (margin, reversed) = trace.margin_at_unity(rising)?;
+        if reversed != rising {
+            pm.value = -pm.value;
+            for value in pm.derivatives.iter_mut().chain(&mut pm.sensitivities) {
+                *value = -*value;
+            }
+        }
         pm.value += 360. * ((margin - pm.value) / 360.).round();
     }
     Ok(())

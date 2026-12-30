@@ -918,6 +918,64 @@ fn parallel_paths_through_gate_and_drain_resistors_share_one_break() {
 const AC_COUPLED: &str = include_str!("../../../../tests/fixtures/issues/934/loop.sp");
 
 #[test]
+fn phase_margin_starts_a_new_turn_at_the_second_passband() {
+    let deck = "two passbands
+Vin in 0 dc 0 ac 1
+E1 a 0 in fb 13.367
+R1 a b 1k
+C1 b 0 1n
+E2 c 0 b 0 1
+L2 c c1 405.28n
+R2 c1 d 90.946
+C2 d 0 100p
+E3 e 0 d 0 1
+L3 e e1 405.28n
+R3 e1 f 90.946
+C3 f 0 100p
+E5 i 0 f 0 1
+L5 i i1 1u
+R5 i1 ret 3
+C5 ret 0 40p
+Vprobe ret fb 0
+.stb Vprobe dec 1000 10k 60meg
+.end
+";
+    let third = deck.replace(
+        "E5 i 0 f",
+        "E4 h 0 f 0 1\nL4 h h1 405.28n\nR4 h1 j 90.946\nC4 j 0 100p\nE5 i 0 j",
+    );
+    // The second passband starts on opposite sides of the positive real
+    // axis. The lowest margin moves to the last exit with the extra LC.
+    for (net, expected, hz, lowest) in [
+        (deck, [80.1, 112.9, 116.4], 2.136e6, 80.1),
+        (third.as_str(), [73.1, 142.5, 41.1], 25.409e6, 41.1),
+    ] {
+        let case = Case::new(net);
+        let csv = case.cli(&["stb", "test.sp"], 0);
+        let margins: Vec<f64> = csv
+            .lines()
+            .filter_map(|s| s.split(',').nth(6)?.parse().ok())
+            .collect();
+        assert_eq!(margins.len(), 3);
+        for (pm, target) in margins.into_iter().zip(expected) {
+            assert!((pm - target).abs() < 0.2, "{pm} vs {target}");
+        }
+        let r = case.report(&["stb", "--loops"], 0);
+        let measured = &r["summary"]["loops"].array()[0];
+        assert!((measured["phase_margin_deg"].number() - lowest).abs() < 0.2);
+        assert!((measured["unity_gain_hz"].number() - hz).abs() < 2e3);
+
+        let varied = Case::new(&net.replace("ret 3", "ret {agauss(3,0.03,3)}"));
+        let mismatch = wave_b::json::parse(
+            &varied.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0),
+        );
+        let rows = mismatch["rows"].array();
+        assert!((rows[0].at(1) - hz).abs() < 2e3);
+        assert!((rows[1].at(1) - lowest).abs() < 0.2);
+    }
+}
+
+#[test]
 fn ac_coupled_loop_keeps_the_lowest_margin_and_its_frequency() {
     let two_poles = AC_COUPLED.replace(
         "E4 d 0 c 0 1\nR3 d e 1k\nC3 e 0 159.155n\nE3 y 0 e",
