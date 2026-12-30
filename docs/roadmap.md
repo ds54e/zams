@@ -4,23 +4,12 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.69.0
-
-Improve diagnostics for open-PDK designs and fix reported issues:
-
-- Report disconnected ports and isolated supply rails in extracted netlists.
-- Report the pins, time and iteration count when mixed-signal co-simulation
-  does not settle.
-- Stop automatically reading `.spiceinit` files from the working or deck
-  directory unless explicitly requested, and load compiled OSDI device models
-  from private, checksummed copies.
-- Fix reported incorrect results and compatibility issues.
-
 ## v0.70.0
 
-Strengthen solver and verification rigor across analyses, sweeps and
-compact-model checks, and fix reported correctness issues across netlists,
-measurements and mixed-signal workflows.
+Strengthen verification across solver analyses, sweeps and compact models.
+Compare results with independent references and make skipped or inconclusive
+checks visible. Continue to address incorrect results in netlists, measurements
+and mixed-signal workflows.
 
 ## Workspace packages
 
