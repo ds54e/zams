@@ -30,7 +30,9 @@ A loaded BSIM4 descriptor takes precedence. The built-in engine rejects unsuppor
 
 The built-in engine checks effective parameters for each instance after
 length and width binning. For example, `pclm` must be positive and `dvt1`
-must be nonnegative. Setting `paramchk=0` leaves fatal checks active.
+must be nonnegative. The reference oxide thickness `toxref` must be positive,
+and `lintnoi` must not exceed half the effective channel length.
+Setting `paramchk=0` leaves fatal checks active.
 
 ## Passive RC export
 

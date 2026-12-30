@@ -597,12 +597,9 @@ fn inactive_sky130_input(key: &str, value: f64, body: f64, stress: bool) -> bool
         // TNOIMOD is deliberately absent: mode 1 creates D' and S' even
         // without diffusion resistance. The descriptor has no NOIMOD.
         "kf" => value == 0.,
-        "lintnoi" => value <= 0., // positive values can fail the Leff check
         "af" | "ef" | "em" | "noia" | "noib" | "noic" | "ntnoi" | "tnoia" | "tnoib" | "rnoia"
         | "rnoib" => value >= 0.,
-        // IGCMOD=IGBMOD=0. Restrict disabled options to the measured TT
-        // values, since some (e.g. TOXREF) still participate in setup checks.
-        "toxref" => matches!(value, 4.148e-9 | 4.23e-9),
+        // IGCMOD=IGBMOD=0. Restrict disabled options to the measured TT values.
         "aigbacc" => matches!(value, 0.43 | 1.),
         "bigbacc" => matches!(value, 0. | 0.054),
         "cigbacc" => matches!(value, 0. | 0.075),
@@ -901,6 +898,7 @@ impl Card {
             ("toxe", toxe),
             ("toxp", toxp),
             ("toxm", toxm),
+            ("toxref", g("toxref", 3e-9)),
             ("pclm", pclm),
         ] {
             if !value.is_finite() || value <= 0. {
@@ -921,6 +919,10 @@ impl Card {
             if !value.is_finite() || value < 0. {
                 return Err(CardError::Invalid(key, value));
             }
+        }
+        let lintnoi = z("lintnoi");
+        if 2. * lintnoi > l {
+            return Err(CardError::Invalid("lintnoi", lintnoi));
         }
         if !(0. ..=1e25).contains(&ngate) {
             return Err(CardError::Invalid("ngate", ngate));
@@ -4332,6 +4334,33 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             assert!(cap > 0. && v < 0.);
             assert!((tile.charge[row].0[1] - q).abs() <= 1e-14 * q.abs());
             assert!((tile.c[row][row].0[1] - cap / arg).abs() <= 1e-14 * cap);
+        }
+    }
+
+    #[test]
+    fn fatal_bsim4_oxide_and_noise_length_checks_report_the_parameter() {
+        for checked in [0, 1] {
+            let check = |params: &str| {
+                checked_params(
+                    &parse(&format!("paramchk={checked} {params}")),
+                    &parse("l=2e-7 w=1e-6"),
+                    27.,
+                    None,
+                )
+            };
+            for value in [0., -1e-9] {
+                assert!(matches!(
+                    check(&format!("toxref={value}")),
+                    Err(CardError::Invalid("toxref", x)) if x == value
+                ));
+            }
+            // Exactly zero noise length is allowed. LINT then reduces
+            // effective channel length without changing the drawn length.
+            assert!(check("toxref=3e-9 lintnoi=1e-7").is_ok());
+            assert!(matches!(
+                check("lint=1e-8 lintnoi=1e-7"),
+                Err(CardError::Invalid("lintnoi", 1e-7))
+            ));
         }
     }
 
