@@ -4771,6 +4771,46 @@ impl Circuit {
         Ok(self)
     }
 }
+
+// A homogeneous singleton fixes its variable to exactly zero regardless of
+// the units of the row. Substitute before pivoting so a large conductance
+// cannot mask a small charge term or couple a free multiplier into the state.
+// Keep each pivot equation and all row indices for residual verification.
+pub(crate) fn isolate_zero_constraints(
+    equations: &mut [(BTreeMap<usize, f64>, f64, f64)],
+    columns: usize,
+) {
+    let mut incidence = vec![Vec::new(); columns];
+    let mut pending = Vec::new();
+    for (i, (row, rhs, _)) in equations.iter_mut().enumerate() {
+        row.retain(|_, v| *v != 0.);
+        for (&j, v) in row.iter() {
+            if !v.is_finite() {
+                return;
+            }
+            incidence[j].push(i);
+        }
+        if *rhs == 0. && row.len() == 1 {
+            pending.push(i);
+        }
+    }
+    while let Some(pivot) = pending.pop() {
+        // A duplicate constraint may already have been eliminated.
+        let Some((&j, _)) = equations[pivot].0.first_key_value() else {
+            continue;
+        };
+        for &i in &incidence[j] {
+            if i != pivot {
+                let (row, rhs, _) = &mut equations[i];
+                row.remove(&j);
+                if *rhs == 0. && row.len() == 1 {
+                    pending.push(i);
+                }
+            }
+        }
+    }
+}
+
 fn floating_caps(dim: usize, caps: &[(Node, Node)]) -> Vec<Vec<usize>> {
     if caps.is_empty() {
         return Vec::new();

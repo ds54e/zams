@@ -461,3 +461,61 @@ fn sampled_pnoise_rejects_white_noise_on_a_floating_capacitor_island() {
     sampled_rc(island, "v(b)", false);
     sampled_rc(island, "v(b,out)", true);
 }
+
+#[test]
+fn sampled_pnoise_psp103_with_a_capacitive_load() {
+    let Ok(root) = zams_cli::env_compat::osdi_dir(None) else {
+        return;
+    };
+    let lib = root.join("osdi/psp103.osdi");
+    if !lib.is_file() {
+        eprintln!("optional PSP103 library absent");
+        return;
+    }
+    // With a 0.1 ns output time constant the samples 10 ns apart are
+    // uncorrelated. Compare with 2 T times the sample-phase variance.
+    for (drive, variance) in [("0.3", 6.2773e-7), ("10m", 6.3410e-7)] {
+        let c = Case::new(&format!(
+            "PSP103 sampled noise
+V1 vdd 0 1.2
+Vin g 0 sin(0.6 {drive} 100meg)
+N1 o g 0 0 nm
+Rl o vdd 5k
+Cl o 0 20f
+.model nm psp103va type=1
+.tran 5p 10n 0 5p
+.end"
+        ));
+        let csv = c.success(&[
+            "pss",
+            "--pnoise",
+            "--netlist",
+            "dut.sp",
+            "--period",
+            "10n",
+            "--start",
+            "10n",
+            "--frequency",
+            "1meg",
+            "--probe",
+            "v(o)",
+            "--readout",
+            "sampled",
+            "--osdi",
+            lib.to_str().unwrap(),
+        ]);
+        let psd: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap();
+        assert!(
+            (psd / (2e-8 * variance) - 1.).abs() < 0.01,
+            "{drive}: {csv}"
+        );
+    }
+}

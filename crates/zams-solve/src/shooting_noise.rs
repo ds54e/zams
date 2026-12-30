@@ -143,6 +143,12 @@ fn white_feedthrough(
         }
     }
 
+    if general {
+        // Enforce homogeneous charge and ideal-source constraints before
+        // mixing them with G. A free charge multiplier must not leak into
+        // a clamped adjoint entry through rounded back substitution.
+        crate::circuit::isolate_zero_constraints(&mut equations, count);
+    }
     let h = scaled_adjoint(equations, required)?;
     for injection in injections {
         let mut gain = ComplexSum::default();
