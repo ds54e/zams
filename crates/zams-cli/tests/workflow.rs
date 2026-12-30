@@ -131,6 +131,29 @@ impl Fixture {
 }
 
 #[test]
+fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
+    let f = Fixture::new();
+    let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"
+module r(p,n); inout p,n; electrical p,n; parameter real r=1k; analog I(p,n) <+ V(p,n)/r; endmodule
+module c(p,n); inout p,n; electrical p,n; parameter real cj=1p; analog I(p,n) <+ ddt(cj*V(p,n)); endmodule"#);
+    for card in ["r r=2k", "c cj=5p"] {
+        let deck = format!("passive model name\nV1 a 0 1\nN1 a 0 mm\n.model mm {card}\n.op\n.end");
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let mut args = vec!["dc", "bench.sp", "--probe", "i(v1)"];
+        if compiled {
+            args.extend(["--osdi", "names.osdi"]);
+        }
+        let run = f.run(&args);
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{log}");
+        assert!(
+            log.contains("ambiguous .model mm") && log.contains("OSDI"),
+            "{log}"
+        );
+    }
+}
+
+#[test]
 fn idle_integrator_has_no_terminal_capacitance_and_driven_rows_stay_singular() {
     let f = Fixture::new();
     if !f.compile_osdi(
