@@ -260,11 +260,19 @@ impl RlgcLine {
         let band = 2. / td;
         let mut hz: Vec<_> = (0..=96).map(|k| band * (f64::from(k) / 96.)).collect();
         // When the RC rolloff falls below the first nonzero sample, even
-        // the quarter-interval checks can miss it. Use the same extra poles
-        // and octave sampling as for the nonanalytic sqrt(f) skin term.
+        // the quarter-interval checks can miss it. Sample in octaves as
+        // for the nonanalytic sqrt(f) skin term.
         let corner = self.rc_corner();
-        if hz[1] > corner || self.rs.as_ref().is_some_and(|v| v[0] > 0.) {
+        let skin = self.rs.as_ref().is_some_and(|v| v[0] > 0.);
+        if hz[1] > corner || skin {
+            let first_holdout = 0.25 * hz[1];
             refine_low_frequencies(&mut hz, corner);
+            // If the original quarter-interval check reaches the corner,
+            // prefer the lowest resolved order to preserve the wavefront.
+            // Deep RC rolloffs still need poles for the low-frequency tail.
+            if !skin && first_holdout <= corner {
+                return self.synthesize_scalar(z0, &hz, 12..=32, ds);
+            }
             // Weak dispersion can leave the higher orders ill-conditioned.
             // Retry smaller fits on the same refined grid in that case.
             let orders = (28..=32).chain((12..28).rev());
