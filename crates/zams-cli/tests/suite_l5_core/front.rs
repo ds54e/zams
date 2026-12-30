@@ -19593,17 +19593,41 @@ fn issue_1602_default_level_uses_the_same_breakdown_law() {
     close(v[2], 5.2512, 0.002);
     // Place IBV = IS * BV / VT at 27 C and straddle it by a microkelvin.
     // A finite onset iteration must also join the unshifted branch.
-    let isat = 1e-3 * (1.380649e-23 / 1.602176634e-19 * 300.15) / 5.1;
-    let knee = sweep(
-        "I1 0 k 1m",
-        &format!("is={isat} bv=5.1 ibv=1m"),
-        "temp 26.999999 27.000001 1u",
-        "v(k)",
-    );
-    assert!(
-        knee.windows(2).all(|p| (p[1] - p[0]).abs() < 1e-4),
-        "{knee:?}"
-    );
+    let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
+    let isat = 1e-3 * vt / 5.1;
+    let temperatures = "temp 26.999999 27.000001 1u";
+    for n in [1., 2.] {
+        let knee = sweep(
+            "I1 0 k 1m",
+            &format!("is={isat} bv=5.1 ibv=1m n={n}"),
+            temperatures,
+            "v(k)",
+        );
+        assert_eq!(knee.len(), 3);
+        assert!(
+            knee.windows(2).all(|p| (p[1] - p[0]).abs() < 1e-4),
+            "N={n}: {knee:?}"
+        );
+        // Put the shifted onset at 3 N VT. Use appreciable leakage so
+        // a hard switch of calibration is visible on the temperature sweep.
+        for (bv, ibv) in [
+            (6. * n * vt, 1e-5 * (3_f64.exp_m1() + 3. * n)),
+            (3. * n * vt, 2e-5), // unshifted onset at the same boundary
+        ] {
+            let card = format!("is=10u n={n} bv={bv} ibv={ibv}");
+            let i = sweep(&format!("V1 k 0 {bv}"), &card, temperatures, "i(V1)");
+            assert_eq!(i.len(), 3);
+            for current in i {
+                close(current, -ibv, 1e-11);
+            }
+            let bias = sweep("I1 0 k 10u", &card, temperatures, "v(k)");
+            assert_eq!(bias.len(), 3);
+            assert!(
+                bias.windows(2).all(|p| (p[1] - p[0]).abs() < 1e-7),
+                "{bias:?}"
+            );
+        }
+    }
     let i = sweep(
         "V1 k 0 40",
         "is=1e-7 n=1.05 rs=0.05 bv=40 ibv=0.5m",

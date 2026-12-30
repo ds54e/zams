@@ -109,6 +109,37 @@ fn breakdown_current_and_slope_at_the_intrinsic_junction() -> Result<()> {
 }
 
 #[test]
+fn low_bv_is_continuous_and_solves_a_microamp_reverse_bias() -> Result<()> {
+    let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
+    for level in ["", "level=1"] {
+        let deck = format!(
+            "* low BV\nI1 0 k 1u\nD1 0 k dz\n.model dz D(IS=1e-14 N=1 BV=0.2 IBV=1m {level})"
+        );
+        for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
+            let c = build(&deck)?;
+            let k = c.node("k").unwrap().0;
+            let current = |bias| -> Result<_> {
+                let mut x = c.initial();
+                x[k] = bias;
+                Ok(c.dc_residual(0., &x)?[k] + 1e-6)
+            };
+            let left = current(3. * vt - 1e-9)?;
+            let right = current(3. * vt + 1e-9)?;
+            assert!(
+                left > 8e-6 && (right - left).abs() < 1e-12,
+                "{left} {right}"
+            );
+            close(current(0.2)?, 1e-3, 1e-8);
+            // Invert the calibrated exponential. IS and GMIN together
+            // contribute less than 0.1 pA at this bias.
+            let expected = vt * (1e-3 * (0.2_f64 / vt).exp_m1()).ln_1p();
+            close(c.dc(0., &Backend::Auto)?[k], expected, 1e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_rs_preserves_legacy_topology_and_results_bit_for_bit() -> Result<()> {
     for build in [parse_netlist as fn(&str) -> Result<Circuit>, spice] {
         let run = |rs| -> Result<_> {
@@ -200,7 +231,12 @@ fn reverse_bias_sensitivities_follow_the_calibrated_current() -> Result<()> {
 
 #[test]
 fn level_one_avalanche_onset_partials_match_finite_differences() -> Result<()> {
-    check_breakdown_partials([1e-7, 0.027, 47.], -40., 40., 5e-4)
+    check_breakdown_partials([1e-7, 0.027, 47.], -40., 40., 5e-4)?;
+    let vt = 1.380649e-23 / 1.602176634e-19 * 300.15;
+    // Inside the handover and the gain-limited N=2 iteration, respectively.
+    let ibv = 1e-5 * (2.5_f64.exp_m1() + 3.5);
+    check_breakdown_partials([1e-5, vt, 47.], -0.15, 6. * vt, ibv)?;
+    check_breakdown_partials([1e-5, 2. * vt, 47.], -0.45, 0.5, 1e-5 * (0.5 / vt + 0.5))
 }
 
 fn check_breakdown_partials(params: [f64; 3], bias: f64, bv: f64, ibv: f64) -> Result<()> {

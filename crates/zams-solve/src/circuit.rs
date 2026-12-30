@@ -3078,22 +3078,14 @@ impl CircuitBuilder {
         if !isat.is_finite() {
             return Err(error("invalid scaled diode parameters"));
         }
-        // Use the nominal knee to keep the law fixed across temperature.
-        // Below it, or if IS(T) underflows, calibrate directly at -BV.
-        let level_one = model.foundry.is_some()
-            && model
-                .breakdown
-                .is_none_or(|(bv, _)| unit_isat > 0. && bv > 3. * model.vt);
-        let breakdown = model
+        let mut breakdown = model
             .breakdown
-            .map(|(bv, ibv)| -> Result<_> {
-                let mut b = Breakdown::new(bv, ibv, unit_isat, vt)?;
-                if level_one {
-                    b.set_level_one_onset(unit_isat, vt, kelvin)?;
-                }
-                Ok(b)
-            })
+            .map(|(bv, ibv)| Breakdown::new(bv, ibv, unit_isat, vt))
             .transpose()?;
+        let level_one = match &mut breakdown {
+            Some(b) if model.foundry.is_some() => b.set_level_one_onset(unit_isat, vt, kelvin)?,
+            _ => model.foundry.is_some(),
+        };
         if !model.rs.is_finite() || model.rs < 0. {
             return Err(error("diode RS must be finite and nonnegative"));
         }
