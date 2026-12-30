@@ -4443,7 +4443,7 @@ impl Simulator {
     fn adaptive_analog(&self) -> bool {
         self.config.adaptive
             && self.config.noise_seed().is_none()
-            && self.circuit.drivers.is_empty()
+            && !self.circuit.needs_bridge_replay()
     }
 
     fn reduced_step_control(&self) -> bool {
@@ -5579,7 +5579,7 @@ impl Simulator {
         let wiener = cell.is_none() && self.config.noise_seed().is_some();
         // Driven bridges replay the accepted waveform bit for bit. Preserve
         // their in-tolerance roundoff, including on the digital supply.
-        let replay = !c.drivers.is_empty() && !c.traits().osdi;
+        let replay = c.needs_bridge_replay() && !c.traits().osdi;
         // Fill the whole flat RHS in one pass. Only non-storage rows can
         // need the KCL correction, even when a storage charge is exactly zero.
         // A floating KCL sum can include an algebraic source terminal.

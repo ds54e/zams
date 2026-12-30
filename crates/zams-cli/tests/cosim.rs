@@ -261,6 +261,57 @@ mod boundary {
         assert_eq!(scalar(&out, "lo"), 1.);
     }
 
+    fn with_unrelated_output() -> Bench {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(output reg q); initial begin q=0; #1000 q=1; end endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+        );
+        b
+    }
+
+    #[test]
+    fn unrelated_output_preserves_analog_transient_corrections() {
+        let b = with_unrelated_output();
+        for (circuit, expected) in [
+            (
+                "I1 0 o PULSE(-999.7u 1000.3u 0 10n 890n 50n 1u)\nR1 o 0 1meg\nC1 o 0 5n\n\
+                 .ic v(o)=0\n.options method=be reltol=1e-8 vntol=1e-7 abstol=1e-12 trtol=1\n\
+                 .tran 1u 11u 0 500p\n.meas tran final FIND v(o) AT=10u",
+                &[("final", 527.9e-6)][..],
+            ),
+            (
+                "V1 out 0 1\nR1 out 0 100k\nC1 out 0 100m\n\
+                 .options method=trap reltol=1e-8 abstol=1e-15 vntol=1e-10 trtol=1\n\
+                 .tran 10n 100u\n.meas tran imax max i(v1) from=10u\n.meas tran imin min i(v1) from=10u",
+                &[("imax", -10e-6), ("imin", -10e-6)],
+            ),
+            (
+                "V1 a 0 PULSE(0 1 1u .1u .2u 2u 5u)\nR1 b a 100\nC1 a 0 2n\n\
+                 .tran 50n 10u 0 2n\n.meas tran c1 when v(a)=1 cross=1\n.meas tran c2 when v(a)=1 cross=2",
+                &[("c1", 1.1e-6), ("c2", 6.1e-6)],
+            ),
+            (
+                "V1 a 0 PULSE(0 1 10n 10n 10n 40n 100n)\nB1 o 0 V={v(a)>0.6?1:0}\nC1 o 0 10p\n\
+                 .tran 1n 200n\n.meas tran x INTEG v(o) FROM=0 TO=100n",
+                &[("x", 48e-9)],
+            ),
+        ] {
+            b.put(
+                "dut.sp",
+                &format!("independent output\nVdd vdd 0 1\nRq q 0 1meg\n{circuit}\n.end\n"),
+            );
+            let out = repeat(&b, &["--digital-backend", "icarus"]);
+            for &(name, value) in expected {
+                assert!((scalar(&out, name) / value - 1.).abs() < 1e-3, "{out}");
+            }
+        }
+    }
+
     #[test]
     fn bare_defines_have_numeric_values_in_cli_and_filelists() {
         let b = Bench::new();

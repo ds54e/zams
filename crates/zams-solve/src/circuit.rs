@@ -4327,6 +4327,15 @@ impl CircuitBuilder {
             && self
                 .libraries
                 .allows_dc_prediction(&self.voltage_terminals, &self.arenas);
+        // The local ringing screen counts only diagonal magnetic energy.
+        let passive_network = !coupled_windings
+            && self.tlines.is_empty()
+            && self.delay_taps.is_empty()
+            && self.channels.is_empty()
+            && self.controlled_sources == 0
+            && !traits.nonlinear()
+            && self.devices.is_empty()
+            && self.norton_ports.is_empty();
         let laws = DeviceLaws {
             // A PWL input need not produce a linear output through a
             // static I(V) law or behavioral source. Preserve the restart
@@ -4352,16 +4361,8 @@ impl CircuitBuilder {
                 .collect(),
             prediction_topology,
             dc_prediction: prediction_topology && osdi::predictable_models(&self.libraries.recipes),
-            // The local ringing screen counts only diagonal magnetic energy.
-            passive_rlc: !coupled_windings
-                && self.tlines.is_empty()
-                && self.delay_taps.is_empty()
-                && self.channels.is_empty()
-                && self.controlled_sources == 0
-                && !traits.nonlinear()
-                && self.devices.is_empty()
-                && self.norton_ports.is_empty()
-                && self.drivers.is_empty(),
+            passive_rlc: passive_network && self.drivers.is_empty(),
+            passive_network,
             rf_ports: self.rf_ports,
             itl1: self.itl1.unwrap_or(100),
             gmin: self.gmin.unwrap_or(Self::DEFAULT_GMIN),
@@ -4906,6 +4907,7 @@ struct NumericalPlans {
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     feedthrough: std::sync::OnceLock<Vec<Feedthrough>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
+    isolated_storage: std::sync::OnceLock<bool>,
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
     weak_floating_return: std::sync::OnceLock<bool>,
@@ -5076,6 +5078,7 @@ struct DeviceLaws {
     difference_inputs: BTreeMap<Node, [Node; 2]>,
     aperiodic_behavioral_sources: Vec<usize>,
     passive_rlc: bool,
+    passive_network: bool,
     prediction_topology: bool,
     dc_prediction: bool,
     temperature: f64,
@@ -18270,6 +18273,25 @@ impl Circuit {
         }
     }
 
+    // A resistive pad on fixed rails does not drive the transient state of
+    // a separate component. Keep the replay mesh for coupled or purely
+    // algebraic bridges. The partition depends only on structural stamps.
+    pub(crate) fn needs_bridge_replay(&self) -> bool {
+        !self.drivers.is_empty()
+            && !self.core.plans.isolated_storage.get_or_init(|| {
+                if !self.has_storage() || self.traits().osdi {
+                    return false;
+                }
+                let pads: Vec<_> = self.drivers.iter().map(|d| d.pad).collect();
+                self.connected_components(&pads).is_ok_and(|topology| {
+                    topology.components.iter().all(|rows| {
+                        !rows.iter().any(|n| self.core.storage_rows[n.0])
+                            || !pads.iter().any(|pad| rows.binary_search(pad).is_ok())
+                    })
+                })
+            })
+    }
+
     // BE evaluates the conductance at the endpoint. Integrate the known
     // linear forcing separately, so a change of mesh cannot inject charge.
     // Only correct independent currents driving grounded capacitor rows.
@@ -18291,7 +18313,7 @@ impl Circuit {
                     .iter()
                     .any(|&(j, _)| self.source_branch(j))
         };
-        self.core.passive_rlc
+        self.core.passive_network
             && self.core.shorts.is_empty()
             && self.switches.is_empty()
             && p != n
@@ -18299,7 +18321,7 @@ impl Circuit {
             && free_plate(n)
     }
     pub(crate) fn euler_ramp_history(&self, t: f64, end: f64, history: &mut [f64]) -> bool {
-        if !self.core.passive_rlc
+        if !self.core.passive_network
             || !self.core.shorts.is_empty()
             || !self.switches.is_empty()
             || self.core.q.pat.nnz() == 0
