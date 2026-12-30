@@ -239,6 +239,8 @@ enum Binding {
     Direct,
     Resistance(f64),
     Parallel(f64),
+    MosVto,
+    MosKp,
 }
 
 #[derive(PartialEq)]
@@ -252,7 +254,7 @@ impl Binding {
         let fold = |x| match self {
             Self::Resistance(m) => x / m,
             Self::Parallel(m) => x * m,
-            Self::Direct => x,
+            Self::Direct | Self::MosVto | Self::MosKp => x,
         };
         let values = (fold(base), fold(point));
         (values.0 != values.1).then_some(Change {
@@ -261,11 +263,49 @@ impl Binding {
         })
     }
 
-    fn stamp_scale(self) -> f64 {
-        match self {
-            Self::Parallel(m) => m,
-            Self::Direct | Self::Resistance(_) => 1.,
-        }
+    fn is_mos_process(self) -> bool {
+        matches!(self, Self::MosVto | Self::MosKp)
+    }
+}
+
+// At fixed temperature the signed threshold shifts by a constant and
+// mobility scales KP by a constant. Read those constants from the marked
+// assembly once per device, including for shared models with local TEMP.
+// The nonzero tag also determines the KP scale when the card starts at zero.
+struct Column {
+    binding: Binding,
+    scale: f64,
+    offset: f64,
+}
+
+impl Column {
+    fn new(binding: Binding, probe: &str, tag: f64, marked: Option<&Circuit>) -> Result<Self> {
+        let (scale, offset) = match binding {
+            Binding::MosVto | Binding::MosKp => {
+                let mos = probe
+                    .rsplit_once('.')
+                    .and_then(|(name, _)| marked?.mos1_probe(name))
+                    .ok_or_else(|| error(format!("missing MOS1 binding for {probe}")))?;
+                let m = mos.model();
+                if binding == Binding::MosVto {
+                    let sign = if m.kind == crate::MosType::Pmos {
+                        -1.
+                    } else {
+                        1.
+                    };
+                    (1., sign * m.vth - tag)
+                } else {
+                    (m.kp / tag, 0.)
+                }
+            }
+            Binding::Parallel(m) => (m, 0.),
+            Binding::Direct | Binding::Resistance(_) => (1., 0.),
+        };
+        Ok(Self {
+            binding,
+            scale,
+            offset,
+        })
     }
 }
 
@@ -303,7 +343,11 @@ fn changes(base: &SpiceDeck, point: &SpiceDeck) -> Result<BTreeMap<String, Chang
                 if device.kind == kind && device.args.first() == Some(model) {
                     let probe = format!("{}.{suffix}", device.name);
                     let change = Change {
-                        binding: Binding::Direct,
+                        binding: match suffix {
+                            "vth0" => Binding::MosVto,
+                            "kp" => Binding::MosKp,
+                            _ => Binding::Direct,
+                        },
                         values: (*a, *b),
                     };
                     if probes.insert(probe, change).is_some() {
@@ -398,7 +442,7 @@ pub struct SixSigmaDesignAnalyzer<'a> {
     base: SpiceDeck,
     axes: Vec<Axis>,
     probes: Vec<TransientParameter>,
-    bindings: Vec<Binding>,
+    bindings: Vec<Column>,
     draws: usize,
     design: Vec<f64>,
     objective: Objective<'a>,
@@ -467,9 +511,14 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                 {
                     return Err(error(format!("expected direct SPICE bindings for {name}")));
                 }
+                let circuit = copies
+                    .values()
+                    .any(|c| c.binding.is_mos_process())
+                    .then(|| marked.builtin_builder()?.build())
+                    .transpose()?;
                 for (probe, change) in copies {
+                    bindings.push(Column::new(change.binding, &probe, tag, circuit.as_ref())?);
                     probes.push(TransientParameter::Primitive(probe));
-                    bindings.push(change.binding);
                 }
                 axes.push(Axis {
                     name: key,
@@ -553,7 +602,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                         let TransientParameter::Primitive(probe) = &self.probes[j] else {
                             return Err(error("expected a built-in SPICE primitive"));
                         };
-                        let expected = self.bindings[j].change(axis.nominal, x);
+                        let expected = self.bindings[j].binding.change(axis.nominal, x);
                         if observed.remove(probe) != expected {
                             return Err(error(format!("inconsistent SPICE binding for {probe}")));
                         }
@@ -581,11 +630,12 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             let mut derivative = 0.;
             for j in axis.columns.clone() {
                 let column = &columns[j];
-                let scale = self.bindings[j].stamp_scale();
-                let expected = scale * x;
+                let Column { scale, offset, .. } = self.bindings[j];
+                let expected = scale * x + offset;
+                let tolerance = 32. * f64::EPSILON * expected.abs().max(offset.abs());
                 if !column.nominal.is_finite()
                     || !expected.is_finite()
-                    || (column.nominal - expected).abs() > 32. * f64::EPSILON * expected.abs()
+                    || (column.nominal - expected).abs() > tolerance
                 {
                     return Err(error(format!(
                         "{} is not in assembled stamp units",
@@ -1467,6 +1517,82 @@ M2 out minus 0 0 nm w=1u l=1u
         assert_eq!(expected, snapshot(&run(4)?));
         assert_eq!(expected, snapshot(&run(8)?));
         Ok(serial)
+    }
+
+    #[test]
+    fn hot_mos_threshold_spread_matches_the_operating_point_limit() -> Result<()> {
+        let deck = ".param vt=0.5
+V1 g 0 1
+Vdd vdd 0 2
+R1 vdd out 2k
+M1 out g 0 0 n W=10u L=1u
+.model n nmos(level=1 vto={vt} kp=100u lambda=0.05)
+.temp 50
+.op
+.end";
+        let a = SixSigmaDesignAnalyzer::new(
+            deck,
+            &[("vt", Normal(0.02))],
+            &["vt"],
+            Objective::Dc("out"),
+            Spec::Lower(1.68),
+        )?;
+        let mpp = a.solve_mpp(a.nominal_design(), &config(1, 0))?;
+        // A direct DC solve brackets the boundary between 0.4485 and 0.4486 V.
+        assert!((2.57..2.575).contains(&mpp.beta), "{mpp:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn mos_temperature_gradients_match_draw_and_design_perturbations() -> Result<()> {
+        for (kind, sign, temp) in [("nmos", 1., 50.), ("pmos", -1., -20.)] {
+            let deck = format!(
+                ".param vt={} gain=100u
+Vg g 0 {sign}
+Vdd rail 0 {}
+R1 rail out 2k
+M1 out g 0 0 dut w=4u l=1u
+M2 out g 0 0 dut w=6u l=1u temp=85
+.model dut {kind}(level=1 vt0={{vt}} kp={{gain}} lambda=0.05 tnom=30)
+.temp {temp}
+.op
+.end",
+                sign * 0.5,
+                sign * 2.
+            );
+            let a = SixSigmaDesignAnalyzer::new(
+                &deck,
+                &[("vt", Normal(0.02)), ("gain", LogNormal(0.04))],
+                &["vt", "gain"],
+                Objective::Dc("out"),
+                Spec::Lower(0.),
+            )?;
+            let u = [0.35, -0.5];
+            let p = a.nominal_design();
+            let state = a.evaluate(&u, p, Some(CheckpointSchedule::single_sweep(4)?))?;
+            for i in 0..2 {
+                let perturb = |delta: f64, draw: bool| {
+                    let (mut u, mut p) = (u, p.to_vec());
+                    if draw {
+                        u[i] += delta;
+                    } else {
+                        p[i] += delta;
+                    }
+                    a.evaluate(&u, &p, None).map(|s| s.g)
+                };
+                for (draw, step, gradient) in [
+                    (true, 1e-4, state.grad_u[i]),
+                    (false, p[i].abs() * 1e-5, state.grad_p[i]),
+                ] {
+                    let fd = (perturb(step, draw)? - perturb(-step, draw)?) / (2. * step);
+                    assert!(
+                        (gradient / fd - 1.).abs() < 1e-6,
+                        "{kind} {i}: {gradient} vs {fd}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

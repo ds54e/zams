@@ -3848,7 +3848,7 @@ impl SpiceDeck {
         self.check_output(circuit)
     }
 
-    fn builtin_builder(&self) -> Result<CircuitBuilder> {
+    pub(crate) fn builtin_builder(&self) -> Result<CircuitBuilder> {
         let reject = || error("native libraries require the explicit deck builder");
         if !self.libraries.is_empty() {
             return Err(reject());
