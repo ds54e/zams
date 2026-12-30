@@ -17921,8 +17921,13 @@ impl Circuit {
     /// no node can cross the outermost supply. This says nothing about current
     /// peaks, or even the time at which the voltage reaches its maximum.
     pub fn soa_voltage_bound(&self, p: Node, n: Node) -> Option<f64> {
-        let c = &self.core;
         let (node, _) = circuit_components::grounded_rail(p, n)?;
+        let (low, high) = self.soa_rail_range(node)?;
+        Some(low.abs().max(high.abs()))
+    }
+
+    pub(crate) fn soa_rail_range(&self, node: Node) -> Option<(f64, f64)> {
+        let c = &self.core;
         if *c.current_rows.get(node.0)?
             || !c.ic_nodes.is_empty()
             || !c.capacitor_ic.is_empty()
@@ -17945,20 +17950,33 @@ impl Circuit {
         {
             return None;
         }
-        let mut bound = 0_f64;
+        let (mut low, mut high) = (0_f64, 0_f64);
         for law in &c.kvl {
             let (_, _, a, b, _) = c.linear_branches[law.voltage_term];
-            circuit_components::grounded_rail(a, b)?;
-            let peak = match &c.sources[law.source?].2 {
-                Source::Dc(v) => v.abs(),
-                Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) =>
-                    points.iter().map(|(_, v)| v.abs()).fold(0., f64::max),
-                Source::Pulse(p) => p.lo.abs().max(p.hi.abs()),
-                Source::Analytic(w) => w.absolute_bound()?,
+            let (_, sign) = circuit_components::grounded_rail(a, b)?;
+            let mut include = |v: f64| {
+                low = low.min(sign * v);
+                high = high.max(sign * v);
             };
-            bound = bound.max(peak);
+            match &c.sources[law.source?].2 {
+                Source::Dc(v) => include(*v),
+                Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => {
+                    for &(_, v) in points {
+                        include(v);
+                    }
+                }
+                Source::Pulse(p) => {
+                    include(p.lo);
+                    include(p.hi);
+                }
+                Source::Analytic(w) => {
+                    let peak = w.absolute_bound()?;
+                    include(-peak);
+                    include(peak);
+                }
+            }
         }
-        Some(bound)
+        Some((low, high))
     }
 
     pub(crate) fn has_driven_nonlinear_component(&self, time: f64, uic: bool) -> bool {

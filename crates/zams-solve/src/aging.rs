@@ -331,6 +331,31 @@ impl StressVoltage {
         }
     }
 
+    /// Only a terminal that can become the conducting source needs a
+    /// resolved gate bias. A passive DC start can prove that ground stays
+    /// the lower (NMOS) or higher (PMOS) terminal for the entire transient.
+    /// Damage integration still follows both terminals on every step.
+    pub fn resolution_pairs(
+        self,
+        circuit: &crate::Circuit,
+        dc_start: bool,
+    ) -> impl Iterator<Item = (Node, Node)> {
+        let grounded = self.alternate.is_some_and(|(drain, pmos)| {
+            let source = self.pair.1;
+            dc_start
+                && (source == crate::GROUND || drain == crate::GROUND)
+                && circuit
+                    .soa_rail_range(if source == crate::GROUND {
+                        drain
+                    } else {
+                        source
+                    })
+                    .is_some_and(|(lo, hi)| if pmos { hi <= 0. } else { lo >= 0. })
+        });
+        self.pairs()
+            .filter(move |&(_, n)| !grounded || n == crate::GROUND)
+    }
+
     pub fn pairs(self) -> impl Iterator<Item = (Node, Node)> {
         std::iter::once(self.pair).chain(self.alternate.map(|(d, _)| (self.pair.0, d)))
     }
@@ -618,6 +643,28 @@ mod tests {
             last: [v1, -0.01].into(),
             method: crate::Method::TrBdf2,
         }
+    }
+
+    #[test]
+    fn bti_resolution_requires_proof_of_the_active_terminal() -> Result<()> {
+        for pmos in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let gate = b.node("g");
+            let out = b.node("out");
+            let (p, n) = if pmos { (GROUND, gate) } else { (gate, GROUND) };
+            b.voltage(p, n, Source::Pwl(vec![(0., 0.), (1., 1.)]));
+            b.resistor(gate, out, 1e3);
+            b.capacitor(out, GROUND, 1e-12);
+            let c = b.build()?;
+            for (d, s) in [(out, GROUND), (GROUND, out)] {
+                let v = StressVoltage::mos1(gate, d, s, pmos);
+                assert!(v.resolution_pairs(&c, true).eq([(gate, GROUND)]));
+                assert!(v.resolution_pairs(&c, false).eq(v.pairs()));
+                let opposite = StressVoltage::mos1(gate, d, s, !pmos);
+                assert!(opposite.resolution_pairs(&c, true).eq(opposite.pairs()));
+            }
+        }
+        Ok(())
     }
 
     #[test]
