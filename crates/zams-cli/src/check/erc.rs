@@ -397,8 +397,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         mos: None,
         law: None,
     }));
-    let mut swing = 0.;
-    let mut negative_rail = 0_f64;
     let mut rails = BTreeMap::from([("0", 0.)]);
     let mut domains = rails.clone();
     let mut swing_known = true;
@@ -413,22 +411,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         match *p.pins.as_slice() {
             [a, "0"] if a != "0" => {
                 rails.insert(a, v);
-                if let Some((low, high)) = c.source_levels(p.name) {
+                if let Some(high) = c.source_high(p.name) {
                     domains.insert(a, high);
-                    // A negative DC bias alone does not move positive logic.
-                    negative_rail = negative_rail.min(low);
-                    let base = low.min(0.);
-                    let width = high - base;
-                    if width > swing || width == swing && base < l.vss {
-                        swing = width;
-                        l.vss = base;
-                    }
                 } else {
                     report.missing(LEVEL, p, "a finite high level");
-                    if l.vdd == 0. {
-                        swing_known = false;
-                        report.missing(SLEW, p, "a finite high level");
-                    }
+                    swing_known = false;
                 }
             }
             ["0", b] if b != "0" => {
@@ -440,20 +427,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             _ => (),
         }
     }
-    // Keep the established slew reference separate from reversed DC biases.
-    if l.vdd == 0. && swing_known {
-        l.vdd = if report.rules.contains_key(&SLEW) {
-            if swing > 0. {
-                swing
-            } else {
-                -negative_rail
-            }
-        } else {
-            domains.values().copied().fold(0., f64::max)
-        };
-    }
-    if negative_rail < 0. && l.vss == 0. {
-        l.vss = -l.vdd;
+    if report.rules.contains_key(&SLEW) {
+        l.slew_reference(&parts, &c, &mut report);
+    } else if l.vdd == 0. && swing_known {
+        l.vdd = domains.values().copied().fold(0., f64::max);
     }
     domains.extend(reversed);
     if report.rules.keys().any(|&i| i <= BULK) {
@@ -1109,6 +1086,63 @@ fn origin<'a>(parts: &[Part<'a>], node: &str) -> Option<&'a SourceLine> {
         .and_then(|p| p.loc)
 }
 impl Limits {
+    fn slew_reference(&mut self, parts: &[Part], c: &Circuit, out: &mut Report) {
+        // V(a) - V(b) is the source waveform. Walk only the component tied
+        // to ground, reversing both the sign and the extrema when needed.
+        let mut links = BTreeMap::new();
+        // The inventory also classifies behavioral voltage outputs as 'v'.
+        for p in parts
+            .iter()
+            .filter(|p| p.kind == 'v' && c.source_bias(p.name, 0., false).is_some())
+        {
+            let &[a, b] = p.pins.as_slice() else { continue };
+            links.entry(b).or_insert_with(Vec::new).push((a, p, false));
+            links.entry(a).or_insert_with(Vec::new).push((b, p, true));
+        }
+        let mut seen = BTreeSet::from(["0"]);
+        let mut stack = vec![("0", 0., 0.)];
+        let mut swing = 0.;
+        let mut negative_rail = 0_f64;
+        while let Some((node, min, max)) = stack.pop() {
+            for &(other, p, reverse) in links.get(node).into_iter().flatten() {
+                if !seen.insert(other) {
+                    continue;
+                }
+                // Two varying sources need not attain their extrema together.
+                let Some((lo, hi)) = c
+                    .source_levels(p.name)
+                    .filter(|(lo, hi)| min == max || lo == hi)
+                else {
+                    if self.vdd == 0. {
+                        out.missing(SLEW, p, "a finite ground-referenced swing");
+                        return;
+                    }
+                    continue;
+                };
+                let (low, high) = if reverse {
+                    (min - hi, max - lo)
+                } else {
+                    (min + lo, max + hi)
+                };
+                stack.push((other, low, high));
+                // A negative DC bias alone does not move positive logic.
+                negative_rail = negative_rail.min(low);
+                let base = low.min(0.);
+                let width = high - base;
+                if width > swing || width == swing && base < self.vss {
+                    swing = width;
+                    self.vss = base;
+                }
+            }
+        }
+        if self.vdd == 0. {
+            self.vdd = if swing > 0. { swing } else { -negative_rail };
+        }
+        if negative_rail < 0. && self.vss == 0. {
+            self.vss = -self.vdd;
+        }
+    }
+
     fn selected(&self, node: &str) -> bool {
         self.node.as_ref().is_none_or(|n| n == node)
     }

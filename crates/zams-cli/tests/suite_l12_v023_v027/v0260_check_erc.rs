@@ -1219,3 +1219,28 @@ fn slew_measures_the_swing_from_a_negative_low() {
     let d = mixed.deterministic(&args[..5], 1);
     assert_eq!(d["summary"]["violations"].number(), 2.);
 }
+
+#[test]
+fn slew_follows_reversed_and_stacked_supplies() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "o",
+    ];
+    for supply in [
+        "Vdd 0 vdd -3.3",
+        "Va va 0 1.2\nVdd vdd va 2.1",
+        "Vdd va vdd -2.1\nVa 0 va -1.2",
+        "Vdd vdd 0 3.3",
+    ] {
+        let f = Fixture::new(&format!(
+            "inverter\n{supply}\nVin in 0 pulse(0 1.2 20n 0.1n 0.1n 100n 300n)\n\
+             M1 o in 0 0 nm w=1000u l=1u\nRl vdd o 5k\nCl o 0 1p\n\
+             .model nm nmos level=1 vto=0.5 kp=200u\n.tran 0.5n 250n\n.end\n"
+        ));
+        let d = f.deterministic(&args, 1);
+        assert!((d["summary"]["vdd"].number() - 3.3).abs() < 1e-12);
+        // The pull-up charges the output through 5 kohm and 1 pF.
+        let rise = d["checks"].array()[1]["value"].number();
+        assert!((rise - 5e-9 * 9_f64.ln()).abs() < 0.05e-9);
+        f.deterministic(&[&args[..], &["--vdd", "1.2"]].concat(), 0);
+    }
+}

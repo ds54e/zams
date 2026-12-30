@@ -82,8 +82,10 @@ With `--parasitics FILE`, ERC follows SPEF and DSPF resistors to device pins.
 
 `level_shifter` and the default `slew` swing use ground-referenced source
 highs. SIN and SFFM use offset plus absolute amplitude, EXP the higher
-level and AM the upper envelope. Use `--vdd` to set the swing for a
-specific domain or when a source has no finite high level. For a waveform
+level and AM the upper envelope. For `slew`, either terminal may be grounded
+and a stack of DC sources adds with the sign of each voltage drop. Use
+`--vdd` to select a swing when sources belong to different domains, a source
+has no finite high level or a stack has multiple varying sources. For a waveform
 with a negative low, `slew` measures the swing from that low. For example,
 a −1.2 V to 0 V signal crosses −1.08 V and −0.12 V with `--vdd 1.2`.
 Positive and negative ground-referenced logic use separate threshold bands.
