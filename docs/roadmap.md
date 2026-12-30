@@ -4,7 +4,7 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.71.0
+## v0.72.0
 
 Record reproducible accuracy and phase-timing baselines for the current
 solver. Use them to evaluate changes to workspace package boundaries.

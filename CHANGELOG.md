@@ -2,6 +2,17 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.71.0] (2026-12-31)
+
+The seven Group A waves improve transient accuracy, device measurements and RF analyses. See the [release notes](.github/release-notes/v0.71.0.md) for changes to startup currents and noise results.
+
+- **DC and startup.** Preserve weak returns behind low-resistance leads, sum parallel winding currents under UIC, conserve impulse charge through current controls and derivative rows, and start sampled and crossing noise from the declared state. Refs #1487, #1509, #1455, #1456.
+- **Adaptive transients.** Check Trap restarts with nonlinear charge, winding flux and rate reversals. Resolve slow transformer ramps, Gear output curvature, branch and supply currents, behavioral time comparisons, repeating PWL resets and delay arrivals. Refs #1442, #1444, #1424, #1425, #1586, #1596, #1439, #1452, #1697.
+- **Models and hierarchy.** Scope inline Spectre primaries and binned model edits. Use the conducting MOS1 terminal for BTI, replay private-terminal bias, initialize StrongARM tail sensitivities, calibrate diode breakdown across temperature and measure IBIS crossings before resampling. Reject unsupported global shunts. Refs #1416, #1470, #1426, #1710, #1548, #1602, #1488, #1369.
+- **OSDI and operating points.** Use the solved analysis for saved variables and noise mode for noise transfer. Preserve coupled jump equations, resolve static ramp samples and exclude nonlinear flow inputs from voltage-based reuse. Count device copies once, scale PSP103 outputs, normalize BSIM6 PMOS thresholds and pair intrinsic transconductance with input charge for fT. Refs #1432, #1423, #1458, #1707, #1441, #1497, #1717, #1498, #1709.
+- **Transfer and passive networks.** Follow Spectre sweep and alter grids in XF, refine STB crossing brackets and check FFT harmonics against dense samples. Scale mismatched RLGC lines, check reflected voltage and current in passive fits and limit steps at switched edges. Refs #1410, #1383, #1413, #1453, #1508, #1472.
+- **RF and noise.** Carry port phasors into PAC, reject unresolved mixer conversion and unsupported passive noise sensitivities, and honor port temperature and resistor noise length. Match thermal modes to the timing adjoint and account for offset-dependent bias response in phase noise. Refs #1486, #1689, #1366, #1626, #1718, #1690, #1720, #1722.
+
 ## 0.70.0 (2026-12-31)
 
 Zams tightens verification and isolates co-simulation runner builds. See the [release notes](.github/release-notes/v0.70.0.md) for checks that can now reject a previously passing result.
