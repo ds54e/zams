@@ -1484,6 +1484,33 @@ print v(b)
             assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
         });
     }
+    // The implicit point must see the original R2, even when revisiting
+    // an earlier arm. Both visits must survive in the same output file.
+    for (points, expected) in [
+        ("1 0", vec![(1, 0.75), (0, 0.5)]),
+        ("0 1 0", vec![(0, 0.5), (1, 0.75), (0, 0.5)]),
+    ] {
+        let b = Bench::new();
+        success(
+            b.command(&format!("{deck}\n.step param debug list {points}\n.end"))
+                .args(["bench.sp", "-o", "points.csv"])
+                .output()
+                .unwrap(),
+        );
+        let csv = b.read("points.csv");
+        let mut rows = csv.lines();
+        assert_eq!(rows.next(), Some("debug,v(a),v(b),i(v1)"));
+        let points = rows
+            .map(|row| {
+                let mut cells = row.split(',');
+                (
+                    cells.next().unwrap().parse::<i32>().unwrap(),
+                    cells.nth(1).unwrap().parse::<f64>().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(points, expected, "{csv}");
+    }
     let arms = deck.replace(
         ".endif\n.op",
         ".else\n.control\nalter r2=9k\nop\nprint v(b)\n.endc\n.endif",

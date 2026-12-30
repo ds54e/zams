@@ -3175,6 +3175,41 @@ mod tests {
     }
 
     #[test]
+    fn issue_1398_empty_conditional_schedule_is_an_error() -> Result<()> {
+        crate::command_tests::isolated(&[], || {
+            let path = Path::new("conditional.sp");
+            fs::write(
+                path,
+                "conditional
+.param debug=0
+V1 a 0 1
+R1 a 0 1k
+.step param debug list 1 0
+.if debug
+.control
+op
+print v(a)
+.endc
+.endif
+.op
+.end",
+            )?;
+            let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
+            assert_eq!(plan.cases.len(), 2);
+            plan.schedule.points.clear();
+            let err = plan
+                .execute(&mut Report::new("batch"), &mut vec![])
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("empty conditional control schedule"),
+                "{err}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn bisection_binds_expressions_at_each_point() -> Result<()> {
         let deck = ".param x=opt1('vmax/2',min(0,vt),{vmax})
 .param vt=0.8 vmax='2*vt'

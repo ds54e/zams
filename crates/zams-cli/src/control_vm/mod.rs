@@ -1590,6 +1590,9 @@ pub(super) fn execute(
     // Reuse compiled scripts, but run a returning .if arm at its position
     // in the grid, after the intervening program or implicit deck analysis.
     let grouped = !scoped && plan.cases.len() > 1;
+    if (grouped || plan.schedule.ends.len() > 1) && plan.schedule.points.is_empty() {
+        return Err("empty conditional control schedule".into());
+    }
     let count = if grouped {
         plan.schedule.points.len()
     } else {
@@ -1599,6 +1602,9 @@ pub(super) fn execute(
     while next < count {
         if next > 0 {
             plan.cards.sets.clone_from(&sets);
+            // An unscripted arm bypasses State::configure, so it cannot
+            // replace the previous program's device edits itself.
+            plan.cards.device_edits.clear();
             plan.flags.clone_from(&plan.options.overrides);
         }
         let ordinal = if grouped {
