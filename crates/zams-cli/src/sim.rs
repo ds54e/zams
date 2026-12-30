@@ -124,6 +124,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --info-out FILE      Write zams.info/1 JSON for Spectre tran infotimes and infoname
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
+  --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
   --flight-record FILE Write a binary step trace (.zfr) for reproducibility diagnostics
   --error-bars 'NAME <= X[, ...]'
                        Grade .meas tran results against limits with numerical error bars.

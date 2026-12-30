@@ -1,12 +1,7 @@
 //! Bind extraction terminals while the deck still has per-instance connections.
 //! Rewriting a subcircuit call leaves other calls to the same cell independent.
 use super::{literal, Network};
-use crate::{
-    cards::split,
-    devices::{laplace, poly, source_pair, table},
-    front::header,
-    Result,
-};
+use crate::{cards::split, front::header, Result};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use zams_solve::{escape_spice_name, SpiceLine};
@@ -812,39 +807,9 @@ impl PinBindings<'_> {
         }
         let mut terminals: Vec<_> = words.by_ref().take(count).collect();
         if matches!(kind, b'e' | b'g') {
-            let (p, n, tail) = source_pair(instance, args, "output")?;
-            // Recognition and replacement offsets must both refer to line.text.
-            let delay = crate::cards::scalar_option(tail, "TD")?;
-            let tail = match delay {
-                Some((before, _, after)) if before.trim().is_empty() => {
-                    after.trim_start_matches(|c: char| c.is_whitespace() || c == ',')
-                }
-                _ => tail,
-            };
-            if let Some(card) = laplace::Card::recognize(tail)? {
-                terminals = vec![p, n, card.input[0], card.input[1]];
-            } else if let Some(args) = poly::arguments(tail) {
-                terminals = vec![p, n];
-                terminals.extend(poly::parse(args)?.controls.into_iter().flatten());
-            } else if crate::devices::eg_value(tail).is_some() {
-                terminals = vec![p, n];
-            } else if let Some(card) = table::Card::recognize(tail) {
-                terminals = vec![p, n];
-                terminals.extend(card.control_pins());
-            } else {
-                // A TD assignment can also sit between the two control pins.
-                let (cp, cn, _) = match delay {
-                    Some((before, _, after))
-                        if crate::cards::positional(before).1.is_empty()
-                            && !before.trim().is_empty() =>
-                    {
-                        let (cn, rest) = crate::cards::positional(after);
-                        (crate::cards::positional(before).0, cn, rest)
-                    }
-                    _ => source_pair(instance, tail, "control")?,
-                };
-                terminals = vec![p, n, cp, cn];
-            }
+            let (p, n, tail) = crate::devices::source_pair(instance, args, "output")?;
+            terminals = vec![p, n];
+            terminals.extend(crate::devices::eg_control_pins(instance, tail)?);
         }
         self.rewrite(line, instance, bindings, &terminals, port_names, resolve)
     }

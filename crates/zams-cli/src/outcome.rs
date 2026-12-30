@@ -502,6 +502,20 @@ pub fn artifact(path: &std::path::Path, source: &std::path::Path, complete: bool
     Ok(())
 }
 
+// Child startup messages describe the invocation. Forward them verbatim
+// before adding a corner or worker label to the child's own diagnostic.
+pub fn child_diagnostics(stderr: &[u8]) -> &[u8] {
+    let mut rest = stderr;
+    for line in stderr.split_inclusive(|&b| b == b'\n') {
+        if !line.starts_with(b"OSDI realpath=") && !line.starts_with(b"note: ignored ") {
+            break;
+        }
+        let _ = io::stderr().write_all(line);
+        rest = &rest[line.len()..];
+    }
+    rest
+}
+
 pub struct Writer;
 pub fn stdout() -> Writer {
     Writer

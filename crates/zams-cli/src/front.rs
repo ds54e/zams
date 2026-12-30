@@ -60,7 +60,9 @@ use crate::spectre::{
 };
 pub(crate) use sources::{has_pattern, is_voltage_port, prefix as source_prefix, Sources};
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
-pub(crate) use subcircuits::{global_node_devices, lexical_scopes, ReferenceHierarchy};
+pub(crate) use subcircuits::{
+    global_node_devices, lexical_scopes, port_scopes, PortScope, ReferenceHierarchy,
+};
 mod instance;
 pub(crate) use instance::parasitics::{Kind as ParasiticKind, Lexer as ParasiticLexer};
 pub(crate) mod views;
@@ -9576,7 +9578,7 @@ impl ModelRouter {
                 .model_names()
                 .any(|n| n.eq_ignore_ascii_case("bsim4va"))
             {
-                return Err(format!("{}: legacy bsim4va is unsupported. Build bsim4_ecl.osdi with crates/zams-osdi/pdk/prepare_bsim4_ecl.py and load it with --osdi", path.display()).into());
+                return Err(format!("{}: legacy bsim4va is unsupported. Build bsim4_ecl.osdi with crates/zams-osdi/pdk/prepare_bsim4_ecl.py and load it with --osdi", zams_osdi::diagnostic_path(path)).into());
             }
             libraries.push(library);
         }

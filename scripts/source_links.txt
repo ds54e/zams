@@ -47,6 +47,7 @@ crates/zams-cli/src/front/instance.rs path crates/zams-cli/src/front/parasitics.
 crates/zams-cli/src/front/router_tests.rs path crates/zams-cli/src/front/pdk_mismatch_audit.rs
 crates/zams-cli/src/lib.rs path crates/zams-cli/src/bin/bench/vacask/deck.rs
 crates/zams-cli/src/lib.rs path crates/zams-cli/src/cosim/map_v4.rs
+crates/zams-cli/src/lib.rs path crates/zams-cli/src/cosim/oscillation.rs
 crates/zams-cli/src/pdk_install.rs path crates/zams-cli/src/portable_sha.rs
 crates/zams-cli/tests/char_power.rs path crates/zams-cli/src/characterize/cells.rs
 crates/zams-cli/tests/suite_l12_v023_v027/v025_contract_and_robustness.rs path crates/zams-cli/src/bin/bench/vacask/raw.rs

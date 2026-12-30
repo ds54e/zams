@@ -2,7 +2,6 @@
 use super::*;
 use crate::fingerprint::Digest;
 use crate::integrate::BypassSnapshot;
-use std::path::{Path, PathBuf};
 use zams_osdi::OsdiLibrary;
 
 #[path = "../../zams-cli/src/compile/sha256.rs"]
@@ -752,27 +751,17 @@ impl Circuit {
         }
         let mut hashes = BTreeMap::new();
         for (recipe, _) in self.core.recipes.iter() {
-            hashes.insert(recipe.library.sha256()?, None);
-        }
-        let mut missing = hashes.len();
-        let mut paths = loaded_library_paths();
-        // OSDI libraries can also be ordinary .so or .dll files.
-        let priority = |p: &Path| {
-            p.extension()
-                .is_none_or(|ext| !ext.eq_ignore_ascii_case("osdi"))
-        };
-        paths.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.cmp(b)));
-        paths.dedup();
-        for (digest, fnv) in paths.iter().filter_map(|path| library_hashes(path)) {
-            if let Some(slot @ None) = hashes.get_mut(digest.as_str()) {
-                *slot = Some(fnv);
-                missing -= 1;
-                if missing == 0 {
-                    return self.osdi_fingerprint(|lib| hashes[lib.sha256()?]);
+            let lib = &recipe.library;
+            let expected = lib.sha256()?;
+            if let std::collections::btree_map::Entry::Vacant(slot) = hashes.entry(expected) {
+                let (digest, fnv) = library_hashes(lib.open_image().ok()?)?;
+                if digest != expected {
+                    return None;
                 }
+                slot.insert(fnv);
             }
         }
-        None
+        self.osdi_fingerprint(|lib| hashes.get(lib.sha256()?).copied())
     }
 
     pub(crate) fn osdi_fingerprint(
@@ -1236,7 +1225,7 @@ fn default_osdi_simparams_preserve_checkpoint_stream() {
 
 // Bind the exact bytes folded into FNV to the resident image's full SHA-256.
 // A path may have been replaced since load. Stream both in a single pass.
-fn library_hashes(path: &Path) -> Option<(String, u64)> {
+fn library_hashes(file: std::fs::File) -> Option<(String, u64)> {
     use std::io::{BufReader, Read};
     struct Image {
         file: std::fs::File,
@@ -1249,81 +1238,12 @@ fn library_hashes(path: &Path) -> Option<(String, u64)> {
             Ok(n)
         }
     }
-    if !path.is_file() {
-        return None;
-    }
     let mut image = Image {
-        file: std::fs::File::open(path).ok()?,
+        file,
         fnv: crate::FNV_OFFSET,
     };
     let digest = sha256::digest(BufReader::new(&mut image)).ok()?;
     Some((digest, image.fnv))
-}
-
-// The recipe holds an OsdiLibrary with the full digest but no public path.
-// Use the loader's recorded paths as candidates only, never as identities.
-#[cfg(target_os = "linux")]
-fn loaded_library_paths() -> Vec<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let maps = std::fs::read("/proc/self/maps").unwrap_or_default();
-    maps.split(|&b| b == b'\n')
-        .filter_map(|line| {
-            let perms = line.split(|&b| b == b' ').nth(1)?;
-            if perms.get(2) != Some(&b'x') {
-                return None;
-            }
-            let start = line.iter().position(|&b| b == b'/')?;
-            Some(std::ffi::OsStr::from_bytes(&line[start..]).into())
-        })
-        .collect()
-}
-
-#[cfg(windows)]
-fn loaded_library_paths() -> Vec<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn K32EnumProcessModules(
-            process: isize,
-            modules: *mut isize,
-            size: u32,
-            needed: *mut u32,
-        ) -> i32;
-        fn GetModuleFileNameW(module: isize, name: *mut u16, size: u32) -> u32;
-    }
-    let mut modules = vec![0isize; 128];
-    loop {
-        let mut needed = 0;
-        let size = std::mem::size_of_val(&modules[..]) as u32;
-        // SAFETY: The buffer holds size bytes and needed is a writable DWORD.
-        if unsafe {
-            K32EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), size, &mut needed)
-        } == 0
-        {
-            return Vec::new();
-        }
-        modules.resize(needed as usize / size_of::<isize>(), 0);
-        if needed <= size {
-            break;
-        }
-    }
-    let mut name = vec![0u16; 32768];
-    modules
-        .into_iter()
-        .filter_map(|module| {
-            // SAFETY: The module handle is passed back to Windows, and the
-            // writable buffer size is measured in UTF-16 code units.
-            let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) }
-                as usize;
-            (n > 0 && n < name.len()).then(|| std::ffi::OsString::from_wide(&name[..n]).into())
-        })
-        .collect()
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn loaded_library_paths() -> Vec<PathBuf> {
-    Vec::new()
 }
 
 #[test]

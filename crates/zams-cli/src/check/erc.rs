@@ -1,5 +1,6 @@
 //! Electrical rule checks over elaborated devices and accepted transient steps.
 mod gth;
+mod ports;
 
 use crate::{
     deck,
@@ -18,7 +19,7 @@ use zams_solve::{
     TerminalCaps,
 };
 
-const RULES: [&str; 8] = [
+const DEFAULT_RULES: [&str; 8] = [
     "floating_gate",
     "level_shifter",
     "bulk_diode",
@@ -62,10 +63,10 @@ impl Report {
         if !self.rules.contains_key(&rule) {
             return;
         }
-        let message = format!("{} lacks {quantity} for {}", p.name, RULES[rule]);
+        let message = format!("{} lacks {quantity} for {}", p.name, DEFAULT_RULES[rule]);
         if self.rules[&rule].reason.is_none() {
             outcome::report().diagnostic_at(
-                RULES[rule],
+                DEFAULT_RULES[rule],
                 "warning",
                 Located::new(p.loc, p.name, None),
                 &message,
@@ -108,8 +109,8 @@ impl Report {
             return;
         }
         let mut hit = Check::new(
-            format!("{}({object})", RULES[rule]),
-            RULES[rule],
+            format!("{}({object})", DEFAULT_RULES[rule]),
+            DEFAULT_RULES[rule],
             Exit::Fail,
         );
         hit.t_s = Some(time);
@@ -125,9 +126,12 @@ impl Report {
         } else {
             format!("{value:e} {unit}")
         };
-        let msg = format!("{} on {object} at {time:e} s ({detail})", RULES[rule]);
+        let msg = format!(
+            "{} on {object} at {time:e} s ({detail})",
+            DEFAULT_RULES[rule]
+        );
         outcome::report().diagnostic_at(
-            RULES[rule],
+            DEFAULT_RULES[rule],
             "error",
             Located::new(loc, object, Some(time)),
             &msg,
@@ -286,12 +290,14 @@ fn extracted_wires(deck: &deck::LoadedDeck) -> Result<Vec<Wire<'_>>> {
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let mut ignored = Vec::new();
     let Some(f) = crate::parse_flags_with_inputs(
         args,
         &[
             "--erc",
             "--netlist",
             "--rules",
+            "--ignore-port",
             "--rule",
             "--threads",
             "--osdi",
@@ -307,7 +313,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--node",
             "--vdd",
         ],
-        |_, _| false,
+        |flag, pattern| {
+            if flag == "--ignore-port" {
+                ignored.push(pattern.to_owned());
+                true
+            } else {
+                false
+            }
+        },
         |arg| {
             crate::DECK_GRAMMAR
                 .positional("check --erc", arg)
@@ -329,13 +342,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .get("--rules")
         .or_else(|| f.get("--rule"))
         .cloned()
-        .unwrap_or_else(|| RULES.join(","));
-    for name in list.split(',') {
-        let i = RULES
-            .iter()
-            .position(|v| *v == name)
-            .ok_or_else(|| format!("unknown ERC rule {name}"))?;
-        report.rules.insert(i, Check::new(name, "erc", Exit::Ok));
+        .unwrap_or_else(|| DEFAULT_RULES.join(","));
+    for selection in list.split(',') {
+        let names = if selection == "pex_ports" {
+            &ports::RULES[..]
+        } else {
+            std::slice::from_ref(&selection)
+        };
+        for &name in names {
+            let i = DEFAULT_RULES
+                .iter()
+                .chain(&ports::RULES)
+                .position(|v| *v == name)
+                .ok_or_else(|| format!("unknown ERC rule {name}"))?;
+            report.rules.insert(i, Check::new(name, "erc", Exit::Ok));
+        }
     }
     let number = |key: &str, default: f64| -> Result<f64> {
         let v = f.get(key).map_or(Ok(default), |v| crate::number(key, v))?;
@@ -367,7 +388,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let path = Path::new(f.get("--netlist").ok_or("missing --netlist")?);
     outcome::phase(Exit::Input);
-    let deck = if report.rules.keys().any(|&i| i >= BULK) {
+    if !ignored.is_empty() || report.rules.keys().any(|&i| i >= DEFAULT_RULES.len()) {
+        ports::check(path, &ignored, &mut report)?;
+        if report.rules.keys().all(|&i| i >= DEFAULT_RULES.len()) {
+            return report.finish();
+        }
+    }
+    let deck = if report.rules.range(BULK..=SLEW).next().is_some() {
         deck::load_transient_deck(path, &f)?
     } else {
         deck::load_deck(path, &f)?
@@ -501,7 +528,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         outcome::field(k, crate::json_number(Some(v)));
     }
     static_checks(&parts, &deck, &c, &rails, domains, &mut report);
-    let dynamic = report.rules.keys().any(|&i| i >= HIGHZ);
+    let dynamic = report.rules.range(HIGHZ..=SLEW).next().is_some();
     let need_bias = parts.iter().any(|p| {
         p.kind == 'm'
             && p.pins
@@ -558,7 +585,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         };
         if let Err(e) = run() {
             let first = if transient_bulk { BULK } else { HIGHZ };
-            for i in first..RULES.len() {
+            for i in first..DEFAULT_RULES.len() {
                 report.unknown(i, &format!("No complete trajectory: {e}"));
             }
         }

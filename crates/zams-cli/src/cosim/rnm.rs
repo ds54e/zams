@@ -298,9 +298,11 @@ impl Rnm {
             let repeat = changed && watch.older.is_some_and(|(_, v, d)| v == bits && d == drive);
             watch.repeats = if repeat { watch.repeats + 1 } else { 0 };
             if watch.repeats >= 32 {
+                let name = &self.senses[*sense].0;
+                let last = f64::from_bits(watch.last.unwrap().1);
+                let value = f64::from_bits(bits);
                 return Err(format!(
-                    "COSIM-OSC: EEnet {} repeats a two-cycle at tick {tick}",
-                    self.senses[*sense].0
+                    "COSIM-OSC: EEnet {name} repeats a two-cycle at tick {tick}\ntime=tick {tick} delta_iterations=0 oscillating_pins=[{name}] recent=[{name}={last},{value}] x_toggle=false"
                 )
                 .into());
             }

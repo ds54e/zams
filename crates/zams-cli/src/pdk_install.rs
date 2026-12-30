@@ -815,7 +815,10 @@ pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: boo
         })
         .map_err(|e| {
             let message = if structured {
-                format!("osdi_probe_failed {}: {e}", path.display())
+                format!(
+                    "osdi_probe_failed {}: {e}",
+                    zams_osdi::diagnostic_path(path)
+                )
             } else {
                 e.to_string()
             };

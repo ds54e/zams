@@ -25,18 +25,35 @@ module zams_cosim_harness;
     @BINDINGS@
     @OBSERVER@
 
+    // Keep four changes local to the peer. Only an exhausted delta limit
+    // sends them to the host, before the existing UNSETTLED frame.
+    reg [@DRIVE_MSB@:0] osc_0, osc_1, osc_2, osc_3;
+    task remember_drives;
+        begin
+            osc_0 = osc_1;
+            osc_1 = osc_2;
+            osc_2 = osc_3;
+            osc_3 = @DRIVES@;
+        end
+    endtask
+
     `ifdef ZAMS_VPI
     reg vpi_kick = 0;
-    always @(@WATCH@) $zams_watch_dirty;
+    always @(@WATCH@) begin
+        remember_drives;
+        $zams_watch_dirty;
+    end
     `else
     // Track the same final value that $strobe prints, including cascaded NBAs.
     // Changes during the ACK delay belong to the next whole-tick exchange.
     always @(@WATCH@) begin
         if ($time == tick * quantum_fs) begin
+            remember_drives;
             strobed_drives = @WATCH@;
             changes = changes + 1;
-            if (changes == 64) begin
-                $display("\nZAMS_COSIM %0d UNSETTLED", tick);
+            if (changes == @MAX_DELTAS@) begin
+                $display("\nZAMS_COSIM_OSC %b\nZAMS_COSIM_OSC %b\nZAMS_COSIM_OSC %b\nZAMS_COSIM_OSC %b", osc_0, osc_1, osc_2, osc_3);
+                $display("ZAMS_COSIM %0d UNSETTLED", tick);
                 $fflush();
                 $fatal(1, "cosim drives did not settle");
             end

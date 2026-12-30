@@ -600,3 +600,119 @@ send(b"ZAMS_COSIM 0 1")"#,
         }
     }
 }
+
+fn delta_case(dut: &str, expected: Option<&str>) {
+    let b = Bench::new();
+    b.put("delta.sp", "delta\nVdd vdd 0 1\nVen en 0 PWL(0 0 2p 0 3p 1)\nR1 q 0 1k\nR2 qb 0 1k\n.tran 1p 8p\n.end\n");
+    b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"en","node":"en"}],"d2a":[{"port":"qb","node":"qb"},{"port":"q","node":"q"}]}}}"#);
+    b.put("dut.sv", dut);
+    for sync in ["sv", "vpi"] {
+        let out = b.cosim("delta.sp", &["--sync", sync, "--sv-backend", "icarus"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        if let Some(pins) = expected {
+            assert_eq!(out.status.code(), Some(4), "{out:?}");
+            let diagnostic = err.split_once("COSIM-OSC: ").unwrap().1;
+            let (line, detail) = diagnostic.split_once('\n').unwrap();
+            let time = line
+                .strip_prefix("cosim drives did not settle at ")
+                .unwrap();
+            assert!(
+                detail.starts_with(&format!(
+                    "time={time} delta_iterations=64 oscillating_pins=[{pins}]"
+                )),
+                "{err}"
+            );
+            assert!(
+                detail.contains("q=0101") || detail.contains("q=1010"),
+                "{err}"
+            );
+            assert!(detail.contains("x_toggle=false"), "{err}");
+        } else {
+            assert!(
+                out.status.success() && !err.contains("COSIM-OSC"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delta_missing_last_vpi_sample_still_reports_unsettled() {
+    let b = Bench::new();
+    inverter(&b);
+    b.put(
+        "dut.sv",
+        r#"`timescale 1fs/1fs
+module sar(input cmp,rail,zero, output reg drv=0);
+    initial #1 drv <= 1;
+    always @(drv) if ($time != 0) drv <= ~drv;
+endmodule"#,
+    );
+    // Hide only the fourth register from VPI to catch partial sample frames.
+    executable::write(
+        &b.0.join("compiler"),
+        r#"#!/bin/sh
+set -e
+for src do
+    case "$src" in
+        */cosim.sv)
+            sed 's/osc_3/hidden_sample/g' "$src" > "$src.tmp"
+            mv "$src.tmp" "$src"
+            ;;
+    esac
+done
+exec iverilog "$@"
+"#,
+    )
+    .unwrap();
+    let out = b.cosim(
+        "inverter.cir",
+        &[
+            "--sync",
+            "vpi",
+            "--sv-backend",
+            "icarus",
+            "--sv-bin",
+            "./compiler",
+        ],
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{log}");
+    assert!(
+        log.contains("COSIM-OSC: cosim drives did not settle at 1 ps"),
+        "{log}"
+    );
+    assert!(log.contains("oscillating_pins=[] recent=[]"), "{log}");
+}
+
+#[test]
+fn delta_nand_feedback_after_enable() {
+    // At en=0 the unconditional primitive establishes q=1. The other
+    // output remains X throughout the oscillation.
+    delta_case(
+        "module sar(input en, output q, qb); nand(q,en,q); assign qb=1'bx; endmodule",
+        Some("q"),
+    );
+}
+
+#[test]
+fn delta_latch_simultaneous_release() {
+    // Compute from the same old pair, then publish both updates together.
+    delta_case(
+        "module sar(input en, output reg q=1, qb=1);
+        always @(en or q or qb) begin
+            q <= ~(en & qb);
+            qb <= ~(en & q);
+        end
+    endmodule",
+        Some("q,qb"),
+    );
+}
+
+#[test]
+fn delta_fixed_unknown_is_quiescent() {
+    delta_case(
+        "module sar(input en, output q, qb); assign q=1'bx; assign qb=en; endmodule",
+        None,
+    );
+}

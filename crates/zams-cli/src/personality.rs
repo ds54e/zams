@@ -134,7 +134,7 @@ pub fn dispatch(args: &[String]) -> Result<ExitCode> {
         return crate::batch_plan::run(&batch);
     };
     let mut child = Command::new(env::current_exe()?);
-    child.args(batch);
+    child.args(batch).args(crate::cards::startup_args());
     if log == Path::new("/dev/null")
         || (cfg!(windows) && log.as_os_str().eq_ignore_ascii_case("NUL"))
     {

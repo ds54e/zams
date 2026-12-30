@@ -5495,21 +5495,12 @@ mod setup_tests {
         );
         let old = resident.sha256().unwrap().to_owned();
         let replace = || std::fs::rename(dir.join("new.osdi"), &path);
-        #[cfg(unix)]
-        {
-            replace().unwrap();
-            assert!(matches!(try_load_mos4(&dir), Err(OsdiError::LoadFailed(_))));
-            assert!(OsdiLibrary::file_sha256(&path).is_err());
-        }
-        #[cfg(windows)]
-        {
-            // The Windows loader holds the mapped DLL open until FreeLibrary.
-            assert!(replace().is_err());
-            assert_eq!(OsdiLibrary::file_sha256(&path).unwrap(), old);
-        }
-        drop(resident);
-        #[cfg(windows)]
+        // The loader holds the private copy, so the original can be
+        // replaced on Windows too. Its digest stays pinned while in use.
         replace().unwrap();
+        assert!(matches!(try_load_mos4(&dir), Err(OsdiError::LoadFailed(_))));
+        assert!(OsdiLibrary::file_sha256(&path).is_err());
+        drop(resident);
         let new = load_mos4(&dir);
         assert_ne!(new.sha256(), Some(old.as_str()));
         assert_eq!(new.model_names().next(), Some("psp103va"));
@@ -5524,6 +5515,16 @@ mod setup_tests {
         let old = load_mos4(&dir);
         let digest = old.sha256().unwrap().to_owned();
         drop(old); // glibc retains this mapping even after the last dlclose.
+        assert_eq!(load_mos4(&dir).sha256(), Some(digest.as_str()));
+        let other = mock::build_dir();
+        mock::compile(
+            &other,
+            "mock_mos4.c",
+            "mos4",
+            &["-DPSP_MISMATCH_FIXTURE"],
+            true,
+        );
+        assert_eq!(load_mos4(&other).model_names().next(), Some("psp103va"));
         mock::compile(&dir, "mock_mos4.c", "new", &[], true);
         std::fs::rename(dir.join("new.osdi"), &path).unwrap();
         assert_ne!(OsdiLibrary::file_sha256(&path).unwrap(), digest);

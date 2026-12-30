@@ -3431,13 +3431,23 @@ __attribute__((constructor)) static void outputs(void) {
     assert!(rows.contains(r#""resistor_2","0.5",400,1,true,"id""#));
     assert!(!rows.contains("drain_current"));
     let warnings = String::from_utf8(warnings).unwrap();
-    assert_eq!(warnings.lines().count(), 2, "{warnings}");
-    assert!(warnings
+    let (receipt, extensions) = warnings.split_once('\n').unwrap();
+    let model = zams_api::clean_canonicalize(&deck.0.join("hooks.osdi")).unwrap();
+    assert_eq!(
+        receipt,
+        format!(
+            "OSDI realpath={} SHA-256={}",
+            model.display(),
+            zams_cli::pdk_install::sha256_file(&model).unwrap()
+        )
+    );
+    assert_eq!(extensions.lines().count(), 2, "{warnings}");
+    assert!(extensions
         .lines()
         .next()
         .unwrap()
         .contains(r#""extension":"jacobian_values""#));
-    assert!(warnings
+    assert!(extensions
         .lines()
         .nth(1)
         .unwrap()
@@ -3499,7 +3509,7 @@ __attribute__((constructor)) static void outputs(void) {
             .lines()
             .filter(|line| line.contains("osdi_unsupported_extension"))
             .collect();
-        assert_eq!(ignored, [warnings.lines().next().unwrap()], "{err}");
+        assert_eq!(ignored, [extensions.lines().next().unwrap()], "{err}");
         output(tran);
     }
 

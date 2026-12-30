@@ -129,6 +129,7 @@ impl Batch {
             .arg(&b.stim)
             .args(["--fst-out", "cosim.fst"])
             .args(self.options.iter().flat_map(|(k, v)| [k, v]))
+            .args(crate::cards::startup_args())
             .output()
             .map_err(outcome::execution)?;
         fs::write(dir.join("stderr.log"), &output.stderr).map_err(outcome::output)?;

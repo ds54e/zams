@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) use typed::TypedLaw;
+use zams_osdi::diagnostic_path;
 use zams_solve::{linear::SparseFactor, Circuit, Node, SpiceDeck};
 use zams_vams::Diagnostic;
 
@@ -188,7 +189,9 @@ impl LibraryRequest {
                 Ok(text) => Some(text.trim_end().to_owned()),
                 Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
-                    return Err(format!("cannot verify OSDI {}: {e}", sidecar.display()).into())
+                    return Err(
+                        format!("cannot verify OSDI {}: {e}", diagnostic_path(&sidecar)).into(),
+                    )
                 }
             };
         Ok(Self {
@@ -200,7 +203,9 @@ impl LibraryRequest {
     pub fn check(&self, library: &zams_osdi::OsdiLibrary) -> Result<()> {
         if let Some(expected) = &self.expected {
             if library.sha256() != Some(expected.as_str()) {
-                return Err(format!("OSDI SHA-256 mismatch for {}", self.path.display()).into());
+                return Err(
+                    format!("OSDI SHA-256 mismatch for {}", diagnostic_path(&self.path)).into(),
+                );
             }
         }
         Ok(())
@@ -1514,6 +1519,7 @@ pub struct DeckPlan<'a> {
     pub(super) variation: crate::spectre::statistics::Variation,
     inputs: BTreeSet<PathBuf>,
     pub models: ModelCache,
+    sourcepath: &'a crate::cards::SourcePath,
     campaign_sources: Option<&'a crate::cards::CampaignSources>,
     parasitics: Option<Arc<crate::rc::Network>>,
     sens_rc: Option<Arc<SensRc>>,
@@ -2041,6 +2047,7 @@ impl<'a> DeckPlan<'a> {
             )?,
             inputs,
             models: Default::default(),
+            sourcepath: &cards.preloaded.sourcepath,
             campaign_sources: cards.preloaded.campaign.as_deref(),
             // The template keeps the network for pin binding. Once the RC
             // cards are named primitives only the anonymous ties need stamps.
@@ -2383,8 +2390,12 @@ impl<'a> DeckPlan<'a> {
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
-            *lib = crate::source_text::canonicalize_input(lib)
-                .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
+            let canonical = crate::source_text::canonicalize_input(lib)
+                .map_err(|e| format!("OSDI library {}: {e}", diagnostic_path(lib)))?;
+            if canonical != *lib && self.sourcepath.approved_digest(lib).is_some() {
+                return Err(format!("startup OSDI path changed: {}", diagnostic_path(lib)).into());
+            }
+            *lib = canonical;
         }
         deck.libraries.retain(|lib| libraries.insert(lib.clone()));
         if let Some(artifact) = &self.artifact {
@@ -2409,7 +2420,16 @@ impl<'a> DeckPlan<'a> {
             .iter()
             .map(|path| {
                 let required = self.artifact.as_ref().is_some_and(|a| a.path == *path);
-                LibraryRequest::from_sidecar(path, required)
+                let mut request = LibraryRequest::from_sidecar(path, required)?;
+                if let Some(digest) = self.sourcepath.approved_digest(path) {
+                    if request.expected.as_ref().is_some_and(|sha| sha != &digest) {
+                        return Err(
+                            format!("OSDI SHA-256 mismatch for {}", diagnostic_path(path)).into(),
+                        );
+                    }
+                    request.expected = Some(digest);
+                }
+                Ok(request)
             })
             .collect::<Result<Vec<_>>>()?;
         let mut loaded_libraries = self.libraries(&requests, cache, |_, _| {})?;

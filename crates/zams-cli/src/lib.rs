@@ -14,6 +14,9 @@ pub mod json_envelope;
 pub mod map_v4;
 pub mod mfmc_driver;
 pub mod numeric;
+#[doc(hidden)]
+#[path = "cosim/oscillation.rs"]
+pub mod oscillation;
 mod paths;
 pub mod pdk_cards;
 pub mod pdk_install;
@@ -168,6 +171,7 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
             _ => message.into(),
         }
     })?;
+    cards::configure_startup(&mut args).map_err(usage_error)?;
     if personality::detected()
         && !matches!(
             args.first().map(String::as_str),
