@@ -8,7 +8,9 @@ to read the transient measurements. For deck syntax, see the
 
 ## Element and temperature sweeps
 
-`.step R1 1k 3k 1k` runs the analysis at 1, 2 and 3 kΩ. A bare name selects a top-level independent source or scalar R/C/L instance before a parameter of the same name. When a passive uses its own declared parameter, as in `CL out 0 {cl/2}`, `.step CL` sweeps that parameter. Use `.step param R1 ...` to select the parameter explicitly. Unknown targets stop the run.
+`.step R1 1k 3k 1k` runs the analysis at 1, 2 and 3 kΩ. A bare name selects a top-level independent source or scalar R/C/L instance before a parameter of the same name. Unknown targets stop the run.
+
+If a passive depends on a parameter of the same name, the bare step sweeps the parameter. For example, with `.param cl=1p ceff={cl/2}` and `CL out 0 {ceff}`, `.step CL list 6p` gives 3 pF. If only other expressions use the parameter, a SPICE deck stops with an ambiguity error. In a mixed Spectre deck the device step keeps that parameter independent. Use `.step param CL list 6p` to select the parameter explicitly.
 
 Each column in a SPICE `.data` sweep must name a top-level parameter or a free parameter in an expression. A declaration local to a `.subckt` does not qualify.
 

@@ -615,7 +615,6 @@ R2 out 0 1000
 C1 out 0 1p ic=0.1 m=2
 L1 out b l=1u
 CL b 0 {cl/2}
-R3 b 0 {r2}
 .step R2 list 1k 3k
 .step C1 list 4p
 .step L1 list 2u
@@ -634,13 +633,49 @@ R3 b 0 {r2}
                         .args
                 };
                 assert_eq!(args("r2")[0].parse::<f64>().unwrap(), resistance);
-                assert_eq!(args("r3"), &["9000"]);
+                assert_eq!(point.parameters["r2"], 9000.);
                 assert_eq!(args("c1")[0].parse::<f64>().unwrap(), 8e-12);
                 assert_eq!(&args("c1")[1..], ["ic", "0.1"]);
                 assert_eq!(args("l1").last().unwrap().parse::<f64>().unwrap(), 2e-6);
                 assert_eq!(args("cl")[0].parse::<f64>().unwrap(), 3e-12);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn bare_passive_steps_follow_parameter_dependencies() -> Result<()> {
+    for params in ["cl=1p ceff={cl/2}", "ceff={mid/2} mid={CL} cl=1p"] {
+        let deck =
+            format!(".param {params}\nV1 in 0 1\nR1 in b 1k\nCL b 0 {{ceff}}\n.step CL list 6p");
+        let template = step_template(&deck)?;
+        for point in [template.point(0)?, template.point_flat(0)?] {
+            assert_eq!(point.parameters["cl"], 6e-12);
+            assert_eq!(point.elements()[2].args[0].parse::<f64>().unwrap(), 3e-12);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bare_passive_steps_reject_a_parameter_used_elsewhere() -> Result<()> {
+    let deck = ".param rl=1k\nRL a 0 1k\nR5 b 0 {rl}\n.step rl list 3k";
+    for result in [
+        step_template(deck),
+        SpiceTemplate::from_stream(deck.lines().map(|line| (line, None))),
+    ] {
+        let err = result.and_then(|t| t.point(0)).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("ambiguous") && message.contains(".step param rl"),
+            "{err}"
+        );
+    }
+    let template = step_template(&deck.replace(".step rl", ".step param rl"))?;
+    for point in [template.point(0)?, template.point_flat(0)?] {
+        assert_eq!(point.elements()[0].args, ["1k"]);
+        assert_eq!(point.elements()[1].args, ["3000"]);
     }
     Ok(())
 }

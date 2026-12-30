@@ -3059,7 +3059,8 @@ impl<'a> Template<'a> {
                     let header = step_header(split(&line.text).1).unwrap();
                     let name = header.name.to_ascii_lowercase();
                     let binding = if sources::step_source(split(&line.text).1).is_some()
-                        && sources::step_target(root, &name) != sources::StepTarget::Parameter
+                        && sources::checked_step_target(root, &name, line)?
+                            != sources::StepTarget::Parameter
                     {
                         ParamBinding::Root
                     } else {
@@ -12051,7 +12052,8 @@ impl<'a> Expansion<'a> {
                     };
                     let name = name.to_ascii_lowercase();
                     if sources::step_target(b, &name) == sources::StepTarget::Deferred
-                        && sources::step_target(&block, &name) == sources::StepTarget::Parameter
+                        && sources::checked_step_target(&block, &name, line)?
+                            == sources::StepTarget::Parameter
                         && !matches!(block.binding(&name), ParamBinding::Root)
                         && !matches!(b.binding(&name), ParamBinding::Root)
                     {

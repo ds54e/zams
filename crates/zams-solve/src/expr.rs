@@ -38,26 +38,55 @@ pub fn references_name(rest: &str, name: &str) -> bool {
 }
 
 pub fn name_offset(text: &str, name: &str) -> Option<usize> {
+    operand_names(text).find_map(|(offset, key)| key.eq_ignore_ascii_case(name).then_some(offset))
+}
+
+fn operand_names(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut rest = text;
-    while let Some(ch) = rest.chars().next() {
-        let n = if ch.is_ascii_digit() || ch == '.' {
-            numeric_token_len(rest)
-        } else if ch.is_ascii_alphabetic() || ch == '_' {
-            let n = identifier_or_probe_len(rest);
-            let tail = rest[n..].trim_start();
-            if rest[..n].eq_ignore_ascii_case(name)
-                && !tail.starts_with('(')
-                && (!tail.starts_with('=') || tail.starts_with("=="))
-            {
-                return Some(text.len() - rest.len());
+    std::iter::from_fn(move || {
+        while let Some(ch) = rest.chars().next() {
+            if ch.is_ascii_digit() || ch == '.' {
+                rest = &rest[numeric_token_len(rest)..];
+            } else if ch.is_ascii_alphabetic() || ch == '_' {
+                let offset = text.len() - rest.len();
+                let (key, tail) = rest.split_at(identifier_or_probe_len(rest));
+                rest = tail.trim_start();
+                if !rest.starts_with('(') && (!rest.starts_with('=') || rest.starts_with("==")) {
+                    return Some((offset, key));
+                }
+            } else {
+                rest = &rest[ch.len_utf8()..];
             }
-            n
-        } else {
-            ch.len_utf8()
-        };
-        rest = &rest[n..];
+        }
+        None
+    })
+}
+
+/// Follow operands through case-folded SPICE parameter definitions.
+/// Step binding precedes evaluation, so consider both arms of conditionals
+/// and visit each definition at most once, even in a cycle.
+pub fn references_parameter(
+    expression: &str,
+    name: &str,
+    definitions: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let mut pending = vec![expression];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(rhs) = pending.pop() {
+        for (_, operand) in operand_names(rhs) {
+            if operand.eq_ignore_ascii_case(name) {
+                return true;
+            }
+            if let Some((key, definition)) =
+                definitions.get_key_value(&operand.to_ascii_lowercase())
+            {
+                if seen.insert(key) {
+                    pending.push(definition);
+                }
+            }
+        }
     }
-    None
+    false
 }
 
 pub fn take(rest: &mut &str, token: &str) -> bool {

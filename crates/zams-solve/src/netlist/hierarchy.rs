@@ -5,7 +5,7 @@ use super::{
     PathBuf, Result, SourceLine, SpiceComments, SpiceDeck, SpiceElement, SpiceLine,
 };
 use crate::circuit::SourceMultiplier;
-use crate::expr::references_name;
+use crate::expr::{references_name, references_parameter};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -99,13 +99,11 @@ impl Block {
             return Ok(false);
         }
         for card in &self.cards {
-            if let Some(rc) = &card.rc {
-                if rc.contains(name) {
-                    return Ok(true);
-                }
-                continue;
-            }
-            if card.cmd != name {
+            if !card
+                .rc
+                .as_ref()
+                .map_or_else(|| card.cmd == name, |rc| rc.contains(name))
+            {
                 continue;
             }
             let kind = card.kind.unwrap_or(card.cmd.as_bytes()[0]);
@@ -113,15 +111,29 @@ impl Block {
                 return Ok(true);
             }
             if matches!(kind, b'r' | b'c' | b'l') {
-                // CL out 0 {cl/2} still sweeps the declared parameter cl.
                 if !self.params.contains_key(name) {
                     return Ok(true);
                 }
-                let fields = fields_with_pins(&card.args, 0..2)?;
-                let (args, _) = instance_fields(kind, &fields)?;
-                return Ok(!args
-                    .get(2..)
-                    .is_some_and(|rhs| references_name(&rhs.join(" "), name)));
+                // Packed passives have literal values. For other passives,
+                // CL out 0 {ceff} with ceff={cl/2} still sweeps cl.
+                if card.rc.is_none() {
+                    let fields = fields_with_pins(&card.args, 0..2)?;
+                    let (args, _) = instance_fields(kind, &fields)?;
+                    if args
+                        .get(2..)
+                        .is_some_and(|rhs| references_parameter(&rhs.join(" "), name, &self.params))
+                    {
+                        return Ok(false);
+                    }
+                }
+                // A reference elsewhere (including another .param) makes
+                // choosing the literal element silently freeze that use.
+                if self.reads_argument(name) {
+                    return Err(error(format!(
+                        "ambiguous .step target {name}: both a passive and a parameter used elsewhere. Use .step param {name} to sweep the parameter"
+                    )));
+                }
+                return Ok(true);
             }
         }
         Ok(false)
