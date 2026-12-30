@@ -526,7 +526,7 @@ impl Parser<'_> {
         if self.depth > 64 {
             return Err("control expression too deep".into());
         }
-        let mut a = if let Some((op, prec)) = core::prefix(&mut self.s, min) {
+        let mut a = if let Some((op, prec)) = crate::expr::live_prefix(&mut self.s, min) {
             self.expr(prec, active)?.unary(op, self.units())?
         } else {
             self.atom(active)?
@@ -729,6 +729,8 @@ fn shared_scalar_expression_parity() -> Result<()> {
     assert_eq!(control.scalar("log10(10)")?, 1.);
     let ln_e = format!("ln({})", std::f64::consts::E);
     assert_eq!(control.scalar(&ln_e)?, 1.);
+    assert_eq!(control.scalar("2^-3^2")?, 1. / 512.);
+    assert_eq!(Expr::parse("2^-3^2")?.constant_value()?, 1. / 64.);
     let cases = "
         nint(2.5) nint(-2.5) nint(3.5) nint(-0.5) round(2.5) round(-2.5)
         abs(-0) sgn(-0) sign(-2) int(-1.9) floor(-1.2) ceil(-1.2) sqrt(2)
@@ -736,7 +738,7 @@ fn shared_scalar_expression_parity() -> Result<()> {
         acos(.7) atan(.7) sinh(.7) cosh(.7) tanh(.7) atan2(0,0) atan2(-3,4)
         hypot(3,4) pow(-2,3) pwr(-2,3) pwrs(-4,.5) limit(4,-2,3)
         min(4,-1,0) max(-1,4,0) min(-0,0) max(0,-0) not(0) !1 !0
-        -2^2 2**3^2 2^3**2 2^3^2 2**3**2 2^-3^2 2^(3^2) +1+3*4-5/2
+        -2^2 2**3^2 2^3**2 2^3^2 2**3**2 2^(3^2) +1+3*4-5/2
         -7%3 8%3*2 1<2 2<=2 1>2 2>=2 1==2 2!=2 1==2<3 1||0&&0
         0?1:1?2:3 if(0,1/0,3) 1?2:limit(0,2,1) 0&&1/0 1||1/0
         1e-325T 1g 1MeGOhm 1k 1M 3mil 1e-319mil 1.5uF 3n 3000pS 1F

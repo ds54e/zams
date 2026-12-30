@@ -264,7 +264,7 @@ B-sources support `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, 
 
 Precedence falls from powers (`^`, `**`) through unary signs and `!`, products/division/remainder (`%`), sums/differences, comparisons, `&&`, `||`, then `?:`. Powers associate left to right, as do all comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`). With `cmd` at 1 V and `sense` at 2 V, `v(cmd)==v(sense)>0.5` compares equality first and gives 0. `v(cmd)==(v(sense)>0.5)` gives 1. `nint` rounds ties to even.
 
-In behavioral sources a sign after `^` or `**` applies to the following power chain. For example, `2^-3^2` means `2^(-(3^2))` and gives 1/512. In `.param` the same expression means `(2^-3)^2` and gives 1/64. Use explicit parentheses when sharing a formula between the two contexts.
+In behavioral sources, live R, C and L laws, `.meas par()` and `.control` expressions, a sign after `^` or `**` applies to the following power chain. For example, `2^-3^2` means `2^(-(3^2))` and gives 1/512. In `.param` the same expression means `(2^-3)^2` and gives 1/64. Use explicit parentheses when sharing a formula between the two contexts.
 
 E/G take a node pair (`a 0`, `(a 0)` or `(a,0)`) and gain. F/H take a controlling branch and gain. F, H and W accept both `x1.vs` and `v.x1.vs` for the controlling voltage source `Vs` in instance `X1`. For `POLY(n)`, supply n pairs or branches, then coefficients in ascending total degree. `m=` scales output currents for F, B with `I=`, and linear, TABLE or VALUE G.
 

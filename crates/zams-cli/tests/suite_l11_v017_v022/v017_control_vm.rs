@@ -2250,3 +2250,49 @@ V1 x 0 4
         assert_eq!(out.matches("op  1 point").count(), 4);
     }
 }
+
+#[test]
+fn issue_1429_signed_exponents_match_live_sources_in_passives_par_and_let() {
+    let b = Bench::new();
+    let bias = "signed exponents\nVx x 0 -1.5\nR0 x 0 1k";
+    let law = "2^-v(x)^2";
+    let expected = 2f64.powf(-2.25);
+    check_measurements(
+        &format!(
+            "{bias}
+I1 0 out 1m
+R1 out 0 R='1k*{law}'
+.tran 1n 2n
+.meas tran resistance find v(out) at=1n
+.meas tran expression find par('{law}') at=1n
+.end"
+        ),
+        false,
+        &[(0, "resistance", expected), (0, "expression", expected)],
+    );
+    b.run(&format!(
+        "{bias}\n.control\nop\nlet a={law}\necho $&a > result\n.endc\n.end"
+    ));
+    assert!((b.numbers("result")[0] - expected).abs() < 1e-12);
+    let ac = |expr: &str| {
+        let deck = format!(
+            "{bias}
+I1 0 c ac 1
+R1 c 0 1g
+C1 c 0 C='1p*{expr}'
+I2 0 l ac 1
+L1 l 0 L='1u*{expr}'
+.ac lin 1 1meg 1meg
+.print ac vm(c) vm(l)
+.end"
+        );
+        success(
+            b.command(&deck)
+                .args(["bench.sp", "-o", "cl.csv"])
+                .output()
+                .unwrap(),
+        );
+        b.read("cl.csv")
+    };
+    assert_eq!(ac("2**-v(x)^2"), ac("2^(-(v(x)^2))"));
+}
