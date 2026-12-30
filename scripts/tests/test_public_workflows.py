@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -248,6 +249,112 @@ class PublicWorkflows(unittest.TestCase):
                 self.assertIn(target, cache)
         self.assertNotIn("actions/cache", (WORKFLOWS / "release.yml").read_text())
 
+    def test_release_build_and_package_matrices(self):
+        release = (WORKFLOWS / "release.yml").read_text()
+        jobs = workflow_jobs(release)
+        self.assertNotIn("actions/cache", release)
+        self.assertNotIn("continue-on-error", release)
+        self.assertEqual(release.count("manylinux_2_28_"), 2)
+        for job in ("preflight", "build", "package-cosim-runners", "publish"):
+            checkout, = [s for s in jobs[job].split("\n      - ") if "uses: actions/checkout@" in s]
+            self.assertIn("persist-credentials: false", checkout)
+
+        build = jobs["build"]
+        package = jobs["package-cosim-runners"]
+        self.assertIn("needs: [preflight, build]", package)
+        for job, axes in ((build, ["package", "platform", "include"]), (package, ["platform"])):
+            self.assertIn("runs-on: ${{ matrix.platform.runner }}", job)
+            matrix = job.split("      matrix:\n")[1].split("    runs-on:")[0]
+            self.assertEqual(re.findall(r"^        ([\w-]+):", matrix, re.MULTILINE), axes)
+            self.assertEqual(matrix.count("          - "), 4 if job == build else 3)
+        matrix = build.split("      matrix:\n")[1].split("    runs-on:")[0]
+        shared, extra = matrix.split("        include:\n")
+        packages = re.search(r"package: \[(.+)\]", shared)[1].split(", ")
+        self.assertEqual(packages, ["cli", "cosim-veryl", "cosim-celox"])
+        platforms = re.findall(r"- os: (\w+)\n +arch: (\w+)\n(?: +manylinux_image: \S+\n)? +runner: ([\w.-]+)", shared)
+        self.assertEqual(platforms, [
+            ("linux", "x86_64", "ubuntu-24.04"),
+            ("linux", "aarch64", "ubuntu-24.04-arm"),
+            ("windows", "x86_64", "windows-latest"),
+        ])
+        self.assertEqual(re.findall(r"- {os: (\w+), arch: (\w+), runner: ([\w.-]+)}", package), platforms)
+        included = re.findall(r"- package: (\S+)\n +platform:\n +os: (\w+)\n +arch: (\w+)\n +runner: (\S+)", extra)
+        self.assertEqual(included, [("cli", "macos", "aarch64", "macos-15")])
+        self.assertEqual(len(packages) * len(platforms) + len(included), 10)
+
+    def test_release_runner_toolchains_are_isolated(self):
+        build = workflow_jobs((WORKFLOWS / "release.yml").read_text())["build"]
+        self.assertIn("PACKAGE: ${{ matrix.package }}", build)
+        self.assertIn('scripts/build_linux_release.sh "$PACKAGE"', build)
+        self.assertIn('echo "RUSTFLAGS=-C target-feature=+crt-static"', build)
+        self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w", build)
+        self.assertIn("Missing MSVC x64 linker", build)
+        linux = (SCRIPTS / "build_linux_release.sh").read_text()
+        self.assertIn('--default-toolchain "$1"', linux)
+        self.assertIn('rustc +"$1" -Vv > rustc-version.txt', linux)
+        self.assertNotIn("rustup toolchain install", linux)
+        setup = build.split('if [[ "$PACKAGE" == "cosim-celox" ]]; then\n')[1].split("          fi\n")[0]
+        celox, veryl = setup.split("          else\n")
+        self.assertEqual(build.count("rustup toolchain install"), 2)
+        self.assertEqual(build.count("cargo "), 3)
+        for backend, version, install in (("veryl", "1.100.0", veryl), ("celox", "1.100.1", celox)):
+            with self.subTest(backend=backend):
+                self.assertIn(f"rustup toolchain install {version} --profile minimal", install)
+                self.assertIn(f"rustc +{version} -Vv > rustc-version.txt", install)
+                command = (f"cargo +{version} build --release --locked --manifest-path "
+                           f"tools/zams-cosim-{backend}/Cargo.toml --bin {backend}-cosim")
+                native, = [s for s in build.split("\n      - ") if command in s]
+                self.assertIn(f"if: matrix.platform.os == 'windows' && matrix.package == 'cosim-{backend}'", native)
+                case = linux.split(f"  cosim-{backend})\n")[1].split("    ;;")[0]
+                self.assertEqual(re.findall(r"install_rust (\S+)", case), [version])
+                self.assertEqual(re.findall(r"^ +(cargo .*)$", case, re.MULTILINE), [command])
+                self.assertIn(f"scripts/check_glibc_max.py tools/zams-cosim-{backend}/target/release/{backend}-cosim",
+                              case)
+                self.assertEqual("tools/zams-cosim-xezim/build.sh" in case, backend == "veryl")
+        xezim = (SCRIPTS.parent / "tools/zams-cosim-xezim/build.sh").read_text()
+        self.assertIn("cargo +1.100.0 build --release --bin xezim", xezim)
+
+    def test_release_intermediate_artifact_isolation_and_smoke(self):
+        jobs = workflow_jobs((WORKFLOWS / "release.yml").read_text())
+        build = jobs["build"]
+        package = jobs["package-cosim-runners"]
+        suffix = "${{ matrix.platform.os }}-${{ matrix.platform.arch }}"
+        uploads = [s for s in build.split("\n      - ") if "uses: actions/upload-artifact@" in s]
+        self.assertEqual(len(uploads), 3)
+        cli, = [s for s in uploads if f"name: release-cli-{suffix}" in s]
+        self.assertIn("if: matrix.package == 'cli'", cli)
+        self.assertIn("path: dist/", cli)
+        intermediate, = [s for s in uploads if "name: intermediate-${{ matrix.package }}-" + suffix in s]
+        self.assertIn("if: matrix.package != 'cli'", intermediate)
+        self.assertIn("path: intermediate/", intermediate)
+        self.assertNotIn("dist/", intermediate)
+        self.assertIn('cosim_release.py pack "$PACKAGE" "$TARGET_OS-$ARCH" "$SOURCE_SHA"', build)
+        for job in (build, package):
+            self.assertIn("SOURCE_SHA: ${{ github.sha }}", job)
+        downloads = [s for s in package.split("\n      - ") if "uses: actions/download-artifact@" in s]
+        self.assertEqual(len(downloads), 2)
+        for backend in ("veryl", "celox"):
+            step, = [s for s in downloads if f"name: intermediate-cosim-{backend}-{suffix}" in s]
+            self.assertIn(f"path: intermediate/cosim-{backend}", step)
+        self.assertNotIn("pattern:", package)
+        self.assertNotIn("cargo ", package)
+        upload, = [s for s in package.split("\n      - ") if "uses: actions/upload-artifact@" in s]
+        self.assertIn(f"name: release-cosim-runners-{suffix}", upload)
+        self.assertIn("path: dist/", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        verify = package.index('cosim_release.py unpack "$TARGET_OS-$ARCH" "$SOURCE_SHA"')
+        self.assertLess(package.rindex("actions/download-artifact"), verify)
+        smoke = package[verify:package.index("actions/upload-artifact")]
+        for marker in ("unpacked/zams-xezim -V", "xezim version 0.11.8", "for runner in veryl celox",
+                       'bin="unpacked/zams-$runner-cosim$ext"', "ZAMS_COSIM_RUNNER_V4", "--protocol", "--stdio",
+                       "input=digest", "--engine interp", "cmp default.txt interp.txt", "--engine jit",
+                       'if [[ "$runner" == "celox" || "$ARCH" == "x86_64" ]]; then',
+                       "cmp default.txt jit.txt", "run: *checksum-archive"):
+            self.assertIn(marker, smoke)
+        self.assertEqual(jobs["verify"].count("actions/download-artifact@"), 1)
+        self.assertIn("pattern: release-*\n", jobs["verify"])
+        self.assertIn("- *download-archives\n      - *verify-archives", jobs["publish"])
+
     def test_release_dispatch_can_only_verify(self):
         release = (WORKFLOWS / "release.yml").read_text()
         self.assertIn("  push:\n    tags: ['v*']\n  workflow_dispatch:\n\n", release)
@@ -262,14 +369,15 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("gh release create", publish)
         self.assertNotIn("gh release", release.split("\n  publish:\n")[0])
         self.assertNotIn("secrets.", release.split("\n  publish:\n")[0])
-        self.assertIn("needs: [preflight, build, linux-smoke]", jobs["verify"])
+        self.assertIn("needs: [preflight, build, package-cosim-runners, linux-smoke]", jobs["verify"])
         self.assertNotIn("if:", jobs["verify"])
         self.assertIn("release_tag: ${{ steps.tag.outputs.release_tag }}", jobs["preflight"])
-        for job in ("build", "linux-smoke", "verify", "publish"):
+        for job in ("build", "package-cosim-runners", "linux-smoke", "verify", "publish"):
             with self.subTest(job=job):
                 self.assertIn("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}", jobs[job])
                 self.assertNotIn("GITHUB_REF_NAME", jobs[job])
-        self.assertEqual(jobs["build"].count("tag=$RELEASE_TAG"), 2)
+        for job in ("build", "package-cosim-runners"):
+            self.assertEqual(jobs[job].count("tag=$RELEASE_TAG"), 1)
         self.assertIn("expected_ver=${RELEASE_TAG#v}", jobs["linux-smoke"])
         self.assertIn("sha256sum --check --strict SHA256SUMS", jobs["verify"])
         self.assertIn("- *verify-archives", publish)
@@ -326,6 +434,16 @@ class PublicWorkflows(unittest.TestCase):
             extra.touch()
             check(False)
             extra.unlink()
+            arm = root / f"zams-cosim-runners-{tag}-linux-aarch64.tar.gz"
+            leaked = root / "intermediate-cosim-veryl-linux-aarch64.tar.gz"
+            arm.rename(leaked)
+            check(False)
+            leaked.rename(arm)
+            sidecar = root / f"{arm.name}.sha256"
+            original = sidecar.read_bytes()
+            sidecar.write_bytes(b"0" * 64 + original[64:])
+            check(False)
+            sidecar.write_bytes(original)
             runner = root / f"zams-cosim-runners-{tag}-windows-x86_64.zip"
             runner.write_bytes(b"corrupt")
             check(False)
@@ -568,6 +686,90 @@ class PublicWorkflows(unittest.TestCase):
         cli = (SCRIPTS.parent / "crates/zams-cli/src/sim/summary.rs").read_text()
         schema = re.search(r"zams\.result/\d+", cli)[0]
         self.assertEqual(re.findall(r"zams\.result/\d+", smoke), [schema])
+
+
+class CosimRelease(unittest.TestCase):
+    """Run the same pack and unpack commands as separate build and packaging jobs."""
+
+    @contextlib.contextmanager
+    def artifacts(self, target):
+        # Descend from the checkout so git resolves the same tree in all three directories.
+        with tempfile.TemporaryDirectory(dir=SCRIPTS.parent) as tmp:
+            root = Path(tmp)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            host = {"linux-x86_64": "x86_64-unknown-linux-gnu", "linux-aarch64": "aarch64-unknown-linux-gnu",
+                    "windows-x86_64": "x86_64-pc-windows-msvc"}[target]
+            command = [sys.executable, SCRIPTS / "cosim_release.py"]
+            (root / "intermediate").mkdir()
+            for backend, version in (("veryl", "1.100.0"), ("celox", "1.100.1")):
+                package = "cosim-" + backend
+                build = root / package
+                tool = Path("tools") / ("zams-" + package)
+                (build / tool / "target/release").mkdir(parents=True)
+                (root / tool).mkdir(parents=True)
+                for checkout in (root, build):
+                    (checkout / tool / "Cargo.lock").write_bytes(package.encode())
+                binary = backend + "-cosim" + (".exe" if target.startswith("windows") else "")
+                (build / tool / "target/release" / binary).write_bytes(binary.encode())
+                if backend == "veryl" and target.startswith("linux"):
+                    (build / "target/release").mkdir(parents=True)
+                    for name in ("zams-xezim", "xezim-LICENSE"):
+                        (build / "target/release" / name).write_bytes(name.encode())
+                rustc = f"rustc {version}\nhost: {host}\nrelease: {version}\n"
+                (build / "rustc-version.txt").write_text(rustc)
+                subprocess.run([*command, "pack", package, target, sha], cwd=build, check=True)
+                download = root / "intermediate" / package
+                (build / "intermediate").rename(download)
+                archive = download / f"{package}-{target}.tar.gz"
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                self.assertEqual((download / f"{archive.name}.sha256").read_bytes(),
+                                 f"{digest}  {archive.name}\n".encode())
+                record = json.loads((download / "provenance.json").read_text())
+                self.assertEqual(record["github.sha"], sha)
+                self.assertEqual(record["rustc"], rustc)
+                self.assertEqual(record["cargo_lock_sha256"], hashlib.sha256(package.encode()).hexdigest())
+            yield root, [*command, "unpack", target, sha]
+
+    def test_intermediate_round_trip_preserves_executables(self):
+        for target in ("linux-x86_64", "linux-aarch64", "windows-x86_64"):
+            with self.subTest(target=target), self.artifacts(target) as (root, command):
+                subprocess.run(command, cwd=root, check=True)
+                suffix = ".exe" if target.startswith("windows") else ""
+                expected = ["veryl-cosim" + suffix, "celox-cosim" + suffix]
+                if target.startswith("linux"):
+                    expected += ["zams-xezim", "xezim-LICENSE"]
+                files = list((root / "runners").iterdir())
+                self.assertCountEqual([p.name for p in files], expected)
+                for path in files:
+                    self.assertEqual(path.read_bytes(), path.name.encode())
+                    if os.name != "nt":
+                        self.assertEqual(os.access(path, os.X_OK), path.name != "xezim-LICENSE")
+
+    def test_both_intermediates_must_verify_before_extraction(self):
+        with self.artifacts("linux-x86_64") as (root, command):
+            for package in ("cosim-veryl", "cosim-celox"):
+                download = root / "intermediate" / package
+                archive = download / f"{package}-linux-x86_64.tar.gz"
+                metadata = download / "provenance.json"
+                record = json.loads(metadata.read_text())
+                wrong_sha = json.dumps({**record, "github.sha": "0" * 40}).encode()
+                wrong_host = json.dumps({**record, "rustc": record["rustc"].replace("linux", "other")}).encode()
+                for path, replacement, error in (
+                    (archive, b"corrupt", b"checksum mismatch"),
+                    (download / f"{archive.name}.sha256", b"", b"checksum mismatch"),
+                    (metadata, wrong_sha, b"github.sha mismatch"),
+                    (metadata, b"{}", b"github.sha mismatch"),
+                    (metadata, wrong_host, b"unexpected compiler"),
+                    (root / f"tools/zams-{package}/Cargo.lock", b"other inputs", b"provenance mismatch"),
+                ):
+                    with self.subTest(package=package, path=path.name, error=error):
+                        original = path.read_bytes()
+                        path.write_bytes(replacement)
+                        result = subprocess.run(command, cwd=root, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(error, result.stderr)
+                        self.assertFalse((root / "runners").exists())
+                        path.write_bytes(original)
 
 
 class WindowsFullShards(unittest.TestCase):
