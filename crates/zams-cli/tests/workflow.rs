@@ -2112,6 +2112,46 @@ Rload out 0 1k
 .tran 100n 2u";
 
 #[test]
+fn issue_925_ngspice_checks_the_default_bsim4_bin_independently() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let deck = "multi-finger bin
+.model nch.1 nmos level=54 lmin=90n lmax=1u wmin=0.1u wmax=1u vth0=0.3 k1=.53 k2=-.0186
+.model nch.2 nmos level=54 lmin=90n lmax=1u wmin=1u wmax=10u vth0=0.5 k1=.53 k2=-.0186
+Vdd dd 0 1.2
+Vin g 0 PWL(0 0 1n 1.2)
+R1 dd out 1k
+M1 out g 0 0 nch w=5u l=0.5u nf=10
+.tran 10p 2n
+.print tran v(out)
+.end";
+    let args = ["sim", "bench.sp", "--verify-ngspice"];
+    let write = |text| fs::write(f.0.join("bench.sp"), text).unwrap();
+    write(deck.to_owned());
+    let run = f.run(&args);
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success()
+            && ["nch.1", "nch.2", "W/NF", "wnflag"]
+                .iter()
+                .all(|word| log.contains(word)),
+        "{log}"
+    );
+    for (flag, expected) in [(0, 0.67825), (1, 0.42009)] {
+        write(deck.replace(".tran", &format!(".option wnflag={flag}\n.tran")));
+        let csv = f.success(&args);
+        let last = csv.lines().last().unwrap().split_once(',').unwrap().1;
+        assert!((last.parse::<f64>().unwrap() - expected).abs() < 1e-4);
+    }
+    write(deck.replace("nf=10", "nf=2"));
+    f.success(&args);
+    write(deck.replace("0 nch w=", "0 nch.1 w="));
+    f.success(&args);
+}
+
+#[test]
 fn issue_1225_ngspice_verifies_local_mos1_nominal_temperature() {
     if !ngspice_available() {
         return;

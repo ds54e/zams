@@ -26,6 +26,12 @@ zams why convergence inverter.sp --json
 
 The output swings below 0.1 V and above 1.7 V. All eight ERC checks pass. To try level 14, change both `level=54` entries to `level=14`.
 
+Zams selects a BSIM4 bin by comparing `W/NF` with `wmin` and `wmax` by default.
+ngspice 47 defaults to total `W`. Set `.option wnflag=0` for total width or
+`.option wnflag=1` for per-finger width. An instance setting overrides the
+option. If the defaults select different cards, `sim --verify-ngspice`
+stops and identifies the two selections. Naming a card directly bypasses bin selection.
+
 A loaded BSIM4 descriptor takes precedence. The built-in engine rejects unsupported model and instance parameters. Use `bsim4_ecl.osdi` for BSIM4 device noise or parameter sensitivities. Named PDKs still need their model cards and required engines. `zams pdk doctor` checks those installations separately.
 
 ## Passive RC export

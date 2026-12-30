@@ -10410,14 +10410,7 @@ impl<'a> Expansion<'a> {
                 }
             }
         }
-        std::mem::take(&mut self.bins).render(
-            out,
-            self.scale.unwrap_or(1.),
-            self.seed,
-            self.reference,
-            &mut self.router,
-            self.model_cache.as_mut(),
-        )?;
+        std::mem::take(&mut self.bins).render(out, self)?;
         if let Some(cache) = &mut self.model_cache {
             cache.reads.clear();
         }

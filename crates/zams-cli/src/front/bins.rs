@@ -1197,15 +1197,12 @@ impl Bins {
         Err(format!("bin gap for {name} at L={l} W={w}").into())
     }
 
-    pub fn render(
-        self,
-        lines: &mut Vec<SpiceLine>,
-        scale: f64,
-        seed: DrawKey,
-        reference: bool,
-        router: &mut ModelRouter,
-        mut cache: Option<&mut ModelCache>,
-    ) -> Result<()> {
+    pub fn render(self, lines: &mut Vec<SpiceLine>, data: &mut Expansion<'_>) -> Result<()> {
+        let scale = data.scale.unwrap_or(1.);
+        let seed = data.seed;
+        let reference = data.reference;
+        let router = &mut data.router;
+        let mut cache = data.model_cache.as_mut();
         if !self.instance_wnflag && self.declarations.values().all(|d| d.table.bins.is_empty()) {
             return Ok(());
         }
@@ -1234,18 +1231,43 @@ impl Bins {
                         );
                     }
                     let mut rewrite = flag.is_some();
-                    if let Some((id, bin)) = Self::select(
-                        &mut router.selected_cells,
-                        &stack,
-                        model,
-                        &params,
-                        if cmd.starts_with('m') { scale } else { 1. },
-                        flag.or_else(|| stack.iter().rev().flatten().find_map(|(_, f)| f.wnflag))
-                            .unwrap_or(true),
-                        seed,
-                    )
-                    .map_err(|e| located(line, e))?
+                    let flag =
+                        flag.or_else(|| stack.iter().rev().flatten().find_map(|(_, f)| f.wnflag));
+                    let select = |cells: &mut Vec<BinCell>, per_finger| {
+                        Self::select(
+                            cells,
+                            &stack,
+                            model,
+                            &params,
+                            if cmd.starts_with('m') { scale } else { 1. },
+                            per_finger,
+                            seed,
+                        )
+                    };
+                    if let Some((id, bin)) =
+                        select(&mut router.selected_cells, flag.unwrap_or(true))
+                            .map_err(|e| located(line, e))?
                     {
+                        // The reference deck contains just the chosen card.
+                        // Check ngspice's default before pinning its instance.
+                        if data.ngspice
+                            && flag.is_none()
+                            && model != bin
+                            && params.iter().any(|(k, _)| k == "nf")
+                        {
+                            let total = select(&mut Vec::new(), false).map_err(|e| {
+                                located(
+                                    line,
+                                    format!("{cmd}: ngspice-47 uses total W (wnflag=0): {e}"),
+                                )
+                            })?;
+                            if total != Some((id, bin)) {
+                                let other = total.map_or(model.as_str(), |(_, name)| name);
+                                return Err(located(line, format!(
+                                    "{cmd}: BSIM4 bin mismatch: Zams selects {bin} by W/NF, ngspice-47 selects {other} by W. Set .option wnflag=1 or wnflag=0 explicitly"
+                                )).into());
+                            }
+                        }
                         selected.entry(id).or_default().insert(bin);
                         if model != bin {
                             *model = bin.into();
