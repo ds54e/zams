@@ -76,7 +76,7 @@ impl Trace<'_> {
 
     // Measure excursions from the running extrema so gradual ramps count
     // even when each individual sample moves less than the threshold.
-    fn extrema(self, step: bool, threshold: f64) -> Vec<usize> {
+    fn extrema(self, steps: &[bool], threshold: f64) -> Vec<usize> {
         let mut turns = Vec::new();
         let mut rising = None;
         let (mut low, mut high) = (0, 0);
@@ -91,7 +91,9 @@ impl Trace<'_> {
                 continue;
             }
             let up = Some(high > low);
-            if step || rising != up {
+            // A matched analog edge inherits the same step as the held
+            // signal. Intermediate samples on a resolved ramp stay linear.
+            if steps[i - 1] || rising != up {
                 turns.push(low.min(high));
             }
             rising = up;
@@ -295,8 +297,8 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     // Equality counts, and even a pulse inside the voltage tolerance may
     // qualify under a tighter explicit glitch limit.
     let threshold = l.epsilon.min(l.amplitude);
-    let ea = a.extrema(mode == Mode::RnmA, threshold);
-    let eb = b.extrema(mode == Mode::RnmB, threshold);
+    let ea = a.extrema(&sa, threshold);
+    let eb = b.extrema(&sb, threshold);
     r.events = [ea.windows(2).len(), eb.windows(2).len()];
     let shift = b.t[0] - a.t[0];
     // Nondecreasing shift implies span(B) >= span(A). The reverse

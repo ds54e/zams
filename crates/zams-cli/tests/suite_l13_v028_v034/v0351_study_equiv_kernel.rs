@@ -383,6 +383,36 @@ fn independent_workers_repeat_exactly() {
 }
 
 #[test]
+fn rnm_staircases_count_each_matched_edge_on_both_sides() {
+    for sign in [1., -1.] {
+        let v = [0., sign * 0.25, sign * 0.5, sign * 0.75, sign * 0.75];
+        let held = Trace {
+            t: &[0., 10., 20., 30., 40.],
+            v: &v,
+        };
+        let analog = Trace {
+            t: &[0., 9.99, 10., 19.99, 20., 29.99, 30., 40.],
+            v: &[0., 0., v[1], v[1], v[2], v[2], v[3], v[4]],
+        };
+        for other in [held, analog] {
+            for (a, b, mode) in [(held, other, Mode::RnmA), (other, held, Mode::RnmB)] {
+                for (epsilon, amplitude) in [(0.01, 0.05), (0.24, 10.)] {
+                    let limits = Limits {
+                        epsilon,
+                        amplitude,
+                        delta: 0.1,
+                        width: 0.1,
+                    };
+                    let r = compare(a, b, limits, mode, true);
+                    assert_eq!(r.events, [3, 3]);
+                    check(r, "PASS", 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn resolved_analog_ramp_has_no_extra_step_events() {
     let a = Trace {
         t: &[0., 10., 20.],
