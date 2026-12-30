@@ -534,6 +534,8 @@ fn diode_parameter(name: &str) -> Result<&str> {
         "ikf" => Ok("ik"),
         "pb" => Ok("vj"),
         "mj" => Ok("m"),
+        "trs1" => Ok("trs"),
+        "tbv1" => Ok("tcv"),
         basic if BASIC_DIODE_PARAMETERS.contains(&basic) => Ok(name),
         "area" | "pj" | "jsw" | "ns" | "cjp" | "php" | "mjsw" | "fcs" | "isr" | "nr" | "ik"
         | "ikp" | "ikr" | "rsw" | "level" | "nbv" | "tlev" | "tlevc" | "tcv" | "cta" | "ctp"

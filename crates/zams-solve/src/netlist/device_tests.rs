@@ -943,6 +943,50 @@ fn semiconductor_capacitors_use_local_tnom_unless_overridden() -> Result<()> {
 }
 
 #[test]
+fn diode_temperature_aliases_match_forward_and_breakdown_bias() -> Result<()> {
+    let bias = |drive: &str, model: &str, temp: i32| -> Result<_> {
+        let text = format!("* diode\nI1 {drive}\nD1 out 0 dm\n.model dm D({model})\n.temp {temp}");
+        let deck = crate::parse_spice_str(&text, None)?;
+        Ok([
+            divider_voltage(parse_netlist(&text)?, 1)?,
+            divider_voltage(deck.builtin_builder()?.build()?, 1)?,
+        ])
+    };
+    let forward = |model: &str| bias("0 out 10m", model, 125);
+    let series = forward("rs=5 TRS1=2m")?;
+    assert_eq!(series, forward("rs=5 trs=2m")?);
+    // At 10 mA, 5 ohms * 0.002/K * (125 - 27) K adds 9.8 mV.
+    for (hot, base) in series.into_iter().zip(forward("rs=5")?) {
+        assert!((hot - base - 0.0098).abs() < 1e-9);
+    }
+
+    // At I = IBV, ngspice-47 gives the same BV = -V(out) for both names.
+    // TLEV=0 subtracts 1 mV/K, TLEV=1 subtracts 0.001/K times nominal BV.
+    for (tlev, shift) in [(0, -0.098), (1, -0.490)] {
+        let breakdown = |name: &str, temp| -> Result<_> {
+            let model = format!("is=1e-20 bv=5 ibv=1m tnom=27 tlev={tlev} {name}=1m");
+            Ok(bias("out 0 1m", &model, temp)?.map(|v| -v))
+        };
+        let nominal = breakdown("TBV1", 27)?;
+        let hot = breakdown("TBV1", 125)?;
+        assert_eq!(nominal, breakdown("tcv", 27)?);
+        assert_eq!(hot, breakdown("tcv", 125)?);
+        for (nominal, hot) in nominal.into_iter().zip(hot) {
+            assert!((nominal - 5.).abs() < 1e-8, "nominal BV={nominal}");
+            assert!((hot - nominal - shift).abs() < 1e-8, "TLEV={tlev} BV={hot}");
+        }
+    }
+    for model in ["trs=2m TRS1=1m", "TBV1=1m tcv=2m"] {
+        let err = forward(model).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate diode model parameter"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn diode_defaults_follow_the_instance_or_the_named_models_declaration() -> Result<()> {
     let bias = |body: &str| {
         let text = format!("* diode\nV1 in 0 1\nR1 in out 1k\n{body}");
