@@ -37,7 +37,6 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 #[derive(Default)]
 struct Block {
     instances: BTreeMap<String, Option<SourceLine>>,
-    formal_m: bool,
     globals: Vec<String>,
     // A selected operating card, unlike a local .param temper, also
     // supplies the physical temperature of devices in this instance.
@@ -615,7 +614,6 @@ fn block(
                             .or_insert_with(|| loc.clone());
                     }
                 }
-                inner.formal_m = params.contains_key("m");
                 params.append_locals(&mut inner.params);
                 inner.params = params;
                 inner.ports = names;
@@ -1761,12 +1759,13 @@ impl<'a> Elaborator<'a> {
                         names.len()
                     ))));
                 }
-                // Undeclared m replicates the whole instance. SPICE formals
-                // live on the header. Spectre also allows local parameters
-                // to be overridden, so a declared m there is a formal too.
+                // Only an m absent from both header and body replicates the instance.
                 let mut multiplier = scope.multiplier;
-                let formal_m = inner.formal_m || (explicit && inner.params.contains_key("m"));
-                let implicit_m = if formal_m { None } else { params.remove("m") };
+                let implicit_m = if inner.params.contains_key("m") {
+                    None
+                } else {
+                    params.remove("m")
+                };
                 if explicit {
                     params.spectre_call = true;
                     if let Some(key) = params.keys().find(|k| !inner.params.contains_key(*k)) {
