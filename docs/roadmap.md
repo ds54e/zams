@@ -4,7 +4,13 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. We reserve about 30% of capacity for fixes. The CLI,
 schemas and runner protocols may change before 1.0.
 
-## v0.67.0
+## v0.68.0
+
+Refresh the AWS EC2 `c8a.2xlarge` SKY130 11-bit SAR ADC benchmark figures
+against freshly paired ngspice-47 KLU runs using the published v0.67.0
+binary, with no solver changes.
+
+## v0.69.0
 
 Extract shared packages behind the interfaces checked by the workspace
 dependency rules. Move tests with the code they cover and compare solver

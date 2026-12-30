@@ -9,8 +9,8 @@ Zams is an open-source (Apache-2.0) circuit simulator for analog and mixed-signa
 In a new, empty directory on Linux `x86_64`, download Zams and run the built-in demo (no input files or PDK required):
 
 ```sh
-curl -fsSLO https://github.com/ds54e/zams/releases/download/v0.66.0/zams-v0.66.0-linux-x86_64.tar.gz &&
-tar -xzf zams-v0.66.0-linux-x86_64.tar.gz zams &&
+curl -fsSLO https://github.com/ds54e/zams/releases/download/v0.67.0/zams-v0.67.0-linux-x86_64.tar.gz &&
+tar -xzf zams-v0.67.0-linux-x86_64.tar.gz zams &&
 ./zams demo
 ```
 
@@ -53,7 +53,7 @@ All Zams runs matched 5/5 ngspice ADC codes. `mx` loosens tolerances and applies
 
 ## Limits
 
-- **Pre-1.0, best-effort maintenance (no SLA):** CLI flags, JSON schemas and runner protocols may change between releases; pin Zams v0.66.0 for automation.
+- **Pre-1.0, best-effort maintenance (no SLA):** CLI flags, JSON schemas and runner protocols may change between releases; pin Zams v0.67.0 for automation.
 - **Checked against ngspice, not silicon:** Comparisons check agreement with ngspice-47 on selected circuits, not foundry qualification or tapeout verification.
 - **Model and OSDI boundaries:** Built-in BSIM4.8.3 excludes device noise and parameter sensitivities (use `bsim4_ecl.osdi`; see [Open PDKs](docs/pdk.md)). OSDI libraries run as native in-process code — load only trusted builds ([SECURITY.md](SECURITY.md)).
 - **Preset and determinism scope:** `mx` loosens tolerances and applies RC reduction (do not use for tight edge timing; unsupported for checkpointed adjoints). Bitwise-identical results across thread counts (`zams cert`) hold only for the same host, Zams binary and OSDI build.
@@ -63,4 +63,4 @@ All Zams runs matched 5/5 ngspice ADC codes. `mx` loosens tolerances and applies
 
 - [Documentation index](docs/README.md) — full task index for analyses, RF, co-simulation, PDKs, benchmarks and schemas
 - [CLI reference & install](docs/cli.md) · [Open PDKs & models](docs/pdk.md) · [Benchmarks](docs/benchmarks.md) · [Limits](docs/limits.md)
-- [Release notes](.github/release-notes/v0.66.0.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Notices](THIRD_PARTY_NOTICES.md) · [Apache-2.0](LICENSE)
+- [Release notes](.github/release-notes/v0.67.0.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Notices](THIRD_PARTY_NOTICES.md) · [Apache-2.0](LICENSE)

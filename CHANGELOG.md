@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.67.0 (2026-12-30)
+
+Zams adds bitwise-identical sparse solver and static-Newton optimizations, analytical verification checks, over 90 bug fixes across netlists, RF, co-simulation and signoff workflows, and a redesigned README and documentation index. See the [release notes](.github/release-notes/v0.67.0.md) for details.
+
+- **Solver hot paths (0-ULP):** Packed CSC/CSR residual and subtraction loops, branch-local sparse LU subtree offsets, two-level Helix panel scheduling, reached-row passive LDL gathers, Schur worker-budget sharing, precomputed LDL update ranges, cached CSR diagonal positions, and static-Newton OSDI charge-Jacobian skips.
+- **Analytical and model checks:** Added Stuart–Landau PPV and white timing diffusion verification, dense DAE monodromy cross-checks, I2C clock-stretching checkpoint replay, and MOS1 Meyer `Cgg` / SG13G2 PSP103 AC current-gain parity checks.
+- **Netlists, RF, co-simulation and signoff fixes:** Resolved edge cases across SPICE/Spectre corner and parameter scoping, HB/PSS/shooting/nport/noise analyses, Xezim/Icarus/Veryl co-simulation and study resume, STA/SPEF/SI/EMIR workflows, and yield/sensitivity adjoints.
+- **Documentation:** Replaced the root README with a 3-line standalone Quickstart and accuracy-paired benchmark table, moved the full guide index to `docs/README.md`, and removed `llms.txt`.
+
 ## 0.66.0 (2026-12-30)
 
 Zams adds three checks for contributors preparing changes to the workspace. See the [release notes](.github/release-notes/v0.66.0.md) for the scope of each check.
