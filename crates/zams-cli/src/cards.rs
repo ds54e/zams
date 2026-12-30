@@ -2276,13 +2276,12 @@ impl Cards {
                 crate::embedded::check_source(src, true)?;
             }
             let mut parsed = ParsedCards::default();
-            let selection = include.section.map(|name| (name, origin));
             if let Err(error) = parsed.parse(
                 self.invocation,
                 path,
                 src,
                 src.lines().enumerate(),
-                selection,
+                Some(include),
             ) {
                 // An earlier include can fail before this file's syntax error.
                 self.append(&parsed, stack, cache, expansion)?;
@@ -3116,11 +3115,11 @@ impl ParsedCards {
         path: &Path,
         src: &Arc<String>,
         lines: impl Iterator<Item = (usize, &'a str)>,
-        selection: Option<(&str, &SourceLine)>,
+        include: Option<&Include<'_>>,
     ) -> Result<()> {
         let mut lines = lines.peekable();
         let file: Arc<Path> = path.into();
-        let section = selection.map(|(name, _)| name);
+        let section = include.and_then(|edge| edge.section);
         let mut active = None;
         let mut first_definition = None;
         let mut spectre_fallback = None;
@@ -3386,6 +3385,9 @@ impl ParsedCards {
                         pre_osdi(dir, args).map_err(|e| format!("{}: {e}", source()))?;
                     self.lines.extend(libraries.into_iter().map(card));
                 }
+                // Concatenated vendor files may each end with .end.
+                // Only the root deck owns the end of the input.
+                ".end" if include.is_some() => {}
                 // Xschem wraps user code in a larger netlist. A user .end
                 // inside that block can precede generated libraries and globals.
                 ".end"
@@ -3444,7 +3446,8 @@ impl ParsedCards {
         if let Some((name, opening)) = active {
             return Err(format!("{opening}: unclosed .lib section {name}").into());
         }
-        if let (Some((name, origin)), None) = (selection, first_definition) {
+        if let (Some(name), Some(edge), None) = (section, include, first_definition) {
+            let origin = edge.origin;
             if let Some(header) = spectre_fallback {
                 return Err(SpectreSwitch(header).into());
             }
