@@ -335,3 +335,77 @@ fn nonblocking_writes_select_packed_lanes_of_unpacked_structs() {
         );
     }
 }
+
+#[test]
+fn overlapping_nonblocking_writes_commit_in_source_order() {
+    let Some(exe) = xezim::binary() else { return };
+    for (writes, expected) in [
+        ("mem[2][7] <= 1; mem[2] <= 8'h25;", 0x25),
+        ("mem[i][7] <= 1; mem[i] <= data;", 0x25),
+        ("mem[2] <= 8'h25; mem[2][7] <= 1;", 0xa5),
+        ("mem[2][7] <= 1; mem[2] <= 8'h25; mem[2][6] <= 1;", 0x65),
+    ] {
+        check_byte(
+            &exe,
+            &format!(
+                "logic [7:0] mem [4], data = 8'h25;
+                 int i = 2;
+                 always @(posedge clk) begin {writes} end
+                 assign q = mem[2];"
+            ),
+            expected,
+        );
+    }
+    check_byte(
+        &exe,
+        "struct packed { logic [3:0] a, b; } s;
+         always @(posedge clk) begin s.a[3] <= 1; s <= 8'h25; end
+         assign q = s;",
+        0x25,
+    );
+    check_byte(
+        &exe,
+        "typedef struct packed { logic [1:0][3:0] n; } ch_t;
+         ch_t [1:0] v;
+         always @(posedge clk) begin v[1].n[1] <= 4'hf; v[1] <= 8'h25; end
+         assign q = v[1];",
+        0x25,
+    );
+}
+
+#[test]
+fn overlapping_nonblocking_writes_follow_loop_iterations() {
+    let Some(exe) = xezim::binary() else { return };
+    check_byte(
+        &exe,
+        "logic [7:0] mem [4], data = 8'h25;
+         always @(posedge clk)
+             for (int k = 0; k < 2; k++) begin
+                 mem[k+1] <= data;
+                 mem[k+2][7] <= 1;
+             end
+         assign q = mem[2];",
+        0x25,
+    );
+}
+
+#[test]
+fn nonblocking_word_write_follows_partial_write_in_task() {
+    let Some(exe) = xezim::binary() else { return };
+    for body in [
+        "mem[2][7] <= 1;",
+        // A persistent local keeps this call out of the bytecode inliner.
+        "static int n = 0; n = n + 1; mem[2][7] <= n != 0;",
+    ] {
+        check_byte(
+            &exe,
+            &format!(
+                "logic [7:0] mem [4];
+                 task t(); {body} endtask
+                 always @(posedge clk) begin t(); mem[2] <= 8'h25; end
+                 assign q = mem[2];"
+            ),
+            0x25,
+        );
+    }
+}
