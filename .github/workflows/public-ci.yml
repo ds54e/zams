@@ -107,9 +107,11 @@ jobs:
           fi
           python3 scripts/check_workspace_dag.py --base "$BASE_SHA"
           python3 scripts/check_test_migration_ledger.py "$BASE_SHA"
+      - name: Check Rust source links and Cargo target roots
+        run: python3 scripts/check_source_links.py
       - name: Test charter gates, baseline manifests and workspace governance
         run: |
-          python3 -m unittest scripts/tests/test_charter_gates.py \
+          python3 -m unittest scripts/tests/test_charter_gates.py scripts/tests/test_source_links.py \
             scripts/tests/test_baseline_manifest.py scripts/tests/test_workspace_governance.py
       - name: Test Linux ELF verification, OSDI archives and release signing
         run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_build_osdi_archive.py scripts/tests/test_sign_osdi_manifest.py scripts/tests/test_public_workflows.py
@@ -118,6 +120,26 @@ jobs:
       - name: Reject external tool calls that bypass the test oracles
         run: python3 scripts/ci_mirror.py --lint-oracles --strict
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+
+  embedded:
+    if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
+    needs: [docs]
+    timeout-minutes: 75
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+      - name: Install CLI build tools, simulators and FST dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc lld iverilog verilator zlib1g-dev
+          test -f /usr/share/verilator/include/gtkwave/fstapi.c
+      - run: cargo fetch --locked
+      - name: Test embedded CLI analyses
+        run: cargo test --offline --locked -p zams-cli --lib --features embedded --no-fail-fast
 
   check-windows-cross:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -213,13 +235,14 @@ jobs:
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --lib --tests || rc=$?
           cargo test --offline --locked --no-fail-fast --workspace --exclude zams-solve --exclude zams-cli --doc || rc=$?
           exit "$rc"
-      # Split the longest suite from run 52464255441 across cli-1 and cli-2.
+      # LPT by max(Linux, Windows Full 52749403971) with at most 24 harnesses per leg.
+      # The slower suite_l5_core partition runs alone on cli-2.
       - name: Test zams-cli (cli-0)
         if: matrix.leg == 'cli-0'
         run: |
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --lib --bins \
-            --test rc_spef_xy --test v0240_runner_v4 || rc=$?
+            --test suite_l12_v023_v027 || rc=$?
           cargo test --offline --locked --no-fail-fast -p zams-cli --doc || rc=$?
           exit "$rc"
       - name: Test zams-cli (cli-1)
@@ -229,46 +252,43 @@ jobs:
           cargo test --offline --locked --no-fail-fast -p zams-cli --test suite_l5_core \
             -- front:: m45_info_captab:: m46_study:: || rc=$?
           cargo test --offline --locked --no-fail-fast -p zams-cli \
-            --test v012_gui_observable_raw --test v0490_hardening_a --test suite_l9_v015_v016 \
-            --test pdk_char_opensta_signoff --test v020_pdk_install_doctor --test v0440_shared_tape_mc \
-            --test v0490_pdk_hardening --test v0380_cosim_power --test dwr_transient_cli \
-            --test pvt_pruning --test v0460_cli_native_bsim4 --test emir_pdn \
-            --test v014_real_corpus_osdi --test v013_runner_v2_host || rc=$?
+            --test emir_pdn_scaling --test suite_l10_dogfood --test v0490_hardening_b \
+            --test cosim --test pdk_char_opensta_signoff --test v032_finfet_gan_osdi \
+            --test workflow --test v020_pdk_install_doctor --test suite_l7_v012 \
+            --test bjt_osdi_adjoint_cli --test v0440_shared_tape_mc --test v0440_rom_export \
+            --test determinism_cert_cli --test ac_recycling --test saltation_swcap_cli \
+            --test v0490_pdk_hardening --test v0490_acmi_bench_report --test v013_runner_v2_host \
+            --test v013_cross_backend_parity --test fork_study_cli --test sp_noise_sens \
+            --test v012_gui_op_dc_raw --test v014_real_corpus_osdi || rc=$?
           exit "$rc"
       - name: Test zams-cli (cli-2)
         if: matrix.leg == 'cli-2'
         run: |
-          rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --test suite_l5_core \
-            -- --skip front:: --skip m45_info_captab:: --skip m46_study:: || rc=$?
-          cargo test --offline --locked --no-fail-fast -p zams-cli \
-            --test v015_b01_multirate_profile --test suite_l4_cli --test v032_finfet_gan_osdi \
-            --test workflow --test v025_complexity --test v0390_rfic \
-            --test v0440_rom_export --test char_power --test bjt_osdi_adjoint_cli \
-            --test v0420_cosim_isolation --test ac_recycling --test analog_fom_cli \
-            --test emir_sens --test v012_cosim_fst_vectors || rc=$?
-          exit "$rc"
+            -- --skip front:: --skip m45_info_captab:: --skip m46_study::
       - name: Test zams-cli (cli-3)
         if: matrix.leg == 'cli-3'
         run: |
           cargo test --offline --locked --no-fail-fast -p zams-cli \
-            --test suite_l13_v028_v034 --test emir_pdn_scaling --test v014_raw_all_analyses \
-            --test cosim --test suite_l10_dogfood --test v0400_frozen_stb \
-            --test suite_l8_v013_v014 --test six_sigma_cli --test suite_l7_v012 \
-            --test v0430_deck_center --test pmic_aging_adjoint --test determinism_cert_cli \
-            --test v020_cross_os_paths --test transient_screening --test v014_pdk_install \
-            --test preset_vx_dormancy --test fork_study_cli --test sp_noise_sens \
-            --test v0270_fst_surfer
+            --test suite_l13_v028_v034 --test dwr_transient_cli --test six_sigma_cli \
+            --test stb_eye_adjoint --test v0490_hardening_a --test pmic_aging_adjoint \
+            --test suite_l9_v015_v016 --test v025_complexity --test v0430_deck_center \
+            --test suite_l6_pdk --test char_power --test v0420_cosim_isolation \
+            --test v0380_cosim_power --test v014_pdk_install --test transient_screening \
+            --test v0400_tral_pdk_general --test v020_cross_os_paths --test why_pex_eco \
+            --test v0460_cli_native_bsim4 --test v015_b01_multirate_profile --test analog_fom_cli \
+            --test v0240_runner_v4 --test v0400_frozen_stb --test rom_methods
       - name: Test zams-cli (cli-4)
         if: matrix.leg == 'cli-4'
         run: |
           cargo test --offline --locked --no-fail-fast -p zams-cli \
-            --test characterize_subckt --test suite_l11_v017_v022 --test suite_l12_v023_v027 \
-            --test v012_gui_op_dc_raw --test v0490_hardening_b --test char_lvf \
-            --test suite_l3_frontend --test suite_l6_pdk --test v0400_tral_pdk_general \
-            --test v0430_cosim_stb --test v0440_sim_windows --test stb_eye_adjoint \
-            --test v0490_acmi_bench_report --test saltation_swcap_cli --test rom_methods \
-            --test delta_pex_adjoint_cli --test why_pex_eco --test v013_cross_backend_parity
+            --test characterize_subckt --test suite_l4_cli --test suite_l11_v017_v022 \
+            --test char_lvf --test suite_l8_v013_v014 --test suite_l3_frontend \
+            --test v0390_rfic --test preset_vx_dormancy --test v0430_cosim_stb \
+            --test emir_sens --test v0440_sim_windows --test delta_pex_adjoint_cli \
+            --test pvt_pruning --test rc_spef_xy --test v0270_fst_surfer \
+            --test v012_gui_observable_raw --test emir_pdn --test v014_raw_all_analyses \
+            --test v012_cosim_fst_vectors
 
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -601,7 +621,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() && github.repository == 'ds54e/zams' }}
-    needs: [docs, lint, check-windows-cross, test, test-windows, test-macos, cosim-runners, release]
+    needs: [docs, lint, embedded, check-windows-cross, test, test-windows, test-macos, cosim-runners, release]
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
@@ -610,6 +630,7 @@ jobs:
           DOCS_RES: ${{ needs.docs.result }}
           RUN_CODE: ${{ needs.docs.outputs.run_code }}
           LINT_RES: ${{ needs.lint.result }}
+          EMBEDDED_RES: ${{ needs.embedded.result }}
           WIN_CROSS_RES: ${{ needs.check-windows-cross.result }}
           TEST_RES: ${{ needs.test.result }}
           MAC_RES: ${{ needs.test-macos.result }}
@@ -621,6 +642,7 @@ jobs:
           test "$DOCS_RES" = "success"
           if [[ "$RUN_CODE" == "false" ]]; then
             test "$LINT_RES" = "skipped"
+            test "$EMBEDDED_RES" = "skipped"
             test "$WIN_CROSS_RES" = "skipped"
             test "$TEST_RES" = "skipped"
             test "$WIN_RES" = "skipped"
@@ -629,6 +651,7 @@ jobs:
             test "$REL_RES" = "skipped"
           else
             test "$LINT_RES" = "success"
+            test "$EMBEDDED_RES" = "success"
             test "$WIN_CROSS_RES" = "success"
             test "$TEST_RES" = "success"
             test "$WIN_RES" = "success"

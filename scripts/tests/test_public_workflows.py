@@ -130,7 +130,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
         jobs = workflow_jobs(ci_text)
-        self.assertEqual(len(check_names(jobs)), 20)
+        self.assertEqual(len(check_names(jobs)), 21)
         for job, legs in (("test", LINUX_LEGS), ("test-windows", FAST_WINDOWS_LEGS)):
             self.assertEqual(check_names({job: jobs[job]}), [f"{job} ({leg})" for leg in legs])
             self.assertNotIn("continue-on-error", jobs[job])
@@ -142,12 +142,12 @@ class PublicWorkflows(unittest.TestCase):
             ci_text.index("Install MSYS2 Icarus Verilog"),
         )
         gate = jobs["ci-gate"]
-        self.assertIn("needs: [docs, lint, check-windows-cross, test, test-windows, "
+        self.assertIn("needs: [docs, lint, embedded, check-windows-cross, test, test-windows, "
                       "test-macos, cosim-runners, release]", gate)
         checks = gate.partition('if [[ "$RUN_CODE" == "false" ]]; then')[2]
         fast_path, _, code_path = checks.partition("else")
         for job, result in (("test-macos", "MAC_RES"), ("check-windows-cross", "WIN_CROSS_RES"),
-                            ("test", "TEST_RES"), ("test-windows", "WIN_RES")):
+                            ("test", "TEST_RES"), ("test-windows", "WIN_RES"), ("embedded", "EMBEDDED_RES")):
             self.assertIn(f"{result}: ${{{{ needs.{job}.result }}}}", gate)
             self.assertIn(f'test "${result}" = "skipped"', fast_path)
             self.assertIn(f'test "${result}" = "success"', code_path)
@@ -159,6 +159,13 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("docs_only_paths.txt", ci_text)
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", ci_text)
         self.assertIn("Add-MpPreference -ExclusionPath", ci_text)
+
+    def test_embedded_library_runs_in_public_ci(self):
+        job = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["embedded"]
+        self.assertIn("needs.docs.outputs.run_code != 'false'", job)
+        self.assertEqual(cargo_test_commands(job), [
+            "cargo test --offline --locked -p zams-cli --lib --features embedded --no-fail-fast",
+        ])
 
     def test_linux_test_dependencies(self):
         body = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["test"]
@@ -288,7 +295,7 @@ class PublicWorkflows(unittest.TestCase):
         check(False, full_run=dict(full, status="in_progress"))
         check(False, full_run=dict(full, conclusion="failure"))
         check(False, full_run=dict(full, head_repository={"full_name": "other/zams"}))
-        for job in ("ci-gate", "check-windows-cross", "test-windows (curated)", "test-windows (static-release-smoke)"):
+        for job in ("ci-gate", "embedded", "check-windows-cross", "test-windows (curated)", "test-windows (static-release-smoke)"):
             with self.subTest(job=job):
                 check(False, skip_public=job)
         for leg in LINUX_LEGS:
@@ -380,29 +387,26 @@ class PublicWorkflows(unittest.TestCase):
         for leg in CLI_LEGS:
             with self.subTest(leg=leg):
                 self.assertEqual(linux[leg], windows[leg])
+                commands = linux[leg]
                 flags = "-p zams-cli"
                 harnesses = 0
                 if leg == "cli-0":
-                    command, docs = linux[leg]
+                    command, docs = commands
                     self.assertEqual(docs, f"{TEST} -p zams-cli --doc")
+                    commands = [command]
                     flags += " --lib --bins"
+                    selected.extend(("--lib", "--bins", "--doc"))
                     harnesses = cli_unit_executables()
                 elif leg in ("cli-1", "cli-2"):
-                    _, command = linux[leg]
+                    commands = commands[1:]  # Already checked the filtered harness above.
                     harnesses = 1
-                else:
-                    command, = linux[leg]
-                targets = self.explicit_targets(command, flags)
-                self.assertLessEqual(len(targets) + harnesses, 24)
-                if leg == "cli-0":
-                    self.assertIn(len(targets), (2, 3))
-                elif leg == "cli-3":
-                    self.assertIn("suite_l13_v028_v034", targets)
-                elif leg == "cli-4":
-                    for target in ("characterize_subckt", "suite_l11_v017_v022", "suite_l12_v023_v027"):
-                        self.assertIn(target, targets)
-                selected.extend(targets)
-        self.assertCountEqual(selected, auto_targets("zams-cli"))
+                for command in commands:
+                    targets = self.explicit_targets(command, flags)
+                    selected.extend(targets)
+                    harnesses += len(targets)
+                self.assertGreater(harnesses, 0)
+                self.assertLessEqual(harnesses, 24)
+        self.assertCountEqual(selected, auto_targets("zams-cli") | {"--lib", "--bins", "--doc"})
 
     def test_linux_solver_and_remaining_workspace_cover_every_target_once(self):
         linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)

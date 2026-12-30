@@ -19,7 +19,7 @@ impl Drop for Scratch {
     }
 }
 
-// These readers share private types with the binary. Run only its six
+// These readers share private types with the CLI library. Run only its six
 // parser properties, without pulling simulator-dependent tests into this gate.
 #[test]
 fn circuit_parsers() {
@@ -29,8 +29,7 @@ fn circuit_parsers() {
             "test",
             "--offline",
             "--locked",
-            "--bin",
-            "zams",
+            "--lib",
             "--",
             "parser_cases::",
         ])

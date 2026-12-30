@@ -46,13 +46,13 @@ impl BoundResistance {
     }
 }
 
-pub(crate) struct Resistances {
+pub struct Resistances {
     laws: Vec<BoundResistance>,
     inputs: BTreeSet<Node>,
 }
 
 impl Resistances {
-    pub fn bind(extra: &[LocatedExtra], circuit: &Circuit) -> Result<Self> {
+    pub(crate) fn bind(extra: &[LocatedExtra], circuit: &Circuit) -> Result<Self> {
         let mut checks = Vec::new();
         let mut inputs = BTreeSet::new();
         let mut input = |node: Node| {
@@ -110,7 +110,7 @@ impl Resistances {
         })
     }
 
-    pub fn into_laws(self) -> Vec<BoundResistance> {
+    pub(crate) fn into_laws(self) -> Vec<BoundResistance> {
         self.laws
     }
 

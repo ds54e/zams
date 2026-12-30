@@ -387,7 +387,7 @@ the root with the environment above. Only reference comparisons use the CLI.
 
 ```sh
 cargo test --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast
-cargo test --manifest-path tools/zams-capi/Cargo.toml --locked --offline --profile release-fast -p zams-batch --lib batch_plan::embedded::
+cargo test --offline --locked -p zams-cli --lib --features embedded batch_plan::embedded::
 cargo build --locked --offline --release -p zams-cli --bin zams
 tools/zams-capi/tests/check.sh
 ZAMS_BIN="$CARGO_TARGET_DIR/release/zams" python3 -m unittest discover -s python -p 'test_*.py' -v

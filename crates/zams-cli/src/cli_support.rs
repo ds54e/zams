@@ -1,12 +1,11 @@
 //! Shared command-line parsing, SPICE names, and tool discovery.
 use crate::{env_compat, expr, osdi_dir, sim};
-// RAW and multirate integration tests include main.rs and use these imports.
 pub(super) use std::collections::BTreeMap;
 use std::error::Error;
 pub(super) use std::path::{Path, PathBuf};
 pub(super) use std::{env, fs};
 
-pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
+pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) const PS: f64 = 1e-12;
 
 pub(crate) fn strip_bom(src: &str) -> &str {

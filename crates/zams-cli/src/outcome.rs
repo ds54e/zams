@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Exit {
+pub enum Exit {
     #[default]
     Ok = 0,
     Fail = 1,

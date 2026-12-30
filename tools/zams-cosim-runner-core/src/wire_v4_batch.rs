@@ -11,8 +11,9 @@ mod decode;
 mod framing;
 mod values;
 
+use super::Result;
 use crate::wire_v4::{CHECKPOINT_VERSION, PROTOCOL_V4};
-use crate::{FrameV4, ProtocolCapabilities, Result};
+use crate::{FrameV4, ProtocolCapabilities};
 pub use decode::BatchTickFrame;
 use framing::{crc32, is_extension};
 use std::io::Write;

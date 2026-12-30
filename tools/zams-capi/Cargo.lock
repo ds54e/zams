@@ -32,11 +32,7 @@ version = "0.68.0"
 name = "zams-batch"
 version = "0.68.0"
 dependencies = [
- "zams-api",
  "zams-cli",
- "zams-osdi",
- "zams-solve",
- "zams-vams",
 ]
 
 [[package]]

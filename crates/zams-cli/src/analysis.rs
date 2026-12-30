@@ -1712,7 +1712,7 @@ fn distinct_probes(flags: &Flags, probes: &[impl std::fmt::Display]) -> Result<(
 // Stage one point at a time for ordered sweep publication.
 // Some analyses retain complete rows within a failed point.
 #[derive(Default)]
-pub(crate) struct Table {
+pub struct Table {
     groups: Option<String>,
     pub(crate) stable_orbit: bool,
     summaries: Vec<(&'static str, String)>,

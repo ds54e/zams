@@ -1,14 +1,22 @@
-// The SKY130 frontend and transient driver are siblings in the binary crate.
-// Include its root so their crate-relative imports resolve exactly as in zams.
-// This also registers the binary's unit tests. Select only the B01 run with
+// Select only the B01 run with
 // cargo test --release -p zams-cli --test v015_b01_multirate_profile -- \
 //     --ignored --exact real_b01_cli_multirate_go_nogo_report --nocapture
-include!("../src/main.rs");
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+use zams_cli::{
+    env_compat,
+    test_support::{deck, front, measure, sim, Result},
+};
 
-#[expect(
-    clippy::duplicate_mod,
-    reason = "The included CLI keeps its native OSDI fixture private to the emir module"
-)]
+// The live VX harness includes this file before a second env! invocation.
+// Bind only the functions, leaving the built-in macro unambiguous.
+mod env {
+    pub use std::env::{var, var_os};
+}
+
 #[path = "../../zams-osdi/tests/support/native.rs"]
 mod fixture;
 
@@ -37,9 +45,9 @@ fn mx_deck_with_probes(
     let mut options = front::TransientOptions::new(true, Some(1e10), WORKERS, parasitics.clone());
     let mut plan = deck::DeckPlan::new(&cards, &flags, parasitics)?;
     assert_eq!(plan.template.point_count(), 1);
-    let outputs = sim::control::requests(&cards, &flags)?;
+    let has_requests = sim::has_requests(&cards, &flags)?;
     options.enable_mx_lumping(true, false);
-    options.protect_outputs(probes, probes.is_empty() && !outputs.requests.is_empty());
+    options.protect_outputs(probes, probes.is_empty() && has_requests);
     plan.template.enable_optimizations(options)?;
     let mut deck = plan.point(0, &plan.models)?;
     deck.options.insert("v_bypass".into(), "1e-4".into());
@@ -80,20 +88,7 @@ fn profile_mx(
         }));
         config.max_step *= zams_api::env::ZamsEnv::from_env()?.max_step;
     }
-    if deck.measures.iter().any(|m| m.analysis == "tran") {
-        sim::limit_measurement_step(&mut config, &circuit);
-    }
-    for request in &deck.four {
-        four::Reading::start(
-            request,
-            four::DEFAULT_HARMONICS,
-            false,
-            deck,
-            stop,
-            &circuit,
-            &mut config,
-        )?;
-    }
+    sim::configure_measurements(deck, &circuit, stop, &mut config)?;
     config.step_ladder = true;
     config.chord_depth = 2;
     config.tral = None;

@@ -153,18 +153,18 @@ impl SourceMode {
 pub struct Cards {
     #[cfg(feature = "embedded")]
     pub(crate) embedded: bool,
-    pub stitched: crate::rc::stitch::Origins,
-    pub stitches: Vec<crate::rc::stitch::Request>,
+    pub(crate) stitched: crate::rc::stitch::Origins,
+    pub(crate) stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
     pub(crate) sets: Vec<ParameterOverride>,
     pub(crate) pending_overrides: Option<Box<crate::deck::Overrides>>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.
     pub(crate) view_errors: Vec<String>,
-    pub cosim_config: Option<crate::front::views::Config>,
+    pub(crate) cosim_config: Option<crate::front::views::Config>,
     /// Stable local draw namespace for a named analog island.
     pub(crate) draw_island: String,
-    pub rows: Option<crate::rows::RowAxis>,
+    pub(crate) rows: Option<crate::rows::RowAxis>,
     pub(crate) pending_tables: Option<Box<crate::rows::Tables>>,
     pub analysis: Option<String>,
     // A batch analysis absent from the base runs only where declared.
@@ -185,13 +185,13 @@ pub struct Cards {
     // also be an instance name until the deck has been elaborated.
     pub sampled_sources: Vec<String>,
     pub hb_spectrum: bool,
-    pub mismatch: crate::spectre::MatchCard,
+    pub(crate) mismatch: crate::spectre::MatchCard,
     pub meter_native_lines: bool,
-    pub waves: crate::spectre::pwl::Files,
+    pub(crate) waves: crate::spectre::pwl::Files,
     pub title: String,
     pub(crate) original_cards: Vec<crate::compat::Card>,
-    pub statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
-    pub spectre: Vec<crate::spectre::Template>,
+    pub(crate) statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
+    pub(crate) spectre: Vec<crate::spectre::Template>,
     pub(crate) spectre_batch: Vec<crate::spectre::BatchAnalysis>,
     pub(crate) spectre_templates: Vec<Cards>,
     pub(crate) batch_source: Option<Box<crate::spectre::BatchSource>>,
@@ -1737,7 +1737,7 @@ impl Cards {
     }
 
     /// Read a selected include in the directory of the physical card.
-    pub fn included(
+    pub(crate) fn included(
         include: &Include<'_>,
         cache: &mut CardCache,
         replay: &mut IncludeReplay,

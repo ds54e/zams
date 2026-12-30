@@ -141,7 +141,7 @@ impl LoadedDeck {
         Ok(config)
     }
 
-    pub(crate) fn noise_config(
+    pub fn noise_config(
         &self,
         circuit: &zams_solve::Circuit,
         flags: &Map,

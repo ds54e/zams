@@ -477,7 +477,7 @@ pub(crate) struct ParameterCurve<'a> {
 }
 
 /// Enabled only by sim, and only for points requesting a topology change.
-pub(super) struct TransientOptions {
+pub struct TransientOptions {
     fold: bool,
     pub(super) prune_stubs: bool,
     pub(super) has_cmin: bool,
@@ -495,7 +495,7 @@ pub(super) struct TransientOptions {
 }
 
 #[derive(Default)]
-pub(super) struct OptimizationStats {
+pub struct OptimizationStats {
     pub cap_count: usize,
     pub caps: usize,
     pub parallel_caps: usize,
@@ -506,7 +506,7 @@ pub(super) struct OptimizationStats {
     pub eliminated: usize,
     pub branches: (usize, usize),
     pub network: Option<crate::rc::Network>,
-    pub noise: Option<NoiseReductionStats>,
+    pub(crate) noise: Option<NoiseReductionStats>,
 }
 
 #[derive(Default)]
@@ -821,7 +821,7 @@ impl Observations {
 }
 
 impl Template<'_> {
-    pub(super) fn enable_optimizations(&mut self, options: TransientOptions) -> Result<()> {
+    pub fn enable_optimizations(&mut self, options: TransientOptions) -> Result<()> {
         self.configure_transient(Arc::new(options))
     }
 
@@ -848,7 +848,7 @@ impl Template<'_> {
         Ok(())
     }
 
-    pub(super) fn take_optimizations(&self, point: usize) -> Result<OptimizationStats> {
+    pub fn take_optimizations(&self, point: usize) -> Result<OptimizationStats> {
         let (case, _, _) = self.case(point)?;
         Ok(std::mem::take(
             &mut *case.transient.as_ref().unwrap().result.lock().unwrap(),
@@ -2919,7 +2919,7 @@ impl<'a> Template<'a> {
     pub fn new(cards: &'a Cards, seed: u64) -> Result<Self> {
         Self::build(cards, seed, None, DrawKey::new(seed, 0), false)
     }
-    pub fn with_pins(
+    pub(crate) fn with_pins(
         cards: &'a Cards,
         seed: u64,
         pins: Option<Arc<crate::rc::Network>>,
@@ -4421,11 +4421,15 @@ impl<'a> Template<'a> {
         Ok(data.scale.unwrap_or(1.))
     }
 
-    pub fn elaborate(&self, index: usize, inputs: &mut BTreeSet<PathBuf>) -> Result<ParsedDeck> {
+    pub(crate) fn elaborate(
+        &self,
+        index: usize,
+        inputs: &mut BTreeSet<PathBuf>,
+    ) -> Result<ParsedDeck> {
         self.elaborate_run(index, 0, inputs)
     }
 
-    pub fn elaborate_run(
+    pub(crate) fn elaborate_run(
         &self,
         index: usize,
         run: u64,
@@ -9544,7 +9548,7 @@ impl ModelRouter {
                     Some(hash) => hash.clone(),
                     None => OsdiLibrary::file_sha256(path)?,
                 };
-                if !cfg!(test)
+                if crate::CLI_PROCESS.get().is_some()
                     && !std::env::args_os()
                         .nth(1)
                         .is_some_and(|s| s == "__osdi-probe" || s == "__pdk-probe")

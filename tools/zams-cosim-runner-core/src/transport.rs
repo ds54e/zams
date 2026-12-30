@@ -1,4 +1,4 @@
-use crate::Result;
+use super::Result;
 use std::io::{BufRead, Read};
 // Bound each read before buffering. EOF is clean only between standalone
 // commands. In particular an unterminated final ACK is not a complete frame.

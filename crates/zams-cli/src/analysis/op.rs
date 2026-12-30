@@ -904,7 +904,7 @@ impl StreamOpvars {
 
 /// Solve one elaborated deck using its original bias for OP, even when it
 /// contains a .dc card. Publish only after all bias and measurement checks.
-pub(crate) fn write_raw(
+pub fn write_raw(
     mut deck: LoadedDeck,
     command: &str,
     flags: &super::Flags,
