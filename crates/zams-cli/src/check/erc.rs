@@ -866,7 +866,7 @@ fn static_checks<'a>(
     deck: &'a deck::LoadedDeck,
     c: &Circuit,
     rails: &BTreeMap<&str, f64>,
-    mut domains: BTreeMap<&'a str, f64>,
+    highs: BTreeMap<&'a str, f64>,
     out: &mut Report,
 ) {
     let mut graph = Graph::new();
@@ -931,7 +931,10 @@ fn static_checks<'a>(
         }
     }
     let floating = c.unreferenced_nodes();
-    // Propagate high levels from supply pins through pull-ups and passive nets.
+    // A selector can expose either rail. Propagate the lowest and highest
+    // reachable logic highs through pull-ups and passive nets, including
+    // zero and negative levels. Fixed rails remain boundaries.
+    let mut domains: BTreeMap<_, _> = highs.into_iter().map(|(node, v)| (node, (v, v))).collect();
     loop {
         let mut changed = false;
         for &(a, b) in &drivers {
@@ -943,10 +946,13 @@ fn static_checks<'a>(
             if unknown.contains(a) {
                 changed |= unknown.insert(b);
             }
-            if let Some(&v) = domains.get(a) {
-                // Zero is a valid high level, as are negative voltages.
-                if domains.get(b).is_none_or(|&old| v > old) {
-                    domains.insert(b, v);
+            if let Some(&(lo, hi)) = domains.get(a) {
+                if let Some(range) = domains.get_mut(b) {
+                    let merged = (lo.min(range.0), hi.max(range.1));
+                    changed |= merged != *range;
+                    *range = merged;
+                } else {
+                    domains.insert(b, (lo, hi));
                     changed = true;
                 }
             }
@@ -970,17 +976,17 @@ fn static_checks<'a>(
             }
         }
         let Some(model) = &p.mos else { continue };
-        if gate == "0" || model.kind != MosType::Pmos {
+        let source = p.pins[2];
+        if gate == "0" || gate == source || model.kind != MosType::Pmos {
             continue;
         }
-        let source = p.pins[2];
-        let (Some(&driver), Some(&receiver)) = (domains.get(gate), domains.get(source)) else {
+        let (Some(&(driver, _)), Some(&(_, receiver))) = (domains.get(gate), domains.get(source))
+        else {
             out.missing(LEVEL, p, "resolved supply domain");
             continue;
         };
-        // A known receiver rail is a lower bound on its highest supply.
-        // Another leg can only increase the drop, unless the gate itself
-        // has an unresolved driver.
+        // Compare the lowest gate high with the highest receiver rail.
+        // An unresolved receiver leg cannot reduce this worst-case drop.
         if !unknown.contains(gate) && receiver > driver {
             let Some(threshold) = model.threshold else {
                 out.missing(LEVEL, p, "PMOS threshold");

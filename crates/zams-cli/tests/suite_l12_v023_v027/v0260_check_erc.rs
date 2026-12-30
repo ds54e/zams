@@ -214,6 +214,41 @@ fn level_shifter() {
 }
 
 #[test]
+fn level_shifter_keeps_the_lowest_gate_domain_through_a_selector() {
+    let mux = ".model mp pmos level=1 vto=-0.4 kp=80u
+VH hi 0 3.3
+VL lo 0 1.2
+VS s 0 0
+VSB sb 0 3.3
+MP2 b c hi hi mp w=2u l=0.2u";
+    let low = "MA c s lo hi mp w=2u l=0.2u";
+    let high = "MB c sb hi hi mp w=2u l=0.2u";
+    for legs in [
+        format!("{low}\n{high}"),
+        format!("{high}\n{low}"),
+        format!("{low}\n{}", high.replace("sb hi", "sb lo")),
+        low.into(),
+    ] {
+        let doc = check("level_shifter", &format!("{mux}\n{legs}"), &[], 1);
+        let hit = doc["checks"]
+            .array()
+            .iter()
+            .find(|c| matches!(&c["object"], Json::String(name) if name == "mp2"))
+            .unwrap();
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+    check("level_shifter", &format!("{mux}\n{high}"), &[], 0);
+    // A gate tied to its own source sees the same selection on both pins.
+    let tied = mux.replace("MP2 b c hi hi", "MP2 b c c c");
+    check(
+        "level_shifter",
+        &format!("{tied}\n{}\n{high}", low.replace("c s", "c 0")),
+        &[],
+        0,
+    );
+}
+
+#[test]
 fn level_shifter_follows_metered_and_buffered_mux_rails() {
     let mux = "V33 hi 0 3.3
 V12 lo 0 1.2
