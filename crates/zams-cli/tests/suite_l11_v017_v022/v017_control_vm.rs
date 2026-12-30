@@ -1438,6 +1438,17 @@ fn issue_1396_only_reached_options_apply_to_each_control_program() {
         assert_eq!(printed(out, "v(b)"), [1. / 12.]);
         assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
     });
+    // An unreachable local block leaves both the base commands and their
+    // 100 ohm shunt in force for the changed 3k load.
+    let skipped = format!(
+        "{divider}\n{base}\n.alter\nR2 b 0 3k\n.if 0\n.control\noption rshunt=1k\nop\nprint v(b)\n.endc\n.endif\n.end"
+    );
+    both_modes(&skipped, |_, out| {
+        let values = printed(out, "v(b)");
+        assert_eq!(values.len(), 2, "{out}");
+        assert!((values[0] - 1. / 12.).abs() < 1e-14, "{out}");
+        assert!((values[1] - 3. / 34.).abs() < 1e-14, "{out}");
+    });
     for (options, expected) in [("", 0.75), ("option rshunt=1k", 3. / 7.)] {
         let local = format!(".control\n{options}\nop\nprint v(b)\n.endc");
         for block in [local.clone(), format!(".if 1\n{local}\n.endif")] {
