@@ -487,6 +487,11 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         )
         .into());
     }
+    if !deck.rf.parasitic_multipliers.is_empty() {
+        Arc::get_mut(&mut rc)
+            .ok_or("shared extraction during wire scaling")?
+            .scale_wire_inputs(&deck.rf.parasitic_multipliers)?;
+    }
     let (count, interior) = if reduction == "none" {
         (0, Vec::new())
     } else {

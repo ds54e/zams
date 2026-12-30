@@ -2182,6 +2182,7 @@ impl BoundLayout {
             let reduce = |workers| {
                 crate::rc::Network::inline_reduction(
                     extraction,
+                    &rf.parasitic_multipliers,
                     passives.iter().map(|card| (card.element, card.value)),
                     &protected,
                     fmax,
@@ -4855,7 +4856,11 @@ impl<'a> Template<'a> {
                     data.router.geometry_scale = Some(scale);
                 }
                 if let Some(rc) = &self.cards.sens_rc {
+                    let start = out.len();
                     rc.append_to(&mut out);
+                    if let Some(network) = pins {
+                        network.scale_sens_lines(&mut out[start..], &mut data.rf)?;
+                    }
                 }
                 let parallel = self.transient.as_ref().is_some_and(|opts| opts.workers > 1)
                     && out.len() >= PARALLEL_LAYOUT_MIN;
@@ -12384,6 +12389,11 @@ impl<'a> Expansion<'a> {
             }
         }
         if let Some(pins) = &mut self.pins {
+            if scope.multiplier != 1. {
+                self.rf
+                    .parasitic_multipliers
+                    .insert(scope.path.clone(), scope.multiplier);
+            }
             // The allocator needs only the occupied formal names. Import
             // its new, already escaped taps without flattening existing pins.
             let mut taps = scope

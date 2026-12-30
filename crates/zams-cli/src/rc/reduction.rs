@@ -2,7 +2,7 @@ use super::{underflowed, BranchId, Import, Network, LITERAL_DIVIDER, LITERAL_SLA
 use crate::{expr::scalar, parse_flags, Result, Scratch};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{BufWriter, Write},
     path::Path,
@@ -310,6 +310,7 @@ impl Network {
     /// for hierarchy binding at subsequent sweep points.
     pub(crate) fn inline_reduction<'a>(
         extraction: Option<&Self>,
+        multipliers: &BTreeMap<String, f64>,
         passives: impl Iterator<Item = (&'a zams_solve::SpiceElement, f64)>,
         protected: &HashSet<&str>,
         fmax: f64,
@@ -326,7 +327,11 @@ impl Network {
                 .collect::<Result<Vec<_>>>()?;
             let id = |i: u32| ids[i as usize];
             pending.extend(rc.unbound_endpoints(|_| false).map(id));
-            net.wires = rc.wires.as_ref().map(|map| map.for_inline(&ids));
+            net.wires = rc
+                .wires
+                .as_ref()
+                .map(|map| map.for_inline(&ids, rc, multipliers))
+                .transpose()?;
             net.ports.extend(rc.ports.iter().copied().map(id));
             for pin in &rc.pins {
                 net.ports.insert(id(pin.node));
@@ -344,11 +349,14 @@ impl Network {
                 net.ports.extend([id(a), id(b)]);
                 net.boundary_shorts.push((id(a), id(b)));
             }
-            for &(a, b, r) in &rc.resistors {
-                net.add(true, id(a), id(b), r)?;
-            }
-            for &(a, b, c) in &rc.capacitors {
-                net.add(false, id(a), id(b), c)?;
+            // TICER mixes branches from different scopes, including host
+            // passives. Apply each multiplier before building that graph.
+            for resistor in [true, false] {
+                for branch in rc.branch_multipliers(resistor, multipliers) {
+                    let ((a, b, value), m) = branch?;
+                    let scale = if resistor { m.recip() } else { m };
+                    net.add(resistor, id(a), id(b), Self::scaled_value(value, scale)?)?;
+                }
             }
         }
         for (e, value) in passives {
@@ -516,6 +524,8 @@ impl Network {
     ) -> Result<()> {
         self.resistors.clear();
         self.capacitors.clear();
+        self.resistor_owners.clear();
+        self.capacitor_owners.clear();
         for (i, j, b) in edges {
             if b.g > 0. {
                 let r = original_r

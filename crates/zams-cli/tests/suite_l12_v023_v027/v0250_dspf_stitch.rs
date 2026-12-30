@@ -950,3 +950,259 @@ fn mos_terminal_aliases_bind_the_original_taps_in_dspf_and_spef() {
     c.write("cell.dspf", &layout.replace(" DRN ", " SRC "));
     fails(&c, &base, 6);
 }
+
+#[test]
+fn extracted_rc_inherits_the_net_scope_and_emir_grades_one_copy() {
+    let c = Case::new(
+        "parallel copies
+V1 vdd 0 1 AC 1
+.subckt cell a
+Rs a n 90
+Rl n 0 810
+.ends
+.subckt bank a
+X1 a cell m=2
+.ends
+Xbank vdd bank m=3
+.tran 1n 10n
+.ac lin 1 1meg 1meg
+.end",
+    );
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.0
+*|NET Xbank/X1/n 1n
+*|I (Xbank/X1/Rs:2 Xbank/X1/Rs 2 B 0)
+*|I (Xbank/X1/Rl:1 Xbank/X1/Rl 1 B 0)
+R1 Xbank/X1/Rs:2 Xbank/X1/Rl:1 100 W=1u layer=M1
+C1 Xbank/X1/Rl:1 0 1n
+*|NET vdd 0
+R2 vdd 0 2k W=1u layer=M1
+.END",
+    );
+    let op = c.run(&["op", "d.sp", "--parasitics", "x.dspf"], 0);
+    // Six 1 kΩ paths and one shared 2 kΩ load.
+    let current = rows(&op)[0].array().last().unwrap().number();
+    assert!((current + 6.5e-3).abs() < 1e-14);
+    let sens = c.run(
+        &["sens", "d.sp", "--parasitics", "x.dspf", "--probe", "i(V1)"],
+        0,
+    );
+    let wire = rows(&sens)
+        .iter()
+        .find(|r| r.array()[0].string() == "r1")
+        .unwrap();
+    assert_eq!(wire.at(1), 100.);
+    assert!((wire.at(2) - 6e-6).abs() < 1e-16);
+    let ac = c.run(
+        &[
+            "ac",
+            "d.sp",
+            "--parasitics",
+            "x.dspf",
+            "--probe",
+            "v(xbank/x1/rl:1)",
+        ],
+        0,
+    );
+    // All copies have the same pole as one 190 Ω / (810 Ω || 1 nF) divider.
+    let magnitude = 1. / (1. + 190. / 810_f64).hypot(190. * std::f64::consts::TAU * 1e-3);
+    assert!((rows(&ac)[0].at(3) - magnitude).abs() < 1e-10);
+    c.write(
+        "lim.toml",
+        r#"[M1]
+avg="1.5 mA/um"
+rms="1.5 mA/um"
+peak="1.5 mA/um"
+"#,
+    );
+    let report = c.run(
+        &[
+            "emir", "d.sp", "--dspf", "x.dspf", "--pad", "vdd", "--limits", "lim.toml",
+        ],
+        0,
+    );
+    let wires = report["summary"]["segments"].array();
+    assert_eq!(report["status"].string(), "PASS");
+    assert!((wires[0]["i_avg_a"].number() - 1e-3).abs() < 1e-14);
+    assert!((wires[1]["i_avg_a"].number() - 0.5e-3).abs() < 1e-14);
+}
+
+const COUPLED_CELL: &str = "parallel capacitive feedthrough
+V1 vdd 0 AC 1 PULSE(0 1 1p 2p 2p 100p 200p)
+.subckt cell a
+R1 n 0 1k
+.ends
+X1 vdd cell m=2
+.ac lin 1 10g 10g
+.tran 1p 20p
+.end";
+
+fn coupled(c: &Case, mode: &str, extra: &[&str], status: i32) -> Json {
+    let args = [mode, "d.sp", "--parasitics", "x.spef", "--probe", "v(x1.n)"];
+    c.run(&[&args[..], extra].concat(), status)
+}
+
+#[test]
+fn spef_coupling_uses_the_child_scope_in_either_order_and_on_shared_net_alone() {
+    let c = Case::new(COUPLED_CELL);
+    let shared = "*D_NET vdd 10\n*CAP\n1 vdd x1/n 10\n*END\n";
+    let child = "*D_NET x1/n 10\n*CAP\n1 x1/n vdd 10\n*END\n";
+    let run = |blocks: &str| {
+        c.write("x.spef", &format!("*DIVIDER /\n*C_UNIT 1 FF\n{blocks}"));
+        let ac = coupled(&c, "ac", &[], 0);
+        coupled(&c, "sim", &["-o", "wave.csv"], 0);
+        let tran = std::fs::read_to_string(c.0.join("wave.csv")).unwrap();
+        let sens = coupled(&c, "sens", &["--start", "10g"], 0);
+        let caps: Vec<_> = rows(&sens)
+            .iter()
+            .filter(|row| row.array()[1].string().starts_with("c_spef_"))
+            .collect();
+        assert_eq!(caps.len(), 1);
+        let cap = caps[0];
+
+        // H = jx/(1+jx), x = w * 500 ohms * 20 fF. Differentiate
+        // with respect to the original 10 fF, which changes both copies.
+        let x = std::f64::consts::TAU * 10e9 * 500. * 20e-15;
+        let den = 1. + x * x;
+        assert!((rows(&ac)[0].at(3) - x / den.sqrt()).abs() < 1e-14);
+        assert!((cap.at(2) - 10e-15).abs() < 1e-28);
+        assert!((cap.at(3) * cap.at(2) - 2. * x * x / den.powi(2)).abs() < 1e-14);
+        assert!((cap.at(4) * cap.at(2) - x * (1. - x * x) / den.powi(2)).abs() < 1e-14);
+        // A 2 ps ramp followed by 17 ps of decay, with tau = 10 ps.
+        let expected = 5. * (1. - (-0.2_f64).exp()) * (-1.7_f64).exp();
+        let last = tran
+            .lines()
+            .last()
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse::<f64>()
+            .unwrap();
+        assert!((last - expected).abs() < 3e-4);
+        let mut bits = vec![cap.at(3).to_bits(), cap.at(4).to_bits()];
+        bits.extend(rows(&ac)[0].array().iter().map(|v| v.number().to_bits()));
+        (bits, tran)
+    };
+    let reference = run(&format!("{child}{shared}"));
+    assert_eq!(run(&format!("{shared}{child}")), reference);
+    assert_eq!(run(&format!("{shared}*D_NET x1/n 0\n*END\n")), reference);
+    assert_eq!(run(shared), reference);
+}
+
+#[test]
+fn spef_coupling_rejects_unequal_sibling_multipliers() {
+    let c = Case::new(&COUPLED_CELL.replace(".ac", "X2 vdd cell m=3\n.ac"));
+    for (a, b) in [("x1/n", "x2/n"), ("x2/n", "x1/n")] {
+        c.write("x.spef", &format!("*C_UNIT 1 FF\n*D_NET {a} 10 *CAP 1 {a} {b} 10 *END\n*D_NET {b} 10 *CAP 1 {b} {a} 10 *END"));
+        let out = coupled(&c, "ac", &[], 3);
+        let message = out["diagnostics"].array()[0]["message"].string();
+        assert!(
+            message.contains("ambiguous SPEF coupling")
+                && message.contains("x1 (m=2)")
+                && message.contains("x2 (m=3)"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn spef_coupling_and_resistor_scales_survive_ticer_and_short_collapse() {
+    let c = Case::new(&COUPLED_CELL.replace(".tran", ".meas tran vt find v(x1.n) at=20p\n.tran"));
+    let spef = "*DIVIDER /
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*D_NET vdd 10
+*CAP
+1 vdd x1/n 10
+*END
+*D_NET x1/n 10
+*CAP
+1 x1/n vdd 10
+*RES
+1 x1/n n:tap 500
+2 n:tap 0 500
+*END";
+    c.write("x.spef", spef);
+    // Each copy now has a second 1 kOhm path. R_eq = 250 ohms.
+    let x = std::f64::consts::TAU * 10e9 * 250. * 20e-15;
+    let magnitude = x / (1. + x * x).sqrt();
+    let impact = magnitude / (1. + x * x);
+    for mode in ["none", "ticer"] {
+        let wire = coupled(&c, "sens", &["--spef", "--reduction", mode], 0);
+        let s = &wire["summary"];
+        assert_eq!(s["eliminated"].number(), f64::from(mode == "ticer"));
+        assert!((s["value"].number() - magnitude).abs() < 1e-14);
+        let wires = s["culprits"].array();
+        assert_eq!(wires.len(), 3);
+        for wire in wires {
+            let expected = if wire["kind"].string() == "R" {
+                impact / 4.
+            } else {
+                impact
+            };
+            assert!((wire["fractional_impact"].number() - expected).abs() < 1e-14);
+        }
+    }
+    let terminal = |extra: &[&str]| {
+        coupled(&c, "sim", extra, 0)["runs"].array()[0]["measurements"]["vt"].number()
+    };
+    assert!((terminal(&[]) - terminal(&["--rc-fmax", "200g"])).abs() < 1e-14);
+
+    c.write(
+        "x.spef",
+        &spef.replace(
+            "vdd 10\n*CAP",
+            "vdd 20\n*RES\n1 vdd vdd:1 1e-8\n*CAP\n2 vdd vdd:1 10",
+        ),
+    );
+    let ac = coupled(&c, "ac", &["--collapse-shorts"], 0);
+    assert_eq!(ac["summary"]["collapsed_count"].number(), 1.);
+    assert!((rows(&ac)[0].at(3) - magnitude).abs() < 1e-14);
+}
+
+#[test]
+fn self_heating_uses_one_physical_wire_of_a_multiplied_net() {
+    let c = Case::new(
+        "two parallel wires
+.subckt cell in
+R1 in n 100
+.ends
+X1 vdd cell m=2
+I1 0 vdd 2m
+.tran 1n 10n
+.end",
+    );
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.0\n*|DIVIDER /\n*|NET x1/n 0\nRwire x1/n 0 100 W=1u layer=M1\n.END",
+    );
+    c.write(
+        "lim.toml",
+        "[M1]\navg=\"1.5 mA/um\"\nrms=\"1.5 mA/um\"\npeak=\"1.5 mA/um\"\n",
+    );
+    let report = c.run(
+        &[
+            "emir",
+            "d.sp",
+            "--parasitics",
+            "x.dspf",
+            "--pad",
+            "vdd",
+            "--limits",
+            "lim.toml",
+            "--solver",
+            "amg",
+            "--self-heating",
+        ],
+        0,
+    );
+    let summary = &report["summary"];
+    assert!((summary["segments"].array()[0]["i_avg_a"].number() - 1e-3).abs() < 1e-14);
+    // 1 mA per 100 ohm copy, 100 K/W to ambient, TCR 0.0039/K.
+    let rise = 0.01 / (1. - 0.01 * 0.0039);
+    for key in ["max_delta_t_k", "peak_transient_delta_t_k"] {
+        assert!((summary["self_heating"][key].number() - rise).abs() < 1e-12);
+    }
+}

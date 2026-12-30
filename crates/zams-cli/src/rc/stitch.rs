@@ -170,26 +170,27 @@ impl Network {
             max = max.max(spent[id]);
             count += 1;
         }
-        let mut owners = Vec::new();
-        let mut kept = Vec::new();
-        for (i, &(p, n, r)) in self.resistors.iter().enumerate() {
-            let (a, b) = (find(&mut parent, p), find(&mut parent, n));
-            if a != b || p == n {
-                if let Some(name) = self.owner(i) {
-                    if owners.last().is_none_or(|(_, s)| s != name) {
-                        owners.push((kept.len(), name.to_string()));
-                    }
-                }
-                kept.push((a, b, r));
-            }
-        }
-        self.resistors = kept;
-        self.resistor_owners = owners;
-        for (p, n, _) in &mut self.capacitors {
-            *p = find(&mut parent, *p);
-            *n = find(&mut parent, *n);
-        }
-        self.capacitors.retain(|(p, n, _)| p != n);
+        super::retain_branches(
+            &mut self.resistors,
+            &mut self.resistor_owners,
+            None,
+            |(p, n, _)| {
+                let was_self = p == n;
+                *p = find(&mut parent, *p);
+                *n = find(&mut parent, *n);
+                was_self || p != n
+            },
+        );
+        super::retain_branches(
+            &mut self.capacitors,
+            &mut self.capacitor_owners,
+            None,
+            |(p, n, _)| {
+                *p = find(&mut parent, *p);
+                *n = find(&mut parent, *n);
+                p != n
+            },
+        );
         outcome::field("collapsed_count", count.to_string());
         outcome::field("max_component_ohm", max.to_string());
         if !outcome::json() {

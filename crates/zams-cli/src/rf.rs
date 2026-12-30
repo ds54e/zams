@@ -107,6 +107,8 @@ pub struct Deck {
     // Absolute temperatures keyed by flattened resistor name, including extra stamps.
     pub resistor_kelvin: BTreeMap<String, f64>,
     pub resistor_noise: BTreeMap<String, zams_solve::ResistorNoise>,
+    // Product of unclaimed instance multipliers at each extracted scope.
+    pub parasitic_multipliers: BTreeMap<String, f64>,
     pub resistor_nominals: BTreeMap<String, (f64, f64)>,
     // Flattened C/L and gain name -> (card value, d(stamp)/d(card)).
     // Keep mismatch and design stencils in their effective stamp coordinates.

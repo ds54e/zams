@@ -46,6 +46,8 @@ pub(crate) struct WireMap {
     pub(super) owner: String,
     raw_roots: HashMap<String, String>,
     cap_indices: Vec<usize>,
+    // Derivatives of the effective G and C with respect to one physical copy.
+    multipliers: Vec<f64>,
     layers: HashMap<u64, String>,
 }
 
@@ -86,21 +88,59 @@ impl WireMap {
             owner: String::new(),
             raw_roots: HashMap::new(),
             cap_indices: Vec::new(),
+            multipliers: Vec::new(),
             layers: HashMap::new(),
         }
     }
 
+    // A SPEF short can leave a provenance record without a live branch.
+    // Match only live endpoints, before remapping them for an inline graph.
+    pub(super) fn bind_multipliers(
+        &mut self,
+        rc: &Network,
+        multipliers: &BTreeMap<String, f64>,
+    ) -> Result<()> {
+        if multipliers.is_empty() {
+            return Ok(());
+        }
+        self.multipliers = vec![1.; self.records.len()];
+        for resistor in [true, false] {
+            let mut records = self
+                .records
+                .iter()
+                .zip(&mut self.multipliers)
+                .filter(|(p, _)| (p.kind == "R") == resistor && p.endpoints.0 != p.endpoints.1);
+            for branch in rc.branch_multipliers(resistor, multipliers) {
+                let ((a, b, _), m) = branch?;
+                if a != b {
+                    let (p, scale) = records.next().ok_or("missing wire scale record")?;
+                    if p.endpoints != (a, b) {
+                        return Err("wire endpoints changed during scaling".into());
+                    }
+                    *scale = m;
+                }
+            }
+        }
+        Ok(())
+    }
+
     // The inline graph resolves aliases in a new node arena. Only the
     // current extraction's endpoints change. Earlier tapes use their own IDs.
-    pub(super) fn for_inline(&self, ids: &[u32]) -> Self {
+    pub(super) fn for_inline(
+        &self,
+        ids: &[u32],
+        rc: &Network,
+        multipliers: &BTreeMap<String, f64>,
+    ) -> Result<Self> {
         let mut map = Self::new(Path::new(&self.file));
         map.history.clone_from(&self.history);
         map.records.clone_from(&self.records);
+        map.bind_multipliers(rc, multipliers)?;
         for record in &mut map.records {
             let (i, j) = record.endpoints;
             record.endpoints = (ids[i as usize], ids[j as usize]);
         }
-        map
+        Ok(map)
     }
 
     // The lexer identifies real comments before decoding names. Key them
@@ -241,6 +281,32 @@ impl WireMap {
 impl Network {
     pub(crate) fn load_wires(path: &Path) -> Result<Self> {
         Self::read(path, Import::Wire)
+    }
+
+    // Wire sensitivity works on a single elaborated point. Apply its
+    // multipliers before TICER and keep the chain rule in record order.
+    pub(crate) fn scale_wire_inputs(&mut self, multipliers: &BTreeMap<String, f64>) -> Result<()> {
+        let mut map = self.wires.take().ok_or("missing wire provenance")?;
+        map.bind_multipliers(self, multipliers)?;
+        for resistor in [true, false] {
+            let branches = if resistor {
+                &mut self.resistors
+            } else {
+                &mut self.capacitors
+            };
+            let mut live = branches.iter_mut().filter(|(p, n, _)| p != n);
+            for (record, &m) in map.records.iter().zip(&map.multipliers) {
+                let (p, n) = record.endpoints;
+                if p != n && (record.kind == "R") == resistor {
+                    let (_, _, value) = live.next().ok_or("missing wire branch")?;
+                    *value = Self::scaled_value(*value, if resistor { m.recip() } else { m })?;
+                }
+            }
+        }
+        self.wires = Some(map);
+        self.resistor_owners.clear();
+        self.capacitor_owners.clear();
+        Ok(())
     }
 
     pub(crate) fn wire_nodes(&self, c: &Circuit) -> Result<Vec<(Node, Node)>> {

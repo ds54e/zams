@@ -17,6 +17,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
+    sync::Arc,
 };
 use zams_solve::{CircuitBuilder, Node};
 
@@ -86,27 +87,36 @@ impl SensLabels {
 }
 
 // SPEF folding removes mirrored couplings and branches bypassed by shorts.
-// Compact the optional sensitivity labels with the same selection.
-fn retain_branches(
+// Keep net boundaries and optional sensitivity labels aligned with live branches.
+fn retain_branches<T>(
     branches: &mut Vec<(u32, u32, f64)>,
-    labels: Option<&mut Vec<(String, usize)>>,
+    owners: &mut [(usize, T)],
+    mut labels: Option<&mut Vec<(String, usize)>>,
     mut keep: impl FnMut(&mut (u32, u32, f64)) -> bool,
 ) {
-    let Some(labels) = labels else {
-        return branches.retain_mut(keep);
-    };
+    let mut owners = owners.iter_mut().peekable();
     let mut index = 0;
     let mut retained = 0;
     branches.retain_mut(|branch| {
+        while let Some((start, _)) = owners.next_if(|(start, _)| *start == index) {
+            *start = retained;
+        }
         let live = keep(branch);
         if live {
-            labels.swap(index, retained);
+            if let Some(labels) = &mut labels {
+                labels.swap(index, retained);
+            }
             retained += 1;
         }
         index += 1;
         live
     });
-    labels.truncate(retained);
+    for (start, _) in owners {
+        *start = retained;
+    }
+    if let Some(labels) = labels {
+        labels.truncate(retained);
+    }
 }
 
 pub(crate) struct SensTerminal<'a> {
@@ -140,12 +150,56 @@ impl DefinedNets {
     }
 }
 
+// A coupling can involve two independent instance scopes. Their cumulative
+// multipliers are known only after elaborating the current sweep point.
+#[derive(Clone, Default, PartialEq)]
+struct CapScopes(Vec<Arc<str>>);
+
+fn net_scope(name: &str, divider: char) -> Option<Arc<str>> {
+    let path = pins::hierarchy_path(name, divider);
+    path.rsplit_once('.').map(|(scope, _)| scope.into())
+}
+
+impl CapScopes {
+    // Drop ancestors, including when a parent multiplier is larger. Compare
+    // complete path components so X1 and X10 remain independent.
+    fn include(&mut self, scope: &Arc<str>) {
+        let encloses = |a: &str, b: &str| {
+            b.strip_prefix(a)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
+        };
+        if !self.0.iter().any(|s| encloses(scope, s)) {
+            self.0.retain(|s| !encloses(s, scope));
+            self.0.push(scope.clone());
+            self.0.sort_unstable();
+        }
+    }
+
+    fn multiplier(&self, multipliers: &BTreeMap<String, f64>) -> Result<f64> {
+        let scale = |scope: &str| multipliers.get(scope).copied().unwrap_or(1.);
+        let Some((first, rest)) = self.0.split_first() else {
+            return Ok(1.);
+        };
+        let m = scale(first);
+        for peer in rest {
+            if m != scale(peer) {
+                return Err(format!(
+                    "ambiguous SPEF coupling between unrelated scopes {first} (m={m}) and {peer} (m={})",
+                    scale(peer)
+                ).into());
+            }
+        }
+        Ok(m)
+    }
+}
+
 #[derive(Default)]
 pub struct Network {
     defined: DefinedNets,
     island: Option<String>,
     ignored_devices: bool,
     resistor_owners: Vec<(usize, String)>,
+    capacitor_owners: Vec<(usize, CapScopes)>,
     labels: Option<SensLabels>,
     pub(crate) wires: Option<WireMap>,
     names: std::sync::Arc<zams_solve::NameArena>,
@@ -325,7 +379,119 @@ impl Network {
             && self.circuit_names() == other.circuit_names()
     }
 
+    fn begin_net(&mut self, name: &str, divider: char) {
+        self.resistor_owners
+            .push((self.resistors.len(), name.into()));
+        // Flat nets need no capacitor metadata except to end a scaled range.
+        let mut scopes = CapScopes::default();
+        if name.starts_with('x') {
+            scopes.0.extend(net_scope(name, divider));
+        }
+        if !scopes.0.is_empty()
+            || self
+                .capacitor_owners
+                .last()
+                .is_some_and(|(_, s)| !s.0.is_empty())
+        {
+            self.capacitor_owners.push((self.capacitors.len(), scopes));
+        }
+    }
+
+    // Keep the original values for EMIR's per-wire currents. Both
+    // conductance and capacitance are proportional to the copy count.
+    fn branch_multipliers<'a>(
+        &'a self,
+        resistor: bool,
+        multipliers: &'a BTreeMap<String, f64>,
+    ) -> impl Iterator<Item = Result<((u32, u32, f64), f64)>> + 'a {
+        let branches = if resistor {
+            &self.resistors
+        } else {
+            &self.capacitors
+        };
+        let mut resistors = self.resistor_owners.iter().peekable();
+        let mut capacitors = self.capacitor_owners.iter().peekable();
+        let mut m = 1.;
+        branches.iter().enumerate().map(move |(i, &branch)| {
+            if multipliers.is_empty() {
+                return Ok((branch, 1.));
+            }
+            // Several boundaries can coincide after short collapse.
+            if resistor {
+                while let Some((_, name)) = resistors.next_if(|(start, _)| *start == i) {
+                    let path = pins::hierarchy_path(name, self.divider.unwrap_or('/'));
+                    m = path
+                        .rsplit_once('.')
+                        .and_then(|(scope, _)| multipliers.get(scope))
+                        .copied()
+                        .unwrap_or(1.);
+                }
+            } else {
+                let mut live = None;
+                while let Some((_, scopes)) = capacitors.next_if(|(start, _)| *start == i) {
+                    live = Some(scopes);
+                }
+                if let Some(scopes) = live {
+                    m = scopes.multiplier(multipliers)?;
+                }
+            }
+            Ok((branch, m))
+        })
+    }
+
+    fn scaled_value(value: f64, scale: f64) -> Result<f64> {
+        let scaled = value * scale;
+        if !scaled.is_finite() || (value != 0. && scaled == 0.) {
+            return Err("unrepresentable parasitic RC value after instance multiplication".into());
+        }
+        Ok(scaled)
+    }
+
+    // SensRc emits the nonzero branches in this same R/C order, with
+    // collision-free names. Differentiate in the original file units.
+    pub(crate) fn scale_sens_lines(
+        &self,
+        lines: &mut [zams_solve::SpiceLine],
+        rf: &mut crate::rf::Deck,
+    ) -> Result<()> {
+        if rf.parasitic_multipliers.is_empty() {
+            return Ok(());
+        }
+        let mut lines = lines.iter_mut();
+        for resistor in [true, false] {
+            let nominals = if resistor {
+                &mut rf.resistor_nominals
+            } else {
+                &mut rf.sensitivity_nominals
+            };
+            for branch in self.branch_multipliers(resistor, &rf.parasitic_multipliers) {
+                let ((_, _, value), m) = branch?;
+                let scale = if resistor { m.recip() } else { m };
+                if value == 0. {
+                    continue;
+                }
+                let line = lines.next().ok_or("missing parasitic sensitivity card")?;
+                if scale != 1. {
+                    let scaled = Self::scaled_value(value, scale)?;
+                    let (terminals, _) = line.text.rsplit_once(' ').ok_or("missing RC value")?;
+                    let name = crate::cards::split(terminals).0;
+                    nominals.insert(name.into(), (value, scale));
+                    line.text = format!("{terminals} {scaled:e}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn stamp(&self, b: &mut CircuitBuilder) -> Result<std::ops::Range<usize>> {
+        self.stamp_scaled(b, &BTreeMap::new())
+    }
+
+    pub(crate) fn stamp_scaled(
+        &self,
+        b: &mut CircuitBuilder,
+        multipliers: &BTreeMap<String, f64>,
+    ) -> Result<std::ops::Range<usize>> {
         let start = b.resistor_count();
         b.reserve_rc(
             self.names.len(),
@@ -360,7 +526,9 @@ impl Network {
         for &(p, n) in &self.boundary_shorts {
             ties.stamp(b, nodes[p as usize], nodes[n as usize]);
         }
-        for &(p, n, r) in &self.resistors {
+        for branch in self.branch_multipliers(true, multipliers) {
+            let ((p, n, r), m) = branch?;
+            let r = Self::scaled_value(r, m.recip())?;
             let (p, n) = (nodes[p as usize], nodes[n as usize]);
             if r == 0. && p == n {
                 continue;
@@ -376,7 +544,9 @@ impl Network {
         if self.noise_ticer {
             b.bind_ticer_noise_streams(start)?;
         }
-        for &(p, n, c) in &self.capacitors {
+        for branch in self.branch_multipliers(false, multipliers) {
+            let ((p, n, c), m) = branch?;
+            let c = Self::scaled_value(c, m)?;
             if c != 0. {
                 b.capacitor(nodes[p as usize], nodes[n as usize], c);
             }
@@ -878,9 +1048,6 @@ impl Network {
             ordered.push(id);
         }
         net.formal_ports = subckt_seen.then_some(ordered);
-        if !matches!(import, Import::Wire | Import::Island | Import::Parasitics) {
-            net.defined = DefinedNets::default();
-        }
         if !spef {
             if let Some(name) = driven {
                 if net.dspf_ground.as_deref() != Some(name) {
@@ -926,6 +1093,9 @@ impl Network {
             spef_state.match_couplings(&mut net);
             spef_state.merge_shorts(&mut net);
             net.resolve_aliases(true);
+        }
+        if !matches!(import, Import::Wire | Import::Island | Import::Parasitics) {
+            net.defined = DefinedNets::default();
         }
         // Without a divider, only explicit ports and taps establish literal
         // names. An unannotated DSPF short can still target a solver path.
@@ -1440,8 +1610,7 @@ fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<
             net.name_bytes = net.name_bytes.saturating_add(name.len() + cap.len());
             layout.begin(&name, cap);
         }
-        net.resistor_owners
-            .push((net.resistors.len(), name.clone()));
+        net.begin_net(&name, net.divider.unwrap_or('/'));
         state.owner = Some(name);
         return Ok(());
     }
@@ -2332,8 +2501,7 @@ impl Spef {
                     map.owner = owner.into();
                 }
                 self.owner = owner.to_ascii_lowercase();
-                net.resistor_owners
-                    .push((net.resistors.len(), self.owner.clone()));
+                net.begin_net(&self.owner, self.divider.unwrap_or('/'));
                 net.defined.define("*D_NET", &self.owner, fields[0].1)?;
                 self.cap_total = spef_value(
                     w.next().ok_or("missing *D_NET total capacitance")?,
@@ -2572,10 +2740,97 @@ impl Spef {
         Ok(())
     }
 
+    // Resolve both incident nets before dropping mirrors. A single record on a
+    // shared supply may name a child net directly, through a pin, or at a tap.
+    fn coupling_scopes(&self, net: &mut Network) {
+        if net.hierarchical_owners.is_empty() {
+            return;
+        }
+        let divider = self.divider.unwrap_or('/');
+        let delimiter = self.delimiter.unwrap_or(':');
+        let canonical = Network::canonical_node(&net.aliases);
+        let scopes: HashMap<_, _> = net
+            .hierarchical_owners
+            .iter()
+            .filter_map(|name| Some((name.as_str(), net_scope(name, divider)?)))
+            .collect();
+        // A resistor terminal can be a shared rail. Infer ownership only
+        // for unambiguous taps, and prefer declarations and pin bindings.
+        let mut taps = HashMap::new();
+        for (i, (start, name)) in net.resistor_owners.iter().enumerate() {
+            let scope = scopes.get(name.as_str());
+            let end = net
+                .resistor_owners
+                .get(i + 1)
+                .map_or(net.resistors.len(), |o| o.0);
+            for &(a, b, _) in &net.resistors[*start..end] {
+                for node in [a, b] {
+                    let owner = taps.entry(node).or_insert(scope);
+                    if *owner != scope {
+                        *owner = None;
+                    }
+                }
+            }
+        }
+        for pin in &net.pins {
+            taps.insert(pin.node, scopes.get(pin.net.as_str()));
+        }
+        let pair = |i: usize| {
+            let (a, b, _) = net.capacitors[i];
+            let (a, b) = (canonical(a), canonical(b));
+            (a.min(b), a.max(b))
+        };
+        let mut incident = HashMap::<_, CapScopes>::new();
+        for &(i, owner) in &self.couplings {
+            let key = pair(i);
+            // Each *D_NET starts a range even when it contains no resistors.
+            let name = &net.resistor_owners[owner as usize - 1].1;
+            if let Some(scope) = scopes.get(name.as_str()) {
+                incident.entry(key).or_default().include(scope);
+            }
+            for node in [key.0, key.1] {
+                let raw = net.names.name(node);
+                let root = raw.split_once(delimiter).map_or(raw, |(net, _)| net);
+                let scope = if raw == "0" || net.defined.0.contains_key(raw) {
+                    scopes.get(raw)
+                } else {
+                    scopes
+                        .get(root)
+                        .or_else(|| taps.get(&node).copied().flatten())
+                };
+                if let Some(scope) = scope {
+                    incident.entry(key).or_default().include(scope);
+                }
+            }
+        }
+        let mut ranges = std::mem::take(&mut net.capacitor_owners)
+            .into_iter()
+            .peekable();
+        let mut couplings = self.couplings.iter().peekable();
+        let mut local = CapScopes::default();
+        for i in 0..net.capacitors.len() {
+            while let Some((_, scopes)) = ranges.next_if(|(start, _)| *start == i) {
+                local = scopes;
+            }
+            let scopes = couplings
+                .next_if(|(index, _)| *index == i)
+                .and_then(|_| incident.get(&pair(i)))
+                .unwrap_or(&local);
+            if net
+                .capacitor_owners
+                .last()
+                .map_or(!scopes.0.is_empty(), |(_, prev)| prev != scopes)
+            {
+                net.capacitor_owners.push((i, scopes.clone()));
+            }
+        }
+    }
+
     fn match_couplings(&mut self, net: &mut Network) {
         if self.couplings.is_empty() {
             return;
         }
+        self.coupling_scopes(net);
         // Equal parallel capacitors have distinct ordinals within a net.
         // Keep the first occurrence of each ordinal across incident nets.
         // Ground caps have no coupling index and never consume an ordinal.
@@ -2584,29 +2839,34 @@ impl Spef {
         let mut index = 0;
         let canonical = Network::canonical_node(&net.aliases);
         let labels = net.labels.as_mut().map(|l| &mut l.capacitors);
-        retain_branches(&mut net.capacitors, labels, |&mut (p, n, value)| {
-            let record = records.next_if(|&(i, _)| i == index);
-            index += 1;
-            let Some((_, owner)) = record else {
-                return true;
-            };
-            let (p, n) = (canonical(p), canonical(n));
-            let key = (p.min(n), p.max(n), value.to_bits());
-            let (last, ordinal, kept) = counts.entry(key).or_insert((owner, 0usize, 0usize));
-            if *last != owner {
-                *last = owner;
-                *ordinal = 0;
-            }
-            *ordinal += 1;
-            if *ordinal <= *kept {
-                if let Some(map) = &mut net.wires {
-                    map.mirror(index - 1);
+        retain_branches(
+            &mut net.capacitors,
+            &mut net.capacitor_owners,
+            labels,
+            |&mut (p, n, value)| {
+                let record = records.next_if(|&(i, _)| i == index);
+                index += 1;
+                let Some((_, owner)) = record else {
+                    return true;
+                };
+                let (p, n) = (canonical(p), canonical(n));
+                let key = (p.min(n), p.max(n), value.to_bits());
+                let (last, ordinal, kept) = counts.entry(key).or_insert((owner, 0usize, 0usize));
+                if *last != owner {
+                    *last = owner;
+                    *ordinal = 0;
                 }
-                return false;
-            }
-            *kept = *ordinal;
-            true
-        });
+                *ordinal += 1;
+                if *ordinal <= *kept {
+                    if let Some(map) = &mut net.wires {
+                        map.mirror(index - 1);
+                    }
+                    return false;
+                }
+                *kept = *ordinal;
+                true
+            },
+        );
     }
 
     // Resolve shorts after coupling deduplication and all declarations.
@@ -3267,6 +3527,30 @@ with /* markers */" /* ignore " and // */
         assert_eq!(spef_value("0:1:2", 1., true)?, 1.);
         let mut net = Network::default();
         assert!(dspf("R1 a b 0", &mut DspfState::default(), &mut net, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spef_coupling_resolves_nested_scopes_and_equal_peers() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("nested.spef");
+        std::fs::write(
+            &path,
+            "*DIVIDER | *DELIMITER : *C_UNIT 1 FF *R_UNIT 1 OHM
+            *D_NET x1|n 30 *CAP 1 x1|n tap 10 2 x1|n x10|n 10 3 x1|n 10 *END
+            *D_NET x1|x2|n 10 *RES 1 x1|x2|n tap 10 *END
+            *D_NET x10|n 10 *END",
+        )?;
+        let net = Network::load(&path)?;
+        let mut m = BTreeMap::from([("x1".into(), 4.), ("x1.x2".into(), 2.), ("x10".into(), 4.)]);
+        let scales = |m: &BTreeMap<String, f64>| {
+            net.branch_multipliers(false, m)
+                .map(|branch| branch.map(|(_, m)| m))
+                .collect::<Result<Vec<_>>>()
+        };
+        assert_eq!(scales(&m)?, [2., 4., 4.]);
+        m.remove("x10");
+        assert!(scales(&m).unwrap_err().to_string().contains("x10 (m=1)"));
         Ok(())
     }
 

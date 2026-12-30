@@ -288,6 +288,10 @@ From the example directory, `zams dc --netlist route.sp --parasitics route.spef 
 
 With `--parasitics FILE` the deck owns devices and the extraction supplies RC. Check warnings for ignored devices and missing instance pins. The `emir --dspf` alias keeps this behavior.
 
+An internal net such as `*|NET X1/n` inherits the enclosing SPICE instance multiplier, including parent multipliers. With `m=2`, two copies contribute twice the capacitance and half the equivalent resistance. EMIR checks the current in one physical wire. A top-level net feeding both copies stays shared.
+
+For SPEF coupling between a shared net and a descendant, Zams uses the descendant's cumulative multiplier even when only the shared net lists the capacitor. Mirrored entries count once in either `*D_NET` order. For example, 10 fF between `vdd` and `X1/n` with `m=2` contributes 20 fF. If the child has no `*D_NET` block, declare `*DIVIDER /` and use the full net path. Coupling between unrelated instances requires equal cumulative multipliers.
+
 Use `zams dc inv.sp --dspf inv.dspf --probe 'v(out)'` to take devices and RC from one flat DSPF cell. Alternatively put `.dspf_include "inv.dspf" cell=inv` in the deck, relative to the declaring file. Add `inst=xtop.x3` for one occurrence. Repeat cards for separate targets. Plain `.include` retains SPICE semantics.
 
 The target definition, its device body and the selected instance path must be unconditional. Other subcircuits can use `.if`. Port names and order must agree. Keep the model, parameter and function declarations in the schematic. Include the complete device body in the DSPF Instance Section and identify terminal taps with `*|I`. For an X instance, use the called subcircuit's formal port name or its one-based position. A matching port name takes precedence. Include schematic passives and sources with matching values and parameters. List extraction-only dummies explicitly, for example `allow_extra=md1,md2`.

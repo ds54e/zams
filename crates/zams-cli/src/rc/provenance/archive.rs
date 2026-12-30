@@ -319,19 +319,23 @@ impl WireMap {
     }
 
     pub(crate) fn pullback(&self, mut values: Vec<Branch>) -> Vec<Branch> {
-        let mut apply = |tape: &Pullback, pairs: &[(u32, u32)], input: &Self| {
-            let d = tape.reverse(pairs.iter().zip(&values).map(|(&(i, j), &v)| (i, j, v)));
-            values = input
+        let apply = |tape: &Pullback, pairs: &[(u32, u32)], input: &Self, values: &[Branch]| {
+            let d = tape.reverse(pairs.iter().zip(values).map(|(&(i, j), &v)| (i, j, v)));
+            input
                 .records
                 .iter()
                 .map(|p| d.get(p.endpoints.0, p.endpoints.1))
-                .collect();
+                .collect()
         };
         if let Some((tape, pairs)) = &self.reduction {
-            apply(tape, pairs, self);
+            values = apply(tape, pairs, self, &values);
+        }
+        for (d, m) in values.iter_mut().zip(&self.multipliers) {
+            d.g *= m;
+            d.c *= m;
         }
         for stage in &self.history {
-            apply(&stage.tape, &stage.pairs, &stage.input);
+            values = apply(&stage.tape, &stage.pairs, &stage.input, &values);
         }
         values
     }

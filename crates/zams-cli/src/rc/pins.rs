@@ -48,7 +48,7 @@ fn component(name: &str, divider: char) -> Cow<'_, str> {
     }
 }
 
-fn hierarchy_path(name: &str, divider: char) -> Cow<'_, str> {
+pub(super) fn hierarchy_path(name: &str, divider: char) -> Cow<'_, str> {
     let Some(separator) = path_divider(name, divider) else {
         return literal(name, divider);
     };
@@ -139,34 +139,29 @@ impl Network {
                 *n = canonical(*n);
             }
         }
-        if spef {
-            let mut kept = 0;
-            let mut start = 0;
-            for (end, _) in &mut self.resistor_owners {
-                kept += self.resistors[start..*end]
-                    .iter()
-                    .filter(|&&(p, n, _)| p == n || canonical(p) != canonical(n))
-                    .count();
-                start = *end;
-                *end = kept;
-            }
-        }
         let (resistors, capacitors) = self
             .labels
             .as_mut()
             .map(|labels| (&mut labels.resistors, &mut labels.capacitors))
             .unzip();
-        for (branches, labels) in [
-            (&mut self.resistors, resistors),
-            (&mut self.capacitors, capacitors),
-        ] {
-            super::retain_branches(branches, labels, |(p, n, _)| {
-                let was_self = p == n;
-                *p = canonical(*p);
-                *n = canonical(*n);
-                !spef || was_self || p != n
-            });
-        }
+        let resolve = |(p, n, _): &mut (u32, u32, f64)| {
+            let was_self = p == n;
+            *p = canonical(*p);
+            *n = canonical(*n);
+            !spef || was_self || p != n
+        };
+        super::retain_branches(
+            &mut self.resistors,
+            &mut self.resistor_owners,
+            resistors,
+            resolve,
+        );
+        super::retain_branches(
+            &mut self.capacitors,
+            &mut self.capacitor_owners,
+            capacitors,
+            resolve,
+        );
     }
 
     pub(super) fn map_pin_names(&mut self) -> Result<()> {
@@ -548,7 +543,7 @@ impl Network {
     }
 
     pub(crate) fn needs_binding(&self) -> bool {
-        !self.pins.is_empty() || !self.flat_ports.is_empty()
+        !self.pins.is_empty() || !self.flat_ports.is_empty() || !self.hierarchical_owners.is_empty()
     }
 
     pub(crate) fn needs_osdi_ports(&self) -> bool {
