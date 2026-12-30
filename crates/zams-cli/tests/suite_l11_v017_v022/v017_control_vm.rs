@@ -2461,3 +2461,61 @@ wrdata shared.txt v(out)+$&bias
         }
     });
 }
+
+#[test]
+fn issue_1482_alter_overrides_direct_element_steps_until_reset() {
+    for (axis, edit, alias, swept, first, second) in [
+        (
+            "R2 list 1k 3k",
+            "r2 = 9k",
+            "@r2[resistance] = 4k",
+            [0.5, 0.75],
+            0.9,
+            0.8,
+        ),
+        ("V1 list 1 2", "v1 = 10", "@v1[dc] = 4", [0.5, 1.], 5., 2.),
+    ] {
+        let deck = format!(
+            "direct element step
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.step {axis}
+.control
+op
+print v(out)
+alter {edit}
+op
+print v(out)
+alter {alias}
+op
+print v(out)
+reset
+op
+print v(out)
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            let [a, b] = swept;
+            let expected = [a, b, first, first, second, second, a, b];
+            let values = printed(out, "v(out)");
+            assert_eq!(values.len(), expected.len(), "{out}");
+            for (value, reference) in values.iter().zip(expected) {
+                assert!((value - reference).abs() < 1e-14, "{out}");
+            }
+        });
+    }
+    // Editing the AC magnitude must leave the stepped DC bias intact.
+    let deck = "separate source fields
+V1 in 0 dc 1 ac 1
+R1 in 0 1k
+.step V1 list 1 2
+.control
+alter v1 ac = 3
+op
+print v(in)
+.endc
+.end";
+    both_modes(deck, |_, out| assert_eq!(printed(out, "v(in)"), [1., 2.]));
+}

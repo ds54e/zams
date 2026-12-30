@@ -765,6 +765,16 @@ impl Sources {
         })
     }
 
+    // Lowering applies direct element steps after the card edits. Keep the
+    // grid coordinates intact and update only this point's device values.
+    pub(super) fn apply_edits(&mut self, edits: &BTreeMap<String, crate::batch_plan::DeviceEdits>) {
+        for (name, step) in &mut self.steps {
+            if let Some(value) = edits.get(name).and_then(|e| e.value_override(name)) {
+                *step = format!("{value:e}");
+            }
+        }
+    }
+
     // Use the point pass to settle guards and included sources before
     // reading an ambiguous outer step. Later list axes are still unbound.
     pub(super) fn list_bindings(

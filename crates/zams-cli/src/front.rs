@@ -4834,6 +4834,7 @@ impl<'a> Template<'a> {
                 let mut out = Vec::new();
                 if !self.cards.device_edits.is_empty() {
                     data.device_edits = Some(&self.cards.device_edits);
+                    data.sources.apply_edits(&self.cards.device_edits);
                 }
                 data.render_point(
                     root,

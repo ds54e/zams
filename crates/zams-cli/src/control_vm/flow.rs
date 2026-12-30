@@ -198,7 +198,26 @@ struct Edit {
 #[derive(Clone, Default)]
 pub(crate) struct DeviceEdits(Vec<Edit>);
 
+// L is an inductance on an inductor but a length on a resistor or capacitor.
+fn value_field(name: &str, param: &str) -> bool {
+    matches!(param, "" | "dc")
+        || matches!(
+            (name.as_bytes().first(), param),
+            (Some(b'r'), "resistance" | "r")
+                | (Some(b'c'), "capacitance" | "c")
+                | (Some(b'l'), "inductance" | "l")
+        )
+}
+
 impl DeviceEdits {
+    pub(crate) fn value_override(&self, name: &str) -> Option<f64> {
+        self.0
+            .iter()
+            .rev()
+            .find(|edit| value_field(name, &edit.param))
+            .map(|edit| edit.value)
+    }
+
     fn push(&mut self, edit: Edit) {
         // A loop may update one field thousands of times. Keep the latest
         // occurrence of each spelling, in execution order across aliases.
@@ -352,17 +371,7 @@ fn replace(
         }
         return Ok(tokens.join(" "));
     }
-    // The short value names are device-specific. In particular, L is a
-    // geometry parameter on MOSFETs, resistors and capacitors.
-    if !model
-        && (matches!(param, "" | "dc")
-            || matches!(
-                (kind.as_bytes().first(), param),
-                (Some(b'r'), "resistance" | "r")
-                    | (Some(b'c'), "capacitance" | "c")
-                    | (Some(b'l'), "inductance" | "l")
-            ))
-    {
+    if !model && value_field(&kind, param) {
         use crate::front::parameters::{split_assignments, unique_assignment};
         let keys: &[&str] = match kind.as_bytes().first() {
             Some(b'r') => &["r"],
