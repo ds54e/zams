@@ -7968,6 +7968,7 @@ impl Native {
     }
 
     pub(super) fn restore_bypass(&mut self, saved: Option<&BypassSnapshot>) {
+        self.jr_unowned_dirty = true;
         let mut arenas = self.pool.lock().unwrap();
         if arenas.bsim4_preset == 0 {
             arenas.jacobian_generation.bump();
@@ -9527,6 +9528,9 @@ pub(super) struct Native {
     limiter_dirty: bool,
     limit_correction: bool,
     pub(super) jr: Vec<f64>,
+    // Only a completed all-active scatter can certify the unowned CSC
+    // slots. A new pattern or worker always allocates its own Native.
+    jr_unowned_dirty: bool,
     linear: fused::LinearBase,
     charge_at_resist: Vec<usize>,
     jq_csc: Vec<f64>,
@@ -9949,6 +9953,7 @@ impl Native {
             limiter_dirty: false,
             limit_correction: false,
             jr: vec![0.; a.nnz()],
+            jr_unowned_dirty: true,
             linear: fused::LinearBase::new(a.nnz()),
             jq,
             jq_slots,
@@ -10014,6 +10019,7 @@ impl Native {
     }
 
     pub(super) fn discard_trial(&mut self) {
+        self.jr_unowned_dirty = true;
         self.linear.invalidate();
         if let Some(bank) = &mut self.vx {
             bank.rollback();
@@ -10611,6 +10617,7 @@ impl Native {
         {
             // A subsequent step must load the native tangent even at this bias.
             self.generation = None;
+            self.jr_unowned_dirty = true;
             for &i in &arenas.fixed_integral_devices {
                 for row in arenas.devices[i].fixed_integral_rows() {
                     let r = self.devices[i].slots.rows[row.map_err(native_error)?];
@@ -10739,6 +10746,8 @@ impl Native {
             && self.sample_stage == arenas.stage.get()
             && self.same_sample(t, x, Analysis::Tran, gmin, arenas)
             && self.stationary_history(arenas);
+        // The probe can overlay passive G + kC directly on the CSC.
+        self.jr_unowned_dirty = true;
         self.linear.invalidate();
         // A shared pool must retire every previous generation even if
         // every device in this workspace happens to hit the cache.
@@ -11384,7 +11393,9 @@ impl Native {
         self.endpoint_generation = None;
         let stage = arenas.stage.get();
         let seeded = need_jacobian && matches!(form, StampForm::SeededDelta(_));
-        if need_jacobian && !seeded {
+        if seeded {
+            self.jr_unowned_dirty = true;
+        } else if need_jacobian {
             self.linear.invalidate();
         }
         let form = match form {
@@ -11517,7 +11528,9 @@ impl Native {
         // Only actual anchor substitutions can mask a planned first writer.
         // Certified residuals and all-active trials overwrite every owned slot.
         let fresh = colored && !latent;
+        // A scalar or latent pass can write beyond the first-writer set.
         if !fresh {
+            self.jr_unowned_dirty = true;
             self.current_scale.fill(0.);
             self.f.fill(0.);
             self.q.fill(0.);
@@ -11641,6 +11654,16 @@ impl Native {
         if let Some(workspace) = &mut self.colors {
             let colors = self.plan.colors.as_ref().unwrap();
             let workers = eval_workers(self.workers, self.devices.len());
+            // Keep the flag dirty through the join, including partial writes
+            // on error. Combined stamps can fold k*JQ into reactive-only JR
+            // slots, so they cannot certify zeros for a later DC pass.
+            let mut dirty = std::mem::replace(&mut self.jr_unowned_dirty, true);
+            if need_jacobian && fresh && !seeded {
+                if dirty || !matches!(mode.analysis, Analysis::Dc | Analysis::SourceStep(_)) {
+                    colors.clear_unowned_jr(buffers.jr);
+                }
+                dirty = combined.is_some();
+            }
             let result = colors.run(
                 &mut self.devices,
                 &mut arenas.devices,
@@ -11661,6 +11684,7 @@ impl Native {
                     self.limiter_dirty && self.lr.iter().chain(&self.lq).any(|&v| v != 0.);
             }
             (self.limited, self.bound_step, hits, checked) = result?;
+            self.jr_unowned_dirty = dirty;
         } else {
             // Scalar reference replays of a colored plan bind lazily.
             let flat = self
@@ -11940,6 +11964,7 @@ impl Native {
         (k, history): (f64, &[f64]),
     ) -> Result<()> {
         if JACOBIAN {
+            self.jr_unowned_dirty = true;
             self.linear.invalidate();
             plan.jac.build(&mut self.jr, base, k);
             plan.jac.add_deferred_charge(&mut self.jr, k);
@@ -11997,6 +12022,7 @@ impl Native {
     // Let each native descriptor add directly to the running CSR value.
     // Adding a device subtotal here would round shared coordinates differently.
     pub(super) fn seed_csr(&mut self, entries: &[(usize, f64)]) {
+        self.jr_unowned_dirty = true;
         self.linear.invalidate();
         for (&(_, value), &dst) in entries.iter().zip(&self.resist_csc) {
             self.jr[dst] = value;
@@ -12093,6 +12119,7 @@ impl Native {
     }
     pub(super) fn restore(&mut self, s: &[(usize, zams_osdi::OsdiStateSnapshot)]) -> Result<()> {
         let _timer = crate::profiling::Other::SnapshotRestore.enter();
+        self.jr_unowned_dirty = true;
         let mut arenas = self.pool.lock().unwrap();
         if arenas.tangent_at.take().is_some() {
             arenas.newton_at = None;
@@ -18099,6 +18126,114 @@ mod tests {
             assert!(!sim.circuit.newton_timing().osdi_eval_time.is_zero());
             Ok(trace)
         })
+    }
+
+    #[test]
+    fn unowned_jr_matches_unconditional_clear_across_analysis_changes() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let (d, g, p) = (b.node("d"), b.node("g"), b.node("p"));
+        b.spice_ic(g, 0.75);
+        b.spice_ic(d, 0.25);
+        b.resistor(d, p, 7.);
+        b.capacitor(p, g, 0.125);
+        for _ in 0..96 {
+            b.add_osdi_instance(
+                "mos4",
+                &[],
+                &[],
+                &[("rd".into(), 0.)],
+                &[d, g, GROUND, GROUND],
+                27.,
+            )?;
+        }
+        let bank = b.build()?;
+        let run = |always_clear: bool, workers| -> Result<_> {
+            let c = bank.worker_clone()?.start_transient(true)?;
+            let (x, _) = c.uic_state(&mut Vec::new())?;
+            assert_eq!(x[g.0], 0.75);
+            let mut w = c.workspace.lock().unwrap();
+            let slot = w.matrix.slot(p.0, g.0);
+            let n = w.native.as_mut().unwrap();
+            n.set_workers(workers);
+            let passive = n.resist_csc[slot];
+            assert!(n.colors.is_some() && n.jr_unowned_dirty);
+            assert!(!n.plan.touched.contains(&passive));
+            n.jr[passive] = -0.;
+            let saved = n.snapshots();
+            let pool = n.pool.clone();
+            let dc = EvalMode {
+                analysis: Analysis::Dc,
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            let tran = EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            };
+            let ac = EvalMode {
+                analysis: Analysis::Ac,
+                ..EvalMode::SAMPLE
+            };
+            let mut trace = Vec::new();
+            let mut stamp = |n: &mut Native, mode, form| -> Result<()> {
+                n.jr_unowned_dirty |= always_clear;
+                n.eval_stamp(
+                    0.,
+                    &x,
+                    mode,
+                    c.core.gmin,
+                    true,
+                    &mut pool.lock().unwrap(),
+                    form,
+                )?;
+                if matches!(mode.analysis, Analysis::Dc | Analysis::SourceStep(_)) {
+                    assert!(!n.jr_unowned_dirty);
+                    assert_eq!(n.jr[passive].to_bits(), 0);
+                }
+                trace.extend(n.jr.iter().map(|v| v.to_bits()));
+                Ok(())
+            };
+            stamp(n, dc, StampForm::Delta)?;
+            stamp(n, dc, StampForm::Delta)?;
+            stamp(n, ac, StampForm::Standalone)?;
+            stamp(n, dc, StampForm::Delta)?;
+            stamp(n, tran, StampForm::TransientDelta(1e9))?;
+            assert!(n.combined_jacobian && n.jr_unowned_dirty);
+            stamp(n, dc, StampForm::Delta)?;
+            // Source homotopy, then the separate dynamic C load used by PTA.
+            stamp(
+                n,
+                dc.with_sources(DcTerms {
+                    alpha: 0.5,
+                    ..DcTerms::CLEAN
+                }),
+                StampForm::Delta,
+            )?;
+            stamp(n, dc, StampForm::Absolute)?;
+            stamp(n, EvalMode::SAMPLE, StampForm::Standalone)?;
+            assert!(n.capacitance().get(g.0, g.0) > 0.);
+            stamp(n, dc, StampForm::Delta)?;
+            // Seeded transient assembly carries passive terms outside the
+            // descriptor footprint, even with no resistive gate current.
+            let seed = vec![(0, 0.125); n.jr.len()];
+            n.seed_csr(&seed);
+            assert!(n.jr_unowned_dirty);
+            stamp(n, tran, StampForm::SeededDelta(1e9))?;
+            assert_eq!(n.jr[passive], 0.125);
+            stamp(n, dc, StampForm::Delta)?;
+            assert!(n.eval(0., &[], dc, 0., true).is_err());
+            assert!(n.jr_unowned_dirty);
+            stamp(n, dc, StampForm::Delta)?;
+            n.restore(&saved)?;
+            assert!(n.jr_unowned_dirty);
+            stamp(n, dc, StampForm::Delta)?;
+            Ok(trace)
+        };
+        let reference = run(true, 1)?;
+        for workers in [1, 8] {
+            assert_eq!(run(false, workers)?, reference);
+        }
+        Ok(())
     }
 
     fn check_multi_instance_stamps(analysis: Analysis) -> Result<()> {

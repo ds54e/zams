@@ -2296,6 +2296,12 @@ impl Colors {
         Ok(())
     }
 
+    pub(super) fn clear_unowned_jr(&self, jr: &mut [f64]) {
+        for &s in &*self.clear_jr {
+            jr[s] = 0.;
+        }
+    }
+
     fn targets<'a>(
         &self,
         buffers: Buffers<'a>,
@@ -2307,11 +2313,6 @@ impl Colors {
         if !request.latent {
             for &s in &*self.clear_charge {
                 buffers.charge[s] = 0.;
-            }
-            if request.need_jacobian && !buffers.seeded {
-                for &s in &*self.clear_jr {
-                    buffers.jr[s] = 0.;
-                }
             }
         }
         Targets {

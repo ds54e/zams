@@ -214,16 +214,19 @@ impl Native {
         devices: Option<&DeviceIdentities>,
     ) {
         self.linear.refresh(&plan.jac, frozen, k, gmin, devices);
+        self.jr_unowned_dirty = true;
         self.linear.seed(&mut self.jr, &self.plan.touched);
     }
 
     pub(in crate::circuit) fn finish_delta(&mut self, plan: &LinearDeltaPlan, k: f64) {
+        self.jr_unowned_dirty = true;
         plan.jac.add_deferred_charge(&mut self.jr, k);
         self.add_split_charge(k);
     }
 
     fn add_split_charge(&mut self, k: f64) {
         if k != 0. && !self.combined_jacobian {
+            self.jr_unowned_dirty = true;
             for &dst in &self.plan.touched {
                 let src = self.charge_at_resist[dst];
                 if src < self.jq.nnz() {
@@ -346,7 +349,12 @@ impl Workspace {
         let mut limited = false;
         let primitives = !plan.diodes.is_empty() || !plan.devices.is_empty();
         let (linear, values) = match self.native.as_deref_mut() {
-            Some(n) => (&mut n.linear, &mut n.jr),
+            Some(n) => {
+                if JACOBIAN {
+                    n.jr_unowned_dirty = true;
+                }
+                (&mut n.linear, &mut n.jr)
+            }
             None => (&mut plan.linear, &mut plan.values),
         };
         if JACOBIAN {
