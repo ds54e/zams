@@ -108,6 +108,69 @@ impl JacobianChanges {
     }
 }
 
+// One bit per pivot and one summary bit per nonempty word. The initial
+// CSC changes can arrive in any order. Taking the lowest set bit at each
+// level visits pivots in ascending order as later successors are marked.
+struct DirtyColumns {
+    words: Vec<u64>,
+    groups: Vec<u64>,
+    first: usize,
+    end: usize,
+}
+
+impl DirtyColumns {
+    fn new(n: usize) -> Self {
+        Self {
+            words: vec![0; n.div_ceil(64)],
+            groups: vec![0; n.div_ceil(4096)],
+            first: usize::MAX,
+            end: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        // A successful pass drains both levels. Only an early exit, e.g.
+        // a rejected pivot, can leave marks for the next static attempt.
+        if self.first < self.end {
+            self.words.fill(0);
+            self.groups.fill(0);
+        }
+        self.first = usize::MAX;
+        self.end = 0;
+    }
+
+    fn mark(&mut self, k: usize) {
+        let word = k / 64;
+        let bits = &mut self.words[word];
+        if *bits == 0 {
+            let group = word / 64;
+            self.groups[group] |= 1 << (word % 64);
+            self.first = self.first.min(group);
+            self.end = self.end.max(group + 1);
+        }
+        *bits |= 1 << (k % 64);
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        while self.first < self.end {
+            let mask = &mut self.groups[self.first];
+            if *mask == 0 {
+                self.first += 1;
+                continue;
+            }
+            let word = self.first * 64 + mask.trailing_zeros() as usize;
+            let bits = &mut self.words[word];
+            let k = word * 64 + bits.trailing_zeros() as usize;
+            *bits &= *bits - 1;
+            if *bits == 0 {
+                *mask &= *mask - 1;
+            }
+            return Some(k);
+        }
+        None
+    }
+}
+
 pub struct HelixLu {
     pub(super) symbolic: Arc<Symbolic>,
     selection: ordering::OrderingSelection,
@@ -115,7 +178,7 @@ pub struct HelixLu {
     pub(super) row_scale: Vec<f64>,
     pub(super) col_scale: Vec<f64>,
     pub(super) levels: Vec<Vec<Panel>>,
-    dirty: BinaryHeap<Reverse<usize>>,
+    dirty: DirtyColumns,
     // Keep serial updates independent of partially evaluated columns.
     scatter: Scatter,
     batch: Vec<Scatter>,
@@ -149,7 +212,6 @@ pub struct HelixLu {
     // representation to rebuild, including exceptional combined scales.
     static_compact: bool,
     scaled_input_changed: Vec<bool>,
-    queued: Vec<bool>,
     workers: usize,
     valid: bool,
     fallback: bool,
@@ -1154,11 +1216,10 @@ impl HelixLu {
             ratios: vec![1.; 2 * symbolic.leaf],
             symbolic,
             scaled_input_changed: vec![false; n],
-            queued: vec![false; n],
             row_scale,
             col_scale,
             levels,
-            dirty: BinaryHeap::with_capacity(n),
+            dirty: DirtyColumns::new(n),
             scatter: Scatter::default(),
             batch: Vec::new(),
             input: vec![0.; nnz + 1],
@@ -1942,9 +2003,7 @@ impl HelixLu {
                     };
                     if changed {
                         self.same_static_input = false;
-                        let k = self.symbolic.col_order[j];
-                        self.dirty.push(Reverse(k));
-                        self.queued[k] = true;
+                        self.dirty.mark(self.symbolic.col_order[j]);
                     }
                 }
             }
@@ -2016,9 +2075,7 @@ impl HelixLu {
             if sparse_update {
                 for (j, &changed) in self.scaled_input_changed.iter().enumerate() {
                     if changed {
-                        let k = self.symbolic.col_order[j];
-                        self.dirty.push(Reverse(k));
-                        self.queued[k] = true;
+                        self.dirty.mark(self.symbolic.col_order[j]);
                     }
                 }
             }
@@ -2036,8 +2093,7 @@ impl HelixLu {
         } else if sparse_update {
             // Sparse update: visit only the changed columns and their reached
             // ancestors, in the same dependency order as the level schedule.
-            while let Some(Reverse(k)) = self.dirty.pop() {
-                self.queued[k] = false;
+            while let Some(k) = self.dirty.pop() {
                 let (l, p) = self.symbolic.position[k];
                 let (prev, cur) = self.levels.split_at_mut(l);
                 let panel = &mut cur[0][p / WIDTH];
@@ -2071,10 +2127,7 @@ impl HelixLu {
                     continue;
                 }
                 for &s in &self.symbolic.successors[k] {
-                    if !self.queued[s] {
-                        self.queued[s] = true;
-                        self.dirty.push(Reverse(s));
-                    }
+                    self.dirty.mark(s);
                 }
             }
         } else {
@@ -2207,7 +2260,6 @@ impl HelixLu {
                         .find(|&k| self.rejected_column(k));
                 }
             }
-            self.queued.fill(false);
             Ok(false)
         }
     }
@@ -3312,6 +3364,72 @@ mod tests {
                 assert_eq!(HelixLu::load_csc_unit(&mut dst, &src), (true, false));
             }
         }
+    }
+
+    #[test]
+    fn dirty_columns_visit_new_successors_in_pivot_order_and_clear_after_abort() {
+        let mut dirty = DirtyColumns::new(16_387);
+        for k in [16_386, 4096, 61, 4095, 61] {
+            dirty.mark(k);
+        }
+        assert_eq!(dirty.pop(), Some(61));
+        // Reopen the just-drained word, add a new word and hit a column
+        // that is already scheduled in the next group.
+        for k in [4096, 64, 63, 62] {
+            dirty.mark(k);
+        }
+        let order: Vec<_> = std::iter::from_fn(|| dirty.pop()).collect();
+        assert_eq!(order, [62, 63, 64, 4095, 4096, 16_386]);
+
+        dirty.clear();
+        for k in [4095, 4096, 4097, 16_386] {
+            dirty.mark(k);
+        }
+        assert_eq!(dirty.pop(), Some(4095));
+        dirty.clear();
+        dirty.mark(4097);
+        assert_eq!(dirty.pop(), Some(4097));
+        assert_eq!(dirty.pop(), None);
+    }
+
+    #[test]
+    fn sparse_panel_updates_cross_bitset_boundaries_at_zero_ulp() -> Result<()> {
+        // Two dense blocks begin at pivots 63 and 4095. Each first pivot
+        // reaches all eight successors, including one already marked.
+        let a = dense_blocks(std::iter::repeat_n(9, 911));
+        let plan = HelixLu::reduced_plan(&a)?;
+        assert!(plan.compact.is_none());
+        let mut base = vec![-0.03125; a.row_idx.len()];
+        for j in 0..a.n {
+            base[a.col_ptr[j] + j % 9] = 4.;
+        }
+        let columns = [a.n - 1, 4097, 4095, 65, 63].map(|k| plan.perm[k]);
+        let mut next = base.clone();
+        for j in columns {
+            next[a.col_ptr[j] + j % 9] = 5.;
+        }
+        let solve = |lu: &HelixLu| {
+            let mut rhs = [1., -0., 0.3].repeat(a.n / 3);
+            lu.solve(&mut rhs, &mut vec![0.; a.n]);
+            rhs
+        };
+        let mut cold = HelixLu::from_newton_plan(plan.clone(), 1);
+        cold.factor(&next)?;
+        for workers in [1, 4, 8] {
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            assert_eq!(lu.panel_workers(), workers);
+            lu.factor(&base)?;
+            let original = factors(&lu);
+            lu.update(1, Some(&columns), |s| next[s])?;
+            assert_eq!(lu.stats.updated_columns, 19);
+            assert_eq!(factors(&lu), factors(&cold));
+            assert!(super::super::same_stamp(&solve(&lu), &solve(&cold)));
+            // Seed from a full CSC comparison on the return trip.
+            assert_eq!(lu.refactor(&base)?, RefactorStatus::Reused);
+            assert_eq!(lu.stats.updated_columns, 38);
+            assert_eq!(factors(&lu), original);
+        }
+        Ok(())
     }
 
     #[test]
