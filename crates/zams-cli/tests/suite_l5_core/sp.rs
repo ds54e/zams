@@ -3568,6 +3568,13 @@ fn hb_readouts_spectre_and_ideal_mixer_reference_sidebands() {
     let invalid = rf(&["--sideband", "3"]);
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("reference sideband must be in"));
+    for tone in ["1.2g", "banana"] {
+        let invalid = rf(&["--ref-sideband", "1", "--fund2", tone]);
+        assert_eq!(invalid.status.code(), Some(3));
+        assert!(invalid.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&invalid.stderr)
+            .contains("--fund2 requires --engine qphb --p1db"));
+    }
     let one = success(rf(&["--sideband", "-1", "--threads", "1"]));
     assert_eq!(one, success(rf(&["--sideband", "-1", "--threads", "20"])));
     assert_eq!(one, success(rf(&["--sideband", "-1", "--ngspice-compat"])));

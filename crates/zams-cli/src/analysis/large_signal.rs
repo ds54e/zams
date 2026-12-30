@@ -629,6 +629,10 @@ pub(super) fn run(
     if flags.contains_key("--wanted-dbm") && blocker.is_none() {
         return Err("--wanted-dbm requires --blocker".into());
     }
+    let compression = flags.contains_key("--p1db");
+    if flags.contains_key("--fund2") && !(compression && qphb) {
+        return Err("--fund2 requires --engine qphb --p1db".into());
+    }
     if flags.contains_key("--nf") {
         return super::hb::rf_noise(deck, flags, table, workers);
     }
@@ -649,10 +653,6 @@ pub(super) fn run(
     .any(|k| flags.contains_key(*k))
     {
         return Err("RF noise options require --nf".into());
-    }
-    let compression = flags.contains_key("--p1db");
-    if flags.contains_key("--fund2") && !(compression && qphb) {
-        return Err("--fund2 requires --engine qphb --p1db".into());
     }
     let positive = |key| -> Result<f64> {
         let v = scalar(required(flags, key)?)?;
