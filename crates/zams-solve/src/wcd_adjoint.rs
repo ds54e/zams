@@ -527,8 +527,9 @@ fn search(
 
 /// Seek the nearest regular boundary from the nominal design. The callback
 /// receives `(design, physical_parameters)`, including off-boundary probes
-/// for the tangent Hessian. Require feasibility, stationarity and minimum
-/// tangent curvature above 1e-9, or return an error.
+/// for the tangent Hessian and the opposite process tail. Require feasibility,
+/// stationarity and minimum tangent curvature above 1e-9. A failed opposite-tail
+/// probe returns an error because the distance remains unchecked.
 pub fn find_wcp(
     process: &Gaussian,
     design: &[f64],
@@ -540,7 +541,7 @@ pub fn find_wcp(
     let at = |u| Iterate::new(process, design, u, &evaluate);
     let start = at(vec![0.; process.mean.len()])?;
     let nominal = start.spec.g;
-    let best = local_minimum(start, nominal, &at)?;
+    let mut best = local_minimum(start, nominal, &at)?;
     if nominal == 0. {
         return Ok(best);
     }
@@ -548,19 +549,31 @@ pub fn find_wcp(
     // A strict minimum on one branch says nothing about the opposite
     // tail. Reflect in independent normal coordinates, where equal radii
     // have equal distance even for correlated physical parameters.
-    let opposite = at(best.u.iter().map(|u| -u).collect())?;
-    if opposite.spec.g.signum() != nominal.signum()
-        && opposite.spec.g.abs() / opposite.scale > 2. * KKT_TOL
-    {
-        let other = local_minimum(opposite, nominal, &at)?;
-        if other.beta.abs() < best.beta.abs() {
-            return Ok(other);
+    const MAX_REFINEMENTS: usize = 16;
+    for refinements in 0..=MAX_REFINEMENTS {
+        let opposite = at(best.u.iter().map(|u| -u).collect()).map_err(|e| {
+            error(format!(
+                "WCD opposite-tail probe failed at beta={}: {e}",
+                best.beta
+            ))
+        })?;
+        if opposite.spec.g.signum() == nominal.signum()
+            || opposite.spec.g.abs() / opposite.scale <= 2. * KKT_TOL
+        {
+            return Ok(best);
+        }
+        if refinements == MAX_REFINEMENTS {
+            break;
         }
         // The opposite sample already crossed the limit inside this radius.
         // Do not certify the old distance if refinement lost that branch.
-        return Err(error("WCD could not isolate the closer opposite boundary"));
+        let other = local_minimum(opposite, nominal, &at)?;
+        if other.beta.abs() >= best.beta.abs() {
+            return Err(error("WCD could not isolate the closer opposite boundary"));
+        }
+        best = other;
     }
-    Ok(best)
+    Err(error("WCD opposite-tail refinement limit reached"))
 }
 
 fn local_minimum(
@@ -1072,6 +1085,53 @@ mod tests {
             })
         })?;
         assert!((p.u[0] - 1.).abs() < 1e-10 && (p.u[1] - 2.).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn opposite_tail_probe_reports_nonphysical_corner() -> Result<()> {
+        let process = Gaussian::new(&[10.], &[vec![1.]])?;
+        let err = find_wcp(&process, &[22.], |x, s| {
+            if s[0] <= 0. {
+                return Err(error("nonpositive resistance"));
+            }
+            Ok(SpecEval {
+                g: s[0] - x[0],
+                grad_x: vec![-1.],
+                grad_s: vec![1.],
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("opposite-tail probe failed at beta=12"),
+            "{err}"
+        );
+        assert!(err.contains("nonpositive resistance"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn opposite_tail_rechecks_each_closer_minimum() -> Result<()> {
+        let process = Gaussian::new(&[0.], &[vec![1.]])?;
+        // The nominal tangent lands at +3. Its mirror leads to -1.5,
+        // whose own mirror is inside the failure interval starting at +1.
+        let p = find_wcp(&process, &[3.], |x, s| {
+            let t = s[0];
+            let (extra, slope) = if t < 0. {
+                (2. * t * t, 4. * t)
+            } else {
+                let q = t * (3. - t);
+                (0.5 * q * q, q * (3. - 2. * t))
+            };
+            Ok(SpecEval {
+                g: t - x[0] + extra,
+                grad_x: vec![-1.],
+                grad_s: vec![1. + slope],
+            })
+        })?;
+        assert!((p.u[0] - 1.).abs() < 1e-11, "{p:?}");
+        assert!((p.beta - 1.).abs() < 1e-11, "{p:?}");
         Ok(())
     }
 
