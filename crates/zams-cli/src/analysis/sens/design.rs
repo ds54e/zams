@@ -29,6 +29,7 @@ struct Work {
     reverse: usize,
     stencil: usize,
     fd: usize,
+    refined: bool,
     accepted: u64,
     rejected: u64,
     // Timing is opt-in calibration telemetry, never used for search decisions.
@@ -663,6 +664,54 @@ impl Request<'_> {
         Ok(result)
     }
 
+    // Independent adaptive grids can move the response more than a small
+    // parameter perturbation. Resolve a suspect column at two spacings and
+    // integration tolerances, preserving tighter user settings and model bins.
+    fn refine_transient(
+        &self,
+        name: &str,
+        x: f64,
+        h: f64,
+        base: &LoadedDeck,
+        work: &mut Work,
+    ) -> Result<Vec<f64>> {
+        let unresolved = || {
+            crate::Exit::Inconclusive
+                .error(format!("unresolved transient finite difference for {name}"))
+        };
+        let mut pair = |step: f64, rtol: f64| -> Result<Vec<f64>> {
+            let mut side = |y| -> Result<Metrics> {
+                let mut deck = self.load(Some((name, y)))?;
+                if !same_cell(base, &deck) {
+                    return Err(unresolved());
+                }
+                if deck.transient_config()?.rtol > rtol {
+                    deck.base.options.insert("reltol".into(), rtol.to_string());
+                }
+                work.fd += 1;
+                self.solve(&deck, None, work)
+            };
+            let (lo, hi) = (x - step, x + step);
+            let a = side(lo)?;
+            let b = side(hi)?;
+            Ok(a.iter()
+                .zip(b)
+                .map(|(a, b)| (b.0 - a.0) / (hi - lo))
+                .collect())
+        };
+        // A zero offset already has a scale chosen from the bound cards.
+        let step = if x == 0. { h } else { x.abs() * 1e-3 };
+        let coarse = pair(step, 1e-7)?;
+        let fine = pair(step * 0.5, 1e-8)?;
+        for (a, &b) in coarse.into_iter().zip(&fine) {
+            if !a.is_finite() || !b.is_finite() || (a - b).abs() > 0.05 * a.abs().max(b.abs()) {
+                return Err(unresolved());
+            }
+        }
+        work.refined = true;
+        Ok(fine)
+    }
+
     fn fallback(
         &self,
         name: &str,
@@ -677,7 +726,10 @@ impl Request<'_> {
             match self.load(Some((name, y))) {
                 Ok(deck) if same_cell(base, &deck) => {
                     work.fd += 1;
-                    sides.push((y, self.solve(&deck, None, work)?));
+                    let before = (work.accepted, work.rejected);
+                    let values = self.solve(&deck, None, work)?;
+                    let grid = (work.accepted - before.0, work.rejected - before.1);
+                    sides.push((y, values, grid));
                 }
                 Ok(_) => work.stencil += 1,
                 Err(e) if e.to_string().contains("bin gap") => work.stencil += 1,
@@ -685,14 +737,27 @@ impl Request<'_> {
             }
         }
         match sides.as_slice() {
-            [(l, a), (r, b)] => Ok((
+            [(_, a, left), (_, b, right)]
+                if self.analysis == "tran"
+                    // Even equal counts can hide different adaptive grids.
+                    // Allow a single shared cutback at startup or a corner.
+                    && (left != right
+                        || left.1 > 1
+                        || a.iter().zip(nominal).zip(b).any(|((a, v), b)| {
+                            let (lo, hi) = (v.0 - a.0, b.0 - v.0);
+                            (hi - lo).abs() > 0.05 * (hi.abs() + lo.abs())
+                        })) =>
+            {
+                Ok(("central_fd", self.refine_transient(name, x, h, base, work)?))
+            }
+            [(l, a, _), (r, b, _)] => Ok((
                 "central_fd",
                 a.iter()
                     .zip(b)
                     .map(|(a, b)| (b.0 - a.0) / (r - l))
                     .collect(),
             )),
-            [(y, near)] => {
+            [(y, near, _)] => {
                 // Never difference across a model cliff. Use a second-order
                 // one-sided stencil on the selected side of a shared edge.
                 let dx = y - x;
@@ -955,6 +1020,12 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
                 .take(limit)
                 .map(|p| column(&p.name, p.nominal, "adjoint", &[p.derivative])),
         );
+    }
+    if work.refined {
+        if !reason.is_empty() {
+            reason.push_str(". ");
+        }
+        reason.push_str("refined adaptive transient finite differences");
     }
     let bins = deck
         .selected_cells

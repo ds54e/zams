@@ -109,8 +109,14 @@ table supplies the nominal values for its columns.
 If any use of a parameter lacks an adjoint derivative, the whole column
 uses central differences of the full simulation (`central_fd`). For example,
 a parameter shared by a resistor and a coupling coefficient or a transient
-stop time requires two additional forward solves. At a bin boundary, the
-fallback uses a second-order one-sided stencil within the selected cell
+stop time normally requires two additional forward solves. Independent
+adaptive time grids can amplify integration error in a transient difference.
+If step counts differ, steps are repeatedly rejected or the two sides disagree,
+Zams checks two more pairs at tighter relative tolerances. The `fallback`
+field records this refinement. If the slopes disagree by more than 5%,
+Zams reports an unresolved derivative with exit 5 (`INCONCLUSIVE`).
+
+At a bin boundary, the fallback uses a second-order one-sided stencil within the selected cell
 (`interior_fd`). A missing threshold crossing or loop metric stops
 `sens --design` with exit 5 (`INCONCLUSIVE`). The same status applies
 when `mismatch tran` cannot find a requested trigger or target crossing.

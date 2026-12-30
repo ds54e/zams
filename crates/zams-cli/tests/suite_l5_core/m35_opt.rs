@@ -991,3 +991,49 @@ Re x 0 {r}";
         &[1e-6],
     );
 }
+
+#[test]
+fn design_transient_coupling_difference_resolves_the_signal() {
+    let deck = Temp::write(
+        "* coupled inductors
+.param k=0.4
+V1 in 0 PULSE(0 1 1n .1n .1n 8n 20n)
+R1 in a 50
+L1 a x 200n
+C1 x 0 1p
+L2 out 0 200n
+K1 L1 L2 {k}
+C2 out 0 1p
+R2 out 0 1000
+.tran .1n 17n
+.end\n",
+    );
+    let (r, _) = design(&deck, &["k", "--analysis", "tran", "--probe", "v(out)"]);
+    assert_eq!(r.methods, ["central_fd"]);
+    // Gear at reltol=1e-7 gives 4.332 and 4.900 mV at k=0.396 and 0.404.
+    let reference = (4.900e-3 - 4.332e-3) / 0.008;
+    let d = r.columns[0][0];
+    assert!((d / reference - 1.).abs() < 0.02, "{d} vs {reference}");
+}
+
+#[test]
+fn design_transient_rejects_an_unresolved_finite_difference() {
+    let deck = Temp::write(
+        "* discontinuous drive
+.param p=1
+V1 in 0 {if(p>1,1,0)}
+R1 in out 1k
+C1 out 0 1p
+.tran 1n 10n
+.end\n",
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("sens")
+        .arg(&deck.0)
+        .args(["--analysis", "tran", "--design", "p", "--probe", "v(out)"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("unresolved transient finite difference for p"));
+}
