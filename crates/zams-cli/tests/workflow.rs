@@ -2288,6 +2288,42 @@ Q1 out out 0 qm 2
 }
 
 #[test]
+fn issue_1760_ngspice_solves_at_delayed_line_arrivals() {
+    if !ngspice_available() {
+        return;
+    }
+    let f = Fixture::new();
+    for (line, arrival) in [
+        ("T1 b 0 c 0 Z0=50 TD=100n", 200e-9),
+        (
+            "O1 b 0 c 0 lt\n.model lt ltra r=0.5 l=250n c=100p len=10",
+            150e-9,
+        ),
+    ] {
+        let deck = format!(
+            "pulse through a transmission line
+V1 a 0 PULSE(0 1 100n 10n 10n 600n 2u)
+R1 a b 25
+{line}
+R2 c 0 100
+.tran 10n 2u 0 2n
+.end"
+        );
+        fs::write(f.0.join("bench.sp"), deck).unwrap();
+        let csv = f.success(&["sim", "bench.sp", "--probe", "v(c)", "--verify-ngspice"]);
+        let edge = csv
+            .lines()
+            .skip(1)
+            .find_map(|row| {
+                let (time, value) = row.split_once(',')?;
+                ((time.parse::<f64>().ok()? - arrival).abs() < 1e-18).then_some(value)
+            })
+            .unwrap();
+        assert!(edge.parse::<f64>().unwrap().abs() < 1e-9);
+    }
+}
+
+#[test]
 fn ngspice_verifies_rc_current_after_a_coarse_pulse_edge() {
     if !ngspice_available() {
         return;
