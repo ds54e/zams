@@ -627,6 +627,25 @@ fn grouped_source_and_attached_numeric_dollar_comment() -> Result<()> {
 }
 
 #[test]
+fn pat_binds_current_levels_and_keeps_bit_timing() -> Result<()> {
+    let text = "* current pattern\n.param hi=2\nI1 0 out PAT({hi} 0 1 1 2 4 b101) m=3\nR1 out 0 1";
+    let deck = crate::parse_spice_str(text, None)?;
+    let wave = deck.elements()[0].pwl()?.unwrap();
+    assert_eq!(
+        [0., 5., 6., 7., 9., 10.].map(|t| wave.value(t)),
+        [6., 6., 3., 0., 0., 6.]
+    );
+    for circuit in [parse_netlist(text)?, deck.builtin_builder()?.build()?] {
+        let x = circuit.dc(0., &Backend::Auto)?;
+        assert_eq!(x[circuit.node("out").unwrap().0], 6.);
+    }
+    for invalid in ["b102", "b", "b101 extra"] {
+        assert!(crate::parse_spice_str(&text.replace("b101", invalid), None).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn poly_and_pwl_calls_are_not_indexed_pins() -> Result<()> {
     for keyword in ["POLY", "pwl", "PwL"] {
         for &kind in b"eg" {

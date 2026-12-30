@@ -39,7 +39,7 @@ fn stamp_number(s: &str) -> Result<f64> {
     crate::expr::stamp_number(&expr::micro_suffixes(s, false)?)
 }
 
-const SOURCE_KEYWORDS: &[&str] = &["dc", "pwl", "pulse", "sin", "exp", "sffm", "am"];
+const SOURCE_KEYWORDS: &[&str] = &["dc", "pwl", "pat", "pulse", "sin", "exp", "sffm", "am"];
 
 fn is_waveform(s: &str) -> bool {
     SOURCE_KEYWORDS[1..]
@@ -150,6 +150,50 @@ impl SpiceElement {
 }
 
 impl Source {
+    /// PWL knots for one binary pattern. The first level holds through
+    /// the delay, and only changes of level generate ramp endpoints.
+    pub fn pattern_points(
+        bits: &[u8],
+        levels: [f64; 2],
+        delay: f64,
+        period: f64,
+        rise: f64,
+        fall: f64,
+    ) -> Result<Vec<(f64, f64)>> {
+        const MAX_POINTS: usize = 1_000_000;
+        if bits.len().saturating_mul(2) > MAX_POINTS {
+            return Err(error(format!(
+                "pattern PWL exceeds point limit of {MAX_POINTS}"
+            )));
+        }
+        if bits.is_empty()
+            || !bits.iter().all(|b| matches!(b, b'0' | b'1'))
+            || ![delay, period, rise, fall, levels[0], levels[1]]
+                .iter()
+                .all(|x| x.is_finite())
+            || delay < 0.
+            || period <= 0.
+            || rise < 0.
+            || fall < 0.
+            || rise.max(fall) > period
+        {
+            return Err(error("invalid binary pattern or timing"));
+        }
+        let mut value = levels[(bits[0] - b'0') as usize];
+        let mut points = vec![(0., value)];
+        for (i, &bit) in bits.iter().enumerate().skip(1) {
+            let next = levels[(bit - b'0') as usize];
+            if value != next {
+                let t = delay + i as f64 * period;
+                let end = t + if bit == b'1' { rise } else { fall };
+                points.extend([(t, value), (end, next)]);
+                value = next;
+            }
+        }
+        points.push((delay + bits.len() as f64 * period, value));
+        Ok(points)
+    }
+
     /// Apply the same timing rules to file-backed and inline PWL samples.
     pub fn timed_pwl(
         mut points: Vec<(f64, f64)>,
@@ -1785,6 +1829,16 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     && SpiceTemplate::spice_line(line)
                         .split_once(char::is_whitespace)
                         .is_some_and(|(cmd, args)| SpiceTemplate::is_include(cmd, args.trim()))
+                {
+                    return true;
+                }
+                // PAT needs its final bit word intact while the six numeric
+                // fields are evaluated in the parameter scope.
+                if line
+                    .split(|c: char| c.is_whitespace() || c == ',' || c == '(')
+                    .filter(|field| !field.is_empty())
+                    .skip(3)
+                    .any(|field| field.eq_ignore_ascii_case("pat"))
                 {
                     return true;
                 }

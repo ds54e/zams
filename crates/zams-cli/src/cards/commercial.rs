@@ -137,23 +137,13 @@ pub(crate) fn pattern(
     repeat: bool,
 ) -> Result<String> {
     use std::fmt::Write;
-    crate::limits::points("pattern PWL", bits.len().saturating_mul(2))?;
-    if bits.is_empty()
-        || !bits.iter().all(|b| matches!(b, b'0' | b'1'))
-        || ![delay, period, rise, fall, levels[0], levels[1]]
-            .iter()
-            .all(|x| x.is_finite())
-        || delay < 0.
-        || period <= 0.
-        || rise < 0.
-        || fall < 0.
-        || rise.max(fall) > period
-    {
+    if repeat && (!delay.is_finite() || delay < 0.) {
         return Err("invalid binary pattern or timing".into());
     }
-    let first = levels[(bits[0] - b'0') as usize];
-    let mut value = first;
-    let mut wave = format!("PWL(0 {value}");
+    let offset = if repeat { 0. } else { delay };
+    let points = zams_solve::Source::pattern_points(bits, levels, offset, period, rise, fall)?;
+    let first = points[0].1;
+    let mut wave = format!("PWL(0 {first}");
     // With a finite wrap edge, start the repeating suffix just after
     // that edge. The first cycle starts directly at the initial level.
     let wrap = if repeat && bits.first() != bits.last() {
@@ -168,19 +158,11 @@ pub(crate) fn pattern(
     if wrap > 0. {
         write!(wave, " {wrap} {first}")?;
     }
-    let offset = if repeat { 0. } else { delay };
-    for (i, &bit) in bits.iter().enumerate().skip(1) {
-        let next = levels[(bit - b'0') as usize];
-        if value != next {
-            let t = offset + i as f64 * period;
-            let end = t + if bit == b'1' { rise } else { fall };
-            write!(wave, " {t} {value} {end} {next}")?;
-            value = next;
-        }
+    for &(t, value) in &points[1..] {
+        write!(wave, " {t} {value}")?;
     }
-    let stop = offset + bits.len() as f64 * period;
-    write!(wave, " {stop} {value}")?;
     if wrap > 0. {
+        let stop = bits.len() as f64 * period;
         write!(wave, " {} {first}", stop + wrap)?;
     }
     wave.push(')');

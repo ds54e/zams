@@ -131,6 +131,50 @@ fn check_leaf(sim: &Simulator, run: &Json, hash: &[u8]) {
 }
 
 #[test]
+fn pattern_source_matches_explicit_knots_in_design_commands() {
+    let c = Case::new();
+    let run = |wave: &str| {
+        let deck = format!(
+            "Binary pattern\n.param r=1k hi=1 tb=0.25n\nV1 in 0 {wave}\n\
+             R1 in out {{r}}\nR2 out 0 1k\nC1 out 0 1p\n.tran 10p 5n\n.end"
+        );
+        fs::write(c.0.join("bits.sp"), deck).unwrap();
+        [
+            c.call(&["delta", "bits.sp", "bits.sp"], 0),
+            c.call(
+                &[
+                    "fork", "campaign", "bits.sp", "--at", "1n", "--branch", "r=1k", "--probe",
+                    "v(out)",
+                ],
+                0,
+            ),
+            c.call(
+                &[
+                    "opt",
+                    "bits.sp",
+                    "--param",
+                    "r=100:10k",
+                    "--objective",
+                    "v(out)=0.4",
+                    "--budget",
+                    "40",
+                ],
+                0,
+            ),
+            c.call(
+                &[
+                    "yield", "bits.sp", "--node", "out", "--vary", "r=50", "--upper", "0.6",
+                ],
+                0,
+            ),
+        ]
+    };
+    let pattern = run("pAt({hi} 0 0 0.125n 0.125n {tb} B1011)");
+    let knots = run("pwl(0 1 0.25n 1 0.375n 0 0.5n 0 0.625n 1 1n 1)");
+    assert_eq!(pattern, knots);
+}
+
+#[test]
 fn campaign_gear_all_rows_match_literal_cold_edits() {
     let c = Case::new();
     let args = [

@@ -3156,6 +3156,28 @@ fn primitive(
         (b's' | b'd' | b'o', [model]) => {
             e.push(scope.model(model)?.into());
         }
+        (b'v' | b'i', [wave, rest @ ..]) if wave.eq_ignore_ascii_case("pat") => {
+            let list = arglist(rest)?;
+            let [high, low, delay, rise, fall, period, bits] = list.as_slice() else {
+                return Err(error("expected PAT high low delay rise fall period bBITS"));
+            };
+            let levels = [
+                copies.apply(scope.num(low)?)?,
+                copies.apply(scope.num(high)?)?,
+            ];
+            let points = crate::Source::pattern_points(
+                bits.trim_start_matches(['b', 'B']).as_bytes(),
+                levels,
+                scope.num(delay)?,
+                scope.num(period)?,
+                scope.num(rise)?,
+                scope.num(fall)?,
+            )?;
+            e.push("pwl".into());
+            for (time, value) in points {
+                e.extend([time.to_string(), value.to_string()]);
+            }
+        }
         (b'v' | b'i', [wave, rest @ ..]) if wave.eq_ignore_ascii_case("pwl") => {
             e.push("pwl".into());
             let args = pwl_args(rest, scope, |s| {
