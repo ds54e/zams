@@ -943,3 +943,39 @@ fn issue_1270_off_psp_internal_conductance_retains_gate_capacitance() {
         }
     }
 }
+
+#[test]
+fn two_terminal_osdi_load_does_not_displace_transistor_margins() {
+    let case = Case::new();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    native::compile(&fixture, &case.0.join("res.osdi"), &[]);
+    case.write(
+        "stage.sp",
+        "common source
+Vdd vdd 0 1.8
+Vg g 0 .8
+N1 vdd out load
+M1 out g 0 0 nch w=2u l=1u
+.model load resistor r=10k
+.model nch nmos level=1 vto=.5 kp=200u lambda=.05
+.end",
+    );
+    let info = |kind, k| {
+        json::parse(&case.ok(&[
+            "op", "stage.sp", "--osdi", "res.osdi", "--info", kind, "--top-k", k,
+        ]))
+    };
+    for k in ["1", "2"] {
+        let report = info("oppoint", k);
+        let rows = report["rows"].array();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path"].string(), "m1");
+        assert!(rows[0]["headroom"].number() > 1.);
+    }
+    let caps = info("captab", "2");
+    assert!(caps["rows"]
+        .array()
+        .iter()
+        .any(|r| r["path"].string() == "n1"));
+}

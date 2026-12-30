@@ -549,6 +549,7 @@ fn export(
         if let Some(events) = events {
             return vcd::export_with_layout(
                 vcd::Outputs {
+                    complete: true,
                     vcd: Some(w),
                     fst: None,
                 },
@@ -690,6 +691,7 @@ fn export(
             if let Some(events) = events {
                 vcd::export_with_layout(
                     vcd::Outputs {
+                        complete: true,
                         vcd: None,
                         fst: Some(file),
                     },

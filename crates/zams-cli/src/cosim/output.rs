@@ -368,7 +368,7 @@ impl Recordings {
         self.events.file()
     }
 
-    fn stage_traces(&self) -> Result<()> {
+    fn stage_traces(&self, complete: bool) -> Result<()> {
         if self.vcd.is_none() && self.fst.is_none() && self.min_pulse.is_none() {
             return Ok(());
         }
@@ -381,6 +381,7 @@ impl Recordings {
             vcd::Outputs {
                 vcd: vcd.as_mut().map(|w| w as &mut dyn Write),
                 fst,
+                complete,
             },
             &mut recording,
             &cols,
@@ -404,7 +405,7 @@ impl Recordings {
         crate::outcome::artifact(&self.wave.path, &self.wave.path, complete)?;
         self.events.publish_after_wave(&self.wave.path)?;
         crate::outcome::artifact(&self.events.path, &self.events.path, complete)?;
-        self.stage_traces()?;
+        self.stage_traces(complete)?;
         for file in self.outputs().skip(2) {
             file.publish_after_wave(&self.wave.path)?;
             crate::outcome::artifact(&file.path, &file.path, complete)?;

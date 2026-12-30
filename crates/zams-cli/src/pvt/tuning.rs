@@ -131,6 +131,15 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
         )
         .into());
     }
+    // Check each requested bias once, independently of mesh refinement.
+    // Return failures to the parent in corner order.
+    if deck.soa.iter().any(|m| m.assertion) {
+        for &v in &volts {
+            deck.set_dc_source(&source, v)?;
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Campaign)
+                .map_err(|e| outcome::classify(e.as_ref()).error(format!("Vctrl={v} V: {e}")))?;
+        }
+    }
     // Agreement in frequency alone can hide a mesh error larger than
     // the tuning shift. Compare the same derivative on both meshes and
     // refine the whole curve together so common errors cancel.

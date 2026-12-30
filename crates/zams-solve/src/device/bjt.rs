@@ -399,6 +399,9 @@ impl Bjt {
     pub(crate) fn polarity(&self) -> f64 {
         self.kind.sign()
     }
+    pub(crate) fn critical_vbe(&self) -> f64 {
+        self.polarity() * self.be.critical
+    }
     // The first three rows are intrinsic even when series resistors
     // move the external terminals to additional rows.
     pub(crate) fn diffusion_terminals(&self) -> impl Iterator<Item = Node> {

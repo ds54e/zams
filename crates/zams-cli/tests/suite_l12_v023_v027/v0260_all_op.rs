@@ -132,3 +132,27 @@ Vdd dd",
         );
     }
 }
+
+#[test]
+fn all_op_counts_only_roots_with_positive_behavioral_resistance() {
+    let divider = Case::new("divider\nV1 in 0 1\nRs in a 1k\nR1 a 0 R='1k*(1-2*v(a))'\n.end");
+    let report = divider.identical(&["dc", "--all-op", "--max-ops", "1"], 0);
+    let roots = report["summary"]["operating_points"].array();
+    assert_eq!(roots.len(), 1);
+    let expected = 1. - std::f64::consts::FRAC_1_SQRT_2;
+    assert!((roots[0]["voltages"]["a"].number() - expected).abs() < 1e-6);
+    let coverage = &report["summary"]["coverage"];
+    assert_eq!(
+        coverage["seeds_converged"].number(),
+        roots[0]["hits"].number()
+    );
+    assert!(coverage["seeds_failed"].number() > 0.);
+
+    let negative = Case::new("negative\nV1 a 0 1\nR1 a 0 R='v(a)-2'\n.end");
+    let report = negative.report(&["dc", "--all-op"], 5);
+    assert!(report["summary"]["operating_points"].array().is_empty());
+    assert_eq!(
+        report["summary"]["coverage"]["seeds_converged"].number(),
+        0.
+    );
+}
