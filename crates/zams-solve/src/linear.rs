@@ -859,8 +859,7 @@ impl Matrix {
         let measure =
             |start: usize, end: usize, mut slot: usize, mut residual: Option<&mut [f64]>| {
                 let mut check = ResidualCheck::default();
-                for i in start..end {
-                    let row = self.row(i);
+                let mut visit = |i: usize, row: &[(usize, f64)]| {
                     // The short-row bound assumes at most DENSE_MAX terms. For
                     // longer rails use the actual compensated residual in order.
                     if SCREEN && row.len() <= DENSE_MAX {
@@ -879,12 +878,12 @@ impl Matrix {
                         // Leave room for all intermediate subtractions in two_sum.
                         if !(0.0..=f64::MAX / 4.).contains(&scale) {
                             check.eta = f64::INFINITY;
-                            break;
+                            return false;
                         }
                         if scale == 0. {
                             // Every rounded term was zero. Its FMA remainder also
                             // rounds to zero, even for a product halfway to minsub.
-                            continue;
+                            return true;
                         }
 
                         // By monotonicity, scale bounds every rounded partial sum and
@@ -897,14 +896,15 @@ impl Matrix {
                         let upper = (sum.abs() + tail).next_up();
                         if scale > ETA_FLOOR && upper > (REFINEMENT_GATE * scale).next_down() {
                             check.eta = f64::INFINITY;
-                            break;
+                            return false;
                         }
                         // Use the same monotone scaling and the same global RHS maximum
                         // as ResidualCheck, including division for extreme exponents.
                         let scaling = RowScale::from_max(f64::from_bits(max));
-                        check.scaled_residual = check.scaled_residual.max(scaling.apply(upper));
-                        check.scaled_rhs = check.scaled_rhs.max(scaling.apply(b[i].abs()));
-                        continue;
+                        let (res, rhs) = scaling.apply_pair(upper, b[i].abs());
+                        check.scaled_residual = check.scaled_residual.max(res);
+                        check.scaled_rhs = check.scaled_rhs.max(rhs);
+                        return true;
                     }
                     if residual.is_some() || SCREEN {
                         let entries = row
@@ -930,6 +930,22 @@ impl Matrix {
                             scale += term.abs();
                         }
                         check.row(b[i], b[i] - ax, scale, max, row.len() + 1);
+                    }
+                    true
+                };
+                // Select the storage layout once per partition. Both traversals
+                // visit the same slots in order and stop at the first failed screen.
+                if let Some(flat) = &self.flat {
+                    for (i, w) in (start..end).zip(flat.offsets[start..=end].windows(2)) {
+                        if !visit(i, &flat.entries[w[0]..w[1]]) {
+                            break;
+                        }
+                    }
+                } else {
+                    for (i, row) in (start..end).zip(&self.rows[start..end]) {
+                        if !visit(i, row) {
+                            break;
+                        }
                     }
                 }
                 check
@@ -1052,29 +1068,38 @@ pub(crate) fn scaled_magnitude(value: f64, scaled: f64) -> f64 {
 
 impl ResidualCheck {
     #[inline(always)]
+    fn update_eta(&mut self, r: f64, scale: f64) {
+        if r == 0. || !scale.is_finite() || scale <= 0. {
+            return;
+        }
+        // The predecessor bounds the exact product from below. Monotone
+        // rounding of the quotient then gives <= eta, including subnormal ties.
+        let magnitude = r.abs();
+        if magnitude < (self.eta * scale).next_down() {
+            return;
+        }
+        let ratio = magnitude / scale;
+        if ratio > self.eta {
+            self.eta = ratio;
+        }
+    }
+
+    #[inline(always)]
     fn row(&mut self, b: f64, r: f64, scale: f64, max: f64, rounded_ops: usize) {
         if !r.is_finite() || !scale.is_finite() {
             self.eta = f64::INFINITY;
             return;
         }
-        let abs_r = r.abs();
-        // For a representable r strictly below the rounded product,
-        // monotonic rounding gives r < the exact product as well. The
-        // rounded quotient cannot exceed eta. Keep equality for round-down.
-        if scale > ETA_FLOOR && abs_r > 0. && abs_r >= self.eta * scale {
-            self.eta = self.eta.max(abs_r / scale);
+        if scale > ETA_FLOOR {
+            self.update_eta(r, scale);
         }
-        let scaling = RowScale::from_max(max);
         // An ordinary dot product may round the entire residual away. If
         // its error bound matters, repeat with compensation before deciding.
         let bound = rounded_ops as f64 * f64::EPSILON * scale;
-        let upper = abs_r + bound;
-        self.scaled_residual = self
-            .scaled_residual
-            .max(scaled_magnitude(upper, scaling.apply(upper)));
-        self.scaled_rhs = self
-            .scaled_rhs
-            .max(scaled_magnitude(b, scaling.apply(b.abs())));
+        let upper = r.abs() + bound;
+        let (res, rhs) = RowScale::from_max(max).apply_pair(upper, b.abs());
+        self.scaled_residual = self.scaled_residual.max(scaled_magnitude(upper, res));
+        self.scaled_rhs = self.scaled_rhs.max(scaled_magnitude(b, rhs));
     }
 
     fn merge(self, other: Self) -> Self {
@@ -1099,6 +1124,156 @@ impl ResidualCheck {
 
     fn score(&self) -> f64 {
         (self.eta / BACKWARD_LIMIT).max(self.relative() / RELATIVE_LIMIT)
+    }
+}
+
+#[cfg(test)]
+mod residual_norm_tests {
+    use super::*;
+
+    fn check_row(eta: f64, r: f64, scale: f64) {
+        let mut check = ResidualCheck {
+            eta,
+            ..Default::default()
+        };
+        check.row(-r, r, scale, scale.abs(), 1);
+        let mut expected = eta;
+        if !r.is_finite() || !scale.is_finite() {
+            expected = f64::INFINITY;
+        } else {
+            if scale > ETA_FLOOR {
+                let ratio = r.abs() / scale;
+                if ratio > expected {
+                    expected = ratio;
+                }
+            }
+            let divisor = row_divisor(scale.abs());
+            let upper = r.abs() + f64::EPSILON * scale;
+            let residual = scaled_magnitude(upper, upper / divisor);
+            let rhs = scaled_magnitude(r, r.abs() / divisor);
+            assert_eq!(
+                check.scaled_residual.to_bits(),
+                0_f64.max(residual).to_bits()
+            );
+            assert_eq!(check.scaled_rhs.to_bits(), 0_f64.max(rhs).to_bits());
+        }
+        assert_eq!(
+            check.eta.to_bits(),
+            expected.to_bits(),
+            "eta={eta:e} r={r:e} scale={scale:e}"
+        );
+    }
+
+    #[test]
+    fn residual_norm_matches_division_at_zero_and_subnormal_ties() {
+        let u = f64::from_bits(1);
+        // The bound certifies <=, even when the quotient rounds back up to eta.
+        assert!(12. * u < (16. * u).next_down());
+        assert_eq!((12. * u / 16.).to_bits(), u.to_bits());
+        for i in 0..=64 {
+            for j in 0..=64 {
+                check_row(i as f64 * u, j as f64 * u, 16.);
+            }
+        }
+        let edges = [
+            0.,
+            -0.,
+            u,
+            -u,
+            f64::MIN_POSITIVE.next_down(),
+            f64::MIN_POSITIVE,
+            ETA_FLOOR,
+            ETA_FLOOR.next_up(),
+            -1.,
+            1.,
+            16.,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for eta in edges
+            .into_iter()
+            .filter(|v| !v.is_sign_negative() || *v == 0.)
+        {
+            for r in edges {
+                for scale in edges {
+                    check_row(eta, r, scale);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn residual_norm_matches_division_across_exponent_pairs() {
+        let mut seed = 0x4ab7_628e_5312_c097_u64;
+        let mut sample = |exp: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            f64::from_bits((exp << 52) | (seed >> 12))
+        };
+        for e in 0..=0x7ff {
+            let eta = sample(e);
+            for s in 0..=0x7ff {
+                let scale = sample(s);
+                let product = eta * scale;
+                for r in [product.next_down(), product, product.next_up()] {
+                    check_row(eta, r, scale);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_residual_vectors_match_direct_division_in_both_layouts() {
+        let n = 16 * CHUNK_ROWS + 1;
+        let mut seed = 0x90f2_aa14_3281_12f5_u64;
+        let mut sample = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            f64::from_bits((1023 << 52) | (seed >> 12)) - 0.5
+        };
+        let x: Vec<_> = (0..n).map(|_| sample()).collect();
+        let mut a = Matrix::new(n);
+        let mut values = Vec::new();
+        let mut b = Vec::new();
+        let mut expected = Vec::new();
+        let (mut plain_eta, mut compensated_eta) = (0_f64, 0_f64);
+        for i in 0..n {
+            // Include empty rows and long rows on partition boundaries.
+            let len = if i % CHUNK_ROWS == 0 {
+                DENSE_MAX + 1
+            } else {
+                i % 4
+            };
+            let rhs = x[..len].iter().sum();
+            b.push(rhs);
+            let start = values.len();
+            for j in 0..len {
+                a.add(i, j, 1.);
+                values.push(sample());
+            }
+            let entries = values[start..].iter().copied().enumerate();
+            let (r, scale, _, plain) = residual_row::<true>(entries, &x, rhs);
+            expected.push(r.to_bits());
+            if scale > ETA_FLOOR {
+                plain_eta = plain_eta.max(plain.abs() / scale);
+                compensated_eta = compensated_eta.max(r.abs() / scale);
+            }
+        }
+        let value = |k: usize, _: f64| values[k];
+        for frozen in [false, true] {
+            if frozen {
+                a.freeze();
+            }
+            for workers in [1, 4, 8] {
+                assert!(a.residual_passes(&x, &b, workers));
+                let plain = a.residual_check(&x, &b, None, value, workers);
+                assert_eq!(plain.eta.to_bits(), plain_eta.to_bits());
+                let mut dst = vec![f64::NAN; n];
+                let check = a.residual_check(&x, &b, Some(&mut dst), value, workers);
+                assert_eq!(check.eta.to_bits(), compensated_eta.to_bits());
+                assert!(dst.iter().map(|r| r.to_bits()).eq(expected.iter().copied()));
+            }
+        }
     }
 }
 
@@ -1988,6 +2163,14 @@ impl RowScale {
             Self::Multiply(f64::from_bits((2046 - exp) << 52))
         } else {
             Self::Divide(divisor)
+        }
+    }
+
+    #[inline(always)]
+    fn apply_pair(&self, residual: f64, rhs: f64) -> (f64, f64) {
+        match *self {
+            Self::Multiply(s) => (residual * s, rhs * s),
+            Self::Divide(d) => (residual / d, rhs / d),
         }
     }
 
