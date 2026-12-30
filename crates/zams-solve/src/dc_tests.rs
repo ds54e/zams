@@ -1012,7 +1012,34 @@ fn rosenbrock_step_uses_off_diagonal_osdi_charge() -> Result<()> {
     let (r, _) = path.sample(&[0., 0.])?;
     assert_eq!(c.excursion(&[0.8, -0.8]), 1.6);
     let h = 2e-12;
-    let (_, d) = path.rosenbrock_step(&[0., 0.], &[-r[0], -r[1]], h)?;
+    // PTA loads a static tangent and then resamples the dynamic charge.
+    // Start both runs with the same poisoned transient storage.
+    let step = |always_clear| -> Result<_> {
+        let x = [0., 0.];
+        assert!(c.capacitance(0., &x)?.get(0, 0) > 0.);
+        c.workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_mut()
+            .unwrap()
+            .poison_jq();
+        path.tangent(&x)?;
+        c.workspace
+            .lock()
+            .unwrap()
+            .native
+            .as_mut()
+            .unwrap()
+            .check_static_jq(always_clear);
+        let (_, d) = path.rosenbrock_step(&x, &[-r[0], -r[1]], h)?;
+        Ok(d)
+    };
+    let d = step(true)?;
+    assert!(step(false)?
+        .iter()
+        .zip(&d)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
     let coupling = 1e-3 + 1e-12 + 2e-15 / h;
     let det = 1e-3 * 0.5e-3 + 1.5e-3 * coupling;
     let expected = [1e-3 * (0.5e-3 + coupling) / det, 1e-3 * coupling / det];

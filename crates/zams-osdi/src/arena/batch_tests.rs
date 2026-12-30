@@ -649,6 +649,7 @@ fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: b
         (ANALYSIS_TRAN | ENABLE_LIM, MappedStamp::Residual),
         (ANALYSIS_TRAN | ENABLE_LIM, MappedStamp::Newton),
         (ANALYSIS_DC | ANALYSIS_STATIC, MappedStamp::Newton),
+        (ANALYSIS_AC, MappedStamp::Newton),
         (ANALYSIS_NOISE, MappedStamp::Newton),
         (ANALYSIS_TRAN | CALC_OP, MappedStamp::Newton),
         (ANALYSIS_TRAN | CALC_NOISE, MappedStamp::Residual),
@@ -658,6 +659,17 @@ fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: b
     {
         x[..4].copy_from_slice(&[1.5, 4.5 - k as f64, 0., -0.1]);
         let gmin = (k + 1) as f64 * 1e-12;
+        let dc = flags & ANALYSIS_STATIC != 0;
+        if dc {
+            // Clear every reference finger, including followers. Different
+            // NaN payloads catch copying the leader's stale JQ during replay.
+            for (i, (a, reference)) in batch.iter_mut().zip(&mut scalar).enumerate() {
+                let jq = a.model().layout.jac[1];
+                reference.buffer_mut(jq).fill(0.);
+                a.buffer_mut(jq)
+                    .fill(f64::from_bits(f64::NAN.to_bits() + i as u64));
+            }
+        }
         let expected = scalar
             .iter_mut()
             .enumerate()
@@ -678,10 +690,25 @@ fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: b
             BatchPolicy::Berkeley,
             |i, out| {
                 assert_eq!(i, actual.len());
+                if dc {
+                    assert!(out.jq.iter().all(|v| v.to_bits() == 0));
+                } else if flags == ANALYSIS_AC {
+                    assert!(out.jq.iter().all(|v| v.is_finite()));
+                    assert!(out.jq.iter().any(|&v| v != 0.));
+                }
                 actual.push(out);
             },
         )?;
         assert!(actual.into_iter().map(fingerprint).eq(expected));
+        if dc {
+            for (i, a) in batch.iter().enumerate() {
+                let jq = a.storage.values(a.model().layout.jac[1]);
+                assert!(
+                    jq.iter()
+                        .all(|v| v.to_bits() == f64::NAN.to_bits() + i as u64)
+                );
+            }
+        }
         assert!(batch.iter().map(bits).eq(scalar.iter().map(bits)));
         let lanes = std::mem::take(&mut *counts.lock().unwrap());
         if k == 0 {

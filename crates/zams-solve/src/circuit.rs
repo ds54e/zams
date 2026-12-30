@@ -6893,7 +6893,8 @@ impl FullNewtonStamp {
         Some(Self { rows, slots })
     }
 
-    fn scatter(&self, native: &Native, k: f64, devices: &mut Matrix, rhs: &mut [f64]) {
+    fn scatter(&self, native: &mut Native, k: f64, devices: &mut Matrix, rhs: &mut [f64]) {
+        native.clear_stale_jq();
         for &(r, i) in &self.rows {
             rhs[r] += (0. - native.f[i]) + k * (0. - native.q[i]);
         }
@@ -15144,7 +15145,7 @@ impl Circuit {
             self.total_capacitance(
                 t,
                 x,
-                w.native.as_ref(),
+                w.native.as_mut(),
                 prepared,
                 &[],
                 &mut w.newton_scratch.flow,
@@ -17385,7 +17386,7 @@ impl Circuit {
         Ok(self.total_capacitance(
             t,
             x,
-            w.native.as_ref(),
+            w.native.as_mut(),
             None,
             &[],
             &mut w.newton_scratch.flow,
@@ -17395,7 +17396,7 @@ impl Circuit {
         &self,
         t: f64,
         x: &[f64],
-        native: Option<&WorkspaceNative>,
+        native: Option<&mut WorkspaceNative>,
         prepared: Option<&[PreparedDevice]>,
         knees: &[ChargeKnee],
         scratch: &mut FlowScratch,
@@ -17407,6 +17408,7 @@ impl Circuit {
         }
         let mut c = self.transient_charge().lin.clone();
         if let Some(n) = native {
+            n.clear_stale_jq();
             for i in 0..x.len() {
                 for &(j, v) in n.jq.row(i) {
                     c.add(i, j, v);
@@ -21805,7 +21807,7 @@ impl Circuit {
     ) -> Result<bool> {
         #[cfg(any(test, feature = "profiling-counters"))]
         let _phase = crate::profiling::Phase::Residual.enter();
-        let native = workspace.native.as_ref().unwrap();
+        let native = workspace.native.as_mut().unwrap();
         let differential = &workspace.projection.differential;
         let _balance = crate::profiling::NewtonMisc::Balance.enter();
         let [reltol, _, _] = self.core.tolerances;
@@ -22444,10 +22446,17 @@ impl Circuit {
     ) -> Result<Vec<f64>> {
         let g = &workspace.matrix;
         let b = &workspace.rhs;
-        let native = workspace.native.as_ref();
         let n = x.len();
         let scratch = &mut workspace.newton_scratch;
-        let q = self.total_capacitance(t, x, native, None, target.knees, &mut scratch.flow);
+        let q = self.total_capacitance(
+            t,
+            x,
+            workspace.native.as_mut(),
+            None,
+            target.knees,
+            &mut scratch.flow,
+        );
+        let native = workspace.native.as_ref();
         // A self-heating model can have several independent electrical
         // charge groups sharing a temperature. Project the same groups
         // throughout Newton, even if a rounded pivot looks nonsingular.

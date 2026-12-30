@@ -593,7 +593,7 @@ impl Samples {
                     charge = circuit.total_capacitance(
                         0.,
                         s,
-                        w.native.as_ref(),
+                        w.native.as_mut(),
                         Some(&w.prepared),
                         &[],
                         &mut w.newton_scratch.flow,

@@ -226,6 +226,8 @@ impl Native {
 
     fn add_split_charge(&mut self, k: f64) {
         if k != 0. && !self.combined_jacobian {
+            // Even +0 must participate in the addition for a -0 JR slot.
+            self.clear_stale_jq();
             self.jr_unowned_dirty = true;
             for &dst in &self.plan.touched {
                 let src = self.charge_at_resist[dst];

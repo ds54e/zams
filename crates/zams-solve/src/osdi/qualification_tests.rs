@@ -882,6 +882,30 @@ fn gated_integral(
 }
 
 #[test]
+fn dc_clamps_idt_at_its_initial_condition_after_a_dynamic_load() -> Result<()> {
+    let (c, _, state) = gated_integral("-DINTEGRAL", 1.25, 5., 0)?;
+    let x = c.dc(0., &Backend::Auto)?;
+    assert_eq!(x[state], 0.3);
+    let mut w = c.workspace.lock().unwrap();
+    let n = w.native.as_mut().unwrap();
+    n.eval(0., &x, EvalMode::SAMPLE, c.core.gmin, true)?;
+    let slot = n.charge_csc[n.jq.slot(state, state)];
+    assert_eq!(n.jq_csc[slot], 1.);
+    assert!(!n.integral_clamped(state, x[state]));
+
+    let dc = EvalMode {
+        analysis: Analysis::Dc,
+        ..EvalMode::SAMPLE
+    };
+    n.eval(0., &x, dc, c.core.gmin, true)?;
+    assert!(n.jq_dirty && n.jq_csc[slot] == 1.);
+    assert!(n.integral_clamped(state, x[state]));
+    n.clear_stale_jq();
+    assert!(n.integral_clamped(state, x[state]));
+    Ok(())
+}
+
+#[test]
 fn gated_integral_resumes_after_cutoff_in_transient() -> Result<()> {
     let (c, gate, state) = gated_integral("-DINTEGRAL", 1.25, 5., 0)?;
     let run = |osdi_workers| -> Result<_> {

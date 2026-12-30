@@ -146,6 +146,42 @@ fn clocked_noise_preserves_nonlinear_charge_on_a_clamped_pin() -> Result<()> {
 }
 
 #[test]
+fn static_newton_wakes_the_incremental_baseline_without_scattering_charge() -> Result<()> {
+    let c = quadratic(32)?.0.build()?;
+    let x = vec![0.125; 32];
+    let mut w = c.workspace.lock().unwrap();
+    let n = w.native.as_mut().unwrap();
+    let cfg = TralConfig {
+        enable_incremental_scatter: true,
+        ..Default::default()
+    };
+    n.begin_trial(cfg, None, 0., false);
+    n.eval(0., &x, EvalMode::SAMPLE, 0., false)?;
+    let image = n.finish_trial().unwrap();
+    n.begin_trial(cfg, Some(&image), 1., false);
+    n.eval(1., &x, EvalMode::SAMPLE, 0., true)?;
+    assert!(n.has_latent() && n.baseline.valid);
+    assert!(n.baseline.jq.iter().any(|&v| v != 0.));
+    // Static selection wakes all anchors today. Exercise the empty charge
+    // slice directly as well, while the latent writers are still present.
+    let mut jr = vec![0.; n.jr.len()];
+    let plan = n.plan.latent.get().unwrap();
+    plan.add_terms(&n.devices, &image, 1, None, &mut jr, &mut [])?;
+    assert_eq!(jr, n.baseline.jr);
+
+    n.poison_jq();
+    let dc = EvalMode {
+        analysis: Analysis::Dc,
+        ..EvalMode::SAMPLE
+    };
+    n.eval(1., &x, dc, 0., true)?;
+    assert!(!n.has_latent() && !n.baseline.valid);
+    assert!(n.jq_dirty && n.jq_csc.iter().all(|v| v.is_nan()));
+    assert!(n.jr.iter().all(|v| v.is_finite()));
+    Ok(())
+}
+
+#[test]
 fn certified_samples_replace_affine_jacobians_in_both_scatter_paths() -> Result<()> {
     let bits = |n: &Native| {
         n.f.iter()

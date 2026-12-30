@@ -9544,7 +9544,8 @@ pub(super) struct Native {
     linear: fused::LinearBase,
     charge_at_resist: Vec<usize>,
     jq_csc: Vec<f64>,
-    // Static Newton leaves both the CSC and its matrix copy unpublished.
+    // Static Newton represents +0 in both layouts without writing them.
+    // A failed scatter must also discard any partial JQ before a read.
     jq_dirty: bool,
     resist_csc: Vec<usize>,
     charge_csc: Vec<usize>,
@@ -10747,12 +10748,18 @@ impl Native {
     // Also reset the permanent zero at the end of the CSC. Residual and
     // folded passes have no separate JQ to publish, but the cached probe
     // can still read these slots when seeding its linear system.
-    fn clear_stale_jq(&mut self) {
+    fn clear_jq(&mut self) {
         self.jq_csc.fill(0.);
         for (_, value) in self.jq.entries_mut() {
             *value = 0.;
         }
         self.jq_dirty = false;
+    }
+
+    pub(super) fn clear_stale_jq(&mut self) {
+        if self.jq_dirty {
+            self.clear_jq();
+        }
     }
 
     pub(super) fn begin_cached_jacobian(
@@ -10762,9 +10769,7 @@ impl Native {
         gmin: f64,
         arenas: &mut Arenas,
     ) -> Result<()> {
-        if self.jq_dirty {
-            self.clear_stale_jq();
-        }
+        self.clear_stale_jq();
         let keep = self.bypass.is_none()
             && self.trial.is_none()
             && !self.has_jacobian
@@ -10895,8 +10900,9 @@ impl Native {
         }
         Ok((current, stateful.then(|| arenas.native_snapshot())))
     }
-    pub(super) fn capacitance(&self) -> Matrix {
+    pub(super) fn capacitance(&mut self) -> Matrix {
         debug_assert!(!self.affine_stamp);
+        self.clear_stale_jq();
         let mut matrix = self.jq.clone();
         for (e, v) in matrix.entries_mut().iter_mut().zip(&self.linear_charge) {
             e.1 += v;
@@ -10913,11 +10919,10 @@ impl Native {
     pub(super) fn integral_clamped(&self, i: usize, x: f64) -> bool {
         let slot = self.jq.slot(i, i);
         self.has_jacobian
-            && !self.jq_dirty
             && !self.combined_jacobian
             && self.f[i] == x - self.q[i]
             && self.jacobian_at_csr_slot(self.jq_slots[slot].2) == 1.
-            && self.jq_csc[self.charge_csc[slot]] == 0.
+            && (self.jq_dirty || self.jq_csc[self.charge_csc[slot]] == 0.)
     }
     pub(super) fn defect_sample(
         &mut self,
@@ -11454,7 +11459,13 @@ impl Native {
         } else {
             None
         };
-        let refresh_jq = self.jq_dirty && matches!(mode.analysis, Analysis::Ac | Analysis::Tran);
+        let flags = stamp_flags(
+            mode,
+            arenas.bsim4_preset,
+            arenas.exact(exact || endpoint_replay),
+            retry || self.vx.as_ref().is_some_and(|bank| bank.retry),
+        );
+        let refresh_jq = self.jq_dirty && flags & abi::ANALYSIS_STATIC == 0;
         if !mode.limit
             && !mode.init
             && !self.limited
@@ -11572,9 +11583,6 @@ impl Native {
             self.limit_correction = false;
         }
         self.limiter_dirty = mode.limit;
-        if refresh_jq {
-            self.clear_stale_jq();
-        }
         let mut cache = self.bypass.as_mut().filter(|_| bypass);
         let mut slab = cache
             .as_mut()
@@ -11597,12 +11605,6 @@ impl Native {
                 self.jr.fill(0.);
             }
         }
-        let flags = stamp_flags(
-            mode,
-            arenas.bsim4_preset,
-            arenas.exact(exact || endpoint_replay),
-            retry || self.vx.as_ref().is_some_and(|bank| bank.retry),
-        );
         let mut counter_pass = None;
         if flags & (abi::EVAL_BYPASS_AX | abi::EVAL_BYPASS_MX) != 0 {
             if self.colors.is_some() {
@@ -11630,9 +11632,13 @@ impl Native {
             combined,
         };
         let scatter_jq = request.scatter_jq();
-        if request.static_newton() {
+        // Keep both layouts unpublished through every fallible callback and
+        // reduction. A fresh scatter overwrites only the owned CSC slots.
+        self.has_jacobian = false;
+        if request.static_newton() || scatter_jq {
             self.jq_dirty = true;
-        } else if scatter_jq && !fresh && !refresh_jq {
+        }
+        if scatter_jq && (!fresh || refresh_jq) {
             jq.fill(0.);
         }
         // Retain the ordinary contiguous path for direct/combined stamps.
@@ -11972,6 +11978,12 @@ impl Native {
         } else {
             self.residual_evals += 1;
         }
+        if scatter_jq {
+            self.jq_dirty = false;
+        } else if refresh_jq {
+            // Residual and folded loads leave the preceding static zero JQ.
+            self.clear_jq();
+        }
         self.has_jacobian = need_jacobian;
         if seeded
             || mode.limit
@@ -12002,6 +12014,7 @@ impl Native {
             plan.jac.build(&mut self.jr, base, k);
             plan.jac.add_deferred_charge(&mut self.jr, k);
             if k != 0. && !self.combined_jacobian {
+                self.clear_stale_jq();
                 for (v, &slot) in self.jr.iter_mut().zip(&self.charge_at_resist) {
                     *v += k * self.jq_csc[slot];
                 }
@@ -12123,6 +12136,7 @@ impl Native {
             debug_assert!(!jump && x.is_none());
             return;
         }
+        self.clear_stale_jq();
         let entries = a.entries_mut();
         if self.affine_stamp {
             debug_assert!(!jump);
@@ -12181,6 +12195,27 @@ impl Native {
 
 #[cfg(test)]
 use crate::mock_fixture;
+
+#[cfg(test)]
+impl Native {
+    pub(super) fn poison_jq(&mut self) {
+        self.jq_csc.fill(f64::NAN);
+        for (_, v) in self.jq.entries_mut() {
+            *v = f64::NAN;
+        }
+    }
+
+    // Both runs start with poison. The reference materializes +0 in both
+    // layouts unconditionally, independently of any guard in the reader.
+    pub(super) fn check_static_jq(&mut self, always_clear: bool) {
+        let poison = f64::NAN.to_bits();
+        assert!(self.jq_dirty && self.jq_csc.iter().all(|v| v.to_bits() == poison));
+        assert!(self.jq.value_bits().all(|bits| bits == poison));
+        if always_clear {
+            self.clear_jq();
+        }
+    }
+}
 
 #[cfg(test)]
 impl Circuit {
@@ -14629,7 +14664,7 @@ mod tests {
             Some(&mut pool.lock().unwrap()),
         );
         assert!(w.native_error.is_none());
-        let n = w.native.as_ref().unwrap();
+        let n = w.native.as_mut().unwrap();
         assert!(n.has_latent());
         // Q(v) = 2^-20 v². Both the slope and the tangent's value must
         // be available separately to the differentiated projection.
@@ -18346,6 +18381,116 @@ mod tests {
     }
 
     #[test]
+    fn tran_to_dc_readers_match_unconditional_jq_clear() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let (d, g) = (b.node("d"), b.node("g"));
+        b.capacitor(d, GROUND, 0.125);
+        for _ in 0..32 {
+            b.add_osdi_instance(
+                "mos4",
+                &[],
+                &[],
+                &[("rd".into(), 0.)],
+                &[d, g, GROUND, GROUND],
+                27.,
+            )?;
+        }
+        let bank = b.build()?;
+        let run = |always_clear: bool, workers| -> Result<_> {
+            let c = bank.worker_clone()?;
+            let mut x = c.initial();
+            x[d.0] = 0.25;
+            x[g.0] = 0.75;
+            let mut w = c.workspace.lock().unwrap();
+            let Workspace {
+                native,
+                matrix,
+                linear_terms,
+                rc,
+                ..
+            } = &mut *w;
+            let n = native.as_mut().unwrap();
+            n.set_workers(workers);
+            let plan = LinearDeltaPlan::new(n, linear_terms, rc)?;
+            let base: Vec<_> = rc.base.iter().map(|&g| (0, g)).collect();
+            let gate = n.resist_csc[matrix.slot(g.0, g.0)];
+            let dc = |n: &mut Native| -> Result<()> {
+                n.eval(0., &x, EvalMode::SAMPLE, c.core.gmin, true)?;
+                assert!(n.jq.get(g.0, g.0) > 0.);
+                n.poison_jq();
+                let mode = EvalMode {
+                    analysis: Analysis::Dc,
+                    ..EvalMode::SAMPLE
+                };
+                n.eval(0., &x, mode, c.core.gmin, true)?;
+                n.check_static_jq(always_clear);
+                Ok(())
+            };
+            let mut trace = Vec::new();
+            // Each reader must be the first to observe the static stamp.
+            dc(n)?;
+            let cap = n.capacitance();
+            assert_eq!(cap.get(d.0, d.0), 0.125);
+            assert_eq!(cap.get(g.0, g.0).to_bits(), 0);
+            trace.extend(cap.value_bits());
+
+            dc(n)?;
+            n.jr[gate] = -0.;
+            n.finish_delta(&plan, 2.);
+            // Adding k * (+0) must still normalize the negative zero.
+            assert_eq!(n.jr[gate].to_bits(), 0);
+            trace.extend(n.jr.iter().map(|v| v.to_bits()));
+
+            dc(n)?;
+            let mut rhs = vec![0.; x.len()];
+            n.delta_system::<true>(&mut rhs, &plan, &base, &c.core.q, &x, (2., &[]))?;
+            trace.extend(n.jr.iter().chain(&rhs).map(|v| v.to_bits()));
+
+            dc(n)?;
+            n.charge(2., false, matrix, &mut rhs, Some(&x), &[]);
+            trace.extend(matrix.value_bits());
+            trace.extend(rhs.iter().map(|v| v.to_bits()));
+            assert!(trace.iter().all(|&bits| f64::from_bits(bits).is_finite()));
+            Ok(trace)
+        };
+        let reference = run(true, 1)?;
+        for workers in [1, 8] {
+            assert_eq!(run(false, workers)?, reference);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_dynamic_refresh_keeps_jq_dirty_until_retry() -> Result<()> {
+        let mut b = delayed_resistor("diode")?;
+        let p = b.node("p");
+        let q = b.node("q");
+        for pin in [p, q] {
+            b.add_osdi_instance("diode", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let c = b.build()?;
+        let x = c.initial();
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let dc = EvalMode {
+            analysis: Analysis::Dc,
+            ..EvalMode::SAMPLE
+        };
+        n.eval(0., &x, dc, c.core.gmin, true)?;
+        // The first diode scatters before the second binding fails.
+        assert!(n
+            .eval(0., &x[..1], EvalMode::SAMPLE, c.core.gmin, true)
+            .is_err());
+        assert!(n.jq_csc.iter().any(|&v| v != 0.));
+        assert!(n.jq_dirty);
+        n.eval(0., &x, EvalMode::SAMPLE, c.core.gmin, true)?;
+        assert!(!n.jq_dirty);
+        assert!(n.jq.get(p.0, p.0) > 0.);
+        assert_eq!(n.jq.get(p.0, p.0), n.jq.get(q.0, q.0));
+        Ok(())
+    }
+
+    #[test]
     fn poisoned_static_jq_cannot_reach_dynamic_stamps_sensitivity_or_noise() -> Result<()> {
         // Cover scalar, colored public and private (more than four batches)
         // destinations, with a passive-only capacitor and the CSC sentinel.
@@ -18366,7 +18511,7 @@ mod tests {
                 b.add_osdi_instance("diode", &[], &[], &[], &[out, GROUND], 27.)?;
             }
             let bank = b.build()?;
-            let run = |poison: bool, workers| -> Result<_> {
+            let run = |always_clear: bool, workers| -> Result<_> {
                 let c = bank.worker_clone()?;
                 c.set_osdi_workers(workers);
                 let mut x = c.initial();
@@ -18376,25 +18521,15 @@ mod tests {
                 let dc = |words: &mut Vec<f64>| -> Result<()> {
                     let mut w = c.workspace.lock().unwrap();
                     let n = w.native.as_mut().unwrap();
-                    let fill = if poison { f64::NAN } else { 0. };
-                    n.jq_csc.fill(fill);
-                    for (_, v) in n.jq.entries_mut() {
-                        *v = fill;
-                    }
+                    n.poison_jq();
                     let mode = EvalMode {
                         analysis: Analysis::Dc,
                         limit: true,
                         ..EvalMode::SAMPLE
                     };
                     n.eval(0., &x, mode, c.core.gmin, true)?;
-                    assert!(n.jq_dirty && n.q[out.0] != 0. && n.local_charge[0] != 0.);
-                    assert!(n.jq_csc.iter().all(|v| v.to_bits() == fill.to_bits()));
-                    assert!(n.jq.value_bits().all(|bits| bits == fill.to_bits()));
-                    // The reference starts each transition with the zero JQ
-                    // that unconditional clearing and scatter used to publish.
-                    if !poison {
-                        n.jq_dirty = false;
-                    }
+                    assert!(n.q[out.0] != 0. && n.local_charge[0] != 0.);
+                    n.check_static_jq(always_clear);
                     words.extend(&n.q);
                     words.extend(&n.local_charge);
                     Ok(())
@@ -18441,6 +18576,17 @@ mod tests {
                     }
                 }
                 dc(&mut words)?;
+                {
+                    let mut w = c.workspace.lock().unwrap();
+                    let n = w.native.as_mut().unwrap();
+                    n.eval(0., &x, EvalMode::SAMPLE, c.core.gmin, false)?;
+                    assert!(!n.jq_dirty && n.jq_csc.iter().all(|v| v.to_bits() == 0));
+                    assert!(n.jq.value_bits().all(|bits| bits == 0));
+                    n.eval(0., &x, EvalMode::SAMPLE, c.core.gmin, true)?;
+                    assert!(n.jq.get(out.0, out.0) > 0.);
+                    words.extend(&n.jq_csc);
+                }
+                dc(&mut words)?;
                 let sens = c.ac_sensitivity(&[1.], (out, GROUND), &Backend::Sparse)?;
                 let point = &sens.points[0];
                 assert!(!point.derivatives.is_empty());
@@ -18454,9 +18600,9 @@ mod tests {
                 assert!(words.iter().all(|v| v.is_finite()));
                 Ok(words.into_iter().map(f64::to_bits).collect::<Vec<_>>())
             };
-            let reference = run(false, 1)?;
+            let reference = run(true, 1)?;
             for workers in [1, 8] {
-                assert_eq!(run(true, workers)?, reference);
+                assert_eq!(run(false, workers)?, reference);
             }
         }
         Ok(())
@@ -18738,6 +18884,51 @@ mod tests {
             assert!(build.status.success(), "{build:?}");
             path
         }))
+    }
+
+    #[test]
+    fn bsim4_fingers_refresh_poisoned_jq_from_dc_to_ac() -> Result<()> {
+        let Some(path) = batch_bsim4_fixture() else {
+            return Ok(());
+        };
+        let (b, d, g) = bsim4_bypass_builder(path, 1e-9)?;
+        let bank = b.build()?;
+        let run = |always_clear: bool, workers| -> Result<_> {
+            let c = bank.worker_clone()?;
+            c.set_osdi_workers(workers);
+            let mut x = c.initial();
+            x[d.0] = 0.5;
+            x[g.0] = 0.75;
+            {
+                let mut w = c.workspace.lock().unwrap();
+                let n = w.native.as_mut().unwrap();
+                assert!(n.colors.is_some() && n.devices.len() == BYPASS_LANES);
+                n.poison_jq();
+                let dc = EvalMode {
+                    analysis: Analysis::Dc,
+                    ..EvalMode::SAMPLE
+                };
+                n.eval(0., &x, dc, c.core.gmin, true)?;
+                n.check_static_jq(always_clear);
+            }
+            let (flow, charge) = c.ac_jacobians(0., &x)?;
+            assert!(charge.get(g.0, g.0) > 0.);
+            let w = c.workspace.lock().unwrap();
+            let n = w.native.as_ref().unwrap();
+            assert!(!n.jq_dirty);
+            let bits: Vec<_> = flow
+                .value_bits()
+                .chain(charge.value_bits())
+                .chain(n.jq_csc.iter().map(|v| v.to_bits()))
+                .collect();
+            assert!(bits.iter().all(|&b| f64::from_bits(b).is_finite()));
+            Ok(bits)
+        };
+        let reference = run(true, 1)?;
+        for workers in [1, 8] {
+            assert_eq!(run(false, workers)?, reference);
+        }
+        Ok(())
     }
 
     #[test]
