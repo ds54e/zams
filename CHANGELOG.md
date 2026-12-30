@@ -2,6 +2,13 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.70.0 (2026-12-31)
+
+Zams tightens verification and isolates co-simulation runner builds. See the [release notes](.github/release-notes/v0.70.0.md) for checks that can now reject a previously passing result.
+
+- **Verification Rigor & Oracle Honesty.** The 12 P0 waves remove false passes in ERC, LTI and STB analyses, transient simulation, BSIM4 comparisons and EMIR. Studies and campaigns check their inputs before reusing results. Co-simulation preserves unresolved logic, the control VM checks for disagreement across sweep plots and waveform comparisons require the expected units.
+- **Clean-Room Release Pipeline.** The release workflow splits CLI, Veryl and Celox builds across 10 jobs. It verifies both runners’ checksums and provenance before packaging `cosim-runners` and checks the exact set of seven release archives and their checksums.
+
 ## 0.69.0 (2026-12-31)
 
 Zams ships 35+ bug fixes and changes how it loads local startup files. See the [release notes](.github/release-notes/v0.69.0.md) for upgrade guidance.
