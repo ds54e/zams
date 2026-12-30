@@ -10540,6 +10540,32 @@ fn issue_1338_port_axes_cover_noise_transient_and_driven_hb() {
 }
 
 #[test]
+fn pwl_file_dc_sensitivity_uses_initial_level_unless_overridden() {
+    let deck = Deck::new(
+        "divider
+V1 a 0 PWL FILE=w.txt AC 1
+I1 0 b DC 1m PWL FILE=w.txt
+R1 a b 1k
+R2 b 0 1k
+.sens v(b)
+.end",
+    );
+    deck.write("w.txt", "0 2\n1u 2\n2u 3\n");
+    let csv = output(deck.run_exact("sens", &[]));
+    assert_eq!(csv, output(deck.run("sens", &["--threads", "8"])));
+    assert_eq!(sensitivity_row(&csv, "v1.dc"), [2., 0.5]);
+    assert_eq!(sensitivity_row(&csv, "i1.dc"), [0.001, 500.]);
+    let direct = output(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .arg("test.sp")
+            .output()
+            .unwrap(),
+    );
+    assert!(direct.contains("v1.dc = 5.00000000e-1"), "{direct}");
+}
+
+#[test]
 fn sensitivity_includes_file_phasors_and_current_controlled_switches() {
     for formulation in ["branch", "conductance"] {
         for (control, r, active) in [(1, 4., "w1.ron"), (0, 12., "w1.roff")] {
@@ -10560,7 +10586,7 @@ Ic 0 ctrl {control}
             let ac = output(deck.run("sens", &["--probe", "v(out)", "--start", "1000"]));
             let dc = output(deck.run("sens", &["--probe", "v(out)"]));
             assert!(!ac.contains("\"i2.") && !ac.contains("\"v1.dc\""));
-            assert!(!dc.contains(".ac") && !dc.contains("\"v1.dc\""));
+            assert!(!dc.contains(".ac"));
             let row = |csv: &str, label: &str| -> Vec<f64> {
                 let key = format!("\"{label}\",");
                 let values: Vec<_> = csv.lines().filter_map(|l| l.split_once(&key)).collect();
@@ -10568,6 +10594,8 @@ Ic 0 ctrl {control}
                 values[0].1.split(',').map(|v| v.parse().unwrap()).collect()
             };
             let gain = r / (4. + r);
+            close(row(&dc, "v1.dc")[1], gain, 1e-14);
+            close(row(&dc, "i2.dc")[1], 4. * gain, 1e-14);
             for (label, value, re, im) in [
                 ("v1.acmag", 2., 0., gain),
                 ("v1.acphase", 450., -2f64.to_radians() * gain, 0.),

@@ -268,8 +268,8 @@ impl CircuitBuilder {
     }
 
     /// Register a named source supplied by a front end. Preserve the declared
-    /// phase in degrees even when the magnitude is zero. PWL samples passed
-    /// through this interface represent external data with no DC parameter.
+    /// phase in degrees even when the magnitude is zero. External PWL data
+    /// supplies a DC operating point but no independent bias axis for AC.
     pub fn record_sens_source(&mut self, name: &str, polar: Option<(f64, f64)>) -> Result<()> {
         let source = self
             .named_sources
@@ -1489,7 +1489,7 @@ impl Circuit {
                     include_dc,
                 } => {
                     let (p, n, _) = self.core.sources[index];
-                    if include_dc {
+                    if include_dc || !ac {
                         let dc = DcTerms::CLEAN.source_value(index, &self.core, 0., false);
                         let j = parts.label(&format!("{name}.dc"), dc);
                         parts.stamp(j, (p, n), ground, 1., 0., 0.);
