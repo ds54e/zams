@@ -2329,7 +2329,7 @@ impl Cards {
             }
         }
         if publish {
-            cache.publish(&include.target);
+            cache.publish(&include.target, self.invocation);
         }
         stack.pop();
         Ok(())
