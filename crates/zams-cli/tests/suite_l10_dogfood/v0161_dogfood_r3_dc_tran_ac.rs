@@ -201,6 +201,36 @@ fn ngspice_verification_resolves_exp_edges_on_the_print_grid() {
 }
 
 #[test]
+fn ngspice_verification_checks_resistor_power_in_watts() {
+    if !has_ngspice() {
+        return;
+    }
+    // The two parsers disagree on the braced denominator. The difference
+    // in R2 power is about 0.35 mW, below the voltage tolerance.
+    let deck = "* divider
+V1 a 0 0.8
+.param k=1
+R1 a e r='1k*(1+v(e))/{k+9}'
+R2 e 0 1k
+.tran 1n 3n
+.end
+";
+    let args = ["sim", "dut.sp", "--probe", "@r2[p]", "--verify-ngspice"];
+    let c = Case::new(deck);
+    for extra in [&[][..], &["--rtol", "0"]] {
+        let out = c.run(&[&args[..], extra].concat());
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{log}");
+        assert!(
+            log.contains("ngspice mismatch") && log.contains("@r2[p]"),
+            "{log}"
+        );
+    }
+    c.success(&[&args[..], &["--atol", "2e-3"]].concat());
+    Case::new(&deck.replace("{k+9}", "(k+9)")).success(&args);
+}
+
+#[test]
 fn ngspice_verification_exposes_mixed_comparison_precedence() {
     if !has_ngspice() {
         return;
