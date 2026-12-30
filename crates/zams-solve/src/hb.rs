@@ -1169,7 +1169,15 @@ impl DrivenSystem {
                 // drive stepping from DC, never from a rejected iterate.
                 Err(_) => {
                     blocks.extend(k)?;
-                    x = self.continue_drive(x, &mut blocks, |a| a)?;
+                    x = match self.continue_drive(x.clone(), &mut blocks, |a| a) {
+                        Err(e) if bin == 1
+                            && self.system.workers[0].has_inductors()
+                            && !is_fatal_osdi_error(&e) =>
+                        {
+                            self.restart_locked(x, &mut blocks, e)?
+                        }
+                        result => result?,
+                    };
                 }
             }
         } else {
@@ -1184,7 +1192,34 @@ impl DrivenSystem {
         Ok((x, solves, history))
     }
 
-    fn linear_drives(&self, blocks: &mut Blocks, x: &mut [Vec<Z>]) -> Result<()> {
+    // The small-signal branch of an injection-locked tank can end at a
+    // fold. Across saturation the effective conductance changes sign.
+    // Try the opposite phase of the DC-linearized response at full drive,
+    // then twice that amplitude. Keep the DC bias and the original diagnostic
+    // if neither seed converges. Normal orbit and stability checks still run.
+    fn restart_locked(
+        &self,
+        mut seed: Spectrum,
+        blocks: &mut Blocks,
+        failure: crate::api::AmsError,
+    ) -> Result<Spectrum> {
+        if self.linear_response(blocks, &mut seed).is_err() {
+            return Err(failure);
+        }
+        for factor in [-1., -2.] {
+            let mut trial = seed.clone();
+            for z in trial[1..].iter_mut().flatten() {
+                *z = *z * factor;
+            }
+            match self.newton(trial, 1., blocks) {
+                Err(e) if !is_fatal_osdi_error(&e) => continue,
+                result => return result,
+            }
+        }
+        Err(failure)
+    }
+
+    fn linear_response(&self, blocks: &mut Blocks, x: &mut [Vec<Z>]) -> Result<()> {
         // An unforced block can still have a nullspace (e.g. an ideal
         // LC tank at a higher harmonic). Check uniqueness through K.
         let constant = self.jacobian.1.nnz() == 0 && self.system.waves.iter().all(Vec::is_empty);
@@ -1195,11 +1230,19 @@ impl DrivenSystem {
         })?;
         self.factor(blocks, std::slice::from_ref(&self.jacobian))?;
         let mut work = vec![Z::default(); x[0].len()];
-        let mut forcing = Forcing::default();
         for (bin, drive) in self.system.drives(x.len()) {
             x[bin].copy_from_slice(drive);
             blocks.linear_solves += 1;
             blocks.factors[bin].lu.solve(&mut x[bin], &mut work);
+        }
+        Ok(())
+    }
+
+    fn linear_drives(&self, blocks: &mut Blocks, x: &mut [Vec<Z>]) -> Result<()> {
+        self.linear_response(blocks, x)?;
+        let mut work = vec![Z::default(); x[0].len()];
+        let mut forcing = Forcing::default();
+        for (bin, _) in self.system.drives(x.len()) {
             if !self.balance_bin(bin, &x[bin], 1., &mut work, 1e-11, &mut forcing)? {
                 return Err(error(format!(
                     "linear HB harmonic {bin} exceeds residual tolerance"

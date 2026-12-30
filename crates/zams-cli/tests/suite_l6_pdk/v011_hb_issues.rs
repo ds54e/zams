@@ -320,3 +320,51 @@ B1 in 0 I=abs(v(in)-0.5)<0.5m?10m:0
         assert!(err.contains("harmonic truncation at K=31"), "{err}");
     }
 }
+
+#[test]
+fn injection_locked_tank_crosses_the_small_signal_fold() {
+    // Peak voltages from integrating the shooting orbit against the
+    // fundamental after 50 us of settling. Allow 0.1 mV for quadrature.
+    for (current, peak) in [
+        ("0.5m", 1.34599),
+        ("1m", 1.48952),
+        ("2m", 1.70137),
+        ("5m", 2.11668),
+        ("10m", 2.55868),
+    ] {
+        let deck = format!(
+            "locked LC tank
+R1 t 0 1k
+L1 t 0 1u
+C1 t 0 1n
+B1 t 0 I=-2m*v(t)+1m*v(t)*v(t)*v(t)
+I1 0 t SIN(0 {current} 5.04meg)
+.end"
+        );
+        let out = run(
+            &deck,
+            &[
+                "hb",
+                "--fund",
+                "5.04meg",
+                "--harmonics",
+                "9",
+                "--probe",
+                "v(t)",
+                "--report",
+                "summary",
+            ],
+        );
+        let csv = success(&out);
+        let amplitude: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(3)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((amplitude - peak).abs() < 1e-4, "{current}: {csv}");
+    }
+}
