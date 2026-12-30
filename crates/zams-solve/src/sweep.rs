@@ -112,7 +112,18 @@ impl SpiceDeck {
                     && a.nodes == b.nodes
                     && match a.kind {
                         'v' | 'i' => true,
-                        'c' | 'r' if a.args.len() == 1 && b.args.len() == 1 => {
+                        'r' if a.args.len() == b.args.len() => {
+                            // A positional value or model can precede the
+                            // instance pairs. Only the resistance may change.
+                            a.args.iter().zip(&b.args).enumerate().all(|(i, (x, y))| {
+                                x == y
+                                    || (!(a.args.len() - i).is_multiple_of(2)
+                                        && (i == 0 || a.args[i - 1] == "r")
+                                        && crate::expr::stamp_number(x).is_ok()
+                                        && crate::expr::stamp_number(y).is_ok())
+                            })
+                        }
+                        'c' if a.args.len() == 1 && b.args.len() == 1 => {
                             a.args == b.args
                                 || [a, b]
                                     .iter()

@@ -1057,6 +1057,47 @@ C1 out 0 2p
     }
 
     #[test]
+    fn fork_changes_resistance_with_fixed_temperature_coefficients() -> Result<()> {
+        let run = |temp: f64, card: &str, factor: f64| -> Result<f64> {
+            let deck = format!(
+                "RC fork
+.param r={} tc=0.01
+.temp {temp}
+V1 in 0 pwl(0 0 1n 1)
+R1 in out {card}
+C1 out 0 1n
+.tran 10n 1u
+.end",
+                1000. * factor
+            );
+            let campaign = ForkWatchCampaign::from_spice(&deck, 500e-9, &[])?;
+            let out = campaign.node("out")?;
+            let scenario = Scenario {
+                parameters: &[("r", 2000. * factor)],
+                ..Scenario::default()
+            };
+            let report = campaign.run(&[scenario], Watch::Disabled, 1)?;
+            let full = report.full_trajectories()?[0];
+            let value = full.samples().next_back().unwrap().1[out.0];
+            if card.contains("tc1") {
+                let changed = Scenario {
+                    parameters: &[("tc", 0.02)],
+                    ..Scenario::default()
+                };
+                assert!(campaign.run(&[changed], Watch::Disabled, 1).is_err());
+            }
+            Ok(value)
+        };
+        for (temp, factor) in [(27., 1.), (77., 1.5)] {
+            let plain = run(temp, "{r}", factor)?;
+            for card in ["{r} tc1={tc}", "tc1={tc} r={r}"] {
+                assert_eq!(run(temp, card, 1.)?, plain);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fork_rejects_changes_to_tran_max_step_and_start() -> Result<()> {
         for (parameter, window, edit) in [
             ("tmax=1n", "0 {tmax}", ("tmax", 2e-9)),
