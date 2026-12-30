@@ -267,6 +267,14 @@ fn ais_checks_opposite_side_after_discovering_all_specs() {
 }
 
 #[test]
+fn ais_withholds_when_the_opposite_center_is_too_far_away() {
+    // At +8 sigma the input limit leaves the tap failure at +3.5742 sigma uncovered.
+    let report = tapped_ais(&["--spec", "v(in) < 1.3"], 4);
+    assert!(report.contains("closer failure"), "{report}");
+    assert!(!report.contains("\"p_fail\""));
+}
+
+#[test]
 fn yield_checks_inside_a_safe_axis_start_beyond_a_failure_band() {
     let deck = "* paired divider
 .param r=1400

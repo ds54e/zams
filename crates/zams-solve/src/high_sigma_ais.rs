@@ -472,19 +472,21 @@ impl<'a> AisConfig<'a> {
             mpps.push(mpp);
         }
 
-        // A search can follow its tangent away from the nearer tail.
-        // All specs share the proposal, so a later search can already
-        // cover the other side of the one-dimensional axis.
-        let one_sided = d == 1
-            && mpps
-                .iter()
-                .all(|p| p.u_star[0].signum() == mpps[0].u_star[0].signum());
-        if one_sided {
+        // All specs share the proposal, but a distant center on the
+        // opposite side can still miss a nearer failure.
+        if d == 1 {
+            let side = |mpp: &Mpp| usize::from(mpp.u_star[0] > 0.);
+            let mut nearest = [f64::INFINITY; 2];
+            for mpp in &mpps {
+                let i = side(mpp);
+                nearest[i] = nearest[i].min(mpp.beta);
+            }
             for mpp in &mut mpps {
-                if mpp.beta <= MPP_TOL {
+                if nearest[1 - side(mpp)] <= mpp.beta + MPP_TOL {
                     continue;
                 }
-                let opposite = -(mpp.beta - MPP_TOL).copysign(mpp.u_star[0]);
+                let inset = MPP_TOL.min(0.5 * mpp.beta);
+                let opposite = -(mpp.beta - inset).copysign(mpp.u_star[0]);
                 let spec = mpp.spec;
                 let (g, _) = evaluate(spec, &[opposite], &l, &mut mpp.solves, &mut adjoint)
                     .map_err(|e| {
