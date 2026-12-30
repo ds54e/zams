@@ -137,12 +137,7 @@ pub(super) fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Paramet
 
 // The mismatch solver starts at the requested grid. Recover the phase
 // branch at its refined crossing without changing derivatives.
-pub(super) fn align_phase_margin(
-    c: &Circuit,
-    probe: &str,
-    workers: usize,
-    r: &mut StbMismatch,
-) -> Result<()> {
+fn align_phase_margin(c: &Circuit, probe: &str, workers: usize, r: &mut StbMismatch) -> Result<()> {
     if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
         let mut trace = lti::StabilityTrace::default();
         trace.batch(
@@ -174,14 +169,26 @@ pub(super) fn align_phase_margin(
 // The solver refines the first simple crossing of each kind. Reuse its
 // samples to locate later brackets, then refine only those intervals with
 // the same draws and correlation. Compare margins after phase alignment.
-fn lowest_refined_margins(
+pub(super) fn lowest_refined_margins(
+    c: &Circuit,
+    probe: &str,
     grid: &[f64],
-    solve: impl Fn(&[f64]) -> Result<StbMismatch>,
-) -> Result<[Option<StbMetric>; 3]> {
+    parameters: &[Parameter],
+    columns: &[Vec<(usize, f64)>],
+    correlation: Option<&[Vec<f64>]>,
+    workers: usize,
+) -> Result<StbMismatch> {
     fn lower(new: &Option<StbMetric>, old: &Option<StbMetric>) -> bool {
         matches!((new, old), (Some(a), Some(b)) if a.value < b.value)
     }
 
+    let solve = |hz: &[f64]| -> Result<StbMismatch> {
+        let mut r = c
+            .stb_refined_margins(hz, probe, parameters, columns, correlation, &Backend::Auto)
+            .map_err(crate::outcome::execution)?;
+        align_phase_margin(c, probe, workers, &mut r)?;
+        Ok(r)
+    };
     let mut best = solve(grid)?;
     let mut trace = lti::StabilityTrace::default();
     for (i, p) in best.points.iter().enumerate() {
@@ -217,11 +224,7 @@ fn lowest_refined_margins(
             best.gain_margin_db = candidate.gain_margin_db;
         }
     }
-    Ok([
-        best.unity_gain_hz,
-        best.phase_margin_deg,
-        best.gain_margin_db,
-    ])
+    Ok(best)
 }
 
 pub(super) fn stability(
@@ -246,20 +249,16 @@ pub(super) fn stability(
             })
         })
     } else {
-        lowest_refined_margins(grid, |hz| {
-            let mut r = c
-                .stb_refined_margins(
-                    hz,
-                    probe,
-                    &parameters,
-                    &draws.columns,
-                    correlation,
-                    &Backend::Auto,
-                )
-                .map_err(crate::outcome::execution)?;
-            align_phase_margin(c, probe, workers, &mut r)?;
-            Ok(r)
-        })?
+        let r = lowest_refined_margins(
+            c,
+            probe,
+            grid,
+            &parameters,
+            &draws.columns,
+            correlation,
+            workers,
+        )?;
+        [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
     };
     table.columns(
         [

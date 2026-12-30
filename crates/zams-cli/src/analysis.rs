@@ -246,9 +246,9 @@ const MC_HELP: &str = "Sample independent realizations of the deck parameters.
                        Use --analysis dc for .meas dc on a deck with a .dc sweep.
   --uic                 Skip DC initialization for --analysis tran, as in sim.
 DC (OP or one .dc axis) and tran report final probes and/or all matching .meas cards. AC reports the
-final probe magnitude and/or .meas ac. STB uses the deck injection probe and reports the first
-phase_margin_deg by default. --probe can select unity_gain_hz, phase_crossing_hz, gain_margin_db,
-phase_margin_deg, or a final magnitude, phase_deg, real(T) or imag(T).
+final probe magnitude and/or .meas ac. STB reports the lowest phase_margin_deg by default.
+Each margin uses its own worst crossing and frequency. --probe can select unity_gain_hz,
+phase_crossing_hz, gain_margin_db, phase_margin_deg, or a final magnitude, phase_deg, real(T) or imag(T).
 HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or an HB card).
   --harmonic H,...      Distinct HB bins (default 1). Each gives normalized hN_real, hN_imag,
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
