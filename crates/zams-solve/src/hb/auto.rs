@@ -643,6 +643,32 @@ impl Oscillator {
         }
     }
 
+    // On a high-Q arm, transforming the winding current to the time grid
+    // and back leaks the fundamental into the other bins. Multiplication by
+    // j h omega L amplifies that leakage in the derivative residual. Apply
+    // the linear winding equations directly, retaining mutual terms.
+    fn slope_product(
+        &self,
+        x: &[Vec<Z>],
+        jacobians: &[Jacobian],
+        grid: &mut PhaseGrid,
+        out: &mut Spectrum,
+    ) {
+        self.system.product_into(x, jacobians, grid, out);
+        for branch in self.system.workers[0].inductor_branches() {
+            for (h, (v, r)) in x.iter().zip(out.iter_mut()).enumerate().skip(1) {
+                r[branch.0] = linear_harmonic_balance(
+                    &jacobians[0],
+                    branch.0,
+                    self.system.omega * h as f64,
+                    v,
+                    (Z::default(), 0.),
+                )
+                .0;
+            }
+        }
+    }
+
     // Differentiate the fixed-amplitude equations at the unforced solution.
     // J (dg/da, dη/da, ...) = -∂R/∂a, a = A/2. This follows frequency
     // pulling along the tuned branch and tests the local, not secant, slope.
@@ -669,8 +695,7 @@ impl Oscillator {
         }
         direction[1][p].re = -1.;
         let mut rhs = std::mem::take(&mut scratch.matvec.grid.residual);
-        self.system
-            .product_into(&direction, &jacobians, &mut scratch.matvec.grid, &mut rhs);
+        self.slope_product(&direction, &jacobians, &mut scratch.matvec.grid, &mut rhs);
         self.transform(&mut rhs[1], stage, 0.);
         self.solve_step(
             blocks,
@@ -720,7 +745,11 @@ impl Oscillator {
                 Stage::Free { .. } => (slot.re, 0.),
             };
             self.probe.lift(&mut v[1], dv);
-            self.system.product_into(v, jacobians, grid, r);
+            if matches!(rhs, LinearRhs::Slope(_)) {
+                self.slope_product(v, jacobians, grid, r);
+            } else {
+                self.system.product_into(v, jacobians, grid, r);
+            }
             for (r, q) in r.iter_mut().flatten().zip(column.iter().flatten()) {
                 *r += *q * slot.im;
             }
