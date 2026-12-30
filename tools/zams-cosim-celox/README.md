@@ -21,3 +21,7 @@ Select `zams cosim --digital-backend celox --digital-bin PATH`. See [SV preproce
 The [runner core](../zams-cosim-runner-core/README.md) implements the [V4 transport](../../docs/cosim.md#runner-protocol-and-backend-parity). Use `--standalone` for interactive debugging.
 
 Celox uses the wire’s aval and bval polarity for both frontends. Four-state inputs accept X/Z, including scalar clocks and asynchronous resets. Two-state inputs require known values.
+
+During V4 co-simulation, `$time` and `$stime` read the host exchange time.
+The runner rounds each exchange to the design’s global time precision before
+Celox converts it to the calling scope’s time unit. Exchanges remain host-scheduled.

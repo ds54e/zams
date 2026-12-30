@@ -64,6 +64,19 @@ impl<B: SimBackend> Celox<B> {
     }
 }
 impl<B: SimBackend> TypedBackend for Celox<B> {
+    fn set_time_fs(&mut self, time_fs: u128) -> Result<()> {
+        if self.time_slots.is_empty() {
+            return Ok(());
+        }
+        // Celox converts global precision ticks to each scope's time unit.
+        let ticks = (time_fs + self.precision_fs / 2) / self.precision_fs;
+        let ticks = u64::try_from(ticks).map_err(|_| "Celox simulation time overflow")?;
+        for &slot in &self.time_slots {
+            self.sim.set(slot, ticks);
+        }
+        Ok(())
+    }
+
     fn resolve(&self, path: &str) -> Resolution {
         self.observed(path).map_or(
             Resolution {

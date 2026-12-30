@@ -5,6 +5,10 @@ use crate::{DigitalBackend, Direction, LogicVector, NortonNet, Port, PortValue, 
 /// Typed pins use IEEE logic planes, including binary64 words on real pins.
 /// Scalar trigger queries in `commit` retain both planes.
 pub trait TypedBackend: DigitalBackend {
+    /// Publish the host exchange time before settling the new input levels.
+    fn set_time_fs(&mut self, _time_fs: u128) -> Result<()> {
+        Ok(())
+    }
     fn resolve(&self, _path: &str) -> Resolution {
         Resolution {
             status: 1,
@@ -37,6 +41,9 @@ pub trait TypedBackend: DigitalBackend {
 }
 
 impl<B: TypedBackend + ?Sized> TypedBackend for Box<B> {
+    fn set_time_fs(&mut self, time_fs: u128) -> Result<()> {
+        (**self).set_time_fs(time_fs)
+    }
     fn resolve(&self, path: &str) -> Resolution {
         (**self).resolve(path)
     }

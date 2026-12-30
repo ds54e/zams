@@ -51,6 +51,33 @@ fn exchange(args: &str, caps: Caps, steps: Vec<(u64, Vec<PortValue>, Vec<PortVal
 }
 
 #[test]
+fn celox_time_tracks_exchange_ticks_for_pulse_width_checks() {
+    let args = "-s PulseWidth --quantum-fs 100 pulse_width.sv";
+    let (mut input, mut expected) = handshake(args);
+    for (tick, level, q) in [(0, 0, 0), (110, 1, 1), (310, 0, 1), (510, 1, 5)] {
+        input += &line(FrameV4::Sense {
+            tick,
+            values: vec![logic(1, level, 0)],
+        });
+        expected += &line(FrameV4::Drive {
+            tick,
+            values: vec![logic(4, q, 0)],
+        });
+    }
+    let short = line(FrameV4::Sense {
+        tick: 550,
+        values: vec![logic(1, 0, 0)],
+    });
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let cmd = format!("--engine {engine} {args}");
+        assert_eq!(run(&cmd, &input), expected);
+        let out = invoke(&cmd, &format!("{input}{short}"));
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("pulse too short"));
+    }
+}
+
+#[test]
 fn probes_select_the_protocol_without_loading_hdl() {
     assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V4\n");
     for args in [

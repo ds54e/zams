@@ -426,6 +426,204 @@ fn study_run_binds_digital_probes_to_declared_packed_indices() {
     }
 }
 
+fn island_study(f: &Case, bias: &str) -> String {
+    f.write(
+        "a.sp",
+        format!("load\n.param {bias}=9k\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut out cell\nVdd vdd 0 1\nR2 vdd x 1k\nR3 x 0 {{{bias}}}\n.tran 1p 20p\n.end\n"),
+    );
+    f.write(
+        "b.sp",
+        "divider\n.param rl=1k\nVdd vdd 0 1\nR1 vdd in 1k\nR2 in 0 {rl}\n.tran 1p 20p\n.end\n",
+    );
+    f.write(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule dut(input a, output q); assign q=a; endmodule\n",
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"islands":{"ia":"a.sp","ib":"b.sp"},
+        "ports":{"a2d":[{"port":"a","node":"ib.in"}],"d2a":[{"port":"q","node":"ia.out"}]}}}"#,
+    );
+    manifest(
+        r#"{"name":"t","netlist":"a.sp","analysis":{"kind":"cosim","top":"dut",
+        "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+        "capture":["v(ia.out)","v(ia.x)"]}"#,
+        r#"{"name":"high","test":"t","calc":"v(ia.out)","min":0.8},
+        {"name":"bias","test":"t","calc":"v(ia.x)","min":0.8}"#,
+        1,
+    )
+}
+
+#[test]
+fn study_cosim_sweeps_the_product_of_island_points() {
+    let f = Case::new();
+    let study = island_study(&f, "ra").replace(r#""sets":{}"#, r#""sets":{"rl":["10k","100"]}"#);
+    let report = f.run(&study, "second", 1);
+    assert_eq!(report["points"].array().len(), 2);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.5);
+
+    let product = study.replace(r#""rl":"#, r#""ra":["9k","1k"],"rl":"#);
+    let report = f.run(&product, "both", 1);
+    assert_eq!(report["points"].array().len(), 4);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.25);
+    f.check(
+        &[
+            "study", "replay", "both", "--test", "t", "--point", "3", "--run", "0",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn study_cosim_keeps_same_named_island_overrides_on_resume_and_sweep() {
+    let f = Case::new();
+    let study =
+        island_study(&f, "rl").replace(r#""sets":{}"#, r#""sets":{"ia.rl":"9k","ib.rl":"10k"}"#);
+    f.run(&study, "out", 0);
+    let resume = ["study", "run", "study.json", "--out", "out", "--resume"];
+    let unchanged = f.check(&resume, 0);
+    assert!(String::from_utf8_lossy(&unchanged.stderr).contains("solved_chunks=0"));
+    f.write("study.json", study.replace("9k", "1k"));
+    let changed = f.check(&resume, 1);
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("solved_chunks=1"));
+    let report = json::parse(std::str::from_utf8(&changed.stdout).unwrap());
+    assert_eq!(report["overall"]["specs"].array()[1]["mean"].number(), 0.5);
+
+    let sweep = study.replace(r#""9k""#, r#"["9k","1k"]"#);
+    let report = f.run(&sweep, "sweep", 1);
+    assert_eq!(report["overall"]["joint_yield"].number(), 0.5);
+    for (point, expected) in report["points"].array().iter().zip(["9000", "1000"]) {
+        let sets = &point["coordinate"]["sets"];
+        assert_eq!(sets["ia.rl"].string(), expected);
+        assert_eq!(sets["ib.rl"].string(), "10000");
+    }
+}
+
+fn digital_study(f: &Case, level: char) -> String {
+    f.write(
+        "pad.sp",
+        "loads\nVdd vdd 0 1\n.subckt cell a b\nR1 a 0 1k\nR2 b 0 1k\n.ends\nXdut x y cell\n.tran 1p 20p\n.end\n",
+    );
+    f.write(
+        "dut.sv",
+        format!("`timescale 1ps/1ps\nmodule dut(output q, output logic Q); assign q=1; initial Q=1'b{level}; endmodule\n"),
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"x"},{"port":"Q","node":"y"}]}}}"#,
+    );
+    manifest(
+        r#"{"name":"t","netlist":"pad.sp","analysis":{"kind":"cosim","top":"dut",
+        "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+        "capture":["d(q)","d(Q)"]}"#,
+        r#"{"name":"high","test":"t","calc":"d(Q)","min":0.5}"#,
+        1,
+    )
+}
+
+fn digital_mc(f: &Case, probes: &str, code: i32) -> Output {
+    f.check(
+        &[
+            "mc",
+            "--analysis",
+            "cosim",
+            "--digital-backend",
+            "icarus",
+            "--netlist",
+            "pad.sp",
+            "--sv",
+            "dut.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "map.json",
+            "--runs",
+            "1",
+            "--min-yield",
+            "100",
+            "--probe",
+            probes,
+            "--spec",
+            "d(Q) > 0.5",
+        ],
+        code,
+    )
+}
+
+#[test]
+fn cosim_limits_distinguish_hdl_port_case_in_mc_and_study() {
+    let f = Case::new();
+    let study = digital_study(&f, '0');
+    let report = f.run(&study, "out", 1);
+    assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), 0.);
+    digital_mc(&f, "d(q),d(Q)", 1);
+    let unknown = digital_mc(&f, "d(q)", 2);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown --spec measurement"));
+}
+
+#[test]
+fn cosim_limits_reject_unknown_and_high_impedance_logic_in_mc_and_study() {
+    let f = Case::new();
+    for level in ['x', 'z'] {
+        let study = digital_study(&f, level);
+        let mc = digital_mc(&f, "d(Q)", 1);
+        let csv = std::str::from_utf8(&mc.stdout).unwrap();
+        let mut lines = csv.lines();
+        let row: std::collections::BTreeMap<_, _> = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .zip(lines.next().unwrap().split(','))
+            .collect();
+        assert_eq!(row["d(Q)_count"], "0");
+        assert_eq!(row["unresolved"], "1");
+        assert_eq!(row["yield"], "0");
+
+        let report = f.run(&study, &level.to_string(), 5);
+        let overall = &report["overall"];
+        assert_eq!(overall["joint_yield"].number(), 0.);
+        let spec = &overall["specs"].array()[0];
+        assert_eq!(spec["unresolved"].number(), 1.);
+        assert!(matches!(spec["worst_margin"], Json::Null));
+    }
+    let high = digital_study(&f, '1');
+    digital_mc(&f, "d(Q)", 0);
+    assert_eq!(
+        f.run(&high, "high", 0)["overall"]["joint_yield"].number(),
+        1.
+    );
+}
+
+#[test]
+fn study_cosim_device_uses_the_test_netlist_or_explicit_island() {
+    let f = Case::new();
+    island_study(&f, "ra");
+    f.write(
+        "b.sp",
+        "other load\n.subckt cell p\nR1 p 0 2k\n.ends\nVdd vdd 0 1\nXdut vdd cell\nVin in 0 1\n.tran 1p 20p\n.end\n",
+    );
+    for (probe, value, code) in [
+        ("xdut.r1", 2000., 1),
+        ("ib.xdut.r1", 2000., 1),
+        ("ia.xdut.r1", 1000., 0),
+    ] {
+        let study = manifest(
+            &format!(
+                r#"{{"name":"t","netlist":"b.sp","analysis":{{"kind":"cosim","top":"dut",
+            "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"}},
+            "capture":[{{"name":"r","kind":"device","probe":"{probe}"}}]}}"#
+            ),
+            r#"{"name":"max","test":"t","calc":"r","max":1500}"#,
+            1,
+        );
+        let report = f.run(&study, probe, code);
+        assert_eq!(
+            report["overall"]["specs"].array()[0]["mean"].number(),
+            value
+        );
+    }
+}
+
 fn fopen_study(f: &Case) -> String {
     f.write(
         "pad.sp",

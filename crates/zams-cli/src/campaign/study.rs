@@ -83,13 +83,14 @@ struct Bench {
     deck_flags: Flags,
     corner: Corner,
     inputs: Vec<(String, crate::deck::Inputs)>,
+    netlist_island: Option<usize>,
     session: Option<Session>,
 }
 struct Job<'a> {
     test: &'a Test,
     bench: &'a Bench,
     plans: &'a [DeckPlan<'a>],
-    index: usize,
+    indices: Vec<usize>,
     grids: Grids,
     noise_grid: Vec<f64>,
     sweep: Sweep,
@@ -222,6 +223,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
         let flags = &mut corner.flags;
         let mut deck_flags = flags.clone();
         deck_flags.remove("--top");
+        let mut netlist_island = None;
         let (inputs, session) = if t.analysis == "cosim" {
             let probes = t
                 .capture
@@ -233,11 +235,16 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                 flags.insert("--probe".into(), probes.join(","));
             }
             let clock = crate::cosim::Clock::from_flags(flags)?;
+            let netlist = crate::source_text::canonicalize_input(Path::new(&flags["--netlist"]))?;
+            let mut matches = Vec::new();
             let (map, inputs) = crate::cosim::read_project(
                 flags,
                 &[],
                 &deck_flags,
-                |island, (mut cards, rc), map, needs| {
+                |island, path, (mut cards, rc), map, needs| {
+                    if path == netlist {
+                        matches.push(island.to_owned());
+                    }
                     keep_defaults(&mut cards, t);
                     let config = cards.cosim_config.clone();
                     let probe = if needs {
@@ -253,6 +260,11 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                     Ok(((cards, rc), config, probe))
                 },
             )?;
+            // Multiple named islands can instantiate the same file. In that
+            // case a device capture needs an explicit island qualifier.
+            if let [root] = matches.as_slice() {
+                netlist_island = inputs.iter().position(|(name, _)| name == root);
+            }
             let session = Session::new(flags, map, clock.quantum.seconds(), clock)?;
             (inputs, Some(session))
         } else {
@@ -275,6 +287,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
             deck_flags,
             corner,
             inputs,
+            netlist_island,
             session,
         });
     }
@@ -356,7 +369,7 @@ fn prepare<'a>(
     t: &'a Test,
     b: &'a Bench,
     plans: &'a [DeckPlan<'a>],
-    index: usize,
+    indices: Vec<usize>,
     sites: &mut Option<Sites>,
 ) -> Result<(Job<'a>, Location)> {
     let mut decks = vec![];
@@ -365,12 +378,7 @@ fn prepare<'a>(
     let mut found = Sites::new();
     let prefix = format!("{}.", s.dut);
     let mut has_dut = false;
-    for (plan, (name, (cards, _))) in plans.iter().zip(&b.inputs) {
-        let at = if plan.template.point_count() == 1 {
-            0
-        } else {
-            index
-        };
+    for ((plan, (name, (cards, _))), &at) in plans.iter().zip(&b.inputs).zip(&indices) {
         let ledger = crate::front::DrawLedger::default();
         let params = defaults(cards, plan, at)?;
         let deck = plan.frozen_study_trial(at, &ledger, &params)?;
@@ -400,28 +408,46 @@ fn prepare<'a>(
         .options
         .get("temp")
         .map_or(Ok(27.), |v| crate::expr::scalar(v))?;
-    let mut overrides = BTreeMap::new();
-    for ((_, (source, _)), (_, deck)) in b.inputs.iter().zip(&decks) {
+    // Let a sweep replace only its own island's initial value.
+    let mut values = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (i, ((name, (source, _)), (_, deck))) in b.inputs.iter().zip(&decks).enumerate() {
         for set in &source.sets {
             if !t.params.contains_key(&set.name) {
-                overrides.insert(set.name.clone(), set.initial.to_string());
+                values
+                    .entry(&set.name)
+                    .or_default()
+                    .insert(name, set.initial);
             }
         }
         for (key, value) in &deck.coordinates {
-            if key != "temp"
+            if (key != "temp" || i != 0)
                 && !t.params.contains_key(key)
-                && !plans[0]
+                && !plans[i]
                     .template
-                    .dc_curve(index)?
+                    .dc_curve(indices[i])?
                     .is_some_and(|(axis, _)| key == axis)
             {
-                overrides.insert(key.clone(), value.to_string());
+                values.entry(key).or_default().insert(name, *value);
             }
+        }
+    }
+    let mut overrides = BTreeMap::new();
+    for (key, islands) in values {
+        // Unique unqualified axes still join with ordinary analog tests.
+        let shared = islands.len() > 1;
+        for (name, value) in islands {
+            let qualified = crate::cosim::qualified(name, key);
+            let label = if shared || key == "temp" || s.sets.contains_key(&qualified) {
+                qualified
+            } else {
+                key.clone()
+            };
+            overrides.insert(label, value.to_string());
         }
     }
     let (_, (source, _)) = &b.inputs[0];
     let mut files = ordered_inputs(&b.corner, source, &inputs, &libraries)?;
-    let (grids, noise_grid) = t.grids(deck)?;
+    let (grids, noise_grid) = t.grids(&decks, b.netlist_island)?;
     let sweep = if t.params.is_empty() {
         Sweep::new()
     } else {
@@ -443,7 +469,7 @@ fn prepare<'a>(
     let location = Location {
         corner: b.corner.name.clone(),
         temperature,
-        probe_temp: dc_probe_temperature(&plans[0], index)?,
+        probe_temp: dc_probe_temperature(&plans[0], indices[0])?,
         overrides,
         files: fp.input_hashes().to_vec(),
         sv_sha256,
@@ -466,7 +492,7 @@ fn prepare<'a>(
             test: t,
             bench: b,
             plans,
-            index,
+            indices,
             grids,
             noise_grid,
             sweep,
@@ -527,10 +553,25 @@ fn execute(
         let mut snapshot = Snapshot::default();
         for b in benches {
             let p = plans.next().unwrap();
-            let indices = p[0].template.scalar_points()?;
-            crate::limits::trials(jobs.len() + indices.len(), s.runs)?;
-            for index in indices {
-                let (job, location) = prepare(s, test, b, p, index, &mut sites)?;
+            let axes = p
+                .iter()
+                .map(|plan| plan.template.scalar_points())
+                .collect::<Result<Vec<_>>>()?;
+            let count = axes
+                .iter()
+                .fold(1usize, |n, axis| n.saturating_mul(axis.len()));
+            crate::limits::trials(jobs.len().saturating_add(count), s.runs)?;
+            // Match cosim --sweep order, with the first island varying fastest.
+            for mut point in 0..count {
+                let indices = axes
+                    .iter()
+                    .map(|axis| {
+                        let index = axis[point % axis.len()];
+                        point /= axis.len();
+                        index
+                    })
+                    .collect();
+                let (job, location) = prepare(s, test, b, p, indices, &mut sites)?;
                 if jobs.is_empty() {
                     snapshot.grids = job.grids.clone();
                     snapshot.noise_grid = job.noise_grid.clone();

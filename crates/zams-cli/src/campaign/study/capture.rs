@@ -65,14 +65,33 @@ fn dc_grid(deck: &LoadedDeck) -> Result<Vec<f64>> {
     }
 }
 
-fn device(deck: &LoadedDeck, c: &Capture) -> Result<f64> {
-    let name = deck.element_name(&c.probe)?;
+fn device(deck: &LoadedDeck, probe: &str) -> Result<f64> {
+    let name = deck.element_name(probe)?;
     let element = deck
         .elements()
         .iter()
         .find(|e| e.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("unknown device {name}"))?;
     crate::expr::scalar(element.args.first().ok_or("missing device value")?)
+}
+
+fn island_device(
+    decks: &[(String, LoadedDeck)],
+    netlist: Option<usize>,
+    probe: &str,
+) -> Result<f64> {
+    let (i, local) = crate::cosim::address(
+        decks.iter().map(|(name, _)| name.as_str()),
+        probe,
+        netlist,
+        |i, path| {
+            let deck = &decks[i].1;
+            let name = deck.element_name(path)?;
+            Ok(deck.element_names().any(|e| e.eq_ignore_ascii_case(name)))
+        },
+    )
+    .map_err(|e| format!("device capture {probe}: {e}"))?;
+    device(&decks[i].1, local)
 }
 
 fn ratio(deck: &LoadedDeck, c: &Capture) -> Result<acmatch::Ratio> {
@@ -126,7 +145,12 @@ impl Test {
             .collect()
     }
 
-    pub fn grids(&self, deck: &LoadedDeck) -> Result<(Grids, Vec<f64>)> {
+    pub fn grids(
+        &self,
+        decks: &[(String, LoadedDeck)],
+        netlist: Option<usize>,
+    ) -> Result<(Grids, Vec<f64>)> {
+        let deck = &decks[0].1;
         let a = self.analysis.as_str();
         if a == "pss" {
             crate::periodic::forced_period(
@@ -143,7 +167,7 @@ impl Test {
             let kind = c.kind.as_str();
             let mut g = Vec::new();
             if kind == "device" {
-                device(deck, c)?;
+                island_device(decks, netlist, &c.probe)?;
             } else if kind == "measure" {
                 if a != "cosim"
                     && !deck
@@ -275,7 +299,7 @@ impl Job<'_> {
                 .iter()
                 .map(|cap| {
                     if cap.kind == "device" {
-                        device(&deck, cap)
+                        device(&deck, &cap.probe)
                     } else {
                         let pair = deck.resolve_pair(&cap.probe, &sim.circuit)?;
                         Ok(voltage_difference(x, pair))
@@ -288,7 +312,7 @@ impl Job<'_> {
             let kind = cap.kind.as_str();
             let probe = &cap.probe;
             if kind == "device" {
-                values.push(device(&deck, cap)?);
+                values.push(device(&deck, &cap.probe)?);
                 continue;
             }
             let mut c = deck.circuit()?;
@@ -309,7 +333,7 @@ impl Job<'_> {
                 }
                 let mut request = ScalarRequest::new(a, &deck, &options)?;
                 if a == "dc" {
-                    request.dc_grid(&self.plans[0], self.index, params)?
+                    request.dc_grid(&self.plans[0], self.indices[0], params)?
                 }
                 let bound = request.bind(&deck, &c)?;
                 let names = request.labels(&deck);
@@ -480,12 +504,8 @@ impl Job<'_> {
             .plans
             .iter()
             .zip(&self.bench.inputs)
-            .map(|(plan, (name, _))| {
-                let index = if plan.template.point_count() == 1 {
-                    0
-                } else {
-                    self.index
-                };
+            .zip(&self.indices)
+            .map(|((plan, (name, _)), &index)| {
                 let deck = plan.study_trial(index, run, &params, &Default::default())?;
                 if deck
                     .inputs
@@ -540,12 +560,12 @@ impl Job<'_> {
             .iter()
             .map(|c| {
                 if c.kind == "device" {
-                    return device(&decks[0].1, c);
+                    return island_device(&decks, self.bench.netlist_island, &c.probe);
                 }
                 result
                     .values
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&c.probe))
+                    .find(|(name, _)| crate::cosim::scalar_matches(name, &c.probe))
                     .map(|(_, v)| v.unwrap_or(f64::NAN))
                     .ok_or_else(|| format!("unknown cosim scalar {}", c.probe).into())
             })

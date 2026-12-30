@@ -35,7 +35,7 @@ use zams_cli::publish;
 mod recording;
 mod scalar;
 use scalar::ScalarSink;
-pub(crate) use scalar::{check_columns, qualified};
+pub(crate) use scalar::{check_columns, qualified, scalar_matches};
 mod controller;
 pub(crate) mod rnm;
 mod tick;
@@ -876,6 +876,11 @@ impl<'a> Circuit<'a> {
         let mut power = power::Monitor::bind(map, &groups, &labels, &pads, |s| parameters[s].1)
             .map_err(crate::outcome::input)?;
         let mut scalars = ScalarSink {
+            // Raw trial rows preserve the four-state codes. Numeric reductions
+            // must exclude X and Z from samples and limit checks.
+            numeric_logic: flags.contains_key("--campaign")
+                || flags.contains_key("--spec")
+                || flags.get("--report").is_some_and(|mode| mode == "summary"),
             max_steps: vec![0.; groups.len()],
             timing: map
                 .timing
@@ -2016,6 +2021,7 @@ pub(crate) fn read_project<T: ProjectInputs>(
     deck_flags: &Flags,
     mut load: impl FnMut(
         &str,
+        &Path,
         crate::deck::Inputs,
         &Map,
         bool,
@@ -2059,7 +2065,7 @@ pub(crate) fn read_project<T: ProjectInputs>(
             let mut cards =
                 islands::load_inputs(&name, &path, map, deck_flags, &mut unmatched, &candidates)?;
             cards.0.draw_island.clone_from(&name);
-            let (input, config, has_node) = load(&name, cards, map, needs_probe)?;
+            let (input, config, has_node) = load(&name, &path, cards, map, needs_probe)?;
             decks.insert(
                 name.clone(),
                 map::DeckBinding {
@@ -2089,7 +2095,7 @@ fn standalone(flags: &Flags, include_dirs: &[PathBuf]) -> Result<(Map, Vec<(Stri
         flags,
         include_dirs,
         &deck_flags,
-        |island, (cards, rc), map, needs_probe| {
+        |island, _, (cards, rc), map, needs_probe| {
             let plan = DeckPlan::new(&cards, &deck_flags, rc)?;
             if plan.template.point_count() != 1 {
                 return Err(

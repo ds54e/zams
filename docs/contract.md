@@ -255,6 +255,11 @@ extraction in the map. For DSPF device replacement across islands, put
 `.dspf_include` in each affected deck. Include the same extraction files when
 restoring a checkpoint.
 
+In a `study run` co-simulation test, an unqualified `device` capture such as
+`xdut.r1` uses the test’s `netlist`. Use `core.xdut.r1` to select the `core`
+island explicitly. Include the island name when multiple islands use the
+test’s netlist.
+
 For `mc --analysis cosim`, the island name distinguishes local SPICE draws
 and Spectre mismatch draws, even when two islands use the same deck.
 Spectre process variation is shared across islands within each trial.
