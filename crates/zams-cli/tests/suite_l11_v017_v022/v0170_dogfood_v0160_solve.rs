@@ -358,6 +358,28 @@ D1 k 0 dsub_4kv_mod area=381.0339 pj=90.32 m=1
 }
 
 #[test]
+fn issue_1718_width_only_resistor_noise_uses_default_length() {
+    for (instance, model) in [("r=1k", ""), ("", "res=1k")] {
+        let psd = |length| {
+            let deck = format!(
+                "Flicker noise with explicit resistance
+V1 k 0 dc 2 ac 1
+R1 k out rm {instance} w=2u {length}
+RL out 0 1k
+.model rm r({model} kf=1e-20 af=2)
+.noise v(out) V1 dec 1 1 1k
+.end"
+            );
+            rows(&run(&deck, &["noise"], true).0)[0][1]
+        };
+        // At 1 Hz KF * I^2 * (500 ohm)^2 / (2 um * 10 um), plus thermal noise.
+        let implicit = psd("");
+        close(implicit, 1.25e-10, 1e-17);
+        assert_eq!(implicit, psd("l=10u"));
+    }
+}
+
+#[test]
 fn opus_08_poly_flicker_uses_current_and_effective_area() {
     let deck = "GF180MCU npolyf_u terminal resistor model
 V1 in 0 DC 1 AC 1

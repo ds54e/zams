@@ -90,9 +90,10 @@ impl Noise {
 
     pub fn resolve(&self, scale: f64, per_side: bool) -> Result<Option<zams_solve::ResistorNoise>> {
         let model = &self.model;
-        let (l, w) = if let Some(length) = self.length {
+        let (l, w) = if self.length.is_some() || self.width.is_some() {
             (
-                length * scale - Offset::bind(model, "short", "dl").total(per_side),
+                self.length.map_or(10e-6, |x| x * scale)
+                    - Offset::bind(model, "short", "dl").total(per_side),
                 self.width
                     .map_or(*model.get("defw").unwrap_or(&10e-6), |x| x * scale)
                     - Offset::bind(model, "narrow", "dw").total(per_side),
