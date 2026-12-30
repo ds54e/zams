@@ -346,8 +346,13 @@ impl CircuitBuilder {
         // must never hide an unsupported selector on the model.
         let (temp, delta) = zams_osdi::mos::take_bsim_temperature_inputs(&mut instance);
         let temp_c = temp.unwrap_or(temp_c + delta);
-        let params = bsim4_soa::qualify_bsim4_soa(model, &instance, temp_c, tnom_c)
-            .ok_or_else(|| missing_bsim4(descriptor))?;
+        let params = bsim4_soa::checked_params(model, &instance, temp_c, tnom_c)
+            .map_err(|reason| match reason {
+                bsim4_soa::CardError::Unsupported => missing_bsim4(descriptor),
+                bsim4_soa::CardError::Invalid(key, value) => error(format!(
+                    "unsupported built-in BSIM4 card: invalid effective {key}={value}"
+                )),
+            })?;
         let mut digest = crate::fingerprint::Digest::new();
         digest.numbers(&[temp_c]);
         digest.word(tnom_c.map_or(u64::MAX, f64::to_bits));

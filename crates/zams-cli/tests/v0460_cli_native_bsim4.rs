@@ -608,6 +608,27 @@ M1 d g 0 0 n l=.18u w=1u
 }
 
 #[test]
+fn builtin_bsim4_rejects_bad_bins_at_the_device() {
+    let b = Bench::new();
+    for (model, key) in [
+        ("pclm=.3 lpclm=-.08", "pclm"),
+        ("dvt1=.5 ldvt1=-.1", "dvt1"),
+    ] {
+        let deck = format!(".model n nmos level=54 vth0=.45 {model}\nVd d 0 1.2\nVg g 0 .8\nM1 d g 0 0 n l=.18u w=1u\n.op");
+        b.deck(&deck);
+        let out = b.run(&["op", "case.sp"], false);
+        assert_eq!(out.status.code(), Some(3));
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("case.sp:5:") && err.contains(&format!("effective {key}=-")),
+            "{err}"
+        );
+        b.deck(&deck.replace("l=.18u", "l=1u"));
+        assert!(b.ok(&["op", "case.sp"]).contains("i(vd)"));
+    }
+}
+
+#[test]
 fn cold_home_rejects_unsupported_model_and_instance_inputs() {
     let b = Bench::new();
     fs::create_dir(b.0.join("engines")).unwrap();
