@@ -124,9 +124,37 @@ const MOS_PARAMS: [&str; 16] = [
 ];
 
 enum DeviceOutput {
-    Native(String),
+    Native(String, f64),
     PspDrain,
     PspSource,
+}
+
+impl DeviceOutput {
+    fn native(
+        c: &Circuit,
+        index: usize,
+        info: ModelInfo<'_>,
+        observable: &Observable,
+        name: &str,
+    ) -> Result<Self> {
+        // PSP already includes MULT in its outputs. Only small-signal
+        // derivatives still need the simulator copy count at save time.
+        let psp = ModelFamily::classify(info.name) == ModelFamily::Psp103;
+        let scale = if psp
+            && (matches!(
+                observable.kind(),
+                raw::RawType::Conductance | raw::RawType::Capacitance
+            ) || info.opvars.iter().any(|op| {
+                op.name == name
+                    && name.starts_with(['c', 'C', 'g', 'G'])
+                    && matches!(op.units.as_deref(), Some("S" | "F"))
+            })) {
+            c.osdi_opvar_scale(index)?
+        } else {
+            1.
+        };
+        Ok(Self::Native(name.to_owned(), scale))
+    }
 }
 
 #[derive(Default)]
@@ -551,7 +579,8 @@ impl Signals {
                     param: param.to_owned(),
                 };
                 if let Some(native) = observable.resolve_opvar(info) {
-                    self.add_opvar(index, DeviceOutput::Native(native.to_owned()), &observable);
+                    let output = DeviceOutput::native(c, index, info, &observable, native)?;
+                    self.add_opvar(index, output, &observable);
                 }
             }
         }
@@ -658,7 +687,7 @@ impl Signals {
         let output = match (ModelFamily::classify(info.name), param, native) {
             (ModelFamily::Psp103, "id", "ide") => DeviceOutput::PspDrain,
             (ModelFamily::Psp103, "is", "ise") => DeviceOutput::PspSource,
-            _ => DeviceOutput::Native(native.to_owned()),
+            _ => DeviceOutput::native(c, index, info, observable, native)?,
         };
         self.add_opvar(index, output, observable);
         Ok(())
@@ -712,7 +741,7 @@ impl Signals {
                 let mut names = [""; N + 3];
                 for (i, (_, output)) in group.iter().enumerate() {
                     match output {
-                        DeviceOutput::Native(name) => names[i] = name,
+                        DeviceOutput::Native(name, _) => names[i] = name,
                         _ => names[N..].copy_from_slice(&["sdint", "ide", "ise"]),
                     }
                 }
@@ -725,10 +754,10 @@ impl Signals {
                     let sample = match output {
                         DeviceOutput::PspDrain => drain,
                         DeviceOutput::PspSource => source,
-                        DeviceOutput::Native(name) if name == "region" && sample.is_none() => {
+                        DeviceOutput::Native(name, _) if name == "region" && sample.is_none() => {
                             Some(mos_region(c, index, x, time, self.polarity[&index])?)
                         }
-                        DeviceOutput::Native(_) => sample,
+                        DeviceOutput::Native(_, scale) => sample.map(|x| x * scale),
                     };
                     values[*column] =
                         sample.ok_or_else(|| format!("missing opvar {}", self.names[*column]))?;

@@ -796,6 +796,45 @@ M1 d g 0 0 dut w=10u l=1u nrd=1 nrs=1
 }
 
 #[test]
+fn issue_1717_saved_psp_small_signal_outputs_match_device_totals() {
+    let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    if !path.is_file() {
+        return;
+    }
+    let lib = path.to_str().unwrap();
+    let b = Bench::new(
+        ".model np psp103va type=1
+Vd d 0 1.2
+Vg g 0 1
+M1 d g 0 0 np w=10u l=1u m=3
+.save i(vd) @m1[id] @m1[gm] @m1[gds] @m1[cgg] @m1[vth]
+.op",
+    );
+    let table = b.run(&["op", "test.sp", "--osdi", lib, "--devices"]);
+    let row: Vec<_> = table.lines().nth(1).unwrap().split(',').collect();
+    b.run(&[
+        "op",
+        "test.sp",
+        "--osdi",
+        lib,
+        "--raw-out",
+        "test.raw",
+        "--raw-ascii",
+    ]);
+    let raw = b.raw();
+    for (name, index) in [
+        ("@m1[gm]", 1),
+        ("@m1[gds]", 2),
+        ("v(@m1[vth])", 3),
+        ("@m1[cgg]", 5),
+        ("i(@m1[id])", 7),
+    ] {
+        let total: f64 = row[index].parse().unwrap();
+        assert_eq!(column(&raw, name)[0].0, total, "{name}");
+    }
+}
+
+#[test]
 fn issue_1124_psp_pin_currents_follow_interchange_without_changing_raw_outputs() {
     let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
     if !path.is_file() {
