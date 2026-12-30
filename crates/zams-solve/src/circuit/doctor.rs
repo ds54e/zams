@@ -437,8 +437,9 @@ impl Circuit {
             for (_, device) in self.core.sens_devices.ordinary() {
                 if let sens::Device::Mos1(m, _, parts) = device {
                     add_device(m.as_ref());
-                    for i in parts.channel - parts.junctions..parts.channel {
-                        add_device(self.core.devices[i].0.as_ref());
+                    let junctions = parts.channel - parts.junctions..parts.channel;
+                    for junction in &self.core.devices[junctions] {
+                        add_device(junction.0.as_ref());
                     }
                 }
             }
