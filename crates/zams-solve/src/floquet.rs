@@ -411,8 +411,24 @@ impl AutonomousOrbit {
         cfg: AutonomousShooting,
         crossings: usize,
     ) -> crate::Result<Self> {
+        Self::shoot_checked(sim, cfg, crossings, None)
+    }
+
+    /// Also compare white device timing diffusion on the N and 2N meshes
+    /// when a relative tolerance is supplied. Ordinary orbit solves need no
+    /// noise declarations and skip the coarse phase adjoint.
+    pub fn shoot_checked(
+        sim: &Simulator,
+        cfg: AutonomousShooting,
+        crossings: usize,
+        diffusion_rtol: Option<f64>,
+    ) -> crate::Result<Self> {
+        if diffusion_rtol.is_some_and(|r| !(0. < r && r < 1.)) {
+            return Err(crate::error("invalid phase diffusion mesh tolerance"));
+        }
         let shoot = |sim: &Simulator| {
-            shooting::AutonomousOrbit::shoot_with_crossings(sim, cfg, crossings).map(Self)
+            shooting::AutonomousOrbit::shoot_with_crossings(sim, cfg, crossings, diffusion_rtol)
+                .map(Self)
         };
         if let Some(start) = seeded_start(sim)? {
             return sim.with_isolated_replay(sim.snapshot()?.as_ref(), &mut None, |replay| {

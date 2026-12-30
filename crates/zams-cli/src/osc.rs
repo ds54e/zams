@@ -167,6 +167,7 @@ fn differentiate(
             &sim,
             options.section(2 * intervals, orbit.period, probe, cross, swing * 0.5),
             orbit.crossings,
+            false,
         )?;
         checks.check_orbit(orbit.samples())?;
     }

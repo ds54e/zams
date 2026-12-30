@@ -48,7 +48,7 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     let observer = attribute.then_some(Observer::ResistorNoise(&mut owners));
     let (builder, mut typed) = deck.assemble(true, None, observer)?;
     let circuit = deck.finish_circuit(builder)?;
-    let (orbit, _) = options.shoot_circuit(&deck, circuit.clone())?;
+    let (orbit, _) = options.shoot_circuit(&deck, circuit.clone(), !flicker)?;
     let response = circuit
         .shooting_phase_response(&orbit)
         .map_err(crate::outcome::execution)?;

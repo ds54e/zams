@@ -106,6 +106,11 @@ The frequency uncertainty estimate projects the independent residual onto the ti
 
 For autonomous HB phase noise, `--top-k K` adds source and signed sideband ranks. Add the displayed parts and one copy of `others_psd` per offset. With `--flicker`, request `--jitter-band LO,HI` explicitly with positive LO. The near-carrier model retains each baseband power law and treats translated power as white. Integrated flicker phase variance above 0.1 rad² is rejected. Use `--allan TAU,...` for dimensionless fractional-frequency Allan deviation over averaging times in seconds spanning at least ten cycles. RAW contains one point per offset.
 
+For white phase noise, smooth autonomous shooting compares device timing
+diffusion on N and 2N intervals. A change above 1% triggers refinement
+up to N = 8192. If the check still fails, reduce the maximum step on
+`.tran` to resolve short noise pulses.
+
 Autonomous HB and smooth shooting evaluate the timing sensitivity at each
 offset, including with `--flicker`. The near-carrier approximation follows
 the mean charges and fluxes of the bias network while treating the carrier
