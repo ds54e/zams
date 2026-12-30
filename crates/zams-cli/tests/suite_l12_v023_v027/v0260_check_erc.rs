@@ -1262,3 +1262,24 @@ fn slew_grades_an_inferred_edge_before_a_reversal() {
         f.deterministic(&[&args[..], &["--slew-max", "110n"]].concat(), 5);
     }
 }
+
+#[test]
+fn slew_tracks_midband_motion_below_the_per_step_voltage_tolerance() {
+    // Scale vntol and the step cap together to keep the 1 ms ramp inexpensive.
+    // Each step moves at most 0.45 mV, below the 1 mV Newton tolerance.
+    for end in ["1.8", "0"] {
+        let f = Fixture::new(&format!(
+            "slow ramp\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 10u 0.9 1.01m {end})\n\
+             R1 n 0 1k\n.options vntol=1m\n.tran 1u 1.01m\n.end\n"
+        ));
+        let d = f.deterministic(
+            &[
+                "check", "--erc", "test.sp", "--rules", "slew", "--node", "n", "--t-min", "1u",
+            ],
+            1,
+        );
+        let hit = &d["checks"].array()[1];
+        assert!((hit["t_s"].number() - 10e-6).abs() < 1e-12);
+        assert!((hit["value"].number() - 800e-6).abs() < 1e-12);
+    }
+}

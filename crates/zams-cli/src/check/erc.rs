@@ -1513,7 +1513,9 @@ impl SlewBand {
                 // A node initially inside the band can be held before it
                 // moves. Infer only monotone excursions. Keep an observed
                 // entry through reversals until the signal leaves the band.
-                if (right - left).abs() > c.newton_tolerances()[2]
+                // Filter ripple by total excursion, not by the voltage change
+                // per solver step, which shrinks as the mesh is refined.
+                if right != left
                     && (left == entry || (low < left && left < high))
                     && self
                         .transitions
