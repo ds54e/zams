@@ -44,7 +44,14 @@ impl DutMessages {
             tail.extend(part);
         }
         if let Some(reports) = &mut self.icarus {
-            reports.observe(bytes)?;
+            reports.observe(bytes, false)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_replay(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Some(reports) = &mut self.icarus {
+            reports.observe(bytes, true)?;
         }
         Ok(())
     }
@@ -60,13 +67,14 @@ impl DutMessages {
 // and the simulator's time/scope footer so ordinary DUT text (including
 // a $display starting with "ERROR:") is not itself a verdict.
 #[derive(Default)]
-struct IcarusReports {
+pub(super) struct IcarusReports {
     line: Vec<u8>,
     pending: bool,
+    muted: Vec<u8>,
 }
 
 impl IcarusReports {
-    fn observe(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(super) fn observe(&mut self, bytes: &[u8], replay: bool) -> Result<()> {
         // A path or message can span several transport chunks. Only the
         // prefix is needed, even for an unbounded line of $write output.
         let take = bytes.len().min(MESSAGE_LIMIT - self.line.len());
@@ -76,6 +84,12 @@ impl IcarusReports {
         }
         let line = String::from_utf8_lossy(&self.line);
         if self.pending && line.starts_with("       Time: ") && line.contains("  Scope: ") {
+            if !self.muted.is_empty() {
+                let report = String::from_utf8_lossy(&self.muted);
+                return Err(crate::outcome::execution(format!(
+                    "Icarus reported a DUT error during replay\n{report}{line}"
+                )));
+            }
             return Err(crate::outcome::execution("Icarus reported a DUT error"));
         }
         if let Some((_, report)) = line.split_once("ERROR: ") {
@@ -84,6 +98,12 @@ impl IcarusReports {
                 .split_once(": ")
                 .and_then(|(location, _)| location.rsplit_once(':'))
                 .is_some_and(|(path, number)| !path.is_empty() && number.parse::<u32>().is_ok());
+        }
+        // Replay suppresses ordinary DUT output. Retain just the bounded
+        // diagnostic until its time/scope footer confirms an error.
+        if replay && self.pending {
+            let take = self.line.len().min(MESSAGE_LIMIT - self.muted.len());
+            self.muted.extend_from_slice(&self.line[..take]);
         }
         self.line.clear();
         Ok(())

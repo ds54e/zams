@@ -102,9 +102,8 @@ impl Endpoint {
 }
 
 // Keep a descriptor for the shim to restore stdout at the replay cut.
-fn mute_stdout(command: &mut Command) -> io::Result<()> {
+fn mute_stdout(command: &mut Command, prefix: File) -> io::Result<()> {
     let saved = File::open("/dev/null")?;
-    let null = File::create("/dev/null")?;
     command
         .env("ZAMS_VPI_MUTE_STDOUT", "1")
         .env("ZAMS_VPI_STDOUT_FD", saved.as_raw_fd().to_string());
@@ -114,7 +113,7 @@ fn mute_stdout(command: &mut Command) -> io::Result<()> {
     // SAFETY: only async-signal-safe dup2 and errno access between fork and exec.
     unsafe {
         command.pre_exec(move || {
-            if dup2(1, saved.as_raw_fd()) < 0 || dup2(null.as_raw_fd(), 1) < 0 {
+            if dup2(1, saved.as_raw_fd()) < 0 || dup2(prefix.as_raw_fd(), 1) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -155,6 +154,7 @@ pub(in crate::cosim) struct Peer {
     // Fields drop in order. Reap the simulator before deleting its working directory.
     child: Simulator,
     reader: File,
+    replay: Option<File>,
     dir: Scratch,
 }
 
@@ -191,8 +191,19 @@ impl Peer {
         command
             .env_remove("ZAMS_VPI_MUTE_STDOUT")
             .env_remove("ZAMS_VPI_STDOUT_FD");
+        let mut replay = None;
         if mute {
-            mute_stdout(&mut command)?;
+            // The shim switches stdout at the cut. Only vvp can report a
+            // failed assertion on the muted stream and still exit zero.
+            let prefix = if runner.is_icarus_harness() {
+                let path = dir.0.join("prefix");
+                let file = File::create(&path)?;
+                replay = Some(File::open(path)?);
+                file
+            } else {
+                File::create("/dev/null")?
+            };
+            mute_stdout(&mut command, prefix)?;
         }
         // VPI frames travel over the socket. Stage the separate DUT output
         // for the SV diagnostic filter, even in scalar trials where vvp
@@ -206,7 +217,12 @@ impl Peer {
         );
         drop(command);
         let reader = endpoint.connect(&mut child.0)?;
-        Ok(Self { child, reader, dir })
+        Ok(Self {
+            child,
+            reader,
+            replay,
+            dir,
+        })
     }
 
     pub(in crate::cosim) fn exchange(
@@ -228,7 +244,7 @@ impl Peer {
             real_out: schema.real_out,
             adc: schema.adc,
         };
-        schema.read_frames(reader, limit, |output| {
+        let result = schema.read_frames(reader, limit, |output| {
             frames.received()?;
             handle(output, &mut reply).inspect_err(|err| {
                 // A held cut intentionally omits the pending ACK. Stop the
@@ -240,28 +256,24 @@ impl Peer {
             })?;
             frames.handled(reply.is_none());
             Ok(())
-        })?;
+        });
+        if let Some(prefix) = self.replay {
+            let mut reports = crate::cosim::pipe::IcarusReports::default();
+            read_stdout(prefix, |bytes, _| reports.observe(bytes, true))?;
+        }
+        result?;
         drop(reply);
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.0.try_wait()? {
-                let mut output = BufReader::new(File::open(self.dir.0.join("stdout"))?);
-                let mut bytes = Vec::new();
-                let mut continued = false;
-                loop {
-                    bytes.clear();
-                    if output.by_ref().take(8192).read_until(b'\n', &mut bytes)? == 0 {
-                        break;
-                    }
-                    let complete = bytes.ends_with(b"\n");
-                    let text = if continued || !complete {
-                        PeerOutput::Chunk(&bytes)
+                read_stdout(File::open(self.dir.0.join("stdout"))?, |bytes, whole| {
+                    let text = if whole {
+                        PeerOutput::Text(bytes)
                     } else {
-                        PeerOutput::Text(&bytes)
+                        PeerOutput::Chunk(bytes)
                     };
-                    handle(text, &mut None)?;
-                    continued = !complete;
-                }
+                    handle(text, &mut None)
+                })?;
                 if !status.success() {
                     return Err(format!("SV simulation exited with {status}").into());
                 }
@@ -272,5 +284,20 @@ impl Peer {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+}
+
+fn read_stdout(file: File, mut handle: impl FnMut(&[u8], bool) -> Result<()>) -> Result<()> {
+    let mut output = BufReader::new(file);
+    let mut bytes = Vec::new();
+    let mut continued = false;
+    loop {
+        bytes.clear();
+        if output.by_ref().take(8192).read_until(b'\n', &mut bytes)? == 0 {
+            return Ok(());
+        }
+        let complete = bytes.ends_with(b"\n");
+        handle(&bytes, !continued && complete)?;
+        continued = !complete;
     }
 }

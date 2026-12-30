@@ -220,6 +220,8 @@ static void read_grant(int c) {
 /* This callback runs after all same-time NBA stages, like $strobe. */
 static int settled(Callback *cb) {
     (void)cb;
+    /* A held-drive restore can end at this DRIVE without a cut ACK. */
+    if (saved_stdout >= 0 && fflush(stdout)) fail("flushing replay output");
     fprintf(tx, "ZAMS_COSIM %" PRIu64, tick());
     logic(drives, DRIVES);
     if (SPLIT) { logic(before, DRIVES); logic(after, DRIVES); }
@@ -240,7 +242,7 @@ static int settled(Callback *cb) {
     if (EVENT) read_grant(c);
     else if (c != '0' || fgetc(rx) != '\n') fail("missing ACK");
     if (resume) {
-        /* Drain buffered prefix output to /dev/null before leaving this slot. */
+        /* Flush the muted prefix before restoring live stdout in this slot. */
         if (saved_stdout < 0 || fflush(NULL) || dup2(saved_stdout, STDOUT_FILENO) < 0)
             fail("restoring stdout");
         close(saved_stdout);

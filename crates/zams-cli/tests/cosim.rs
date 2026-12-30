@@ -2938,6 +2938,60 @@ fn icarus_keeps_the_error_location_across_a_multiline_banner() {
 }
 
 #[test]
+fn icarus_replay_checks_muted_errors_before_the_cut() {
+    for sync in ["sv", "vpi"] {
+        if sync == "vpi" && !cfg!(unix) {
+            continue;
+        }
+        let b = output_pad();
+        b.put(
+            "dut.sv",
+            r#"`timescale 1ps/1ps
+                module sar(output reg q);
+                    reg [127:0] path;
+                    integer fd, n, limit;
+                    initial begin
+                        q = 0;
+                        path = "limit.txt";
+                        fd = $fopen(path, "r");
+                        n = $fscanf(fd, "%d", limit);
+                        $fclose(fd);
+                        #2 q = 1;
+                        $display("prefix text");
+                        if (limit < 5) $error("\nERROR: limit %0d is below 5", limit);
+                        #6 q = 0;
+                    end
+                endmodule"#,
+        );
+        let run = |extra: &[&str]| {
+            let args = ["--digital-backend", "icarus", "--sync", sync];
+            b.cosim("dut.sp", &[&args[..], extra].concat())
+        };
+        let cache = ["--incremental", "--incremental-dir", "cache"];
+        let restore = ["--restore", "saved.ckp"];
+        b.put("limit.txt", "9\n");
+        success(run(&["--save-at", "5", "saved.ckp"]));
+        success(run(&cache));
+        assert!(!success(run(&restore)).contains("prefix text"));
+        let hit = run(&cache);
+        assert!(String::from_utf8_lossy(&hit.stderr).contains("cache_hit=true"));
+        success(hit);
+
+        b.put("limit.txt", "3\n");
+        let held = ["--restore", "saved.ckp", "--held-drive"];
+        for options in [&restore[..], &cache, &held] {
+            let out = run(options);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("limit 3 is below 5"),
+                "{sync} {options:?}: {out:?}"
+            );
+            assert!(!expect_code(out, 4).contains("prefix text"));
+        }
+    }
+}
+
+#[test]
 fn icarus_preserves_runtime_memory_on_either_output_path() {
     let b = Bench::new();
     inverter(&b);

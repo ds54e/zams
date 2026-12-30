@@ -3463,7 +3463,7 @@ fn exchange(
                 {
                     return Err("damaged SV frame header".into());
                 }
-                return Ok(());
+                return messages.observe_replay(bytes);
             }
             // Generated frames start with a newline to terminate $write.
             // Suppress just that separator, preserving DUT line endings.
