@@ -1753,6 +1753,71 @@ const WCD_ARGS: &[&str] = &[
 ];
 
 #[test]
+fn resistor_multipliers_preserve_wcd_distance_and_design_bindings() {
+    let divider = |load: &str| {
+        Case::new(&format!(
+            "Parallel load
+.param rl=1k rp=1k vs=1
+Vdd in 0 {{vs}}
+R1 in out {{rl}}
+{load}
+.op
+.end"
+        ))
+    };
+    let args = [
+        "opt",
+        "case.sp",
+        "--mode",
+        "wcd",
+        "--objective",
+        "v(out)>=0.41",
+        "--param",
+        "rl=999:1001",
+        "--process",
+        "vs,rp",
+        "--covariance",
+        "0.0004,0;0,2500",
+        "--sigma",
+        "6",
+        "--threads",
+        "1",
+        "--json",
+    ];
+    for load in [
+        "R2 out 0 {rp}",
+        "R2 out 0 {rp*4} m=4",
+        ".subckt load d\nR2 d 0 {rp*4}\n.ends\nXload out load m=4",
+    ] {
+        let doc = parse(&divider(load).run(&args, 1));
+        let s = &doc["summary"];
+        assert!(matches!(s["converged"], Json::True));
+        // Minimize ((vs-1)/.02)^2 + ((rp-1000)/50)^2 on
+        // rp = .41 * 999 / (vs-.41).
+        assert!((s["min_beta_sigma"].number() - 5.43488969).abs() < 1e-7);
+        let point = &s["wcp"].array()[0]["s"];
+        assert!((point["vs"].number() - 0.94618075).abs() < 1e-7);
+        assert!((point["rp"].number() - 763.90285).abs() < 1e-4);
+    }
+
+    let doc = parse(&divider("R2 out 0 {rp} m=4").run(
+        &[
+            "opt",
+            "case.sp",
+            "--objective",
+            "v(out)=0.3",
+            "--param",
+            "rp=100:10k",
+            "--json",
+        ],
+        0,
+    ));
+    let s = &doc["summary"];
+    assert!((s["responses"]["v(out)"].number() - 0.3).abs() < 1e-6);
+    assert!((s["parameters"]["rp"].number() - 4000. * 0.3 / 0.7).abs() < 0.01);
+}
+
+#[test]
 fn wcd_centers_correlated_divider_and_replays_both_certified_boundaries() {
     let b = Case::new(WCD_DECK);
     let run = |n| b.run(&[WCD_ARGS, &["--threads", n, "--json"]].concat(), 0);

@@ -587,8 +587,16 @@ fn changes(base: &SpiceDeck, edited: &SpiceDeck) -> Solve<BTreeMap<String, (f64,
                 }
                 _ => return Err(unsupported()),
             };
-            let x = zams_solve::expr::scalar(x).map_err(invalid)?;
-            let y = zams_solve::expr::scalar(y).map_err(invalid)?;
+            // Hierarchy expansion folds parallel scalar resistors to R/m.
+            // Their adjoint is with respect to the original R and already
+            // includes 1/m. Restore card units before probing either slope.
+            let scale = if a.kind == 'r' && a.args.len() == 1 {
+                a.multiplier
+            } else {
+                1.
+            };
+            let x = zams_solve::expr::scalar(x).map_err(invalid)? * scale;
+            let y = zams_solve::expr::scalar(y).map_err(invalid)? * scale;
             if x != y && changes.insert(key, (x, y)).is_some() {
                 return Err(unsupported());
             }
