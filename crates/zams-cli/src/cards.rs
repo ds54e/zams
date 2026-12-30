@@ -3358,7 +3358,7 @@ impl ParsedCards {
                         conditional_depth > 0,
                     ));
                 }
-                ".endc" => {
+                _ if zams_solve::SpiceTemplate::is_control_end(&cmd) => {
                     return Err(format!("{}:{}: invalid {raw}", path.display(), i + 1).into())
                 }
                 ".model" if bins::base(split(args).0).is_some() => {

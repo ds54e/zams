@@ -68,7 +68,7 @@ fn dialect(path: &Path, src: &str) -> &'static str {
         }
         let command = split(card).0;
         if in_control {
-            in_control = !command.eq_ignore_ascii_case(".endc");
+            in_control = !zams_solve::SpiceTemplate::is_control_end(command);
             continue;
         }
         if command.eq_ignore_ascii_case(".control") {

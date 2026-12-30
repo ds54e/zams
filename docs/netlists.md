@@ -182,7 +182,8 @@ SPICE ignores case. Use `meg` for 10⁶, `k` for 10³, `m` or `M` for 10⁻³, `
 ### Source and model behavior
 
 Write analysis cards with a leading dot, for example `.dc` or `.tran`.
-Inside `.control` use `dc` or `tran`. Outside that block, `Dc out 0 dm`
+Inside `.control` use `dc` or `tran`. End the block with `.endc`, `.endctl`
+or `.endcontrol`. Outside that block, `Dc out 0 dm`
 names a diode, `Tran` can name a transmission line and `Stb` can name a switch.
 
 Both `D1 out 0` and `D1 out 0 dm` are valid. If a model-less diode's second

@@ -837,7 +837,7 @@ impl ControlBlock {
                 continue;
             }
             let (cmd, args) = split(text);
-            let end = cmd.eq_ignore_ascii_case(".endc");
+            let end = zams_solve::SpiceTemplate::is_control_end(cmd);
             if cmd.eq_ignore_ascii_case(".control") {
                 return Err(format!("{origin}: nested .control (opened at {opening})").into());
             }
@@ -1285,7 +1285,7 @@ impl Comments {
                 && c == '$'
                 && !self.sequential
                 && (previous.is_some() || !out.trim().is_empty())
-                && !split(&out).0.eq_ignore_ascii_case(".endc")
+                && !zams_solve::SpiceTemplate::is_control_end(split(&out).0)
                 && chars
                     .peek()
                     .is_some_and(|&(_, ch)| ch.is_ascii_alphanumeric() || "_&{#?(".contains(ch))
@@ -1340,6 +1340,31 @@ impl Comments {
 mod tests {
     use crate::{cards::Cards, Result, Scratch};
     use std::fs;
+
+    #[test]
+    fn control_end_aliases_close_only_on_complete_commands() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("control.sp");
+        for end in [".EndControl", ".endctl"] {
+            for header in ["title", "simulator lang=spice"] {
+                fs::write(
+                    &path,
+                    format!("{header}\nV1 a 0 1\n.control\nop\n{end} $done\nR1 a 0 1k\n.end"),
+                )?;
+                let mut cards = Cards::default();
+                cards.read_root(&path, &mut Default::default())?;
+                assert!(cards.control.present);
+            }
+        }
+        for end in [".endcontrol extra", ".endctrlong"] {
+            fs::write(&path, format!("title\n.control\nop\n{end}\n.endc\n.end"))?;
+            let err = Cards::default()
+                .read_root(&path, &mut Default::default())
+                .unwrap_err();
+            assert!(err.to_string().contains(end), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn control_parsing_uses_the_deck_invocation() -> Result<()> {

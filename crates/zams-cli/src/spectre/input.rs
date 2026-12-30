@@ -1144,7 +1144,7 @@ impl<'i> Reader<'i> {
                     self.flat.control_blocks.push(start..self.flat.lines.len());
                     previous = None;
                 }
-                _ if spice && cmd.eq_ignore_ascii_case(".endc") => {
+                _ if spice && SpiceTemplate::is_control_end(cmd) => {
                     return Err(at(error(format!("invalid {}", line.text))));
                 }
                 _ if line.is_include() => {

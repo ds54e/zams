@@ -232,10 +232,14 @@ fn read<T: AsRef<str>>(
         {
             continue;
         }
+        if SpiceTemplate::is_control_end(cmd) {
+            control = false;
+            continue;
+        }
         let cmd = if control {
             let cmd = cmd.to_ascii_lowercase();
             match cmd.as_str() {
-                ".control" | ".endc" | "pre_osdi" => cmd,
+                ".control" | "pre_osdi" => cmd,
                 _ => match control_analysis(&cmd) {
                     Some(name) => name.into(),
                     None => continue,
@@ -246,7 +250,6 @@ fn read<T: AsRef<str>>(
         };
         match cmd.as_str() {
             ".control" => control = true,
-            ".endc" => control = false,
             ".end" => break,
             _ if SpiceTemplate::is_include(&cmd, args) || cmd == "pre_osdi" => {
                 let (file, section) = if cmd == ".lib" {
@@ -943,6 +946,13 @@ pub struct SpiceTemplate {
     declared_temper: bool,
 }
 impl SpiceTemplate {
+    /// Recognize SPICE control block terminators as complete, case-insensitive words.
+    pub fn is_control_end(cmd: &str) -> bool {
+        [".endc", ".endctl", ".endcontrol"]
+            .iter()
+            .any(|end| cmd.eq_ignore_ascii_case(end))
+    }
+
     /// A dotless include can also name a current source. Only a single
     /// quoted file or an explicit path disambiguates that spelling.
     pub fn is_include(cmd: &str, args: &str) -> bool {
@@ -3904,6 +3914,24 @@ R1 aux 0 {V2}
                 assert_eq!(deck.parameters["copy"], 1000.);
                 assert_eq!(deck.elements()[0].args, [value]);
                 assert_eq!(deck.elements()[1].args, ["1000"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn control_end_aliases_resume_circuit_parsing() -> Result<()> {
+        for end in [".endc", ".EndCtl", ".ENDCONTROL"] {
+            let cards = format!("V1 a 0 1\n.control\nop\n{end} $done\nR1 a 0 1k\n.end");
+            let deck = parse_spice_str(&format!("title\n{cards}"), None)?;
+            let mixed = parse_spice_str(&format!("simulator lang=spice\n{cards}"), None)?;
+            for circuit in [
+                crate::parse_netlist(&cards)?,
+                deck.builtin_builder()?.build()?,
+                mixed.builtin_builder()?.build()?,
+            ] {
+                let x = circuit.dc(0., &Backend::Auto)?;
+                assert!((x[circuit.branch("v1").unwrap().0] + 1e-3).abs() < 1e-15);
             }
         }
         Ok(())

@@ -1353,9 +1353,10 @@ impl SpiceComments {
                 || cmd.eq_ignore_ascii_case("pre_osdi");
             self.directive_dollar = cmd.starts_with('.')
                 && (self.pending_path
+                    || SpiceTemplate::is_control_end(cmd)
                     || [
                         ".endl", ".ends", ".eom", ".global", ".param", ".params", ".func",
-                        ".control", ".endc",
+                        ".control",
                     ]
                     .iter()
                     .any(|k| cmd.eq_ignore_ascii_case(k)));
@@ -1917,7 +1918,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
         match cmd {
             Some(".control") => control = true,
-            Some(".endc") => {
+            Some(cmd) if SpiceTemplate::is_control_end(cmd) => {
                 control = false;
                 lines.push((Cow::Borrowed(""), false));
                 continue;

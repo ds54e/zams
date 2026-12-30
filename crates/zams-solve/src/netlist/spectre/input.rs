@@ -469,7 +469,7 @@ impl Reader<'_> {
                     }
                     previous = None;
                 }
-                _ if spice && cmd.eq_ignore_ascii_case(".endc") => {
+                _ if spice && super::SpiceTemplate::is_control_end(cmd) => {
                     if control.take().is_none() {
                         return Err(at(error("unmatched .endc")));
                     }
