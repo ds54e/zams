@@ -2,6 +2,8 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+**Upcoming Spectre compatibility change.** Spectre `tran` now requires `start` to be omitted or a literal zero. Replace `start=tstart` with `start=0` even when `tstart` evaluates to zero. Use `outputstart` to delay samples while integrating from zero.
+
 ## 0.67.0 (2026-12-30)
 
 Zams adds bitwise-identical sparse solver and static-Newton optimizations, analytical verification checks, over 90 bug fixes across netlists, RF, co-simulation and signoff workflows, and a redesigned README and documentation index. See the [release notes](.github/release-notes/v0.67.0.md) for details.

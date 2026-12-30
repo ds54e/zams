@@ -121,7 +121,7 @@ Spectre `tran` integrates from time zero. Omit `start` or specify a literal zero
 
 ## Transient verification with ngspice
 
-Transient queries use print times and stop time. Recordings include the initial state if `TSTART` is zero. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
+With `TSTART` zero, `zams sim --probe` starts at the first positive print time. Recordings such as `zams deck.scs -o trace.csv` also include the initial state at zero. Both include the stop time. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
 
 With ngspice available, run `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` from the example directory. Keep source, units and time grid fixed. For saved reference CSVs use the [check manifest](checks.md#check-manifest-v2).
 

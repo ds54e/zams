@@ -2614,19 +2614,36 @@ C1 (a 0) capacitor c=1n
 ic a=1
 t1 tran start=1u stop=2u step=0.5u";
     let sim = |s: &str| run_with_extension("sim", s, "scs", &["--probe", "v(a)"]);
-    let bad = sim(deck);
-    assert_eq!(bad.status.code(), Some(3), "{bad:?}");
-    assert!(bad.stdout.is_empty());
-    let err = String::from_utf8_lossy(&bad.stderr);
-    assert!(
-        err.contains("tran start") && err.contains("outputstart"),
-        "{err}"
-    );
+    let symbolic = deck
+        .replace("ic a=1", "parameters tstart=0\nic a=1")
+        .replace("start=1u", "start=tstart");
+    for bad in [sim(deck), sim(&symbolic)] {
+        assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+        assert!(bad.stdout.is_empty());
+        let err = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            err.contains("tran start") && err.contains("outputstart"),
+            "{err}"
+        );
+    }
     let zero = success(sim(&deck.replace("start=1u", "start=0")));
     assert_eq!(zero, success(sim(&deck.replace("start=1u", ""))));
     let delayed = success(sim(&deck.replace("start=", "outputstart=")));
-    assert_eq!(delayed.lines().count(), 4);
-    assert_eq!(delayed.lines().nth(1), zero.lines().nth(2));
+    // Standalone sim queries start at the first positive print time.
+    // A deck recording (-o) would also include the t=0 initial state.
+    let times = |csv: &str| {
+        let mut rows = csv.lines();
+        assert_eq!(rows.next(), Some("time_s,v(a)"));
+        rows.map(|row| row.split_once(',').unwrap().0.parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times(&zero), [0.5e-6, 1e-6, 1.5e-6, 2e-6]);
+    assert_eq!(times(&delayed), [1e-6, 1.5e-6, 2e-6]);
+    // Delaying output must preserve every time and voltage byte from 1 us on.
+    assert!(
+        delayed.lines().skip(1).eq(zero.lines().skip(2)),
+        "{zero}\n{delayed}"
+    );
 }
 
 #[test]
