@@ -1002,12 +1002,30 @@ fn issue_1013_file_pwl_keeps_vertical_steps_in_both_dialects() {
 }
 
 #[test]
+fn issue_1490_folded_resistance_keeps_noise_temperature() {
+    let noise = |card| {
+        let deck = Deck::new(&format!(
+            "resistor noise
+I1 0 a DC 0 AC 1
+R1 a 0 {card}
+.noise V(a) I1 lin 3 1k 3k
+.end"
+        ));
+        output(deck.run("noise", &[]))
+    };
+    let heated = noise("R=1024 dtemp=50");
+    assert_ne!(heated, noise("R=1024"));
+    assert_eq!(noise("R={1024 + 0*abs(v(a))} dtemp=50"), heated);
+}
+
+#[test]
 fn issue_1490_folded_behavioral_resistance_has_no_scalar_sensitivity() {
     let deck = Deck::new(
         "folded resistance
 V1 in 0 1
 R1 in out R={1024 + 0*abs(v(in))}
 R2 out 0 1k
+R3 out 0 R={1024 + 0*abs(v(out))} dtemp=50
 .sens v(out)
 .end",
     );

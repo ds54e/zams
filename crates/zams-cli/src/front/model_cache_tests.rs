@@ -663,20 +663,16 @@ fn resistance_zero_folding_preserves_unknown_branch_errors() -> Result<()> {
 #[test]
 fn resistance_zero_folding_keeps_dtemp_noise_temperature() -> Result<()> {
     let input = cards(".temp 35\nR1 a 0 R={64 + 0*abs(v(a))} dtemp=7");
-    let (_, extra, ..) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
-    let [(
-        Extra::Behavior {
-            kind: crate::devices::BehaviorKind::Resistance { kelvin, .. },
-            expr,
-            ..
-        },
-        _,
-    )] = extra.as_slice()
-    else {
-        panic!("expected device-specific thermal noise")
+    let (_, extra, _, _, _, _, rf, ..) =
+        Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
+    let [(Extra::Resistor(name, _, Resistance::Folded(r)), _)] = extra.as_slice() else {
+        panic!("expected a folded resistor")
     };
-    assert_eq!(kelvin.to_bits(), (42_f64 + 273.15).to_bits());
-    assert_eq!(expr.constant_value()?, 64.);
+    assert_eq!(*r, 64.);
+    assert_eq!(
+        rf.resistor_kelvin[name].to_bits(),
+        (42_f64 + 273.15).to_bits()
+    );
     Ok(())
 }
 

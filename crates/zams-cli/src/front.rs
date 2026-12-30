@@ -10740,10 +10740,8 @@ impl<'a> Expansion<'a> {
                 fold_resistance_zeros(&mut resistance);
             }
             let factor = factor / m / scope.multiplier;
-            // A linear extra uses ambient temperature for thermal noise.
-            if temp == circuit_temp
-                && resistance.independent(false)
-                && !self.passives.noise.contains_key(&scope.name(&cmd))
+            // The linear stamp reads any local temperature from resistor_kelvin.
+            if resistance.independent(false) && !self.passives.noise.contains_key(&scope.name(&cmd))
             {
                 let r = resistance.value(&[], 0.) * factor;
                 if exact_linear_resistance(r) {

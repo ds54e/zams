@@ -1310,11 +1310,15 @@ pub fn stamp(
                 if let Some(Observer::ResistorNoise(owners)) = &mut observer {
                     owners.insert(NoiseStamp::Resistor(b.resistor_count()), name.clone());
                 }
-                match *resistance {
-                    Resistance::Card(r) => {
-                        b.named_spice_resistor(name, p, n, r, resistor_kelvin.get(name).copied())?;
+                match (*resistance, resistor_kelvin.get(name).copied()) {
+                    (Resistance::Card(r), kelvin) => {
+                        b.named_spice_resistor(name, p, n, r, kelvin)?
                     }
-                    Resistance::Folded(r) => b.spice_resistor(p, n, r),
+                    // A folded law has a noise temperature but no scalar .sens parameter.
+                    (Resistance::Folded(r), Some(kelvin)) => {
+                        b.spice_resistor_at(p, n, r, kelvin)?
+                    }
+                    (Resistance::Folded(r), None) => b.spice_resistor(p, n, r),
                 }
             }
             Extra::Mos1(pins, instance, name, _) => {
