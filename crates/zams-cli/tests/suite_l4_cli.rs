@@ -838,6 +838,60 @@ R2 o 0 1k
     }
 
     #[test]
+    fn bsim4_noise_selection_preserves_the_autonomous_tank_orbit() {
+        let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        if !lib.is_file() {
+            return;
+        }
+        let lib = lib.canonicalize().unwrap();
+        let bench = Bench::new();
+        let deck = "Cross-coupled BSIM4 tank
+Vdd vdd 0 1.2
+L1 vdd a 1n
+L2 vdd b 1n
+R1 vdd a 104
+R2 vdd b 104
+C1 a 0 0.8p
+C2 b 0 0.8p
+M1 a b t 0 nm w=20u l=0.13u nf=4
+M2 b a t 0 nm w=20u l=0.13u nf=4
+Rt t 0 100
+Ik a b PWL(0 0 0.01n 0 0.02n 2m 0.05n 2m 0.06n 0)
+.model nm nmos level=14 version=4.8 toxe=2.4n vth0=0.35 u0=0.04 rdsw=150 cgso=2e-10 cgdo=2e-10 tnoimod=1
+.tran 0.5p 40n
+.end";
+        let common = [
+            "--autonomous",
+            "tank.sp",
+            "--probe",
+            "v(a,b)",
+            "--fund",
+            "5.4g",
+            "--harmonics",
+            "31",
+            "--osdi",
+            lib.to_str().unwrap(),
+        ];
+        let orbit = |deck: &str| {
+            bench.write("tank.sp", deck);
+            let args = [&["hb"][..], &common, &["--report", "summary"]].concat();
+            let out = bench.one_and_four(&args, 0);
+            let csv = std::str::from_utf8(&out.stdout).unwrap();
+            let data = numbers(csv.lines().nth(1).unwrap().split_once("\",").unwrap().1);
+            (data[0], data[2])
+        };
+        let (f0, a0) = orbit(&deck.replace("tnoimod=1", "tnoimod=0"));
+        let (f1, a1) = orbit(deck);
+        // Shooting gives 5.38960 GHz and 0.19430 V on one side of the tank.
+        assert!((f1 - 5.38960e9).abs() < 1e5 && (a1 - 0.38860).abs() < 5e-4);
+        assert!((f0 - f1).abs() < 2e3 && (a0 - a1).abs() < 1e-4);
+        let args = [&["mc"][..], &common, &["--runs", "2", "--seed", "1"]].concat();
+        let out = bench.one_and_four(&args, 0);
+        let csv = std::str::from_utf8(&out.stdout).unwrap();
+        assert_eq!(csv.lines().filter(|line| line.contains(",ok,")).count(), 2);
+    }
+
+    #[test]
     fn autonomous_phase_noise_requires_resolved_conversion_1922() {
         let bench = Bench::new();
         bench.write(

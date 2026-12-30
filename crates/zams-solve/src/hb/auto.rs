@@ -405,6 +405,11 @@ enum Stage {
     Free { lo: f64, hi: f64, dg_dhalf: f64 },
 }
 
+enum LinearRhs<'a> {
+    Newton(&'a [Vec<Z>]),
+    Slope(&'a [Vec<Z>]),
+}
+
 // The ladder, free solve and slope checks visit the same phase grid.
 #[derive(Default)]
 struct OscillatorWorkspace {
@@ -592,8 +597,15 @@ impl Oscillator {
             scratch.precondition_newton(blocks, &e.residual);
             guard.begin(&scratch.rhs)?;
             blocks.linear_solves += 1;
-            self.solve_step(blocks, stage, &e.jacobians, column, &e.residual, scratch)
-                .map_err(|e| guard.linear_failure(e))?;
+            self.solve_step(
+                blocks,
+                stage,
+                &e.jacobians,
+                column,
+                LinearRhs::Newton(&e.residual),
+                scratch,
+            )
+            .map_err(|e| guard.linear_failure(e))?;
             project_zeros(&mut scratch.matvec.input, &self.zeros);
             project_zeros(&mut scratch.matvec.input[..1], &self.dc_open);
             scratch.matvec.grid.spare.jacobians = e.jacobians;
@@ -660,8 +672,14 @@ impl Oscillator {
         self.system
             .product_into(&direction, &jacobians, &mut scratch.matvec.grid, &mut rhs);
         self.transform(&mut rhs[1], stage, 0.);
-        scratch.precondition_newton(blocks, &rhs);
-        self.solve_step(blocks, stage, &jacobians, column, &rhs, scratch)?;
+        self.solve_step(
+            blocks,
+            stage,
+            &jacobians,
+            column,
+            LinearRhs::Slope(&rhs),
+            scratch,
+        )?;
         let slope = scratch.matvec.input[1][p].re;
         if !slope.is_finite() || slope <= 0. {
             return Err(error("unresolved or unstable Kurokawa conductance slope"));
@@ -671,8 +689,14 @@ impl Oscillator {
         // to B = seed.slope. All other harmonic voltages respond freely.
         direction[1][p] = Z::default();
         direction[1][self.probe.row] = Z::new(0., 1.);
-        scratch.precondition_newton(blocks, &direction);
-        self.solve_step(blocks, stage, &jacobians, column, &direction, scratch)?;
+        self.solve_step(
+            blocks,
+            stage,
+            &jacobians,
+            column,
+            LinearRhs::Slope(&direction),
+            scratch,
+        )?;
         let db_deta = self.seed.slope / scratch.matvec.input[1][p].im;
         if !db_deta.is_finite() || db_deta <= 0. {
             return Err(error("unresolved or unstable Kurokawa susceptance slope"));
@@ -686,7 +710,7 @@ impl Oscillator {
         stage: Stage,
         jacobians: &[Jacobian],
         column: &[Vec<Z>],
-        rhs: &[Vec<Z>],
+        rhs: LinearRhs<'_>,
         scratch: &mut HbGmresScratch,
     ) -> Result<()> {
         let multiply = |v: &mut Spectrum, grid: &mut PhaseGrid, r: &mut Spectrum| {
@@ -702,28 +726,32 @@ impl Oscillator {
             }
             self.transform(&mut r[1], stage, di);
         };
-        match scratch.solve(blocks, 1e-6, 32, multiply) {
-            Err(e) if gmres_exhausted(&e) => {
-                // A high-Q motional branch amplifies cancellation in the
-                // recomputed product M^-1 Jv. Retry J M^-1 y = b so GMRES
-                // checks the original equations at the same tolerance.
-                let mut work = Vec::new();
-                let mut product = Spectrum::new();
-                let mut inverse = |v: &[f64], x: &mut Spectrum| {
-                    unpack_into(v, blocks.pattern.n, x);
-                    blocks.solve_into(x, &mut work);
-                };
-                let x = &mut scratch.matvec.input;
-                let y = gmres(&pack(rhs), 1e-14, 1e-6, |v, out| {
-                    inverse(v, x);
-                    multiply(x, &mut scratch.matvec.grid, &mut product);
-                    pack_into(&product, out);
-                })?;
-                inverse(&y, x);
-                Ok(())
-            }
-            result => result,
-        }
+        let (rhs, rtol) = match rhs {
+            LinearRhs::Newton(rhs) => match scratch.solve(blocks, 1e-6, 32, multiply) {
+                // A high-Q motional branch can stall the left-preconditioned solve.
+                Err(e) if gmres_exhausted(&e) => (rhs, 1e-6),
+                result => return result,
+            },
+            // The slopes decide stability without a subsequent Newton residual
+            // check. Internal device rows can dominate the preconditioned norm
+            // and leave even the sign of the probe response unresolved.
+            LinearRhs::Slope(rhs) => (rhs, 1e-10),
+        };
+        // Right preconditioning checks J M^-1 y = b in the original equations.
+        let mut work = Vec::new();
+        let mut product = Spectrum::new();
+        let mut inverse = |v: &[f64], x: &mut Spectrum| {
+            unpack_into(v, blocks.pattern.n, x);
+            blocks.solve_into(x, &mut work);
+        };
+        let x = &mut scratch.matvec.input;
+        let y = gmres(&pack(rhs), 1e-14, rtol, |v, out| {
+            inverse(v, x);
+            multiply(x, &mut scratch.matvec.grid, &mut product);
+            pack_into(&product, out);
+        })?;
+        inverse(&y, x);
+        Ok(())
     }
 
     fn orbit(
