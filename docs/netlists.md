@@ -118,8 +118,12 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   and skips inline `dc param=` scans. BSIM3v3 needs a matching OSDI provider.
   See [built-in BSIM4](pdk.md#built-in-bsim4) for supported level 54 and 14 SPICE cards.
 * **HSPICE** accepts single-quoted expressions, `temper`, E-source `vol=`,
-  G-source `cur=`, POLY and `.alter`. In detected HSPICE decks, `GND!` and
-  `GROUND` also name node zero. Use `zams compat DECK` to validate
+  G-source `cur=`, POLY and `.alter`. Linear E and G sources may include the
+  `VCVS` and `VCCS` keywords, respectively. In detected HSPICE decks, `GND!`
+  and `GROUND` also name node zero. A formal subcircuit pin shadows the
+  matching alias throughout that cell, including cards read from files. For example,
+  with `.subckt load p gnd!` and `X1 out bias load`, `gnd!` connects to
+  `bias` and `ground` still denotes zero. Use `zams compat DECK` to validate
   `.data` tables, `sweep monte=N` and `sweep optimize=opt1` before a direct run.
   The `accurate` preset supplies
   `reltol=1e-5 abstol=1e-13 vntol=1e-7` unless explicitly set. Output

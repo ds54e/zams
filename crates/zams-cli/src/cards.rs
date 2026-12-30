@@ -1742,6 +1742,15 @@ impl Cards {
         cache: &mut CardCache,
         replay: &mut IncludeReplay,
     ) -> Result<Self> {
+        Self::included_with_ports(include, cache, replay, Default::default())
+    }
+
+    pub(crate) fn included_with_ports(
+        include: &Include<'_>,
+        cache: &mut CardCache,
+        replay: &mut IncludeReplay,
+        ports: commercial::GroundPorts,
+    ) -> Result<Self> {
         let origin = include.origin;
         let mut cards = Self {
             invocation: cache.invocation,
@@ -1750,7 +1759,7 @@ impl Cards {
         };
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(include, &mut stack, cache, Some(replay))?;
-        commercial::lower(&mut cards, cache.dialect)?;
+        commercial::lower(&mut cards, cache.dialect, ports)?;
         if let Some(sources) = &cache.control_sources {
             cards.lines = cards.control_declarations(sources, &BTreeMap::new());
         } else {
@@ -2109,7 +2118,7 @@ impl Cards {
                 }
             }
         }
-        commercial::lower(cards, cache.dialect)?;
+        commercial::lower(cards, cache.dialect, Default::default())?;
         cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
             let mut trimmed = CardCache {
@@ -2961,6 +2970,10 @@ pub(crate) struct CardCache {
 }
 
 impl CardCache {
+    pub(crate) fn hspice(&self) -> bool {
+        self.dialect == "hspice"
+    }
+
     // Grid selection can read an include before point elaboration. Match
     // its command language and skip analyses already scheduled by batch.
     pub(crate) fn inherit_context(&mut self, root: &Self) {

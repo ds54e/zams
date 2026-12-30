@@ -268,6 +268,7 @@ pub(crate) enum TransientProbes {
 }
 
 pub(super) struct LoadedDeck {
+    hspice: bool,
     pub info: Option<crate::analysis::info::Request>,
     pub geometry_scale: f64,
     pub selected_cells: Vec<crate::front::BinCell>,
@@ -513,6 +514,7 @@ impl LoadedDeck {
             && self.coupled_windings == other.coupled_windings
             && self.current_multipliers == other.current_multipliers
             && self.aliases == other.aliases
+            && self.hspice == other.hspice
             && self.uic == other.uic
             && self.line_domain == other.line_domain
             && self.periodic_stb == other.periodic_stb
@@ -676,6 +678,9 @@ impl LoadedDeck {
         saved
     }
     pub fn node_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+        if self.hspice && crate::cards::commercial::hspice_ground(name) {
+            return Ok("0");
+        }
         if !name.contains(['.', '%']) {
             return Ok(name);
         }
@@ -1491,6 +1496,7 @@ pub(super) fn single_point(
 }
 
 pub(super) struct DeckPlan<'a> {
+    hspice: bool,
     #[cfg(feature = "embedded")]
     embedded: bool,
     stitched: &'a crate::rc::stitch::Origins,
@@ -2005,6 +2011,7 @@ impl<'a> DeckPlan<'a> {
         Ok(Self {
             #[cfg(feature = "embedded")]
             embedded: cards.embedded,
+            hspice: cards.preloaded.hspice(),
             stitched: &cards.stitched,
             deferred_sources,
             requested: match (cards.invocation.command, cards.analysis.as_deref()) {
@@ -2630,6 +2637,7 @@ impl<'a> DeckPlan<'a> {
         deck.capacitor_ic = startup.capacitors;
         deck.frequency_lines = self.line_domain == crate::mtline::Domain::Frequency;
         let mut loaded = LoadedDeck {
+            hspice: self.hspice,
             info,
             geometry_scale,
             selected_cells,

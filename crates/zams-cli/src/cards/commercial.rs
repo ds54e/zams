@@ -1,6 +1,10 @@
 //! Normalize commercial cards while the physical source site is available.
 use super::{split, take_scalar_option, Cards};
-use crate::{front::located, Result};
+use crate::{
+    devices::poly,
+    front::{self, located},
+    Result,
+};
 
 // Read only after conditional includes and alter overlays have been selected.
 pub(crate) fn hierarchy_option(cmd: &str, args: &str) -> bool {
@@ -22,7 +26,6 @@ pub(crate) fn global_precedence(args: &str) -> Result<bool> {
 // Keep model names and scalar operands out of node alias handling. Return
 // slices so that a rewrite preserves the spelling of every other field.
 fn node_names(text: &str) -> Vec<&str> {
-    use crate::front;
     let (cmd, args) = split(text);
     let cmd = super::lowercase(cmd);
     let fields = front::comma_fields(args).unwrap_or_default();
@@ -46,18 +49,53 @@ fn node_names(text: &str) -> Vec<&str> {
             }
             pins.len().saturating_sub(1)
         }
-        _ if cmd.starts_with(['s', 't', 'e', 'g']) => 4,
+        _ if cmd.starts_with(['e', 'g']) => {
+            // POLY controls can mix grouped and ungrouped node pairs.
+            // Stop before the coefficients, even when they are names.
+            if let Some(card) = front::source_prefix(args)
+                .ok()
+                .and_then(|(_, law)| poly::arguments(law))
+                .and_then(|args| poly::parse(args).ok())
+            {
+                pins.truncate(2);
+                pins.extend(card.controls.into_iter().flatten());
+                pins.len()
+            } else {
+                4
+            }
+        }
+        _ if cmd.starts_with(['s', 't']) => 4,
         _ if cmd.starts_with('q') && pos.first().is_some_and(|s| s.starts_with('(')) => {
             front::terminal_fields(pos[0]).count()
         }
-        _ if cmd.starts_with(['j', 'q']) => 3,
+        _ if cmd.starts_with('q') => {
+            // Q c b e [substrate] model [area] [off]. A three-pin
+            // device's model can itself be named GROUND.
+            let pos = match pos {
+                [rest @ .., flag] if flag.eq_ignore_ascii_case("off") => rest,
+                _ => pos,
+            };
+            match pos {
+                [_, _, _, _, area]
+                    if area.starts_with(['{', '\'', '(']) || crate::expr::scalar(area).is_ok() =>
+                {
+                    3
+                }
+                [_, _, _, _, _, ..] => 4,
+                _ => 3,
+            }
+        }
+        _ if cmd.starts_with('j') => 3,
         _ if cmd.starts_with(['r', 'c', 'l', 'd', 'v', 'i', 'b', 'h', 'f', 'w', 'p', 'y']) => 2,
         _ => 0,
     };
     pins.truncate(count);
     // Voltage references can name ground even without a device connected to it.
     for (name, rest) in front::function_sites(args) {
-        if name.eq_ignore_ascii_case("v") {
+        if matches!(
+            super::lowercase(name).as_ref(),
+            "v" | "vm" | "vdb" | "vp" | "vi" | "vr"
+        ) {
             if let Some((nodes, _)) = rest.split_once(')') {
                 pins.extend(front::terminal_fields(nodes));
             }
@@ -66,13 +104,110 @@ fn node_names(text: &str) -> Vec<&str> {
     pins
 }
 
-pub(super) fn hspice_ground(name: &str) -> bool {
-    name.eq_ignore_ascii_case("gnd!") || name.eq_ignore_ascii_case("ground")
+pub(crate) fn hspice_ground(name: &str) -> bool {
+    GroundPorts::default().is_ground(name)
 }
 
-fn bind_hspice_ground(cards: &mut Cards) {
+// A formal pin takes its connection from the caller. Only that spelling
+// shadows the alias, and only in this cell and its included cards.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct GroundPorts {
+    gnd_bang: bool,
+    ground: bool,
+}
+
+impl GroundPorts {
+    pub(crate) fn new(has_port: impl Fn(&str) -> bool) -> Self {
+        Self {
+            gnd_bang: has_port("gnd!"),
+            ground: has_port("ground"),
+        }
+    }
+
+    fn header(args: &str) -> Self {
+        let name = front::subckt_name(args);
+        let fields = front::comma_fields(&args[name.len()..]).unwrap_or_default();
+        let (pos, _) = front::parameters::split_assignments(&fields);
+        Self::new(|alias| {
+            pos.iter()
+                .flat_map(|s| front::terminal_fields(s))
+                .any(|p| p.eq_ignore_ascii_case(alias))
+        })
+    }
+
+    fn is_ground(self, pin: &str) -> bool {
+        (!self.gnd_bang && pin.eq_ignore_ascii_case("gnd!"))
+            || (!self.ground && pin.eq_ignore_ascii_case("ground"))
+    }
+}
+
+#[test]
+fn issue_1466_hspice_bjt_substrate_is_a_terminal() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("q.sp");
+    std::fs::write(
+        &path,
+        "* BJT\n.option post
+.model np npn
+.model ground npn
+Q1 c b e gnd! np
+Q2 c b e GROUND np 2
+Q3 (c b e ground) np
+Q4 c b e ground 2
+.end",
+    )?;
+    let cards = Cards::load(&path)?;
+    let deck = crate::front::Template::new(&cards, 0)?
+        .elaborate(0, &mut Default::default())?
+        .0;
+    assert_eq!(deck.elements().len(), 4);
+    for q in deck.elements() {
+        assert_eq!(q.nodes[3], "0");
+    }
+    assert_eq!(deck.elements()[3].args[0], "ground");
+    Ok(())
+}
+
+// The linear E/G readers expect a control pair followed by a gain. Only
+// discard the optional keyword if both are present after it. VCVS and
+// VCCS are legal control node names as well.
+fn without_source_keyword(cmd: &str, args: &str) -> Option<String> {
+    let keyword = match cmd.as_bytes().first()?.to_ascii_lowercase() {
+        b'e' => "vcvs",
+        b'g' => "vccs",
+        _ => return None,
+    };
+    let ([p, n], law) = front::source_prefix(args).ok()?;
+    let (word, rest) = super::positional(law);
+    if !word.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let (_, gain) = front::source_prefix(rest).ok()?;
+    let fields = front::comma_fields(gain).ok()?;
+    let (pos, _) = front::parameters::split_assignments(&fields);
+    if pos.is_empty() || matches!(pos[0], "+" | "-" | "*" | "/" | "^") {
+        return None;
+    }
+    Some(format!("{cmd} {p} {n} {rest}"))
+}
+
+fn bind_hspice_ground(cards: &mut Cards, mut ports: GroundPorts) {
+    let mut scopes = Vec::new();
     for line in &mut cards.lines {
         let text = &mut line.text;
+        let (cmd, args) = split(text);
+        if cmd.eq_ignore_ascii_case(".subckt") {
+            scopes.push(ports);
+            ports = GroundPorts::header(args);
+            continue;
+        }
+        if cmd.eq_ignore_ascii_case(".ends") {
+            ports = scopes.pop().unwrap_or_default();
+            continue;
+        }
+        if let Some(card) = without_source_keyword(cmd, args) {
+            *text = card;
+        }
         if !text
             .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','))
             .any(hspice_ground)
@@ -81,7 +216,7 @@ fn bind_hspice_ground(cards: &mut Cards) {
         }
         let mut ranges = node_names(text)
             .into_iter()
-            .filter(|pin| hspice_ground(pin))
+            .filter(|pin| ports.is_ground(pin))
             .filter_map(|pin| text.substr_range(pin))
             .collect::<Vec<_>>();
         ranges.sort_unstable_by_key(|r| r.start);
@@ -121,9 +256,9 @@ fn bind_ltspice_globals(cards: &mut Cards) {
     }
 }
 
-pub(super) fn lower(cards: &mut Cards, dialect: &str) -> Result<()> {
+pub(super) fn lower(cards: &mut Cards, dialect: &str, ports: GroundPorts) -> Result<()> {
     if dialect == "hspice" {
-        bind_hspice_ground(cards);
+        bind_hspice_ground(cards, ports);
     } else if dialect == "ltspice" {
         bind_ltspice_globals(cards);
     }

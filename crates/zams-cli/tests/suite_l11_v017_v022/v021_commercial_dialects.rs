@@ -1378,6 +1378,122 @@ R2 a {name} 1k
 }
 
 #[test]
+fn issue_1466_hspice_control_pairs_bind_ground_aliases() {
+    let dir = test_dir::create("hspice-controls");
+    let path = dir.join("controls.sp");
+    for (card, expected) in [
+        ("E1 out 0 POLY(2) a gnd! b ground 0 1 2", 5.),
+        ("G1 0 out POLY(2) (a,GROUND) (b,GND!) 0 1m 2m", 5.),
+        ("E1 out 0 VCVS a ground 2", 2.),
+        ("G1 0 out VCCS b gnd! 2m", 4.),
+        ("E1 out 0 vcvs GND! 2", 6.),
+    ] {
+        let src = format!(
+            "* controlled sources
+.option post
+Va a 0 1
+Vb b 0 2
+Vc vcvs 0 3
+{card}
+R1 out 0 1k
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1466_hspice_formal_ground_port_uses_callers_node() {
+    let dir = test_dir::create("hspice-ports");
+    let path = dir.join("ports.sp");
+    for (formal, other) in [("gnd!", "ground"), ("GROUND", "GND!")] {
+        let src = format!(
+            "* the other alias still denotes zero, including after .ends
+.option post
+V1 in 0 3
+X1 out in cell
+.subckt cell a {formal}
+R1 a {formal} 1k
+R2 a {other} 1k
+.ends
+R3 out {formal} 1k
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, 1.);
+    }
+    // The same deferred file is lowered once per distinct port binding.
+    fs::write(dir.join("leg.inc"), "R1 a gnd! 1k\n").unwrap();
+    check_divider(
+        &path,
+        "* shared include
+.option post
+V1 in 0 2
+X1 out in upper
+X2 out lower
+.subckt upper a GND!
+.include leg.inc
+.ends
+.subckt lower a
+.include leg.inc
+.ends
+.tran 1n 10n
+.end",
+        1.,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1466_hspice_voltage_probes_resolve_ground_aliases() {
+    let dir = test_dir::create("hspice-probes");
+    let path = dir.join("probes.sp");
+    fs::write(&path, "* probes\n.option post\nV1 x 0 2\n.tran 1n 2n\n.end").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("sim")
+        .arg(&path)
+        .args(["--probe", "v(gnd!),v(x,GROUND)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let csv = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(csv.lines().count(), 3, "{csv}");
+    for row in csv.lines().skip(1) {
+        let values: Vec<_> = row
+            .split(',')
+            .skip(1)
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(values, [0., 2.]);
+    }
+    fs::write(
+        &path,
+        "* AC references
+.option post
+V1 out 0 AC 2
+.ac lin 2 1k 2k
+.meas ac db find vdb(out,gnd!) at=1k
+.meas ac mag find vm(out,ground) at=2k
+.end",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("ac")
+        .arg(&path)
+        .args(["--probe", "v(out,gnd!)"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && log.contains("db = 6.0205999") && log.contains("mag = 2."),
+        "{out:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn issue_1467_ltspice_dollar_g_nodes_are_global_by_name() {
     let dir = test_dir::create("ltspice-global");
     let path = dir.join("rail.sp");
