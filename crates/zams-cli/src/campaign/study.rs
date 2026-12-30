@@ -493,7 +493,7 @@ fn execute(
     resume: bool,
     threads: usize,
     replay: Option<Replay>,
-) -> Result<Vec<Snapshot>> {
+) -> Result<(Vec<Snapshot>, Option<Vec<LedgerReader>>)> {
     let base = path.parent().ok_or("missing study path")?;
     let tests = s
         .tests
@@ -553,7 +553,36 @@ fn execute(
         job.grids.clone_from(r.grids);
         job.params = r.params;
         *r.result = Some(job.trial(r.run)?);
-        return Ok(snapshots);
+        return Ok((snapshots, None));
+    }
+    // A symlink or environment variable can redirect an include or PWL
+    // file while all previously hashed paths remain unchanged. Compare
+    // the freshly elaborated dependencies before reusing a complete run.
+    if resume && dir.join("study.lock.json").exists() {
+        let (previous, old, saved) = storage::read(dir)?;
+        if path == previous
+            && same_inputs(&old, s)
+            && saved
+                .iter()
+                .map(|t| &t.points)
+                .eq(snapshots.iter().map(|t| &t.points))
+        {
+            // Keep the solved grids when a report-only mask drops breakpoints.
+            if let Some(readers) = storage::complete_readers(dir, s, &saved)? {
+                validate_spec_inputs(s, &saved)?;
+                for t in &s.tests {
+                    writeln!(
+                        std::io::stderr(),
+                        "study {}: solved_chunks=0 spot_checks=0",
+                        t.name
+                    )?;
+                }
+                if old != *s {
+                    storage::save(dir, path, src, &saved)?;
+                }
+                return Ok((saved, Some(readers)));
+            }
+        }
     }
     validate_spec_inputs(s, &snapshots)?;
     // An oversized lock must not cost a solve or leave campaigns behind.
@@ -625,7 +654,7 @@ fn execute(
             readers.push(LedgerReader::read_only(&path, &fp, &points)?);
         }
     }
-    Ok(snapshots)
+    Ok((snapshots, None))
 }
 
 fn same_inputs(a: &Study, b: &Study) -> bool {
@@ -794,28 +823,10 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
             return Err("study exists, use --resume".into());
         }
         let threads = crate::analysis::threads(&flags)?;
-        if resume && dir.join("study.lock.json").exists() {
-            let (previous, old, snapshots) = storage::read(dir)?;
-            // Reuse the exact solved grids even when a revised mask drops
-            // breakpoints. A new unsolved frequency needs a capture edit.
-            if path == previous && same_inputs(&old, &study) {
-                if let Some(readers) = storage::complete_readers(dir, &study, &snapshots)? {
-                    validate_spec_inputs(&study, &snapshots)?;
-                    for t in &study.tests {
-                        writeln!(
-                            std::io::stderr(),
-                            "study {}: solved_chunks=0 spot_checks=0",
-                            t.name
-                        )?;
-                    }
-                    if old != study {
-                        storage::save(dir, &path, &src, &snapshots)?;
-                    }
-                    return reduce::report(&study, &snapshots, &readers, dir, &path);
-                }
-            }
+        let (snapshots, cached) = execute(&study, &path, &src, dir, resume, threads, None)?;
+        if let Some(readers) = cached {
+            return reduce::report(&study, &snapshots, &readers, dir, &path);
         }
-        let snapshots = execute(&study, &path, &src, dir, resume, threads, None)?;
         storage::save(dir, &path, &src, &snapshots)?;
         (path, study, snapshots)
     } else {
