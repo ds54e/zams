@@ -158,24 +158,21 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   conditions. Write `if(x>0.5,a,b)` to preserve the LTspice
   threshold when running with Zams, which tests for a nonzero condition.
 * **Touchstone** reads and causally fits 1 through 64 ports.
-  Each input is limited to 256 MiB and 16,000,000 complex matrix elements
-  across all frequencies. Triangular data counts as a full matrix.
-  Supply one terminal pair per port, in file order. For example,
-  `Y1 a 0 b 0 nport file="link.s2p"`
-  rejects any measured maximum singular value above `1 + 5e-4` before
-  fitting. The `NPORT_NON_PASSIVE` report identifies the instance, data
-  file, frequency in Hz and maximum singular value. Add `passivity=clip`
-  to project each measured matrix onto the unit spectral-norm ball.
-  The same option works on Spectre nport instances. Strict fits must
-  reach −60 dB relative RMS error. Clipped fits must reach −50 dB against
-  the projected samples. The total and each entry must pass. For reflections,
-  the same limit applies to the normalized terminal voltage and current
-  (`1 + Sii` and `1 − Sii`) near shorts and opens. These checks apply
-  on the training grid and on every fifth interior sample reserved for
-  validation in captures of six or more frequencies. The fitter discards
-  inferred port delays that shift phase by at most 1e-12 radians across
-  the measured band. This keeps phase roundoff on a flat response from
-  limiting the transient time step.
+  Each file is limited to 256 MiB and 16,000,000 complex entries across all
+  frequencies. Triangular matrices count as full. List one terminal pair per port
+  in file order. For example, `Y1 a 0 b 0 nport file="link.s2p"` rejects
+  measured singular values above `1 + 5e-4` before fitting.
+  `NPORT_NON_PASSIVE` reports the instance, file, frequency in Hz and
+  maximum singular value. In SPICE or Spectre, add `passivity=clip` to
+  project each measured matrix onto the unit spectral-norm ball.
+  Relative RMS error must be at most −60 dB for strict fits or −50 dB
+  against projected samples for clipped fits. The limit covers the full
+  matrix, each entry and the normalized terminal voltage (`1 + Sii`) and
+  current (`1 − Sii`) near shorts and opens. It applies on the training
+  grid and, for six or more frequencies, on every fifth interior sample
+  held out for validation. To keep phase roundoff on flat responses from
+  limiting the time step, Zams discards inferred port delays that shift
+  phase by at most 1e-12 radians across the measured band.
 * **Lossless T lines** accept `IC=v1,i1,v2,i2` for the differential
   voltage and inward current at each port. For example,
   `T1 a 0 b 0 Z0=50 TD=5n IC=2,0,2,0` starts charged to 2 V with
