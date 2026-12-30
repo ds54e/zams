@@ -293,20 +293,10 @@ impl Edits {
             )?;
         }
         cards.device_edits.clone_from(&self.devices);
-        for (key, edits) in &self.models {
-            let mut depth = cards::SpiceDepth::default();
-            let line = cards
-                .lines
-                .iter_mut()
-                .find(|line| {
-                    let (cmd, args) = cards::split(&line.text);
-                    depth.at_root(cmd)
-                        && cmd.eq_ignore_ascii_case(".model")
-                        && cards::split(args).0.eq_ignore_ascii_case(key)
-                })
-                .ok_or_else(|| edits.missing(key))?;
-            *line = edits.apply(line, true, |_, _| false)?;
+        if !cards.spectre.is_empty() && !self.models.is_empty() {
+            return Err("altermod cannot change a preselected Spectre model".into());
         }
+        cards.model_edits.clone_from(&self.models);
         Ok(())
     }
 }

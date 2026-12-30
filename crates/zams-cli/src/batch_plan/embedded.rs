@@ -234,6 +234,7 @@ impl Deck {
             control: Default::default(),
             batch_schedule: Default::default(),
             device_edits: BTreeMap::new(),
+            model_edits: BTreeMap::new(),
             control_blocks: Vec::new(),
             defer_controls: false,
             control_sites: Default::default(),

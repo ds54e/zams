@@ -2328,3 +2328,55 @@ print v(out)
     assert_eq!(bad.status.code(), Some(3), "{bad:?}");
     assert!(String::from_utf8_lossy(&bad.stderr).contains("nosuch"));
 }
+
+#[test]
+fn issue_1389_control_edits_override_case_and_conditional_cards() {
+    let diode = "model edits
+v1 in 0 dc 1
+r1 in out 1k
+d1 out 0 dm";
+    for (model, commands, overlay) in [
+        (
+            ".model dm d is=1e-14",
+            "",
+            ".alter leaky\n.model dm d is=1e-12",
+        ),
+        (
+            ".param hot=1\n.if (hot)\n.model dm d is=1e-12\n.else\n.model dm d is=1e-14\n.endif",
+            "alterparam hot=0\nreset\naltermod dm is=1e-10\nop\nprint v(out)",
+            "",
+        ),
+    ] {
+        let deck = format!("{diode}\n{model}\n.control\naltermod dm is=1e-10\nop\nprint v(out)\n{commands}\n.endc\n{overlay}\n.end");
+        both_modes(&deck, |_, out| {
+            let bias = printed(out, "v(out)");
+            assert_eq!(bias.len(), 2, "{out}");
+            assert!((bias[0] - 0.403528).abs() < 1e-6, "{out}");
+            assert_eq!(bias[0].to_bits(), bias[1].to_bits(), "{out}");
+        });
+    }
+    for (command, card, expected) in [
+        ("option temp=50", ".temp 85", 1.23 / 2.23),
+        ("option rshunt=1k", ".options rshunt=500", 1. / 3.),
+    ] {
+        let deck = format!(
+            "case options
+v1 in 0 dc 1
+r1 in out 1k
+r2 out 0 1k tc1=10m
+.control
+{command}
+op
+print v(out)
+.endc
+.alter local
+{card}
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            let values = printed(out, "v(out)");
+            assert_eq!(values.len(), 2, "{out}");
+            assert!(values.iter().all(|v| (v - expected).abs() < 1e-12), "{out}");
+        });
+    }
+}

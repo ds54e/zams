@@ -679,15 +679,25 @@ impl State {
             // Keep an earlier deck temperature from shadowing the VM
             // setting when function binding replays declarations in order.
             let mut top = cards::top_level();
-            let mut base = true;
             cards.lines.retain(|card| {
                 let cmd = cards::split(&card.text).0;
-                base &= !cmd.eq_ignore_ascii_case(".alter");
-                !base || !top(cmd) || !cmd.eq_ignore_ascii_case(".temp")
+                !top(cmd) || !cmd.eq_ignore_ascii_case(".temp")
             });
         }
-        for line in options {
+        if let Some(line) = temp {
             cards.insert_base(line.clone());
+        }
+        // Each case overlays its cards on the base before the script runs.
+        // Append executed options after the overlay as well as the base.
+        if !self.options.is_empty() {
+            let lines = std::mem::take(&mut cards.lines);
+            for line in lines {
+                if cards::split(&line.text).0.eq_ignore_ascii_case(".alter") {
+                    cards.lines.extend_from_slice(&self.options);
+                }
+                cards.lines.push(line);
+            }
+            cards.lines.extend_from_slice(&self.options);
         }
         Ok(None)
     }
