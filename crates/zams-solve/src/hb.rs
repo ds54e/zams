@@ -942,6 +942,8 @@ impl Circuit {
     /// K is the highest positive harmonic, in 1..=31. PULSE uses its steady
     /// periodic extension, with delay as phase and the source projected
     /// through K before solving and checking the circuit residual.
+    /// Direct nonlinear inputs also check the unprojected AC power of
+    /// PULSE and repeating PWL voltage drives for missing harmonics.
     /// Newton uses each harmonic's own equation scale. Verify through Nyquist
     /// on a denser grid using the DC scale for DC and each row's largest
     /// retained AC scale for AC. The truncation tolerance is RELTOL / 10,
@@ -1084,6 +1086,7 @@ impl Circuit {
             .collect::<Result<_>>()?;
         let jacobian = circuit.transient_jacobians(0., &dc)?;
         let devices = HbDevices::new(&circuit);
+        self.check_nonlinear_drive(&devices.nonlinear_inputs, f0, k)?;
         let system = System {
             drive_bin: 1,
             load: None,

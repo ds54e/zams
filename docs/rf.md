@@ -27,6 +27,8 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | Envelope | `rf --engine envlp` with one carrier and `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` ≥ two periods or `--adaptive --stop SEC` |
 | Crystal | `hb --autonomous --fund-band 9meg,11meg --resonator Lm,Rm,Cm --probe 'v(x)'` checks startup and full-circuit stability |
 
+For single-tone HB, a PULSE or repeating PWL voltage source connected directly to a nonlinear device must retain enough harmonics to keep the omitted RMS voltage within 1% of the source’s AC RMS voltage. A narrow gate pulse can otherwise disappear below the switching threshold. Increase `--harmonics` or use `pss` if HB reports harmonic truncation.
+
 ### Port impedance and noise figure
 
 On a voltage source, `portnum` or `z0` identifies an RF port. For example,

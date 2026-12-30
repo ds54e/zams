@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
+const MAX_DRIVE_TAIL: f64 = 0.01;
+
 fn duty(p: &PulseWaveform) -> f64 {
     (p.width + 0.5 * (p.rise + p.fall)) / p.period
 }
@@ -625,8 +627,42 @@ impl Circuit {
     /// harmonics, including those between very narrow pulse edges.
     pub fn check_channel_drive(&self, f0: f64, k: usize) -> Result<f64> {
         super::driven_grid(self.needs_fine_hb_grid(), f0, k, 1)?;
+        let worst = Self::drive_tail(self.core.sources.iter().map(|s| &s.2), f0, k);
+        if worst > MAX_DRIVE_TAIL {
+            use zams_api::support::{support, Kind};
+            let refusal = support(self.channel_element(Kind::Truncated), "hb").unwrap_err();
+            return Err(error(format!(
+                "{refusal} engine=hb harmonics={k} harmonic_tail={worst:.8e}"
+            )));
+        }
+        Ok(worst)
+    }
+
+    // A projected voltage can stay below a switching threshold on every
+    // verification grid. Check the original spectrum at directly driven
+    // nonlinear terminals before discarding the source waveforms. Linear
+    // loads can still solve each retained harmonic independently.
+    pub(super) fn check_nonlinear_drive(&self, inputs: &[usize], f0: f64, k: usize) -> Result<()> {
+        let sources = self.core.kvl.iter().filter_map(|law| {
+            let index = law.source?;
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            [p, n]
+                .iter()
+                .any(|pin| inputs.binary_search(&pin.0).is_ok())
+                .then_some(&self.core.sources[index].2)
+        });
+        let tail = Self::drive_tail(sources, f0, k);
+        if tail > MAX_DRIVE_TAIL {
+            return Err(error(format!(
+                "harmonic truncation at K={k}: relative RMS voltage tail {tail:e} at nonlinear input exceeds {MAX_DRIVE_TAIL} (increase harmonics or use pss)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn drive_tail<'a>(sources: impl Iterator<Item = &'a Source>, f0: f64, k: usize) -> f64 {
         let mut worst = 0_f64;
-        for (_, _, source) in &self.core.sources {
+        for source in sources {
             let (power, kept) = match source {
                 Source::Pulse(p) if p.lo != p.hi => {
                     let p = shorter_pulse(*p);
@@ -664,14 +700,7 @@ impl Circuit {
                 worst = worst.max((1. - kept / power).max(0.).sqrt());
             }
         }
-        if worst > 0.01 {
-            use zams_api::support::{support, Kind};
-            let refusal = support(self.channel_element(Kind::Truncated), "hb").unwrap_err();
-            return Err(error(format!(
-                "{refusal} engine=hb harmonics={k} harmonic_tail={worst:.8e}"
-            )));
-        }
-        Ok(worst)
+        worst
     }
 
     pub(super) fn hb_sin_quadratures(&self, (p, n): (Node, Node), mut tone: Z, degrees: f64) -> Z {
@@ -1422,6 +1451,32 @@ mod tests {
                 let v = 2. * hb.harmonics[1][c.node("b").unwrap().0].abs();
                 assert!((v - 0.0414224).abs() < 1e-6, "{v}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_voltage_drive_cannot_hide_a_conducting_switch() -> Result<()> {
+        for wave in [
+            "PULSE(0 1.8 100n 1n 1n 9n 1u)",
+            "PWL(0 0 100n 0 101n 1.8 110n 1.8 111n 0 1u 0) r=0",
+        ] {
+            let deck = format!(
+                "Vdd vdd 0 1.8
+                 Vdn dn 0 {wave}
+                 M1 o dn 0 0 nm w=2u l=0.2u
+                 .model nm nmos level=1 vto=0.6 kp=200u lambda=0
+                 Rp vdd o 30k
+                 Cf o 0 100p"
+            );
+            let c = crate::parse_netlist(&deck)?;
+            for k in [9, 15] {
+                let err = c.harmonic_balance(1e6, k).unwrap_err();
+                assert!(err.to_string().contains("harmonic truncation"), "{err}");
+            }
+            // The same pulse on a separate linear subcircuit is harmless.
+            let isolated = deck.replace("M1 o dn", "Rdn dn 0 1k\nM1 o 0");
+            crate::parse_netlist(&isolated)?.harmonic_balance(1e6, 9)?;
         }
         Ok(())
     }
