@@ -70,13 +70,12 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
                 .copied()
                 .ok_or_else(|| Exit::Usage.error(format!("missing --set axis {}", names[j])))
         };
-        let l = get(0)? * 1e6;
+        let l = get(0)?;
         let body = get(3)?;
         axes[0].push(l);
         axes[3].push(body);
         slices.push((l, body));
     }
-    axis(&mut axes[0])?;
     axis(&mut axes[3])?;
     let mut lut = Lut {
         axes,
@@ -88,6 +87,7 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         info: String::new(),
     };
     let workers = threads(flags)?;
+    let mut length_scale = 1.;
     for (i, (l, body)) in slices.into_iter().enumerate() {
         let mut deck = plan.point(i, &plan.models)?;
         inputs.extend(deck.inputs.iter().cloned());
@@ -165,11 +165,27 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
             .and_then(|k| c.osdi_model_info(k))
             .map(|info| info.name);
         let family = model.map(op::ModelFamily::classify);
-        if let Some(length) = attr("l")? {
-            if (length * 1e6 - l).abs() > 1e-10 * l.abs() {
-                return Err("mapped L does not match device length".into());
+        let length = attr("l")?;
+        let matches_length = |mapped: f64| {
+            length.is_none_or(|actual| (actual - mapped).abs() <= 1e-10 * mapped.abs())
+        };
+        if i == 0 {
+            // M-card dimensions are already in metres. The mapped parameter
+            // can be in metres too (e.g. l={len*1e6}) or in drawn units.
+            // Choose one convention for the entire length axis.
+            if e.kind == 'm' && !matches_length(l) {
+                length_scale = deck.geometry_scale;
             }
+            for value in &mut lut.axes[0] {
+                *value = *value * length_scale * 1e6;
+            }
+            axis(&mut lut.axes[0])?;
         }
+        let length_m = l * length_scale;
+        if !matches_length(length_m) {
+            return Err("mapped L does not match device length".into());
+        }
+        let l = length_m * 1e6;
         let nf = attr("nf")?.unwrap_or(1.);
         let temp = deck
             .options

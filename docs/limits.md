@@ -448,6 +448,10 @@ For example, use `.dc VG 0.6 1.2 0.3 VD 0.4 0.8 0.4`, `l={len}` and
 zams dc --gm-id --netlist mos.sp --instance M1 --set len=500n,1u --set body=0,0.2 --lut-axes L=len,VGS=VG,VDS=VD,VSB=body -o nch.mat
 ```
 
+With `.options scale=1u` and `l={len}`, use `--set len=0.5,1` for the
+same lengths. A parameter in metres also works with `l={len*1e6}`.
+The mapped length must match the device in the same units across the grid.
+
 Each of L, VGS, VDS and VSB needs at least two distinct values. Include
 zero VSB for pygmid's default. The combined grid is limited to 4,000,000
 samples per corner. The nested DC sweep retains its own point limit.

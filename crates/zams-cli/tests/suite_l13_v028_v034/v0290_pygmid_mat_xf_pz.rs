@@ -526,6 +526,56 @@ fn multiplier_scales_width_and_preserves_per_width_quantities() {
 }
 
 #[test]
+fn lut_length_axis_accepts_drawn_units_and_metres_with_scale() {
+    let plain = Fixture::new(MOS);
+    for file in ["grid.npy", "grid.mat"] {
+        export(&plain, file, "1", "m1");
+    }
+    let scaled = MOS
+        .replace(".param len=1u", ".options scale=1u\n.param len=1")
+        .replace("w=2u", "w=2");
+    for (deck, lengths) in [
+        (scaled.clone(), "len=1,0.5"),
+        (scaled.replace("{len}", "{len*1e6}"), "len=1u,500n"),
+        (
+            scaled
+                .replace("scale=1u", "scale=0.5u")
+                .replace("w=2", "w=4"),
+            "len=2,1",
+        ),
+    ] {
+        let f = Fixture::new(&deck);
+        for file in ["grid.npy", "grid.mat"] {
+            export_lengths(&f, file, "4", "m1", lengths);
+            assert_eq!(f.bytes(file), plain.bytes(file));
+        }
+        assert_eq!(f.bytes("grid.axes.json"), plain.bytes("grid.axes.json"));
+    }
+
+    // A fixed length matches just the first slice. Reject the whole table.
+    let f = Fixture::new(&scaled.replace("{len}", "1"));
+    f.run(
+        &[
+            "dc",
+            "--gm-id",
+            "--netlist",
+            "test.sp",
+            "--set",
+            "len=1,0.5",
+            "--set",
+            "body=0,0.2",
+            "--lut-axes",
+            "len,vg,vd,body",
+            "-o",
+            "grid.npy",
+        ],
+        3,
+    );
+    assert!(!f.0.join("grid.npy").exists());
+    assert!(!f.0.join("grid.axes.json").exists());
+}
+
+#[test]
 fn lut_includes_nested_and_inherited_copies_in_width() {
     let root = osdi_dir::osdi_dir().join("osdi");
     for (model, card) in [

@@ -269,6 +269,7 @@ pub(crate) enum TransientProbes {
 
 pub(super) struct LoadedDeck {
     pub info: Option<crate::analysis::info::Request>,
+    pub geometry_scale: f64,
     pub selected_cells: Vec<crate::front::BinCell>,
     pub instance_cells: BTreeMap<String, String>,
     probe_tnom: BTreeMap<String, f64>,
@@ -2587,6 +2588,7 @@ impl<'a> DeckPlan<'a> {
         instance_cells.append(&mut router.instance_cells);
         let selected_cells = std::mem::take(&mut router.selected_cells);
         let probe_tnom = std::mem::take(&mut router.probe_tnom);
+        let geometry_scale = router.geometry_scale.unwrap_or(1.);
         router.bind(&mut deck, &loaded_libraries)?;
         // Share only the immutable network fits. Each trial still builds
         // fresh model state and applies its own nport multipliers.
@@ -2629,6 +2631,7 @@ impl<'a> DeckPlan<'a> {
         deck.frequency_lines = self.line_domain == crate::mtline::Domain::Frequency;
         let mut loaded = LoadedDeck {
             info,
+            geometry_scale,
             selected_cells,
             instance_cells,
             probe_tnom,

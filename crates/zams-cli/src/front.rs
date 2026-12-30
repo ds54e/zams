@@ -4852,6 +4852,7 @@ impl<'a> Template<'a> {
                 data.finish_bins(&mut out)?;
                 if let Some(scale) = data.scale {
                     scale_geometry(&mut out, scale)?;
+                    data.router.geometry_scale = Some(scale);
                 }
                 if let Some(rc) = &self.cards.sens_rc {
                     rc.append_to(&mut out);
@@ -9433,6 +9434,8 @@ struct RoutedCard {
 
 #[derive(Default)]
 pub(super) struct ModelRouter {
+    // Applied to M-card arguments during expansion, before model routing.
+    pub geometry_scale: Option<f64>,
     pub selected_cells: Vec<BinCell>,
     pub instance_cells: BTreeMap<String, String>,
     pub bipolar_aliases: BTreeMap<String, String>,
