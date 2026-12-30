@@ -743,7 +743,223 @@ impl PpvAdjoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{floquet::Shooting, parse_netlist, Config};
+    use crate::{floquet::Shooting, parse_netlist, CircuitBuilder, Config, Node};
+    use std::f64::consts::{PI, TAU};
+
+    const OMEGA: f64 = 2.;
+    const WHITE: f64 = 8e-6; // Independent, one-sided current PSD on each axis.
+
+    struct StuartLandau {
+        nodes: [Node; 2],
+        a: f64,
+        eps: f64,
+    }
+
+    impl crate::DeviceEval for StuartLandau {
+        fn nodes(&self) -> &[Node] {
+            &self.nodes
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn noise_capability(&self) -> crate::NoiseCapability {
+            crate::NoiseCapability::WhiteOnly
+        }
+        fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+            Ok(self.nodes.map(|node| (node, GROUND, WHITE)).to_vec())
+        }
+        fn evaluate(&self, pt: &crate::EvalPoint<'_>, s: &mut LocalStamp) -> crate::EvalFlags {
+            // Unit capacitors give xdot = -F. In polar coordinates
+            // rdot/r = -d, theta_dot = w, so (theta - a ln r)' = omega.
+            let (x, y) = (pt.x[0], pt.x[1]);
+            let k = self.eps * OMEGA;
+            let d = k * (x * x + y * y - 1.);
+            let w = OMEGA - self.a * d;
+            let dx = 2. * k * (x - self.a * y);
+            let dy = 2. * k * (y + self.a * x);
+            s.clear(2);
+            s.f.copy_from_slice(&[d * x + w * y, d * y - w * x]);
+            s.jf.copy_from_slice(&[d + dx * x, w + dx * y, -w + dy * x, d + dy * y]);
+            Default::default()
+        }
+    }
+
+    fn stuart_landau(a: f64, eps: f64, r: f64) -> Result<(Simulator, AutonomousShooting)> {
+        let mut b = CircuitBuilder::new();
+        let [x, y] = ["x", "y"].map(|name| b.node(name));
+        b.capacitor(x, GROUND, 1.);
+        b.capacitor(y, GROUND, 1.);
+        b.device(Box::new(StuartLandau {
+            nodes: [x, y],
+            a,
+            eps,
+        }));
+        b.ic(x, r);
+        let sim = Simulator::new(
+            b.build()?,
+            Config {
+                adaptive: false,
+                max_step: 1.,
+                atol: 1e-13,
+                rtol: 1e-12,
+                ..Config::default()
+            },
+            vec![],
+            false,
+        )?;
+        let cfg = AutonomousShooting {
+            shooting: Shooting {
+                period: TAU / OMEGA,
+                max_newton: 8,
+                atol: 1e-12,
+                rtol: 1e-11,
+            },
+            intervals: 256,
+            probe: y,
+            v_cross: 0.,
+            min_swing: 1.,
+            mesh_rtol: 0.001,
+        };
+        Ok((sim, cfg))
+    }
+
+    #[test]
+    fn stuart_landau_radial_kick_has_signed_asymptotic_phase() -> Result<()> {
+        for eps in [1., 1e-3] {
+            for a in [0., 0.75, -0.75] {
+                // Use the same time grid for both traces to cancel accumulated
+                // numerical dispersion over the slow cycle's long recovery.
+                let crossings = |r| -> Result<_> {
+                    let (mut sim, cfg) = stuart_landau(a, eps, r)?;
+                    let x = sim.circuit.node("x").unwrap();
+                    let steps = if eps == 1. { 1024 } else { 128 };
+                    let h = cfg.shooting.period / steps as f64;
+                    // Allow at least eight transverse time constants.
+                    let cycles = (4. / (eps * TAU)).ceil() as usize;
+                    let mut first = None;
+                    for i in 1..=steps * (cycles + 1) {
+                        let step = sim.fixed_mesh_step(i as f64 * h)?;
+                        if step.first[x.0] > 0. && step.last[x.0] <= 0. {
+                            let u = step.polynomial(x).roots()[0];
+                            let t = step.time_at(u);
+                            let first_time = *first.get_or_insert(t);
+                            if t > cycles as f64 * cfg.shooting.period {
+                                return Ok((first_time, t));
+                            }
+                        }
+                    }
+                    panic!("no late crossing for a={a}, eps={eps}, r={r}")
+                };
+                let (t0, late0) = crossings(1.)?;
+                let (t, late) = crossings(1.1)?;
+                let first = OMEGA * (t0 - t);
+                let settled = OMEGA * (late0 - late);
+                let expected = -a * 1.1_f64.ln();
+                // r(t)^-2 = 1 + (r(0)^-2 - 1) exp(-2 eps omega t).
+                let radius = (1. + (1.1_f64.powi(-2) - 1.) * (-2. * eps * OMEGA * t).exp())
+                    .sqrt()
+                    .recip();
+                let at_crossing = expected + a * radius.ln();
+                assert!(
+                    (first - at_crossing).abs() < 5e-6,
+                    "a={a}, eps={eps}, first {first} vs {at_crossing}"
+                );
+                assert!(
+                    (settled - expected).abs() < 4e-5,
+                    "a={a}, eps={eps}, settled {settled} vs {expected}"
+                );
+                if a != 0. {
+                    assert!(first.abs() < settled.abs() && first * settled > 0.);
+                    assert!((first - settled).abs() > 1e-3);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Integrate the reported SSB spectrum across the linewidth and in
+    // the K/f^2 tail. Double SSB power before converting radians to seconds.
+    fn check_band_jitter(noise: crate::floquet::PhaseDiffusion, c: f64) -> Result<()> {
+        let k = c * (OMEGA / TAU).powi(2);
+        let width = PI * k;
+        for (lo, hi) in [(0.5 * width, 5. * width), (1e-3, 1e-2)] {
+            let df = (hi - lo) / 1024.;
+            let mut ssb = 0.;
+            for i in 0..1024 {
+                let db = noise.l_dbc_per_hz(lo + (i as f64 + 0.5) * df)?;
+                ssb += 10_f64.powf(db / 10.) * df;
+            }
+            let rms = (2. * ssb).sqrt() / (TAU * noise.f0_hz);
+            let area = ((hi / width).atan() - (lo / width).atan()) / PI;
+            let expected = (2. * area).sqrt() / OMEGA;
+            assert!(
+                (rms / expected - 1.).abs() < 1e-4,
+                "{lo}..{hi}: {rms} vs {expected}"
+            );
+            if lo > 1000. * width {
+                let tail = (2. * k * (lo.recip() - hi.recip())).sqrt() / OMEGA;
+                assert!((rms / tail - 1.).abs() < 1e-4);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stuart_landau_ppv_and_white_am_pm_diffusion() -> Result<()> {
+        for eps in [1., 1e-3] {
+            let mut reference = 0.;
+            for a in [0., 0.75, -0.75] {
+                let (sim, cfg) = stuart_landau(a, eps, 1.)?;
+                let orbit = AutonomousOrbit::shoot(&sim, cfg)?;
+                let adj = PpvAdjoint::from_orbit(&sim, cfg, &orbit, &[])?;
+                let coarse = PpvAdjoint::solve_mesh(&sim, cfg, &orbit, &[], true)?;
+                let n = 2 * cfg.intervals;
+                assert_eq!(adj.ppv.len(), n);
+                let h = orbit.period / n as f64;
+                let path: Vec<_> = orbit.samples().collect();
+                for (i, v) in adj.ppv.iter().enumerate() {
+                    let (s, c) = (TAU * (i + 1) as f64 / n as f64).sin_cos();
+                    let expected = [(-s - a * c) / OMEGA, (c - a * s) / OMEGA];
+                    // Endpoint residual PPVs and backward differences have
+                    // O(h) bias. Cancel it at every common phase on N and 2N.
+                    for j in 0..2 {
+                        assert!((v[j] - expected[j]).abs() * OMEGA < 0.01);
+                        if i % 2 == 1 {
+                            let limit = 2. * v[j] - coarse.ppv[i / 2][j];
+                            assert!((limit - expected[j]).abs() * OMEGA < 5e-4);
+                        }
+                    }
+                    assert!((OMEGA * (-v[0] * s + v[1] * c) - 1.).abs() < 0.005);
+                    let (left, right) = (path[i].1, path[i + 1].1);
+                    let charge = v[0] * (right[0] - left[0]) + v[1] * (right[1] - left[1]);
+                    assert!((charge / h - 1.).abs() < 1e-12);
+                }
+                let c0 = 0.5 * WHITE / OMEGA.powi(2);
+                let gain = 1. + a * a;
+                let diffusion = orbit.phase_diffusion()?;
+                if a == 0. {
+                    reference = diffusion.c;
+                }
+                let ratio = diffusion.c / reference;
+                assert!((ratio - gain).abs() < 1e-4);
+                if a != 0. {
+                    assert!((10. * ratio.log10() - 1.94).abs() < 0.005);
+                }
+                assert!(((2. * adj.c - coarse.c) / c0 - gain).abs() < 1e-3);
+                assert!((diffusion.c / c0 - gain).abs() < 1e-4);
+                let mu2 = (-2. * TAU * eps).exp();
+                assert!((orbit.transverse_radius()? / mu2 - 1.).abs() < 0.002);
+                check_band_jitter(diffusion, c0 * gain)?;
+            }
+        }
+        Ok(())
+    }
 
     const NAMES: [&str; 11] = [
         "R1", "Cload", "Vdd", "Mn1.w", "Mn1.l", "Mn1.vto", "Mn1.kp", "Mp2.w", "Mp2.l", "Mp2.vto",
