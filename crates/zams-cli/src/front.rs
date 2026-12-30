@@ -5422,11 +5422,17 @@ fn reference_source(cmd: &str, extra: &Extra, original: &str) -> Result<String> 
         // Reprinting the parsed tree imposes our own precedence on ngspice.
         // Keep the original grouping even in a private .subckt definition,
         // where the reference deck also carries the scoped .params.
-        let power_chain = assignment.matches("**").count() + assignment.matches('^').count() >= 2
-            && !dialect_expression(assignment);
+        let power_chain = assignment.matches("**").count() + assignment.matches('^').count() >= 2;
         let comparisons = mixed_comparison_chain(assignment);
         let law = if cmd.starts_with('b') {
-            assignment.split_once('=').map(|(_, rhs)| rhs)
+            // B syntax has already required a leading V= or I=. A trailing
+            // current multiplier is separate from the expression.
+            let (_, rhs) = assignment.split_once('=').ok_or("missing B source law")?;
+            Some(
+                crate::cards::scalar_option(rhs, "M")?.map_or(rhs, |(law, _, _)| {
+                    law.trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+                }),
+            )
         } else {
             crate::devices::eg_value(assignment)
         };
@@ -5442,14 +5448,15 @@ fn reference_source(cmd: &str, extra: &Extra, original: &str) -> Result<String> 
             body.contains('{')
         });
         if law.is_some() && (power_chain || comparisons || embedded_braces) {
-            if !statistical_expression(assignment) {
+            if statistical_expression(assignment) {
+                if embedded_braces {
+                    return Err("replace embedded braces with parentheses before verifying a statistical source law with ngspice".into());
+                }
+                if comparisons {
+                    return Err("ngspice comparison precedence differs, parenthesize the mixed comparisons before verification".into());
+                }
+            } else if comparisons || !dialect_expression(assignment) {
                 return Ok(original.to_owned());
-            }
-            if embedded_braces {
-                return Err("replace embedded braces with parentheses before verifying a statistical source law with ngspice".into());
-            }
-            if comparisons {
-                return Err("ngspice comparison precedence differs, parenthesize the mixed comparisons before verification".into());
             }
         }
     }

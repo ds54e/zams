@@ -252,6 +252,22 @@ fn ngspice_verification_preserves_braced_denominators() {
 }
 
 #[test]
+fn ngspice_verification_translates_dialect_functions_with_embedded_braces() {
+    if !has_ngspice() {
+        return;
+    }
+    let deck = "* IF requires translation to a conditional in ngspice
+V1 a 0 0.8
+.param k=2
+B1 e 0 V=if(v(a)>0,{k+1}*v(a),0)
+R1 e 0 1k
+.tran 1n 3n
+.end
+";
+    Case::new(deck).success(&["sim", "dut.sp", "--probe", "v(e)", "--verify-ngspice"]);
+}
+
+#[test]
 fn ngspice_verification_exposes_mixed_comparison_precedence() {
     if !has_ngspice() {
         return;
