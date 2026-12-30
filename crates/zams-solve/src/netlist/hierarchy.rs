@@ -3165,7 +3165,7 @@ fn primitive(
                 copies.apply(scope.num(low)?)?,
                 copies.apply(scope.num(high)?)?,
             ];
-            let points = crate::Source::pattern_points(
+            let points = crate::Source::pat_points(
                 bits.trim_start_matches(['b', 'B']).as_bytes(),
                 levels,
                 scope.num(delay)?,

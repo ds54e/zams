@@ -126,7 +126,7 @@ pub(super) fn mos_signal(label: &str) -> Result<Option<String>> {
     Ok(Some(format!("@{name}[{key}]")))
 }
 
-// Hold each bit until its boundary and interpolate only across the edge.
+// Spectre PRBS starts each edge at the boundary. HSPICE PAT centres it there.
 pub(crate) fn pattern(
     bits: &[u8],
     levels: [f64; 2],
@@ -140,8 +140,11 @@ pub(crate) fn pattern(
     if repeat && (!delay.is_finite() || delay < 0.) {
         return Err("invalid binary pattern or timing".into());
     }
-    let offset = if repeat { 0. } else { delay };
-    let points = zams_solve::Source::pattern_points(bits, levels, offset, period, rise, fall)?;
+    let points = if repeat {
+        zams_solve::Source::pattern_points(bits, levels, 0., period, rise, fall)?
+    } else {
+        zams_solve::Source::pat_points(bits, levels, delay, period, rise, fall)?
+    };
     let first = points[0].1;
     let mut wave = format!("PWL(0 {first}");
     // With a finite wrap edge, start the repeating suffix just after

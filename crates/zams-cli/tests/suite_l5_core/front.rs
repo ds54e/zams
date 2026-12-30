@@ -873,6 +873,25 @@ fn issue_976_controlled_sources_read_hierarchical_branches() {
 }
 
 #[test]
+fn issue_1483_pat_centres_asymmetric_edges_on_bit_boundaries() {
+    let deck = Deck::new(
+        "HSPICE pattern
+V1 a 0 PAT (2 0 40p 20p 80p 400p b1010110)
+R1 a 0 1k
+.tran 1p 1.2n
+.meas tran fall50 WHEN v(a)=1 FALL=1
+.meas tran rise50 WHEN v(a)=1 RISE=1
+.meas tran at440p FIND v(a) AT=440p
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["fall50"].number(), 440e-12, 1e-22);
+    close(m["rise50"].number(), 840e-12, 1e-22);
+    close(m["at440p"].number(), 1., 1e-12);
+}
+
+#[test]
 fn issue_978_pat_binds_each_numeric_field_in_the_instance() {
     let deck = Deck::new(
         "pattern source

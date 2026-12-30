@@ -648,8 +648,8 @@ fn pat_binds_current_levels_and_keeps_bit_timing() -> Result<()> {
     let deck = crate::parse_spice_str(text, None)?;
     let wave = deck.elements()[0].pwl()?.unwrap();
     assert_eq!(
-        [0., 5., 6., 7., 9., 10.].map(|t| wave.value(t)),
-        [6., 6., 3., 0., 0., 6.]
+        [0., 4., 5., 6., 8.5, 9., 9.5].map(|t| wave.value(t)),
+        [6., 6., 3., 0., 0., 3., 6.]
     );
     for circuit in [parse_netlist(text)?, deck.builtin_builder()?.build()?] {
         let x = circuit.dc(0., &Backend::Auto)?;

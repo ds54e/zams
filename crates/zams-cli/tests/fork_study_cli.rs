@@ -170,7 +170,7 @@ fn pattern_source_matches_explicit_knots_in_design_commands() {
         ]
     };
     let pattern = run("pAt({hi} 0 0 0.125n 0.125n {tb} B1011)");
-    let knots = run("pwl(0 1 0.25n 1 0.375n 0 0.5n 0 0.625n 1 1n 1)");
+    let knots = run("pwl(0 1 0.1875n 1 0.3125n 0 0.4375n 0 0.5625n 1 1n 1)");
     assert_eq!(pattern, knots);
 }
 
