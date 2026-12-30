@@ -458,10 +458,15 @@ lTop a 0 L=1u iC=3m",
         assert_eq!(startup.capacitors["czero"].to_bits(), (-0.0_f64).to_bits());
         for deck in [deck, parse_spice_cards(&input)?] {
             let circuit = unsafe { deck.build_circuit()? };
-            for (branch, expected) in [("x1.ls", -0.002), ("x2.ls", -0.001), ("ltop", 0.003)] {
+            // IC binds in the instance scope before parallel currents add.
+            for (branch, copies, per_winding) in [
+                ("x1.ls", 2., -0.002),
+                ("x2.ls", 2., -0.001),
+                ("ltop", 1., 0.003),
+            ] {
                 assert_eq!(
                     circuit.initial()[circuit.branch(branch).unwrap().0],
-                    expected
+                    copies * per_winding
                 );
             }
         }
