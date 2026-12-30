@@ -394,6 +394,49 @@ impl Circuit {
         Ok(dc_boundaries)
     }
 
+    // A resistor-only divider between discrete levels has no independent
+    // curvature. Cut at the prescribed outputs, then veto entire networks
+    // touched by a dynamic source, a storage element or another device.
+    pub(super) fn resistive_step_outputs(&self) -> Vec<Node> {
+        let dim = self.core.init.len();
+        let mut prescribed = vec![false; dim];
+        for &(_, p, n) in &self.core.stepped_voltages {
+            if let Some((pin, _)) = grounded_rail(p, n) {
+                prescribed[pin.0] = true;
+            }
+        }
+        let free = |p: Node| p != GROUND && !prescribed[p.0];
+        let veto = dim;
+        let mut sets = Components::new(dim + 1);
+        let mut taps = Vec::new();
+        self.visit_connections(|stamp, pins| {
+            if let (Stamp::Linear(_), &[p, n, a, b]) = (stamp, pins) {
+                if (p, n) == (a, b) {
+                    if free(p) && free(n) {
+                        sets.join(p.0, n.0);
+                    } else if p != GROUND && n != GROUND && free(p) != free(n) {
+                        taps.push(if free(p) { p.0 } else { n.0 });
+                    }
+                    return;
+                }
+            }
+            for &pin in pins {
+                if free(pin) {
+                    sets.join(veto, pin.0);
+                }
+            }
+        });
+        prescribed.push(false); // veto sentinel
+        for tap in taps {
+            prescribed[sets.root(tap)] = true;
+        }
+        prescribed[sets.root(veto)] = false;
+        (0..dim)
+            .filter(|&i| prescribed[sets.root(i)])
+            .map(Node)
+            .collect()
+    }
+
     // A branch with an otherwise resistive KCL row can follow the
     // interpolated voltages after a restart. A resistor may lead to a
     // switched or reactive load, so propagate vetoes through resistors

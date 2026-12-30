@@ -1329,6 +1329,7 @@ impl<'a> Circuit<'a> {
             bits
         };
         let effective = self.power.drive(bits, &self.senses, &self.host.bits)?;
+        let first = tick.0 == 0 && !self.drives.is_empty() && self.drives[0].is_none();
         let mut changes = drive_changes(&mut self.drives, &effective)?;
         for change in &mut changes {
             let slot = change.slot as usize;
@@ -1372,6 +1373,15 @@ impl<'a> Circuit<'a> {
         if fields.next().is_some() {
             return Err("unexpected fields in cosim drive frame".into());
         }
+        let released = if first {
+            // OPEN has already exposed the released senses. Re-bias only
+            // when the DUT cannot have used them to compute its first word.
+            let open_loop =
+                self.senses.is_empty() && self.rnm.meters.is_empty() && !self.power.active();
+            self.bridge.initialize_logic_dc(&changes, open_loop)?
+        } else {
+            Vec::new()
+        };
         self.generation = self
             .generation
             .checked_add(u64::from(!changes.is_empty()))
@@ -1403,27 +1413,17 @@ impl<'a> Circuit<'a> {
         self.sample_wires(tick)?;
         let deliver_next = self.power.edge || !events.is_empty();
         self.observe(&events, log)?;
-        if tick.0 == 0 {
-            // DC precedes the first exchange. Only an effective logic drive
-            // can disagree with the release, including a split pad after OE.
-            let mut active = Vec::new();
-            for change in &changes {
-                let slot = change.slot as usize;
-                if slot < self.drives.len() && Logic::from_value(&change.value)? != Logic::Z {
-                    let sim = self.bridge.solver().group(self.slot_groups[slot]).unwrap();
-                    if sim.circuit.has_storage() {
-                        active.push(self.labels[slot].as_str());
-                    }
-                }
-            }
-            if !active.is_empty() {
-                eprintln!(
-                    "warning: COSIM-DC-RELEASED: logic pins {} were released during DC. \
-                     Time-zero drives preserve the resulting charge and flux. \
-                     Use a matching pull-up, pull-down or .ic to set the initial state.",
-                    active.join(", ")
-                );
-            }
+        if !released.is_empty() {
+            let active: Vec<_> = released
+                .iter()
+                .map(|&i| self.labels[i as usize].as_str())
+                .collect();
+            eprintln!(
+                "warning: COSIM-DC-RELEASED: logic pins {} were released during DC. \
+                 Time-zero drives preserve the resulting charge and flux. \
+                 Use a matching pull-up, pull-down or .ic to set the initial state.",
+                active.join(", ")
+            );
         }
         Ok(Settlement {
             deliver_next,

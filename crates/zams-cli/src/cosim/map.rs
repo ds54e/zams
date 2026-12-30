@@ -1383,7 +1383,8 @@ impl Map {
                 .elements()
                 .iter()
                 .flat_map(|e| &e.nodes)
-                .map(String::as_str);
+                .map(String::as_str)
+                .chain(deck.named_ground.then_some("gnd"));
             let width_only = map.controller.as_ref().is_some_and(|c| c.companion);
             let matches = synthesize_auto_connect(&mut ports, nodes, width_only)?;
             for (name, nodes) in matches {

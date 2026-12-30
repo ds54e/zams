@@ -1592,7 +1592,7 @@ impl Frame {
             Self {
                 ramp: sim.config.method == Method::BackwardEuler
                     && sim.config.adaptive
-                    && sim.circuit.drivers.is_empty(),
+                    && sim.config.noise_seed().is_none(),
                 step,
                 tral,
                 previous,

@@ -2832,6 +2832,8 @@ pub struct StbSweep {
 }
 #[derive(Clone, Debug, Default)]
 pub struct SpiceDeck {
+    /// A top-level SPICE terminal used the GND spelling of node zero.
+    pub named_ground: bool,
     pub instance_cells: BTreeMap<String, String>,
     /// Select before building a circuit. Source phasors and analysis cards
     /// alone do not identify the solve that will use it.

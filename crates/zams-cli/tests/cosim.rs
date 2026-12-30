@@ -261,6 +261,54 @@ mod boundary {
         assert_eq!(scalar(&out, "lo"), 1.);
     }
 
+    #[test]
+    fn behavioral_jump_preserves_divider_receiver_levels() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(input a); endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"a","node":"tap",
+            "vdiff_low":0.475,"vdiff_high":0.49,"ref_node":"0"}]}},"observe":{"probes":["o","tap"]}}"#,
+        );
+        b.put(
+            "dut.sp",
+            "divider\nVdd vdd 0 3.3\nV1 c 0 PULSE(0 1 1u 1u 1u 4u 20u)\n\
+             B1 o 0 V={v(c)>0.681?3.3:1.0}\nR1 o tap 1k\nR2 tap 0 1k\n.tran 10n 20u\n\
+             .meas tran hi max v(tap)\n.meas tran lo min v(tap)\n.end\n",
+        );
+        let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "d(a)"]);
+        assert!(edges(&b.bytes("cosim.events"), "a").is_empty(), "{out}");
+        assert_eq!(scalar(&out, "d(a)"), 1.);
+        assert!((scalar(&out, "hi") - 1.65).abs() < 1e-12, "{out}");
+        assert!((scalar(&out, "lo") - 0.5).abs() < 1e-12, "{out}");
+    }
+
+    #[test]
+    fn gated_sine_keeps_the_interior_peak() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(input a); endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"a","node":"o",
+            "vdiff_low":0.95,"vdiff_high":0.99,"ref_node":"0"}]}}}"#,
+        );
+        b.put(
+            "dut.sp",
+            "gate\nVdd vdd 0 1\nVen en 0 PULSE(0 1 20n 1n 1n 900n 2u)\n\
+             B1 o 0 V={v(en)>0.5?sin(6.283185307179586e6*time):0}\nR1 o 0 1k\n\
+             .tran 17n 600n 0 17n\n.meas tran hi max v(o)\n.end\n",
+        );
+        let out = repeat(&b, &["--digital-backend", "icarus"]);
+        assert_eq!(edges(&b.bytes("cosim.events"), "a").len(), 2, "{out}");
+        assert!((scalar(&out, "hi") - 1.).abs() < 1e-5, "{out}");
+    }
+
     fn with_unrelated_output() -> Bench {
         let b = Bench::new();
         b.put(
@@ -313,6 +361,92 @@ mod boundary {
     }
 
     #[test]
+    fn loaded_output_keeps_euler_correction_on_independent_capacitor() {
+        let b = with_unrelated_output();
+        // A 1 mA linear ramp over 10 ns delivers exactly 5 pC. The live
+        // bridge load belongs to a different component on the same mesh.
+        b.put(
+            "dut.sp",
+            "independent ramp\nVdd vdd 0 1\nCq q 0 1p\nRq q 0 1meg\n\
+             I1 0 o PWL(0 0 10n 1m)\nC1 o 0 10p\nR1 o 0 1e12\n\
+             .options method=be\n.tran 1n 12n 0 1n\n.meas tran ramp find v(o) at=10n\n.end\n",
+        );
+        let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "v(q)"]);
+        assert!(scalar(&out, "v(q)") > 0.99, "{out}");
+        assert!((scalar(&out, "ramp") - 0.5).abs() < 1e-8, "{out}");
+    }
+
+    fn check_physical_replay(b: &Bench, args: &[&str], cold: &str, threads: &str, cut: &str) {
+        // Checkpoint runs add branch metadata and replay counters.
+        // Compare all physical digests and scalars plus both files.
+        fn results(out: &str) -> Vec<&str> {
+            out.lines()
+                .filter(|line| {
+                    line.starts_with("committed_")
+                        || line.starts_with("event_log_hash=")
+                        || line.contains(" = ")
+                })
+                .collect()
+        }
+        let wave = b.bytes("cosim.xwf2");
+        let events = b.bytes("cosim.events");
+        let file = format!("cut-{threads}-{cut}.ckp");
+        for flags in [&["--save-at", cut, &file][..], &["--restore", &file]] {
+            let result = b.cosim("dut.sp", &[args, &["--threads", threads], flags].concat());
+            if flags[0] == "--save-at" {
+                assert!(
+                    String::from_utf8_lossy(&result.stderr)
+                        .contains(&format!("saved cosim checkpoint at {cut} ps")),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(results(&success(result)), results(cold), "{flags:?}");
+            assert!(wave == b.bytes("cosim.xwf2"), "{flags:?}");
+            assert!(events == b.bytes("cosim.events"), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn adaptive_pad_and_sampling_switch_replay_bit_exactly() {
+        for load in [
+            "",
+            "Ss hold vdd q 0 sw\n.model sw sw(ron=100 roff=1e12 vt=0.5 vh=0.05)\nCh hold 0 2p\nRh hold 0 10k",
+        ] {
+            let b = Bench::new();
+            let hold = if load.is_empty() { "" } else { " v(hold)" };
+            // The first checkpoint lands on an input crossing with no DUT
+            // edit, so the adaptive controller still has its error history.
+            b.put(
+                "map.json",
+                r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}],
+                "a2d":[{"port":"sense","node":"a","ref_node":"0","vdiff_low":0.4,"vdiff_high":0.5}]}}}"#,
+            );
+            b.put(
+                "dut.sv",
+                "`timescale 1ps/1ps\nmodule sar(input sense, output reg q); initial begin q=0; #733 q=1; #1366 q=0; #809 q=1; end endmodule",
+            );
+            b.put(
+                "dut.sp",
+                &format!("adaptive RC\nVdd vdd 0 1\nRq q 0 1meg\n{load}\n\
+                    Vin a 0 PWL(0 0 370p 1 2200p 0 4n 1)\nR1 a o 1k\nC1 o 0 1p\n\
+                    .save v(o) v(q){hold}\n.tran 200p 5n\n.meas tran peak max v(o)\n.end\n"),
+            );
+            let probe = if load.is_empty() { "v(o)" } else { "v(o),v(hold)" };
+            let args = ["--digital-backend", "icarus", "--wave-grid", "adaptive", "--probe", probe];
+            let cold = repeat(&b, &args);
+            assert!(scalar(&cold, "peak") > 0.5, "{cold}");
+            if !load.is_empty() {
+                assert!(scalar(&cold, "v(hold)") > 0.98, "{cold}");
+            }
+            for n in ["1", "4", "8"] {
+                for cut in ["185", "733"] {
+                    check_physical_replay(&b, &args, &cold, n, cut);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn forced_winding_starts_at_outgoing_voltage_before_receiver_sampling() {
         let b = Bench::new();
         b.put(
@@ -350,6 +484,35 @@ mod boundary {
     }
 
     #[test]
+    fn nonlinear_winding_uses_the_biased_inductance_at_startup() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(input a); endmodule",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"a","node":"b",
+            "vdiff_low":0.86,"vdiff_high":0.87,"ref_node":"0"}]}}}"#,
+        );
+        // I runs from 0 to 2 mA, L from 100 to 140 uH. At the outgoing
+        // limit itself L is already 20% above the zero-bias value.
+        b.put(
+            "dut.sp",
+            "choke\nVdd vdd 0 1\nI1 0 b SIN(1m 1m 1meg)\n\
+             L1 b x L='100u*(1+200*i(L1))'\nR1 x 0 50\n.tran 1n 2u\n\
+             .meas tran early find v(b) at=1n\n.end\n",
+        );
+        let out = repeat(&b, &["--digital-backend", "icarus"]);
+        let phase = std::f64::consts::TAU * 1e-3;
+        let current = 1. + phase.sin();
+        let voltage =
+            0.05 * current + std::f64::consts::TAU * 0.1 * (1. + 0.2 * current) * phase.cos();
+        assert!((scalar(&out, "early") - voltage).abs() < 1e-5, "{out}");
+        assert!(edges(&b.bytes("cosim.events"), "a").is_empty(), "{out}");
+    }
+
+    #[test]
     fn ramp_derivative_at_modulation_delay_uses_incoming_slope() {
         let b = with_unrelated_output();
         for (source, delay) in [
@@ -371,20 +534,63 @@ mod boundary {
     }
 
     #[test]
+    fn modulation_delay_rejects_derivative_of_a_real_jump() {
+        let b = with_unrelated_output();
+        b.put(
+            "dut.sp",
+            "jump\nVdd vdd 0 1\nRq q 0 1meg\nV1 a 0 SFFM(0 1 1 0 1 1.3u 0 90)\n\
+             R1 a 0 1k\n.tran 100n 10u\n.meas tran da deriv v(a) at=1.3u\n.end\n",
+        );
+        let out = b.compare_runs(
+            "dut.sp",
+            &["dut.sv", "--digital-backend", "icarus"],
+            5,
+            &["4", "8"],
+        );
+        assert!(out.contains("da = unresolved"), "{out}");
+    }
+
+    #[test]
+    fn modulation_delays_are_local_to_each_island() {
+        let b = with_unrelated_output();
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"islands":{"x":"dut.sp","y":"other.sp"},
+            "ports":{"d2a":[{"port":"q","node":"x.q"}]}}}"#,
+        );
+        for (file, source, delay, name, end) in [
+            ("dut.sp", "SFFM(0 1 1 0 1 1.3u 0 90)", "1.3u", "dx", 10),
+            ("other.sp", "AM(1 0 1k 1meg 0 0.7u)", "0.7u", "dy", 20),
+        ] {
+            b.put(file, &format!("ramp\nVdd vdd 0 1\nRq q 0 1meg\nV2 b 0 PWL(0 0 10u {end})\nR2 b 0 1k\n\
+                V1 a 0 {source}\nR1 a 0 1k\n.tran 100n 10u\n.meas tran {name} deriv v(b) at={delay}\n.end\n"));
+        }
+        let out = repeat(&b, &["--digital-backend", "icarus"]);
+        assert!((scalar(&out, "x.dx") - 1e6).abs() < 1., "{out}");
+        assert!((scalar(&out, "y.dy") - 2e6).abs() < 1., "{out}");
+    }
+
+    const LOAD_SWITCH: &str =
+        "PMOS load switch\nVdd vdd 0 1.8\nMp out gp vdd vdd pm w=100u l=0.5u\n\
+        .model pm pmos level=1 vto=-0.5 kp=80u\nCout out 0 1n\nRl out 0 1meg\n";
+
+    #[test]
     fn released_dc_logic_pin_reports_load_switch_startup() {
         let b = Bench::new();
+        // An analog input precludes assuming the initial word is independent
+        // of the released solution. A second pad has no storage of its own.
         b.put(
             "dut.sv",
-            "`timescale 1ps/1ps\nmodule sar(output wire gp); assign gp=1'b1; endmodule",
+            "`timescale 1ps/1ps\nmodule sar(input a, output wire gp, output wire q); assign gp=a; assign q=1; endmodule",
         );
         b.put(
             "map.json",
-            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"gp","node":"gp"}]}}}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"gp","node":"gp"},{"port":"q","node":"q"}],
+                "a2d":[{"port":"a","node":"out"}]}}}"#,
         );
         b.put(
             "dut.sp",
-            "PMOS load switch\nVdd vdd 0 1.8\nMp out gp vdd vdd pm w=100u l=0.5u\n\
-             .model pm pmos level=1 vto=-0.5 kp=80u\nCout out 0 1n\nRl out 0 1meg\n.tran 1n 1u\n.end\n",
+            &format!("{LOAD_SWITCH}Rq q aux 1meg\nRaux aux 0 1meg\n.tran 1n 1u\n.end\n"),
         );
         let out = b.cosim(
             "dut.sp",
@@ -397,32 +603,126 @@ mod boundary {
             ],
         );
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains("COSIM-DC-RELEASED") && err.contains("gp"),
-            "{out:?}"
+        assert_eq!(err.matches("COSIM-DC-RELEASED").count(), 1, "{out:?}");
+        assert!(err.contains("logic pins gp were released"), "{out:?}");
+        assert!(scalar(&success(out), "v(out)") > 1.79);
+    }
+
+    #[test]
+    fn open_loop_logic_sets_the_load_switch_operating_point() {
+        let b = Bench::new();
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"gp","node":"gp"}]}}}"#,
         );
-        success(out);
+        b.put(
+            "dut.sp",
+            &format!("{LOAD_SWITCH}.tran 1n 1u\n.meas tran first find v(out) at=0\n.end\n"),
+        );
+        for bit in [0, 1] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1ps\nmodule sar(output wire gp); assign gp=1'b{bit}; endmodule"
+                ),
+            );
+            let args = ["--digital-backend", "icarus", "--probe", "v(out),v(gp)"];
+            let out = b.cosim("dut.sp", &args);
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("COSIM-DC-RELEASED"),
+                "{out:?}"
+            );
+            let cold = success(out);
+            assert_eq!(repeat(&b, &args), cold);
+            if bit == 1 {
+                check_physical_replay(&b, &args, &cold, "1", "0");
+            }
+            for name in ["first", "v(out)"] {
+                let v = scalar(&cold, name);
+                if bit == 0 {
+                    assert!((1.79..=1.8).contains(&v), "{cold}");
+                } else {
+                    assert!(v.abs() < 5e-6, "{cold}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_or_matching_dc_and_isolated_pads_are_silent() {
+        let b = Bench::new();
+        for (drive, load, bias) in [
+            ("1", r#","pull_up_ohm":10000"#, ""),
+            ("1", r#","pull_down_ohm":10000"#, ""),
+            ("1", "", "Rbias gp vdd 10k"),
+            ("1", "", ".ic v(gp)=1.8"),
+            ("1", "", ".ic v(out)=0.4"),
+            ("0", "", ""),
+            ("z", "", ""),
+        ] {
+            b.put("dut.sv", &format!("`timescale 1ps/1ps\nmodule sar(input a, output wire gp, output wire q); assign gp=1'b{drive}; assign q=1; endmodule"));
+            b.put("map.json", &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"d2a":[{{"port":"gp","node":"gp"{load}}},{{"port":"q","node":"q"}}],
+                "a2d":[{{"port":"a","node":"out"}}]}}}}}}"#));
+            b.put(
+                "dut.sp",
+                &format!(
+                    "{LOAD_SWITCH}Rq q aux 1meg\nRaux aux 0 1meg\n{bias}\n.tran 1n 10n\n.end\n"
+                ),
+            );
+            let out = b.cosim(
+                "dut.sp",
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--no-wave",
+                    "--probe",
+                    "v(out)",
+                ],
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("COSIM-DC-RELEASED"),
+                "{drive} {load} {bias}: {out:?}"
+            );
+            success(out);
+        }
     }
 
     #[test]
     fn auto_connect_binds_named_return_supply() {
         let b = Bench::new();
-        b.put(
-            "dut.sv",
-            "`timescale 1ps/1ps\nmodule sar(input vdd, input vss, input a, output q);\n\
-             assign q=(vdd & ~vss) ? a : 1'bx; endmodule",
-        );
+        for (name, supply, load) in [
+            ("vss", "Vdd vdd 0 1\nVss vss 0 0", "Rq q 0 1k"),
+            ("gnd", "Vdd vdd gnd 1", "Rq q 0 1k"),
+            ("gnd", "Vdd vdd 0 1", "Rq q GND 1k"),
+        ] {
+            b.put(
+                "dut.sv",
+                &format!(
+                    "`timescale 1ps/1ps\nmodule sar(input vdd, input {name}, input a, output q);\n\
+                    assign q=(vdd & ~{name}) ? a : 1'bx; endmodule"
+                ),
+            );
+            b.put(
+                "dut.sp",
+                &format!("buffer\n{supply}\nVa a 0 1\n{load}\n.tran 10p 1n\n.end\n"),
+            );
+            b.put(
+                "map.json",
+                r#"{"schema_version":3,"structure":{"auto_connect":true}}"#,
+            );
+            let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "v(q),d(q)"]);
+            assert_eq!(scalar(&out, "d(q)"), 1., "{out}");
+            assert!((scalar(&out, "v(q)") - 1000. / 1050.).abs() < 1e-5, "{out}");
+        }
         b.put(
             "dut.sp",
-            "buffer\nVdd vdd 0 1\nVss vss 0 0\nVa a 0 1\nRq q 0 1k\n.tran 10p 1n\n.end\n",
+            "gnd in title only\nVdd vdd 0 1\nVa a 0 1\nRq q 0 1k\n.tran 10p 1n\n.end\n",
         );
-        b.put(
-            "map.json",
-            r#"{"schema_version":3,"structure":{"auto_connect":true}}"#,
+        reject(
+            &b,
+            &["--digital-backend", "icarus"],
+            r#""unmatched","port":"gnd""#,
         );
-        let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "v(q),d(q)"]);
-        assert_eq!(scalar(&out, "d(q)"), 1., "{out}");
-        assert!((scalar(&out, "v(q)") - 1000. / 1050.).abs() < 1e-5, "{out}");
     }
 
     #[test]
