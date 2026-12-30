@@ -2128,6 +2128,36 @@ fn issue_1158_transient_source_derivative_reaches_mismatch() {
 }
 
 #[test]
+fn issue_1586_branch_chord_uses_current_tolerance() {
+    let deck = Deck::new(
+        "Diode current below VNTOL
+V1 a 0 PWL(0 0 10u 0.45 20u 0)
+D1 a 0 dm
+.model dm D(is=1e-14 n=1)
+.tran 1u 20u
+.meas tran i9 FIND i(V1) AT=9u
+.end",
+    );
+    // Shockley current at 405 mV and 27 C.
+    for method in ["trbdf2", "be"] {
+        let (_, log) = deterministic_transient(&deck, &["--method", method]);
+        close(measurement(&log, "i9"), -63.14e-9, 0.2e-9);
+    }
+    let recovery = Deck::new(
+        "Reverse recovery with diffusion charge only
+Vin in 0 SIN(0 3.3 2.529e8 2.768e-9)
+R1 in a 7593
+D0 0 a dm
+.model dm D(is=1.373e-12 n=1.056 rs=1 tt=5.184e-9)
+.tran 5.53541414412e-10 2.76770707206e-7 uic
+.meas tran vmax max v(a)
+.end",
+    );
+    let (_, log) = deterministic_transient(&recovery, &["--method", "trbdf2"]);
+    close(measurement(&log, "vmax"), 3.3, 0.001);
+}
+
+#[test]
 fn issue_1351_linear_capacitor_controls_lte_on_an_imposed_sine() {
     let sine = include_str!("../../../../tests/fixtures/issues/1351/sine.sp");
     let ripple = include_str!("../../../../tests/fixtures/issues/1351/ripple.sp");
