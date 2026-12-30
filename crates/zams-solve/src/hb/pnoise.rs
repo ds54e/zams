@@ -649,7 +649,15 @@ impl Circuit {
         self.check_lumped_band(f0, order as f64 * f0 + offset)?;
         let mut bands = Default::default();
         for j in 0..=2 * order {
-            let hz = (j as f64 - order as f64) * f0 + offset;
+            // The mean-charge correction shifts only the baseband pencil.
+            // At carrier harmonics the wave adjoint still uses S(h*f0).
+            // Project the thermal modes at that same reference plane and
+            // frequency so a change of wave impedance cancels out.
+            let hz = if j == order {
+                offset
+            } else {
+                (j as f64 - order as f64) * f0
+            };
             // Each wave row is shared by all modes. A shooting coefficient
             // requires a full time integral, so compute it once per band.
             let mut rows = BTreeMap::new();

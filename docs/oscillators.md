@@ -179,6 +179,9 @@ The fundamental must be at or above the first measured frequency. Include
 low-frequency data to constrain the fit near the carrier. The highest HB
 harmonic and its upper noise sideband must fit below or at the last sample.
 Timing noise includes correlated thermal emission from the network.
+The thermal modes follow the timing adjoint's frequency convention.
+The bias response uses the offset at baseband and the unshifted carrier
+harmonics for the other bands.
 HB rankings group each network's thermal modes by signed sideband.
 Labels such as `nport[0]` use zero-based network order.
 

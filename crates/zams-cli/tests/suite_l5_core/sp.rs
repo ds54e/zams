@@ -6336,3 +6336,47 @@ B1 out 0 V=v(x)*(1+(3*v(a)-4*v(a)^3)*(3*v(b)-4*v(b)^3))
         }
     }
 }
+
+#[test]
+fn issue_1690_measured_tank_jitter_is_independent_of_reference() {
+    use zams_solve::Complex64 as Z;
+    let bench = Bench::new();
+    let deck = "tank with a weakly coupled bias filter
+Yt a 0 nport file=\"tank.s1p\"
+B1 a 0 I=-3.6m*tanh(v(a))
+Rl a 0 4k
+Rb b 0 1k
+Cb b 0 1p
+B2 a 0 I=1e-7*v(b)*v(a)
+.end";
+    let args = [
+        "--autonomous",
+        "--fund",
+        "1.12g",
+        "--harmonics",
+        "15",
+        "--probe",
+        "v(a)",
+        "--pnoise",
+        "10k,10meg",
+    ];
+    for z0 in [5., 50., 500.] {
+        let mut data = format!("# HZ S RI R {z0}\n");
+        let g = Z::new(1. / z0, 0.);
+        for k in 0..=800 {
+            let f = k as f64 * 50e6;
+            let w = std::f64::consts::TAU * f;
+            let y = Z::new(1., 0.) / Z::new(3., w * 5e-9) + Z::new(0., w * 4e-12);
+            let s = (g - y) / (g + y);
+            data.push_str(&format!("{f} {} {}\n", s.re, s.im));
+        }
+        fs::write(bench.0.join("tank.s1p"), data).unwrap();
+        let text = success(bench.analysis("hb", "z.sp", deck, &args));
+        let f0 = cell(&text, 0, "f0_hz");
+        let c = cell(&text, 0, "diffusion_s");
+        let sigma = cell(&text, 0, "sigma_dT_s");
+        assert!((sigma / (c / f0).sqrt() - 1.).abs() < 1e-4, "{z0}: {text}");
+        assert!((sigma / 2.7909e-15 - 1.).abs() < 1e-4);
+        assert!((cell(&text, 1, "l_dbc_per_hz") + 159.594).abs() < 0.002);
+    }
+}
