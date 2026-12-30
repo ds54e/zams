@@ -9958,6 +9958,46 @@ R2 o 0 10k
 }
 
 #[test]
+fn mixed_spectre_sensitivity_selects_dc_and_noise_tables_independently() {
+    let circuit = format!(
+        "{MIXED_CONTROL_HEADER}
+.param rr=5k
+V1 in 0 DC 2 AC 1
+R1 in o {{rr}}
+C1 o 0 1n
+R2 o 0 10k"
+    );
+    let noise = ".noise v(o) V1 lin 1 100k 100k";
+    let d = Deck::new(&format!(
+        "{circuit}
+.dc data=bias
+.data bias rr
+1k
+2k
+.enddata
+{noise} sweep data=psd
+.data psd rr
+3k
+4k
+.enddata"
+    ));
+    let dc = ["--probe", "v(o)"];
+    let psd = ["--analysis", "noise", "--probe", "v(o)", "--start", "100k"];
+    for (args, table, values) in [(&dc[..], "bias", "1k 2k"), (&psd[..], "psd", "3k 4k")] {
+        d.write(
+            "step.scs",
+            &format!("{circuit}\n{noise}\n.step rr list {values}"),
+        );
+        let csv = output(d.run("sens", args));
+        let control = output(d.run_netlist("step.scs", "sens", args));
+        assert!(csv.starts_with(&format!("{table},rr,")), "{csv}");
+        assert_eq!(csv.matches(r#""r1""#).count(), 2, "{csv}");
+        let rows = csv.lines().map(|line| line.split_once(',').unwrap().1);
+        assert!(rows.eq(control.lines()), "{csv}\n{control}");
+    }
+}
+
+#[test]
 fn dc_data_measures_each_operating_point_independently() {
     let deck = Deck::new(
         "bias points
