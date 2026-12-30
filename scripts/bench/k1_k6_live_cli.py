@@ -43,17 +43,18 @@ ISLAND_PROBES = tuple(f"v(n{i})" for i in range(8))
 
 
 def island_deck(edited):
-    # Breakpoints on every print tick give both solvers the same stimuli.
+    # Only slope changes need breakpoints. Delta needs two steps per segment.
+    # Resolve the cold waveform to better than the 1e-10 V parity limit.
     # Stay below delta's 20-row preview cap, including the initial bias.
     lines = ["""* Independent nonlinear clamp islands
 .model clamp d(is=1p n=1)
-.options method=be reltol=1e-5 abstol=1e-15 vntol=1e-7
+.options method=be reltol=1e-8 abstol=1e-16 vntol=1e-11
 .subckt cell rail out r=1k
 R1 rail out {r}
 R2 out 0 2k
 D1 out 0 clamp
 .ends
-Vin rail 0 pwl(0 0 1n 0.3 2n 0.6 3n 0.9 4n 1.2 5n 0.9 6n 0.6 7n 0.3 8n 0)"""]
+Vin rail 0 pwl(0 0 4n 1.2 8n 0)"""]
     for i in range(len(ISLAND_PROBES)):
         resistance = 1600 if edited and i == 0 else 900 + 50 * i
         lines.append(f"X{i} rail n{i} cell r={resistance}")
