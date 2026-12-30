@@ -571,7 +571,9 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   Omit the list before another flag to use top-level parameters except nf, m, nfin, temp and temper.
   --diffusion-depth METRES derives MOS junction geometry. --profile adds work timings.
   --analysis dc (default), ac (magnitude at --start HZ), noise (PSD at --start HZ --source NAME),
-  tran (terminal voltage or rise(NODE,LEVEL)/fall(NODE,LEVEL)), stb (pm;ugbw using .stb).
+  tran (terminal voltage or rise(NODE,LEVEL)/fall(NODE,LEVEL)), stb (pm;ugbw;gm using .stb).
+  STB reports the lowest phase margin (pm), its unity gain frequency in Hz (ugbw)
+  and the lowest gain margin (gm).
   --values skips gradients. Use --set NAME=VALUE, --temp C, --threads N or --parasitics FILE.
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
   zams sens DECK --spef [--parasitics FILE] [--json] [--top N] ranks extracted wires.

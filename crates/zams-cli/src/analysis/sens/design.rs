@@ -307,12 +307,12 @@ impl Request<'_> {
             let columns = [vec![(0, 1.)]];
             let report = super::super::acmatch::lowest_refined_margins(
                 &c,
-                probe,
-                &grid,
+                (probe, &grid),
                 &params,
                 if grad { &columns } else { &[] },
                 None,
                 self.workers,
+                backend,
             )?;
             return self
                 .probes

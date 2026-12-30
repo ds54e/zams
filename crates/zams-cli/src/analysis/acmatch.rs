@@ -137,12 +137,18 @@ pub(super) fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Paramet
 
 // The mismatch solver starts at the requested grid. Recover the phase
 // branch at its refined crossing without changing derivatives.
-fn align_phase_margin(c: &Circuit, probe: &str, workers: usize, r: &mut StbMismatch) -> Result<()> {
+fn align_phase_margin(
+    c: &Circuit,
+    probe: &str,
+    workers: usize,
+    backend: &Backend,
+    r: &mut StbMismatch,
+) -> Result<()> {
     if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
         let mut trace = lti::StabilityTrace::default();
         trace.batch(
             &[unity.value],
-            |hz| c.stb_sweep_with_workers(hz, probe, workers, &Backend::Auto),
+            |hz| c.stb_sweep_with_workers(hz, probe, workers, backend),
             |_, _| {},
         )?;
         // Match the solver's crossing direction before comparing turns.
@@ -171,12 +177,12 @@ fn align_phase_margin(c: &Circuit, probe: &str, workers: usize, r: &mut StbMisma
 // the same draws and correlation. Compare margins after phase alignment.
 pub(super) fn lowest_refined_margins(
     c: &Circuit,
-    probe: &str,
-    grid: &[f64],
+    (probe, grid): (&str, &[f64]),
     parameters: &[Parameter],
     columns: &[Vec<(usize, f64)>],
     correlation: Option<&[Vec<f64>]>,
     workers: usize,
+    backend: &Backend,
 ) -> Result<StbMismatch> {
     fn lower(new: &Option<StbMetric>, old: &Option<StbMetric>) -> bool {
         matches!((new, old), (Some(a), Some(b)) if a.value < b.value)
@@ -184,9 +190,9 @@ pub(super) fn lowest_refined_margins(
 
     let solve = |hz: &[f64]| -> Result<StbMismatch> {
         let mut r = c
-            .stb_refined_margins(hz, probe, parameters, columns, correlation, &Backend::Auto)
+            .stb_refined_margins(hz, probe, parameters, columns, correlation, backend)
             .map_err(crate::outcome::execution)?;
-        align_phase_margin(c, probe, workers, &mut r)?;
+        align_phase_margin(c, probe, workers, backend, &mut r)?;
         Ok(r)
     };
     let mut best = solve(grid)?;
@@ -251,12 +257,12 @@ pub(super) fn stability(
     } else {
         let r = lowest_refined_margins(
             c,
-            probe,
-            grid,
+            (probe, grid),
             &parameters,
             &draws.columns,
             correlation,
             workers,
+            &Backend::Auto,
         )?;
         [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
     };
