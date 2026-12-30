@@ -737,6 +737,7 @@ fn evaluate(m: &Mos1, x: &[f64; 4], stamp: &mut LocalStamp) {
 // The first five slots are operating W, L, M, normalized VTH and KP.
 // The last includes *all* changes of the operating model per kelvin.
 type Local = [f64; 6];
+const MULTIPLIER: usize = 2;
 const VTH: usize = 3;
 const KP: usize = 4;
 const TEMP: usize = 5;
@@ -909,16 +910,16 @@ impl AgingLaw {
         let vds = x[0] - x[2];
         let (bti, d_bti) = softplus_power(vgs.abs() - m.vth, self.gamma);
         let (field, slope) = softplus_power(vds.abs() - self.vds_min, self.beta);
-        // Physical drain conduction current, including multiplier and bulk
-        // junction. Displacement current is excluded.
+        // Relative KP loss uses the drain conduction current per copy,
+        // including the bulk junction. The stamp sums all parallel copies.
         evaluate(m, x, stamp);
-        let id = stamp.f[0];
+        let id = stamp.f[0] / m.multiplier;
         Stress {
             bti,
             d_bti,
             hci: id.abs() * field,
             d_hci: id.abs() * slope * abs_slope(vds),
-            d_id: abs_slope(id) * field,
+            d_id: abs_slope(id) * field / m.multiplier,
         }
     }
 
@@ -991,6 +992,9 @@ impl AgingLaw {
                 let mut weights = [(0., 0.); 4];
                 weights[0].0 = di;
                 partials.contract(&x, weights, direct);
+                // The contraction differentiates the numerator of Id/m.
+                // Include the denominator's explicit multiplier dependence.
+                direct[MULTIPLIER] -= di * (stamp.f[0] / m.multiplier);
                 direct[VTH] -= b * st.d_bti;
                 direct[TEMP] += b * (st.bti * rates.dlog_bti_dt - st.d_bti * mos.thermal.dvth);
             }
@@ -1728,7 +1732,7 @@ mod tests {
                 * (-law.ea_ev / (KB_EV * law.temperature_k)).exp()
                 * (1. + (vg - 0.37).exp()).ln().powf(law.gamma)
                 * law.lifetime_s.powf(law.n);
-            let loss = law.a_hci * (1.2 - fresh) / 900.
+            let loss = law.a_hci * (1.2 - fresh) / (900. * 1.2)
                 * (1. + (fresh - law.vds_min).exp()).ln().powf(law.beta)
                 * law.lifetime_s.powf(law.n_hci);
             vo(0.37 + dv, 2e-4 * (1. - loss))
@@ -1839,8 +1843,9 @@ mod tests {
                                 let gate = (x[1] - x[2]).abs() - m.vth;
                                 let field = (x[0] - x[2]).abs() - law.vds_min;
                                 *b += dt * (1. + gate.exp()).ln().powf(law.gamma);
-                                *h +=
-                                    dt * stamp.f[0].abs() * (1. + field.exp()).ln().powf(law.beta);
+                                *h += dt
+                                    * (stamp.f[0] / m.multiplier).abs()
+                                    * (1. + field.exp()).ln().powf(law.beta);
                             }
                         }
                     }

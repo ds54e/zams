@@ -120,7 +120,8 @@ the fresh DC operating point determines both shifts.
 * BTI adds `delta_vth = A_bti exp(-Ea/(kB T)) t^n S(|Vgs| - Vth)^gamma`.
   This makes signed PMOS VTO more negative under NBTI.
 * HCI changes mobility by `delta_kp_over_kp = -A_hci t^n_hci |Id| S(|Vds| - Vds_min)^beta`.
-  The aged KP must remain positive.
+  For parallel copies specified with `m`, use the total drain conduction
+  current divided by `m` for `Id`. The aged KP must remain positive.
 
 `summary.delta_metric` is `aged - fresh` in volts after a new operating point
 solve. `summary.degradation` lists both shifts and the aged VTO and KP for each

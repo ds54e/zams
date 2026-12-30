@@ -400,6 +400,35 @@ fn pmic_mean_voltage_uses_both_load_terminals_in_pin_order() {
 }
 
 #[test]
+fn aging_hci_matches_parallel_copies_and_retains_width_dependence() {
+    let run = |devices: &str| {
+        let case = Case::new(&format!(
+            "Parallel MOS1 stress
+.model nch nmos level=1 vto=0.45 kp=150u lambda=0.05
+Vdd dd 0 1.8
+Vg g 0 0.9
+{devices}
+R1 dd out 5k
+.op
+.end"
+        ));
+        case.nominal(&["aging", "--sens", "test.sp", "--a-bti", "0"])
+    };
+    let copies = run("M1 out g 0 0 nch w=2u l=1u m=2");
+    let pair = run("M1 out g 0 0 nch w=2u l=1u\nM2 out g 0 0 nch w=2u l=1u");
+    let wide = run("M1 out g 0 0 nch w=4u l=1u");
+    // Each separate card adds its own small GMIN shunt.
+    for key in ["fresh", "aged", "delta_metric", "delta_kp_over_kp"] {
+        let a = copies["summary"][key].number();
+        let b = pair["summary"][key].number();
+        assert!((a / b - 1.).abs() < 1e-7, "{key}: {a} vs {b}");
+    }
+    let loss = copies["summary"]["delta_kp_over_kp"].number();
+    assert!((loss + 0.00443862).abs() < 1e-8);
+    assert!((wide["summary"]["delta_kp_over_kp"].number() / loss - 2.).abs() < 1e-7);
+}
+
+#[test]
 fn aging_coupled_bti_hci_bias_geometry_and_lifetime_fd() {
     let case = Case::new(MOS);
     let doc = case.certify(
