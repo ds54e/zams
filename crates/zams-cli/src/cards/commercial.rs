@@ -19,7 +19,21 @@ pub(crate) fn global_precedence(args: &str) -> Result<bool> {
     }
 }
 
-pub(super) fn lower(cards: &mut Cards) -> Result<()> {
+pub(super) fn lower(cards: &mut Cards, dialect: &str) -> Result<()> {
+    cards.waves.ltspice = dialect == "ltspice";
+    if matches!(dialect, "ltspice" | "hspice") {
+        for line in &cards.lines {
+            if let Some(warning) =
+                crate::compat::check_dialect(dialect, &line.text).map_err(|e| located(line, e))?
+            {
+                let message = located(line, warning);
+                if cards.invocation.command == Some("compat") {
+                    return Err(message.into());
+                }
+                crate::front::warn_option_once(cards, message);
+            }
+        }
+    }
     let ac = cards.lines.iter().find_map(|line| {
         let (cmd, args) = split(&line.text);
         cmd.eq_ignore_ascii_case(".ac").then(|| args.to_string())

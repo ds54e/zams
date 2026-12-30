@@ -7,6 +7,7 @@ use crate::{
     source_text::SourceText,
     Result,
 };
+pub(crate) use inventory::check_dialect;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -43,7 +44,7 @@ fn uses_temper(card: &str) -> bool {
     declared || front::card_references(card, "temper")
 }
 
-fn dialect(path: &Path, src: &str) -> &'static str {
+pub(crate) fn dialect(path: &Path, src: &str) -> &'static str {
     let ext = path
         .extension()
         .unwrap_or_default()

@@ -126,11 +126,19 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   A `.data` table applies only to the analysis that references it. For
   example, `.dc data=cases` leaves the nominal parameters and temperature
   in place for HB, RF and pole-zero analyses.
+  Use a single step/stop pair for `.tran`. Zams flags increasing multi-interval
+  schedules, `pow` with a fractional exponent, and `pwr` of a negative constant
+  in parameter expressions. HSPICE truncates the exponent of `pow` and
+  preserves the base sign in `pwr`. A symbolic `pwr` base triggers a warning
+  during simulation and an unsupported card in `compat`.
   Supply plaintext without `.protect` or `.unprotect` markers.
 * **LTspice** supports parameter list steps, measurements, coupled coils,
   `Q=` and `flux=` laws with `x` denoting capacitor voltage or winding current.
   On C, L and V, `Rser` adds a series resistor. `Rpar` and `Cpar` shunt the
   external terminals. `plotwinsize=0` requests uncompressed samples.
+  Write absolute PWL times both inline and in waveform files. Zams rejects
+  relative `+` times. In device laws use `abs(x)**y` for LTspice `pwr(x,y)`
+  and `!(x>0.5)` for logical negation.
   For decks detected as LTspice, `compat` checks B-sources, `.func` bodies
   and `R=`, `Q=` and `flux=` laws. It flags `^` because LTspice uses Boolean
   XOR and Zams uses exponentiation. It also flags ambiguous `if(x,a,b)`

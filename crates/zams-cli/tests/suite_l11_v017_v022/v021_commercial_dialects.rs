@@ -1325,6 +1325,63 @@ fn issue_1915_compat_keeps_shared_power_syntax_in_plain_spice() {
 }
 
 #[test]
+fn issue_1465_ambiguous_dialect_cards_are_reported_before_simulation() {
+    let dir = test_dir::create("dialect-ambiguities");
+    fs::write(dir.join("relative.txt"), "0 0\n+1n 1\n+1n 1\n+2n 3\n").unwrap();
+    let path = dir.join("input.sp");
+    for (dialect, card, reason) in [
+        ("LTspice", "V2 x 0 PWL(0 0 +1n 1 +1n 1 +2n 3)", "relative"),
+        ("LTspice", "V2 x 0 PWL file=relative.txt", "relative"),
+        ("LTspice", "B1 b 0 V=PWR(V(a),2)", "pwr"),
+        ("LTspice", "B1 b 0 V=!V(a)", "0.5"),
+        ("HSPICE", ".param p='pow(2,2.7)'", "pow"),
+        ("HSPICE", ".param q='pwr(-2,3)'", "pwr"),
+        ("HSPICE", ".tran 1n 100n 10n 1u", "interval"),
+    ] {
+        let analysis = if card.starts_with(".tran") {
+            ""
+        } else {
+            ".tran 1n 10n"
+        };
+        let src = format!("* {dialect}\nV1 a 0 0.3\n{card}\nR1 a 0 1k\n{analysis}\n.end");
+        let report = compat_report(&path, &src, 3);
+        assert!(
+            report.contains(reason) && report.contains(dialect),
+            "{report}"
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{src}\n{log}");
+        assert!(log.contains(reason) && log.contains(dialect), "{log}");
+    }
+    for (dialect, card) in [
+        ("LTspice", "V2 x 0 PWL(0 0 1n +1 2n 1 4n 3)"),
+        ("LTspice", "B1 b 0 V=!(V(a)>0.5)"),
+        ("LTspice", "B1 b 0 V=V(a)!=0"),
+        ("HSPICE", ".tran 1n 100n 0 1n"),
+        ("spice", "B1 b 0 V=!V(a)+pwr(V(a),2)"),
+        ("spice", "V2 x 0 PWL file=relative.txt"),
+    ] {
+        let src = format!("* {dialect}\nV1 a 0 0.3\n{card}\nR1 a 0 1k\n.end");
+        compat_report(&path, &src, 0);
+    }
+    let symbolic = "* HSPICE\n.param x=-2 y=pwr(x,3)\nV1 a 0 {y}\n.op\n.end";
+    assert!(compat_report(&path, symbolic, 3).contains("pwr"));
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("HSPICE pwr"),
+        "{out:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn ltspice_behavioral_differences_are_explicit_and_dialect_specific() {
     let dir = test_dir::create("compat-laws");
     let laws = "* sources\nV1 x 0 0.25\nB1 a 0 V=V(x)^2\nB2 b 0 V=1+IF(V(x),2,3)\nB3 c 0 V=if(V(x)>0.5,2,3)\n.end";

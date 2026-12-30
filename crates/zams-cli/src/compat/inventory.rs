@@ -570,6 +570,120 @@ fn ground_alias_matches_whole_names_in_pins_and_values() -> Result<()> {
     Ok(())
 }
 
+// Run before binding: the ordinary SPICE parser loses unary plus signs
+// and accepts a second time interval as a start time and a maximum step.
+pub(crate) fn check_dialect(dialect: &str, text: &str) -> Result<Option<&'static str>> {
+    let mut warning = None;
+    let (cmd, args) = split(text);
+    let cmd = cards::lowercase(cmd);
+    match (dialect, cmd.as_ref()) {
+        ("ltspice", _) if cmd.starts_with(['v', 'i']) && args.contains('+') => {
+            let (_, rhs) = front::source_prefix(args)?;
+            let fields = front::table_fields(rhs)?;
+            if let Some(i) = fields.iter().position(|s| s.eq_ignore_ascii_case("pwl")) {
+                let points = fields[i + 1..].iter().filter(|s| !matches!(**s, "(" | ")"));
+                for time in points.step_by(2) {
+                    if ["ac", "dc", "td", "r", "file"]
+                        .iter()
+                        .any(|k| time.eq_ignore_ascii_case(k))
+                    {
+                        break;
+                    }
+                    if time.starts_with('+') {
+                        return Err(crate::spectre::pwl::RELATIVE_TIME.into());
+                    }
+                }
+            }
+        }
+        ("ltspice", _)
+            if args.contains(['!', '('])
+                && (cmd.starts_with(['b', 'e', 'g', 'r', 'c', 'l']) || cmd == ".func") =>
+        {
+            let law = if cmd == ".func" {
+                args.split_once(')').map_or("", |(_, body)| body)
+            } else {
+                front::source_prefix(args)?.1
+            };
+            if front::function_sites(law).any(|(name, _)| name.eq_ignore_ascii_case("pwr")) {
+                return Err(
+                    "LTspice pwr(x,y) uses an absolute base. Write abs(x)**y in a device law"
+                        .into(),
+                );
+            }
+            for (i, _) in law.match_indices('!') {
+                let after = law[i + 1..].trim_start();
+                // Exclude inequality and names such as V(vdd!).
+                if after.starts_with('=')
+                    || law[..i]
+                        .trim_end()
+                        .ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                if let Some(group) = after.strip_prefix('(') {
+                    let (args, _) = front::function_arguments("!", group)?;
+                    if let [arg] = args.as_slice() {
+                        if unambiguous_condition(arg)? {
+                            continue;
+                        }
+                    }
+                }
+                return Err(
+                    "LTspice ! tests a threshold of 0.5. Write !(x > 0.5) explicitly".into(),
+                );
+            }
+        }
+        ("hspice", ".param" | ".params" | ".func") => {
+            const POW: &str = "HSPICE pow(x,y) truncates the exponent. Write x**int(y) explicitly";
+            const PWR: &str =
+                "HSPICE pwr(x,y) preserves the sign. Zams uses abs(x)**y in parameters";
+            let mut errors = BTreeSet::new();
+            for (name, rest) in front::function_sites(args) {
+                let power = name.eq_ignore_ascii_case("pow");
+                if !power && !name.eq_ignore_ascii_case("pwr") {
+                    continue;
+                }
+                let (operands, _) = front::function_arguments(name, rest)?;
+                if let [x, y] = operands.as_slice() {
+                    if power {
+                        if !crate::expr::scalar(y).is_ok_and(|v| v.fract() == 0.) {
+                            errors.insert(POW);
+                        }
+                    } else {
+                        match crate::expr::scalar(x) {
+                            Ok(v) if v < 0. => {
+                                errors.insert(PWR);
+                            }
+                            // A PDK formula can use temper and trigger HSPICE
+                            // detection before the base is bound in its cell.
+                            Err(_) => warning = Some(PWR),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors.into_iter().collect::<Vec<_>>().join(". ").into());
+            }
+        }
+        ("hspice", ".tran") => {
+            if let [_, first, step, last, ..] = front::comma_fields(args)?.as_slice() {
+                if let (Ok(t1), Ok(dt), Ok(t2)) = (
+                    crate::expr::scalar(first),
+                    crate::expr::scalar(step),
+                    crate::expr::scalar(last),
+                ) {
+                    if dt > 0. && t2 > t1 {
+                        return Err("HSPICE .tran with multiple step/stop intervals is unsupported. Use one interval".into());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(warning)
+}
+
 pub(super) fn ltspice_expressions(cmd: &str, mut args: &str) -> Result<()> {
     match cmd {
         ".func" => {

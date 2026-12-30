@@ -1750,7 +1750,7 @@ impl Cards {
         };
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(include, &mut stack, cache, Some(replay))?;
-        commercial::lower(&mut cards)?;
+        commercial::lower(&mut cards, cache.dialect)?;
         if let Some(sources) = &cache.control_sources {
             cards.lines = cards.control_declarations(sources, &BTreeMap::new());
         } else {
@@ -2109,7 +2109,7 @@ impl Cards {
                 }
             }
         }
-        commercial::lower(cards)?;
+        commercial::lower(cards, cache.dialect)?;
         cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {
             let mut trimmed = CardCache {
@@ -2769,6 +2769,7 @@ impl Cards {
         {
             return Err(format!("{}:1: unsupported simulator directive, use simulator lang=spice or simulator lang=spectre",path.display()).into());
         }
+        cache.dialect = crate::compat::dialect(path, src);
         // A directive at the very start is never disposable title text.
         if header.is_some() || !src.trim_start_matches([' ', '\t']).starts_with('.') {
             self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
@@ -2933,6 +2934,7 @@ impl CampaignSources {
 pub(crate) struct CardCache {
     pub(crate) campaign: Option<Arc<CampaignSources>>,
     pub(crate) sourcepath: SourcePath,
+    dialect: &'static str,
     // Deferred includes must lower control sweeps and measurements in
     // the same mode as eager includes, including during batch planning.
     invocation: Invocation,
@@ -2953,6 +2955,7 @@ impl CardCache {
     // its command language and skip analyses already scheduled by batch.
     pub(crate) fn inherit_context(&mut self, root: &Self) {
         self.invocation = root.invocation;
+        self.dialect = root.dialect;
         self.batch_scheduled = root.batch_scheduled;
         if !root.sourcepath.is_empty() && self.sourcepath.is_empty() {
             self.sourcepath = root.sourcepath.clone();
