@@ -1324,6 +1324,59 @@ fn issue_1915_compat_keeps_shared_power_syntax_in_plain_spice() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn check_divider(path: &std::path::Path, src: &str, expected: f64) {
+    compat_report(path, src, 0);
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg("sim")
+        .arg(path)
+        .args(["--probe", "v(out)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let csv = String::from_utf8(out.stdout).unwrap();
+    let v = csv
+        .lines()
+        .last()
+        .unwrap()
+        .split_once(',')
+        .unwrap()
+        .1
+        .parse::<f64>()
+        .unwrap();
+    assert!((v - expected).abs() < 1e-10, "{src}\n{csv}");
+}
+
+#[test]
+fn issue_1466_hspice_ground_aliases_bind_inside_cells() {
+    let dir = test_dir::create("hspice-ground");
+    let path = dir.join("load.sp");
+    for (option, name, declaration, expected) in [
+        (".option post", "gnd!", ".global GND!", 0.5),
+        (".option post", "GrOuNd", ".global ground", 0.5),
+        (".option post", "GROUND", "", 0.5),
+        (".option post", "gnd", "", 0.5),
+        ("", "ground", ".global ground", 1.),
+        ("", "gnd!", "", 1.),
+    ] {
+        let src = format!(
+            "* divider
+{option}
+{declaration}
+.param ground=1k
+V1 in 0 1
+R1 in out {{ground}}
+X1 out load
+.subckt load a
+R2 a {name} 1k
+.ends
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn issue_1465_ambiguous_dialect_cards_are_reported_before_simulation() {
     let dir = test_dir::create("dialect-ambiguities");

@@ -2375,7 +2375,14 @@ impl Cards {
                                     line: first.line + i,
                                 }),
                             });
-                    if self.stream_rc && end - start >= 256 {
+                    // Keep each card visible when a terminal needs dialect lowering.
+                    if self.stream_rc
+                        && end - start >= 256
+                        && !(cache.dialect == "hspice"
+                            && src[*start..*end]
+                                .split_whitespace()
+                                .any(commercial::hspice_ground))
+                    {
                         self.rc_runs.insert(
                             (first.file.clone(), first.line),
                             (src.clone(), *start..*end),

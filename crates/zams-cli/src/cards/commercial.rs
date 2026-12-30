@@ -19,7 +19,83 @@ pub(crate) fn global_precedence(args: &str) -> Result<bool> {
     }
 }
 
+// Keep model names and scalar operands out of node alias handling. Return
+// slices so that a rewrite preserves the spelling of every other field.
+fn node_names(text: &str) -> Vec<&str> {
+    use crate::front;
+    let (cmd, args) = split(text);
+    let cmd = super::lowercase(cmd);
+    let fields = front::comma_fields(args).unwrap_or_default();
+    let (pos, _) = front::parameters::split_assignments(&fields);
+    let mut pins = pos
+        .iter()
+        .flat_map(|s| front::terminal_fields(s))
+        .collect::<Vec<_>>();
+    let count = match cmd.as_ref() {
+        ".global" => pins.len(),
+        ".subckt" if !pins.is_empty() => {
+            pins.remove(0);
+            pins.len()
+        }
+        _ if cmd.starts_with(['x', 'o', 'm', 'n']) => {
+            if pins
+                .last()
+                .is_some_and(|s| s.eq_ignore_ascii_case("params:"))
+            {
+                pins.pop();
+            }
+            pins.len().saturating_sub(1)
+        }
+        _ if cmd.starts_with(['s', 't', 'e', 'g']) => 4,
+        _ if cmd.starts_with('q') && pos.first().is_some_and(|s| s.starts_with('(')) => {
+            front::terminal_fields(pos[0]).count()
+        }
+        _ if cmd.starts_with(['j', 'q']) => 3,
+        _ if cmd.starts_with(['r', 'c', 'l', 'd', 'v', 'i', 'b', 'h', 'f', 'w', 'p', 'y']) => 2,
+        _ => 0,
+    };
+    pins.truncate(count);
+    // Voltage references can name ground even without a device connected to it.
+    for (name, rest) in front::function_sites(args) {
+        if name.eq_ignore_ascii_case("v") {
+            if let Some((nodes, _)) = rest.split_once(')') {
+                pins.extend(front::terminal_fields(nodes));
+            }
+        }
+    }
+    pins
+}
+
+pub(super) fn hspice_ground(name: &str) -> bool {
+    name.eq_ignore_ascii_case("gnd!") || name.eq_ignore_ascii_case("ground")
+}
+
+fn bind_hspice_ground(cards: &mut Cards) {
+    for line in &mut cards.lines {
+        let text = &mut line.text;
+        if !text
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','))
+            .any(hspice_ground)
+        {
+            continue;
+        }
+        let mut ranges = node_names(text)
+            .into_iter()
+            .filter(|pin| hspice_ground(pin))
+            .filter_map(|pin| text.substr_range(pin))
+            .collect::<Vec<_>>();
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges.dedup();
+        for range in ranges.into_iter().rev() {
+            text.replace_range(range, "0");
+        }
+    }
+}
+
 pub(super) fn lower(cards: &mut Cards, dialect: &str) -> Result<()> {
+    if dialect == "hspice" {
+        bind_hspice_ground(cards);
+    }
     cards.waves.ltspice = dialect == "ltspice";
     if matches!(dialect, "ltspice" | "hspice") {
         for line in &cards.lines {
