@@ -3038,12 +3038,7 @@ impl<'a> Template<'a> {
         // each physical card across the cases that actually inherit it.
         let mut bindings = BTreeMap::new();
         let mut columns = BTreeMap::new();
-        let cases = match &self.body {
-            Body::Alter { cases, .. } => cases.as_slice(),
-            _ => &[],
-        };
-        let cases = || std::iter::once(self).chain(cases.iter().map(|(_, case)| case));
-        for case in cases() {
+        for (_, case) in self.cases() {
             if let Body::Specialized { root, .. } = &case.body {
                 // Only the columns of the selected HSPICE table bind parameters.
                 // Its row index and bare device names are not parameter bindings.
@@ -3086,7 +3081,7 @@ impl<'a> Template<'a> {
         // A selected .param or include may be the only declaration or
         // use. Inspect these only for names the static pass couldn't bind.
         columns.retain(|_, (_, b)| !matches!(b, ParamBinding::Root));
-        for case in cases() {
+        for (_, case) in self.cases() {
             if columns.is_empty() {
                 break;
             }
@@ -3750,11 +3745,14 @@ impl<'a> Template<'a> {
         cards: &'a Cards,
         seed: u64,
         pins: Option<Arc<crate::rc::Network>>,
-        cases: Vec<(usize, Self)>,
+        mut cases: Vec<(usize, Self)>,
     ) -> Result<Self> {
         let mut ends = Vec::with_capacity(cases.len());
         let mut count = 0usize;
-        for (_, case) in &cases {
+        for (ordinal, case) in &mut cases {
+            if let Some(net) = pins.as_ref().and_then(|rc| rc.alter_returns.get(ordinal)) {
+                case.pins = Some(net.clone());
+            }
             if let Some(rows) = case.rows.filter(|r| r.labels().any(|k| k == "alter")) {
                 return Err(
                     format!("{}: the alter sweep axis is already in use", rows.origin).into(),
@@ -3784,6 +3782,22 @@ impl<'a> Template<'a> {
             pins,
             seed,
         })
+    }
+
+    pub(super) fn cases(&self) -> impl Iterator<Item = (usize, &Self)> {
+        let cases = match &self.body {
+            Body::Alter { cases, .. } => cases.as_slice(),
+            _ => &[],
+        };
+        cases
+            .is_empty()
+            .then_some((0, self))
+            .into_iter()
+            .chain(cases.iter().map(|(ordinal, case)| (*ordinal, case)))
+    }
+
+    pub(super) fn pins_at(&self, index: usize) -> Result<Option<&Arc<crate::rc::Network>>> {
+        Ok(self.case(index)?.0.pins.as_ref())
     }
 
     fn case(&self, index: usize) -> Result<(&Self, usize, Option<usize>)> {
@@ -4852,7 +4866,12 @@ impl<'a> Template<'a> {
                     scale_geometry(&mut out, scale)?;
                     data.router.geometry_scale = Some(scale);
                 }
-                if let Some(rc) = &self.cards.sens_rc {
+                if let Some(rc) = self
+                    .pins
+                    .as_ref()
+                    .and_then(|net| net.alter_sens_rc.as_ref())
+                    .or(self.cards.sens_rc.as_ref())
+                {
                     let start = out.len();
                     rc.append_to(&mut out);
                     if let Some(network) = pins {

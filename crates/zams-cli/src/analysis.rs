@@ -1178,7 +1178,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             }
             .load_with_options(path, meters, analysis, None, &[], false)?;
             crate::rc::stitch::substitute(&mut cards, &flags)?;
-            rc.bind_ground(&extraction, &mut cards, None)?;
+            rc.bind_ground(&extraction, &mut cards, &flags)?;
             rc.prepare_import(&extraction, &flags, &cards)?;
             if rc.needs_binding() {
                 cards.spice_lines()?;

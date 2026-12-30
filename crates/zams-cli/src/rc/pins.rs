@@ -553,7 +553,10 @@ impl Network {
     }
 
     pub(crate) fn needs_binding(&self) -> bool {
-        !self.pins.is_empty() || !self.flat_ports.is_empty() || !self.hierarchical_owners.is_empty()
+        !self.pins.is_empty()
+            || !self.flat_ports.is_empty()
+            || !self.hierarchical_owners.is_empty()
+            || !self.alter_returns.is_empty()
     }
 
     pub(crate) fn needs_osdi_ports(&self) -> bool {
