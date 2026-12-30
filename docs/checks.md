@@ -120,9 +120,13 @@ remains unfinished at the stop time, the observed duration is a lower
 bound. It fails if it exceeds `--slew-max` and otherwise leaves the rule
 inconclusive. If neither threshold is observed, ERC requires an excursion
 of at least 1% of the swing to distinguish a partial edge from small bias
-ripple. An inferred edge starts with the first movement. It reverses only
-after a drop from the running peak or a rise from the running minimum
-exceeds `vntol`. ERC dates the turn at that peak or minimum.
+ripple. ERC starts an inferred edge at the last sample within `vntol` of
+the initial voltage before departure. Small steps accumulate because the
+initial voltage stays fixed. A reversal requires a drop from the running
+peak or a rise from the running minimum greater than `vntol`. ERC ends the
+preceding edge at its last advance of more than `vntol` and starts the
+return edge at the last sample within `vntol` of the peak or minimum.
+This excludes a noisy hold at the turn from both durations.
 Use `--node out` to select a net for high impedance, capacitance and slew.
 See [check help](cli-help.txt) for units and defaults.
 

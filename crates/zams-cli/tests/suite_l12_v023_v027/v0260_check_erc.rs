@@ -1279,8 +1279,11 @@ fn slew_tracks_midband_motion_below_the_per_step_voltage_tolerance() {
             1,
         );
         let hit = &d["checks"].array()[1];
-        assert!((hit["t_s"].number() - 10e-6).abs() < 1e-12);
-        assert!((hit["value"].number() - 800e-6).abs() < 1e-12);
+        // The last sample within 1 mV precedes departure by at most one step.
+        let start = hit["t_s"].number();
+        let departure = 10e-6 + 1e-3 / 900.;
+        assert!((departure - 0.5e-6..=departure).contains(&start));
+        assert!((start + hit["value"].number() - 810e-6).abs() < 1e-12);
     }
 }
 
@@ -1434,15 +1437,45 @@ fn slew_selects_the_local_reference_across_a_passive_load() {
     }
 
     // Both domains must retain their own thresholds in one unfiltered run.
-    let f = Fixture::new(
-        "mixed logic\nVDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)\n\
-         Vx x 0 pwl(0 3.3 20n 3.3 21n 0)\n.tran 1n 250n\n.end\n",
-    );
-    let d = f.deterministic(&args[..5], 1);
+    let mixed = "mixed logic\nVDD vdd 0 3.3\nVin in 0 pulse(-0.6 0.6 5n 30n 30n 100n 300n)\n\
+                 Vx x 0 pwl(0 3.3 20n 3.3 21n 0)\n.tran 1n 250n\n.end\n";
+    let d = Fixture::new(mixed).deterministic(&args[..5], 1);
     assert_eq!(d["summary"]["violations"].number(), 1.);
     let hit = &d["checks"].array()[1];
     assert_eq!(hit["object"].string(), "in");
     assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
+
+    // A violation on one drive could mask an ambiguous reference elsewhere.
+    let clean = Fixture::new(&mixed.replace("30n 30n", "1n 1n"));
+    let d = clean.deterministic(&args[..5], 0);
+    assert_eq!(d["summary"]["violations"].number(), 0.);
+    assert!(d["checks"]
+        .array()
+        .iter()
+        .all(|c| c["status"].string() == "PASS"));
+}
+
+#[test]
+fn slew_excludes_noisy_holds_before_motion_and_at_turns() {
+    for points in [
+        "0 0.9 1n 0.9000001 2n 0.9 20n 0.9 21n 1.8",
+        "0 0.9 1n 0.8999999 2n 0.9 20n 0.9 21n 0",
+        "0 0.9 1n 1.5 2n 1.4999999 20n 1.4999999 21n 0",
+        "0 0.9 1n 0.3 2n 0.3000001 20n 0.3000001 21n 1.8",
+        "0 0.9 1n 1.5 18n 1.5 19n 1.5000001 20n 1.5 21n 0",
+    ] {
+        let f = Fixture::new(&format!(
+            "noisy hold\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
+        ));
+        // The entry threshold is unobserved, so the short edge is inconclusive.
+        let d = f.deterministic(
+            &[
+                "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+            ],
+            5,
+        );
+        assert_eq!(d["summary"]["violations"].number(), 0., "{points}");
+    }
 }
 
 #[test]
@@ -1462,16 +1495,22 @@ fn slew_ignores_sub_tolerance_retreats_from_an_inferred_extremum() {
         assert!(hit["t_s"].number() < 1e-15);
         assert!((hit["value"].number() - 32.8e-9).abs() < 1e-15);
     }
-    // Individual retreats are under 1 uV, but the accumulated 2 uV
-    // confirms a reversal. The downslope began at 4 ns, before confirmation.
+    // The retreat reaches 1 uV at 14 ns. The last sample within that
+    // tolerance starts the falling edge, which crosses 0.18 V at 32.8 ns.
     let f = Fixture::new(
         "slow reversal\nVDD vdd 0 1.8\nV1 n 0 pwl(0 1.2 4n 1.5 24n 1.499998 34n 0)\n\
          R1 n 0 1k\n.tran 1n 40n\n.end\n",
     );
-    let d = f.deterministic(&args, 1);
-    let hit = &d["checks"].array()[1];
-    assert!((hit["t_s"].number() - 4e-9).abs() < 1e-15);
-    assert!((hit["value"].number() - 28.8e-9).abs() < 1e-14);
+    for t_min in ["1n", "0.1n"] {
+        let d = f.deterministic(&[&args[..], &["--t-min", t_min]].concat(), 1);
+        let hit = &d["checks"].array()[1];
+        let step = d["summary"]["max_step"].number();
+        let start = hit["t_s"].number();
+        let duration = hit["value"].number();
+        assert!((14e-9 - step..=14e-9).contains(&start));
+        assert!((duration - 18.8e-9).abs() <= step);
+        assert!((start + duration - 32.8e-9).abs() < 1e-14);
+    }
 }
 
 #[test]
@@ -1506,8 +1545,11 @@ fn slew_tracks_a_slow_midband_rc_ramp_through_a_small_sag() {
             let hit = &d["checks"].array()[1];
             // After 400 time constants the RC output lags the ramp by 1 us.
             let crossing = 450e-6 + 0.3601 / 900. + 1e-6;
-            assert!((hit["t_s"].number() - 10e-6).abs() < 1e-9);
-            assert!((hit["value"].number() - (crossing - 10e-6)).abs() < 1e-9);
+            // The output moves 1 mV about 2 us into the ramp. Allow one
+            // step (at most 1 us) for the last sample inside the deadband.
+            let start = hit["t_s"].number();
+            assert!((11e-6..=12e-6).contains(&start));
+            assert!((start + hit["value"].number() - crossing).abs() < 1e-9);
         }
     }
 }

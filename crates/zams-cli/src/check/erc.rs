@@ -1028,6 +1028,7 @@ struct Excursion {
     initial: f64,
     extreme: f64,
     extreme_time: f64,
+    last_advance: (f64, f64),
 }
 
 impl Transition {
@@ -1040,23 +1041,24 @@ impl Transition {
     }
 
     // Only inferred edges can reverse in the band. Accumulate the retreat
-    // from the running extremum, then date both edges at the turn itself.
+    // from the running extremum. On reversal, return the preceding interval
+    // without counting a noisy plateau against either edge.
     fn advance(
         &mut self,
         (start, left): (f64, f64),
         (time, value): (f64, f64),
         swing: f64,
         deadband: f64,
-    ) -> Option<Self> {
+    ) -> Option<(f64, f64)> {
         let e = self.inferred.as_mut()?;
-        // A solved bias can drift a few ulps before departure. Compare
-        // total motion from the fixed initial value so tiny steps add up.
-        let roundoff = 32. * f64::EPSILON * swing.max(e.initial.abs());
-        if (left - e.initial).abs() <= roundoff && (e.extreme - e.initial).abs() <= roundoff {
+        // Ignore noise during the initial hold. Keep the initial voltage
+        // fixed so a slow ramp can accumulate more than one deadband.
+        if (left - e.initial).abs() <= deadband && (e.extreme - e.initial).abs() <= deadband {
             self.start = start;
-            e.extreme_time = start;
-        } else if left == e.extreme {
-            // Use the last point of a flat peak or trough.
+            e.last_advance.0 = start;
+        }
+        if (left - e.extreme).abs() <= deadband {
+            // Date the next edge from the last sample on a noisy plateau.
             e.extreme_time = start;
         }
         let retreat = if self.rising {
@@ -1067,7 +1069,13 @@ impl Transition {
         if retreat <= 0. {
             e.extreme = value;
             e.extreme_time = time;
+            // A new high or low within the noise need not extend this edge.
+            // Compare against the last advance so slow motion still adds up.
+            if (value - e.last_advance.1).abs() > deadband {
+                e.last_advance = (time, value);
+            }
         } else if retreat > deadband {
+            let end = e.last_advance.0;
             let next = Self {
                 rising: !self.rising,
                 start: e.extreme_time,
@@ -1075,9 +1083,11 @@ impl Transition {
                     initial: e.extreme,
                     extreme: value,
                     extreme_time: time,
+                    last_advance: (time, value),
                 }),
             };
-            return Some(std::mem::replace(self, next));
+            let previous = std::mem::replace(self, next);
+            return previous.significant(swing).then_some((previous.start, end));
         }
         None
     }
@@ -1701,13 +1711,13 @@ impl Monitor {
                             initial: left,
                             extreme: left,
                             extreme_time: start,
+                            last_advance: (start, left),
                         }),
                     });
-                    if let Some(previous) = edge
-                        .advance((start, left), (step.time_at(v), right), swing, deadband)
-                        .filter(|e| e.significant(swing))
+                    if let Some((begin, end)) =
+                        edge.advance((start, left), (step.time_at(v), right), swing, deadband)
                     {
-                        out.slew_interval(parts, name, previous.start, edge.start, l.slew, false);
+                        out.slew_interval(parts, name, begin, end, l.slew, false);
                     }
                 }
                 for (start, target) in [(true, entry), (false, exit)] {
