@@ -69,6 +69,39 @@ fn oracle(rule: &str, planted: &str, near: &str, unknown: &str, args: &[&str]) {
     check(rule, CLEAN, args, 0);
 }
 #[test]
+fn floating_gate_distinguishes_spectre_vccs_control_pins() {
+    for (pins, gm, code) in [
+        ("0 g in 0", "1u", 1),
+        ("g 0 in 0", "-1u", 1),
+        ("g 0 g 0", "1u", 0),
+        ("0 g g 0", "-1u", 0),
+    ] {
+        let f = Fixture::new("");
+        std::fs::write(
+            f.0.join("gate.scs"),
+            format!(
+                "simulator lang=spectre
+model n mos1 type=n vto=.5
+V1 (vdd 0) vsource dc=1
+VI (in 0) vsource dc=0.5
+G1 ({pins}) vccs gm={gm}
+M1 (vdd g 0 0) n w=1u l=1u
+C1 (g 0) capacitor c=1p
+t1 tran stop=20n\n"
+            ),
+        )
+        .unwrap();
+        let doc = f.deterministic(
+            &["check", "--erc", "gate.scs", "--rules", "floating_gate"],
+            code,
+        );
+        if code == 1 {
+            assert_eq!(doc["checks"].array()[1]["object"].string(), "m1");
+        }
+    }
+}
+
+#[test]
 fn floating_gate() {
     let m = ".model m nmos(level=1 vto=.4)\nMgate vdd g 0 0 m w=1u l=1u";
     oracle(

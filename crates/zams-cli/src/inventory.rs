@@ -94,6 +94,17 @@ fn ltra_resistance(deck: &LoadedDeck, e: &SpiceElement) -> Option<f64> {
     (r.is_finite() && r > 0.).then_some(r)
 }
 
+// Only a VCCS sensing its own terminal difference is a conductance.
+fn vccs_conductance(p: &str, n: &str, cp: &str, cn: &str, gain: f64) -> Option<f64> {
+    if (p, n) == (cp, cn) {
+        Some(gain)
+    } else if (p, n) == (cn, cp) {
+        Some(-gain)
+    } else {
+        None
+    }
+}
+
 pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
     let mut counts = BTreeMap::new();
     let mut models = c.into_iter().flat_map(Circuit::mos_models);
@@ -161,6 +172,13 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
                 }
             }
         }
+        let scalar = || e.args.first().and_then(|s| crate::expr::scalar(s).ok());
+        let value = match (e.kind, pins.as_slice()) {
+            ('o', _) => ltra_resistance(deck, e),
+            ('g', [p, n, cp, cn]) => scalar().and_then(|g| vccs_conductance(p, n, cp, cn, g)),
+            ('g', _) => None,
+            _ => scalar(),
+        };
         parts.push(Part {
             name: &e.name,
             kind,
@@ -168,11 +186,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             loc: e.location.as_ref(),
             stamp,
             mos,
-            value: if e.kind == 'o' {
-                ltra_resistance(deck, e)
-            } else {
-                e.args.first().and_then(|s| crate::expr::scalar(s).ok())
-            },
+            value,
             law: None,
         });
     }
@@ -221,17 +235,10 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
                 control: Control::Voltage { p: cp, n: cn, td },
                 gain,
             } => {
-                // Only an instantaneous VCCS sensing its own terminal
-                // difference has a two-terminal conductance. Keep the
-                // controlled stamp for its signed branch current.
                 let g = if td.is_some_and(|delay| delay > 0.) {
                     None
-                } else if (p, n) == (cp, cn) {
-                    Some(*gain)
-                } else if (p, n) == (cn, cp) {
-                    Some(-gain)
                 } else {
-                    None
+                    vccs_conductance(p, n, cp, cn, *gain)
                 };
                 (name, 'g', vec![p, n], None, g)
             }
