@@ -25,6 +25,17 @@ const UNMARKED: usize = usize::MAX;
 const COMPENSATE_BELOW: f64 = 1. / 65_536.;
 const LONG_ROW: usize = 256;
 
+// Parallel column solves share an immutable workspace. Bound each call's
+// private bitset to 16 KiB and use the dense kernel outside that range.
+const REACH_WORDS: usize = 2048;
+
+#[derive(Debug)]
+struct EliminationTree {
+    // Caller index -> elimination row. Parents are in elimination order.
+    row: Vec<u32>,
+    parent: Vec<u32>,
+}
+
 /// Immutable symbolic analysis of the input CSC and the reaches of L.
 /// Offsets are usize even when the number of entries exceeds u32::MAX.
 #[derive(Debug)]
@@ -35,6 +46,7 @@ pub struct Plan {
     pattern: Pattern,
     // From elimination order to caller order.
     order: Vec<u32>,
+    tree: Option<EliminationTree>,
     ladder: bool,
     // L rows in elimination order, with column indices in caller order.
     l_row_ptr: Vec<usize>,
@@ -139,6 +151,7 @@ impl Plan {
                     n,
                     input_col_ptr,
                     ladder: true,
+                    tree: None,
                     pattern,
                     order,
                     l_col_idx,
@@ -239,6 +252,13 @@ impl Plan {
             None
         };
         let ladder = tridiagonal && n > 1 && l_col_idx.len() == n - 1;
+        // Preserve the tree before the symbolic scatter reuses both arrays.
+        // n is the sentinel for a root, outside the range of row indices.
+        let tree = (!ladder && !l_col_idx.is_empty() && (256..=64 * REACH_WORDS).contains(&n))
+            .then(|| EliminationTree {
+                row: inverse.iter().map(|&k| k as u32).collect(),
+                parent: parent.iter().map(|&p| p.min(n) as u32).collect(),
+            });
         let pattern = forest.unwrap_or_else(|| {
             for j in 0..n {
                 l_col_ptr[j + 1] += l_col_ptr[j];
@@ -275,6 +295,7 @@ impl Plan {
             n,
             input_col_ptr,
             ladder,
+            tree,
             pattern,
             order,
             l_col_idx,
@@ -324,6 +345,7 @@ pub struct LdlWorkspace {
     col_val: Vec<f64>,
     next: Vec<usize>,
     factored: bool,
+    sparse_ok: bool,
 }
 
 impl LdlWorkspace {
@@ -344,6 +366,7 @@ impl LdlWorkspace {
             col_val: vec![0.; slots],
             next: vec![0; cols],
             factored: false,
+            sparse_ok: false,
         }
     }
 
@@ -426,7 +449,8 @@ impl Plan {
 
     pub(crate) fn solve_packed(&self, packed: &[f64], rhs: &mut [f64]) {
         let (l, d) = packed.split_at(self.factor_nnz());
-        solve_single(self, l, d, rhs);
+        // Packed factors carry no cached finiteness check.
+        solve_rhs(self, l, d, rhs.as_chunks_mut::<1>().0, false);
     }
 
     /// Factor values in the original CSC order without allocating.
@@ -474,6 +498,8 @@ impl Plan {
         } else {
             self.factor::<false>(values, ws)?;
         }
+        // Check the final factors once per refactor, never per column.
+        ws.sparse_ok = self.tree.is_some() && can_skip_zeros(&ws.l_val, &ws.d_inv);
         ws.factored = true;
         Ok(())
     }
@@ -651,7 +677,7 @@ impl Plan {
             return Err(FactorError::SymbolicMismatch);
         }
         Self::check_rhs(rhs, 1)?;
-        solve_single(self, &ws.l_val, &ws.d_inv, rhs);
+        solve_single(self, ws, rhs);
         Ok(())
     }
 
@@ -666,7 +692,7 @@ impl Plan {
             return Err(FactorError::SymbolicMismatch);
         }
         Self::check_rhs(ws.rhs4.as_flattened(), 4)?;
-        solve_rhs(self, &ws.l_val, &ws.d_inv, &mut ws.rhs4);
+        solve_rhs(self, &ws.l_val, &ws.d_inv, &mut ws.rhs4, ws.sparse_ok);
         Ok(())
     }
 
@@ -687,15 +713,21 @@ impl Plan {
             Self::check_rhs(r, 1)?;
         }
         for r in rhss {
-            solve_single(self, &ws.l_val, &ws.d_inv, r);
+            solve_single(self, ws, r);
         }
         Ok(())
     }
 }
 
 #[inline]
-fn solve_single(plan: &Plan, l_val: &[f64], d_inv: &[f64], rhs: &mut [f64]) {
-    solve_rhs(plan, l_val, d_inv, rhs.as_chunks_mut::<1>().0);
+fn solve_single(plan: &Plan, ws: &LdlWorkspace, rhs: &mut [f64]) {
+    solve_rhs(
+        plan,
+        &ws.l_val,
+        &ws.d_inv,
+        rhs.as_chunks_mut::<1>().0,
+        ws.sparse_ok,
+    );
 }
 
 #[inline]
@@ -707,6 +739,158 @@ fn scale<const LANES: usize>(rhs: &mut [[f64; LANES]], d_inv: &[f64]) {
     }
 }
 
+fn can_skip_zeros(l_val: &[f64], d_inv: &[f64]) -> bool {
+    all_finite(l_val) && d_inv.iter().all(|&d| d.is_finite() && d > 0.)
+}
+
+// Both forward paths gather the full row in its original order, including
+// zero terms. A hub can accumulate thousands of small currents into a large
+// RHS, so keep the sum's low part on long rows.
+#[inline(always)]
+fn gather<const LANES: usize>(
+    plan: &Plan,
+    l_val: &[f64],
+    rhs: &mut [[f64; LANES]],
+    i: u32,
+    ptr: &[usize],
+) {
+    let mut xi = rhs[i as usize];
+    let mut tail = [0.; LANES];
+    let long = ptr[1] - ptr[0] > LONG_ROW;
+    let range = ptr[0]..ptr[1];
+    for (&j, &l) in plan.l_col_idx[range.clone()].iter().zip(&l_val[range]) {
+        let row = rhs[j as usize];
+        for lane in 0..LANES {
+            if long {
+                let (sum, low) = two_sum(xi[lane], -l * row[lane]);
+                tail[lane] += low;
+                xi[lane] = sum;
+            } else {
+                xi[lane] -= l * row[lane];
+            }
+        }
+    }
+    if long {
+        for lane in 0..LANES {
+            xi[lane] += tail[lane];
+        }
+    }
+    rhs[i as usize] = xi;
+}
+
+impl EliminationTree {
+    // For L[i,k] below the diagonal, i is an ancestor of k. Walk each
+    // seed to the first marked ancestor, taking the union across RHS lanes.
+    // Leave the RHS intact until we know the entire reach.
+    fn mark<const LANES: usize>(&self, rhs: &[[f64; LANES]], bits: &mut [u64]) -> bool {
+        let n = rhs.len();
+        // Avoid walking deep paths on dense columns. Sample up to 16
+        // rows for cost only. A sparse candidate still checks every bit.
+        let sample = rhs.iter().step_by(n.div_ceil(16));
+        if sample
+            .filter(|r| r.iter().any(|v| v.to_bits() != 0))
+            .count()
+            >= 8
+        {
+            return false;
+        }
+        // Prefer a sequential traversal once the union exceeds a quarter
+        // of the block, even when it came from just one nonzero entry.
+        let mut budget = n / 4;
+        for (i, row) in rhs.iter().enumerate() {
+            if row.iter().all(|x| x.to_bits() == 0) {
+                continue;
+            }
+            if row
+                .iter()
+                .any(|x| !x.is_finite() || x.to_bits() == (-0.0f64).to_bits())
+            {
+                return false;
+            }
+            let mut k = self.row[i] as usize;
+            while k < n {
+                let word = &mut bits[k / 64];
+                let bit = 1u64 << (k % 64);
+                if *word & bit != 0 {
+                    break;
+                }
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                *word |= bit;
+                k = self.parent[k] as usize;
+            }
+        }
+        true
+    }
+}
+
+fn reached(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter().enumerate().flat_map(|(word, &mask)| {
+        let mut rest = mask;
+        std::iter::from_fn(move || {
+            if rest == 0 {
+                return None;
+            }
+            let k = word * 64 + rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            Some(k)
+        })
+    })
+}
+
+// Keep the reach bitset out of the dense solve stack frame.
+#[inline(never)]
+fn sparse_forward<const LANES: usize>(
+    plan: &Plan,
+    tree: &EliminationTree,
+    l_val: &[f64],
+    d_inv: &[f64],
+    rhs: &mut [[f64; LANES]],
+) -> bool {
+    let mut storage = [0; REACH_WORDS];
+    let bits = &mut storage[..plan.n.div_ceil(64)];
+    if !tree.mark(rhs, bits) {
+        return false;
+    }
+    // Visit ascending elimination rows. Each omitted gather starts at +0
+    // and sees only finite multiples of +0. Positive D preserves that sign.
+    for k in reached(bits) {
+        gather(plan, l_val, rhs, plan.order[k], &plan.l_row_ptr[k..k + 2]);
+    }
+    // Defer all scaling until no gather can read an unscaled predecessor.
+    for k in reached(bits) {
+        let i = plan.order[k] as usize;
+        for x in &mut rhs[i] {
+            *x *= d_inv[i];
+        }
+    }
+    true
+}
+
+#[inline]
+fn forward<const LANES: usize>(
+    plan: &Plan,
+    l_val: &[f64],
+    d_inv: &[f64],
+    rhs: &mut [[f64; LANES]],
+    sparse_ok: bool,
+) {
+    if sparse_ok
+        && plan
+            .tree
+            .as_ref()
+            .is_some_and(|tree| sparse_forward(plan, tree, l_val, d_inv, rhs))
+    {
+        return;
+    }
+    for (&i, ptr) in plan.order.iter().zip(plan.l_row_ptr.windows(2)) {
+        gather(plan, l_val, rhs, i, ptr);
+    }
+    scale(rhs, d_inv);
+}
+
 // Map both ends of each edge at plan construction. Only the traversal
 // order is permuted, so forward/backward substitution can work in place.
 #[inline]
@@ -715,6 +899,7 @@ fn solve_rhs<const LANES: usize>(
     l_val: &[f64],
     d_inv: &[f64],
     rhs: &mut [[f64; LANES]],
+    sparse_ok: bool,
 ) {
     if l_val.is_empty() {
         scale(rhs, d_inv);
@@ -743,35 +928,9 @@ fn solve_rhs<const LANES: usize>(
         }
         return;
     }
+    forward(plan, l_val, d_inv, rhs, sparse_ok);
+    // Lᵀ can reach descendants outside the forward set. Scatter in reverse.
     let rows = plan.order.iter().zip(plan.l_row_ptr.windows(2));
-    // Gather L y = b. A hub can accumulate thousands of small currents
-    // into a large RHS. Keep the sum's low part on these long rows.
-    for (&i, ptr) in rows.clone() {
-        let mut xi = rhs[i as usize];
-        let mut tail = [0.; LANES];
-        let long = ptr[1] - ptr[0] > LONG_ROW;
-        let range = ptr[0]..ptr[1];
-        for (&j, &l) in plan.l_col_idx[range.clone()].iter().zip(&l_val[range]) {
-            let row = rhs[j as usize];
-            for lane in 0..LANES {
-                if long {
-                    let (sum, low) = two_sum(xi[lane], -l * row[lane]);
-                    tail[lane] += low;
-                    xi[lane] = sum;
-                } else {
-                    xi[lane] -= l * row[lane];
-                }
-            }
-        }
-        if long {
-            for lane in 0..LANES {
-                xi[lane] += tail[lane];
-            }
-        }
-        rhs[i as usize] = xi;
-    }
-    // Scale in caller order, then scatter Lᵀ x = D⁻¹ y in reverse.
-    scale(rhs, d_inv);
     for (&i, ptr) in rows.rev() {
         let xi = rhs[i as usize];
         let range = ptr[0]..ptr[1];
@@ -869,6 +1028,190 @@ mod tests {
             ptr.push(values.len());
         }
         (Plan::build_interior(a.dim(), &ptr, &rows).unwrap(), values)
+    }
+
+    fn bits<const N: usize>(x: &[[f64; N]]) -> Vec<u64> {
+        x.as_flattened().iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn check_forward<const N: usize>(
+        plan: &Plan,
+        ws: &LdlWorkspace,
+        input: &[[f64; N]],
+        sparse: bool,
+    ) {
+        assert!(ws.sparse_ok);
+        let mut mask = vec![0; plan.n.div_ceil(64)];
+        assert_eq!(plan.tree.as_ref().unwrap().mark(input, &mut mask), sparse);
+        if sparse {
+            // Derive the structural closure independently from the L rows.
+            let mut active: Vec<_> = input.iter().map(|r| r.iter().any(|&v| v != 0.)).collect();
+            let mut expected = Vec::new();
+            for (k, &i) in plan.order.iter().enumerate() {
+                let row = &plan.l_col_idx[plan.l_row_ptr[k]..plan.l_row_ptr[k + 1]];
+                let i = i as usize;
+                if active[i] || row.iter().any(|&j| active[j as usize]) {
+                    active[i] = true;
+                    expected.push(k);
+                }
+            }
+            assert_eq!(reached(&mask).collect::<Vec<_>>(), expected);
+        }
+        let mut dense = input.to_vec();
+        let mut actual = input.to_vec();
+        forward(plan, &ws.l_val, &ws.d_inv, &mut dense, false);
+        forward(plan, &ws.l_val, &ws.d_inv, &mut actual, ws.sparse_ok);
+        assert_eq!(bits(&actual), bits(&dense));
+    }
+
+    #[test]
+    fn sparse_forward_matches_every_seed_and_random_four_lane_unions() {
+        // Disconnected meshes, a partial bitset word, AMD fill, and both
+        // signs of coupling. All seeds in a component share ancestors.
+        const N: usize = 1025;
+        let mut a = Matrix::new(N);
+        let mut seed = 0x16_5eed_u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..N {
+            a.add(i, i, 1e-4);
+            for offset in [1, 4] {
+                if i % 16 < offset {
+                    continue;
+                }
+                let j = i - offset;
+                let g = 2f64.powi((random() % 24) as i32 - 12);
+                let off = if random() & 1 == 0 { g } else { -g };
+                a.add(i, i, g);
+                a.add(j, j, g);
+                a.add(i, j, off);
+                a.add(j, i, off);
+            }
+        }
+        let (plan, values) = symmetric_csc(&a);
+        assert!(matches!(plan.pattern, Pattern::Sparse { .. }));
+        assert!(plan.order.windows(2).any(|p| p[0] > p[1]));
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&values, &mut ws).unwrap();
+        let mut b = vec![[0.]; N];
+        check_forward(&plan, &ws, &b, true);
+        for i in 0..N {
+            b[i][0] = -1.;
+            check_forward(&plan, &ws, &b, true);
+            b[i][0] = 0.;
+        }
+        for _ in 0..64 {
+            let mut rhs = vec![[0.; 4]; N];
+            for slot in 0..12 {
+                let i = random() as usize % N;
+                rhs[i][slot % 4] = (random() as i64 as f64) * 1e-20;
+            }
+            check_forward(&plan, &ws, &rhs, true);
+        }
+        b[..N / 3].fill([1.]);
+        check_forward(&plan, &ws, &b, false);
+        b.fill([1.]);
+        check_forward(&plan, &ws, &b, false);
+    }
+
+    #[test]
+    fn stiff_sparse_hub_retains_low_terms_and_worker_bits() {
+        let (a, _) = rc(4099, 1e-10, 1_048_576.);
+        let (plan, values) = symmetric_csc(&a);
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&values, &mut ws).unwrap();
+        let hub = plan
+            .l_row_ptr
+            .windows(2)
+            .position(|r| r[1] - r[0] > LONG_ROW)
+            .unwrap();
+        let leaves: Vec<_> = plan.l_col_idx[plan.l_row_ptr[hub]..plan.l_row_ptr[hub + 1]]
+            .iter()
+            .copied()
+            .filter(|&j| j > 1)
+            .collect();
+        let mut packed = Vec::new();
+        ws.pack(&mut packed);
+        let mut inputs = Vec::new();
+        for batch in leaves[..96].as_chunks::<12>().0 {
+            let mut rhs = vec![[0.; 4]; plan.n];
+            for (lane, triple) in batch.as_chunks::<3>().0.iter().enumerate() {
+                // The middle term disappears without long-row compensation.
+                for (&j, v) in triple.iter().zip([2f64.powi(54), 1., -2f64.powi(54)]) {
+                    rhs[j as usize][lane] = v;
+                }
+            }
+            check_forward(&plan, &ws, &rhs, true);
+            ws.rhs4_mut().copy_from_slice(&rhs);
+            plan.apply_multi4(&mut ws).unwrap();
+            for lane in 0..4 {
+                let col: Vec<_> = rhs.iter().map(|x| x[lane]).collect();
+                let mut dense = col.clone();
+                plan.solve_packed(&packed, &mut dense);
+                assert_ne!(dense[plan.order[hub] as usize], 0.);
+                for (row, v) in ws.rhs4.iter().zip(&dense) {
+                    assert_eq!(row[lane].to_bits(), v.to_bits());
+                }
+                inputs.push((col, dense));
+            }
+        }
+        let (plan, ws) = (&plan, &ws);
+        for workers in [1, 4, 8] {
+            std::thread::scope(|scope| {
+                for chunk in inputs.chunks(inputs.len() / workers) {
+                    scope.spawn(move || {
+                        for (col, dense) in chunk {
+                            let mut x = col.clone();
+                            plan.apply_into(ws, &mut x).unwrap();
+                            for (&v, &reference) in x.iter().zip(dense) {
+                                assert_eq!(v.to_bits(), reference.to_bits());
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn sparse_guards_preserve_signed_zero_and_nonfinite_behavior() {
+        let (a, _) = rc(513, 1e-7, 1.);
+        let (plan, values) = symmetric_csc(&a);
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&values, &mut ws).unwrap();
+        for v in [
+            -0.,
+            f64::from_bits(0x7ff8_0000_0000_1234),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut rhs = vec![[0.; 4]; plan.n];
+            rhs[1][0] = 1.;
+            rhs[512][3] = v;
+            check_forward(&plan, &ws, &rhs, false);
+            let mut scalar = vec![[0.]; plan.n];
+            scalar[512][0] = v;
+            check_forward(&plan, &ws, &scalar, false);
+            ws.rhs4_mut().copy_from_slice(&rhs);
+            if !v.is_finite() {
+                // The checked API must still reject the entire batch before writing.
+                assert_eq!(
+                    plan.apply_multi4(&mut ws),
+                    Err(FactorError::NonFinite { col: 512 })
+                );
+                assert_eq!(bits(&ws.rhs4), bits(&rhs));
+            }
+        }
+        for d in [0., -0., -1., f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(!can_skip_zeros(&[1.], &[d]));
+            if !d.is_finite() {
+                assert!(!can_skip_zeros(&[d], &[1.]));
+            }
+        }
     }
 
     #[test]
