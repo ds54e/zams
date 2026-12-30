@@ -2137,6 +2137,12 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             let p = terminal(&mut b, w[1], &location, &mut last);
             let n = terminal(&mut b, w[2], &location, &mut last);
             let args = &w[3..];
+            let passive_model = |name: &str| {
+                models.get_key_value(name).filter(|_| {
+                    !params.contains_key(name)
+                        || SpiceTemplate::spice_passive_value(args) != Some(name)
+                })
+            };
             let mut polar = None;
             match (w[0].as_bytes()[0], args) {
                 (b'o', [rest @ .., model]) => {
@@ -2170,13 +2176,13 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         (w[0], Some(&location)),
                     )?;
                 }
-                (b'r', [r]) if !models.contains_key(r) => {
+                (b'r', [r]) if passive_model(r).is_none() => {
                     b.spice_resistor(p, n, resistance.stamp(r).or_else(|_| eval(r))?)
                 }
                 (b'r', args) => {
                     let values = hierarchy::resistor_args(
                         args,
-                        |key| models.get_key_value(key).map(|(&name, _)| name),
+                        |key| passive_model(key).map(|(&name, _)| name),
                         eval,
                     )?;
                     let args: Vec<_> = values.iter().map(String::as_str).collect();
@@ -2206,7 +2212,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                         temperatures,
                     )?;
                 }
-                (b'c', [c]) if !models.contains_key(c) => {
+                (b'c', [c]) if passive_model(c).is_none() => {
                     if !b.stamp_capacitor(p, n, capacitance.stamp(c).or_else(|_| eval(c))?) {
                         return Ok(());
                     }
@@ -2220,7 +2226,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     let mut values = Vec::new();
                     hierarchy::model_instance_args(b'c', rest, &mut values, eval)?;
                     let model = match pos {
-                        [name] => models.get(name),
+                        [name] => passive_model(name).map(|(_, card)| card),
                         [a, b] if models.contains_key(a) || models.contains_key(b) => {
                             let (name, cap) = if models.contains_key(a) {
                                 (a, b)

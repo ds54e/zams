@@ -822,6 +822,17 @@ impl Scope<'_> {
     fn num(&self, s: &str) -> Result<f64> {
         value(s, &self.values)
     }
+    fn has_parameter(&self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        // Implicit expression constants alone must not shadow a model.
+        if ScopedValues::default().contains_key(&key) {
+            return self
+                .lexical
+                .iter()
+                .any(|f| f.block.params.contains_key(&key));
+        }
+        self.values.contains_key(&key)
+    }
     fn geometry_scale(&self) -> f64 {
         self.lexical.last().map_or(1., |frame| frame.geometry_scale)
     }
@@ -934,6 +945,26 @@ impl SpiceTemplate {
         [".include", ".inc", ".lib"]
             .iter()
             .any(|k| cmd.eq_ignore_ascii_case(k))
+    }
+
+    /// Return the single positional R/C value after the pins, allowing
+    /// scalar modifiers. An explicit nominal or geometry still names a model.
+    pub fn spice_passive_value<'a>(args: &[&'a str]) -> Option<&'a str> {
+        let [name, rest @ ..] = args else {
+            return None;
+        };
+        if !rest.is_empty() && rest.get(1) != Some(&"=") {
+            return None;
+        }
+        for pair in rest.windows(2).filter(|pair| pair[1] == "=") {
+            if !["m", "tc1", "tc2", "ic", "temp", "dtemp", "tnom", "noisy"]
+                .iter()
+                .any(|k| pair[0].eq_ignore_ascii_case(k))
+            {
+                return None;
+            }
+        }
+        Some(name)
     }
 
     /// Identify the two legacy analysis forms accepted outside .control.
@@ -2744,11 +2775,24 @@ fn primitive(
         // Only a multiplier on the F instance itself scales its gain.
         m = 1.;
     }
+    // Decide before stripping M so a scalar capacitor follows the same
+    // multiplier and IC paths as its braced equivalent.
+    let lookup_model = |name: &str| {
+        let model = scope.lookup_model(name)?;
+        if explicit_kind.is_none()
+            && matches!(kind, b'r' | b'c')
+            && SpiceTemplate::spice_passive_value(&expanded[2..]) == Some(name)
+            && scope.has_parameter(name)
+        {
+            return None;
+        }
+        Some(model)
+    };
     let trailing_multiplier = match kind {
         b'r' | b'l' | b'i' | b'g' | b'f' | b'h' => true,
         // Keep all inline diode assignments together, including the last M.
         b'c' | b'd' if w.get(3) == Some(&"=") => kind == b'c',
-        b'c' | b'd' => w.get(2).is_some_and(|v| scope.model(v).is_err()),
+        b'c' | b'd' => w.get(2).is_some_and(|v| lookup_model(v).is_none()),
         _ => false,
     };
     if trailing_multiplier {
@@ -2930,10 +2974,8 @@ fn primitive(
             .ok_or_else(|| error(format!("missing nominal value on {master}")))?;
             e.push(scaled(nominal).to_string());
         }
-        (b'r', args)
-            if args.contains(&"=") || args.iter().any(|v| scope.lookup_model(v).is_some()) =>
-        {
-            e = resistor_args(args, |key| scope.lookup_model(key), |v| scope.num(v))?;
+        (b'r', args) if args.contains(&"=") || args.iter().any(|v| lookup_model(v).is_some()) => {
+            e = resistor_args(args, lookup_model, |v| scope.num(v))?;
             let start = e.len() % 2;
             scale_geometry(&mut e[start..], scope.local_geometry_factor())?;
             model_multiplier(&mut e, m, kind)?;
@@ -3016,7 +3058,7 @@ fn primitive(
             model_multiplier(&mut e, m, kind)?;
         }
         (b'c' | b'd', [model, rest @ ..])
-            if scope.model(model).is_ok() && rest.first() != Some(&"=") =>
+            if lookup_model(model).is_some() && rest.first() != Some(&"=") =>
         {
             e.push(scope.model(model)?.into());
             model_instance_args(kind, rest, &mut e, |s| scope.num(s))?;
@@ -3729,6 +3771,81 @@ Mfixed d g GND 0 GF180MCU_FD_PR__{alias}.01 l=2 w={{width}} nf=2"
             deck.tran_start = start;
             let err = deck.transient_config().unwrap_err();
             assert!(err.to_string().contains(field), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn passive_model_names_do_not_shadow_bare_parameter_values() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("zams-passives-{}.sp", std::process::id()));
+        std::fs::write(
+            &path,
+            "passive parameter scope
+.param rm=2k
+.model rm R(r=1k)
+.model cl C(cap=5n)
+.subckt load a b rm=2k cl=2n
+R1 a b RM
+C1 b 0 cl
+C2 b 0 cl c=4n
+R3 a b rm m=2
+C3 b 0 CL m=2
+R4 a b rm tc1=0.01
+R5 a b rm r=4k m=2
+.ends
+X1 in out load rm=3k cl=1n
+R2 in 0 rm
+.step param rm list 1k 3k 9k
+.end",
+        )
+        .unwrap();
+        let template = SpiceTemplate::from_file(&path);
+        std::fs::remove_file(path).unwrap();
+        let template = template?;
+        for (index, stepped) in ["1000", "3000", "9000"].into_iter().enumerate() {
+            for deck in [template.point(index)?, template.point_flat(index)?] {
+                let elements = deck.elements();
+                assert_eq!(elements[0].args, ["3000"]);
+                assert_eq!(elements[3].args, ["1500"]);
+                assert_eq!(elements[5].args, ["3000", "tc1", "0.01"]);
+                assert_eq!(elements[6].args, ["rm", "r", "4000", "m", "2"]);
+                assert_eq!(elements[7].args, [stepped]);
+                let circuit = deck.builtin_builder()?.build()?;
+                let caps: Vec<_> = circuit.fixed_capacitors().iter().map(|c| c.2).collect();
+                assert_eq!(caps, [1e-9, 4e-9, 2e-9]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flat_passive_parameters_preserve_explicit_model_values() -> Result<()> {
+        let cards = ".param rm=3k cl=1n
+.model rm R(r=1k)
+.model cl C(cap=5n)
+.model pi R(r=2k)
+I1 0 a 1m
+R1 a 0 RM
+I2 0 b 1m
+R2 b 0 rm m=2
+I3 0 c 1m
+R3 c 0 rm 4k
+I4 0 d 1m
+R4 d 0 pi
+C1 a 0 CL
+C2 b 0 cl m=2
+C3 c 0 cl cap=4n";
+        let deck = parse_spice_str(&format!("flat passives\n{cards}"), None)?;
+        for circuit in [
+            crate::parse_netlist(cards)?,
+            deck.builtin_builder()?.build()?,
+        ] {
+            let x = circuit.dc(0., &Backend::Auto)?;
+            for (name, expected) in [("a", 3.), ("b", 1.5), ("c", 4.), ("d", 2.)] {
+                assert!((x[circuit.node(name).unwrap().0] - expected).abs() < 1e-12);
+            }
+            let caps: Vec<_> = circuit.fixed_capacitors().iter().map(|c| c.2).collect();
+            assert_eq!(caps, [1e-9, 2e-9, 4e-9]);
         }
         Ok(())
     }

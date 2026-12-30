@@ -10493,13 +10493,14 @@ impl<'a> Expansion<'a> {
         let mut modeled_law = None;
         // A lone value can name a parameter even when a model has the same
         // name. Check before reducing explicit capacitor overrides to a model.
-        let bare_parameter = match fields.get(pin_count..) {
-            Some([name]) if try_model => {
-                let name = lowercase(name);
-                env.contains_key(&name) && Frame::declaration(frames, &name).is_some()
-            }
-            _ => false,
-        };
+        let bare_parameter = try_model
+            && fields
+                .get(pin_count..)
+                .and_then(SpiceTemplate::spice_passive_value)
+                .is_some_and(|name| {
+                    let name = lowercase(name);
+                    env.contains_key(&name) && Frame::declaration(frames, &name).is_some()
+                });
         if try_model && !bare_parameter {
             let mut binding = Cow::Borrowed(frames);
             let mut local;

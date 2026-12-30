@@ -3048,6 +3048,10 @@ fn passive_model_names_do_not_shadow_bare_parameter_values() -> Result<()> {
 R1 a b RM
 C1 b 0 cl
 C2 b 0 cl c=4n
+R3 a b rm m=2
+C3 b 0 CL m=2
+R4 a b rm tc1=0.01
+R5 a b rm r=4k m=2
 .ends
 X1 in out load rm=3k cl=1n
 R2 in 0 rm
@@ -3061,7 +3065,10 @@ R2 in 0 rm
             .iter()
             .map(|e| crate::expr::scalar(&e.args[0]).unwrap())
             .collect();
-        assert_eq!(values, [3000., 1e-9, 4e-9, stepped]);
+        assert_eq!(
+            values,
+            [3000., 1e-9, 4e-9, 1500., 2e-9, 3000., 2000., stepped]
+        );
     }
     Ok(())
 }
