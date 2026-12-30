@@ -16,6 +16,7 @@ keeps unsigned conversions after signed bitwise operations (#2028).
 Array queries use the function's own arguments and locals (#1858).
 Expressions retain the widths of indexed fields and whole array words (#1857).
 Packed ranges count elements in struct members and function variables (#1856).
+Nonblocking writes to unpacked struct arrays use the selected member's packed dimensions (#1855).
 The [memory comment patch](readmem-comments.patch) handles comments in both
 memory readers. All three patches contribute to the runner cache key.
 The modified checkout accounts for the `-dirty` suffix on the Git revision

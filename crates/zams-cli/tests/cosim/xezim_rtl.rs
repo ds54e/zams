@@ -312,3 +312,26 @@ fn packed_slices_select_elements_of_members_formals_and_locals() {
         );
     }
 }
+
+#[test]
+fn nonblocking_writes_select_packed_lanes_of_unpacked_structs() {
+    let Some(exe) = xezim::binary() else { return };
+    for (write, expected) in [
+        ("ch[1].code[1] <= 4'hf;", 0xf0),
+        ("ch[1].code[1][3] <= 1'b1;", 0x80),
+        ("ch[i].code[1] <= 4'ha; ch[i].code[0][2] <= 1'b1;", 0xa4),
+    ] {
+        check_byte(
+            &exe,
+            &format!(
+                "typedef struct {{ logic en; logic [1:0][3:0] code; }} ch_t;
+                 ch_t ch [2];
+                 int i = 1;
+                 initial ch[1].code = 0;
+                 always @(posedge clk) begin {write} end
+                 assign q = ch[1].code;"
+            ),
+            expected,
+        );
+    }
+}
