@@ -194,6 +194,56 @@ N1 d g 0 b dut w=4u l={{len}} m=2
 }
 
 #[test]
+fn sg13g2_psp103_lut_matches_ac_gate_current_and_current_gain() {
+    let root = osdi_dir::osdi_dir();
+    let lib = root.join("osdi/psp103.osdi");
+    let corner = root.join("ihp_sg13g2/models/cornerMOSlv.lib");
+    if !model_available(&lib) || !model_available(&corner) {
+        return;
+    }
+    let device = |length, gate, drain| {
+        Fixture::new(&format!(
+            r#"SG13G2 LV NMOS
+pre_osdi "{}"
+.lib "{}" mos_tt
+.param len={length}u body=0
+VG g 0 {gate} AC 1
+VD d 0 {drain}
+VB 0 b {{body}}
+X1 d g 0 b sg13_lv_nmos w=4u l={{len}}
+.dc VG 0.45 0.85 0.4 VD 0.3 0.9 0.6
+.end"#,
+            lib.display(),
+            corner.display()
+        ))
+    };
+    let grid = checked_grid(
+        &device(0.13, 0.45, 0.3),
+        "x1.nsg13_lv_nmos",
+        "len=0.13u,0.5u",
+    );
+    // With VSB=0, L varies fastest, followed by VGS and VDS.
+    for (slot, length, gate, drain) in [
+        (0, 0.13, 0.45, 0.3),
+        (4, 0.13, 0.45, 0.9),
+        (6, 0.13, 0.85, 0.9),
+        (7, 0.50, 0.85, 0.9),
+    ] {
+        let ac = csv_row(&checked_output(
+            &device(length, gate, drain),
+            &["ac", "test.sp", "--start", "1meg", "--probe", "i(vg),i(vd)"],
+        ));
+        let cgg = -ac[2] / (std::f64::consts::TAU * ac[0]);
+        // The 1 MHz current gain also sees gate leakage and drain displacement
+        // current. Allow 10 ppm for those terms in the fT estimate.
+        let ft = ac[0] * ac[7] / ac[3];
+        let row = &grid[slot * 9..];
+        assert!((row[3] / cgg - 1.).abs() < 1e-8, "CGG slot {slot}");
+        assert!((row[8] / ft - 1.).abs() < 1e-5, "FT slot {slot}");
+    }
+}
+
+#[test]
 fn mos1_pin_currents_include_bulk_diodes_once_and_gds_is_channel_only() {
     // ngspice-47 at 27 C. At VD=60 mV both junctions conduct.
     for (vd, id, is, ib, gds) in [

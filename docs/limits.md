@@ -465,7 +465,10 @@ NMOS can have negative VT and reverse bias can give negative ID.
 Use pygmid queries `ID_W`, `GM_GDS` and `CGG_W`.
 Compare FT against GM divided by 2π CGG at grid points, since interpolating
 the ratio and dividing interpolated values can differ. INFO describes CGG
-overlap treatment. The exporter accounts for the output conventions of
+overlap treatment. For PSP103, the model's `cgg` covers the intrinsic
+gate only. The exporter uses the gate diagonal of the terminal capacitance
+matrix for `CGG` and `FT`, including overlap, fringe and all parallel copies.
+The exporter accounts for the output conventions of
 BSIM4 ECL, PSP103, BSIM-BULK and BSIMSOI. For other native models, verify
 that ID, VT and VDSAT are signed and GM, GDS and CGG include the instance
 multiplier. Noise fields STH and SFL are absent, so `gamma()` and
