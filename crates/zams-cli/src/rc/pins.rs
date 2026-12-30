@@ -20,7 +20,13 @@ pub(super) fn named_terminal(kind: u8, term: &str) -> Option<usize> {
         b'n' => return None,
         b'j' => &["d", "g", "s"],
         b'q' => &["c", "b", "e", "s"],
-        b'd' => &["a", "k"],
+        b'd' => {
+            return match term {
+                "a" | "p" | "anode" => Some(0),
+                "k" | "n" | "c" | "cathode" => Some(1),
+                _ => None,
+            }
+        }
         b'e' | b'g' | b's' => &["p", "n", "cp", "cn"],
         _ => &["p", "n"],
     };
@@ -102,7 +108,7 @@ pub(crate) struct PinBindings<'a> {
     global_names: BTreeSet<String>,
     pub(crate) has_bjt: bool,
     pending_globals: BTreeMap<String, String>,
-    dspf_ground: Option<&'a str>,
+    network: &'a Network,
     floating_return: Option<&'a Pin>,
     divider: char,
 }
@@ -330,7 +336,12 @@ impl Network {
     }
 
     fn ground_net(&self, name: &str) -> bool {
-        crate::front::is_spice_ground(name) || self.dspf_ground.as_deref() == Some(name)
+        crate::front::is_spice_ground(name)
+            || self
+                .dspf_ground
+                .as_ref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(name))
+            || self.spef_grounds.contains(name)
     }
 
     // A root may be mentioned only as metadata or as a coupling endpoint.
@@ -450,8 +461,7 @@ impl Network {
         let unbound = |net: &str| format!("island {island:?}: unbound extraction net {net:?}");
         for net in self.defined.0.keys().collect::<BTreeSet<_>>() {
             if !bound.contains(net.as_str())
-                && !crate::front::is_spice_ground(net)
-                && self.dspf_ground.as_ref() != Some(net)
+                && !self.ground_net(net)
                 && builder.existing_node(net).is_none()
                 && builder
                     .existing_node(&hierarchy_path(net, divider))
@@ -538,7 +548,10 @@ impl Network {
     }
 
     pub(crate) fn needs_binding(&self) -> bool {
-        !self.pins.is_empty() || !self.flat_ports.is_empty() || !self.hierarchical_owners.is_empty()
+        !self.pins.is_empty()
+            || !self.flat_ports.is_empty()
+            || !self.hierarchical_owners.is_empty()
+            || !self.alter_returns.is_empty()
     }
 
     pub(crate) fn needs_osdi_ports(&self) -> bool {
@@ -609,7 +622,7 @@ impl Network {
             global_names: BTreeSet::new(),
             has_bjt,
             pending_globals: BTreeMap::new(),
-            dspf_ground: self.dspf_ground.as_deref(),
+            network: self,
             divider,
         }
     }
@@ -871,16 +884,11 @@ impl PinBindings<'_> {
                     format!("cannot rebind ground formal {instance}:{term} to {new}").into(),
                 );
             }
-            let ground = |s: &str| {
-                s == "0"
-                    || s.eq_ignore_ascii_case("gnd")
-                    || self.dspf_ground.is_some_and(|g| s.eq_ignore_ascii_case(g))
-            };
             let connected = resolve(actual);
             if !(connected == hierarchy_path(&pin.net, divider)
                 || connected == escape_spice_name(&net)
                 || connected == escape_spice_name(new)
-                || (ground(&connected) && ground(&pin.net)))
+                || (self.network.ground_net(&connected) && self.network.ground_net(&pin.net)))
             {
                 let error = format!(
                     "extraction pin {instance}:{term} belongs to {}, deck connects {connected}",
@@ -958,6 +966,47 @@ impl PinBindings<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diode_extraction_aliases_preserve_polarity_and_tap_names() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("host.sp");
+        std::fs::write(&host, "* diode\nV1 mid 0 1\nD1 mid 0 dm\n.model dm d\n.end")?;
+        let path = dir.0.join("wire.dspf");
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        let nodes = |a: &str, k: &str| -> Result<_> {
+            std::fs::write(
+                &path,
+                format!(
+                    "*|NET mid 0\n*|I (D1:p D1 {a} I 0 0)\nRw1 mid D1:p 10\n\
+                     *|NET 0 0\n*|I (D1:n D1 {k} I 0 0)\nRw2 D1:n 0 1"
+                ),
+            )?;
+            let deck = crate::deck::load_deck(&host, &flags)?;
+            Ok(deck
+                .elements()
+                .iter()
+                .find(|e| e.name == "d1")
+                .unwrap()
+                .nodes
+                .clone())
+        };
+        for (a, k) in [
+            ("P", "N"),
+            ("a", "c"),
+            ("Anode", "Cathode"),
+            ("a", "k"),
+            ("1", "2"),
+            ("+", "-"),
+        ] {
+            assert_eq!(nodes(a, k)?, ["d1:p", "d1:n"]);
+        }
+        assert!(nodes("p", "b")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown extraction pin"));
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

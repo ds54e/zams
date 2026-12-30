@@ -1277,6 +1277,50 @@ tf V(0,out) Vdrive
 }
 
 #[test]
+fn transfer_includes_rshunt_in_current_gain_and_port_resistances() {
+    for (circuit, shunt, explicit, expected) in [
+        (
+            "C1 in 0 1p\n.tf i(Vin) Vin",
+            "1k",
+            "Rs in 0 1k",
+            [-0.001, 1000., 1000.],
+        ),
+        (
+            "R1 in x 1k\nC1 x 0 1p\n.tf v(x) Vin",
+            "1meg",
+            "Rs1 in 0 1meg\nRs2 x 0 1meg",
+            [1000. / 1001., 1e6 * 1001. / 2001., 1e6 / 1001.],
+        ),
+    ] {
+        let run = |cards: &str| {
+            let deck = Deck::new(&format!("shunts\nVin in 0 1\n{cards}\n{circuit}\n.end"));
+            let csv = output(deck.run("tf", &[]));
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        for values in [run(&format!(".options rshunt={shunt}")), run(explicit)] {
+            assert_eq!(values.len(), 3);
+            for (value, reference) in values.into_iter().zip(expected) {
+                close(value, reference, 1e-10 * reference.abs());
+            }
+        }
+    }
+}
+
+#[test]
+fn transfer_rejects_zero_rshunt_before_classifying_open_ports() {
+    let deck = Deck::new("open\nVin in 0 1\n.options rshunt=0\nC1 in 0 1p\n.tf i(Vin) Vin\n.end");
+    let run = deck.run("tf", &[]);
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(run.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("rshunt must be finite and positive"));
+}
+
+#[test]
 fn open_transfer_ports_have_valid_csv_and_json_outputs() {
     let deck = Deck::new("open\nV1 in 0 1\n.tf I(V1) V1");
     assert_eq!(output(deck.run("tf", &[])), "gain,rin,rout\n0,inf,inf\n");
@@ -6490,6 +6534,52 @@ V1 out 0 {vb+temper}",
     assert_eq!(
         output(deck.run("dc", &["--probe", "v(out)"])),
         "vdd,vb,v(out)\n1,0.5,10.5\n1,1,11\n3,1.5,31.5\n3,3,33\n"
+    );
+}
+
+#[test]
+fn mixed_scalar_and_list_temperatures_report_the_conflicting_card() {
+    for (cards, location) in [
+        (".temp 27 85\n.temp -40 125", "test.sp:3"),
+        (".temp 27 85\n.temp 125", "test.sp:3"),
+        (".temp 125\n.temp 27 85", "test.sp:3"),
+        (".temp 27 85\n.include hot.inc", "hot.inc:1"),
+        (".temp 27 85\n.if 1\n.temp 125\n.endif", "test.sp:4"),
+    ] {
+        let deck = Deck::new(&format!(
+            "corners\n{cards}\nV1 out 0 {{temper}}\n.tran 1n 2n\n.assert v(out) max=100\n.end"
+        ));
+        deck.write("hot.inc", ".temp 125\n");
+        let run = deck.run("sim", &["--probe", "v(out)"]);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{cards}: {run:?}");
+        assert!(
+            err.contains(&format!("{location}: duplicate sweep axis temp")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn temperature_list_ignores_inactive_scalars_and_allows_alter_replacement() {
+    let deck = Deck::new(
+        "corners
+V1 out 0 {temper}
+.temp 27 85
+.if 0
+.temp 100
+.endif
+.alter new list
+.temp -40 25
+.alter scalar
+.if 1
+.temp 125
+.endif
+.end",
+    );
+    assert_eq!(
+        output(deck.run("dc", &["--probe", "v(out)"])),
+        "alter,temp,v(out)\n0,27,27\n0,85,85\n1,-40,-40\n1,25,25\n2,,125\n"
     );
 }
 

@@ -184,6 +184,31 @@ fn study_commands_agree_on_spice_validation_and_divider_voltage() {
 }
 
 #[test]
+fn yield_and_opt_use_the_command_objective_with_deck_measurements() {
+    let deck =
+        "* RC\n.param r=1k\nV1 in 0 pwl(0 0 1p 1)\nR1 in out {r}\nC1 out 0 1p\n.tran 10p 1n\n.end";
+    let plain = Case::new(deck);
+    let measured = Case::new(&deck.replace(
+        ".end",
+        ".meas tran vend find v(out)\n+ at=1n\n.MEASURE tran peak max v(out)\n.plot tran v(out)\n.width out=80\n.end",
+    ));
+    for (cmd, fields) in [
+        ("yield case.sp --analysis tran --node out --lower 0.5 --vary r=50 --target-sigma 4 --samples 512",
+         ["nominal_value", "sigma_equiv"]),
+        ("opt case.sp --param r=500:2k --objective v(out) --budget 16",
+         ["initial_objective", "objective"]),
+    ] {
+        let args = format!("{cmd} --threads 1 --json");
+        let args = args.split_whitespace().collect::<Vec<_>>();
+        let results = |case: &Case| {
+            let report = parse(&case.run(&args, 0));
+            fields.map(|key| report["summary"][key].number())
+        };
+        assert_eq!(results(&measured), results(&plain));
+    }
+}
+
+#[test]
 fn study_commands_preserve_spice_units_and_numeric_node_names() {
     let deck = "* units
 .param r1v=1kOhm

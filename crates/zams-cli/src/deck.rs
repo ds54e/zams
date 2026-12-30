@@ -1724,7 +1724,7 @@ fn load_inputs_with(
             || flags.contains_key("--sideband");
     }
     if let (Some(rc), Some(path)) = (&mut network, &extraction) {
-        rc.bind_ground(path, &mut cards, flags.get("--source").map(String::as_str))?;
+        rc.bind_ground(path, &mut cards, flags)?;
         rc.prepare_import(path, flags, &cards)?;
     }
     let network = network.map(Arc::new);
@@ -2251,6 +2251,10 @@ impl<'a> DeckPlan<'a> {
         bindings: crate::front::PointBindings<'_>,
     ) -> Result<LoadedDeck> {
         let spectre = self.template.spectre_at(index)?;
+        let pins = self.template.pins_at(index)?;
+        let sens_rc = pins
+            .and_then(|net| net.alter_sens_rc.as_ref())
+            .or(self.sens_rc.as_ref());
         let dc_values = spectre.and_then(|t| t.dc_values.as_ref());
         let saves = spectre
             .and_then(|t| t.batch_saves.as_deref())
@@ -2508,7 +2512,7 @@ impl<'a> DeckPlan<'a> {
 
         inputs.extend(deck.libraries.iter().cloned());
         let mut aliases = spectre.map(|t| t.aliases(&deck)).unwrap_or_default();
-        if let (Some(_), Some(rc)) = (spectre, &self.sens_rc) {
+        if let (Some(_), Some(rc)) = (spectre, sens_rc) {
             rc.spectre_aliases(&deck, &mut aliases);
         }
         if let Some(template) = spectre {
@@ -2701,8 +2705,11 @@ impl<'a> DeckPlan<'a> {
             measures: Vec::new(),
             four,
             soa,
-            parasitics: self.parasitics.clone(),
-            sens_rc: self.sens_rc.clone(),
+            parasitics: self
+                .parasitics
+                .as_ref()
+                .map(|net| pins.unwrap_or(net).clone()),
+            sens_rc: sens_rc.cloned(),
             cache: cache.builder.clone(),
             coordinates,
             inputs,

@@ -1634,11 +1634,18 @@ impl Circuit {
         self.sens_output(output)
     }
 
-    /// Check device support for small-signal derivatives. Mismatch callers
-    /// that use ordinary sweeps for some draws must apply this check too.
+    /// Check device support for small-signal derivatives.
     pub fn check_ac_sensitivity_devices(&self) -> Result<()> {
         for device in &self.core.devices {
             device.0.check_ac_sensitivity()?;
+        }
+        Ok(())
+    }
+
+    /// Check the entire circuit when no draw uses small-signal derivatives.
+    pub fn check_paired_ac_mismatch_devices(&self) -> Result<()> {
+        for device in &self.core.devices {
+            device.0.check_paired_ac_mismatch()?;
         }
         Ok(())
     }

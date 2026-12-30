@@ -321,6 +321,7 @@ fn load_template(path: &Path, corners: Option<&str>) -> Result<SpiceTemplate> {
         return Err("opt does not support data-table sweeps".into());
     }
     let mut lines = cards.spice_lines()?.to_vec();
+    lines.retain(|line| !cards::study_output(line));
     for line in &mut lines {
         if cards::is_include(cards::split(&line.text).0) {
             return Err("opt does not support deferred includes".into());
