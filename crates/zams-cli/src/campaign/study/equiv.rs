@@ -294,11 +294,8 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     };
     let sa = steps(a, b, mode == Mode::RnmA);
     let sb = steps(b, a, mode == Mode::RnmB);
-    // Equality counts, and even a pulse inside the voltage tolerance may
-    // qualify under a tighter explicit glitch limit.
-    let threshold = l.epsilon.min(l.amplitude);
-    let ea = a.extrema(&sa, threshold);
-    let eb = b.extrema(&sb, threshold);
+    let ea = a.extrema(&sa, l.epsilon);
+    let eb = b.extrema(&sb, l.epsilon);
     r.events = [ea.windows(2).len(), eb.windows(2).len()];
     let shift = b.t[0] - a.t[0];
     // Nondecreasing shift implies span(B) >= span(A). The reverse
@@ -328,15 +325,42 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     } else {
         [covers(a, b, l, &sa, &sb), covers(b, a, l, &sb, &sa)]
     };
-    // Match qualifying excursions one-to-one in chronological order.
-    let qualified = |x: Trace<'_>, turns: &[usize], steps: &[bool]| {
-        x.pulses(turns, steps)
+    // A turn near epsilon can clear the threshold in just one recording.
+    // Count it on both sides only if the aligned trace moves the same way
+    // over that excursion and its swing also qualifies or agrees to epsilon.
+    // A flat or opposite segment cannot supply a missing event.
+    if ordered && r.events[0] != r.events[1] {
+        let confirms = |x: Trace<'_>, turns: &[usize], y: Trace<'_>, steps: &[bool], d: f64| {
+            let at = |i: usize| {
+                if r.time_axes_identical {
+                    y.v[i]
+                } else {
+                    y.at(x.t[i] + d, steps, false)
+                }
+            };
+            turns.array_windows().all(|&[i, j]| {
+                let dx = x.v[j] - x.v[i];
+                let dy = at(j) - at(i);
+                dy != 0.
+                    && dx.signum() == dy.signum()
+                    && (dy.abs() >= l.epsilon || (dx - dy).abs() <= l.epsilon)
+            })
+        };
+        if confirms(a, &ea, b, &sb, shift) && confirms(b, &eb, a, &sa, -shift) {
+            r.events = [r.events[0].max(r.events[1]); 2];
+        }
+    }
+    // Glitch prominence and width are independent of the voltage tube.
+    // A narrower pulse inside the tube must not add two ordinary events.
+    let qualified = |x: Trace<'_>, steps: &[bool]| {
+        let turns = x.extrema(steps, l.amplitude);
+        x.pulses(&turns, steps)
             .into_iter()
             .filter(|&(_, _, amp, width)| amp >= l.amplitude && width >= l.width)
             .collect::<Vec<_>>()
     };
-    let pa = qualified(a, &ea, &sa);
-    let pb = qualified(b, &eb, &sb);
+    let pa = qualified(a, &sa);
+    let pb = qualified(b, &sb);
     r.reason = if pa.len() != pb.len()
         || pa
             .iter()

@@ -129,6 +129,99 @@ fn small_steps_accumulate_and_qualifying_glitches_still_bind() {
 }
 
 #[test]
+fn aligned_ringing_keeps_matching_across_voltage_thresholds() {
+    // Corresponding swings straddle 20 mV and 3 mV. No samples differ
+    // by more than 1.75 mV, including at the first overshoot.
+    let a = Trace {
+        t: &[0., 5., 10., 15., 20., 25., 30., 40.],
+        v: &[0., 1.3, 0.9, 1.0105, 0.9902, 1.0015, 0.9984, 0.9984],
+    };
+    let b = Trace {
+        v: &[0., 1.29825, 0.901, 1.0100, 0.9905, 1.0014, 0.9986, 0.9986],
+        ..a
+    };
+    let limits = Limits {
+        epsilon: 0.0015,
+        amplitude: 0.1,
+        ..L
+    };
+    let shifted = Trace {
+        t: &[0.5, 5.5, 10.5, 15.5, 20.5, 25.5, 30.5, 40.5],
+        ..b
+    };
+    for (x, y) in [(a, b), (b, a), (a, shifted), (shifted, a)] {
+        check(
+            compare(x, y, limits, Mode::Linear, true),
+            "TUBE_EXCEEDED",
+            1,
+        );
+        for mv in [2., 3., 5., 7., 10., 15., 20., 30., 50.] {
+            let r = compare(
+                x,
+                y,
+                Limits {
+                    epsilon: mv * 1e-3,
+                    ..limits
+                },
+                Mode::Linear,
+                true,
+            );
+            assert_eq!(r.events[0], r.events[1], "{mv} mV");
+            check(r, "PASS", 0);
+        }
+    }
+}
+
+#[test]
+fn in_tube_pulse_must_also_meet_the_glitch_width_limit() {
+    let limits = Limits {
+        epsilon: 0.1,
+        amplitude: 0.05,
+        width: 1.,
+        delta: 0.01,
+    };
+    let narrow = Trace {
+        t: &[0., 8., 8.01, 8.02, 20.],
+        v: &[0., 0., 0.06, 0., 0.],
+    };
+    let wide = Trace {
+        t: PULSE.t,
+        ..narrow
+    };
+    for (x, y) in [(FLAT, narrow), (narrow, FLAT)] {
+        let r = compare(x, y, limits, Mode::Linear, true);
+        assert_eq!(r.events, [0, 0]);
+        check(r, "PASS", 0);
+    }
+    check(
+        compare(FLAT, wide, limits, Mode::Linear, true),
+        "UNMATCHED_GLITCH",
+        1,
+    );
+}
+
+#[test]
+fn an_opposite_swing_cannot_confirm_a_missing_turn() {
+    let a = Trace {
+        t: &[0., 5., 10., 15., 20.],
+        v: &[0., 1., 0.98, 1.2, 1.2],
+    };
+    let b = Trace {
+        v: &[0., 0.989, 0.991, 1.2, 1.2],
+        ..a
+    };
+    let limits = Limits {
+        epsilon: 0.015,
+        ..L
+    };
+    check(
+        compare(a, b, limits, Mode::Linear, true),
+        "EVENT_COUNT_MISMATCH",
+        1,
+    );
+}
+
+#[test]
 fn event_mismatch_even_inside_voltage_tolerance() {
     let a = Trace {
         t: &[0., 10., 20.],

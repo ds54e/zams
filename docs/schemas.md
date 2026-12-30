@@ -283,6 +283,13 @@ Read `summary.study_equiv.corners[]` in manifest order for the labels,
 `n_b` count events and `a_to_b` and `b_to_a` report directional coverage.
 Both can be true even when the required alignment fails.
 
+An excursion of at least `--epsilon-v` counts as an event. When the counts
+differ on aligned traces, a smaller swing can confirm the same event if it
+moves in the same direction and the two swings agree within `--epsilon-v`.
+A flat segment cannot confirm a missing event. Glitches are checked
+separately and must meet both `--glitch-min-amp` and `--glitch-min-width`,
+even inside the voltage tolerance.
+
 | Reason code | Meaning |
 | --- | --- |
 | `PASS` | All applicable checks passed. |
