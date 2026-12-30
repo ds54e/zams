@@ -1845,6 +1845,10 @@ impl CircuitBuilder {
         self.resistors.len()
     }
 
+    pub fn has_inductors(&self) -> bool {
+        !self.inductors.is_empty()
+    }
+
     /// Bind streams only after a transient-noise TICER replacement. Surviving
     /// cards retain their qualified identity. The reduced graph has exactly
     /// one conductance per unordered pair of qualified terminal names.

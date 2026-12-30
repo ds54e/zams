@@ -1549,6 +1549,14 @@ pub fn stamp(
                 let mut fingerprint =
                     zams_solve::fnv1a(zams_solve::FNV_OFFSET, format!("B:{expr:?}").as_bytes());
                 expr.compile_pwl();
+                let winding_drive =
+                    transient && current_law && delay.is_none() && b.has_inductors();
+                if winding_drive && parameters.is_empty() {
+                    if let Some(points) = pwl_current(&expr, &nodes, b) {
+                        b.current(nodes[0], nodes[1], Source::Pwl(points));
+                        continue;
+                    }
+                }
                 let resistor = if let BehaviorKind::Resistance { kelvin, noise } = kind {
                     fingerprint = zams_solve::fnv1a(fingerprint, b"resistor");
                     fingerprint = zams_solve::fnv1a(fingerprint, &kelvin.to_le_bytes());
@@ -1616,9 +1624,11 @@ pub fn stamp(
                     };
                     derivative_guards(&expr, &nodes, b, law);
                 }
+                // A prescribed current corner can jump a winding voltage just
+                // as a prescribed voltage corner can jump a capacitor current.
                 let continuous_voltage =
                     transient && voltage_law && delay.is_none() && expr.is_continuous_expr();
-                if continuous_voltage {
+                if continuous_voltage || (winding_drive && expr.is_continuous_expr()) {
                     let mut guards = crate::expr::knots::SlopeGuards::new(&expr);
                     let mut ports = Vec::new();
                     let bound = guards
@@ -1766,6 +1776,58 @@ fn difference_inputs(expr: &Expr, nodes: &[Node]) -> Option<(Node, Node)> {
         ("-", Expr::Input(p), Expr::Input(n)) => Some((nodes[*p], nodes[*n])),
         _ => None,
     }
+}
+
+// An exactly piecewise-linear current can use the independent source's
+// one-sided slopes for flux projection and its known breakpoints for SOA.
+// Never infer linearity by sampling a general behavioral expression.
+fn pwl_current(expr: &Expr, nodes: &[Node], b: &CircuitBuilder) -> Option<Vec<(f64, f64)>> {
+    if let Some((p, n)) = difference_inputs(expr, nodes) {
+        return b.prescribed_pwl_voltage(p, n);
+    }
+    if let Expr::Pwl(points, input) = expr {
+        // Expression PWL extrapolates, whereas a source holds its ends.
+        let last = points.len() - 1;
+        return (matches!(**input, Expr::Time)
+            && points[0].0 == 0.
+            && points[last].1 == points[last - 1].1)
+            .then(|| points.to_vec());
+    }
+    let (op, x, y) = match expr {
+        Expr::Op(op, x, y) if op == "*" => (op.as_str(), &**x, &**y),
+        Expr::Call(op, args) if matches!(op.as_str(), "min" | "max") => {
+            let [x, y] = args.as_slice() else { return None };
+            (op.as_str(), x, y)
+        }
+        _ => return None,
+    };
+    let (k, inner) = match (x, y) {
+        (Expr::Number(k), e) | (e, Expr::Number(k)) => (*k, e),
+        _ => return None,
+    };
+    let points = pwl_current(inner, nodes, b)?;
+    let mut out = Vec::with_capacity(points.len());
+    for (i, &(t, v)) in points.iter().enumerate() {
+        if i > 0 && op != "*" {
+            let (start, a) = points[i - 1];
+            if a.min(v) < k && k < a.max(v) {
+                let crossing = start + (t - start) * ((k - a) / (v - a));
+                if !(start < crossing && crossing < t) {
+                    return None;
+                }
+                out.push((crossing, k));
+            }
+        }
+        out.push((
+            t,
+            match op {
+                "min" => v.min(k),
+                "max" => v.max(k),
+                _ => v * k,
+            },
+        ));
+    }
+    Some(out)
 }
 
 // Voltage references are bound as pairs of local inputs. Keep each
