@@ -481,6 +481,7 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
                 | "--audit"
                 | "--incremental"
                 | "--raw-ascii"
+                | "--strict-dc-float"
                 | "--json"
                 | "--spef"
                 | "--p1db"

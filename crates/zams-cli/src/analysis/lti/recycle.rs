@@ -94,9 +94,7 @@ pub(super) fn sweep<T: Send>(
         return Err(input("--recycle does not support dynamic LAPLACE sources"));
     }
     // ac_jacobians also rejects native absdelay and BJT excess phase.
-    let bias = c
-        .operating_point(None, None, &Backend::Auto)
-        .map_err(execution)?;
+    let bias = c.ac_bias(&Backend::Auto).map_err(execution)?;
     let (g, charge) = c
         .ac_jacobians(0., &bias)
         .map_err(|e| input(format!("--recycle: {e}")))?;

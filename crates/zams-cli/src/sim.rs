@@ -113,6 +113,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
+  --strict-dc-float    Require a conductive DC reference at startup.
   --cmin F             Add F farads to ground per named node (transient only).
   --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
@@ -289,6 +290,7 @@ fn parse_sim_flags(
             "--wave-out",
             "--raw-out",
             "--raw-ascii",
+            "--strict-dc-float",
             "--wave-format",
             "--wave-grid",
             "--save-state",
@@ -2361,6 +2363,12 @@ fn run_with_output(
                     info_report = Some(report);
                 }
             }
+            deck.plan_floats(
+                &mut circuit,
+                crate::cards::Analysis::Tran,
+                &flags,
+                requests.iter(),
+            )?;
             let cold_worker = verify_cold
                 .then(|| circuit.worker_clone().map(|c| (c, config.clone())))
                 .transpose()?;
