@@ -3348,7 +3348,9 @@ impl Simulator {
     }
     fn control_feedback(&self, method: Method) -> bool {
         self.config.method == method
-            && matches!(method, Method::SpiceTrap | Method::Gear2)
+            // Gear's extra analog curvature check must not change the
+            // replay mesh of a digitally driven bridge.
+            && (method == Method::SpiceTrap || (method == Method::Gear2 && self.adaptive_analog()))
             && self.config.noise_seed().is_none()
             && self.circuit.needs_feedback_control()
     }
