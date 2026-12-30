@@ -18742,6 +18742,21 @@ impl Circuit {
         self.source_limit = SourceLimit::Normal;
     }
 
+    // A reset can supply an impulse only if its voltage reaches a storage
+    // terminal through ideal constraints. Meyer charge lives on private
+    // rate rows, so include its physical pins in the same connectivity walk.
+    pub(crate) fn pwl_reset_drives_charge(&self, t: f64) -> bool {
+        let rows = (0..self.core.init.len()).filter(|&i| self.differential(i));
+        let pins = self
+            .meyer_gates()
+            .flat_map(|gate| &gate.nodes[..4])
+            .filter(|&&pin| pin != GROUND)
+            .map(|&pin| self.core.representative(pin).0);
+        self.capacitive_drives_for(rows.chain(pins)).into_iter().any(|i| {
+            matches!(&self.core.sources[i].2, Source::RepeatingPwl(p) if p.reset_level(t).is_some())
+        })
+    }
+
     // Only the projection launching the next interval needs the repeat level.
     pub(crate) fn after_pwl_jump(&self, t: f64) -> Option<Self> {
         self.pwl_resets_at(t).next().map(|_| Self {

@@ -5506,9 +5506,10 @@ impl Simulator {
         // A PWL reset can supply an impulse of charge to a MOS gate.
         // In that case let the first finite step resolve the jump, without
         // imposing the incoming charge at the new source voltage.
-        let outgoing = c
-            .after_pwl_jump(t)
-            .filter(|_| !self.defer_clock_projection && !c.nonlinear_nodal_charge());
+        let outgoing = c.after_pwl_jump(t).filter(|_| {
+            !(self.defer_clock_projection
+                || c.nonlinear_nodal_charge() && c.pwl_reset_drives_charge(t))
+        });
         let trap_currents = self.config.method == Method::SpiceTrap && self.adaptive_analog();
         let (exp_corner, project_exp) = if trap_currents {
             c.exp_projection(t)

@@ -307,3 +307,37 @@ B1 a 0 V={log10(50*v(in))+atan(v(in)/2)+pwr(-v(in),3)+sgn(-v(in))+nint(0.75*v(in
     );
     close(deck.voltage("a"), -5. + std::f64::consts::FRAC_PI_4);
 }
+
+#[test]
+fn issue_1452_pwl_wrap_with_unrelated_junction_charge() {
+    for (method, step) in [("trap", "1u"), ("be", "100n"), ("trbdf2", "100n")] {
+        let deck = Deck::new(&format!(
+            "Vu u 0 PWL(0 0 10u 1) r=0
+R1 u a 1k
+C1 a 0 1n
+D9 0 s9 dm
+V9 s9 0 1
+.model dm D(cjo=1p)
+.tran {step} 50u
+.meas tran u3 FIND v(u) AT=10.003u
+.meas tran tfall WHEN v(u)=0.5 FALL=1"
+        ));
+        let run = |threads| {
+            let (_, log) = deck.run(&["sim", "test.sp", "--method", method, "--threads", threads]);
+            let [u, fall] = ["u3 = ", "tfall = "].map(|prefix| {
+                log.lines()
+                    .find_map(|line| line.strip_prefix(prefix))
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            });
+            close(u, 0.0003);
+            close(fall * 1e6, 10.);
+            [u.to_bits(), fall.to_bits()]
+        };
+        let reference = run("1");
+        for workers in ["4", "8"] {
+            assert_eq!(reference, run(workers));
+        }
+    }
+}
