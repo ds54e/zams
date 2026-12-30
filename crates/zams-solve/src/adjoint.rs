@@ -1303,22 +1303,30 @@ impl AdjointTape {
         let n = initial.len();
         check_jump(&self.circuit, first.t)?;
         let (p, differential) = self.circuit.jump_linearization(first.t, &first.x)?;
-        let mut equations = vec![(std::collections::BTreeMap::new(), 0., 0.); 2 * n];
-        for i in 0..n {
-            equations[i].1 = initial[i];
-            // P contains charge rows and independent algebraic rows,
-            // including summed KCL for floating capacitor groups.
-            for &(j, v) in p.row(i) {
-                equations[j].0.insert(n + i, v);
-                equations[n + j].0.insert(i, v);
+        let solve = |rate_scale: f64| {
+            let mut equations = vec![(std::collections::BTreeMap::new(), 0., 0.); 2 * n];
+            for i in 0..n {
+                equations[i].1 = initial[i];
+                // P contains charge rows and independent algebraic rows,
+                // including summed KCL for floating capacitor groups.
+                for &(j, v) in p.row(i) {
+                    equations[j].0.insert(n + i, v);
+                    equations[n + j].0.insert(i, rate_scale * v);
+                }
             }
-        }
-        for &i in &differential {
-            for &(j, g) in first.f.row(i) {
-                equations[j].0.insert(i, g);
+            for &i in &differential {
+                for &(j, g) in first.f.row(i) {
+                    equations[j].0.insert(i, g);
+                }
             }
-        }
-        let lambda = crate::linear::constrained_state_and_rates(equations, n, true)
+            crate::linear::constrained_state_and_rates(equations, n, true)
+        };
+        // Pivoting on flow terms can lose femtofarad charge coefficients.
+        // On failure, scale the homogeneous Pᵀ rate = 0 rows by an exact
+        // power of two that brings 1 fF near unity. This changes neither
+        // the multipliers nor the uniqueness and residual checks.
+        let lambda = solve(1.)
+            .or_else(|_| solve(2_f64.powi(50)))
             .map_err(|e| error(format!("inductive startup adjoint: {e}")))?;
         let (rate, projection) = lambda.split_at(n);
         let mut flow = projection.to_vec();

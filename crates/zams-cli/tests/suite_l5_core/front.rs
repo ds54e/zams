@@ -14968,6 +14968,96 @@ run ac lin=2 start=7.5M stop=7.5M";
 }
 
 #[test]
+fn tranmatch_inductive_startup_with_small_device_and_crystal_charges() {
+    // Signed half-differences of sim terminal voltages at R +/- one sigma.
+    // Allow 0.2% for the finite perturbation and different transient meshes.
+    for (netlist, probe, expected) in [
+        (
+            "driver with bond wire to a 50 ohm termination and a diode level detector
+.param r=agauss(50,1,1)
+.model dm d(is=1e-14 cjo=0.2p rs=10)
+v1 in 0 pulse(0 1.5 0.5n 0.2n 0.2n 5n 20n)
+rs in pad {r}
+cpad pad 0 1p
+lb pad t 1n
+rt t 0 50
+d1 pad x dm
+rx x 0 20k
+.tran 5p 0.65n
+.end",
+            "v(pad)",
+            -5.63009e-3_f64,
+        ),
+        (
+            "quartz crystal between two resistors
+.param r=agauss(1k,10,1)
+v1 in 0 pulse(0 1 10n 1n 1n 1u 2u)
+rs in a {r}
+c0 a b 5p
+lm a m 1m
+cm m n 10f
+rm n b 50
+rl b 0 50
+.tran 0.1n 20n
+.end",
+            "v(b)",
+            59.3666e-6_f64,
+        ),
+        (
+            "two BSIM4 inverters with a bond wire
+.param r=agauss(50,1,1)
+.model n nmos level=14 vth0=0.4 tnom=27
+.model p pmos level=14 vth0=-0.4 tnom=27
+vdd vdd 0 1.2
+v1 in 0 pulse(0 1.2 0.5n 0.1n 0.1n 3n 6n)
+m1 a in 0 0 n w=2u l=0.1u
+m2 a in vdd vdd p w=4u l=0.1u
+m3 b a 0 0 n w=20u l=0.1u
+m4 b a vdd vdd p w=40u l=0.1u
+lb b t 1n
+rl t 0 {r}
+cl t 0 1p
+.tran 5p 1n
+.end",
+            "v(t)",
+            5.97520e-3_f64,
+        ),
+        (
+            "ECL stage with an emitter follower and a bond wire in the ground return
+.param r=agauss(500,5,1)
+.model q npn(is=1e-16 bf=100 cje=50f cjc=30f tf=5p rb=50 re=2 rc=20)
+vee ee 0 -5
+vb vbb 0 -1.3
+v1 in 0 pulse(-1.7 -0.9 0.5n 0.1n 0.1n 3n 6n)
+lg 0 g 1n
+r1 g c1 300
+r2 g c2 {r}
+q1 c1 in e q
+q2 c2 vbb e q
+re e ee 1k
+q3 g c2 o q
+ro o ee 2k
+co o 0 0.5p
+.tran 5p 1n
+.end",
+            "v(o)",
+            -1.62128e-3_f64,
+        ),
+    ] {
+        let deck = Deck::new(netlist);
+        let run =
+            |workers| output(deck.run("tranmatch", &["--probe", probe, "--threads", workers]));
+        let csv = run("1");
+        assert_eq!(csv, run("4"));
+        assert_eq!(csv, run("8"));
+        let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        let tol = expected.abs() * 0.002;
+        close(row[3].parse().unwrap(), expected.abs(), tol);
+        close(row[4].parse().unwrap(), expected, tol);
+    }
+}
+
+#[test]
 fn tranmatch_forced_inductor_lands_on_decimal_stop() {
     for (step, stop) in [
         ("100p", "1u"),
