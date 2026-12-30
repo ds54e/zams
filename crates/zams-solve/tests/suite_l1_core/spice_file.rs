@@ -1141,3 +1141,31 @@ V2 b 0 0 PULSE(2 4 10n 10n 10n 300n 500n)
     }
     Ok(())
 }
+
+#[test]
+fn hierarchical_globals_require_a_reachable_declaration() -> zams_solve::Result<()> {
+    for (instance, expected) in [("", "x1.bias"), ("X2 in wrapper", "bias")] {
+        let deck = parse_spice_str(
+            &format!(
+                "global declared in a later sibling's nested cell
+                .subckt cell p
+                R1 p bias 1k
+                .ends
+                .subckt wrapper p
+                .subckt spare q
+                .global BIAS
+                R2 q bias 1k
+                .ends
+                Xs p spare
+                .ends
+                Vbias bias 0 0.2
+                X1 in cell
+                {instance}"
+            ),
+            None,
+        )?;
+        let r = deck.elements().iter().find(|e| e.name == "x1.r1").unwrap();
+        assert_eq!(r.nodes, ["in", expected]);
+    }
+    Ok(())
+}

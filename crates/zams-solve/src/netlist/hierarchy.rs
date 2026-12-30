@@ -38,6 +38,7 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 struct Block {
     instances: BTreeMap<String, Option<SourceLine>>,
     formal_m: bool,
+    globals: Vec<String>,
     // A selected operating card, unlike a local .param temper, also
     // supplies the physical temperature of devices in this instance.
     temperature: Option<(String, Option<SourceLine>)>,
@@ -54,6 +55,37 @@ struct Block {
 }
 
 impl Block {
+    // A later instance can declare a global used by an earlier sibling.
+    // Follow lexical bindings before flattening, visiting each definition
+    // once even when many instances share it or the hierarchy has a cycle.
+    fn collect_globals(&self, globals: &mut BTreeSet<String>) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![vec![self]];
+        while let Some(lexical) = pending.pop() {
+            let body = lexical.last().unwrap();
+            globals.extend(body.globals.iter().cloned());
+            for card in &body.cards {
+                if card.kind.unwrap_or(card.cmd.as_bytes()[0]) != b'x' {
+                    continue;
+                }
+                let at = |e| super::located(card.source.as_ref(), e);
+                let words = fields_with_pins(&card.args, 0..usize::MAX).map_err(at)?;
+                let (names, _) = header(&words).map_err(at)?;
+                let sub = names
+                    .last()
+                    .ok_or_else(|| at(error("missing subcircuit name")))?;
+                if let Some((frame, child)) = find_subcircuit(lexical.iter().copied(), sub) {
+                    if seen.insert(std::ptr::from_ref(child)) {
+                        let mut scope = lexical[..=frame].to_vec();
+                        scope.push(child);
+                        pending.push(scope);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Check this body only. A free argument is inherited by instantiated
     // descendants, never by an unused subcircuit definition.
     fn reads_argument(&self, name: &str) -> bool {
@@ -537,7 +569,7 @@ fn header(w: &[&str]) -> Result<(Vec<String>, Definitions)> {
 fn block(
     cards: &mut impl Iterator<Item = Card>,
     name: Option<&str>,
-    globals: &mut BTreeSet<String>,
+    scoped_globals: &mut bool,
     depth: usize,
     spectre: bool,
 ) -> Result<Block> {
@@ -574,7 +606,7 @@ fn block(
                         ))));
                     }
                 }
-                let mut inner = block(cards, Some(&child), globals, depth + 1, spectre)?;
+                let mut inner = block(cards, Some(&child), scoped_globals, depth + 1, spectre)?;
                 if let Some(loc) = &card.source {
                     for key in params.keys() {
                         inner
@@ -628,7 +660,9 @@ fn block(
                         error("expected .global node names"),
                     ));
                 }
-                globals.extend(names.into_iter().map(str::to_ascii_lowercase));
+                *scoped_globals |= name.is_some();
+                body.globals
+                    .extend(names.into_iter().map(str::to_ascii_lowercase));
             }
             ".temp" => {
                 let at = |e| super::located(card.source.as_ref(), e);
@@ -718,6 +752,20 @@ fn gf180_model(name: &str) -> Option<std::borrow::Cow<'static, str>> {
     } else {
         format!("{canonical}{}", &name[base.len()..]).into()
     })
+}
+
+fn find_subcircuit<'a>(
+    lexical: impl DoubleEndedIterator<Item = &'a Block> + ExactSizeIterator + Clone,
+    sub: &str,
+) -> Option<(usize, &'a Block)> {
+    let find = |key: &str| {
+        lexical
+            .clone()
+            .enumerate()
+            .rev()
+            .find_map(|(i, block)| block.children.get(key).map(|child| (i, child)))
+    };
+    find(sub).or_else(|| gf180_model(sub).as_deref().and_then(find))
 }
 
 enum MosModel<'a> {
@@ -1134,8 +1182,18 @@ impl SpiceTemplate {
         spectre_params: Option<&BTreeMap<String, &str>>,
     ) -> Result<Self> {
         let spectre = spectre_params.is_some();
-        let mut globals = BTreeSet::new();
-        let mut root = block(&mut cards.into_iter(), None, &mut globals, 0, spectre)?;
+        let mut scoped_globals = false;
+        let mut root = block(
+            &mut cards.into_iter(),
+            None,
+            &mut scoped_globals,
+            0,
+            spectre,
+        )?;
+        let mut globals = std::mem::take(&mut root.globals).into_iter().collect();
+        if scoped_globals {
+            root.collect_globals(&mut globals)?;
+        }
         // Native parameters and embedded .param cards have both been lowered
         // to .param. Only the SPICE declaration shadows a temperature sweep.
         let declared_temp = root.params.contains_key("temp")
@@ -1652,15 +1710,8 @@ impl<'a> Elaborator<'a> {
                 let sub = names
                     .pop()
                     .ok_or_else(|| at(error("missing subcircuit name")))?;
-                let find = |key: &str| {
-                    scope
-                        .lexical
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find_map(|(i, frame)| frame.block.children.get(key).map(|b| (i, b)))
-                };
-                let definition = find(&sub).or_else(|| gf180_model(&sub).as_deref().and_then(find));
+                let definition =
+                    find_subcircuit(scope.lexical.iter().map(|frame| frame.block), &sub);
                 if !explicit
                     && definition.is_none()
                     && names.len() == 4
