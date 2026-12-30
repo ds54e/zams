@@ -1444,3 +1444,70 @@ fn slew_selects_the_local_reference_across_a_passive_load() {
     assert_eq!(hit["object"].string(), "in");
     assert!((hit["value"].number() - 24e-9).abs() < 1e-12);
 }
+
+#[test]
+fn slew_ignores_sub_tolerance_retreats_from_an_inferred_extremum() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "n",
+    ];
+    for points in [
+        "0 0.9 4n 1.2 30n 1.1999999 34n 1.8",
+        "0 0.9 4n 0.6 30n 0.6000001 34n 0",
+    ] {
+        let f = Fixture::new(&format!(
+            "small sag\nVDD vdd 0 1.8\nV1 n 0 pwl({points})\nR1 n 0 1k\n.tran 1n 40n\n.end\n"
+        ));
+        let d = f.deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!(hit["t_s"].number() < 1e-15);
+        assert!((hit["value"].number() - 32.8e-9).abs() < 1e-15);
+    }
+    // Individual retreats are under 1 uV, but the accumulated 2 uV
+    // confirms a reversal. The downslope began at 4 ns, before confirmation.
+    let f = Fixture::new(
+        "slow reversal\nVDD vdd 0 1.8\nV1 n 0 pwl(0 1.2 4n 1.5 24n 1.499998 34n 0)\n\
+         R1 n 0 1k\n.tran 1n 40n\n.end\n",
+    );
+    let d = f.deterministic(&args, 1);
+    let hit = &d["checks"].array()[1];
+    assert!((hit["t_s"].number() - 4e-9).abs() < 1e-15);
+    assert!((hit["value"].number() - 28.8e-9).abs() < 1e-14);
+}
+
+#[test]
+fn slew_tracks_a_slow_midband_rc_ramp_through_a_small_sag() {
+    // At 0.9 V/ms and a step cap of at most 1 us, every step moves
+    // less than vntol. The 100 uV sag must not split the ramp in two.
+    for ramp in [
+        "410u 1.26 450u 1.2599 1.05m 1.7999",
+        "410u 0.54 450u 0.5401 1.05m 0.0001",
+    ] {
+        let f = Fixture::new(&format!(
+            "RC ramp\nVDD vdd 0 1.8\nV1 n 0 pwl(0 0.9 10u 0.9 {ramp})\n\
+             R1 n x 1k\nC1 x 0 1n\n.options vntol=1m\n.tran 1u 1.05m\n.end\n",
+        ));
+        for t_min in ["0.5u", "1u", "2u"] {
+            let d = f.deterministic(
+                &[
+                    "check",
+                    "--erc",
+                    "test.sp",
+                    "--rules",
+                    "slew",
+                    "--node",
+                    "x",
+                    "--t-min",
+                    t_min,
+                    "--slew-max",
+                    "600u",
+                ],
+                1,
+            );
+            let hit = &d["checks"].array()[1];
+            // After 400 time constants the RC output lags the ramp by 1 us.
+            let crossing = 450e-6 + 0.3601 / 900. + 1e-6;
+            assert!((hit["t_s"].number() - 10e-6).abs() < 1e-9);
+            assert!((hit["value"].number() - (crossing - 10e-6)).abs() < 1e-9);
+        }
+    }
+}

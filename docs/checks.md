@@ -118,9 +118,11 @@ checks rising and falling 10–90% transitions against the specified swing.
 If an edge starts inside the band, returns through its entry threshold or
 remains unfinished at the stop time, the observed duration is a lower
 bound. It fails if it exceeds `--slew-max` and otherwise leaves the rule
-inconclusive. If neither threshold is observed, ERC requires a monotone
-excursion of at least 1% of the swing to distinguish a partial edge from
-small bias ripple.
+inconclusive. If neither threshold is observed, ERC requires an excursion
+of at least 1% of the swing to distinguish a partial edge from small bias
+ripple. An inferred edge starts with the first movement. It reverses only
+after a drop from the running peak or a rise from the running minimum
+exceeds `vntol`. ERC dates the turn at that peak or minimum.
 Use `--node out` to select a net for high impedance, capacitance and slew.
 See [check help](cli-help.txt) for units and defaults.
 

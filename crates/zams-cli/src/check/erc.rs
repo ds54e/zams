@@ -1021,15 +1021,65 @@ struct SlewBand {
 struct Transition {
     rising: bool,
     start: f64,
-    inferred_from: Option<f64>,
+    inferred: Option<Excursion>,
+}
+
+struct Excursion {
+    initial: f64,
+    extreme: f64,
+    extreme_time: f64,
 }
 
 impl Transition {
-    // Without a threshold crossing, require a monotone excursion large
-    // enough to distinguish an incomplete edge from small bias ripple.
-    fn significant(&self, end: f64, swing: f64) -> bool {
-        self.inferred_from
-            .is_none_or(|initial| (end - initial).abs() >= 0.01 * swing)
+    // Without a threshold crossing, require a net excursion large enough
+    // to distinguish an incomplete edge from small bias ripple.
+    fn significant(&self, swing: f64) -> bool {
+        self.inferred
+            .as_ref()
+            .is_none_or(|e| (e.extreme - e.initial).abs() >= 0.01 * swing)
+    }
+
+    // Only inferred edges can reverse in the band. Accumulate the retreat
+    // from the running extremum, then date both edges at the turn itself.
+    fn advance(
+        &mut self,
+        (start, left): (f64, f64),
+        (time, value): (f64, f64),
+        swing: f64,
+        deadband: f64,
+    ) -> Option<Self> {
+        let e = self.inferred.as_mut()?;
+        // A solved bias can drift a few ulps before departure. Compare
+        // total motion from the fixed initial value so tiny steps add up.
+        let roundoff = 32. * f64::EPSILON * swing.max(e.initial.abs());
+        if (left - e.initial).abs() <= roundoff && (e.extreme - e.initial).abs() <= roundoff {
+            self.start = start;
+            e.extreme_time = start;
+        } else if left == e.extreme {
+            // Use the last point of a flat peak or trough.
+            e.extreme_time = start;
+        }
+        let retreat = if self.rising {
+            e.extreme - value
+        } else {
+            value - e.extreme
+        };
+        if retreat <= 0. {
+            e.extreme = value;
+            e.extreme_time = time;
+        } else if retreat > deadband {
+            let next = Self {
+                rising: !self.rising,
+                start: e.extreme_time,
+                inferred: Some(Excursion {
+                    initial: e.extreme,
+                    extreme: value,
+                    extreme_time: time,
+                }),
+            };
+            return Some(std::mem::replace(self, next));
+        }
+        None
     }
 }
 
@@ -1593,10 +1643,12 @@ impl Monitor {
         out: &mut Report,
     ) {
         for band in &self.bands {
-            if let Some(edge) = &band.transition {
-                if edge.significant(voltage(&sim.x, band.node), band.reference.swing) {
-                    out.slew_interval(parts, &band.name, edge.start, sim.time, l.slew, false);
-                }
+            if let Some(edge) = band
+                .transition
+                .as_ref()
+                .filter(|e| e.significant(band.reference.swing))
+            {
+                out.slew_interval(parts, &band.name, edge.start, sim.time, l.slew, false);
             }
         }
     }
@@ -1610,6 +1662,7 @@ impl Monitor {
         l: &Limits,
         out: &mut Report,
     ) {
+        let deadband = sim.circuit.newton_tolerances()[2];
         for band in &mut self.bands {
             let (name, node) = (band.name.as_str(), band.node);
             let SlewReference { base, swing } = band.reference;
@@ -1637,33 +1690,24 @@ impl Monitor {
                 }
                 let rising = right > left;
                 let (entry, exit) = if rising { (low, high) } else { (high, low) };
-                // A node initially inside the band can be held before it
-                // moves. Infer only monotone excursions. Keep an observed
-                // entry through reversals until the signal leaves the band.
-                // Filter ripple by total excursion, not by the voltage change
-                // per solver step, which shrinks as the mesh is refined.
-                if (left == entry || (low < left && left < high))
-                    && band
-                        .transition
-                        .as_ref()
-                        .is_none_or(|edge| edge.inferred_from.is_some() && edge.rising != rising)
-                {
-                    let next = Transition {
+                // Start on any motion, even when each step is below vntol.
+                // Keep a witnessed entry until the signal leaves the band.
+                if left == entry || (low < left && left < high) {
+                    let start = step.time_at(u);
+                    let edge = band.transition.get_or_insert(Transition {
                         rising,
-                        start: step.time_at(u),
-                        inferred_from: (left != entry).then_some(left),
-                    };
-                    if let Some(edge) = band.transition.replace(next) {
-                        if edge.significant(left, swing) {
-                            out.slew_interval(
-                                parts,
-                                name,
-                                edge.start,
-                                step.time_at(u),
-                                l.slew,
-                                false,
-                            );
-                        }
+                        start,
+                        inferred: (left != entry).then_some(Excursion {
+                            initial: left,
+                            extreme: left,
+                            extreme_time: start,
+                        }),
+                    });
+                    if let Some(previous) = edge
+                        .advance((start, left), (step.time_at(v), right), swing, deadband)
+                        .filter(|e| e.significant(swing))
+                    {
+                        out.slew_interval(parts, name, previous.start, edge.start, l.slew, false);
                     }
                 }
                 for (start, target) in [(true, entry), (false, exit)] {
@@ -1691,7 +1735,7 @@ impl Monitor {
                         band.transition = Some(Transition {
                             rising,
                             start: t,
-                            inferred_from: None,
+                            inferred: None,
                         });
                     } else if let Some(edge) = band.transition.take() {
                         // Returning through the entry threshold ends an
@@ -1702,7 +1746,7 @@ impl Monitor {
                             edge.start,
                             t,
                             l.slew,
-                            edge.rising == rising && edge.inferred_from.is_none(),
+                            edge.rising == rising && edge.inferred.is_none(),
                         );
                     }
                 }
