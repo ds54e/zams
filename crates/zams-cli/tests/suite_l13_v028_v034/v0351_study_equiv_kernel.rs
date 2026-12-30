@@ -224,22 +224,27 @@ fn glitches_on_both_clock_levels_bind_in_either_direction() {
 }
 
 fn check_clock_pair(t: &[f64], a: &[f64], b: &[f64], reason: &str, exit: u8) {
+    check_clock_traces(Trace { t, v: a }, Trace { t, v: b }, reason, exit);
+}
+
+fn check_clock_traces(a: Trace<'_>, b: Trace<'_>, reason: &str, exit: u8) {
     for sign in [1., -1.] {
         let signed = |v: &[f64]| v.iter().map(|x| sign * x).collect::<Vec<_>>();
-        let (x, y) = (signed(a), signed(b));
-        for (v, w) in [(&x, &y), (&y, &x)] {
+        let x = Trace {
+            t: a.t,
+            v: &signed(a.v),
+        };
+        let y = Trace {
+            t: b.t,
+            v: &signed(b.v),
+        };
+        for (v, w) in [(x, y), (y, x)] {
             for width in [CLOCK_LIMITS.width, 0.] {
                 let limits = Limits {
                     width,
                     ..CLOCK_LIMITS
                 };
-                let r = compare(
-                    Trace { t, v },
-                    Trace { t, v: w },
-                    limits,
-                    Mode::Linear,
-                    true,
-                );
+                let r = compare(v, w, limits, Mode::Linear, true);
                 assert_eq!(r.covered, [true; 2]);
                 check(r, reason, exit);
             }
@@ -294,6 +299,48 @@ fn repeated_samples_on_a_ramp_do_not_create_a_glitch() {
     let clean = [0., 0., 0.4, 0.405, 1., 0.405, 0.4, 0., 0.];
     let rounded = [0., 0., 0.4, 0.4, 1., 0.4, 0.4, 0., 0.];
     check_clock_pair(&t, &clean, &rounded, "PASS", 0);
+}
+
+#[test]
+fn slow_triangle_samples_straddling_the_level_band_still_match() {
+    // Both 60 ps sections exceed the dwell, but only the 0.4 mV spans fit the band.
+    let t = [0., 90., 90.06, 100., 109.94, 110., 200.];
+    let a = [0., 0.9, 0.9006, 1., 0.9006, 0.9, 0.];
+    let b = [0., 0.9, 0.9004, 1., 0.9004, 0.9, 0.];
+    check_clock_pair(&t, &a, &b, "PASS", 0);
+
+    // Steepening just the approach from the base or just the climb to
+    // the peak still leaves a ramp at the other end of the section.
+    let steep_base = [0., 1., 1.06, 11., 20.94, 21., 22.];
+    let steep_peak = [0., 90., 90.06, 91., 91.94, 92., 182.];
+    check_clock_pair(&steep_base, &a, &b, "PASS", 0);
+    check_clock_pair(&steep_peak, &a, &b, "PASS", 0);
+}
+
+#[test]
+fn slow_triangle_matches_across_sampling_grids() {
+    let triangle = Trace {
+        t: &[0., 100., 200.],
+        v: &[0., 1., 0.],
+    };
+    // Extra knots on the same 10 mV/ns ramps span 0.4 mV in 40 ps.
+    let adaptive = Trace {
+        t: &[0., 90., 90.04, 100., 109.96, 110., 200.],
+        v: &[0., 0.9, 0.9004, 1., 0.9004, 0.9, 0.],
+    };
+    check_clock_traces(triangle, adaptive, "PASS", 0);
+}
+
+#[test]
+fn slow_clock_level_drift_preserves_a_real_glitch() {
+    // The high level drifts by 0.2 mV/ns on both sides of an 80 mV pulse.
+    let clock = [
+        0., 0., 1., 1.00038, 1.00039, 1.00041, 1.00042, 1.00078, 0., 0.,
+    ];
+    let mut pulse = clock;
+    pulse[4] += 0.08;
+    pulse[5] += 0.08;
+    check_clock_pair(CLOCK_TIMES, &clock, &pulse, "UNMATCHED_GLITCH", 1);
 }
 
 #[test]

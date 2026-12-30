@@ -297,8 +297,11 @@ An overshoot above a clock high or an undershoot below a clock low can
 count as a separate glitch. The samples on each side of the peak must
 settle within a voltage range of 1% of `--glitch-min-amp` for at least
 `--glitch-min-width`. When the minimum width is zero, the required
-settling time is `--delta-t`. The comparison measures the excursion from
-these levels and checks the width of analog pulses at half prominence.
+settling time is `--delta-t`. A slow ramp can meet both limits. To count
+as settled, the section's net slope must be at most 10% as steep as
+each adjoining mean slope, from the near end to the peak and from the
+far end to the base. The comparison measures the excursion from these
+levels and checks the width of analog pulses at half prominence.
 
 | Reason code | Meaning |
 | --- | --- |

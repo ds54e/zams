@@ -156,8 +156,22 @@ impl Trace<'_> {
                 };
                 first = older.pop_front().unwrap() + 1;
             }
-            if (self.t[index(first)] - self.t[index(offset)]).abs() >= dwell {
-                return Some(index(first));
+            let (near, far) = (index(first), index(offset));
+            let duration = (self.t[near] - self.t[far]).abs();
+            if duration < dwell {
+                continue;
+            }
+            // A slow ramp can stay in band for the full dwell. Require the
+            // net slope to be at most 10% of each adjoining mean slope.
+            // Compare voltage and time ratios to avoid extreme slope values.
+            let drift = (self.v[near] - self.v[far]).abs();
+            let has_knee = |edge: usize, turn: usize| {
+                let swing = (self.v[edge] - self.v[turn]).abs();
+                let span = (self.t[edge] - self.t[turn]).abs();
+                drift / swing <= 0.1 * (duration / span)
+            };
+            if has_knee(near, peak) && has_knee(far, base) {
+                return Some(near);
             }
         }
         None
