@@ -25,6 +25,19 @@ pub enum ParamScope {
     Instance,
 }
 
+/// Analysis that produced a saved solution, including the initial row.
+#[derive(Clone, Copy, Debug)]
+pub enum SavedBias {
+    Dc,
+    Tran(f64),
+}
+
+impl From<f64> for SavedBias {
+    fn from(time: f64) -> Self {
+        Self::Tran(time)
+    }
+}
+
 /// Only the creating arena can import an image. Clones share full images
 /// and copy the fixed-size limiter history of stateless Berkeley devices.
 #[derive(Clone, Debug)]
@@ -1994,6 +2007,21 @@ impl OsdiArena {
     pub fn reactive_entries(&self) -> impl Iterator<Item = bool> + '_ {
         self.model().jac.iter().map(|j| j.react_ptr_off != u32::MAX)
     }
+    /// TRAL has a voltage radius only. A flow column is safe to reuse
+    /// within it only when its resistive and reactive slopes are constant.
+    pub fn has_nonlinear_flow_input(&self) -> bool {
+        self.scatter.local_is_flow.contains(&true)
+            && self.scatter.active_jacobian_indices().any(|k| {
+                let col = self.scatter.jacobian[k].1 as usize;
+                let entry = &self.model().jac[k];
+                self.scatter.local_is_flow[col]
+                    && (entry.flags & (JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_RESIST_CONST)
+                        == JACOBIAN_ENTRY_RESIST
+                        || (entry.react_ptr_off != u32::MAX
+                            && entry.flags & JACOBIAN_ENTRY_REACT_CONST == 0))
+            })
+    }
+
     /// Conservative test for a nonlinear branch voltage law. A parameterized
     /// gain can also lack the constant-Jacobian flag. Flow unknowns carrying
     /// noise with a current residual are excluded.
@@ -2027,6 +2055,18 @@ impl OsdiArena {
             .iter()
             .map(|&off| off != u32::MAX)
     }
+    /// Dimensionless implicit equations can store a derivative of a
+    /// terminal voltage without contributing a plate charge to that terminal.
+    pub fn implicit_equation_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.model()
+            .implicit_states
+            .iter()
+            .map(|&node| self.scatter.node_mapping[node])
+            .filter(|&s| {
+                self.scatter.slot_class.get(s as usize) == Some(&crate::SlotClass::Internal)
+            })
+    }
+
     /// Whether a cached transient stamp needs revalidation at a new time.
     /// Older descriptors have no module flags and a delayed current or slope
     /// can evade every finite purity probe, even with no charge slots.
@@ -2432,16 +2472,16 @@ impl OsdiArena {
     }
 
     /// Instantaneous operating-point outputs at a frozen bias and sample time.
-    /// Keep static evaluation semantics and restore the device after the read.
+    /// A time selects transient laws. Use SavedBias::Dc for a saved DC row.
     /// PSP103 pin saves follow the model polarity convention. Use `dc_opvars`
     /// for signed physical pin currents from the DC stamp.
     pub fn opvars_at<const N: usize>(
         &mut self,
         v: &[f64],
-        time: f64,
+        bias: impl Into<SavedBias>,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(v, Some(time), names, true)
+        self.read_opvars(v, Some(bias.into()), names, true)
     }
 
     /// The inspector treats unavailable and non-finite scalar outputs alike.
@@ -2457,11 +2497,14 @@ impl OsdiArena {
     fn read_opvars<const N: usize>(
         &mut self,
         v: &[f64],
-        print_time: Option<f64>,
+        saved: Option<SavedBias>,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
-        let time = print_time.unwrap_or(0.);
+        let (time, flags) = match saved {
+            Some(SavedBias::Tran(t)) => (t, ANALYSIS_TRAN),
+            Some(SavedBias::Dc) | None => (0., ANALYSIS_DC | ANALYSIS_STATIC),
+        };
         if self.bsim4_without_outputs() {
             return self.bsim4_opvars(v, time, names);
         }
@@ -2469,7 +2512,7 @@ impl OsdiArena {
             return self.vbic_opvars(v, time, names);
         }
         let pins = crate::mos::PIN_CURRENTS;
-        let psp = print_time.is_some() && self.model().psp_pins;
+        let psp = saved.is_some() && self.model().psp_pins;
         let currents = if !psp
             && names
                 .iter()
@@ -2482,7 +2525,7 @@ impl OsdiArena {
         };
         let image = self.snapshot();
         let result = (|| {
-            self.eval(v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
+            self.eval(v, time, flags)?;
             let mut values = [None; N];
             for (dst, name) in values.iter_mut().zip(names) {
                 let key = name.to_ascii_lowercase();

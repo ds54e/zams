@@ -897,6 +897,7 @@ fn abs_slope(v: f64) -> f64 {
 }
 
 struct Stress {
+    source: usize,
     bti: f64,
     hci: f64,
     d_bti: f64,
@@ -906,7 +907,8 @@ struct Stress {
 
 impl AgingLaw {
     fn stress(&self, m: &Mos1, x: &[f64; 4], stamp: &mut LocalStamp) -> Stress {
-        let vgs = x[1] - x[2];
+        let source = 2 - m.bias(x).d;
+        let vgs = x[1] - x[source];
         let vds = x[0] - x[2];
         let (bti, d_bti) = softplus_power(vgs.abs() - m.vth, self.gamma);
         let (field, slope) = softplus_power(vds.abs() - self.vds_min, self.beta);
@@ -915,6 +917,7 @@ impl AgingLaw {
         evaluate(m, x, stamp);
         let id = stamp.f[0] / m.multiplier;
         Stress {
+            source,
             bti,
             d_bti,
             hci: id.abs() * field,
@@ -980,10 +983,12 @@ impl AgingLaw {
                 let st = self.stress(m, &x, &mut stamp);
                 let b = sample.weight * gradient[VTH] * rates.bti;
                 let h = -sample.weight * gradient[KP] * m.kp * rates.hci;
-                let dg = b * st.d_bti * abs_slope(x[1] - x[2]);
+                let dg = b * st.d_bti * abs_slope(x[1] - x[st.source]);
                 let dd = h * st.d_hci;
                 let di = h * st.d_id;
-                for (j, dv) in [dd, dg, -dg - dd, 0.].into_iter().enumerate() {
+                let mut dv = [dd, dg, -dd, 0.];
+                dv[st.source] -= dg;
+                for (j, dv) in dv.into_iter().enumerate() {
                     let p = m.terminals[j];
                     if p != GROUND {
                         rhs[p.0] += dv + di * stamp.jf[j];
@@ -1840,7 +1845,11 @@ mod tests {
                             for (m, (b, h)) in models.iter().zip(&mut integrals) {
                                 let x = m.terminals.map(|node| step.node_at(node, u));
                                 m.flow(&x, &mut stamp);
-                                let gate = (x[1] - x[2]).abs() - m.vth;
+                                let source = match m.kind {
+                                    MosType::Nmos => x[0].min(x[2]),
+                                    MosType::Pmos => x[0].max(x[2]),
+                                };
+                                let gate = (x[1] - source).abs() - m.vth;
                                 let field = (x[0] - x[2]).abs() - law.vds_min;
                                 *b += dt * (1. + gate.exp()).ln().powf(law.gamma);
                                 *h += dt

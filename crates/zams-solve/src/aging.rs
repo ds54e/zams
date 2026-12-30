@@ -306,6 +306,36 @@ fn refine(
         + refine(rate, mid, b, right, floor, depth - 1)?)
 }
 
+/// Voltage probes for a fixed pair or a symmetric MOS1 gate stress.
+#[derive(Clone, Copy)]
+pub struct StressVoltage {
+    pair: (Node, Node),
+    // Alternate source and whether the higher potential is active.
+    alternate: Option<(Node, bool)>,
+}
+
+impl From<(Node, Node)> for StressVoltage {
+    fn from(pair: (Node, Node)) -> Self {
+        Self {
+            pair,
+            alternate: None,
+        }
+    }
+}
+
+impl StressVoltage {
+    pub fn mos1(gate: Node, drain: Node, source: Node, pmos: bool) -> Self {
+        Self {
+            pair: (gate, source),
+            alternate: Some((drain, pmos)),
+        }
+    }
+
+    pub fn pairs(self) -> impl Iterator<Item = (Node, Node)> {
+        std::iter::once(self.pair).chain(self.alternate.map(|(d, _)| (self.pair.0, d)))
+    }
+}
+
 impl Damage {
     /// Integrate on each accepted quadratic, splitting at external thermal knots.
     pub fn accept(
@@ -313,7 +343,7 @@ impl Damage {
         step: &DenseStep,
         law: &StressLaw,
         history: &ThermalHistory,
-        voltage: (Node, Node),
+        voltage: impl Into<StressVoltage>,
         current: Option<(Node, Node)>,
     ) -> Result<()> {
         if current.is_some() != law.current_a.is_some() {
@@ -321,9 +351,14 @@ impl Damage {
         }
         law.validate()?;
         let log_a = law.a.ln();
-        self.integrate(step, history, voltage, current, None, |v, i, k, _| {
-            law.density(log_a, v, i, k)
-        })
+        self.integrate(
+            step,
+            history,
+            voltage.into(),
+            current,
+            None,
+            |v, i, k, _| law.density(log_a, v, i, k),
+        )
     }
 
     pub fn accept_bti(
@@ -332,7 +367,7 @@ impl Damage {
         law: &StressLaw,
         recovery: &BtiRecovery,
         history: &ThermalHistory,
-        voltage: (Node, Node),
+        voltage: impl Into<StressVoltage>,
     ) -> Result<()> {
         law.validate()?;
         recovery.validate()?;
@@ -343,7 +378,7 @@ impl Damage {
         self.integrate(
             step,
             history,
-            voltage,
+            voltage.into(),
             None,
             Some(recovery.vth_stress_threshold_v),
             |v, i, k, stressed| {
@@ -362,7 +397,7 @@ impl Damage {
         step: &DenseStep,
         law: &HciLuckyElectron,
         history: &ThermalHistory,
-        voltage: (Node, Node),
+        voltage: impl Into<StressVoltage>,
         current: (Node, Node),
     ) -> Result<()> {
         law.validate()?;
@@ -370,7 +405,7 @@ impl Damage {
         self.integrate(
             step,
             history,
-            voltage,
+            voltage.into(),
             Some(current),
             Some(law.vdsat_v),
             |v, i, k, _| law.density(log_a, v, i, k),
@@ -381,7 +416,7 @@ impl Damage {
         &mut self,
         step: &DenseStep,
         history: &ThermalHistory,
-        voltage: (Node, Node),
+        voltage: StressVoltage,
         current: Option<(Node, Node)>,
         threshold: Option<f64>,
         density: impl Fn(f64, f64, f64, bool) -> Result<f64>,
@@ -394,8 +429,7 @@ impl Damage {
         }
         let len = step.first.len().min(step.stage.len()).min(step.last.len());
         let invalid = |n: Node| n != crate::GROUND && n.0 >= len;
-        if invalid(voltage.0)
-            || invalid(voltage.1)
+        if voltage.pairs().any(|(p, n)| invalid(p) || invalid(n))
             || current.is_some_and(|(p, n)| invalid(p) || invalid(n))
             || matches!(history,ThermalHistory::Die{rise,..} if invalid(*rise) || *rise==crate::GROUND)
         {
@@ -406,7 +440,21 @@ impl Damage {
             let (p, n) = (node_sampler(step, p), node_sampler(step, n));
             move |u| (p(u) - n(u)).abs()
         };
-        let v = pair(voltage);
+        let (p, n) = voltage.pair;
+        let positive = node_sampler(step, p);
+        let negative = node_sampler(step, n);
+        let alternate = voltage
+            .alternate
+            .map(|(d, pmos)| (node_sampler(step, d), pmos));
+        let v = |u| {
+            let source = negative(u);
+            let active = match &alternate {
+                Some((d, true)) => source.max(d(u)),
+                Some((d, false)) => source.min(d(u)),
+                None => source,
+            };
+            (positive(u) - active).abs()
+        };
         let i = current.map(pair);
         let temperature = history.sampler(step);
         let sample = |u, stressed| {
@@ -424,8 +472,12 @@ impl Damage {
         cuts.extend([0., 1.]);
         let difference =
             |(p, n)| step.sample_polynomial(|x| crate::voltage(x, p) - crate::voltage(x, n));
-        let voltage_q = difference(voltage);
-        for q in std::iter::once(voltage_q).chain(current.map(difference)) {
+        // The active source can change even inside a dense step. Split
+        // there and at both gate biases' cusps, extrema and duty crossings.
+        if let Some((d, _)) = voltage.alternate {
+            cuts.extend(difference((d, n)).roots());
+        }
+        for q in voltage.pairs().chain(current).map(difference) {
             cuts.extend(q.roots());
             let vertex = -0.5 * q.b / q.a;
             if vertex > 0. && vertex < 1. {
@@ -434,10 +486,12 @@ impl Damage {
         }
         // Each open segment is entirely stressed or entirely relaxed.
         if let Some(t) = threshold {
-            for level in [-t, t] {
-                let mut shifted = voltage_q;
-                shifted.c -= level;
-                cuts.extend(shifted.roots());
+            for q in voltage.pairs().map(difference) {
+                for level in [-t, t] {
+                    let mut shifted = q;
+                    shifted.c -= level;
+                    cuts.extend(shifted.roots());
+                }
             }
         }
         if let ThermalHistory::Kelvin(rows) = history {
@@ -461,8 +515,7 @@ impl Damage {
             let x = crate::voltage(&step.first, n);
             x == crate::voltage(&step.stage, n) && x == crate::voltage(&step.last, n)
         };
-        let constant = held(voltage.0)
-            && held(voltage.1)
+        let constant = voltage.pairs().all(|(p, n)| held(p) && held(n))
             && current.is_none_or(|(p, n)| held(p) && held(n))
             && match history {
                 ThermalHistory::Die { rise, .. } => held(*rise),

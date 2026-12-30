@@ -50,6 +50,7 @@ fn bsim4_preset(mode: zams_api::AdapterMode) -> u32 {
 fn stamp_flags(mode: EvalMode, preset: u32, exact: bool, retry: bool) -> u32 {
     let analysis = match mode.analysis {
         Analysis::Ac => abi::ANALYSIS_AC,
+        Analysis::Noise => abi::ANALYSIS_NOISE,
         Analysis::Tran if !exact && !retry && !mode.init => abi::ANALYSIS_TRAN | preset,
         Analysis::Tran => abi::ANALYSIS_TRAN,
         Analysis::Dc | Analysis::SourceStep(_) => abi::ANALYSIS_DC | abi::ANALYSIS_STATIC,
@@ -2992,10 +2993,10 @@ impl Circuit {
         &self,
         instance: usize,
         x: &[f64],
-        time: f64,
+        bias: impl Into<zams_osdi::SavedBias>,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(instance, x, Some(time), names, true)
+        self.read_opvars(instance, x, Some(bias.into()), names, true)
     }
 
     /// Like dc_opvars, with nulls for non-finite optional scalar outputs.
@@ -3012,7 +3013,7 @@ impl Circuit {
         &self,
         instance: usize,
         x: &[f64],
-        print_time: Option<f64>,
+        saved: Option<zams_osdi::SavedBias>,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
@@ -3035,8 +3036,8 @@ impl Circuit {
             .iter()
             .map(|&row| x[row as usize])
             .collect();
-        if let Some(time) = print_time {
-            arena.opvars_at(&local, time, names)
+        if let Some(bias) = saved {
+            arena.opvars_at(&local, bias, names)
         } else if strict {
             arena.dc_opvars(&local, names)
         } else {
@@ -7048,6 +7049,7 @@ impl Layout {
                     ))
                     .then_some(i as u32)
                 })
+                .chain(arena.implicit_equation_slots())
                 .collect(),
             thermal_slots: map
                 .slot_class
@@ -7228,9 +7230,18 @@ impl BoundLayout {
         for (i, j, react) in self.entries() {
             if react {
                 stamp(pat, i, j, 1.);
+                // A flux linkage or implicit ddt has its own continuity
+                // equation. Its derivatives couple unknowns in the Jacobian,
+                // but do not transfer plate charge between those rows.
+                let independent = self.layout.non_electrical_slots.iter().any(|&s| {
+                    self.rows[s as usize] == i.0
+                        && (self.layout.internal[s as usize] || self.layout.flow_slots.contains(&s))
+                });
                 // dQ/dT belongs in the Jacobian, but connecting it to the
                 // heat store would ground floating electrical junctions.
-                if !self.is_thermal_row(j.0) || heat_capacity[j.0] == 0. {
+                if independent {
+                    caps.push((i, GROUND));
+                } else if !self.is_thermal_row(j.0) || heat_capacity[j.0] == 0. {
                     caps.push((i, j));
                 }
             }
@@ -8319,6 +8330,7 @@ impl Instance {
             // storage equation with its reset constraint. A nearby affine
             // stamp from the other branch cannot certify this device.
             eligible: !l.has_implicit_storage()
+                && !arena.has_nonlinear_flow_input()
                 && arena.purity_report().time_independent
                 && ((arena.num_states() == 0 && arena.purity_report().purity == Purity::Pure)
                     || (arena.stateless_instance() && arena.purity_report().periodic_memoryless())),

@@ -363,7 +363,7 @@ fn evaluate<'a>(
     // Resolution belongs to the stress trajectory even without .assert.
     // Keep these internal peaks out of the requested monitor reports.
     if let Some(a) = &aging {
-        for pair in std::iter::once(a.voltage).chain(a.current) {
+        for pair in a.voltage.pairs().chain(a.current) {
             pairs.push(zams_solve::SoaStress {
                 pair,
                 times: None,
