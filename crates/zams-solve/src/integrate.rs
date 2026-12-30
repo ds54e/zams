@@ -3687,6 +3687,11 @@ impl Simulator {
         // On a device or a moving second plate, a small net charge can
         // hide opposing branch currents, so retain the voltage check.
         let charge_budget = self.config.chgtol.map(|q| self.config.rtol * q);
+        // A winding's voltage can alternate while the much larger common
+        // flux stays monotone. Keep the scalar rate-reversal probe for K
+        // cards. Only capacitive feedthrough needs the extra plate test.
+        let moving_plate =
+            |i| c.coupled_charge(i, &self.x, x) && !(c.source_branch(i) && c.has_mutual_flux(i));
         let suspect = |i: usize| {
             // Modal amplitudes are signed deviations from DC, so their
             // zero crossings are not physical voltage overshoots. DD3
@@ -3745,7 +3750,7 @@ impl Simulator {
                         && !c.device_storage(i)
                         && !c.integrator_storage(i)
                         && HistoryTolerance::electrical(c, i)
-                        && !c.coupled_charge(i, &self.x, x)
+                        && !moving_plate(i)
                 }) {
                     return false;
                 }
@@ -3811,7 +3816,7 @@ impl Simulator {
             };
             // Only walk the other plates when their motion can change the verdict.
             let coupled = coupled_suspect();
-            if scalar != coupled && c.coupled_charge(i, &self.x, x) {
+            if scalar != coupled && moving_plate(i) {
                 coupled
             } else {
                 scalar
@@ -3827,8 +3832,7 @@ impl Simulator {
             let sustained = opposite_signs(x[i] - self.x[i], prior)
                 & opposite_signs(prior, old.x[i] - history[0].x[i])
                 & opposite_signs(q[i] - charge, charge - old.q[i]);
-            if !sustained && (plan.candidates[i] == COUPLED_TURN || c.coupled_charge(i, &self.x, x))
-            {
+            if !sustained && (plan.candidates[i] == COUPLED_TURN || moving_plate(i)) {
                 return false;
             }
             suspect(i)

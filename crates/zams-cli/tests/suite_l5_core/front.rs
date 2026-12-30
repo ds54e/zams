@@ -18489,6 +18489,31 @@ fn measured_transient(deck: &Deck, method: &str, name: &str) -> f64 {
 }
 
 #[test]
+fn tightly_coupled_windings_damp_the_uic_leakage_mode() {
+    let deck = Deck::new(
+        "Tapped inductor
+Vin s 0 2
+Rs s a 200
+Lmain a b 90u ic=10m
+Ltap 0 b 10u
+K1 Lmain Ltap -0.9999
+Rload b 0 928
+.tran 10n 1u uic
+.meas tran low min v(b) from=0.5u
+.meas tran high max v(b) from=0.5u
+.meas tran rms_b rms v(b) from=0.5u
+.end",
+    );
+    // The fast leakage mode has died out. The remaining decay agrees
+    // with Gear and ngspice-47 to within 1 mV over the last 500 ns.
+    let report = json::parse(&output(deck.run("sim", &["--json"])));
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["low"].number(), 0.03593, 0.001);
+    close(m["high"].number(), 0.066, 0.001);
+    close(m["rms_b"].number(), 0.05046, 0.001);
+}
+
+#[test]
 fn issue_2150_capacitor_current_monitor_follows_the_outgoing_ramp() {
     for resistance in [1., 1.0001] {
         let deck = Deck::new(&format!(
