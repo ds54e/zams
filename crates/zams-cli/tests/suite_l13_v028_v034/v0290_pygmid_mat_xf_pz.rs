@@ -384,6 +384,33 @@ M1 d g 0 b nm w=20u l={{len}}
 }
 
 #[test]
+fn mos1_shunt_changes_gate_bias_without_becoming_device_current() {
+    let f = Fixture::new(
+        "shunted gate divider
+.options rshunt=1meg cshunt=1p
+VD d 0 1.5
+VG in 0 2.4
+Rgate in g 1meg
+M1 d g 0 0 nm w=20u l=2u
+.model nm nmos(level=1 vto=0.5 kp=200u lambda=0.02 tox=10n)
+.save v(g) @m1[ig] @m1[id] i(vd) @m1[gds] @m1[cgg]
+.op
+.end",
+    );
+    let saved = csv_row(&checked_output(&f, &["op", "test.sp"]));
+    let [vg, ig, id, supply, gds, cgg] = saved[..] else {
+        panic!("unexpected saved fields: {saved:?}");
+    };
+    // Rgate and the gate shunt halve the drive. The drain supply feeds
+    // both M1 and the 1.5 uA drain shunt, while the gate pin draws no DC.
+    assert!((vg - 1.2).abs() < 1e-12);
+    assert_eq!(ig, 0.);
+    assert!((id + supply + 1.5e-6).abs() < 1e-15);
+    assert!((gds - 9.8e-6).abs() < 1e-15);
+    assert!((cgg * 1e15 - 92.08383466).abs() < 1e-7);
+}
+
+#[test]
 fn depletion_threshold_and_reverse_current_keep_their_signs() {
     let deck = MOS
         .replace("vto=0.55", "vto=-0.12")
