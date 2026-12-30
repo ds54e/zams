@@ -1788,6 +1788,16 @@ impl Cards {
         Ok(self.full_lines.get_or_init(|| self.expand_runs(&mut [])))
     }
 
+    // Studies pass symbolic cards straight to the solver. Apply the same
+    // value-only unit conversion as sim before building any text or template.
+    pub(crate) fn prepare_spice_study(&mut self) -> Result<()> {
+        self.materialize_runs();
+        self.spice_lines()?;
+        self.lines
+            .iter_mut()
+            .try_for_each(crate::front::normalize_spice_units)
+    }
+
     // Call before editing individual cards or replaying a mutable deck.
     pub(crate) fn materialize_runs(&mut self) {
         if self.rc_runs.is_empty() {

@@ -170,11 +170,12 @@ struct Deck {
 
 impl Deck {
     fn load(path: &Path) -> Result<Self> {
-        let cards = Cards::load(path)?;
+        let mut cards = Cards::load(path)?;
+        cards.prepare_spice_study()?;
         // Use the same expanded, continuation-folded cards for the campaign
         // text API and the safe parameterized builder, including local includes.
         let mut text = String::from("Fork study\n");
-        let lines = cards.spice_lines()?.iter().filter(|l| {
+        let lines = cards.lines.iter().filter(|l| {
             let cmd = l.text.split_whitespace().next().unwrap_or_default();
             !matches!(
                 cmd.to_ascii_lowercase().as_str(),

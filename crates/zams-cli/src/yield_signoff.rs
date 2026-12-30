@@ -240,8 +240,9 @@ fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
     {
         return Err("specify all random variations on the yield command line".into());
     }
+    cards.prepare_spice_study()?;
     let mut netlist = String::new();
-    for line in cards.spice_lines()? {
+    for line in &cards.lines {
         netlist.push_str(&line.text);
         netlist.push('\n');
     }

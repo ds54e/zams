@@ -98,13 +98,14 @@ fn parse(args: &[String]) -> Result<(&Path, &Path, DeltaConfig)> {
 // The CLI reader resolves includes and separates output requests from circuit
 // cards. The netlist solver expects a title followed by the folded SPICE cards.
 fn load(path: &Path) -> Result<(String, SaveSet)> {
-    let cards = Cards::load_for_analysis(path, false, Some("tran"), false, None)?;
+    let mut cards = Cards::load_for_analysis(path, false, Some("tran"), false, None)?;
     if cards.rows.is_some() {
         return Err(outcome::input(
             "delta requires a single SPICE analysis point",
         ));
     }
-    let lines = cards.spice_lines()?;
+    cards.prepare_spice_study()?;
+    let lines = &cards.lines;
     // The CLI has already lowered control options and analyses into cards.
     // Select the same transient as sim before discarding its ordering markers.
     let runs = cards::take_control_runs(lines.iter().enumerate().filter_map(|(i, line)| {

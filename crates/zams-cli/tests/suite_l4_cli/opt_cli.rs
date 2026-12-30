@@ -184,6 +184,37 @@ fn study_commands_agree_on_spice_validation_and_divider_voltage() {
 }
 
 #[test]
+fn study_commands_preserve_spice_units_and_numeric_node_names() {
+    let deck = "* units
+.param r1v=1kOhm
+V1 3V 0 PULSE(0 1V 0.1ns 0.3ns 0.3ns 3ns 8ns)
+R1 3V o {r1v}
+R2 o 0 1kohm
+C1 o 0 1pF
+.tran 50ps 1ns
+.end";
+    let units = Case::new(deck);
+    let plain = Case::new(
+        &deck
+            .replace("1V", "1")
+            .replace("ns", "n")
+            .replace("ps", "p")
+            .replace("Ohm", "")
+            .replace("ohm", "")
+            .replace("pF", "p"),
+    );
+    for cmd in [
+        "delta case.sp case.sp",
+        "fork campaign case.sp --at 0.2n --branch r1v=2k --probe v(o) --verify-cold",
+        "yield case.sp --node o --vary r1v=50 --upper 0.45 --target-sigma 2 --analysis tran --samples 512",
+    ] {
+        let args = format!("{cmd} --threads 1 --json");
+        let args: Vec<_> = args.split_whitespace().collect();
+        assert_eq!(units.run(&args, 0), plain.run(&args, 0), "{cmd}");
+    }
+}
+
+#[test]
 fn op_delta_and_opt_reject_duplicate_model_keys_before_solving() {
     let circuit = |model: &str| {
         Case::new(&format!(
