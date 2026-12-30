@@ -186,6 +186,16 @@ enum Units {
     Degrees,
 }
 
+impl Units {
+    fn default_for(batch: bool) -> Self {
+        if batch {
+            Self::Radians
+        } else {
+            Self::Native
+        }
+    }
+}
+
 pub(super) struct State {
     budget: Budget,
     // Staged files survive destroy and accumulate across appendwrite.
@@ -495,7 +505,7 @@ impl State {
             )]),
             current: "const".into(),
             counts: Default::default(),
-            units: if batch { Units::Radians } else { Units::Native },
+            units: Units::default_for(batch),
             workers: 1,
             square: false,
             temp: None,
@@ -1454,6 +1464,7 @@ impl State {
             "unset" => {
                 for key in args.split_whitespace() {
                     match key.to_ascii_lowercase().as_str() {
+                        "units" => self.units = Units::default_for(plan.options.batch),
                         "filetype" => self.ascii = false,
                         "appendwrite" => self.append = false,
                         "sqrnoise" => self.square = false,

@@ -2250,3 +2250,38 @@ V1 x 0 4
         assert_eq!(out.matches("op  1 point").count(), 4);
     }
 }
+
+#[test]
+fn issue_1476_unset_units_restores_trig_and_mode_specific_phase() {
+    let deck = "phase
+V1 in 0 AC 1
+R1 in out 1k
+C1 out 0 1n
+.control
+ac lin 1 159154.943091895 159154.943091895
+set units=degrees
+print vp(out)
+unset UNITS
+let pf = cos(pi/3)
+print pf
+if pf < 0.8
+echo LOW
+end
+print vp(out)
+.endc
+.end";
+    let b = Bench::new();
+    for (output, phase) in [
+        (
+            success(b.command(deck).arg("bench.sp").output().unwrap()),
+            -45.,
+        ),
+        (b.run(deck), -std::f64::consts::FRAC_PI_4),
+    ] {
+        assert!((printed(&output, "pf")[0] - 0.5).abs() < 1e-12, "{output}");
+        assert!(output.contains("LOW\n"), "{output}");
+        let phases = printed(&output, "vp(out)");
+        assert_eq!(phases.len(), 2);
+        assert!((phases[0] + 45.).abs() < 1e-10 && (phases[1] - phase).abs() < 1e-10);
+    }
+}
