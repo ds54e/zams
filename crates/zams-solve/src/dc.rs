@@ -951,14 +951,41 @@ impl Circuit {
     // The physical KVL scale sees gain * (Vc - Vd). A high-gain feedback
     // law can lose the low bits of that difference when storing Vc and Vd.
     // Use the original operands even when a control is also an output.
-    fn control_roundoff(&self, row: usize, x: &[f64]) -> Option<f64> {
+    fn control_roundoff(&self, row: usize, t: f64, x: &[f64], terms: DcTerms) -> Option<f64> {
         let core = &self.core;
         let i = core
             .kvl
             .binary_search_by_key(&Node(row), |law| law.row)
             .ok()?;
-        let (_, _, p, n, gain) = core.linear_branches[core.kvl[i].control_term?];
-        let magnitude = (gain * voltage(x, p)).abs() + (gain * voltage(x, n)).abs();
+        let law = &core.kvl[i];
+        let magnitude = if let Some(control) = law.control_term {
+            let (_, _, p, n, gain) = core.linear_branches[control];
+            (gain * voltage(x, p)).abs() + (gain * voltage(x, n)).abs()
+        } else if core.has_behavioral_sources && law.source.is_some() {
+            // A behavioral voltage law stamps -f into its placeholder
+            // branch. Use its own unlimited tangent at the candidate,
+            // before combining controls with the output voltage terms.
+            let Device(dev) = core.devices.iter().find(|d| {
+                d.0.nodes().starts_with(&[GROUND, law.row]) && d.0.behavioral_source().is_some()
+            })?;
+            let mut local = Vec::new();
+            let mut stamp = LocalStamp::default();
+            evaluate(
+                dev.as_ref(),
+                t,
+                x,
+                DC_MODE.with_sources(terms),
+                &mut local,
+                &mut stamp,
+            );
+            local
+                .iter()
+                .zip(&stamp.jf[local.len()..])
+                .map(|(v, d)| (v * d).abs())
+                .sum()
+        } else {
+            return None;
+        };
         magnitude
             .is_finite()
             .then(|| (8. * f64::EPSILON * magnitude).min(core.tolerances[2].min(1e-6)))
@@ -1016,7 +1043,7 @@ impl Circuit {
                 }
                 if self.source_branch(i) {
                     return self
-                        .control_roundoff(i, x)
+                        .control_roundoff(i, t, x, terms)
                         .is_some_and(|bound| r.abs() <= tol + bound);
                 }
                 // Limit the roundoff allowance even if the Jacobian grows arbitrarily large.

@@ -15,6 +15,28 @@ fn check_dc(deck: &Deck, probe: &str, expected: f64) {
 }
 
 #[test]
+fn high_gain_behavioral_feedback_resolves_small_differential_inputs() {
+    for law in [
+        "B1 out 0 V='100k*(v(ref)-v(m))'",
+        "E1 out 0 VALUE={100k*(v(ref)-v(m))}",
+        "B1 out 0 V='5*tanh(20k*(v(ref)-v(m)))'",
+    ] {
+        let deck = Deck::new(&format!(
+            "inverting amplifier
+Vref ref 0 2.5
+Vin in 0 4.99
+Ri in m 10k
+Rf out m 10k
+{law}
+.op"
+        ));
+        // At this differential input the tanh correction to the
+        // closed-loop voltage is less than 1 pV.
+        check_dc(&deck, "v(out)", 0.01 / (1. + 2. / 1e5));
+    }
+}
+
+#[test]
 fn func_formals_leave_voltage_and_current_probe_names_intact() {
     let deck = Deck::new(
         "probe scope
