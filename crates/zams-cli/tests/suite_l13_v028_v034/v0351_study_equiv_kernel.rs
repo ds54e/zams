@@ -898,6 +898,44 @@ fn pvt(dir: &Path, input: &str, extra: &[&str], exit: i32) -> Json {
 }
 
 #[test]
+fn voltage_limits_reject_current_recordings_on_either_side() {
+    let dir = pvt_fixture();
+    for (name, label) in [("i", "i(v1)"), ("branch", "I(V1)"), ("v", "v(h,ref)")] {
+        let mut w = Writer::new(
+            File::create(dir.join("data").join(name)).unwrap(),
+            &[label.into(), "time_s".into()],
+        )
+        .unwrap();
+        w.row(&[0., 0.]).unwrap();
+        w.row(&[1e-5, 20e-9]).unwrap();
+        w.finish().unwrap();
+    }
+    for (a, b, exit) in [
+        ("i", "i", 3),
+        ("branch", "v", 3),
+        ("v", "i", 3),
+        ("v", "v", 0),
+    ] {
+        let out = equiv_command(&dir)
+            .args(["--a", &format!("data/{a}"), "--b", &format!("data/{b}")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+    }
+    let report = pvt(
+        &dir,
+        r#"{"corners":[{"name":"current","a":"i","b":"i"}]}"#,
+        &[],
+        3,
+    );
+    assert_eq!(
+        report["study_equiv"]["reason_code"].string(),
+        "TUBE_USAGE_INVALID"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pvt_preserves_manifest_order_metadata_and_metrics_mode() {
     let dir = pvt_fixture();
     let input = r#"{"corners":[

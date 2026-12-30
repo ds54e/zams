@@ -175,6 +175,138 @@ fn resistor_spread_uses_the_card_value_before_temperature_scaling() {
     }
 }
 
+const TAPPED_INVERTER: &str = "* CMOS inverter with an input tap
+.param vb=0.5
+V1 in 0 {vb}
+Vdd vdd 0 1.8
+M1 a in vdd vdd p W=5u L=1u
+M2 a in 0 0 n W=2u L=1u
+R1 in y 50k
+R2 y a 15k
+.model n nmos(level=1 vto=0.4 kp=200u lambda=0.05)
+.model p pmos(level=1 vto=-0.4 kp=80u lambda=0.05)
+.op
+.end";
+
+#[test]
+fn yield_keeps_the_nearer_crossing_when_projection_switches_sides() {
+    let estimate = |workers| {
+        run(
+            TAPPED_INVERTER,
+            "yield",
+            &[
+                "--node",
+                "y",
+                "--vary",
+                "vb=0.1",
+                "--lower",
+                "1.3",
+                "--target-sigma",
+                "6",
+                "--threads",
+                workers,
+                "--json",
+            ],
+            1,
+        )
+    };
+    let report = estimate("1");
+    assert_eq!(report, estimate("4"));
+    assert_eq!(report, estimate("8"));
+    // The DC crossings are at 0.85742 V and -0.20840 V. The +6 sigma
+    // start already fails, even though its tangent points past nominal.
+    let s = &json::parse(&report)["summary"];
+    assert!((s["mpp"].at(0) - 3.5742).abs() < 1e-3, "{report}");
+    assert!(
+        (s["p_fail"].number() / 1.756e-4 - 1.).abs() < 0.1,
+        "{report}"
+    );
+}
+
+fn tapped_ais(extra: &[&str], code: i32) -> String {
+    let deck = TAPPED_INVERTER.replace("vb=0.5", "vb=agauss(0.5,0.1,1)");
+    let estimate = |workers| {
+        let mut args = vec![
+            "--method",
+            "ais",
+            "--spec",
+            "v(y) > 1.3",
+            "--runs",
+            "512",
+            "--threads",
+            workers,
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        run(&deck, "mc", &args, code)
+    };
+    let report = estimate("1");
+    assert_eq!(report, estimate("4"));
+    assert_eq!(report, estimate("8"));
+    report
+}
+
+#[test]
+fn ais_withholds_a_single_proposal_that_misses_a_closer_failure() {
+    let report = tapped_ais(&[], 4);
+    assert!(report.contains("closer failure"), "{report}");
+    assert!(!report.contains("\"p_fail\""));
+}
+
+#[test]
+fn ais_checks_opposite_side_after_discovering_all_specs() {
+    // The tap search goes left. A second center at -4 sigma still misses
+    // the tap failure at +3.5742 sigma.
+    let missed = tapped_ais(&["--spec", "v(in) > 0.1"], 4);
+    assert!(missed.contains("closer failure"), "{missed}");
+    assert!(!missed.contains("\"p_fail\""));
+
+    // A second center at +3.5 sigma covers the missing side of the union.
+    let covered = tapped_ais(&["--spec", "v(in) < 0.85"], 0);
+    assert!(covered.contains("\"p_fail\""), "{covered}");
+}
+
+#[test]
+fn ais_withholds_when_the_opposite_center_is_too_far_away() {
+    // At +8 sigma the input limit leaves the tap failure at +3.5742 sigma uncovered.
+    let report = tapped_ais(&["--spec", "v(in) < 1.3"], 4);
+    assert!(report.contains("closer failure"), "{report}");
+    assert!(!report.contains("\"p_fail\""));
+}
+
+#[test]
+fn yield_checks_inside_a_safe_axis_start_beyond_a_failure_band() {
+    let deck = "* paired divider
+.param r=1400
+V1 in 0 1
+R1 in x {r}
+R2 x 0 1k
+R3 x y 1k
+R4 y 0 {r}
+.op
+.end";
+    let report = run(
+        deck,
+        "yield",
+        &[
+            "--node",
+            "y",
+            "--vary",
+            "r=300",
+            "--lower",
+            "0.161",
+            "--target-sigma",
+            "4.5",
+            "--json",
+        ],
+        1,
+    );
+    // With x = r / 1k, V(y) = x / (1 + 3x + x^2). At -6 sigma the
+    // voltage is back above the limit, beyond the pole at x = -0.382.
+    let s = &json::parse(&report)["summary"];
+    assert!((s["mpp"].at(0) + 3.501875).abs() < 1e-5, "{report}");
+}
+
 #[test]
 fn nonlinear_mos1_tail_and_mpp_are_bit_exact_across_workers() {
     // At nominal and at each boundary the MOS is saturated. With R*KP=1,

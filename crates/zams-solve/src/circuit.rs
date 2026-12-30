@@ -1845,6 +1845,10 @@ impl CircuitBuilder {
         self.resistors.len()
     }
 
+    pub fn has_inductors(&self) -> bool {
+        !self.inductors.is_empty()
+    }
+
     /// Bind streams only after a transient-noise TICER replacement. Surviving
     /// cards retain their qualified identity. The reduced graph has exactly
     /// one conductance per unordered pair of qualified terminal names.
@@ -18708,9 +18712,9 @@ impl Circuit {
         self.pulse_resets_after(time.next_down()).any(|t| t == time)
     }
 
-    // Only the incoming trial sees the left limit. Keep the actual time for
-    // all other sources, device evaluations and coincident events.
-    pub(crate) fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {
+    /// Return the incoming source view for a step landing on a jump.
+    /// Keep the actual time for other sources and device evaluations.
+    pub fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {
         let jumps = &self.core.source_jumps;
         let fixed = jumps.get(jumps.partition_point(|&t| t <= start)).copied();
         let periodic = self
@@ -18733,6 +18737,15 @@ impl Circuit {
         (td <= end).then(|| Self {
             source_limit: SourceLimit::Incoming { start, end, onset: Some(td) },
             ..self.clone()
+        })
+    }
+
+    // Current steps and changes of slope also trigger a projection, but
+    // only a voltage discontinuity can require an ideal source impulse.
+    pub(crate) fn voltage_source_jump(&self, incoming: &Self, t: f64) -> bool {
+        self.core.q.pat.nnz() != 0 && self.startup_voltage_sources().any(|(_, i)| {
+            incoming.source_value(DcTerms::CLEAN, i, t, true)
+                != self.source_value(DcTerms::CLEAN, i, t, true)
         })
     }
 
@@ -20108,7 +20121,7 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         Ok(self
-            .jump_with_current(t, guess, charge, &[], &[], backend)?
+            .jump_with_current(t, guess, charge, &[], Default::default(), backend)?
             .x)
     }
 
@@ -20131,11 +20144,12 @@ impl Circuit {
         guess: &[f64],
         charge: &[f64],
         current: &[f64],
-        knees: &[ChargeKnee],
+        constraints: JumpConstraints<'_>,
         backend: &Backend,
     ) -> Result<JumpSolution> {
         let target = JumpCharge {
-            knees,
+            knees: constraints.knees,
+            sources: constraints.sources.filter(|s| !s.released.is_empty()),
             ..JumpCharge::fixed(charge)
         };
         self.project_jump(t, guess, target, current, backend)
@@ -20618,7 +20632,7 @@ impl Circuit {
         } else {
             w.prepare_linear_stage(self, eq, plan)
         };
-        // UIC source impulses replace nodal charge constraints with KVL
+        // Ideal source impulses replace nodal charge constraints with KVL
         // and any floating supernode totals. Recover finite branch currents
         // from differentiated KCL in the same solve.
         // An internal clamp cannot set the common voltage of an inductive
@@ -22927,12 +22941,12 @@ impl Circuit {
         t: f64,
         seed: &JumpSeed,
         current: &[f64],
-        knees: &[ChargeKnee],
+        constraints: JumpConstraints<'_>,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
         for _ in 0..32 {
             let JumpSolution { x, floating_group } =
-                self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, knees, backend)
+                self.jump_with_current(t, &seed.x_minus, &seed.q_minus, current, constraints, backend)
                     .inspect_err(|_| self.capture_event_failure(t, &seed.x_minus))?;
             if floating_group {
                 self.record_floating_jump(t);
@@ -23386,6 +23400,12 @@ struct ChargeComponent {
     rows: Vec<usize>,
     // Empty for a floating component. Otherwise only the small shunt survives.
     column_sums: BTreeMap<usize, f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JumpConstraints<'a> {
+    pub knees: &'a [ChargeKnee],
+    pub sources: Option<&'a UicSources>,
 }
 
 #[derive(Clone, Copy)]

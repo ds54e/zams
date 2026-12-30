@@ -86,6 +86,23 @@ impl CircuitBuilder {
         None
     }
 
+    /// Knots of a continuous voltage imposed by one independent PWL source.
+    /// Keep a live control when its DC bias or its derivatives are needed.
+    pub fn prescribed_pwl_voltage(&self, p: Node, n: Node) -> Option<Vec<(f64, f64)>> {
+        if self.linearize_sources {
+            return None;
+        }
+        let path = self.prescribed_path(p, n)?;
+        let &[(index, sign)] = path.as_slice() else { return None };
+        let Source::Pwl(points) = &self.sources[index].2 else { return None };
+        if self.source_bias.get(index).is_some_and(Option::is_some)
+            || points.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
+            return None;
+        }
+        Some(points.iter().map(|&(t, v)| (t, sign * v)).collect())
+    }
+
     fn register_rate_source(&mut self, index: usize) {
         match &self.sources[index].2 {
             Source::Pwl(points) => self.current_jumps.extend(points.iter().map(|p| p.0)),
@@ -192,8 +209,8 @@ impl CircuitBuilder {
         Some(self.stamp_rate(binding, move |t, limit| (inputs.eval(t, limit, &evaluate), None)))
     }
 
-    /// Land on a continuous voltage law's slope changes, including clamps
-    /// driven by independent voltages. Keep the original KVL stamp.
+    /// Land on a continuous source law's slope changes, including clamps
+    /// driven by independent voltages. Keep the original circuit stamp.
     pub fn prescribed_slope_guards(
         &mut self,
         ports: &[(Node, Node)],

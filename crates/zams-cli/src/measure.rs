@@ -1242,7 +1242,15 @@ pub(super) fn transient_step(
     let mut settled = sim.x.clone();
     let (mut step, _) = sim.step(stop)?;
     let landing = before.filter(|(td, _)| *td <= step.end);
-    let jump = landing.is_some();
+    // For stepped sources the solver already supplies the left limit in
+    // the dense step. Publish the settled right limit at the edge without
+    // replaying an extra interval to reconstruct the incoming state.
+    let jump = landing.is_some()
+        || (!std::sync::Arc::ptr_eq(&step.last, &sim.x)
+            && sim
+                .circuit
+                .before_source_jump(step.start, step.end)
+                .is_some());
     if let Some((td, before)) = landing {
         let left = td.next_down();
         if step.start == left {

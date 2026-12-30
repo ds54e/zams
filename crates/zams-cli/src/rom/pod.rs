@@ -162,12 +162,14 @@ impl Block {
         }
         x
     }
+}
 
-    fn evaluate(&self, time: f64, x: &[f64], rows: &[Node]) -> Result<Balance> {
+impl Balance {
+    fn evaluate(circuit: &Circuit, time: f64, x: &[f64], rows: &[Node]) -> Result<Self> {
         let read = |values: Vec<f64>| rows.iter().map(|&row| voltage(&values, row)).collect();
         Ok(Balance {
-            flow: read(self.circuit.flow(time, x)?),
-            charge: read(self.circuit.charges_at(time, x)?),
+            flow: read(circuit.flow(time, x)?),
+            charge: read(circuit.charges_at(time, x)?),
         })
     }
 }
@@ -198,8 +200,8 @@ impl<'a> Projection<'a> {
         }
     }
 
-    fn balance(&self, t: f64, x: &[f64]) -> Result<Balance> {
-        let b = self.block.evaluate(t, x, &self.rows)?;
+    fn balance(&self, circuit: &Circuit, t: f64, x: &[f64]) -> Result<Balance> {
+        let b = Balance::evaluate(circuit, t, x, &self.rows)?;
         Ok(Balance {
             flow: project(self.left, &b.flow),
             charge: project(self.left, &b.charge),
@@ -234,7 +236,7 @@ struct Replay<'a> {
 
 impl Replay<'_> {
     fn balance(&self, t: f64, y: &[f64], x: &[f64], forcing: &Balance) -> Result<Balance> {
-        let mut b = self.sampled.balance(t, x)?;
+        let mut b = self.sampled.balance(&self.sampled.block.circuit, t, x)?;
         for (out, a, source) in [
             (&mut b.flow, &self.g, &forcing.flow),
             (&mut b.charge, &self.c, &forcing.charge),
@@ -246,16 +248,90 @@ impl Replay<'_> {
         Ok(b)
     }
 
+    // A POD rotation can mix algebraic and differential equations even at
+    // full rank. Reduce [C | q - q_minus] and apply the same row operations
+    // to [G | flow]. In the left nullspace of C, enforce outgoing KCL.
+    fn jump_system(
+        &self,
+        b: &Balance,
+        incoming: &Balance,
+        dg: &Matrix,
+        dc: &Matrix,
+    ) -> Result<(Matrix, Vec<f64>)> {
+        let n = b.flow.len();
+        let mut rows = vec![vec![0.; 2 * (n + 1)]; n];
+        let mut scale = 0_f64;
+        for (i, row) in rows.iter_mut().enumerate() {
+            let (charge, flow) = row.split_at_mut(n + 1);
+            for j in 0..n {
+                charge[j] = self.c.get(i, j) + dc.get(i, j);
+                scale = scale.max(charge[j].abs());
+                flow[j] = self.g.get(i, j) + dg.get(i, j);
+            }
+            charge[n] = b.charge[i] - incoming.charge[i];
+            flow[n] = b.flow[i];
+        }
+        let roundoff = 64. * n as f64 * f64::EPSILON;
+        let cutoff = roundoff * scale;
+        let charge_scale = b
+            .charge
+            .iter()
+            .chain(&incoming.charge)
+            .map(|q| q.abs())
+            .fold(scale, f64::max);
+        let mut rank = 0;
+        for j in 0..n {
+            let mut pivot = rank;
+            for i in rank + 1..n {
+                if rows[i][j].abs() > rows[pivot][j].abs() {
+                    pivot = i;
+                }
+            }
+            if rows[pivot][j].abs() <= cutoff {
+                continue;
+            }
+            rows.swap(rank, pivot);
+            let (pivot, rest) = rows[rank..].split_first_mut().unwrap();
+            for row in rest {
+                let factor = row[j] / pivot[j];
+                for (v, p) in row.iter_mut().zip(pivot.iter()) {
+                    *v -= factor * p;
+                }
+            }
+            rank += 1;
+        }
+        let mut jac = Matrix::new(n);
+        let mut residual = Vec::with_capacity(n);
+        for (i, row) in rows.iter().enumerate() {
+            let (charge, flow) = row.split_at(n + 1);
+            // A discarded dependent equation must also have a compatible
+            // charge target. An inconsistent projection cannot conserve it.
+            if i >= rank && charge[n].abs() > roundoff * charge_scale {
+                return Err("incompatible POD-DEIM charge at source jump".into());
+            }
+            let equation = if i < rank { charge } else { flow };
+            // Scale charge and current equations independently to volts.
+            let norm = equation[..n].iter().map(|v| v.abs()).fold(0., f64::max);
+            let scale = if norm == 0. { 1. } else { norm };
+            for (j, value) in equation[..n].iter().enumerate() {
+                jac.add(i, j, value / scale);
+            }
+            residual.push(equation[n] / scale);
+        }
+        Ok((jac, residual))
+    }
+
     fn solve(
         &self,
         y: &mut [f64],
+        sources: &Circuit,
         drive: &[f64],
         t: f64,
         history: Option<History<'_>>,
     ) -> Result<Balance> {
         let forcing = self
             .linear
-            .balance(t, &self.linear.block.state(&[], drive))?;
+            .balance(sources, t, &self.linear.block.state(&[], drive))?;
         let offset = self.sampled.block.state(&[], drive);
         for _ in 0..64 {
             let mut x = lift(&self.sampled.trial, y);
@@ -263,27 +339,38 @@ impl Replay<'_> {
                 *v += input;
             }
             let b = self.balance(t, y, &x, &forcing)?;
-            let Some(ref h) = history else { return Ok(b) };
-            let residual: Vec<_> = b
-                .flow
-                .iter()
-                .enumerate()
-                .map(|(i, f)| f + h.k * (b.charge[i] - h.last.charge[i]) + h.back[i])
-                .collect();
-            if residual.iter().all(|r| r.abs() <= 1e-14) {
-                return Ok(b);
-            }
-            let (dg, dc) = self.sampled.tangents(t, &x)?;
-            let mut jac = Matrix::new(y.len());
-            for i in 0..y.len() {
-                for j in 0..y.len() {
-                    jac.add(
-                        i,
-                        j,
-                        self.g.get(i, j) + dg.get(i, j) + h.k * (self.c.get(i, j) + dc.get(i, j)),
-                    );
+            let (jac, residual) = match &history {
+                None => return Ok(b),
+                Some(History::Jump(incoming)) => {
+                    let (dg, dc) = self.sampled.tangents(t, &x)?;
+                    self.jump_system(&b, incoming, &dg, &dc)?
                 }
-            }
+                Some(History::Step { last, k, back }) => {
+                    let residual: Vec<_> = b
+                        .flow
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| f + k * (b.charge[i] - last.charge[i]) + back[i])
+                        .collect();
+                    if residual.iter().all(|r| r.abs() <= 1e-14) {
+                        return Ok(b);
+                    }
+                    let (dg, dc) = self.sampled.tangents(t, &x)?;
+                    let mut jac = Matrix::new(y.len());
+                    for i in 0..y.len() {
+                        for j in 0..y.len() {
+                            jac.add(
+                                i,
+                                j,
+                                self.g.get(i, j)
+                                    + dg.get(i, j)
+                                    + k * (self.c.get(i, j) + dc.get(i, j)),
+                            );
+                        }
+                    }
+                    (jac, residual)
+                }
+            };
             let (delta, _) = linear::solve(&jac, &residual, &Backend::Auto)?;
             let norm = delta.iter().fold(0_f64, |a, v| a.hypot(*v));
             if !norm.is_finite() {
@@ -301,15 +388,18 @@ impl Replay<'_> {
     }
 }
 
-struct History<'a> {
-    last: &'a Balance,
-    k: f64,
-    back: Vec<f64>,
+enum History<'a> {
+    Jump(&'a Balance),
+    Step {
+        last: &'a Balance,
+        k: f64,
+        back: Vec<f64>,
+    },
 }
 
 impl<'a> History<'a> {
     fn trap(last: &'a Balance, dt: f64) -> Self {
-        Self {
+        Self::Step {
             last,
             k: 2. / dt,
             back: last.flow.clone(),
@@ -333,7 +423,7 @@ impl<'a> History<'a> {
             (Method::BackwardEuler, _) | (_, None) => (1. / dt, vec![0.; last.flow.len()]),
             _ => return Self::trap(last, dt),
         };
-        Self { last, k, back }
+        Self::Step { last, k, back }
     }
 }
 
@@ -415,7 +505,7 @@ impl Snapshots {
         let mut charges = Vec::new();
         for (&(time, _), v) in self.times.iter().zip(&self.states) {
             let x = devices.state(v, &coords.drive(full, time)?);
-            let b = devices.evaluate(time, &x, &devices.free)?;
+            let b = Balance::evaluate(&devices.circuit, time, &x, &devices.free)?;
             flows.push(b.flow);
             charges.push(b.charge);
         }
@@ -459,9 +549,11 @@ impl Snapshots {
         let mut y = project(&basis.states, &self.states[0]);
         let mut last = None;
         let mut previous = None;
+        let sources = &replay.linear.block.circuit;
         for (i, (&(time, method), reference)) in self.times.iter().zip(&self.states).enumerate() {
             let drive = coords.drive(full, time)?;
-            let dt = time - self.times[i.saturating_sub(1)].0;
+            let start = self.times[i.saturating_sub(1)].0;
+            let dt = time - start;
             let stage;
             let history = match &last {
                 None => None,
@@ -473,6 +565,7 @@ impl Snapshots {
                     let mid = self.times[i - 1].0 + h;
                     stage = replay.solve(
                         &mut y,
+                        sources,
                         &coords.drive(full, mid)?,
                         mid,
                         Some(History::trap(b, h)),
@@ -486,8 +579,28 @@ impl Snapshots {
                     method,
                 )),
             };
-            let next = replay.solve(&mut y, &drive, time, history)?;
-            previous = last.replace(next).map(|b| (b, dt));
+            if let Some(incoming) = sources.before_source_jump(start, time) {
+                // Integrate up to the edge with the incoming voltage and current
+                // sources. Restart from the outgoing flow without advancing time.
+                let left = replay.solve(
+                    &mut y,
+                    &incoming,
+                    &coords.drive(&incoming, time)?,
+                    time,
+                    history,
+                )?;
+                last = Some(replay.solve(
+                    &mut y,
+                    sources,
+                    &drive,
+                    time,
+                    Some(History::Jump(&left)),
+                )?);
+                previous = None;
+            } else {
+                let next = replay.solve(&mut y, sources, &drive, time, history)?;
+                previous = last.replace(next).map(|b| (b, dt));
+            }
             let x = lift(&basis.states, &y);
             projection.compare(
                 reference,
@@ -498,7 +611,7 @@ impl Snapshots {
             // Evaluate every nonlinear row once at the lifted state. Include
             // rows outside the interpolation set in the error certificate.
             let state = devices.state(&x, &drive);
-            let currents = devices.evaluate(time, &state, &devices.free)?.flow;
+            let currents = Balance::evaluate(&devices.circuit, time, &state, &devices.free)?.flow;
             let samples: Vec<_> = basis.indices.iter().map(|&j| currents[j]).collect();
             interpolation.compare(&currents, &lift(&basis.extension, &samples));
         }

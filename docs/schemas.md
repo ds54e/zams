@@ -260,7 +260,8 @@ unique `name` and paths `a` and `b`, absolute or relative to the manifest.
 `process`, `voltage_v` and `temp_c` are optional labels. Names and process
 labels must be nonblank strings of at most 256 bytes. Voltage and temperature
 must be finite numbers. Each recording must have one run with at least
-two samples, a strictly increasing `time_s` axis and one corresponding signal.
+two samples, a strictly increasing `time_s` axis and one voltage signal.
+Bare node names denote voltages. Current probes such as `i(v1)` are invalid.
 
 Supply all four limits in volts and seconds. Use nonnegative values and
 choose `--delta-t` strictly between zero and 10% of the shorter trace span.
