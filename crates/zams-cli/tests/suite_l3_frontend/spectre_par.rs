@@ -6866,3 +6866,45 @@ fn issue_1428_mismatch_parameter_curve_keeps_switch_history() {
     assert_eq!(actual.lines().count(), 4);
     assert_eq!(actual, rows(&deck.replace("param=level", "dev=gate")));
 }
+
+#[test]
+fn issue_1428_paired_mismatch_keeps_switch_history_per_draw_and_sign() {
+    // Both draws change a MOS1 threshold, forcing paired solves. At 0.7 V
+    // only +a and -b turn on the switch. Each side must retain its state
+    // on returning to 0.5 V, inside the hysteresis band.
+    let deck = "simulator lang=spectre
+parameters level=0 a=0 b=0
+statistics { mismatch { vary a dist=gauss std=0.01 vary b dist=gauss std=0.01 } }
+gate (ctrl bias) vsource dc=level
+offset (bias 0) vsource dc=a-b
+simulator lang=spice
+Vrail rail 0 1
+Sload rail out ctrl 0 contact
+.model contact sw(ron=1 roff=1meg vt=0.5 vh=0.2)
+Rload out 0 1k
+simulator lang=spectre
+model nch nmos vto=0.45+a+b kp=.0001 lambda=0
+device (out rail 0 0) nch w=2u l=1u
+bias dc param=level values=[0 0.7 0.5]";
+    let rows = |deck: &str, threads| {
+        success(run(
+            "dcmatch",
+            deck,
+            &["--probe", "v(out)", "--threads", threads],
+        ))
+    };
+    let reference = rows(&deck.replace("param=level", "dev=gate"), "1");
+    let sensitivities: Vec<_> = reference
+        .lines()
+        .skip(1)
+        .map(|row| row.split(',').nth(5).unwrap().parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(sensitivities.len(), 6);
+    assert!(
+        sensitivities[4] > 490. && sensitivities[5] < -490.,
+        "{reference}"
+    );
+    for threads in ["1", "4", "8"] {
+        assert_eq!(rows(deck, threads), reference, "{threads} threads");
+    }
+}

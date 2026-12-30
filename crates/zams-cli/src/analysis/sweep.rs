@@ -631,10 +631,10 @@ pub(super) fn run(
         None
     };
     let writer = crate::result_output()?;
+    let deck_dc = !super::dc_override(flags);
     let points = match command {
         "mc" => Some(plan.template.scalar_points()?),
-        "dcmatch" => plan.template.parameter_starts()?,
-        "dc" if !super::dc_override(flags) => plan.template.parameter_starts()?,
+        "dc" | "dcmatch" if deck_dc => plan.template.parameter_starts()?,
         _ => None,
     };
     let count = points
@@ -691,7 +691,7 @@ pub(super) fn run(
             raw::Destination::with_append(path, request.append).map_err(crate::outcome::output)?,
         );
     }
-    let axes = if matches!(command, "mc" | "dcmatch") {
+    let axes = if command == "mc" || (command == "dcmatch" && deck_dc) {
         plan.template.scalar_axes()
     } else {
         plan.template.axes()
@@ -770,7 +770,7 @@ pub(super) fn run(
                     flags,
                     command,
                 };
-                if command == "dcmatch" {
+                if command == "dcmatch" && deck_dc {
                     if let Some(curve) = plan.template.parameter_curve(i, false)? {
                         let mut history = super::dcmatch::CurveHistory::default();
                         let mut sample = |j, mut deck: super::LoadedDeck, ledger| {
