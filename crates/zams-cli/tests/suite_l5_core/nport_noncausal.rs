@@ -416,3 +416,87 @@ Rl y 0 50
     assert!((area / 4.2e-10 - 1.).abs() <= 0.01, "{area:e}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn issue_1472_switch_edges_resolve_fitted_poles_on_slow_ramps() {
+    let dir = test_dir::create("switched-poles");
+    // Two series 5 ohm + 5 nH arms with a 2 pF shunt at their junction.
+    let mut file = String::from("# Hz S RI R 50\n");
+    let one = C::new(1., 0.);
+    let r = one * 50.;
+    for i in 0..=400 {
+        let f = i as f64 * 5e7;
+        let s = C::new(0., std::f64::consts::TAU * f);
+        let z = one * 5. + s * 5e-9;
+        let zin = z + one / (s * 2e-12 + one / (z + r));
+        let v = zin * 2. / (zin + r);
+        let a = v - one;
+        let b = (v - one * 2. / (zin + r) * z) * 50. / (z + r);
+        write!(file, "{f}").unwrap();
+        for p in [a, b, b, a] {
+            write!(file, " {} {}", p.re, p.im).unwrap();
+        }
+        file.push('\n');
+    }
+    fs::write(dir.join("x.s2p"), file).unwrap();
+    let error = |deck: &str, method, reltol, expected: &[f64]| {
+        fs::write(dir.join("test.sp"), deck).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(["sim", "test.sp", "--method", method, "--reltol", reltol])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{log}");
+        let mut peak = 0_f64;
+        for (i, &reference) in expected.iter().enumerate() {
+            let key = format!("b{} = ", i + 1);
+            let value: f64 = log
+                .lines()
+                .find_map(|s| s.strip_prefix(&key))
+                .unwrap()
+                .parse()
+                .unwrap();
+            peak = peak.max((value - reference).abs());
+        }
+        peak
+    };
+    let pad = r#"switched two-port
+V1 s 0 1
+Vc c 0 PWL(0 0 100n 1)
+S1 s in c 0 sm
+.model sm sw(vt=0.5 vh=0 ron=0.1 roff=1e9)
+Rs in a 30
+Rp a 0 1k
+Rl b 0 120
+Y1 a 0 b 0 nport file="x.s2p"
+.tran 0.5n 60n
+.meas tran b1 find v(b) at=51n
+.meas tran b2 find v(b) at=52n"#;
+    let line = "switched line
+V1 s 0 1
+Vc c 0 pwl(0 0 100n 1)
+S1 s d c 0 sm
+.model sm sw(vt=0.5 vh=0 ron=1 roff=1e9)
+Rs d a 49
+Rl b 0 50
+W1 a 0 b 0 RLGCMODEL=ln N=1 L=0.2
+.model ln W MODELTYPE=RLGC N=1 Lo=350n Co=140p Ro=5 Go=0 Rs=1.5m Gd=0
+.tran 10n 60n
+.meas tran b1 find v(b) at=52n";
+    // A 0.25 ps TMAX resolves the first two nanoseconds after closure.
+    for (deck, expected) in [
+        (pad, &[0.73582735, 0.73166445][..]),
+        (line, &[0.47619506][..]),
+    ] {
+        for method in ["trap", "gear"] {
+            let loose = error(deck, method, "1e-3", expected);
+            let tight = error(deck, method, "1e-6", expected);
+            assert!(
+                loose < 5e-4 && tight < 1e-5 && tight < loose,
+                "{deck} {method}: {loose} -> {tight}"
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

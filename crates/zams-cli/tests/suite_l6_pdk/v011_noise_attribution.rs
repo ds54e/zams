@@ -482,3 +482,43 @@ fn compact_diode_without_series_resistance_keeps_the_top_k_cutoff() {
     assert_eq!(names(&one, 4), ["rsrc"]);
     assert_eq!(one[0][..3], total[0]);
 }
+
+#[test]
+fn issue_1416_inline_primary_and_parasitic_share_the_master() {
+    let deck = "simulator lang=spectre
+V1 (in 0) vsource type=sine dc=0.6 ampl=1m freq=1M mag=1
+R1 (in out) resistor r=10k
+C1 (out 0) capacitor c=20f
+inline subckt nx (p n)
+parameters r=1k
+nx (p m) resistor r=r
+rpar (m n) resistor r=1k
+ends nx
+load (out 0) nx r=3k";
+    let inline = Bench::new(deck);
+    let ordinary = Bench::new(
+        &deck
+            .replace("inline ", "")
+            .replace("nx (p m)", "core (p m)"),
+    );
+    for (args, column) in [
+        (&["noise", "--source", "V1", "--start", "1meg"][..], 4),
+        (
+            &["hb", "--fund", "1meg", "--harmonics", "3", "--pnoise", "1k"][..],
+            5,
+        ),
+    ] {
+        let groups = |bench: &Bench, by| {
+            bench.run(
+                &[args, &["--probe", "v(out)", "--group-by", by]].concat(),
+                None,
+            )
+        };
+        let masters = groups(&inline, "subckt");
+        assert_eq!(names(&masters, column), ["nx", "(top)"]);
+        assert_eq!(masters, groups(&ordinary, "subckt"));
+        let instances = groups(&inline, "instance");
+        assert_eq!(names(&instances, column), ["load", "r1"]);
+        assert_eq!(masters[0][column + 1], instances[0][column + 1]);
+    }
+}

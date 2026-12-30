@@ -370,6 +370,12 @@ impl RlgcLine {
                     return Err(error("RLGC propagation loss underflow"));
                 }
                 let b = z * 0.5 - y * 0.5;
+                // Above the short-section limit a large mismatch would
+                // repeatedly subtract nearly unit reflections in the star
+                // product. Keep Z and Y separate before forming the generator.
+                if m == 1 && b.abs() > 0.5 {
+                    return scalar_scattering(z, y, negative, out);
+                }
                 k[i][j] = a * -1.;
                 k[i][m + j] = b;
                 k[m + i][j] = b * -1.;
@@ -437,6 +443,42 @@ impl RlgcLine {
         }
         Ok(())
     }
+}
+
+// For normalized total series impedance Z and shunt admittance Y, the
+// ABCD matrix has A=D=cosh(g), B=Z sinh(g)/g, C=Y sinh(g)/g, g²=ZY.
+// Scale all terms by exp(-Re(g)) so long attenuating lines stay finite.
+fn scalar_scattering(z: C, y: C, negative: bool, out: &mut [C]) -> Result<()> {
+    let square = z * y;
+    let root = ((square.abs() + square.re.abs()) * 0.5).sqrt();
+    let g = if root == 0. {
+        C::default()
+    } else if square.re >= 0. {
+        C::new(root, square.im / (2. * root))
+    } else {
+        C::new(square.im / (2. * root), root)
+    };
+    if !g.is_finite() || g.im > 2_f64.powi(50) {
+        return Err(error("unresolvable RLGC propagation"));
+    }
+    let (sin, cos) = g.im.sin_cos();
+    let sh = -0.5 * (-2. * g.re).exp_m1();
+    let ch = 1. - sh;
+    let a = C::new(ch * cos, sh * sin);
+    let sinc = if root == 0. {
+        C::new(1., 0.)
+    } else {
+        C::new(sh * cos, ch * sin) / g
+    };
+    let den = a + (z * 0.5 + y * 0.5) * sinc;
+    let r = (z * 0.5 - y * 0.5) * sinc / den;
+    let t = C::new((-g.re).exp(), 0.) / den;
+    let [r, t] = if negative {
+        [r.conj(), t.conj()]
+    } else {
+        [r, t]
+    };
+    port_scattering(&[[r]], &[[t]], 1, false, out)
 }
 
 // Symmetry makes each DFS tree one component. Visit in ascending order,

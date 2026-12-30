@@ -192,6 +192,11 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   corners 1 kHz and 1 THz, and `delta C = Gd ln(fhi/flo) / pi²`.
   To choose explicit MTL corners, use FLO, FHI and DCij in place of Gd.
 
+With a discrete switch, a slow control ramp can launch a fast edge into an
+`nport` or a lossy line. The adaptive step limit accounts for fitted poles
+across the model bandwidth throughout the transient. Tightening `reltol`
+reduces this limit and can increase runtime even before a switch changes state.
+
 ### Numeric suffixes
 
 SPICE ignores case. Use `meg` for 10⁶, `k` for 10³, `m` or `M` for 10⁻³, `u`, `n`, `p` and `f` for 10⁻⁶ through 10⁻¹⁵. `1mil` equals `25.4u`. Spectre scale factors are case-sensitive. For portable decks prefer exponents.

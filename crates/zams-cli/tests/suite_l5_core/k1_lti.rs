@@ -424,11 +424,13 @@ fn stb_and_mc_interpolate_crossings_from_dc() {
     let bench = Bench::new("dc-crossings");
     let deck = THREE_POLES.replace("dec 100 1 100k", "lin 2 0 1000");
     let rows = bench.cli(&deck, "stb", &[]);
-    let (dc, end) = (&rows[0], &rows[1]);
-    let unity = end[0] * dc[3].ln() / (dc[3].ln() - end[3].ln());
-    let phase = end[0] * -180. / end[4];
-    assert!((end[5] - unity).abs() < 1e-12);
-    assert!((end[7] - phase).abs() < 1e-12);
+    assert_eq!(rows.len(), 2);
+    let end = &rows[1];
+    // Both refined crossings of 4/(1+jw/1000)^3 belong to the second row.
+    let unity = (4_f64.powf(2. / 3.) - 1.).sqrt() * 1e3 / TAU;
+    let phase = 3_f64.sqrt() * 1e3 / TAU;
+    assert!((end[5] - unity).abs() < 0.005);
+    assert!((end[7] - phase).abs() < 0.005);
 
     let json =
         |threads| success(bench.output(&deck, "stb", &["--format", "json", "--threads", threads]));
@@ -961,10 +963,9 @@ fn stb_refines_q100_turn_inside_the_requested_grid() {
         assert!((row[4] - phase).abs() < 1e-7, "{row:?} vs {phase}");
         assert_eq!(row[7].is_finite(), i == 1);
     }
-    // Only the requested endpoints bracket the reported -180 degree crossing.
-    let u = (-180. - rows[0][4]) / (rows[1][4] - rows[0][4]);
-    let crossing = rows[0][0] * (rows[1][0] / rows[0][0]).powf(u);
-    assert!((rows[1][7] - crossing).abs() < 1e-9);
+    // Each LC stage contributes -90 degrees at the common resonance.
+    assert!((rows[1][7] - 1e4 / TAU).abs() < 1e-4);
+    assert!((rows[1][8] + 20. * 40000_f64.log10()).abs() < 0.01);
 }
 
 #[test]
@@ -1211,5 +1212,46 @@ fn late_stbmatch_keeps_negative_phase_margin_without_out_of_band_gain_margin() {
         let pm: f64 = nominal("phase_margin_deg").parse().unwrap();
         assert!((pm - expected).abs() < 0.01, "{csv}");
         assert_eq!(nominal("gain_margin_db"), "");
+    }
+}
+
+#[test]
+fn issue_1453_scalar_lines_preserve_extreme_impedance_ratios() {
+    let bench = Bench::new("rlgc-scale");
+    // Vout = 1 / (A + B/Rl + Rs*C + Rs*D) from the distributed ABCD matrix.
+    for (line, source, load, expected) in [
+        ("W1 a 0 b 0 RLGCMODEL=wm N=1 L=0.0005\n.model wm W MODELTYPE=RLGC N=1 LO=1e-6 CO=3.14e-8 RO=1.27e12 GO=3.14e-6",
+            "1e8", "1e9", [0.3808460552, 0.3806886371, -0.0088709866]),
+        ("O1 a 0 b 0 om\n.model om LTRA R=1.27e10 L=1e-6 G=3.14e-5 C=3.14e-7 LEN=0.005",
+            "1e7", "1e7", [0.0188728292, 0.0187795805, -0.0016697400]),
+    ] {
+        let deck = format!("cable\nV1 in 0 dc 1 ac 1\nR1 in a {source}\n{line}\nR2 b 0 {load}\n.options gmin=1e-20 abstol=1e-18\n.ac lin 1 1 1\n.noise v(b) V1 lin 1 1 1");
+        let dc = bench.cli(&deck, "op", &[])[0][1];
+        let ac = bench.cli(&deck, "ac", &["--probe", "v(b)"]);
+        for (got, want) in [dc, ac[0][1], ac[0][2]].into_iter().zip(expected) {
+            assert!((got - want).abs() < 1e-7, "{line}: {got} vs {want}");
+        }
+        if line.starts_with('O') {
+            let input = bench.cli(&deck, "noise", &[])[0][2];
+            assert!((input / 3.112e-10 - 1.).abs() < 0.001, "{input}");
+        }
+    }
+
+    // Matched source on a 0.5 ohm lossless bus, 2.5 ns flight time.
+    let bus = "bus
+V1 in 0 dc 0 ac 1
+R1 in a 0.5
+W1 a 0 b 0 RLGCMODEL=wm N=1 L=0.5
+.model wm W MODELTYPE=RLGC N=1 LO=2.5e-9 CO=1e-8
+R2 b 0 0.75
+.ac dec 5 1e6 1e10";
+    let rows = bench.cli(bus, "ac", &["--probe", "v(b)"]);
+    assert_eq!(rows.len(), 21);
+    for row in rows {
+        let (sin, cos) = (-TAU * row[0] * 2.5e-9).sin_cos();
+        assert!(
+            (row[1] - 0.6 * cos).hypot(row[2] - 0.6 * sin) < 1e-8,
+            "{row:?}"
+        );
     }
 }

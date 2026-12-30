@@ -131,16 +131,13 @@ pub(super) fn run(
     });
     let mut worst = (0., 0., "");
     phase_batch(frequencies, None, solve, |point, requested| {
-        if !requested {
-            for (trace, gain) in traces.iter_mut().zip(point.gains) {
-                trace.track_phase(point.frequency_hz, gain);
-            }
-            return Ok(());
-        }
         let hz = point.frequency_hz;
         let conversion = point.extra;
-        let dm = traces[0].sample(hz, point.gains[0])?;
-        let cm = traces[1].sample(hz, point.gains[1])?;
+        let dm = traces[0].refined_sample(hz, point.gains[0], requested)?;
+        let cm = traces[1].refined_sample(hz, point.gains[1], requested)?;
+        let (Some(dm), Some(cm)) = (dm, cm) else {
+            return Ok(());
+        };
         for (value, label) in conversion.into_iter().zip(["DM to CM", "CM to DM"]) {
             if value > worst.0 {
                 worst = (value, hz, label);

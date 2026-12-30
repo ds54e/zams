@@ -81,6 +81,9 @@ impl super::DeckPlan<'_> {
             if analysis == "stb" && flags.contains_key("--periodic") {
                 analysis = "pstb";
             }
+            if analysis == "noise" && flags.contains_key("--sens") {
+                analysis = "noise-sens";
+            }
             let check = |kind, name: &str, origin: Option<&SourceLine>| {
                 support(
                     Element {
@@ -175,7 +178,9 @@ impl super::DeckPlan<'_> {
             let check_line = |kind| {
                 matches!(
                     (analysis, kind),
-                    ("pz", 't' | 'o') | ("sens" | "pss" | "pac", 't') | ("trannoise", 'o')
+                    ("pz" | "noise-sens", 't' | 'o')
+                        | ("sens" | "pss" | "pac", 't')
+                        | ("trannoise", 'o')
                 ) || (kind == 'o' && forced && !hb && matches!(analysis, "pss" | "pac"))
             };
             let ac_sens = analysis == "sens"
@@ -194,7 +199,9 @@ impl super::DeckPlan<'_> {
             let mut first_switch = None;
             let mut discrete = false;
             for line in &rf.lines {
-                if analysis == "pz" || (analysis == "trannoise" && line.lossy()) {
+                if matches!(analysis, "pz" | "noise-sens")
+                    || (analysis == "trannoise" && line.lossy())
+                {
                     check(Kind::TransmissionLine, &line.name, line.origin.as_ref())?;
                 }
             }
