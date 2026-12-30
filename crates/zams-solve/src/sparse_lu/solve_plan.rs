@@ -1,6 +1,6 @@
 //! Topological schedules for the triangular solves on BTF diagonal blocks.
 use super::helix::HelixLu;
-use super::panel::{Column, SolveRow};
+use super::panel::{Column, ColumnPattern, SolveRow};
 use crate::linear::{parallel, parallel_chunks, parallel_jobs, workers_for};
 
 // Budget branch and block solves in rows, and cheaper coupling sums in
@@ -93,6 +93,10 @@ pub(super) struct Subtrees {
     slot: Vec<usize>,
     sizes: Vec<usize>,
     boundary: Vec<(usize, usize)>,
+    // Branch-relative U then L destinations, without the diagonal or
+    // shared ancestors. Consecutive offsets delimit one column in order.
+    local_rows: Vec<u32>,
+    local_lower_end: Vec<u32>,
 }
 
 impl Subtrees {
@@ -106,6 +110,8 @@ impl Subtrees {
         }
         Self {
             first,
+            local_rows: Vec::new(),
+            local_lower_end: vec![0; order.len() + 1],
             order,
             slot,
             sizes,
@@ -120,6 +126,40 @@ impl Subtrees {
     fn local(&self, k: usize) -> usize {
         let i = k - self.first;
         self.slot.get(i).copied().unwrap_or(i)
+    }
+
+    fn map_rows<'a>(&mut self, column: &impl Fn(usize) -> ColumnPattern<'a>) {
+        let (first, cut) = self.range();
+        let mut count = 0;
+        // Record boundary updates in pivot order, even for interleaved
+        // branches. Store local lengths in solve order until packed below.
+        for k in first..cut {
+            let c = column(k);
+            let end = c.rows.partition_point(|&i| i < cut);
+            if end < c.rows.len() {
+                self.boundary.push((k, end));
+            }
+            count += end - 1;
+            self.local_lower_end[self.slot[k - first] + 1] =
+                u32::try_from(end - 1).expect("column fits LU storage budget");
+        }
+        self.local_rows.reserve_exact(count);
+        let mut start = 0;
+        for &len in &self.sizes {
+            for p in start..start + len {
+                let c = column(self.order[p]);
+                let end = self.local_lower_end[p + 1] as usize + 1;
+                let upper = &c.rows[..c.diagonal];
+                let lower = &c.rows[c.diagonal + 1..end];
+                self.local_rows.extend(upper.iter().chain(lower).map(|&i| {
+                    u32::try_from(self.slot[i - first] - start)
+                        .expect("branch fits LU storage budget")
+                }));
+                self.local_lower_end[p + 1] =
+                    u32::try_from(self.local_rows.len()).expect("fill fits LU storage budget");
+            }
+            start += len;
+        }
     }
 
     fn solve<'a, I: SolveRow + 'a>(
@@ -139,16 +179,19 @@ impl Subtrees {
                 rest = tail;
                 let start = offset;
                 offset += len;
-                (start, &self.order[start..offset], part)
+                let ends = &self.local_lower_end[start..=offset];
+                (ends, &self.order[start..offset], part)
             });
-            parallel_jobs(jobs, workers, |(start, cols, part)| {
+            parallel_jobs(jobs, workers, |(ends, cols, part)| {
                 if forward {
                     for (p, &k) in cols.iter().enumerate() {
                         let v = part[p];
                         if v != 0. {
                             let c = column(k);
-                            for (i, l) in c.lower().take_while(|&(i, _)| i < cut) {
-                                part[self.slot[i - self.first] - start] -= l * v;
+                            let lo = ends[p] as usize + c.diagonal;
+                            let rows = &self.local_rows[lo..ends[p + 1] as usize];
+                            for (&i, &l) in rows.iter().zip(&c.values[c.diagonal + 1..]) {
+                                part[i as usize] -= l * v;
                             }
                         }
                     }
@@ -158,8 +201,10 @@ impl Subtrees {
                         let v = part[p] / c.values[c.diagonal];
                         part[p] = v;
                         if v != 0. {
-                            for (i, u) in c.upper() {
-                                part[self.slot[i - self.first] - start] -= u * v;
+                            let lo = ends[p] as usize;
+                            let rows = &self.local_rows[lo..lo + c.diagonal];
+                            for (&i, &u) in rows.iter().zip(c.values) {
+                                part[i as usize] -= u * v;
                             }
                         }
                     }
@@ -249,7 +294,7 @@ impl SolvePlan {
         off: &[Vec<(usize, usize)>],
         perm: &[usize],
         mut tree: Option<Subtrees>,
-        column: impl Fn(usize) -> super::panel::ColumnPattern<'a>,
+        column: impl Fn(usize) -> ColumnPattern<'a>,
     ) -> Self {
         let n = off.len();
         // Below the sparse RHS crossover neither the event queue nor
@@ -320,12 +365,8 @@ impl SolvePlan {
             let base = position[t.first];
             for (k, pos) in position.iter_mut().enumerate().take(cut).skip(t.first) {
                 *pos = base + t.local(k);
-                let c = column(k);
-                let start = c.rows.partition_point(|&i| i < cut);
-                if start < c.rows.len() {
-                    t.boundary.push((k, start));
-                }
             }
+            t.map_rows(&column);
         }
         // Reduce high-fan-in coupling rows in fixed-size segments. The
         // segment boundaries and addition order are independent of workers.
@@ -819,6 +860,76 @@ impl Reach {
 mod tests {
     use super::HelixLu;
     use crate::Result;
+
+    #[test]
+    fn interleaved_subtrees_match_pivot_order_at_one_four_and_eight_threads() {
+        use super::{Column, ColumnPattern, Subtrees};
+
+        // Eight interleaved chains with a common tail. Each group fills a
+        // worker lane, and replaying the tail in group order changes its sum.
+        let first = 19;
+        let cut = first + 8 * super::ROWS_PER_LANE;
+        let groups = (first..first + 8)
+            .rev()
+            .map(|k| (k..cut).step_by(8).collect())
+            .collect();
+        let mut tree = Subtrees::new(first, groups);
+        let columns: Vec<_> = (first..=cut)
+            .map(|k| {
+                let mut rows = if k == cut {
+                    (first..=cut).collect()
+                } else {
+                    (k - 16..=k + 16)
+                        .step_by(8)
+                        .filter(|i| (first..cut).contains(i))
+                        .collect::<Vec<_>>()
+                };
+                if k < cut && !k.is_multiple_of(3) {
+                    rows.push(cut);
+                }
+                let diagonal = rows.binary_search(&k).unwrap();
+                let values: Vec<_> = rows
+                    .iter()
+                    .map(|&i| if i == k { -2.7 } else { (i % 13) as f64 / 97. })
+                    .collect();
+                (rows, values, diagonal)
+            })
+            .collect();
+        let column = |k: usize| {
+            let (rows, values, diagonal) = &columns[k - first];
+            Column {
+                rows,
+                values,
+                diagonal: *diagonal,
+            }
+        };
+        tree.map_rows(&|k| {
+            let c = column(k);
+            ColumnPattern {
+                rows: c.rows,
+                diagonal: c.diagonal,
+            }
+        });
+        let rhs: Vec<_> = (first..=cut)
+            .map(|k| [0.3, -0., 1.7, 0., -2.9][k % 5])
+            .collect();
+        let mut expected = rhs.clone();
+        super::solve_tail(&mut expected, first, first, &column, |i| i - first);
+        for workers in [1, 4, 8] {
+            let mut x = rhs.clone();
+            for k in first..cut {
+                x[tree.local(k)] = rhs[k - first];
+            }
+            tree.solve(&mut x, workers, &column, None);
+            for k in first..=cut {
+                assert_eq!(
+                    x[tree.local(k)].to_bits(),
+                    expected[k - first].to_bits(),
+                    "pivot {k}, workers {workers}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn short_triangular_sweeps_match_scalar_pivot_order() -> Result<()> {
