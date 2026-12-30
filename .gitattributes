@@ -1,0 +1,41 @@
+# Keep text checkouts byte-stable even with core.autocrlf=true. Let Git
+# detect binary files such as checkpoints outside the known text formats.
+* text=auto eol=lf
+
+# Sources, scripts and configuration
+*.rs text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Cargo.lock text eol=lf
+
+# Netlists, HDL and extraction fixtures
+*.sp text eol=lf
+*.spice text eol=lf
+*.scs text eol=lf
+*.cir text eol=lf
+*.inc text eol=lf
+*.va text eol=lf
+*.vams text eol=lf
+*.v text eol=lf
+*.sv text eol=lf
+*.svh text eol=lf
+*.veryl text eol=lf
+*.s2p text eol=lf
+*.s4p text eol=lf
+*.spef text eol=lf
+*.dspf text eol=lf
+
+# Templates, goldens and documentation
+*.in text eol=lf
+*.golden text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.csv text eol=lf
+*.tsv text eol=lf
+*.txt text eol=lf
+*.md text eol=lf

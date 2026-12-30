@@ -543,10 +543,12 @@ fn real_corpus() {
         );
         assert!(!case["limitations"].string().trim().is_empty(), "{id}");
         let deck = fs::read_to_string(root.join(id).join("circuit.sp")).unwrap();
+        // REUSE-IgnoreStart
         assert!(
             deck.contains("* SPDX-License-Identifier: Apache-2.0"),
             "{id}"
         );
+        // REUSE-IgnoreEnd
         assert!(deck.trim_end().ends_with(".end"), "{id}");
         for line in deck.lines() {
             let card = line
