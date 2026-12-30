@@ -27,16 +27,16 @@ impl FloatPolicy {
 }
 
 #[derive(Debug)]
-struct Component {
-    nodes: Vec<Node>,
+pub(super) struct Component {
+    pub(super) nodes: Vec<Node>,
     // Oriented from this component towards the other plate.
-    cuts: Vec<(Node, Node, f64)>,
+    pub(super) cuts: Vec<(Node, Node, f64)>,
     q0: f64,
 }
 
 #[derive(Debug)]
 pub(super) struct Closure {
-    components: Vec<Component>,
+    pub(super) components: Vec<Component>,
     factor: Vec<Pivot>,
 }
 
@@ -154,6 +154,7 @@ impl Circuit {
     /// Bind a plan on this analysis worker only. All other analyses start
     /// strict. A veto leaves the ordinary DC solver and its witnesses intact.
     pub fn plan_floats(&mut self, policy: FloatPolicy, probes: &[Node]) -> Result<()> {
+        self.star_mesh = None;
         self.charge_closure = None;
         match policy {
             FloatPolicy::StrictConductive => Ok(()),

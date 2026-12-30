@@ -44,6 +44,8 @@ mod capacitance;
 #[path = "circuit/charge_closure.rs"]
 mod charge_closure;
 pub use charge_closure::FloatPolicy;
+#[path = "circuit/star_mesh.rs"]
+mod star_mesh;
 #[path = "circuit/terminal.rs"]
 mod terminal;
 pub use terminal::{CapLaw, DevicePoint, Mos1Probe, Mos1Sample, Reduction, TerminalCaps};
@@ -4717,6 +4719,7 @@ impl CircuitBuilder {
             line_history,
             active_clamps: None,
             charge_closure: None,
+            star_mesh: None,
             tight_initial_dc: false,
             adapter_mode: zams_api::AdapterMode::Off,
             reduced_preset: None,
@@ -5457,6 +5460,7 @@ pub struct Circuit {
     // clamps replace KCL in the initial operating point and its adjoint.
     active_clamps: Option<Arc<[Node]>>,
     charge_closure: Option<Arc<charge_closure::Closure>>,
+    star_mesh: Option<Arc<star_mesh::Mesh>>,
     tight_initial_dc: bool,
     pub(crate) line_history: Arc<[LineHistory]>,
     pub(crate) channels: Arc<[crate::passive::Channel]>,
@@ -13924,9 +13928,13 @@ impl Workspace {
         let csc = self
             .direct_csc
             .then(|| Self::direct_csc_values(self.native.as_ref(), self.fused.as_ref()));
+        // A small linear star can use the same local plan as the native
+        // direct CSC path. Keep the ordinary full solve available on failure.
+        let gathered = (csc.is_none() && self.stars_active() && eq.positive_transient())
+            .then(|| crate::linear::Csc::from(a).values);
         let mut rank_check = None;
         if let (Some(state), Some(values), Equation::Transient(k, _)) =
-            (&mut self.condense, csc, eq)
+            (&mut self.condense, csc.or(gathered.as_deref()), eq)
         {
             if state.active() {
                 let mut y = self.newton_scratch.take_iterate();
@@ -20663,7 +20671,13 @@ impl Circuit {
             && matches!(eq, Equation::Transient(..))
             && w.shorts.is_empty()
             && self.implicit_rows().is_empty();
-        w.prepare_condense(self, direct);
+        if let Some(mesh) = self.star_mesh.as_ref().filter(|_| {
+            eq.positive_transient() && w.floating.is_none() && w.shorts.is_empty() && !ordered
+        }) {
+            w.prepare_stars(mesh);
+        } else {
+            w.prepare_condense(self, direct);
+        }
         // Rapid motion can skip a configured TRAL trial. In that case
         // the native evaluator uses the ordinary inline bypass policy.
         let bypass = matches!(eq, Equation::Transient(..))

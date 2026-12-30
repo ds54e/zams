@@ -548,6 +548,7 @@ struct Scatter {
 
 #[derive(Debug)]
 pub(super) struct Plan {
+    capacitor_stars: bool,
     full: NewtonPlan,
     blocks: Vec<Block>,
     repeat_mesh: Vec<bool>,
@@ -901,6 +902,36 @@ impl Plan {
         }
     }
 
+    // A degree-bounded capacitor star is a one-interior mesh. Reuse
+    // the same checked Schur solve, history RHS moves and back substitution.
+    // The plan belongs to this analysis, outside the shared Core caches.
+    fn capacitor_stars(a: &Matrix, mesh: &star_mesh::Mesh) -> Option<Arc<Self>> {
+        let full = NewtonPlan::analyze(a).ok()?;
+        let mut blocks = Vec::with_capacity(mesh.stars.len());
+        for star in &mesh.stars {
+            let mut block = Block {
+                kind: Kind::Mesh,
+                interior: vec![star.row],
+                boundary: star
+                    .legs
+                    .iter()
+                    .filter(|(p, _)| *p != GROUND)
+                    .map(|(p, _)| p.0)
+                    .collect(),
+                branches: Vec::new(),
+                order: Vec::new(),
+                entries: Vec::new(),
+            };
+            for &(node, c) in &star.legs {
+                block.branch(Node(star.row), node).c = c;
+            }
+            blocks.push(block);
+        }
+        let mut plan = Self::from_blocks(a, &full, blocks, 1)?;
+        plan.capacitor_stars = true;
+        Some(Arc::new(plan))
+    }
+
     fn build(circuit: &Circuit, a: &Matrix, minimum: usize) -> Option<Arc<Self>> {
         if a.dim() < minimum {
             return None;
@@ -1090,6 +1121,7 @@ impl Plan {
             .map(|i| repeat_mesh[i] && blocks[i].boundary == blocks[i - 1].boundary)
             .collect();
         Some(Self {
+            capacitor_stars: false,
             full: full.clone(),
             repeat_mesh,
             repeat_boundary,
@@ -3036,6 +3068,17 @@ impl Workspace {
             &circuit.core.plans.condense_plan
         };
         let plan = cache.get_or_init(|| Plan::build(circuit, &self.matrix, MIN_ELIMINATED));
+        self.bind_condense(plan);
+    }
+
+    pub(super) fn prepare_stars(&mut self, mesh: &star_mesh::Mesh) {
+        let plan = mesh
+            .transient
+            .get_or_init(|| Plan::capacitor_stars(&self.matrix, mesh));
+        self.bind_condense(plan);
+    }
+
+    fn bind_condense(&mut self, plan: &Option<Arc<Plan>>) {
         if self
             .condense
             .as_ref()
@@ -3050,6 +3093,12 @@ impl Workspace {
         if let Some(state) = &mut self.condense {
             state.failures = 0;
         }
+    }
+
+    pub(super) fn stars_active(&self) -> bool {
+        self.condense
+            .as_ref()
+            .is_some_and(|s| s.plan.capacitor_stars && s.active())
     }
 
     pub(super) fn condense_active(&self) -> bool {

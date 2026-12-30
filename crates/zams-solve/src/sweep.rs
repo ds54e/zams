@@ -1366,6 +1366,7 @@ impl Circuit {
         let frequencies = sweep.frequencies()?;
         let mut analysis = self.clone();
         analysis.plan_floats(super::FloatPolicy::ac(&frequencies), &[])?;
+        analysis.enable_star_mesh();
         analysis.map_ac_frequencies(&frequencies, None, 20, backend, |point| point)
     }
 

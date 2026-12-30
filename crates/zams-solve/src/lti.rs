@@ -355,6 +355,16 @@ impl FrozenMatrix {
         bias: &[f64],
         prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
     ) -> Result<Self> {
+        Self::assemble(circuit, t, bias, None, prepare)
+    }
+
+    fn assemble(
+        circuit: &Circuit,
+        t: f64,
+        bias: &[f64],
+        mesh: Option<&super::star_mesh::Mesh>,
+        prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
+    ) -> Result<Self> {
         let mut ac_delays = Vec::new();
         let (g, c) = circuit.bias_jacobians_with(
             t,
@@ -364,6 +374,11 @@ impl FrozenMatrix {
             circuit.core.osdi_absdelay.then_some(&mut ac_delays),
             prepare,
         )?;
+        let (g, c) = match mesh {
+            Some(m) => m.pencil(&g, &c),
+            None => (g, c),
+        };
+        let local = |i: usize| mesh.map_or(i, |m| m.local[i]);
         let csc = Csc::from(&g);
         let pattern = CscPattern {
             n: g.dim(),
@@ -382,10 +397,11 @@ impl FrozenMatrix {
                     if row == GROUND || col == GROUND {
                         continue;
                     }
-                    let range = pattern.col_ptr[col.0]..pattern.col_ptr[col.0 + 1];
+                    let col = local(col.0);
+                    let range = pattern.col_ptr[col]..pattern.col_ptr[col + 1];
                     let k = range.start
                         + pattern.row_idx[range]
-                            .binary_search(&row.0)
+                            .binary_search(&local(row.0))
                             .map_err(|_| error("missing propagation AC slot"))?;
                     slots.push((k, g));
                 }
@@ -426,6 +442,7 @@ impl FrozenMatrix {
             .filter(|line| line.dc_chord)
             .map(|line| (line.currents[0], 0.));
         for (Node(i), diagonal) in inductors.chain(lines) {
+            let i = local(i);
             let range = pattern.col_ptr[i]..pattern.col_ptr[i + 1];
             let slot = range.start
                 + pattern.row_idx[range]
@@ -439,10 +456,11 @@ impl FrozenMatrix {
             let dc = channel.dc_gain();
             for i in channel.waves.iter() {
                 for j in channel.waves.iter() {
-                    let col = pattern.col_ptr[j.0]..pattern.col_ptr[j.0 + 1];
+                    let j = local(j.0);
+                    let col = pattern.col_ptr[j]..pattern.col_ptr[j + 1];
                     let pos = col.start
                         + pattern.row_idx[col]
-                            .binary_search(&i.0)
+                            .binary_search(&local(i.0))
                             .map_err(|_| error("missing scattering AC slot"))?;
                     conductance[pos] -= dc[slots.len()];
                     slots.push(pos);
@@ -453,7 +471,10 @@ impl FrozenMatrix {
         Ok(Self {
             symbolic: Default::default(),
             pattern,
-            current_rows: circuit.core.current_rows.clone(),
+            current_rows: match mesh {
+                Some(m) => m.restrict(&circuit.core.current_rows),
+                None => circuit.core.current_rows.clone(),
+            },
             conductance,
             capacitance,
             cap_entries,
@@ -2759,13 +2780,26 @@ impl Circuit {
         project: impl Fn(&mut AcPoint) -> T + Sync,
     ) -> Result<Vec<T>> {
         let rhs = self.validated_ac_rhs(frequencies, source, workers)?;
-        let matrix = match frozen {
-            None if self.charge_closure.is_some() && !frequencies.contains(&0.) => {
-                self.with_sweep_state(|c| {
-                    let bias = c.ac_bias(backend)?;
-                    FrozenMatrix::new(c, &bias)
-                })?
+        let mesh = self
+            .star_mesh
+            .as_deref()
+            .filter(|_| frozen.is_none() && !frequencies.contains(&0.));
+        let rhs = match mesh {
+            Some(m) => m.restrict(&rhs),
+            None => rhs,
+        };
+        let project = |point: &mut AcPoint| {
+            if let Some(m) = mesh {
+                m.expand(point);
             }
+            project(point)
+        };
+        let matrix = match frozen {
+            None if self.charge_closure.is_some() && !frequencies.contains(&0.) => self
+                .with_sweep_state(|c| {
+                    let bias = c.ac_bias(backend)?;
+                    FrozenMatrix::assemble(c, 0., &bias, mesh, |_, _, _| {})
+                })?,
             None => self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?,
             Some((t, state)) => self.with_frozen_state(t, state, |_, _, matrix| Ok(matrix))?,
         };

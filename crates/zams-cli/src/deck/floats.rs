@@ -14,6 +14,9 @@ impl LoadedDeck {
         writes: impl Iterator<Item = &'a raw::Request>,
     ) -> Result<()> {
         self.bind_float_policy(c, kind, flags, writes)?;
+        if !self.uic && !flags.contains_key("--recycle") {
+            c.enable_star_mesh();
+        }
         if let Some(note) = c.charge_closure_note() {
             eprintln!("{note}");
         }
