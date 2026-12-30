@@ -1067,6 +1067,11 @@ fn stat_scope_retains_mismatch_copies_through_lowering() {
         dir.write(file, deck);
         let args = ["scope", file, "--variation", "mismatch"];
         let text = dir.check(&args, 1);
+        assert_eq!(
+            text.matches("collapses parallel copies").count(),
+            1,
+            "{text}"
+        );
         assert!(
             text.contains(&format!("x1.{element} m=4 collapses")),
             "{text}"
@@ -1107,6 +1112,31 @@ X1 (in out) cell
 R9 (out 0) resistor r=2k\n",
         "c1",
     );
+}
+
+#[test]
+fn stat_scope_distinguishes_voltage_laws_and_fixed_copies() {
+    let dir = Fixture::new();
+    let deck = "copies
+.subckt cell a b
+.param p=agauss(0,1,1)
+B1 mid b v='(1+0.05*p)*v(a,b)'
+B2 mid b i='1m*v(mid,b)' m=4
+R1 a b rm 1k m=4
+.ends
+V1 n 0 1
+X1 n 0 cell
+.model rm r tc1=1m
+.op
+.end
+";
+    let args = ["scope", "copies.sp", "--variation", "mismatch"];
+    dir.write("copies.sp", deck);
+    dir.check(&args, 0);
+    // Local M is not valid on a voltage output, even during an audit.
+    dir.write("copies.sp", &deck.replace("v(a,b)'", "v(a,b)' m=4"));
+    let out = dir.invoke(&[&["check"][..], &args].concat(), 3);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("M requires a current output"));
 }
 
 #[test]

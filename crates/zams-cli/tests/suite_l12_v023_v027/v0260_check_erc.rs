@@ -74,6 +74,7 @@ fn floating_gate_distinguishes_spectre_vccs_control_pins() {
         ("0 g in 0", "1u", 1),
         ("g 0 in 0", "-1u", 1),
         ("g 0 g 0", "1u", 0),
+        ("g 0 g 0", "-1u", 1),
         ("0 g g 0", "-1u", 0),
     ] {
         let f = Fixture::new("");
@@ -226,6 +227,7 @@ MP2 b c hi hi mp w=2u l=0.2u";
     for legs in [
         format!("{low}\n{high}"),
         format!("{high}\n{low}"),
+        format!("{low}\nEunknown x 0 hi 0 0.8\nRpass x c 1k"),
         format!("{low}\n{}", high.replace("sb hi", "sb lo")),
         low.into(),
     ] {
@@ -246,6 +248,53 @@ MP2 b c hi hi mp w=2u l=0.2u";
         &[],
         0,
     );
+}
+
+#[test]
+fn level_shifter_tracks_the_selected_supply_through_a_buffer() {
+    let mux = ".model mp pmos level=1 vto=-0.4 kp=80u
+VH hi 0 3.3
+VL lo 0 1.2
+VS s 0 0
+VSB sb 0 3.3
+MA vx s lo hi mp w=2u l=0.2u
+MB vx sb hi hi mp w=2u l=0.2u
+Vin in 0 pulse(0 3.3 1n .1n .1n 5n 10n)
+MP1 g in vx vx mp w=2u l=0.2u";
+    for (supply, link) in [
+        ("vx", ""),
+        ("measured", "Vm1 vx tap 0\nVm2 measured tap DC 0"),
+    ] {
+        let body = format!("{mux}\n{link}\nMP2 out g {supply} {supply} mp w=2u l=0.2u");
+        check("level_shifter", &body, &[], 0);
+        // A separate pull-up to lo can still leave MP2 on at 3.3 V.
+        let doc = check("level_shifter", &format!("{body}\nRleg lo g 1k"), &[], 1);
+        assert_eq!(doc["summary"]["violations"].number(), 1.);
+        let hit = &doc["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "mp2");
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn level_shifter_ignores_gate_pull_downs_to_return_rails() {
+    for (rail, bias) in [
+        ("0", ""),
+        ("vss", "VSS vss 0 0"),
+        ("vss", "VSS vss 0 DC -1.65"),
+        ("vss", "VSS 0 vss 1.65"),
+    ] {
+        let body = format!(
+            ".model mp pmos level=1 vto=-0.4 kp=80u
+VP vp 0 1.8
+{bias}
+Vin in 0 pulse(0 1.8 1n .1n .1n 5n 10n)
+MP1 g in vp vp mp w=2u l=0.2u
+RPD g {rail} 100k
+MP2 out g vp vp mp w=2u l=0.2u"
+        );
+        check("level_shifter", &body, &[], 0);
+    }
 }
 
 #[test]

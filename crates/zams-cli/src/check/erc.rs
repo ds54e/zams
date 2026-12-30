@@ -438,7 +438,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .get(p.name)
                     .copied()
                     .unwrap_or_else(|| c.source_high(p.name).or(Some(v)));
-                if let Some(high) = high {
+                if let Some(high) = high.filter(|v| v.is_finite()) {
                     domains.insert(a, high);
                 } else {
                     report.missing(LEVEL, p, "a finite high level");
@@ -634,16 +634,28 @@ fn reach_avoiding<'a>(
     start: impl IntoIterator<Item = &'a str>,
     rails: &BTreeSet<&str>,
 ) -> BTreeSet<&'a str> {
+    reach_until(graph, start, rails).0
+}
+
+// Return the reachable nodes before the boundary and whether any path hit it.
+fn reach_until<'a>(
+    graph: &Graph<'a>,
+    start: impl IntoIterator<Item = &'a str>,
+    boundary: &BTreeSet<&str>,
+) -> (BTreeSet<&'a str>, bool) {
     let mut todo: Vec<_> = start.into_iter().collect();
     let mut visited = BTreeSet::new();
+    let mut hit = false;
     while let Some(node) = todo.pop() {
-        if !rails.contains(node) && visited.insert(node) {
+        if boundary.contains(node) {
+            hit = true;
+        } else if visited.insert(node) {
             if let Some(next) = graph.get(node) {
                 todo.extend(next);
             }
         }
     }
-    visited
+    (visited, hit)
 }
 fn link<'a>(edges: &mut Graph<'a>, a: &'a str, b: &'a str) {
     edges.entry(a).or_default().push(b);
@@ -805,6 +817,7 @@ fn source_links<'a>(
     parts: &[Part<'a>],
     links: &mut Vec<(&'a str, &'a str)>,
     unknown: &mut BTreeSet<&'a str>,
+    meters: &mut Graph<'a>,
 ) {
     let mut resolved = BTreeSet::new();
     for e in deck.elements() {
@@ -816,6 +829,7 @@ fn source_links<'a>(
                     _ => None,
                 };
                 if dc == Some(0.) {
+                    link(meters, a, b);
                     links.extend([(a.as_str(), b.as_str()), (b.as_str(), a.as_str())]);
                     resolved.insert(e.name.as_str());
                 }
@@ -872,7 +886,8 @@ fn static_checks<'a>(
     let mut graph = Graph::new();
     let mut drivers = Vec::new();
     let mut unknown = BTreeSet::new();
-    source_links(deck, parts, &mut drivers, &mut unknown);
+    let mut meters = Graph::new();
+    source_links(deck, parts, &mut drivers, &mut unknown, &mut meters);
     unknown.retain(|node| !rails.contains_key(node));
     let mut unresolved = Vec::new();
     for p in parts {
@@ -931,34 +946,23 @@ fn static_checks<'a>(
         }
     }
     let floating = c.unreferenced_nodes();
-    // A selector can expose either rail. Propagate the lowest and highest
-    // reachable logic highs through pull-ups and passive nets, including
-    // zero and negative levels. Fixed rails remain boundaries.
-    let mut domains: BTreeMap<_, _> = highs.into_iter().map(|(node, v)| (node, (v, v))).collect();
-    loop {
-        let mut changed = false;
-        for &(a, b) in &drivers {
-            if rails.contains_key(b) {
-                continue;
-            }
-            // A second, lower supply cannot establish the domain when
-            // another source of unknown swing also reaches this node.
-            if unknown.contains(a) {
-                changed |= unknown.insert(b);
-            }
-            if let Some(&(lo, hi)) = domains.get(a) {
-                if let Some(range) = domains.get_mut(b) {
-                    let merged = (lo.min(range.0), hi.max(range.1));
-                    changed |= merged != *range;
-                    *range = merged;
-                } else {
-                    domains.insert(b, (lo, hi));
-                    changed = true;
-                }
-            }
+    // Walk upstream from each pin. Fixed rails end a path, and the visited
+    // set bounds the walk even for cyclic pass networks.
+    assert!(highs.values().all(|v| v.is_finite()));
+    let mut upstream = Graph::new();
+    for (from, to) in drivers {
+        if !rails.contains_key(to) {
+            upstream.entry(to).or_default().push(from);
         }
-        if !changed {
-            break;
+    }
+    // A nonpositive DC rail can supply a receiver, but a pull-down to it
+    // is not a logic high. Waveforms can have a real zero or negative high.
+    let mut returns = BTreeSet::from(["0"]);
+    for p in parts.iter().filter(|p| p.kind == 'v') {
+        if let [pin, "0"] | ["0", pin] = *p.pins.as_slice() {
+            if highs.get(pin).is_some_and(|&v| v <= 0.) && c.source_is_dc(p.name) {
+                returns.insert(pin);
+            }
         }
     }
     for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
@@ -977,17 +981,39 @@ fn static_checks<'a>(
         }
         let Some(model) = &p.mos else { continue };
         let source = p.pins[2];
-        if gate == "0" || gate == source || model.kind != MosType::Pmos {
+        if model.kind != MosType::Pmos
+            || gate == "0"
+            || gate == source
+            || !out.rules.contains_key(&LEVEL)
+        {
             continue;
         }
-        let (Some(&(driver, _)), Some(&(_, receiver))) = (domains.get(gate), domains.get(source))
+        // A high derived from the receiver's own selected supply tracks
+        // that supply. Cut every path through it, including meter aliases.
+        let supply = reach(&meters, [source]);
+        let (inputs, tracks) = reach_until(&upstream, [gate], &supply);
+        let driver = inputs
+            .difference(&returns)
+            .filter_map(|n| highs.get(n).copied())
+            .reduce(f64::min);
+        let Some(driver) = driver else {
+            // Distinguish a tracking or tied-low gate from an undriven one.
+            if !inputs.is_disjoint(&unknown) || (!tracks && inputs.is_disjoint(&returns)) {
+                out.missing(LEVEL, p, "resolved supply domain");
+            }
+            continue;
+        };
+        let supplies = reach(&upstream, [source]);
+        let Some(receiver) = supplies
+            .iter()
+            .filter_map(|n| highs.get(n).copied())
+            .reduce(f64::max)
         else {
             out.missing(LEVEL, p, "resolved supply domain");
             continue;
         };
-        // Compare the lowest gate high with the highest receiver rail.
-        // An unresolved receiver leg cannot reduce this worst-case drop.
-        if !unknown.contains(gate) && receiver > driver {
+        // An unknown leg can only increase the worst known drop.
+        if receiver > driver {
             let Some(threshold) = model.threshold else {
                 out.missing(LEVEL, p, "PMOS threshold");
                 continue;
@@ -1004,7 +1030,7 @@ fn static_checks<'a>(
                 continue;
             }
         }
-        if unknown.contains(gate) || unknown.contains(source) {
+        if !inputs.is_disjoint(&unknown) || !supplies.is_disjoint(&unknown) {
             out.missing(LEVEL, p, "resolved supply domain");
         }
     }

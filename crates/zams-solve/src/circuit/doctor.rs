@@ -300,6 +300,13 @@ impl Circuit {
             Some((name.as_str(), gain * (voltage(x, *p) - voltage(x, *n))))
         })
     }
+
+    /// A fixed bias, as opposed to a waveform with the same initial value.
+    pub fn source_is_dc(&self, name: &str) -> bool {
+        self.sweep_source(name)
+            .is_ok_and(|src| matches!(self.core.sources[src.index].2, Source::Dc(_)))
+    }
+
     pub fn source_high(&self, name: &str) -> Option<f64> {
         let i = self.sweep_source(name).ok()?.index;
         Some(match &self.core.sources[i].2 {

@@ -85,6 +85,13 @@ highs. SIN and SFFM use offset plus absolute amplitude, EXP the higher
 level and AM the upper envelope. Use `--vdd` to set the swing for a
 specific domain or when a source has no finite high level.
 
+For a PMOS receiver, `level_shifter` compares the highest reachable source
+voltage with the lowest gate high that can reach the gate independently
+of that source. A zero-volt meter preserves the source net. This lets a
+buffer track a switched supply while still checking a separate selector
+leg. Ground and nonpositive DC biases are returns. A waveform can have
+a zero or negative logic high.
+
 The other five rules need a completed `.tran`. ERC limits transient steps to
 half of `--t-min`. The three duration checks bracket changes on dense output
 and return INCONCLUSIVE if the run is shorter than `--t-min`.
