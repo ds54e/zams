@@ -203,6 +203,7 @@ pub(super) fn detected(src: &str, path: &Path) -> bool {
 struct Selection<'a> {
     wanted: Option<&'a str>,
     section: Option<(String, SourceLine)>,
+    first_section: Option<String>,
     library: Option<(String, SourceLine)>,
     // A SPICE library section may be requested from a Spectre include.
     before_lib: Option<bool>,
@@ -304,6 +305,7 @@ impl Selection<'_> {
                     return Err(error(format!("invalid {cmd} {args}")));
                 }
                 if cmd == "section" {
+                    self.first_section.get_or_insert_with(|| args.into());
                     if Some(args) == self.wanted {
                         if self.found {
                             return Err(error(format!("duplicate section {args}")));
@@ -840,6 +842,7 @@ impl<'i> Reader<'i> {
             wanted: section,
             ..Default::default()
         };
+        let mut has_content = false;
         let mut conditions = MixedConditions::default();
         let mut branches = super::structural::Branches::default();
         let mut pending = None::<(usize, String)>;
@@ -964,6 +967,9 @@ impl<'i> Reader<'i> {
             if !language_header && !selection.active() {
                 continue;
             }
+            // Count source cards, including includes and control blocks that
+            // may not append a line. Language switches alone add no content.
+            has_content |= !(language_header || spice && cmd.eq_ignore_ascii_case(".end"));
             let directive = if spice && cmd.starts_with('.') {
                 crate::cards::lowercase(cmd)
             } else {
@@ -1200,6 +1206,13 @@ impl<'i> Reader<'i> {
             if !selection.found {
                 return Err(error(format!(
                     "missing section {name} in {}",
+                    path.display()
+                )));
+            }
+        } else if self.stack.len() > 1 && !has_content {
+            if let Some(name) = selection.first_section {
+                return Err(error(format!(
+                    "{} contains only named sections, select a section with section={name}",
                     path.display()
                 )));
             }
@@ -1672,6 +1685,38 @@ ends";
             .to_string();
             assert!(err.contains(&format!("part.scs:{line}:")), "{err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn section_only_includes_require_a_selector() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        let load = |tail: &str| {
+            read(
+                &format!("include \"corners.scs\"{tail}"),
+                &dir.join("deck.scs"),
+                dir,
+                &mut BTreeSet::new(),
+            )
+        };
+        let section = "section tt\nparameters rr=1k\nendsection tt";
+        let path = dir.join("corners.scs");
+        for text in [
+            section.to_owned(),
+            format!("simulator lang=spectre\nlibrary l\n{section}\nendlibrary l"),
+        ] {
+            std::fs::write(&path, text)?;
+            let err = load("").err().unwrap().to_string();
+            assert!(
+                err.contains("deck.scs:1") && err.contains("corners.scs"),
+                "{err}"
+            );
+            assert!(err.contains("section=tt"), "{err}");
+            assert_eq!(load(" section=tt")?.lines[0].text, "parameters rr=1k");
+        }
+        std::fs::write(path, format!("parameters rr=3k\n{section}"))?;
+        assert_eq!(load("")?.lines[0].text, "parameters rr=3k");
         Ok(())
     }
 
