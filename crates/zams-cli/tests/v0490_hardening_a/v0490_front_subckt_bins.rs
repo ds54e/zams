@@ -415,8 +415,8 @@ Vfm f 0 SFFM(0 1 200meg .25 10meg)
     let single = output(&b, "sim", body, probes, "1");
     let rows: Vec<_> = single.lines().skip(1).collect();
     assert_eq!(rows.len(), 4 * 24);
-    for (run, amp) in rows.chunks_exact(24).zip([0.75, 1., 1.25, 1.5]) {
-        for cycle in run.chunks_exact(12) {
+    for (run, amp) in rows.as_chunks::<24>().0.iter().zip([0.75, 1., 1.25, 1.5]) {
+        for cycle in run.as_chunks::<12>().0 {
             // The incoming ramp approaches 1 V. At the repeated timestamp
             // the print grid takes the outgoing 2 V level, then ramps down.
             let fields: Vec<f64> = cycle[3].split(',').map(|s| s.parse().unwrap()).collect();
