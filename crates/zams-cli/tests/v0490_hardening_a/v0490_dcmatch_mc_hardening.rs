@@ -11,7 +11,7 @@ const MC: &[&str] = &["mc"];
 const RAILS: &str = "two rails\nV1 in 0 1\nV2 out 0 2\n.end";
 const VARIED: &str = "two rails\nV1 in 0 1\nV2 out 0 {agauss(2,0.2,1)}\n.end";
 
-// Keep paths identical across both invocations, including in trial diagnostics.
+// Keep paths identical across invocations, including in trial diagnostics.
 fn run(deck: &str, command: &[&str], args: &[&str], code: i32) -> (String, String) {
     let dir = test_dir::create("dcmatch-mc");
     let name = if deck.starts_with("simulator") {
@@ -31,6 +31,9 @@ fn run(deck: &str, command: &[&str], args: &[&str], code: i32) -> (String, Strin
     };
     let serial = invoke("1");
     let parallel = invoke("4");
+    if command == ["mismatch", "ac"] {
+        assert_eq!(serial, invoke("8"), "{args:?}");
+    }
     fs::remove_dir_all(dir).unwrap();
     for output in [&serial, &parallel] {
         assert_eq!(
@@ -657,6 +660,34 @@ M1 out g 0 0 mn w=2u l=1u
     }
     let ptf = deck.replace(".end", ".model q npn(tf=1p ptf=30)\nQ1 dd 0 0 q\n.end");
     reject(&ptf, &["mismatch", "ac"], &probe, 3, "BJT PTF");
+}
+
+#[test]
+fn builtin_bsim4_ac_mismatch_multiplier_matches_parallel_devices() {
+    // Seven parallel loads and one threshold give eight independent
+    // paired draws, enough to exercise all eight workers.
+    let deck = "* common source
+.model mn nmos(level=54 vth0={agauss(0.4,10m,1)})
+Vdd dd 0 1.8
+Vg g 0 0.8 ac 1
+R1 dd out {agauss(35k,50,1)}
+R2 dd out {agauss(35k,100,1)}
+R3 dd out {agauss(35k,150,1)}
+R4 dd out {agauss(35k,200,1)}
+R5 dd out {agauss(35k,250,1)}
+R6 dd out {agauss(35k,300,1)}
+R7 dd out {agauss(35k,350,1)}
+M1 out g 0 0 mn w=2u l=1u m=2
+.ac dec 2 1k 1G
+.end";
+    let parallel = deck.replace(" m=2", "\nM2 out g 0 0 mn w=2u l=1u");
+    let ac = |net| tables(net, &["mismatch", "ac"], &["--probe", "v(out)"], 0);
+    // Both copies share the model draw. Compare every round-trip CSV
+    // field across the two circuits as well as across worker counts.
+    let (csv, table) = ac(deck);
+    assert_eq!(table["rows"].array().len(), 13 * 8);
+    assert!(field(&table, "rms").number() > 0.);
+    assert_eq!(csv, ac(&parallel).0);
 }
 
 #[test]
