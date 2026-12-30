@@ -2277,6 +2277,29 @@ D0 0 a dm
 }
 
 #[test]
+fn shared_rail_keeps_current_control_for_a_parallel_diode() {
+    // The off MOS has a free storage terminal. Its charge says nothing
+    // about the Shockley current in the parallel path at 405 mV.
+    let deck = Deck::new(
+        "Shared rail
+V1 a 0 PWL(0 0 10u 0.45 20u 0)
+D1 a 0 dm
+.model dm D(is=1e-14 n=1)
+M1 a 0 x 0 nch W=1u L=1u
+.model nch nmos level=1 vto=1 kp=100u
+C1 x 0 1p
+R1 x 0 1k
+.tran 1u 20u
+.meas tran i9 FIND i(V1) AT=9u
+.end",
+    );
+    for method in ["trbdf2", "be"] {
+        let (_, log) = deterministic_transient(&deck, &["--method", method]);
+        close(measurement(&log, "i9"), -63.14e-9, 0.2e-9);
+    }
+}
+
+#[test]
 fn issue_1596_charge_storage_keeps_nonlinear_supply_current_control() {
     let check = |extra: &str, args: &[&str]| {
         let deck = Deck::new(&format!(

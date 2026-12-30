@@ -4953,6 +4953,7 @@ struct NumericalPlans {
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
+    storage_controlled_currents: std::sync::OnceLock<Vec<bool>>,
     weak_floating_return: std::sync::OnceLock<bool>,
     diode_windings: std::sync::OnceLock<BTreeMap<Node, f64>>,
     rail_feeds: std::sync::OnceLock<WireDrops>,
@@ -16855,6 +16856,48 @@ impl Circuit {
             let (p, n, r) = self.core.resistors[i];
             (r == 0.).then_some((row, p, n))
         })
+    }
+
+    // A linear storage network already controls the response to a ramp.
+    // So does a MOS channel feeding a free storage node. Preserve the state
+    // interpolation check on those supplies, but never let a shared rail
+    // hide an independent nonlinear load (e.g. a diode across the source).
+    pub(crate) fn storage_controlled_current(&self, i: usize) -> bool {
+        self.core.plans.storage_controlled_currents.get_or_init(|| {
+            let mut covered = vec![false; self.core.init.len()];
+            if !self.has_storage() {
+                return covered;
+            }
+            if !self.traits().nonlinear() && !self.traits().smooth_src {
+                for (law, _) in self.startup_voltage_sources() {
+                    covered[law.row.0] = true;
+                }
+                return covered;
+            }
+            if self.core.mos1_group.is_empty() {
+                return covered;
+            }
+            let free = self.free_linear_storage();
+            let mut feeds = vec![false; covered.len()];
+            for (_, mos) in &self.core.mos1_group {
+                let [d, _, s, _] = mos.terminals;
+                for (rail, load) in [(d, s), (s, d)] {
+                    if rail != GROUND && load != GROUND && free[load.0] && self.differential(load.0) {
+                        feeds[rail.0] = true;
+                    }
+                }
+            }
+            for (law, _) in self.startup_voltage_sources() {
+                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+                if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
+                    covered[law.row.0] = feeds[rail.0];
+                }
+            }
+            for (_, branch) in self.prescribed_current_rows() {
+                covered[branch] = false;
+            }
+            covered
+        })[i]
     }
 
     pub(crate) fn drives_differentiated_charge(&self, i: usize) -> bool {

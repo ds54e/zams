@@ -7026,8 +7026,12 @@ impl Simulator {
                             // terminal charge above. Interpolating the discretized
                             // source current can amplify roundoff as h falls.
                             let interpolated = first[i] + m * (last[i] - first[i]);
-                            let scale = c.storage_state_atol(i, self.config.atol)
-                                + self.config.rtol * first[i].abs().max(last[i].abs());
+                            let atol = if c.source_branch(i) && !c.storage_controlled_current(i) {
+                                c.current_tolerance()
+                            } else {
+                                c.interpolation_atol(i, self.config.atol)
+                            };
+                            let scale = atol + self.config.rtol * first[i].abs().max(last[i].abs());
                             let scale = if c.source_branch(i) {
                                 scale.max(pulse_charge(i, first[i].abs().max(last[i].abs())) / h)
                             } else {
