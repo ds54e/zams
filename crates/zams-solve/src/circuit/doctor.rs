@@ -290,6 +290,25 @@ impl Circuit {
     pub fn switch_conductance(&self, index: usize) -> Option<f64> {
         self.switches.get(index).map(|s| 1. / s.resistance())
     }
+    /// Contact conductance at the sampled voltage or controlling branch current.
+    pub fn switch_conductance_at(&self, index: usize, x: &[f64]) -> Option<f64> {
+        let s = self.switches.get(index)?;
+        if s.hysteresis >= 0. {
+            return self.switch_conductance(index);
+        }
+        let (p, n) = s.control?;
+        let control = voltage(x, p) - voltage(x, n);
+        let (fraction, _) =
+            crate::device::SmoothSwitch::fraction(control, s.threshold, -s.hysteresis);
+        // The smooth stamp is in parallel with the fixed off-state contact.
+        let ron = if self.core.switch_branches.contains_key(&index) {
+            s.branch_ron()
+        } else {
+            s.ron
+        };
+        let off = s.roff.recip();
+        Some(off + (ron.recip() - off) * fraction)
+    }
     /// Evaluate G and F cards using the assembled control nodes, including
     /// resolved branch references and delay taps.
     pub fn controlled_currents<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = (&'a str, f64)> {

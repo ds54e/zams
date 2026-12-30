@@ -1232,3 +1232,23 @@ Cs s 0 3p
         assert!((9.5e-12..9.7e-12).contains(&cap), "{cap}");
     }
 }
+
+#[test]
+fn smooth_switch_drives_nodes_and_carries_supply_current() {
+    for switch in [
+        "Vc c 0 1.2\nS1 vdd x c 0 sw\n.model sw sw vt=0.6 vh=-0.1",
+        "Ic 0 c 1.2m\nVs c 0 0\nW1 vdd x Vs sw\n.model sw csw it=0.6m ih=-0.1m",
+    ] {
+        let deck = format!("{switch} ron=100 roff=1e13");
+        let short = format!("{deck}\nR1 x 0 1");
+        // Exclude the current switch's independent 1.2 mA control loop.
+        let doc = check("dyn_dcpath", &short, &["--i-min", "2m"], 1);
+        assert_eq!(doc["summary"]["violations"].number(), 2.);
+        check("dyn_highz", &format!("{deck}\nC1 x 0 1p"), &[], 0);
+        // At the transition center half the on conductance gives about 5 mA.
+        let middle = short.replace("1.2", "0.6");
+        check("dyn_dcpath", &middle, &["--i-min", "4m"], 1);
+        check("dyn_dcpath", &middle, &["--i-min", "6m"], 0);
+        check("dyn_dcpath", &short.replace("1.2", "0.1"), &[], 0);
+    }
+}

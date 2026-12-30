@@ -536,7 +536,7 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
                 }
                 's' | 'w' => {
-                    let g = c.switch_conductance(index);
+                    let g = c.switch_conductance_at(index, x);
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
                 }
                 'd' => c.diode_bias(index, x).map_or_else(
