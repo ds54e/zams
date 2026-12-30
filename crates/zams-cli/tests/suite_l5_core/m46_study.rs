@@ -2908,3 +2908,125 @@ fn faults_dc_requires_a_dc_card() {
     c.write("plan.json", plan);
     c.check(&["study", "faults", "plan.json", "--json"], 0);
 }
+
+#[test]
+fn issue_1457_faults_restore_data_columns_between_injections() {
+    let c = Case::new();
+    c.write(
+        "d.sp",
+        "one data row
+.param r=1k g=1
+V1 in 0 1
+R1 in out {r}
+R2 out 0 1k
+R3 out 0 {1meg*g}
+.data d r
+1k
+.enddata
+.dc V1 0 1 0.5 sweep data=d
+.end\n",
+    );
+    c.write(
+        "plan.json",
+        r#"{"deck":"d.sp","analysis":"dc","probe":"v(out)",
+        "detect_delta":0.1,"min_coverage":0.6,"faults":[
+        {"name":"before","kind":"param","param":"g","value":2},
+        {"name":"r3k","kind":"param","param":"r","value":3000},
+        {"name":"after","kind":"param","param":"g","value":2}]}"#,
+    );
+    let out = c.check(&["study", "faults", "plan.json", "--json"], 1);
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let summary = &doc["summary"];
+    let rows = summary["faults"].array();
+    assert_eq!(rows[0]["value"].number(), rows[2]["value"].number());
+    assert_eq!(rows[1]["status"].string(), "detected");
+    assert_eq!(summary["fault_summary"]["coverage"].number(), 1. / 3.);
+}
+
+#[test]
+fn issue_1463_noise_mask_does_not_change_other_calculations() {
+    let c = Case::new();
+    c.write(
+        "n.sp",
+        "rising noise
+.subckt dut in out
+R1 in out 1k
+L1 out 0 100u
+.ends
+V1 in 0 DC 0 AC 1
+Xdut in out dut
+.noise v(out) V1 dec 2 1k 100meg
+.end\n",
+    );
+    let test = r#"{"name":"n","analysis":"noise","netlist":"n.sp",
+        "capture":[{"name":"p","kind":"psd","probe":"output_psd","unit":"V^2/Hz","grid":[1e3,1e5,1e6,1e7]}],
+        "calc":[{"name":"at1meg","op":"value","input":"p","index":2},
+                {"name":"avg","op":"mean","input":"p"}]}"#;
+    let specs = r#"{"name":"at1meg","test":"n","calc":"at1meg","max":1e-18},
+                   {"name":"avg","test":"n","calc":"avg","max":1}"#;
+    let mask = r#",{"name":"m","op":"mask","input":"p","unit":"V^2/Hz","mask":[[1e3,-100],[1e4,-100],[2e4,-100],[1e7,-100]]}"#;
+    let masked = test.strip_suffix("]}").unwrap().to_owned() + mask + "]}";
+    let before = c.run(&manifest(test, specs, 1), "before", 1);
+    let after = c.run(&manifest(&masked, specs, 1), "after", 1);
+    for i in 0..2 {
+        let mean = |report: &Json| report["overall"]["specs"].array()[i]["mean"].number();
+        assert_eq!(mean(&before), mean(&after));
+    }
+    // A breakpoint cannot make an out-of-range capture index valid.
+    c.write(
+        "study.json",
+        manifest(&masked.replace(r#""index":2"#, r#""index":4"#), specs, 1),
+    );
+    c.check(&["study", "run", "study.json", "--out", "invalid"], 3);
+}
+
+#[test]
+fn issue_1463_deck_noise_grid_survives_report_and_mask_removal() {
+    let c = Case::new();
+    // Put the pole inside the 100–200 Hz sweep so a 125 Hz sample changes
+    // both the second value and the mean if it leaks into the capture.
+    c.write("n.sp", DECK.replace("C1 out 0 1p", "C1 out 0 2u"));
+    let study = |mask| {
+        let test = format!(
+            r#"{{"name":"n","analysis":"noise","netlist":"n.sp",
+                "capture":[{{"name":"p","kind":"psd","probe":"output_psd","unit":"V^2/Hz"}}],
+                "calc":[{{"name":"at200","op":"value","input":"p","index":1}},
+                        {{"name":"avg","op":"mean","input":"p"}}{mask}]}}"#
+        );
+        manifest(
+            &test,
+            r#"{"name":"at200","test":"n","calc":"at200","min":0},
+               {"name":"avg","test":"n","calc":"avg","min":0}"#,
+            1,
+        )
+    };
+    let results =
+        |report: &Json| [0, 1].map(|i| report["overall"]["specs"].array()[i]["mean"].number());
+    let check_lock = |dir: &str, solved: &[f64]| {
+        let lock = c.bytes(&format!("{dir}/study.lock.json"));
+        let lock = json::parse(std::str::from_utf8(&lock).unwrap());
+        let test = &lock["tests"].array()[0];
+        let grid = |g: &Json| g.array().iter().map(Json::number).collect::<Vec<_>>();
+        assert_eq!(grid(&test["noise_grid"]), [100., 200.]);
+        assert_eq!(grid(&test["grids"].array()[0]), solved);
+    };
+    let expected = results(&c.run(&study(""), "plain", 0));
+    assert!(expected[0] > 0. && expected[0] < expected[1]);
+    check_lock("plain", &[100., 200.]);
+
+    let mask = r#",{"name":"m","op":"mask","input":"p","unit":"V^2/Hz","mask":[[100,-100],[125,-100],[200,-100]]}"#;
+    assert_eq!(results(&c.run(&study(mask), "out", 0)), expected);
+    check_lock("out", &[100., 125., 200.]);
+    let ledgers = c.ledgers("out", "n");
+    let check_report = |args: &[&str]| {
+        let output = c.check(args, 0);
+        let report = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(results(&report), expected);
+    };
+    check_report(&["study", "report", "out"]);
+    c.write("study.json", study(""));
+    check_report(&["study", "run", "study.json", "--out", "out", "--resume"]);
+    check_lock("out", &[100., 125., 200.]);
+    assert_eq!(c.ledgers("out", "n"), ledgers);
+    check_report(&["study", "report", "out"]);
+}

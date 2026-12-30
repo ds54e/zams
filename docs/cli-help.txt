@@ -578,7 +578,9 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   Omit the list before another flag to use top-level parameters except nf, m, nfin, temp and temper.
   --diffusion-depth METRES derives MOS junction geometry. --profile adds work timings.
   --analysis dc (default), ac (magnitude at --start HZ), noise (PSD at --start HZ --source NAME),
-  tran (terminal voltage or rise(NODE,LEVEL)/fall(NODE,LEVEL)), stb (pm;ugbw using .stb).
+  tran (terminal voltage or rise(NODE,LEVEL)/fall(NODE,LEVEL)), stb (pm;ugbw;gm using .stb).
+  STB reports the lowest phase margin (pm), its unity gain frequency in Hz (ugbw)
+  and the lowest gain margin (gm).
   --values skips gradients. Use --set NAME=VALUE, --temp C, --threads N or --parasitics FILE.
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
   zams sens DECK --spef [--parasitics FILE] [--json] [--top N] ranks extracted wires.
@@ -1338,9 +1340,9 @@ Sample independent realizations of the deck parameters.
                        Use --analysis dc for .meas dc on a deck with a .dc sweep.
   --uic                 Skip DC initialization for --analysis tran, as in sim.
 DC (OP or one .dc axis) and tran report final probes and/or all matching .meas cards. AC reports the
-final probe magnitude and/or .meas ac. STB uses the deck injection probe and reports the first
-phase_margin_deg by default. --probe can select unity_gain_hz, phase_crossing_hz, gain_margin_db,
-phase_margin_deg, or a final magnitude, phase_deg, real(T) or imag(T).
+final probe magnitude and/or .meas ac. STB reports the lowest phase_margin_deg by default.
+Each margin uses its own worst crossing and frequency. --probe can select unity_gain_hz,
+phase_crossing_hz, gain_margin_db, phase_margin_deg, or a final magnitude, phase_deg, real(T) or imag(T).
 HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or an HB card).
   --harmonic H,...      Distinct HB bins (default 1). Each gives normalized hN_real, hN_imag,
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.

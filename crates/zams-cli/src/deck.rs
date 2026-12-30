@@ -1931,13 +1931,18 @@ impl<'a> DeckPlan<'a> {
             .unwrap_or(0);
         // Every chunk uses the same sweep shape. Only the trial draws
         // and their output indices start at --firstrun.
+        let variation = crate::spectre::statistics::Variation::parse(
+            flags.get("--variation").map_or("all", String::as_str),
+        )?;
         let key = crate::front::DrawKey::new(seed, 0);
         let build = |grid_key: crate::front::DrawKey| {
             crate::front::Template::with_pins(
                 cards,
                 seed,
                 parasitics.clone().filter(|rc| rc.needs_binding()),
-                grid_key.in_island(&cards.draw_island),
+                grid_key
+                    .with_variation(Some(variation))
+                    .in_island(&cards.draw_island),
             )
         };
         let template = match build(grid.map_or(key, |ledger| key.frozen(ledger))) {
@@ -2037,9 +2042,7 @@ impl<'a> DeckPlan<'a> {
             resample_params: cards.statistics.is_some() || spice_draws,
             mismatch: &cards.mismatch,
             statistics: cards.statistics.as_deref(),
-            variation: crate::spectre::statistics::Variation::parse(
-                flags.get("--variation").map_or("all", String::as_str),
-            )?,
+            variation,
             inputs,
             models: Default::default(),
             sourcepath: &cards.preloaded.sourcepath,
@@ -2269,7 +2272,7 @@ impl<'a> DeckPlan<'a> {
                 trial
             });
         let elaborate = || {
-            let key = key.in_island(self.draw_island);
+            let key = key.with_variation(variation).in_island(self.draw_island);
             let mut inputs = self.inputs.clone();
             let (sampled, coordinates) =
                 match (spectre.and_then(|t| t.sampling.as_ref()), stats.as_ref()) {

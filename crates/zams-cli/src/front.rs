@@ -4157,17 +4157,31 @@ impl<'a> Template<'a> {
         Err(format!("missing outer dc axis {axis}").into())
     }
 
+    // Probe-only MC exposes each bias. A DC measurement needs the entire
+    // inline scan, and mismatch reports the coordinate inside its table.
+    pub(crate) fn reduce_parameter_curve(&self) -> bool {
+        self.cards.invocation.command == Some("dcmatch")
+            || self.cards.scalar_dc
+                && self.cards.spectre.iter().any(|t| {
+                    t.measurements
+                        .iter()
+                        .any(|(args, ..)| split(args).0.eq_ignore_ascii_case("dc"))
+                })
+    }
+
     // Schedule one trial per outer point. Each trial owns all bias
     // samples on its inner DC curve, including repeated LIST entries.
     pub(crate) fn scalar_points(&self) -> Result<Vec<usize>> {
         let mut points = Vec::new();
         let mut i = 0;
         while i < self.point_count() {
-            // Scalar DC reports one row per inline parameter value, in
-            // the same corner and curve order as the direct DC table.
             if self.cards.scalar_dc {
                 if let Some(curve) = self.parameter_curve(i, false)? {
-                    points.extend(curve.points);
+                    if self.reduce_parameter_curve() {
+                        points.push(i);
+                    } else {
+                        points.extend(curve.points);
+                    }
                     i = curve.next;
                     continue;
                 }
@@ -4245,7 +4259,9 @@ impl<'a> Template<'a> {
                 .chain(
                     self.rows
                         .into_iter()
-                        .flat_map(|r| r.labels())
+                        .flat_map(|r| r.axes())
+                        .filter(|a| !(scalar && a.dc_parameter && self.reduce_parameter_curve()))
+                        .flat_map(|a| a.name.iter().chain(&a.columns))
                         .chain(
                             self.grid()
                                 .axes()
@@ -4592,7 +4608,7 @@ impl<'a> Template<'a> {
         variation: Variation,
     ) -> Result<Env> {
         let (case, point, alter) = self.case(index)?;
-        let key = self.draw_key(run);
+        let key = self.draw_key(run).with_variation(Some(variation));
         let mut coordinates = if let Some(stats) = case
             .spectre_at(point)?
             .and_then(|t| t.statistics.as_deref())

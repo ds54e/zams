@@ -1407,22 +1407,23 @@ impl StabilityTrace {
 
     /// Keep each minimum signed margin paired with its own crossing.
     /// On ties retain the earlier crossing in the sweep.
+    pub(super) fn keep_lowest(best: &mut [Option<f64>; 4], row: [Option<f64>; 8]) {
+        let [.., unity, pm, crossing, gm] = row;
+        if pm.is_some_and(|m| best[1].is_none_or(|old| m < old)) {
+            [best[0], best[1]] = [unity, pm];
+        }
+        if gm.is_some_and(|m| best[3].is_none_or(|old| m < old)) {
+            [best[2], best[3]] = [crossing, gm];
+        }
+    }
+
     pub(super) fn lowest_margins(
         hz: &[f64],
         sweep: impl FnMut(&[f64]) -> zams_solve::Result<Vec<zams_solve::StabilityPoint>>,
     ) -> Result<[Option<f64>; 4]> {
-        let mut phase = (None, None);
-        let mut gain = (None, None);
-        Self::default().batch(hz, sweep, |_, row| {
-            let [.., unity, pm, crossing, gm] = row;
-            if pm.is_some_and(|m| phase.1.is_none_or(|best| m < best)) {
-                phase = (unity, pm);
-            }
-            if gm.is_some_and(|m| gain.1.is_none_or(|best| m < best)) {
-                gain = (crossing, gm);
-            }
-        })?;
-        Ok([phase.0, phase.1, gain.0, gain.1])
+        let mut best = [None; 4];
+        Self::default().batch(hz, sweep, |_, row| Self::keep_lowest(&mut best, row))?;
+        Ok(best)
     }
 
     pub(super) fn directed_batch(

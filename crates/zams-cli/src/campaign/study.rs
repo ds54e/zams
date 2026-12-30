@@ -91,6 +91,7 @@ struct Job<'a> {
     plans: &'a [DeckPlan<'a>],
     index: usize,
     grids: Grids,
+    noise_grid: Vec<f64>,
     sweep: Sweep,
     params: storage::Parameters,
     inputs: BTreeSet<PathBuf>,
@@ -420,7 +421,7 @@ fn prepare<'a>(
     }
     let (_, (source, _)) = &b.inputs[0];
     let mut files = ordered_inputs(&b.corner, source, &inputs, &libraries)?;
-    let grids = t.grids(deck)?;
+    let (grids, noise_grid) = t.grids(deck)?;
     let sweep = if t.params.is_empty() {
         Sweep::new()
     } else {
@@ -467,6 +468,7 @@ fn prepare<'a>(
             plans,
             index,
             grids,
+            noise_grid,
             sweep,
             params: Default::default(),
             inputs,
@@ -530,11 +532,12 @@ fn execute(
             for index in indices {
                 let (job, location) = prepare(s, test, b, p, index, &mut sites)?;
                 if jobs.is_empty() {
-                    snapshot.grids = job.grids.clone()
-                } else if snapshot.grids != job.grids {
+                    snapshot.grids = job.grids.clone();
+                    snapshot.noise_grid = job.noise_grid.clone();
+                } else if snapshot.grids != job.grids || snapshot.noise_grid != job.noise_grid {
                     return Err("capture grid differs across points".into());
                 }
-                let width = test.validate_grids(&job.grids)?;
+                let width = test.validate_grids(&snapshot)?;
                 words += (width + test.params.len()) as u64
                     * s.runs.next_multiple_of(CHUNK_TRIALS as u64);
                 if words > 1 << 26 {
