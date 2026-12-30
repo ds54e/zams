@@ -6192,3 +6192,47 @@ R1 a 0 50
         .any(|d| d["code"].string() == "NPORT_OUT_OF_BAND"
             && d["message"].string().contains("5.013e9 Hz")));
 }
+
+#[test]
+fn issue_1508_nport_resolves_milliohm_supply_impedance() {
+    use zams_solve::Complex64 as Z;
+    let bench = Bench::new();
+    let impedance = |hz: f64| {
+        let w = std::f64::consts::TAU * hz;
+        let one = Z::new(1., 0.);
+        let mut y = one / Z::new(1e-3, w * 20e-9);
+        if w > 0. {
+            for (r, l, c) in [
+                (10e-3, 3e-9, 330e-6),
+                (1.25e-3, 0.125e-9, 40e-6),
+                (1e-3, 0.03e-9, 1e-6),
+            ] {
+                y += one / Z::new(r, w * l - 1. / (w * c));
+            }
+        }
+        one / y
+    };
+    for reference in [50., 0.1] {
+        let mut data = format!("# HZ S RI R {reference}\n");
+        let z0 = Z::new(reference, 0.);
+        for hz in std::iter::once(0.).chain((0..=150).map(|i| 10f64.powf(3. + i as f64 / 30.))) {
+            let z = impedance(hz);
+            let s = (z - z0) / (z + z0);
+            data.push_str(&format!("{hz} {} {}\n", s.re, s.im));
+        }
+        fs::write(bench.0.join("supply.s1p"), data).unwrap();
+        let deck = "supply\nI1 0 a dc 0 ac 1\nY1 a 0 nport file=\"supply.s1p\"\n.ac dec 1 10k 100meg\n.end";
+        let rows = csv(&success(bench.analysis(
+            "ac",
+            "z.sp",
+            deck,
+            &["--probe", "v(a)"],
+        )));
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let expected = impedance(row[0]);
+            let error = (Z::new(row[1], row[2]) - expected).abs() / expected.abs();
+            assert!(error < 0.01, "Z0={reference} row={row:?} error={error}");
+        }
+    }
+}

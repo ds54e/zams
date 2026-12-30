@@ -147,7 +147,9 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   to project each measured matrix onto the unit spectral-norm ball.
   The same option works on Spectre nport instances. Strict fits must
   reach −60 dB relative RMS error. Clipped fits must reach −50 dB against
-  the projected samples. Both the total and the worst entry must pass
+  the projected samples. The total and each entry must pass. For reflections,
+  the same limit applies to the normalized terminal voltage and current
+  (`1 + Sii` and `1 − Sii`) near shorts and opens. These checks apply
   on the training grid and on every fifth interior sample reserved for
   validation in captures of six or more frequencies. The fitter discards
   inferred port delays that shift phase by at most 1e-12 radians across
