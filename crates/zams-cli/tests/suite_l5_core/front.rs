@@ -19564,3 +19564,59 @@ endmodule"#,
         }
     }
 }
+
+#[test]
+fn issue_1602_default_level_uses_the_same_breakdown_law() {
+    let deck = Deck::new("");
+    let sweep = |source: &str, card: &str, dc: &str, probe: &str| {
+        let run = |level: &str| {
+            deck.write(
+                "test.sp",
+                &format!("clamp\n{source}\nD1 0 k dz\n.model dz d({card} {level})\n.dc {dc}\n.end"),
+            );
+            output(deck.run("dc", &["--probe", probe]))
+        };
+        let csv = run("");
+        assert_eq!(csv, run("level=1"));
+        csv.lines()
+            .skip(1)
+            .map(|row| row.rsplit(',').next().unwrap().parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let v = sweep(
+        "I1 0 k 1m",
+        "is=1e-13 bv=5.1 ibv=1m",
+        "temp 215 223 2",
+        "v(k)",
+    );
+    assert!(v.windows(2).all(|p| (p[1] - p[0]).abs() < 0.1), "{v:?}");
+    close(v[2], 5.2512, 0.002);
+    // Place IBV = IS * BV / VT at 27 C and straddle it by a microkelvin.
+    // A finite onset iteration must also join the unshifted branch.
+    let isat = 1e-3 * (1.380649e-23 / 1.602176634e-19 * 300.15) / 5.1;
+    let knee = sweep(
+        "I1 0 k 1m",
+        &format!("is={isat} bv=5.1 ibv=1m"),
+        "temp 26.999999 27.000001 1u",
+        "v(k)",
+    );
+    assert!(
+        knee.windows(2).all(|p| (p[1] - p[0]).abs() < 1e-4),
+        "{knee:?}"
+    );
+    let i = sweep(
+        "V1 k 0 40",
+        "is=1e-7 n=1.05 rs=0.05 bv=40 ibv=0.5m",
+        "V1 39 41 0.5",
+        "i(V1)",
+    );
+    close(i[2], -346.1e-6, 0.2e-6);
+    // IS(T) underflows here. The directly calibrated breakdown remains.
+    let cold = sweep(
+        "V1 k 0 5.1",
+        "is=1e-13 bv=5.1 ibv=1m",
+        "temp -260 -260 1",
+        "i(V1)",
+    );
+    close(cold[0], -1e-3, 1e-10);
+}

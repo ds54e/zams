@@ -60,6 +60,8 @@ pub(crate) struct Breakdown {
     pub amplitude: f64,
     pub zero_exp: f64,
     pub normalization: f64,
+    // Derivatives of the level-one onset with respect to ln(IS), ln(N VT).
+    pub onset_partials: [f64; 2],
 }
 
 // The avalanche model continues linearly beyond its reverse overdrive
@@ -94,7 +96,17 @@ impl Breakdown {
             amplitude,
             zero_exp: u.exp(),
             normalization,
+            onset_partials: [0.; 2],
         })
+    }
+
+    pub fn set_level_one_onset(&mut self, isat: f64, vt: f64, kelvin: f64) -> crate::Result<()> {
+        (self.bv, self.onset_partials) =
+            avalanche_onset(self.bv, self.ibv, isat, vt, K_OVER_Q * kelvin);
+        if !self.bv.is_finite() {
+            return Err(crate::error("invalid scaled diode breakdown onset"));
+        }
+        Ok(())
     }
 
     // Positive overdrive, reverse current magnitude and slope. Share the
@@ -464,8 +476,15 @@ pub(crate) fn junction_tangent(
     breakdown: Option<Breakdown>,
     level_one: bool,
 ) -> (f64, f64, f64) {
-    if level_one && v < -3. * vt {
-        let (i, g) = reverse_leakage(v, isat, vt);
+    if level_one {
+        if v >= -3. * vt {
+            return diode_tangent(v, isat, vt);
+        }
+        let (i, g) = if let Some(b) = breakdown.filter(|b| v < -b.bv) {
+            avalanche_tangent(v, b.bv, isat, vt)
+        } else {
+            reverse_leakage(v, isat, vt)
+        };
         return (v, i, g);
     }
     let forward = diode_tangent(v, isat, vt);
@@ -497,7 +516,17 @@ pub(crate) fn junction_curvature(
     breakdown: Option<Breakdown>,
     level_one: bool,
 ) -> f64 {
-    if level_one && v < -3. * vt {
+    if level_one {
+        if v >= -3. * vt {
+            return diode_tangent(v, isat, vt).2 / vt;
+        }
+        if let Some(b) = breakdown.filter(|b| v < -b.bv) {
+            return if -(v + b.bv) / vt < AVALANCHE_LIMIT {
+                -avalanche_tangent(v, b.bv, isat, vt).1 / vt
+            } else {
+                0.
+            };
+        }
         return -4. * reverse_leakage(v, isat, vt).1 / v;
     }
     let mut curvature = diode_tangent(v, isat, vt).2 / vt;
@@ -1027,24 +1056,45 @@ struct Avalanche {
     direct: Option<Breakdown>,
 }
 
+// The compact and area/sidewall laws share the SPICE onset correction.
+// Differentiate the same iteration, including its finite iteration limit.
+fn avalanche_onset(bv: f64, ibv: f64, isat: f64, vtb: f64, vt: f64) -> (f64, [f64; 2]) {
+    if isat == 0. || ibv / isat <= bv / vt {
+        return (bv, [0.; 2]);
+    }
+    let ratio = ibv / isat;
+    // At the leakage boundary the fixed point is BV and convergence is
+    // slow. Start there so even a finite iteration joins the unshifted law.
+    let mut onset = bv;
+    let mut di = 0.;
+    let mut dv = 0.;
+    for _ in 0..25 {
+        let r = ratio - onset / vt;
+        let next = bv - vtb * r.ln_1p();
+        let gain = vtb / (1. + r);
+        di = gain * (ratio + di / vt);
+        dv = next - bv + gain * (dv / vt);
+        if next == onset {
+            break;
+        }
+        onset = next;
+    }
+    (onset, [di, dv])
+}
+
+fn avalanche_tangent(v: f64, onset: f64, isat: f64, vt: f64) -> (f64, f64) {
+    let z = -(v + onset) / vt;
+    let e = isat * z.min(AVALANCHE_LIMIT).exp();
+    (-e * (1. + (z - AVALANCHE_LIMIT).max(0.)), e / vt)
+}
+
 impl Avalanche {
     fn new(bv: f64, ibv: f64, isat: f64, vtb: f64, vt: f64) -> crate::Result<Self> {
         super::positive_parameter("diode nbv", "thermal voltage", vtb)?;
         if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv < 0. {
             return Err(crate::error("invalid scaled diode breakdown parameters"));
         }
-        let mut onset = bv;
-        if isat > 0. && ibv > isat * bv / vt {
-            let ratio = ibv / isat;
-            onset = bv - vtb * ratio.ln_1p();
-            for _ in 0..25 {
-                let next = bv - vtb * (ratio - onset / vt).ln_1p();
-                if next == onset {
-                    break;
-                }
-                onset = next;
-            }
-        }
+        let (onset, _) = avalanche_onset(bv, ibv, isat, vtb, vt);
         // Without bottom or sidewall leakage no onset shift can scale IS
         // to IBV. Use the directly calibrated law on the bottom junction.
         let direct = if isat == 0. && ibv > 0. {
@@ -1132,9 +1182,7 @@ impl JunctionLaw {
             let (_, i, g) = diode_tangent(v, self.isat, self.vt);
             (i, g)
         } else if let Some(a) = self.avalanche.filter(|a| v < -a.onset) {
-            let z = -(v + a.onset) / a.vt;
-            let e = self.isat * z.min(AVALANCHE_LIMIT).exp();
-            (-e * (1. + (z - AVALANCHE_LIMIT).max(0.)), e / a.vt)
+            avalanche_tangent(v, a.onset, self.isat, a.vt)
         } else {
             reverse_leakage(v, self.isat, self.vt)
         };

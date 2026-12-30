@@ -923,15 +923,21 @@ enum DiodeLaw {
 fn diode_instance(card: &ModelCard, args: &[&str]) -> Result<(InstanceValues<6>, DiodeLaw)> {
     let instance = instance_values(args, &["area", "pj", "m", "off", "temp", "dtemp"])?;
     let basic = |k: &str| BASIC_DIODE_PARAMETERS.contains(&k);
+    let unit_area = instance
+        .get("area")
+        .copied()
+        .unwrap_or_else(|| card.get("area", 1.))
+        == 1.;
     let law = if card.value("is") != Some(0.)
-        && instance.get("area").is_none_or(|&v| v == 1.)
+        && card.value("bv").is_none()
+        && unit_area
         && !instance.contains_key("pj")
         && card.numeric.iter().all(|(k, _)| basic(k))
     {
         DiodeLaw::Basic
     } else if card.get("level", 1.) == 1.
         && card.get("is", 1e-14) > 0.
-        && card.value("bv").is_none()
+        && (card.value("bv").is_none() || unit_area)
         && !instance.contains_key("pj")
         && card
             .numeric

@@ -195,10 +195,18 @@ fn invalid_parasitics_are_rejected() {
 #[test]
 fn reverse_bias_sensitivities_follow_the_calibrated_current() -> Result<()> {
     // Use a low BV so both reverse leakage and avalanche affect the derivatives.
-    let params = [8e-6, 0.03, 47.];
+    check_breakdown_partials([8e-6, 0.03, 47.], -0.038, 0.035, 1e-4)
+}
+
+#[test]
+fn level_one_avalanche_onset_partials_match_finite_differences() -> Result<()> {
+    check_breakdown_partials([1e-7, 0.027, 47.], -40., 40., 5e-4)
+}
+
+fn check_breakdown_partials(params: [f64; 3], bias: f64, bv: f64, ibv: f64) -> Result<()> {
     let build = |[isat, vt, rs]: [f64; 3]| {
         parse_netlist(&format!(
-            "* reverse bias\nV1 a 0 -0.038 AC 1\nD1 a 0 z\n.model z D(IS={isat} N={} RS={rs} BV=0.035 IBV=100u)",
+            "* reverse bias\nV1 a 0 {bias} AC 1\nD1 a 0 z\n.model z D(IS={isat} N={} RS={rs} BV={bv} IBV={ibv})",
             vt / (1.380649e-23 / 1.602176634e-19 * 300.15)
         ))
     };

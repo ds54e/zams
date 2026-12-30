@@ -757,8 +757,26 @@ pub(super) fn diode_partials(
     let mut rhs_vt = (g * dv + current * d.log_is_scale) / d.nominal_vt;
     let stored = |v| if tt == 0. { 0. } else { tt * v };
     let (mut conductance_is, mut conductance_vt) = (dg_dis, dg_dvt);
-    if let Some(b) = d.breakdown.filter(|_| !reverse) {
-        if b.unshifted {
+    if let Some(b) = d
+        .breakdown
+        .filter(|b| !d.level_one || (reverse && dv < -b.bv))
+    {
+        if reverse {
+            let (_, i, g) = crate::device::junction_tangent(dv, d.unit_isat, d.vt, Some(b), true);
+            let z = -(dv + b.bv) / d.vt;
+            let [di, dv] = b.onset_partials;
+            let dz_is = -di / d.vt;
+            let dz_vt = (di * d.log_is_scale - dv) / d.vt - z;
+            let slope = if z < crate::device::AVALANCHE_LIMIT {
+                g
+            } else {
+                0.
+            };
+            rhs_is = (g * d.vt * dz_is - i) / d.nominal_is;
+            rhs_vt = (g * d.vt * dz_vt + i * d.log_is_scale) / d.nominal_vt;
+            conductance_is = (g + slope * dz_is) / d.nominal_is;
+            conductance_vt = (slope * dz_vt - g * (1. + d.log_is_scale)) / d.nominal_vt;
+        } else if b.unshifted {
             // I = I_forward - I_rev(over), G = G_forward + G_rev(over).
             // Both branches scale with IS, including the linear tail.
             if let Some((over, i_rev, g_rev)) = b.unshifted_tangent(dv, d.vt) {

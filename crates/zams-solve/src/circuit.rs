@@ -3068,7 +3068,6 @@ impl CircuitBuilder {
         log_is_scale: f64,
         copies: f64,
     ) -> Result<()> {
-        let level_one = model.foundry.is_some();
         let unit_area = model.foundry.map_or(1., |p| p.area);
         let area = crate::device::diode_area(unit_area, copies)?;
         let unit_isat = model.isat * unit_area * log_is_scale.exp();
@@ -3079,9 +3078,21 @@ impl CircuitBuilder {
         if !isat.is_finite() {
             return Err(error("invalid scaled diode parameters"));
         }
+        // Use the nominal knee to keep the law fixed across temperature.
+        // Below it, or if IS(T) underflows, calibrate directly at -BV.
+        let level_one = model.foundry.is_some()
+            && model
+                .breakdown
+                .is_none_or(|(bv, _)| unit_isat > 0. && bv > 3. * model.vt);
         let breakdown = model
             .breakdown
-            .map(|(bv, ibv)| Breakdown::new(bv, ibv, unit_isat, vt))
+            .map(|(bv, ibv)| -> Result<_> {
+                let mut b = Breakdown::new(bv, ibv, unit_isat, vt)?;
+                if level_one {
+                    b.set_level_one_onset(unit_isat, vt, kelvin)?;
+                }
+                Ok(b)
+            })
             .transpose()?;
         if !model.rs.is_finite() || model.rs < 0. {
             return Err(error("diode RS must be finite and nonnegative"));
@@ -3967,7 +3978,9 @@ impl CircuitBuilder {
             .iter()
             .any(|(p, n, s)| !valid(*p) || !valid(*n) || !s.valid())
             || self.diodes.iter().any(|d| {
-                let valid_is = d.isat > 0. || (d.area == 0. && d.isat == 0.);
+                let breakdown_only =
+                    d.breakdown.is_some() && d.nominal_is > 0. && d.unit_isat == 0.;
+                let valid_is = d.isat > 0. || (d.isat == 0. && (d.area == 0. || breakdown_only));
                 !valid(d.p) || !valid(d.n) || !(valid_is && d.vt > 0.)
             })
             || self.switches.iter().enumerate().any(|(i, s)| {
