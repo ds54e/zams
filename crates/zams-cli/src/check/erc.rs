@@ -503,7 +503,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         && parts.iter().any(|p| p.kind == 'm');
     if dynamic || transient_bulk {
         let run = || -> Result<()> {
-            let (_, stop) = deck.tran.ok_or("dynamic ERC requires a .tran trajectory")?;
+            let (_, mut stop) = deck.tran.ok_or("dynamic ERC requires a .tran trajectory")?;
+            if report.rules.contains_key(&SLEW)
+                && c.next_break(stop) == Some(stop.next_up())
+                && pwl_jump_at_stop(&deck, stop)?
+            {
+                stop = stop.next_up();
+            }
             let mut config = deck.transient_config()?;
             config.osdi_workers = workers;
             if stop < l.t {
@@ -519,10 +525,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let mut monitor = Monitor::new(&parts, &sim.circuit, &l, &mut report);
             monitor.observe(&parts, &sim, None, &l, &mut report)?;
             while sim.time < stop {
+                let before = sim.x.clone();
                 let (step, _) = sim.step(stop)?;
                 resistance.check_endpoint(&sim, &step)?;
                 for band in &mut monitor.bands {
-                    band.slew(&step, &parts, &sim.circuit, &l, &mut report);
+                    band.slew(&step, &before, &parts, &sim, &l, &mut report);
                 }
                 monitor.observe(&parts, &sim, Some(&step), &l, &mut report)?;
             }
@@ -539,6 +546,26 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     report.finish()
+}
+
+// PWL stamps preserve coefficient rounding for replay, while .tran uses
+// decimal scaling. Include a jump stamped one ulp late only when its bound
+// time equals TSTOP. A genuinely later knot must stay outside the window.
+fn pwl_jump_at_stop(deck: &deck::LoadedDeck, stop: f64) -> Result<bool> {
+    for e in deck.elements() {
+        let Some(zams_solve::Source::Pwl(points)) = e.pwl()? else {
+            continue;
+        };
+        let first = points.partition_point(|&(t, _)| t <= stop);
+        let end = points.partition_point(|&(t, _)| t <= stop.next_up());
+        if end > first + 1 && points[first].1 != points[end - 1].1 {
+            let time = e.args.iter().skip_while(|s| *s != "pwl").nth(1 + 2 * first);
+            if time.is_some_and(|s| crate::expr::scalar(s).ok() == Some(stop)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 type Graph<'a> = BTreeMap<&'a str, Vec<&'a str>>;
@@ -1499,26 +1526,35 @@ impl SlewBand {
     fn slew(
         &mut self,
         step: &DenseStep,
+        before: &[f64],
         parts: &[Part],
-        c: &Circuit,
+        sim: &zams_solve::Simulator,
         l: &Limits,
         out: &mut Report,
     ) {
         let (low, high) = (self.base + 0.1 * l.vdd, self.base + 0.9 * l.vdd);
-        for (name, node) in c.named_nodes().filter(|(n, _)| l.selected(n)) {
+        for (name, node) in sim.circuit.named_nodes().filter(|(n, _)| l.selected(n)) {
             // Split the dense quadratic at its vertex so each bracket is monotone.
             let at = |u| step.node_at(node, u);
             let (y0, ym, y1) = (at(0.), at(0.5), at(1.));
             let a = 2. * (y1 + y0 - 2. * ym);
             let vertex = (a + y0 - y1) / (2. * a);
-            let mut cuts = vec![0.];
-            if vertex > 0. && vertex < 1. {
-                cuts.push(vertex);
-            }
-            cuts.push(1.);
-            for w in cuts.windows(2) {
-                let (u, v) = (w[0], w[1]);
-                let (left, right) = (at(u), at(v));
+            let (turn, peak) = if vertex > 0. && vertex < 1. {
+                (vertex, at(vertex))
+            } else {
+                (1., y1)
+            };
+            // Projection may change the voltage at either boundary. Feed
+            // those jumps through the same edge tracker at zero elapsed time.
+            for (u, left, v, right) in [
+                (0., voltage(before, node), 0., y0),
+                (0., y0, turn, peak),
+                (turn, peak, 1., y1),
+                (1., y1, 1., voltage(&sim.x, node)),
+            ] {
+                if left == right {
+                    continue;
+                }
                 let rising = right > left;
                 let (entry, exit) = if rising { (low, high) } else { (high, low) };
                 // A node initially inside the band can be held before it
@@ -1526,8 +1562,7 @@ impl SlewBand {
                 // entry through reversals until the signal leaves the band.
                 // Filter ripple by total excursion, not by the voltage change
                 // per solver step, which shrinks as the mesh is refined.
-                if right != left
-                    && (left == entry || (low < left && left < high))
+                if (left == entry || (low < left && left < high))
                     && self
                         .transitions
                         .get(name)
@@ -1563,6 +1598,9 @@ impl SlewBand {
                     let (mut lo, mut hi) = (u, v);
                     for _ in 0..52 {
                         let mid = (lo + hi) * 0.5;
+                        if mid == lo || mid == hi {
+                            break;
+                        }
                         if (at(mid) < target) == rising {
                             lo = mid
                         } else {

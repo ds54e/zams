@@ -1316,3 +1316,39 @@ fn dyn_highz_dates_hysteretic_switches_at_the_control_crossing() {
         assert!((d["checks"].array()[1]["t_s"].number() - 300e-9).abs() < 1e-12);
     }
 }
+
+#[test]
+fn slew_counts_crossings_at_pwl_and_switch_jumps() {
+    let args = [
+        "check", "--erc", "test.sp", "--rules", "slew", "--node", "x",
+    ];
+    let pwl = |points: &str| format!("VDD vdd 0 1\nV1 x 0 pwl({points})\nR1 x 0 1k");
+    let deck = |body: &str| Fixture::new(&format!("jump\n{body}\n.tran 1n 300n\n.end\n"));
+    for body in [
+        pwl("0 0 100n 0.8 100n 1 200n 1 201n 0 300n 0"),
+        ".model sw sw vt=0.5 vh=0 ron=1 roff=1e12\n\
+         VDD vdd 0 pwl(0 1 250n 1 251n 0 300n 0)\n\
+         Va a 0 pwl(0 0 100n 0.8 300n 0.8)\nR1 a x 1k\n\
+         Vc c 0 pwl(0 0 99.9n 0 100.1n 1 300n 1)\nS1 vdd x c 0 sw"
+            .into(),
+    ] {
+        let d = deck(&body).deterministic(&args, 1);
+        let hit = &d["checks"].array()[1];
+        assert!((hit["t_s"].number() - 12.5e-9).abs() < 1e-12);
+        assert!((hit["value"].number() - 87.5e-9).abs() < 1e-12);
+    }
+    deck(&pwl("0 1 100n 1 101n 0.5 101n 0 300n 0")).deterministic(&args, 0);
+    // A single jump through both thresholds takes zero time.
+    let minimum = [&args[..], &["--slew-min", "1p"]].concat();
+    let run = |time: &str, stop: &str, exit| {
+        let wave = pwl(&format!("0 0 {time} 0 {time} 1 300n 1"));
+        Fixture::new(&format!("step\n{wave}\n.tran 1n {stop}\n.end\n"))
+            .deterministic(&minimum, exit)
+    };
+    for stop in ["300n", "100n"] {
+        let d = run("100n", stop, 1);
+        assert_eq!(d["checks"].array()[1]["value"].number(), 0.);
+    }
+    // A distinct knot just beyond the requested window must stay excluded.
+    run("1.0000000000000001e-7", "100n", 0);
+}
