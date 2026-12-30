@@ -3,7 +3,7 @@ use super::{finite_positive, Flags, SelfHeating};
 use crate::{deck::LoadedDeck, json_number, outcome, quoted, Exit, Result};
 use std::fmt::Write;
 use zams_solve::{
-    emir::{amg, WireTrace},
+    emir::{amg, CurrentHistory, WireTrace},
     emir_adjoint::{self, Gradient, GridObjective, Parameter},
     thermal_adjoint, voltage, Circuit, DenseStep, Method, Node, Quadratic, GROUND,
 };
@@ -72,7 +72,12 @@ struct Peak {
 
 // Find the same interior extrema as WireTrace. At a stationary point
 // dV/du = 0, so only the three interpolation weights enter the pullback.
-fn peak(dc: &[f64], steps: &[DenseStep], signal: impl Fn(&[f64]) -> f64) -> Result<Peak> {
+fn peak(
+    dc: &[f64],
+    steps: &[DenseStep],
+    signal: impl Fn(&[f64]) -> f64,
+    mut current: Option<CurrentHistory>,
+) -> Result<Peak> {
     let mut signed = signal(dc);
     let mut time = 0.;
     let mut left = 0;
@@ -83,6 +88,9 @@ fn peak(dc: &[f64], steps: &[DenseStep], signal: impl Fn(&[f64]) -> f64) -> Resu
         let a = signal(&s.first);
         let b = signal(&s.stage);
         let c = signal(&s.last);
+        let b = current
+            .as_mut()
+            .map_or(b, |history| history.stage(s, a, b, c));
         let q = Quadratic::through(a, b, c, s.middle);
         let u = -0.5 * q.b / q.a;
         if u > 0. && u < 1. && q.at(u).abs() > signed.abs() {
@@ -200,7 +208,7 @@ impl Analysis {
                 .iter()
                 .map(|t| dc.map_or(t.peak, |x| t.dc(x, pad).0.abs())),
         )?;
-        let drop = |n| peak(initial, steps, |x| voltage(x, pad) - voltage(x, n));
+        let drop = |n| peak(initial, steps, |x| voltage(x, pad) - voltage(x, n), None);
         let (p, n) = wires[ir].pins;
         let (a, b) = (drop(p)?, drop(n)?);
         let (node, mut ir_peak) = if a.signed.abs() >= b.signed.abs() {
@@ -208,7 +216,12 @@ impl Analysis {
         } else {
             (n, b)
         };
-        let mut current = peak(initial, steps, |x| traces[em].dc(x, pad).0)?;
+        let mut current = peak(
+            initial,
+            steps,
+            |x| traces[em].dc(x, pad).0,
+            Some(CurrentHistory::default()),
+        )?;
         let mut objectives = vec![
             GridObjective::Voltage {
                 p: pad,

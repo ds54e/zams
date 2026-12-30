@@ -4,11 +4,44 @@ pub use amg::{analyze_emir_self_heating, EmirBranchReport, EmirSelfHeatingReport
 
 use crate::{voltage, Circuit, DenseStep, Node, Quadratic, Simulator, GROUND};
 
+/// History for the signed wire current on consecutive accepted steps.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CurrentHistory {
+    dt: f64,
+    delta: f64,
+}
+
+impl CurrentHistory {
+    pub fn stage(&mut self, step: &DenseStep, first: f64, stage: f64, last: f64) -> f64 {
+        let h = step.end - step.start;
+        let delta = last - first;
+        let previous = std::mem::replace(self, Self { dt: h, delta });
+        if previous.dt == 0.
+            || !matches!(step.method, crate::Method::SpiceTrap | crate::Method::Gear2)
+        {
+            return stage;
+        }
+        // These midpoints are interpolated. Limiting the two voltage rows
+        // independently can turn common-mode curvature into a large IR drop.
+        // Allow damping to reduce the wire's own quadratic correction, but
+        // never to amplify it or reverse its sign. Keep solved stages intact.
+        let chord = 0.5 * (first + last);
+        let change = delta / h - previous.delta / previous.dt;
+        let mid = chord - 0.25 * h * (h / (h + previous.dt)) * change;
+        if stage.is_finite() && mid.is_finite() {
+            stage.clamp(chord.min(mid), chord.max(mid))
+        } else {
+            stage
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WireTrace {
     p: Node,
     n: Node,
     current: (Node, Node, f64),
+    history: CurrentHistory,
     integral: f64,
     square: f64,
     pub peak: f64,
@@ -61,6 +94,7 @@ impl Circuit {
                     p,
                     n,
                     current,
+                    history: CurrentHistory::default(),
                     integral: initial,
                     square: initial,
                     peak: initial,
@@ -169,6 +203,10 @@ impl WireTrace {
             // Stiff links report the current row directly (unit scale).
             samples(step, right, p)
         };
+        let stage = self.history.stage(step, first, stage, last);
+        if settled != last {
+            self.history = CurrentHistory::default();
+        }
         let pad_v = samples(step, right, pad);
         if pad != self.p {
             self.drop_v = self.drop_v.max(peak_drop(pad_v, a, step.middle));
