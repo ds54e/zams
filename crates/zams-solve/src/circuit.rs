@@ -22579,6 +22579,43 @@ impl Circuit {
         }
     }
 
+    // Integrate the DAE across startup: Q+ - Q- + G_alg * impulse = 0.
+    // A source current may also drive a controlled source, or a private
+    // derivative may deliver current to both plates. The left nullspace
+    // eliminates all impulse amplitudes, retaining the weighted charge
+    // constraints without mixing impulses into the finite state or rates.
+    fn impulse_constraints(
+        g: &Matrix,
+        sources: &UicSources,
+        charge: impl Fn(&[usize]) -> JumpEquation,
+    ) -> Result<Vec<JumpEquation>> {
+        let mut transpose = Matrix::new(g.dim());
+        for i in 0..g.dim() {
+            for &(j, value) in g.row(i) {
+                if sources.impulse_columns[j] {
+                    transpose.add(j, i, value);
+                }
+            }
+        }
+        let weights = crate::linear::jump_nullspace(&transpose)?;
+        let mut constraints = BTreeMap::new();
+        for (i, &released) in sources.released.iter().enumerate() {
+            if !released {
+                continue;
+            }
+            let (row, rhs, atol) = charge(&[i]);
+            for &(k, w) in weights.row(i) {
+                let (sum, b, floor) = constraints.entry(k).or_insert_with(JumpEquation::default);
+                for (&j, &value) in &row {
+                    *sum.entry(j).or_default() += w * value;
+                }
+                *b += w * rhs;
+                *floor += w.abs() * atol;
+            }
+        }
+        Ok(constraints.into_values().collect())
+    }
+
     fn solve_jump_trial(
         &self,
         t: f64,
@@ -22732,6 +22769,9 @@ impl Circuit {
             (r, rhs, atol)
         };
         if let Some(sources) = target.sources {
+            if !sources.impulse_columns.is_empty() {
+                equations.extend(Self::impulse_constraints(g, sources, charge_equation)?);
+            }
             for rows in &sources.supernodes {
                 equations.push(charge_equation(rows));
             }
@@ -23394,9 +23434,13 @@ struct UicHolds {
     floating: Vec<Vec<usize>>,
 }
 
+type JumpEquation = (BTreeMap<usize, f64>, f64, f64);
+
 #[derive(Default)]
 pub(crate) struct UicSources {
     holds: UicHolds,
+    // Columns that can carry impulses in a coupled source network.
+    impulse_columns: Vec<bool>,
     // Differential rows whose individual charge may change by an impulse.
     released: Vec<bool>,
     // Ungrounded components still conserve the sum of their nodal charges.

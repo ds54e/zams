@@ -19454,3 +19454,113 @@ t tran stop=1m step=100u"
         close(voltage(csv.lines().last().unwrap()), last, 1e-12);
     }
 }
+
+fn check_uic_voltage(deck: &Deck, args: &[&str], expected: f64, tolerance: f64) {
+    let sample = |workers| {
+        let result = deck.run("sim", &[args, &["--threads", workers]].concat());
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{log}");
+        let v = log
+            .lines()
+            .find_map(|line| line.strip_prefix("sample = "))
+            .unwrap_or_else(|| panic!("{log}"))
+            .parse::<f64>()
+            .unwrap();
+        close(v, expected, tolerance);
+        (v.to_bits(), result.stdout)
+    };
+    let serial = sample("1");
+    for workers in ["4", "8"] {
+        assert_eq!(serial, sample(workers));
+    }
+}
+
+#[test]
+fn issue_1455_uic_transfers_source_charge_through_current_controls() {
+    // A unity mirror copies 1 pC into 2 pF before the 2 us decay.
+    for (sense, mirror, initial) in [
+        ("VS in a 0\nC1 a 0 1p", "F1 0 b VS 1", 0.5),
+        ("VS in a 0\nC1 a 0 1p", "B1 0 b I=i(VS)", 0.5),
+        ("C1 in 0 1p", "F1 0 b V1 -1", 0.5),
+        ("VS in a 0\nC1 a 0 1p ic=0.25", "F1 0 b VS -2", -0.75),
+    ] {
+        let deck = Deck::new(&format!(
+            "mirror
+V1 in 0 1
+{sense}
+{mirror}
+C2 b 0 2p
+R2 b 0 1meg
+.tran 1n 100n uic
+.meas tran sample find v(b) at=10n"
+        ));
+        check_uic_voltage(
+            &deck,
+            &["--probe", "v(b)"],
+            initial * (-0.005_f64).exp(),
+            1e-6,
+        );
+    }
+    let deck = Deck::new(
+        "transresistance
+V1 in 0 1
+VS in a 0
+C1 a 0 1p
+H1 h 0 VS 1k
+RH h b 1k
+C2 b 0 2p
+.tran 10p 10n uic
+.meas tran sample find v(b) at=20p",
+    );
+    check_uic_voltage(&deck, &["--probe", "v(b)"], 0.5 * (-0.01_f64).exp(), 2e-6);
+}
+
+#[test]
+fn issue_1455_uic_preserves_integrated_charge_in_a_loaded_divider() {
+    for (element, expected) in [
+        ("C1 v a 1p", 0.38940),
+        ("C1 v a C='1p*(1+0*v(v,a))'", 0.38940),
+        ("B1 v a I=ddt(1p*v(v,a))", 0.38940),
+        // Integral of C(v) is 1 pF * (v + 0.2*v²).
+        ("C1 v a C='1p*(1+.4*v(v,a))'", 0.41705),
+    ] {
+        let deck = Deck::new(&format!(
+            "divider
+V1 v 0 1
+{element}
+C9 a 0 1p
+R9 a 0 10k
+.tran 10p 20n uic
+.meas tran sample find v(a) at=5n"
+        ));
+        check_uic_voltage(&deck, &["--probe", "v(a)"], expected, 1e-5);
+    }
+}
+
+#[test]
+#[ignore = "Tier 2: requires live openvaf-r"]
+fn issue_1455_uic_native_capacitor_reporting_its_current() {
+    let deck = Deck::new(
+        "native\nV1 a 0 1\nN1 a 0 mm\nR1 a b 1k\nC1 b 0 1p\n.model mm capvar\n.tran 1n 5n uic\n.meas tran sample find v(b) at=1n",
+    );
+    deck.write(
+        "capvar.va",
+        r#"`include "disciplines.vams"
+module capvar(p,n);
+ inout p,n; electrical p,n;
+ (* desc="capacitor current" *) real ic;
+ analog begin
+  ic = ddt(1p*V(p,n));
+  I(p,n) <+ ic;
+ end
+endmodule
+"#,
+    );
+    compile_osdi_fixture(&deck, std::path::Path::new("capvar.va"));
+    check_uic_voltage(
+        &deck,
+        &["--probe", "v(b)", "--osdi", "model.osdi"],
+        0.6290,
+        1e-4,
+    );
+}
