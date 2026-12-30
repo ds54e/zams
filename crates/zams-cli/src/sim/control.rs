@@ -436,7 +436,7 @@ pub(crate) fn transient(
     circuit: zams_solve::Circuit,
     config: zams_solve::Config,
     readings: &mut [crate::measure::Reading],
-    mut accepted: impl FnMut(f64, &[f64]) -> Result<()>,
+    mut accepted: impl FnMut(f64, &dyn Fn(zams_solve::Node) -> f64) -> Result<()>,
     mut observe: impl FnMut(&zams_solve::DenseStep),
     mut emit: impl FnMut(f64, &zams_solve::Circuit, &dyn Fn(zams_solve::Node) -> f64) -> Result<()>,
 ) -> Result<()> {
@@ -444,9 +444,9 @@ pub(crate) fn transient(
     let resistances = deck.resistances(&circuit)?;
     let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
     crate::measure::sample_at(readings, &sim.circuit, 0., &sim.x)?;
-    accepted(0., &sim.x)?;
     // Capture the initial bias before releasing any startup clamps.
     if deck.tran_start == 0. {
+        accepted(0., &|n| sim.voltage(n))?;
         emit(0., &sim.circuit, &|n| sim.voltage(n))?;
     }
     let jumps = super::prepare_transient(&mut sim, deck, &resistances)?;
@@ -463,8 +463,16 @@ pub(crate) fn transient(
         readings,
         |sim, step, _, landing| {
             observe(step);
+            // TSTART can fall between solver endpoints. Include the boundary
+            // so a late integral covers the entire requested window.
+            if step.start < deck.tran_start && deck.tran_start < step.end {
+                let u = (deck.tran_start - step.start) / (step.end - step.start);
+                accepted(deck.tran_start, &|n| step.node_at(n, u))?;
+            }
             for (time, state) in crate::measure::accepted_samples(step, sim) {
-                accepted(time, state)?;
+                if time >= deck.tran_start {
+                    accepted(time, &|n| zams_solve::voltage(state, n))?;
+                }
             }
             while !finished {
                 let (time, label) = grid.sample(index, &sim.config, &jumps);

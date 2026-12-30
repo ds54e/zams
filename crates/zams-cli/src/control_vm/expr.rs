@@ -379,17 +379,27 @@ impl State {
     }
 
     fn accepted_vector(&self, name: &str) -> Result<Vector> {
-        let p = &self.plots[&self.current];
-        let key = name
-            .strip_prefix(&self.current)
-            .and_then(|s| s.strip_prefix('.'))
-            .unwrap_or(name);
-        if p.restricted_saves {
-            self.lookup(name)?;
-        }
-        if !p.let_names.contains(key) && !self.plots["const"].vars.contains_key(key) {
+        let (plot, key) = name
+            .split_once('.')
+            .filter(|(p, _)| self.plots.contains_key(*p))
+            .unwrap_or((&self.current, name));
+        let p = &self.plots[plot];
+        if p.let_names.contains(key) || self.plots["const"].vars.contains_key(key) {
+            // A one-element variable broadcasts like a literal, even if it
+            // was constructed with an index scale (e.g. unitvec(1)).
+            let mut v = self.lookup(name)?;
+            if v.data.len() == 1 {
+                v.scale = None;
+                return Ok(v);
+            }
+        } else if plot == self.current {
+            if p.restricted_saves {
+                self.lookup(name)?;
+            }
             if let Some((_, values)) = p.accepted.columns.get(key) {
-                return Ok(Vector::real(values.iter().map(|v| v.value).collect()));
+                let mut v = Vector::real(values.iter().map(|v| v.value).collect());
+                v.scale = Some(p.accepted.scale.clone());
+                return Ok(v);
             }
         }
         Err(UnknownVector(format!("{name} requires plot samples")).into())

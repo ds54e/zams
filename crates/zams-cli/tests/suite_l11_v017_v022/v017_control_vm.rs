@@ -2376,6 +2376,52 @@ meas tran grid max sampled
 }
 
 #[test]
+fn issue_1454_scalar_let_and_const_broadcast_between_print_samples() {
+    let deck = "narrow pulse
+V1 in 0 pwl(0 0 1.03u 0 1.04u 5 1.06u 5 1.07u 0)
+R1 in 0 1k
+.control
+let gain=3
+tran 0.1u 5u
+let k=2
+meas tran pk max v(in)*k
+meas tran scaled max gain*v(in)
+meas tran qualified max v(in)*const.gain
+let single=unitvec(1)
+meas tran indexed max v(in)*single
+let sampled=v(in)
+meas tran grid max sampled*k
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [10.], "{out}");
+        assert_eq!(printed(out, ".meas scaled"), [15.], "{out}");
+        assert_eq!(printed(out, ".meas qualified"), [15.], "{out}");
+        assert_eq!(printed(out, ".meas indexed"), [5.], "{out}");
+        assert_eq!(printed(out, ".meas grid"), [0.], "{out}");
+    });
+}
+
+#[test]
+fn issue_1454_accepted_expressions_start_at_tstart() {
+    let deck = "exclude startup
+V1 in 0 pwl(0 10 1m 10 1.5m 1)
+R1 in 0 1k
+.control
+tran 1u 3m 2m
+meas tran pk max v(in)*2
+meas tran area integ v(in)*2
+meas tran slope max deriv(v(in))
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [2.], "{out}");
+        assert_eq!(printed(out, ".meas area"), [0.002], "{out}");
+        assert_eq!(printed(out, ".meas slope"), [0.], "{out}");
+    });
+}
+
+#[test]
 fn issue_1460_fourier_uses_selected_transient_after_edits_and_reset() {
     let deck = "stored divider
 v1 in 0 sin(0 1 1k)

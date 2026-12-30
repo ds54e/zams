@@ -18,7 +18,7 @@ pub(super) struct Text {
     pub append: bool,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Scale {
     bias: bool,
     name: String,
@@ -59,7 +59,7 @@ type Spectra = std::result::Result<Vec<crate::four::Spectrum>, (Exit, String)>;
 #[derive(Default)]
 struct Accepted {
     start: f64,
-    times: Vec<f64>,
+    scale: Rc<Scale>,
     spectra: BTreeMap<String, Spectra>,
     columns: BTreeMap<String, (raw::BoundSignal, Vec<Operand>)>,
 }
@@ -181,7 +181,7 @@ impl Accepted {
         }
         spec.default_tran_start(self.start);
         let mut reading = spec.accumulator();
-        for (i, &time) in self.times.iter().enumerate() {
+        for (i, &time) in self.scale.axis.iter().enumerate() {
             let probes = columns.map(|col| col.map_or(Operand::default(), |v| v[i]));
             reading.record(time, spec.project_operands(time, probes));
         }
@@ -689,6 +689,10 @@ impl State {
         let mut pending = Vec::new();
         self.accepted = Accepted {
             start: deck.tran_start,
+            scale: Rc::new(Scale {
+                name: "time".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         for body in &self.tran_commands {
@@ -723,20 +727,18 @@ impl State {
         Ok(pending)
     }
 
-    pub(super) fn accepted_sample(&mut self, time: f64, state: &[f64]) -> Result<()> {
+    pub(super) fn accepted_sample(
+        &mut self,
+        time: f64,
+        read: &dyn Fn(zams_solve::Node) -> f64,
+    ) -> Result<()> {
         let trace = &mut self.accepted;
         if trace.columns.is_empty() {
             return Ok(());
         }
-        let sample = |&raw::BoundSignal(p, n, law): &_| {
-            Operand::sample(
-                law,
-                zams_solve::voltage(state, p),
-                zams_solve::voltage(state, n),
-            )
-        };
+        let sample = |&raw::BoundSignal(p, n, law): &_| Operand::sample(law, read(p), read(n));
         // Adjacent steps share an endpoint. Keep both sides of actual jumps.
-        if trace.times.last() == Some(&time)
+        if trace.scale.axis.last() == Some(&time)
             && trace
                 .columns
                 .values()
@@ -745,7 +747,7 @@ impl State {
             return Ok(());
         }
         self.budget.reserve(0, trace.columns.len() + 1, 0)?;
-        trace.times.push(time);
+        Rc::make_mut(&mut trace.scale).axis.push(time);
         for (probe, values) in trace.columns.values_mut() {
             values.push(sample(probe));
         }
@@ -1399,10 +1401,10 @@ impl State {
         mut publish: impl FnMut(Option<f64>, MeasOutcome),
     ) -> Result<()> {
         if !p.accepted.columns.is_empty() && spec.signals().iter().any(Option::is_some) {
-            // A let vector requires the print grid. Propagate actual evaluation
+            // A non-scalar let vector requires the print grid. Propagate evaluation
             // errors instead of retrying the expression at different times.
             let measured = spec.on_vectors(
-                &p.accepted.times,
+                &p.accepted.scale.axis,
                 &[],
                 |key, _| {
                     let v = self.eval_accepted(key)?;

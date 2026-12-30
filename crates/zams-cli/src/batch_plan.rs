@@ -2174,9 +2174,9 @@ fn solve<'a>(
                 .as_ref()
                 .map(|vm| vm.projections(deck, &circuit, &mut config))
                 .unwrap_or_default();
-            let accepted = |time, x: &[f64]| {
+            let accepted = |time, read: &dyn Fn(zams_solve::Node) -> f64| {
                 if let Some(state) = &mut vm {
-                    state.accepted_sample(time, x)?;
+                    state.accepted_sample(time, read)?;
                 }
                 Ok(())
             };
