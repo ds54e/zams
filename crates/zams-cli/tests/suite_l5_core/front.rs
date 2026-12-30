@@ -5141,6 +5141,44 @@ op1 dc"
 }
 
 #[test]
+fn issue_1561_direct_dc_rebinds_an_escaped_inline_source() {
+    let deck = Deck::new("");
+    deck.write(
+        "test.scs",
+        r"simulator lang=spectre
+v\<1\> (out 0) driver dc=0
+load (out 0) resistor r=1k
+inline subckt driver (p n) dc=0
+  driver (p n) vsource dc=2*dc
+ends driver
+dc1 dc dev=v\<1\> param=dc values=[0 0.5 1]",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &["--probe", "v(out)"])),
+        "v_3c_1_3e__dc,v(out)\n0,0\n0.5,1\n1,2\n"
+    );
+}
+
+#[test]
+fn issue_1561_dotted_device_has_a_valid_sweep_column() {
+    let deck = Deck::new("");
+    deck.write(
+        "test.scs",
+        "simulator lang=spectre
+v1 (in 0) vsource dc=1
+x1.r1 (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+sw sweep dev=x1.r1 param=r values=[1k 3k] {
+op1 dc
+}",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &["--probe", "v(d)"])),
+        "x1_2e_r1_r,v(d)\n1000,0.5\n3000,0.25\n"
+    );
+}
+
+#[test]
 fn issue_1561_escaped_sweep_devices_and_model_alters_bind_by_name() {
     let deck = Deck::new("");
     for (cmd, analysis) in [("dc", "op1 dc"), ("ac", "ac1 ac freq=1k")] {
