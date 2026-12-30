@@ -5903,6 +5903,43 @@ gate (ctrl 0) driver",
 }
 
 #[test]
+fn issue_2044_source_steps_follow_spectre_type_and_analysis() {
+    let source = "simulator lang=spectre
+input (in 0) vsource dc=1 mag=1
+r1 (in out) resistor r=1k
+r2 (out 0) resistor r=1k
+simulator lang=spice
+.op
+.step input list 2 3";
+    let wave = "type=sine ampl=0.5 freq=1M";
+    for drive in ["mag=1", "phase=0", wave] {
+        let deck = source.replace("mag=1", drive);
+        assert_eq!(
+            deterministic("dc", &deck, &["--probe", "v(out)"]),
+            "input,v(out)\n2,1\n3,1.5\n"
+        );
+    }
+    let current = "simulator lang=spectre
+parameters vbias=7
+vbias (0 out) isource dc=1m mag=1
+r1 (out 0) resistor r=1k
+copy (ref 0) vsource dc=vbias
+simulator lang=spice
+.op
+.step vbias list 2m 3m";
+    assert_eq!(
+        deterministic("dc", current, &["--probe", "v(out),v(ref)"]),
+        "vbias,v(out),v(ref)\n0.002,2,7\n0.003,3,7\n"
+    );
+    let tran = source.replace("mag=1", wave).replace(".op", ".tran 10n 1u");
+    for name in ["v1", "input"] {
+        let out = run("sim", &tran.replace("input", name), &[]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot .step waveform source"));
+    }
+}
+
+#[test]
 fn mixed_step_list_uses_the_same_process_draw_as_the_sources() {
     let deck = "simulator lang=spectre
 parameters base=1 supply=1

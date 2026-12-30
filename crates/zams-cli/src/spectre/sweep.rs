@@ -226,7 +226,7 @@ pub(super) fn references(lines: &[Line], name: &str) -> bool {
 
 // A bare passive step follows the declared parameter when the device
 // already uses it, including through top-level aliases. Otherwise replace
-// only its nominal operand. Sources named V/I use the native bias path.
+// only its nominal operand. Only matching V/I names survive source lowering.
 enum DeviceStep {
     Bias,
     Operand(Option<String>),
@@ -238,6 +238,7 @@ fn device_step(
     resistor: bool,
     aliases: &BTreeSet<String>,
     operand: Option<&str>,
+    mode: SourceMode,
 ) -> Result<Option<DeviceStep>> {
     let (cmd, args) = split(&line.text);
     let at = |e| located(Some(&line.origin), e);
@@ -266,9 +267,6 @@ fn device_step(
         return Ok(None);
     }
     let key = match header.master {
-        "vsource" | "isource" if !resistor && cmd.starts_with(['v', 'V', 'i', 'I']) => {
-            return Ok(Some(DeviceStep::Bias));
-        }
         "vsource" | "isource" if !resistor => "dc",
         "resistor" => "r",
         "capacitor" if !resistor => "c",
@@ -276,6 +274,18 @@ fn device_step(
         _ => return Ok(None),
     };
     let mut params = Params::read(header.args).map_err(at)?;
+    if key == "dc" && cmd.starts_with(['v', 'V', 'i', 'I']) {
+        if mode == SourceMode::Waveform && params.0.get("type").is_some_and(|ty| ty != "dc") {
+            return Err(at(format!(
+                "cannot .step waveform source {} directly, use .step param with a parameterized waveform", words[0]
+            ).into()));
+        }
+        // An opposite-prefix source can acquire an internal name before
+        // the native bias step runs. Bind its public coordinate here.
+        if cmd[..1].eq_ignore_ascii_case(&header.master[..1]) {
+            return Ok(Some(DeviceStep::Bias));
+        }
+    }
     if key != "dc"
         && aliases.iter().any(|name| {
             params
@@ -301,7 +311,11 @@ fn device_step(
 
 // Apply the selected operands both to the root and to files opened later.
 // The latter may supply the only definition of a stepped device.
-pub(super) fn bind_devices(lines: &mut [Line], devices: &BTreeMap<String, String>) -> Result<()> {
+pub(super) fn bind_devices(
+    lines: &mut [Line],
+    devices: &BTreeMap<String, String>,
+    mode: SourceMode,
+) -> Result<()> {
     if devices.is_empty() {
         return Ok(());
     }
@@ -314,7 +328,7 @@ pub(super) fn bind_devices(lines: &mut [Line], devices: &BTreeMap<String, String
         let name = line.name().to_ascii_lowercase();
         if let Some(operand) = devices.get(&name) {
             if let Some(DeviceStep::Operand(Some(text))) =
-                device_step(line, &masters, false, &BTreeSet::new(), Some(operand))?
+                device_step(line, &masters, false, &BTreeSet::new(), Some(operand), mode)?
             {
                 line.text = text;
             }
@@ -327,6 +341,7 @@ pub(super) fn bind_steps(
     lines: &[Line],
     dc: Option<&crate::front::RebuiltDc>,
     source: Option<super::Lowering<'_>>,
+    mode: SourceMode,
 ) -> Result<BTreeMap<String, String>> {
     let mut devices = BTreeMap::new();
     let mut scope = ScopeDepth::default();
@@ -379,7 +394,7 @@ pub(super) fn bind_steps(
                 if !scope.top_level(line) || !line.name().eq_ignore_ascii_case(&name) {
                     continue;
                 }
-                match device_step(line, &masters, resistor, &aliases, None)? {
+                match device_step(line, &masters, resistor, &aliases, None, mode)? {
                     Some(DeviceStep::Bias) => {}
                     Some(DeviceStep::Operand(_)) => {
                         devices.insert(name.clone(), operand);

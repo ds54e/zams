@@ -1985,8 +1985,8 @@ impl Template {
             }));
             changed = true;
         }
-        let device_steps = sweep::bind_steps(&lines, dc.as_ref(), Some(source))?;
-        sweep::bind_devices(&mut lines, &device_steps)?;
+        let device_steps = sweep::bind_steps(&lines, dc.as_ref(), Some(source), mode)?;
+        sweep::bind_devices(&mut lines, &device_steps, mode)?;
         changed |= !device_steps.is_empty();
         // Even the first LIST can depend on a structural choice or a draw.
         // Keep the selected schedule's ranges too. Nominal expansion can

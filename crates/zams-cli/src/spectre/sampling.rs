@@ -394,7 +394,7 @@ pub(super) fn device_targets(lines: &[Line]) -> Result<BTreeSet<String>> {
     let sources =
         front::Sources::from_steps(lines.iter().filter(|l| l.spice).map(|l| l.text.as_str()));
     let mut targets = source_steps(lines, &sources)?;
-    targets.extend(super::sweep::bind_steps(lines, None, None)?.into_keys());
+    targets.extend(super::sweep::bind_steps(lines, None, None, sources.mode)?.into_keys());
     Ok(targets)
 }
 
@@ -1459,7 +1459,11 @@ impl<'a> Replay<'a> {
         }
         top &= root.top_level(site);
         if top && !self.layout.device_steps.is_empty() {
-            super::sweep::bind_devices(&mut lines, &self.layout.device_steps)?;
+            super::sweep::bind_devices(
+                &mut lines,
+                &self.layout.device_steps,
+                self.layout.sources.mode,
+            )?;
         }
         let mut scope = super::sweep::ScopeDepth::default();
         for line in &mut lines {
@@ -1774,6 +1778,10 @@ impl Layout {
                 .ok_or("missing Spectre source card")
         };
         for name in &self.source_steps {
+            // A rewritten operand consumes its coordinate below.
+            if self.hierarchy.device_steps.contains_key(name) {
+                continue;
+            }
             if let Some(value) = coordinates.remove(name) {
                 lines.push(Line::directive(
                     format!(".step {name} list {value:e}"),
