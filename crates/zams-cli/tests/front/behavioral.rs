@@ -1007,6 +1007,33 @@ fn deterministic_transient(deck: &Deck, args: &[&str]) -> (String, String) {
 }
 
 #[test]
+fn delay_taps_bracket_comparator_edges_without_charge_storage() {
+    for (comparator, delay) in [
+        ("B1 cmp 0 V={v(in)>0.5?1:0}", "E1 out 0 cmp 0 1"),
+        ("B1 cmp 0 V={v(in)>0.5?1:0}", "G1 0 out cmp 0 1m"),
+        ("E2 cmp 0 VALUE={if(v(in)>0.5,1,0)}", "E1 out 0 cmp 0 1"),
+    ] {
+        let deck = Deck::new(&format!(
+            "delayed comparator
+Vin in 0 PULSE(0 1 5n 1n 1n 9n 20n)
+Rin in 0 1k
+{comparator}
+{delay} TD=3n
+R1 out 0 1k
+.tran 1n 100n
+.meas tran t1 when v(out)=0.5 rise=1
+.meas tran area integ v(out)
+.end"
+        ));
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            let (_, log) = deterministic_transient(&deck, &["--method", method]);
+            close(measurement(&log, "t1"), 8.5e-9, 1e-12);
+            close(measurement(&log, "area"), 50e-9, 1e-12);
+        }
+    }
+}
+
+#[test]
 fn issue_1445_ddt_charge_resolves_rc_startup_and_restart() {
     let rc = "Charge a 10 pF capacitor
 Vin in 0 1

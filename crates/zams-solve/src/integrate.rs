@@ -8020,9 +8020,12 @@ impl Simulator {
             // Bracket a discrete voltage or ddt argument transition before
             // transferring charge in one implicit Euler interval. A smooth
             // LTE estimate across an impulse is independent of its width.
+            // Delay taps store launch segments even in a circuit with
+            // no charge storage. Bracket discrete levels there too: no
+            // extrapolation of the previous slope can predict a jump.
             let voltage_step = self.adaptive_analog()
                 && self.circuit.voltage_steps(&first, &last).next().is_some()
-                && self.circuit.has_storage();
+                && (self.circuit.has_storage() || self.circuit.tap_histories().next().is_some());
             // Both asserting and releasing an idt reset change the equation.
             // A clamped endpoint has zero rate. Confirm the change with the
             // model tangents so a smooth zero crossing keeps its LTE test.
@@ -8329,7 +8332,7 @@ impl Simulator {
                 method: step_method,
             };
             self.circuit.recycle_endpoint(last);
-            if voltage_step {
+            if voltage_step && self.circuit.has_storage() {
                 // Euler's branch current is the average that transfers the
                 // charge. Hold it over this interval, then recover the finite
                 // outgoing current by projecting the new charge below.
