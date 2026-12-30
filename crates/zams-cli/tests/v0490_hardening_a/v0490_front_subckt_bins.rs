@@ -390,6 +390,35 @@ R1 out 0 1k
 }
 
 #[test]
+fn repeating_pwl_prints_the_incoming_knot_and_launches_the_outgoing_ramp() {
+    let b = Bench::new();
+    for (repeat, edge) in [(" R=0", 1.), ("", 2.)] {
+        let deck = format!(
+            "V1 in 0 PWL(0 0 1 1 1 2 2 0){repeat}
+R1 in out 1k
+R2 out 0 1k
+.tran .25 4"
+        );
+        let csv = output(&b, "sim", &deck, "v(in),v(out)", "1");
+        let at = |index| {
+            let row = csv.lines().nth(index).unwrap();
+            let mut fields = row.split(',').map(|s| s.parse::<f64>().unwrap());
+            (
+                fields.next().unwrap(),
+                fields.next().unwrap(),
+                fields.next().unwrap(),
+            )
+        };
+        assert_eq!(at(4), (1., edge, edge / 2.));
+        assert_eq!(at(5), (1.25, 1.5, 0.75));
+        if !repeat.is_empty() {
+            assert_eq!(at(12), (3., edge, edge / 2.));
+            assert_eq!(at(13), (3.25, 1.5, 0.75));
+        }
+    }
+}
+
+#[test]
 fn mixed_hierarchy_is_byte_identical_across_thread_counts_and_default_edges() {
     let b = Bench::new();
     let body = ".option scale=1u parhier=local
@@ -417,11 +446,11 @@ Vfm f 0 SFFM(0 1 200meg .25 10meg)
     assert_eq!(rows.len(), 4 * 24);
     for (run, amp) in rows.as_chunks::<24>().0.iter().zip([0.75, 1., 1.25, 1.5]) {
         for cycle in run.as_chunks::<12>().0 {
-            // The incoming ramp approaches 1 V. At the repeated timestamp
-            // the print grid takes the outgoing 2 V level, then ramps down.
+            // The incoming 1 V knot owns the endpoint. The ramp down
+            // starts from the outgoing 2 V level.
             let fields: Vec<f64> = cycle[3].split(',').map(|s| s.parse().unwrap()).collect();
             assert!(fields.iter().all(|v| v.is_finite()));
-            assert_eq!((fields[0], fields[3], fields[4]), (amp, amp, 2.));
+            assert_eq!((fields[0], fields[3], fields[4]), (amp, amp, 1.));
             for (index, expected) in [(2, 0.75), (4, 1.75)] {
                 let level: f64 = cycle[index].split(',').nth(4).unwrap().parse().unwrap();
                 assert!((level - expected).abs() < 1e-12, "{}", cycle[index]);

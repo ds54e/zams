@@ -287,7 +287,7 @@ Spectre evaluates every subcircuit argument in the caller's scope, including the
 
 Use `PAT(high low delay rise fall period bBITS)` for a binary sequence. All six numeric fields accept parameters, as in `PAT({vdd} 0 0 0.1n 0.1n {tb} b10)`.
 
-Inline `PWL`, SPICE `PWL FILE=` and Spectre `type=pwl file=` linearly interpolate finite pairs at nondecreasing nonnegative times and hold the endpoint levels. Repeated times step to the last level. Shooting accepts `PWL(0 1.8)`. HB integrates `PWL(0 0 500n 1 1u 0) R=0` exactly and needs whole cycles without a prefix.
+Inline `PWL`, SPICE `PWL FILE=` and Spectre `type=pwl file=` linearly interpolate finite pairs at nondecreasing nonnegative times and hold the endpoint levels. Repeated times step to the last level. For a repeating `PWL` with `R=`, a print point exactly at a vertical step uses the incoming level. The next interval starts at the outgoing level. Shooting accepts `PWL(0 1.8)`. HB integrates `PWL(0 0 500n 1 1u 0) R=0` exactly and needs whole cycles without a prefix.
 
 B-sources support `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `log10`, `sgn`, `nint`, `pwr`, `u` and `uramp`. `pwl(x,x0,y0,x1,y1,...)` interpolates linearly on strictly increasing coordinates and extrapolates end segments. `ddt(expr)` differentiates in time, yielding zero at DC and multiplying by jω in AC.
 
