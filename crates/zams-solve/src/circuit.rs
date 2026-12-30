@@ -43,6 +43,8 @@ pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunct
 mod capacitance;
 #[path = "circuit/charge_closure.rs"]
 mod charge_closure;
+#[path = "circuit/voltage_forest.rs"]
+mod voltage_forest;
 pub use charge_closure::FloatPolicy;
 #[path = "circuit/star_mesh.rs"]
 mod star_mesh;
