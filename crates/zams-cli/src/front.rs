@@ -4591,7 +4591,7 @@ impl<'a> Template<'a> {
         variation: Variation,
     ) -> Result<Env> {
         let (case, point, alter) = self.case(index)?;
-        let key = self.draw_key(run);
+        let key = self.draw_key(run).with_variation(Some(variation));
         let mut coordinates = if let Some(stats) = case
             .spectre_at(point)?
             .and_then(|t| t.statistics.as_deref())

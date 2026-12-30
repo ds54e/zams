@@ -6,7 +6,11 @@ use std::{
 // An expression owns its SplitMix64 counter. Length-prefixed fields keep deck,
 // instance, card and parameter identities independent of traversal order.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DrawKey<'a>(pub(crate) u64, Option<&'a DrawLedger>);
+pub(crate) struct DrawKey<'a>(
+    pub(crate) u64,
+    Option<&'a DrawLedger>,
+    Option<super::Variation>,
+);
 
 impl<'a> DrawKey<'a> {
     pub(super) fn field(self, field: &[u8]) -> Self {
@@ -19,11 +23,12 @@ impl<'a> DrawKey<'a> {
                     (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
                 }),
             self.1,
+            self.2,
         )
     }
 
     pub(crate) fn new(seed: u64, run: u64) -> Self {
-        Self(0xcbf29ce484222325, None)
+        Self(0xcbf29ce484222325, None, None)
             .field(&seed.to_le_bytes())
             .field(&run.to_le_bytes())
     }
@@ -69,10 +74,19 @@ impl<'a> DrawKey<'a> {
     }
 
     pub(crate) fn frozen(self, ledger: &'a DrawLedger) -> Self {
-        Self(self.0, Some(ledger))
+        Self(self.0, Some(ledger), self.2)
+    }
+
+    pub(crate) fn with_variation(self, variation: Option<super::Variation>) -> Self {
+        Self(self.0, self.1, variation)
     }
 
     pub(crate) fn gaussian(self, counter: u64) -> f64 {
+        // SPICE expressions are mismatch draws. Keep them at their means
+        // and out of the latent vector in a process-only trial.
+        if self.2 == Some(super::Variation::Process) {
+            return 0.;
+        }
         if let Some(ledger) = self.1 {
             return ledger
                 .record(self.indexed(counter).0, DrawKind::Expression)

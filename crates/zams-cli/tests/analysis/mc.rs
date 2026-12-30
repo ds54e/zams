@@ -1648,3 +1648,88 @@ V1 out 0 {level}
         assert_eq!(level, value);
     }
 }
+
+#[test]
+fn issue_1687_process_excludes_local_spice_draws_in_mixed_decks() {
+    let d = Deck::new();
+    d.write(
+        "simulator lang=spectre
+parameters p=1
+statistics { process { vary p dist=gauss std=0.1 } }
+simulator lang=spice
+.subckt cell o
+.param dr=agauss(0,0.1,1)
+R1 vdd o '1k*p'
+R2 o 0 '1k*p*(1+dr)'
+V1 vdd 0 1
+.ends
+X1 a cell
+X2 b cell
+E1 d 0 a b 1
+simulator lang=spectre
+Vproc (proc 0) vsource dc=p
+op1 dc",
+    );
+    let run = |mode, threads| {
+        d.run(
+            "mc",
+            &[
+                "--probe",
+                "v(d),v(proc)",
+                "--runs",
+                "16",
+                "--seed",
+                "7",
+                "--variation",
+                mode,
+                "--threads",
+                threads,
+            ],
+        )
+    };
+    for mode in ["process", "mismatch", "all"] {
+        let csv = run(mode, "1");
+        assert_eq!(csv, run(mode, "4"));
+        assert_eq!(csv, run(mode, "8"));
+        let mut varied = [false; 2];
+        for row in csv.lines().skip(1) {
+            let mut fields = row.split(',').skip(1);
+            let mut value = || fields.next().unwrap().parse::<f64>().unwrap();
+            varied[0] |= value() != 0.;
+            varied[1] |= value() != 1.;
+        }
+        assert_eq!(varied, [mode != "process", mode != "mismatch"], "{csv}");
+    }
+    let qmc = |threads| {
+        d.run(
+            "mc",
+            &[
+                "--method",
+                "qmc",
+                "--variation",
+                "process",
+                "--runs",
+                "64",
+                "--seed",
+                "7",
+                "--probe",
+                "v(d)",
+                "--spec",
+                "v(d) < 20m",
+                "--threads",
+                threads,
+            ],
+        )
+    };
+    let csv = qmc("1");
+    assert_eq!(csv, qmc("4"));
+    assert_eq!(csv, qmc("8"));
+    let mut lines = csv.lines();
+    let failure = lines
+        .next()
+        .unwrap()
+        .split(',')
+        .position(|k| k == "p_fail")
+        .unwrap();
+    assert_eq!(lines.next().unwrap().split(',').nth(failure), Some("0"));
+}
