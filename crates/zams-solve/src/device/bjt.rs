@@ -896,35 +896,47 @@ impl Bjt {
         [(c, b, gain), (c, e, -gain), (e, b, -gain), (e, e, gain)]
     }
 
-    pub(crate) fn white_noise(&self, bias: &[f64]) -> Vec<(Node, Node, f64)> {
+    // Keep the intrinsic currents signed so HB can locate shot noise
+    // crossings before taking absolute values. Return them in branch order.
+    pub(crate) fn noise_bias(&self, bias: &[f64]) -> (f64, [f64; 3]) {
         let mut stamp = LocalStamp::default();
         let (rb, _, _) = self.stamp_intrinsic(bias, &mut stamp);
         // Separate the substrate shot source from the terminal current.
         stamp.f[self.substrate_terminal()] += stamp.f[3];
+        (rb, [stamp.f[0], stamp.f[1], stamp.f[3]])
+    }
+
+    pub(crate) fn shot_branches(&self) -> impl Iterator<Item = (Node, Node)> {
         let (c, b, e) = (self.nodes[0], self.nodes[1], self.nodes[2]);
-        let mut sources = vec![
-            (c, e, super::shot_noise(stamp.f[0])),
-            (b, e, super::shot_noise(stamp.f[1])),
-        ];
-        if self.model.iss != 0. {
-            sources.push((
-                self.nodes[3],
-                self.nodes[self.substrate_terminal()],
-                super::shot_noise(stamp.f[3]),
-            ));
-        }
+        [
+            (c, e),
+            (b, e),
+            (self.nodes[3], self.nodes[self.substrate_terminal()]),
+        ]
+        .into_iter()
+        .take(if self.model.iss == 0. { 2 } else { 3 })
+    }
+
+    pub(crate) fn shot_density(&self, current: f64) -> f64 {
+        super::shot_noise(current) * self.multiplier
+    }
+
+    pub(crate) fn white_noise(&self, bias: &[f64]) -> Vec<(Node, Node, f64)> {
+        let (rb, currents) = self.noise_bias(bias);
+        let mut sources: Vec<_> = self
+            .shot_branches()
+            .zip(currents)
+            .map(|((p, n), i)| (p, n, self.shot_density(i)))
+            .collect();
         for (pin, r) in [self.model.rc, rb, self.model.re].into_iter().enumerate() {
             let ext = self.external[pin];
             if ext != pin {
                 sources.push((
                     self.nodes[ext],
                     self.nodes[pin],
-                    super::thermal_noise(self.kelvin, r),
+                    super::thermal_noise(self.kelvin, r) * self.multiplier,
                 ));
             }
-        }
-        for (_, _, density) in &mut sources {
-            *density *= self.multiplier;
         }
         sources
     }
@@ -1275,10 +1287,8 @@ impl DeviceEval for Bjt {
         if self.model.kf == 0. {
             return Ok(vec![]);
         }
-        let mut stamp = LocalStamp::default();
-        self.stamp_intrinsic(bias, &mut stamp);
-        stamp.f[self.substrate_terminal()] += stamp.f[3];
-        let ib = stamp.f[1].abs().max(1e-38);
+        let (_, [_, ib, _]) = self.noise_bias(bias);
+        let ib = ib.abs().max(1e-38);
         let pwr = self.multiplier
             * self.model.kf
             * crate::detmath::exp(self.model.af * crate::detmath::log(ib));

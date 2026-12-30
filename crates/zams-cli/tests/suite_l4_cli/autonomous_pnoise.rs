@@ -258,3 +258,54 @@ fn psp103_ranks_white_devices_and_rejects_nonzero_flicker() {
     );
     assert!((sum / total - 1.).abs() < 1e-5, "{sum:e} vs {total:e}");
 }
+
+#[test]
+fn bjt_shot_noise_crossings_preserve_phase_noise_and_rankings() {
+    // At 3 kOhm the collector current reverses briefly, reaching -2.1 mA.
+    // The reference is an independent time-domain phase sensitivity integral.
+    let dir = crate::test_dir::create("colpitts");
+    let file = dir.join("colpitts.sp");
+    let solve = |rp: &str, k: &str| {
+        let deck = format!(
+            "BJT Colpitts oscillator
+Vcc vcc 0 5
+L1 vcc tank 50n
+Rp vcc tank {rp}
+C1 tank e 10p
+C2 e 0 40p
+Q1 tank b e qn
+Vb b 0 1.6
+Re e 0 1k
+Ik 0 tank PWL(0 0 1n 1m 3n 1m 4n 0)
+.model qn npn is=1e-16 bf=120 rb=30 re=1 rc=5 cje=0.2p cjc=0.1p tf=10p vaf=60
+.tran 20p 2u
+.end"
+        );
+        std::fs::write(&file, deck).unwrap();
+        let out = run(
+            file.to_str().unwrap(),
+            &["--frequency", "100k", "--top-k", k],
+        );
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let total = solve("3k", "0");
+    let ranked = solve("3k", "3");
+    let high = solve("5k", "0");
+    std::fs::remove_dir_all(dir).unwrap();
+    let reference: Vec<_> = total.lines().nth(1).unwrap().split(',').collect();
+    assert!((reference[1].parse::<f64>().unwrap() + 127.25).abs() < 0.03);
+    let mut parts = std::collections::BTreeMap::new();
+    for line in ranked.lines().skip(1) {
+        let cells: Vec<_> = line.split(',').collect();
+        assert_eq!(cells[..5], reference[..5]);
+        parts.insert(cells[6].trim_matches('"'), cells[7].parse::<f64>().unwrap());
+    }
+    let variance = reference[4].parse::<f64>().unwrap().powi(2);
+    assert_eq!(parts.len(), 3);
+    assert!(parts["q1"] / variance > 0.95);
+    assert!((parts.values().sum::<f64>() / variance - 1.).abs() < 1e-12);
+    // Deeper saturation needs another grid refinement. Compare with osc.
+    let level = high.lines().nth(1).unwrap().split(',').nth(1).unwrap();
+    assert!((level.parse::<f64>().unwrap() + 125.53).abs() < 0.05);
+}

@@ -4,11 +4,11 @@ use super::{
     pac::{conversion_grid, Conversion, GridTransform, SidebandAnalysis},
     Circuit, HarmonicBalance, GROUND, Z,
 };
-use crate::circuit::Diode;
+use crate::circuit::{terminal_bias, Diode};
 use crate::complex::ComplexSum;
 use crate::device::shot_noise;
 use crate::floquet::{NoiseSource, PhaseDiffusion, PhaseResponse};
-use crate::{error, Node, PowerLaw, Result};
+use crate::{error, Bjt, DeviceEval, Node, PowerLaw, Result};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -831,13 +831,16 @@ impl Circuit {
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
         let mut m = orbit.pnoise_sample_count();
-        // Native noise densities can vary more sharply over a period than
-        // the orbit. Only repeat model evaluations, never a user's source
-        // callback or a forced sweep's two cached grids.
+        // OSDI noise and BJT currents near saturation can vary more sharply
+        // than the orbit, even after integrating the sign changes. Only
+        // repeat model evaluations, never a user's source callback or a
+        // forced sweep's two cached grids.
         let (grids, limit, flicker) = match sampling {
             Sampling::Sweep(grids) => (Some(grids), m, false),
             Sampling::Forced { flicker } => (None, m, flicker),
-            Sampling::Autonomous if self.traits().osdi => (None, 8 * m, true),
+            Sampling::Autonomous if self.traits().osdi || !self.core.bjts.is_empty() => {
+                (None, 8 * m, true)
+            }
             Sampling::Autonomous => (None, m, true),
         };
         let workers = grids.map_or_else(|| self.workspace.lock().unwrap().workers, |_| 1);
@@ -881,8 +884,24 @@ impl Circuit {
             };
             let mut shots: BTreeMap<_, Vec<_>> = BTreeMap::new();
             for diode in &self.core.diodes {
-                if let Some(shot) = JunctionShot::crossing(diode, states) {
+                let current = states.iter().map(|x| diode.current(x)).collect();
+                if let Some(shot) = JunctionShot::crossing(Junction::Diode(diode), current) {
                     shots.entry((diode.p, diode.n)).or_default().push(shot);
+                }
+            }
+            for bjt in &self.core.bjts {
+                let mut currents = [const { Vec::new() }; 3];
+                for x in states {
+                    let bias = terminal_bias(bjt.as_ref(), x);
+                    let (_, values) = bjt.noise_bias(&bias);
+                    for (trace, i) in currents.iter_mut().zip(values) {
+                        trace.push(i);
+                    }
+                }
+                for (j, (pins, current)) in bjt.shot_branches().zip(currents).enumerate() {
+                    if let Some(shot) = JunctionShot::crossing(Junction::Bjt(bjt, j), current) {
+                        shots.entry(pins).or_default().push(shot);
+                    }
                 }
             }
             let record = projection == Projection::Ranked && n == m;
@@ -1020,7 +1039,7 @@ impl Circuit {
                 for shot in group {
                     let weights = shot.weights(shifted);
                     for (j, i) in shot.matched.into_iter().enumerate() {
-                        let density = shot_noise(shot.current[i]) * weights[i];
+                        let density = shot.source.density(shot.current[i]) * weights[i];
                         project(
                             i,
                             &[(p, 1.), (n, -1.)],
@@ -1201,24 +1220,66 @@ fn modulate(bins: &mut [Z], amplitude: &[Z], k: usize) {
     }
 }
 
+enum Junction<'a> {
+    Diode(&'a Diode),
+    Bjt(&'a Bjt, usize),
+}
+
+impl Junction<'_> {
+    fn density(&self, i: f64) -> f64 {
+        match self {
+            Self::Diode(_) => shot_noise(i),
+            Self::Bjt(bjt, _) => bjt.shot_density(i),
+        }
+    }
+
+    fn current_at(&self, shifted: &[Vec<Z>], theta: f64) -> f64 {
+        let rotation = super::phase(theta);
+        let row = |v: &[Z], r: Node| if r == GROUND { Z::default() } else { v[r.0] };
+        let value = |p, n| {
+            let voltage = |v: &[Z]| row(v, p) - row(v, n);
+            let ac = shifted[1..]
+                .iter()
+                .rev()
+                .fold(Z::default(), |sum, band| (sum + voltage(band)) * rotation);
+            voltage(&shifted[0]).re + 2. * ac.re
+        };
+        match self {
+            Self::Diode(d) => {
+                let v = value(d.p, d.n);
+                let (v0, i0, g) = d.tangent(v);
+                i0 + g * (v - v0)
+            }
+            Self::Bjt(bjt, j) => {
+                let bias: Vec<_> = bjt
+                    .nodes()
+                    .iter()
+                    .map(|&node| value(node, GROUND))
+                    .collect();
+                let (_, currents) = bjt.noise_bias(&bias);
+                currents[*j]
+            }
+        }
+    }
+}
+
 // Only apply product integration if the complete sampled junction noise is
 // present. The callback can omit silent sources, inject other noise between
 // the same terminals, or supply several identical parallel diodes.
 struct JunctionShot<'a> {
-    diode: &'a Diode,
+    source: Junction<'a>,
     current: Vec<f64>,
     matched: Vec<usize>,
     ids: Vec<Arc<str>>,
 }
 
 impl<'a> JunctionShot<'a> {
-    fn crossing(diode: &'a Diode, states: &[Vec<f64>]) -> Option<Self> {
-        let current: Vec<_> = states.iter().map(|x| diode.current(x)).collect();
+    fn crossing(source: Junction<'a>, current: Vec<f64>) -> Option<Self> {
         if !current.iter().any(|&i| i < 0.) || !current.iter().any(|&i| i > 0.) {
             return None;
         }
         Some(Self {
-            diode,
+            source,
             current,
             matched: Vec::new(),
             ids: Vec::new(),
@@ -1228,7 +1289,7 @@ impl<'a> JunctionShot<'a> {
     fn take(&mut self, i: usize, density: f64) -> bool {
         if density == 0.
             || self.matched.last() == Some(&i)
-            || shot_noise(self.current[i]) != density
+            || self.source.density(self.current[i]) != density
         {
             return false;
         }
@@ -1238,14 +1299,16 @@ impl<'a> JunctionShot<'a> {
 
     // Integrate |I| as sign(I) times the smooth signed current.
     fn weights(&self, shifted: &[Vec<Z>]) -> Vec<f64> {
-        let d = self.diode;
         let current = &self.current;
         let n = current.len();
-        if self.matched.len() != current.iter().filter(|&&i| shot_noise(i) != 0.).count() {
+        if self.matched.len()
+            != current
+                .iter()
+                .filter(|&&i| self.source.density(i) != 0.)
+                .count()
+        {
             return vec![1.; n];
         }
-        let row = |v: &[Z], r: Node| if r == GROUND { Z::default() } else { v[r.0] };
-        let voltage: Vec<_> = shifted.iter().map(|v| row(v, d.p) - row(v, d.n)).collect();
         let step = TAU / n as f64;
         let mut sign = vec![Z::default(); n];
         sign[0].re = current[0].signum();
@@ -1261,14 +1324,7 @@ impl<'a> JunctionShot<'a> {
             let mut hi = (i + 1) as f64 * step;
             for _ in 0..32 {
                 let mid = (lo + hi) * 0.5;
-                let rotation = super::phase(mid);
-                let ac = voltage[1..]
-                    .iter()
-                    .rev()
-                    .fold(Z::default(), |sum, &z| (sum + z) * rotation);
-                let v = voltage[0].re + 2. * ac.re;
-                let (v0, i0, g) = d.tangent(v);
-                if (i0 + g * (v - v0)).signum() == left {
+                if self.source.current_at(shifted, mid).signum() == left {
                     lo = mid;
                 } else {
                     hi = mid;
