@@ -72,7 +72,7 @@ sibling sharing or parallel copies sharing one mismatch draw through `m=`.
 
 ### Electrical rule checks
 
-Run `zams check --erc circuit.sp --json` for all eight rules. For a DC deck
+Run `zams check --erc circuit.sp --json` for the eight default rules. For a DC deck
 select `--rules floating_gate,level_shifter,bulk_diode`. The static checks
 use DC connectivity, propagation of high levels through PMOS pull-ups and
 passive nets, and the 0.3 V body junction limit. When rail voltages alone
@@ -84,6 +84,16 @@ With `--parasitics FILE`, ERC follows SPEF and DSPF resistors to device pins.
 highs. SIN and SFFM use offset plus absolute amplitude, EXP the higher
 level and AM the upper envelope. Use `--vdd` to set the swing for a
 specific domain or when a source has no finite high level.
+
+Use `--rules pex_ports` for two opt-in static checks on SPICE subcircuits.
+`disconnected_port` reports a port with only capacitors or no elements.
+`isolated_rail` checks any port, including signals like `VCTRL`, for extracted
+fragments named `VCTRL.t2` or `VCTRL.n3` with no R/L/V path to a port, ground
+or global. A MOS channel does not restore that path. ERC checks each reachable
+definition once in its own scope. For a file containing only definitions,
+each outer definition is an entry point. Repeat `--ignore-port 'test*'` with
+case-insensitive local names (`*` and `?`) to waive both checks. Findings
+describe connectivity in the supplied netlist and return exit 1.
 
 The other five rules need a completed `.tran`. ERC limits transient steps to
 half of `--t-min`. The three duration checks bracket changes on dense output

@@ -84,10 +84,12 @@ fn resolve_master(cells: &[Cell<'_>], scope: usize, name: &str) -> Option<usize>
 fn index_calls<'a>(
     lines: &'a [SpiceLine],
     mut devices: Option<&mut Vec<(usize, &'a SpiceLine)>>,
+    port_check: bool,
 ) -> Result<Option<Vec<Cell<'a>>>> {
-    if !lines
-        .iter()
-        .any(|l| split(&l.text).0.starts_with(['x', 'X']))
+    if !port_check
+        && !lines
+            .iter()
+            .any(|l| split(&l.text).0.starts_with(['x', 'X']))
     {
         return Ok(None);
     }
@@ -119,10 +121,13 @@ fn index_calls<'a>(
             scope = child;
         } else if cmd.eq_ignore_ascii_case(".ends") {
             scope = cells[scope].parent.unwrap_or(0);
-        } else if (devices.is_some() && scope != 0) || cmd.starts_with(['.', 'x', 'X']) {
+        } else if (devices.is_some() && (scope != 0 || port_check))
+            || cmd.starts_with(['.', 'x', 'X'])
+        {
             let selected = select_condition(&mut conditions, &lowercase(cmd), || {
                 // A .func declaration can shadow even a built-in function.
-                if scope != 0 || function_calls(args).any(|name| !name.is_empty()) {
+                if (scope != 0 && !port_check) || function_calls(args).any(|name| !name.is_empty())
+                {
                     return Ok(None);
                 }
                 Ok(Expr::parse(args)
@@ -134,6 +139,9 @@ fn index_calls<'a>(
                 if cmd.starts_with(['x', 'X']) {
                     cells[scope].calls.push(line);
                 } else if let Some(output) = &mut devices {
+                    if port_check && cmd.eq_ignore_ascii_case("pre_osdi") {
+                        continue;
+                    }
                     if !cmd.starts_with('.') || cmd.eq_ignore_ascii_case(".global") {
                         output.push((scope, line));
                     }
@@ -143,6 +151,81 @@ fn index_calls<'a>(
     }
 
     Ok(Some(cells))
+}
+
+// Keep local spellings for port ERC. Child summaries can be applied bottom
+// up without flattening the testbench or expanding repeated instance arrays.
+#[derive(Default)]
+pub(crate) struct PortScope<'a> {
+    pub name: String,
+    pub source: Option<&'a SourceLine>,
+    pub ports: Vec<String>,
+    pub devices: Vec<&'a SpiceLine>,
+    pub calls: Vec<(Option<usize>, Vec<String>)>,
+}
+
+pub(crate) fn port_scopes(lines: &[SpiceLine]) -> Result<Vec<(usize, PortScope<'_>)>> {
+    let mut devices = Vec::new();
+    let cells = index_calls(lines, Some(&mut devices), true)?
+        .ok_or("port ERC requires resolved includes and a single deck variant")?;
+    let mut scopes: Vec<_> = (0..cells.len()).map(|_| PortScope::default()).collect();
+    for (scope, line) in devices {
+        scopes[scope].devices.push(line);
+    }
+    let mut pending = vec![(0, false)];
+    let mut ordered = Vec::new();
+    let mut active = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    while let Some((id, finish)) = pending.pop() {
+        if finish {
+            active.remove(&id);
+            done.insert(id);
+            if id != 0 {
+                ordered.push((id, std::mem::take(&mut scopes[id])));
+            }
+            continue;
+        }
+        if done.contains(&id) {
+            continue;
+        }
+        if !active.insert(id) {
+            return Err("recursive subcircuit cycle in port ERC".into());
+        }
+        pending.push((id, true));
+        let scope = &mut scopes[id];
+        if let Some(header) = cells[id].opening {
+            let (_, ports, _) = subckt_header(split(&header.text).1)?;
+            let mut path: Vec<_> = lexical_scopes(&cells, Some(id), |c| c.parent)
+                .filter_map(|cell| cell.opening)
+                .map(|line| subckt_name(split(&line.text).1).to_ascii_lowercase())
+                .collect();
+            path.reverse();
+            scope.name = path.join(".");
+            scope.source = header.source.as_ref();
+            scope.ports = ports;
+        }
+        for line in &cells[id].calls {
+            let (mut pins, _) = header(split(&line.text).1)?;
+            let master = pins.pop().ok_or("missing subcircuit name")?;
+            let target = resolve_master(&cells, id, &master);
+            if let Some(child) = target {
+                pending.push((child, false));
+            }
+            scope.calls.push((target, pins));
+        }
+        // A standalone extraction can contain definitions only.
+        if id == 0
+            && scope.calls.is_empty()
+            && scope
+                .devices
+                .iter()
+                .all(|l| split(&l.text).0.eq_ignore_ascii_case(".global"))
+        {
+            pending.extend(cells[0].children.values().map(|&child| (child, false)));
+            pending.sort_unstable();
+        }
+    }
+    Ok(ordered)
 }
 
 #[derive(Default)]
@@ -167,7 +250,7 @@ pub(crate) fn global_node_devices<'a>(
         return Ok(GlobalDevices::default());
     }
     let mut devices = Vec::new();
-    let Some(cells) = index_calls(lines, Some(&mut devices))? else {
+    let Some(cells) = index_calls(lines, Some(&mut devices), false)? else {
         return Ok(GlobalDevices::default());
     };
     let mut hierarchy = ReferenceHierarchy {
@@ -226,7 +309,7 @@ pub(crate) struct ReferenceHierarchy {
 
 impl ReferenceHierarchy {
     pub(crate) fn new(lines: &[SpiceLine]) -> Result<Self> {
-        let Some(cells) = index_calls(lines, None)? else {
+        let Some(cells) = index_calls(lines, None, false)? else {
             return Ok(Self::default());
         };
         let calls = (0..cells.len())
@@ -287,7 +370,7 @@ impl ReferenceHierarchy {
 // Check reachable calls, their depth and their total count before either recursive elaborator starts expanding
 // instances. Leave instance-dependent guards and late binding to Expansion::render.
 pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
-    let Some(mut cells) = index_calls(lines, None)? else {
+    let Some(mut cells) = index_calls(lines, None, false)? else {
         return Ok(());
     };
     // Finish a definition once, even if many siblings share it. Only an

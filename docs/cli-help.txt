@@ -1528,7 +1528,10 @@ The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--
 
        zams check --erc DECK [--rules LIST] [--threads N] [--json] [--osdi PATH]
   --rules LIST  Comma-separated floating_gate,level_shifter,bulk_diode,dyn_highz,
-                dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default all).
+                dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default these eight).
+                Opt in to disconnected_port,isolated_rail or both with pex_ports.
+                Check any declared port (e.g. VCTRL.t2), including signal nets.
+  --ignore-port GLOB  Waive both port rules by local name (* and ?, repeatable).
   --g-min S     Minimum equivalent DC conductance G_th to clamped drives (1n).
                 dyn_highz fails below g_min * (1 - 1e-9) for at least --t-min.
                 Uses passive branches and small-signal gds, excluding GMIN and
