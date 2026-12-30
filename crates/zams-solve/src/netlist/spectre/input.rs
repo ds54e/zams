@@ -471,7 +471,7 @@ impl Reader<'_> {
                 }
                 _ if spice && super::SpiceTemplate::is_control_end(cmd) => {
                     if control.take().is_none() {
-                        return Err(at(error("unmatched .endc")));
+                        return Err(at(error(format!("unmatched {cmd}"))));
                     }
                     previous = None;
                 }

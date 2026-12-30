@@ -1117,6 +1117,18 @@ Vref c 0 0",
         Ok(())
     }
     #[test]
+    fn spectre_reports_the_unmatched_spice_terminator_as_written() {
+        for end in [".endc", ".EndCtl", ".ENDCONTROL"] {
+            let src = format!("simulator lang=spectre\nsimulator lang=spice\n{end}");
+            let err = parse_spice_str(&src, None).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("<input>:3: unmatched {end}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn spectre_malformed_sweep_and_control_are_located() {
         for (body, line) in [
             (", sweep {\nop dc\n}", 2),
