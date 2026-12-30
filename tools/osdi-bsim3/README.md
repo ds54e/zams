@@ -98,6 +98,40 @@ noise, and each component must be positive. An additional 3.3.0 deck uses
 `noimod=6` at Vds = 0.1 V and `lintnoi=100n` to probe the linear-region
 thermal correction and effective noise length.
 
+## SKY130 special cells
+
+Point `DATA` at the staged `oss-spice-bench` directory containing `sky130A`.
+The gate uses only the [eight SHA-256 pins](SKY130.json) from
+`manifest-freeze-v0.1`. No download or full kit installation is needed.
+
+```sh
+tools/osdi-bsim3/sky130.py --data "$DATA" --zams "$ZAMS" --ngspice "$NGSPICE"
+```
+
+The script uses the unmodified `special_nfet_pass`, `special_nfet_latch`
+and `special_pfet_pass` subcircuits at TT, 27 °C, with mismatch disabled
+and `scale=1u`. It selects the relevant corner and invariant assignments.
+The two PFET bins have disjoint length ranges. All four bins get gate
+and drain sweeps, reverse operation, body bias and probes on each L/W
+edge, 0.25 nm to either side and 1.25 nm outside. The gate checks
+Zams' selected model against ngspice's reported bounds and requires
+specific bin errors from both simulators for out-of-range points.
+
+* Id, Ig, Is and Ib are currents into the device, measured with independent
+  terminal voltage sources.
+* Cgg, Cgd and Cgs include overlap. Each uses gate susceptance at 1 MHz
+  with a unit gate, drain or source drive and all other pins AC grounded.
+  Mutual capacitances use the opposite sign to the diagonal.
+* `qg_terminal`, `qd_terminal`, `qs_terminal` and `qb_terminal` expose
+  the signed OSDI charge rows. The oracle reads Qg, Qd and Qb at OP,
+  applies PMOS polarity and obtains Qs by charge conservation.
+
+Each comparison requires `abs(Zams - reference) <= 0.005 * abs(reference) + floor`
+with a floor of 1 fA, 1 aF or 1 aC. The script writes per-point values,
+limits, the symbol audit and thread hashes to `$WORK/sky130.json`. A
+loaded inverter using the two pass devices must switch and produce
+bit-identical DC and transient samples at 1, 4 and 8 workers.
+
 ## Optional OpenVAF inputs and offline tests
 
 To compile a separately reviewed Verilog-A pair, pass

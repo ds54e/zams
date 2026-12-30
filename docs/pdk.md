@@ -211,8 +211,10 @@ To run a trusted external builder explicitly, use
 `zams pdk build bsim3 --builder /path/to/build.sh -- ARGS`.
 Replace `ARGS` with the builder's own arguments or omit `-- ARGS`.
 Without `--builder`, run from a trusted checkout containing
-`tools/osdi-bsim3/build.sh`. Cargo and kit installation never invoke it.
-Supply the results as prebuilt engines with checksum sidecars.
+`tools/osdi-bsim3/build.sh`. Set `WORK` to a private directory outside the
+checkout for this [pinned Linux x86-64 recipe](../tools/osdi-bsim3/README.md).
+The builder writes the libraries, checksum sidecars and Berkeley notices
+under `$WORK/osdi`. Cargo and kit installation never invoke it.
 
 ### Local layout profiles
 
@@ -224,7 +226,11 @@ installed model tree. Installing another profile replaces that selection.
 For open_pdks, include the whole variant so relative paths between
 `libs.tech` and `libs.ref` work. For SKY130 cards that use BSIM3 3.2,
 supply `bsim3v32.osdi` through a host archive or `--osdi`. Installing
-SKY130 from a directory skips this optional engine.
+SKY130 from a directory skips this optional engine. The
+[SKY130 special-cell check](../tools/osdi-bsim3/README.md#sky130-special-cells)
+covers level 49 with `version=3.2`. When normal bin selection finds a gap,
+Zams accepts a unique BSIM3 bin less than 1 nm away on each out-of-range
+axis, matching ngspice-47 at the outer edges of these cells.
 
 `gf180mcuD`, `GF180MCU-D` and `WaferSpace` select `gf180mcu`. A WaferSpace
 request prefers `WaferSpace/gf180mcuD` over a sibling `gf180mcuD`.

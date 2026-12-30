@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 import build
 import parity
 import prepare
+import sky130
 
 
 class Builder(unittest.TestCase):
@@ -200,6 +201,28 @@ endmodule
 
 
 class Comparisons(unittest.TestCase):
+    def test_sky130_threshold_and_invalid_data(self):
+        for key in sky130.OBS:
+            floor = 1e-15 if key.startswith("I") else 1e-18
+            self.assertTrue(sky130.comparison(key, floor, 0.)["passed"])
+            self.assertFalse(sky130.comparison(key, math.nextafter(floor, math.inf), 0.)["passed"])
+            self.assertTrue(sky130.comparison(key, -1.005, -1.)["passed"])
+            self.assertFalse(sky130.comparison(key, -1.00501, -1.)["passed"])
+            with self.assertRaises(ValueError):
+                sky130.comparison(key, math.nan, 0.)
+
+    def test_sky130_bin_matrix(self):
+        line = "+ lmin = 1.49e-7 lmax = 1.51e-7 wmin = 1.39e-7 wmax = 1.41e-7"
+        cases = list(sky130.cases(line))
+        self.assertEqual(len(cases), 34)
+        for key in sky130.BOUNDS:
+            indices = [index for index, _, label, *_ in cases if label.startswith(key)]
+            self.assertEqual(indices, [0, 0, 0, None])
+        self.assertEqual(sky130.PIN["revision"], "manifest-freeze-v0.1")
+        with patch.object(Path, "read_bytes", return_value=b"wrong release"):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                sky130.cards(Path("."))
+
     def test_single_ulp_and_signed_zero(self):
         for a, b in [(1., math.nextafter(1., 2.)), (0., -0.)]:
             with self.assertRaisesRegex(ValueError, "bit mismatch"):
