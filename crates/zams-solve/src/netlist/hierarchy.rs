@@ -290,13 +290,25 @@ fn read<T: AsRef<str>>(
                 }
                 let Some(section) = key.1.as_deref() else {
                     stack.push(key);
-                    read(
-                        include_lines(&path)?,
-                        true,
-                        path.parent().unwrap_or(dir),
-                        stack,
-                        cards,
-                    )?;
+                    let dir = path.parent().unwrap_or(dir);
+                    if path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("scs"))
+                    {
+                        let src = std::fs::read_to_string(&path)
+                            .map_err(|e| error(format!("{}: {e}", path.display())))?;
+                        SpiceTemplate::check_spectre_include(&src, &path)
+                            .map_err(|e| super::located(source.as_ref(), e))?;
+                        read(
+                            logical_lines(&src, &path, false)?.map(Ok),
+                            true,
+                            dir,
+                            stack,
+                            cards,
+                        )?;
+                    } else {
+                        read(include_lines(&path)?, true, dir, stack, cards)?;
+                    }
                     stack.pop();
                     continue;
                 };

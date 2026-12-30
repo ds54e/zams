@@ -188,6 +188,7 @@ pub(super) fn detected(src: &str, path: &Path) -> bool {
 struct Selection<'a> {
     wanted: Option<&'a str>,
     section: Option<(String, SourceLine)>,
+    first_section: Option<String>,
     spice_section: bool,
     library: Option<(String, SourceLine)>,
     found: bool,
@@ -246,6 +247,7 @@ impl Selection<'_> {
                     return Err(error(format!("invalid {cmd} {args}")));
                 }
                 if cmd == "section" {
+                    self.first_section.get_or_insert_with(|| args.into());
                     if Some(args) == self.wanted {
                         if self.found {
                             return Err(error(format!("duplicate section {args}")));
@@ -280,6 +282,28 @@ impl Selection<'_> {
     }
 }
 
+fn missing_selector(path: &Path, name: &str) -> crate::api::AmsError {
+    error(format!(
+        "{} contains only named sections, select a section with section={name}",
+        path.display()
+    ))
+}
+
+impl super::SpiceTemplate {
+    /// Check a plain SPICE .include of a Spectre corner file. Leave other
+    /// syntax and nested includes to the calling SPICE reader.
+    pub fn check_spectre_include(src: &str, path: &Path) -> Result<()> {
+        if src.contains("section") {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            if let Ok(Some(name)) = Reader::default().read(src, path, dir, None, true) {
+                return Err(missing_selector(path, &name));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 struct Reader<'a> {
     inputs: Option<&'a mut BTreeSet<PathBuf>>,
     stack: Vec<(PathBuf, Option<String>)>,
@@ -287,6 +311,8 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    // Return the first unselected section only when the file contains
+    // nothing else. The caller knows whether this file is an include.
     fn read(
         &mut self,
         src: &str,
@@ -294,7 +320,7 @@ impl Reader<'_> {
         dir: &Path,
         section: Option<&str>,
         mut spice: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let mut previous = None::<usize>;
         let mut control = None;
         let file: Arc<Path> = path.into();
@@ -302,6 +328,7 @@ impl Reader<'_> {
             wanted: section,
             ..Default::default()
         };
+        let mut has_content = false;
         let mut conditions = crate::SpiceConditions::default();
         let mut pending = None::<Line>;
         let mut comments = crate::SpiceComments::default();
@@ -408,6 +435,8 @@ impl Reader<'_> {
             if !language_header && !selection.active() {
                 continue;
             }
+            // Includes and control blocks count even if they emit no lines.
+            has_content |= !(language_header || spice && cmd.eq_ignore_ascii_case(".end"));
             let directive = cmd.to_ascii_lowercase();
             if !conditions
                 .select(if spice { &directive } else { "" }, || {
@@ -502,8 +531,10 @@ impl Reader<'_> {
                     path.display()
                 )));
             }
+        } else if !has_content {
+            return Ok(selection.first_section);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn include(&mut self, cmd: &str, args: &str, dir: &Path, spice: bool) -> Result<()> {
@@ -551,7 +582,7 @@ impl Reader<'_> {
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
         inputs.insert(path.clone());
         self.stack.push(key);
-        self.read(
+        let unselected = self.read(
             &src,
             &path,
             path.parent().unwrap(),
@@ -559,6 +590,9 @@ impl Reader<'_> {
             spice,
         )?;
         self.stack.pop();
+        if let Some(name) = unselected {
+            return Err(missing_selector(&path, &name));
+        }
         Ok(())
     }
 }
@@ -587,6 +621,55 @@ pub(super) fn read(
         }
     }
     Ok(reader.lines)
+}
+
+#[test]
+fn section_only_includes_require_a_selector() -> Result<()> {
+    use super::SpiceTemplate;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("zams-sections-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let corners = dir.join("corners.scs");
+    let load = |header: &str, include: &str| {
+        let deck = dir.join("deck.sp");
+        fs::write(&deck, format!("{header}\n{include}")).unwrap();
+        SpiceTemplate::from_file(deck)
+    };
+    let section = "section tt\nparameters rr=1k\nendsection tt";
+    let bare = r#"include "corners.scs""#;
+    let selected = r#"include "corners.scs" section=tt"#;
+    for text in [
+        section.to_owned(),
+        format!("simulator lang=spectre\nlibrary l\n{section}\nendlibrary l"),
+    ] {
+        fs::write(&corners, text).unwrap();
+        SpiceTemplate::from_file(&corners)?;
+        for (header, include) in [
+            ("simulator lang=spectre", bare),
+            ("simulator lang=spice", r#".include "corners.scs""#),
+            ("SPICE", r#".include "corners.scs""#),
+        ] {
+            let err = load(header, include).err().unwrap().to_string();
+            assert!(
+                err.contains("deck.sp:2") && err.contains("corners.scs"),
+                "{err}"
+            );
+            assert!(
+                err.contains("contains only named sections") && err.contains("section=tt"),
+                "{err}"
+            );
+        }
+        let deck = load("simulator lang=spectre", selected)?.point(0)?;
+        assert_eq!(deck.parameters["rr"], 1000.);
+    }
+    fs::write(&corners, format!("parameters rr=3k\n{section}")).unwrap();
+    let deck = load("simulator lang=spectre", bare)?.point(0)?;
+    assert_eq!(deck.parameters["rr"], 3000.);
+    fs::write(&corners, "// no sections").unwrap();
+    load("simulator lang=spectre", bare)?;
+    fs::remove_dir_all(dir).unwrap();
+    Ok(())
 }
 
 #[test]

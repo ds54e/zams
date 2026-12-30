@@ -2189,6 +2189,15 @@ impl Cards {
             paths.push(path.clone());
         }
         self.inputs.insert(path.clone());
+        // A cached SPICE tree can predate Spectre section validation.
+        if include.section.is_none()
+            && path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("scs"))
+        {
+            zams_solve::SpiceTemplate::check_spectre_include(cache.source(path)?, path)
+                .map_err(|e| format!("{origin}: {e}"))?;
+        }
         // Cache each selected tree once, including nested eager sections.
         // Always re-read and hash its source before consulting disk.
         let publish = cache.campaign.is_none()
@@ -3747,6 +3756,29 @@ V1 Out 0
             r"\kit\part",
         ] {
             assert_eq!(super::deck_path(&dir.0, name), dir.0.join(name));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spice_include_reports_unselected_spectre_sections() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let deck = dir.0.join("deck.sp");
+        let section = "section tt\nparameters rr=1k\nendsection tt";
+        for text in [
+            section.to_owned(),
+            format!("simulator lang=spectre\nlibrary l\n{section}\nendlibrary l"),
+        ] {
+            std::fs::write(dir.0.join("corners.scs"), text)?;
+            for header in ["title", "simulator lang=spice"] {
+                std::fs::write(&deck, format!("{header}\n.include \"corners.scs\""))?;
+                let err = super::Cards::load(&deck).err().unwrap().to_string();
+                assert!(
+                    err.contains("deck.sp:2") && err.contains("corners.scs"),
+                    "{err}"
+                );
+                assert!(err.contains("section=tt"), "{err}");
+            }
         }
         Ok(())
     }
