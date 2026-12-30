@@ -1352,7 +1352,7 @@ mod tests {
         let read = |sequential| -> Result<Cards> {
             let mut cards = Cards::default();
             cards.invocation.sequential = sequential;
-            cards.read_root(&path, &mut Default::default())?;
+            cards.read_root(&path, &path, &mut Default::default())?;
             Ok(cards)
         };
         let batch = read(true)?;

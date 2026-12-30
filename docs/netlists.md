@@ -67,7 +67,7 @@ Rlower out 0 {rload}
 .end
 ```
 
-Use `.include "models.sp"` for a file or `.lib "models.lib" tt` for a section. Nested paths resolve relative to their containing file. Match model family and geometry units before [loading a PDK](pdk.md). Native `pre_osdi` directives load executable code.
+Use `.include "models.sp"` for a file or `.lib "models.lib" tt` for a section. Nested paths resolve relative to their containing file. When you open a root deck or a `study run` manifest through a symbolic link, relative paths in that file start in the link's directory. Match model family and geometry units before [loading a PDK](pdk.md). Native `pre_osdi` directives load executable code.
 
 Specify each parameter once per SPICE `.model` or Spectre `model` declaration.
 Names are case-insensitive across continuation lines. For example, `version`

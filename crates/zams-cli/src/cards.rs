@@ -1984,7 +1984,7 @@ impl Cards {
         analysis: Option<&str>,
         corner: Option<&Path>,
     ) -> Result<()> {
-        let path = crate::source_text::canonicalize_input(path)
+        let (path, target) = crate::source_text::input_paths(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let init = spiceinit::Startup::read(&path)?;
         cards.inputs.extend(init.file);
@@ -2011,9 +2011,14 @@ impl Cards {
                     line: 1,
                 },
             };
-            cards.read_include(&include, &mut vec![(path.clone(), None)], &mut cache, None)?;
+            cards.read_include(
+                &include,
+                &mut vec![(target.clone(), None)],
+                &mut cache,
+                None,
+            )?;
         }
-        let read = cards.read_root(&path, &mut cache);
+        let read = cards.read_root(&path, &target, &mut cache);
         if corner.is_some() && !cards.spectre.is_empty() {
             return Err("--corner requires a SPICE root deck".into());
         }
@@ -2058,7 +2063,7 @@ impl Cards {
             campaign: Some(Arc::default()),
             ..Default::default()
         };
-        cards.read_root(path, &mut cache)?;
+        cards.read_root(path, path, &mut cache)?;
         for line in &cards.lines {
             if crate::spectre::pwl::Files::file_card(line)?.is_some() {
                 return Err(crate::embedded::Error::Unsupported("external PWL file".into()).into());
@@ -2701,10 +2706,10 @@ impl Cards {
         Ok(())
     }
 
-    fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
+    fn read_root(&mut self, path: &Path, target: &Path, cache: &mut CardCache) -> Result<()> {
         cache.invocation = self.invocation;
-        self.inputs.insert(path.to_owned());
-        let src = cache.read_source(path, true)?.clone();
+        self.inputs.insert(target.to_owned());
+        let src = cache.read_source(target, true)?.clone();
         let header = crate::spectre::spice_alter_header(&src)
             .or_else(|| spice_function_header(self.invocation, path, &src, cache));
         let batch = if header.is_none() {
@@ -2780,7 +2785,7 @@ impl Cards {
             cache.bins = Arc::new(parsed.bins);
             self.lines = parsed.lines;
         } else {
-            self.append(&parsed, &mut vec![(path.to_owned(), None)], cache, None)?;
+            self.append(&parsed, &mut vec![(target.to_owned(), None)], cache, None)?;
         }
         result?;
         // Card-indexed rewrites and guarded sections need the complete

@@ -735,7 +735,8 @@ mod tests {
                 .set(Disk::open_directory(self.cache.0.clone()))
                 .unwrap();
             let mut cards = Cards::default();
-            cards.read_root(&self.pdk.0.join("deck.sp").canonicalize()?, &mut cache)?;
+            let path = self.pdk.0.join("deck.sp").canonicalize()?;
+            cards.read_root(&path, &path, &mut cache)?;
             cards.preloaded = cache;
             Ok(cards)
         }

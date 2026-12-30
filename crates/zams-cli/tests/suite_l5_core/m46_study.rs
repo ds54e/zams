@@ -90,6 +90,48 @@ fn records(mut ledger: &[u8]) -> Vec<Vec<u8>> {
     frames
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_deck_uses_the_corner_include() {
+    let f = Case::new();
+    fs::create_dir(f.0.join("ss")).unwrap();
+    f.write(
+        "tb.sp",
+        "divider\n.include params.inc\nV1 in 0 1\nR1 in out {rx}\nR2 out 0 1k\n.op\n.end",
+    );
+    f.write("params.inc", ".param rx=1k");
+    f.write("ss/params.inc", ".param rx=3k");
+    std::os::unix::fs::symlink("../tb.sp", f.0.join("ss/tb.sp")).unwrap();
+    let out = f.check(&["op", "--netlist", "ss/tb.sp"], 0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().nth(1), Some("1,0.25,-0.00025"));
+    f.write("ss/params.inc", ".include tb.sp");
+    let cycle = f.check(&["op", "--netlist", "ss/tb.sp"], 3);
+    assert!(String::from_utf8_lossy(&cycle.stderr).contains("cyclic include"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_study_uses_the_corner_deck() {
+    let f = Case::new();
+    fs::create_dir(f.0.join("ss")).unwrap();
+    let deck = "divider\nV1 in 0 1\nXdut in out cell\n.subckt cell in out\nR1 in out 1k\nR2 out 0 3k\n.ends\n.op\n.end";
+    f.write("d.sp", deck);
+    f.write("ss/d.sp", deck.replace("3k", "1k"));
+    f.write(
+        "s.json",
+        manifest(
+            r#"{"name":"t","netlist":"d.sp","analysis":"dc","capture":["v(out)"],"calc":[]}"#,
+            r#"{"name":"lo","test":"t","calc":"v(out)","min":0.7,"max":0.8}"#,
+            1,
+        ),
+    );
+    std::os::unix::fs::symlink("../s.json", f.0.join("ss/s.json")).unwrap();
+    let out = f.check(&["study", "run", "ss/s.json", "--out", "results"], 1);
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), 0.5);
+}
+
 #[test]
 fn m46_shared_draws_bit_identical_across_seven_analyses() {
     let f = Case::new();
