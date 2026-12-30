@@ -513,6 +513,85 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
 
         // Workers never update shared boundary entries. Merge complete
         // block corrections in the same order for every thread count.
+        let (mut h, blocks) = if self.boundary > 256 {
+            self.merge_wide(k, results)?
+        } else {
+            self.merge_small(k, results)?
+        };
+        h.freeze();
+        timer.record(&mut self.stats.assemble_red_ns);
+        Ok(System {
+            h,
+            blocks,
+            csc: None,
+        })
+    }
+
+    fn merge_wide(&self, k: f64, results: Vec<Option<Built>>) -> Result<(Matrix, Vec<Numeric>)> {
+        let n = self.boundary;
+        // Stable row buckets preserve tap order and then the original
+        // block/column order, even when several blocks share a port.
+        let mut rows = vec![Vec::new(); n];
+        for stamp in &self.bb {
+            let v = stamp.value(k)?;
+            if v != 0. {
+                rows[stamp.i].push((stamp.j, v));
+            }
+        }
+        let taps: Vec<_> = rows.iter().map(Vec::len).collect();
+        let mut blocks = Vec::with_capacity(results.len());
+        for result in results {
+            let Built {
+                numeric,
+                corrections,
+            } = result.unwrap();
+            blocks.push(numeric);
+            for (i, j, v) in corrections {
+                rows[i].push((j, -v));
+            }
+        }
+
+        // Touch only present columns. A cancelled slot remains present.
+        // As in the small merge, check each correction before the next.
+        let mut sums = vec![None; n];
+        let mut touched = Vec::new();
+        let mut columns = vec![Vec::new(); n];
+        for (i, row) in rows.iter_mut().enumerate() {
+            for (p, (j, v)) in row.drain(..).enumerate() {
+                let sum = match sums[j] {
+                    Some(old) => old + v,
+                    None => {
+                        touched.push(j);
+                        v
+                    }
+                };
+                if p >= taps[i] && !sum.is_finite() {
+                    return Err(error("nonfinite passive Schur complement"));
+                }
+                sums[j] = Some(sum);
+            }
+            for j in touched.drain(..) {
+                columns[j].push((i, sums[j].take().unwrap()));
+            }
+        }
+        // Scatter back in column order for sorted CSR in linear time.
+        for (j, column) in columns.into_iter().enumerate() {
+            for (i, v) in column {
+                rows[i].push((j, v));
+            }
+        }
+        let mut h = Matrix::new(n);
+        for (i, row) in rows.into_iter().enumerate() {
+            h.replace_row(i, row);
+        }
+        Ok((h, blocks))
+    }
+
+    fn merge_small(
+        &mut self,
+        k: f64,
+        results: Vec<Option<Built>>,
+    ) -> Result<(Matrix, Vec<Numeric>)> {
         // The set of taps is fixed once the first system is built. Sort
         // stably so that coalescing a modal tap reproduces Matrix::add,
         // including the order of cancellations at a shared port.
@@ -539,13 +618,12 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         // enough work to cover a bounded, direct-indexed boundary table.
         // None distinguishes an absent slot from cancellation to zero.
         let n = self.boundary;
-        let mut dense = if (1..=256).contains(&n)
-            && results
-                .iter()
-                .flatten()
-                .map(|b| b.corrections.len())
-                .sum::<usize>()
-                >= n * n
+        let mut dense = if results
+            .iter()
+            .flatten()
+            .map(|b| b.corrections.len())
+            .sum::<usize>()
+            >= n * n
         {
             let mut slots = vec![None; n * n];
             for i in 0..n {
@@ -592,13 +670,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 );
             }
         }
-        h.freeze();
-        timer.record(&mut self.stats.assemble_red_ns);
-        Ok(System {
-            h,
-            blocks,
-            csc: None,
-        })
+        Ok((h, blocks))
     }
 
     fn solve(&mut self, input: InteriorRhs<'_>, full_rows: Option<&[usize]>) -> Result<()> {
@@ -2831,6 +2903,90 @@ mod tests {
                 .collect::<Vec<_>>())
         };
         assert_eq!(build(1)?, build(8)?);
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_merges_match_ordered_additions_at_all_worker_counts() -> Result<()> {
+        // Enough scalar blocks to dispatch every lane. The small term
+        // between opposite large terms must round away before cancellation.
+        let big = 2_f64.powi(54);
+        for m in [8, 256, 257, 1025] {
+            let n = m + PAR_MIN_INTERIOR_ROWS;
+            let mut g = Matrix::new(n);
+            let mut c = Matrix::new(n);
+            g.add(0, m - 1, big);
+            c.add(0, 0, 0.125);
+            g.add(1, 1, 1.);
+            c.add(1, 1, -1.);
+            for t in 0..n - m {
+                let b = m + t;
+                let j = m - 1 - (t / 4) % (m - 1);
+                g.add(b, b, 1.);
+                g.add(b, j, 1.);
+                g.add(b, 0, -0.5);
+                g.add(0, b, [big, 1., -big, 0.25][t % 4]);
+                g.add(m - 1, b, [1., -1.][t % 2]);
+            }
+            for workers in [1, 4, 8] {
+                let mut schur = PassiveSchur::new(g.clone(), c.clone(), m, workers)?;
+                assert_eq!(schur.partitions.len(), workers);
+                // Modal taps can be appended out of order before the first build.
+                for v in [1., -big, 0.5] {
+                    schur.bb.push(Stamp {
+                        i: 0,
+                        j: m - 1,
+                        g: v,
+                        c: 0.,
+                    });
+                }
+                for k in [1., 0.] {
+                    let mut expected = Matrix::new(m);
+                    for s in &schur.bb {
+                        expected.add(s.i, s.j, s.value(k)?);
+                    }
+                    // Replay A_bi A_ib for unit scalar interiors directly.
+                    for b in m..n {
+                        for &(j, x) in g.row(b) {
+                            if j < m {
+                                for i in [0, m - 1] {
+                                    expected.add(i, j, -(g.get(i, b) * x));
+                                }
+                            }
+                        }
+                    }
+                    let h = schur.prepare_for_k(k)?;
+                    let bits = |a: &Matrix, i| {
+                        a.row(i)
+                            .iter()
+                            .map(|&(j, v)| (j, v.to_bits()))
+                            .collect::<Vec<_>>()
+                    };
+                    for i in 0..m {
+                        assert_eq!(
+                            bits(h, i),
+                            bits(&expected, i),
+                            "m={m} workers={workers} row={i}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_boundary_rejects_overflow_during_accumulation() -> Result<()> {
+        let m = 257;
+        let mut g = Matrix::new(m + 1);
+        g.add(0, 0, f64::MAX);
+        g.add(0, m, -f64::MAX);
+        g.add(m, 0, 1.);
+        g.add(m, m, 1.);
+        let mut schur = PassiveSchur::new(g, Matrix::new(m + 1), m, 1)?;
+        assert!(schur.prepare_for_k(0.).is_err());
+        assert_eq!(schur.cache_len(), 0);
+        assert_eq!(schur.stats().fallbacks, 1);
         Ok(())
     }
 
