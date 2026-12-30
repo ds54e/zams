@@ -5756,3 +5756,42 @@ fn issue_1354_implicit_step_shunts_private_potentials() -> Result<()> {
     assert!((r[internal] + (q1[internal] - q[internal]) / h + shunt).abs() < 1e-12);
     Ok(())
 }
+
+#[test]
+fn bjt_collector_current_feedback_uses_forward_transport() -> Result<()> {
+    for (reference, gain, series) in [
+        (1e-3, 1000., false),
+        (1e-4, 10., false),
+        (5e-3, 1000., true),
+    ] {
+        for (model, sign) in [("npn", 1.), ("pnp", -1.)] {
+            let (base, choke) = if series {
+                ("drive", "L1 drive b 1")
+            } else {
+                ("b", "")
+            };
+            let parasitics = if series { "rb=15 re=1.2 rc=8" } else { "" };
+            let mut c = crate::parse_netlist(&format!(
+                "Vce rail 0 {}\nVs rail c 0\nF1 0 {base} Vs -{gain}\n{choke}\nIc 0 c {}\nQ1 c b 0 q\n.model q {model} (is=1e-16 bf=100 {parasitics})",
+                sign * 3., sign * reference,
+            ))?;
+            c.enable_convergence_trace();
+            let root = c.operating_point(None, None, &Backend::Auto)?;
+            let trace = c.convergence_trace();
+            assert!(trace.attempts.last().unwrap().success);
+            // Ic = Iref - Ib/gain. Add the series drops to intrinsic Vbe.
+            let ic = reference / (1. + 1. / (100. * gain));
+            let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+            let drop = if series {
+                ic * (1.01 * 1.2 + 15. / 100.)
+            } else {
+                0.
+            };
+            let expected = vt * (ic / 1e-16_f64).ln() + drop;
+            let base = sign * root[c.node("b").unwrap().0];
+            assert!((base - expected).abs() < 1e-7, "{model} {base} {expected}");
+            assert!(c.dc_stats().iterations < 200);
+        }
+    }
+    Ok(())
+}

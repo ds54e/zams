@@ -2336,6 +2336,9 @@ impl Circuit {
             return direct;
         }
         check_reference(&direct)?;
+        if let Some(root) = search.bjt_feedback(guess, direct.as_deref().ok())? {
+            return Ok(root);
+        }
         let Err(mut cause) = direct else {
             return direct;
         };
@@ -3382,6 +3385,56 @@ impl<'a> DcSearch<'a> {
             Err(e) if is_fatal_osdi_error(&e) => Err(e),
             Err(_) => {
                 check_stop(self.stop)?;
+                Ok(None)
+            }
+        }
+    }
+
+    // Near cutoff, a current servo can close through the two GMIN shunts
+    // alone. Try the forward-active tangent before starting continuation,
+    // or before accepting a root with appreciable reverse shunt current.
+    fn bjt_feedback(&self, guess: &[f64], direct: Option<&[f64]>) -> Result<Option<Vec<f64>>> {
+        let c = self.circuit;
+        if c.core.controlled_sources == 0
+            || c.core.bjts.is_empty()
+            || (direct.is_none() && !self.terms.cold_init)
+        {
+            return Ok(None);
+        }
+        let [reltol, abstol, _] = c.newton_tolerances();
+        let leakage = |q: &Bjt, x: &[f64]| {
+            // Both junctions must be reversed, with GMIN currents large
+            // enough for relative rather than absolute current tolerance.
+            let [(b, e), (_, collector), _] = q.junction_pairs();
+            [e, collector].into_iter().all(|pin| {
+                let reverse = q.polarity() * (voltage(x, pin) - voltage(x, b));
+                reverse * q.netlist_leakage * reltol > abstol
+            })
+        };
+        let mut seed = None;
+        for q in &c.core.bjts {
+            let [(b, e), (_, collector), _] = q.junction_pairs();
+            if b == GROUND || b == e || direct.is_some_and(|x| !leakage(q, x)) {
+                continue;
+            }
+            // Bias the intrinsic junctions, including behind RB/RC/RE.
+            // Start at Vbc = 0 to avoid seeding reverse transport.
+            let v = voltage(guess, e) + q.critical_vbe();
+            if v.is_finite() {
+                let x = seed.get_or_insert_with(|| guess.to_vec());
+                x[b.0] = v;
+                if collector != GROUND && collector != e {
+                    x[collector.0] = v;
+                }
+            }
+        }
+        let Some(mut x) = seed else { return Ok(None) };
+        c.limit_dc_seed(&mut x);
+        match c.record_stage("bjt_feedback", || self.newton(&x, self.terms)) {
+            Ok(root) if !c.core.bjts.iter().any(|q| leakage(q, &root)) => Ok(Some(root)),
+            Err(e) if is_fatal_osdi_error(&e) => Err(e),
+            _ => {
+                self.resume()?;
                 Ok(None)
             }
         }
