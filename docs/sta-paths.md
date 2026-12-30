@@ -30,7 +30,7 @@ Well bias pins do not count as primary supplies. A mapped well uses its declared
 
 A signal's `related_power_pin` sets its swing and threshold reference. For a cell with only `VDDIO` and `VDDCORE` and no signal associations, the input uses `VDDIO` and the output uses `VDDCORE`. For the reverse direction, specify the pin associations. Once a multi-supply cell has any associations, every signal used for stimulus or measurement needs one. Unresolved rails or associations make the path INCONCLUSIVE. Coupled data and clock drivers use their output pin's rail. With multiple voltage levels, an unresolved aggressor swing, including a primary input without a driver cell, makes alignment INCONCLUSIVE.
 
-Side inputs use static rails. More than 12 side inputs on one arc, more than 4096 valid combinations, side inputs reconverging from a path net, ambiguous crossings and missing evidence produce INCONCLUSIVE. Off-path sinks use their Liberty capacitances. The quiet deck grounds omitted coupling endpoints.
+Side inputs use static rails. A static input combination that blocks the requested Q transition after priming is skipped. If none can launch the edge, the result is INCONCLUSIVE. More than 12 side inputs on one arc, more than 4096 valid combinations, side inputs reconverging from a path net, ambiguous crossings and missing evidence produce INCONCLUSIVE. Off-path sinks use their Liberty capacitances. The quiet deck grounds omitted coupling endpoints.
 
 Other outputs of a path cell retain their wiring and receiver loads, including loads on inout ports. An open output gets its own private node. A second driver or coupling from an outside net to a sibling output makes the path INCONCLUSIVE. The sibling has no STA transition for aligning that aggressor.
 

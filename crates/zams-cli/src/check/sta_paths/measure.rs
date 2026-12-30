@@ -10,6 +10,18 @@ pub struct Probe {
     pub level: f64,
 }
 
+#[derive(Debug)]
+pub(super) struct NoCrossing {
+    pub probe: usize,
+    node: String,
+}
+impl std::fmt::Display for NoCrossing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no crossing on {}", self.node)
+    }
+}
+impl std::error::Error for NoCrossing {}
+
 struct Crossings<'a> {
     probes: &'a [Probe],
     previous: Vec<f64>,
@@ -58,10 +70,14 @@ impl<'a> Crossings<'a> {
             .zip(self.probes)
             .enumerate()
             .map(|(i, (at, p))| {
+                let at = at.ok_or_else(|| NoCrossing {
+                    probe: i,
+                    node: p.node.clone(),
+                })?;
                 if (self.previous[i] > p.level) != p.rise {
                     return Err(format!("wrong final state on {}", p.node).into());
                 }
-                at.ok_or_else(|| format!("no crossing on {}", p.node).into())
+                Ok(at)
             })
             .collect()
     }

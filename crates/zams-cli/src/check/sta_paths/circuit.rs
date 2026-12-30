@@ -686,13 +686,30 @@ impl<'a> PathCircuit<'a> {
 
     pub fn quiet(&self) -> Result<(Vector, Trial)> {
         let base = self.drive(&self.stages[0])? + &self.wires(&self.nets, false)?;
+        let launch = &self.stages[0];
+        let gated = launch
+            .cell
+            .as_ref()
+            .is_some_and(|c| c.data.is_some() && !c.sides.is_empty());
         let mut best: Option<(Vector, Trial)> = None;
         for v in self.vectors()? {
             let mut cards = base.clone();
             for s in &self.stages {
                 cards += &self.stamp(s, &v);
             }
-            let trial = self.design.bench.run(&cards, &self.probes)?;
+            // Static controls can hold Q at either rail through both cycles.
+            // Only a missing Q edge rejects a vector. Keep ambiguous edges,
+            // downstream failures and incomplete simulations inconclusive.
+            let trial = match self.design.bench.run(&cards, &self.probes) {
+                Err(e)
+                    if gated
+                        && e.downcast_ref::<measure::NoCrossing>()
+                            .is_some_and(|missing| missing.probe == launch.driver) =>
+                {
+                    continue
+                }
+                result => result?,
+            };
             if best
                 .as_ref()
                 .is_none_or(|(_, old)| self.better(trial.delay(), old.delay()))

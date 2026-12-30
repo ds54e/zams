@@ -1913,6 +1913,63 @@ puts "arrival [$end data_arrival_time]"
 }
 
 #[test]
+fn launch_side_input_must_allow_the_primed_q_transition() {
+    let Some(f) = launch_clock_fixture() else {
+        return;
+    };
+    f.replace("top.v", "input d,", "input d,input en,");
+    f.replace("top.v", ".D(d)", ".D(d),.EN(en)");
+    f.replace("top.spef", "*PORTS", "*PORTS\nen I");
+    f.write(
+        "top.spef",
+        &(f.read("top.spef")
+            + "*D_NET en 1
+*CONN
+*P en I
+*I u1:EN I
+*CAP
+1 u1:EN 1
+*RES
+1 en u1:EN 10
+*END
+"),
+    );
+    f.replace(
+        "cells.lib",
+        "pin(D)",
+        "pin(EN) {direction : input; capacitance : 0.001;}\n  pin(D)",
+    );
+    f.replace(
+        "cells.sp",
+        "VSS Q\nS1 D Q",
+        "VSS Q EN\nS2 D gated EN 0 pass\nR2 gated 0 1meg\nS1 gated Q",
+    );
+    f.dump_with_launch("max", "FF D");
+    let result = f.check(0);
+    assert!(matches!(first(&result)["vector"]["en"], Json::True));
+    assert!(f.read("out.sdf").contains("IOPATH CK Q"));
+
+    // With EN tied low no vector can launch the requested edge.
+    f.edit("next(pin for pin in d['pins'] if pin['pin']=='en')['constant']=0");
+    let blocked = f.check(5);
+    assert!(first(&blocked)["reason"]
+        .string()
+        .contains("sensitizing vector"));
+    assert!(!f.read("out.sdf").contains("IOPATH"));
+
+    // This buffer passes DC sensitization but cannot switch before stop.
+    f.replace("cells.sp", "R1 b Y 800", "R1 b Y 1meg");
+    f.edit("rehash('cells')");
+    let downstream = f.check(5);
+    assert!(
+        first(&downstream)["reason"]
+            .string()
+            .contains("no crossing"),
+        "{downstream:?}"
+    );
+}
+
+#[test]
 fn launch_sibling_output_and_clock_fanin_cannot_drive_static_sides() {
     let Some(f) = launch_clock_fixture() else {
         return;
