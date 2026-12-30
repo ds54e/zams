@@ -993,6 +993,45 @@ impl Timeline {
         Ok(())
     }
 
+    fn input_end(
+        &self,
+        sim: &Simulator,
+        from: PhysTime,
+        t: PhysTime,
+        right: Option<&Mark>,
+    ) -> Result<f64> {
+        // A host corner need not coincide with its rounded solver clock.
+        // Repeated sub-ulp increments from such marks would accumulate drift.
+        let end = if t != from && self.physical(sim.time)? != from {
+            self.seconds(t).max(sim.time)
+        } else {
+            sim.time + t.diff_sec(from, self.tick_sec)
+        };
+        // The natural step may have merged two PULSE corners straddling
+        // the host edge. Clipping it by subtraction and addition can land
+        // just before the first corner, leaving a step back to the same
+        // host stamp. Replay through the merged endpoint in that case.
+        let Some(next) = right.map(|m| m.state.time) else {
+            return Ok(end);
+        };
+        let slack = (crate::circuit::SOURCE_SNAP_REL * next).min(0.25 * (end - sim.time));
+        if next <= end || next - end > slack {
+            return Ok(end);
+        }
+        let Some(first) = sim.circuit.next_break(sim.time) else {
+            return Ok(end);
+        };
+        if first < next && self.physical(first)? == t {
+            let merged = sim
+                .circuit
+                .coincident_pulse_end(first, next, sim.config.adaptive);
+            if merged == next {
+                return Ok(next);
+            }
+        }
+        Ok(end)
+    }
+
     fn input_checkpoint(
         &self,
         t: PhysTime,
@@ -1000,13 +1039,7 @@ impl Timeline {
     ) -> Result<(Simulator, Mark, Vec<Queued>)> {
         let (left, right) = self.bracket(t)?;
         let mut sim = self.sim.replay(&left.state)?;
-        // A host corner need not coincide with its rounded solver clock.
-        // Repeated sub-ulp increments from such marks would accumulate drift.
-        let end = if t != left.at && self.physical(sim.time)? != left.at {
-            self.seconds(t).max(sim.time)
-        } else {
-            sim.time + t.diff_sec(left.at, self.tick_sec)
-        };
+        let end = self.input_end(&sim, left.at, t, right.as_ref())?;
         // Publications already consumed by the digital side fix the guard
         // history through their emission. Replay that canonical dense prefix,
         // including arming and dwell deadlines, before switching to the

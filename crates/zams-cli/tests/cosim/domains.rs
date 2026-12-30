@@ -211,6 +211,59 @@ fn behavioral_resistance_ignores_the_preempted_end_of_a_dense_step() {
 }
 
 #[test]
+fn pulse_corner_at_a_dut_edge_preserves_the_exchange() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1ps\nmodule sar(input logic b, output logic q); assign q = b; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
+            "a2d":[{"port":"b","node":"b"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    // The start of Va's third period is one binary64 step after the
+    // end of Vb's ramp. The DUT drives q low at that same 187 ps edge.
+    let run = |source: &str, step: &str| {
+        b.put(
+            "dut.sp",
+            &format!(
+                "independent pulse clocks
+Vdd vdd 0 1
+{source}
+Vb b 0 PULSE(1 0 12p 1p 1p 38p 87p)
+Cq q 0 1f
+.tran 1p 200p
+.end"
+            ),
+        );
+        success(b.cosim(
+            "dut.sp",
+            &[
+                "--digital-backend",
+                "icarus",
+                "--max-step",
+                step,
+                "--wave-grid",
+                "adaptive",
+            ],
+        ));
+        b.bytes("cosim.events")
+    };
+    let reference = run("", "1p");
+    for step in ["1p", "0.5p"] {
+        assert_eq!(run("Va a 0 PULSE(1 0 33p 1p 1p 29p 77p)", step), reference);
+        let mut wave = b.wave("cosim.xwf2");
+        let times = column(&mut wave, "time_s");
+        let i = times.iter().position(|&t| t == 187e-12).unwrap();
+        assert_eq!(column(&mut wave, "d(q)")[i..=i + 1], [1., 0.]);
+        assert_eq!(column(&mut wave, "v(b)")[i], 0.);
+        assert!(times[i + 2] > 187e-12_f64.next_up());
+        assert!(column(&mut wave, "v(q)").last().unwrap().abs() < 1e-6);
+    }
+}
+
+#[test]
 fn adaptive_vcd_orders_fractional_threshold_and_whole_ps_exchange() {
     let b = Bench::new();
     b.put(
