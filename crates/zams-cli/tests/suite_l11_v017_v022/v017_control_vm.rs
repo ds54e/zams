@@ -2431,3 +2431,48 @@ wrdata step.txt v(out)
         });
     }
 }
+
+#[test]
+fn issue_1461_source_alias_cannot_hide_a_supply_variable() {
+    let deck = "voltage gain
+vin in 0 dc 0.5
+r1 in out 1k
+r2 out 0 1k
+.control
+let vin = 2
+alter vin = vin
+op
+let gain = v(out)/vin
+print vin gain i(vin) vin#branch op1.vin
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "vin"), [2.], "{out}");
+        assert_eq!(printed(out, "gain"), [0.5]);
+        for branch in ["i(vin)", "vin#branch", "op1.vin"] {
+            assert_eq!(printed(out, branch), [-1e-3]);
+        }
+    });
+}
+
+#[test]
+fn issue_1461_supply_loop_advances_across_operating_points() {
+    let deck = r#"supply loop
+vdd vcc 0 dc 0
+r1 vcc out 1k
+r2 out 0 1k
+.control
+let vdd = 1
+while vdd < 3.5
+alter vdd = vdd
+op
+echo "vdd $&vdd vcc $&v(vcc)"
+let vdd = vdd + 1
+end
+.endc
+.end"#;
+    both_modes(deck, |_, out| {
+        let rows: Vec<_> = out.lines().filter(|s| s.starts_with("vdd ")).collect();
+        assert_eq!(rows, ["vdd 1 vcc 1", "vdd 2 vcc 2", "vdd 3 vcc 3"]);
+    });
+}

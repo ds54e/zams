@@ -303,8 +303,17 @@ impl std::error::Error for UnknownVector {}
 // The VM and compat must resolve aliases against the same saved names.
 // Prefer literal matches, including names with a device-type prefix.
 pub(crate) fn saved_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    saved_vector_or_variable(key, get, None)
+}
+
+fn saved_vector_or_variable<T>(
+    key: &str,
+    get: impl Fn(&str) -> Option<T>,
+    variable: Option<T>,
+) -> Option<T> {
     get(key)
         .or_else(|| get(&format!("v({key})")))
+        .or(variable)
         .or_else(|| {
             get(&format!(
                 "i({})",
@@ -338,8 +347,12 @@ impl State {
             .filter(|(p, _)| self.plots.contains_key(*p))
             .unwrap_or((&self.current, name));
         let p = &self.plots[plot];
+        // A node keeps its bare spelling, but an implicit branch alias
+        // must not hide a supply variable. op1.vin still selects the plot.
+        let constant = self.plots["const"].vars.get(key);
+        let variable = constant.filter(|_| name == key);
         if let Some(v) =
-            saved_vector(key, |name| p.vars.get(name)).or_else(|| self.plots["const"].vars.get(key))
+            saved_vector_or_variable(key, |name| p.vars.get(name), variable).or(constant)
         {
             return Ok(v.clone());
         }
