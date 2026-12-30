@@ -2308,6 +2308,33 @@ sweep sp start=1M stop=1G lin=4 mode=mm";
 }
 
 #[test]
+fn resistive_ltra_and_w_lines_match_distributed_rc_delay_and_settling() {
+    let b = Bench::new();
+    // ngspice-47, 300 pi sections with the same total R and C and 5 fF load.
+    // L/R is at most 4 fs, negligible on the 100 ps edge.
+    for (r, len, crossing) in [("100meg", "500u", 3.13181e-9), ("1g", "150u", 3.30954e-9)] {
+        for line in [
+            format!("O1 in 0 b 0 m\n.model m ltra r={r} l=400n g=0 c=200p len={len}"),
+            format!("W1 N=1 in 0 b 0 RLGCMODEL=m L={len}\n.model m W MODELTYPE=RLGC N=1 Lo=400n Co=200p Ro={r}"),
+        ] {
+            let deck = format!("resistive wire
+V1 in 0 PULSE(0 1 1n 0.1n 0.1n 200n 400n)
+{line}
+C2 b 0 5f
+.tran 20p 40n
+.meas tran d50 WHEN v(b)=0.5 RISE=1
+.meas tran vend FIND v(b) AT=40n
+.end");
+            let report = success(b.analysis("sim", "wire.sp", &deck, &["--json"]));
+            let doc = json::parse(&report);
+            let values = &doc["runs"].array()[0]["measurements"];
+            assert!((values["d50"].number() - crossing).abs() < 1e-12, "{line}\n{report}");
+            assert!((values["vend"].number() - 1.).abs() < 1e-6, "{line}\n{report}");
+        }
+    }
+}
+
+#[test]
 fn scalar_lossy_mtline_transient_matches_automatic_ltra_fit() {
     let b = Bench::new();
     // Skin loss requires a rational fit. LTRA uses the solver's automatic

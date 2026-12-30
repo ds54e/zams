@@ -157,6 +157,10 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   voltage and inward current at each port. For example,
   `T1 a 0 b 0 Z0=50 TD=5n IC=2,0,2,0` starts charged to 2 V with
   `.tran 0.1n 30n UIC`. With DC initialization the line ignores `IC`.
+* **Resistive O and W lines** use the total line resistance R and capacitance
+  C to refine the automatic transient fit. If `1/(2πRC)` falls below the
+  first positive frequency on the propagation delay grid, the fit adds
+  lower frequencies even when the skin coefficient Rs is zero.
 * **W and MTL lines** support one to four conductors. Give symmetric
   positive-definite L and C and positive-semidefinite loss matrices.
   The skin coefficient Rs multiplies `(1+j) sqrt(f)`. For Gd, Zams uses

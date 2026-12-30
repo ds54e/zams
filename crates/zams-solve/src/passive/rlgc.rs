@@ -137,6 +137,17 @@ fn validate_reference(z0: f64) -> Result<()> {
     Ok(())
 }
 
+// Keep the flight-phase samples and resolve the first interval down to
+// the RC corner, even if a wider refit needs more than the usual 16 octaves.
+fn refine_low_frequencies(hz: &mut Vec<f64>, corner: f64) {
+    let first = hz[1];
+    let mut octaves = 16;
+    while first.is_finite() && first * 2_f64.powi(-octaves) > corner {
+        octaves += 1;
+    }
+    hz.splice(1..1, (1..=octaves).rev().map(|k| first * 2_f64.powi(-k)));
+}
+
 impl RlgcLine {
     pub fn single(length: f64, r: f64, l: f64, g: f64, c: f64) -> Self {
         Self {
@@ -234,17 +245,26 @@ impl RlgcLine {
         self.transient_model(None)
     }
 
+    fn rc_corner(&self) -> f64 {
+        // R_total C_total = TD * R_total/Z0. A lossless line has no RC corner.
+        let rc = (self.length * self.r[0]) * (self.length * self.c[0]);
+        if rc > 0. {
+            (TAU * rc).recip()
+        } else {
+            f64::INFINITY
+        }
+    }
+
     fn automatic_scalar(&self, ds: Option<&DjordjevicSarkar>) -> Result<RlgcModel> {
         let (z0, td) = self.scalar_impedance_delay()?;
         let band = 2. / td;
         let mut hz: Vec<_> = (0..=96).map(|k| band * (f64::from(k) / 96.)).collect();
-        if self.rs.as_ref().is_some_and(|v| v[0] > 0.) {
-            // The sqrt(f) skin term is nonanalytic at DC. Resolve the first
-            // linear interval in octaves, retaining the flight-phase grid.
-            let first = hz[1];
-            hz.splice(1..1, (1..=16).rev().map(|k| first * 2_f64.powi(-k)));
-            // Allow one additional real pole per octave for the low-frequency
-            // tail. Retain the same DC, holdout and passivity checks.
+        // When the RC rolloff falls below the first nonzero sample, even
+        // the quarter-interval checks can miss it. Use the same extra poles
+        // and octave sampling as for the nonanalytic sqrt(f) skin term.
+        let corner = self.rc_corner();
+        if hz[1] > corner || self.rs.as_ref().is_some_and(|v| v[0] > 0.) {
+            refine_low_frequencies(&mut hz, corner);
             // Weak dispersion can leave the higher orders ill-conditioned.
             // Retry smaller fits on the same refined grid in that case.
             let orders = (28..=32).chain((12..28).rev());
@@ -906,8 +926,7 @@ impl PassiveModel {
                 let mut grid: Vec<_> = (0..=count)
                     .map(|i| band * (i as f64 / count as f64))
                     .collect();
-                let first = grid[1];
-                grid.splice(1..1, (1..=16).rev().map(|k| first * 2_f64.powi(-k)));
+                refine_low_frequencies(&mut grid, p.line.rc_corner());
                 // Removing the through delay leaves a round trip in the
                 // reflection. Allow a conjugate pair per round-trip cycle
                 // plus up to two poles per low-frequency octave. Keep
@@ -1580,6 +1599,25 @@ mod tests {
             }
         }
         assert!(bragg_frequencies[1] > bragg_frequencies[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn resistive_line_fit_resolves_transmission_near_the_rc_corner() -> Result<()> {
+        for r in [40e6, 100e6, 300e6, 100e9] {
+            let line = RlgcLine::single(500e-6, r, 400e-9, 0., 200e-12);
+            let RlgcModel::Fitted { model, z0 } = line.transient_model(None)? else {
+                panic!()
+            };
+            assert_eq!(model.passivity_scale(), 1.);
+            // S21 itself can be smaller than the absolute fit tolerance.
+            for scale in [0.1, 1., 3., 10.] {
+                let f = scale / (TAU * (r * 500e-6) * 100e-15);
+                let exact = line.scattering(f, z0)?[2];
+                let fit = model.scattering(f)[2];
+                assert!((fit - exact).abs() < 1e-4 * exact.abs(), "r={r} f={f}");
+            }
+        }
         Ok(())
     }
 
