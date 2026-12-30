@@ -2908,3 +2908,70 @@ fn faults_dc_requires_a_dc_card() {
     c.write("plan.json", plan);
     c.check(&["study", "faults", "plan.json", "--json"], 0);
 }
+
+#[test]
+fn lossy_pair_noise_matches_frequency_domain_in_study_and_design() {
+    let c = Case::new();
+    let test = r#"{"name":"n","netlist":"pair.sp","analysis":"noise",
+        "capture":[{"name":"y","kind":"psd","unit":"V^2/Hz","probe":"output_psd"}],
+        "calc":[{"name":"f1meg","op":"value","input":"y","index":0}]}"#;
+    let limit = r#"{"name":"lim","test":"n","calc":"f1meg","max":4.2e-19}"#;
+    for (out, skin) in [("ohmic", ""), ("skin", " Rs=1u 0 1u")] {
+        c.write(
+            "pair.sp",
+            format!(
+                "unequal lossy pair
+V1 in 0 DC 0 AC 1
+Rs in a0 {{rs}}
+.param rs=50
+W1 N=2 a0 a1 0 b0 b1 0 RLGCMODEL=wm L=0.2
+R1 a1 0 50
+R2 b0 0 50
+R3 b1 0 50
+.model wm W MODELTYPE=RLGC N=2 Lo=280n 40n 320n Co=120p -10p 120p Ro=30 0 30{skin}
+.subckt dut a
+Ra a 0 {{agauss(1k,10,1)}}
+.ends
+Xdut x dut
+Vx x 0 0
+.noise v(b0) V1 dec 1 1meg 1g
+.end
+"
+            ),
+        );
+        let noise = c.check(&["noise", "pair.sp"], 0);
+        let psd: f64 = std::str::from_utf8(&noise.stdout)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Nyquist noise for the measured 26.415 ohm output resistance.
+        assert!((psd / (4. * 1.380649e-23 * 300.15 * 26.415) - 1.).abs() < 1e-4);
+        let sens = c.check(
+            &[
+                "sens",
+                "pair.sp",
+                "--design",
+                "rs",
+                "--probe",
+                "v(b0)",
+                "--analysis",
+                "noise",
+                "--source",
+                "V1",
+                "--start",
+                "1meg",
+            ],
+            0,
+        );
+        let design = json::parse(std::str::from_utf8(&sens.stdout).unwrap());
+        let report = c.run(&manifest(test, limit, 1), out, 1);
+        assert_eq!(report["overall"]["specs"].array()[0]["mean"].number(), psd);
+        assert_eq!(design["payload"]["values"].at(0), psd);
+    }
+}
