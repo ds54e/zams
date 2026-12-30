@@ -107,7 +107,10 @@ repository root for a [three-deck example](../crates/zams-cli/tests/v0300/plla.j
 Give a positive integer `n`, reference frequency `fref_hz`, pump current
 `icp_a` and increasing positive `offsets_hz` up to half the reference
 frequency. The grid defines the integration band. Bracket unity gain and
-sample corners densely for trapezoidal integration. Deck paths are relative
+sample corners densely for trapezoidal integration. Start at a low offset
+where loop phase lies between −360° and 0°. Keep phase changes below
+180° between adjacent samples so the sweep can track full turns.
+Deck paths are relative
 to the spec. Each block accepts either a deck or one value per offset.
 
 | Block | Deck inputs and defaults | Table inputs |

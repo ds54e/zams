@@ -330,6 +330,27 @@ fn loop_bandwidth_guard() {
 }
 
 #[test]
+fn pll_keeps_full_turns_before_exact_and_interpolated_unity_gain() {
+    let b = Bench::new();
+    // G = -j Z / f. The phases are -180, -270, -360, -450, -450
+    // degrees. Cross at 4 Hz or between 4 and 5 Hz.
+    for z in [4, 8] {
+        b.write(
+            "a.json",
+            &format!(
+                r#"{{"n":1,"fref_hz":100,"icp_a":1,"kvco_hz_per_v":{},
+                "offsets_hz":[1,2,3,4,5],"z_ohm":[[0,-2],[-4,0],[0,6],[{z},0],[2.5,0]],
+                "s_icp":[0,0,0,0,0],"s_vco":[1,1,1,1,1],"s_vf":[0,0,0,0,0],
+                "limits":{{"min_phase_margin_deg":30}}}}"#,
+                std::f64::consts::TAU
+            ),
+        );
+        let s = b.run(&["rf", "--pll-noise", "a.json", "--json"], 5);
+        assert!(s.contains("nonpositive PLL phase margin"), "{s}");
+    }
+}
+
+#[test]
 fn multiple_unity_crossings_use_highest_frequency_and_lowest_margin() {
     let b = Bench::new();
     let args = ["rf", "--pll-noise", "a.json", "--json"];

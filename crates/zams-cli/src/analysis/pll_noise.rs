@@ -239,9 +239,11 @@ impl Spec {
             if !total.is_finite() || !magnitude.is_finite() {
                 return Err(Exit::Inconclusive.error("singular PLL loop"));
             }
-            let phase = g.im.atan2(g.re).to_degrees();
-            let phase = if phase > 0. { phase - 360. } else { phase };
+            // Anchor the first sample on the charge-pump loop's lagging
+            // branch. Keep whole turns even between non-crossing samples.
+            let mut phase = g.im.atan2(g.re).to_degrees();
             if let Some((prev, mag, angle, power)) = last {
+                phase -= 360. * ((phase - angle + 180.) / 360.).floor();
                 variance += (f - prev) * (total + power) * 0.5;
                 // The grid increases strictly. Keep the last crossing in
                 // either direction and the least margin independently.
@@ -252,11 +254,12 @@ impl Spec {
                     }
                     let a = mag.ln() / (mag.ln() - magnitude.ln());
                     unity = Some(prev * (f / prev).powf(a));
-                    let margin =
-                        180. + angle + a * ((phase - angle + 180.).rem_euclid(360.) - 180.);
+                    let margin = 180. + angle + a * (phase - angle);
                     pm = pm.min(margin);
                 }
                 spots.push(',');
+            } else if phase > 0. {
+                phase -= 360.;
             }
             if magnitude == 1. {
                 unity = Some(f);
