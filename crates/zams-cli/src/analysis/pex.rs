@@ -297,6 +297,15 @@ fn use_hb(flags: &Flags, autonomous: bool) -> bool {
     autonomous || flags.get("--engine").is_some_and(|s| s == "hb") || flags.contains_key("--fund")
 }
 
+// A direct PEX voltage is a DC objective evaluated at one operating
+// point. Bind its .dc row without changing the standalone op command.
+pub(crate) fn metric_table(analysis: &str) -> &str {
+    match analysis {
+        "op" => "dc",
+        other => other,
+    }
+}
+
 // Bind known metrics up front. Scoped and conditional measurements need
 // elaboration, which may itself require a parameter from the selected row.
 pub(crate) fn select_metric_table(
@@ -315,7 +324,7 @@ pub(crate) fn select_metric_table(
             Some(kind) => kind.to_owned(),
             None => Tables::discover(cards, &[".dc", ".ac", ".tran"], discover)?,
         };
-        cards.select_table(&analysis)?;
+        cards.select_table(metric_table(&analysis))?;
     }
     Ok(())
 }

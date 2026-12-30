@@ -6,7 +6,7 @@ mod report;
 
 use super::{Flags, LoadedDeck, Result};
 use crate::{
-    analysis::pex::{plan, select_metric_table, MetricValue},
+    analysis::pex::{metric_table, plan, select_metric_table, MetricValue},
     deck::load_mixed_inputs,
     outcome, parse_flags_with_inputs,
     rc::Network,
@@ -82,7 +82,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         )
     };
     // Use the old host's measurement for both endpoints and every edit.
-    new_cards.select_table(&metric.analysis)?;
+    new_cards.select_table(metric_table(&metric.analysis))?;
     for cards in [&mut old_cards, &mut new_cards] {
         cards.source_override = None;
         cards.analysis = Some(metric.analysis.clone());
