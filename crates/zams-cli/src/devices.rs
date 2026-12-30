@@ -2541,6 +2541,13 @@ mod tests {
     use super::passive_rank;
 
     #[test]
+    fn pwl_current_rejects_a_single_knot() {
+        // The parser rejects this law before it reaches the winding drive.
+        let law = super::Expr::Pwl([(0., 0.)].into(), Box::new(super::Expr::Time));
+        assert!(super::pwl_current(&law, &[], &super::CircuitBuilder::new()).is_none());
+    }
+
+    #[test]
     fn issue_2108_derivatives_are_affine_only_for_load_binding() -> crate::Result<()> {
         let rate = super::Expr::parse_live("2p*ddt(v(o))", true)?;
         assert!(!super::affine_law(&rate));

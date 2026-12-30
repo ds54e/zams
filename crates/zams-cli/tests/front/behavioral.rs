@@ -1861,6 +1861,40 @@ fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
 }
 
 #[test]
+fn pwl_resistance_in_series_with_an_inductor_obeys_ohms_law() {
+    let deck = Deck::new(
+        "PWL resistance in series with a winding
+I1 0 in 1m
+R1 in x R={pwl(time,0,1k,100n,2k,200n,2k)}
+L1 x 0 1u
+.tran 25n 100n
+.end",
+    );
+    // At a constant 1 mA the winding drops zero volts and V(in) tracks R1.
+    let csv = output(deck.run_exact("sim", &["--probe", "v(in)"]));
+    let mut rows = csv.lines().skip(1);
+    for expected in [1.25, 1.5, 1.75, 2.] {
+        let (_, voltage) = rows.next().unwrap().split_once(',').unwrap();
+        close(voltage.parse().unwrap(), expected, 1e-12);
+    }
+}
+
+#[test]
+fn single_point_pwl_coil_drive_is_an_input_error() {
+    let deck = Deck::new(
+        "Invalid one-point coil drive
+B1 0 x I={pwl(time,0,0)}
+L1 x 0 1u
+.tran 25n 200n
+.end",
+    );
+    let run = deck.run_exact("sim", &["--probe", "v(x)"]);
+    assert_eq!(run.status.code(), Some(3), "{run:?}");
+    assert!(run.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("invalid function pwl or argument count"));
+}
+
+#[test]
 fn scaled_pwl_current_probe_matches_the_inductor_drive() {
     let deck = Deck::new(
         "scaled coil drive
