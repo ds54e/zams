@@ -111,7 +111,7 @@ impl<'a> DrawKey<'a> {
         }
     }
 
-    // Passives fold a local m into their value before the check sees them.
+    // Passives and controlled sources can fold a local m into their value.
     pub(super) fn audit_copies(self, element: &str, m: f64) {
         if let Some(audit) = self.1.and_then(|ledger| ledger.audit.as_ref()) {
             if m != 1. {

@@ -191,6 +191,7 @@ impl Models {
         let factor = 1. + temp * (tc("tc1") + temp * tc("tc2"));
         let scale = *instance.get("scale").unwrap_or(&1.);
         let m = *instance.get("m").unwrap_or(&1.);
+        instance_key.audit_copies(&scope.name(cmd), m);
         for (field, x) in [("scale", scale), ("temperature factor", factor)] {
             if !x.is_finite() || x <= 0. {
                 return Err(format!("{cmd}: {field} must be finite and positive").into());

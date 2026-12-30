@@ -13488,7 +13488,17 @@ impl<'a> Expansion<'a> {
                             }
                         },
                         |s| scope.value(s, key),
-                        |index, s| scope.value(s, key.indexed(index as u64)),
+                        |index, s| {
+                            let value = scope.value(s, key.indexed(index as u64))?;
+                            // G, F and behavioral current sources fold local M
+                            // into the gain or expression before scope checks.
+                            if index == crate::devices::SOURCE_M_INDEX
+                                && c.starts_with(['g', 'f', 'b'])
+                            {
+                                key.audit_copies(&instance_name, value);
+                            }
+                            Ok(value)
+                        },
                         |nominal, local| {
                             // F sums outputs as well as probe currents. H
                             // shares a voltage and only divides the probe.
