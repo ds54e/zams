@@ -2,6 +2,12 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.68.1 (2026-12-30)
+
+Patch release superseding the unpublished v0.68.0 tag so `scripts/check_docs.sh` G8 ignores inline shell comments in the root `README.md` quickstart block (`./zams demo`). Ships the refreshed paired AWS EC2 `c8a.2xlarge` v0.67.0 benchmarks and 32-line release-invariant `README.md` with zero solver changes under `crates/`. See the [release notes](.github/release-notes/v0.68.1.md) for details.
+
+- **Release check fix:** Strip inline `#` shell comments via `shlex.split(..., comments=True)` when `scripts/check_docs.sh` G8 executes the root `README.md` quickstart command.
+
 ## 0.68.0 (2026-12-30)
 
 Refreshes the official AWS EC2 `c8a.2xlarge` SKY130 11-bit SAR ADC benchmarks against freshly paired ngspice-47 KLU runs using the published v0.67.0 binary, and simplifies the root `README.md` into a release-invariant doorway. No solver code changed. See the [release notes](.github/release-notes/v0.68.0.md) for details.
