@@ -1,6 +1,6 @@
 use super::{
     engine::{sweep, Bench, Fixture, Target, Window},
-    oracle::crossing,
+    oracle::segment_crossing,
     Report, Result, Spec,
 };
 use std::fmt::Write;
@@ -287,15 +287,28 @@ pub fn generate(s: &Spec, name: &str) -> Result<Report> {
                     .into());
                 }
             }
-            let w: Vec<_> = table.iter().map(|r| (r[0], r[k + 1])).collect();
-            let at = |f| crossing(&w, a + f * (z - a), rise).ok_or("missing ramp crossing");
+            // The 1000-row export grid can be coarser than the entire edge.
+            // Measure the swing and both crossings on the accepted transient.
+            let trace = &group[k];
+            let a = trace[0][1];
+            let swing = trace.last().unwrap()[1] - a;
+            let at = |f| {
+                trace
+                    .windows(2)
+                    .rev()
+                    .find_map(|p| {
+                        let [x, y] = [p[0], p[1]].map(|r| (r[0], r[1]));
+                        segment_crossing(x, y, a + f * swing, rise)
+                    })
+                    .ok_or("missing ramp crossing")
+            };
             slopes.push(format!(
                 "{:.3e}/{:.3e}",
-                0.6 * (z - a).abs(),
+                0.6 * swing.abs(),
                 at(0.8)? - at(0.2)?
             ));
             if s.audit {
-                let raw: Vec<_> = group[k].iter().flat_map(|r| [r[0], r[1]]).collect();
+                let raw: Vec<_> = trace.iter().flat_map(|r| [r[0], r[1]]).collect();
                 report.audit.push(format!(
                     r#"{{"rise":{rise},"rail":{rail},"corner":{k},"wave":{raw:?}}}"#
                 ));

@@ -540,6 +540,24 @@ fn flat_vt(v: f64, rise: bool, rail: f64) -> Vec<(f64, f64)> {
 }
 
 #[test]
+fn ibis_ramp_is_independent_of_the_settling_window() {
+    let dir = Dir::new();
+    let ramp = |settle| {
+        let spec = format!("cell=\"PAD\"\nmax_step_ps=5\nsettle_ps={settle}");
+        let (model, _) = dir.run(true, &spec, 4, false);
+        let lines: Vec<_> = model
+            .lines()
+            .filter(|line| line.starts_with("dV/dt_"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        lines
+    };
+    // At 50 ns the exported 1000-row grid barely resolves the edge.
+    assert_eq!(ramp(3000), ramp(50000));
+}
+
+#[test]
 fn ibis_corners_resum_once_and_reproduce_both_fixtures() {
     let dir = Dir::new();
     let (model, json) = dir.run(true, "cell=\"PAD\"", 8, false);
