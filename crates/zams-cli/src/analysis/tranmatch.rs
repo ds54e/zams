@@ -158,13 +158,10 @@ pub(super) fn start(
                         .all(|e| matches!(e.kind, 'i' | 'l') || !e.nodes.contains(pin))
             })
     });
+    // A prescribed winding current has no independent dynamics. All
+    // other networks, including linear RLC ladders, need error control.
     if forced {
         crate::sim::limit_measurement_step(&mut config, &c);
-    }
-    // Keep equivalent linear networks on the same TR-BDF2 grid.
-    // Regenerative edges still need adaptive error control.
-    let linear = c.is_purely_linear_for_lu_reuse();
-    if forced || linear {
         config.adaptive = false;
         config.initial_step = config.max_step;
     }
@@ -179,16 +176,7 @@ pub(super) fn start(
         // TR from the DC voltage instead doubles L di/dt at the first stage.
         // Project the whole circuit, including the drive seen by continuous
         // downstream probes. The tape retains the DC bias for sensitivities.
-        let bias = (linear && !forced).then(|| sim.x.clone());
         sim.jump()?;
-        // A voltage jump can excite a fast RC that the full step overshoots.
-        if let Some(bias) = bias {
-            sim.config.adaptive = sim
-                .x
-                .iter()
-                .zip(bias.iter())
-                .any(|(right, dc)| (right - dc).abs() > sim.config.atol);
-        }
     }
     Ok((sim, resistances, stop))
 }

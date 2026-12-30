@@ -15058,6 +15058,95 @@ co o 0 0.5p
 }
 
 #[test]
+fn tranmatch_linear_ladder_resolves_crossings_between_print_times() {
+    let deck = Deck::new(
+        "package ladder
+.param rx=agauss(20,.4,1)
+V1 in 0 pulse(0 1 1n .1n .1n 100n 200n)
+R1 in o {rx}
+L1 o p 3n
+C1 p 0 10p
+L2 p q 3n
+C2 q 0 10p
+L3 q r 3n
+C3 r 0 10p
+R3 r 0 50
+.tran .5n 14n
+.end",
+    );
+    let run = |n| {
+        output(deck.run(
+            "tranmatch",
+            &[
+                "--probe",
+                "v(p)",
+                "--threshold",
+                "0.7",
+                "--occurrence",
+                "3",
+                "--threads",
+                n,
+            ],
+        ))
+    };
+    let csv = run("1");
+    assert_eq!(csv, run("4"));
+    assert_eq!(csv, run("8"));
+    let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+    // With a 2 ps step the crossings at 19.6, 20 and 20.4 ohms are
+    // 2.98487, 2.99387 and 3.00311 ns. Half the outer span gives sigma.
+    close(fields[1].parse().unwrap(), 2.99387e-9, 2e-12);
+    close(fields[3].parse().unwrap(), 9.12e-12, 0.1e-12);
+
+    let corner = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&deck.0)
+        .args([
+            "study",
+            "corner",
+            "--netlist",
+            "test.sp",
+            "--analysis",
+            "tran",
+            "--probe",
+            "v(r)",
+            "--threshold",
+            "0.5",
+            "--extract",
+            "wcd",
+            "--spec",
+            "v(r) > 1.77n",
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(corner.status.code(), Some(1), "{corner:?}");
+    let doc = json::parse(std::str::from_utf8(&corner.stdout).unwrap());
+    let result = &doc["results"].array()[0];
+    assert_eq!(result["status"].string(), "FAIL");
+    close(result["value"].number(), 1.6979e-9, 1e-12);
+    assert_eq!(result["beta"].number(), 0.);
+}
+
+#[test]
+fn tranmatch_linear_terminal_voltage_uses_adaptive_steps() {
+    let deck = Deck::new(
+        "series RLC
+V1 in 0 pulse(0 1 1n .1n .1n 100n 200n)
+R1 in o {agauss(2,.04,1)}
+L1 o p 10n
+C1 p 0 10p
+.tran .5n 6n
+.end",
+    );
+    let csv = output(deck.run_exact("tranmatch", &["--probe", "v(p)"]));
+    let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+    // Reference from the same circuit with a maximum step of 2 ps.
+    close(fields[1].parse().unwrap(), 1.605, 0.002);
+    close(fields[3].parse().unwrap(), 0.00603, 0.00005);
+}
+
+#[test]
 fn tranmatch_forced_inductor_lands_on_decimal_stop() {
     for (step, stop) in [
         ("100p", "1u"),
