@@ -2069,8 +2069,12 @@ impl CircuitBuilder {
         // diagonal. Recheck both ends to protect a series chain all the way
         // back to a strong return. Comparable mesh neighbours stop the walk.
         let mut promote = vec![false; self.linear_branches.len()];
-        let mut pending: Vec<_> = (0..incident.len()).collect();
-        while let Some(i) = pending.pop() {
+        // For DC and transient returns start only at a real, nonzero
+        // shunt. An unloaded leaf in an ordinary RC grid stays nodal.
+        let returns_only =
+            junctions.is_none() && self.series_branch_mode != SeriesBranchMode::SmallSignal;
+        let mut pending: Vec<_> = (0..incident.len()).map(|i| (i, false)).collect();
+        while let Some((i, following)) = pending.pop() {
             let terms = &mut incident[i];
             let Some(term) = std::iter::from_fn(|| terms.pop()).find(|&t| !promote[t]) else {
                 continue;
@@ -2084,12 +2088,14 @@ impl CircuitBuilder {
             // In a transient, retain a series contact even with a finite
             // shunt. Peel chains of small resistors, stopping at a mesh
             // with competing low-resistance paths on both ends.
-            let series = self.series_branch_mode == SeriesBranchMode::Standard
+            let series = junctions.is_some()
+                && self.series_branch_mode == SeriesBranchMode::Standard
                 && terms.last().is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
-            if series || g(term) >= 1e9 * other {
+            let weak = g(term) >= 1e9 * other && (!returns_only || following || other > 0.);
+            if series || weak {
                 promote[term] = true;
                 let (p, n, ..) = self.linear_branches[term];
-                pending.extend([p.0, n.0]);
+                pending.extend([(p.0, true), (n.0, true)]);
             } else {
                 terms.push(term);
             }
@@ -2108,6 +2114,22 @@ impl CircuitBuilder {
         }
         let weak = (self.series_branch_mode == SeriesBranchMode::SmallSignal)
             .then(|| self.weak_return_links(None));
+        // Skip the return walk on ordinary meshes. A diagonal can lose a
+        // shunt only when the individual stamps are widely separated.
+        let masked = matches!(
+            self.series_branch_mode,
+            SeriesBranchMode::Standard | SeriesBranchMode::Dc
+        ) && {
+            let peak = self
+                .stiff_links
+                .iter()
+                .map(|&(_, t, _)| self.linear_branches[t].4)
+                .fold(0., f64::max);
+            self.linear_branches
+                .iter()
+                .any(|&(_, _, _, _, g)| g != 0. && peak >= 1e9 * g.abs())
+        };
+        let returns = masked.then(|| self.weak_return_links(None));
         // A nonlinear terminal couples the link into the HB Krylov product.
         // Subtracting two megasiemens terms there can swamp the correction
         // even when the time-domain residual uses the voltage difference.
@@ -2279,6 +2301,7 @@ impl CircuitBuilder {
             let nonlinear = terminals.contains(&p) || terminals.contains(&n);
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
+                None if returns.as_ref().is_some_and(|links| links[term]) => true,
                 None if (r <= Self::NONLINEAR_SERIES_LIMIT
                     || r <= Self::DC_SERIES_LIMIT && supply_link(p, n))
                     && nonlinear
