@@ -183,6 +183,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 fn load_netlist(path: &Path, analysis: &str) -> Result<String> {
     let mut cards = Cards::load_for_analysis(path, false, Some(analysis), false, None)?;
     cards.prepare_spice_study("yield")?;
+    cards.lines.retain(|line| !cards::study_output(line));
     if cards.rows.is_some() || cards.control.present {
         return Err("yield requires a single SPICE point without .control blocks".into());
     }

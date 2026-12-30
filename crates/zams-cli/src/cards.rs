@@ -28,6 +28,18 @@ pub(crate) type IncludeTarget = (PathBuf, Option<String>);
 pub(crate) type IncludeSite = (Arc<Path>, usize);
 pub(crate) type IncludePaths = BTreeMap<IncludeSite, Vec<IncludeTarget>>;
 
+// Yield and optimization supply their own objectives to the symbolic solver.
+// Drop only reporting directives, keeping analysis cards and assertions.
+pub(crate) fn study_output(line: &SpiceLine) -> bool {
+    use vocabulary::{spice, Disposition, Scope};
+    let Some(name) = split(&line.text).0.strip_prefix('.') else {
+        return false;
+    };
+    let name = lowercase(name);
+    matches!(name.as_ref(), "meas" | "measure")
+        || spice(&name, Scope::Card) == Some(Disposition::Advisory)
+}
+
 /// Charge a repeated include for its lines and its own overhead. A short
 /// chain of files that each include the next one twice grows exponentially.
 pub(crate) fn replay_budget(used: usize, lines: usize) -> Result<usize> {
