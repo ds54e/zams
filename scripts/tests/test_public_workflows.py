@@ -416,7 +416,7 @@ class PublicWorkflows(unittest.TestCase):
         linux = self.matrix_tests("public-ci.yml", "test", LINUX_LEGS)
         windows = self.matrix_tests("windows-full.yml", "test-windows", FULL_WINDOWS_LEGS)
         self.assert_split(linux["cli-1"][0], linux["cli-2"][0], "-p zams-cli --test suite_l5_core",
-                          ("front", "m45_info_captab", "m46_study"))
+                          ("front", "m45_info_captab", "m46_study", "m47_crystal_resonator"))
         # The two complementary commands above account for one complete integration target.
         selected = ["suite_l5_core"]
         for leg in CLI_LEGS:
