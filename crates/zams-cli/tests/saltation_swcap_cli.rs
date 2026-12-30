@@ -291,6 +291,57 @@ fn forward_stage(point: [f64; 6]) -> [f64; 6] {
 }
 
 #[test]
+fn default_mesh_resolves_small_positive_gain_error() {
+    let fixture = Fixture::new("inverting CMOS switched-capacitor stage
+Vin vi 0 0.61
+Vdd vdd 0 1.8
+Vcm cm 0 0.9
+Rin vi in 350
+.model n nmos(level=1 vto=0.36 kp=0.00015 lambda=0.08 cox=0.005 cgdo=3.2e-10 cgso=2.4e-10 is=0 gmin=0)
+.model p pmos(level=1 vto=-0.41 kp=8e-05 lambda=0.11 cox=0.005 cgdo=3.2e-10 cgso=2.4e-10 is=0 gmin=0)
+M1 cap g1 in 0 n w=1.2e-05 l=5.2e-07
+M2 cap b1 in vdd p w=6e-06 l=5.5e-07
+M3 cap g2 sum 0 n w=1.02e-05 l=5.2e-07
+M4 cap b2 sum vdd p w=5.1e-06 l=5.5e-07
+Cs cap 0 5e-13
+Cf sum out 7.8e-13
+Cl out 0 9e-13
+Eamp d cm cm sum 30
+Rout d out 2000
+Vg1 g1 0 PWL(0 0 1e-10 1.7 2e-08 1.7 2.01e-08 0)
+Vb1 b1 0 PWL(0 1.8 1e-10 0.1 2e-08 0.1 2.01e-08 1.8)
+Vg2 g2 0 PWL(0 0 2.03e-08 0 2.04e-08 1.7)
+Vb2 b2 0 PWL(0 1.8 2.03e-08 1.8 2.04e-08 0.1)
+.ic v(in)=0.61 v(cap)=0.9 v(sum)=0.9 v(out)=0.9
+.tran 1p 6e-08
+.end
+");
+    let run = |extra: &[&str]| {
+        let options = [
+            "swcap", "test.sp", "--mode", "swcap", "--param", "Cs", "--json",
+        ];
+        json::parse(&fixture.run(&[&options[..], extra].concat(), 0))
+    };
+    let default = run(&[]);
+    let s = &default["summary"];
+    // Independent transient with 20 ps TMAX and reltol=1e-6 gives
+    // (Vout - 0.9) / 0.29 / (5 / 7.8) - 1 ≈ +1.13e-3.
+    relative(
+        "gain_error",
+        s["metrics"]["gain_error"].number(),
+        1.13e-3,
+        0.005,
+    );
+    assert_eq!(
+        s["reverse_solves"].number(),
+        12. * s["steps_per_span"].number()
+    );
+    let coarse = run(&["--steps-per-span", "16"]);
+    assert_eq!(coarse["summary"]["steps_per_span"].number(), 16.);
+    assert!(coarse["summary"]["metrics"]["gain_error"].number() < 0.);
+}
+
+#[test]
 fn mos_charge_transfer_matches_full_spice_finite_differences() {
     let f = Fixture::new(&stage(STAGE));
     let doc = deterministic(

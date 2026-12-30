@@ -424,6 +424,14 @@ impl Frame {
 }
 
 impl Stage {
+    /// Evaluate one mesh without building adjoint weights or contracting
+    /// parameter columns. Used to select the mesh before differentiation.
+    pub fn measure(&self) -> Result<Metrics> {
+        self.validate()?;
+        let (circuit, _) = self.build()?;
+        self.metrics(&self.forward(&circuit)?)
+    }
+
     fn forward(&self, circuit: &Circuit) -> Result<Vec<Frame>> {
         let cm = 0.5 * self.vdd;
         let mut x = [

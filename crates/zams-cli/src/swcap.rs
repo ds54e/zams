@@ -91,11 +91,13 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 return Err("--eps-grazing and --startup require --mode saltation".into());
             }
             let steps = arg("--steps-per-span")
-                .unwrap_or("16")
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=65536).contains(n))
-                .ok_or("expected --steps-per-span 1..65536")?;
+                .map(|s| {
+                    s.parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=65536).contains(n))
+                        .ok_or("expected --steps-per-span 1..65536")
+                })
+                .transpose()?;
             let objective = objective.unwrap_or("v_out_transfer");
             let index = METRICS
                 .iter()
@@ -832,10 +834,32 @@ fn switched_capacitor(
     index: usize,
     axes: &[Parameter],
     workers: usize,
-    steps: usize,
+    steps: Option<usize>,
 ) -> Result<()> {
-    let stage = bind_stage(deck, steps)?;
+    let mut stage = bind_stage(
+        deck,
+        steps.unwrap_or_else(|| Stage::default().steps_per_span),
+    )?;
     outcome::phase(Exit::Exec);
+    if steps.is_none() {
+        // Backward Euler is first order. Compare gain error itself: a small
+        // change in the gain can reverse the sign of this residual.
+        let mut coarse = stage.measure()?.gain_error;
+        loop {
+            stage.steps_per_span *= 2;
+            let fine = stage.measure()?.gain_error;
+            let change = (fine - coarse).abs();
+            if change <= 1e-7 + 0.005 * fine.abs() && coarse.signum() == fine.signum() {
+                break;
+            }
+            if stage.steps_per_span == 65536 {
+                return Err(Exit::Inconclusive.error(format!(
+                    "gain_error did not converge at 65536 steps per span (last change {change:e})"
+                )));
+            }
+            coarse = fine;
+        }
+    }
     let result = swcap_adjoint::analyze(&stage, axes, workers)?;
     let metrics = Measurements::new(&stage, result.metrics, None)?;
     let mut rows = Vec::new();
@@ -851,9 +875,15 @@ fn switched_capacitor(
     report("swcap", METRICS[index], metrics.0[index], rows)?;
     if outcome::json() {
         outcome::field("metrics", metrics.json());
+        outcome::field("steps_per_span", stage.steps_per_span.to_string());
         outcome::field("reverse_solves", result.reverse_solves.to_string());
         outcome::field("sha256", quoted(&result.sha256));
     } else {
+        writeln!(
+            outcome::stdout(),
+            "steps_per_span       {}",
+            stage.steps_per_span
+        )?;
         for (name, value) in METRICS.into_iter().zip(metrics.0) {
             writeln!(outcome::stdout(), "{name:<20} {value:.12e}")?;
         }

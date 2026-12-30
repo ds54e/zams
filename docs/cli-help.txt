@@ -669,7 +669,7 @@ Usage: zams swcap FILE.sp [--mode saltation|swcap] [OPTIONS]
   --threads N           Use 1..20 workers for reverse columns (default 1).
   --json                Write zams.result/2 with metrics and sensitivities in summary.
 Rank by |parameter times derivative| for the selected objective. All values use SI units.
-The single forward trajectory sets provenance. Column workers leave every byte unchanged.
+The final forward trajectory sets provenance. Column workers leave every byte unchanged.
 
 Saltation (default)
   --objective 'v(out)'  Terminal voltage (default), event:N (1-based time) or duty:S1.
@@ -685,7 +685,10 @@ Grazing, sliding, chattering and ambiguous landings have no reported derivative.
 Switched capacitor (--mode swcap)
   --objective NAME      v_out_transfer (default), v_track_err, v_pedestal, gain,
                         gain_error, q_load, v_n_rms or total_error_rss.
-  --steps-per-span N    Backward Euler subdivisions per clock span (1..65536, default 16).
+  --steps-per-span N    Fix backward Euler subdivisions per clock span (1..65536).
+By default, double from 16 until gain_error keeps its sign and changes by at most
+1e-7 plus 0.5% of its magnitude. Exit 5 if still unsettled at 65536. The adjoint
+uses the final mesh. An explicit N skips this convergence check.
 Use a single inverting MOS1 stage. Names are free. Wire Vin through Rin to input,
 Cs from cap to ground, Cf from sum to out and Cload from out to ground.
 Use DC Vin, Vdd and Vcm = Vdd/2. Drive out via Rout from Eamp driver cm cm sum A
