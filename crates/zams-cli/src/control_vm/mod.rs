@@ -1607,11 +1607,12 @@ pub(super) fn execute(
             plan.cards.device_edits.clear();
             plan.flags.clone_from(&plan.options.overrides);
         }
-        let ordinal = if grouped {
-            plan.schedule.select_span(&mut next)
+        let (ordinal, active) = if grouped {
+            let (group, span) = plan.schedule.select_span(&mut next);
+            (group, Some(span))
         } else {
             next += 1;
-            next - 1
+            (next - 1, None)
         };
         plan.cards.alter_case = scoped.then_some(ordinal);
         // With no local block, inherit the base program or its deck analyses.
@@ -1626,6 +1627,7 @@ pub(super) fn execute(
         vm.raw_budget = raw_budget;
         let flow = flow::Flow::compile(script)?;
         let mut session = Session {
+            active: active.as_ref(),
             implicit_at: plan.cases[index]
                 .dispatch
                 .is_empty()
@@ -1651,6 +1653,7 @@ pub(super) fn execute(
 
 struct Session<'a> {
     implicit_at: Option<usize>,
+    active: Option<&'a std::ops::Range<usize>>,
     plan: &'a mut BatchPlan,
     lines: &'a [SpiceLine],
     report: &'a mut Report,
@@ -1659,11 +1662,19 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
-    fn step(&mut self, i: usize, vm: &mut State) -> Result<()> {
-        match self
-            .plan
-            .execute_step(i, self.lines, self.report, self.plots, Some(vm))
-        {
+    fn step(
+        &mut self,
+        index: usize,
+        vm: &mut State,
+        active: Option<&std::ops::Range<usize>>,
+    ) -> Result<()> {
+        match self.plan.execute_step(
+            StepRun { index, active },
+            self.lines,
+            self.report,
+            self.plots,
+            Some(vm),
+        ) {
             Err(e) if self.plan.failure == Exit::Input => Err(vm.edits.input_error(e).into()),
             result => result,
         }
@@ -1672,40 +1683,46 @@ impl Session<'_> {
     fn dispatch(&mut self, range: std::ops::Range<usize>, vm: &mut State) -> Result<()> {
         if self.plan.cases.len() != 1 || self.plan.schedule.ends.len() <= 1 {
             for i in range {
-                self.step(i, vm)?;
+                self.step(i, vm, self.active)?;
             }
             return Ok(());
         }
         // A shared command can dispatch different cards at each point.
         // Solve in grid order and collect the corresponding plots together.
+        // Number repeated cards from the end so the last of each kind
+        // matches across arms, even when one has more cards than another.
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for i in range {
-            let group = self.plan.schedule.group(self.plan.steps[i].index);
-            groups.entry(group).or_default().push(i);
+        let mut counts = BTreeMap::new();
+        for i in range.rev() {
+            let group = self.plan.step_group(i);
+            let kind = self.plan.steps[i].analysis.name();
+            let count = counts.entry((group, kind)).or_insert(0usize);
+            groups.entry(group).or_default().push((i, (kind, *count)));
+            *count += 1;
         }
-        let mut sweeps = BTreeMap::<_, Vec<_>>::new();
+        let mut slots = BTreeMap::new();
         let mut next = 0;
         while next < self.plan.schedule.points.len() {
-            let group = self.plan.schedule.select_span(&mut next);
+            let (group, span) = self.plan.schedule.select_span(&mut next);
             let Some(steps) = groups.get(&group) else {
                 continue;
             };
             let start = vm.sweeps.len();
-            for &i in steps {
-                self.step(i, vm)?;
+            for &(i, _) in steps.iter().rev() {
+                self.step(i, vm, Some(&span))?;
             }
-            // Repeated analyses are distinct. Match the latest of each
-            // kind first, just as meas selects the latest matching plot.
-            let mut counts = BTreeMap::new();
-            for (&i, plots) in steps.iter().zip(vm.sweeps.drain(start..)).rev() {
-                let kind = self.plan.steps[i].analysis.name();
-                let count = counts.entry(kind).or_insert(0usize);
-                sweeps.entry((kind, *count)).or_default().extend(plots);
-                *count += 1;
+            if vm.sweeps.len().checked_sub(start) != Some(steps.len()) {
+                return Err("conditional analysis sweep count does not match step count".into());
+            }
+            // Keep the first occurrence of each sweep in execution order.
+            for (&(_, key), plots) in steps.iter().rev().zip(vm.sweeps.split_off(start)) {
+                let slot = slots.entry(key).or_insert_with(|| {
+                    vm.sweeps.push(Vec::new());
+                    vm.sweeps.len() - 1
+                });
+                vm.sweeps[*slot].extend(plots);
             }
         }
-        self.plan.schedule.active = None;
-        vm.sweeps.extend(sweeps.into_values());
         Ok(())
     }
 
@@ -1716,9 +1733,17 @@ impl Session<'_> {
         // Unscripted points use their own deck outputs. Implicit .alter
         // cases still share the VM's batch RAW file with scripted cases.
         if self.plan.cards.alter_case.is_none() && case.program.is_empty() {
-            for i in range {
-                self.plan
-                    .execute_step(i, self.lines, self.report, self.plots, None)?;
+            for index in range {
+                self.plan.execute_step(
+                    StepRun {
+                        index,
+                        active: self.active,
+                    },
+                    self.lines,
+                    self.report,
+                    self.plots,
+                    None,
+                )?;
             }
             return Ok(());
         }
@@ -1743,7 +1768,7 @@ impl Session<'_> {
                         .is_some_and(|s| self.plan.cases[self.index].dispatch.contains_key(&s))
                     && seen.insert(step.index)
                 {
-                    self.step(i, vm)?;
+                    self.step(i, vm, self.active)?;
                 }
             }
             if vm.needs_assertions() {
@@ -1773,7 +1798,7 @@ impl Session<'_> {
                 // changing the current plot for a subsequent measurement.
                 let mut selects_plot = false;
                 for i in range.clone() {
-                    self.step(i, vm)?;
+                    self.step(i, vm, self.active)?;
                     selects_plot |= self.plan.steps[i].analysis != Analysis::Four;
                 }
                 if selects_plot {

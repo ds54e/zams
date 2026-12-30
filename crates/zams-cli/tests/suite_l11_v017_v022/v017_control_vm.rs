@@ -1571,6 +1571,52 @@ wrdata w.txt v(b)
 }
 
 #[test]
+fn issue_1399_guarded_run_preserves_plot_and_raw_order_across_kinds() {
+    let deck = "guarded tran and ac
+.param k=1
+V1 a 0 dc 1 ac 2
+R1 a b 1k
+R2 b 0 {3k/k}
+.step param k list 1 3 1
+.if (k>2)
+.tran 2n 4n
+.ac lin 2 300 400
+.else
+.tran 1n 2n
+.ac lin 2 100 200
+.endif
+.control
+run
+meas tran peak max v(b)
+print real(v(b))
+setplot tran3
+print v(b)
+setplot ac2
+print frequency
+setplot tran2
+print time
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        // run leaves the last AC sweep current, including after meas tran.
+        assert_eq!(printed(out, ".meas peak"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, "real(v(b))"), [1.5, 1.5, 1., 1., 1.5, 1.5]);
+        assert_eq!(printed(out, "v(b)"), [0.75; 3]);
+        assert_eq!(printed(out, "frequency"), [300., 400.]);
+        assert_eq!(printed(out, "time"), [0., 2e-9, 4e-9]);
+    });
+    let b = Bench::new();
+    b.run(deck);
+    let bytes = fs::read(b.0.join("bench.raw")).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    let kinds: Vec<_> = raw
+        .lines()
+        .filter_map(|line| line.strip_prefix("Plotname: "))
+        .collect();
+    assert_eq!(kinds, ["Transient Analysis", "AC Analysis"].repeat(3));
+}
+
+#[test]
 fn issue_909_reset_restores_deck_temperature_and_shunt() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");

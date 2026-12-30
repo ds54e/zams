@@ -353,14 +353,20 @@ impl Deck {
         let lines = std::mem::take(&mut plan.cards.lines);
         let mut plots = Vec::new();
         let mut report = Report::new("batch");
-        plan.execute_step(index, &lines, &mut report, &mut plots, None)
-            .map_err(|e| {
-                if plan.failure == Exit::Exec {
-                    Error::Solve(e.to_string())
-                } else {
-                    Error::from(e)
-                }
-            })?;
+        plan.execute_step(
+            super::StepRun::full(index),
+            &lines,
+            &mut report,
+            &mut plots,
+            None,
+        )
+        .map_err(|e| {
+            if plan.failure == Exit::Exec {
+                Error::Solve(e.to_string())
+            } else {
+                Error::from(e)
+            }
+        })?;
         if !report.diagnostics.is_empty() {
             return Err(Error::Solve(report.diagnostics.join("\n")));
         }
