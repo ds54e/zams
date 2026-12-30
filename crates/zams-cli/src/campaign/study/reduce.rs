@@ -134,7 +134,7 @@ fn has_capture(trial: &Trial) -> bool {
 
 pub(super) fn evaluate<'a>(
     test: &'a Test,
-    grids: &Grids,
+    snapshot: &Snapshot,
     trial: &Trial,
 ) -> Result<BTreeMap<&'a str, f64>> {
     let mut results = BTreeMap::new();
@@ -142,7 +142,7 @@ pub(super) fn evaluate<'a>(
         return Ok(results);
     }
     let mut words = trial.metric_bits.as_slice();
-    for (c, g) in test.capture.iter().zip(grids) {
+    for (c, g) in test.capture.iter().zip(&snapshot.grids) {
         let (raw, tail) = words.split_at_checked(c.width(g)).ok_or("short capture")?;
         words = tail;
         let values = raw
@@ -152,8 +152,26 @@ pub(super) fn evaluate<'a>(
         if c.direct_scalar(g) {
             results.insert(c.name.as_str(), c.sample(values[0], None));
         }
+        let base = snapshot.capture_grid(c, g);
         for calc in test.calc.iter().filter(|x| x.input == c.name) {
-            results.insert(calc.name.as_str(), calc.evaluate(c, g, &values)?);
+            // The ledger holds the union of all requested frequencies, including
+            // breakpoints from other masks and earlier revisions of this study.
+            let value = if base.len() == g.len() {
+                calc.evaluate(c, g, &values)?
+            } else {
+                let (grid, samples): (Vec<_>, Vec<_>) = g
+                    .iter()
+                    .copied()
+                    .zip(values.iter().copied())
+                    .filter(|(f, _)| {
+                        base.binary_search_by(|v| v.total_cmp(f)).is_ok()
+                            || calc.op == "mask"
+                                && calc.mask.binary_search_by(|p| p[0].total_cmp(f)).is_ok()
+                    })
+                    .unzip();
+                calc.evaluate(c, &grid, &samples)?
+            };
+            results.insert(calc.name.as_str(), value);
         }
     }
     if !words.is_empty() {
@@ -235,7 +253,7 @@ pub(super) fn report(
                         }
                     }
                 }
-                let values = evaluate(t, &snapshots[j].grids, trial)?;
+                let values = evaluate(t, &snapshots[j], trial)?;
                 missing |= trial
                     .metric_bits
                     .iter()

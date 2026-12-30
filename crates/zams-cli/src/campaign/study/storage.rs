@@ -4,6 +4,7 @@ use zams_cli::pdk_install::{hex, sha256_bytes};
 #[derive(Default)]
 pub(super) struct Snapshot {
     pub grids: Grids,
+    pub noise_grid: Vec<f64>,
     pub points: Vec<Location>,
 }
 #[derive(Default)]
@@ -146,7 +147,7 @@ pub(super) fn parameters(
             let trial = stored(&readers[i], p, run).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "missing from_test trial")
             })?;
-            let results = reduce::evaluate(&s.tests[i], &snapshots[i].grids, trial)?;
+            let results = reduce::evaluate(&s.tests[i], &snapshots[i], trial)?;
             values.push(results.get(b.calc.as_str()).copied().unwrap_or(f64::NAN));
         }
         params.insert(name.clone(), values);
@@ -155,6 +156,18 @@ pub(super) fn parameters(
 }
 
 impl Snapshot {
+    pub fn capture_grid<'a>(&'a self, c: &'a Capture, solved: &'a [f64]) -> &'a [f64] {
+        if c.kind != "psd" {
+            solved
+        } else if !c.grid.is_empty() {
+            &c.grid
+        } else if !self.noise_grid.is_empty() {
+            &self.noise_grid
+        } else {
+            solved
+        }
+    }
+
     pub fn verify(&self) -> Result<Vec<PointFingerprint>> {
         self.points.iter().map(Location::verify).collect()
     }
@@ -164,7 +177,7 @@ impl Snapshot {
         t: &Test,
         params: &[Parameters],
     ) -> Result<CampaignFingerprint> {
-        let width = t.validate_grids(&self.grids)?;
+        let width = t.validate_grids(self)?;
         let (_, mut settings) = crate::sim::check_solver_environment()?;
         // The point digest covers file contents and effective corner values.
         // Bind the recipe too, independently of scheduling and report limits.
@@ -221,13 +234,19 @@ impl Snapshot {
     }
     fn json(&self) -> String {
         let points = join(self.points.iter().map(Location::json));
-        format!(r#"{{"grids":{:?},"points":[{points}]}}"#, self.grids)
+        let noise = if self.noise_grid.is_empty() {
+            String::new()
+        } else {
+            format!(r#","noise_grid":{:?}"#, self.noise_grid)
+        };
+        format!(r#"{{"grids":{:?}{noise},"points":[{points}]}}"#, self.grids)
     }
     fn parse(j: &mut Json) -> Result<Self> {
         let mut snapshot = Self::default();
         j.object(|k, j| {
             match k {
                 "grids" => snapshot.grids = j.array(|j| j.array(|j| j.finite()))?,
+                "noise_grid" => snapshot.noise_grid = j.array(|j| j.finite())?,
                 "points" => snapshot.points = j.array(Location::parse)?,
                 _ => return Err("unknown locked test field".into()),
             }

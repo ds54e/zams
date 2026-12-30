@@ -126,7 +126,7 @@ impl Test {
             .collect()
     }
 
-    pub fn grids(&self, deck: &LoadedDeck) -> Result<Grids> {
+    pub fn grids(&self, deck: &LoadedDeck) -> Result<(Grids, Vec<f64>)> {
         let a = self.analysis.as_str();
         if a == "pss" {
             crate::periodic::forced_period(
@@ -138,6 +138,7 @@ impl Test {
         }
         let circuit = deck.circuit()?;
         let mut grids = Vec::new();
+        let mut noise_grid = Vec::new();
         for c in &self.capture {
             let kind = c.kind.as_str();
             let mut g = Vec::new();
@@ -188,6 +189,11 @@ impl Test {
                             .iter()
                             .filter(|x| x.input == c.name && x.op == "mask")
                         {
+                            // A report can be regraded without opening the deck. Preserve
+                            // its original .noise frequencies before merging breakpoints.
+                            if kind == "psd" && c.grid.is_empty() && noise_grid.is_empty() {
+                                noise_grid.clone_from(&g);
+                            }
                             let (lo, hi) = (g[0], g[g.len() - 1]);
                             g.extend(
                                 calc.mask
@@ -216,11 +222,11 @@ impl Test {
             }
             grids.push(g);
         }
-        self.validate_grids(&grids)?;
-        Ok(grids)
+        Ok((grids, noise_grid))
     }
 
-    pub fn validate_grids(&self, grids: &Grids) -> Result<usize> {
+    pub fn validate_grids(&self, snapshot: &Snapshot) -> Result<usize> {
+        let grids = &snapshot.grids;
         if self.capture.len() != grids.len() {
             return Err("wrong capture grid count".into());
         }
@@ -232,7 +238,12 @@ impl Test {
                 return Err("capture must fit 65535 words per trial".into());
             }
             for calc in self.calc.iter().filter(|x| x.input == c.name) {
-                calc.validate(c, g)?;
+                let grid = if calc.op == "mask" {
+                    g
+                } else {
+                    snapshot.capture_grid(c, g)
+                };
+                calc.validate(c, grid)?;
             }
         }
         Ok(total)
