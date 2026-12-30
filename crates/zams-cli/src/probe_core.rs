@@ -548,6 +548,18 @@ impl Window {
         op: Reduction,
     ) {
         let (t0, t) = (arc.t0, arc.t);
+        if !op.uses_integral() {
+            if let Some(time) = arc.jump_limit(bounds) {
+                // Both limits of a vertical edge belong to the closed window.
+                let extrema = self.extrema.get_or_insert(Extrema {
+                    min: (arc.x, time),
+                    max: (arc.x, time),
+                });
+                extrema.include(arc.x, time);
+                extrema.include(arc.y, time);
+                return;
+            }
+        }
         let Some((a, b)) = intersection(bounds, (t0.min(t), t0.max(t))) else {
             return;
         };
@@ -750,6 +762,26 @@ pub(crate) struct SignalArc {
 }
 
 impl SignalArc {
+    // PWL knots retain stamp rounding while measurement limits use decimal
+    // scaling. A vertical transient edge has no chord span to bound roundoff.
+    fn jump_limit(self, (from, to): (f64, f64)) -> Option<f64> {
+        if !matches!(self.kind, ArcKind::Tran)
+            || self.t0 != self.t
+            || self.x == self.y
+            || !self.x.is_finite()
+            || !self.y.is_finite()
+            || from > to
+        {
+            return None;
+        }
+        if self.t == from || self.t == to {
+            return Some(self.t);
+        }
+        [from, to].into_iter().find(|&limit| {
+            limit.is_finite() && (self.t.next_down() == limit || self.t.next_up() == limit)
+        })
+    }
+
     pub(crate) fn hit(
         self,
         level: f64,
@@ -765,6 +797,9 @@ impl SignalArc {
         let edge = arrival(self.x, self.y, level)?;
         if direction.is_some_and(|wanted| wanted != edge) {
             return None;
+        }
+        if let Some(time) = self.jump_limit((delay, to)) {
+            return Some((time, 0.));
         }
         let (chord, threshold) = self.crossing_chord(level, component);
         let (mut hit, mut residual) = chord.crossing(threshold);

@@ -1940,7 +1940,14 @@ impl Accumulator<'_> {
                 let Some((start, end)) = bounds(0)? else {
                     return Ok(false);
                 };
-                if end < *a || start > *b {
+                // An instantaneous edge in the adjacent float can contribute
+                // either limit to a closed transient window.
+                let (lo, hi) = if self.spec.analysis == "tran" && !op.uses_integral() {
+                    (a.next_down(), b.next_up())
+                } else {
+                    (*a, *b)
+                };
+                if end < lo || start > hi {
                     return Ok(false);
                 }
                 let Some(extrema) = self.window.extrema else {

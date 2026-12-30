@@ -73,6 +73,43 @@ fn check_wave(b: &Bench, op: &str, expected: Option<f64>) {
 }
 
 #[test]
+fn vertical_pwl_steps_at_inclusive_measurement_limits() {
+    let b = Bench::new();
+    for (time, unit) in [(5, "u"), (6, "u"), (3, "n")] {
+        let edge = format!("{time}{unit}");
+        b.deck(&format!(
+            "V1 x 0 PWL(0 0 {edge} 0 {edge} 1 10{unit} 1 10{unit} 0 15{unit} 0 15{unit} 1)
+R1 x 0 1k
+.tran 0.1{unit} 20{unit}
+.meas tran rise WHEN v(x)=0.5 RISE=1 TD={edge}
+.meas tran delay TRIG AT={edge} TARG v(x) VAL=0.5 RISE=1 TD={edge}
+.meas tran low MIN v(x) FROM={edge} TO=8{unit}
+.meas tran high MAX v(x) TO={edge}
+.meas tran last WHEN v(x)=0.5 RISE=1 TO={edge}"
+        ));
+        let report = run_at_both_thread_counts(&b, &["case.sp"]);
+        let m = &report["runs"].array()[0]["measurements"];
+        let expected = f64::from(time) * if unit == "u" { 1e-6 } else { 1e-9 };
+        for name in ["rise", "last"] {
+            assert!(
+                (m[name].number() - expected).abs() <= f64::EPSILON * expected,
+                "{m:?}"
+            );
+        }
+        assert_eq!(m["delay"].number(), 0.);
+        assert_eq!(m["low"].number(), 0.);
+        assert_eq!(m["high"].number(), 1.);
+    }
+    let b = waveform(&[[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [2., 1., 0.]]);
+    let after = 1_f64.next_up().next_up();
+    let before = 1_f64.next_down().next_down();
+    check_wave(&b, &format!("when v(a)=.5 td={after}"), None);
+    check_wave(&b, &format!("when v(a)=.5 to={before}"), None);
+    check_wave(&b, &format!("min v(a) from={after}"), Some(1.));
+    check_wave(&b, &format!("max v(a) to={before}"), Some(0.));
+}
+
+#[test]
 fn issue_2130_pulse_bias_uses_the_deck_print_step() {
     let b = Bench::new();
     for (source, bias) in [
