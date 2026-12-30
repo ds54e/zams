@@ -114,7 +114,9 @@ the mean charges and fluxes of the bias network while treating the carrier
 harmonics as quasi-static. A tuning capacitor can suppress the contribution
 of a bias resistor above its pole. A coupling capacitor can admit noise
 from a path that has no DC response. Smooth shooting uses up to 31
-harmonics of the verified orbit for this correction.
+harmonics of the verified orbit for this correction when the slowest
+transverse decay rate is below half the carrier frequency. Otherwise
+it retains the full shooting adjoint to preserve fast edges.
 
 `diffusion_s` describes long-term white noise. The white `sigma_dT_s`
 estimate integrates the fractional-frequency spectrum up to half the

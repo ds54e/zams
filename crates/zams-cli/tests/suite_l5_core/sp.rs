@@ -6445,3 +6445,52 @@ S1 c 0 c 0 sm
     assert!((quiet + 137.17).abs() < 0.05, "{quiet}");
     assert!((noisy - quiet).abs() < 0.01, "{noisy} vs {quiet}");
 }
+
+#[test]
+fn issue_1722_fast_relaxation_keeps_the_shooting_timing_weights() {
+    let b = Bench::new();
+    for (trip, capacitance, expected_db) in [
+        ("0.15", "1p", -80.47),
+        ("0.09", "0.3p", -78.94),
+        ("0.3", "1p", -80.39),
+    ] {
+        let deck = format!(
+            "asymmetric relaxation
+R1 v w 10k
+C1 w 0 1n
+Rg w g 100k
+Cg g 0 {capacitance}
+B1 0 v I=1e-3*0.5*(1-tanh(20*(v(g)-{trip}-0.4*v(v))))
+Ro v 0 1k
+Cf v 0 50p
+.ic v(w)=0
+.tran 4n 200u
+.end"
+        );
+        let text = success(b.analysis(
+            "pnoise",
+            "asym.sp",
+            &deck,
+            &[
+                "--autonomous",
+                "--probe",
+                "v(v)",
+                "--frequency",
+                "1,100,1k",
+                "--top-k",
+                "0",
+            ],
+        ));
+        let f0 = cell(&text, 0, "f0_hz");
+        let c = cell(&text, 0, "diffusion_s");
+        for (i, offset) in [1., 100., 1e3].into_iter().enumerate() {
+            let from_diffusion = 10. * (c * (f0 / offset).powi(2)).log10();
+            assert!(
+                (cell(&text, i, "l_dbc_per_hz") - from_diffusion).abs() < 0.01,
+                "{text}"
+            );
+        }
+        assert!((cell(&text, 2, "l_dbc_per_hz") - expected_db).abs() < 0.03);
+        assert!((cell(&text, 0, "sigma_dT_s") / (c / f0).sqrt() - 1.).abs() < 1e-6);
+    }
+}
