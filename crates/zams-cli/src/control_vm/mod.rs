@@ -16,6 +16,8 @@ use zams_solve::SourceLine;
 pub(super) struct Text {
     pub bytes: Vec<u8>,
     pub append: bool,
+    case: Option<usize>,
+    case_start: usize,
 }
 
 #[derive(Default, PartialEq)]
@@ -1407,6 +1409,7 @@ impl State {
                 file: file.clone(),
                 kind: FileKind::Raw,
                 append: p.output > 0,
+                control_case: None,
                 title: String::new(),
                 analysis: src.analysis,
                 dc_label: None,

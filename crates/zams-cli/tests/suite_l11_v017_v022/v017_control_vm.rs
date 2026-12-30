@@ -2438,3 +2438,39 @@ model dd diode is=1e-14",
         });
     }
 }
+
+#[test]
+fn issue_1391_inherited_control_files_keep_previous_cases() {
+    let deck = "case output
+.param rr=1k
+v1 in 0 dc 1
+r1 in out {rr}
+r2 out 0 1k
+.control
+op
+wrdata a.txt v(in)
+write a.raw v(in)
+echo replaced > e.txt
+wrdata a.txt v(out)
+write a.raw v(out)
+echo v = $&v(out) > e.txt
+print v(out) > p.txt
+.endc
+.alter one
+.param rr=3k
+.alter two
+.param rr=9k
+.control
+op
+echo own $&v(out)
+.endc
+.end";
+    both_modes(deck, |b, out| {
+        assert!(out.contains("own 0.1"), "{out}");
+        assert_eq!(b.read("e.txt"), "v = 0.5\nv = 0.25\n");
+        assert_eq!(printed(&b.read("p.txt"), "v(out)"), [0.5, 0.25]);
+        assert_eq!(b.numbers("a.txt"), [1., 0.5, 1., 0.25]);
+        let raw = fs::read(b.0.join("a.raw")).unwrap();
+        assert_eq!(raw.windows(9).filter(|w| *w == b"Plotname:").count(), 2);
+    });
+}

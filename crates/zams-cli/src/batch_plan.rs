@@ -2483,6 +2483,7 @@ struct Plot {
     file: PathBuf,
     kind: FileKind,
     append: bool,
+    control_case: Option<usize>,
     title: String,
     analysis: RawAnalysis,
     dc_label: Option<String>,
@@ -2664,6 +2665,7 @@ impl Plot {
             file: req.file.clone(),
             kind: dest.kind,
             append: req.append || point > 0,
+            control_case: None,
             title: raw::plot_title(run, deck),
             analysis,
             dc_label: match analysis {
@@ -2814,7 +2816,14 @@ fn publish(
             return Err("conflicting formats for one output file".into());
         }
         if !plot.append {
-            group.clear();
+            // A repeated write replaces earlier plots from the same script
+            // invocation, leaving completed .alter cases in run order.
+            while group
+                .last()
+                .is_some_and(|p| p.control_case == plot.control_case)
+            {
+                group.pop();
+            }
         }
         group.push(plot);
     }

@@ -480,6 +480,7 @@ fn embedded_rejects_malformed_sp_rows() {
         file: Default::default(),
         kind: FileKind::Npy,
         append: false,
+        control_case: None,
         title: String::new(),
         analysis: RawAnalysis::Sp(1),
         dc_label: None,
