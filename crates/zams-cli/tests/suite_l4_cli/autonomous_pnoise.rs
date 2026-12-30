@@ -309,3 +309,45 @@ Ik 0 tank PWL(0 0 1n 1m 3n 1m 4n 0)
     let level = high.lines().nth(1).unwrap().split(',').nth(1).unwrap();
     assert!((level.parse::<f64>().unwrap() + 125.53).abs() < 0.05);
 }
+
+#[test]
+fn high_impedance_tank_phase_noise_survives_mesh_refinement() {
+    let path =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hiz-{}.sp", std::process::id()));
+    // A^2 = (6u - 1/R)/(0.75 * 3u), L = kT / (R * (C A 2pi df)^2).
+    let r = 220e3;
+    let amplitude = ((6e-6_f64 - 1. / r) / (0.75 * 3e-6)).sqrt();
+    let expected =
+        10. * (1.380649e-23 * 300.15 / (r * (22e-12 * amplitude * TAU * 1e3).powi(2))).log10();
+    for step in ["2n", "1n"] {
+        let deck = format!(
+            "High impedance LC oscillator
+L1 tank 0 1m
+C1 tank 0 22p
+R1 tank 0 220k
+B1 tank 0 I='-6u*V(tank)+3u*V(tank)*V(tank)*V(tank)'
+Ik tank 0 PWL(0 0 0.1u 10u 0.3u 10u 0.35u 0)
+.tran {step} 200u
+.end
+"
+        );
+        std::fs::write(&path, deck).unwrap();
+        let output = run(path.to_str().unwrap(), &["--frequency", "1k"]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let csv = String::from_utf8(output.stdout).unwrap();
+        let level: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (level - expected).abs() < 0.02,
+            "{step}: {level} vs {expected}"
+        );
+    }
+}

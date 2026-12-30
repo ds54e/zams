@@ -1619,10 +1619,10 @@ impl Shot {
         )))
     }
 
-    fn period_sensitivity_scale(&self) -> Result<f64> {
+    fn period_sensitivity_scale(&self, scale: &[f64]) -> Result<f64> {
         // Balance the period unknown in units of fractional period change.
         let mut sensitivity = 0_f64;
-        for (i, (c, s)) in self.period_column.iter().zip(&self.scale).enumerate() {
+        for (i, (c, s)) in self.period_column.iter().zip(scale).enumerate() {
             let scaled = (c / s).abs();
             if !scaled.is_finite() {
                 return Err(error(format!(
@@ -1646,7 +1646,7 @@ impl Shot {
         sweep: &mut StepWorkspace,
     ) -> Result<&'a [f64]> {
         let n = self.initial.len();
-        let sensitivity = self.period_sensitivity_scale()?;
+        let sensitivity = self.period_sensitivity_scale(&self.scale)?;
         let dx = krylov.solve(
             &self.residual,
             8. * f64::EPSILON * self.steps.len() as f64,
@@ -1731,13 +1731,36 @@ impl Shot {
         Ok(radius)
     }
 
+    fn phase_adjoint(&self, probe: Node) -> Result<Vec<f64>> {
+        let result = self.scaled_phase_adjoint(probe, &self.scale);
+        if !matches!(&result, Err(crate::api::AmsError::ProtocolViolation(s))
+            if s == "periodic GMRES failed to converge")
+        {
+            return result;
+        }
+        // At the phase crossing the closure tolerance can assign nearly
+        // equal scales to volts and amperes. Retry with full-cycle swings
+        // to balance the transpose, keeping the same true-residual test.
+        let mut scale = self.scale.clone();
+        for step in &self.steps {
+            for ((s, x), x0) in scale
+                .iter_mut()
+                .zip(step.state.iter())
+                .zip(self.initial.iter())
+            {
+                *s = s.max((x - x0).abs());
+            }
+        }
+        self.scaled_phase_adjoint(probe, &scale)
+    }
+
     // Transpose the same equilibrated border used by correction. With D =
     // diag(scale) and a = sensitivity, the upper block is D(I-Phi^T)D^-1,
     // and the bottom row is -period_column^T D^-1/a. Undo the scaling
     // so p0^T period_column / T = 1 in physical units.
-    fn phase_adjoint(&self, probe: Node) -> Result<Vec<f64>> {
+    fn scaled_phase_adjoint(&self, probe: Node, scale: &[f64]) -> Result<Vec<f64>> {
         let n = self.initial.len();
-        let a = self.period_sensitivity_scale()?;
+        let a = self.period_sensitivity_scale(scale)?;
         let mut rhs = vec![0.; n + 1];
         rhs[n] = -1.;
         let mut sweep = StepWorkspace::default();
@@ -1747,7 +1770,7 @@ impl Shot {
             1e-10,
             |v, out| {
                 let bar = &mut out[..n];
-                for ((b, x), s) in bar.iter_mut().zip(v).zip(&self.scale) {
+                for ((b, x), s) in bar.iter_mut().zip(v).zip(scale) {
                     *b = x / s;
                 }
                 let border = -self
@@ -1758,14 +1781,14 @@ impl Shot {
                     .sum::<f64>();
                 apply_steps(&self.steps, bar, true, &mut sweep);
                 for i in 0..n {
-                    bar[i] = v[i] - self.scale[i] * bar[i];
+                    bar[i] = v[i] - scale[i] * bar[i];
                 }
                 bar[probe.0] += v[n];
                 out[n] = border;
             },
         )?;
         Ok(z.iter()
-            .zip(&self.scale)
+            .zip(scale)
             .map(|(v, s)| (v / s) * (self.period / a))
             .collect())
     }
