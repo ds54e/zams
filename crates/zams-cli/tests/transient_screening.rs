@@ -495,11 +495,21 @@ Re x 0 {{agauss(1k,10,1)}}
 
 #[test]
 fn mismatch_rejects_a_threshold_touch_before_a_later_edge() {
-    for (peak, code) in [("0.5", 5), ("0.5 500n 0.5", 5), ("0.52", 0)] {
+    for (peak, resistance, threshold, code) in [
+        ("0.5", "1k", 0.25, 5),
+        ("0.5 500n 0.5", "1k", 0.25, 5),
+        ("0.52", "1k", 0.25, 0),
+        // The 2:1 divider peaks at 0.3 V. Exercise a near miss and
+        // a pair of steep roots, independent of solve roundoff.
+        ("0.9", "2k", 0.3 + 1e-10, 5),
+        ("0.9", "2k", 0.3 - 1e-10, 5),
+        ("0.9", "2k", 0.3_f64.next_up(), 5),
+        ("0.9", "2k", 0.3_f64.next_down(), 5),
+    ] {
         let f = Fixture::new(&format!(
             "* A peak at 400 ns precedes a second rising edge at 1 us
 V1 in 0 pwl(0 0 100n 0 400n {peak} 900n 0 1200n 1.5)
-R1 in d {{agauss(1k,30,3)}}
+R1 in d {{agauss({resistance},30,3)}}
 R2 d 0 {{agauss(1k,30,3)}}
 .tran 10n 1300n
 .end"
@@ -514,7 +524,7 @@ R2 d 0 {{agauss(1k,30,3)}}
                     "--probe",
                     "v(d)",
                     "--threshold",
-                    "0.25",
+                    &threshold.to_string(),
                     "--direction",
                     "rising",
                     "--format",

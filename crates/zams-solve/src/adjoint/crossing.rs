@@ -529,48 +529,52 @@ impl AdjointTape {
                     "grazing crossing at a transient extremum",
                 ));
             }
+            // Check the joint before searching for roots. A perturbation of
+            // an unresolved extremum can add two roots or remove both, even
+            // when neither adjacent polynomial has a root at the joint.
+            let next = self.steps.get(index + 1);
+            let mut outgoing_rate = None;
+            if right.abs() <= self.atol {
+                if let Some(next) = next {
+                    let first = self.outgoing.get(&(index + 1)).map_or(right, |x| guard(x));
+                    if first != right {
+                        return Err(CrossingUnresolved("grazing crossing at a source jump"));
+                    }
+                    let q = Quadratic::through(
+                        first,
+                        middle_guard(index + 1),
+                        guard(&self.biases[next.endpoint].x),
+                        self.dense[index + 1].0.fraction(),
+                    );
+                    let incoming = checked_slew(2. * p.a + p.b, step.h)?;
+                    let rate = checked_slew(q.b, next.h)?;
+                    if rate.signum() != incoming.signum() {
+                        return Err(CrossingUnresolved("grazing crossing at transient boundary"));
+                    }
+                    outgoing_rate = Some(rate);
+                }
+            }
             for u in step_roots(p, middle, right, m)? {
                 if u == 0. && p.c == 0. {
                     continue;
                 }
                 let slope = 2. * p.a * u + p.b;
-                let next = self.steps.get(index + 1);
-                let mut outgoing = None;
-                if u == 1. && right == 0. {
-                    if let Some(next) = next {
-                        let q = Quadratic::through(
-                            0.,
-                            middle_guard(index + 1),
-                            guard(&self.biases[next.endpoint].x),
-                            self.dense[index + 1].0.fraction(),
-                        );
-                        // Perturbing a turning contact can create or remove
-                        // both edges, changing the requested occurrence.
-                        let rate = q.b / next.h;
-                        if !rate.is_finite()
-                            || rate.abs() <= 1e-12
-                            || rate.signum() != slope.signum()
-                        {
-                            return Err(CrossingUnresolved(
-                                "grazing crossing at transient boundary",
-                            ));
-                        }
-                        outgoing = Some(rate);
-                    }
-                }
                 if !spec.direction.matches(slope) {
                     continue;
                 }
                 let slew = checked_slew(slope, step.h)?;
-                if let Some(rate) = outgoing {
-                    check_corner(slew, rate)?;
+                if u == 1. && right == 0. {
+                    if let Some(rate) = outgoing_rate {
+                        check_corner(slew, rate)?;
+                    }
                 }
                 if matches!(midpoint, Midpoint::Chord) {
                     if let Some(adjacent) = previous {
                         check_chord(secant, adjacent)?;
                     }
                     if let Some(next) = next {
-                        let dv = guard(&self.biases[next.endpoint].x) - right;
+                        let first = self.outgoing.get(&(index + 1)).map_or(right, |x| guard(x));
+                        let dv = guard(&self.biases[next.endpoint].x) - first;
                         check_chord(secant, (next.h, dv / next.h))?;
                     }
                 }

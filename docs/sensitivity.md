@@ -115,6 +115,10 @@ fallback uses a second-order one-sided stencil within the selected cell
 `sens --design` with exit 5 (`INCONCLUSIVE`). The same status applies
 when `mismatch tran` cannot find a requested trigger or target crossing.
 
+For `mismatch tran`, a turning point within the absolute voltage tolerance
+of the threshold can add or remove a pair of edges. Zams reports that
+contact as inconclusive.
+
 The work record counts actual forward calls, reverse requests and card
 elaborations. FD is a subset of plain calls. Optional `--profile` adds
 elapsed nanoseconds for
