@@ -467,6 +467,10 @@ The first variable is a MATLAB Level 5 struct named after the output stem,
 adjusted to form a valid identifier (for example, `nch-1.mat` gives `nch_1`).
 L varies fastest, followed by VGS, VDS and VSB. L and W are in micrometers
 and TEMP is in kelvin. W includes the instance multiplier (`w * m`).
+VGS, VDS and VSB follow device polarity. Positive VSB means reverse
+body bias for either polarity. For a grounded PMOS source, use
+`VB b 0 {body}` with positive `body` for reverse bias. With `VB 0 b {body}`
+the same positive values appear at negative VSB.
 ID, VT, VTH and VDSAT follow the device polarity convention. A depletion
 NMOS can have negative VT and reverse bias can give negative ID.
 Use pygmid queries `ID_W`, `GM_GDS` and `CGG_W`.

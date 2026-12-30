@@ -74,9 +74,14 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         let body = get(3)?;
         axes[0].push(l);
         axes[3].push(body);
-        slices.push((l, body));
+        slices.push((i, l, body));
     }
     axis(&mut axes[3])?;
+    // Resolve the wiring of the body source at a nonzero bias before
+    // indexing any rows. Either orientation of the source is valid.
+    let first = slices.iter().position(|&(_, _, b)| b != 0.).unwrap();
+    slices.swap(0, first);
+    let mut body_sign = None;
     let mut lut = Lut {
         axes,
         data: vec![],
@@ -88,8 +93,8 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
     };
     let workers = threads(flags)?;
     let mut length_scale = 1.;
-    for (i, (l, body)) in slices.into_iter().enumerate() {
-        let mut deck = plan.point(i, &plan.models)?;
+    for (i, (point, l, body)) in slices.into_iter().enumerate() {
+        let mut deck = plan.point(point, &plan.models)?;
         inputs.extend(deck.inputs.iter().cloned());
         inputs.extend(deck.libraries.iter().cloned());
         let Some(sweep @ SourceSweep::Nested { .. }) = dc_sweep(&deck, flags)? else {
@@ -136,6 +141,20 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         }
         let index = native.iter().position(|d| d.name == e.name);
         let polarity = op::model_polarity(&deck, e);
+        let (source, bulk) = if e.kind == 'n' {
+            let [_, _, s, b] = index
+                .and_then(|k| c.osdi_mos_terminals(k))
+                .ok_or("missing MOS terminal roles")?;
+            (s, b)
+        } else {
+            let pin = |i: usize| {
+                e.nodes
+                    .get(i)
+                    .and_then(|n| c.node(n))
+                    .ok_or("missing MOS pin")
+            };
+            (pin(2)?, pin(3)?)
+        };
         let attr = |key: &str| -> Result<Option<f64>> {
             let args = &e.args[1..];
             let value = args
@@ -262,6 +281,21 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
                 } else {
                     (p.inner, p.outer)
                 };
+                let vsb = polarity * (voltage(&p.x, source) - voltage(&p.x, bulk));
+                let sign = *body_sign.get_or_insert_with(|| {
+                    let sign = vsb.signum() * body.signum();
+                    for v in &mut lut.axes[3] {
+                        *v = sign * *v + 0.;
+                    }
+                    if sign < 0. {
+                        lut.axes[3].reverse();
+                    }
+                    sign
+                });
+                let body = sign * body + 0.;
+                if !vsb.is_finite() || (vsb - body).abs() > 1e-10 * body.abs().max(1.) {
+                    return Err("mapped VSB does not match device source-to-body bias".into());
+                }
                 let mut slot = 0;
                 for (axis, value) in lut
                     .axes

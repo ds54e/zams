@@ -482,6 +482,40 @@ M1 d g 0 0 nm w=20u l=2u
 }
 
 #[test]
+fn pmos_vsb_tracks_terminal_bias_and_reorders_the_curves() {
+    let nmos = MOS.replace("vto=0.55", "vto=0.4 gamma=0.4 phi=0.7");
+    let pmos = nmos
+        .replace("nmos level=1 vto=0.4", "pmos level=1 vto=-0.4")
+        .replace(
+            "0.6 1.2 0.3 VD 0.4 0.8 0.4",
+            "-1.2 -0.6 0.3 VD -0.8 -0.4 0.4",
+        );
+    let (_, reference) = numpy_grid(&nmos);
+    for (deck, expected) in [
+        (pmos.clone(), [-0.2, 0.]),
+        (pmos.replace("VB 0 b", "VB b 0"), [0., 0.2]),
+        (pmos.replace("{body}", "{-body}"), [0., 0.2]),
+    ] {
+        let f = Fixture::new(&deck);
+        export(&f, "grid.npy", "1", "m1");
+        let meta = parse(&String::from_utf8(f.bytes("grid.axes.json")).unwrap());
+        let (_, data) = read_grid(&f);
+        for (i, bias) in expected.into_iter().enumerate() {
+            assert_eq!(meta["VSB"].array()[i].number(), bias);
+            // Highest VGS and VDS, shortest L, 12 rows per body bias.
+            let row = &data[9 * (12 * i + 10)..];
+            if bias < 0. {
+                assert!(row[4] < 0.4 && row[0] > reference[90]);
+            } else {
+                let mirror = &reference[9 * if bias == 0. { 10 } else { 22 }..];
+                assert!((row[4] - mirror[4]).abs() < 1e-12);
+                assert!((row[0] - mirror[0]).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
 fn depletion_threshold_and_reverse_current_keep_their_signs() {
     let deck = MOS
         .replace("vto=0.55", "vto=-0.12")
