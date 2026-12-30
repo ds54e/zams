@@ -1304,6 +1304,10 @@ pub fn is_include(cmd: &str) -> bool {
     zams_solve::SpiceTemplate::is_include(cmd, "")
 }
 
+fn is_protection_marker(cmd: &str) -> bool {
+    matches!(cmd, ".protect" | ".unprotect" | ".prot" | ".unprot")
+}
+
 pub(crate) fn is_bare_include(cmd: &str, args: &str) -> bool {
     cmd.eq_ignore_ascii_case("include") && zams_solve::SpiceTemplate::is_include(cmd, args)
 }
@@ -2763,15 +2767,14 @@ impl Cards {
                 return Ok(());
             }
         }
-        if split(src.lines().next().unwrap_or_default())
-            .0
-            .eq_ignore_ascii_case("simulator")
-            && header.is_none()
-        {
+        let first = lowercase(split(src.lines().next().unwrap_or_default()).0);
+        if first == "simulator" && header.is_none() {
             return Err(format!("{}:1: unsupported simulator directive, use simulator lang=spice or simulator lang=spectre",path.display()).into());
         }
-        // A directive at the very start is never disposable title text.
-        if header.is_some() || !src.trim_start_matches([' ', '\t']).starts_with('.') {
+        // Only the root deck has a title. Keep file directives visible
+        // so an encrypted block is diagnosed at its opening marker.
+        let directive = is_include(&first) || first == ".title" || is_protection_marker(&first);
+        if header.is_some() || !directive {
             self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         }
         let mut parsed = ParsedCards::default();
@@ -3331,7 +3334,7 @@ impl ParsedCards {
                     )
                     .into());
                 }
-                ".protect" | ".unprotect" | ".prot" | ".unprot" => {
+                _ if is_protection_marker(&cmd) => {
                     return Err(format!("{}: unsupported protected or encrypted {cmd} block, provide a plaintext netlist without protection markers",source()).into());
                 }
                 ".sweep" => {

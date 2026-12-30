@@ -48,6 +48,29 @@ impl Bench {
 }
 
 #[test]
+fn dotted_spice_titles_do_not_execute_as_cards() {
+    let b = Bench::new();
+    let circuit = "V1 a 0 1\nR1 a b 1k\nR2 b 0 1k\n.op\n.end";
+    for title in [
+        ".options rshunt=1k",
+        "  .probe test of a divider",
+        ".tran test of a divider",
+        ".param test of a divider",
+        ".end",
+        "R1 b 0 1k",
+    ] {
+        let deck = format!("{title}\n{circuit}");
+        assert_eq!(numbers(rows(&b.deck(&deck))), [1., 0.5, -0.0005], "{title}");
+        assert_eq!(b.ok(&["op", "test.sp"]), "v(a),v(b),i(v1)\n1,0.5,-0.0005\n");
+    }
+    b.write("shunt.inc", ".options rshunt=1k");
+    for header in ["title\n.options rshunt=1k", ".INCLUDE shunt.inc"] {
+        let deck = format!("{header}\n{circuit}");
+        assert!((numbers(rows(&b.deck(&deck)))[1] - 1. / 3.).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn spice_titles_and_macros_match_the_equivalent_subcircuit() {
     let b = Bench::new();
     let divider = "divider
