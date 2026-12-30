@@ -87,6 +87,41 @@ fn nonlinear_no_excess_is_inconclusive() {
 }
 
 #[test]
+fn switched_load_cannot_certify_a_short_conduction_interval() {
+    // Near the RC peak the switch conducts for only 1.76% of the run.
+    // The coarse trajectory misses part of the 50 mA pulse.
+    for (step, exit, status) in [("10n", 5, "UNKNOWN"), ("0.1n", 1, "FAIL")] {
+        let c = Case::new(&format!(
+            "switched load
+V1 supply 0 1
+Va a 0 sin(0 1 10meg)
+Ra a c 1k
+Ca c 0 15.915494p
+S1 load x c 0 sw
+R7 x 0 9
+.model sw sw vt=0.707 vh=0 ron=1 roff=1g
+.tran {step} 1u
+.end"
+        ));
+        fs::write(c.0.join("wire.dspf"), "R1 supply load 10 W=1u layer=M1\n").unwrap();
+        fs::write(
+            c.0.join("limits.toml"),
+            r#"[M1]
+avg="6.2 mA/um"
+rms="6.2 mA/um"
+peak="60 mA/um"
+"#,
+        )
+        .unwrap();
+        let report = c.report(EM, exit);
+        let s = &report["summary"];
+        assert!(matches!(s["time_resolved"], Json::False));
+        assert_eq!(s["refinement"].string(), "voltage_split");
+        assert_eq!(s["segments"].array()[0]["status"].string(), status);
+    }
+}
+
+#[test]
 fn shoot_through_with_stored_charge() {
     for step in ["4n", "1.01n", "0.3n", "0.1n", "10p"] {
         let deck = CHARGING.replace("1.01n", step);

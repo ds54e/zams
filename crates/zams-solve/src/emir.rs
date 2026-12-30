@@ -37,7 +37,10 @@ impl Circuit {
     /// Constant mutual flux uses a device charge stamp, but the same fixed
     /// Jacobian proof used for LU reuse lets us refine it as a linear circuit.
     pub fn emir_peak_refinement(&self) -> Option<&'static str> {
+        // Switches have separate state and can cross their thresholds
+        // between samples even when all other stamps are linear.
         self.peak_refinement()
+            .or_else(|| (!self.switches.is_empty()).then_some("voltage_split"))
             .filter(|_| !self.is_purely_linear_for_lu_reuse())
     }
 
