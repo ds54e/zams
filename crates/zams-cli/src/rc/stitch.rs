@@ -109,11 +109,23 @@ impl Network {
             }
             // Host terminals, including an independently driven return, may
             // also appear as ordinary unannotated DSPF endpoints.
+            let mut protect = |name: &str| {
+                if let Some(&node) = self.names.get(crate::cards::lowercase(name).as_ref()) {
+                    self.ports.insert(node);
+                }
+            };
             for line in &cards.lines {
                 for (text, _) in cards.stream_line(line) {
-                    for token in text.split_whitespace().skip(1) {
-                        if let Some(&node) = self.names.get(&token.to_ascii_lowercase()) {
-                            self.ports.insert(node);
+                    let args = split(text).1;
+                    args.split_whitespace().for_each(&mut protect);
+                    // A voltage probe can occur inside a quoted expression.
+                    // Keep both terminals, including indices such as bus(3).
+                    for (i, _) in args.match_indices(['v', 'V']) {
+                        let tail = &args[i..];
+                        if tail[1..].trim_start().starts_with('(') {
+                            let len = crate::expr::identifier_or_probe_len(tail);
+                            crate::front::terminal_fields(tail[1..len].trim_start())
+                                .for_each(&mut protect);
                         }
                     }
                 }

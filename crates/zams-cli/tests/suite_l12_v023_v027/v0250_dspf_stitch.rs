@@ -783,6 +783,47 @@ fn wrapped_dspf_branches_keep_geometry_and_first_line_across_importers() {
 }
 
 #[test]
+fn issue_1407_short_contraction_keeps_voltage_expression_taps() {
+    let c = Case::new("");
+    c.write(
+        "wire.dspf",
+        "*|DSPF 1.3
+*|NET mid 0
+*|I (R1:2 R1 2 B 0 0 0)
+*|I (R2:1 R2 1 B 0 0 0)
+Rx1 R1:2 mid:1 10
+Rx2 mid:1 mid:2 1e-8
+Rx3 mid:2 mid:3 1e-8
+Rx4 mid:3 R2:1 10",
+    );
+    for source in [
+        "B1 e 0 V=v(mid:3)*2",
+        "B1 e 0 V=v(MID:2,0)*2",
+        "E1 e 0 vol='-2*v(0,mid:3)'",
+        "B1 e 0 V=v( mid:3 )*2",
+    ] {
+        c.write(
+            "d.sp",
+            &format!("divider\nV1 in 0 1\nR1 in mid 1k\nR2 mid 0 1k\n{source}\nRe e 0 1k\n.end"),
+        );
+        let out = c.run(
+            &[
+                "dc",
+                "d.sp",
+                "--parasitics",
+                "wire.dspf",
+                "--collapse-shorts",
+                "--probe",
+                "v(e)",
+            ],
+            0,
+        );
+        assert!((rows(&out)[0].at(0) - 1.).abs() < 1e-8, "{source}");
+        assert_eq!(out["summary"]["collapsed_count"].number(), 2.);
+    }
+}
+
+#[test]
 fn issue_1272_short_contraction_keeps_unannotated_internal_nodes() {
     let c = Case::new(
         "* divider
