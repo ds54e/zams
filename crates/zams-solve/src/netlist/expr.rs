@@ -85,7 +85,7 @@ pub(super) fn micro_suffixes(text: &str, keep_units: bool) -> Result<Cow<'_, str
 // Headers are collected from the assignment list in card order. Keep that
 // order separate from the sorted map used for deterministic dependency walks.
 // Body declarations and sweep bindings have no argument precedence.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Definitions {
     expressions: BTreeMap<String, String>,
     positions: BTreeMap<String, usize>,

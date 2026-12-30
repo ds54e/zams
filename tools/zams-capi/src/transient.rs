@@ -171,12 +171,11 @@ impl Input {
         overrides: BTreeMap<String, f64>,
         workers: usize,
     ) -> Result<Self> {
-        if template.grid().point_count() != 1 {
-            return Err(Error::Unsupported(
-                "expected a single transient point".into(),
-            ));
-        }
-        let deck = crate::session::point(&template, 0, &overrides)?;
+        let deck = crate::session::single_point(
+            &template,
+            &overrides,
+            "expected a single transient point",
+        )?;
         if deck.options.keys().any(|k| k.starts_with("trannoise_")) {
             return Err(Error::Unsupported("use typed transient noise".into()));
         }
@@ -320,7 +319,11 @@ impl Snapshot {
                 }
                 values.insert(key, v);
             }
-            let new = crate::session::point(&input.template, 0, &values)?;
+            let new = crate::session::single_point(
+                &input.template,
+                &values,
+                "expected a single transient point",
+            )?;
             let old = &input.deck;
             let unsupported = || {
                 Error::Unsupported(
