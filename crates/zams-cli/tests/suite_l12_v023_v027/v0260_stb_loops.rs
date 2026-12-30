@@ -197,6 +197,7 @@ fn typed_amplifier_in_the_return_path_is_disclosed() {
     let skipped = r["summary"]["not_analyzed"].array();
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0]["device"].string(), "ea");
+    assert_eq!(skipped[0]["file"].string(), "amp.vams");
     assert!(skipped[0]["reason"].string().contains("typed"));
 }
 

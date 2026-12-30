@@ -864,8 +864,9 @@ pub(super) fn run(
         let file = path.to_string_lossy();
         let name = flags.get("--top").map_or(file.as_ref(), String::as_str);
         skipped.push(format!(
-            r#"{{"device":{},"reason":"automatic probing of typed Verilog-AMS controls is unsupported"}}"#,
-            quoted(name)
+            r#"{{"device":{},"file":{},"reason":"automatic probing of typed Verilog-AMS controls is unsupported"}}"#,
+            quoted(name),
+            quoted(&file)
         ));
     }
     for (id, cut) in cuts.iter().enumerate() {
