@@ -944,7 +944,8 @@ fn static_checks<'a>(
                 changed |= unknown.insert(b);
             }
             if let Some(&v) = domains.get(a) {
-                if v > domains.get(b).copied().unwrap_or(0.) {
+                // Zero is a valid high level, as are negative voltages.
+                if domains.get(b).is_none_or(|&old| v > old) {
                     domains.insert(b, v);
                     changed = true;
                 }
@@ -980,7 +981,7 @@ fn static_checks<'a>(
         // A known receiver rail is a lower bound on its highest supply.
         // Another leg can only increase the drop, unless the gate itself
         // has an unresolved driver.
-        if !unknown.contains(gate) && driver > 0. && receiver > driver {
+        if !unknown.contains(gate) && receiver > driver {
             let Some(threshold) = model.threshold else {
                 out.missing(LEVEL, p, "PMOS threshold");
                 continue;

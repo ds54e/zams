@@ -179,6 +179,33 @@ RL vdd d 1k
 }
 
 #[test]
+fn level_shifter_checks_nonpositive_signal_highs() {
+    for (low, high, source, drop) in [
+        ("-1.65", "0", "vp", 1.65),
+        ("-3.3", "-1.5", "0", 1.5),
+        ("-1.65", "0.01", "vp", 1.64),
+    ] {
+        for (gate, link) in [
+            ("in", ""),
+            ("gate", "Rpass in gate 1k"),
+            ("gate", "Mpass gate 0 in vp mp w=2u l=0.2u"),
+        ] {
+            let body = format!(
+                ".model mp pmos level=1 vto=-0.4 kp=80u
+VP vp 0 1.65
+Vin in 0 pulse({low} {high} 1n .1n .1n 5n 10n)
+{link}
+MP2 b {gate} {source} {source} mp w=2u l=0.2u"
+            );
+            let doc = check("level_shifter", &body, &[], 1);
+            let hit = &doc["checks"].array()[1];
+            assert_eq!(hit["object"].string(), "mp2");
+            assert!((hit["value"].number() - drop).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn level_shifter() {
     let m = ".model m pmos(level=1 vto=-.3)\nMrecv out gate vdd vdd m w=1u l=1u\nR1 out 0 10k";
     let drive =
