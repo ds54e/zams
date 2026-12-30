@@ -5050,6 +5050,46 @@ Vin out 0 2",
 }
 
 #[test]
+fn issue_1561_spectre_escaped_names_in_bsource_and_alter() {
+    let deck = Deck::new("");
+    for shunt in ["", "simulator lang=spice\n.options rshunt=1e12"] {
+        deck.write(
+            "test.scs",
+            &format!(
+                r"simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in d\<0\>) resistor r=1k
+r2 (d\<0\> 0) resistor r=1k
+b1 (y 0) bsource v=v(d\<0\>)*2
+save y d\<0\>
+op1 dc
+{shunt}"
+            ),
+        );
+        let csv = output(deck.run_netlist("test.scs", "dc", &[]));
+        let (header, row) = csv.split_once('\n').unwrap();
+        assert_eq!(header, "v(y),v(d<0>)");
+        let (y, d) = row.trim().split_once(',').unwrap();
+        close(y.parse().unwrap(), 1., 1e-9);
+        close(d.parse().unwrap(), 0.5, 1e-9);
+    }
+    deck.write(
+        "test.scs",
+        r"simulator lang=spectre
+v1 (in 0) vsource dc=1
+r\<1\> (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+save d
+a alter dev=r\<1\> param=r value=3k
+op1 dc",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &[])),
+        "alter,v(d)\n1,0.25\n"
+    );
+}
+
+#[test]
 fn translated_spectre_cards_keep_node_spelling_and_local_sweep_bindings() {
     let d=Deck::new("simulator lang=spectre\ndrive (Out 0) vsource mag=1\nload (out 0) resistor r=1k\na ac freq=1k");
     let err = d.run("ac", &["--probe", "v(out)"]);

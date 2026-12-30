@@ -478,7 +478,13 @@ pub(super) fn behavior_expression(s: &str) -> Result<(String, bool)> {
             .split_once(PROBE_ARGS)
             .ok_or("missing probe arguments")?;
         out.push_str(head);
-        out.push_str(args);
+        if args.contains('\\') {
+            let mut names = args.to_owned();
+            zams_solve::SpiceTemplate::unescape_spectre_names(&mut names);
+            out.push_str(&names);
+        } else {
+            out.push_str(args);
+        }
         rest = tail;
     }
     out.push_str(rest);
