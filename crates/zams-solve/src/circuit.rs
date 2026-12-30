@@ -17166,13 +17166,13 @@ impl Circuit {
             .as_deref()
             .unwrap_or(&self.core.capacitors)
     }
-    pub(crate) fn has_nonlinear_devices_and_caps(&self) -> bool {
-        // After the first ramp sample, bound curvature in algebraic
-        // outputs even when there are no charge rows to drive LTE.
+    pub(crate) fn needs_feedback_control(&self) -> bool {
+        // A winding contributes flux history but cannot bound interpolation
+        // error at the output of a separate nonlinear resistive stage.
         self.core.memoryless_nonlinear_ramp
             || (self.traits().nl_static
                 && !self.core.devices.is_empty()
-                && !self.core.capacitors.is_empty())
+                && (!self.core.capacitors.is_empty() || self.has_inductors()))
     }
     pub(crate) fn has_diodes(&self) -> bool {
         !self.core.diodes.is_empty()

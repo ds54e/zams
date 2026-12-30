@@ -18514,6 +18514,58 @@ Rload b 0 928
 }
 
 #[test]
+fn nonlinear_ramp_outputs_are_resolved_with_an_unrelated_winding() {
+    for (supply, gate, devices, expected) in [
+        (
+            2,
+            1,
+            "R1 s o 100\nS1 o 0 g 0 m\n.model m sw(vt=.5 vh=-0.2 ron=1 roff=100k)",
+            0.0915,
+        ),
+        (
+            3,
+            3,
+            "M1 o g 0 0 n w=10u l=1u
+M2 o g s s p w=20u l=1u
+.model n nmos(vto=.7 kp=100u lambda=.02)
+.model p pmos(vto=-.7 kp=50u lambda=.02)",
+            2.872,
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "Memoryless stage driven by a ramp
+Vs s 0 {supply}
+Vg g 0 PULSE(0 {gate} 217n 20n 20n 150n 500n)
+{devices}
+R9 s x 50
+L9 x 0 1u
+.tran 5n 1u
+.meas tran v225 find v(o) at=225n
+.end"
+        ));
+        // Static divider and inverter voltages 40% of the way up the edge.
+        for method in ["trap", "gear"] {
+            close(measured_transient(&deck, method, "v225"), expected, 0.005);
+        }
+    }
+}
+
+#[test]
+fn gear_resolves_a_memoryless_comparator_crossing() {
+    let deck = Deck::new(
+        "Comparator
+Vin in 0 PWL(0 0 1u 1)
+Bcmp out 0 V='0.5+0.5*tanh((v(in)-0.47)/0.005)'
+Rl out 0 1k
+.options reltol=1e-7
+.tran 100n 1u
+.meas tran tcross when v(out)=0.5 rise=1
+.end",
+    );
+    close(measured_transient(&deck, "gear", "tcross"), 470e-9, 0.1e-9);
+}
+
+#[test]
 fn issue_2150_capacitor_current_monitor_follows_the_outgoing_ramp() {
     for resistance in [1., 1.0001] {
         let deck = Deck::new(&format!(

@@ -3328,10 +3328,11 @@ impl Simulator {
     fn state_rate_tolerance(&self, absolute: f64, h: f64, charge: f64, rate: f64) -> f64 {
         absolute / h + self.config.rtol * (charge / h).max(rate)
     }
-    fn control_feedback(&self) -> bool {
-        self.config.method == Method::SpiceTrap
+    fn control_feedback(&self, method: Method) -> bool {
+        self.config.method == method
+            && matches!(method, Method::SpiceTrap | Method::Gear2)
             && self.config.noise_seed().is_none()
-            && self.circuit.has_nonlinear_devices_and_caps()
+            && self.circuit.needs_feedback_control()
     }
 
     // Nonlinear and switching controls can make the mesh asymmetric even
@@ -3347,7 +3348,7 @@ impl Simulator {
             && self.adaptive_analog()
             && self.circuit.switches.is_empty();
         ((self.config.method == Method::Gear2 || linear_trap) && !self.circuit.traits().nonlinear())
-            || self.control_feedback()
+            || self.control_feedback(Method::SpiceTrap)
             || (matches!(self.config.method, Method::Gear2 | Method::SpiceTrap)
                 && self.current_driven_bias())
     }
@@ -6427,7 +6428,7 @@ impl Simulator {
             // A memoryless limiter or comparator can have a fast edge even
             // when the driving state is a linear phase ramp. Monitor the
             // area between its dense quadratic and chord over a max step.
-            let outputs = (spice && previous.is_some() && self.control_feedback())
+            let outputs = (previous.is_some() && self.control_feedback(method))
                 .then(|| c.feedback_rows().iter().copied())
                 .into_iter()
                 .flatten()
@@ -7635,7 +7636,7 @@ impl Simulator {
         if self.control_diode_current()
             || !self.supply_rows(&mut scratch.supplies).is_empty()
             || scratch.current_probe.is_some()
-            || (self.control_feedback() && self.current_driven_bias())
+            || (self.control_feedback(Method::SpiceTrap) && self.current_driven_bias())
         {
             end = self
                 .circuit
