@@ -149,7 +149,7 @@ impl SpiceTemplate {
                         let master = match kind {
                             b'r' | b'l' => Master::Passive(
                                 kind,
-                                super::hierarchy::model_assignments(name, rest).map_err(at)?,
+                                super::hierarchy::model_assignments(name, ty, rest).map_err(at)?,
                             ),
                             _ => Master::Builtin(kind),
                         };

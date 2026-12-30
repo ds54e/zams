@@ -169,8 +169,9 @@ pub use linear::OrderingPolicy;
 pub use netlist::{
     escape_spice_name, parse_netlist, parse_spice_file, parse_spice_lines,
     parse_spice_lines_with_ports, parse_spice_str, scale_decimal, spice_terminal_instance, DcSweep,
-    ModelCard, NoiseSweep, ScalarStorage, SensAnalysis, SensOutput, SpiceComments, SpiceConditions,
-    SpiceDeck, SpiceElement, SpiceLine, SpiceTemplate, StbSweep, SweepGrid, TfAnalysis,
+    ModelCard, NoiseSweep, ResistorGeometry, ScalarStorage, SensAnalysis, SensOutput,
+    SpiceComments, SpiceConditions, SpiceDeck, SpiceElement, SpiceLine, SpiceTemplate, StbSweep,
+    SweepGrid, TfAnalysis,
 };
 pub use sparse_lu::{SparseLuMode, StructuralSingularity};
 pub use zams_api as api;

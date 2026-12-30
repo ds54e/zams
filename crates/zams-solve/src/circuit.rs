@@ -1445,7 +1445,7 @@ pub struct CircuitBuilder {
     pub(crate) cshunt: Option<f64>,
     shunt_exclusions: std::collections::BTreeSet<Node>,
     pub(crate) defw: Option<f64>,
-    pub(crate) resistor_offsets_per_side: bool,
+    pub(crate) legacy_resistor_offsets: bool,
     pub(crate) itl1: Option<usize>,
     libraries: Libraries,
     arenas: Vec<zams_osdi::OsdiArena>,

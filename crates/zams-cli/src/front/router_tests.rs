@@ -2865,7 +2865,7 @@ R1 a 0 film L={sheet} W=2
         .elaborate(0, &mut BTreeSet::new())?
         .0;
     assert_eq!(deck.elements().len(), 2);
-    for (r, expected) in deck.elements().iter().zip([200., 400.]) {
+    for (r, expected) in deck.elements().iter().zip([200., 500.]) {
         assert_eq!(r.args.len(), 1);
         assert!((crate::expr::scalar(&r.args[0])? - expected).abs() < 1e-9);
     }
@@ -2875,7 +2875,7 @@ R1 a 0 film L={sheet} W=2
 #[test]
 fn sheet_resistor_per_side_offsets_follow_final_deck_options() -> Result<()> {
     for (option, expected) in [
-        ("", 200.),
+        ("", 225.),
         (".option res2dw=0", 200.),
         (".options RES2DW=1", 225.),
         (".options res2dw=1\n.option res2dw=0", 200.),

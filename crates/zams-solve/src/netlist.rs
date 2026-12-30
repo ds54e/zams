@@ -686,18 +686,12 @@ fn stamp_resistor<'a>(
         ],
     )?;
     let dimensions = model.zip(v.get("l")).map(|(card, length)| {
-        let sides = if builder.resistor_offsets_per_side {
-            2.
-        } else {
-            1.
-        };
-        let offset = |per_side, delta| {
-            card.value(per_side)
-                .map_or_else(|| sides * card.get(delta, 0.), |x| 2. * x)
-        };
-        let l = length * scale - offset("short", "dl");
-        let w = v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale) - offset("narrow", "dw");
-        (l, w)
+        ResistorGeometry::bind(|key| card.value(key)).effective(
+            *length,
+            v.get("w").copied(),
+            scale,
+            builder.legacy_resistor_offsets,
+        )
     });
     let nominal = match (model, pos, v.get("r")) {
         (None, [r], None) => stamp_number(r)?,
@@ -1642,9 +1636,9 @@ fn apply_solver_options(
         crate::device::positive_parameter(".options", "defw", w)?;
         builder.defw = Some(w);
     }
-    builder.resistor_offsets_per_side = match option("res2dw", 0.)? {
-        0. => false,
-        1. => true,
+    builder.legacy_resistor_offsets = match option("res2dw", 1.)? {
+        0. => true,
+        1. => false,
         value => return Err(error(format!("res2dw must be 0 or 1, got {value}"))),
     };
     if let Some(v) = options.get("itl1") {
@@ -2047,7 +2041,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             numeric: Vec::new(),
             strings: Vec::new(),
         };
-        let params = hierarchy::model_assignments(model, rest)
+        let params = hierarchy::model_assignments(model, kind, rest)
             .map_err(|e| located(Some(&location(line)), e))?;
         for (key, value) in params {
             let name = card.numeric_parameter(&key)?;
@@ -2550,6 +2544,8 @@ pub(crate) fn located(
 mod expr;
 mod hierarchy;
 mod models;
+mod resistor;
+pub use resistor::ResistorGeometry;
 mod mos1;
 mod spectre;
 pub use hierarchy::SpiceTemplate;
@@ -2621,8 +2617,7 @@ impl ModelCard {
                     "rsh" | "dl" | "dw" | "defw" | "sw_et" | "isnoisy" | "noise" | "kf" | "af"
                     | "ef" => key,
                     "w" => "defw",
-                    "short" | "narrow" => key,
-                    "dlr" => "dl",
+                    "short" | "narrow" | "dlr" => key,
                     "tc1" | "tc1r" => "tc1",
                     "tc2" | "tc2r" => "tc2",
                     "tnom" | "tref" => "tnom",

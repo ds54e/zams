@@ -8813,7 +8813,10 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
             return Err(format!("expected model parameter and value near {key}").into());
         }
         let key = key.to_ascii_lowercase();
-        if !seen.insert(key.clone()) {
+        if !seen.insert(key.clone())
+            && !(passive::model_kind(kind) == Some("R")
+                && zams_solve::ResistorGeometry::is_offset(&key))
+        {
             return Err(format!("duplicate model parameter {key}").into());
         }
         // Passive model expressions are evaluated lazily at the device.
@@ -10371,7 +10374,7 @@ impl<'a> Expansion<'a> {
         for (name, noise) in std::mem::take(&mut self.passives.noise) {
             if let Some(model) = noise.resolve(
                 self.scale.unwrap_or(1.),
-                self.passives.resistor_offsets_per_side,
+                self.passives.legacy_resistor_offsets,
             )? {
                 self.rf.resistor_noise.insert(name, model);
             }
@@ -13601,7 +13604,7 @@ impl<'a> Expansion<'a> {
                             .map_err(|e| located(l, format!(".options {name}: {e}")))
                     };
                     if let Some(expr) = options.get("res2dw") {
-                        self.passives.resistor_offsets_per_side = flag("res2dw", expr)?;
+                        self.passives.legacy_resistor_offsets = !flag("res2dw", expr)?;
                     }
                     if let Some(expr) = options.get("wnflag") {
                         local_wnflag = Some(flag("wnflag", expr)?);

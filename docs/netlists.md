@@ -227,7 +227,7 @@ For level-1 BJTs, omitted `RBM` defaults to `RB` at `TNOM`. The two resistances 
 
 Scalar SPICE R uses a 1 pΩ jumper at zero and floors smaller magnitudes to 1 pΩ. Negative R gives active conductance without Johnson noise.
 
-The SPICE fields `short` and `narrow` specify offsets per side, giving `rsh * (l - 2*short) / (w - 2*narrow)`. For SKY130 HSA models that specify `dl` and `dw` per side, add `.options res2dw=1` to the deck. These fields then give `rsh * (l - 2*dl) / (w - 2*dw)`. Omit the option or set `res2dw=0` to subtract `dl` and `dw` once. In either mode, `dlr` is an alias for `dl`, and both effective dimensions must be positive.
+Sheet resistors use `rsh * (l - 2*dlr) / (w - 2*dw)` by default. The last spelling in each pair (`dw` or `narrow`, `dlr` or `short`) wins. Both effective dimensions must be positive. Zams warns and uses `dl` only when neither `dlr` nor `short` is present. ngspice-47 ignores `dl`. For legacy decks, `.options res2dw=0` subtracts `dw`, `dlr` and `dl` once. The spellings `narrow` and `short` always apply at both edges.
 
 Built-in resistors accept only isothermal `sw_et=0`. Set `isnoisy=0` on the model or `noisy=0` on a resistor to disable Johnson and flicker noise. Like ngspice, Zams warns about and ignores the SKY130 voltage coefficients `p2`, `q2`, `p3`, `q3`.
 

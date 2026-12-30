@@ -1919,8 +1919,20 @@ fn model_string(value: &str) -> bool {
 
 // Check the folded keys before extracting bin bounds or evaluating any
 // values. MOS instance fields share the tokenizer but have their own rules.
-pub(super) fn model_assignments(name: &str, w: &[&str]) -> Result<Vec<(String, String)>> {
-    let params = model_params(w)?;
+pub(super) fn model_assignments(
+    name: &str,
+    kind: &str,
+    w: &[&str],
+) -> Result<Vec<(String, String)>> {
+    let mut params = model_params(w)?;
+    if (kind.eq_ignore_ascii_case("r") || kind.eq_ignore_ascii_case("res"))
+        && super::ResistorGeometry::select(&mut params)
+    {
+        eprintln!(
+            "warning: .model {name}: {}",
+            super::ResistorGeometry::DL_WARNING
+        );
+    }
     let mut seen = BTreeSet::new();
     for (key, _) in &params {
         if !seen.insert(key) {
