@@ -121,6 +121,11 @@ fn two_prod_err(a: f64, x: f64, prod: f64) -> f64 {
     const END: u64 = (1023 + 460) << 52;
     let safe = |v: f64| (MIN..END).contains(&v.abs().to_bits());
     if !(safe(a) & safe(x)) {
+        // Only a true zero operand gives an exact zero remainder. The
+        // rounded product excludes invalid products such as zero times infinity.
+        if (a == 0.0 || x == 0.0) && prod == 0.0 {
+            return 0.0;
+        }
         return fallback(a, x, prod);
     }
     // Round directly to the nearest multiple of 2^27 significand units
@@ -137,6 +142,15 @@ fn two_prod_err(a: f64, x: f64, prod: f64) -> f64 {
     // a multiple of 2^27 smaller than 2^80 in magnitude. Adding ah*xl
     // leaves E - al*xl, at most 2^53. Both and the final E fit exactly.
     (((ah * xh - prod) + al * xh) + ah * xl) + al * xl
+}
+
+#[test]
+fn two_prod_err_distinguishes_exact_zero_underflow_and_invalid_products() {
+    let remainder = |a: f64, x: f64| two_prod_err(a, x, a * x);
+    assert!(remainder(0.0, f64::INFINITY).is_nan());
+    assert_eq!(remainder(-0.0, 5.0).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(remainder(-1e-200, 1e-200).to_bits(), (-0.0_f64).to_bits());
+    assert!(remainder(0.0, f64::NAN).is_nan());
 }
 
 #[inline]
