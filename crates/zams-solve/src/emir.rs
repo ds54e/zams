@@ -12,27 +12,48 @@ pub struct CurrentHistory {
 }
 
 impl CurrentHistory {
-    pub fn stage(&mut self, step: &DenseStep, first: f64, stage: f64, last: f64) -> f64 {
+    /// Return the stage and, when limited, its derivatives with respect
+    /// to the previous start, shared endpoint and current end currents.
+    pub fn stage(
+        &mut self,
+        step: &DenseStep,
+        [first, stage, last, settled]: [f64; 4],
+    ) -> (f64, Option<[f64; 3]>) {
         let h = step.end - step.start;
         let delta = last - first;
-        let previous = std::mem::replace(self, Self { dt: h, delta });
+        let previous = *self;
+        *self = if settled == last {
+            Self { dt: h, delta }
+        } else {
+            Self::default()
+        };
+        // Only the interpolated SpiceTrap and Gear2 stages use the half step.
         if previous.dt == 0.
+            || step.middle != 0.5
             || !matches!(step.method, crate::Method::SpiceTrap | crate::Method::Gear2)
         {
-            return stage;
+            return (stage, None);
         }
-        // These midpoints are interpolated. Limiting the two voltage rows
-        // independently can turn common-mode curvature into a large IR drop.
-        // Allow damping to reduce the wire's own quadratic correction, but
-        // never to amplify it or reverse its sign. Keep solved stages intact.
+        // Independent voltage limiting can turn common-mode curvature into
+        // a large IR drop. Bound damping by the wire's own quadratic.
         let chord = 0.5 * (first + last);
         let change = delta / h - previous.delta / previous.dt;
-        let mid = chord - 0.25 * h * (h / (h + previous.dt)) * change;
-        if stage.is_finite() && mid.is_finite() {
-            stage.clamp(chord.min(mid), chord.max(mid))
-        } else {
-            stage
+        let k = 0.25 * h * (h / (h + previous.dt));
+        let mid = chord - k * change;
+        if !stage.is_finite() || !mid.is_finite() {
+            return (stage, None);
         }
+        let limited = stage.clamp(chord.min(mid), chord.max(mid));
+        let weights = if limited == stage {
+            None
+        } else if limited == chord {
+            Some([0., 0.5, 0.5])
+        } else {
+            // mid = chord - k * ((last - first)/h - (first - older)/dt)
+            let (now, prior) = (k / h, k / previous.dt);
+            Some([-prior, 0.5 + now + prior, 0.5 - now])
+        };
+        (limited, weights)
     }
 }
 
@@ -203,10 +224,7 @@ impl WireTrace {
             // Stiff links report the current row directly (unit scale).
             samples(step, right, p)
         };
-        let stage = self.history.stage(step, first, stage, last);
-        if settled != last {
-            self.history = CurrentHistory::default();
-        }
+        let (stage, _) = self.history.stage(step, [first, stage, last, settled]);
         let pad_v = samples(step, right, pad);
         if pad != self.p {
             self.drop_v = self.drop_v.max(peak_drop(pad_v, a, step.middle));

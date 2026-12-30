@@ -70,8 +70,8 @@ struct Peak {
     weights: Vec<f64>,
 }
 
-// Find the same interior extrema as WireTrace. At a stationary point
-// dV/du = 0, so only the three interpolation weights enter the pullback.
+// At an interior extremum dV/du = 0. Apply the interpolation weights
+// to the solved stage or pull the limited midpoint back to its endpoints.
 fn peak(
     dc: &[f64],
     steps: &[DenseStep],
@@ -83,22 +83,27 @@ fn peak(
     let mut left = 0;
     let mut at = 0;
     let mut interior = None;
-    for s in steps {
+    let mut older = 0;
+    for (i, s) in steps.iter().enumerate() {
         let tr = s.method == Method::TrBdf2;
         let a = signal(&s.first);
         let b = signal(&s.stage);
         let c = signal(&s.last);
-        let b = current
-            .as_mut()
-            .map_or(b, |history| history.stage(s, a, b, c));
+        let (b, limited) = current.as_mut().map_or((b, None), |history| {
+            // The next left limit is the settled current after this step.
+            // Grid adjoints also reject source jumps before the reverse pass.
+            let settled = steps.get(i + 1).map_or(c, |next| signal(&next.first));
+            history.stage(s, [a, b, c, settled])
+        });
         let q = Quadratic::through(a, b, c, s.middle);
         let u = -0.5 * q.b / q.a;
         if u > 0. && u < 1. && q.at(u).abs() > signed.abs() {
             signed = q.at(u);
             time = s.time_at(u);
             at = left;
-            interior = Some((tr, u, s.middle));
+            interior = Some((tr, u, s.middle, older, limited));
         }
+        older = left;
         left += 1 + usize::from(tr);
         if c.abs() > signed.abs() {
             signed = c;
@@ -111,15 +116,21 @@ fn peak(
     let sign = signed.signum();
     match interior {
         None => weights[at] = sign,
-        Some((true, u, m)) => {
-            weights[at] = sign * (u - m) * (u - 1.) / m;
-            weights[at + 1] = sign * u * (u - 1.) / (m * (m - 1.));
-            weights[at + 2] = sign * u * (u - m) / (1. - m);
-        }
-        Some((false, ..)) => {
-            return Err(outcome::input(
-                "--sens needs .option method=trbdf2 for an interior peak",
-            ))
+        Some((tr, u, m, prev, limited)) => {
+            let first = sign * (u - m) * (u - 1.) / m;
+            let stage = sign * u * (u - 1.) / (m * (m - 1.));
+            let last = sign * u * (u - m) / (1. - m);
+            if tr {
+                weights[at..=at + 2].copy_from_slice(&[first, stage, last]);
+            } else if let Some([dp, da, dc]) = limited {
+                weights[prev] = stage * dp;
+                weights[at] = first + stage * da;
+                weights[at + 1] = last + stage * dc;
+            } else {
+                return Err(outcome::input(
+                    "--sens needs .option method=trbdf2 for an interior peak",
+                ));
+            }
         }
     }
     Ok(Peak {
@@ -494,5 +505,67 @@ impl Grid<'_> {
         }
         out.push_str("]}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(method: Method, start: f64, end: f64, [a, b, c]: [f64; 3]) -> DenseStep {
+        DenseStep {
+            start,
+            end,
+            middle: if method == Method::TrBdf2 {
+                zams_solve::GAMMA
+            } else {
+                0.5
+            },
+            first: vec![a].into(),
+            stage: vec![b],
+            last: vec![c].into(),
+            method,
+        }
+    }
+
+    #[test]
+    fn limited_wire_peak_pulls_back_through_unequal_intervals() {
+        for method in [Method::SpiceTrap, Method::Gear2] {
+            // The raw second midpoint overshoots the signed-current fit.
+            // A solved stage in the first interval is not a history endpoint.
+            let evaluate = |[older, shared, last]: [f64; 3]| {
+                let steps = [
+                    step(Method::TrBdf2, 0., 1., [older, 0.6, shared]),
+                    step(method, 1., 3., [shared, 1.9, last]),
+                ];
+                peak(&[older], &steps, |x| x[0], Some(CurrentHistory::default())).unwrap()
+            };
+            let x = [0.25, 1., 0.95];
+            let p = evaluate(x);
+            assert!((1.2..1.3).contains(&p.signed));
+            assert_eq!(p.weights[1], 0.);
+            let h = 1e-6;
+            for (i, k) in [0, 2, 3].into_iter().enumerate() {
+                let [plus, minus] = [h, -h].map(|d| {
+                    let mut y = x;
+                    y[i] += d;
+                    evaluate(y).signed
+                });
+                let fd = (plus - minus) / (2. * h);
+                assert!((p.weights[k] - fd).abs() < 1e-9, "{method:?} {k} {fd:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn wire_peak_forgets_curvature_at_a_source_jump() {
+        let steps = [
+            step(Method::SpiceTrap, 0., 1., [0., 0.5, 1.]),
+            step(Method::SpiceTrap, 1., 2., [0.2, 1.5, 0.2]),
+        ];
+        // A stale pre-jump slope would clip the second peak below 1 A.
+        // Its raw midpoint has no solved stage, so fail closed.
+        let result = peak(&[0.], &steps, |x| x[0], Some(CurrentHistory::default()));
+        assert!(result.err().unwrap().to_string().contains("interior peak"));
     }
 }

@@ -72,6 +72,7 @@ fn adjoint(f: &Fixture, extra: &[&str], code: i32) -> Json {
     let options = [extra, &["--sens"]].concat();
     let one = result(f, &options, "1", code);
     assert_eq!(one, result(f, &options, "4", code));
+    assert_eq!(one, result(f, &options, "8", code));
     let report = parse(&one);
     let s = &report["summary"]["sensitivities"];
     assert_eq!(s["method"].string(), "adjoint");
@@ -116,6 +117,64 @@ fn perturb(f: &Fixture, i: usize, delta: f64) {
 #[test]
 fn emir_sens_power_grid_central_fd_and_worker_bits() {
     certify_power_grid(DIRECT);
+}
+
+#[test]
+fn milliohm_via_peak_central_fd_and_source_jump() {
+    // Inject the ripple at a so the via, not the feed, is the hotspot.
+    // The 50-ohm shunt gives the via current a nonzero R derivative.
+    let smooth = "I1 0 a sin(3m 2m 2.63g)\nI2 b 0 pwl(0 10m 100p 20m)";
+    let jump = "I1 0 a 3m\nI2 b 0 pwl(0 10m 40p 12m 40p 20m 100p 25m)";
+    for (method, load, cap) in [
+        ("trap", smooth, "*CAP\n1 a 3.67\n"),
+        ("gear", smooth, "*CAP\n1 a 3.67\n"),
+        ("trap", jump, ""),
+    ] {
+        let f = fixture(&format!(
+            "Via\nVpad pad 0 1\n{load}\nRload b 0 50\n.options method={method}\n.tran 2p 100p\n.end\n"
+        ));
+        let forward = |r: f64| {
+            fs::write(
+                f.0.join("grid.spef"),
+                format!("*SPEF\n*R_UNIT 1 OHM\n*C_UNIT 1 PF\n*D_NET pad 0\n{cap}*RES\n1 pad a 2 W=10u layer=M1\n4 a b {r} W=1u layer=M1\n*END\n"),
+            ).unwrap();
+            let one = result(&f, &[], "1", 0);
+            for n in ["4", "8"] {
+                let other = result(&f, &[], n, 0).replacen(
+                    &format!(r#""threads":{n}"#),
+                    r#""threads":1"#,
+                    1,
+                );
+                assert_eq!(one, other);
+            }
+            parse(&one)["summary"]["segments"].array()[1]["i_peak_a"].number()
+        };
+        let (r, h) = (1e-3, 1e-5);
+        let fd = (forward(r + h) - forward(r - h)) / (2. * h);
+        let peak = forward(r);
+        if load == jump {
+            // After the jump KCL gives I = (Vpad + 2 I1 + 50 I2)/(52 + R).
+            close(peak, (1. + 2. * 0.003 + 50. * 0.025) / (52. + r));
+            close(fd, -peak / (52. + r));
+            let error = result(&f, &["--sens"], "1", 3);
+            assert!(
+                error.contains("cannot differentiate a source jump"),
+                "{error}"
+            );
+            assert!(!error.contains("sensitivities"));
+        } else {
+            let doc = adjoint(&f, &[], 0);
+            let em = &doc["summary"]["sensitivities"]["em"];
+            assert_eq!(em["segment_id"].string(), "4");
+            assert_eq!(em["peak_a"].number(), peak);
+            let via = em["wires"]
+                .array()
+                .iter()
+                .find(|w| w["segment_id"].string() == "4")
+                .unwrap();
+            close(via["d_i_peak_a_per_ohm"].number(), fd);
+        }
+    }
 }
 
 #[test]
