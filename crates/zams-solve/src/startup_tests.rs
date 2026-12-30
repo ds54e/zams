@@ -353,6 +353,56 @@ fn uic_preserves_capacitor_ic_with_grounded_cap_on_driven_reference() -> Result<
 }
 
 #[test]
+fn meyer_partition_and_history_use_the_same_device_seed() -> Result<()> {
+    use crate::{DeviceEval, EvalFlags, EvalPoint, LocalStamp};
+
+    struct GateSeed(Node);
+    impl DeviceEval for GateSeed {
+        fn nodes(&self) -> &[Node] {
+            std::slice::from_ref(&self.0)
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            false
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn seed_uic(&self, state: &mut [f64]) {
+            let Node(gate) = self.0;
+            state[gate] = 1.;
+        }
+        fn evaluate(&self, _: &EvalPoint<'_>, _: &mut LocalStamp) -> EvalFlags {
+            EvalFlags::default()
+        }
+    }
+
+    let run = |device_seed| -> Result<f64> {
+        let mut b = CircuitBuilder::new();
+        let [d, g, s] = ["d", "g", "s"].map(|name| b.node(name));
+        b.voltage(d, GROUND, Source::Dc(3.));
+        b.voltage(g, GROUND, Source::Dc(2.));
+        b.capacitor(s, GROUND, 50e-15);
+        b.resistor(s, GROUND, 1e4);
+        if device_seed {
+            b.device(Box::new(GateSeed(g)));
+        } else {
+            b.ic(g, 1.);
+        }
+        let mut mos = Mos1::new(MosType::Nmos, d, g, s, GROUND);
+        let gate = mos.stamp_meyer(&mut b, 27., Default::default())?;
+        b.named_mos1_at("m1", mos, 27., Some(gate), 0, [0; 2]);
+        let mut sim = uic_start(b.build()?)?;
+        assert_eq!(sim.voltage(g), 2.);
+        sim.step(50e-15)?;
+        Ok(sim.voltage(s))
+    };
+    // The gate starts in inversion at 1 V, before its ideal source
+    // projects it to 2 V. The two ways of declaring 1 V must agree.
+    assert!((run(true)? - run(false)?).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
 fn uic_keeps_free_charge_with_node_ics_and_a_nonlinear_load() -> Result<()> {
     let c = parse_netlist(
         "V1 0 a -1\nC1 a b 1p\nC2 b 0 1p\nD1 0 b 1e-14 0.026\n.ic v(a)=0.5 v(b)=0.125",

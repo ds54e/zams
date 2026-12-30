@@ -4732,6 +4732,7 @@ impl CircuitBuilder {
             source_limit: SourceLimit::Normal,
             trapped_flux: Vec::new(),
             floating_jump: None,
+            meyer_seed: None,
             sparse_lu_mode: Default::default(),
             ordering_policy: Default::default(),
             linear_capacity: 1,
@@ -5466,6 +5467,7 @@ pub struct Circuit {
     trapped_flux: Vec<(Node, f64)>,
     // Belongs to the accepted circuit snapshot, never to its shared workspace.
     pub(crate) floating_jump: Option<f64>,
+    pub(crate) meyer_seed: Option<Arc<[f64]>>,
     pub(crate) hb_transient_control: Option<&'static str>,
     pub(crate) sparse_lu_mode: crate::SparseLuMode,
     pub(crate) ordering_policy: crate::OrderingPolicy,
@@ -15849,7 +15851,7 @@ impl Circuit {
             let mut seed = state.to_vec();
             trial.seed_uic_devices(&mut seed);
             let sources = trial.uic_projection_sources(event_trial)?;
-            let (jump, _, _) = trial.initial_uic_jump(&seed, followed, &sources, backend)?;
+            let (jump, _, _) = trial.initial_uic_jump(&mut seed, followed, &sources, backend)?;
             Ok(jump.x)
         };
         project(true)
@@ -15861,7 +15863,7 @@ impl Circuit {
     // native state before retrying both Q and the jump from declared values.
     pub(crate) fn initial_uic_jump(
         &self,
-        seed: &[f64],
+        seed: &mut [f64],
         followed: bool,
         sources: &UicSources,
         backend: &Backend,
@@ -15879,9 +15881,9 @@ impl Circuit {
         match project(seed, false) {
             Err(_) if followed => {
                 self.native_restore(&original)?;
-                let mut declared = self.initial();
-                self.seed_uic_devices(&mut declared);
-                project(&declared, true)
+                seed.copy_from_slice(&self.core.init);
+                self.seed_uic_devices(seed);
+                project(seed, true)
             }
             result => result,
         }
@@ -15997,20 +15999,14 @@ impl Circuit {
         }
     }
 
-    pub(crate) fn meyer_start(&self) -> (Self, Vec<bool>) {
-        let mut impulse = vec![false; self.core.init.len()];
+    pub(crate) fn meyer_start(&self, seed: &[f64]) -> Self {
         let mut start = self.clone();
         let core = &mut Arc::make_mut(&mut start.core).laws;
         for gate in self.meyer_gates() {
-            core.devices[gate.index] = Device(Arc::new(gate.at_start(&self.core.init)));
+            core.devices[gate.index] = Device(Arc::new(gate.at_start(seed)));
             core.damping_devices.push(gate.index);
-            for &node in &gate.nodes {
-                if node != GROUND {
-                    impulse[node.0] = true;
-                }
-            }
         }
-        (start, impulse)
+        start
     }
 
     pub(crate) fn initial_charge(&self, x: &[f64]) -> Result<Vec<f64>> {
