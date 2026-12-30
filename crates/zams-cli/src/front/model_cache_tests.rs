@@ -552,7 +552,7 @@ Xexact p 0 ppolyf_u_1k r_temp=1 r0=1024 tc=0 m=2",
     let mut laws = BTreeMap::new();
     for (device, _) in extra {
         match device {
-            Extra::Resistor(name, pins, r) => {
+            Extra::Resistor(name, pins, Resistance::Folded(r)) => {
                 linear.insert(name, (pins, r));
             }
             Extra::Behavior {
@@ -684,7 +684,8 @@ fn resistance_zero_folding_keeps_dtemp_noise_temperature() -> Result<()> {
 fn resistance_zero_folding_requires_exact_scaled_reciprocal() -> Result<()> {
     let input = cards("R1 a 0 R={20 + 0*abs(v(a))} m=2\nR2 b 0 R={20 + 0*abs(v(b))} m=5");
     let (_, extra, ..) = Template::new(&input, 0)?.elaborate(0, &mut BTreeSet::new())?;
-    let [(Extra::Behavior { expr, .. }, _), (Extra::Resistor(_, _, exact), _)] = extra.as_slice()
+    let [(Extra::Behavior { expr, .. }, _), (Extra::Resistor(_, _, Resistance::Folded(exact)), _)] =
+        extra.as_slice()
     else {
         panic!("expected only the exact reciprocal to lower")
     };

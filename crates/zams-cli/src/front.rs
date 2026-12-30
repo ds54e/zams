@@ -6,7 +6,7 @@ use crate::{
         IncludeSite, IncludeTarget, SourceMode,
     },
     deck::{DcList, LibraryRequest},
-    devices::Extra,
+    devices::{Extra, Resistance},
     expr::Expr,
     measure::Measure,
     Result,
@@ -10209,12 +10209,19 @@ impl<'a> Expansion<'a> {
             spectre_hierarchy: Some(Replay::new(hierarchy)),
             seed: self.seed,
             globals: global_nodes(&hierarchy.lines),
+            // The native deck owns the resolved options, which are absent
+            // from the subset of cards replayed for these devices.
+            scale: deck
+                .options
+                .get("scale")
+                .map(|s| crate::expr::scalar(s))
+                .transpose()?,
             ..Default::default()
         };
         devices.render(&root, &[], scope, &mut Vec::new())?;
         // Mixed cards bypass finish_bins. Attach behavioral noise before
         // moving the remaining per-card overrides to the linear stamps.
-        devices.finish_resistor_noise()?;
+        devices.finish_passive_metadata()?;
         self.rf
             .resistor_noise
             .append(&mut devices.rf.resistor_noise);
@@ -10360,7 +10367,13 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    fn finish_resistor_noise(&mut self) -> Result<()> {
+    fn finish_passive_metadata(&mut self) -> Result<()> {
+        self.rf
+            .resistor_nominals
+            .append(&mut self.passives.resistor_nominals);
+        self.rf
+            .sensitivity_nominals
+            .append(&mut self.passives.capacitor_nominals);
         for (name, noise) in std::mem::take(&mut self.passives.noise) {
             if let Some(model) = noise.resolve(
                 self.scale.unwrap_or(1.),
@@ -10393,13 +10406,7 @@ impl<'a> Expansion<'a> {
         self.bound_statistics.clear();
         self.passives
             .finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
-        self.rf
-            .resistor_nominals
-            .append(&mut self.passives.resistor_nominals);
-        self.rf
-            .sensitivity_nominals
-            .append(&mut self.passives.capacitor_nominals);
-        self.finish_resistor_noise()?;
+        self.finish_passive_metadata()?;
         // Geometry binding supplies the resistance only after scale is final.
         if !self.model_resistor_offsets.is_empty() {
             let syntax = self.resistor_syntax();
@@ -10741,7 +10748,7 @@ impl<'a> Expansion<'a> {
                 let r = resistance.value(&[], 0.) * factor;
                 if exact_linear_resistance(r) {
                     self.extra.push((
-                        Extra::Resistor(scope.name(&cmd), [p, n], r),
+                        Extra::Resistor(scope.name(&cmd), [p, n], Resistance::Folded(r)),
                         line.source.clone(),
                     ));
                     return Ok(None);
@@ -10816,7 +10823,11 @@ impl<'a> Expansion<'a> {
             // Mixed-language R= cards are absent from the native deck. Keep
             // parameter-only expressions on the solver's linear resistor stamp.
             self.extra.push((
-                Extra::Resistor(scope.name(&cmd), terminals()?, x / scope.multiplier),
+                Extra::Resistor(
+                    scope.name(&cmd),
+                    terminals()?,
+                    Resistance::Card(x / scope.multiplier),
+                ),
                 line.source.clone(),
             ));
             return Ok(None);

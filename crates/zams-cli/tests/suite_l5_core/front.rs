@@ -1002,6 +1002,56 @@ fn issue_1013_file_pwl_keeps_vertical_steps_in_both_dialects() {
 }
 
 #[test]
+fn issue_1490_folded_behavioral_resistance_has_no_scalar_sensitivity() {
+    let deck = Deck::new(
+        "folded resistance
+V1 in 0 1
+R1 in out R={1024 + 0*abs(v(in))}
+R2 out 0 1k
+.sens v(out)
+.end",
+    );
+    let csv = output(deck.run("sens", &[]));
+    let names: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .map(|row| row.split(',').next().unwrap())
+        .collect();
+    assert_eq!(names, [r#""v1.dc""#, r#""r2""#]);
+}
+
+#[test]
+fn issue_1490_mixed_scaled_resistor_matches_physical_dimensions() {
+    let deck = Deck::new("");
+    let scaled = "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+.options scale=1u
+.model film R(rsh=100 kf=1e-25 af=1 noise=-1)
+R1 in out film l=4 w=2 m=2
+R3 in out R=2k noisy=0
+C1 out 0 1n m=2
+.sens v(out) ac lin 1 1k 1k
+.noise v(out) V1 lin 1 1k 1k";
+    let physical = scaled
+        .replace(".options scale=1u", "")
+        .replace("l=4 w=2", "l=4u w=2u");
+    deck.write("scaled.scs", scaled);
+    deck.write("physical.scs", &physical);
+    for cmd in ["noise", "sens"] {
+        let csv = output(deck.run_netlist("scaled.scs", cmd, &[]));
+        assert_eq!(csv, output(deck.run_netlist("physical.scs", cmd, &[])));
+        if cmd == "sens" {
+            assert!(
+                csv.contains(r#""r1",200,"#) && csv.contains(r#""c1",0.000000001,"#),
+                "{csv}"
+            );
+        }
+    }
+}
+
+#[test]
 fn issue_1490_mixed_spice_resistors_keep_noise_and_sensitivity() {
     let deck = Deck::new("");
     let args = ["--probe", "v(out)"];
