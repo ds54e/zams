@@ -4,12 +4,6 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.68.0
-
-Refresh the AWS EC2 `c8a.2xlarge` SKY130 11-bit SAR ADC benchmark figures
-against new paired ngspice-47 KLU runs using the published v0.67.0 binary.
-The refresh itself changes no solver code.
-
 ## v0.69.0
 
 Improve diagnostics for open-PDK designs and fix reported issues:
@@ -21,6 +15,12 @@ Improve diagnostics for open-PDK designs and fix reported issues:
   directory unless explicitly requested, and load compiled OSDI device models
   from private, checksummed copies.
 - Fix reported incorrect results and compatibility issues.
+
+## v0.70.0
+
+Strengthen solver and verification rigor across analyses, sweeps and
+compact-model checks, and fix reported correctness issues across netlists,
+measurements and mixed-signal workflows.
 
 ## Workspace packages
 

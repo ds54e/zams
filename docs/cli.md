@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.67.0
+  tag=v0.68.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.67.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.67.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.68.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.68.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.67.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.67.0`.
+- Build from source with `git clone --branch v0.68.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.68.0`.
 
 ## Do this first
 
@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.67.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.68.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
 `zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
@@ -267,7 +267,7 @@ For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=
 
 `--reduced-newton` defaults to off with cx and on with ax, mx and vx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
 
-For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0420-sky130-11-bit-sar-adc).
+For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0670-sky130-11-bit-sar-adc).
 
 For sparse Newton solves, `--sparse-lu-mode cross-stage` reuses pivots by default. Choose `full` to factor each stage or `stale-lu-gmres` to try the last LU as a GMRES preconditioner. With `--json` or `--json-out`, `stale-lu-gmres` reports LU and GMRES counts and steps serially even with `--clock-period`. Without a JSON report, eligible runs can use [parallel clock windows](#parallel-clock-windows).
 

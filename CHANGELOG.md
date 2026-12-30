@@ -2,6 +2,13 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.68.0 (2026-12-30)
+
+Refreshes the official AWS EC2 `c8a.2xlarge` SKY130 11-bit SAR ADC benchmarks against freshly paired ngspice-47 KLU runs using the published v0.67.0 binary, and simplifies the root `README.md` into a release-invariant doorway. No solver code changed. See the [release notes](.github/release-notes/v0.68.0.md) for details.
+
+- **Benchmarks:** Measured the published v0.67.0 binary alongside 3 fresh Full-RC and 3 fresh C-only ngspice-47 KLU runs on `c8a.2xlarge` (8T medians: Full-RC `ax` 57.378 s / 9.75×, `mx` 16.945 s / 33.02×; C-only `ax` 40.388 s / 8.88×, `mx` 15.540 s / 23.08×; 5/5 ADC codes exact and 1T == 8T at 0 ULP across all four configurations; vs v0.42.0: C-only `mx` −4.3%, the other three cases +2.7% to +3.3%), archiving v0.42.0 under `aws_sar_adc_v0420` and `docs/benchmarks-history.md`.
+- **Documentation:** Replaced the root `README.md` with a 32-line release-invariant doorway (no version pins or front-page benchmark tables) and updated `docs/roadmap.md`.
+
 ## 0.67.0 (2026-12-30)
 
 Zams adds bitwise-identical sparse solver and static-Newton optimizations, analytical verification checks, over 90 bug fixes across netlists, RF, co-simulation and signoff workflows, and a redesigned README and documentation index. See the [release notes](.github/release-notes/v0.67.0.md) for details.
@@ -136,7 +143,7 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 
 ## 0.42.0 (2026-12-26)
 
-- [Five SKY130 SAR ADC conversions](docs/benchmarks.md#v0420-sky130-11-bit-sar-adc) on AWS `c8a.2xlarge` at 8 threads took 55.628 s (`ax`, 9.80× ngspice-47 KLU) and 16.494 s (`mx`, 33.06×) on Full-RC. C-only took 39.084 s (9.20×) and 16.242 s (22.13×). All four runs matched 5/5 codes and retained the v0.41.0 trajectories at 0 ULP.
+- [Five SKY130 SAR ADC conversions](docs/benchmarks-history.md#v0420-sky130-11-bit-sar-adc) on AWS `c8a.2xlarge` at 8 threads took 55.628 s (`ax`, 9.80× ngspice-47 KLU) and 16.494 s (`mx`, 33.06×) on Full-RC. C-only took 39.084 s (9.20×) and 16.242 s (22.13×). All four runs matched 5/5 codes and retained the v0.41.0 trajectories at 0 ULP.
 - `sens --design` accepts `--source` for AC. Single-analysis commands accept ngspice `.control` settings such as `set num_threads=4`. `study --help` lists `equiv --pvt`.
 - Stdio co-simulation separates startup and simulation budgets from control deadlines. The optional Celox runner now uses 0.19.0.
 - The [99 hardening and speedup lanes](.github/release-notes/v0.42.0.md) include modal AC and Twiss noise, AMG DC with compact MOS loads, compiled OSDI scatter and stricter deck, waveform and checkpoint validation. Updated the native BSIM4 notices to `Apache-2.0 AND ECL-2.0`.
@@ -203,7 +210,7 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 ## [0.34.0] - 2026-12-25
 
 - **PassiveSchur reduced-Newton unlatch (Wave 1).** The `PBORDER4` policy reuses cached factors for up to two steps of compensated FP64 interior refinement. If a frozen endpoint fails to expand, Zams restores the previous iterate and retries with the live tangent. The residual and failure limits stay unchanged.
-- **SKY130 11-bit SAR ADC.** On the 23,742-node Full-RC extraction, both presets recovered 100% of attempted refinements. The `ax` profile recorded zero fallbacks. With 8 threads per simulator on one AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5), wall speedups over ngspice-47 KLU were 4.79× for `ax` and 10.68× for `mx`. The C-only speedups were 5.01× and 13.09×. The [README](README.md#benchmarks) now shows these four comparisons, with [run times, waveform errors and older results](docs/benchmarks.md) in the benchmark guide.
+- **SKY130 11-bit SAR ADC.** On the 23,742-node Full-RC extraction, both presets recovered 100% of attempted refinements. The `ax` profile recorded zero fallbacks. With 8 threads per simulator on one AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5), wall speedups over ngspice-47 KLU were 4.79× for `ax` and 10.68× for `mx`. The C-only speedups were 5.01× and 13.09×. The [README](https://github.com/ds54e/zams/blob/cd3e72a8de4cf59ac23939e7fb173fd37f2e9d71/README.md#benchmarks) now shows these four comparisons, with [run times, waveform errors and older results](docs/benchmarks.md) in the benchmark guide.
 - **Multi-test studies.** `zams study equiv --pvt` compares paired recordings at each process, voltage and temperature corner. A study manifest can forward a scalar calculation from one test to another with `from_test` for the same point and trial.
 - **Variation and trim.** `zams check scope` finds ineffective or incorrectly shared process and mismatch draws. `zams study trim` searches a discrete code range at each corner and reports saturation.
 - **Memory and fault coverage.** `zams study sram` measures 6T hold and read static noise margins, write margin and joint Monte Carlo yield. `zams study faults` injects shorts, bridges and parameter changes one at a time and measures diagnostic coverage.
