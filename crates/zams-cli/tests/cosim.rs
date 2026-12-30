@@ -2917,6 +2917,27 @@ endmodule",
 }
 
 #[test]
+fn icarus_keeps_the_error_location_across_a_multiline_banner() {
+    let b = output_pad();
+    for (task, exit) in [("$display", 0), ("$error", 4)] {
+        b.put(
+            "dut.sv",
+            &format!(
+                r#"module sar(output reg q);
+                    initial begin
+                        q = 0;
+                        {task}("\nERROR: code %0d exceeds limit", 9);
+                    end
+                endmodule"#
+            ),
+        );
+        let out = b.cosim("dut.sp", &["--digital-backend", "icarus", "--no-wave"]);
+        let stdout = expect_code(out, exit);
+        assert!(stdout.contains("ERROR: code 9 exceeds limit"), "{stdout}");
+    }
+}
+
+#[test]
 fn icarus_preserves_runtime_memory_on_either_output_path() {
     let b = Bench::new();
     inverter(&b);

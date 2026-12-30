@@ -79,7 +79,8 @@ impl IcarusReports {
             return Err(crate::outcome::execution("Icarus reported a DUT error"));
         }
         if let Some((_, report)) = line.split_once("ERROR: ") {
-            self.pending = report
+            // A continuation can itself start with "ERROR: " without a location.
+            self.pending |= report
                 .split_once(": ")
                 .and_then(|(location, _)| location.rsplit_once(':'))
                 .is_some_and(|(path, number)| !path.is_empty() && number.parse::<u32>().is_ok());
