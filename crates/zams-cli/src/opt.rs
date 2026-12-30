@@ -1095,12 +1095,30 @@ impl Problem {
             spice_evals: 0, // A cache hit in either sweep. Count the solve once below.
             ..measure(initial)?
         };
+        // Constraint planes compete with normalized objectives. Freeze one
+        // scale per plane for both sweeps, including limits at zero.
+        let scales: Vec<_> = start
+            .constraints
+            .iter()
+            .map(|g| response_scale(g.value, &self.scaled(&g.gradient)))
+            .collect();
         let evaluate = |x: &[f64]| {
-            if x == initial {
-                Ok(start.clone())
+            let mut eval = if x == initial {
+                start.clone()
             } else {
-                measure(x)
+                measure(x)?
+            };
+            for (g, scale) in eval.constraints.iter_mut().zip(&scales) {
+                let value = g.value / scale;
+                if !scale.is_finite() || (value == 0. && g.value != 0.) {
+                    return Err(invalid("unrepresentable Pareto constraint scale"));
+                }
+                g.value = value;
+                for d in &mut g.gradient {
+                    *d /= scale;
+                }
             }
+            Ok(eval)
         };
         let endpoints = ParetoConfig {
             workers,
@@ -1167,7 +1185,8 @@ impl Problem {
                 .limits
                 .iter()
                 .zip(&p.constraints)
-                .map(|(l, g)| (l.label.clone(), -g))
+                .zip(&scales)
+                .map(|((l, g), scale)| (l.label.clone(), -g * scale))
                 .collect::<BTreeMap<_, _>>()
         };
         let mut details = Details::dc("pareto", "Circuit::dc_design");

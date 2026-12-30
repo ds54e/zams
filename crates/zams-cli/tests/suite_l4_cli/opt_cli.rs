@@ -2266,6 +2266,52 @@ fn pareto_replays_nondominated_power_voltage_frontier_and_dc_adjoints() {
     );
 }
 
+#[test]
+fn pareto_inactive_current_limit_preserves_the_front() {
+    let b = Case::new(
+        "divider with a one ohm current sensor
+.param ra=2k rb=2k
+VDD vdd 0 1
+EX y 0 s t 1000
+RY y 0 1k
+VM vdd s 0
+RS s t 1
+R1 t out {ra}
+R2 out 0 {rb}
+.op
+.end
+",
+    );
+    let run = |limit: &str| {
+        let objective = format!("i(vm);-v(out){limit}");
+        let args = [
+            &PARETO_ARGS[..4],
+            &["--param", "ra=1k:4k", "--param", "rb=1k:4k"],
+            &["--weights", "5", "--json", "--objective", &objective],
+        ]
+        .concat();
+        parse(&b.run(&args, 0))
+    };
+    let control = run("");
+    let expected = &control["summary"];
+    // Even the largest possible current (1/2001 A) is below the limit.
+    for (limit, scale) in [("i(vm)<=1m", 1.), ("v(y)<=1", 1000.)] {
+        let doc = run(&format!(";{limit}"));
+        let s = &doc["summary"];
+        let points = s["frontier"].array();
+        let vmax = -points.last().unwrap()["objectives"].at(1);
+        assert!((vmax - 4000. / 5001.).abs() < 1e-8, "{limit}: {vmax}");
+        assert_eq!(points.len(), expected["frontier"].array().len());
+        for (p, q) in points.iter().zip(expected["frontier"].array()) {
+            for i in 0..2 {
+                assert!((p["objectives"].at(i) - q["objectives"].at(i)).abs() < 1e-9);
+            }
+            let margin = p["constraint_margins"][limit].number();
+            assert!((margin / scale - (1e-3 - p["objectives"].at(0))).abs() < 1e-12);
+        }
+    }
+}
+
 // With nearly opposing current gradients, the middle point still admits
 // descent at the iteration limit. Both endpoints hit box bounds.
 fn pareto_currents(unit: f64) -> Json {
