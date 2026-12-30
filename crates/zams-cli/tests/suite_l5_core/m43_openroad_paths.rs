@@ -670,6 +670,72 @@ fn data_bounds_apply_only_to_paths_in_the_same_launch_domain() {
 }
 
 #[test]
+fn sibling_output_keeps_its_wire_and_port_load() {
+    let Some(f) = Fixture::new() else { return };
+    f.ground();
+    f.replace("top.v", "output y,", "output yn,output y,");
+    f.replace("top.v", "BUF u1(", "DUAL u1(.YN(yn),");
+    let lib = f.read("cells.lib");
+    let (_, buf) = lib.split_once(" cell (BUF)").unwrap();
+    let dual = buf.replace(
+        "pin (Y)",
+        r#"pin (YN) {direction : output; function : "A";}
+ pin (Y)"#,
+    );
+    f.write(
+        "cells.lib",
+        &format!(
+            "{} cell (DUAL){dual}",
+            lib.trim_end().strip_suffix('}').unwrap()
+        ),
+    );
+    // Both outputs share R1. Loading YN slows Y even without coupling.
+    let buf = f.read("cells.sp");
+    let dual = buf
+        .replace("BUF Y", "DUAL Y YN")
+        .replace("R1 b Y 800", "R1 b YN 800\nR2 YN Y 200");
+    f.write("cells.sp", &(buf + &dual));
+    f.replace("top.spef", "y O\nz O", "yn O\ny O\nz O");
+    f.write(
+        "top.spef",
+        &(f.read("top.spef")
+            + r#"*D_NET yn 5
+*CONN
+*I u1:YN O
+*P yn O
+*CAP
+1 yn 5
+*RES
+1 u1:YN yn 100
+*END
+"#),
+    );
+    f.write(
+        "top.sdc",
+        &(f.read("top.sdc") + "set_load 0.1 [get_ports yn]\n"),
+    );
+    f.dump("max");
+    f.edit("p['required'] = points[0]['arrival'] + 90e-12");
+    let loaded = f.check(0);
+    assert!(matches!(first(&loaded)["timing_met"], Json::False));
+    f.edit(
+        "p['required'] = points[0]['arrival'] + 90e-12\n\
+            next(pin for pin in d['pins'] if pin['pin']=='yn')['cap'] = 0",
+    );
+    let light = f.check(0);
+    assert!(matches!(first(&light)["timing_met"], Json::True));
+    // Moving the port load into the wire at the same terminal is equivalent.
+    f.replace("top.spef", "D_NET yn 5", "D_NET yn 105");
+    f.replace("top.spef", "1 yn 5", "1 yn 105");
+    f.edit("rehash('spef')\nnext(pin for pin in d['pins'] if pin['pin']=='yn')['cap'] = 0");
+    let wire = f.check(0);
+    for mode in ["quiet", "aligned"] {
+        near(delay(&loaded, mode), delay(&wire, mode), 1e-15);
+        assert!(delay(&loaded, mode) > delay(&light, mode) + 20e-12);
+    }
+}
+
+#[test]
 fn additional_driver_on_path_net_precludes_signoff() {
     let Some(f) = Fixture::new() else { return };
     f.ground();

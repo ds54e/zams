@@ -96,6 +96,7 @@ struct Cell {
     input: Rail,
     output: Rail,
     sides: Vec<String>,
+    other_outputs: Vec<String>,
     data: Option<Rail>,
     index: usize,
 }
@@ -291,6 +292,7 @@ impl Design<'_> {
             .bind(&a.cell, formals, &signals, self.dump.vdd())?;
         let signal = |pin, output| supplies.signal(&a.cell, pin, output);
         let mut sides = Vec::new();
+        let mut other_outputs = Vec::new();
         let mut ports = Vec::new();
         for formal in formals {
             let lower = formal.to_ascii_lowercase();
@@ -314,7 +316,13 @@ impl Design<'_> {
                     .find(|(name, _)| name[prefix.len()..].eq_ignore_ascii_case(formal))
                     .ok_or_else(|| format!("unmapped formal {prefix}{formal}"))?;
                 if pin.driver {
-                    Port::Node(format!("@unused{i}_{}", ports.len()))
+                    if matches!(self.drivers.get(pin.net.as_str()), Some(None)) {
+                        return Err(
+                            format!("multiple drivers on sibling output {}", pin.net).into()
+                        );
+                    }
+                    other_outputs.push(pin.net.clone());
+                    Port::Node(self.rc.terminal(&pin.name, &pin.net)?)
                 } else {
                     if !sides.contains(&pin.net) {
                         sides.push(pin.net.clone());
@@ -333,6 +341,7 @@ impl Design<'_> {
             output: signal(output, true)?,
             ports,
             sides,
+            other_outputs,
             data: data.map(|pin| signal(pin, false)).transpose()?,
             index: i,
         })
@@ -431,12 +440,26 @@ impl<'a> PathCircuit<'a> {
             probes[stage.driver].level *= swing;
             probes[stage.end].level *= swing;
         }
+        // The subcircuit drives every output, including pins outside the
+        // selected arc. Keep their distributed loads in both transients.
+        let path_nets = nets.clone();
+        for cell in stages.iter().filter_map(|s| s.cell.as_ref()) {
+            nets.extend(cell.other_outputs.iter().cloned());
+        }
+        let neighbours = design.rc.neighbours(&nets);
+        // Off-path outputs have no STA points for aggressor alignment.
+        if neighbours
+            .values()
+            .any(|victims| !victims.is_subset(&path_nets))
+        {
+            return Err("unsupported aggressor on a sibling output".into());
+        }
         Ok(Self {
             design,
             path,
             launch_swing,
             stages,
-            neighbours: design.rc.neighbours(&nets),
+            neighbours,
             nets,
             probes,
         })
@@ -1022,7 +1045,11 @@ impl<'a> PathCircuit<'a> {
             } else {
                 sta
             };
-            let cards = base + &self.wires(&BTreeSet::from([driver.net.clone()]), true)?;
+            let mut nets = BTreeSet::from([driver.net.clone()]);
+            if let Some(cell) = &s.cell {
+                nets.extend(cell.other_outputs.iter().cloned());
+            }
+            let cards = base + &self.wires(&nets, true)?;
             let wire = bench.run(&cards, &self.probes[s.start..=s.end])?.delay();
             let slew = quiet.times[s.end] - quiet.times[s.start];
             let coupling = aligned.times[s.end] - aligned.times[s.start];
