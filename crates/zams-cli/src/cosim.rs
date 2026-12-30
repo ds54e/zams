@@ -1752,13 +1752,25 @@ fn next_tick(tick: u64, period: u64, stop: u64, quantum: Tick) -> Result<Option<
     Ok(Some(next))
 }
 
+#[derive(Debug)]
+struct ClosedReply(String);
+
+impl std::fmt::Display for ClosedReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SV stopped before exchange at {}: digital peer closed stdin",
+            self.0
+        )
+    }
+}
+impl std::error::Error for ClosedReply {}
+
 fn send_reply(pipe: &mut impl Write, value: &str, tick: u64, quantum: Tick) -> Result<()> {
     match writeln!(pipe, "{value}").and_then(|()| pipe.flush()) {
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(format!(
-            "SV stopped before exchange at {}: {e}",
-            quantum.display(tick)
-        )
-        .into()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            Err(ClosedReply(quantum.display(tick)).into())
+        }
         result => Ok(result?),
     }
 }
@@ -3949,6 +3961,15 @@ fn exchange(
         result.map_err(|mut error| {
             if !map.rtl.is_empty() && ipc_exchanges == 0 {
                 return crate::outcome::input(format!("observation elaboration: {error}"));
+            }
+            // vvp can exit between a frame and our reply. The same failed
+            // die can surface at the write or the next read, at different
+            // exchange times. Store one stable diagnostic for trial replay.
+            if scalar_only
+                && runner.is_icarus_harness()
+                && (error.is::<ClosedReply>() || error.is::<PeerEof>())
+            {
+                return "Icarus stopped before completing the exchange".into();
             }
             if let (Some(range), Some(eof)) = (&allowed, error.downcast_mut::<PeerEof>()) {
                 eof.at = Some(quantum.display(*range.end()));

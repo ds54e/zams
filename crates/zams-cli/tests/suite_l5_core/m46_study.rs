@@ -326,6 +326,62 @@ Eamp out 0 p 0 -10
 }
 
 #[test]
+fn icarus_fatal_at_clock_edge_fails_only_the_bad_die() {
+    let f = Case::new();
+    f.write(
+        "short.sp",
+        r#"supply level varies from die to die; the DUT stops on a bad die
+.param lvl=agauss(0.7,0.3,3)
+.subckt load a b
+R1 a b 10k
+.ends
+Vdd vdd 0 1
+Vclk clk 0 PULSE(0 1 5p 1p 1p 4p 10p)
+Vm mon 0 {lvl}
+Rm mon 0 1k
+Xdut q 0 load
+.tran 1p 30p
+.meas tran qend FIND v(q) AT=29p
+.end
+"#,
+    );
+    f.write(
+        "fatal.sv",
+        r#"`timescale 1ps/1fs
+module dut(input wire clk, good, output reg q);
+  initial q = 0;
+  always @(posedge clk) begin
+    q <= 1;
+    if (!good) $fatal(1, "bad die");
+  end
+endmodule
+"#,
+    );
+    f.write(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},
+        "ports":{"a2d":[{"port":"clk","node":"clk"},
+            {"port":"good","node":"mon","low_ratio":0.5,"high_ratio":0.51}],
+            "d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    let study = r#"{"schema":"zams.study/1","seed":1,"runs":8,"dut":"xdut",
+        "tests":[{"name":"t","netlist":"short.sp","analysis":{"kind":"cosim","top":"dut",
+            "connect":"map.json","sv":"fatal.sv","digital_backend":"icarus"},
+            "capture":[{"name":"q","kind":"measure","probe":"qend"}]}],
+        "specs":[{"name":"q high","test":"t","calc":"q","min":0.5}]}"#;
+    let report = f.run(study, "out", 5);
+    assert_eq!(report["points"].array()[0]["solver_failed"].number(), 1.);
+    assert!(f.bytes("out/report.csv").ends_with(b"0,8,7,0.875,1,0\n"));
+    let replay = f.check(
+        &[
+            "study", "replay", "out", "--test", "t", "--point", "0", "--run", "5",
+        ],
+        0,
+    );
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("Icarus stopped"));
+}
+
+#[test]
 fn study_run_binds_digital_probes_to_declared_packed_indices() {
     let f = Case::new();
     f.write("pad.sp", DECK.replace("Rpad", "Rq q 0 1k\nRpad"));
