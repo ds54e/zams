@@ -123,7 +123,8 @@ harmonics of the verified orbit for this correction.
 estimate integrates the fractional-frequency spectrum up to half the
 oscillation frequency. Shooting ranks devices by their shares of this
 one-period variance. HB integrates the phase spectrum over the requested
-jitter band. The Allan model uses the low-offset coefficients.
+jitter band. Both integrals refine frequency intervals adaptively to resolve
+peaks in the bias response. The Allan model uses the low-offset coefficients.
 
 Use offsets well below the carrier. Both engines warn above the slowest
 transverse decay rate, `-f0 ln(rho)/(2 pi)` in Hz, where other modes can
