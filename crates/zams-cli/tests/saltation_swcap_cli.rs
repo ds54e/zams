@@ -208,6 +208,49 @@ fn event_time_and_duty_have_distinct_seeds() {
     }
 }
 
+#[test]
+fn duty_clips_on_time_and_event_derivatives_at_tran_start() {
+    let deck = "delayed clock
+V1 in 0 1
+Vc c 0 PULSE(0 1 2.0003u 10.7n 10.9n 489.3n 1u)
+R1 in a 1k
+S1 a out c 0 sm
+.model sm sw(ron=100 roff=1meg vt=.5 vh=.1)
+R2 out 0 10k
+C1 out 0 10p
+.tran 3n 6u 3u
+.end";
+    let args = ["--objective", "duty:S1", "--param", "S1.vt"];
+    let result = deterministic(&Fixture::new(deck), &args);
+    let s = &result["summary"];
+    // The first pulse contributes no area or direct event seed. Each
+    // recorded pulse lasts 500.12 ns and changes by -21.6 ns/V.
+    assert_eq!(s["event_count"].number(), 8.);
+    relative("duty", s["nominal"].number(), 0.50012, 1e-10);
+    relative(
+        "slope",
+        row(s, "S1.vt")["derivative"].number(),
+        -0.0216,
+        1e-10,
+    );
+
+    // TSTART lies inside the single on interval [0.564, 1.624] us.
+    // Only the falling edge moves the clipped area.
+    let clipped = contact(CONTACT).replace("1.853u", "1.853u 1u");
+    let result = deterministic(&Fixture::new(&clipped), &args);
+    let s = &result["summary"];
+    relative("partial duty", s["nominal"].number(), 0.624 / 0.853, 1e-10);
+    relative(
+        "partial slope",
+        row(s, "S1.vt")["derivative"].number(),
+        -1. / 0.853,
+        1e-10,
+    );
+
+    let boundary = contact(CONTACT).replace("1.853u", "1.853u 0.564u");
+    rejected(&boundary, &args, 5, "ambiguous");
+}
+
 const STAGE: [f64; 6] = [0.54e-12, 0.85e-12, 0.92e-12, 10e-6, 6e-6, 0.8];
 const SPANS: [f64; 7] = [0., 100e-12, 1.5e-9, 1.6e-9, 1.8e-9, 1.9e-9, 2.8e-9];
 

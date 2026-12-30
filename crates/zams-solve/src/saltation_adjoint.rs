@@ -239,6 +239,12 @@ pub enum Objective {
     EventTime(usize),
     /// Fraction of the recorded interval spent ON by this hard switch.
     DutyCycle(usize),
+    /// Duty over a fixed window ending at the last recorded step. Earlier
+    /// events still affect the state and the timing of later crossings.
+    DutyCycleFrom {
+        index: usize,
+        start: f64,
+    },
 }
 
 struct Step {
@@ -491,7 +497,7 @@ impl SwitchTape {
     }
 
     fn seed(&self, objective: Objective, lambda: &mut [f64], times: &mut [f64]) -> Result<f64> {
-        let start = self.steps[0].dense.start;
+        let first = self.steps[0].dense.start;
         let last = &self.steps.last().unwrap().dense;
         match objective {
             Objective::Terminal(node) if node.0 < lambda.len() => {
@@ -502,7 +508,14 @@ impl SwitchTape {
                 times[i] = 1.;
                 Ok(self.events[i].time)
             }
-            Objective::DutyCycle(index) => {
+            Objective::DutyCycle(index) | Objective::DutyCycleFrom { index, .. } => {
+                let start = match objective {
+                    Objective::DutyCycleFrom { start, .. } => start,
+                    _ => first,
+                };
+                if !(first..last.end).contains(&start) {
+                    return Err(SaltationError::Invalid("invalid duty measurement window"));
+                }
                 let s = self.modes[0]
                     .switches
                     .get(index)
@@ -513,6 +526,15 @@ impl SwitchTape {
                 let mut duration = 0.;
                 for (edge, seed) in self.events.iter().zip(times) {
                     if edge.switch == index {
+                        // At the fixed boundary, moving a crossing in opposite
+                        // directions gives different one-sided derivatives.
+                        if (edge.time - start).abs() <= 16. * f64::EPSILON * start.abs() {
+                            return Err(SaltationError::AmbiguousEvent);
+                        }
+                        if edge.time < start {
+                            on = edge.on;
+                            continue;
+                        }
                         if on {
                             duration += edge.time - left;
                         }

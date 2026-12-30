@@ -210,11 +210,12 @@ fn switch_objective(deck: &LoadedDeck, circuit: &Circuit, label: &str) -> Result
                 .ok_or("expected event:N with N starting at 1")?,
         )
     } else if let Some(name) = label.strip_prefix("duty:") {
-        Objective::DutyCycle(
-            circuit
+        Objective::DutyCycleFrom {
+            index: circuit
                 .switch_index(name)
                 .ok_or_else(|| format!("unknown switch {name}"))?,
-        )
+            start: deck.tran_start,
+        }
     } else {
         let (name, reference) = deck::voltage_terminals(label)?;
         if reference.is_some_and(|s| circuit.node(s) != Some(GROUND)) {

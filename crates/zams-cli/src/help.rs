@@ -569,6 +569,8 @@ The final forward trajectory sets provenance. Column workers leave every byte un
 
 Saltation (default)
   --objective 'v(out)'  Terminal voltage (default), event:N (1-based time) or duty:S1.
+                        Duty uses .tran TSTART (default 0) through TSTOP. Event
+                        numbers and times include the startup interval.
   --eps-grazing RATE    Minimum crossing speed in V/s (default 1e-7).
   --startup dc|charge   Use DC (default) or project charge and flux from .ic node
                         voltages and inductor ic= values. Omit .tran UIC.
