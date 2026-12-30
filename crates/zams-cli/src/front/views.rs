@@ -794,7 +794,12 @@ pub(crate) fn resolve(mut config: Config) -> Result<Config> {
             let model = &base.params.model;
             let rail = match vsup {
                 Supply::Volts(v) => v + model.vss,
-                Supply::Auto => model.vsup,
+                Supply::Auto => {
+                    return Err(format!(
+                        "IE card {scope}: vlo and vhi require a fixed vsup. Use low_ratio and high_ratio for live rails"
+                    )
+                    .into());
+                }
             };
             if rail <= model.vss {
                 return Err(format!("IE card {scope}: require vsup above vss").into());
