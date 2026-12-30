@@ -1871,6 +1871,16 @@ fn sv_project(
     if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
         crate::digital::engine_args(flags, &mut include_args);
     }
+    if matches!(backend, Backend::Verilator(_)) && project.defines.len() > 1 {
+        // Verilator diagnoses repeated -D names even before port discovery.
+        // Keep the last value in filelist-then-CLI order for both passes.
+        let mut seen = BTreeSet::new();
+        project.defines.reverse();
+        project
+            .defines
+            .retain(|d| seen.insert(d.split('=').next().unwrap().to_owned()));
+        project.defines.reverse();
+    }
     for mut define in std::mem::take(&mut project.defines) {
         if matches!(backend, Backend::Sv(DigitalBackend::Cmd(_))) {
             return Err("filelist defines require icarus, xezim or verilator".into());
@@ -4198,6 +4208,33 @@ mod tests {
     use super::*;
 
     const SAR_MAP: &str = r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"d","strobe":"dv"}}},"report":{"adc_spectrum":{"samples":256,"bin":31}}}"#;
+
+    #[test]
+    fn verilator_uses_the_last_definition_of_each_macro() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("project.f");
+        fs::write(&path, "+define+CODE=2+code=3+FLAG=0 -f defaults.f dut.sv")?;
+        fs::write(dir.0.join("defaults.f"), "-DW=1 -DW=2 +define+EMPTY")?;
+        fs::write(dir.0.join("dut.sv"), "module dut; endmodule")?;
+        let mut flags = Flags::from([("-f".into(), path.display().to_string())]);
+        add_defines(
+            &mut flags,
+            ["CODE=4", "FLAG", "CODE=5", "EMPTY=", "EXPR=a==b"]
+                .map(String::from)
+                .into(),
+        )?;
+        let backend = Backend::Verilator("verilator".into());
+        let (_, args) = sv_project(&flags, &[], &backend)?;
+        let defines: Vec<_> = args
+            .iter()
+            .filter_map(|arg| arg.to_str()?.strip_prefix("-D"))
+            .collect();
+        assert_eq!(
+            defines,
+            ["code=3", "W=2", "FLAG=1", "CODE=5", "EMPTY=", "EXPR=a==b"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn trannoise_cosim_resolves_flicker_from_flags_and_cards() -> Result<()> {

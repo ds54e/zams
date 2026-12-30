@@ -332,6 +332,11 @@ then appends the explicit `--sv` file. For a custom mixed runner use
 receives `--lang mixed`, one `--sv-source PATH` per SV file, then the Veryl
 path. Mixed mode rejects legacy runner flags.
 
+For SystemVerilog, `zams cosim` applies filelist definitions before
+command-line definitions. The last definition of each case-sensitive name
+wins. For example, `-D CODE=5` overrides `+define+CODE=2` in the filelist
+during both port discovery and compilation.
+
 ## Preprocess SystemVerilog with Celox
 
 For SV-only and mixed designs, Celox expands the SV files as one ordered
