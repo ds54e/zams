@@ -222,7 +222,7 @@ def match(before, after, allow_body_edits, exceptions):
     matches, pending = [], []
     for test in sorted(before, key=order):
         if available[test]:
-            matches.append(available[test].pop())
+            matches.append((test, available[test].pop()))
         else:
             pending.append(test)
     by_name = defaultdict(list)
@@ -243,7 +243,7 @@ def match(before, after, allow_body_edits, exceptions):
         return False
 
     residue = [test for test in pending if not place(test, set())]
-    matches.extend(by_name[name][i] for name, i in assigned)
+    matches.extend((test, by_name[name][i]) for (name, i), test in assigned.items())
     return residue, matches
 
 
@@ -284,9 +284,15 @@ def check_tests(before, after, allow_body_edits=True, exceptions=()):
     # includes that former root to the status of an independent survivor.
     old_roots = {t.target.root_path for t in old if t.target and t.target.root_kind in ("bin", "lib")}
     survivors = defaultdict(list)
-    for test in matched:
-        if eligible(test) and old_roots.isdisjoint(test.include_paths):
-            survivors[test.target.package, test.identity()].append(test)
+    for direct, survivor in matched:
+        # A removed copy shares the original body. Only an in-place edit
+        # can change that body without changing the test's other identity fields.
+        in_place = (direct.path == survivor.path and direct.modules == survivor.modules
+                    and direct.attributes == survivor.attributes)
+        if direct.identity() != survivor.identity() and not (allow_body_edits and in_place):
+            continue
+        if eligible(survivor) and old_roots.isdisjoint(survivor.include_paths):
+            survivors[survivor.target.package, direct.identity()].append(survivor)
     for old in residue:
         if not old.sound_wrapper or not any(
                 (old.ignored or not new.ignored) and new.cfg <= old.cfg

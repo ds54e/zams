@@ -506,7 +506,7 @@ mod tests {
             root.join("Veryl.toml"),
             "[project]\nname='outer'\nversion='1.0.0'",
         )?;
-        let nearest = root.join("child/Veryl.toml");
+        let nearest = root.join("child").join("Veryl.toml");
         fs::create_dir_all(&nearest)?;
         let err = VerylProject::discover(root.join("child")).unwrap_err();
         assert!(
