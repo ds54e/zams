@@ -991,6 +991,74 @@ endmodule
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn issue_1361_study_resume_rediscovers_redirected_deck_inputs() {
+    use std::os::unix::fs::symlink;
+    for (directive, file, contents, source) in [
+        (
+            ".lib 'current/r.lib' tt",
+            "r.lib",
+            ".lib tt\n.param rload=1k\n.endl tt\n",
+            "1",
+        ),
+        (
+            ".include 'current/load.inc'",
+            "load.inc",
+            ".param rload=1k\n",
+            "1",
+        ),
+        (
+            ".param rload=1k",
+            "v.txt",
+            "0 1\n1n 1\n",
+            "PWL FILE=\"current/v.txt\"",
+        ),
+    ] {
+        let f = Case::new();
+        for dir in ["old", "new"] {
+            fs::create_dir(f.0.join(dir)).unwrap();
+        }
+        f.write(&format!("old/{file}"), contents);
+        f.write(
+            &format!("new/{file}"),
+            contents.replace("1k", "3k").replace(" 1\n", " 1.5\n"),
+        );
+        let link = f.0.join("current");
+        symlink("old", &link).unwrap();
+        f.write(
+            "d.sp",
+            format!(
+                "divider
+{directive}
+V1 in 0 {source}
+Xdut in out div
+.subckt div a b
+R1 a b {{agauss(1000,10,1)}}
+R2 b 0 {{rload}}
+.ends
+.tran 10p 1n
+.end"
+            ),
+        );
+        let study = manifest(
+            r#"{"name":"t","netlist":"d.sp","analysis":"tran","capture":[{"name":"vout","probe":"v(out)"}]}"#,
+            r#"{"name":"vout","test":"t","calc":"vout","max":0.6}"#,
+            16,
+        );
+        f.run(&study, "out", 0);
+        fs::remove_file(&link).unwrap();
+        symlink("new", &link).unwrap();
+        let args = ["study", "run", "study.json", "--out", "out", "--resume"];
+        let resumed = f.check(&args, 1);
+        assert!(!String::from_utf8_lossy(&resumed.stderr).contains("solved_chunks=0"));
+        let cached = f.check(&args, 1);
+        assert!(String::from_utf8_lossy(&cached.stderr).contains("solved_chunks=0"));
+        fs::remove_file(link).unwrap();
+        f.check(&args, 3);
+    }
+}
+
 #[test]
 fn study_resume_binds_execution_settings_but_reuses_report_only_edits() {
     let f = Case::new();

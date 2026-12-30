@@ -1920,6 +1920,82 @@ const MINIMAX_ARGS: &[&str] = &[
 ];
 
 #[test]
+fn issue_1365_minimax_pvt_current_units_give_the_same_optimum() {
+    let b = Case::new(
+        "* divider: minimise the supply current over three supplies
+.param r=2meg vdd=1.8
+Vdd vdd 0 {vdd}
+R1 vdd out {r}
+R2 out 0 {r}
+.step param vdd list 1.6 1.8 2.0
+.end",
+    );
+    for objective in ["-i(vdd)", "-i(vdd)*1e6"] {
+        let raw = b.run(
+            &[
+                "opt",
+                "case.sp",
+                "--mode",
+                "minimax-pvt",
+                "--param",
+                "r=100k:20meg",
+                "--objective",
+                objective,
+                "--json",
+            ],
+            0,
+        );
+        let report = parse(&raw);
+        let s = &report["summary"];
+        assert!(matches!(s["converged"], Json::True));
+        assert_eq!(s["parameters"]["r"].number(), 20e6, "{raw}");
+        assert!(s["objective"].number() < s["initial_objective"].number());
+    }
+}
+
+#[test]
+fn issue_1365_minimax_pvt_reaches_a_current_limit_alongside_a_voltage_limit() {
+    let b = Case::new(
+        "* loaded divider and a second branch
+.param ra=5k rb=5k
+VDD vdd 0 5
+VM vdd a 0
+Ra a out {ra}
+Rb out 0 {rb}
+RL out 0 2k
+VN vdd b 0
+Rn b 0 {rb}
+.op
+.end",
+    );
+    let raw = b.run(
+        &[
+            "opt",
+            "case.sp",
+            "--mode",
+            "minimax-pvt",
+            "--corners",
+            "temp=27",
+            "--param",
+            "ra=1k:9k",
+            "--param",
+            "rb=1k:9k",
+            "--objective",
+            "1e3*(i(vm)+i(vn));v(vdd,out)<=3.5;i(vn)>=1.2m",
+            "--json",
+        ],
+        0,
+    );
+    let report = parse(&raw);
+    let s = &report["summary"];
+    let ra = s["parameters"]["ra"].number();
+    let rb = s["parameters"]["rb"].number();
+    let load = 1. / (1. / rb + 1. / 2000.);
+    assert!((5. / rb - 1.2e-3).abs() <= 1e-9, "{raw}");
+    assert!((5. * ra / (ra + load) - 3.5).abs() <= 1e-8, "{raw}");
+}
+
+#[test]
 fn minimax_pvt_certifies_competing_extrema_on_all_27_dc_corners() {
     let b = Case::new(MINIMAX_DECK);
     let run = |n| b.run(&[MINIMAX_ARGS, &["--threads", n, "--json"]].concat(), 0);

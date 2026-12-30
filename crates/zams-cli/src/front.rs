@@ -10523,14 +10523,7 @@ impl<'a> Expansion<'a> {
                 }
             }
         }
-        std::mem::take(&mut self.bins).render(
-            out,
-            self.scale.unwrap_or(1.),
-            self.seed,
-            self.reference,
-            &mut self.router,
-            self.model_cache.as_mut(),
-        )?;
+        std::mem::take(&mut self.bins).render(out, self)?;
         if let Some(cache) = &mut self.model_cache {
             cache.reads.clear();
         }
@@ -13921,10 +13914,24 @@ impl<'a> Expansion<'a> {
                 _ if c.starts_with(['n', 'm']) => {
                     let (pos, mut defs) = mos_header(&c, a, &frames).map_err(|e| located(l, e))?;
                     self.bins.instance_wnflag |= defs.iter().any(|(k, _)| k == "wnflag");
+                    let model = pos
+                        .last()
+                        .and_then(|name| Frame::declaration(&frames, name));
+                    // R/C cards are lowered to type-only declarations above.
+                    // An OSDI instance cannot recover the discarded parameters.
+                    if let Some((_, line)) = model {
+                        let args = split(&line.text).1;
+                        let (kind, fields) = model_parts(args);
+                        if passive::model_kind(kind).is_some() && !fields.is_empty() {
+                            let name = split(args).0;
+                            return Err(located(
+                                line,
+                                format!("ambiguous .model {name} {kind} for OSDI instance {c}, rename the module to avoid the built-in passive type"),
+                            )
+                            .into());
+                        }
+                    }
                     if !self.reference && !defs.is_empty() {
-                        let model = pos
-                            .last()
-                            .and_then(|name| Frame::declaration(&frames, name));
                         // These native CMC models expose Verilog-A $mfactor
                         // for SPICE M. Resolve the model in the instance scope.
                         if model.is_some_and(|(_, l)| cmc_mfactor(split(&l.text).1)) {

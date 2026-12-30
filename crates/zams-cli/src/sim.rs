@@ -4068,10 +4068,13 @@ fn ng_waveform(
     let behavioral = deck.extra.iter().any(|(device, _)| {
         matches!(device, crate::devices::Extra::Behavior { expr, .. } if !expr.independent(false))
     });
-    // EXP needs the grid even if another source has a discontinuity.
+    // Both EXP and delayed line arrivals can change slope between two
+    // reference steps. Keep the grid even if another source jumps, since
     // sample_side still reads the two bracketing limits at such a jump.
     let print_grid = accepted.is_empty()
-        && (exp || (edges.is_empty() && (behavioral || project_algebraic(deck, sim))));
+        && (exp
+            || sim.circuit.has_delay_history()
+            || (edges.is_empty() && (behavioral || project_algebraic(deck, sim))));
     if print_grid || !breaks.is_empty() {
         let mut name = "i__zams_breaks".to_owned();
         let lower = body.to_ascii_lowercase();

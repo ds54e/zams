@@ -127,7 +127,7 @@ Transient queries use print times and stop time. Recordings include the initial 
 
 With ngspice available, run `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` from the example directory. Keep source, units and time grid fixed. For saved reference CSVs use the [check manifest](checks.md#check-manifest-v2).
 
-Verification marks both `EXP` delays and the sample times in the reference run. It preserves the grouping written in behavioral sources. ngspice 47 gives relational operators higher precedence than equality, so parenthesize mixed comparisons such as `(v(cmd)==v(sense))>0.5` for portable results.
+Verification marks `EXP` delays and requests reference samples at print times for `EXP` sources and transmission lines (`T` and `O`). It preserves the grouping written in behavioral sources. ngspice 47 gives relational operators higher precedence than equality, so parenthesize mixed comparisons such as `(v(cmd)==v(sense))>0.5` for portable results.
 
 ## Spectre Monte Carlo
 

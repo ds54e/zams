@@ -7,7 +7,7 @@ pub(super) struct Snapshot {
     pub noise_grid: Vec<f64>,
     pub points: Vec<Location>,
 }
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Location {
     pub corner: String,
     pub temperature: f64,
