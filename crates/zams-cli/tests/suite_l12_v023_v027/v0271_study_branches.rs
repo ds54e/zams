@@ -118,6 +118,64 @@ fn invalid_manifests_and_bad_stimulus() {
 }
 
 #[test]
+fn branch_fopen_reads_match_the_parent_and_enforce_the_dut_limit() {
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "load\nVdd vdd 0 1\nR1 q 0 1k\n.tran 10p 8n\n.meas tran vq FIND v(q) AT=7.5n\n.end\n",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+            "host":[{"port":"code","width":4,"init":"0010"}],
+            "d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    b.put(
+        "dut.sv",
+        r#"`timescale 1ps/1ps
+module sar(input [3:0] code, output reg q);
+    integer f, n, k;
+    initial begin
+        q = 0;
+        f = $fopen("data/stim.txt", "r");
+        n = $fscanf(f, "%d", k);
+        $fclose(f);
+        #6000 q = k[0];
+        if (code > k) $error("code %0d above %0d", code, k);
+        f = $fopen("private.log", "w");
+        $fclose(f);
+    end
+endmodule"#,
+    );
+    std::fs::create_dir(b.0.join("data")).unwrap();
+    b.put("data/stim.txt", "5\n");
+    b.put("0.dtl", "#zams.dtl/1 tick_fs=1000\n");
+    b.put("1.dtl", "#zams.dtl/1 tick_fs=1000\n5500 code 1010\n");
+    b.ok("saved", &["--threads", "1", "--save-at", "3000", "image"]);
+    // A write-only file need not exist before a branch starts.
+    std::fs::remove_file(b.0.join("private.log")).unwrap();
+    for threads in ["1", "4", "8"] {
+        let report = run(&b, &[0, 1], threads, threads, 4);
+        assert!(report.contains(r#""vq":0.9523809523809523"#), "{report}");
+        for i in [0, 1] {
+            assert_eq!(b.bytes(&format!("{threads}/b{i}/data/stim.txt")), b"5\n");
+        }
+        let log = b.bytes(&format!("{threads}/b1/stderr.log"));
+        assert!(String::from_utf8_lossy(&log).contains("code 10 above 5"));
+        for ext in ["events", "xwf2"] {
+            assert_eq!(
+                b.bytes(&format!("{threads}/b0/cosim.{ext}")),
+                b.bytes(&format!("saved.{ext}"))
+            );
+        }
+    }
+    std::fs::remove_file(b.0.join("data/stim.txt")).unwrap();
+    let missing = run(&b, &[0], "missing", "1", 3);
+    assert!(missing.contains("stim.txt"), "{missing}");
+    assert!(!b.0.join("missing/b0").exists());
+}
+
+#[test]
 fn relative_rom_is_verified_in_private_cwd() {
     let b = fixture();
     let src = String::from_utf8(b.bytes("dut.sv")).unwrap().replace(

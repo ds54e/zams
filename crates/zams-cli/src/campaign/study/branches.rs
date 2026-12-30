@@ -109,14 +109,14 @@ struct Batch {
     image: PathBuf,
     options: Flags,
     out: PathBuf,
-    roms: Vec<(PathBuf, PathBuf)>,
+    runtime_inputs: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Batch {
     fn execute(&self, b: &Branch) -> Result<(Exit, String)> {
         let dir = self.out.join(&b.name);
         fs::create_dir(&dir).map_err(outcome::output)?;
-        for (src, relative) in &self.roms {
+        for (src, relative) in &self.runtime_inputs {
             let dest = dir.join(relative);
             fs::create_dir_all(dest.parent().unwrap()).map_err(outcome::output)?;
             fs::copy(src, dest).map_err(outcome::output)?;
@@ -199,12 +199,18 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         .entry("--sync".into())
         .or_insert_with(|| "auto".into());
     let lanes = (total / workers).max(1).min(branches.len());
-    let mut roms = vec![];
-    let (memories, mut inputs) = stim::study_files(&options)?;
-    for file in memories {
+    let mut runtime_inputs = vec![];
+    let (runtime, mut inputs) = stim::study_files(&options)?;
+    for file in runtime {
         let src = base.join(&file);
+        if !src.is_file() {
+            return Err(outcome::input(format!(
+                "missing HDL input: {}",
+                src.display()
+            )));
+        }
         if !file.is_absolute() {
-            roms.push((src.clone(), file));
+            runtime_inputs.push((src.clone(), file));
         }
         inputs.insert(src);
     }
@@ -221,7 +227,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         image: snapshot.path(),
         options,
         out,
-        roms,
+        runtime_inputs,
     };
     let next = AtomicUsize::new(0);
     let mut rows = std::thread::scope(|scope| {

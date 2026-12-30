@@ -381,9 +381,9 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
         .collect();
     let mut files = output::source_inputs(flags, &includes, None, false)?;
     files.retain(|p| p.is_file());
-    let mut roms = BTreeSet::new();
+    let mut runtime = BTreeSet::new();
     if !flags.contains_key("--sv") && !flags.contains_key("-f") {
-        return Ok((roms, files));
+        return Ok((runtime, files));
     }
     let mut inspect = |words: &[&str]| -> Result<()> {
         for (i, w) in words.iter().enumerate() {
@@ -406,8 +406,8 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
             {
                 return Err(format!("non-private {w} path").into());
             }
-            if memory {
-                roms.insert(path);
+            if memory || (*w == "$fopen" && ports::readmem::fopen_reads(&words[i + 1..])?) {
+                runtime.insert(path);
             }
         }
         Ok(())
@@ -421,7 +421,7 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
         let (project, args) = sv_project(flags, &includes, &backend)?;
         ports::inspect_sources(&project, &backend, args, |_, words, _| inspect(words))?;
     }
-    Ok((roms, files))
+    Ok((runtime, files))
 }
 
 #[cfg(test)]

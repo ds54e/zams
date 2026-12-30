@@ -304,6 +304,9 @@ manifest. Use the same cosim options as the parent, with string values.
 ```
 
 Each name selects a new working directory under the output directory.
+Zams copies relative `$readmemh`, `$readmemb` and `$fopen` inputs from the
+manifest directory into each worker directory. Use literal paths and
+literal open modes. Read and append-update modes require an existing file.
 Use distinct names made of ASCII letters, digits, dots, underscores or
 hyphens, with no leading dot. Use literal relative HDL output paths
 within that directory. Each worker writes `result.json`, `stderr.log`

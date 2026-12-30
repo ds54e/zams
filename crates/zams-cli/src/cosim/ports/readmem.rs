@@ -262,6 +262,25 @@ fn inactive_when_empty(words: Words<'_>, call: usize, name: &str) -> bool {
     false
 }
 
+// The one-argument form opens an output. A w+ stream truncates the file
+// before any reads, whereas r and a+ streams can consume existing data.
+pub(in crate::cosim) fn fopen_reads(args: &[&str]) -> Result<bool> {
+    const INVALID_MODE: &str = "study requires a literal $fopen mode";
+    let args = args.strip_prefix(&["("]).ok_or(INVALID_MODE)?;
+    // A computed filename can contain commas inside calls or concatenations.
+    let mode = match args.split_at(boundary(args, &[",", ")"])) {
+        ([], _) => None,
+        (_, [")", ..]) => return Ok(false),
+        (_, [",", mode, ")", ..]) => super::inventory::literal_string(mode),
+        _ => None,
+    };
+    match mode.as_deref() {
+        Some("r" | "rb" | "r+" | "r+b" | "rb+" | "a+" | "a+b" | "ab+") => Ok(true),
+        Some("w" | "wb" | "w+" | "w+b" | "wb+" | "a" | "ab") => Ok(false),
+        _ => Err(INVALID_MODE.into()),
+    }
+}
+
 pub(in crate::cosim) fn study_memories<'a>(
     words: Words<'a>,
     top: Option<&'a str>,
@@ -304,6 +323,21 @@ pub(in crate::cosim) fn study_memories<'a>(
 mod tests {
     use super::super::tokens;
     use super::*;
+
+    #[test]
+    fn fopen_mode_follows_the_entire_filename_expression() -> Result<()> {
+        for (args, reads) in [
+            (r#"({name, ".log"});"#, false),
+            (r#"($sformatf("%0d", id), "wb+")"#, false),
+            (r#"({prefix[7:0], $sformatf("%0d,%0d", i, j)}, "a+")"#, true),
+        ] {
+            assert_eq!(fopen_reads(&tokens(args))?, reads, "{args}");
+        }
+        for args in ["()", "(file,)", "(file, mode)", r#"(file, "w", extra)"#] {
+            assert!(fopen_reads(&tokens(args)).is_err(), "{args}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn memory_bindings_include_each_instance_and_forwarded_parameter() -> Result<()> {

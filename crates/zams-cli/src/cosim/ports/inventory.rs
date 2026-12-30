@@ -135,18 +135,22 @@ pub(crate) fn infer_single_top<'a>(words: &[&'a str]) -> Result<&'a str> {
 }
 
 pub(in crate::cosim) fn literal_path(token: &str) -> Option<PathBuf> {
+    literal_string(token).map(PathBuf::from)
+}
+
+pub(super) fn literal_string(token: &str) -> Option<String> {
     let mut chars = token
         .strip_prefix('"')?
         .strip_suffix('"')?
         .chars()
         .peekable();
-    let mut path = String::new();
+    let mut value = String::new();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            path.push(c);
+            value.push(c);
             continue;
         }
-        path.push(match chars.next()? {
+        value.push(match chars.next()? {
             '\n' => continue,
             'n' => '\n',
             't' => '\t',
@@ -166,7 +170,7 @@ pub(in crate::cosim) fn literal_path(token: &str) -> Option<PathBuf> {
             c => c,
         });
     }
-    Some(path.into())
+    Some(value)
 }
 
 /// The port map is limited to the selected top. Protect literal inputs across
