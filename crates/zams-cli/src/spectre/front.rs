@@ -463,6 +463,19 @@ pub(super) fn expression(s: &str) -> Result<String> {
 // literal conversion and operator grouping. The scalar grammar rejects @.
 const PROBE_ARGS: &str = "(@)";
 
+// Downstream probe parsers use commas and parentheses as syntax. Do not
+// let an escaped character turn a single node into a differential probe.
+fn decode_probe_names(value: &mut String) -> Result<()> {
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.next(), Some(',' | '(' | ')')) {
+            return Err("unsupported escaped probe delimiter".into());
+        }
+    }
+    zams_solve::SpiceTemplate::unescape_spectre_names(value);
+    Ok(())
+}
+
 // Return the normalized law and whether it reads a voltage or current probe.
 pub(super) fn behavior_expression(s: &str) -> Result<(String, bool)> {
     let mut probes = Vec::new();
@@ -480,7 +493,7 @@ pub(super) fn behavior_expression(s: &str) -> Result<(String, bool)> {
         out.push_str(head);
         if args.contains('\\') {
             let mut names = args.to_owned();
-            zams_solve::SpiceTemplate::unescape_spectre_names(&mut names);
+            decode_probe_names(&mut names)?;
             out.push_str(&names);
         } else {
             out.push_str(args);
@@ -683,7 +696,7 @@ impl Params {
             if value.trim().is_empty() {
                 return Err(format!("empty Spectre {key}").into());
             }
-            zams_solve::SpiceTemplate::unescape_spectre_names(value);
+            decode_probe_names(value)?;
             if matches!(key, "input" | "iprobe" | "oprobe") {
                 crate::deck::probe::validate_name(value.trim(), key)?;
             }

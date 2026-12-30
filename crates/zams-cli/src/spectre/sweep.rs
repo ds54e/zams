@@ -682,9 +682,12 @@ impl Blocks {
             return Err(format!("{at}: nested sweep exceeds depth limit of {MAX_DEPTH}").into());
         }
         let name = split(&line.text).0;
-        let p = fields(args)
+        let mut p = fields(args)
             .and_then(|w| Params::read(&w))
             .map_err(|e| located(Some(at), e))?;
+        if let Some(dev) = p.0.get_mut("dev") {
+            zams_solve::SpiceTemplate::unescape_spectre_names(dev);
+        }
         if p.0.get("restart").is_some_and(|s| s != "no") {
             return Err(format!("{at}: Spectre sweep supports only restart=no").into());
         }
@@ -939,7 +942,8 @@ fn direct_dc(line: &Line, instances: &BTreeSet<String>) -> Result<Option<Params>
     let mut p = fields(args)
         .and_then(|w| Params::read(&w))
         .map_err(|e| located(Some(&line.origin), e))?;
-    if let Some(name) = p.0.get("dev") {
+    if let Some(name) = p.0.get_mut("dev") {
+        zams_solve::SpiceTemplate::unescape_spectre_names(name);
         if !instances.contains(name) || p.0.get("param").is_some_and(|v| v != "dc") {
             return Ok(None);
         }
@@ -989,7 +993,20 @@ fn device_axis(
 ) -> Result<(RowAxis, Device)> {
     let name = p.raw("dev")?;
     let param = p.0.remove("param").unwrap_or_else(|| "dc".into());
-    let key = format!("{name}_{param}").to_ascii_lowercase();
+    // The device lookup uses its decoded name, but the generated sweep
+    // coordinate must also be a valid scalar parameter identifier.
+    let mut key = String::new();
+    for ch in name.chars() {
+        if !line.spice && "<>[]+-.".contains(ch) {
+            use std::fmt::Write;
+            write!(key, "_{:02x}_", ch as u32)?;
+        } else {
+            key.push(ch);
+        }
+    }
+    key.push('_');
+    key.push_str(&param);
+    key.make_ascii_lowercase();
     if defs.contains_key(&key) {
         return Err(format!("duplicate sweep parameter {key}").into());
     }

@@ -5100,6 +5100,62 @@ Vin out 0 2",
 }
 
 #[test]
+fn issue_1561_escaped_probe_delimiters_are_not_expression_syntax() {
+    let deck = Deck::new("");
+    for probe in [r"v(a\,b)", r"v(a\(b)", r"v(a\)b)", r"i(v\,1)"] {
+        deck.write(
+            "test.scs",
+            &format!(
+                "simulator lang=spectre
+v1 (a 0) vsource dc=2
+v2 (b 0) vsource dc=1
+b1 (y 0) bsource v=\"{probe}\"
+op1 dc"
+            ),
+        );
+        let run = deck.run_netlist("test.scs", "dc", &["--probe", "v(y)"]);
+        assert_eq!(run.status.code(), Some(3), "{probe}: {run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("escaped probe delimiter"),
+            "{probe}: {run:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_1561_escaped_sweep_devices_and_model_alters_bind_by_name() {
+    let deck = Deck::new("");
+    for (cmd, analysis) in [("dc", "op1 dc"), ("ac", "ac1 ac freq=1k")] {
+        let source = format!(
+            r"simulator lang=spectre
+v1 (in 0) vsource dc=1 mag=1
+r\<1\> (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+sw sweep dev=r\<1\> param=r values=[1k 3k] {{
+{analysis}
+}}"
+        );
+        deck.write("test.scs", &source);
+        deck.write("plain.scs", &source.replace(r"r\<1\>", "r1"));
+        let rows = |file| {
+            let csv = output(deck.run_netlist(file, cmd, &["--probe", "v(d)"]));
+            csv.split_once('\n').unwrap().1.to_owned()
+        };
+        assert_eq!(rows("test.scs"), rows("plain.scs"));
+    }
+    let model = r"simulator lang=spectre
+V1 (in 0) vsource dc=0.7
+model clamp\<1\> diode is=1p rs=1
+D1 (in 0) clamp\<1\>
+op1 dc
+a alter mod=clamp\<1\> param=rs value=100";
+    deck.write("test.scs", model);
+    deck.write("plain.scs", &model.replace(r"clamp\<1\>", "clamp"));
+    let current = |file| output(deck.run_netlist(file, "dc", &["--probe", "i(V1)"]));
+    assert_eq!(current("test.scs"), current("plain.scs"));
+}
+
+#[test]
 fn issue_1561_spectre_escaped_names_in_bsource_and_alter() {
     let deck = Deck::new("");
     for shunt in ["", "simulator lang=spice\n.options rshunt=1e12"] {

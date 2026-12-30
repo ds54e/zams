@@ -1090,10 +1090,10 @@ fn apply(
                 .or_else(|| p.0.remove("mod").map(|n| (true, n)));
         p.finish()?;
         if let Some((model, mut name)) = target {
+            zams_solve::SpiceTemplate::unescape_spectre_names(&mut name);
             let target = if model {
                 Target::Model(&name, None)
             } else {
-                zams_solve::SpiceTemplate::unescape_spectre_names(&mut name);
                 Target::Device(&name, None)
             };
             return update(
