@@ -1540,6 +1540,16 @@ impl Problem {
         let bounds: Vec<_> = self.variables.iter().map(|v| v.bounds.into()).collect();
         let cost = self.spec.cost.as_ref().unwrap();
         let limits = &self.spec.limits;
+        // The elastic penalty compares all limits in a single maximum.
+        // Scale small bounds and their tangents together so a voltage
+        // violation cannot hide a comparable fractional current violation.
+        let unit = |limit: &Limit| {
+            if limit.bound == 0. {
+                1.
+            } else {
+                limit.bound.abs().min(1.)
+            }
+        };
         let config = MinimaxConfig {
             workers,
             max_evaluations: budget,
@@ -1564,7 +1574,7 @@ impl Problem {
                     .collect::<Solve<Vec<_>>>()?;
                 Ok(CornerResponse {
                     objective: cost.value(&y, 0.),
-                    constraints: limits.iter().map(|l| -l.margin(&y)).collect(),
+                    constraints: limits.iter().map(|l| -l.margin(&y) / unit(l)).collect(),
                 })
             },
             |(i, vars), x| {
@@ -1576,7 +1586,7 @@ impl Problem {
                         .collect(),
                     constraints: limits
                         .iter()
-                        .map(|l| dy[l.probe].iter().map(|d| -l.sign * d).collect())
+                        .map(|l| dy[l.probe].iter().map(|d| -l.sign * d / unit(l)).collect())
                         .collect(),
                 })
             },
@@ -1627,11 +1637,10 @@ impl Problem {
                 "kkt_stationarity_residual".into(),
                 report.kkt_stationarity_residual.to_string(),
             ),
-            (
-                "max_constraint_violation".into(),
-                report.max_constraint_violation.to_string(),
-            ),
         ]);
+        // Convert the signed margins back to the user's units before
+        // computing the largest reported violation.
+        let mut violation = 0_f64;
         let margins = limits
             .iter()
             .enumerate()
@@ -1640,10 +1649,15 @@ impl Problem {
                     .responses
                     .iter()
                     .map(|row| -row.constraints[j])
-                    .fold(f64::INFINITY, f64::min);
+                    .fold(f64::INFINITY, f64::min)
+                    * unit(l);
+                violation = violation.max(-margin);
                 (l.label.clone(), margin)
             })
             .collect();
+        details
+            .fields
+            .insert("max_constraint_violation".into(), violation.to_string());
         Ok(Solution {
             x: report.x,
             initial_objective: report.initial_t,

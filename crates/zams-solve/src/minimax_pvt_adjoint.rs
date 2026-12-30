@@ -36,7 +36,7 @@ pub struct MinimaxConfig {
     pub active_band: f64,
     /// Absolute feasibility, activity and complementary slackness tolerance.
     pub tol: f64,
-    /// Projected Lagrangian gradient tolerance in the original design units.
+    /// Projected gradient tolerance in physical and normalized box coordinates.
     pub kkt_tol: f64,
 }
 
@@ -180,11 +180,15 @@ impl MinimaxConfig {
             .flat_map(|c| c.gradient.iter().zip(&scale))
             .map(|(v, s)| (v * s).abs())
             .fold(0., f64::max);
+        // A small derivative per ohm can still yield a large relative
+        // improvement across a megohm box. Freeze the objective scale so
+        // the certificate remains meaningful as the objective tends to zero.
+        let objective_scale = if initial_t == 0. { 1. } else { initial_t.abs() };
         let mut h = diagonal(n, if slope > 0. { slope.min(1.) } else { 1. });
         let mut penalty = 1.;
         for iterations in 0..=self.max_iterations {
             if point.violation <= self.tol {
-                if let Some(cert) = self.certify(&x, bounds, &point, &cuts)? {
+                if let Some(cert) = self.certify(&x, bounds, &point, &cuts, objective_scale)? {
                     let mut report = MinimaxReport {
                         x,
                         initial_t,
@@ -380,12 +384,24 @@ impl MinimaxConfig {
         bounds: &[(f64, f64)],
         point: &Sweep,
         cuts: &[Cut],
+        objective_scale: f64,
     ) -> Result<Option<Certificate>> {
         // The dual of min 1/2 ||d||² + z on the true active tangent
         // planes minimizes the norm of the convex objective combination
         // plus the cone of limit and box normals. There is no penalty cap
         // on the limit multipliers here, and no BFGS scaling.
-        let tight: Vec<_> = cuts.iter().filter(|c| c.residual >= -self.tol).collect();
+        let objective_tol = self.tol * objective_scale.min(1.);
+        let tight: Vec<_> = cuts
+            .iter()
+            .filter(|c| {
+                let tol = if c.limit.is_none() {
+                    objective_tol
+                } else {
+                    self.tol
+                };
+                c.residual >= -tol
+            })
+            .collect();
         let n = x.len();
         let mut model = Model::new(n, None);
         for cut in &tight {
@@ -411,7 +427,7 @@ impl MinimaxConfig {
                 .rows
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| (point.worst - row.objective <= self.tol).then_some(i))
+                .filter_map(|(i, row)| (point.worst - row.objective <= objective_tol).then_some(i))
                 .collect(),
             stationarity: 0.,
             complementarity: 0.,
@@ -442,6 +458,10 @@ impl MinimaxConfig {
             } else {
                 g
             };
+            // Keep the published residual in the original design units.
+            if projected.abs() * (u - l) > self.kkt_tol * objective_scale {
+                return Ok(None);
+            }
             cert.stationarity = cert.stationarity.max(projected.abs());
         }
         Ok((cert.stationarity <= self.kkt_tol && cert.complementarity <= self.tol).then_some(cert))
