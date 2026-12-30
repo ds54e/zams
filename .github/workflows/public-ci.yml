@@ -71,6 +71,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
       - name: Install Rust 1.100.0
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt && rustup default 1.100.0
       - name: Cache Cargo registry and target/debug
@@ -89,6 +91,26 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: ./scripts/check_docs.sh
+      - name: Check workspace boundaries and test relocations
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            BASE_SHA="$PR_BASE"
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$PUSH_BEFORE" =~ ^[0-9a-fA-F]{40}$ && ! "$PUSH_BEFORE" =~ ^0{40}$ ]] \
+            && git merge-base --is-ancestor "$PUSH_BEFORE" HEAD 2>/dev/null; then
+            BASE_SHA="$PUSH_BEFORE"
+          else
+            BASE_SHA=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo HEAD)
+          fi
+          python3 scripts/check_workspace_dag.py --base "$BASE_SHA"
+          python3 scripts/check_test_migration_ledger.py "$BASE_SHA"
+      - name: Test charter gates, baseline manifests and workspace governance
+        run: |
+          python3 -m unittest scripts/tests/test_charter_gates.py \
+            scripts/tests/test_baseline_manifest.py scripts/tests/test_workspace_governance.py
       - name: Test Linux ELF verification, OSDI archives and release signing
         run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_build_osdi_archive.py scripts/tests/test_sign_osdi_manifest.py scripts/tests/test_public_workflows.py
       - name: Test the x86-64 CLI instruction checks
