@@ -274,6 +274,7 @@ pub(super) fn check_conversion_energy(
     circuit: &Circuit,
     hb: &HarmonicBalance,
     tolerance: f64,
+    analysis: &str,
 ) -> Result<()> {
     let traits = circuit.traits();
     if !(traits.nl_static || traits.nl_charge || traits.osdi) || tolerance >= 1. {
@@ -344,7 +345,7 @@ pub(super) fn check_conversion_energy(
         let omitted = (total - kept) / total;
         if !omitted.is_finite() || omitted > tolerance + 8. * n as f64 * f64::EPSILON {
             return Err(format!(
-                "HB noise sideband truncation (K={k}, {kind}[{row},{col}] conversion energy outside band={omitted:e}). Increase --harmonics"
+                "HB {analysis} sideband truncation (K={k}, {kind}[{row},{col}] conversion energy outside band={omitted:e}). Increase --harmonics"
             ).into());
         }
     }
@@ -554,7 +555,7 @@ pub(super) fn run(
         .orbit(&circuit, fund, k)
         .map_err(super::driven_error)?;
     deck.resistances(&circuit)?.check_hb(&hb)?;
-    check_conversion_energy(&circuit, &hb, tolerance)?;
+    check_conversion_energy(&circuit, &hb, tolerance, "noise")?;
     let units = psd_units(label);
     let mut columns = vec!["frequency_hz", "output_psd", "units", "half_band_psd"];
     if source.is_some() {

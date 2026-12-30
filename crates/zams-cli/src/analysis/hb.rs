@@ -1162,10 +1162,7 @@ fn pac_table(
             "phase_deg",
         ],
     )?;
-    let plan = match &orbit {
-        Orbit::One(hb) => Some(circuit.hb_pac_plan(hb)?),
-        Orbit::Two(_) => None,
-    };
+    let plan = orbit.conversion_plan(circuit)?;
     for hz in frequencies {
         let blocks = match &orbit {
             Orbit::One(_) => plan.as_ref().unwrap().pac(hz, &drive.rhs)?,
@@ -1323,10 +1320,7 @@ fn pxf_table(
             "phase_deg",
         ],
     )?;
-    let plan = match &orbit {
-        Orbit::One(hb) => Some(circuit.hb_pac_plan(hb)?),
-        Orbit::Two(_) => None,
-    };
+    let plan = orbit.conversion_plan(circuit)?;
     for hz in frequencies(deck, flags, "--pxf", analysis)? {
         let xf = match &orbit {
             Orbit::One(_) => plan.as_ref().unwrap().pxf(hz, output)?,

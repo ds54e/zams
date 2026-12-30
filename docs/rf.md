@@ -87,6 +87,11 @@ For a broadband resistive load, run each real Gamma (−1 < Gamma ≤ 1) separat
 
 `rf --nf --engine hb` reports white noise only. If a device declares model flicker, omit `--top-k` to get the total noise figure. The reference sideband still selects the signal gain.
 
+Driven `hb --pac` and `hb --pxf` check the conversion derivatives before
+reporting gains. More than 1% of the mean square of any conductance or
+charge derivative outside the retained harmonics or two-tone lattice
+requires a higher harmonic order. Check gain convergence separately.
+
 For single-tone `hb --pnoise` and `rf --nf --engine hb`, matching full and half-band powers can miss a conversion harmonic above K. An independent oversampled grid checks the fraction of each flow and charge derivative's mean square outside ±K. `--noise-truncation-tol` limits both this fraction and the relative difference between the two PSD folds (default 0.01). Increase `--harmonics` if either check reports truncation. Both checks precede sideband filtering and ranking.
 
 Two-tone noise defaults to white noise, including at the beat frequency. Use `--flicker` to include flicker away from DC translations. An independent oversampled grid checks for omitted conversion energy. Increase the harmonic order if the check reports truncation.

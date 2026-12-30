@@ -9,6 +9,23 @@ pub(super) enum Orbit {
 }
 
 impl Orbit {
+    pub(super) fn conversion_plan<'a>(
+        &self,
+        circuit: &'a zams_solve::Circuit,
+    ) -> Result<Option<zams_solve::HbPacPlan<'a>>> {
+        match self {
+            Self::One(hb) => {
+                let plan = circuit.hb_pac_plan(hb)?;
+                super::noise::check_conversion_energy(circuit, hb, 0.01, "PAC/PXF")?;
+                Ok(Some(plan))
+            }
+            Self::Two(hb) => {
+                circuit.check_qp_conversion_energy(hb)?;
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) fn two_tone(&self) -> bool {
         matches!(self, Self::Two(_))
     }

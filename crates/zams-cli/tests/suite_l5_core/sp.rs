@@ -1846,8 +1846,12 @@ Nmix out p pump 0 dut
                 .contains("unresolved HB PAC Jacobian harmonic 0"),
             "{coarse:?}"
         );
-        let resolved = success(run("4", "1"));
-        assert_eq!(resolved, success(run("4", "20")));
+        // K=4 avoids the sampling alias but still omits harmonic 16.
+        let truncated = run("4", "1");
+        assert!(!truncated.status.success() && truncated.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&truncated.stderr).contains("conversion energy"));
+        let resolved = success(run("16", "1"));
+        assert_eq!(resolved, success(run("16", "20")));
         let rows = csv(&resolved);
         assert_eq!(rows.len(), 1);
         assert_eq!(&rows[0][..3], &[1.25e6, 0., 1.25e6]);
@@ -6278,6 +6282,57 @@ n1 (b 0) hbnoise start=1k stop=1k lin=1 maxsideband=0",
             if cmd == "hb" {
                 close(cell(&text, 0, "half_band_psd") / expected, 1.);
             }
+        }
+    }
+}
+
+#[test]
+fn issue_1689_conversion_rejects_unresolved_mixer_harmonics() {
+    let bench = Bench::new();
+    let single = include_str!("../../../../tests/fixtures/issues/1050/mix.sp")
+        .replace("Rn x", "Irf 0 x dc 0 ac 1m\nRn x");
+    let two = "two-tone conversion at (3,3)
+V1 a 0 sin(0 1 100meg)
+V2 b 0 sin(0 1 137meg)
+Irf 0 x dc 0 ac 1m
+Rn x 0 1k
+B1 out 0 V=v(x)*(1+(3*v(a)-4*v(a)^3)*(3*v(b)-4*v(b)^3))
+.end";
+    for (deck, tones, low, high) in [
+        (single.as_str(), ["--fund", "100meg"], "14", "15"),
+        (two, ["--tones", "100meg,137meg"], "5", "6"),
+    ] {
+        for mode in ["--pac", "--pxf"] {
+            let run = |order| {
+                bench.analysis(
+                    "hb",
+                    "mix.sp",
+                    deck,
+                    &[
+                        tones[0],
+                        tones[1],
+                        "--probe",
+                        "v(out)",
+                        mode,
+                        "10meg",
+                        "--source",
+                        "Irf",
+                        "--harmonics",
+                        order,
+                    ],
+                )
+            };
+            let rejected = run(low);
+            let error = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                !rejected.status.success() && rejected.stdout.is_empty(),
+                "{mode} K={low} silently dropped conversion"
+            );
+            assert!(
+                error.contains("conversion energy") && error.contains("harmonic"),
+                "{error}"
+            );
+            success(run(high));
         }
     }
 }
