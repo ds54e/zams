@@ -65,14 +65,33 @@ fn dc_grid(deck: &LoadedDeck) -> Result<Vec<f64>> {
     }
 }
 
-fn device(deck: &LoadedDeck, c: &Capture) -> Result<f64> {
-    let name = deck.element_name(&c.probe)?;
+fn device(deck: &LoadedDeck, probe: &str) -> Result<f64> {
+    let name = deck.element_name(probe)?;
     let element = deck
         .elements()
         .iter()
         .find(|e| e.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("unknown device {name}"))?;
     crate::expr::scalar(element.args.first().ok_or("missing device value")?)
+}
+
+fn island_device(
+    decks: &[(String, LoadedDeck)],
+    netlist: Option<usize>,
+    probe: &str,
+) -> Result<f64> {
+    let (i, local) = crate::cosim::address(
+        decks.iter().map(|(name, _)| name.as_str()),
+        probe,
+        netlist,
+        |i, path| {
+            let deck = &decks[i].1;
+            let name = deck.element_name(path)?;
+            Ok(deck.element_names().any(|e| e.eq_ignore_ascii_case(name)))
+        },
+    )
+    .map_err(|e| format!("device capture {probe}: {e}"))?;
+    device(&decks[i].1, local)
 }
 
 fn ratio(deck: &LoadedDeck, c: &Capture) -> Result<acmatch::Ratio> {
@@ -126,7 +145,8 @@ impl Test {
             .collect()
     }
 
-    pub fn grids(&self, deck: &LoadedDeck) -> Result<Grids> {
+    pub fn grids(&self, decks: &[(String, LoadedDeck)], netlist: Option<usize>) -> Result<Grids> {
+        let deck = &decks[0].1;
         let a = self.analysis.as_str();
         if a == "pss" {
             crate::periodic::forced_period(
@@ -142,7 +162,7 @@ impl Test {
             let kind = c.kind.as_str();
             let mut g = Vec::new();
             if kind == "device" {
-                device(deck, c)?;
+                island_device(decks, netlist, &c.probe)?;
             } else if kind == "measure" {
                 if a != "cosim"
                     && !deck
@@ -264,7 +284,7 @@ impl Job<'_> {
                 .iter()
                 .map(|cap| {
                     if cap.kind == "device" {
-                        device(&deck, cap)
+                        device(&deck, &cap.probe)
                     } else {
                         let pair = deck.resolve_pair(&cap.probe, &sim.circuit)?;
                         Ok(voltage_difference(x, pair))
@@ -277,7 +297,7 @@ impl Job<'_> {
             let kind = cap.kind.as_str();
             let probe = &cap.probe;
             if kind == "device" {
-                values.push(device(&deck, cap)?);
+                values.push(device(&deck, &cap.probe)?);
                 continue;
             }
             let mut c = deck.circuit()?;
@@ -525,7 +545,7 @@ impl Job<'_> {
             .iter()
             .map(|c| {
                 if c.kind == "device" {
-                    return device(&decks[0].1, c);
+                    return island_device(&decks, self.bench.netlist_island, &c.probe);
                 }
                 result
                     .values

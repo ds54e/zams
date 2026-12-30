@@ -594,6 +594,36 @@ fn cosim_limits_reject_unknown_and_high_impedance_logic_in_mc_and_study() {
     );
 }
 
+#[test]
+fn study_cosim_device_uses_the_test_netlist_or_explicit_island() {
+    let f = Case::new();
+    island_study(&f, "ra");
+    f.write(
+        "b.sp",
+        "other load\n.subckt cell p\nR1 p 0 2k\n.ends\nVdd vdd 0 1\nXdut vdd cell\nVin in 0 1\n.tran 1p 20p\n.end\n",
+    );
+    for (probe, value, code) in [
+        ("xdut.r1", 2000., 1),
+        ("ib.xdut.r1", 2000., 1),
+        ("ia.xdut.r1", 1000., 0),
+    ] {
+        let study = manifest(
+            &format!(
+                r#"{{"name":"t","netlist":"b.sp","analysis":{{"kind":"cosim","top":"dut",
+            "connect":"map.json","sv":"dut.sv","digital_backend":"icarus"}},
+            "capture":[{{"name":"r","kind":"device","probe":"{probe}"}}]}}"#
+            ),
+            r#"{"name":"max","test":"t","calc":"r","max":1500}"#,
+            1,
+        );
+        let report = f.run(&study, probe, code);
+        assert_eq!(
+            report["overall"]["specs"].array()[0]["mean"].number(),
+            value
+        );
+    }
+}
+
 fn fopen_study(f: &Case) -> String {
     f.write(
         "pad.sp",

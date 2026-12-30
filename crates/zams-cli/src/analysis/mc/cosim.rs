@@ -306,7 +306,7 @@ fn grid(
             flags,
             include_dirs,
             &deck_flags,
-            |island, (cards, rc), map, needs_probe| {
+            |island, _, (cards, rc), map, needs_probe| {
                 let config = cards.cosim_config.clone();
                 let probe = if needs_probe {
                     DeckPlan::new(&cards, &deck_flags, rc.clone())

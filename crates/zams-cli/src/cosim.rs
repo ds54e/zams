@@ -2017,6 +2017,7 @@ pub(crate) fn read_project<T: ProjectInputs>(
     deck_flags: &Flags,
     mut load: impl FnMut(
         &str,
+        &Path,
         crate::deck::Inputs,
         &Map,
         bool,
@@ -2060,7 +2061,7 @@ pub(crate) fn read_project<T: ProjectInputs>(
             let mut cards =
                 islands::load_inputs(&name, &path, map, deck_flags, &mut unmatched, &candidates)?;
             cards.0.draw_island.clone_from(&name);
-            let (input, config, has_node) = load(&name, cards, map, needs_probe)?;
+            let (input, config, has_node) = load(&name, &path, cards, map, needs_probe)?;
             decks.insert(
                 name.clone(),
                 map::DeckBinding {
@@ -2090,7 +2091,7 @@ fn standalone(flags: &Flags, include_dirs: &[PathBuf]) -> Result<(Map, Vec<(Stri
         flags,
         include_dirs,
         &deck_flags,
-        |island, (cards, rc), map, needs_probe| {
+        |island, _, (cards, rc), map, needs_probe| {
             let plan = DeckPlan::new(&cards, &deck_flags, rc)?;
             if plan.template.point_count() != 1 {
                 return Err(

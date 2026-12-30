@@ -83,6 +83,7 @@ struct Bench {
     deck_flags: Flags,
     corner: Corner,
     inputs: Vec<(String, crate::deck::Inputs)>,
+    netlist_island: Option<usize>,
     session: Option<Session>,
 }
 struct Job<'a> {
@@ -221,6 +222,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
         let flags = &mut corner.flags;
         let mut deck_flags = flags.clone();
         deck_flags.remove("--top");
+        let mut netlist_island = None;
         let (inputs, session) = if t.analysis == "cosim" {
             let probes = t
                 .capture
@@ -232,11 +234,16 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                 flags.insert("--probe".into(), probes.join(","));
             }
             let clock = crate::cosim::Clock::from_flags(flags)?;
+            let netlist = crate::source_text::canonicalize_input(Path::new(&flags["--netlist"]))?;
+            let mut matches = Vec::new();
             let (map, inputs) = crate::cosim::read_project(
                 flags,
                 &[],
                 &deck_flags,
-                |island, (mut cards, rc), map, needs| {
+                |island, path, (mut cards, rc), map, needs| {
+                    if path == netlist {
+                        matches.push(island.to_owned());
+                    }
                     keep_defaults(&mut cards, t);
                     let config = cards.cosim_config.clone();
                     let probe = if needs {
@@ -252,6 +259,11 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                     Ok(((cards, rc), config, probe))
                 },
             )?;
+            // Multiple named islands can instantiate the same file. In that
+            // case a device capture needs an explicit island qualifier.
+            if let [root] = matches.as_slice() {
+                netlist_island = inputs.iter().position(|(name, _)| name == root);
+            }
             let session = Session::new(flags, map, clock.quantum.seconds(), clock)?;
             (inputs, Some(session))
         } else {
@@ -274,6 +286,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
             deck_flags,
             corner,
             inputs,
+            netlist_island,
             session,
         });
     }
@@ -433,7 +446,7 @@ fn prepare<'a>(
     }
     let (_, (source, _)) = &b.inputs[0];
     let mut files = ordered_inputs(&b.corner, source, &inputs, &libraries)?;
-    let grids = t.grids(deck)?;
+    let grids = t.grids(&decks, b.netlist_island)?;
     let sweep = if t.params.is_empty() {
         Sweep::new()
     } else {
