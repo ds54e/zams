@@ -5573,6 +5573,43 @@ fn unresolved_narrow_behavioral_pulse_cannot_pass_soa() {
 }
 
 #[test]
+fn issue_1509_uic_parallel_windings_add_initial_currents() {
+    let deck = Deck::new("");
+    let run = |coils, workers| {
+        deck.write(
+            "test.sp",
+            &format!(
+                "parallel coils
+V1 in 0 1
+R1 in out 1k
+{coils}
+C1 out 0 1p
+.tran 1n 300n uic
+.options method=trbdf2 reltol=1e-6
+.end"
+            ),
+        );
+        let csv = output(deck.run("sim", &["--probe", "v(out)", "--threads", workers]));
+        csv.lines()
+            .last()
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .1
+            .parse::<f64>()
+            .unwrap()
+    };
+    let expected = run("L1 out 0 1m ic=0.2m\nL2 out 0 1m ic=0.2m", "1");
+    close(expected, 0.3302, 1e-4);
+    let coil = "L1 out 0 1m ic=0.2m m=2";
+    let actual = run(coil, "1");
+    close(actual, expected, 1e-6);
+    for workers in ["4", "8"] {
+        assert_eq!(actual.to_bits(), run(coil, workers).to_bits());
+    }
+}
+
+#[test]
 fn uic_rc_and_rl_waveforms_match_spice_and_replay_across_workers() {
     // Both time constants are 1 us. Positive I(L1) flows from b to ground,
     // so the parallel resistor has negative voltage during discharge.
@@ -5625,7 +5662,7 @@ C3 c 0 1n
     }
     let parallel = body
         .replace("1n IC=", "0.5n m=2 IC=")
-        .replace("1m ic=", "2m m=2 ic=");
+        .replace("1m ic=2m", "2m m=2 ic=1m");
     deck.write("test.sp", &parallel);
     assert_eq!(run("sim", "1", true), expected);
 }
@@ -6024,8 +6061,8 @@ fn uic_embedded_spice_inductors_apply_local_m_once_in_instance_scope() {
         "reference
 R1 a 0 1k
 R2 b 0 1k
-L1 a 0 1m ic=2m
-L2 b 0 0.5m ic=4m
+L1 a 0 1m ic=4m
+L2 b 0 0.5m ic=16m
 .tran 10n 100n uic",
     );
     let args = ["--probe", "v(a),v(b)"];
