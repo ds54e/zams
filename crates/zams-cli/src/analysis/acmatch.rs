@@ -647,6 +647,42 @@ fn rows(table: &mut Table, labels: &[String], p: AcMismatchPoint, extra: &[Optio
 }
 
 #[test]
+fn reentered_phase_margin_derivatives_follow_the_rising_crossing() -> Result<()> {
+    // The RC pole ends the first passband. On the rising side of the LC
+    // resonance the phase is near -102 degrees, so the aligned margin
+    // increases with phase, reversing the initial rising convention.
+    let margin = |resistance: f64| -> Result<StbMetric> {
+        let circuit = zams_solve::parse_netlist(&format!(
+            "E1 a 0 0 fb 13
+R1 a b 1k
+C1 b 0 1n
+E2 c 0 b 0 1
+L2 c x 1u
+R2 x ret {resistance}
+C2 ret 0 40p
+Vprobe ret fb 0"
+        ))?;
+        let mut result = circuit.stb_refined_margins(
+            &[23e6, 25e6],
+            "vprobe",
+            &[Parameter::Primitive("r2".into())],
+            &[vec![(0, 0.01)]],
+            None,
+            &Backend::Auto,
+        )?;
+        align_phase_margin(&circuit, "vprobe", 1, &mut result)?;
+        Ok(result.phase_margin_deg.unwrap())
+    };
+    let nominal = margin(3.)?;
+    assert!((nominal.value - 78.1743).abs() < 1e-4);
+    let delta = 1e-3;
+    let fd = (margin(3. + delta)?.value - margin(3. - delta)?.value) / (2. * delta);
+    assert!((nominal.derivatives[0] - fd).abs() < 1e-5);
+    assert!((nominal.sensitivities[0] - 0.01 * fd).abs() < 1e-7);
+    Ok(())
+}
+
+#[test]
 fn stb_correlated_contributions_can_be_negative() {
     let r = [vec![1., 0.75], vec![0.75, 1.]];
     let s = [1., -2.];
