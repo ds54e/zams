@@ -283,3 +283,44 @@ fn native_real_xezim() {
         check_real_ports("xezim", bin.to_str().unwrap());
     }
 }
+
+#[test]
+fn issue_1372_releasing_a_norton_ramp_resolves_a_resistive_pad() {
+    use super::boundary::scalar;
+
+    let b = Bench::new();
+    b.put(
+        "dut.sp",
+        "Resistive pad
+Vdd vdd 0 1
+Rh hq 0 1k
+R1 pad 0 20k
+.meas tran tf when v(pad)=0.5 fall=1
+.meas tran v1003 find v(pad) at=1003p
+.tran 10p 1.2n
+.end",
+    );
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs
+module sar(output real g, output real j, input wire s, output logic q);
+  initial begin g=0.02; j=0.02; q=0; #5 g=0; j=0; #998 q=s; end
+endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "d2a_real":[{"g_port":"g","j_port":"j","node":"pad","tr_ps":1000,"dc_g":0.02,"dc_j":0.02}],
+        "d2a":[{"port":"q","node":"hq"}],"a2d":[{"port":"s","node":"pad"}]}}}"#,
+    );
+    let out = b.compare_recordings(
+        &["dut.sv", "--digital-backend", "icarus"],
+        &["--probe", "d(q)"],
+        &["4", "8"],
+    );
+    // With s ps left on the ramp, V = 20s/(20s + 50). The receiver
+    // stays high until the pad reaches 1/3 V at 1003.75 ps.
+    assert!((scalar(&out, "tf") * 1e12 - 1002.5).abs() < 0.01, "{out}");
+    assert!((scalar(&out, "v1003") - 4. / 9.).abs() < 1e-3, "{out}");
+    assert_eq!(scalar(&out, "d(q)"), 1.);
+}

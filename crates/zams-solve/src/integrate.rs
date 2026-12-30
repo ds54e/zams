@@ -5701,14 +5701,22 @@ impl Simulator {
         // A linear conductance ramp into a resistive load produces a curved
         // pad voltage even with no stored charge. Trap/Gear use a chord on
         // restart, so probe its midpoint before solving the full step.
-        let ramp_pads = c.drivers.iter().filter_map(|d| {
-            let i = d.pad.0;
-            if d.pad == crate::GROUND || c.differential(i) {
-                return None;
-            }
+        let logic_pads = c.drivers.iter().filter_map(|d| {
             let [up, down] = d.slopes(t);
-            (up + down != 0.).then_some(i)
+            (up + down != 0.).then_some(d.pad)
         });
+        // A Norton stamp can bend the voltage at either terminal as G
+        // changes, even when J falls in exact proportion to G.
+        let norton_pads = c
+            .norton_ports()
+            .iter()
+            .zip(c.norton_drives.iter())
+            .filter(|(_, drive)| drive.slopes(t).0 != 0.)
+            .flat_map(|(port, _)| [port.node, port.return_node]);
+        let ramp_pads = logic_pads
+            .chain(norton_pads)
+            .filter(|&pad| pad != crate::GROUND && !c.differential(pad.0))
+            .map(|pad| pad.0);
         let isolated = self.adaptive_analog() && h <= self.behavioral_step_resolution();
         let isolated_stage = isolated && matches!(method, Method::BackwardEuler | Method::TrBdf2);
         let probe_diode = isolated && self.control_diode_current() && c.has_behavioral_sources();
