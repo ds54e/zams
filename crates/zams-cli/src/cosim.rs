@@ -1559,6 +1559,23 @@ impl<'a> Circuit<'a> {
 
     fn seal(&mut self, tick: SvTick) -> Result<()> {
         let at = PhysTime::at(tick);
+        // A zero-length interval has no dense segment to supply its left
+        // limit. Read it before the seal replaces the initialization state.
+        if tick.0 == 0 {
+            for (i, readings) in self.scalars.groups.iter_mut().enumerate() {
+                if readings.is_empty() {
+                    continue;
+                }
+                let probes: Vec<_> = readings
+                    .iter()
+                    .flat_map(crate::measure::Reading::probe_pairs)
+                    .flatten()
+                    .collect();
+                if let Some(state) = self.bridge.solver().initial_measurement_state(i, &probes)? {
+                    crate::measure::sample_state(readings, 0., &state);
+                }
+            }
+        }
         self.bridge.seal(tick, at)?;
         for (i, checks) in self.resistances.iter().enumerate() {
             checks.check_sample(tick.0 as f64 * self.quantum.seconds(), |node| {

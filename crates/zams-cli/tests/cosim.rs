@@ -4608,6 +4608,59 @@ endmodule",
 }
 
 #[test]
+fn measurements_keep_independent_zero_time_jumps_beside_a_settled_drive() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "module sar(output logic q); assign q = 1'b1; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    let run = |network: &str| {
+        b.put(
+            "dut.sp",
+            &format!(
+                "Independent startup
+Vdd vdd 0 1.8
+Rq q 0 10k
+.tran 10p 6n
+.meas tran driven find v(q) at=0
+.meas tran minimum min v(q)
+{network}
+.end"
+            ),
+        );
+        let doc = json::parse(&success(b.cosim("dut.sp", &["--no-wave", "--json"])));
+        let values = &doc["runs"].array()[0]["results"];
+        assert!(values["driven"].number() > 1.7);
+        assert!(values["minimum"].number() > 1.7);
+        doc
+    };
+    let step = run("V1 a 0 PWL(0 0 0 1 2n 1 2.1n 0 3n 0 3.1n 1)
+R1 a b 1k
+R2 b 0 1k
+.meas tran c1 when v(b)=0.2 cross=1
+.meas tran c2 when v(b)=0.2 cross=2");
+    let values = &step["runs"].array()[0]["results"];
+    assert_eq!(values["c1"].number(), 0.);
+    assert!((values["c2"].number() - 2.06e-9).abs() < 1e-20);
+
+    let ic = run("V1 s 0 PULSE(1.8 0 2n 0.1n 0.1n 1n 10n)
+R1 s a 1k
+R2 a 0 10k
+.ic v(a)=0.2
+.meas tran a0 find v(a) at=0
+.meas tran c2 when v(a)=0.9 cross=2
+.meas tran i1 min i(V1) to=1n");
+    let values = &ic["runs"].array()[0]["results"];
+    assert_eq!(values["a0"].number(), 0.2);
+    assert!((values["c2"].number() - 2.045e-9).abs() < 1e-20);
+    assert!((values["i1"].number() + 1.6e-3).abs() < 1e-15);
+}
+
+#[test]
 fn measurements_start_at_settled_drive_and_use_decimal_tick_coordinates() {
     let b = Bench::new();
     b.put(

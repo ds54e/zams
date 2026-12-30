@@ -1597,6 +1597,55 @@ impl AnalogSolverBridge {
         self.groups.get(i).map(|g| &g.sim)
     }
 
+    /// Incoming measurement sample just before the first seal. An input
+    /// projection at zero can also release IC clamps and cross source jumps.
+    /// Start driven components at their settled values, but keep the initial
+    /// bias of electrically independent components for the incoming limit.
+    pub fn initial_measurement_state(
+        &self,
+        group: usize,
+        probes: &[crate::Node],
+    ) -> Result<Option<Vec<f64>>> {
+        let g = self
+            .groups
+            .get(group)
+            .ok_or_else(|| error("unknown measurement group"))?;
+        let Some(right) = g.restart.as_ref().filter(|m| m.at == PhysTime(0)) else {
+            return Ok(None);
+        };
+        let c = &g.sim.circuit;
+        if g.sim.config.uic || (!c.initial_source_jump() && c.dc_clamps().is_empty()) {
+            return Ok(None);
+        }
+        let mut driven = vec![false; right.state.x.len()];
+        for input in &g.input_log {
+            for drive in &input.drives {
+                let d = c.driver(drive.index);
+                for node in [d.pad, d.vdd, d.vss] {
+                    if node != crate::GROUND {
+                        driven[node.0] = true;
+                    }
+                }
+            }
+            for edit in &input.norton_edits {
+                let port = &c.norton_ports()[edit.binding.port.0];
+                driven[port.node.0] = true;
+                if port.return_node != crate::GROUND {
+                    driven[port.return_node.0] = true;
+                }
+            }
+        }
+        let mut incoming = right.state.x.to_vec();
+        for rows in c.connected_components(probes)?.components {
+            if !rows.iter().any(|n| driven[n.0]) {
+                for node in rows {
+                    incoming[node.0] = g.anchor.state.x[node.0];
+                }
+            }
+        }
+        Ok(Some(incoming))
+    }
+
     /// Deliver FINAL_STEP to every island after sealing the declared stop.
     pub fn finish_transient(&mut self) -> Result<()> {
         if self

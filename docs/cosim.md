@@ -509,6 +509,11 @@ Default event-mode output is `cosim.xwf2` and `cosim.events`. Set `--wave-out FI
 
 At an instantaneous change on an exchange, the default adaptive grid records two rows at the same time. The first holds the values just before the change and the second holds the settled values. This preserves the crossing time in `wave find` and `wave meas` even when only a digital pin changes. The uniform grid samples the settled side at grid points.
 
+At time zero, `.meas tran` starts driven components at their settled
+values. In independent components it also sees the initial bias before
+a source step or the release of an `.ic` clamp. A crossing at zero
+therefore counts toward `CROSS`, `RISE` or `FALL`.
+
 Use `.save v(c)` or `.print tran v(q,c)` in an analog deck to add voltages to the map's `observe.probes`. Each deck selects nodes on its own island. Recordings require explicit voltage probes. Wildcards, branch currents and device vectors are unsupported. For a deck shared with `sim`, disable automatic current recording with `.option savecurrents=off` before running `cosim`.
 
 Use `.four 2g v(c)` to measure the final 2 GHz period on the committed coupled trajectory. The harmonic table and THD appear on stderr and in `runs[].four` with `--json`, even with `--no-wave`. Scalar-only sweeps, checkpoints and incremental replay do not support `.four`.
