@@ -904,7 +904,9 @@ fn static_checks<'a>(
             'm' if p.pins.len() >= 4 => {
                 link(&mut graph, p.pins[0], p.pins[2]);
                 if p.mos.as_ref().is_some_and(|m| m.kind == MosType::Pmos) {
-                    drivers.push((p.pins[2], p.pins[0]));
+                    // Either diffusion can be the supply side of a pass gate.
+                    let (d, s) = (p.pins[0], p.pins[2]);
+                    drivers.extend([(s, d), (d, s)]);
                 }
             }
             'q' => {
@@ -972,8 +974,12 @@ fn static_checks<'a>(
         if gate == "0" || model.kind != MosType::Pmos {
             continue;
         }
-        let source = p.pins[2];
-        let (Some(&driver), Some(&receiver)) = (domains.get(gate), domains.get(source)) else {
+        let ends = [p.pins[0], p.pins[2]];
+        let receiver = ends
+            .iter()
+            .filter_map(|pin| domains.get(pin).copied())
+            .reduce(f64::max);
+        let (Some(&driver), Some(receiver)) = (domains.get(gate), receiver) else {
             out.missing(LEVEL, p, "resolved supply domain");
             continue;
         };
@@ -997,7 +1003,7 @@ fn static_checks<'a>(
                 continue;
             }
         }
-        if unknown.contains(gate) || unknown.contains(source) {
+        if unknown.contains(gate) || ends.iter().any(|pin| unknown.contains(pin)) {
             out.missing(LEVEL, p, "resolved supply domain");
         }
     }

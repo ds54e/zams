@@ -1252,3 +1252,38 @@ fn smooth_switch_drives_nodes_and_carries_supply_current() {
         check("dyn_dcpath", &short.replace("1.2", "0.1"), &[], 0);
     }
 }
+
+#[test]
+fn level_shifter_checks_both_ends_of_pmos_selectors() {
+    for channel in ["out enb vh", "vh enb out"] {
+        let deck = format!(
+            "Vh vh 0 3.3
+Vl vl 0 1.2
+Ven enb 0 PULSE(0 1.2 1n 1n 1n 20n 40n)
+Vb gl 0 0
+MA {channel} vh p W=10u L=1u
+MB out gl vl vh p W=10u L=1u
+RL out 0 10k
+.model p pmos level=1 vto=-0.5 kp=50u"
+        );
+        let doc = check("level_shifter", &deck, &[], 1);
+        let hit = &doc["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "ma");
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+
+    // Reversing the pull-up that drives a downstream gate must also
+    // preserve that gate's high level.
+    for pullup in ["g 0 vl", "vl 0 g"] {
+        let deck = format!(
+            "Vh vh 0 3.3
+Vl vl 0 1.2
+Mdrive {pullup} vl p W=10u L=1u
+Mrecv out g vh vh p W=10u L=1u
+RL out 0 10k
+.model p pmos level=1 vto=-0.5 kp=50u"
+        );
+        let doc = check("level_shifter", &deck, &[], 1);
+        assert_eq!(doc["checks"].array()[1]["object"].string(), "mrecv");
+    }
+}
