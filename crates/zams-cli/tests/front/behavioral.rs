@@ -2158,6 +2158,40 @@ D0 0 a dm
 }
 
 #[test]
+fn issue_1596_charge_storage_keeps_nonlinear_supply_current_control() {
+    let check = |extra: &str, args: &[&str]| {
+        let deck = Deck::new(&format!(
+            "Nonlinear supply current on a prescribed ramp
+V1 a 0 PWL(0 0 10u 0.75 20u 0)
+D1 a 0 dm
+.model dm D(is=1e-14 n=1)
+{extra}
+.tran 1u 20u
+.meas tran q INTEG i(V1) FROM=0 TO=20u
+.meas tran i95 FIND i(V1) AT=9.5u
+.end"
+        ));
+        for method in ["be", "trbdf2"] {
+            let (_, log) =
+                deterministic_transient(&deck, &[&["--method", method][..], args].concat());
+            // The capacitor adds 75 nA on the way up and zero net charge.
+            close(measurement(&log, "q"), -2.7029e-8, 5e-11);
+            close(measurement(&log, "i95"), -9.194e-3, 2e-5);
+        }
+    };
+    check("C9 a 0 1p", &[]);
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if lib.is_file() {
+        check(
+            "M9 dd dd 0 0 n W=1u L=0.1u
+V9 dd 0 1
+.model n nmos level=54 version=4.8.3 toxe=1.8e-9 vth0=0.4",
+            &["--osdi", lib.to_str().unwrap()],
+        );
+    }
+}
+
+#[test]
 fn issue_1351_linear_capacitor_controls_lte_on_an_imposed_sine() {
     let sine = include_str!("../../../../tests/fixtures/issues/1351/sine.sp");
     let ripple = include_str!("../../../../tests/fixtures/issues/1351/ripple.sp");
