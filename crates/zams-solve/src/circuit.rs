@@ -18940,10 +18940,49 @@ impl Circuit {
             && self.next_segmented_break(start) != Some(arrival)
     }
 
+    // A caller stop or another source can spell the same PWL corner one
+    // ulp earlier. Never consume a jump, a scheduled event or two knots of
+    // the same ramp. Digital replay needs both the host stop and the
+    // source knot to reproduce the original mesh, even in adaptive mode.
+    pub(crate) fn adjacent_pwl_corner(&self, t: f64, next: f64) -> bool {
+        if next != t.next_up()
+            || !self.drivers.is_empty()
+            || self
+                .core
+                .source_jumps
+                .binary_search_by(|b| b.total_cmp(&next))
+                .is_ok()
+            || self.next_event_break(t) == Some(next)
+            || self.next_periodic_break(t) == Some(next)
+        {
+            return false;
+        }
+        let mut found = false;
+        for (_, _, source) in &self.core.sources {
+            match source {
+                Source::Pwl(points) => {
+                    let i = points.partition_point(|&(time, _)| time < next);
+                    if points.get(i).is_some_and(|p| p.0 == next) {
+                        if i > 0 && points[i - 1].0 == t {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+                Source::Analytic(w) if w.breaks().contains(&next) => return false,
+                _ => (),
+            }
+        }
+        found
+    }
+
     // The source has already landed. Do not follow it with a C/h stamp
     // across a rounding gap that can swamp the resistive return.
     pub(crate) fn next_transient_break(&self, t: f64, limit: f64, slack: f64) -> Option<f64> {
         let mut next = self.next_step_break(t, limit)?;
+        if next < limit && next - t <= slack && self.adjacent_pwl_corner(t, next) {
+            next = self.next_step_break(next, limit)?;
+        }
         if next - t <= slack
             && !self.core.tlines.is_empty()
             && self.next_source_break(t.next_down()) == Some(t)

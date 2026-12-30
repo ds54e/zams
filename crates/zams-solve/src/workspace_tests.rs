@@ -2319,6 +2319,84 @@ fn pulse_filling_period_rounds_to_the_cycle_boundary() -> Result<()> {
 }
 
 #[test]
+fn adjacent_pwl_corner_after_stop_or_independent_source() -> Result<()> {
+    let stop = 1e-7_f64;
+    let edge = stop.next_up();
+    for split in [true, false] {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.resistor(out, GROUND, 1e3);
+        b.capacitor(out, GROUND, 5e-12);
+        b.current(
+            GROUND,
+            out,
+            Source::Pwl(vec![(0., 0.), (edge, 0.), (2e-7, 1e-3)]),
+        );
+        if !split {
+            b.current(
+                GROUND,
+                out,
+                Source::Pwl(vec![(0., 0.), (stop, 0.), (2e-7, 1e-3)]),
+            );
+        }
+        let c = b.build()?;
+        let run = |osdi_workers| -> Result<_> {
+            let config = crate::Config {
+                initial_step: 5e-12,
+                max_step: 5e-10,
+                method: crate::Method::SpiceTrap,
+                osdi_workers,
+                ..Default::default()
+            };
+            let mut sim = crate::Simulator::new(c.clone(), config, vec![], true)?;
+            if split {
+                sim.advance(stop)?;
+                assert_eq!(sim.time, stop);
+            }
+            sim.advance(1.1e-7)?;
+            assert!(sim.stats.min_accepted > 1e-16);
+            assert!(sim.x[out.0] > 0.05);
+            Ok(sim.trajectory_hash)
+        };
+        let reference = run(1)?;
+        assert_eq!(run(4)?, reference);
+        assert_eq!(run(8)?, reference);
+    }
+    for points in [
+        vec![(0., 0.), (stop, 0.), (edge, 1.)],
+        vec![(0., 0.), (edge, 0.), (edge, 1.)],
+    ] {
+        let mut b = CircuitBuilder::new();
+        let out = b.node("out");
+        b.resistor(out, GROUND, 1.);
+        b.current(out, GROUND, Source::Pwl(points));
+        let c = b.build()?;
+        assert_eq!(c.next_transient_break(stop, 1., 1e-20), Some(edge));
+    }
+    Ok(())
+}
+
+#[test]
+fn driven_replay_keeps_the_pwl_corner_one_ulp_after_a_stop() -> Result<()> {
+    let stop = 1e-7_f64;
+    let edge = stop.next_up();
+    let mut b = CircuitBuilder::new();
+    let pad = b.node("pad");
+    b.resistor(pad, GROUND, 1e3);
+    b.l2e(SsL2e::new(GROUND, pad, GROUND, 50., Coupling::Pin4));
+    b.current(
+        GROUND,
+        pad,
+        Source::Pwl(vec![(0., 0.), (edge, 0.), (2e-7, 1e-3)]),
+    );
+    let mut sim = crate::Simulator::new(b.build()?, crate::Config::default(), vec![], true)?;
+    sim.advance(stop)?;
+    assert_eq!(sim.time, stop);
+    assert_eq!(sim.step(2e-7)?.0.end, edge);
+    Ok(())
+}
+
+#[test]
 fn adjacent_pulse_and_continuous_fixed_corner_merge_in_either_order() -> Result<()> {
     let early = 1_f64;
     let late = early.next_up();

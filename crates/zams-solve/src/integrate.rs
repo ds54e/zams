@@ -7544,7 +7544,12 @@ impl Simulator {
                 next_h = next_h.min(bound.min(self.config.initial_step).max(floor));
             }
         }
-        let breakpoint_cap = next_break == Some(cap);
+        // Preserve the requested stop exactly and cut history here when
+        // the next adaptive step will start on the outgoing PWL segment.
+        let adjacent_stop = self.config.adaptive
+            && cap == limit
+            && next_break.is_some_and(|t| self.circuit.adjacent_pwl_corner(limit, t));
+        let breakpoint_cap = next_break == Some(cap) || adjacent_stop;
         let original_cap = cap;
         if cap < limit && cap < cell_end {
             let span = next_h.min(cap - self.time);
@@ -8346,7 +8351,7 @@ impl Simulator {
             let mut guards = self.guards.clone();
             let mut events = report.batch();
             let mut cut = f64::INFINITY;
-            let merged_corner = cap != original_cap && end == cap;
+            let merged_corner = (cap != original_cap || adjacent_stop) && end == cap;
             let smooth_end = !merged_corner
                 && end != cell_end
                 && self.next_step_break(limit) != Some(end)
