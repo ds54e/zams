@@ -247,8 +247,14 @@ pub(super) fn skip_string(chars: &mut std::str::CharIndices<'_>, quote: char) ->
 fn check_strings(text: &str) -> Result<()> {
     if text.contains(['"', '\'']) {
         let mut chars = text.char_indices();
-        while let Some((_, quote)) = chars.find(|(_, c)| matches!(c, '"' | '\'')) {
-            skip_string(&mut chars, quote)?;
+        while let Some((_, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' | '\'' => skip_string(&mut chars, c)?,
+                _ => {}
+            }
         }
     }
     Ok(())

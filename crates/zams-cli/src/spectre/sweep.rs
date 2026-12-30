@@ -35,6 +35,9 @@ impl ScopeDepth {
             let mut chars = line.text.char_indices();
             while let Some((_, c)) = chars.next() {
                 match c {
+                    '\\' => {
+                        chars.next();
+                    }
                     '{' => self.braces += 1,
                     '}' => self.braces = self.braces.saturating_sub(1),
                     '"' | '\'' => {
@@ -1497,6 +1500,30 @@ fn bind_device(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn issue_1491_escaped_delimiters_do_not_change_scope() -> Result<()> {
+        let deck = r#"simulator lang=spectre
+save a\{ // }
+statistics {
+save b\}
+save c\" }
+op1 dc"#;
+        let flat = super::super::input::read(
+            deck,
+            Path::new("scope.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?;
+        let mut scope = ScopeDepth::default();
+        let top: Vec<_> = flat
+            .lines
+            .iter()
+            .map(|line| scope.top_level(line))
+            .collect();
+        assert_eq!(top, [true, true, false, false, true]);
+        Ok(())
+    }
 
     #[test]
     fn restart_no_requires_an_innermost_dc_sweep() -> Result<()> {
