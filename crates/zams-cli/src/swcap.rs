@@ -587,6 +587,7 @@ fn bind_amplifier(deck: &LoadedDeck, circuit: &Circuit, parts: &mut Parts) -> Re
 }
 
 fn bind_stage(deck: &LoadedDeck, steps: usize) -> Result<Stage> {
+    deck.reject_global_shunts("swcap --mode swcap")?;
     let (step, stop) = deck
         .tran
         .ok_or("swcap requires .tran ending at the transfer strobe")?;

@@ -767,6 +767,7 @@ struct Cell<'a> {
 
 impl<'a> Cell<'a> {
     fn bind(deck: &'a LoadedDeck, opt: &Options, roles: &'static str) -> Result<Self> {
+        deck.reject_global_shunts("fom cell analysis")?;
         let labels = opt
             .get("--nodes", roles)
             .split(',')

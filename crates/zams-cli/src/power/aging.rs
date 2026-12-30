@@ -49,6 +49,7 @@ const METRICS: [&str; 5] = [
 // Reuse the SPICE builder for model defaults, geometry, polarity, multiplier
 // and instance shifts. Bind at TNOM so the adjoint scales each card once.
 fn block(deck: &mut LoadedDeck, probe: &str) -> Result<(Block, Node)> {
+    deck.reject_global_shunts("aging --sens")?;
     if !deck.extra.is_empty()
         || !deck.typed.is_empty()
         || !deck.rf.ports.is_empty()
