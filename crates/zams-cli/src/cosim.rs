@@ -876,6 +876,11 @@ impl<'a> Circuit<'a> {
         let mut power = power::Monitor::bind(map, &groups, &labels, &pads, |s| parameters[s].1)
             .map_err(crate::outcome::input)?;
         let mut scalars = ScalarSink {
+            // Raw trial rows preserve the four-state codes. Numeric reductions
+            // must exclude X and Z from samples and limit checks.
+            numeric_logic: flags.contains_key("--campaign")
+                || flags.contains_key("--spec")
+                || flags.get("--report").is_some_and(|mode| mode == "summary"),
             max_steps: vec![0.; groups.len()],
             timing: map
                 .timing

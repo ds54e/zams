@@ -561,6 +561,39 @@ fn cosim_limits_distinguish_hdl_port_case_in_mc_and_study() {
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown --spec measurement"));
 }
 
+#[test]
+fn cosim_limits_reject_unknown_and_high_impedance_logic_in_mc_and_study() {
+    let f = Case::new();
+    for level in ['x', 'z'] {
+        let study = digital_study(&f, level);
+        let mc = digital_mc(&f, "d(Q)", 1);
+        let csv = std::str::from_utf8(&mc.stdout).unwrap();
+        let mut lines = csv.lines();
+        let row: std::collections::BTreeMap<_, _> = lines
+            .next()
+            .unwrap()
+            .split(',')
+            .zip(lines.next().unwrap().split(','))
+            .collect();
+        assert_eq!(row["d(Q)_count"], "0");
+        assert_eq!(row["unresolved"], "1");
+        assert_eq!(row["yield"], "0");
+
+        let report = f.run(&study, &level.to_string(), 5);
+        let overall = &report["overall"];
+        assert_eq!(overall["joint_yield"].number(), 0.);
+        let spec = &overall["specs"].array()[0];
+        assert_eq!(spec["unresolved"].number(), 1.);
+        assert!(matches!(spec["worst_margin"], Json::Null));
+    }
+    let high = digital_study(&f, '1');
+    digital_mc(&f, "d(Q)", 0);
+    assert_eq!(
+        f.run(&high, "high", 0)["overall"]["joint_yield"].number(),
+        1.
+    );
+}
+
 fn fopen_study(f: &Case) -> String {
     f.write(
         "pad.sp",

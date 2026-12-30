@@ -87,6 +87,7 @@ impl Session {
 }
 
 pub(super) struct ScalarSink<'a> {
+    pub numeric_logic: bool,
     pub timing: Vec<timing::Check>,
     pub max_steps: Vec<f64>,
     pub aperture_energy: Option<adc::Energy>,
@@ -210,26 +211,33 @@ impl ScalarSink<'_> {
         include_fom: bool,
         decks: &[(String, LoadedDeck)],
     ) -> Result<Vec<(String, Option<f64>)>> {
+        let logic_scalar = |value| {
+            if circuit.scalars.numeric_logic && matches!(value, Logic::X | Logic::Z) {
+                None
+            } else {
+                Some(logic_number(value))
+            }
+        };
         let mut values = Vec::new();
         for (label, probe) in std::mem::take(&mut circuit.scalars.probes) {
             let value = match probe {
                 Probe::Voltage(i, [p, n]) => {
                     let solver = circuit.bridge.solver();
                     let at = PhysTime::at(circuit.sealed);
-                    solver.group_voltage_at(i, at, p)? - solver.group_voltage_at(i, at, n)?
+                    Some(solver.group_voltage_at(i, at, p)? - solver.group_voltage_at(i, at, n)?)
                 }
                 Probe::Digital(i) if i < circuit.drives.len() => {
-                    logic_number(circuit.drives[i].unwrap())
+                    logic_scalar(circuit.drives[i].unwrap())
                 }
-                Probe::Digital(i) => logic_number(
+                Probe::Digital(i) => logic_scalar(
                     circuit
                         .inputs()
                         .nth(i - circuit.drives.len())
                         .ok_or("unknown digital probe")?,
                 ),
-                Probe::Real(i) => circuit.rnm.values().nth(i).ok_or("unknown RNM probe")??,
+                Probe::Real(i) => Some(circuit.rnm.values().nth(i).ok_or("unknown RNM probe")??),
             };
-            values.push((label, Some(value)));
+            values.push((label, value));
         }
         for ((island, _), measures) in decks.iter().zip(&circuit.scalars.groups) {
             for measure in measures {
