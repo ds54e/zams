@@ -2250,3 +2250,36 @@ V1 x 0 4
         assert_eq!(out.matches("op  1 point").count(), 4);
     }
 }
+
+#[test]
+fn issue_1386_plot_suffix_advances_on_name_collision_across_analyses() {
+    let b = Bench::new();
+    b.run(
+        "mixed plots
+v1 in 0 dc 1
+r1 in out 1k
+r2 out 0 1k
+.control
+op
+alter r2 = 3k
+op
+dc v1 0 1 0.5
+alter r2 = 9k
+dc v1 0 1 0.5
+let first = dc2.v(out)[2]
+echo $&first > value
+echo $curplot > names
+set curplot=new
+echo $curplot >> names
+destroy all
+dc v1 0 1 0.5
+echo $curplot >> names
+.endc
+.end",
+    );
+    assert_eq!(b.numbers("value"), [0.75]);
+    assert_eq!(
+        b.read("names").lines().collect::<Vec<_>>(),
+        ["dc3", "unknown3", "dc1"]
+    );
+}

@@ -202,7 +202,7 @@ pub(super) struct State {
     strings: BTreeMap<String, String>,
     plots: BTreeMap<String, Data>,
     current: String,
-    counts: BTreeMap<String, usize>,
+    plot_suffix: usize,
     units: Units,
     pub workers: usize,
     square: bool,
@@ -494,7 +494,7 @@ impl State {
                 },
             )]),
             current: "const".into(),
-            counts: Default::default(),
+            plot_suffix: 1,
             units: if batch { Units::Radians } else { Units::Native },
             workers: 1,
             square: false,
@@ -796,6 +796,18 @@ impl State {
             .unwrap_or_else(|| vec![selected.to_owned()])
     }
 
+    // ngspice shares the suffix across plot types and advances it only
+    // when the proposed name is already in use.
+    fn plot_name(&mut self, kind: &str) -> String {
+        loop {
+            let name = format!("{kind}{}", self.plot_suffix);
+            if !self.plots.contains_key(&name) {
+                return name;
+            }
+            self.plot_suffix += 1;
+        }
+    }
+
     pub(super) fn store<'a>(
         &mut self,
         plot: Plot,
@@ -806,9 +818,7 @@ impl State {
         pending: impl Iterator<Item = (String, &'a measure::Reading<'a>)>,
     ) {
         let kind = run.analysis;
-        let count = self.counts.entry(kind.into()).or_default();
-        *count += 1;
-        let mut name = format!("{kind}{count}");
+        let mut name = self.plot_name(kind);
         let mut data = Data {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             run: index,
@@ -836,10 +846,9 @@ impl State {
         // ngspice makes the integrated noise plot current. Keep the totals
         // accessible from the spectrum as well for direct scalar references.
         if noise && data.scale.axis.len() > 1 {
-            *count += 1;
             let totals = data.integrated_noise();
             self.plots.insert(name, data);
-            name = format!("noise{count}");
+            name = self.plot_name(kind);
             data = totals;
         }
         self.plots.insert(name.clone(), data);
@@ -1064,9 +1073,7 @@ impl State {
                     let mut name = value.to_ascii_lowercase();
                     if name == "new" {
                         self.budget.reserve(1, 0, 0)?;
-                        let count = self.counts.entry("unknown".into()).or_default();
-                        *count += 1;
-                        name = format!("unknown{count}");
+                        name = self.plot_name("unknown");
                         self.plots.insert(
                             name.clone(),
                             Data {
@@ -1495,6 +1502,7 @@ impl State {
                     args.to_ascii_lowercase()
                 };
                 if target == "all" {
+                    self.plot_suffix = 1;
                     self.plots.retain(|name, plot| {
                         if name == "const" {
                             return true;
