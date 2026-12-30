@@ -2250,3 +2250,72 @@ V1 x 0 4
         assert_eq!(out.matches("op  1 point").count(), 4);
     }
 }
+
+#[test]
+fn let_updates_the_visible_vector_before_a_same_named_constant() {
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.op
+.meas dc pk find v(out) at=0
+.control
+let out=0
+let pk=0
+run
+let out=v(out)*2
+let pk=pk*3
+print out pk const.out const.pk
+if out > 0.9
+echo PASS
+else
+echo FAIL
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "out"), [1.]);
+        assert_eq!(printed(out, "pk"), [1.5]);
+        assert_eq!(printed(out, "const.out"), [0.]);
+        assert_eq!(printed(out, "const.pk"), [0.]);
+        assert!(out.contains("PASS") && !out.contains("FAIL"), "{out}");
+    });
+    let plots = "user vector
+V1 out 0 0.5
+.control
+op
+let gain=v(out)
+setplot const
+let gain=0
+setplot op1
+let gain=v(out)*10
+print gain const.gain
+.endc
+.end";
+    both_modes(plots, |_, out| {
+        assert_eq!(printed(out, "gain"), [5.]);
+        assert_eq!(printed(out, "const.gain"), [0.]);
+    });
+}
+
+#[test]
+fn let_updates_each_shadowing_plot_but_a_shared_counter_only_once() {
+    let deck = "stepped
+.param vs=1
+V1 out 0 {vs}
+.step param vs list 1 2
+.control
+let out=0
+let count=0
+op
+let out=v(out)*2
+let count=count+1
+print out
+echo count=$&count
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "out"), [2., 4.]);
+        assert_eq!(out.matches("count=1\n").count(), 1, "{out}");
+    });
+}

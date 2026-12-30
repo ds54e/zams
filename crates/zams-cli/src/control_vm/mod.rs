@@ -851,6 +851,13 @@ impl State {
         self.sweeps.last_mut().unwrap().push(name);
     }
 
+    // Match lookup: a current vector (including a bare probe alias) takes
+    // precedence over a variable initialized before the first analysis.
+    fn uses_const(&self, key: &str) -> bool {
+        self.plots["const"].vars.contains_key(key)
+            && saved_vector(key, |name| self.plots[&self.current].vars.get(name)).is_none()
+    }
+
     fn let_binding(&mut self, args: &str) -> Result<()> {
         let (name, rhs) = args
             .split_once('=')
@@ -863,13 +870,8 @@ impl State {
             return Err(format!("invalid let name {name}").into());
         }
         let current = self.current.clone();
-        // Qualified assignments and existing const variables have a single
-        // destination, including loop counters updated after a stepped run.
-        let plots = if key.contains('.')
-            || self.plots["const"]
-                .vars
-                .contains_key(&key.trim().to_ascii_lowercase())
-        {
+        // A shared loop counter still has one destination after a sweep.
+        let plots = if key.contains('.') || self.uses_const(&key.trim().to_ascii_lowercase()) {
             vec![current.clone()]
         } else {
             self.sweep_plots(&current)
@@ -900,7 +902,7 @@ impl State {
             }
             None => (name.as_str(), None),
         };
-        let default = if self.plots["const"].vars.contains_key(name) {
+        let default = if self.uses_const(name) {
             "const"
         } else {
             &self.current
@@ -943,7 +945,7 @@ impl State {
     fn plot_local(&self, key: &str) -> bool {
         !key.split_once('.')
             .is_some_and(|(plot, _)| self.plots.contains_key(plot))
-            && !self.plots["const"].vars.contains_key(key)
+            && !self.uses_const(key)
             && !matches!(key, "pi" | "j")
     }
 
