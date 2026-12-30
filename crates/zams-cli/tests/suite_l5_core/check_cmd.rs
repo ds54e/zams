@@ -1061,6 +1061,85 @@ xb b cell
 }
 
 #[test]
+fn stat_scope_retains_mismatch_copies_through_lowering() {
+    let dir = Fixture::new();
+    let audit = |file: &str, deck: &str, element: &str| {
+        dir.write(file, deck);
+        let args = ["scope", file, "--variation", "mismatch"];
+        let text = dir.check(&args, 1);
+        assert_eq!(
+            text.matches("collapses parallel copies").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("x1.{element} m=4 collapses")),
+            "{text}"
+        );
+        dir.write(file, &deck.replace(" m=4", " m=1"));
+        dir.check(&args, 0);
+    };
+    for (element, card, model) in [
+        ("r1", "R1 a b rm '1k*(1+0.05*p)'", ".model rm r tc1=1m"),
+        (
+            "r1",
+            "R1 a b rm l=10u w='1u*(1+0.05*p)'",
+            ".model rm r rsh=100",
+        ),
+        (
+            "c1",
+            "C1 a b cm l=10u w='1u*(1+0.05*p)'",
+            ".model cm c cj=1m",
+        ),
+        ("g1", "G1 a b a b '1m*(1+0.05*p)'", ""),
+        ("b1", "B1 a b i='1m*(1+0.05*p)*v(a,b)'", ""),
+        ("f1", "Vs a c 0\nR1 c b 1k\nF1 a b Vs '1+0.05*p'", ""),
+    ] {
+        let deck = format!("copies\n.subckt cell a b\n.param p=agauss(0,1,1)\n{card} m=4\n.ends\nV1 n 0 1\nX1 n 0 cell\n{model}\n.op\n.end\n");
+        audit("copies.sp", &deck, element);
+    }
+    audit(
+        "cap.scs",
+        "simulator lang=spectre
+parameters dv=0
+statistics { mismatch { vary dv dist=gauss std=0.02 } }
+subckt cell (a b)
+R1 (a b) resistor r=1k
+C1 (b 0) capacitor c=1p*(1+dv) m=4
+ends cell
+V1 (in 0) vsource dc=0.7
+X1 (in out) cell
+R9 (out 0) resistor r=2k\n",
+        "c1",
+    );
+}
+
+#[test]
+fn stat_scope_distinguishes_voltage_laws_and_fixed_copies() {
+    let dir = Fixture::new();
+    let deck = "copies
+.subckt cell a b
+.param p=agauss(0,1,1)
+B1 mid b v='(1+0.05*p)*v(a,b)'
+B2 mid b i='1m*v(mid,b)' m=4
+R1 a b rm 1k m=4
+.ends
+V1 n 0 1
+X1 n 0 cell
+.model rm r tc1=1m
+.op
+.end
+";
+    let args = ["scope", "copies.sp", "--variation", "mismatch"];
+    dir.write("copies.sp", deck);
+    dir.check(&args, 0);
+    // Local M is not valid on a voltage output, even during an audit.
+    dir.write("copies.sp", &deck.replace("v(a,b)'", "v(a,b)' m=4"));
+    let out = dir.invoke(&[&["check"][..], &args].concat(), 3);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("M requires a current output"));
+}
+
+#[test]
 fn stat_scope_accepts_statistical_override_of_a_statistical_default() {
     let dir = Fixture::new();
     dir.write(

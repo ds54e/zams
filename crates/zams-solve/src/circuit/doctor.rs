@@ -319,6 +319,13 @@ impl Circuit {
             Some((name.as_str(), gain * (voltage(x, *p) - voltage(x, *n))))
         })
     }
+
+    /// A fixed bias, as opposed to a waveform with the same initial value.
+    pub fn source_is_dc(&self, name: &str) -> bool {
+        self.sweep_source(name)
+            .is_ok_and(|src| matches!(self.core.sources[src.index].2, Source::Dc(_)))
+    }
+
     pub fn source_high(&self, name: &str) -> Option<f64> {
         let i = self.sweep_source(name).ok()?.index;
         Some(match &self.core.sources[i].2 {
@@ -350,7 +357,20 @@ impl Circuit {
     /// those resistors in G+sC would mix transconductance into the load.
     pub fn node_load_capacitances(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
         let matrix = self.capacitance(t, x)?;
-        let mut pins: Vec<_> = (0..matrix.dim()).map(Node).collect();
+        self.project_load_capacitances(x, Some(&matrix))
+    }
+
+    /// Just the BJT and MOS1 loads for callers that reduce other devices
+    /// (e.g. diodes and shared BSIM4 tiles) at their own public terminals.
+    pub fn transistor_load_capacitances(&self, x: &[f64]) -> Result<Vec<f64>> {
+        if x.len() != self.core.init.len() {
+            return Err(error("transistor bias dimension"));
+        }
+        self.project_load_capacitances(x, None)
+    }
+
+    fn project_load_capacitances(&self, x: &[f64], matrix: Option<&Matrix>) -> Result<Vec<f64>> {
+        let mut pins: Vec<_> = (0..x.len()).map(Node).collect();
         for b in &self.core.bjts {
             for (i, outer) in b.external_pins().into_iter().enumerate() {
                 if i != outer {
@@ -377,9 +397,32 @@ impl Circuit {
                 }
             }
         };
-        for i in 0..matrix.dim() {
-            for &(j, value) in matrix.row(i) {
-                add(Node(i), Node(j), value);
+        if let Some(matrix) = matrix {
+            for i in 0..matrix.dim() {
+                for &(j, value) in matrix.row(i) {
+                    add(Node(i), Node(j), value);
+                }
+            }
+        } else {
+            let mut add_device = |dev: &dyn DeviceEval| {
+                let nodes = dev.nodes();
+                let stamp = terminal::stamp(dev, x);
+                for (i, &row) in nodes.iter().enumerate() {
+                    for (j, &col) in nodes.iter().enumerate() {
+                        add(row, col, stamp.jq[i * nodes.len() + j]);
+                    }
+                }
+            };
+            for b in &self.core.bjts {
+                add_device(b.as_ref());
+            }
+            for (_, device) in self.core.sens_devices.ordinary() {
+                if let sens::Device::Mos1(m, _, parts) = device {
+                    add_device(m.as_ref());
+                    for i in parts.channel - parts.junctions..parts.channel {
+                        add_device(self.core.devices[i].0.as_ref());
+                    }
+                }
             }
         }
         // Only the intrinsic Meyer rate equations need reduction here.
@@ -390,6 +433,9 @@ impl Circuit {
                     add(row, col, caps.c[i * caps.nodes.len() + j]);
                 }
             }
+        }
+        if loads.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite load capacitance"));
         }
         Ok(loads)
     }

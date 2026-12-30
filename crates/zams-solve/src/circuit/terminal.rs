@@ -386,7 +386,8 @@ impl CircuitBuilder {
     /// Identify a charge law for terminal inspection. The first `ports`
     /// local entries are plates and controls, followed by private equations.
     pub fn record_charge_device(&mut self, name: &str, index: usize, ports: usize) {
-        self.charge_devices.push((name.to_owned(), index, ports));
+        self.charge_devices
+            .push((name.to_owned(), index, (0..ports).collect()));
     }
 }
 
@@ -405,15 +406,17 @@ impl Circuit {
         time: f64,
     ) -> impl Iterator<Item = (&'a str, Result<TerminalCaps>)> + 'a {
         let mut scratch = AcScratch::default();
-        let mut ext = Vec::new();
-        let mut caps = move |index: usize, ports: usize| {
+        let mut caps = move |index: usize, ext: &[usize]| {
             let dev = self
                 .core
                 .devices
                 .get(index)
                 .ok_or_else(|| error("missing charge device"))?;
             let dev = dev.0.as_ref();
-            if x.len() != self.core.init.len() || ports < 2 || ports > dev.nodes().len() {
+            if x.len() != self.core.init.len()
+                || ext.len() < 2
+                || ext.iter().any(|&i| i >= dev.nodes().len())
+            {
                 return Err(error("invalid charge device dimensions"));
             }
             if !dev.has_nonlinear_charge() {
@@ -425,23 +428,19 @@ impl Circuit {
             check_bias(x, dev.nodes())?;
             scratch.sample(dev, x, time);
             let s = &mut scratch.out;
-            if ext.len() != ports {
-                ext.clear();
-                ext.extend(0..ports);
-            }
             TerminalCaps::new(
                 ext.iter().map(|i| i.to_string()).collect(),
-                dev.nodes()[..ports].to_vec(),
+                ext.iter().map(|&i| dev.nodes()[i]).collect(),
                 CapLaw::Charge,
                 &s.jf,
                 std::mem::take(&mut s.jq),
-                &ext,
+                ext,
             )
         };
         self.core
             .charge_devices
             .iter()
-            .map(move |(name, index, ports)| (name.as_str(), caps(*index, *ports)))
+            .map(move |(name, index, ports)| (name.as_str(), caps(*index, ports)))
     }
 
     /// Intrinsic gate storage missing from the nodal charge Jacobian.

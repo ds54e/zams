@@ -69,6 +69,40 @@ fn oracle(rule: &str, planted: &str, near: &str, unknown: &str, args: &[&str]) {
     check(rule, CLEAN, args, 0);
 }
 #[test]
+fn floating_gate_distinguishes_spectre_vccs_control_pins() {
+    for (pins, gm, code) in [
+        ("0 g in 0", "1u", 1),
+        ("g 0 in 0", "-1u", 1),
+        ("g 0 g 0", "1u", 0),
+        ("g 0 g 0", "-1u", 1),
+        ("0 g g 0", "-1u", 0),
+    ] {
+        let f = Fixture::new("");
+        std::fs::write(
+            f.0.join("gate.scs"),
+            format!(
+                "simulator lang=spectre
+model n mos1 type=n vto=.5
+V1 (vdd 0) vsource dc=1
+VI (in 0) vsource dc=0.5
+G1 ({pins}) vccs gm={gm}
+M1 (vdd g 0 0) n w=1u l=1u
+C1 (g 0) capacitor c=1p
+t1 tran stop=20n\n"
+            ),
+        )
+        .unwrap();
+        let doc = f.deterministic(
+            &["check", "--erc", "gate.scs", "--rules", "floating_gate"],
+            code,
+        );
+        if code == 1 {
+            assert_eq!(doc["checks"].array()[1]["object"].string(), "m1");
+        }
+    }
+}
+
+#[test]
 fn floating_gate() {
     let m = ".model m nmos(level=1 vto=.4)\nMgate vdd g 0 0 m w=1u l=1u";
     oracle(
@@ -146,11 +180,121 @@ RL vdd d 1k
 }
 
 #[test]
+fn level_shifter_checks_nonpositive_signal_highs() {
+    for (low, high, source, drop) in [
+        ("-1.65", "0", "vp", 1.65),
+        ("-3.3", "-1.5", "0", 1.5),
+        ("-1.65", "0.01", "vp", 1.64),
+    ] {
+        for (gate, link) in [
+            ("in", ""),
+            ("gate", "Rpass in gate 1k"),
+            ("gate", "Mpass gate 0 in vp mp w=2u l=0.2u"),
+        ] {
+            let body = format!(
+                ".model mp pmos level=1 vto=-0.4 kp=80u
+VP vp 0 1.65
+Vin in 0 pulse({low} {high} 1n .1n .1n 5n 10n)
+{link}
+MP2 b {gate} {source} {source} mp w=2u l=0.2u"
+            );
+            let doc = check("level_shifter", &body, &[], 1);
+            let hit = &doc["checks"].array()[1];
+            assert_eq!(hit["object"].string(), "mp2");
+            assert!((hit["value"].number() - drop).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn level_shifter() {
     let m = ".model m pmos(level=1 vto=-.3)\nMrecv out gate vdd vdd m w=1u l=1u\nR1 out 0 10k";
     let drive =
         |v: &str| format!("{m}\nVlow l 0 {v}\nMdriver n 0 l l m w=1u l=1u\nRpass n gate 1k");
     oracle("level_shifter", &drive(".699"), &drive(".701"), m, &[]);
+}
+
+#[test]
+fn level_shifter_keeps_the_lowest_gate_domain_through_a_selector() {
+    let mux = ".model mp pmos level=1 vto=-0.4 kp=80u
+VH hi 0 3.3
+VL lo 0 1.2
+VS s 0 0
+VSB sb 0 3.3
+MP2 b c hi hi mp w=2u l=0.2u";
+    let low = "MA c s lo hi mp w=2u l=0.2u";
+    let high = "MB c sb hi hi mp w=2u l=0.2u";
+    for legs in [
+        format!("{low}\n{high}"),
+        format!("{high}\n{low}"),
+        format!("{low}\nEunknown x 0 hi 0 0.8\nRpass x c 1k"),
+        format!("{low}\n{}", high.replace("sb hi", "sb lo")),
+        low.into(),
+    ] {
+        let doc = check("level_shifter", &format!("{mux}\n{legs}"), &[], 1);
+        let hit = doc["checks"]
+            .array()
+            .iter()
+            .find(|c| matches!(&c["object"], Json::String(name) if name == "mp2"))
+            .unwrap();
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+    check("level_shifter", &format!("{mux}\n{high}"), &[], 0);
+    // A gate tied to its own source sees the same selection on both pins.
+    let tied = mux.replace("MP2 b c hi hi", "MP2 b c c c");
+    check(
+        "level_shifter",
+        &format!("{tied}\n{}\n{high}", low.replace("c s", "c 0")),
+        &[],
+        0,
+    );
+}
+
+#[test]
+fn level_shifter_tracks_the_selected_supply_through_a_buffer() {
+    let mux = ".model mp pmos level=1 vto=-0.4 kp=80u
+VH hi 0 3.3
+VL lo 0 1.2
+VS s 0 0
+VSB sb 0 3.3
+MA vx s lo hi mp w=2u l=0.2u
+MB vx sb hi hi mp w=2u l=0.2u
+Vin in 0 pulse(0 3.3 1n .1n .1n 5n 10n)
+MP1 g in vx vx mp w=2u l=0.2u";
+    for (supply, link) in [
+        ("vx", ""),
+        ("measured", "Vm1 vx tap 0\nVm2 measured tap DC 0"),
+    ] {
+        let body = format!("{mux}\n{link}\nMP2 out g {supply} {supply} mp w=2u l=0.2u");
+        check("level_shifter", &body, &[], 0);
+        // A separate pull-up to lo can still leave MP2 on at 3.3 V.
+        let doc = check("level_shifter", &format!("{body}\nRleg lo g 1k"), &[], 1);
+        assert_eq!(doc["summary"]["violations"].number(), 1.);
+        let hit = &doc["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "mp2");
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn level_shifter_ignores_gate_pull_downs_to_return_rails() {
+    for (rail, bias) in [
+        ("0", ""),
+        ("vss", "VSS vss 0 0"),
+        ("vss", "VSS vss 0 DC -1.65"),
+        ("vss", "VSS 0 vss 1.65"),
+    ] {
+        let body = format!(
+            ".model mp pmos level=1 vto=-0.4 kp=80u
+VP vp 0 1.8
+{bias}
+Vin in 0 pulse(0 1.8 1n .1n .1n 5n 10n)
+MP1 g in vp vp mp w=2u l=0.2u
+RPD g {rail} 100k
+MP2 out g vp vp mp w=2u l=0.2u"
+        );
+        check("level_shifter", &body, &[], 0);
+    }
 }
 
 #[test]
@@ -551,6 +695,61 @@ fn dyn_nodecap() {
         &["--cap-max", "1p"],
     );
 }
+#[test]
+fn dyn_nodecap_refers_series_junctions_to_external_pins() {
+    for (device, limit, expected) in [
+        ("D1 a 0 dd\n.model dd d cjo=10p rs=5", "5p", 10e-12),
+        (
+            "J1 a 0 0 jj\n.model jj njf vto=-0.1 beta=1u cgd=10p rd=5",
+            "5p",
+            10e-12,
+        ),
+        (
+            "Q1 vdd a 0 qq\n.model qq npn is=1e-18 cje=1p cjc=5p rb=100",
+            "2p",
+            4.78e-12,
+        ),
+        (
+            "M1 a 0 0 0 nn w=1u l=1u\n.model nn nmos level=1 cbd=10p rd=5",
+            "5p",
+            10e-12,
+        ),
+    ] {
+        for extra in ["", "D9 0 vdd dz\n.model dz d"] {
+            let body = format!("R1 a 0 1k\n{device}\n{extra}");
+            let doc = check(
+                "dyn_nodecap",
+                &body,
+                &["--node", "a", "--cap-max", limit],
+                1,
+            );
+            let hit = &doc["checks"].array()[1];
+            let cap = hit["value"].number();
+            assert!((cap - expected).abs() < 0.01e-12, "{body}: {cap:e}");
+        }
+    }
+}
+#[test]
+fn dyn_nodecap_counts_each_jfet_and_shunt_once() {
+    let body = ".options cshunt=2p
+R1 a 0 1k
+R2 b 0 1k
+J1 a 0 0 j1
+J2 b 0 0 j2
+J3 a 0 0 j3
+.model j1 njf vto=-0.1 beta=1u cgd=3p
+.model j2 njf vto=-0.1 beta=1u cgd=11p rd=5
+.model j3 njf vto=-0.1 beta=1u cgd=7p";
+    // At zero bias Gds = 2 beta |Vto|. The external Cgd contribution
+    // is attenuated twice through RD. The shunt is on the public pin.
+    let b = 2e-12 + 11e-12 / (1.0_f64 + 5. * 2. * 1e-6 * 0.1).powi(2);
+    for (node, expected) in [("a", 12e-12), ("b", b)] {
+        let doc = check("dyn_nodecap", body, &["--node", node, "--cap-max", "0"], 1);
+        let cap = doc["checks"].array()[1]["value"].number();
+        assert!((cap - expected).abs() < 1e-20, "{node}: {cap:e}");
+    }
+}
+
 #[test]
 fn dyn_nodecap_keeps_meyer_storage_in_mixed_decks() {
     for extra in [
@@ -1033,7 +1232,7 @@ fn nodecap_reduces_derivative_rows_at_each_bias() {
         assert!(hit["t_s"].number() > 1e-9);
         assert!((1.5e-12..1.6e-12).contains(&hit["value"].number()));
     }
-    // A diode selects the full Jacobian. Count each direct Q stamp only once.
+    // Count each direct Q stamp only once in a mixed deck.
     let mixed = deck.replace(
         law,
         &format!("{law}\nC3 b 0 0.2p\nC4 b 0 q='0.3p*v(b)'\nD1 0 in d\n.model d d"),

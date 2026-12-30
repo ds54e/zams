@@ -467,7 +467,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .get(p.name)
                     .copied()
                     .unwrap_or_else(|| c.source_high(p.name).or(Some(v)));
-                if let Some(high) = high {
+                if let Some(high) = high.filter(|v| v.is_finite()) {
                     domains.insert(a, high);
                 } else {
                     report.missing(LEVEL, p, "a finite high level");
@@ -663,16 +663,28 @@ fn reach_avoiding<'a>(
     start: impl IntoIterator<Item = &'a str>,
     rails: &BTreeSet<&str>,
 ) -> BTreeSet<&'a str> {
+    reach_until(graph, start, rails).0
+}
+
+// Return the reachable nodes before the boundary and whether any path hit it.
+fn reach_until<'a>(
+    graph: &Graph<'a>,
+    start: impl IntoIterator<Item = &'a str>,
+    boundary: &BTreeSet<&str>,
+) -> (BTreeSet<&'a str>, bool) {
     let mut todo: Vec<_> = start.into_iter().collect();
     let mut visited = BTreeSet::new();
+    let mut hit = false;
     while let Some(node) = todo.pop() {
-        if !rails.contains(node) && visited.insert(node) {
+        if boundary.contains(node) {
+            hit = true;
+        } else if visited.insert(node) {
             if let Some(next) = graph.get(node) {
                 todo.extend(next);
             }
         }
     }
-    visited
+    (visited, hit)
 }
 fn link<'a>(edges: &mut Graph<'a>, a: &'a str, b: &'a str) {
     edges.entry(a).or_default().push(b);
@@ -834,6 +846,7 @@ fn source_links<'a>(
     parts: &[Part<'a>],
     links: &mut Vec<(&'a str, &'a str)>,
     unknown: &mut BTreeSet<&'a str>,
+    meters: &mut Graph<'a>,
 ) {
     let mut resolved = BTreeSet::new();
     for e in deck.elements() {
@@ -845,6 +858,7 @@ fn source_links<'a>(
                     _ => None,
                 };
                 if dc == Some(0.) {
+                    link(meters, a, b);
                     links.extend([(a.as_str(), b.as_str()), (b.as_str(), a.as_str())]);
                     resolved.insert(e.name.as_str());
                 }
@@ -895,13 +909,14 @@ fn static_checks<'a>(
     deck: &'a deck::LoadedDeck,
     c: &Circuit,
     rails: &BTreeMap<&str, f64>,
-    mut domains: BTreeMap<&'a str, f64>,
+    highs: BTreeMap<&'a str, f64>,
     out: &mut Report,
 ) {
     let mut graph = Graph::new();
     let mut drivers = Vec::new();
     let mut unknown = BTreeSet::new();
-    source_links(deck, parts, &mut drivers, &mut unknown);
+    let mut meters = Graph::new();
+    source_links(deck, parts, &mut drivers, &mut unknown, &mut meters);
     unknown.retain(|node| !rails.contains_key(node));
     let mut unresolved = Vec::new();
     for p in parts {
@@ -962,27 +977,23 @@ fn static_checks<'a>(
         }
     }
     let floating = c.unreferenced_nodes();
-    // Propagate high levels from supply pins through pull-ups and passive nets.
-    loop {
-        let mut changed = false;
-        for &(a, b) in &drivers {
-            if rails.contains_key(b) {
-                continue;
-            }
-            // A second, lower supply cannot establish the domain when
-            // another source of unknown swing also reaches this node.
-            if unknown.contains(a) {
-                changed |= unknown.insert(b);
-            }
-            if let Some(&v) = domains.get(a) {
-                if v > domains.get(b).copied().unwrap_or(0.) {
-                    domains.insert(b, v);
-                    changed = true;
-                }
-            }
+    // Walk upstream from each pin. Fixed rails end a path, and the visited
+    // set bounds the walk even for cyclic pass networks.
+    assert!(highs.values().all(|v| v.is_finite()));
+    let mut upstream = Graph::new();
+    for (from, to) in drivers {
+        if !rails.contains_key(to) {
+            upstream.entry(to).or_default().push(from);
         }
-        if !changed {
-            break;
+    }
+    // A nonpositive DC rail can supply a receiver, but a pull-down to it
+    // is not a logic high. Waveforms can have a real zero or negative high.
+    let mut returns = BTreeSet::from(["0"]);
+    for p in parts.iter().filter(|p| p.kind == 'v') {
+        if let [pin, "0"] | ["0", pin] = *p.pins.as_slice() {
+            if highs.get(pin).is_some_and(|&v| v <= 0.) && c.source_is_dc(p.name) {
+                returns.insert(pin);
+            }
         }
     }
     for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
@@ -1000,22 +1011,53 @@ fn static_checks<'a>(
             }
         }
         let Some(model) = &p.mos else { continue };
-        if gate == "0" || model.kind != MosType::Pmos {
+        if model.kind != MosType::Pmos || gate == "0" || !out.rules.contains_key(&LEVEL) {
             continue;
         }
-        let ends = [p.pins[0], p.pins[2]];
-        let receiver = ends
-            .iter()
-            .filter_map(|pin| domains.get(pin).copied())
-            .reduce(f64::max);
-        let (Some(&driver), Some(receiver)) = (domains.get(gate), receiver) else {
+        // Either diffusion can supply a pass gate. Trace each side without
+        // crossing the receiver itself, so a lower, independent rail on
+        // the other side can still drive the gate.
+        let (d, s) = (p.pins[0], p.pins[2]);
+        let mut supplies = BTreeSet::new();
+        let mut tracking = BTreeSet::new();
+        let mut receiver = None;
+        for (end, other) in [(d, s), (s, d)] {
+            let mut blocked = BTreeSet::from([other]);
+            blocked.remove(end);
+            let side = reach_avoiding(&upstream, [end], &blocked);
+            let high = side
+                .iter()
+                .filter_map(|n| highs.get(n).copied())
+                .reduce(f64::max);
+            supplies.extend(side);
+            if high > receiver {
+                tracking.clear();
+                receiver = high;
+            }
+            if high == receiver {
+                tracking.extend(reach(&meters, [end]));
+            }
+        }
+        // A high derived from the receiver's own selected supply tracks
+        // that supply. Cut every path through it, including meter aliases.
+        let (inputs, tracks) = reach_until(&upstream, [gate], &tracking);
+        let driver = inputs
+            .difference(&returns)
+            .filter_map(|n| highs.get(n).copied())
+            .reduce(f64::min);
+        let Some(driver) = driver else {
+            // Distinguish a tracking or tied-low gate from an undriven one.
+            if !inputs.is_disjoint(&unknown) || (!tracks && inputs.is_disjoint(&returns)) {
+                out.missing(LEVEL, p, "resolved supply domain");
+            }
+            continue;
+        };
+        let Some(receiver) = receiver else {
             out.missing(LEVEL, p, "resolved supply domain");
             continue;
         };
-        // A known receiver rail is a lower bound on its highest supply.
-        // Another leg can only increase the drop, unless the gate itself
-        // has an unresolved driver.
-        if !unknown.contains(gate) && driver > 0. && receiver > driver {
+        // An unknown leg can only increase the worst known drop.
+        if receiver > driver {
             let Some(threshold) = model.threshold else {
                 out.missing(LEVEL, p, "PMOS threshold");
                 continue;
@@ -1032,7 +1074,7 @@ fn static_checks<'a>(
                 continue;
             }
         }
-        if unknown.contains(gate) || ends.iter().any(|pin| unknown.contains(pin)) {
+        if !inputs.is_disjoint(&unknown) || !supplies.is_disjoint(&unknown) {
             out.missing(LEVEL, p, "resolved supply domain");
         }
     }
@@ -1077,28 +1119,19 @@ fn add_caps(values: &mut [f64], caps: &TerminalCaps) {
 }
 
 fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>> {
-    // The full Jacobian includes direct Q stamps, but C= and behavioral
-    // ddt currents put their charge on private derivative rows. Refer those
-    // rows back to the public terminals with the same reduction as captab.
-    // A reduced terminal admittance can look inductive with access
-    // resistance. Use the actual charge plates for the load limit.
-    let full = c.has_transistor_access_resistors()
-        || parts
-            .iter()
-            .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
-    let mut values = if full {
-        c.node_load_capacitances(t, x)?
+    // Refer each device to its public pins before summing. A diagonal
+    // of the global Jacobian would miss charge behind series resistance.
+    // For BJTs and MOS1 with access resistors, use intrinsic charge
+    // plates. Reducing the channel admittance would also fold in gm.
+    let intrinsic = c.has_transistor_access_resistors();
+    let mut values = if intrinsic {
+        c.transistor_load_capacitances(x)?
     } else {
         vec![0.; x.len()]
     };
     for (name, caps) in c.charge_caps(x, t) {
         let caps = caps.map_err(|e| format!("{name}: {e}"))?;
-        if !full || caps.reduction == zams_solve::Reduction::Schur1 {
-            add_caps(&mut values, &caps);
-        }
-    }
-    if full {
-        return Ok(values);
+        add_caps(&mut values, &caps);
     }
     for &(p, n, cap) in c.fixed_capacitors() {
         if p != n {
@@ -1120,10 +1153,13 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
                 }
                 c.osdi_caps(i, x)
             }
+            Stamp::Primitive(_) if intrinsic && matches!(p.kind, 'm' | 'q') => continue,
             Stamp::Primitive(_) if p.kind == 'm' => {
                 mos.next().ok_or("missing MOS1 stamp")?.map(|p| p.caps)
             }
             Stamp::Primitive(i) if p.kind == 'q' => c.bjt_point(i, x).map(|p| p.caps),
+            Stamp::Primitive(i) if p.kind == 'd' => c.diode_caps(i, x),
+            Stamp::Jfet(i, _) | Stamp::Primitive(i) if p.kind == 'j' => c.jfet_caps(i, x),
             _ => continue,
         };
         let caps = caps.map_err(|e| format!("{}: {e}", p.name))?;

@@ -20,6 +20,9 @@ pub(crate) mod poly;
 pub(crate) mod resistance;
 pub(crate) mod table;
 
+// A local M has its own draw index, separate from the source coefficients.
+pub(crate) const SOURCE_M_INDEX: usize = usize::MAX;
+
 #[derive(PartialEq)]
 pub enum Control {
     Voltage {
@@ -731,7 +734,7 @@ impl Extra {
             };
         // TABLE reserves the same draw index for its own M option.
         let multiplier_value = |s: &str| -> Result<f64> {
-            let m = coefficient(usize::MAX, s)
+            let m = coefficient(SOURCE_M_INDEX, s)
                 .map_err(|e| format!("{name}: invalid multiplier m: {e}"))?;
             if !m.is_finite() || m <= 0. {
                 return Err(
@@ -813,7 +816,7 @@ impl Extra {
                         // fields and applies M to each ordinate before fitting.
                         let scale = std::cell::Cell::new(1.);
                         card.expression(kind == b'g', |i, s| {
-                            if i == usize::MAX {
+                            if i == SOURCE_M_INDEX {
                                 let m = multiplier_value(s)?;
                                 scale.set(m);
                                 return Ok(m);

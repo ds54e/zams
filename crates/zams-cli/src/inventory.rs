@@ -12,7 +12,7 @@ use zams_solve::{voltage, ChannelDrive, Circuit, MosType, SourceLine, SpiceEleme
 // particular neither OSDI nor the built-in BSIM4 evaluator owns a MOS1 slot.
 pub enum Stamp<'a> {
     Primitive(usize),
-    Jfet(Box<dyn Fn([f64; 3]) -> ChannelDrive>),
+    Jfet(usize, Box<dyn Fn([f64; 3]) -> ChannelDrive>),
     Osdi(usize),
     Bsim4(Rc<Bsim4Probe<'a>>),
 }
@@ -79,6 +79,17 @@ fn ltra_resistance(deck: &LoadedDeck, e: &SpiceElement) -> Option<f64> {
     (r.is_finite() && r > 0.).then_some(r)
 }
 
+// Only a VCCS sensing its own terminal difference is a conductance.
+fn vccs_conductance(p: &str, n: &str, cp: &str, cn: &str, gain: f64) -> Option<f64> {
+    if (p, n) == (cp, cn) {
+        Some(gain)
+    } else if (p, n) == (cn, cp) {
+        Some(-gain)
+    } else {
+        None
+    }
+}
+
 pub fn parts<'a>(
     deck: &'a LoadedDeck,
     c: Option<&Circuit>,
@@ -100,7 +111,7 @@ pub fn parts<'a>(
         } else {
             None
         };
-        (Stamp::Primitive(index), mos)
+        (index, mos)
     };
     let mut probes = BTreeMap::new();
     let mut parts = vec![];
@@ -119,11 +130,12 @@ pub fn parts<'a>(
             });
             (Stamp::Bsim4(probe.clone()), Some(mos))
         } else if e.kind == 'j' && c.is_some() {
-            // A device with private RD/RS rows has no external-only probe.
-            // Keep the ordinary missing-sample path for that case.
+            // Both variants occupy a JFET charge slot. Private RD/RS
+            // rows only prevent the external-only channel probe.
+            let (i, _) = primitive(e.kind);
             match deck.jfet_channel_drive(e) {
-                Ok(channel) => (Stamp::Jfet(Box::new(channel)), None),
-                Err(_) => primitive(e.kind),
+                Ok(channel) => (Stamp::Jfet(i, Box::new(channel)), None),
+                Err(_) => (Stamp::Primitive(i), None),
             }
         } else if c.is_some() && osdi_instance(deck, e) {
             // Assembly order is authoritative. Probe aliases are for user
@@ -132,7 +144,8 @@ pub fn parts<'a>(
             native += 1;
             (Stamp::Osdi(i), None)
         } else {
-            primitive(e.kind)
+            let (i, mos) = primitive(e.kind);
+            (Stamp::Primitive(i), mos)
         };
         let mut pins: Vec<_> = e.nodes.iter().map(String::as_str).collect();
         let mut kind = if mos.is_some() { 'm' } else { e.kind };
@@ -150,6 +163,13 @@ pub fn parts<'a>(
                 }
             }
         }
+        let scalar = || e.args.first().and_then(|s| crate::expr::scalar(s).ok());
+        let value = match (e.kind, pins.as_slice()) {
+            ('o', _) => ltra_resistance(deck, e),
+            ('g', [p, n, cp, cn]) => scalar().and_then(|g| vccs_conductance(p, n, cp, cn, g)),
+            ('g', _) => None,
+            _ => scalar(),
+        };
         parts.push(Part {
             name: &e.name,
             kind,
@@ -157,11 +177,7 @@ pub fn parts<'a>(
             loc: e.location.as_ref(),
             stamp,
             mos,
-            value: if e.kind == 'o' {
-                ltra_resistance(deck, e)
-            } else {
-                e.args.first().and_then(|s| crate::expr::scalar(s).ok())
-            },
+            value,
             law: None,
         });
     }
@@ -210,17 +226,10 @@ pub fn parts<'a>(
                 control: Control::Voltage { p: cp, n: cn, td },
                 gain,
             } => {
-                // Only an instantaneous VCCS sensing its own terminal
-                // difference has a two-terminal conductance. Keep the
-                // controlled stamp for its signed branch current.
                 let g = if td.is_some_and(|delay| delay > 0.) {
                     None
-                } else if (p, n) == (cp, cn) {
-                    Some(*gain)
-                } else if (p, n) == (cn, cp) {
-                    Some(-gain)
                 } else {
-                    None
+                    vccs_conductance(p, n, cp, cn, *gain)
                 };
                 (name, 'g', vec![p, n], None, g)
             }
@@ -258,14 +267,14 @@ pub fn parts<'a>(
             ),
             _ => continue,
         };
-        let (stamp, mos) = primitive(kind);
+        let (i, mos) = primitive(kind);
         parts.push(Part {
             name,
             kind,
             pins,
             law,
             value,
-            stamp,
+            stamp: Stamp::Primitive(i),
             mos,
             loc: loc.as_ref(),
         });
@@ -448,7 +457,7 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
             };
             let index = match &p.stamp {
                 Stamp::Primitive(i) => *i,
-                Stamp::Jfet(probe) => {
+                Stamp::Jfet(_, probe) => {
                     let [d, g, s] = p.pins.as_slice() else {
                         return Sample::default();
                     };

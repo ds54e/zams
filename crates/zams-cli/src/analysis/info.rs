@@ -195,6 +195,10 @@ fn rows(
                 )
             }
         } else if element.is_some_and(|e| deck.builtin_bsim4_instance(e)) {
+            if kind == Kind::Captab {
+                // charge_caps reduces the whole lane group once, including shared pins.
+                continue;
+            }
             return Err(format!("{path}: BSIM4 device info requires bsim4_ecl.osdi").into());
         } else if let Some(e) = element.filter(|e| e.kind == 'j' && kind == Kind::Oppoint) {
             // Captab handles JFET storage separately, including omissions.

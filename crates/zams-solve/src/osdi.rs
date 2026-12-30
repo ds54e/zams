@@ -290,6 +290,7 @@ struct NativeBsim4 {
 }
 
 struct Bsim4Instance {
+    name: String,
     params: Bsim4Params<f64>,
     rows: [Node; 9],
     fingerprint: u64,
@@ -343,8 +344,8 @@ impl CircuitBuilder {
         model: &[(String, f64)],
         mut instance: Vec<(String, f64)>,
         terminals: &[Node],
-        temp_c: f64,
-        tnom_c: Option<f64>,
+        (temp_c, tnom_c): (f64, Option<f64>),
+        path: Option<&str>,
     ) -> Result<()> {
         Bsim::Bsim4.check_terminals(terminals)?;
         if terminals
@@ -391,6 +392,7 @@ impl CircuitBuilder {
             db.unwrap_or(b),
         ];
         self.libraries.native_bsim4.pending.push(Bsim4Instance {
+            name: path.unwrap_or(descriptor).to_owned(),
             params,
             rows,
             fingerprint: digest.0,
@@ -408,8 +410,26 @@ impl CircuitBuilder {
                 gmin,
                 self.libraries.native_bsim4.counts.clone(),
             ));
-            self.register_device(None, batch.clone(), true);
+            // Keep the solver's lane order and checkpoint layout. Public pins
+            // can follow private rows from earlier lanes and may be shared.
+            let mut ports: Vec<_> = batch
+                .lanes
+                .iter()
+                .flat_map(|lane| &lane[..4])
+                .copied()
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+            let index = self.register_device(None, batch.clone(), true);
             self.libraries.bsim4_batches.push(batch);
+            if ports.len() >= 2 {
+                let names = group
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.charge_devices.push((names, index, ports.into()));
+            }
         }
     }
 }
@@ -1939,8 +1959,14 @@ impl CircuitBuilder {
                         "expected numeric BSIM4 instance parameter {name}"
                     )));
                 }
-                return self
-                    .add_native_bsim4(descriptor, numeric, instance, terminals, temp_c, *tnom_c);
+                return self.add_native_bsim4(
+                    descriptor,
+                    numeric,
+                    instance,
+                    terminals,
+                    (temp_c, *tnom_c),
+                    path,
+                );
             }
         };
         let lib = &card.library;
