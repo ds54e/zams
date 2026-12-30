@@ -4434,6 +4434,43 @@ fn parenthesized_rf_port_terminals_connect_to_matched_load() {
 }
 
 #[test]
+fn subcircuit_multiplier_scales_rf_port_impedance_once() {
+    let bench = Bench::new();
+    for card in [
+        "P1 a 0 port=1 z0=50 dc=1",
+        "V1 a 0 DC 1 AC 1 portnum 1 z0 50",
+    ] {
+        let deck = format!(
+            "parallel ports
+.subckt term a
+{card}
+.ends
+.subckt pair a
+Xterm a term m=2
+.ends
+X1 out pair m=3
+R1 out 0 50
+.end"
+        );
+        let bias = success(bench.analysis("op", "term.sp", &deck, &[]));
+        close(cell(&bias, 0, "v(out)"), 6. / 7.);
+        let matched = deck.replace("m=3", "m=1").replace("out 0 50", "out 0 25");
+        let sp = success(bench.run("term.sp", &matched, &["--start", "1meg"]));
+        close(cell(&sp, 0, "s11_re"), 0.);
+        close(cell(&sp, 0, "s11_im"), 0.);
+        if card.starts_with('V') {
+            let ac = success(bench.analysis(
+                "ac",
+                "term.sp",
+                &matched,
+                &["--probe", "v(out)", "--start", "1meg"],
+            ));
+            close(csv(&ac)[0][1], 0.5);
+        }
+    }
+}
+
+#[test]
 fn nport_local_and_inherited_m_scale_each_reference_once() {
     let bench = Bench::new();
     fs::write(

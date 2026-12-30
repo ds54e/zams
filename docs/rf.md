@@ -35,6 +35,8 @@ On a voltage source, `portnum` or `z0` identifies an RF port. For example,
 `V1 in 0 DC 0 AC 1 portnum 1 z0 50` specifies both. The two options accept
 spaces or `=` in either order. The default is 50 Ω. Port noise options on a
 plain voltage source are an error. SP excites each selected port in turn.
+A SPICE subcircuit instance with `m` parallel copies divides each port's
+reference impedance by `m` and preserves its open-circuit drive.
 DC and AC drive the port through its impedance. Without
 `.ac` or a grid override, `zams ac` uses the `.sp` grid for these ports.
 

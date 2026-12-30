@@ -12853,6 +12853,9 @@ impl<'a> Expansion<'a> {
                 None
             };
             if let Some(mut port) = port {
+                // Parallel copies share one open-circuit drive. Use their
+                // combined resistance for bias, AC, noise and wave references.
+                port.z0 /= scope.multiplier;
                 if port.source_ac.is_some() && scope.path.is_empty() {
                     if let Some(bias) = self.sources.passive_value(&c) {
                         port.dc = scope.value(bias, key).map_err(|e| located(l, e))?;
