@@ -452,6 +452,12 @@ fields!(Params {
 }, junction:Junction[2]);
 
 impl Params<f64> {
+    /// Channel charge corresponding to one voltage tolerance. CoxWL
+    /// already includes NF, while MQ includes the parallel multiplier.
+    pub(super) fn access_charge_atol(&self, vntol: f64) -> f64 {
+        (self.mq * self.coxwl * vntol).abs()
+    }
+
     /// Active private rows in tile order (D', S', B', SB, DB).
     pub(super) fn private_rows(&self) -> [bool; 5] {
         let body = self.body == 1.;

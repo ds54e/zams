@@ -362,6 +362,12 @@ impl CircuitBuilder {
             .map(|active| active.then(|| self.private_node()));
         let [d, g, s, b] = [terminals[0], terminals[1], terminals[2], terminals[3]];
         let [di, si, bi, sb, db] = private;
+        // A stiff access resistor can hold D' or S' within VNTOL of
+        // ground while the net terminal charge crosses zero. Give the
+        // Gear charge stencil a local absolute scale on those rows only.
+        for node in [di, si].into_iter().flatten() {
+            self.charge_atol(node, params.access_charge_atol(self.newton_tolerances()[2]));
+        }
         let rows = [
             d,
             g,

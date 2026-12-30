@@ -6572,6 +6572,35 @@ fn ngspice_verification_keeps_source_steps_out_of_parameters() {
     assert!(explicit.contains(".param vdd=2e0"), "{explicit}");
 }
 
+#[test]
+fn issue_1755_gear_advances_past_bsim4_access_node_edges() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("bench.sp"),
+        "CMOS inverter, gear, tnoimod=1
+.model n nmos level=54 vth0=.45 tnoimod=1
+.model p pmos level=54 vth0=-.45 u0=.01 tnoimod=1
+vdd dd 0 1.8
+va a 0 pulse(0 1.8 .5n 50p 50p 2n 4n)
+mp y a dd dd p l=.18u w=1.8u ad=.72p as=.72p pd=4.4u ps=4.4u
+mn y a 0 0 n l=.18u w=.9u ad=.36p as=.36p pd=2.6u ps=2.6u
+cl y 0 5f
+.options method=gear
+.tran 5p 8n
+.meas tran v1 find v(y) at=1.7n
+.meas tran v2 find v(y) at=3.7n
+.end",
+    )
+    .unwrap();
+    let (csv, log) = f.repeatable(&["sim", "bench.sp", "--probe", "v(y)"]);
+    for (name, expected, tolerance) in [("v1 = ", 1.0009e-9, 1e-11), ("v2 = ", 1.8, 1e-6)] {
+        let value = log_field(&log, name).parse::<f64>().unwrap();
+        assert!((value - expected).abs() < tolerance, "{log}");
+    }
+    let last = csv.lines().last().unwrap().split_once(',').unwrap().0;
+    assert_eq!(last.parse::<f64>().unwrap(), 8e-9);
+}
+
 #[cfg(unix)]
 #[test]
 fn ngspice_verification_maps_be_to_first_order_gear() {
