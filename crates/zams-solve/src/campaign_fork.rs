@@ -406,7 +406,7 @@ impl ForkWatchCampaign {
 
     pub fn node(&self, name: &str) -> Result<Node> {
         self.circuit
-            .node(name)
+            .probe_node(name)
             .ok_or_else(|| error(format!("unknown campaign node {name}")))
     }
 

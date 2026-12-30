@@ -19417,3 +19417,95 @@ t tran stop=1m step=100u"
         close(voltage(csv.lines().last().unwrap()), last, 1e-12);
     }
 }
+
+#[test]
+fn issue_1433_external_terminals_reach_extracted_internal_names() {
+    for (local, reference) in [("m:1", "m:1"), ("vp.n1", "vp.n1"), ("vp.n1", "vp%2en1")] {
+        let deck = Deck::new(&format!(
+            "extracted
+V1 in 0 1
+Rq x1.{reference} z 1k
+R9 z 0 1k
+X1 in out cell
+.subckt cell a b
+R1 a {local} 1k
+R2 {local} b 1k
+.ends
+R3 out 0 1k
+E1 y 0 x1.{reference} 0 2
+.end"
+        ));
+        let csv = output(deck.run_exact("dc", &["--probe", "v(z),v(y)"]));
+        let row = csv.lines().nth(1).unwrap();
+        assert_eq!(row, "0.25,1", "{local}: {csv}");
+    }
+}
+
+#[test]
+fn issue_1433_dotted_instance_probes_and_fork_names() {
+    let deck = Deck::new(
+        "bias
+V1 in 0 1 ac 1
+X1.0 in cell
+.subckt cell a
+R1 a b 1k
+C1 b 0 1n
+R2 b 0 1k
+.ends
+.nodeset v(X1.0.b)=0.5
+.ic v(X1.0.b)=0.2
+.tran 0.1u 1u
+.noise v(X1.0.b) v1 lin 1 1k 1k
+.sens v(X1.0.b)
+.end",
+    );
+    output(deck.run("sim", &["--probe", "v(x1.0.b)"]));
+    for cmd in ["sens", "noise"] {
+        output(deck.run(cmd, &[]));
+    }
+    deck.write("fork.sp", "fork\n.param rr=10k\nV1 in 0 1\nR1 in a.n3 {rr}\nC1 a.n3 0 10p\nR2 a.n3 0 100k\n.tran 20n 2u\n.end");
+    let fork = |probe: &str| {
+        output(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&deck.0)
+                .args([
+                    "fork", "campaign", "fork.sp", "--at", "1u", "--branch", "rr=20k", "--probe",
+                    probe,
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(fork("v(a.n3)"), fork("v(a%2en3)"));
+}
+
+#[test]
+fn issue_1433_spef_coupling_and_aging_use_dotted_names() {
+    let deck = Deck::new(
+        "coupling\nV1 in 0 ac 1\nR1 in out 1k\nR2 out 0 1k\nR3 q.b 0 1\n.ac lin 1 1meg 1meg\n.end",
+    );
+    deck.write(
+        "wire.spef",
+        "*SPEF\n*C_UNIT 1 PF\n*D_NET out 600\n*CAP\n1 out q\\.b 600\n*END",
+    );
+    let csv = output(deck.run("ac", &["--parasitics", "wire.spef", "--probe", "v(out)"]));
+    let mag: f64 = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(3)
+        .unwrap()
+        .parse()
+        .unwrap();
+    close(
+        mag,
+        0.5 * ((1. + (std::f64::consts::TAU * 6e-4).powi(2))
+            / (1. + (501. * std::f64::consts::TAU * 6e-4).powi(2)))
+        .sqrt(),
+        1e-12,
+    );
+    deck.write("test.sp", "aging\nV1 in 0 .7\nV2 dd 0 1.8\nR1 dd out 1k\nM.1 out in 0 0 n w=10u l=1u\n.model n nmos(level=1 vto=.3 kp=200u)\n.end");
+    let aging = |device: &str| output(deck.run("aging", &["--sens", "--device", device]));
+    assert_eq!(aging("M.1"), aging("m%2e1"));
+}

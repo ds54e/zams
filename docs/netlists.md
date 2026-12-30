@@ -250,7 +250,7 @@ Node shunts can change the solved bias and the current drawn from a supply.
 MOS1 saves and `dc --gm-id` tables use that bias and exclude the shunts
 from the transistor's pin currents, conductances and capacitances.
 
-`x1.b` reaches node `b` inside local instance `x1`. Nested calls inherit caller parameters. Local parameters and arguments override them. In a formal default `r={r*2}` the right-hand `r` reads the caller. SPICE expressions use the mathematical constant `pi` unless a parameter of that name is in scope.
+`x1.b` reaches node `b` inside local instance `x1`. The local net can contain dots or colons, as in `x1.vp.n1` and `x1.m:1`. Use `x1.vp%2en1` to make the literal dot explicit. Nested calls inherit caller parameters. Local parameters and arguments override them. In a formal default `r={r*2}` the right-hand `r` reads the caller. SPICE expressions use the mathematical constant `pi` unless a parameter of that name is in scope.
 
 Spectre evaluates every subcircuit argument in the caller's scope, including the multiplier `m`. With `wn=1` in the caller, `x1 (n p) stage wn=wn*4 wp=wn*8` passes 4 and 8 in either argument order. On a SPICE `X` card, an earlier argument can supply a value to a later expression.
 

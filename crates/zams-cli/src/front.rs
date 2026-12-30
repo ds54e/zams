@@ -8707,7 +8707,8 @@ impl Scope {
         if globals.contains(n) {
             return ScopedName::flat(&zams_solve::escape_spice_name(n));
         }
-        if zams_solve::spice_terminal_instance(n).is_some_and(|head| self.instances.contains(head))
+        if n.split_once('.')
+            .is_some_and(|(head, tail)| !tail.is_empty() && self.instances.contains(head))
         {
             return ScopedName::flat(&self.path_to(n));
         }

@@ -189,13 +189,14 @@ pub(super) fn run(path: &Path, flags: &Flags, params: Vec<String>, workers: usiz
     };
     let (block, output) = block(&mut deck, probe)?;
     let elements = deck.elements();
+    let selected_device = flags
+        .get("--device")
+        .map(|name| deck.element_name(name))
+        .transpose()?;
     let device = elements
         .iter()
         .position(|e| {
-            e.kind == 'm'
-                && flags
-                    .get("--device")
-                    .is_none_or(|name| e.name.eq_ignore_ascii_case(name))
+            e.kind == 'm' && selected_device.is_none_or(|name| e.name.eq_ignore_ascii_case(name))
         })
         .ok_or("unknown MOS1 for --device")?;
     let result = aging_adjoint(

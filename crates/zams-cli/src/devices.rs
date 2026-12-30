@@ -1284,6 +1284,16 @@ pub fn stamp(
     }
     for (index, (e, location)) in extra.iter().enumerate() {
         let loc = location.as_ref();
+        // Primitive terminals are already bound. A voltage control can
+        // spell the local component of a qualified probe with literal dots.
+        let control_node = |b: &mut CircuitBuilder, name: &str| {
+            if name.contains('.') {
+                if let Some(node) = b.probe_node(name) {
+                    return node;
+                }
+            }
+            b.node_at(name, loc)
+        };
         let control_branch = |b: &CircuitBuilder, name: &str, control: &str| {
             b.lookup_branch(control)
                 .map_err(|err| crate::front::located_at(loc, format!("{name}: {err}")))
@@ -1389,7 +1399,7 @@ pub fn stamp(
                 } else {
                     [b.node_at(p, loc), b.node_at(n, loc)]
                 };
-                let input = input.each_ref().map(|s| b.node_at(s, loc));
+                let input = input.each_ref().map(|s| control_node(b, s));
                 transfer.stamp(b, output, input);
             }
             Extra::Linear {
@@ -1407,7 +1417,7 @@ pub fn stamp(
                 };
                 let (cp, cn) = match control {
                     Control::Voltage { p, n, td } => {
-                        let (cp, cn) = (b.node_at(p, loc), b.node_at(n, loc));
+                        let (cp, cn) = (control_node(b, p), control_node(b, n));
                         if let Some(td) = td.filter(|td| *td > 0.) {
                             let tap = b.delay_tap(td)?;
                             b.vccs(tap.a, GROUND, cp, cn, -1.);
@@ -1516,7 +1526,7 @@ pub fn stamp(
                         Expr::Input(i)
                     };
                     let (p, n) = match e {
-                        Expr::Voltage(p, n) => (b.node_at(p, loc), b.node_at(n, loc)),
+                        Expr::Voltage(p, n) => (control_node(b, p), control_node(b, n)),
                         Expr::Current(n) => {
                             uses_current = true;
                             (control_branch(b, name, n)?, GROUND)
