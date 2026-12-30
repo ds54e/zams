@@ -269,7 +269,7 @@ SPICE `nmos` and `pmos` default to level 1. MOS1 adds flicker to channel thermal
 
 Append `ON` or `OFF` to a voltage switch model name on the instance to initialize inside the hysteresis band. Negative `VH` or `IH` selects a tanh conductance transition with that absolute half-width and `ROFF` or `RON` outside.
 
-Unknown or invalid options fail. Compatibility options such as `acct` and `klu` warn and have no effect. `post` and `probe` preserve output format. Use `itl1` for the DC Newton iteration limit, `rshunt` or `cshunt` for resistance or capacitance from each named node to ground and `defw` for default MOS1 width. Replace unsupported ngspice `rseries` with explicit series resistors.
+Unknown or invalid options fail. Compatibility options such as `acct` and `klu` warn and have no effect. `post` and `probe` preserve output format. Use `itl1` for the DC Newton iteration limit, `rshunt` or `cshunt` for resistance or capacitance from each named node to ground and `defw` for default MOS1 width. The specialized models in `aging --sens`, `fom sram`, `fom comparator` and `swcap --mode swcap` reject global shunts. For `aging --sens`, use explicit resistor or capacitor cards. Replace unsupported ngspice `rseries` with explicit series resistors.
 
 Node shunts can change the solved bias and the current drawn from a supply.
 MOS1 saves and `dc --gm-id` tables use that bias and exclude the shunts

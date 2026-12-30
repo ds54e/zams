@@ -3344,10 +3344,11 @@ impl Simulator {
     fn state_rate_tolerance(&self, absolute: f64, h: f64, charge: f64, rate: f64) -> f64 {
         absolute / h + self.config.rtol * (charge / h).max(rate)
     }
-    fn control_feedback(&self) -> bool {
-        self.config.method == Method::SpiceTrap
+    fn control_feedback(&self, method: Method) -> bool {
+        self.config.method == method
+            && matches!(method, Method::SpiceTrap | Method::Gear2)
             && self.config.noise_seed().is_none()
-            && self.circuit.has_nonlinear_devices_and_caps()
+            && self.circuit.needs_feedback_control()
     }
 
     // Nonlinear and switching controls can make the mesh asymmetric even
@@ -3363,7 +3364,7 @@ impl Simulator {
             && self.adaptive_analog()
             && self.circuit.switches.is_empty();
         ((self.config.method == Method::Gear2 || linear_trap) && !self.circuit.traits().nonlinear())
-            || self.control_feedback()
+            || self.control_feedback(Method::SpiceTrap)
             || (matches!(self.config.method, Method::Gear2 | Method::SpiceTrap)
                 && self.current_driven_bias())
     }
@@ -3703,6 +3704,11 @@ impl Simulator {
         // On a device or a moving second plate, a small net charge can
         // hide opposing branch currents, so retain the voltage check.
         let charge_budget = self.config.chgtol.map(|q| self.config.rtol * q);
+        // A winding's voltage can alternate while the much larger common
+        // flux stays monotone. Keep the scalar rate-reversal probe for K
+        // cards. Only capacitive feedthrough needs the extra plate test.
+        let moving_plate =
+            |i| c.coupled_charge(i, &self.x, x) && !(c.source_branch(i) && c.has_mutual_flux(i));
         let suspect = |i: usize| {
             // Modal amplitudes are signed deviations from DC, so their
             // zero crossings are not physical voltage overshoots. DD3
@@ -3761,7 +3767,7 @@ impl Simulator {
                         && !c.device_storage(i)
                         && !c.integrator_storage(i)
                         && HistoryTolerance::electrical(c, i)
-                        && !c.coupled_charge(i, &self.x, x)
+                        && !moving_plate(i)
                 }) {
                     return false;
                 }
@@ -3827,7 +3833,7 @@ impl Simulator {
             };
             // Only walk the other plates when their motion can change the verdict.
             let coupled = coupled_suspect();
-            if scalar != coupled && c.coupled_charge(i, &self.x, x) {
+            if scalar != coupled && moving_plate(i) {
                 coupled
             } else {
                 scalar
@@ -3843,8 +3849,7 @@ impl Simulator {
             let sustained = opposite_signs(x[i] - self.x[i], prior)
                 & opposite_signs(prior, old.x[i] - history[0].x[i])
                 & opposite_signs(q[i] - charge, charge - old.q[i]);
-            if !sustained && (plan.candidates[i] == COUPLED_TURN || c.coupled_charge(i, &self.x, x))
-            {
+            if !sustained && (plan.candidates[i] == COUPLED_TURN || moving_plate(i)) {
                 return false;
             }
             suspect(i)
@@ -6475,7 +6480,7 @@ impl Simulator {
             // A memoryless limiter or comparator can have a fast edge even
             // when the driving state is a linear phase ramp. Monitor the
             // area between its dense quadratic and chord over a max step.
-            let outputs = (spice && previous.is_some() && self.control_feedback())
+            let outputs = (previous.is_some() && self.control_feedback(method))
                 .then(|| c.feedback_rows().iter().copied())
                 .into_iter()
                 .flatten()
@@ -6722,9 +6727,13 @@ impl Simulator {
                                 && c.inductor_branches().any(|Node(i)| {
                                     (qdot[i] - sample.qdot[i]).abs() > c.flow_atol(i)
                                 })));
-                    // A ramp step bound only resolves the driving edge.
-                    // Check assembled charge on every storage row, including
-                    // grounded and floating terminals in the same network.
+                    // An unrelated device's nonlinear charge cannot bound
+                    // the response of a free linear storage row. Keep the
+                    // existing checks on prescribed and device terminals.
+                    let free =
+                        (adaptive_trap_start && !startup_trap).then(|| c.free_linear_storage());
+                    let check_trap_row =
+                        |i: usize| startup_trap || free.as_ref().is_some_and(|rows| rows[i]);
                     // Near Q=0 a nonlinear capacitor still has a voltage
                     // tolerance. Use dQ/dV to express it in charge units.
                     let capacitance = ((check_differential || switched || startup_trap)
@@ -6760,7 +6769,7 @@ impl Simulator {
                                     && (check_differential
                                         || (adaptive_trap_start && c.derivative(i).is_some())
                                         || !c.differential(i)
-                                        || (startup_trap && !continuous_winding(i))
+                                        || (check_trap_row(i) && !continuous_winding(i))
                                         || (switched && qdot[i].abs() > fe[i].abs()))
                             })
                             .map(|i| {
@@ -6805,7 +6814,7 @@ impl Simulator {
                                     // ordinary charge scale even when a device
                                     // stamps the resistive part of the RC network.
                                     let tol = if !limit_bias
-                                        || (startup_trap
+                                        || (check_trap_row(i)
                                             && t > 0.
                                             && !switched
                                             && qdot[i].abs() > fe[i].abs()
@@ -7704,7 +7713,7 @@ impl Simulator {
         if self.control_diode_current()
             || !self.supply_rows(&mut scratch.supplies).is_empty()
             || scratch.current_probe.is_some()
-            || (self.control_feedback() && self.current_driven_bias())
+            || (self.control_feedback(Method::SpiceTrap) && self.current_driven_bias())
         {
             end = self
                 .circuit

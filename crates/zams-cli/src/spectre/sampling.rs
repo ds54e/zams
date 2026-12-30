@@ -934,7 +934,7 @@ pub(super) fn batch_groups(
     let cells = super::front::top_masters(lines)?;
     let needs_defaults = needs_defaults(lines)?;
     let wanted = match mode {
-        Mode::Direct(wanted) => super::sweep::requested(lines, wanted),
+        Mode::Direct(wanted) => super::sweep::requested(lines, wanted)?,
         Mode::Batch => None,
     };
     let bare: BTreeSet<_> = lines

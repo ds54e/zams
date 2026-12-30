@@ -562,6 +562,17 @@ fn pmic_invalid_window_device_and_arguments_fail_closed() {
 }
 
 #[test]
+fn aging_sens_rejects_global_shunts_outside_the_device_list() {
+    for option in ["rshunt=20k", "cshunt=20f"] {
+        Case::new(&MOS.replace(".op", &format!(".options {option}\n.op"))).reject(
+            "aging",
+            &["--param", "rload"],
+            3,
+        );
+    }
+}
+
+#[test]
 fn aging_invalid_law_probe_and_devices_fail_closed() {
     let case = Case::new(MOS);
     for args in [

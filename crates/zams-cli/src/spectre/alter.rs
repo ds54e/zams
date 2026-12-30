@@ -208,6 +208,21 @@ impl EpochScope {
     }
 }
 
+// XF can borrow AC rows only when no dedicated grid is present. Include
+// analyses inside nested sweep blocks, but ignore local device names.
+pub(super) fn has_xf(lines: &[Line]) -> Result<bool> {
+    let mut scope = EpochScope {
+        cells: top_masters(lines)?,
+        ..Default::default()
+    };
+    for line in lines {
+        if scope.take_analysis(line)? && analysis(line, &scope.cells) == Some("xf") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // A deferred base include can contain both the circuit and analyses.
 // Interleaved alters inherit only its circuit, including nested files.
 pub(super) fn declarations_only(lines: Vec<Line>) -> Result<Vec<Line>> {
@@ -532,17 +547,17 @@ pub(super) fn epochs(
     }
     scope.sweeps.finish()?;
     steps.push(step);
-    // Explicit sensitivity cards own their epochs, even with a probe
-    // override. Otherwise follow the analysis selected by the CLI.
+    // Explicit analysis cards own their epochs, even with a probe or
+    // frequency override. XF otherwise follows the AC schedule.
+    let declared = |kind| {
+        steps
+            .iter()
+            .flat_map(|step| &step.analyses)
+            .any(|line| analysis(line, &scope.cells) == Some(kind))
+    };
     let wanted = match wanted {
-        Some("sens" | "ac-sens")
-            if steps
-                .iter()
-                .flat_map(|step| &step.analyses)
-                .any(|line| analysis(line, &scope.cells) == Some("sens")) =>
-        {
-            Some("sens")
-        }
+        Some("xf") if !declared("xf") => Some("ac"),
+        Some("sens" | "ac-sens") if declared("sens") => Some("sens"),
         Some("sens") => Some("dc"),
         Some("ac-sens") => Some("ac"),
         other => other,

@@ -717,13 +717,14 @@ pub(crate) struct ChargeKnee {
     rising: bool,
 }
 
-/// Quantity compared across a discrete predicate in a derivative law.
+/// Quantity compared across a discrete predicate in a behavioral law.
 #[derive(Clone, Copy, Debug)]
 pub enum DerivativeLaw {
     /// The private rate row owns the charge or flux allowance.
     Argument(Node),
     Current,
     Voltage,
+    Resistance,
 }
 
 // A behavioral derivative has two private unknowns, z = argument and
@@ -17160,6 +17161,21 @@ impl Circuit {
         let cap = self.transient_charge().lin.get(i, i);
         (cap != 0.).then_some(cap)
     }
+    // Identify independent linear storage once per restart, without
+    // scanning every source again for each row in the charge stencil.
+    pub(crate) fn free_linear_storage(&self) -> Vec<bool> {
+        let mut free: Vec<_> = (0..self.core.init.len())
+            .map(|i| self.core.q.kind[i] == StorageKind::Linear && !self.core.native_storage[i])
+            .collect();
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            let [p, n] = [p, n].map(|node| self.core.representative(node));
+            if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
+                free[rail.0] = false;
+            }
+        }
+        free
+    }
     // A local RC estimate is meaningful for a grounded linear storage row.
     // Coupled plates and device charge need the full trial solution.
     pub(crate) fn startup_rc(&self, i: usize) -> Option<(f64, f64)> {
@@ -17179,13 +17195,13 @@ impl Circuit {
             .as_deref()
             .unwrap_or(&self.core.capacitors)
     }
-    pub(crate) fn has_nonlinear_devices_and_caps(&self) -> bool {
-        // After the first ramp sample, bound curvature in algebraic
-        // outputs even when there are no charge rows to drive LTE.
+    pub(crate) fn needs_feedback_control(&self) -> bool {
+        // A winding contributes flux history but cannot bound interpolation
+        // error at the output of a separate nonlinear resistive stage.
         self.core.memoryless_nonlinear_ramp
             || (self.traits().nl_static
                 && !self.core.devices.is_empty()
-                && !self.core.capacitors.is_empty())
+                && (!self.core.capacitors.is_empty() || self.has_inductors()))
     }
     pub(crate) fn has_diodes(&self) -> bool {
         !self.core.diodes.is_empty()

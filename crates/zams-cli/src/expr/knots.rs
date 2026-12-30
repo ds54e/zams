@@ -146,6 +146,30 @@ pub(crate) fn discrete_levels(expr: &Expr) -> bool {
     }
 }
 
+// First representable time on the new side of a fixed comparison.
+// Keep strict comparisons and either operand order consistent with PWL.
+pub(crate) fn time_step(expr: &Expr) -> Option<f64> {
+    let Expr::Op(op, a, b) = expr else {
+        return None;
+    };
+    if !matches!(op.as_str(), "<" | "<=" | ">" | ">=") {
+        return None;
+    }
+    let bound = match (&**a, &**b) {
+        (Expr::Time, bound) | (bound, Expr::Time) => bound,
+        _ => return None,
+    };
+    let t = bound.constant_value().ok()?;
+    if t <= 0. {
+        return None;
+    }
+    Some(if expr.value(&[], t) == expr.value(&[], t.next_down()) {
+        t.next_up()
+    } else {
+        t
+    })
+}
+
 // A law whose only use of time is a set of threshold tests is exactly
 // piecewise constant. Repeated PWL knots carry its two limits through the
 // ordinary source jump machinery, even for pulses narrower than a step.
@@ -154,25 +178,13 @@ pub(crate) fn stepped_current(expr: &Expr) -> Option<Vec<(f64, f64)>> {
         match e {
             Expr::Number(_) => (),
             Expr::Neg(x) | Expr::Table(_, x) | Expr::Pwl(_, x) => collect(x, times)?,
-            Expr::Op(op, a, b)
-                if matches!(op.as_str(), "<" | "<=" | ">" | ">=")
-                    && (matches!(**a, Expr::Time) || matches!(**b, Expr::Time)) =>
-            {
-                let bound = if matches!(**a, Expr::Time) { b } else { a };
-                let t = bound.constant_value().ok()?;
-                if t <= 0. {
-                    return None;
-                }
-                // Respect strict comparisons and either operand order.
-                times.push(if e.value(&[], t) == e.value(&[], t.next_down()) {
-                    t.next_up()
-                } else {
-                    t
-                });
-            }
             Expr::Op(_, a, b) => {
-                collect(a, times)?;
-                collect(b, times)?;
+                if let Some(t) = time_step(e) {
+                    times.push(t);
+                } else {
+                    collect(a, times)?;
+                    collect(b, times)?;
+                }
             }
             Expr::Call(name, args) if name != "ddt" => {
                 for arg in args {

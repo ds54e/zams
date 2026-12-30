@@ -18763,6 +18763,156 @@ fn measured_transient(deck: &Deck, method: &str, name: &str) -> f64 {
 }
 
 #[test]
+fn tightly_coupled_windings_damp_the_uic_leakage_mode() {
+    let deck = Deck::new(
+        "Tapped inductor
+Vin s 0 2
+Rs s a 200
+Lmain a b 90u ic=10m
+Ltap 0 b 10u
+K1 Lmain Ltap -0.9999
+Rload b 0 928
+.tran 10n 1u uic
+.meas tran low min v(b) from=0.5u
+.meas tran high max v(b) from=0.5u
+.meas tran rms_b rms v(b) from=0.5u
+.end",
+    );
+    // The fast leakage mode has died out. The remaining decay agrees
+    // with Gear and ngspice-47 to within 1 mV over the last 500 ns.
+    let report = json::parse(&output(deck.run("sim", &["--json"])));
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["low"].number(), 0.03593, 0.001);
+    close(m["high"].number(), 0.066, 0.001);
+    close(m["rms_b"].number(), 0.05046, 0.001);
+}
+
+#[test]
+fn nonlinear_ramp_outputs_are_resolved_with_an_unrelated_winding() {
+    for (supply, gate, devices, expected) in [
+        (
+            2,
+            1,
+            "R1 s o 100\nS1 o 0 g 0 m\n.model m sw(vt=.5 vh=-0.2 ron=1 roff=100k)",
+            0.0915,
+        ),
+        (
+            3,
+            3,
+            "M1 o g 0 0 n w=10u l=1u
+M2 o g s s p w=20u l=1u
+.model n nmos(vto=.7 kp=100u lambda=.02)
+.model p pmos(vto=-.7 kp=50u lambda=.02)",
+            2.872,
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "Memoryless stage driven by a ramp
+Vs s 0 {supply}
+Vg g 0 PULSE(0 {gate} 217n 20n 20n 150n 500n)
+{devices}
+R9 s x 50
+L9 x 0 1u
+.tran 5n 1u
+.meas tran v225 find v(o) at=225n
+.end"
+        ));
+        // Static divider and inverter voltages 40% of the way up the edge.
+        for method in ["trap", "gear"] {
+            close(measured_transient(&deck, method, "v225"), expected, 0.005);
+        }
+    }
+}
+
+#[test]
+fn gear_resolves_a_memoryless_comparator_crossing() {
+    let deck = Deck::new(
+        "Comparator
+Vin in 0 PWL(0 0 1u 1)
+Bcmp out 0 V='0.5+0.5*tanh((v(in)-0.47)/0.005)'
+Rl out 0 1k
+.options reltol=1e-7
+.tran 100n 1u
+.meas tran tcross when v(out)=0.5 rise=1
+.end",
+    );
+    close(measured_transient(&deck, "gear", "tcross"), 470e-9, 0.1e-9);
+}
+
+#[test]
+fn short_time_windows_in_voltage_sources_and_resistors() {
+    for source in [
+        "B1 p 0 V='(time>3300n && time<3302n) ? 1 : 0'",
+        "E1 p 0 VALUE={(3300n<time && 3302n>time) ? 1 : 0}",
+        "Vs s 0 1\nB1 p 0 V='(time>=3300n && time<=3302n) ? v(s) : 0'",
+    ] {
+        let deck = Deck::new(&format!(
+            "Charge delivered by a two-nanosecond window
+{source}
+Rp p 0 1
+G1 0 q p 0 1m
+C1 q 0 100p
+R1 q 0 1t
+.tran 50n 5u
+.meas tran vend find v(q) at=5u
+.end"
+        ));
+        // 1 mA for 2 ns into 100 pF.
+        for method in ["trap", "gear", "be", "trbdf2"] {
+            close(measured_transient(&deck, method, "vend"), 0.02, 1e-5);
+        }
+    }
+    let deck = Deck::new(
+        "Short load pulse
+Vs s 0 1
+Rs s o 10
+C1 o 0 1n
+RL o 0 R='(time>2.013u && time<2.053u) ? 10 : 1k'
+.tran 50n 5u
+.meas tran vmin min v(o)
+.end",
+    );
+    // The divider approaches 0.5 V for eight time constants.
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        close(measured_transient(&deck, method, "vmin"), 0.5, 0.001);
+    }
+}
+
+#[test]
+fn nonlinear_charge_does_not_mask_rc_error_after_source_corners() {
+    for (source, cap, diode, time, expected) in [
+        (
+            "PWL(0 0 10u 0 10u 1)",
+            "10p",
+            "Vx x 0 1\nDz 0 x d",
+            "10.01u",
+            1. - (-1_f64).exp(),
+        ),
+        (
+            "PULSE(0 1 10u 200n 200n 20u 50u)",
+            "30p",
+            "Dz 0 in d",
+            "10.23u",
+            1. - (30. / 200.) * (1. - (-200_f64 / 30.).exp()) * (-1_f64).exp(),
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "RC with independent nonlinear charge
+Vin in 0 {source}
+Rz in z 1k
+Cz z 0 {cap}
+.model d D(is=1e-14 cjo=1p)
+{diode}
+.tran 2u 100u
+.meas tran vz find v(z) at={time}
+.end"
+        ));
+        // Evaluate the RC response one time constant after the edge ends.
+        close(measured_transient(&deck, "trap", "vz"), expected, 0.003);
+    }
+}
+
+#[test]
 fn issue_2150_capacitor_current_monitor_follows_the_outgoing_ramp() {
     for resistance in [1., 1.0001] {
         let deck = Deck::new(&format!(
