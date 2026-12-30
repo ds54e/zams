@@ -202,6 +202,34 @@ R2 out 0 1k
 }
 
 #[test]
+fn issue_2078_mixed_k_and_w_resolve_spectre_branch_names() {
+    let coils = "simulator lang=spectre
+vs (in 0) vsource mag=1
+rs (in p) resistor r=10
+pri (p 0) inductor l=1m ic=0
+sec (s 0) inductor l=4m ic=0
+rl (s 0) resistor r=100
+a1 ac start=1k stop=1k
+simulator lang=spice
+K1 pri sec 0.5";
+    let switch = "simulator lang=spectre
+is (0 m) isource dc=2m
+mon (m 0) vsource dc=0 mag=0
+vb (b 0) vsource dc=1
+rl (s 0) resistor r=1k
+simulator lang=spice
+W1 b s mon sm
+.model sm csw it=1m ih=0.1m ron=1 roff=1meg";
+    let deck = Deck::new(coils);
+    let response = deterministic_rows(&deck, "ac", "v(s)");
+    deck.write("test.sp", &coils.replace(" ic=0", ""));
+    assert_eq!(response, deterministic_rows(&deck, "ac", "v(s)"));
+    deck.write("test.sp", switch);
+    let bias = deterministic_rows(&deck, "dc", "v(s)");
+    close(bias[0][0], 1000. / 1001., 1e-10);
+}
+
+#[test]
 fn issue_2074_k_card_binds_ngspice_and_short_winding_paths() {
     let src = "coupled coils
 .subckt coil a b

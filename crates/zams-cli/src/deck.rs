@@ -2501,18 +2501,26 @@ impl<'a> DeckPlan<'a> {
             template.restore_locations(&mut deck);
         }
         deck.bind_current_controls(&aliases);
-        // Behavioral sources are stamped outside SpiceDeck. Resolve their
-        // current probes once the full instance paths and aliases are known.
+        // CLI stamps also use public branch names until the full instance
+        // paths and Spectre aliases are known.
         if !aliases.is_empty() {
             use crate::{devices::Extra, expr::Expr};
             for (device, _) in &mut extra {
-                if let Extra::Behavior { expr, .. } = device {
-                    expr.bind(&mut |probe| match probe {
+                match device {
+                    Extra::Mutual(_, a, b, _) => {
+                        for winding in [a, b] {
+                            if let Some(internal) = aliases.get(winding) {
+                                winding.clone_from(internal);
+                            }
+                        }
+                    }
+                    Extra::Behavior { expr, .. } => expr.bind(&mut |probe| match probe {
                         Expr::Current(name) => {
                             Ok(Expr::Current(aliases.get(name).unwrap_or(name).clone()))
                         }
                         _ => Ok(probe.clone()),
-                    })?;
+                    })?,
+                    _ => (),
                 }
             }
         }

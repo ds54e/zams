@@ -3397,15 +3397,23 @@ impl SpiceDeck {
     /// Resolve branch references after front-end source renaming, including
     /// forward references and controls qualified by a subcircuit path.
     pub fn bind_current_controls(&mut self, aliases: &BTreeMap<String, String>) {
-        if aliases.is_empty() || !self.elements().iter().any(|e| matches!(e.kind, 'f' | 'h')) {
+        // A lowered W card stores its CSW model before the branch name.
+        let control_index = |kind| match kind {
+            'f' | 'h' => Some(0),
+            'w' => Some(1),
+            _ => None,
+        };
+        if aliases.is_empty()
+            || !self
+                .elements()
+                .iter()
+                .any(|e| control_index(e.kind).is_some())
+        {
             return;
         }
-        for e in self
-            .elements_mut()
-            .iter_mut()
-            .filter(|e| matches!(e.kind, 'f' | 'h'))
-        {
-            if let Some(control) = e.args.first_mut() {
+        for element in self.elements_mut() {
+            if let Some(control) = control_index(element.kind).and_then(|i| element.args.get_mut(i))
+            {
                 if let Some(internal) = aliases.get(control) {
                     control.clone_from(internal);
                 }
