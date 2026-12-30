@@ -10212,6 +10212,15 @@ impl<'a> Expansion<'a> {
             ..Default::default()
         };
         devices.render(&root, &[], scope, &mut Vec::new())?;
+        // Mixed cards bypass finish_bins. Attach behavioral noise before
+        // moving the remaining per-card overrides to the linear stamps.
+        devices.finish_resistor_noise()?;
+        self.rf
+            .resistor_noise
+            .append(&mut devices.rf.resistor_noise);
+        self.rf
+            .resistor_nominals
+            .append(&mut devices.rf.resistor_nominals);
         self.initial = devices.initial;
         self.startup.capacitors = devices.startup.capacitors;
         self.extra.append(&mut devices.extra);
@@ -10351,23 +10360,7 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
-        // Selection and statistics validation are complete. Avoid retaining
-        // their tables through bin selection and native hierarchy expansion.
-        if let Some(cache) = Rc::get_mut(&mut self.include_cache) {
-            *cache.get_mut() = IncludeCache::default();
-        }
-        self.globals.clear();
-        self.bound_devices.clear();
-        self.bound_statistics.clear();
-        self.passives
-            .finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
-        self.rf
-            .resistor_nominals
-            .append(&mut self.passives.resistor_nominals);
-        self.rf
-            .sensitivity_nominals
-            .append(&mut self.passives.capacitor_nominals);
+    fn finish_resistor_noise(&mut self) -> Result<()> {
         for (name, noise) in std::mem::take(&mut self.passives.noise) {
             if let Some(model) = noise.resolve(
                 self.scale.unwrap_or(1.),
@@ -10386,6 +10379,27 @@ impl<'a> Expansion<'a> {
                 *noise = self.rf.resistor_noise.remove(name);
             }
         }
+        Ok(())
+    }
+
+    fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
+        // Selection and statistics validation are complete. Avoid retaining
+        // their tables through bin selection and native hierarchy expansion.
+        if let Some(cache) = Rc::get_mut(&mut self.include_cache) {
+            *cache.get_mut() = IncludeCache::default();
+        }
+        self.globals.clear();
+        self.bound_devices.clear();
+        self.bound_statistics.clear();
+        self.passives
+            .finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
+        self.rf
+            .resistor_nominals
+            .append(&mut self.passives.resistor_nominals);
+        self.rf
+            .sensitivity_nominals
+            .append(&mut self.passives.capacitor_nominals);
+        self.finish_resistor_noise()?;
         // Geometry binding supplies the resistance only after scale is final.
         if !self.model_resistor_offsets.is_empty() {
             let syntax = self.resistor_syntax();

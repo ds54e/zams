@@ -1295,11 +1295,13 @@ pub fn stamp(
                 if let Some(Observer::ResistorNoise(owners)) = &mut observer {
                     owners.insert(NoiseStamp::Resistor(b.resistor_count()), name.clone());
                 }
-                if let Some(&kelvin) = resistor_kelvin.get(name) {
-                    b.spice_resistor_at(p, n, *resistance, kelvin)?;
-                } else {
-                    b.spice_resistor(p, n, *resistance);
-                }
+                b.named_spice_resistor(
+                    name,
+                    p,
+                    n,
+                    *resistance,
+                    resistor_kelvin.get(name).copied(),
+                )?;
             }
             Extra::Mos1(pins, instance, name, _) => {
                 let terminals = pins.each_ref().map(|n| b.node_at(n, loc));

@@ -1002,6 +1002,58 @@ fn issue_1013_file_pwl_keeps_vertical_steps_in_both_dialects() {
 }
 
 #[test]
+fn issue_1490_mixed_spice_resistors_keep_noise_and_sensitivity() {
+    let deck = Deck::new("");
+    let args = ["--probe", "v(out)"];
+    let mixed = "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R2 (out 0) resistor r=1k
+simulator lang=spice";
+    for card in [
+        "R=1k noisy=0",
+        "R=1k dtemp=300",
+        "R='1k*(1+0.1*v(out))' noisy=0",
+    ] {
+        let body = format!("R1 in out {card}\n.noise v(out) V1 dec 1 1k 1k");
+        deck.write(
+            "test.sp",
+            &format!("reference\nV1 in 0 dc 1 ac 1\nR2 out 0 1k\n{body}"),
+        );
+        deck.write("test.scs", &format!("{mixed}\n{body}"));
+        assert_eq!(
+            output(deck.run_netlist("test.scs", "noise", &args)),
+            output(deck.run("noise", &args)),
+            "{card}"
+        );
+    }
+    for (card, slope) in [("R=2k", -1. / 9000.), ("R=2k noisy=0 m=2", -1. / 8000.)] {
+        deck.write("test.scs", &format!("{mixed}\nR1 in out {card}"));
+        let sens = output(deck.run_netlist("test.scs", "sens", &args));
+        let row = sensitivity_row(&sens, "r1");
+        assert_eq!(row[0], 2000.);
+        close(row[1], slope, 1e-18);
+    }
+    let driven = mixed.replace("vsource", "vsource type=sine ampl=1 freq=1M");
+    deck.write("test.scs", &format!("{driven}\nR1 in out R=1k noisy=0"));
+    let hb = output(deck.run_netlist(
+        "test.scs",
+        "hb",
+        &[
+            "--probe",
+            "v(out)",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "3",
+            "--pnoise",
+            "1k",
+        ],
+    ));
+    let psd = hb.lines().nth(1).unwrap().split(',').nth(1).unwrap();
+    close(psd.parse().unwrap(), 4.1440179735e-18, 1e-30);
+}
+
+#[test]
 fn scs_spice_sources_resistances_and_measurements_match_spice() {
     let deck = Deck::new("");
     let args = ["--probe", "v(out)"];

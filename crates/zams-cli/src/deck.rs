@@ -1288,8 +1288,6 @@ impl LoadedDeck {
         if isolated_primitive {
             return Ok(b);
         }
-        b.set_resistor_nominals(&self.rf.resistor_nominals);
-        b.set_resistor_noise(&self.rf.resistor_noise)?;
         self.rf.stamp(&mut b, observer.as_mut())?;
         for line in &self.rf.lines {
             line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
@@ -1334,6 +1332,9 @@ impl LoadedDeck {
                 observer,
             ),
         )?;
+        // Mixed SPICE resistors acquire their names in devices::stamp.
+        b.set_resistor_nominals(&self.rf.resistor_nominals);
+        b.set_resistor_noise(&self.rf.resistor_noise)?;
         if let Some(rc) = &self.parasitics {
             rc.check_remaining_nodes(&b)?;
             let range = rc.stamp_scaled(&mut b, &self.rf.parasitic_multipliers)?;
