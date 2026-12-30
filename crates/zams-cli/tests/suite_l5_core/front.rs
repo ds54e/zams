@@ -6521,6 +6521,28 @@ V1 out 0 {vb+temper}",
 }
 
 #[test]
+fn mixed_scalar_and_list_temperatures_report_the_conflicting_card() {
+    for (cards, location) in [
+        (".temp 27 85\n.temp 125", "test.sp:3"),
+        (".temp 125\n.temp 27 85", "test.sp:3"),
+        (".temp 27 85\n.include hot.inc", "hot.inc:1"),
+        (".temp 27 85\n.if 1\n.temp 125\n.endif", "test.sp:4"),
+    ] {
+        let deck = Deck::new(&format!(
+            "corners\n{cards}\nV1 out 0 {{temper}}\n.tran 1n 2n\n.assert v(out) max=100\n.end"
+        ));
+        deck.write("hot.inc", ".temp 125\n");
+        let run = deck.run("sim", &["--probe", "v(out)"]);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{cards}: {run:?}");
+        assert!(
+            err.contains(&format!("{location}: duplicate sweep axis temp")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn temperature_list_in_selected_branch_sweeps_both_corners() {
     let src = "conditional corners
 .param cold=1

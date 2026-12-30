@@ -3458,12 +3458,9 @@ impl<'a> Template<'a> {
         // A scalar .temp in an alternate section can also replace a list.
         // Keep scalar-only validation in the point pass.
         let inherited_list = temperature_list(&axes, seed)?.is_some();
-        root.guarded_temperature_list |= inherited_list
-            && root.deferred_temperature
-            && root
-                .changes
-                .iter()
-                .any(|line| split(&line.text).0.eq_ignore_ascii_case(".temp"));
+        // A guarded scalar can conflict with this list in the same section,
+        // or replace it when selected by .alter. Keep both until selection.
+        root.guarded_temperature_list |= inherited_list && root.deferred_temperature;
         // Select declarations before scheduling the Cartesian grid, using
         // the same parameter and include processing as the point pass.
         let selected;
@@ -5601,15 +5598,25 @@ fn temperature_list<'a>(
     lines: &[&'a SpiceLine],
     seed: DrawKey,
 ) -> Result<Option<(&'a str, Option<&'a SourceLine>)>> {
+    let mut list = None;
+    let mut scalar = false;
     for line in lines {
         let (cmd, args) = split(&line.text);
-        if cmd.eq_ignore_ascii_case(".temp")
-            && !scalar_temperature(args, seed).map_err(|e| located(line, e))?
-        {
-            return Ok(Some((args, line.source.as_ref())));
+        if !cmd.eq_ignore_ascii_case(".temp") {
+            continue;
+        }
+        if scalar_temperature(args, seed).map_err(|e| located(line, e))? {
+            scalar = true;
+        } else {
+            list = Some((args, line.source.as_ref()));
+        }
+        // Scalar cards alone keep their existing precedence. A list would
+        // override the scalar at every point, silently losing a corner.
+        if scalar && list.is_some() {
+            return Err(located(line, "duplicate sweep axis temp").into());
         }
     }
-    Ok(None)
+    Ok(list)
 }
 
 pub(super) fn operating_temperature(cmd: &str, args: &str) -> Result<Option<String>> {
