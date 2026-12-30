@@ -58,8 +58,15 @@ With AC active after a transient, `meas tran t1 when v(out)=$&thr` reads
 `thr` from the AC plot at each sweep point and finds the crossing on the
 matching transient. Both plots receive `t1`, so a subsequent
 `meas tran t2 find v(in) at=$&t1` uses that point's crossing time.
-If you destroy an AC plot, substitutions at that point use the transient
-plot. A failed substitution in `meas`, `write` or `wrdata` gives input error 3.
+After `setplot ac2`, only the matching transient is measured. In a sweep,
+destroying an AC plot makes substitutions at that point use the transient
+plot. Points outside the AC sweep are skipped. A failed substitution in
+`meas`, `write` or `wrdata` gives input error 3.
+
+If `let t1 = 0` initializes `const.t1` before a transient, `meas tran t1`
+creates a separate value on each measured plot. On those plots,
+`let t1 = t1*1e6` updates each local value. A new AC plot created afterward
+still reads the initial zero until it gets its own `t1`.
 
 In direct and batch runs, a `.control` block inside an `.alter` case runs only for that case. Cases without a local block inherit the base script or the deck analyses. Use `run` in a local block to execute the deck analyses with that case's changes.
 

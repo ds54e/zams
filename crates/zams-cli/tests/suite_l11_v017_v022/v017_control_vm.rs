@@ -80,7 +80,7 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) {
+fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) -> [json::Json; 3] {
     let b = Bench::new();
     let reports = ["1", "4", "8"].map(|workers| {
         let mut cmd = b.command(deck);
@@ -105,6 +105,7 @@ fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) 
             "{name}: {one} vs {reference}"
         );
     }
+    reports
 }
 
 #[test]
@@ -2552,6 +2553,7 @@ fn issue_1481_meas_expands_on_active_ac_before_reading_tran() {
     for commands in [
         ".control\ntran 0.1u 10u\nac lin 2 1 2",
         ".tran 0.1u 10u\n.ac lin 2 1 2\n.control\nrun",
+        ".tran 0.1u 10u\n.ac lin 2 1 2\n.control",
     ] {
         for shadow in ["", "let tran1.thr = 0.1"] {
             let deck = format!(
@@ -2579,6 +2581,34 @@ echo $curplot
                 assert!((printed(out, "t_ac1")[0] - 5e-6).abs() < 1e-15, "{out}");
             });
         }
+    }
+}
+
+#[test]
+fn issue_1481_let_updates_each_measured_value_before_const() {
+    let deck = "scale crossing times to microseconds
+.param level=1
+V1 in 0 pwl(0 0 10u {level})
+R1 in 0 1k
+.control
+let t1 = 0
+tran 0.1u 10u
+meas tran t1 when v(in)=0.5
+let t1 = t1*1e6
+print t1
+print const.t1
+.endc
+.end";
+    let stepped = deck.replace(".control", ".step param level list 1 2 4\n.control");
+    for (input, expected) in [(deck, &[5.][..]), (stepped.as_str(), &[5., 2.5, 1.25][..])] {
+        both_modes(input, |_, out| {
+            let times = printed(out, "t1");
+            assert_eq!(times.len(), expected.len(), "{out}");
+            for (time, reference) in times.iter().zip(expected) {
+                assert!((time - reference).abs() < 1e-12, "{out}");
+            }
+            assert_eq!(printed(out, "const.t1"), [0.]);
+        });
     }
 }
 
@@ -2628,8 +2658,31 @@ print t1 t2
         .replace("meas tran", "destroy ac1\ndestroy tran2\nmeas tran")
         .replace("print t1 t2", "print ac3.t2");
     check_measurements(&sparse, true, &[(0, "t2", 0.1), (2, "t2", 0.8)]);
-    let selected = deck.replace("meas tran", "setplot ac2\nmeas tran");
-    check_measurements(&selected, false, &[(1, "t1", 5e-6), (1, "t2", 0.5)]);
+    let ac_only = deck.replace("let thr = 0.1\n", "");
+    let selected = ac_only.replace("meas tran", "setplot ac2\nmeas tran");
+    // A row present only in the transient never had an AC sibling.
+    let rows = ac_only
+        .replace(
+            ".step param level list 0.2 0.5 0.8",
+            ".data levels level\n0.5\n0.8\n0.2\n.enddata",
+        )
+        .replace("tran 0.1u 10u", "tran 0.1u 10u sweep data=levels")
+        .replace("let thr = level", "let thr = 0.5");
+    for (input, point, skipped) in [(&selected, 1, [0, 2]), (&rows, 0, [1, 2])] {
+        for batch in [false, true] {
+            for report in
+                check_measurements(input, batch, &[(point, "t1", 5e-6), (point, "t2", 0.5)])
+            {
+                for run in skipped {
+                    let measurements = &report["runs"].array()[run]["measurements"];
+                    assert!(
+                        matches!(measurements, json::Json::Object(m) if !m.contains_key("t1")),
+                        "run {run}: {measurements:?}"
+                    );
+                }
+            }
+        }
+    }
     let initialized = deck.replace(".control", ".control\nlet t1=0");
     check_measurements(
         &initialized,

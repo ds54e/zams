@@ -210,8 +210,8 @@ pub(super) struct State {
     raw_budget: Budget,
     resets: u64,
     group_start: usize,
-    // One group per analysis invocation, in deck point order.
-    sweeps: Vec<Vec<String>>,
+    // Keep the original points even after destroy removes the plot data.
+    sweeps: Vec<Vec<(SweepPoint, String)>>,
     edits: flow::Edits,
     pub(super) saves: cards::SaveSet,
     // A mandatory limit seen on a non-transient plot still needs a
@@ -808,19 +808,25 @@ impl State {
         self.sweeps.push(Vec::new());
     }
 
-    fn sweep_plots(&self, selected: &str) -> Vec<String> {
+    fn sweep_group(&self, selected: &str) -> Option<&[(SweepPoint, String)]> {
         self.sweeps
             .iter()
             .rev()
             .find(|group| {
                 group
                     .iter()
-                    .rfind(|name| self.plots.contains_key(*name))
-                    .is_some_and(|name| name == selected)
+                    .rfind(|(_, name)| self.plots.contains_key(name))
+                    .is_some_and(|(_, name)| name == selected)
             })
+            .map(Vec::as_slice)
+    }
+
+    fn sweep_plots(&self, selected: &str) -> Vec<String> {
+        self.sweep_group(selected)
             .map(|group| {
                 group
                     .iter()
+                    .map(|(_, name)| name)
                     .filter(|name| self.plots.contains_key(*name))
                     .cloned()
                     .collect()
@@ -881,7 +887,13 @@ impl State {
         if kind != "four" {
             self.current.clone_from(&name);
         }
-        self.sweeps.last_mut().unwrap().push(name);
+        self.sweeps.last_mut().unwrap().push((point, name));
+    }
+
+    // Reads and let assignments both prefer a plot's own measurement.
+    fn uses_const(&self, name: &str) -> bool {
+        self.plots["const"].vars.contains_key(name)
+            && !self.plots[&self.current].vars.contains_key(name)
     }
 
     fn let_binding(&mut self, args: &str) -> Result<()> {
@@ -896,13 +908,8 @@ impl State {
             return Err(format!("invalid let name {name}").into());
         }
         let current = self.current.clone();
-        // Qualified assignments and existing const variables have a single
-        // destination, including loop counters updated after a stepped run.
-        let plots = if key.contains('.')
-            || self.plots["const"]
-                .vars
-                .contains_key(&key.trim().to_ascii_lowercase())
-        {
+        // Qualified names and unshadowed loop counters have one destination.
+        let plots = if key.contains('.') || self.uses_const(&key.trim().to_ascii_lowercase()) {
             vec![current.clone()]
         } else {
             self.sweep_plots(&current)
@@ -935,7 +942,7 @@ impl State {
         };
         // A measurement belongs to its plot even if an earlier let created
         // a global with the same name. Otherwise each step overwrites it.
-        let default = if from_let && self.plots["const"].vars.contains_key(name) {
+        let default = if from_let && self.uses_const(name) {
             "const"
         } else {
             &self.current
@@ -985,8 +992,7 @@ impl State {
     fn plot_local(&self, key: &str) -> bool {
         !key.split_once('.')
             .is_some_and(|(plot, _)| self.plots.contains_key(plot))
-            && (!self.plots["const"].vars.contains_key(key)
-                || self.plots[&self.current].vars.contains_key(key))
+            && !self.uses_const(key)
             && !matches!(key, "pi" | "j")
     }
 
@@ -1161,13 +1167,16 @@ impl State {
             return Err("meas must follow run or a matching analysis".into());
         }
         let active = report.runs[p.run].analysis;
+        let group = self.sweep_group(&self.current);
         // Select the latest matching analysis without changing curplot.
         let selected = if target == active {
             self.current.clone()
         } else {
-            let live = self.plots.iter().filter(|(_, plot)| {
-                plot.solved() && (!self.sweeps.is_empty() || plot.point == p.point)
-            });
+            // setplot selects just one point, even when other siblings live.
+            let live = self
+                .plots
+                .iter()
+                .filter(|(_, plot)| plot.solved() && (group.is_some() || plot.point == p.point));
             let in_group = |name: &str, plot: &Data| {
                 name == self.current || (p.run >= group_start && plot.run >= group_start)
             };
@@ -1195,17 +1204,23 @@ impl State {
         let saved = self.current.clone();
         let mut siblings = BTreeMap::new();
         if selected != saved {
-            for name in self.sweep_plots(&saved) {
-                siblings.insert(self.plots[&name].point, name);
+            if let Some(group) = group {
+                siblings.extend(group.iter().cloned());
+            } else {
+                siblings.insert(p.point, saved.clone());
             }
         }
         let result = self
             .sweep_plots(&selected)
             .into_iter()
             .try_for_each(|name| {
-                // A destroyed sibling leaves a hole. Fall back to the measured
-                // plot for that point without borrowing another point's values.
-                let active = siblings.get(&self.plots[&name].point).unwrap_or(&name);
+                // A destroyed sibling falls back to the measured plot. A point
+                // outside the active selection must not be measured at all.
+                let active = match siblings.get(&self.plots[&name].point) {
+                    Some(sibling) if self.plots.contains_key(sibling) => sibling,
+                    None if selected != saved => return Ok(()),
+                    _ => &name,
+                };
                 self.current.clone_from(active);
                 let body = self.expand_argument(&body, failure)?;
                 self.current.clone_from(&name);
@@ -1609,7 +1624,7 @@ impl State {
             "wrdata" | "write" => {
                 let mut destinations = BTreeSet::new();
                 let current = self.current.clone();
-                for name in self.sweep_plots(&current) {
+                let result = self.sweep_plots(&current).into_iter().try_for_each(|name| {
                     self.current = name;
                     let args = self.expand_argument(args, &mut plan.failure)?;
                     if cmd.eq_ignore_ascii_case("write") {
@@ -1620,13 +1635,14 @@ impl State {
                                 if err.is::<expr::UnknownVector>() {
                                     plan.failure = Exit::Exec;
                                 }
-                            })?;
+                            })
                     } else {
                         self.check_output_expressions(cards::file_arg(&args)?.1)?;
-                        self.output("wrdata", &args, plan, plots, &mut destinations)?;
+                        self.output("wrdata", &args, plan, plots, &mut destinations)
                     }
-                }
+                });
                 self.current = current;
+                result?;
             }
             _ => {}
         }
