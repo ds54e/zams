@@ -1526,6 +1526,40 @@ print v(b)
 }
 
 #[test]
+fn issue_1398_unscripted_points_use_the_original_model_after_altermod() {
+    let deck = "guarded model edit
+.param debug=0
+V1 x 0 0.4
+D1 x 0 dm
+.model dm d(is=1e-12)
+.if (debug==1)
+.control
+altermod dm is=1e-11
+op
+.endc
+.endif
+.op
+.step param debug list 0 1 0
+.end";
+    let b = Bench::new();
+    success(
+        b.command(deck)
+            .args(["bench.sp", "-o", "points.csv"])
+            .output()
+            .unwrap(),
+    );
+    let csv = b.read("points.csv");
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some("debug,v(x),i(v1)"));
+    let currents: Vec<f64> = rows
+        .map(|row| row.rsplit_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(currents.len(), 3, "{csv}");
+    assert!((currents[1] / currents[0] - 10.).abs() < 1e-3, "{csv}");
+    assert_eq!(currents[2], currents[0], "{csv}");
+}
+
+#[test]
 fn issue_1399_guarded_analysis_cards_share_one_control_sweep() {
     for (kind, first, second, expected) in [
         ("dc", ".dc v1 0 1 0.5", ".dc v1 0 0.5 0.25", [0.75, 0.25]),
@@ -1568,6 +1602,98 @@ wrdata w.txt v(b)
             assert_eq!(b.numbers("w.txt").len(), 18);
         });
     }
+}
+
+#[test]
+fn issue_1399_shared_run_keeps_ac_current_when_only_one_arm_has_tran() {
+    for (grid, expected) in [("1 3", [1.5, 1.5, 1., 1.]), ("3 1", [1., 1., 1.5, 1.5])] {
+        let deck = format!(
+            "unequal ac arms
+.param k=1
+V1 a 0 dc 1 ac 2
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list {grid}
+.if (k>2)
+.tran 2n 4n
+.ac lin 2 300 400
+.else
+.ac lin 2 100 200
+.endif
+.control
+run
+meas tran peak max v(b)
+print real(v(b))
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            assert_eq!(printed(out, ".meas peak"), [0.5]);
+            assert_eq!(printed(out, "real(v(b))"), expected);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_pairs_the_last_tran_in_unequal_arms() {
+    // The ramp reaches 0.5 V on the extra transient, 1.5 V and 2 V
+    // on the two final transients. Only the latter belong to the sweep.
+    for (grid, peaks, times) in [
+        ("1 3", [1.5, 2.], [0., 1e-9, 2e-9, 0., 2e-9, 4e-9]),
+        ("3 1", [2., 1.5], [0., 2e-9, 4e-9, 0., 1e-9, 2e-9]),
+    ] {
+        let deck = format!(
+            "unequal tran arms
+.param k=1
+V1 a 0 pwl(0 0 4n 4)
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list {grid}
+.if (k>2)
+.tran 1n 1n
+.tran 2n 4n
+.else
+.tran 1n 2n
+.endif
+.control
+run
+meas tran peak max v(b)
+print time
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            assert_eq!(printed(out, ".meas peak"), peaks);
+            assert_eq!(printed(out, "time"), times);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_keeps_the_transient_current_after_four() {
+    let deck = "guarded Fourier analysis
+.param k=1
+V1 a 0 sin(0 1 1meg)
+R1 a b 1k
+R2 b 0 {3k/k}
+.step param k list 1 3 1
+.if (k>2)
+.tran 25n 2u
+.else
+.tran 10n 2u
+.endif
+.four 1meg v(b)
+.control
+run
+meas tran peak max v(b)
+print time[1]
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(b))"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, ".meas peak"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, "time[1]"), [10e-9, 25e-9, 10e-9]);
+    });
 }
 
 #[test]

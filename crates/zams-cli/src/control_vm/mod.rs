@@ -1714,15 +1714,20 @@ impl Session<'_> {
             if vm.sweeps.len().checked_sub(start) != Some(steps.len()) {
                 return Err("conditional analysis sweep count does not match step count".into());
             }
-            // Keep the first occurrence of each sweep in execution order.
-            for (&(_, key), plots) in steps.iter().rev().zip(vm.sweeps.split_off(start)) {
-                let slot = slots.entry(key).or_insert_with(|| {
-                    vm.sweeps.push(Vec::new());
-                    vm.sweeps.len() - 1
-                });
-                vm.sweeps[*slot].extend(plots);
+            // Walk both lists from the end of the arm, keeping the points
+            // within each sweep in grid order.
+            let sweeps = vm.sweeps.drain(start..).rev();
+            for (distance, (&(_, key), plots)) in steps.iter().zip(sweeps).enumerate() {
+                let (nearest, sweep) = slots.entry(key).or_insert_with(|| (distance, Vec::new()));
+                *nearest = (*nearest).min(distance);
+                sweep.extend(plots);
             }
         }
+        // Order by the minimum distance from an arm's end. The stable sort
+        // retains (kind, reverse occurrence) order from the map for ties.
+        let mut slots: Vec<_> = slots.into_values().collect();
+        slots.sort_by_key(|(distance, _)| std::cmp::Reverse(*distance));
+        vm.sweeps.extend(slots.into_iter().map(|(_, plots)| plots));
         Ok(())
     }
 
@@ -1896,4 +1901,66 @@ impl Session<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn issue_1399_shared_run_orders_sweep_slots_independently_of_grid_order() -> Result<()> {
+    crate::command_tests::isolated(&[], || {
+        let path = Path::new("conditional.sp");
+        let ac = ".ac lin 2 100 200";
+        let tran = ".tran 1n 2n";
+        let tran_ac = ".tran 1n 1n\n.ac lin 2 300 400";
+        let twice = ".tran 1n 1n\n.tran 2n 4n";
+        // Plot names follow solve order. Inspect the slots directly because
+        // looking up a sweep by its last plot can mask a misplaced slot.
+        for (grid, short, long, first_slot, last_slot) in [
+            ("0 1", ac, tran_ac, "tran1", ["ac1", "ac2"]),
+            ("1 0", ac, tran_ac, "tran1", ["ac1", "ac2"]),
+            ("0 1", tran, twice, "tran2", ["tran1", "tran3"]),
+            ("1 0", tran, twice, "tran1", ["tran2", "tran3"]),
+            // Both kinds end an arm. Their minimum distances tie at zero.
+            ("0 1", tran, tran_ac, "ac1", ["tran1", "tran2"]),
+            ("1 0", tran, tran_ac, "ac1", ["tran1", "tran2"]),
+        ] {
+            fs::write(
+                path,
+                format!(
+                    "unequal arms
+V1 a 0 dc 1 ac 2
+R1 a 0 1k
+.param k=0
+.step param k list {grid}
+.if k
+{long}
+.else
+{short}
+.endif
+.control
+run
+.endc
+.end"
+                ),
+            )?;
+            let mut plan = BatchPlan::build(batch_cards(path)?, &Options::default())?;
+            let lines = std::mem::take(&mut plan.cards.lines);
+            let range = plan.cases[0].dispatch.values().next().unwrap().clone();
+            let mut vm = State::new(false, &plan.cards.control.program);
+            Session {
+                implicit_at: None,
+                active: None,
+                plan: &mut plan,
+                lines: &lines,
+                report: &mut Report::new("batch"),
+                plots: &mut vec![],
+                index: 0,
+            }
+            .dispatch(range, &mut vm)?;
+            assert_eq!(
+                vm.sweeps,
+                [vec![first_slot], last_slot.to_vec()],
+                "{grid} {short} {long}"
+            );
+        }
+        Ok(())
+    })
 }
