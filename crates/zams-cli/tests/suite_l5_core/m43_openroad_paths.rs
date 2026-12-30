@@ -712,12 +712,10 @@ fn open_sibling_outputs_have_private_nodes() {
         .contains("1 unannotated drivers"));
 }
 
-#[test]
-fn sibling_output_keeps_its_wire_and_port_load() {
-    let Some(f) = Fixture::new() else { return };
+fn sibling_output_fixture(net: &str) -> Option<Fixture> {
+    let f = Fixture::new()?;
     f.ground();
-    f.replace("top.v", "output y,", "output yn,output y,");
-    f.replace("top.v", "BUF u1(", "DUAL u1(.YN(yn),");
+    f.replace("top.v", "BUF u1(", &format!("DUAL u1(.YN({net}),"));
     let lib = f.read("cells.lib");
     let (_, buf) = lib.split_once(" cell (BUF)").unwrap();
     let dual = buf.replace(
@@ -738,6 +736,61 @@ fn sibling_output_keeps_its_wire_and_port_load() {
         .replace("BUF Y", "DUAL Y YN")
         .replace("R1 b Y 800", "R1 b YN 800\nR2 YN Y 200");
     f.write("cells.sp", &(buf + &dual));
+    Some(f)
+}
+
+fn extracted_stub() -> Option<Fixture> {
+    let f = sibling_output_fixture("Unused")?;
+    f.replace("top.v", "wire n;", "wire n,Unused;");
+    f.write(
+        "top.spef",
+        &(f.read("top.spef")
+            + r#"*D_NET Unused 5
+*CONN
+*I u1:YN O
+*CAP
+1 Unused:1 5
+*RES
+1 u1:YN Unused:1 100
+*END
+"#),
+    );
+    f.dump("max");
+    f.edit("assert [x['pin'] for x in d['pins'] if x['net']=='Unused'] == ['u1/YN']");
+    Some(f)
+}
+
+#[test]
+fn receiverless_stub_keeps_its_extracted_wire_load() {
+    let Some(f) = extracted_stub() else { return };
+    let light = f.check(0);
+    f.replace("top.spef", "*D_NET Unused 5", "*D_NET Unused 105");
+    f.replace("top.spef", "1 Unused:1 5", "1 Unused:1 105");
+    f.edit("rehash('spef')");
+    let loaded = f.check(0);
+    for mode in ["quiet", "aligned"] {
+        assert!(delay(&loaded, mode) > delay(&light, mode) + 20e-12);
+    }
+}
+
+#[test]
+fn receiverless_stub_without_its_spef_pin_is_inconclusive() {
+    let Some(f) = extracted_stub() else { return };
+    f.replace("top.spef", "*I u1:YN O\n", "");
+    f.edit("rehash('spef')");
+    let r = f.check(5);
+    assert_eq!(first(&r)["status"].string(), "INCONCLUSIVE");
+    assert!(first(&r)["reason"]
+        .string()
+        .contains("missing SPEF pin u1/YN"));
+}
+
+#[test]
+fn sibling_output_keeps_its_wire_and_port_load() {
+    let Some(f) = sibling_output_fixture("yn") else {
+        return;
+    };
+    f.replace("top.v", "output y,", "output yn,output y,");
     f.replace("top.spef", "y O\nz O", "yn O\ny O\nz O");
     f.write(
         "top.spef",
@@ -1381,6 +1434,7 @@ fn fail_closed() {
     f.dump("max");
     for edit in [
         "points[2]['net']='absent'",
+        "points[2]['pin']='missing'",
         "points[1]['pin']='u1/Y'",
         "d['corner']['nom_temperature']=27",
     ] {

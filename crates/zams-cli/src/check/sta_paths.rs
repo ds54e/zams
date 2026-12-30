@@ -412,6 +412,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 }
 
 #[test]
+fn extracted_net_lookup_folds_case_without_dump_normalization() -> Result<()> {
+    let dir = Scratch::new()?;
+    let path = dir.0.join("stub.spef");
+    fs::write(
+        &path,
+        "*C_UNIT 1 FF\n*D_NET Unused 5\n*CAP\n1 Unused:1 5\n*END\n",
+    )?;
+    let rc = Extraction::bind(Network::load_wires(&path)?, &BTreeMap::new())?;
+    assert!(rc.has_net("Unused"));
+    assert!(rc.has_net("unused"));
+    assert!(!rc.has_net("absent"));
+    Ok(())
+}
+
+#[test]
 fn early_arrival_violates_hold_but_meets_setup() {
     let required = 100e-12;
     let arrival = 80e-12;

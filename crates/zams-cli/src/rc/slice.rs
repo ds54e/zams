@@ -111,7 +111,10 @@ impl Extraction {
     }
 
     pub fn has_net(&self, net: &str) -> bool {
-        self.network.defined.0.contains_key(net)
+        self.network
+            .defined
+            .0
+            .contains_key(&net.to_ascii_lowercase())
     }
 
     pub fn terminal(&self, pin: &str, net: &str) -> Result<String> {
