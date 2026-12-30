@@ -375,7 +375,6 @@ fn gm_id_mos1_series_lut_and_oppoint_match_terminal_ac() {
         ("gm", 1, -gate[1]),
         ("gds", 2, -drain[1]),
         ("cgg_F", 3, cgg),
-        ("ft", 8, ft),
     ] {
         for value in [row[col], info[field].number()] {
             assert!(
@@ -384,6 +383,20 @@ fn gm_id_mos1_series_lut_and_oppoint_match_terminal_ac() {
             );
         }
     }
+    // LUT FT is the terminal ratio. The oppoint estimate uses the intrinsic
+    // pair, so moving RD/RS outside the model must leave it unchanged.
+    let terminal_ft = info["gm"].number() / (std::f64::consts::TAU * info["cgg_F"].number());
+    for value in [row[8], terminal_ft] {
+        assert!((value / ft - 1.).abs() < 1e-8);
+    }
+    let external = series
+        .replace(" rd=400 rs=400", "")
+        .replace("M1 d g 0 b", "Rd d di 400\nRs si 0 400\nM1 di g si b");
+    let op = parse(&checked_output(
+        &Fixture::new(&external),
+        &["op", "test.sp", "--info", "oppoint"],
+    ));
+    assert!((info["ft"].number() / op["rows"].array()[0]["ft"].number() - 1.).abs() < 1e-8);
 }
 
 #[test]

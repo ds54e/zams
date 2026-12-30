@@ -235,6 +235,7 @@ impl Jfet {
         let vov = drive - self.vto;
         let (_, gm, gd) = self.channel(&pins);
         crate::DevicePoint {
+            ft: crate::DevicePoint::transition_frequency(self.m * gm, caps.c[4]),
             caps,
             gm: self.m * gm,
             gds: self.m * gd,
