@@ -212,6 +212,22 @@ fn duplicate_model_keys_in_either_deck_cannot_trigger_a_cold_fallback() {
 }
 
 #[test]
+fn sim_and_delta_default_empty_dc_before_ac_and_pulse_to_zero() {
+    let deck = "* pulse
+V1 in 0 DC AC 1 PULSE(0 1 0 1n 1n 5n 10n)
+R1 in 0 1k
+.tran 1n 8n
+.print tran v(in)
+.end";
+    let omitted = Case::new(deck);
+    let zero = Case::new(&deck.replace("DC AC", "DC 0 AC"));
+    for cmd in ["sim base.sp", "delta base.sp base.sp --json"] {
+        let args: Vec<_> = cmd.split_whitespace().collect();
+        assert_eq!(omitted.run(&args, 0), zero.run(&args, 0), "{cmd}");
+    }
+}
+
+#[test]
 fn changing_only_output_cards_reuses_the_entire_trajectory() {
     let case = Case::new(BASE);
     let edited = BASE.replace(

@@ -420,6 +420,9 @@ impl<'a> Clauses<'a> {
             if transient.is_empty() {
                 // A step can replace an omitted bias just like an explicit zero.
                 dc.clear();
+            } else {
+                // Keep a bare DC distinct from a waveform with no DC clause.
+                dc[0] = "0";
             }
         }
         if !transient.is_empty() && empty_field(rhs, 2)? {

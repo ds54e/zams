@@ -274,36 +274,39 @@ fn ac_phasor((mag, phase): (f64, f64)) -> Complex64 {
 
 // Remove the AC clause, keeping the DC value or waveform for the time-domain solver.
 fn split_ac<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, Option<&'a [&'a str]>) {
-    // Both readers stamp a source with no bias just like an explicit zero.
-    // A lone DC keyword is optional, but DC= still requires an operand.
-    if args.is_empty() {
-        return (vec!["0"], None);
-    }
-    let bias_fields = |fields: &[&'a str]| {
-        if matches!(fields, [dc] if dc.eq_ignore_ascii_case("dc")) {
-            return vec!["0"];
+    let (mut bias, ac) = if let Some(k) = args.iter().position(|s| s.eq_ignore_ascii_case("ac")) {
+        let tail = &args[k + 1..];
+        let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
+        let end = tail
+            .iter()
+            .position(|s| SOURCE_KEYWORDS.iter().any(|w| s.eq_ignore_ascii_case(w)))
+            .unwrap_or(tail.len());
+        let mut bias = args[..k].to_vec();
+        bias.extend_from_slice(&tail[end..]);
+        (bias, Some(&tail[..end]))
+    } else {
+        (args.to_vec(), None)
+    };
+
+    // Both readers expect the bias before the waveform. Move the entire
+    // DC expression, including a possible '=', after separating AC.
+    if bias.first().is_some_and(|s| is_waveform(s)) {
+        if let Some(i) = bias.iter().position(|s| s.eq_ignore_ascii_case("dc")) {
+            bias.rotate_left(i);
         }
-        let mut bias = fields.to_vec();
-        if matches!(fields,[dc,"=",..] if dc.eq_ignore_ascii_case("dc")) {
+    }
+    // DC without a value defaults to zero, even before a waveform.
+    // An explicit DC= still requires an operand.
+    match bias.as_slice() {
+        [] => bias.push("0"),
+        [dc] if dc.eq_ignore_ascii_case("dc") => bias[0] = "0",
+        [dc, next, ..] if dc.eq_ignore_ascii_case("dc") && is_waveform(next) => bias[0] = "0",
+        [dc, "=", ..] if dc.eq_ignore_ascii_case("dc") => {
             bias.remove(1);
         }
-        bias
-    };
-    let Some(k) = args.iter().position(|s| s.eq_ignore_ascii_case("ac")) else {
-        return (bias_fields(args), None);
-    };
-    let tail = &args[k + 1..];
-    let tail = tail.strip_prefix(&["="]).unwrap_or(tail);
-    let end = tail
-        .iter()
-        .position(|s| SOURCE_KEYWORDS.iter().any(|w| s.eq_ignore_ascii_case(w)))
-        .unwrap_or(tail.len());
-    let mut bias = bias_fields(&args[..k]);
-    bias.extend(bias_fields(&tail[end..]));
-    if bias.is_empty() {
-        bias.push("0");
+        _ => {}
     }
-    (bias, Some(&tail[..end]))
+    (bias, ac)
 }
 
 fn stamp_voltage_gain(
@@ -4346,6 +4349,41 @@ mod frequency_tests {
                     assert!((x[c.node(name).unwrap().0] - 1.).abs() < 1e-12);
                 }
                 assert!((x[c.branch("vm").unwrap().0] - 1e-3).abs() < 1e-15);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_dc_before_ac_preserves_pulse_in_both_readers() -> Result<()> {
+        let text = "* pulse\nV1 in 0 DC AC 1 PULSE(0 1 0 1n 1n 5n 10n)";
+        let deck = parse_spice_str(text, None)?;
+        for c in [parse_netlist(text)?, deck.builtin_builder()?.build()?] {
+            assert_eq!(c.source_bias("v1", 3e-9, false), Some(0.));
+            assert_eq!(c.source_bias("v1", 3e-9, true), Some(1.));
+            let input = c.node("in").unwrap().0;
+            let ac = c.map_ac_frequencies(&[1.], None, 1, &crate::linear::Backend::Auto, |p| {
+                p.x[input]
+            })?;
+            assert_eq!(ac, [Complex64::new(1., 0.)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_dc_preserves_waveform_and_ac_in_both_readers() -> Result<()> {
+        for clauses in ["DC 0.3 AC 2 45", "ac 2 45 dC=0.3", "DC = 0.3 AC=2 45"] {
+            let text = format!(
+                "* independent sources\nV1 in 0 PULSE(0 1 1n 1n 1n 2n 8n) {clauses}\n\
+                 I1 0 out PWL(0 0 1n 2m) DC 1m\nR1 out 0 1k"
+            );
+            let deck = parse_spice_str(&text, None)?;
+            assert_eq!(deck.ac_polar(0), Some((2., 45.)));
+            for c in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+                assert_eq!(c.source_bias("v1", 0., false), Some(0.3));
+                assert_eq!(c.source_bias("v1", 3e-9, true), Some(1.));
+                assert_eq!(c.source_bias("i1", 0., false), Some(1e-3));
+                assert_eq!(c.source_bias("i1", 3e-9, true), Some(2e-3));
             }
         }
         Ok(())
