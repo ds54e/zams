@@ -56,11 +56,12 @@ pub(crate) fn synthesize_auto_connect<'a>(
 ) -> Result<BTreeMap<String, Vec<String>>> {
     use zams_cli::quote_json;
 
-    let ground = |key: &str| matches!(key, "0" | "gnd" | "vss");
     let mut index = BTreeMap::<_, BTreeSet<_>>::new();
     for node in nodes {
         let key = match_key(node);
-        if !ground(&key) {
+        // Numeric ground is not an implicit binding for a named return.
+        // Match VSS and GND by name or report them as unmatched ports.
+        if key != "0" {
             index.entry(key).or_default().insert(node);
         }
     }
@@ -69,9 +70,6 @@ pub(crate) fn synthesize_auto_connect<'a>(
     let mut claimed = BTreeMap::<&str, String>::new();
     for (name, width) in ports {
         let scalar = match_key(name);
-        if ground(&scalar) {
-            continue;
-        }
         // Celox and Veryl emit [0:0] for both shapes. Prefer a scalar
         // match (including an ambiguity) before trying the indexed aliases.
         if width_only && *width == 1 && index.contains_key(&scalar) {
@@ -2040,7 +2038,6 @@ mod tests {
     #[test]
     fn auto_connect_skips_ground_and_never_guesses_aliases() -> Result<()> {
         let mut ports = BTreeMap::from([
-            ("0".into(), 0),
             ("gNd".into(), 0),
             ("VSS".into(), 0),
             ("Din_0".into(), 0),
@@ -2057,7 +2054,16 @@ mod tests {
             "sub.Din_0",
         ];
         let bindings = synthesize_auto_connect(&mut ports, nodes, false)?;
-        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings.len(), 4);
+        assert_eq!(bindings["VSS"], ["vss"]);
+        assert_eq!(bindings["gNd"], ["GND"]);
+        for name in ["0", "gnd", "vss"] {
+            let mut missing = BTreeMap::from([(name.into(), 0)]);
+            let err = synthesize_auto_connect(&mut missing, ["0"], false).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains(&format!(r#""unmatched","port":"{name}""#)));
+        }
         assert_eq!(bindings["Din_0"], ["DIN[0]"]);
         assert_eq!(bindings["Q"], ["q[0]", "q_1"]);
         for nodes in [["DIN[0]", "Din_0"], ["din_0", "DIN_0"]] {

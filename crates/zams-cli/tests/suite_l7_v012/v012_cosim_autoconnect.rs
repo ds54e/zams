@@ -113,12 +113,12 @@ fn exact_case_bus_and_explicit_pins_have_reproducible_order() {
     d.deck("R8 vss 0 1k\nR7 override 0 1k\nR6 READY 0 1k\nR5 Z 0 1k\nR4 a 0 1k\nR3 DATA_1 0 1k\nR2 data[0] 0 1k\nR1 DATA_2 0 1k");
     assert_eq!(report, d.report(AUTO, "json", true));
     let doc = json::parse(&report);
-    assert_eq!(doc["connect_summary"]["auto_connected"].number(), 6.);
+    assert_eq!(doc["connect_summary"]["auto_connected"].number(), 7.);
     assert_eq!(doc["connect_summary"]["explicit"].number(), 2.);
     let rows = doc["boundaries"].array();
     assert_eq!(
         rows.iter().map(|r| r["port"].string()).collect::<Vec<_>>(),
-        ["A", "Z", "data[0]", "data[1]", "data[2]", "GND", "manual", "Ready"]
+        ["A", "Z", "data[0]", "data[1]", "data[2]", "GND", "manual", "Ready", "Vss"]
     );
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(
@@ -141,6 +141,7 @@ fn exact_case_bus_and_explicit_pins_have_reproducible_order() {
     assert_eq!(rows[3]["node"].string().to_ascii_lowercase(), "data_1");
     assert_eq!(rows[5]["node"].string(), "0");
     assert_eq!(rows[6]["node"].string(), "override");
+    assert_eq!(rows[8]["node"].string(), "vss");
 }
 
 #[test]

@@ -123,6 +123,9 @@ zams cosim load.sp dut.sv --top dut --connect pins.json --ie-report
 
 Expect `auto_connected=1 explicit=2`. Matching ignores case and accepts
 `data[0]` or `data_0` for a bus bit. Map ambiguous names explicitly.
+Supply inputs such as `vss` and `gnd` follow the same matching rules.
+If the deck uses only node `0` for the return, bind the input explicitly,
+for example with `{"port":"vss","node":"0"}` in `a2d`.
 Auto-connect needs literal bounds even on explicit pins.
 For a manual map, remove `auto_connect` and add
 `{"port":"q","node":"q"}` to `d2a`.

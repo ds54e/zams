@@ -405,6 +405,27 @@ mod boundary {
     }
 
     #[test]
+    fn auto_connect_binds_named_return_supply() {
+        let b = Bench::new();
+        b.put(
+            "dut.sv",
+            "`timescale 1ps/1ps\nmodule sar(input vdd, input vss, input a, output q);\n\
+             assign q=(vdd & ~vss) ? a : 1'bx; endmodule",
+        );
+        b.put(
+            "dut.sp",
+            "buffer\nVdd vdd 0 1\nVss vss 0 0\nVa a 0 1\nRq q 0 1k\n.tran 10p 1n\n.end\n",
+        );
+        b.put(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"auto_connect":true}}"#,
+        );
+        let out = repeat(&b, &["--digital-backend", "icarus", "--probe", "v(q),d(q)"]);
+        assert_eq!(scalar(&out, "d(q)"), 1., "{out}");
+        assert!((scalar(&out, "v(q)") - 1000. / 1050.).abs() < 1e-5, "{out}");
+    }
+
+    #[test]
     fn bare_defines_have_numeric_values_in_cli_and_filelists() {
         let b = Bench::new();
         b.put(
