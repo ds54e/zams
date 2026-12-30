@@ -25248,3 +25248,241 @@ pub(crate) mod workspace_tests;
 #[cfg(test)]
 #[path = "norton_conservation_tests.rs"]
 mod norton_conservation_tests;
+
+#[cfg(test)]
+mod uic_projection_tests {
+    use super::*;
+
+    // Keep 2n above the ordered-elimination cutoff. A released decap also
+    // forces differentiated KCL on the ordinary (non-startup) jump.
+    fn builder() -> CircuitBuilder {
+        let mut b = CircuitBuilder::new();
+        for i in 0..17 {
+            let rail = b.node(&format!("rail{i}"));
+            b.voltage(rail, GROUND, Source::Dc(1.));
+            b.capacitor(rail, GROUND, 1e-12);
+        }
+        b
+    }
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() <= 2e-14 + 2e-10 * expected.abs(),
+            "{actual:e} vs {expected:e}"
+        );
+    }
+
+    fn compare(c: &Circuit) -> Result<Vec<f64>> {
+        let (mut seed, _) = c.uic_state(&mut vec![])?;
+        c.seed_uic_devices(&mut seed);
+        let q = c.initial_charge(&seed)?;
+        let sources = c.uic_sources()?;
+        assert!(seed.len() > 32 && !sources.released.is_empty());
+        let reference = c.worker_clone()?.jump_with_current(
+            0.,
+            &seed,
+            &q,
+            &[],
+            JumpConstraints {
+                sources: Some(&sources),
+                ..Default::default()
+            },
+            &Backend::Auto,
+        )?;
+        let mut first = None;
+        for workers in [1, 4, 8] {
+            let worker = c.worker_clone()?;
+            worker.set_osdi_workers(workers);
+            let jump = worker.uic_jump(&seed, &q, &sources, &Backend::Auto)?;
+            assert_eq!(jump.x.len(), reference.x.len());
+            for (&actual, &expected) in jump.x.iter().zip(&reference.x) {
+                close(actual, expected);
+            }
+            let bits = jump.x.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(first.get_or_insert_with(|| bits.clone()), &bits);
+        }
+        Ok(first.unwrap().into_iter().map(f64::from_bits).collect())
+    }
+
+    #[test]
+    fn grounded_decaps_and_floating_source_tree() -> Result<()> {
+        let mut b = builder();
+        let [v, a, mid, z] = ["v", "a", "mid", "z"].map(|s| b.node(s));
+        let supply = b.voltage(v, GROUND, Source::Dc(1.2));
+        b.capacitor(v, GROUND, 2e-12);
+        b.resistor(v, GROUND, 1200.);
+        b.voltage(a, mid, Source::Dc(0.25));
+        b.voltage(z, mid, Source::Dc(-0.25));
+        for n in [a, mid, z] {
+            b.capacitor(n, GROUND, 1e-12);
+            b.resistor(n, GROUND, 1e3);
+        }
+        b.spice_ic(mid, 0.75);
+        let x = compare(&b.build()?)?;
+        close(x[supply.0], -1e-3);
+        for (n, expected) in [(a, 0.5), (mid, 0.25), (z, 0.)] {
+            close(x[n.0], expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_plate_pair_conserves_difference_and_sums_kcl() -> Result<()> {
+        let mut b = builder();
+        let [a, z] = ["a", "z"].map(|s| b.node(s));
+        b.capacitor(a, z, 2e-12);
+        b.resistor(a, GROUND, 1e3);
+        b.resistor(z, GROUND, 1e3);
+        b.spice_ic(a, 0.4);
+        let x = compare(&b.build()?)?;
+        close(x[a.0], 0.2);
+        close(x[z.0], -0.2);
+        Ok(())
+    }
+
+    #[test]
+    fn nonlinear_mos_junction_and_bsim4_charge() -> Result<()> {
+        for bsim in [false, true] {
+            let mut b = builder();
+            let [d, g] = ["d", "g"].map(|s| b.node(s));
+            b.voltage(g, GROUND, Source::Dc(0.8));
+            b.capacitor(d, g, 1e-14);
+            b.capacitor(d, GROUND, 2e-14);
+            b.resistor(d, GROUND, 1e4);
+            if bsim {
+                b.add_osdi_instance(
+                    "nmos",
+                    &[("level".into(), 54.)],
+                    &[],
+                    &[("l".into(), 160e-9), ("w".into(), 1.1e-6)],
+                    &[d, g, GROUND, GROUND],
+                    27.,
+                )?;
+            } else {
+                b.named_mos1_with_junctions(
+                    "m1",
+                    Mos1::new(crate::MosType::Nmos, d, g, GROUND, GROUND),
+                    [5e-15, 0.],
+                )?;
+            }
+            let c = b.build()?;
+            assert!(c.traits().nl_charge);
+            assert!(compare(&c)?[d.0] > 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn right_voltage_slopes_and_finite_current_exclude_impulse() -> Result<()> {
+        let mut b = builder();
+        let [a, z, t] = ["a", "z", "t"].map(|s| b.node(s));
+        let pulse = PulseWaveform::from_spice(&[0.2, 1.2, 0., 2e-9], 1e-10, 1e-6)?;
+        let ia = b.voltage(a, GROUND, Source::Pulse(pulse));
+        let iz = b.voltage(z, GROUND, Source::Pwl(vec![(0., 1.), (1e-9, 0.)]));
+        let tr = b.transition_voltage(t, GROUND, 0., 0., 4e-9, 4e-9)?;
+        let it = b.transitions[tr.0].branch;
+        b.transitions[tr.0].drive(0., 1., 1e-15, false, None)?;
+        for n in [a, z, t] {
+            b.capacitor(n, GROUND, 2e-12);
+        }
+        let x = compare(&b.build()?)?;
+        close(x[ia.0], -1e-3);
+        close(x[iz.0], 2e-3);
+        close(x[it.0], -5e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn resistor_with_ramp_current_has_nonzero_algebraic_rate() -> Result<()> {
+        let mut b = builder();
+        let a = b.node("a");
+        b.resistor(a, GROUND, 2e3);
+        b.current(GROUND, a, Source::Pwl(vec![(0., 1e-3), (2e-9, 4e-3)]));
+        let c = b.build()?;
+        let x = compare(&c)?;
+        close(x[a.0], 2.);
+        // The returned MNA state omits rates. Recover the independent
+        // differentiated reference at the projected state as well.
+        let sources = c.uic_sources()?;
+        let q = c.initial_charge(&c.initial())?;
+        let target = JumpCharge {
+            sources: Some(&sources),
+            ..JumpCharge::fixed(&q)
+        };
+        let mut w = c.workspace.lock().unwrap();
+        w.mode = EvalMode::SAMPLE;
+        w.stamp(&c, 0., &x, Equation::Differentiated(&[]));
+        let trial = c.differentiated_trial(0., &x, target, &mut w, true)?;
+        close(trial[x.len() + a.0], 3e9);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_clamp_ic_and_element_charge() -> Result<()> {
+        let mut b = builder();
+        let [v, a] = ["v", "a"].map(|s| b.node(s));
+        let iv = b.voltage(v, GROUND, Source::Dc(1.));
+        b.spice_ic(v, 0.3);
+        b.capacitor(v, GROUND, 2e-12);
+        b.resistor(v, GROUND, 2e3);
+        b.capacitor_ic(a, GROUND, 2e-12, 0.7)?;
+        b.resistor(a, GROUND, 1e3);
+        let x = compare(&b.build()?)?;
+        close(x[v.0], 1.);
+        close(x[iv.0], -5e-4);
+        close(x[a.0], 0.7);
+        Ok(())
+    }
+
+    #[test]
+    fn controlled_thermal_and_closed_contact_projections() -> Result<()> {
+        for case in 0..3 {
+            let mut b = builder();
+            let [a, z] = ["a", "z"].map(|s| b.node(s));
+            b.resistor(a, GROUND, 1e3);
+            b.resistor(z, GROUND, 1e3);
+            b.capacitor(a, GROUND, 2e-12);
+            if case == 0 {
+                b.vccs(z, GROUND, a, GROUND, 1e-4);
+            } else if case == 1 {
+                let j = b.thermal_node("j");
+                b.rth(j, GROUND, 100.)?;
+                b.cth(j, GROUND, 1e-6)?;
+            }
+            let mut c = b.build()?;
+            if case == 2 {
+                let old = c.dc(0., &Backend::Auto)?;
+                c.close_contact_at_jump(0., a, z, &old, &Backend::Auto)?;
+            }
+            compare(&c)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_voltage_cycle_is_rejected() -> Result<()> {
+        let mut b = builder();
+        let a = b.node("a");
+        b.voltage(a, GROUND, Source::Dc(1.));
+        b.voltage(a, GROUND, Source::Dc(2.));
+        let c = b.build()?;
+        let seed = c.initial();
+        let q = c.initial_charge(&seed)?;
+        let sources = c.uic_sources()?;
+        assert!(c.uic_jump(&seed, &q, &sources, &Backend::Auto).is_err());
+        assert!(c
+            .jump_with_current(
+                0.,
+                &seed,
+                &q,
+                &[],
+                JumpConstraints {
+                    sources: Some(&sources),
+                    ..Default::default()
+                },
+                &Backend::Auto
+            )
+            .is_err());
+        Ok(())
+    }
+}
