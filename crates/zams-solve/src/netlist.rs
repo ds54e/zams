@@ -1291,6 +1291,7 @@ pub struct SpiceComments {
     quote: Option<char>,
     pending_path: bool,
     directive_dollar: bool,
+    global: bool,
 }
 
 impl SpiceComments {
@@ -1307,6 +1308,11 @@ impl SpiceComments {
             )
         };
         matches!(key, "PDK_ROOT" | "PDK").then_some((key, rest))
+    }
+
+    /// A dollar-prefixed LTspice supply can also be declared explicitly.
+    pub fn ltspice_global(text: &str) -> bool {
+        text.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("$G_"))
     }
 
     /// A standalone dollar starts a comment even on a device card.
@@ -1351,6 +1357,7 @@ impl SpiceComments {
                 || cmd.eq_ignore_ascii_case(".inc")
                 || cmd.eq_ignore_ascii_case(".lib")
                 || cmd.eq_ignore_ascii_case("pre_osdi");
+            self.global = cmd.eq_ignore_ascii_case(".global");
             self.directive_dollar = cmd.starts_with('.')
                 && (self.pending_path
                     || [
@@ -1363,10 +1370,12 @@ impl SpiceComments {
         };
         // Preserve device parameters such as $mfactor and dollars inside names.
         let attached = self.directive_dollar;
+        let global = self.global;
         let path_start = self.pending_path.then_some(raw.len() - args.len());
         let dollar_comment = |i| {
             let comment = (i == 0 || raw[..i].ends_with(char::is_whitespace))
                 && (attached || Self::dollar_comment(&raw[i..]))
+                && !(global && Self::ltspice_global(&raw[i..]))
                 && !(path_start == Some(i) && Self::pdk_variable(args).is_some());
             dollar_rule(i, comment)
         };

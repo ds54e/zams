@@ -12,7 +12,8 @@ use std::io::{Read, Write};
 // v18 preserves indexed pins and extracted names in continued SPICE cards.
 // v19 selects the installed SG13CMOS5L typical corner for plain includes.
 // v20 retains cards following .end in included files.
-const SCHEMA: &[u8] = b"zams-spice-cards-v20";
+// v21 preserves $G_ node names on .global declarations.
+const SCHEMA: &[u8] = b"zams-spice-cards-v21";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]

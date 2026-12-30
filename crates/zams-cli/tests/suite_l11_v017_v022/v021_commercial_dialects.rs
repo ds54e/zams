@@ -1378,6 +1378,35 @@ R2 a {name} 1k
 }
 
 #[test]
+fn issue_1467_ltspice_dollar_g_nodes_are_global_by_name() {
+    let dir = test_dir::create("ltspice-global");
+    let path = dir.join("rail.sp");
+    for (option, declaration, expected) in [
+        (".options plotwinsize=0", "", 0.5),
+        (".options plotwinsize=0", ".global $G_VCC $comment", 0.5),
+        (".options plotwinsize=0", ".global vss\n+ $g_vcc", 0.5),
+        ("", ".global $G_VCC", 0.5),
+        ("", "", 0.),
+    ] {
+        let src = format!(
+            "* shared supply
+{option}
+{declaration}
+V1 $G_VCC 0 1
+X1 out sub
+R3 out 0 1k
+.subckt sub o
+R1 $g_vcc o 1k
+.ends
+.tran 1n 10n
+.end"
+        );
+        check_divider(&path, &src, expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn issue_1465_ambiguous_dialect_cards_are_reported_before_simulation() {
     let dir = test_dir::create("dialect-ambiguities");
     fs::write(dir.join("relative.txt"), "0 0\n+1n 1\n+1n 1\n+2n 3\n").unwrap();

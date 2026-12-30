@@ -137,6 +137,8 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   `Q=` and `flux=` laws with `x` denoting capacitor voltage or winding current.
   On C, L and V, `Rser` adds a series resistor. `Rpar` and `Cpar` shunt the
   external terminals. `plotwinsize=0` requests uncompressed samples.
+  Nodes with the `$G_` prefix are global throughout an LTspice deck.
+  Explicit declarations such as `.global $G_VCC` are also accepted.
   Write absolute PWL times both inline and in waveform files. Zams rejects
   relative `+` times. In device laws use `abs(x)**y` for LTspice `pwr(x,y)`
   and `!(x>0.5)` for logical negation.

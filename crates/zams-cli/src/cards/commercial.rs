@@ -92,9 +92,40 @@ fn bind_hspice_ground(cards: &mut Cards) {
     }
 }
 
+// Feed implicit supplies through the ordinary global binding path so the
+// native hierarchy and the CLI's scoped elaborator see the same names.
+fn bind_ltspice_globals(cards: &mut Cards) {
+    let globals = cards
+        .lines
+        .iter()
+        .flat_map(|line| cards.stream_line(line))
+        .filter(|(text, _)| text.contains('$'))
+        .flat_map(|(text, _)| node_names(text))
+        .filter(|pin| zams_solve::SpiceComments::ltspice_global(pin))
+        .map(str::to_ascii_lowercase)
+        .collect::<std::collections::BTreeSet<_>>();
+    if globals.is_empty() {
+        return;
+    }
+    // The declaration belongs to the base deck, before any .alter cases.
+    let names = globals.into_iter().collect::<Vec<_>>().join(" ");
+    cards.lines.insert(
+        0,
+        zams_solve::SpiceLine {
+            text: format!(".global {names}"),
+            source: None,
+        },
+    );
+    for (offset, _) in &mut cards.control_blocks {
+        *offset += 1;
+    }
+}
+
 pub(super) fn lower(cards: &mut Cards, dialect: &str) -> Result<()> {
     if dialect == "hspice" {
         bind_hspice_ground(cards);
+    } else if dialect == "ltspice" {
+        bind_ltspice_globals(cards);
     }
     cards.waves.ltspice = dialect == "ltspice";
     if matches!(dialect, "ltspice" | "hspice") {
