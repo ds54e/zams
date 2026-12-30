@@ -5624,15 +5624,16 @@ fn temperature_list<'a>(
         if !cmd.eq_ignore_ascii_case(".temp") {
             continue;
         }
-        if scalar_temperature(args, seed).map_err(|e| located(line, e))? {
+        let is_scalar = scalar_temperature(args, seed).map_err(|e| located(line, e))?;
+        // Scalars retain their precedence, but a list must be the only
+        // active .temp card after guard selection and .alter replacement.
+        if list.is_some() || (scalar && !is_scalar) {
+            return Err(located(line, "duplicate sweep axis temp").into());
+        }
+        if is_scalar {
             scalar = true;
         } else {
             list = Some((args, line.source.as_ref()));
-        }
-        // Scalar cards alone keep their existing precedence. A list would
-        // override the scalar at every point, silently losing a corner.
-        if scalar && list.is_some() {
-            return Err(located(line, "duplicate sweep axis temp").into());
         }
     }
     Ok(list)

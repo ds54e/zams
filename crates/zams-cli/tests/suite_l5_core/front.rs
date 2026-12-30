@@ -6532,6 +6532,7 @@ V1 out 0 {vb+temper}",
 #[test]
 fn mixed_scalar_and_list_temperatures_report_the_conflicting_card() {
     for (cards, location) in [
+        (".temp 27 85\n.temp -40 125", "test.sp:3"),
         (".temp 27 85\n.temp 125", "test.sp:3"),
         (".temp 125\n.temp 27 85", "test.sp:3"),
         (".temp 27 85\n.include hot.inc", "hot.inc:1"),
@@ -6549,6 +6550,29 @@ fn mixed_scalar_and_list_temperatures_report_the_conflicting_card() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn temperature_list_ignores_inactive_scalars_and_allows_alter_replacement() {
+    let deck = Deck::new(
+        "corners
+V1 out 0 {temper}
+.temp 27 85
+.if 0
+.temp 100
+.endif
+.alter new list
+.temp -40 25
+.alter scalar
+.if 1
+.temp 125
+.endif
+.end",
+    );
+    assert_eq!(
+        output(deck.run("dc", &["--probe", "v(out)"])),
+        "alter,temp,v(out)\n0,27,27\n0,85,85\n1,-40,-40\n1,25,25\n2,,125\n"
+    );
 }
 
 #[test]
