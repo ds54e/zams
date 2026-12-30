@@ -436,3 +436,26 @@ fn bjt_collector_shot_noise_scales_with_bias_and_area() {
         "{data:?} vs {expected}"
     );
 }
+
+#[test]
+fn clock_buffer_with_meyer_charge_settles_after_each_edge() {
+    let deck = "Three-stage clock buffer
+.model nm nmos level=1 vto=0.45 kp=300u lambda=0.1 tox=4.3n cgso=0.3n cgdo=0.3n
+.model pm pmos level=1 vto=-0.45 kp=80u lambda=0.1 tox=4.3n cgso=0.3n cgdo=0.3n
+Vdd vdd 0 1.8
+Vck a 0 PULSE(0 1.8 0.1n 0.1n 0.1n 0.9n 2n)
+Mp1 b a vdd vdd pm w=2u l=0.18u
+Mn1 b a 0 0 nm w=0.6u l=0.18u
+Mp2 c b vdd vdd pm w=6u l=0.18u
+Mn2 c b 0 0 nm w=1.8u l=0.18u
+Mp3 q c vdd vdd pm w=18u l=0.18u
+Mn3 q c 0 0 nm w=5.4u l=0.18u
+Cl q 0 100f
+.tran 5p 20n
+.end";
+    let (_, values) = rows(repeatable_pss(deck, "2n", "v(q)", &[]));
+    for (time, rail) in [(0., 1.8), (1e-9, 0.), (2e-9, 1.8)] {
+        let row = values.iter().find(|r| (r[0] - time).abs() < 3e-12).unwrap();
+        assert!((row[1] - rail).abs() < 1e-6, "{row:?}");
+    }
+}

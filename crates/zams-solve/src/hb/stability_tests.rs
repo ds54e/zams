@@ -465,18 +465,24 @@ fn algebraic_step_roundoff_is_relative_to_the_map() -> Result<()> {
                 vec![zero, zero, Z::new(0.5, 0.)],
             ]
         };
-        check_resolved_step(&step(-scale * f64::EPSILON), 64)?;
-        assert!(check_resolved_step(&step(-scale * 1e-10), 64).is_err());
+        check_resolved_step(
+            &step(-scale * f64::EPSILON),
+            64,
+            crate::Method::BackwardEuler,
+        )?;
+        assert!(
+            check_resolved_step(&step(-scale * 1e-10), 64, crate::Method::BackwardEuler).is_err()
+        );
     }
     // A large off-diagonal gain must not hide a resolved growing pole.
     let mut feedforward = vec![
         vec![Z::new(0.5, 0.), Z::new(1e6, 0.)],
         vec![Z::default(), Z::new(-1e-18, 0.)],
     ];
-    assert!(check_resolved_step(&feedforward, 64).is_err());
+    assert!(check_resolved_step(&feedforward, 64, crate::Method::BackwardEuler).is_err());
     for z in [-0., 1e-18] {
         feedforward[1][1].re = z;
-        check_resolved_step(&feedforward, 64)?;
+        check_resolved_step(&feedforward, 64, crate::Method::BackwardEuler)?;
     }
     Ok(())
 }
@@ -1744,5 +1750,28 @@ fn unilateral_mask_keeps_static_and_late_feedback() -> Result<()> {
         late.0.add(out.0, out.0, 1e-18);
         assert!(history.refined(&[late], 4)?.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn euler_amplification_is_decided_over_the_full_period() -> Result<()> {
+    // One amplifying interval among decaying ones, then the opposite.
+    // The local Euler map 1/(1-3/4) is 4 in either case.
+    for growing in [false, true] {
+        let samples: Vec<_> = (0..64)
+            .map(|i| {
+                let (mut g, c) = identity_pencil(1);
+                g.add(0, 0, if (i == 0) != growing { -49. } else { 63. });
+                (g, c)
+            })
+            .collect();
+        let (roots, _) =
+            multipliers(&samples, &[0], 1., &[], None, false, 1).map_err(Failure::into_error)?;
+        assert_eq!(roots[0].abs() > 1., growing);
+    }
+    for z in [Z::new(-0.2, 0.), Z::new(1.05, 0.4)] {
+        assert!(check_resolved_step(&[vec![z]], 64, crate::Method::BackwardEuler).is_err());
+    }
+    assert!(check_resolved_step(&[vec![Z::new(4., 0.)]], 64, crate::Method::TrBdf2).is_err());
     Ok(())
 }

@@ -1209,8 +1209,18 @@ fn dense_frequency(
     Ok((!too_fast).then_some(omega))
 }
 
-fn check_resolved_step(step: &[Vec<Z>], count: usize) -> Result<()> {
+fn check_resolved_step(step: &[Vec<Z>], count: usize, method: crate::Method) -> Result<()> {
     if any_step_mode(step, |z| {
+        // For a real backward Euler multiplier b > 1, 0 < s h = 1 - 1/b < 1.
+        // Euler overestimates this growth (b >= exp(s h)). Leave its sign
+        // over a full period to the refined product. Still screen negative
+        // images of stiff poles, rotating pairs and individual TR-BDF2 stages.
+        if method == crate::Method::BackwardEuler
+            && z.re > 1.
+            && z.im.abs() <= 64. * f64::EPSILON * z.re
+        {
+            return false;
+        }
         (z - Z::new(1., 0.)).norm2() * count as f64 > 0.25
             && z.norm2() >= z.re - 32. * f64::EPSILON * z.abs()
     })? {
@@ -1359,7 +1369,7 @@ fn multipliers(
                 step.driven(sample, rows, ports, alpha, scale)?;
                 // Backward Euler can damp a stiff growing pole.
                 if !constant {
-                    check_resolved_step(&step.charge, samples.len())?;
+                    check_resolved_step(&step.charge, samples.len(), crate::Method::BackwardEuler)?;
                 }
                 if let Some(map) = maps.get_mut(j) {
                     std::mem::swap(map, &mut step.charge);
@@ -1523,7 +1533,7 @@ fn autonomous_multipliers(
         check_poles_into(&pencil, rows, shunts, alpha, false, &mut work, &mut poles)
             .map_err(Failure::into_error)?;
         scratch.autonomous(&pencil, rows, alpha)?;
-        check_resolved_step(&scratch.charge, count)?;
+        check_resolved_step(&scratch.charge, count, crate::Method::TrBdf2)?;
         offsets.push(entries.len());
         for row in &scratch.charge {
             entries.extend(

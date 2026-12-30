@@ -112,7 +112,7 @@ fn driven_spectrum_four_way_zero_ulp() -> Result<()> {
                 let mut maps = vec![vec![]; batch.len()];
                 parallel(&mut maps, workers, 1, |i, map| {
                     *map = fresh(&batch[i], &rows, count as f64)?;
-                    check_resolved_step(map, count)
+                    check_resolved_step(map, count, crate::Method::BackwardEuler)
                 })?;
                 for map in maps {
                     blocks.observe(&map);
@@ -155,7 +155,7 @@ fn autonomous_spectrum_four_way_zero_ulp() -> Result<()> {
                     let theta =
                         std::f64::consts::TAU * (site % (4 * count)) as f64 / (4 * count) as f64;
                     let map = fresh(&sample(theta)?, &rows, alpha)?;
-                    check_resolved_step(&map, count)?;
+                    check_resolved_step(&map, count, crate::Method::TrBdf2)?;
                     Ok(map)
                 };
                 let mut phi = vec![vec![0.; 3]; 3];
