@@ -89,6 +89,33 @@ See the [current CLI and JSON reference](contract.md) and [agent JSON contracts]
 
 For [AC design gradients](sensitivity.md#design-sensitivities), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
 
+## Floating passive nodes
+
+By default, `sim` and positive-frequency `ac` can start an unobserved, linear
+R/C island with no conductive reference. The same choice applies separately
+to each `.tran` and `.ac` card in a batch deck. Use `--strict-dc-float` on
+either command or the deck invocation to require a conductive reference.
+An AC grid containing zero, DC operating points and sweeps, pole-zero,
+harmonic balance and periodic steady state retain the conductive check.
+
+At startup each resistively connected component has a common potential.
+After solving the driven network, Zams sets those potentials so each
+component has zero net charge (`Q_0 = 0`). Every floating component needs
+a capacitive path to a referenced node. Signed capacitance must give a
+positive definite projected matrix. The solver adds no shunt conductance.
+Transient steps retain the individual resistor drops and capacitor charges.
+
+An active device, a source or its control pins, an initial condition, a
+nodeset or an explicit probe on the island disqualifies it. This includes
+either terminal of a differential probe and explicit `.save` signals.
+Wildcard and implicit save-all output keep every RAW column. The startup
+diagnostic names a floating node and reports the charge assumption.
+
+Use `zams why --netlist FILE` to see the structural DC witness together
+with the startup explanation. The automatic live audit, `--analysis dc` and
+`--analysis jump` check conductive startup. Use `--analysis tran --live`
+to exercise transient closure, or add `--strict-dc-float` to disable it.
+
 ## Certify transient repeatability
 
 ```sh
