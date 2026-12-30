@@ -290,6 +290,7 @@ impl Edits {
                         && cards::split(args).0.eq_ignore_ascii_case(key)
                 })
                 .ok_or_else(|| edits.missing(key))?;
+            crate::front::bins::Card::materialize_for_edit(line, &mut cards.preloaded.bins);
             *line = edits.apply(line, true, |_, _| false)?;
         }
         Ok(())

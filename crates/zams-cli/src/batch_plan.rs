@@ -1354,6 +1354,9 @@ impl BatchPlan {
                 crate::rows::hspice(&mut self.cards.lines, Some(analysis), Default::default())?;
             self.cards.override_data_columns();
         }
+        // Like the input lines, the index of deferred .model bodies must
+        // start fresh each time the control program replays its edits.
+        let original_bins = self.cards.preloaded.bins.clone();
         let original = if let Some(state) = &vm {
             state
                 .configure(&mut self.cards)?
@@ -1362,6 +1365,7 @@ impl BatchPlan {
             None
         };
         let result = self.execute_analysis(i, lines, report, plots, vm, monte);
+        self.cards.preloaded.bins = original_bins;
         if let Some(original) = original {
             self.cards.spectre = original;
         }

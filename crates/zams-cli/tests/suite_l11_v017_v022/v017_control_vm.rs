@@ -475,6 +475,54 @@ print v(x) > print.txt
 }
 
 #[test]
+fn issue_1470_altermod_edits_only_the_selected_bin_until_reset() {
+    let b = Bench::new();
+    for (model, key) in [("level=54", "vth0"), ("level=1 kp=20u", "vto")] {
+        let run = |threshold, commands| {
+            let text = b.run(&format!(
+                "binned MOS
+Vd vd 0 1.2
+Vg in 0 0.7
+Rd vd y 10k
+M1 y in 0 0 nx w=1u l=0.1u
+.model nx.1 nmos lmin=0.05u lmax=0.2u wmin=0.5u wmax=20u
++ {key}={threshold} {model}
+.model nx.2 nmos {model} {key}=0.5 lmin=0.2u lmax=20u wmin=0.5u wmax=20u
+.control
+op
+print v(y)
+{commands}
+.endc
+.end"
+            ));
+            text.lines()
+                .filter_map(|s| s.strip_prefix("v(y) = "))
+                .map(|v| v.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let fresh = run(0.5, "")[0];
+        let edited = run(0.2, "")[0];
+        assert!((fresh - edited).abs() > 0.1);
+        let commands = format!(
+            "altermod nx.2 {key}=0.1
+op
+print v(y)
+altermod NX.1 {key}=0.2
+op
+print v(y)
+reset
+op
+print v(y)"
+        );
+        assert_eq!(
+            run(0.5, &commands),
+            [fresh, fresh, edited, fresh],
+            "{model}"
+        );
+    }
+}
+
+#[test]
 fn altermod_changes_model_then_reset_restores_it() {
     let b = Bench::new();
     b.run(
