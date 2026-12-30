@@ -622,7 +622,7 @@ impl Core {
     }
 
     // TLINHST1 order is stable: two-port lines first, then scalar taps.
-    fn delays(&self) -> impl Iterator<Item = f64> + '_ {
+    pub(super) fn delays(&self) -> impl Iterator<Item = f64> + '_ {
         self.tlines
             .iter()
             .map(|line| line.spec.td)

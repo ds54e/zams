@@ -19073,23 +19073,20 @@ impl Circuit {
         self.channels.iter().any(|c| c.arrival_near(t))
     }
 
-    // Repeated additions of TD can put a smooth reflection on either
-    // side of a source edge. Allow one rounding per flight within the
+    // Repeated additions of TD can put a smooth reflection or delay tap
+    // on either side of a source edge. Allow one rounding per flight within the
     // integrator's endpoint window. Keep jumps and other events exact.
     fn smooth_line_near(&self, arrival: f64, edge: f64) -> bool {
         let start = arrival.next_down();
         self.core
-            .tlines
-            .iter()
+            .delays()
             .zip(self.line_history.iter())
-            .any(|(line, h)| {
-                let td = line.spec.td;
+            .any(|(td, h)| {
                 let additions = (edge / td).max(8.);
                 (arrival - edge).abs() <= (additions * f64::EPSILON * edge).min(0.25 * td)
                     && h.corner(arrival)
             })
             && !self.line_jump_arrives(arrival)
-            && !self.tap_corner(arrival)
             && self.next_source_break(start) != Some(arrival)
             && self.next_drive_break(start) != Some(arrival)
             && self.next_segmented_break(start) != Some(arrival)
@@ -19139,7 +19136,7 @@ impl Circuit {
             next = self.next_step_break(next, limit)?;
         }
         if next - t <= slack
-            && !self.core.tlines.is_empty()
+            && !self.line_history.is_empty()
             && self.next_source_break(t.next_down()) == Some(t)
         {
             while next < limit && next - t <= slack && self.smooth_line_near(next, t) {
@@ -19152,7 +19149,7 @@ impl Circuit {
     // An early arrival can share the next source corner or requested stop.
     // Moving the cap here preserves the integrator's history restart.
     pub(crate) fn coincident_line_end(&self, corner: f64, limit: f64, latest: f64) -> Option<f64> {
-        if self.core.tlines.is_empty() {
+        if self.line_history.is_empty() {
             return None;
         }
         let edge = self.next_source_break(corner).unwrap_or(limit).min(limit);

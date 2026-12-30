@@ -782,6 +782,8 @@ struct TrialScratch {
     rejected_edge: Option<Vec<f64>>,
     current_probe: Option<Box<NativeCurrentProbe>>,
     supplies: Option<SupplyCurrents>,
+    // The embedded quadrature still needs the solved stage in residual.
+    supply_flow: crate::circuit::FlowScratch,
     // Current, two DD3 lags, and the candidate. Only the current rate survives.
     solution: HistoryRing<4>,
     charge: HistoryRing<4>,
@@ -4182,7 +4184,7 @@ impl Simulator {
     // Reduced solves have their own defect controls and replay mesh. A
     // full-space current probe can also invalidate a projected RC stage.
     fn control_device_current(&self) -> bool {
-        matches!(self.config.method, Method::SpiceTrap | Method::Gear2)
+        self.config.method != Method::Trapezoidal
             && self.adaptive_analog()
             && self.config.min_step < self.config.max_step
             && !self.config.reduced_newton
@@ -4200,9 +4202,21 @@ impl Simulator {
         {
             *cache = None;
         }
-        let plan = cache.get_or_insert_with(|| SupplyCurrents {
-            topology: c.topology.clone(),
-            rows: c.prescribed_current_rows(),
+        let plan = cache.get_or_insert_with(|| {
+            let mut rows = c.prescribed_current_rows();
+            // The embedded stage normally checks the branch current directly.
+            // Where that would differentiate charge roundoff, check the
+            // nonlinear part of KCL on the voltage chord instead. This also
+            // covers TR-BDF2 steps using native charge history.
+            if matches!(self.config.method, Method::BackwardEuler | Method::TrBdf2)
+                && !c.traits().osdi
+            {
+                rows.retain(|&(_, j)| c.drives_differentiated_charge(j));
+            }
+            SupplyCurrents {
+                topology: c.topology.clone(),
+                rows,
+            }
         });
         &plan.rows
     }
@@ -6475,7 +6489,7 @@ impl Simulator {
                     [&first, &last],
                     [&qdot, fe],
                     &mut scratch.supplies,
-                    (&mut scratch.bias, &mut scratch.residual),
+                    (&mut scratch.bias, &mut scratch.supply_flow),
                 )?
             };
             // A memoryless limiter or comparator can have a fast edge even
@@ -7010,7 +7024,7 @@ impl Simulator {
                             // terminal charge above. Interpolating the discretized
                             // source current can amplify roundoff as h falls.
                             let interpolated = first[i] + m * (last[i] - first[i]);
-                            let scale = c.interpolation_atol(i, self.config.atol)
+                            let scale = c.storage_state_atol(i, self.config.atol)
                                 + self.config.rtol * first[i].abs().max(last[i].abs());
                             let scale = if c.source_branch(i) {
                                 scale.max(pulse_charge(i, first[i].abs().max(last[i].abs())) / h)

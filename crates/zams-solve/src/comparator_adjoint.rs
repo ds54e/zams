@@ -351,16 +351,25 @@ impl Latch {
         (step as f64 * self.spec.dt / self.spec.clock_rise).min(1.)
     }
 
+    // With CLK low the drains are precharged to VDD. Starting discharged,
+    // the tail rises until both channel-only input devices are cut off.
+    fn tail_cutoffs(&self, vp: f64, vn: f64) -> [f64; 2] {
+        let [p, n, ..] = &self.mos;
+        [vp - p.vth, vn - n.vth]
+    }
+
     fn initial(&self, input: f64) -> State {
-        // Four fully precharged nodes and a floating tail initialized at Vcm.
+        let vp = self.vcm + 0.5 * input;
+        let vn = self.vcm - 0.5 * input;
+        let [p, n] = self.tail_cutoffs(vp, vn);
         [
-            self.vcm + 0.5 * input,
-            self.vcm - 0.5 * input,
+            vp,
+            vn,
             self.vdd,
             self.vdd,
             self.vdd,
             self.vdd,
-            self.vcm,
+            p.max(n).max(0.),
         ]
     }
 
@@ -491,9 +500,6 @@ impl Latch {
             let (x, y) = (a.input, b.input);
             let (fx, fy) = (a.output(), b.output());
             if fy == 0. || (x - y).abs() <= tol {
-                if fy.abs() > 1e-10 * self.vdd {
-                    break;
-                }
                 return Ok(b);
             }
             let mut s = if fx != fc && fy != fc {
@@ -713,7 +719,22 @@ impl Latch {
         // Pull the adjoint of the precharged state back through initial().
         objective.seed(0, spec.steps, &mut rhs);
         grad.add(Vdd, rhs[OP] + rhs[ON] + rhs[DP] + rhs[DN]);
-        grad.add(Vcm, rhs[IP] + rhs[IN] + rhs[TAIL]);
+        grad.add(Vcm, rhs[IP] + rhs[IN]);
+        if source[TAIL] > 0. {
+            // Share the derivative symmetrically at equal cutoffs.
+            let [p, n] = self.tail_cutoffs(source[IP], source[IN]);
+            let (dp, dn) = if p == n {
+                (0.5, 0.5)
+            } else if p > n {
+                (1., 0.)
+            } else {
+                (0., 1.)
+            };
+            grad.add(Vcm, rhs[TAIL]);
+            grad.add(Vto(InputP), -dp * rhs[TAIL]);
+            grad.add(Vto(InputN), -dn * rhs[TAIL]);
+            grad.input += 0.5 * (dp - dn) * rhs[TAIL];
+        }
         if !grad.input.is_finite() || grad.p.values().any(|v| !v.is_finite()) {
             return Err(error("non-finite comparator derivative"));
         }
@@ -803,6 +824,17 @@ impl Comparator {
         let offset_gain = offset.input;
         if offset_gain == 0. {
             return Err(error("zero input sensitivity at dynamic offset"));
+        }
+        // With a long regeneration interval even a roundoff-sized change
+        // in the bracketed input can exceed the output residual target.
+        // Refer that residual back through the solved small-signal gain.
+        let residual = root.output().abs();
+        if residual > 1e-10 * self[Vdd]
+            && residual / offset_gain.abs() > 16. * f64::EPSILON * self[Vdd]
+        {
+            return Err(error(
+                "dynamic offset failed to converge to a zero differential",
+            ));
         }
         let derivative = |key: &Parameter| -offset.p[key] / offset_gain;
         let d_v_os_dyn: Vec<_> = parameters.iter().map(derivative).collect();
@@ -962,6 +994,29 @@ mod tests {
         shifted[p] = c[p] - h;
         let minus = oracle(&shifted, spec)?;
         Ok(std::array::from_fn(|i| (plus[i] - minus[i]) / (2. * h)))
+    }
+
+    #[test]
+    fn precharged_tail_follows_input_cutoff() -> Result<()> {
+        let mut c = Comparator::default();
+        c[CTail] = 100e-15;
+        let spec = Strobe {
+            dt: 0.05e-12,
+            steps: 4000,
+            ..Strobe::default()
+        };
+        let latch = Latch::new(&c, spec)?;
+        // A DC-started transient reaches 260 mV at 108 ps, 73 ps after mid-clock.
+        let report = c.analyze(spec, &[Vdd], &[], 1)?;
+        let delay = report.t_decision;
+        assert!((delay - 73e-12).abs() < 0.2e-12, "{delay:e}");
+        let residual = latch.simulate(report.v_os_dyn)?.output();
+        assert!((residual / report.offset_gain).abs() < 1e-14);
+        assert!((latch.initial(spec.v_in)[TAIL] - 0.57225).abs() < 1e-14);
+        c[Vto(InputP)] += 0.02;
+        let latch = Latch::new(&c, spec)?;
+        assert!((latch.initial(spec.v_in)[TAIL] - 0.56775).abs() < 1e-14);
+        Ok(())
     }
 
     #[test]
