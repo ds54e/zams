@@ -18612,6 +18612,21 @@ fn issue_0915_transient_export_perturbs_the_flattened_stamp_in_card_units() {
 }
 
 #[test]
+fn issue_1563_dc_when_accepts_a_rounded_arrival_at_from() {
+    let deck = Deck::new(
+        "offset grid
+V1 o 0 0
+R1 o 0 1k
+.dc V1 -3 3 0.3
+.meas dc x WHEN v(o)=0.3 FROM=0.3
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    assert_eq!(m["x"].number(), 0.3);
+}
+
+#[test]
 fn issue_1563_dc_when_accepts_rounded_arrivals_on_an_offset_grid() {
     let deck = Deck::new(
         "offset grid

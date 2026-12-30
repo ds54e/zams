@@ -324,8 +324,8 @@ impl Trigger {
             Self::Crossing(e) => {
                 let direction = e.direction.to_ascii_uppercase();
                 let requested = e.count.map_or_else(|| "LAST".into(), |n| n.to_string());
-                let td = if e.delay.is_finite() {
-                    format!(" TD={}", e.delay)
+                let td = if e.start().is_finite() {
+                    format!(" TD={}", e.start())
                 } else {
                     String::new()
                 };
@@ -350,9 +350,14 @@ struct Edge {
     direction: String,
     count: Option<u64>,
     delay: f64,
+    from: f64,
     to: f64,
 }
 impl Edge {
+    fn start(&self) -> f64 {
+        self.delay.max(self.from)
+    }
+
     fn label(&self) -> String {
         match &self.probe.probe {
             // Control operands retain the complete expression.
@@ -445,7 +450,8 @@ impl Edge {
             level,
             direction: direction.into(),
             count,
-            delay: delay.unwrap_or(f64::NEG_INFINITY).max(from),
+            delay: delay.unwrap_or(f64::NEG_INFINITY),
+            from,
             to,
         })
     }
@@ -460,7 +466,7 @@ impl Edge {
             self.probe.component,
             direction,
             self.delay,
-            self.to,
+            (self.from, self.to),
             dc_scale,
         )?;
         zams_cli::crossing_contract::select_occurrence(count, self.count).then_some((hit, residual))
@@ -2057,8 +2063,8 @@ impl Accumulator<'_> {
             // An unknown chord inside the search interval makes the ordinal
             // of every subsequent arrival uncertain, including LAST.
             // A departure from the far boundary is outside the search.
-            if !(arc.t < edge.delay && arc.t0 <= edge.delay || arc.t > edge.to && arc.t0 >= edge.to)
-            {
+            let start = edge.start();
+            if !(arc.t < start && arc.t0 <= start || arc.t > edge.to && arc.t0 >= edge.to) {
                 self.invalid_time = Some("encountered a non-finite crossing sample");
             }
             return None;
@@ -3642,6 +3648,25 @@ By y 0 V={2 + v(a) * v(a)}
             acc.record(10., [0., 0.]);
             acc.record(20., [end, 0.]);
             assert_eq!(acc.finish()?.1, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_when_bounds_grid_roundoff_on_both_sides() -> Result<()> {
+        for (window, sign) in [("from=0.5", -1.), ("to=0.5", 1.)] {
+            let when = Measure::parse(
+                &format!("dc hit when v(out)=1 {window}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            for (steps, expected) in [(3., Some(0.5)), (5., None)] {
+                let mut acc = when.accumulator();
+                acc.record(-1., [0., 0.]);
+                acc.record(0.5 + sign * steps * f64::EPSILON, [1., 0.]);
+                assert_eq!(acc.value(), expected, "{window} {steps}");
+            }
         }
         Ok(())
     }
