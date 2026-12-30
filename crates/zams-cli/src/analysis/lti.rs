@@ -293,6 +293,14 @@ fn noise_names(
 
     // Bind actual assembly indices before consuming the remaining devices
     // in deck order. Meyer and junction charge stamps leave gaps in the IDs.
+    for (name, device) in circuit.smooth_switch_noise_indices() {
+        // Rank the fixed contact and the variable conductance together.
+        let owner = Contributor::element(deck.display_name(name).to_owned());
+        names.insert(name.into(), owner.clone());
+        for id in devices.remove(&device).into_iter().flatten() {
+            names.insert(id.clone(), owner.clone());
+        }
+    }
     for (name, channel, series) in circuit.mos1_noise_indices() {
         let owner = || Contributor::element(deck.display_name(name).to_owned());
         for id in devices.remove(&channel).into_iter().flatten() {
@@ -705,6 +713,7 @@ pub(super) fn run(
                 let group = k != 0
                     && (typed_noise.is_some()
                         || !owners.is_empty()
+                        || c.smooth_switch_noise_indices().next().is_some()
                         || c.mos1_noise_indices().next().is_some()
                         || deck.elements().iter().any(|e| {
                             matches!(e.kind, 'q' | 'j' | 'd')

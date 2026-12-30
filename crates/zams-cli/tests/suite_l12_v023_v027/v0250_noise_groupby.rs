@@ -56,6 +56,51 @@ fn same_total_and_group_bits() {
     }
 }
 #[test]
+fn smooth_switch_noise_combines_both_conductances_before_ranking() {
+    for (switch, model, name) in [
+        ("S1 a 0 g 0 sm", "sw vt=0.5 vh=-0.1", "x1.s1"),
+        (
+            "W1 a 0 Vs sm\nVs x 0 0\nIc 0 x 1m",
+            "csw it=0.5m ih=-0.1m",
+            "x1.w1",
+        ),
+    ] {
+        // Each half of the 500 ohm switch contributes less than R1
+        // individually, but their sum must win even with --top-k 1.
+        let c = Case::new(&format!(
+            "smooth switch
+V1 in 0 DC 1 AC 1
+R1 in out 800
+X1 out in cell
+.subckt cell a g
+{switch}
+.ends
+.model sm {model} ron=500 roff=1k
+.noise v(out) V1 lin 1 1k 1k
+.end"
+        ));
+        for (flag, arg, first, second) in [
+            ("--top-k", "1", name, None),
+            ("--top-k", "5", name, Some("r1")),
+            ("--group-by", "instance", "x1", Some("r1")),
+            ("--group-by", "subckt", "cell", Some("(top)")),
+        ] {
+            let report = c.run(&["noise", "d.sp", flag, arg], 0);
+            let rows = rows(&report);
+            assert_eq!(rows.len(), 1 + usize::from(second.is_some()));
+            assert_eq!(rows[0].array()[4].string(), first);
+            let total = rows[0].at(1);
+            assert!(total > 0.);
+            assert!((rows[0].at(5) / total - 8. / 13.).abs() < 1e-14);
+            if let Some(other) = second {
+                assert_eq!(rows[1].array()[4].string(), other);
+                assert!((rows[1].at(5) / total - 5. / 13.).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
 fn integrated_top_twenty_and_complete_file() {
     let mut deck = String::from("matrix\nv1 in 0 ac 1\n");
     for i in 1..=24 {

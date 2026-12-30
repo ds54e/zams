@@ -3363,6 +3363,20 @@ impl Circuit {
         self.bias_sources(bias, labels, true)
     }
 
+    /// Smooth switch names and the nonlinear conductance stamps added at
+    /// build time, in parallel with their named off-state contacts.
+    pub fn smooth_switch_noise_indices(&self) -> impl Iterator<Item = (&str, usize)> {
+        let devices = &self.core.smooth_switch_devices;
+        self.core.sens_devices.iter().filter_map(move |(name, d)| {
+            let super::sens::Device::Switch(index) = d else {
+                return None;
+            };
+            // The builder registers these in switch index order.
+            let i = devices.binary_search_by_key(index, |&(s, _)| s).ok()?;
+            Some((name.as_str(), devices[i].1))
+        })
+    }
+
     /// Named MOS1 noise contributors, including private series resistors.
     pub fn mos1_noise_indices(
         &self,
