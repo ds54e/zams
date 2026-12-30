@@ -1797,6 +1797,9 @@ impl Cards {
             let lines = std::mem::take(&mut self.lines);
             self.resolve_study_includes(command, lines, &mut Vec::new())?;
         }
+        // Stitch while subcircuit definitions and their source locations
+        // are still available, before any study serializes its netlist.
+        crate::rc::stitch::substitute(self, &BTreeMap::new())?;
         self.lines
             .iter_mut()
             .try_for_each(crate::front::normalize_spice_units)
@@ -1840,6 +1843,7 @@ impl Cards {
             }
             let selected = Self::included(&include, &mut self.preloaded, &mut self.replay)?;
             self.control.present |= selected.control.present;
+            self.stitches.extend(selected.stitches);
             active.push(include.target);
             self.resolve_study_includes(command, selected.lines, active)?;
             active.pop();
