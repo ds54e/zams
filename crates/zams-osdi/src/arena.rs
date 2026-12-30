@@ -445,6 +445,9 @@ pub(crate) struct Layout {
     residual: [StampBuffer; 2],
     lim: [StampBuffer; 2],
     jac: [StampBuffer; 2],
+    // Preserve the public, descriptor-sized +0 JQ view without clearing
+    // or exposing a previous dynamic stamp in each instance.
+    static_jq: OnceLock<Box<[f64]>>,
 }
 
 // Both strides are cache-line multiples so workers never share a line.
@@ -571,6 +574,7 @@ impl Layout {
             residual: StampBuffer::pair(&mut stamp, nodes)?,
             lim: StampBuffer::pair(&mut stamp, nodes)?,
             jac: StampBuffer::pair(&mut stamp, jac)?,
+            static_jq: OnceLock::new(),
             stamp_stride: stride(stamp)?,
         };
         // Reject an unaddressable descriptor at load time. Each stride
@@ -4617,6 +4621,9 @@ impl OsdiArena {
             (&[][..], &[][..])
         } else if self.combined {
             (self.storage.values(l.jac[0]), &[][..])
+        } else if mode == EvalMode::StaticNewton {
+            let zero = l.static_jq.get_or_init(|| vec![0.; l.jac[1].len].into());
+            (self.storage.values(l.jac[0]), &zero[..])
         } else {
             (self.storage.values(l.jac[0]), self.storage.values(l.jac[1]))
         };
@@ -4646,11 +4653,14 @@ impl OsdiArena {
     fn stamp_buffer(&self, mode: EvalMode) -> StampBuffer {
         let l = &self.lib.models[self.id].layout;
         // F through the last output form a contiguous, initialized prefix.
-        // Static Newton includes zeroed JQ, while combined stamps only use JR.
+        // Static Newton invalidates residency in clear_stamp. The next
+        // split load clears through JQ again, including on finger replay.
         let last = if mode.residual_only() {
             l.lim[1]
+        } else if self.combined || mode == EvalMode::StaticNewton {
+            l.jac[0]
         } else {
-            l.jac[usize::from(!self.combined)]
+            l.jac[1]
         };
         StampBuffer {
             off: 0,
@@ -5123,6 +5133,57 @@ mod setup_tests {
         // SAFETY: these fixtures only inject malformed metadata,
         // without accessing invalid pointers or reading invalid bools.
         unsafe { OsdiLibrary::load(dir.join("setup.osdi")) }
+    }
+
+    #[test]
+    fn static_newton_hides_poisoned_jq_until_a_dynamic_load() -> Result<()> {
+        let lib = compile_fixture("mock_mos4.c", &[])?;
+        let run = |poison: f64, native| -> Result<_> {
+            let mut card = lib.instance("mos4")?;
+            card.set_real_param(ParamScope::Instance, "rd", 0.)?;
+            let mut a = card.setup(300., &[0, 1, GROUND, GROUND], 2)?;
+            let jq = a.model().layout.jac[1];
+            let mut bits = Vec::new();
+            for next in [ANALYSIS_AC, ANALYSIS_TRAN, ANALYSIS_NOISE] {
+                a.buffer_mut(jq).fill(poison);
+                for flags in [ANALYSIS_DC | ANALYSIS_STATIC, next] {
+                    let dc = flags & ANALYSIS_STATIC != 0;
+                    OsdiArena::eval_mapped_batch_with_native(
+                        std::slice::from_mut(&mut a),
+                        &[0.25, 0.75],
+                        std::iter::once(&[0, 1][..]),
+                        0.,
+                        flags,
+                        1e-12,
+                        MappedStamp::Newton,
+                        native,
+                        |out| {
+                            assert!(out.q.iter().any(|&v| v != 0.));
+                            assert_eq!(out.jq.len(), jq.len);
+                            assert_eq!(out.jq.iter().all(|v| v.to_bits() == 0), dc);
+                            for &v in out.f.iter().chain(out.q).chain(out.jr).chain(out.jq) {
+                                assert!(v.is_finite());
+                                bits.push(v.to_bits());
+                            }
+                        },
+                    )?;
+                    if dc {
+                        assert!(
+                            a.storage
+                                .values(jq)
+                                .iter()
+                                .all(|v| v.to_bits() == poison.to_bits())
+                        );
+                    }
+                }
+            }
+            Ok(bits)
+        };
+        let reference = run(0., false)?;
+        for native in [false, true] {
+            assert_eq!(run(f64::NAN, native)?, reference);
+        }
+        Ok(())
     }
 
     #[test]

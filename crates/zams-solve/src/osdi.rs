@@ -9166,6 +9166,16 @@ struct DeviceEvaluation<'a> {
     combined: Option<f64>,
 }
 impl DeviceEvaluation<'_> {
+    // Match OsdiArena::dae_mode for MappedStamp::Newton. Transient
+    // stamps request both derivatives even if the device folds them.
+    fn static_newton(&self) -> bool {
+        self.need_jacobian && self.combined.is_none() && self.flags & abi::ANALYSIS_STATIC != 0
+    }
+
+    fn scatter_jq(&self) -> bool {
+        self.need_jacobian && self.combined.is_none() && !self.static_newton()
+    }
+
     fn bias(&self) -> zams_osdi::EvalBias {
         zams_osdi::EvalBias {
             gmin: self.gmin,
@@ -9534,6 +9544,8 @@ pub(super) struct Native {
     linear: fused::LinearBase,
     charge_at_resist: Vec<usize>,
     jq_csc: Vec<f64>,
+    // Static Newton leaves both the CSC and its matrix copy unpublished.
+    jq_dirty: bool,
     resist_csc: Vec<usize>,
     charge_csc: Vec<usize>,
     // Scalar evaluation still needs the immutable reduction boundaries
@@ -9946,6 +9958,7 @@ impl Native {
             charge_csc,
             charge_at_resist,
             jq_csc: vec![0.; jq.nnz() + 1],
+            jq_dirty: false,
             f: vec![0.; n],
             q: vec![0.; n],
             lr: vec![0.; n],
@@ -10731,6 +10744,17 @@ impl Native {
         stationary.into_inner()
     }
 
+    // Also reset the permanent zero at the end of the CSC. Residual and
+    // folded passes have no separate JQ to publish, but the cached probe
+    // can still read these slots when seeding its linear system.
+    fn clear_stale_jq(&mut self) {
+        self.jq_csc.fill(0.);
+        for (_, value) in self.jq.entries_mut() {
+            *value = 0.;
+        }
+        self.jq_dirty = false;
+    }
+
     pub(super) fn begin_cached_jacobian(
         &mut self,
         t: f64,
@@ -10738,6 +10762,9 @@ impl Native {
         gmin: f64,
         arenas: &mut Arenas,
     ) -> Result<()> {
+        if self.jq_dirty {
+            self.clear_stale_jq();
+        }
         let keep = self.bypass.is_none()
             && self.trial.is_none()
             && !self.has_jacobian
@@ -10886,6 +10913,7 @@ impl Native {
     pub(super) fn integral_clamped(&self, i: usize, x: f64) -> bool {
         let slot = self.jq.slot(i, i);
         self.has_jacobian
+            && !self.jq_dirty
             && !self.combined_jacobian
             && self.f[i] == x - self.q[i]
             && self.jacobian_at_csr_slot(self.jq_slots[slot].2) == 1.
@@ -11426,12 +11454,13 @@ impl Native {
         } else {
             None
         };
+        let refresh_jq = self.jq_dirty && matches!(mode.analysis, Analysis::Ac | Analysis::Tran);
         if !mode.limit
             && !mode.init
             && !self.limited
             && self.same_sample(t, x, mode.analysis, gmin, arenas)
         {
-            let stale = exact && self.sample_affine;
+            let stale = (exact && self.sample_affine) || (need_jacobian && refresh_jq);
             if !seeded && !bypass && !stale && (!need_jacobian || self.has_jacobian) {
                 return Ok(());
             }
@@ -11543,6 +11572,9 @@ impl Native {
             self.limit_correction = false;
         }
         self.limiter_dirty = mode.limit;
+        if refresh_jq {
+            self.clear_stale_jq();
+        }
         let mut cache = self.bypass.as_mut().filter(|_| bypass);
         let mut slab = cache
             .as_mut()
@@ -11561,13 +11593,8 @@ impl Native {
             if rebuild {
                 self.baseline.clear(self.jr.len(), jq.len(), x.len());
             }
-            if !fresh {
-                if !seeded {
-                    self.jr.fill(0.);
-                }
-                if combined.is_none() {
-                    jq.fill(0.);
-                }
+            if !fresh && !seeded {
+                self.jr.fill(0.);
             }
         }
         let flags = stamp_flags(
@@ -11602,6 +11629,12 @@ impl Native {
             affine_stamp,
             combined,
         };
+        let scatter_jq = request.scatter_jq();
+        if request.static_newton() {
+            self.jq_dirty = true;
+        } else if scatter_jq && !fresh && !refresh_jq {
+            jq.fill(0.);
+        }
         // Retain the ordinary contiguous path for direct/combined stamps.
         // TRAL owns certification, affine rows and endpoint anchor capture.
         let capture = !bypass
@@ -11819,7 +11852,7 @@ impl Native {
                     &mut self.local_charge,
                 )?;
                 if need_jacobian && !incremental {
-                    let charge = if combined.is_some() {
+                    let charge = if !scatter_jq {
                         &mut [][..]
                     } else {
                         &mut jq[..]
@@ -11849,7 +11882,7 @@ impl Native {
             }
             if incremental && need_jacobian && !affine_stamp {
                 // Keep the reusable baseline split across changes of k.
-                let charge = if combined.is_some() {
+                let charge = if !scatter_jq {
                     &mut [][..]
                 } else {
                     &mut jq[..]
@@ -11898,7 +11931,7 @@ impl Native {
                 })?;
             }
         }
-        if need_jacobian && !delta {
+        if scatter_jq && (!delta || refresh_jq) {
             for (e, &s) in self.jq.entries_mut().iter_mut().zip(&self.charge_csc) {
                 e.1 = jq[s];
             }
@@ -18310,6 +18343,123 @@ mod tests {
     #[test]
     fn multi_instance_transient_stamps_match_scalar_bits() -> Result<()> {
         check_multi_instance_stamps(Analysis::Tran)
+    }
+
+    #[test]
+    fn poisoned_static_jq_cannot_reach_dynamic_stamps_sensitivity_or_noise() -> Result<()> {
+        // Cover scalar, colored public and private (more than four batches)
+        // destinations, with a passive-only capacitor and the CSC sentinel.
+        for count in [1, 32, 161] {
+            let mut b = delayed_resistor("diode")?;
+            let (input, out) = (b.node("input"), b.node("out"));
+            b.named_voltage(
+                "vin",
+                input,
+                GROUND,
+                Source::Dc(0.1),
+                crate::Complex64::new(1., 0.),
+            )?;
+            b.resistor(input, out, 100.);
+            b.record_sens_resistor("r1", 100., 1.);
+            b.capacitor(input, out, 0.001);
+            for _ in 0..count {
+                b.add_osdi_instance("diode", &[], &[], &[], &[out, GROUND], 27.)?;
+            }
+            let bank = b.build()?;
+            let run = |poison: bool, workers| -> Result<_> {
+                let c = bank.worker_clone()?;
+                c.set_osdi_workers(workers);
+                let mut x = c.initial();
+                x[input.0] = 0.1;
+                x[out.0] = 0.075;
+                let mut words = Vec::new();
+                let dc = |words: &mut Vec<f64>| -> Result<()> {
+                    let mut w = c.workspace.lock().unwrap();
+                    let n = w.native.as_mut().unwrap();
+                    let fill = if poison { f64::NAN } else { 0. };
+                    n.jq_csc.fill(fill);
+                    for (_, v) in n.jq.entries_mut() {
+                        *v = fill;
+                    }
+                    let mode = EvalMode {
+                        analysis: Analysis::Dc,
+                        limit: true,
+                        ..EvalMode::SAMPLE
+                    };
+                    n.eval(0., &x, mode, c.core.gmin, true)?;
+                    assert!(n.jq_dirty && n.q[out.0] != 0. && n.local_charge[0] != 0.);
+                    assert!(n.jq_csc.iter().all(|v| v.to_bits() == fill.to_bits()));
+                    assert!(n.jq.value_bits().all(|bits| bits == fill.to_bits()));
+                    // The reference starts each transition with the zero JQ
+                    // that unconditional clearing and scatter used to publish.
+                    if !poison {
+                        n.jq_dirty = false;
+                    }
+                    words.extend(&n.q);
+                    words.extend(&n.local_charge);
+                    Ok(())
+                };
+                for analysis in [Analysis::Ac, Analysis::Tran] {
+                    dc(&mut words)?;
+                    let (g, q) = if analysis == Analysis::Ac {
+                        c.ac_jacobians(0., &x)?
+                    } else {
+                        c.transient_jacobians(0., &x)?
+                    };
+                    assert!(q.get(out.0, out.0) > 0.001);
+                    for i in 0..g.dim() {
+                        words.extend(g.row(i).iter().chain(q.row(i)).map(|e| e.1));
+                    }
+                    let w = c.workspace.lock().unwrap();
+                    let n = w.native.as_ref().unwrap();
+                    assert!(!n.jq_dirty);
+                    words.extend(&n.jq_csc);
+                }
+                for form in [StampForm::Split, StampForm::TransientDelta(2.)] {
+                    dc(&mut words)?;
+                    let mut w = c.workspace.lock().unwrap();
+                    let n = w.native.as_mut().unwrap();
+                    let pool = n.pool.clone();
+                    let mode = EvalMode {
+                        limit: true,
+                        ..EvalMode::SAMPLE
+                    };
+                    n.eval_stamp(
+                        0.,
+                        &x,
+                        mode,
+                        c.core.gmin,
+                        true,
+                        &mut pool.lock().unwrap(),
+                        form,
+                    )?;
+                    words.extend(&n.jr);
+                    words.extend(&n.jq_csc);
+                    assert!(n.jq.value_bits().map(f64::from_bits).all(f64::is_finite));
+                    if matches!(form, StampForm::Split) {
+                        words.extend(n.jq.value_bits().map(f64::from_bits));
+                    }
+                }
+                dc(&mut words)?;
+                let sens = c.ac_sensitivity(&[1.], (out, GROUND), &Backend::Sparse)?;
+                let point = &sens.points[0];
+                assert!(!point.derivatives.is_empty());
+                for z in std::iter::once(&point.output).chain(&point.derivatives) {
+                    words.extend([z.re, z.im]);
+                }
+                dc(&mut words)?;
+                let noise = c.noise_sweep(&[1.], (out, GROUND), "vin", &Backend::Sparse)?;
+                assert!(noise[0].output_psd > 0.);
+                words.extend([noise[0].output_psd, noise[0].input_psd]);
+                assert!(words.iter().all(|v| v.is_finite()));
+                Ok(words.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+            };
+            let reference = run(false, 1)?;
+            for workers in [1, 8] {
+                assert_eq!(run(true, workers)?, reference);
+            }
+        }
+        Ok(())
     }
 
     #[test]

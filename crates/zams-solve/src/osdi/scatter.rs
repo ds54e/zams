@@ -920,7 +920,11 @@ impl Flat {
                 }
             }
         }
-        if request.need_jacobian {
+        if request.static_newton() {
+            for &(src, slot, _) in &self.jac[j..stop] {
+                dst.jr[slot] += out.jr[src];
+            }
+        } else if request.need_jacobian {
             for &(src, slot, cap) in &self.jac[j..stop] {
                 let mut g = out.jr[src];
                 if let Some(q) = cap {
@@ -1378,6 +1382,7 @@ impl BatchPlan {
         out: &zams_osdi::InstanceEvalOutput<'_>,
         jac: bool,
         combined: Option<f64>,
+        static_newton: bool,
         add: &mut F,
     ) {
         let [start, r, q] = self.device_offsets[j];
@@ -1411,7 +1416,7 @@ impl BatchPlan {
         let jr = &self.jr[r..r_end];
         // Native combined stamps already contain k*JQ. Don't walk the
         // reactive subset or test a reactive flag per descriptor in that case.
-        let resist_only = q == q_end || (combined.is_some() && out.jq.is_empty());
+        let resist_only = static_newton || q == q_end || (combined.is_some() && out.jq.is_empty());
         match &self.sources[j] {
             JacobianSources::Contiguous(range) => {
                 let resist = jr.iter().zip(&out.jr[range.clone()]);
@@ -1529,6 +1534,7 @@ impl BatchPlan {
         let fresh = !request.latent;
         let jac = request.need_jacobian;
         let combined = request.combined;
+        let static_newton = request.static_newton();
         let Tile {
             corrections,
             sums,
@@ -1578,7 +1584,7 @@ impl BatchPlan {
             if let Some(h) = out.bound_step {
                 *bound = bound.min(h);
             }
-            self.scatter_device(j, out, jac, combined, &mut add);
+            self.scatter_device(j, out, jac, combined, static_newton, &mut add);
         }
     }
 }
@@ -1925,9 +1931,7 @@ impl Colors {
                         correction(&mut buffers.qlim[i], visit);
                     }
                     ResistJac if request.need_jacobian => visit(&mut buffers.jr[i]),
-                    ChargeJac if request.need_jacobian && request.combined.is_none() => {
-                        visit(&mut buffers.jq[i])
-                    }
+                    ChargeJac if request.scatter_jq() => visit(&mut buffers.jq[i]),
                     _ => {}
                 }
             }
@@ -2362,13 +2366,13 @@ impl Colors {
         let mut limited = false;
         let mut bound = f64::INFINITY;
         let jac = request.need_jacobian;
-        let combined = request.combined.is_some();
+        let scatter_jq = request.scatter_jq();
         let fresh = !request.latent;
         for (plan, slot) in self.batches.iter().zip(tiles) {
             let batch = slot.0.get_mut().unwrap();
             // Batches and their private sums already follow netlist order.
             for (&(f, s), &v) in plan.shared.iter().zip(&batch.sums) {
-                if matches!(f, Flow | Charge) || jac && (f != ChargeJac || !combined) {
+                if matches!(f, Flow | Charge) || jac && (f != ChargeJac || scatter_jq) {
                     // SAFETY: all colors have joined and this is the only writer.
                     unsafe { dst.write(f, (s & !FIRST) as usize, v, fresh && s & FIRST != 0) }
                 }
@@ -2900,7 +2904,7 @@ fn sequential_jacobians_match_indexed_calls_for_62_entries() {
     };
     let run = |plan: &BatchPlan, out: &zams_osdi::InstanceEvalOutput<'_>, combined| {
         let mut calls = Vec::new();
-        plan.scatter_device(0, out, true, combined, &mut |f, dst, v| {
+        plan.scatter_device(0, out, true, combined, false, &mut |f, dst, v| {
             calls.push((f as usize, dst, v.map(f64::to_bits)));
         });
         calls
@@ -2950,7 +2954,7 @@ fn contiguous_jacobians_use_the_selected_slice_in_descriptor_order() {
     };
     let run = |out: &zams_osdi::InstanceEvalOutput<'_>, combined| {
         let mut sums = [0.; 4];
-        plan.scatter_device(0, out, true, combined, &mut |f, _, v| {
+        plan.scatter_device(0, out, true, combined, false, &mut |f, _, v| {
             sums[f as usize] += v[0];
         });
         [sums[ResistJac as usize], sums[ChargeJac as usize]]
@@ -2988,7 +2992,7 @@ fn fused_scatter_preserves_projected_rows_and_duplicate_derivative_order() {
     };
     let mut local = [f64::NAN; 3];
     let mut sums = [[[0.; 3]; 3]; 4];
-    plan.scatter_device(0, &out, true, None, &mut |f, dst, v| {
+    plan.scatter_device(0, &out, true, None, false, &mut |f, dst, v| {
         let slot = &mut sums[f as usize][(dst & !FIRST) as usize];
         for (sum, x) in slot.iter_mut().zip(v) {
             *sum += x;
@@ -3031,11 +3035,18 @@ fn fused_scatter_handles_short_combined_and_absent_jacobians() {
     let run = |out: &zams_osdi::InstanceEvalOutput<'_>, jac: bool| {
         let mut flow = Vec::new();
         let mut jr = Vec::new();
-        plan.scatter_device(0, out, jac, jac.then_some(2.), &mut |f, _, v| match f {
-            Flow => flow.push(v[0]),
-            ResistJac => jr.push(v[0]),
-            _ => panic!("unexpected write to {f:?}"),
-        });
+        plan.scatter_device(
+            0,
+            out,
+            jac,
+            jac.then_some(2.),
+            false,
+            &mut |f, _, v| match f {
+                Flow => flow.push(v[0]),
+                ResistJac => jr.push(v[0]),
+                _ => panic!("unexpected write to {f:?}"),
+            },
+        );
         assert_eq!(flow, out.f);
         jr
     };
