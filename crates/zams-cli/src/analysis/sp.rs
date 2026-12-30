@@ -73,7 +73,7 @@ pub(super) fn complement(z: Z) -> f64 {
     product_minus_norm(1., 1., z)
 }
 
-pub(super) fn stability(p: &PortPoint, [in_margin, out_margin]: [f64; 2]) -> [f64; 4] {
+pub(super) fn stability(p: &PortPoint, margins: [f64; 2]) -> [f64; 4] {
     let (s11, s12, s21, s22) = (p.s[0][0], p.s[0][1], p.s[1][0], p.s[1][1]);
     let product = s12 * s21;
     let delta = s11 * s22 - product;
@@ -82,7 +82,18 @@ pub(super) fn stability(p: &PortPoint, [in_margin, out_margin]: [f64; 2]) -> [f6
     // m_1 m_2 + |t|² - 2 Re(S11 S22 conj(t)). Divide termwise by 2|t|
     // so the resolved powers survive even when |Sii| rounds to one.
     let (reverse, forward) = (s12.abs(), s21.abs());
-    let k = if reverse == 0. || forward == 0. {
+    let unilateral = reverse == 0. || forward == 0.;
+    // At total reflection even the refined voltage-current product can
+    // retain a few ulps of incident power. Only a unilateral port has a
+    // singular ratio here. Keep resolved tiny margins with any feedback.
+    let [in_margin, out_margin] = margins.map(|m| {
+        if unilateral && m.abs() <= 8. * f64::EPSILON {
+            0.
+        } else {
+            m
+        }
+    });
+    let k = if unilateral {
         in_margin * out_margin / 0.
     } else {
         // Preserve both the magnitude and direction of subnormal feedback.
