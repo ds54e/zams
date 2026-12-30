@@ -5625,6 +5625,21 @@ fn unresolved_narrow_behavioral_pulse_cannot_pass_soa() {
 }
 
 #[test]
+fn issue_1509_uic_subcircuit_multiplier_scales_each_winding_once() {
+    let deck = Deck::new(
+        "parallel instances
+.subckt coil out
+L1 out 0 3m m=1 ic=2m
+.ends
+X1 n coil m=3
+R1 n 0 1k
+.tran 1n 10n uic
+.meas tran initial find i(x1.l1) at=0",
+    );
+    assert_eq!(measured_transient(&deck, "trap", "initial"), 3. * 2e-3);
+}
+
+#[test]
 fn issue_1509_uic_parallel_windings_add_initial_currents() {
     let deck = Deck::new("");
     let run = |coils, workers| {

@@ -374,3 +374,59 @@ fn fast_ramp_from_rest_tracks_both_transformer_modes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn issue_1444_slow_ramp_resolves_secondary_flux_from_rest() -> Result<()> {
+    // Each L/R is 1 us. The 100 us ramp starts after a quiet interval
+    // so the first adaptive step can span the 0.2 us leakage mode.
+    let mut b = CircuitBuilder::new();
+    let [drive, p, s] = ["drive", "p", "s"].map(|name| b.node(name));
+    b.voltage(
+        drive,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (10e-6, 0.), (110e-6, 1.)]),
+    );
+    b.resistor(drive, p, 100.);
+    b.resistor(s, GROUND, 100.);
+    let lp = b.inductor(p, GROUND, 100e-6);
+    let ls = b.inductor(s, GROUND, 100e-6);
+    b.mutual_inductance("k", (lp, ls), (100e-6, 100e-6), 0.8);
+    b.set_newton_tolerances(1e-3, 1e-12, 1e-6)?;
+    let circuit = b.build()?;
+    let times_us = [
+        10.1, 10.2, 10.5, 11., 12., 15., 60., 110., 110.2, 111., 115.,
+    ];
+    let run = |max_step: f64| -> Result<_> {
+        let config = Config {
+            method: Method::SpiceTrap,
+            rtol: 1e-3,
+            atol: 1e-6,
+            initial_step: max_step * 0.01,
+            max_step,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+        let mut step = sim.step(120e-6)?.0;
+        let mut trace = Vec::new();
+        // Dense samples leave the adaptive mesh unconstrained.
+        for us in times_us {
+            let time = us * 1e-6;
+            while step.end < time {
+                step = sim.step(120e-6)?.0;
+            }
+            trace.push(step.node_at(s, (time - step.start) / (step.end - step.start)));
+        }
+        Ok(trace)
+    };
+    let reference = run(5e-9)?;
+    // After 50 us the steady induced voltage is M/R times the 10 kV/s slope.
+    let plateau = 8e-3;
+    assert!((reference[6] - plateau).abs() < 1e-8);
+    for ((us, v), expected) in times_us.into_iter().zip(run(5e-6)?).zip(reference) {
+        assert!(
+            (v - expected).abs() < 1e-3 * plateau,
+            "{us} us: {v} vs {expected}"
+        );
+    }
+    Ok(())
+}

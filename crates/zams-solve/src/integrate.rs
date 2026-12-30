@@ -6432,6 +6432,26 @@ impl Simulator {
                 )
                 .map(|(i, score)| (LteKind::Port, i, score));
 
+            // A large accumulated flux can hide a small induced voltage.
+            // For an exponential mode the midpoint chord error is at most
+            // (h/tau)^2 / 8 of its initial amplitude. On coarser meshes
+            // measure the actual bend, including the tail after a ramp.
+            let windings = c.loaded_winding_pair().filter(|&(_, tau)| {
+                spice
+                    && self.adaptive_analog()
+                    && tau > 0.
+                    && self.config.max_step > tau * (8. * self.config.rtol).sqrt()
+            });
+            let winding_voltages = windings
+                .filter(|_| !restart)
+                .into_iter()
+                .flat_map(|(pins, _)| pins)
+                .map(|Node(i)| {
+                    let bend = (mid[i] - 0.5 * (first[i] + last[i])).abs();
+                    let tol =
+                        self.config.atol + self.config.rtol * first[i].abs().max(last[i].abs());
+                    (LteKind::Algebraic, i, bend / tol)
+                });
             // The delay history uses linear launch segments. Check their
             // slope by predicting the new endpoint from the preceding
             // segment, even when this algebraic row stores no charge.
@@ -6533,6 +6553,7 @@ impl Simulator {
                     None
                 };
             let ports = ports
+                .chain(winding_voltages)
                 .chain(launches)
                 .chain(arrival)
                 .chain(junctions)
@@ -6850,6 +6871,17 @@ impl Simulator {
                                         tol
                                     } else {
                                         self.limit_bias_tolerance(i, h, bias_cap, current_tol, tol)
+                                    };
+                                    // The Euler restart has no midpoint estimate.
+                                    // Limit the flux defect in volts even when
+                                    // the winding carries a large bias current.
+                                    let tol = if windings.is_some()
+                                        && check_trap_row(i)
+                                        && c.has_mutual_flux(i)
+                                    {
+                                        tol.min(current_tol.max(64. * f64::EPSILON * charge / h))
+                                    } else {
+                                        tol
                                     };
                                     // Euler's damping repeats at every noise edge. Bound
                                     // its charge defect relative to the charge moved

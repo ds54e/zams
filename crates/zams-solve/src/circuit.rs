@@ -18556,8 +18556,8 @@ impl Circuit {
     // For two resistively terminated windings, scaling currents by
     // sqrt(L) gives a normalized inductance matrix with smallest eigenvalue
     // 1 - |k|. Thus (1 - |k|) min(L/R) bounds both time constants from
-    // below. A faster voltage ramp from rest sets the shortest time scale.
-    pub(crate) fn fast_winding_ramp(&self, t: f64, first: &[f64]) -> Option<f64> {
+    // below. Return the two ungrounded terminals for voltage error control.
+    pub(crate) fn loaded_winding_pair(&self) -> Option<([Node; 2], f64)> {
         let c = &self.core;
         if !c.coupled_windings
             || self.traits().nonlinear()
@@ -18577,17 +18577,11 @@ impl Circuit {
         {
             return None;
         }
-        let ([wa, wb], [r1, r2], [(_, _, source)]) =
-            (&c.inductors[..], &c.resistors[..], &c.sources[..])
-        else {
+        let ([wa, wb], [r1, r2], [_]) = (&c.inductors[..], &c.resistors[..], &c.sources[..]) else {
             return None;
         };
         let &(ap, an, Node(a), la) = wa;
         let &(bp, bn, Node(b), lb) = wb;
-        if first[a] != 0. || first[b] != 0. || source.value(t) != 0. {
-            return None;
-        }
-        let duration = self.source_ramp_duration(t)?;
         let (law, _) = self.startup_voltage_sources().next()?;
         let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
         let (drive, _) = circuit_components::grounded_rail(p, n)?;
@@ -18606,14 +18600,29 @@ impl Circuit {
         } else {
             return None;
         };
-        if x == y || drive == out || drive == input || series <= 0. || load <= 0.
+        if x == y
+            || drive == out
+            || drive == input
+            || series <= 0.
+            || load <= 0.
             || ![(input, drive), (drive, input)].contains(&(u, v))
         {
             return None;
         }
         let k = c.q.lin.get(a, b).abs() / (lp.sqrt() * ls.sqrt());
         let tau = (1. - k) * (lp / series).min(ls / load);
-        (duration <= tau).then_some(duration)
+        Some(([x, y], tau))
+    }
+
+    pub(crate) fn fast_winding_ramp(&self, t: f64, first: &[f64]) -> Option<f64> {
+        let (_, tau) = self.loaded_winding_pair()?;
+        if self.inductor_branches().any(|i| first[i.0] != 0.)
+            || self.core.sources[0].2.value(t) != 0.
+        {
+            return None;
+        }
+        self.source_ramp_duration(t)
+            .filter(|&duration| duration <= tau)
     }
 
     // For a single grounded RC driven directly by a voltage ramp, the

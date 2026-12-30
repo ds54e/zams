@@ -813,3 +813,30 @@ fn issue_1487_weak_return_survives_a_low_resistance_lead() {
         );
     }
 }
+
+#[test]
+fn issue_1487_floating_ammeter_preserves_the_weak_dc_return() {
+    let c = Case::new(
+        "* floating current probe
+I1 0 a 1p
+Vm a m 0
+R1 m b 100u
+R2 b 0 1e12
+.op
+.end",
+    );
+    let op = c.success(&["op", "dut.sp"]);
+    let rows = numeric_rows(&op);
+    let value = |name| {
+        let column = op
+            .lines()
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|s| s == name);
+        rows[0][column.unwrap()]
+    };
+    // Vm constrains only the difference V(a) - V(m). All 1 pA reaches R2.
+    close(value("v(b)"), 1., 1e-13);
+    close(value("i(vm)"), 1e-12, 1e-25);
+}
