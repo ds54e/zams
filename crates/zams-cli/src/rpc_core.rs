@@ -473,8 +473,9 @@ impl Deck {
         // file directives before it has an opportunity to resolve any path.
         let mut cards: Vec<String> = Vec::new();
         let mut line_numbers = Vec::new();
+        let mut comments = zams_solve::SpiceComments::default();
         for (i, line) in src.lines().enumerate() {
-            let text = line.split([';', '$']).next().unwrap_or("").trim();
+            let text = comments.card(line, false);
             if text.is_empty() || text.starts_with('*') {
                 continue;
             }
@@ -1421,6 +1422,28 @@ C1 out 0 {c:e}
         );
         call(&mut server, "session.load_deck", &load(deck));
         server
+    }
+
+    #[test]
+    fn issue_1419_dollar_comments_preserve_mos_multiplier() {
+        let voltage = |multiplier| {
+            let deck = format!(
+                "V1 d 0 1
+Vg g 0 1
+R1 d out 1k
+M1 out g 0 0 nch w=1u l=1u {multiplier} $ m=1
+.model nch nmos level=1 vto=0.5 kp=200u
+.options temp=27 $ temp=125"
+            );
+            let mut server = loaded(&deck, 1);
+            let op = call(&mut server, "sim.run", r#""session":1,"analysis":"op""#);
+            number(field(field(&op, "metrics"), "final"), "v(out)")
+        };
+        let reference = voltage("m=4");
+        assert!((reference - 0.9).abs() < 1e-9);
+        for field in ["$mfactor=4", "\n+ $mfactor=4"] {
+            assert_eq!(voltage(field), reference, "{field}");
+        }
     }
 
     #[test]

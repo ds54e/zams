@@ -1388,6 +1388,17 @@ mod tests {
     }
 
     #[test]
+    fn dollar_comments_do_not_change_amplifier_bias_or_load() -> Result<()> {
+        let text = format!("{}Rextra out 0 load\n", deck("", 0.));
+        let reference = format!("{text}.options temp=27\n.param load=100k");
+        let commented = format!("{text}.options temp=27 $ temp=125\n.param load=100k $ load=50k");
+        let expected = analyze(&reference, PORTS, HZ, REFERENCE, &[], 1)?;
+        let actual = analyze(&commented, PORTS, HZ, REFERENCE, &[], 1)?;
+        assert_eq!(bits(&actual.values), bits(&expected.values));
+        Ok(())
+    }
+
+    #[test]
     fn dc_figures_match_gp_tangents_and_five_point_differences() -> Result<()> {
         let deck = |[rp, rn, rdd, rss]: [f64; 4]| {
             format!(
