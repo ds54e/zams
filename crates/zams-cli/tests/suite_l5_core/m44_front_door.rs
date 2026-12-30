@@ -645,6 +645,41 @@ Xmid out mid
 }
 
 #[test]
+fn issue_1491_statistics_can_close_multiple_scopes_on_one_line() {
+    let b = Bench::new();
+    for process in [
+        "process {\n  vary r dist=gauss std=10\n} }",
+        "process { vary r dist=gauss std=10 } }",
+    ] {
+        let body = format!(
+            "statistics {{\n{process}
+V1 (a 0) vsource dc=1 mag=1
+R1 (a b) resistor r=r
+C1 (b 0) capacitor c=1n
+R2 (b 0) resistor r=1k"
+        );
+        let head = "simulator lang=spectre\nparameters r=1k";
+        let ac = "ac1 ac start=1 stop=1M dec=2";
+        let tran = "t1 tran stop=1u step=0.1u";
+        let dc = "d1 dc dev=V1 start=0 stop=2 step=1";
+        for (cards, expected) in [
+            (
+                format!("{ac}\n{body}\n{tran}"),
+                "ac  13 points\ntran  11 points",
+            ),
+            (
+                format!("{body}\n{tran}\n{ac}"),
+                "tran  11 points\nac  13 points",
+            ),
+            (format!("{body}\n{dc}"), "dc  3 points"),
+        ] {
+            b.write("test.scs", &format!("{head}\n{cards}"));
+            assert_eq!(b.ok(&["test.scs"]).trim(), expected, "{cards}");
+        }
+    }
+}
+
+#[test]
 fn mixed_analyses_apply_assertions_to_the_transient_in_either_order() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0900/assert.sp");

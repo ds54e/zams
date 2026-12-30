@@ -29,12 +29,20 @@ impl ScopeDepth {
                 self.subckts = self.subckts.saturating_sub(1);
             }
         }
-        if !line.spice {
-            if line.text.starts_with('}') {
-                self.braces = self.braces.saturating_sub(1);
-            }
-            if line.text.ends_with('{') {
-                self.braces += 1;
+        if !line.spice && line.text.contains(['{', '}']) {
+            // A statistics card can open and close several scopes on one
+            // line. Quoted paths and strings do not contribute delimiters.
+            let mut chars = line.text.char_indices();
+            while let Some((_, c)) = chars.next() {
+                match c {
+                    '{' => self.braces += 1,
+                    '}' => self.braces = self.braces.saturating_sub(1),
+                    '"' | '\'' => {
+                        // The input reader diagnoses unterminated strings.
+                        let _ = super::input::skip_string(&mut chars, c);
+                    }
+                    _ => {}
+                }
             }
         }
         top
