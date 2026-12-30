@@ -951,3 +951,43 @@ R1 o 0 {{r}}
         }
     }
 }
+
+#[test]
+fn design_crossings_include_slope_jumps_at_source_corners() {
+    let check = |body, probes, expected: &[f64]| {
+        let deck = Temp::write(&format!(
+            "* source corner\n.param r=1k\n{body}\n.tran 50n 10u\n.end\n"
+        ));
+        let args = ["r", "--analysis", "tran", "--probe", probes];
+        let (r, _) = design(&deck, &args);
+        let (values, _) = design(&deck, &[&args[..], &["--values"]].concat());
+        assert_eq!(values.y, r.y);
+        assert_eq!(r.y.len(), expected.len());
+        for (i, &time) in expected.iter().enumerate() {
+            assert!((r.y[i] - time).abs() < 1e-18, "{r:?}");
+            assert_eq!(r.columns[0][i], 0.);
+        }
+    };
+    check(
+        "V1 a m PULSE(0 1 1u 0.1u 0.1u 1 2)
+E1 m 0 y 0 1
+V2 z 0 PULSE(0 1 5u 0.1u 0.1u 1 2)
+R2 z y {r}
+C2 y 0 0.3n
+C1 a 0 10p
+H1 e 0 V1 -50
+Re e 0 1k",
+        "rise(e,1m);fall(e,1m)",
+        &[1e-6, 1.1e-6],
+    );
+    let coil = "I1 0 e PULSE(0 1m 1u .1u .1u 2u 10u)
+L1 e x 10u
+Re x 0 {r}";
+    check(coil, "rise(e,50m)", &[1e-6]);
+    // A TR-BDF2 tape used to interpolate through the jump as a smooth rise.
+    check(
+        &format!("{coil}\n.options method=trbdf2"),
+        "rise(e,50m)",
+        &[1e-6],
+    );
+}

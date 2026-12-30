@@ -209,6 +209,7 @@ impl Request<'_> {
             .check(sim.time, &sim.x)
             .map_err(crate::outcome::execution)?;
         while sim.time < stop {
+            let incoming = sim.x.clone();
             let (step, _) = sim.step(stop)?;
             resistances
                 .check_endpoint(&sim, &step)
@@ -229,6 +230,12 @@ impl Request<'_> {
                         -1.
                     };
                     let f = |u| sign * (step.node_at(node, u) - threshold);
+                    // At a source slope change the outgoing projection can
+                    // jump at fixed charge before this polynomial begins.
+                    if sign * (voltage(&incoming, node) - threshold) < 0. && f(0.) >= 0. {
+                        *hit = Some(step.start);
+                        continue;
+                    }
                     // Split a quadratic at its vertex to catch two roots in one step.
                     let a = 2. * (f(1.) + f(0.) - 2. * f(0.5));
                     let mid = if a == 0. {
