@@ -1755,7 +1755,7 @@ pub(crate) struct Table {
     dc_raw: Option<Box<sweep::DcRaw>>,
     // Outer and inner DC coordinates already bound by deck elaboration.
     rebuilt_dc: [Option<f64>; 2],
-    dc_continuation: Option<Box<RebuiltDc>>,
+    dc_continuation: Option<Box<DcContinuation>>,
 }
 impl Table {
     // Both RF adjoints keep the same parameter columns across their sweep.
@@ -2616,6 +2616,13 @@ impl crate::front::ParameterCurve<'_> {
     }
 }
 
+#[derive(Default)]
+struct DcContinuation {
+    nominal: RebuiltDc,
+    // Each mismatch draw has independent minus and plus branches.
+    paired: BTreeMap<u64, Box<[RebuiltDc; 2]>>,
+}
+
 // A temperature or resistance sweep restamps the circuit at every bias.
 // Retain the accepted solution and settled switch bits for one curve only.
 // Conditional cards can change row and switch order even at the same size.
@@ -2744,6 +2751,7 @@ fn dc_bias(
 fn table_dc_bias(deck: &LoadedDeck, c: &mut Circuit, table: &mut Table) -> Result<Vec<f64>> {
     match &mut table.dc_continuation {
         Some(history) => history
+            .nominal
             .solve(deck, c, None, &mut table.counters)
             .map_err(crate::outcome::execution),
         None => dc_bias(deck, c, &mut table.counters),

@@ -650,7 +650,10 @@ pub(super) fn conditional_temperature(
     workers: usize,
 ) -> Result<()> {
     let point = table.run;
-    let mut at = |temp: f64, outer: Option<f64>| -> Result<()> {
+    let mut at = |temp: f64, outer: Option<f64>, start: bool| -> Result<()> {
+        if start {
+            table.dc_continuation = Some(Box::default());
+        }
         let mut flags = readout.flags.clone();
         flags.insert("--temp".into(), temp.to_string());
         let (cards, rc) = crate::deck::load_inputs(
@@ -708,21 +711,21 @@ pub(super) fn conditional_temperature(
     };
     match dc_sweep(deck, readout.flags)? {
         Some(SourceSweep::Single { values, .. }) => {
-            for t in values {
-                at(t, None)?;
+            for (i, t) in values.into_iter().enumerate() {
+                at(t, None, i == 0)?;
             }
         }
         Some(SourceSweep::Nested { inner, outer }) if inner.source.eq_ignore_ascii_case("temp") => {
             let temps = inner.values()?;
             for y in outer.values()? {
-                for &t in &temps {
-                    at(t, Some(y))?;
+                for (i, &t) in temps.iter().enumerate() {
+                    at(t, Some(y), i == 0)?;
                 }
             }
         }
         Some(SourceSweep::Nested { outer, .. }) => {
             for t in outer.values()? {
-                at(t, None)?;
+                at(t, None, false)?;
             }
         }
         None => return Err("missing temperature sweep".into()),
@@ -981,6 +984,12 @@ pub(super) fn run(
         }
         Ok((delta, shifted))
     };
+    let mut history = table.dc_continuation.take();
+    // Workers take ownership of their draw's two seeds. The lock protects
+    // only the map transfer, never elaboration or a circuit solve.
+    let paired_history = history
+        .as_mut()
+        .map(|h| std::sync::Mutex::new(&mut h.paired));
     let sides = |i: usize| -> std::result::Result<_, (crate::Exit, String)> {
         let label = ordered[i].1;
         let context = |e: Box<dyn std::error::Error>| {
@@ -996,7 +1005,7 @@ pub(super) fn run(
         }
         // Solve the complete draw on both sides, including any shared
         // primitive changes, then leave its analytic column empty.
-        let solve = |mut shifted: LoadedDeck| -> Result<PairedValues> {
+        let solve = |mut shifted: LoadedDeck, rebuilt: Option<&mut RebuiltDc>| -> Result<_> {
             if let Some(grid) = &frequencies {
                 let c = shifted.circuit()?;
                 let output = shifted.resolve_pair(readout.probe, &c)?;
@@ -1015,6 +1024,7 @@ pub(super) fn run(
                             let mut point = ScalarPoint {
                                 circuit: template.worker_clone()?,
                                 seed: &mut previous,
+                                rebuilt: None,
                             };
                             let bias = shifted.source_bias(source, value);
                             let x = point.settle(&shifted, Some(bias))?;
@@ -1028,19 +1038,31 @@ pub(super) fn run(
                 }
             }
             let mut values = PairedValues::default();
-            scalar_points(&mut shifted, dc.as_ref(), None, |d, mut point, _, _| {
-                let value = if let Some(mesh) = &mesh {
-                    transient_measure(d, point.circuit, mesh, readout, None, 1)?.0
-                } else {
-                    point.operating_value(d, readout.probe)?
-                };
-                values.output.push(Complex64::new(value, 0.));
-                Ok(())
-            })?;
+            scalar_points(
+                &mut shifted,
+                dc.as_ref(),
+                None,
+                rebuilt,
+                |d, mut point, _, _| {
+                    let value = if let Some(mesh) = &mesh {
+                        transient_measure(d, point.circuit, mesh, readout, None, 1)?.0
+                    } else {
+                        point.operating_value(d, readout.probe)?
+                    };
+                    values.output.push(Complex64::new(value, 0.));
+                    Ok(())
+                },
+            )?;
             Ok(values)
         };
-        let lo = solve(lo).map_err(context)?;
-        let hi = solve(hi).map_err(context)?;
+        let mut seeds = paired_history
+            .as_ref()
+            .map(|map| map.lock().unwrap().remove(&keys[i]).unwrap_or_default());
+        let lo = solve(lo, seeds.as_mut().map(|s| &mut s[0])).map_err(context)?;
+        let hi = solve(hi, seeds.as_mut().map(|s| &mut s[1])).map_err(context)?;
+        if let (Some(map), Some(seeds)) = (&paired_history, seeds) {
+            map.lock().unwrap().insert(keys[i], seeds);
+        }
         let difference = |hi: Vec<Complex64>, lo: Vec<Complex64>| {
             hi.into_iter()
                 .zip(lo)
@@ -1251,7 +1273,8 @@ pub(super) fn run(
     }
     let prefix = table.prefix.len();
     let mut point = 0;
-    scalar_points(deck, dc.as_ref(), Some(c), |d, mut bias, y, x| {
+    let rebuilt = history.as_mut().map(|h| &mut h.nominal);
+    scalar_points(deck, dc.as_ref(), Some(c), rebuilt, |d, mut bias, y, x| {
         table.prefix.truncate(prefix);
         for value in [y.or(outer), x.or(inner)].into_iter().flatten() {
             table
@@ -1260,7 +1283,7 @@ pub(super) fn run(
             table.prefix.push(',');
         }
         // Empty and fully paired projections continue in operating_value.
-        if x.is_some() && !draws.parameters.is_empty() {
+        if (x.is_some() || bias.rebuilt.is_some()) && !draws.parameters.is_empty() {
             bias.prepare_adjoint(d)?;
         }
         scalar_report(d, bias, readout, &draws, workers, table, point)?;
@@ -1268,6 +1291,7 @@ pub(super) fn run(
         Ok(())
     })?;
     table.prefix.truncate(prefix);
+    table.dc_continuation = history;
     Ok(())
 }
 
@@ -1280,6 +1304,7 @@ struct DcSeed {
 struct ScalarPoint<'a> {
     circuit: Circuit,
     seed: &'a mut DcSeed,
+    rebuilt: Option<&'a mut RebuiltDc>,
 }
 
 impl ScalarPoint<'_> {
@@ -1289,7 +1314,11 @@ impl ScalarPoint<'_> {
         if !nonlinear && self.circuit.switch_state_snapshot().is_empty() {
             return Ok(());
         }
-        let continuing = self.seed.solution.is_some();
+        let continuing = self.seed.solution.is_some()
+            || self
+                .rebuilt
+                .as_ref()
+                .is_some_and(|h| !h.solution.is_empty());
         self.settle(deck, None)?;
         if continuing && nonlinear {
             // The adjoint solves a private OP without a guess argument. Give
@@ -1307,6 +1336,15 @@ impl ScalarPoint<'_> {
     }
 
     fn settle(&mut self, deck: &LoadedDeck, bias: Option<(&str, f64)>) -> Result<&[f64]> {
+        if let Some(history) = &mut self.rebuilt {
+            // Restamping can change node and switch order. Use the same
+            // name-based continuation as the ordinary DC sweep.
+            let x = history
+                .solve(deck, &mut self.circuit, bias, &mut None)
+                .map_err(crate::outcome::execution)?;
+            self.seed.switches = self.circuit.switch_state_snapshot();
+            return Ok(self.seed.solution.insert(x));
+        }
         if self.seed.solution.is_some() {
             self.circuit.seed_switch_state(&self.seed.switches)?;
         }
@@ -1329,11 +1367,21 @@ fn scalar_points(
     deck: &mut LoadedDeck,
     grid: Option<&SourceSweep>,
     mut first: Option<Circuit>,
+    mut rebuilt: Option<&mut RebuiltDc>,
     mut visit: impl FnMut(&LoadedDeck, ScalarPoint<'_>, Option<f64>, Option<f64>) -> Result<()>,
 ) -> Result<()> {
     let mut at = |d: &LoadedDeck, seed: &mut DcSeed, y, x| {
         let circuit = first.take().map_or_else(|| d.circuit(), Ok)?;
-        visit(d, ScalarPoint { circuit, seed }, y, x)
+        visit(
+            d,
+            ScalarPoint {
+                circuit,
+                seed,
+                rebuilt: rebuilt.take(),
+            },
+            y,
+            x,
+        )
     };
     match grid {
         None => at(deck, &mut DcSeed::default(), None, None)?,
