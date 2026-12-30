@@ -18091,6 +18091,90 @@ mod tests {
     }
 
     #[test]
+    fn instance_recipe_preserves_duplicates_through_stencils_and_forks() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let pins = [b.node("d"), b.node("g"), GROUND, GROUND];
+        let params = [("w".into(), 1e-6), ("l".into(), 2e-6), ("w".into(), 3e-6)];
+        for _ in 0..2 {
+            b.add_osdi_instance("mos4", &[], &[], &params, &pins, 27.)?;
+        }
+        let original = b.build()?;
+        let mut stencils = original.geometry_stencils(0, "m1")?;
+        let width = &mut stencils[0];
+        assert_eq!(width.value, 3e-6);
+        let read = |a: &mut OsdiArena| a.get_real_param(ParamScope::Instance, "w").unwrap();
+        assert!(read(&mut width.fine.plus) > width.value);
+        assert!(read(&mut width.fine.minus) < width.value);
+
+        let edited = original.worker_clone_with_recipe(&[(0, "W", 4e-6)])?;
+        assert_eq!(read(&mut edited.core.recipes[0].0.build()?), 4e-6);
+        for recipe in [
+            &original.core.recipes[0].0,
+            &original.core.recipes[1].0,
+            &edited.core.recipes[1].0,
+        ] {
+            assert!(recipe.instance.iter().map(|(k, v)| (&**k, *v)).eq([
+                ("w", 1e-6),
+                ("l", 2e-6),
+                ("w", 3e-6)
+            ]));
+            assert_eq!(read(&mut recipe.build()?), 3e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn instance_recipe_preserves_signed_zero_and_omission() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let pins = [b.node("d"), b.node("g"), GROUND, GROUND];
+        for v in [0., -0., 0.] {
+            b.add_osdi_instance("mos4", &[], &[], &[("delvto".into(), v)], &pins, 27.)?;
+        }
+        b.add_osdi_instance("mos4", &[], &[], &[], &pins, 27.)?;
+        let c = b.build()?;
+        for ((recipe, _), v) in c.core.recipes.iter().zip([0_f64, -0., 0.]) {
+            assert_eq!(recipe.instance[0].1.to_bits(), v.to_bits());
+            let mut arena = recipe.build()?;
+            let actual = arena
+                .get_real_param(ParamScope::Instance, "delvto")
+                .unwrap();
+            assert_eq!(actual.to_bits(), v.to_bits());
+        }
+        assert!(c.core.recipes[3].0.instance.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn instance_recipe_replay_keeps_native_strings_alive_after_drop() -> Result<()> {
+        let mut b = delayed_resistor("resistor")?;
+        let pins = [b.node("p"), GROUND];
+        let mut card = b.prepare_osdi_model("resistor", &[], &[], None, &pins)?;
+        let labels = [("first", "Ω"), ("first", "Ω"), ("Ω", "first")];
+        card.reserve_instances(labels.len())?;
+        for (a, z) in labels {
+            let strings = vec![("label".into(), a.into()), ("label".into(), z.into())];
+            b.add_osdi_instance_at(&mut card, vec![], strings, &pins, 27., None)?;
+        }
+        let mut arenas = Vec::new();
+        for ((recipe, _), (a, z)) in b.libraries.recipes.iter().zip(labels) {
+            assert!(recipe.instance_strings.iter().map(|(_, v)| &**v).eq([a, z]));
+            arenas.push(recipe.clone().build()?);
+        }
+        drop(b);
+        drop(card);
+        for (_, expected) in labels.into_iter().rev() {
+            let mut arena = arenas.pop().unwrap();
+            let image = arena.snapshot();
+            arena.restore(&image).map_err(native_error)?;
+            let label = arena
+                .get_string_param(ParamScope::Instance, "label")
+                .unwrap();
+            assert_eq!(label, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_bsim4_does_not_alias_osdi_sensitivity_targets() -> Result<()> {
         let mut b = mock_mos_builder()?;
         let pins = [b.node("d"), b.node("g"), GROUND, GROUND];
