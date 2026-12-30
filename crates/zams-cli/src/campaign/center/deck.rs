@@ -340,13 +340,16 @@ impl Runner<'_> {
             for (k, v) in params {
                 cmd.arg("--set").arg(format!("{k}={v}"));
             }
-        } else if c.name == self.plan.corners[0].name && x == self.f.initial {
-            // Spectre overrides are declarations. Check the original names
-            // on the first corner before an overlay can introduce a typo.
+        } else if x == self.f.initial
+            && (c.name == self.plan.corners[0].name || !c.params.is_empty())
+        {
+            // Spectre overlays declare new names. Check each corner's
+            // overrides against the original deck at the initial point.
+            let names: Vec<_> = params.map(|(name, _)| name.as_str()).collect();
             cmd.arg("--original")
                 .arg(&self.plan.deck)
                 .arg("--axes")
-                .arg(self.f.design_axes.join(","));
+                .arg(names.join(","));
         }
         let output = cmd
             .output()
