@@ -157,6 +157,7 @@ pub struct Cards {
     pub stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
     pub(crate) sets: Vec<ParameterOverride>,
+    pub(crate) scalar_temp_override: Option<f64>,
     pub(crate) pending_overrides: Option<Box<crate::deck::Overrides>>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
     /// Instance selections and IE defaults, kept separate from analog cards.
@@ -1716,6 +1717,7 @@ impl Cards {
         if let Some(tables) = self.pending_tables.take() {
             self.full_lines.take();
             self.rows = tables.select(&mut self.lines, Some(table_analysis(analysis)))?;
+            self.override_data_columns();
         }
         Ok(())
     }
