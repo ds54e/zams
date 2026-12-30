@@ -5425,11 +5425,28 @@ fn reference_source(cmd: &str, extra: &Extra, original: &str) -> Result<String> 
         let power_chain = assignment.matches("**").count() + assignment.matches('^').count() >= 2
             && !dialect_expression(assignment);
         let comparisons = mixed_comparison_chain(assignment);
-        if (cmd.starts_with('b') || crate::devices::eg_value(assignment).is_some())
-            && (power_chain || comparisons)
-        {
+        let law = if cmd.starts_with('b') {
+            assignment.split_once('=').map(|(_, rhs)| rhs)
+        } else {
+            crate::devices::eg_value(assignment)
+        };
+        // ngspice substitutes an embedded {expression} without grouping it.
+        // Braces around the entire law are just SPICE delimiters.
+        let embedded_braces = law.is_some_and(|rhs| {
+            let rhs = rhs.trim();
+            let body = if rhs.starts_with('{') && grouped_operand(rhs) {
+                &rhs[1..rhs.len() - 1]
+            } else {
+                rhs
+            };
+            body.contains('{')
+        });
+        if law.is_some() && (power_chain || comparisons || embedded_braces) {
             if !statistical_expression(assignment) {
                 return Ok(original.to_owned());
+            }
+            if embedded_braces {
+                return Err("replace embedded braces with parentheses before verifying a statistical source law with ngspice".into());
             }
             if comparisons {
                 return Err("ngspice comparison precedence differs, parenthesize the mixed comparisons before verification".into());

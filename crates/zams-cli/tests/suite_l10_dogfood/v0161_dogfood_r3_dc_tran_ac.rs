@@ -231,6 +231,27 @@ R2 e 0 1k
 }
 
 #[test]
+fn ngspice_verification_preserves_braced_denominators() {
+    if !has_ngspice() {
+        return;
+    }
+    let args = ["sim", "dut.sp", "--probe", "v(e)", "--verify-ngspice"];
+    for source in [
+        "B1 e 0 V=v(a)/{k+1}",
+        "E1 e 0 value='v(a)/{k+1}'",
+        "G1 0 e cur='1m*v(a)/{k+1}'",
+    ] {
+        let deck =
+            format!("* law\nV1 a 0 0.8\n.param k=2\n{source}\nR1 e 0 1k\n.tran 1n 3n\n.end\n");
+        let out = Case::new(&deck).run(&args);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{source}: {log}");
+        assert!(log.contains("ngspice mismatch"), "{source}: {log}");
+        Case::new(&deck.replace("{k+1}", "(k+1)")).success(&args);
+    }
+}
+
+#[test]
 fn ngspice_verification_exposes_mixed_comparison_precedence() {
     if !has_ngspice() {
         return;
