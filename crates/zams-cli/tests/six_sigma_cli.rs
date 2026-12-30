@@ -223,25 +223,47 @@ fn yield_keeps_the_nearer_crossing_when_projection_switches_sides() {
     );
 }
 
-#[test]
-fn ais_withholds_a_single_proposal_that_misses_a_closer_failure() {
+fn tapped_ais(extra: &[&str], code: i32) -> String {
     let deck = TAPPED_INVERTER.replace("vb=0.5", "vb=agauss(0.5,0.1,1)");
-    let report = run(
-        &deck,
-        "mc",
-        &[
+    let estimate = |workers| {
+        let mut args = vec![
             "--method",
             "ais",
             "--spec",
             "v(y) > 1.3",
             "--runs",
             "512",
+            "--threads",
+            workers,
             "--json",
-        ],
-        4,
-    );
+        ];
+        args.extend_from_slice(extra);
+        run(&deck, "mc", &args, code)
+    };
+    let report = estimate("1");
+    assert_eq!(report, estimate("4"));
+    assert_eq!(report, estimate("8"));
+    report
+}
+
+#[test]
+fn ais_withholds_a_single_proposal_that_misses_a_closer_failure() {
+    let report = tapped_ais(&[], 4);
     assert!(report.contains("closer failure"), "{report}");
     assert!(!report.contains("\"p_fail\""));
+}
+
+#[test]
+fn ais_checks_opposite_side_after_discovering_all_specs() {
+    // The tap search goes left. A second center at -4 sigma still misses
+    // the tap failure at +3.5742 sigma.
+    let missed = tapped_ais(&["--spec", "v(in) > 0.1"], 4);
+    assert!(missed.contains("closer failure"), "{missed}");
+    assert!(!missed.contains("\"p_fail\""));
+
+    // A second center at +3.5 sigma covers the missing side of the union.
+    let covered = tapped_ais(&["--spec", "v(in) < 0.85"], 0);
+    assert!(covered.contains("\"p_fail\""), "{covered}");
 }
 
 #[test]

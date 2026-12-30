@@ -188,40 +188,46 @@ struct Trial {
     length: f64,
 }
 
+fn evaluate(
+    spec: usize,
+    u: &[f64],
+    l: &Cholesky,
+    solves: &mut usize,
+    adjoint: &mut impl FnMut(usize, &[f64]) -> Result<(f64, Vec<f64>)>,
+) -> Result<(f64, Vec<f64>)> {
+    if *solves == MAX_SOLVES {
+        return Err(error(format!(
+            "AIS spec {spec} exceeded the MPP solve budget"
+        )));
+    }
+    if !all_finite(u) {
+        return Err(error("non-finite AIS search coordinate"));
+    }
+    *solves += 1;
+    let (g, gradient) = adjoint(spec, &l.apply(u)?)?;
+    if !g.is_finite() || gradient.len() != u.len() || !all_finite(&gradient) {
+        return Err(error("invalid AIS margin or gradient"));
+    }
+    if u.iter().all(|&x| x == 0.) && g <= 0. {
+        return Err(error("AIS requires a passing nominal design"));
+    }
+    Ok((g, l.transpose(gradient)))
+}
+
 fn discover(
     mode: &Mode<'_>,
     l: &Cholesky,
-    single_mode: bool,
-    mut adjoint: impl FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
+    adjoint: &mut impl FnMut(usize, &[f64]) -> Result<(f64, Vec<f64>)>,
 ) -> Result<Mpp> {
     let mut solves = 0;
-    let mut evaluate = |u: &[f64]| {
-        if solves == MAX_SOLVES {
-            return Err(error(format!(
-                "AIS spec {} exceeded the MPP solve budget",
-                mode.spec
-            )));
-        }
-        if !all_finite(u) {
-            return Err(error("non-finite AIS search coordinate"));
-        }
-        solves += 1;
-        let (g, gradient) = adjoint(&l.apply(u)?)?;
-        if !g.is_finite() || gradient.len() != u.len() || !all_finite(&gradient) {
-            return Err(error("invalid AIS margin or gradient"));
-        }
-        if u.iter().all(|&x| x == 0.) && g <= 0. {
-            return Err(error("AIS requires a passing nominal design"));
-        }
-        Ok((g, l.transpose(gradient)))
-    };
+    let mut probe = |u: &[f64]| evaluate(mode.spec, u, l, &mut solves, adjoint);
     // Symmetric limit states can be flat at the origin. A nonzero seed only
     // needs a passing nominal value, never a direction from that flat point.
     if mode.start.iter().any(|&v| v != 0.) {
-        evaluate(&vec![0.; mode.start.len()])?;
+        probe(&vec![0.; mode.start.len()])?;
     }
     let mut trial = |u: Vec<f64>| -> Result<Trial> {
-        let (g, du) = evaluate(&u)?;
+        let (g, du) = probe(&u)?;
         let screen = RareEventScreen::new(g, du)?;
         let projection = dot(&u, screen.sensitivities());
         // Project zero onto ∇g · v = ∇g · u - g(u). The full HL-RF
@@ -251,17 +257,6 @@ fn discover(
         if p.length <= MPP_TOL {
             if p.projection >= 0. || !beta.is_finite() || beta == 0. {
                 return Err(error("AIS MPP must face the safe origin"));
-            }
-            // A lone search from nominal can follow the tangent away from
-            // the nearer tail. Check the other side before spending the
-            // sampling budget. Explicit multi-mode starts own their coverage.
-            if single_mode && mode.start == [0.] && beta > MPP_TOL {
-                let opposite = -(beta - MPP_TOL).copysign(p.u[0]);
-                if evaluate(&[opposite])?.0 <= 0. {
-                    return Err(error(
-                        "AIS proposal missed a closer failure on the opposite side",
-                    ));
-                }
             }
             return Ok(Mpp {
                 spec: mode.spec,
@@ -470,11 +465,39 @@ impl<'a> AisConfig<'a> {
         let l = Cholesky::new(self.correlation, d)?;
         let mut mpps = Vec::with_capacity(self.modes.len());
         for mode in self.modes {
-            let mpp = discover(mode, &l, self.modes.len() == 1, |z| adjoint(mode.spec, z))?;
+            let mpp = discover(mode, &l, &mut adjoint)?;
             if mpp.u_star.iter().any(|&v| v + mode.scale == v) {
                 return Err(error("AIS component scale lost to rounding"));
             }
             mpps.push(mpp);
+        }
+
+        // A search can follow its tangent away from the nearer tail.
+        // All specs share the proposal, so a later search can already
+        // cover the other side of the one-dimensional axis.
+        let one_sided = d == 1
+            && mpps
+                .iter()
+                .all(|p| p.u_star[0].signum() == mpps[0].u_star[0].signum());
+        if one_sided {
+            for mpp in &mut mpps {
+                if mpp.beta <= MPP_TOL {
+                    continue;
+                }
+                let opposite = -(mpp.beta - MPP_TOL).copysign(mpp.u_star[0]);
+                let spec = mpp.spec;
+                let (g, _) = evaluate(spec, &[opposite], &l, &mut mpp.solves, &mut adjoint)
+                    .map_err(|e| {
+                        error(format!(
+                            "AIS spec {spec} opposite-side check failed at {opposite}: {e}"
+                        ))
+                    })?;
+                if g <= 0. {
+                    return Err(error(format!(
+                        "AIS proposal missed a closer failure on the opposite side for spec {spec}"
+                    )));
+                }
+            }
         }
 
         // Cold solves are independent. The pool returns absolute sample order,
@@ -1094,6 +1117,30 @@ mod tests {
                 ..base
             });
         }
+    }
+
+    #[test]
+    fn opposite_side_check_names_the_unresolved_spec_before_sampling() {
+        let modes = [Mode::new(0, &[0.]), Mode::new(1, &[1.])];
+        let err = AisConfig::new(&modes, 32)
+            .estimate::<[f64; 2]>(
+                2,
+                |m, z| {
+                    if m == 1 && z[0] < 0. {
+                        return Err(error("invalid resistance"));
+                    }
+                    Ok((4. + m as f64 - z[0], vec![-1.]))
+                },
+                |_| panic!("unresolved opposite side reached sampling"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("spec 1")
+                && err.contains("opposite-side check")
+                && err.contains("invalid resistance"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -43,7 +43,7 @@ At 0.5 V the diode draws 100 µA. Writing the two independent standard normals a
 
 Read one row per corner in `runs[0].table`. AIS finds one proposal center per spec and evaluates all limits on each sampled circuit. `p_fail` estimates the probability of any failure. `ci95_low` and `ci95_high` are approximate normal limits. `ess` measures all likelihood weights and `failure_ess` measures the failure contributions. `vrf` compares the estimated variance to crude MC at equal sample counts. A small failure ESS or a missed failure region can make the interval optimistic.
 
-With one spec and one random parameter, AIS checks the opposite side of nominal just inside the proposed failure distance. If that point also fails, AIS withholds the estimate. A finite search can still miss a narrow failure region between probes.
+With one random parameter, AIS first finds all proposal centers. If they lie on the same side of nominal, AIS checks each spec on the opposite side just inside its proposed failure distance. A failed limit or an unresolved solve there withholds the estimate. A finite search can still miss a narrow failure region between probes.
 
 SORM requires one spec and an isolated most probable point (MPP). `beta_form` is the distance to the MPP. `mpp` uses independent normal coordinates in `draw_labels` order, before applying correlation. `principal_curvatures` lists the signed curvatures of the failure boundary. `p_fail_sorm` and `sigma_sorm` use the Hohenbichler–Rackwitz correction. `p_fail_breitung` gives the other local approximation. Optional `--runs N` adds N adapted and N isotropic draws to check the approximation. Both methods include searches, paired DC solves and any sampling in `spice_solves`.
 
