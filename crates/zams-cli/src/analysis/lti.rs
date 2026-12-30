@@ -1142,6 +1142,7 @@ pub(super) struct StabilityTrace {
     last_magnitude: f64,
     phase_origin: Option<f64>,
     reentered: bool,
+    subunity_dc: bool,
     last_point: Option<PhasePoint<1, ()>>,
     negative_start: Option<(f64, Complex64)>,
 }
@@ -1468,10 +1469,25 @@ impl StabilityTrace {
                 emit(point.frequency_hz, self.sample(point.frequency_hz, gain)?);
                 self.last_point = Some(point);
             } else {
-                self.unwrap_phase(gain);
+                self.track_phase(point.frequency_hz, gain);
             }
             Ok(())
         })
+    }
+
+    fn track_phase(&mut self, hz: f64, gain: Complex64) -> f64 {
+        if hz == 0. {
+            self.subunity_dc = gain.re > BRIDGE_ROUNDOFF && gain.abs() < 1.;
+        }
+        self.unwrap_phase(gain)
+    }
+
+    // A resonant loop can enter the passband while still lagging
+    // between 0 and -90 degrees on its original positive DC branch.
+    // Its distance to -180 is positive. Preserve the outward orientation
+    // for AC-coupled entries and crossings near the negative real axis.
+    fn rising_lag(&self, margin: f64) -> bool {
+        self.subunity_dc && self.phase_origin.unwrap_or(0.) == 0. && margin > 90.
     }
 
     fn unwrap_phase(&mut self, gain: Complex64) -> f64 {
@@ -1480,6 +1496,7 @@ impl StabilityTrace {
         if mag <= self.phase_floor {
             self.phase = None;
             self.phase_origin = None;
+            self.subunity_dc = false;
             self.last_magnitude = 0.;
             return 0.;
         }
@@ -1537,9 +1554,10 @@ impl StabilityTrace {
                 (margin, false)
             };
         }
-        // Preserve the directed crossing convention on the initial arc.
+        // Use the same orientation for sampled margins and refined derivatives.
         let margin = if margin > 180. { margin - 360. } else { margin };
-        (if rising { -margin } else { margin }, rising)
+        let reversed = rising && !self.rising_lag(margin);
+        (if reversed { -margin } else { margin }, reversed)
     }
 
     pub(super) fn margin_at_unity(&self, rising: bool) -> Result<(f64, bool)> {
@@ -1553,7 +1571,7 @@ impl StabilityTrace {
             return Err(format!("non-finite STB magnitude at {hz} Hz").into());
         }
         let previous_origin = self.phase_origin;
-        let phase = self.unwrap_phase(gain);
+        let phase = self.track_phase(hz, gain);
         let mut margins = [None; 4];
         let (last_hz, last_mag, last_phase) = self.previous.unwrap_or((hz, mag, phase));
         // Attribute each crossing to its right-hand row, counting a

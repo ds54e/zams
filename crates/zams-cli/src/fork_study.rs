@@ -185,7 +185,8 @@ impl Deck {
         let template = SpiceTemplate::from_stream(lines.map(|l| {
             writeln!(text, "{}", l.text).unwrap();
             (&l.text, l.source.clone())
-        }))?;
+        }))?
+        .with_meyer_mos1();
         if cards.rows.is_some() || template.grid().point_count() != 1 {
             return Err("fork requires a single transient deck point".into());
         }

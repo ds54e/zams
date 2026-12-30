@@ -484,7 +484,7 @@ fn analog(cards: &str, opt: &Options) -> Result<Report> {
 // analytically with a second RHS, Y dz = -j omega C z.
 fn unity(cards: &str, ports: amp::Ports<'_>, [lo, hi]: [f64; 2], dc: f64) -> Result<(f64, f64, Z)> {
     use zams_solve::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
-    let mut c = zams_solve::parse_netlist(cards)?;
+    let mut c = amp::ac_circuit(cards)?;
     let x = c.operating_point(None, None, &Backend::Sparse)?;
     let (g, cap) = c.ac_jacobians(0., &x)?;
     let map = CscPattern::from_matrix(&g)?;

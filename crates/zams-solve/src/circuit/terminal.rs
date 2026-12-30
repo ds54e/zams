@@ -796,7 +796,8 @@ impl Circuit {
         sample(a, &local).map_err(native_error)
     }
 
-    fn osdi_pin_stamp(&self, index: usize, x: &[f64]) -> Result<zams_osdi::PinStamp> {
+    /// Individual AC stamp with external pins separated, followed by private rows.
+    pub fn osdi_pin_stamp(&self, index: usize, x: &[f64]) -> Result<zams_osdi::PinStamp> {
         self.with_osdi_bias(index, x, zams_osdi::OsdiArena::pin_stamp)
     }
 

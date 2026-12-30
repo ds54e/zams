@@ -166,6 +166,9 @@ fn align_phase_margin(
                 }
             });
         let (margin, reversed) = trace.margin_at_unity(rising)?;
+        // The solver orients rising crossings outward. Reflect the nominal
+        // and signed projections together when the trace chooses the other
+        // orientation at a resonant entry or a later passband.
         if reversed != rising {
             pm.value = -pm.value;
             for value in pm.derivatives.iter_mut().chain(&mut pm.sensitivities) {

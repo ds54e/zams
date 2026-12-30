@@ -1222,3 +1222,139 @@ C1 d 0 1n
     let r = Case::new(&no_feedback).identical(&["stb", "--loops"], 0);
     assert!(r["summary"]["loops"].array().is_empty());
 }
+
+#[test]
+fn loop_control_through_mos_bulk_matches_manual_probe() {
+    let deck = "body bias
+VDD vdd 0 1.8
+VG g 0 0.75
+R1 vdd d 20k
+M1 d g 0 b mn w=10u l=1u
+.model mn nmos level=1 vto=0.5 kp=200u gamma=0.6 phi=0.7
+G1 0 b d ref 1m
+VREF ref 0 1.0
+Rb b 0 100k
+Cb b 0 1p
+Cd d 0 1p
+.ac dec 50 1 10g
+.end";
+    let report = Case::new(deck).report(&["stb", "--loops"], 0);
+    let loops = report["summary"]["loops"].array();
+    assert_eq!(loops.len(), 1);
+    let l = &loops[0];
+    assert_eq!(l["break_pin"]["terminal"].string(), "bulk");
+    let manual = deck
+        .replace("b d ref", "b cut ref")
+        .replace(".ac", "Vp d cut 0\n.stb Vp");
+    let csv = Case::new(&manual).cli(&["stb", "--tian", "test.sp"], 0);
+    let pm = csv
+        .lines()
+        .skip(1)
+        .find_map(|s| s.split(',').nth(6)?.parse::<f64>().ok())
+        .unwrap();
+    assert!((pm - 9.51).abs() < 0.05);
+    assert!((l["phase_margin_deg"].number() - pm).abs() < 0.01);
+    let off = Case::new(&deck.replace("gamma=0.6", "gamma=0")).report(&["stb", "--loops"], 0);
+    assert!(off["summary"]["loops"].array().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn loop_control_on_fourth_osdi_pin() {
+    // The negative control drives the negative output with gm = 1 uS.
+    let c = Case::new(
+        "four-pin transconductor
+pre_osdi vccs.osdi
+.model amp vccs
+N1 0 0 out fb amp
+R1 out 0 10meg
+C1 out 0 1p
+Rf out fb 1k
+.ac dec 40 1 1G
+.end",
+    );
+    compile_mock(&c, "vccs", &[]);
+    let report = c.report(&["stb", "--loops"], 0);
+    let loops = report["summary"]["loops"].array();
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0]["break_pin"]["node"].string(), "fb");
+    assert!((loops[0]["dc_gain"].number() - 10.).abs() < 1e-4);
+}
+
+#[test]
+fn resonant_loop_with_subunity_dc_gain_keeps_positive_entry_margin() {
+    // T = 0.8 / (1 + sRC + s²LC). The two unity roots have phases
+    // -11.14 and -147.38 degrees, both on the initial lag branch.
+    let deck = "resonant feedback
+V1 in 0 0 ac 1
+E1 e 0 in fb 0.8
+L1 e x 10u
+R1 x out 33.333
+C1 out 0 1n
+Vprobe out fb 0
+.stb Vprobe dec 200 1k 100meg
+.end";
+    let c = Case::new(deck);
+    let csv = c.cli(&["stb", "test.sp"], 0);
+    let pm: Vec<f64> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|row| row.split(',').nth(6)?.parse().ok())
+        .collect();
+    assert_eq!(pm.len(), 2);
+    assert!((pm[0] - 168.86).abs() < 0.02, "{pm:?}");
+    assert!((pm[1] - 32.62).abs() < 0.02, "{pm:?}");
+    let report = c.report(&["stb", "--loops"], 0);
+    let l = &report["summary"]["loops"].array()[0];
+    assert!((l["phase_margin_deg"].number() - pm[1]).abs() < 1e-8);
+    assert!((l["unity_gain_hz"].number() - 2.059e6).abs() < 1e3);
+
+    let varied = Case::new(&deck.replace("33.333", "{agauss(33.333,1,3)}"));
+    let report =
+        wave_b::json::parse(&varied.cli(&["mismatch", "stb", "test.sp", "--format", "json"], 0));
+    assert!((report["rows"].array()[1].at(1) - 32.62).abs() < 0.02);
+    let mc = varied.cli(
+        &[
+            "mc",
+            "test.sp",
+            "--analysis",
+            "stb",
+            "--runs",
+            "4",
+            "--seed",
+            "1",
+            "--spec",
+            "phase_margin_deg > 20",
+        ],
+        0,
+    );
+    assert!(mc.lines().last().unwrap().ends_with(",4,1"), "{mc}");
+    // Isolate the rising crossing, then include both roots so the lower
+    // margin selects the exit. Differentiate |1 - w²LC + jwRC|² = 0.8²
+    // along each root to check the sign and magnitude of dPM/dR.
+    let param = deck.replace("R1 x out 33.333", ".param r=33.333\nR1 x out {r}");
+    let design = |net: &str| {
+        wave_b::json::parse(&Case::new(net).cli(
+            &[
+                "sens",
+                "test.sp",
+                "--design",
+                "r",
+                "--probe",
+                "pm",
+                "--analysis",
+                "stb",
+            ],
+            0,
+        ))
+    };
+    let entry = design(&param.replace("100meg", "1meg"));
+    let payload = &entry["payload"];
+    assert!((payload["values"].at(0) - pm[0]).abs() < 0.001);
+    assert!((payload["parameters"].array()[0]["derivatives"].at(0) + 0.364312).abs() < 1e-5);
+
+    let full = design(&param);
+    let payload = &full["payload"];
+    assert!((payload["values"].at(0) - 32.619741).abs() < 0.001);
+    assert!((payload["parameters"].array()[0]["derivatives"].at(0) - 1.016318).abs() < 1e-5);
+}

@@ -331,7 +331,7 @@ fn load_template(path: &Path, corners: Option<&str>) -> Result<SpiceTemplate> {
     if let Some(grid) = corners {
         lines.splice(..0, corner_axes(&lines, grid)?);
     }
-    Ok(SpiceTemplate::from_lines(lines)?)
+    Ok(SpiceTemplate::from_lines(lines)?.with_meyer_mos1())
 }
 
 // The optimizer accepts SPICE decks. Keep the requested spelling for

@@ -2030,7 +2030,13 @@ impl<'a> DeckPlan<'a> {
             draw_island: &cards.draw_island,
             // The sequential VM applies units itself as it executes each command.
             phase_units: (!cards.invocation.sequential).then_some(&cards.control.units),
-            line_domain: crate::mtline::Domain::Transient,
+            // Study trials and design stencils build their own plans without
+            // passing through the standalone noise command's domain override.
+            line_domain: if cards.analysis.as_deref() == Some("noise") {
+                crate::mtline::Domain::Frequency
+            } else {
+                crate::mtline::Domain::Transient
+            },
             transient: cards.analysis.as_deref() == Some("tran"),
             linearize_sources: matches!(analysis, "sens" | "tranmatch")
                 || cards.invocation.command == Some("pac")
