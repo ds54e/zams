@@ -657,3 +657,64 @@ Cl o 0 100f"
         }
     }
 }
+
+#[test]
+fn psp103_latch_retains_charge_across_an_independent_switch_event() {
+    let Some(library) = installed_model("psp103.osdi") else {
+        eprintln!("optional PSP103 library absent");
+        return;
+    };
+    let b = Bench::new();
+    b.deck(
+        ".subckt inv a y vdd
+NN y a 0 0 nm w=0.5u l=0.13u
+NP y a vdd vdd pm w=1u l=0.13u
+.ends
+.subckt tg a b g gb vdd
+NN a g b 0 nm w=1u l=0.13u
+NP a gb b vdd pm w=2u l=0.13u
+.ends
+.model nm psp103va type=1
+.model pm psp103va type=-1
+Vdd vdd 0 1.2
+Vd d 0 PWL(0 0 0.4n 0 0.5n 1.2)
+Vck ck 0 PWL(0 0 0.2n 0 0.22n 1.2)
+X1 ck ckb vdd inv
+X2 d x ckb ck vdd tg
+X3 x q vdd inv
+X4 q y vdd inv
+X5 y x ck ckb vdd tg
+V9 s 0 PULSE(0 1 .3n .1n .1n 1 2)
+V8 v 0 1
+S9 v u s 0 sw9
+R9 u 0 1k
+.model sw9 sw(vt=.5 vh=.1 ron=100 roff=1meg)
+.tran 5p 1n
+.meas tran vq FIND v(q) AT=1n
+.meas tran vu FIND v(u) AT=1n",
+    );
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        let result = b.run(
+            &[
+                "sim",
+                "--netlist",
+                "case.sp",
+                "--osdi",
+                library.to_str().unwrap(),
+                "--method",
+                method,
+            ],
+            true,
+        );
+        let out = String::from_utf8(result.stderr).unwrap();
+        for (name, expected) in [("vq = ", 1.2), ("vu = ", 10. / 11.)] {
+            let value: f64 = out
+                .lines()
+                .find_map(|s| s.strip_prefix(name))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((value - expected).abs() < 1e-5, "{method}: {out}");
+        }
+    }
+}

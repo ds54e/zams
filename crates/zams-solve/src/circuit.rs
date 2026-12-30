@@ -22571,9 +22571,6 @@ impl Circuit {
             let split = heated || (t > 0. && !self.core.heat_capacity.is_empty());
             let groups = self.floating_charge_components(split, &q, g, target);
             if groups.is_empty() {
-                if let Some(e) = failure {
-                    return Err(e);
-                }
                 None
             } else {
                 Some((groups, Vec::with_capacity(n)))
@@ -22881,6 +22878,14 @@ impl Circuit {
             }
         }
         let [_, abstol, vntol] = self.core.tolerances;
+        // A native model can clamp a private state to zero while its KCL
+        // mixes a large conductance with a tiny rate coefficient. On a
+        // failed projection without floating groups, isolate these exact
+        // constraints before retrying the same state and rate equations.
+        let original = failure.filter(|_| recovered_rows.is_empty());
+        if original.is_some() {
+            isolate_zero_constraints(&mut equations, 2 * n);
+        }
         let trial = crate::linear::jump_state_and_rates(
             equations,
             n,
@@ -22889,7 +22894,8 @@ impl Circuit {
             abstol,
             vntol,
             target.mode,
-        )?;
+        )
+        .map_err(|e| original.unwrap_or(e))?;
         if !recovered_rows.is_empty() {
             workspace.floating_groups = recovered_rows;
         }
