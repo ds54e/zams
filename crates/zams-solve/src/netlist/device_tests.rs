@@ -22,6 +22,22 @@ fn backslash_keeps_the_first_spice_file_operand_pending() {
 }
 
 #[test]
+fn both_readers_stamp_named_inductance_and_initial_current() -> Result<()> {
+    for (value, current) in [("1m", 0.), ("l=1m", 0.), ("L = {2*half} IC=2m", 2e-3)] {
+        let text = format!("* coil\n.param half=500u\nR1 out 0 1k\nL1 out 0 {value}");
+        let deck = crate::parse_spice_str(&text, None)?;
+        for circuit in [parse_netlist(&text)?, deck.builtin_builder()?.build()?] {
+            let i = circuit.branch("l1").unwrap().0;
+            let x = circuit.initial();
+            let (_, charge) = circuit.transient_jacobians(0., &x)?;
+            assert_eq!(charge.get(i, i), -1e-3, "{value}");
+            assert_eq!(x[i], current, "{value}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn both_readers_bind_temper_before_parameters_and_device_stamps() -> Result<()> {
     for (cards, expected) in [
         ("", 27.),

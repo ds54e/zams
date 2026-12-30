@@ -2319,6 +2319,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     }
                 }
                 (b'l', args) => {
+                    let args = args.strip_prefix(&["l", "="]).unwrap_or(args);
                     let (l, ic) = hierarchy::inductor_args(args);
                     // Preserve the historical rounding of literal inductances.
                     let inductance = stamp_number(&l).or_else(|_| eval(&l))?;

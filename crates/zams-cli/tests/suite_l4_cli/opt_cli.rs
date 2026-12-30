@@ -215,6 +215,29 @@ C1 o 0 1pF
 }
 
 #[test]
+fn study_commands_accept_named_inductance() {
+    let deck = "* RL divider
+.param r=1k
+V1 in 0 PWL(0 0 1n 1)
+R1 in out {r}
+L1 out 0 l=1m
+R2 out 0 1k
+.tran 10n 1u
+.end";
+    let named = Case::new(deck);
+    let plain = Case::new(&deck.replace("l=1m", "1m"));
+    for cmd in [
+        "delta case.sp case.sp",
+        "opt case.sp --objective v(out)=0.2 --param r=100:10k --budget 16",
+        "yield case.sp --node out --vary r=20 --upper 0.32 --target-sigma 2 --analysis tran --samples 512",
+    ] {
+        let args = format!("{cmd} --threads 1 --json");
+        let args: Vec<_> = args.split_whitespace().collect();
+        assert_eq!(named.run(&args, 0), plain.run(&args, 0), "{cmd}");
+    }
+}
+
+#[test]
 fn op_delta_and_opt_reject_duplicate_model_keys_before_solving() {
     let circuit = |model: &str| {
         Case::new(&format!(
