@@ -1461,3 +1461,57 @@ fn touchstone_passivity_allows_six_digit_rounding_only() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn issue_1479_spectre_capacitor_scale_overrides_geometry_only() {
+    // At 1 V and 1 Mrad/s, |I| = 1e6 C. Only drawn dimensions are scaled.
+    run(
+        "spectre",
+        "scs",
+        &[
+            (
+                "drawn capacitor",
+                "ac",
+                "i(v1)",
+                "v1 (a 0) vsource mag=1
+model cm capacitor cj=1e-3
+c1 (a 0) cm w=10 l=10 scale=1u
+a1 ac freq=159154.943091895",
+                &[1e-7],
+            ),
+            (
+                "override option scale before area and sidewall terms",
+                "ac",
+                "i(v1)",
+                "parameters grid=1u
+o options scale=2u
+v1 (a 0) vsource mag=1
+model cm capacitor cj=1e-3 cjsw=1n
+c1 (a 0) cm w=10 l=10 scale=grid m=2
+a1 ac freq=159154.943091895",
+                &[2.8e-7],
+            ),
+            (
+                "nominal capacitance",
+                "ac",
+                "i(v1)",
+                "v1 (a 0) vsource mag=1
+model cm capacitor c=1p
+c1 (a 0) cm scale=2
+a1 ac freq=159154.943091895",
+                &[1e-6],
+            ),
+            (
+                "SPICE capacitance multiplier in mixed deck",
+                "ac",
+                "i(v1)",
+                "v1 (a 0) vsource mag=1
+a1 ac freq=159154.943091895
+simulator lang=spice
+.model cm C cj=1e-3
+C1 a 0 cm w=10 l=10 scale=1u",
+                &[0.1],
+            ),
+        ],
+    );
+}

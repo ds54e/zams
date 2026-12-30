@@ -851,11 +851,14 @@ impl Scope<'_> {
     // Device setup applies the root scale to the whole deck. Express local
     // geometry in those units so the same physical dimensions reach setup.
     fn local_geometry_factor(&self) -> f64 {
+        self.geometry_factor(self.geometry_scale())
+    }
+    fn geometry_factor(&self, scale: f64) -> f64 {
         let root = self
             .lexical
             .first()
             .map_or(1., |frame| frame.geometry_scale);
-        self.geometry_scale() / root
+        scale / root
     }
     fn wnflag(&self) -> bool {
         // BSIM4 bins use finger width unless a lexical option requests total width.
@@ -3074,9 +3077,24 @@ fn primitive(
         {
             e.push(scope.model(model)?.into());
             model_instance_args(kind, rest, &mut e, |s| scope.num(s))?;
-            // Semiconductor capacitors also use the deck scale at setup.
             if kind == b'c' {
-                scale_geometry(&mut e[1..], scope.local_geometry_factor())?;
+                // Spectre scale overrides the local geometry scale. Consume
+                // it here so setup only sees a capacitance multiplier on SPICE cards.
+                let mut scale = scope.geometry_scale();
+                if explicit_kind.is_some() {
+                    if let Some(i) = e[1..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .position(|[key, _]| key == "scale")
+                    {
+                        let start = 1 + 2 * i;
+                        scale = super::number(&e[start + 1])?;
+                        crate::device::positive_parameter(cmd, "scale", scale)?;
+                        e.drain(start..start + 2);
+                    }
+                }
+                scale_geometry(&mut e[1..], scope.geometry_factor(scale))?;
             }
             model_multiplier(&mut e, m, kind)?;
         }
