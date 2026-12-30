@@ -28,7 +28,7 @@ impl History {
 
 // Eigenvalues of G^-1 C are -1/p for finite bias poles p. Ignore
 // algebraic zeros and growing poles of the unstarted sustaining network.
-fn bias_tau((g, c): &Jacobian) -> Result<f64> {
+fn bias_tau((g, c): &Jacobian, band: [f64; 2], k: usize) -> Result<f64> {
     let mut lu = crate::linear::SparseFactor::analyze(g)?;
     lu.factor(g)?;
     let n = g.dim();
@@ -42,7 +42,19 @@ fn bias_tau((g, c): &Jacobian) -> Result<f64> {
     Ok(roots
         .into_iter()
         .filter(|z| z.re > 0.)
-        .map(|z| z.norm2() / z.re)
+        .map(|z| {
+            // In the frame of harmonic h, the pole is p - j h omega.
+            // A weakly damped overtone far from every retained harmonic
+            // follows the envelope on the beat time scale. Use the closest
+            // approach between the starting and saturated frequencies.
+            let pole = Z::new(1., 0.) / z;
+            let freq = pole.im.abs();
+            let detuning = (1..=k).fold(freq, |nearest, h| {
+                let [a, b] = band.map(|w| w * h as f64);
+                nearest.min((freq - freq.clamp(a.min(b), a.max(b))).abs())
+            });
+            pole.re.hypot(detuning).recip()
+        })
         .fold(0., f64::max))
 }
 
@@ -50,11 +62,13 @@ impl Network {
     pub(super) fn startup(
         &mut self,
         start: &Point,
-        target: f64,
+        end: &Point,
         r0: f64,
     ) -> Result<(f64, f64, bool)> {
         let tau = 2. * self.arm.l / (-r0 - self.arm.r);
-        if bias_tau(&self.driven.jacobian)? > 0.05 * tau {
+        let band = [start, end].map(|p| self.arm.ws * (1. + p.delta));
+        let target = end.a;
+        if bias_tau(&self.driven.jacobian, band, start.x.len() - 1)? > 0.05 * tau {
             let (a, b) = self.coupled(start, target, tau)?;
             return Ok((a, b, true));
         }

@@ -1252,6 +1252,35 @@ impl DrivenSystem {
         Ok(())
     }
 
+    // A second motional arm can have nearly equal, large plate voltages.
+    // Rounding their conductance products separately injects a fictitious
+    // current that the high-Q block amplifies in the line search.
+    fn linear_balance(
+        &self,
+        row: usize,
+        omega: f64,
+        x: &[Z],
+        rhs: (Z, f64),
+    ) -> (Z, f64) {
+        if !self.system.load.is_some_and(|load| load.clamp)
+            || !self.system.workers[0].has_inductors()
+        {
+            return linear_harmonic_balance(&self.jacobian, row, omega, x, rhs);
+        }
+        let mut sum = crate::complex::ComplexSum::from(Z::default() - rhs.0);
+        let mut scale = rhs.1;
+        for &(j, gain) in self.jacobian.0.row(row) {
+            sum.add_product(x[j], Z::new(gain, 0.));
+            scale += (x[j] * gain).abs();
+        }
+        for &(j, cap) in self.jacobian.1.row(row) {
+            let gain = Z::new(0., omega * cap);
+            sum.add_product(x[j], gain);
+            scale += (x[j] * gain).abs();
+        }
+        (sum.value(), scale)
+    }
+
     fn forced_balance(
         &self,
         x: &[Vec<Z>],
@@ -1276,8 +1305,7 @@ impl DrivenSystem {
             let block = &mut residual[bin];
             for (row, &linear) in self.devices.linear_rows.iter().enumerate() {
                 if linear {
-                    block[row] = linear_harmonic_balance(
-                        &self.jacobian,
+                    block[row] = self.linear_balance(
                         row,
                         self.system.omega * bin as f64,
                         tone,
@@ -1322,8 +1350,7 @@ impl DrivenSystem {
         {
             let (scale, tolerance) = match self.devices.linear_rows.get(row) {
                 Some(true) => {
-                    let (value, scale) = linear_harmonic_balance(
-                        &self.jacobian,
+                    let (value, scale) = self.linear_balance(
                         row,
                         system.omega * bin as f64,
                         tone,

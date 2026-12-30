@@ -762,6 +762,22 @@ impl Circuit {
             VERIFY_RTOL,
         ) > 1.
         {
+            // An overtone can resolve the selected arm but leave a large
+            // omitted harmonic. Verify the whole circuit at higher order
+            // before projecting back to the requested spectrum.
+            if open.has_inductors() && options.harmonics < MAX_HARMONICS {
+                let mut refined = self.harmonic_balance_resonator(
+                    open,
+                    AutoHb {
+                        harmonics: MAX_HARMONICS,
+                        ..options
+                    },
+                    pins,
+                    report,
+                )?;
+                refined.orbit = self.project_auto(refined.orbit, options.harmonics);
+                return Ok(refined);
+            }
             return Err(error(
                 "unresolved lifted resonator HB orbit on coprime grid",
             ));
@@ -772,7 +788,7 @@ impl Circuit {
             let adjoint = self.compute_adjoint(&orbit, self.autonomous_bias()?, true)?;
             let pull_ppm_per_pf = network.pull(&point)?;
             let (t_start_s, t_90_s, coupled) =
-                network.startup(&start, point.a, z0.re).map_err(|mut e| {
+                network.startup(&start, &point, z0.re).map_err(|mut e| {
                     if let crate::api::AmsError::ProtocolViolation(msg) = &mut e {
                         msg.push_str(" (resonator startup)");
                     }

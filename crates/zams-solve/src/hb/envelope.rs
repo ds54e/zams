@@ -225,8 +225,7 @@ impl Step<'_> {
                 } else {
                     Z::default()
                 };
-                linear_harmonic_balance(
-                    &self.driven.jacobian,
+                self.driven.linear_balance(
                     row,
                     h as f64 * system.omega,
                     state,

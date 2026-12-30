@@ -545,3 +545,56 @@ fn resonator_requires_an_isolated_arm_and_in_band_root() {
         assert!(refusal(run(&driven, flag)).contains("autonomous"));
     }
 }
+
+#[test]
+fn pierce_resonator_with_an_overtone_or_spurious_mode() {
+    let deck = "10 MHz Pierce oscillator
+Vdd vdd 0 1.8
+Rb vdd d 20k
+B1 d 0 i='400u*pow(0.1*ln(1+exp((v(g)-0.5)/0.1)),2)'
+Rf d g 100k
+C1 g 0 12p
+C2 d 0 12p
+Lm g m1 10m
+Rm m1 m2 30
+Cm m2 d 25.33f
+C0 g d 2p
+L3 g n1 0.009868105
+R3 n1 n2 60
+C3 n2 d 2.81444e-15
+.end";
+    let spurious = deck
+        .replace("0.009868105", "100m")
+        .replace("n2 60", "n2 300")
+        .replace("2.81444e-15", "2.38762f");
+    for (model, k) in [(deck, "11"), (deck, "31"), (&spurious, "21")] {
+        let csv = success(run(
+            model,
+            &[
+                "--autonomous",
+                "--fund-band",
+                "9.7meg,10.5meg",
+                ARM[0],
+                ARM[1],
+                "--probe",
+                "v(g,d)",
+                "--harmonics",
+                k,
+                "--threads",
+                "1",
+            ],
+        ));
+        assert!(value(&csv, "one_minus_mu2") > 0., "{csv}");
+        assert!(value(&csv, "t_90_s") > value(&csv, "t_start_s"));
+        if model == deck {
+            // At the fundamental the overtone looks like 3.16 fF in
+            // parallel with C0. Allow 1 Hz and 0.1% for the higher tones.
+            assert!((value(&csv, "f0_hz") - 10_015_939.4).abs() < 1., "{csv}");
+            assert!(
+                (value(&csv, "arm_current_a") / 1.052e-3 - 1.).abs() < 1e-3,
+                "{csv}"
+            );
+            assert!((value(&csv, "sf") - 5.752).abs() < 0.001, "{csv}");
+        }
+    }
+}

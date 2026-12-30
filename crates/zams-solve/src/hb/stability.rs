@@ -1636,7 +1636,15 @@ pub(super) fn check_autonomous(
     batch_size(rows.len(), &samples[0], 1, 1)?;
     let spectrum = |count| autonomous_multipliers(&rows, shunts, count, f0, &sample);
     let mut count = (samples.len() / 4).max(64);
-    let mut previous = spectrum(count)?;
+    // A higher resonant mode can be too fast for the first implicit
+    // mesh. Require a resolved starting spectrum before comparing two
+    // refinements. Keep the same step test and bounded mesh budget.
+    let mut previous = loop {
+        match spectrum(count) {
+            Err(AmsError::FloquetUnresolved(_)) if count < 4096 => count = 2 * count + 1,
+            result => break result?,
+        }
+    };
     let one = Z::new(1., 0.);
     // Coprime refinements sample different phases. Stream both implicit
     // stages so refinement does not retain a mesh of dense Jacobians.
