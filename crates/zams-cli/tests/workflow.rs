@@ -5067,6 +5067,51 @@ esac
 }
 
 #[test]
+fn issue_1432_saved_osdi_current_uses_the_analysis_of_each_row() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "load",
+        r#"`include "disciplines.vams"
+module load(p,n); inout p,n; electrical p,n;
+  (* desc="own current" *) real cur;
+  analog begin
+    cur = V(p,n)*(analysis("tran") ? 2m : 1m);
+    I(p,n) <+ cur;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    for start in ["", " uic"] {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!("load\nV1 a 0 1\nN1 a 0 mm\n.model mm load\n.save i(v1) @n1[cur]\n.tran 50n 100n{start}\n.end\n"),
+        )
+        .unwrap();
+        f.success(&["bench.sp", "--osdi", "load.osdi", "-o", "out.csv"]);
+        let csv = fs::read_to_string(f.0.join("out.csv")).unwrap();
+        assert_eq!(csv.lines().count(), 4, "{csv}");
+        for (i, row) in csv.lines().skip(1).enumerate() {
+            let mut fields = row.split(',').skip(1).map(|v| v.parse::<f64>().unwrap());
+            let expected = if i == 0 && start.is_empty() {
+                1e-3
+            } else {
+                2e-3
+            };
+            assert_eq!(fields.next(), Some(-expected), "{csv}");
+            assert_eq!(fields.next(), Some(expected), "{csv}");
+        }
+        if !start.is_empty() {
+            continue;
+        }
+        for cmd in ["op", "dc"] {
+            let dc = f.success(&[cmd, "bench.sp", "--osdi", "load.osdi"]);
+            assert!(dc.lines().last().unwrap().ends_with("-0.001,0.001"), "{dc}");
+        }
+    }
+}
+
+#[test]
 fn issue_1423_noise_matrix_and_sources_use_the_same_analysis() {
     let f = Fixture::new();
     if !f.compile_osdi(

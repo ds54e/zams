@@ -25,6 +25,19 @@ pub enum ParamScope {
     Instance,
 }
 
+/// Analysis that produced a saved solution, including the initial row.
+#[derive(Clone, Copy, Debug)]
+pub enum SavedBias {
+    Dc,
+    Tran(f64),
+}
+
+impl From<f64> for SavedBias {
+    fn from(time: f64) -> Self {
+        Self::Tran(time)
+    }
+}
+
 /// Only the creating arena can import an image. Clones share full images
 /// and copy the fixed-size limiter history of stateless Berkeley devices.
 #[derive(Clone, Debug)]
@@ -2432,16 +2445,16 @@ impl OsdiArena {
     }
 
     /// Instantaneous operating-point outputs at a frozen bias and sample time.
-    /// Keep static evaluation semantics and restore the device after the read.
+    /// A time selects transient laws. Use SavedBias::Dc for a saved DC row.
     /// PSP103 pin saves follow the model polarity convention. Use `dc_opvars`
     /// for signed physical pin currents from the DC stamp.
     pub fn opvars_at<const N: usize>(
         &mut self,
         v: &[f64],
-        time: f64,
+        bias: impl Into<SavedBias>,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(v, Some(time), names, true)
+        self.read_opvars(v, Some(bias.into()), names, true)
     }
 
     /// The inspector treats unavailable and non-finite scalar outputs alike.
@@ -2457,11 +2470,14 @@ impl OsdiArena {
     fn read_opvars<const N: usize>(
         &mut self,
         v: &[f64],
-        print_time: Option<f64>,
+        saved: Option<SavedBias>,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
-        let time = print_time.unwrap_or(0.);
+        let (time, flags) = match saved {
+            Some(SavedBias::Tran(t)) => (t, ANALYSIS_TRAN),
+            Some(SavedBias::Dc) | None => (0., ANALYSIS_DC | ANALYSIS_STATIC),
+        };
         if self.bsim4_without_outputs() {
             return self.bsim4_opvars(v, time, names);
         }
@@ -2469,7 +2485,7 @@ impl OsdiArena {
             return self.vbic_opvars(v, time, names);
         }
         let pins = crate::mos::PIN_CURRENTS;
-        let psp = print_time.is_some() && self.model().psp_pins;
+        let psp = saved.is_some() && self.model().psp_pins;
         let currents = if !psp
             && names
                 .iter()
@@ -2482,7 +2498,7 @@ impl OsdiArena {
         };
         let image = self.snapshot();
         let result = (|| {
-            self.eval(v, time, ANALYSIS_DC | ANALYSIS_STATIC)?;
+            self.eval(v, time, flags)?;
             let mut values = [None; N];
             for (dst, name) in values.iter_mut().zip(names) {
                 let key = name.to_ascii_lowercase();

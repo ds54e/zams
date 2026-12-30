@@ -6,7 +6,7 @@ use crate::wave::raw::{self, Observable, RawAnalysis, RawPlot, Sample};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
-use zams_osdi::ModelInfo;
+use zams_osdi::{ModelInfo, SavedBias};
 use zams_solve::{linear::Backend, voltage, MosOperatingPoint, Node};
 
 const MOS_COLUMNS: [&str; 9] = [
@@ -131,6 +131,7 @@ enum DeviceOutput {
 
 #[derive(Default)]
 pub(crate) struct Signals {
+    uic: bool,
     pub names: Vec<String>,
     nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, DeviceOutput)>>,
@@ -267,8 +268,8 @@ impl MosProbe {
     }
 }
 
-fn mos_region(c: &Circuit, index: usize, x: &[f64], time: f64, polarity: f64) -> Result<f64> {
-    let values = c.opvars_at(index, x, time, MARGIN_KEYS)?;
+fn mos_region(c: &Circuit, index: usize, x: &[f64], bias: SavedBias, polarity: f64) -> Result<f64> {
+    let values = c.opvars_at(index, x, bias, MARGIN_KEYS)?;
     let m = mos_margins(c, index, polarity, values);
     if m.reversed.is_none() {
         return Err("region requires vds".into());
@@ -500,7 +501,10 @@ impl Signals {
         defaults: &[Probe],
         labels: &[&str],
     ) -> Result<Self> {
-        let mut signals = Self::default();
+        let mut signals = Self {
+            uic: deck.uic,
+            ..Self::default()
+        };
         signals.bind_defaults(deck, c, defaults)?;
         if labels.is_empty() {
             signals.bind_default_opvars(deck, c)?;
@@ -689,7 +693,7 @@ impl Signals {
     }
 
     pub(crate) fn sample(&self, c: &Circuit, x: &[f64], values: &mut [f64]) -> Result<()> {
-        self.sample_at(c, x, 0., values)
+        self.sample_bias(c, x, SavedBias::Dc, values)
     }
 
     pub(crate) fn sample_at(
@@ -697,6 +701,22 @@ impl Signals {
         c: &Circuit,
         x: &[f64],
         time: f64,
+        values: &mut [f64],
+    ) -> Result<()> {
+        // The initial solution is a DC operating point unless UIC skipped it.
+        let bias = if time == 0. && !self.uic {
+            SavedBias::Dc
+        } else {
+            SavedBias::Tran(time)
+        };
+        self.sample_bias(c, x, bias, values)
+    }
+
+    fn sample_bias(
+        &self,
+        c: &Circuit,
+        x: &[f64],
+        bias: SavedBias,
         values: &mut [f64],
     ) -> Result<()> {
         for &(column, signal) in &self.nodes {
@@ -716,7 +736,7 @@ impl Signals {
                         _ => names[N..].copy_from_slice(&["sdint", "ide", "ise"]),
                     }
                 }
-                let samples = c.opvars_at(index, x, time, names)?;
+                let samples = c.opvars_at(index, x, bias, names)?;
                 let [.., sdint, mut drain, mut source] = samples;
                 if sdint.is_some_and(|v| v < 0.) {
                     std::mem::swap(&mut drain, &mut source);
@@ -726,7 +746,7 @@ impl Signals {
                         DeviceOutput::PspDrain => drain,
                         DeviceOutput::PspSource => source,
                         DeviceOutput::Native(name) if name == "region" && sample.is_none() => {
-                            Some(mos_region(c, index, x, time, self.polarity[&index])?)
+                            Some(mos_region(c, index, x, bias, self.polarity[&index])?)
                         }
                         DeviceOutput::Native(_) => sample,
                     };

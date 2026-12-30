@@ -2812,10 +2812,10 @@ impl Circuit {
         &self,
         instance: usize,
         x: &[f64],
-        time: f64,
+        bias: impl Into<zams_osdi::SavedBias>,
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
-        self.read_opvars(instance, x, Some(time), names, true)
+        self.read_opvars(instance, x, Some(bias.into()), names, true)
     }
 
     /// Like dc_opvars, with nulls for non-finite optional scalar outputs.
@@ -2832,7 +2832,7 @@ impl Circuit {
         &self,
         instance: usize,
         x: &[f64],
-        print_time: Option<f64>,
+        saved: Option<zams_osdi::SavedBias>,
         names: [&str; N],
         strict: bool,
     ) -> Result<[Option<f64>; N]> {
@@ -2855,8 +2855,8 @@ impl Circuit {
             .iter()
             .map(|&row| x[row as usize])
             .collect();
-        if let Some(time) = print_time {
-            arena.opvars_at(&local, time, names)
+        if let Some(bias) = saved {
+            arena.opvars_at(&local, bias, names)
         } else if strict {
             arena.dc_opvars(&local, names)
         } else {
