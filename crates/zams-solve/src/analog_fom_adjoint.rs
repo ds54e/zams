@@ -15,8 +15,8 @@ use crate::adjoint::AdjointLu;
 use crate::linear::{Backend, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, SparseLuBackend};
 use crate::{
-    error, parse_netlist, parse_spice_str, voltage, BranchPool, Circuit, Complex64 as Z,
-    DeviceEval, EvalPoint, LocalStamp, Mos1, MosType, Node, Result, SpiceElement, XfSource, GROUND,
+    error, parse_spice_str, voltage, BranchPool, Circuit, Complex64 as Z, DeviceEval, EvalPoint,
+    LocalStamp, Mos1, MosType, Node, Result, SpiceElement, XfSource, GROUND,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{LN_10, TAU};
@@ -325,10 +325,16 @@ impl Tape {
     }
 }
 
-fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>, Tape)> {
+/// Build the same four-terminal small-signal model used by [analyze]
+/// for an independent frequency sweep of the amplifier.
+pub fn ac_circuit(netlist: &str) -> Result<Circuit> {
+    Ok(amplifier(netlist)?.1)
+}
+
+fn amplifier(netlist: &str) -> Result<(crate::SpiceDeck, Circuit)> {
     // The safe built-in reader assembles the actual circuit. Retain the
     // flattened card names and scalar values for passive parameter labels.
-    let deck = parse_spice_str(&format!("* amplifier\n{netlist}"), None)?;
+    let mut deck = parse_spice_str(&format!("* amplifier\n{netlist}"), None)?;
     if let Some((name, ..)) = deck.first_duplicate_element() {
         return Err(error(format!("duplicate amplifier element {name}")));
     }
@@ -339,7 +345,28 @@ fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>
     {
         return Err(error(format!("unsupported amplifier device {}", e.name)));
     }
-    let mut circuit = parse_netlist(netlist)?;
+    // The amplifier tape differentiates four terminal rows. For AC the
+    // intrinsic XQC Meyer partition is the elimination of the transient
+    // gate's three rate equations, with the same bias and geometry partials.
+    for model in deck.models.values_mut() {
+        if matches!(model.model_type.as_str(), "nmos" | "pmos")
+            && model.is_mos1()
+            && model.numeric.iter().any(|(key, _)| key == "tox")
+        {
+            // Preserve validation of any explicit out-of-range XQC.
+            match model.numeric.iter_mut().rev().find(|(k, _)| k == "xqc") {
+                Some((_, value)) if *value == 0.4 => *value = 1.,
+                Some(_) => (),
+                None => model.numeric.push(("xqc".into(), 1.)),
+            }
+        }
+    }
+    let circuit = deck.builtin_builder()?.build()?;
+    Ok((deck, circuit))
+}
+
+fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>, Tape)> {
+    let (deck, mut circuit) = amplifier(netlist)?;
     let drives = Drives::bind(&circuit, ports)?;
     let active = circuit.passive_linear_decomposition().active;
     let count = deck.elements().iter().filter(|e| e.kind == 'm').count();
@@ -373,7 +400,7 @@ fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>
 }
 
 /// Compute all figures and parameter columns for an untitled built-in SPICE
-/// netlist (the same convention as [parse_netlist]). Supported elements are
+/// netlist (the same convention as [crate::parse_netlist]). Supported elements are
 /// independent V/I sources, scalar R/C cards and intrinsic level-one MOSFETs.
 /// Reported MOS parameters are per instance at operating temperature, with
 /// physical W and effective L in metres and signed SPICE VTO. Junction areas
@@ -1123,7 +1150,7 @@ mod tests {
     // gains without subtracting two large single-ended measurements.
     fn oracle(text: &str, hz: f64) -> Result<Figures> {
         let inputs = |vp: &str, vn: &str| {
-            parse_netlist(&text.replace("ac 2 37", vp).replace("Vn in 0 0", vn))
+            crate::parse_netlist(&text.replace("ac 2 37", vp).replace("Vn in 0 0", vn))
         };
         let mut c = inputs("ac 0.5", "Vn in 0 0 ac 0.5 180")?;
         let cm = inputs("ac 1", "Vn in 0 0 ac 1")?;

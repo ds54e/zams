@@ -467,7 +467,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             return Err(error("specify both draw and design parameters"));
         }
         spec.margin(0.)?;
-        let template = template(netlist)?;
+        let template = template(netlist)?.with_meyer_mos1();
         let base = template.point(0)?;
         let transient = match objective {
             Objective::Dc(_) => None,

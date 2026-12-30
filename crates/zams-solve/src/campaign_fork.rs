@@ -239,7 +239,8 @@ struct Netlist {
 
 impl Netlist {
     fn parse(text: &str, ports: &[&str]) -> Result<Self> {
-        let deck = parse_spice_str(text, None)?;
+        let mut deck = parse_spice_str(text, None)?;
+        deck.meyer_mos1 = true;
         if !deck.libraries.is_empty() {
             return Err(error("fork campaign requires built-in SPICE devices"));
         }
@@ -262,7 +263,7 @@ impl Netlist {
                 });
             }
         }
-        let template = SpiceTemplate::from_lines(cards)?;
+        let template = SpiceTemplate::from_lines(cards)?.with_meyer_mos1();
         let mut terminals = Vec::new();
         for port in ports {
             let name = port.to_ascii_lowercase();

@@ -636,3 +636,38 @@ fn help_and_human_output_cover_all_modes() {
         );
     }
 }
+
+#[test]
+fn mos1_charge_in_analog_fom_matches_ac_and_moving_crossing_derivatives() {
+    let deck = "ota
+Vdd vdd 0 1.8
+Vss vss 0 0
+Vp vp 0 0.9 ac 0.5
+Vn vn 0 0.9 ac 0.5 180
+Ib vdd bias 20u
+M5 bias bias vss vss nm w=10u l=1u
+M0 t bias vss vss nm w=20u l=1u
+M1 a vn t vss nm w=20u l=0.5u
+M2 out vp t vss nm w=20u l=0.5u
+M3 a a vdd vdd pm w=20u l=1u
+M4 out a vdd vdd pm w=20u l=1u
+CL out 0 1p
+RL out 0 10meg
+.model nm nmos level=1 vto=0.45 kp=200u lambda=0.1 tox=4n cgso=0.3n cgdo=0.3n
+.model pm pmos level=1 vto=-0.45 kp=80u lambda=0.1 tox=4n cgso=0.3n cgdo=0.3n
+.end";
+    let doc = certify(
+        "analog",
+        deck,
+        &["--param", "cl", "--band", "1meg,1g", "--reference", "0.9"],
+        ("cl", "1p", 1e-12),
+        &["ugf_hz", "phase_margin_deg"],
+    );
+    // .ac dec 200 1meg 1g, interpolating vdb(out) at the falling zero.
+    let ugf = metric(&doc, "ugf_hz")["value"].number();
+    let pm = metric(&doc, "phase_margin_deg")["value"].number();
+    assert!(
+        (ugf / 8.328158e7 - 1.).abs() < 1e-4 && (pm - 77.25136).abs() < 0.01,
+        "{ugf} {pm}"
+    );
+}

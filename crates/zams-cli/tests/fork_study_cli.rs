@@ -619,3 +619,107 @@ fn bad_times_branches_decks_and_zoom_inputs_fail_before_results() {
         reject(&[&window[..], &invalid].concat(), 2);
     }
 }
+
+const DRAIN_EDGE: &str = "saturated MOS drain displacement
+.param rl=2k
+Vd vdd 0 1.8
+Vin g 0 PULSE(0.6 1.0 0.1n 0.2n 0.1n 50n 100n)
+M1 d g 0 0 nm w=100u l=1u
+Rd vdd d {rl}
+.model nm nmos level=1 vto=0.45 kp=1u tox=4n
+.tran 1p 0.29n
+.end
+";
+
+#[test]
+fn mos1_charge_in_fork_delta_and_rpc_matches_sim() {
+    use std::{io::Write, process::Stdio};
+    let c = Case::new();
+    for (model, expected) in [("tox=4n", 1.77191), ("cox=8.6325m", 2.69271)] {
+        let deck = DRAIN_EDGE.replace("tox=4n", model);
+        fs::write(c.0.join("d.sp"), &deck).unwrap();
+        let trace = c.call(&["sim", "d.sp", "--probe", "v(d)"], 0);
+        let reference: f64 = trace
+            .lines()
+            .last()
+            .unwrap()
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((reference - expected).abs() < 1e-5);
+        let fork = c.verified(&[
+            "fork", "campaign", "d.sp", "--at", "0.01n", "--branch", "rl=2k", "--probe", "v(d)",
+        ]);
+        let delta = json::parse(&c.call(&["delta", "d.sp", "d.sp", "--json"], 0));
+        let mut rpc = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(["rpc", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(rpc.stdin.take().unwrap(),r#"{{"jsonrpc":"2.0","id":1,"method":"session.open","params":{{}}}}
+{{"jsonrpc":"2.0","id":2,"method":"session.load_deck","params":{{"session":1,"titled":true,"deck":{deck:?}}}}}
+{{"jsonrpc":"2.0","id":3,"method":"sim.run","params":{{"session":1,"analysis":"tran"}}}}"#).unwrap();
+        let output = rpc.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let reply = json::parse(
+            std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        );
+        let endpoints = [
+            fork["runs"].array()[0]["final_v"].number(),
+            delta["summary"]["endpoints"]["v(d)"].number(),
+            reply["result"]["metrics"]["final"]["v(d)"].number(),
+        ];
+        assert_eq!(endpoints, [reference; 3], "{model}");
+    }
+}
+
+#[test]
+fn mos1_charge_prevents_false_sigma_pass() {
+    let c = Case::new();
+    fs::write(c.0.join("d.sp"), DRAIN_EDGE).unwrap();
+    // The nominal drain is below either lower limit, so an MPP search
+    // starting from a passing design is undefined.
+    for args in [
+        vec![
+            "yield",
+            "d.sp",
+            "--node",
+            "d",
+            "--vary",
+            "rl=300",
+            "--analysis",
+            "tran",
+            "--lower",
+            "2",
+            "--target-sigma",
+            "3",
+            "--samples",
+            "1024",
+            "--threads",
+            "8",
+        ],
+        vec![
+            "opt",
+            "d.sp",
+            "--objective",
+            "v(d)>=2.5",
+            "--param",
+            "rl=1k:2k:100",
+            "--sigma",
+            "3",
+            "--budget",
+            "10",
+        ],
+    ] {
+        let out = c.output(&args, 4);
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.contains("strictly safe nominal"), "{msg}");
+    }
+}

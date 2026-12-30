@@ -930,6 +930,7 @@ pub(super) fn single_point(
 
 /// A parsed hierarchy shared by independent parameter and temperature runs.
 pub struct SpiceTemplate {
+    meyer_mos1: bool,
     root: Block,
     spectre: bool,
     globals: BTreeSet<String>,
@@ -1247,9 +1248,17 @@ impl SpiceTemplate {
             globals,
             grid,
             unique_elements: Default::default(),
+            meyer_mos1: false,
             declared_temp,
             declared_temper: !spectre && declared_temper,
         })
+    }
+
+    /// Use the SPICE Meyer gate law for level-one TOX cards at every
+    /// elaborated point, including parameter edits and cold rebuilds.
+    pub fn with_meyer_mos1(mut self) -> Self {
+        self.meyer_mos1 = true;
+        self
     }
 
     pub fn grid(&self) -> &super::SweepGrid {
@@ -1377,6 +1386,7 @@ impl SpiceTemplate {
             ..Default::default()
         };
         let mut deck = SpiceDeck {
+            meyer_mos1: self.meyer_mos1,
             parameters: scope.values.root_parameters(),
             elements: Vec::with_capacity(
                 self.root.cards.iter().filter(|c| primitive_card(c)).count(),
