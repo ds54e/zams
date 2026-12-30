@@ -560,6 +560,10 @@ impl DeviceEval for Bsim4Device {
     fn check_ac_sensitivity(&self) -> Result<()> {
         self.check_sensitivity()
     }
+    fn check_paired_ac_mismatch(&self) -> Result<()> {
+        // The built-in stamp supports AC sweeps without parameter partials.
+        Ok(())
+    }
     fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
         Err(error("BSIM4 noise requires bsim4_ecl.osdi"))
     }

@@ -2624,7 +2624,7 @@ Physical axes include resistances, controlled gains, independent DC sources, SIN
 diode Is/Vt (including model Is/N) and Rs, switch Ron/Roff, and real OSDI instance
 and model parameters.
 Capacitance, inductance, mutual coupling and diode charge have zero DC sensitivity.
-Draws affecting Spectre MOS1 parameters use paired solves.
+Paired solves cover Spectre MOS1, built-in MOS threshold, gain and geometry, and BJT BF.
 Both perturbations must preserve the selected bins, connectivity, and native node topology.
   --netlist FILE        Input SPICE deck (native model libraries must be trusted)
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
