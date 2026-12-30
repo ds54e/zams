@@ -1372,3 +1372,136 @@ fn default_erc_remains_the_original_eight_rules() {
         }
     }
 }
+
+#[test]
+fn dyn_nodecap_counts_intrinsic_storage_behind_access_resistors() {
+    for extra in ["", "D1 0 vdd dz\n.model dz d"] {
+        let body = format!(
+            "{extra}
+Vcc c 0 3.3
+Vb b 0 1.05
+Q1 c b e qn
+Re e 0 200
+.model qn npn is=1e-16 bf=120 cje=20f cjc=15f tf=15p rb=80"
+        );
+        let report = check(
+            "dyn_nodecap",
+            &format!("{body}\nCe e 0 3p"),
+            &["--node", "e", "--cap-max", "1p"],
+            1,
+        );
+        let cap = report["checks"].array()[1]["value"].number();
+        // 3 pF of fixed storage plus about 0.8 pF of base-emitter charge.
+        assert!((3.75e-12..3.85e-12).contains(&cap), "{cap}");
+        check("dyn_nodecap", &body, &[], 0);
+
+        let mos = format!(
+            "{extra}
+Vd d 0 3.3
+Vg g 0 1.5
+M1 d g s 0 n w=2000u l=1u
+Rs s 0 1k
+Cs s 0 3p
+.model n nmos level=1 vto=0.4 kp=100u tox=10n cgso=1n rs=100"
+        );
+        let report = check("dyn_nodecap", &mos, &["--node", "s", "--cap-max", "5p"], 1);
+        let cap = report["checks"].array()[1]["value"].number();
+        // 3 pF fixed + 2 pF overlap + 2/3 of the oxide capacitance.
+        assert!((9.5e-12..9.7e-12).contains(&cap), "{cap}");
+    }
+}
+
+#[test]
+fn smooth_switch_drives_nodes_and_carries_supply_current() {
+    for switch in [
+        "Vc c 0 1.2\nS1 vdd x c 0 sw\n.model sw sw vt=0.6 vh=-0.1",
+        "Ic 0 c 1.2m\nVs c 0 0\nW1 vdd x Vs sw\n.model sw csw it=0.6m ih=-0.1m",
+    ] {
+        let deck = format!("{switch} ron=100 roff=1e13");
+        let short = format!("{deck}\nR1 x 0 1");
+        // Exclude the current switch's independent 1.2 mA control loop.
+        let doc = check("dyn_dcpath", &short, &["--i-min", "2m"], 1);
+        assert_eq!(doc["summary"]["violations"].number(), 2.);
+        check("dyn_highz", &format!("{deck}\nC1 x 0 1p"), &[], 0);
+        // At the transition center half the on conductance gives about 5 mA.
+        let middle = short.replace("1.2", "0.6");
+        check("dyn_dcpath", &middle, &["--i-min", "4m"], 1);
+        check("dyn_dcpath", &middle, &["--i-min", "6m"], 0);
+        check("dyn_dcpath", &short.replace("1.2", "0.1"), &[], 0);
+    }
+}
+
+#[test]
+fn level_shifter_checks_both_ends_of_pmos_selectors() {
+    for channel in ["out enb vh", "vh enb out"] {
+        let deck = format!(
+            "Vh vh 0 3.3
+Vl vl 0 1.2
+Ven enb 0 PULSE(0 1.2 1n 1n 1n 20n 40n)
+Vb gl 0 0
+MA {channel} vh p W=10u L=1u
+MB out gl vl vh p W=10u L=1u
+RL out 0 10k
+.model p pmos level=1 vto=-0.5 kp=50u"
+        );
+        let doc = check("level_shifter", &deck, &[], 1);
+        let hit = &doc["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "ma");
+        assert!((hit["value"].number() - 2.1).abs() < 1e-12);
+    }
+
+    // Reversing the pull-up that drives a downstream gate must also
+    // preserve that gate's high level.
+    for pullup in ["g 0 vl", "vl 0 g"] {
+        let deck = format!(
+            "Vh vh 0 3.3
+Vl vl 0 1.2
+Mdrive {pullup} vl p W=10u L=1u
+Mrecv out g vh vh p W=10u L=1u
+RL out 0 10k
+.model p pmos level=1 vto=-0.5 kp=50u"
+        );
+        let doc = check("level_shifter", &deck, &[], 1);
+        assert_eq!(doc["checks"].array()[1]["object"].string(), "mrecv");
+    }
+}
+
+#[test]
+fn level_shifter_uses_binned_bsim4_threshold() {
+    for (model, exit) in [
+        ("vth0=-0.4", 1),
+        ("vth0=-0.7 lvth0=0.3", 1),
+        ("vth0=-0.7 wvth0=3", 1),
+        ("vth0=-0.7 pvth0=3", 1),
+        ("vtho=-0.7 lvtho=0.15 lint=0.25u", 1),
+        ("vth0=-0.7 binunit=2 wvth0=3u", 1),
+        ("vth0=-0.7", 0),
+        ("vth0=-0.4 lvth0=-0.3", 0),
+    ] {
+        let deck = format!(
+            ".model p pmos level=54 toxe=5n {model}
+VH vh 0 1.8
+VG g 0 1.2
+MP out g vh vh p w=10u l=1u
+RL out 0 10k"
+        );
+        let doc = check("level_shifter", &deck, &[], exit);
+        if exit == 1 {
+            let hit = &doc["checks"].array()[1];
+            assert_eq!(hit["object"].string(), "mp");
+            assert!((hit["max"].number() - 0.4).abs() < 1e-12);
+        }
+    }
+    // The same model can supply different thresholds in one circuit.
+    let mixed = ".model p pmos level=54 toxe=5n vth0=-0.7 lvth0=0.3
+.model n nmos level=54 toxe=5n vth0=0.8
+VH vh 0 1.8
+VG g 0 1.2
+MN out g 0 0 n w=2u l=1u
+Mlong d g vh vh p w=10u l=4u
+Mshort out g vh vh p w=10u l=1u
+Mshift y g vh vh p w=10u l=1u delvt0=-0.3";
+    let doc = check("level_shifter", mixed, &[], 1);
+    assert_eq!(doc["summary"]["violations"].number(), 1.);
+    assert_eq!(doc["checks"].array()[1]["object"].string(), "mshort");
+}

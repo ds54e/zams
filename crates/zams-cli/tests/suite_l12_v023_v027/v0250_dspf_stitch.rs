@@ -1206,3 +1206,55 @@ I1 0 vdd 2m
         assert!((summary["self_heating"][key].number() - rise).abs() < 1e-12);
     }
 }
+
+#[test]
+fn symbolic_studies_stitch_before_building_the_netlist() {
+    let c = Case::new(
+        "extracted divider
+.param rl=10k
+V1 in 0 1
+Xc in out cell
+Rl out 0 {rl}
+.subckt cell a y
+R1 a y 1k
+.ends
+.dspf_include \"cell.dspf\" cell=cell
+.tran 1n 100n
+.end",
+    );
+    let yield_args = [
+        "yield", "d.sp", "--node", "out", "--vary", "rl=100", "--lower", "0.88",
+    ];
+    let fork = [
+        "fork", "campaign", "d.sp", "--at", "10n", "--branch", "rl=10k", "--probe", "v(out)",
+    ];
+    let delta = ["delta", "d.sp", "d.sp"];
+    for args in [yield_args.as_slice(), &fork, &delta] {
+        fails(&c, args, 7);
+    }
+
+    c.write(
+        "cell.dspf",
+        "*|DSPF 1.3
+.SUBCKT cell a y
+*|GROUND_NET 0
+*|NET a 1f
+*|I (R1:1 R1 1 X 0 0 0)
+Ra a R1:1 4k
+Ca a 0 1f
+*|NET y 1f
+*|I (R1:2 R1 2 X 0 0 0)
+Ry R1:2 y 5k
+Cy y 0 1f
+* Instance Section
+R1 R1:1 R1:2 1k
+.ENDS",
+    );
+    // The extracted arm is 10k, so 0.5 V already violates the yield limit.
+    let report = c.run(&yield_args, 4);
+    assert!(report["diagnostics"].array()[0]["message"]
+        .string()
+        .contains("strictly safe nominal"));
+    assert!((c.run(&fork, 0)["runs"].array()[0]["final_v"].number() - 0.5).abs() < 1e-9);
+    assert!((c.run(&delta, 0)["summary"]["endpoints"]["v(out)"].number() - 0.5).abs() < 1e-9);
+}

@@ -1165,7 +1165,7 @@ impl Template {
         if flat.conditions.path.is_empty() {
             cards.cosim_config = merge_config(cards.cosim_config.take(), flat.amsd.take())?;
         }
-        let analysis = cards.analysis.clone();
+        let analysis = cards.analysis.clone().filter(|_| !cards.inventory_sweeps);
         // Older decks use DC sweep blocks to select mismatch bias points.
         let wanted = match analysis.as_deref() {
             Some(k @ ("acmatch" | "dcmatch"))

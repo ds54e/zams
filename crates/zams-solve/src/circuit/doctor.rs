@@ -290,6 +290,25 @@ impl Circuit {
     pub fn switch_conductance(&self, index: usize) -> Option<f64> {
         self.switches.get(index).map(|s| 1. / s.resistance())
     }
+    /// Contact conductance at the sampled voltage or controlling branch current.
+    pub fn switch_conductance_at(&self, index: usize, x: &[f64]) -> Option<f64> {
+        let s = self.switches.get(index)?;
+        if s.hysteresis >= 0. {
+            return self.switch_conductance(index);
+        }
+        let (p, n) = s.control?;
+        let control = voltage(x, p) - voltage(x, n);
+        let (fraction, _) =
+            crate::device::SmoothSwitch::fraction(control, s.threshold, -s.hysteresis);
+        // The smooth stamp is in parallel with the fixed off-state contact.
+        let ron = if self.core.switch_branches.contains_key(&index) {
+            s.branch_ron()
+        } else {
+            s.ron
+        };
+        let off = s.roff.recip();
+        Some(off + (ron.recip() - off) * fraction)
+    }
     /// Evaluate G and F cards using the assembled control nodes, including
     /// resolved branch references and delay taps.
     pub fn controlled_currents<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = (&'a str, f64)> {
@@ -317,5 +336,61 @@ impl Circuit {
     pub fn node_capacitances(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
         let matrix = self.capacitance(t, x)?;
         Ok((0..matrix.dim()).map(|i| matrix.get(i, i)).collect())
+    }
+
+    pub fn has_transistor_access_resistors(&self) -> bool {
+        self.core.bjts.iter().any(|b| b.external_pins() != [0, 1, 2, 3])
+            || self.core.sens_devices.ordinary().iter().any(|(_, device)| {
+                matches!(device, sens::Device::Mos1(_, _, parts) if !parts.series.is_empty())
+            })
+    }
+
+    /// Nodal storage at the solved bias, assigning intrinsic transistor
+    /// plates to their external pins across access resistors. Eliminating
+    /// those resistors in G+sC would mix transconductance into the load.
+    pub fn node_load_capacitances(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
+        let matrix = self.capacitance(t, x)?;
+        let mut pins: Vec<_> = (0..matrix.dim()).map(Node).collect();
+        for b in &self.core.bjts {
+            for (i, outer) in b.external_pins().into_iter().enumerate() {
+                if i != outer {
+                    pins[b.nodes()[i].0] = b.nodes()[outer];
+                }
+            }
+        }
+        for (_, device) in self.core.sens_devices.ordinary() {
+            if let sens::Device::Mos1(_, _, parts) = device {
+                for i in parts.series.clone() {
+                    let (outer, inner, _) = self.core.resistors[i];
+                    pins[inner.0] = outer;
+                }
+            }
+        }
+        // Tie both axes before taking the diagonal so a capacitor between
+        // two terminals on the same net contributes zero.
+        let mut loads = vec![0.; pins.len()];
+        let mut add = |row: Node, col: Node, value: f64| {
+            if row != GROUND && col != GROUND {
+                let pin = pins[row.0];
+                if pin != GROUND && pin == pins[col.0] {
+                    loads[pin.0] += value;
+                }
+            }
+        };
+        for i in 0..matrix.dim() {
+            for &(j, value) in matrix.row(i) {
+                add(Node(i), Node(j), value);
+            }
+        }
+        // Only the intrinsic Meyer rate equations need reduction here.
+        for caps in self.meyer_caps(x) {
+            let caps = caps?;
+            for (i, &row) in caps.nodes.iter().enumerate() {
+                for (j, &col) in caps.nodes.iter().enumerate() {
+                    add(row, col, caps.c[i * caps.nodes.len() + j]);
+                }
+            }
+        }
+        Ok(loads)
     }
 }

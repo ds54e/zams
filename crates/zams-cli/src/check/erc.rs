@@ -401,7 +401,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     check_geometry(&deck)?;
     crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
-    let c = deck.circuit()?;
+    let builder = deck.builder()?;
+    let thresholds = builder.native_bsim4_thresholds();
+    let c = deck.finish_circuit(builder)?;
     if c.initial().is_empty() {
         return Err("ERC requires circuit elements".into());
     }
@@ -414,7 +416,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     c.set_osdi_workers(workers);
     let wires = extracted_wires(&deck)?;
-    let mut parts = inventory::parts(&deck, Some(&c));
+    let mut parts = inventory::parts(&deck, Some(&c), thresholds.into_iter());
     // Only the ideal LTRA realization exposes a line branch. W-lines live
     // outside the primitive inventory ('w' there is a current switch).
     for p in &mut parts {
@@ -931,7 +933,9 @@ fn static_checks<'a>(
             'm' if p.pins.len() >= 4 => {
                 link(&mut graph, p.pins[0], p.pins[2]);
                 if p.mos.as_ref().is_some_and(|m| m.kind == MosType::Pmos) {
-                    drivers.push((p.pins[2], p.pins[0]));
+                    // Either diffusion can be the supply side of a pass gate.
+                    let (d, s) = (p.pins[0], p.pins[2]);
+                    drivers.extend([(s, d), (d, s)]);
                 }
             }
             'q' => {
@@ -999,8 +1003,12 @@ fn static_checks<'a>(
         if gate == "0" || model.kind != MosType::Pmos {
             continue;
         }
-        let source = p.pins[2];
-        let (Some(&driver), Some(&receiver)) = (domains.get(gate), domains.get(source)) else {
+        let ends = [p.pins[0], p.pins[2]];
+        let receiver = ends
+            .iter()
+            .filter_map(|pin| domains.get(pin).copied())
+            .reduce(f64::max);
+        let (Some(&driver), Some(receiver)) = (domains.get(gate), receiver) else {
             out.missing(LEVEL, p, "resolved supply domain");
             continue;
         };
@@ -1024,7 +1032,7 @@ fn static_checks<'a>(
                 continue;
             }
         }
-        if unknown.contains(gate) || unknown.contains(source) {
+        if unknown.contains(gate) || ends.iter().any(|pin| unknown.contains(pin)) {
             out.missing(LEVEL, p, "resolved supply domain");
         }
     }
@@ -1072,11 +1080,14 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
     // The full Jacobian includes direct Q stamps, but C= and behavioral
     // ddt currents put their charge on private derivative rows. Refer those
     // rows back to the public terminals with the same reduction as captab.
-    let full = parts
-        .iter()
-        .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
+    // A reduced terminal admittance can look inductive with access
+    // resistance. Use the actual charge plates for the load limit.
+    let full = c.has_transistor_access_resistors()
+        || parts
+            .iter()
+            .any(|p| matches!(p.stamp, Stamp::Bsim4(_)) || matches!(p.kind, 'd' | 'j'));
     let mut values = if full {
-        c.node_capacitances(t, x)?
+        c.node_load_capacitances(t, x)?
     } else {
         vec![0.; x.len()]
     };
@@ -1087,11 +1098,6 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
         }
     }
     if full {
-        // The channel and junctions are already in the diagonal. Only
-        // the intrinsic Meyer gate uses separate rate equations.
-        for caps in c.meyer_caps(x) {
-            add_caps(&mut values, &caps?);
-        }
         return Ok(values);
     }
     for &(p, n, cap) in c.fixed_capacitors() {

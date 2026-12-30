@@ -1661,10 +1661,12 @@ fn load_inputs_with(
             || flags.contains_key("--live") && !flags.contains_key("--analysis")
         {
             // The initial bias or transient binding is not an analysis
-            // selection. Keep every SPICE table for the single-point check.
+            // selection. Keep SPICE tables and Spectre sweeps for the
+            // single-point check, regardless of the enclosed analysis.
             let mut cards = crate::cards::Cards {
                 stream_rc: true,
                 pending_overrides,
+                inventory_sweeps: true,
                 analysis: analysis.map(str::to_owned),
                 // ERC checks the operating point and can also follow a trajectory.
                 source_override: flags.contains_key("--erc").then_some(SourceMode::Both),

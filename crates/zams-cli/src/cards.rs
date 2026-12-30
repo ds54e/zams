@@ -180,6 +180,8 @@ pub struct Cards {
     pub(crate) rows: Option<crate::rows::RowAxis>,
     pub(crate) pending_tables: Option<Box<crate::rows::Tables>>,
     pub analysis: Option<String>,
+    // Bind sources for the initial solve without filtering Spectre sweeps.
+    pub(crate) inventory_sweeps: bool,
     // A batch analysis absent from the base runs only where declared.
     pub(crate) alter_analysis: Option<Analysis>,
     // A case-local .control program selects one original .alter ordinal.
@@ -1766,6 +1768,9 @@ impl Cards {
             let lines = std::mem::take(&mut self.lines);
             self.resolve_study_includes(command, lines, &mut Vec::new())?;
         }
+        // Stitch while subcircuit definitions and their source locations
+        // are still available, before any study serializes its netlist.
+        crate::rc::stitch::substitute(self, &BTreeMap::new())?;
         self.lines
             .iter_mut()
             .try_for_each(crate::front::normalize_spice_units)
@@ -1809,6 +1814,7 @@ impl Cards {
             }
             let selected = Self::included(&include, &mut self.preloaded, &mut self.replay)?;
             self.control.present |= selected.control.present;
+            self.stitches.extend(selected.stitches);
             active.push(include.target);
             self.resolve_study_includes(command, selected.lines, active)?;
             active.pop();

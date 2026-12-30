@@ -211,3 +211,45 @@ S1 x 0 x 0 sw
     assert!(summary["residuals"].array().is_empty());
     assert!((1e-9..1.002e-9).contains(&d["diagnostics"].array()[0]["t_s"].number()));
 }
+
+#[test]
+fn diagnostics_reject_multipoint_spectre_sweeps() {
+    for analysis in [
+        "tr tran stop=1u",
+        "a ac start=1 stop=10 lin=2",
+        "n (out 0) noise iprobe=v1 start=1 stop=10 lin=2",
+    ] {
+        let deck = format!(
+            "// Only the second point has a supply conflict.
+simulator lang=spectre
+parameters sel=0
+v1 (in 0) vsource dc=1 mag=1
+r1 (in out) resistor r=1k
+c1 (out 0) capacitor c=1n
+if (sel==1) {{
+v2 (in 0) vsource dc=2
+}}
+s1 sweep param=sel values=[0 1] {{
+  {analysis}
+}}
+"
+        );
+        let f = Fixture::new(&deck);
+        for args in [
+            ["why", "test.sp", "--live", "--json"],
+            ["why", "convergence", "test.sp", "--json"],
+            ["check", "--erc", "test.sp", "--json"],
+        ] {
+            let text = f.run(&args, 3);
+            assert!(
+                text.contains("requires a single deck point"),
+                "{analysis}: {text}"
+            );
+        }
+        // A single row must bind its value and run the enclosed analysis.
+        let live = ["why", "test.sp", "--live", "--json"];
+        Fixture::new(&deck.replace("[0 1]", "[0]")).run(&live, 0);
+        let bad = Fixture::new(&deck.replace("[0 1]", "[1]")).run(&live, 4);
+        assert!(bad.contains("ideal constraint conflict"), "{bad}");
+    }
+}

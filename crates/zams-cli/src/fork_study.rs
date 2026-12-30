@@ -259,7 +259,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .filter(|(p, _)| !p.starts_with('-'))
         .ok_or("missing SPICE deck for fork")?;
     let opts = Options::parse(mode, args)?;
-    let deck = Deck::load(Path::new(path)).map_err(outcome::input)?;
+    let deck = Deck::load(Path::new(path)).map_err(outcome::input_source)?;
     if opts.levels.iter().any(|level| level.at >= deck.stop) {
         return Err("fork time must be less than .tran TSTOP".into());
     }
