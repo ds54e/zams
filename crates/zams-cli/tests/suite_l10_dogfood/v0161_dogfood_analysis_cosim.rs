@@ -111,10 +111,33 @@ fn wave_fft_accepts_uniform_steps_far_from_time_zero() {
     );
 }
 
+// Interpolate the analytic transfer function over the two refined samples
+// bracketing the crossing. The first coordinate crosses zero (dB or degrees).
+fn loop_crossing(hz: [f64; 2], response: impl Fn(f64) -> (f64, f64)) -> (f64, f64) {
+    let [(a, x), (b, y)] = hz.map(|f| response(std::f64::consts::TAU * f));
+    assert!(a * b < 0.);
+    let u = a / (a - b);
+    (hz[0] * (hz[1] / hz[0]).powf(u), x + u * (y - x))
+}
+
 #[test]
 fn stb_ac_coupled_margin_is_independent_of_sweep_start() {
     // Three buffered high-pass stages and a 5 ns output pole. The phase
     // can unwrap to -438 degrees at the falling unity crossing.
+    // The crossing lies between the midpoint and third quarter of the
+    // 10^8.18 to 10^8.20 Hz interval on both sweeps.
+    let lo = 10_f64.powf(8.18);
+    let hi = 10_f64.powf(8.20);
+    let mid = lo.midpoint(hi);
+    let (unity, margin) = loop_crossing([mid, mid.midpoint(hi)], |w| {
+        let x = 1. / (w * 1.5e-6);
+        let y = w * 5e-9;
+        let gain = 5. / (1. + x * x).powf(1.5) / y.hypot(1.);
+        (
+            20. * gain.log10(),
+            180. + (3. * x.atan() - y.atan()).to_degrees(),
+        )
+    });
     for start in ["100k", "1meg"] {
         let case = Case::new(&format!(
             "AC coupled loop
@@ -145,7 +168,7 @@ Vprobe p n 0
         let hz: f64 = fields[5].parse().unwrap();
         let pm: f64 = fields[6].parse().unwrap();
         assert!(
-            (hz - 155.936e6).abs() < 1e4 && (pm - 101.6567).abs() < 0.0001,
+            (hz - unity).abs() < 1. && (pm - margin).abs() < 1e-5,
             "{crossing}"
         );
     }
@@ -185,8 +208,29 @@ Vprobe p n 0
             .find_map(|line| line.split(',').nth(i)?.parse::<f64>().ok())
             .unwrap()
     };
-    assert!((metric(8) + 50.78958).abs() < 1e-4);
-    assert!((metric(6) + 197.232385).abs() < 1e-4);
+    // The 1 milliohm output drives two parallel 1 kilohm loads. Each
+    // buffered pole contributes -atan(wRC) and a factor 1/|1+jwRC|.
+    let response = |w: f64| {
+        let x = w * 159.155e-9;
+        let gain = 1000. / (1. + 2e-6) / x.hypot(1.).powi(5);
+        (20. * gain.log10(), 180. - 5. * x.atan().to_degrees())
+    };
+    // Quarter samples bracket -180 degrees. The unity interval is
+    // bisected once more, so its bracket spans the third to fourth eighth.
+    let bracket = |start: f64, parts: f64| {
+        let lo = 10_f64.powf(start);
+        let mid = lo.midpoint(10_f64.powf(start + 1. / 40.));
+        [mid - (mid - lo) / parts, mid]
+    };
+    let (phase_hz, gm) = loop_crossing(bracket(5.85, 2.), |w| {
+        let (db, phase) = response(w);
+        (phase, -db)
+    });
+    let (unity_hz, pm) = loop_crossing(bracket(6.575, 4.), response);
+    assert!((metric(7) - phase_hz).abs() < 1.);
+    assert!((metric(8) - gm).abs() < 1e-5);
+    assert!((metric(5) - unity_hz).abs() < 1.);
+    assert!((metric(6) - pm).abs() < 1e-5);
     let out = case.run(&[
         "mc",
         "--analysis",
