@@ -17148,6 +17148,21 @@ impl Circuit {
         let cap = self.transient_charge().lin.get(i, i);
         (cap != 0.).then_some(cap)
     }
+    // Identify independent linear storage once per restart, without
+    // scanning every source again for each row in the charge stencil.
+    pub(crate) fn free_linear_storage(&self) -> Vec<bool> {
+        let mut free: Vec<_> = (0..self.core.init.len())
+            .map(|i| self.core.q.kind[i] == StorageKind::Linear && !self.core.native_storage[i])
+            .collect();
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            let [p, n] = [p, n].map(|node| self.core.representative(node));
+            if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
+                free[rail.0] = false;
+            }
+        }
+        free
+    }
     // A local RC estimate is meaningful for a grounded linear storage row.
     // Coupled plates and device charge need the full trial solution.
     pub(crate) fn startup_rc(&self, i: usize) -> Option<(f64, f64)> {

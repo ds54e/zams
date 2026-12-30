@@ -18605,6 +18605,40 @@ RL o 0 R='(time>2.013u && time<2.053u) ? 10 : 1k'
 }
 
 #[test]
+fn nonlinear_charge_does_not_mask_rc_error_after_source_corners() {
+    for (source, cap, diode, time, expected) in [
+        (
+            "PWL(0 0 10u 0 10u 1)",
+            "10p",
+            "Vx x 0 1\nDz 0 x d",
+            "10.01u",
+            1. - (-1_f64).exp(),
+        ),
+        (
+            "PULSE(0 1 10u 200n 200n 20u 50u)",
+            "30p",
+            "Dz 0 in d",
+            "10.23u",
+            1. - (30. / 200.) * (1. - (-200_f64 / 30.).exp()) * (-1_f64).exp(),
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "RC with independent nonlinear charge
+Vin in 0 {source}
+Rz in z 1k
+Cz z 0 {cap}
+.model d D(is=1e-14 cjo=1p)
+{diode}
+.tran 2u 100u
+.meas tran vz find v(z) at={time}
+.end"
+        ));
+        // Evaluate the RC response one time constant after the edge ends.
+        close(measured_transient(&deck, "trap", "vz"), expected, 0.003);
+    }
+}
+
+#[test]
 fn issue_2150_capacitor_current_monitor_follows_the_outgoing_ramp() {
     for resistance in [1., 1.0001] {
         let deck = Deck::new(&format!(

@@ -6675,9 +6675,13 @@ impl Simulator {
                                 && c.inductor_branches().any(|Node(i)| {
                                     (qdot[i] - sample.qdot[i]).abs() > c.flow_atol(i)
                                 })));
-                    // A ramp step bound only resolves the driving edge.
-                    // Check assembled charge on every storage row, including
-                    // grounded and floating terminals in the same network.
+                    // An unrelated device's nonlinear charge cannot bound
+                    // the response of a free linear storage row. Keep the
+                    // existing checks on prescribed and device terminals.
+                    let free =
+                        (adaptive_trap_start && !startup_trap).then(|| c.free_linear_storage());
+                    let check_trap_row =
+                        |i: usize| startup_trap || free.as_ref().is_some_and(|rows| rows[i]);
                     // Near Q=0 a nonlinear capacitor still has a voltage
                     // tolerance. Use dQ/dV to express it in charge units.
                     let capacitance = ((check_differential || switched || startup_trap)
@@ -6713,7 +6717,7 @@ impl Simulator {
                                     && (check_differential
                                         || (adaptive_trap_start && c.derivative(i).is_some())
                                         || !c.differential(i)
-                                        || (startup_trap && !continuous_winding(i))
+                                        || (check_trap_row(i) && !continuous_winding(i))
                                         || (switched && qdot[i].abs() > fe[i].abs()))
                             })
                             .map(|i| {
@@ -6758,7 +6762,7 @@ impl Simulator {
                                     // ordinary charge scale even when a device
                                     // stamps the resistive part of the RC network.
                                     let tol = if !limit_bias
-                                        || (startup_trap
+                                        || (check_trap_row(i)
                                             && t > 0.
                                             && !switched
                                             && qdot[i].abs() > fe[i].abs()
