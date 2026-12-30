@@ -44,6 +44,7 @@ pub(crate) struct Jfet {
     t: f64,
     vt: f64,
     isat: f64,
+    vcrit: f64,
     gmin: f64,
     vto: f64,
     beta: f64,
@@ -153,6 +154,11 @@ impl Jfet {
             t,
             vt,
             isat,
+            vcrit: if isat > 0. {
+                super::junction_critical(isat, vt)
+            } else {
+                0.
+            },
             gmin,
             vto,
             beta,
@@ -440,7 +446,7 @@ impl DeviceEval for Jfet {
             let a = self.sign * (old[1] - old[i]);
             let b = self.sign * (new[1] - new[i]);
             if a != b && self.isat > 0. {
-                let v = super::pnjlim(b, a, self.vt, super::junction_critical(self.isat, self.vt));
+                let v = super::pnjlim(b, a, self.vt, self.vcrit);
                 alpha = alpha.min(((v - a) / (b - a)).clamp(1e-12, 1.));
             }
         }
@@ -626,6 +632,7 @@ Cl out 0 4p
             b: 1.,
             cubic: 0.,
             isat: 1e-14,
+            vcrit: crate::device::junction_critical(1e-14, 0.025851999786435),
             vt: 0.025851999786435,
             gmin: 1e-12,
             kf: 1e-18,

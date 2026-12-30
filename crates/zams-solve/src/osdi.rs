@@ -9419,17 +9419,15 @@ pub(super) fn seed_charge(devices: usize, native: Option<&Native>) -> bool {
 
 // The RHS keeps the original row order independently of the CSC seed.
 #[derive(Debug, Default)]
-struct LinearRows {
-    // Local row, voltage column and live CSR slot, in subtraction order.
-    // Packed to u32 to halve the index stream read on every Newton pass.
-    resist: Vec<(u32, u32, u32)>,
+struct DeltaRows {
+    resist: LinearRows,
     // Visit each capacitive row once, including compensated floating plates.
     charge: Vec<usize>,
 }
 
 #[derive(Debug)]
 pub(super) struct LinearDeltaPlan {
-    rows: Vec<LinearRows>,
+    rows: Vec<DeltaRows>,
     jac: fused::LinearJacobian,
 }
 
@@ -9445,11 +9443,13 @@ impl LinearDeltaPlan {
         rc: &RcStamp,
     ) -> Result<Self> {
         let mut rows: Vec<_> = (0..native.f.len().div_ceil(CHUNK_ROWS))
-            .map(|_| LinearRows::default())
+            .map(|_| DeltaRows::default())
             .collect();
         for &(i, j, slot) in linear {
-            let packed = (rc_index(i % CHUNK_ROWS)?, rc_index(j)?, rc_index(slot)?);
-            rows[i / CHUNK_ROWS].resist.push(packed);
+            rows[i / CHUNK_ROWS]
+                .resist
+                .push(rc_index(i % CHUNK_ROWS)?, rc_index(j)?, rc_index(slot)?)
+                .ok_or_else(|| error("linear RC chunk exceeds u32 range"))?;
         }
         // RcStamp enumerates the linear capacitance in CSR order.
         for &slot in &rc.slots {
@@ -11954,9 +11954,7 @@ impl Native {
             let start = index * CHUNK_ROWS;
             let end = start + values.len();
             let rows = &plan.rows[index];
-            for &(i, j, slot) in &rows.resist {
-                values[i as usize] -= base[slot as usize].1 * x[j as usize];
-            }
+            rows.resist.subtract(base, x, values);
 
             // Stream independent rows between the two sparse subtractions.
             // Keep even zero limiter terms and omit missing history entirely

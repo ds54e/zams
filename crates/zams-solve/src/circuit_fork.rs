@@ -54,6 +54,7 @@ impl Workspace {
             wave_slots: self.wave_slots.clone(),
             line_local: self.line_local.clone(),
             line_dc: self.line_dc.clone(),
+            linear_rows: self.linear_rows.clone(),
             linear_terms: self.linear_terms.clone(),
             voltage_slots: self.voltage_slots.clone(),
             diodes: self

@@ -315,7 +315,7 @@ pub(super) fn retry_access_kcl(
 ) -> Option<(Vec<f64>, Metrics)> {
     // Only sum electrical KCLs. A passive chain may extend a native
     // contact in either direction.
-    let voltage = |i| core.dc_voltage_rows.binary_search(&i).is_ok();
+    let voltage = |i| core.is_dc_voltage_row(i);
     let pairs = core
         .layouts
         .iter()
@@ -833,7 +833,7 @@ impl StiffIslands {
         let voltage = |i| {
             !c.source_branch(i)
                 && !c.core.thermal[i]
-                && (!c.traits().osdi || c.core.dc_voltage_rows.binary_search(&i).is_ok())
+                && (!c.traits().osdi || c.core.is_dc_voltage_row(i))
         };
         if !voltage(start) {
             return true;
@@ -3621,7 +3621,7 @@ impl<'a> DcSearch<'a> {
                 }
             }
             if row.iter().all(|v| v.1 == 0.)
-                && self.circuit.core.dc_voltage_rows.binary_search(&i).is_ok()
+                && self.circuit.core.is_dc_voltage_row(i)
                 && self.circuit.core.representative(Node(i)) == Node(i)
             {
                 a.add(i, i, 1e-12 / h);
@@ -3731,9 +3731,7 @@ impl<'a> DcSearch<'a> {
                 // Unlike the ordinary Gmin ladder, this moving shunt also
                 // covers private OSDI potentials (e.g. GP), never flow or
                 // temperature rows. It vanishes at a stationary bias.
-                if c.core.dc_voltage_rows.binary_search(&i).is_ok()
-                    && c.core.representative(Node(i)) == Node(i)
-                {
+                if c.core.is_dc_voltage_row(i) && c.core.representative(Node(i)) == Node(i) {
                     const PSEUDO: f64 = 1e-12;
                     dq += PSEUDO * (x[i] - old[i]);
                     j.add(i, i, PSEUDO / h);

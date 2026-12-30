@@ -907,12 +907,18 @@ impl FoundryDiodeModel {
         let bottom = JunctionLaw {
             isat,
             vt: n * vt,
+            vcrit: super::junction_critical(isat, n * vt),
             knee: self.ik * area,
             reverse_knee: self.ikr * area,
             isr,
             vtr: self.nr * vt,
             itun,
             vttun,
+            vcrit_tun: if itun != 0. {
+                super::junction_critical(itun, vttun)
+            } else {
+                0.
+            },
             avalanche: avalanche.filter(|_| area > 0.),
             cap,
             multiplier: self.multiplier,
@@ -920,12 +926,18 @@ impl FoundryDiodeModel {
         let side = JunctionLaw {
             isat: jsw,
             vt: ns * vt,
+            vcrit: super::junction_critical(jsw, ns * vt),
             knee: self.ikp * perimeter,
             reverse_knee: 0.,
             isr: 0.,
             vtr: vt,
             itun: itunsw,
             vttun,
+            vcrit_tun: if itunsw != 0. {
+                super::junction_critical(itunsw, vttun)
+            } else {
+                0.
+            },
             avalanche: avalanche.filter(|_| jsw > 0.),
             cap: side_cap,
             multiplier: self.multiplier,
@@ -1066,12 +1078,14 @@ struct FoundryJunction {
 struct JunctionLaw {
     isat: f64,
     vt: f64,
+    vcrit: f64,
     knee: f64,
     reverse_knee: f64,
     isr: f64,
     vtr: f64,
     itun: f64,
     vttun: f64,
+    vcrit_tun: f64,
     avalanche: Option<Avalanche>,
     cap: DiodeCapacitance,
     multiplier: f64,
@@ -1286,13 +1300,11 @@ impl DeviceEval for FoundryJunction {
         let limit = if let Some(br) = self.law.avalanche.filter(|x| b < -x.onset && b < a) {
             -br.onset - super::pnjlim(-br.onset - b, -br.onset - a, br.vt, 0.)
         } else {
-            let critical = super::junction_critical(self.law.isat, self.law.vt);
-            super::pnjlim(b, a, self.law.vt, critical)
+            super::pnjlim(b, a, self.law.vt, self.law.vcrit)
         };
         let mut alpha = (limit - a) / (b - a);
         if self.law.itun != 0. {
-            let critical = super::junction_critical(self.law.itun, self.law.vttun);
-            let reverse = super::pnjlim(-b, -a, self.law.vttun, critical);
+            let reverse = super::pnjlim(-b, -a, self.law.vttun, self.law.vcrit_tun);
             alpha = alpha.min((-reverse - a) / (b - a));
         }
         alpha.clamp(1e-12, 1.)

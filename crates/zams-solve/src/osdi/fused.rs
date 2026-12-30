@@ -13,6 +13,7 @@ struct LinearTerms {
 pub(super) struct LinearJacobian {
     csc: Vec<LinearTerms>,
     pub(super) linear_chunks: Vec<usize>,
+    charge_chunks: Vec<usize>,
     // Only shared slots need the post-device addition. The seed restores
     // G on each visit because these destinations are in the touched list.
     deferred: Vec<(usize, f64)>,
@@ -51,9 +52,15 @@ impl LinearJacobian {
                 (!terms.resist.is_empty() || !terms.charge.is_empty()).then_some(i)
             })
             .collect();
+        let charge_chunks = csc
+            .iter()
+            .enumerate()
+            .filter_map(|(i, terms)| (!terms.charge.is_empty()).then_some(i))
+            .collect();
         Ok(Self {
             csc,
             linear_chunks,
+            charge_chunks,
             deferred,
         })
     }
@@ -68,14 +75,31 @@ impl LinearJacobian {
         for &i in &self.linear_chunks {
             let dst = &mut seed[i * CHUNK_CSC..];
             let chunk = &self.csc[i];
-            // Start every coordinate at +0, including C-only coordinates
-            // and signed-zero conductances. Never subtract an older k*C.
-            for &(j, s) in &chunk.resist {
-                dst[j as usize] = 0. + frozen[s as usize].1;
+            chunk.build(dst, frozen, k);
+        }
+    }
+
+    fn update_k(&self, seed: &mut [f64], frozen: &[(usize, f64)], k: f64) {
+        for &i in &self.charge_chunks {
+            let dst = &mut seed[i * CHUNK_CSC..];
+            let chunk = &self.csc[i];
+            for &(j, _) in &chunk.charge {
+                dst[j] = 0.;
             }
-            for &(j, c) in &chunk.charge {
-                dst[j] += k * c;
-            }
+            chunk.build(dst, frozen, k);
+        }
+    }
+}
+
+impl LinearTerms {
+    fn build(&self, dst: &mut [f64], frozen: &[(usize, f64)], k: f64) {
+        // Start every coordinate at +0, including C-only coordinates
+        // and signed-zero conductances. Never subtract an older k*C.
+        for &(j, s) in &self.resist {
+            dst[j as usize] = 0. + frozen[s as usize].1;
+        }
+        for &(j, c) in &self.charge {
+            dst[j] += k * c;
         }
     }
 }
@@ -114,7 +138,8 @@ impl LinearBase {
         } else {
             dst.copy_from_slice(&self.values);
         }
-        self.resident = true;
+        // An invalid coefficient must never authorize a touched-only seed.
+        self.resident = self.key.is_some();
     }
 
     fn refresh(
@@ -134,7 +159,8 @@ impl LinearBase {
                 .flat_map(|chunk| &chunk.resist)
                 .map(|&(_, s)| frozen[s as usize].1.to_bits())
         };
-        let same = self.key == Some(key)
+        let same_gmin = self.key.is_some_and(|(_, g)| g == key.1);
+        let same_g = same_gmin
             && match (&self.devices, devices) {
                 (Some((d, s, n)), Some((drivers, switches, norton))) => {
                     d.ptr_eq(drivers) && s.ptr_eq(switches) && n.ptr_eq(norton)
@@ -142,15 +168,20 @@ impl LinearBase {
                 (None, None) => self.conductance_bits.iter().copied().eq(words()),
                 _ => false,
             };
+        let same = self.key == Some(key) && same_g;
         if !same {
-            self.values.fill(0.);
-            plan.build(&mut self.values, frozen, k);
-            self.devices = devices.cloned();
-            if devices.is_none() {
-                self.conductance_bits.clear();
-                self.conductance_bits.extend(words());
+            if same_g && k.is_finite() {
+                plan.update_k(&mut self.values, frozen, k);
+            } else {
+                self.values.fill(0.);
+                plan.build(&mut self.values, frozen, k);
+                self.devices = devices.cloned();
+                if devices.is_none() {
+                    self.conductance_bits.clear();
+                    self.conductance_bits.extend(words());
+                }
             }
-            self.key = Some(key);
+            self.key = (k.is_finite() && gmin.is_finite()).then_some(key);
             self.invalidate();
         }
         same
@@ -328,8 +359,12 @@ impl Workspace {
             );
             linear.seed(values, &plan.touched);
         }
-        for &(i, j, s) in &self.linear_terms {
-            rhs[i] -= frozen[s].1 * x[j];
+        if let Some(rows) = &self.linear_rows {
+            rows.subtract(frozen, x, rhs);
+        } else {
+            for &(i, j, s) in &self.linear_terms {
+                rhs[i] -= frozen[s].1 * x[j];
+            }
         }
         if primitives {
             for (d, slots) in core.diodes.iter().zip(&plan.diodes) {
@@ -759,6 +794,62 @@ mod tests {
     }
 
     #[test]
+    fn charge_chunk_refresh_matches_full_rebuild_and_retires_invalid_seeds() {
+        let plan = LinearJacobian {
+            csc: vec![
+                LinearTerms {
+                    resist: vec![(0, 0), (1, 1)],
+                    charge: vec![],
+                },
+                LinearTerms {
+                    resist: vec![(0, 2), (1, 3)],
+                    charge: vec![(0, 0.3), (0, -0.1), (2, 0.7), (3, -0.)],
+                },
+            ],
+            linear_chunks: vec![0, 1],
+            charge_chunks: vec![1],
+            deferred: Vec::new(),
+        };
+        let n = CHUNK_CSC + 4;
+        let mut linear = LinearBase::new(n);
+        let mut dst = vec![f64::NAN; n];
+        let mut reference = vec![0.; n];
+        let mut frozen = [(0, 2.), (1, -0.), (2, -1.5), (3, -0.)];
+        for (k, gmin, g, rebuild) in [
+            (0., 0., 2., true),
+            (1.3, 0., 2., false),
+            (2.7, 0., 2., false),
+            (0., 0., 2., false),
+            (4., 1e-12, 2., true),
+            (5., 1e-12, -3., true),
+            (f64::INFINITY, 1e-12, -3., true),
+            (6., 1e-12, -3., true),
+            (f64::NAN, 1e-12, -3., true),
+            (7., 1e-12, -3., true),
+        ] {
+            frozen[0].1 = g;
+            // A charge-only refresh cannot clear this unused G-only slot.
+            if rebuild {
+                linear.values[2] = 123.;
+            }
+            reference.fill(0.);
+            plan.build(&mut reference, &frozen, k);
+            assert!(!linear.refresh(&plan, &frozen, k, gmin, None));
+            assert!(!linear.resident);
+            linear.seed(&mut dst, &[0]);
+            assert_eq!(linear.key.is_some(), k.is_finite());
+            assert_eq!(linear.resident, k.is_finite());
+            for (i, (&a, &b)) in dst.iter().zip(&reference).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "slot {i} at k={k}");
+            }
+        }
+        // Unchanged conductance allows the first chunk to remain untouched.
+        linear.values[2] = -0.;
+        assert!(!linear.refresh(&plan, &frozen, 8., 1e-12, None));
+        assert_eq!(linear.values[2].to_bits(), (-0_f64).to_bits());
+    }
+
+    #[test]
     fn signed_zero_and_resident_linear_slots() {
         let plan = LinearJacobian {
             csc: vec![LinearTerms {
@@ -766,6 +857,7 @@ mod tests {
                 charge: vec![(0, 0.5), (1, -0.), (2, 0.25)],
             }],
             linear_chunks: vec![0],
+            charge_chunks: vec![0],
             deferred: Vec::new(),
         };
         let mut linear = LinearBase::new(3);

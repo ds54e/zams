@@ -685,6 +685,7 @@ struct Diode {
     unit_isat: f64,
     copies: f64,
     vt: f64,
+    vcrit: f64,
 }
 /// Structural properties used by Newton, factor caching, and quiescence proofs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3138,6 +3139,7 @@ impl CircuitBuilder {
             unit_isat,
             copies,
             vt,
+            vcrit: crate::device::junction_critical(unit_isat, vt),
             cap_scale,
             area,
             level_one,
@@ -4503,6 +4505,7 @@ impl CircuitBuilder {
             core.q = q;
             core.implicit_storage = implicit_storage;
             core.laws = laws;
+            core.refresh_row_flags();
             core.prepare_history_caps(&counts);
             circuit.restore_inputs()?;
             circuit.dcop_cache = None;
@@ -4599,6 +4602,7 @@ impl CircuitBuilder {
             implicit_storage,
             native_voltage_rows,
             auxiliary_rows: self.auxiliary_rows,
+            row_flags: Vec::new(),
             nonlinear_voltage_rows,
             diode_supplies,
             current_rows: {
@@ -4643,6 +4647,7 @@ impl CircuitBuilder {
                 .flat_map(|d| [d.vdd, d.vss])
                 .find(|&n| n != GROUND),
         };
+        core.refresh_row_flags();
         core.prepare_history_caps(&counts);
         // A held VM value can enter Q even when its initial derivative is
         // zero. Use the structural columns, and never seed a physical output.
@@ -4919,6 +4924,7 @@ struct Core {
     implicit_storage: Vec<(usize, [f64; 2])>,
     native_voltage_rows: Vec<bool>,
     auxiliary_rows: Vec<Node>,
+    row_flags: Vec<u8>,
     nonlinear_voltage_rows: Vec<usize>,
     diode_supplies: Vec<usize>,
     ic_nodes: Vec<Node>,
@@ -4936,6 +4942,54 @@ struct Core {
     ports: Vec<crate::lumped::PartitionPort>,
     port_backend: Option<Backend>,
     report_rail: Option<Node>,
+}
+
+const ROW_INDUCTOR: u8 = 1;
+const ROW_AUXILIARY: u8 = 2;
+const ROW_DC_VOLTAGE: u8 = 4;
+
+impl Core {
+    fn refresh_row_flags(&mut self) {
+        let dim = self.g.dim();
+        self.row_flags.clear();
+        self.row_flags.resize(dim, 0);
+        for &(_, _, Node(b), _) in &self.laws.inductors {
+            if b < dim {
+                self.row_flags[b] |= ROW_INDUCTOR;
+            }
+        }
+        for &Node(i) in &self.auxiliary_rows {
+            if i < dim {
+                self.row_flags[i] |= ROW_AUXILIARY;
+            }
+        }
+        for &i in &self.laws.dc_voltage_rows {
+            if i < dim {
+                self.row_flags[i] |= ROW_DC_VOLTAGE;
+            }
+        }
+    }
+
+    #[inline]
+    fn is_inductor_row(&self, row: usize) -> bool {
+        self.row_flags
+            .get(row)
+            .is_some_and(|&f| f & ROW_INDUCTOR != 0)
+    }
+
+    #[inline]
+    fn is_auxiliary_row(&self, row: usize) -> bool {
+        self.row_flags
+            .get(row)
+            .is_some_and(|&f| f & ROW_AUXILIARY != 0)
+    }
+
+    #[inline]
+    pub(super) fn is_dc_voltage_row(&self, row: usize) -> bool {
+        self.row_flags
+            .get(row)
+            .is_some_and(|&f| f & ROW_DC_VOLTAGE != 0)
+    }
 }
 // Everything rebound from device cards at a fixed layout. Build and restamp
 // share this initializer so native policy and temperature scaling cannot drift.
@@ -6525,7 +6579,7 @@ fn roundoff_group(core: &Core, col: usize) -> usize {
     if core.thermal[col] {
         2
     } else {
-        usize::from(core.dc_voltage_rows.binary_search(&col).is_ok())
+        usize::from(core.is_dc_voltage_row(col))
     }
 }
 
@@ -11610,6 +11664,56 @@ impl std::fmt::Debug for LanczosSetup {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct LinearRows {
+    rows: Vec<(u32, u32)>,
+    cols_slots: Vec<(u32, u32)>,
+}
+
+impl LinearRows {
+    fn from_terms(terms: &[(usize, usize, usize)]) -> Option<Self> {
+        u32::try_from(terms.len()).ok()?;
+        let mut packed = Self {
+            rows: Vec::new(),
+            cols_slots: Vec::with_capacity(terms.len()),
+        };
+        for &(i, j, slot) in terms {
+            packed.push(
+                u32::try_from(i).ok()?,
+                u32::try_from(j).ok()?,
+                u32::try_from(slot).ok()?,
+            )?;
+        }
+        Some(packed)
+    }
+
+    // Only coalesce adjacent entries. A repeated row resumes from its
+    // stored accumulator without reordering any of its subtractions.
+    fn push(&mut self, row: u32, col: u32, slot: u32) -> Option<()> {
+        let end = u32::try_from(self.cols_slots.len()).ok()?.checked_add(1)?;
+        self.cols_slots.push((col, slot));
+        match self.rows.last_mut() {
+            Some((prev, n)) if *prev == row => *n = end,
+            _ => self.rows.push((row, end)),
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn subtract(&self, entries: &[(usize, f64)], x: &[f64], rhs: &mut [f64]) {
+        let mut start = 0usize;
+        for &(row, end) in &self.rows {
+            let end = end as usize;
+            let mut acc = rhs[row as usize];
+            for &(col, slot) in &self.cols_slots[start..end] {
+                acc -= entries[slot as usize].1 * x[col as usize];
+            }
+            rhs[row as usize] = acc;
+            start = end;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Workspace {
     stage_tangent: Option<StageTangent>,
@@ -11687,6 +11791,7 @@ struct Workspace {
     full_newton: bool,
     #[cfg(test)]
     chords: chord_depth::Counts,
+    linear_rows: Option<LinearRows>,
     linear_terms: Vec<(usize, usize, usize)>,
     dc_leaves: Vec<dc::Leaf>,
     dc_contacts: Vec<dc::Leaf>,
@@ -12247,6 +12352,7 @@ impl Workspace {
             } else {
                 vec![(0, 0.); pattern_nnz]
             },
+            linear_rows: LinearRows::from_terms(&linear_terms),
             linear_terms,
             voltage_slots,
             prepared,
@@ -12777,8 +12883,12 @@ impl Workspace {
                     .add(&mut self.rhs, Node(i), -entries[slot].1 * x[j]);
             }
         } else if delta {
-            for &(i, j, slot) in &self.linear_terms {
-                self.rhs[i] -= entries[slot].1 * x[j];
+            if let Some(rows) = &self.linear_rows {
+                rows.subtract(entries, x, &mut self.rhs);
+            } else {
+                for &(i, j, slot) in &self.linear_terms {
+                    self.rhs[i] -= entries[slot].1 * x[j];
+                }
             }
         }
         // The residual above needs G alone. Match the direct CSC order on
@@ -13574,8 +13684,10 @@ impl Workspace {
             if matches!(solved, Some(Ok(_))) {
                 // Collect every failing row, including weak nodes whose
                 // residuals passed KCL. Never inspect a partial solve.
-                let failed: Vec<_> = (0..y.len()).map(|i| !passes(i)).collect();
-                wake_failed_rows(native, &failed);
+                let wake_rows = &mut self.newton_scratch.wake_rows;
+                wake_rows.clear();
+                wake_rows.extend((0..y.len()).map(|i| !passes(i)));
+                wake_failed_rows(native, wake_rows);
             } else {
                 // No correction exists to localize. Let the native evaluator
                 // compare its sampled and affine laws for a fresh tangent.
@@ -14632,12 +14744,7 @@ impl Circuit {
         }
         // Inductor branches are allocated in row order. Their flux rate
         // is a voltage, even though the state used in dQ/dx is a current.
-        if self
-            .core
-            .inductors
-            .binary_search_by_key(&row, |&(_, _, b, _)| b.0)
-            .is_ok()
-        {
+        if self.core.is_inductor_row(row) {
             self.core.flux_rate_atol
         } else {
             self.transient_residual_atol(row)
@@ -20122,8 +20229,12 @@ impl Circuit {
                 let entries = w.matrix.entries_mut();
                 entries.copy_from_slice(&w.frozen_linear);
                 if delta {
-                    for &(i, j, slot) in &w.linear_terms {
-                        w.rhs[i] -= entries[slot].1 * bias[j];
+                    if let Some(rows) = &w.linear_rows {
+                        rows.subtract(entries, bias, &mut w.rhs);
+                    } else {
+                        for &(i, j, slot) in &w.linear_terms {
+                            w.rhs[i] -= entries[slot].1 * bias[j];
+                        }
                     }
                 }
                 for ((_, mos), prepared) in core.mos1_group.iter().zip(&mut w.prepared) {
@@ -21653,7 +21764,7 @@ impl Circuit {
             && matches!(eq, Equation::Dc(terms) if terms.clean())
             && change.abs() <= self.core.tolerances[2].min(cap)
             && !self.source_branch(row)
-            && self.core.dc_voltage_rows.binary_search(&row).is_ok()
+            && self.core.is_dc_voltage_row(row)
     }
     fn shared_supply_shift(&self, x: &[f64], y: &[f64], change: f64) -> bool {
         // Keep the 1 nV ceiling for individual weak nodes. A floating
@@ -21743,6 +21854,7 @@ impl Circuit {
         if let Equation::Transient(k, hist) = eq {
             // Compare the dynamic balance in place. Native charge and the
             // built-in charge use the same accepted node representatives.
+            let mut wake_rows = std::mem::take(&mut workspace.newton_scratch.wake_rows);
             let q = &workspace.newton_scratch.charge;
             let residual = &workspace.newton_scratch.flow.r;
             let scale = &workspace.newton_scratch.flow.scale;
@@ -21783,8 +21895,10 @@ impl Circuit {
                 && self.tral.is_some_and(|t| t.certify)
                 && native.has_latent()
             {
-                let failed: Vec<_> = (0..y.len()).map(|i| !row_balanced(i)).collect();
-                wake_failed_rows(workspace.native.as_mut().unwrap(), &failed);
+                wake_rows.clear();
+                wake_rows.extend((0..y.len()).map(|i| !row_balanced(i)));
+                wake_failed_rows(workspace.native.as_mut().unwrap(), &wake_rows);
+                workspace.newton_scratch.wake_rows = wake_rows;
                 return Ok(false);
             }
             if balanced {
@@ -21803,6 +21917,7 @@ impl Circuit {
                 });
                 *checked = Some(scratch.take_balance(t, bound_step, generation));
             }
+            workspace.newton_scratch.wake_rows = wake_rows;
             return Ok(balanced);
         }
         self.builtin_charge_into(
@@ -21893,8 +22008,11 @@ impl Circuit {
         let &[(j, _)] = self.core.q.pat.row(i) else {
             return None;
         };
-        let auxiliary = |row| self.core.auxiliary_rows.binary_search(&Node(row)).is_ok();
-        (self.device_storage(i) && i != j && auxiliary(i) && auxiliary(j)).then_some(j)
+        (self.device_storage(i)
+            && i != j
+            && self.core.is_auxiliary_row(i)
+            && self.core.is_auxiliary_row(j))
+        .then_some(j)
     }
 
     pub(crate) fn rate_input_scale(&self, j: usize, x: &[f64]) -> f64 {
@@ -22057,16 +22175,26 @@ impl Circuit {
     ) -> f64 {
         // Damping visits one device at a time, after the parallel evaluation.
         let proposed = &mut w.newton_scratch.flow.local;
+        let mut old_buf = [0.; 72];
+        let mut new_buf = [0.; 72];
         for &index in devices {
             let dev = &self.core.devices[index];
-            let prepared = &mut w.prepared[index];
-            prepared.local.clear();
-            prepared
-                .local
-                .extend(dev.0.nodes().iter().map(|&i| voltage(x, i)));
-            proposed.clear();
-            proposed.extend(dev.0.nodes().iter().map(|&i| voltage(y, i)));
-            let damping = dev.0.damping(&prepared.local, proposed);
+            let nodes = dev.0.nodes();
+            let damping = if nodes.len() <= 72 {
+                let m = nodes.len();
+                for (k, &node) in nodes.iter().enumerate() {
+                    old_buf[k] = voltage(x, node);
+                    new_buf[k] = voltage(y, node);
+                }
+                dev.0.damping(&old_buf[..m], &new_buf[..m])
+            } else {
+                let prepared = &mut w.prepared[index];
+                prepared.local.clear();
+                prepared.local.extend(nodes.iter().map(|&i| voltage(x, i)));
+                proposed.clear();
+                proposed.extend(nodes.iter().map(|&i| voltage(y, i)));
+                dev.0.damping(&prepared.local, proposed)
+            };
             // min ignores NaN. Preserve the full step's damping policy but
             // never let an invalid limiter result authorize a frozen tangent.
             w.limited |= !damping.is_finite();
@@ -22088,20 +22216,16 @@ impl Circuit {
         for d in diodes {
             let old = voltage(x, d.p) - voltage(x, d.n);
             let new = voltage(y, d.p) - voltage(y, d.n);
+            if new == old {
+                continue;
+            }
             let limit = match d.breakdown {
                 Some(b) if new < -b.bv - 2. * d.vt && new < old => {
                     -b.bv - pnjlim(-b.bv - new, -b.bv - old, d.vt, 0.)
                 }
-                _ => pnjlim(
-                    new,
-                    old,
-                    d.vt,
-                    crate::device::junction_critical(d.unit_isat, d.vt),
-                ),
+                _ => pnjlim(new, old, d.vt, d.vcrit),
             };
-            if new != old {
-                alpha = alpha.min(((limit - old) / (new - old)).clamp(1e-12, 1.))
-            }
+            alpha = alpha.min(((limit - old) / (new - old)).clamp(1e-12, 1.));
         }
         alpha
     }
@@ -23738,6 +23862,61 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    #[test]
+    fn packed_linear_subtractions_preserve_interleaved_rows_and_zero_signs() {
+        let terms = [
+            (0, 0, 0),
+            (1, 1, 1),
+            (0, 2, 2),
+            (0, 3, 3),
+            (2, 1, 4),
+            (0, 4, 5),
+        ];
+        let entries = [(0, 1e16), (1, -0.), (2, -1e16), (3, 0.3), (1, 0.), (4, 0.7)];
+        let x = [1., -1., 1., 0.7, -0.3];
+        let packed = LinearRows::from_terms(&terms).unwrap();
+        assert_eq!(packed.rows.len(), 5);
+        let mut expected = [1_f64, -0., -0., -0.];
+        let mut actual = expected;
+        for &(i, j, s) in &terms {
+            expected[i] -= entries[s].1 * x[j];
+        }
+        packed.subtract(&entries, &x, &mut actual);
+        assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+        #[cfg(target_pointer_width = "64")]
+        assert!(LinearRows::from_terms(&[(0, 1, 1usize << 32)]).is_none());
+    }
+
+    #[test]
+    fn row_flags_follow_build_and_restamp() -> Result<()> {
+        let build = |r| {
+            let mut b = CircuitBuilder::new();
+            let pin = b.node("pin");
+            b.resistor(pin, GROUND, r);
+            b.inductor(pin, GROUND, 1e-6);
+            b.aux_unknown();
+            b
+        };
+        let mut circuit = build(100.).build()?;
+        for r in [200., 300.] {
+            let core = &circuit.core;
+            for i in 0..=core.g.dim() {
+                assert_eq!(
+                    core.is_inductor_row(i),
+                    core.inductors.iter().any(|t| t.2 .0 == i)
+                );
+                assert_eq!(
+                    core.is_auxiliary_row(i),
+                    core.auxiliary_rows.contains(&Node(i))
+                );
+                assert_eq!(core.is_dc_voltage_row(i), core.dc_voltage_rows.contains(&i));
+            }
+            Arc::make_mut(&mut circuit.core).row_flags.clear();
+            circuit = build(r).restamp(circuit)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn osdi_charge_residual_keeps_the_individual_plate_equations() -> Result<()> {
