@@ -44,9 +44,10 @@ Zero noise yields a null dBc/Hz level in JSON. Only frequency and period
 are differentiated. The certificate reports mesh agreement, orbit closure,
 the neutral Floquet multiplier, its left eigenvector residual and the PPV
 normalization error. The solver compares grids with N and 2N phase
-intervals. If the isolated phase multiplier differs from one by more than
-10⁻⁶, it doubles N from 128 up to 2048. Use `--intervals N` to fix the two
-grids and reject an unresolved mode immediately. The orbit solve uses one
+intervals. It doubles N from 128 up to 4096 if the grids disagree on
+frequency, waveform, sensitivities or diffusion, or if the isolated phase
+multiplier differs from one by more than 10⁻⁶. Use `--intervals N` to fix
+the grids and reject a disagreement immediately. The orbit solve uses one
 worker. `--threads` controls independent parameter derivatives.
 
 ## Crystal and MEMS resonators

@@ -579,3 +579,35 @@ fn osc_rejects_dc_invalid_flags_and_unavailable_derivatives() {
     deck.write(TANK);
     fail(&["Cmissing", "--probe", "v(tank)"], "Cmissing");
 }
+
+#[test]
+fn ring_refines_an_initial_orbit_disagreement_before_the_adjoint() {
+    let mut ring = String::from("15-stage CMOS ring\nVdd vdd 0 1.8\n");
+    for i in 0..15 {
+        ring.push_str(&format!("X{i} n{i} n{} vdd inv\n", (i + 1) % 15));
+    }
+    ring.push_str(
+        "Ik n0 0 PWL(0 0 1p 200u 100p 200u 110p 0)
+.subckt inv a y vdd
+Mp y a vdd vdd p W=2u L=.18u
+Mn y a 0 0 n W=1u L=.18u
+C1 y 0 5f
+.ends
+.model n nmos(level=1 vto=.4 kp=200u lambda=.1)
+.model p pmos(level=1 vto=-.4 kp=80u lambda=.1)
+.tran .2p 30n
+.end
+",
+    );
+    let deck = Deck::new(&ring);
+    let args = ["osc", "osc.sp", "--probe", "v(n1)", "--sens", "X0.C1"];
+    let fixed = deck.run(&[&args[..], &["--intervals", "128"]].concat(), false);
+    assert!(String::from_utf8_lossy(&fixed.stderr).contains("autonomous N/2N mesh disagreement"));
+    let out = deck.run(&[&args[..], &["--format", "json"]].concat(), true);
+    let result = parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert!(result["certificate"]["ppv_samples"].number() > 256.);
+    // Scaling every capacitor scales the period. Symmetry gives each
+    // of the fifteen equal loads the same share of the frequency change.
+    let sensitivity = parameter(&result, "X0.C1")["normalized"].number();
+    assert!((15. * sensitivity + 1.).abs() < 1e-4, "{sensitivity}");
+}

@@ -22,6 +22,8 @@ pub(crate) struct Options {
     workers: usize,
     // Sensitivities and tuning curves can prescribe a common phase mesh.
     pub(crate) intervals: Option<usize>,
+    // Only automatic oscillator sensitivities opt into mesh retries.
+    pub(crate) refine_to: usize,
 }
 
 pub(super) fn start(flags: &BTreeMap<String, String>) -> Result<f64> {
@@ -56,6 +58,7 @@ impl Options {
             probe: Probe::parse(flags.get("--probe").or(card).ok_or("missing --probe")?)?,
             period,
             intervals: None,
+            refine_to: 0,
             start,
             workers: super::shooting_workers(flags)?,
             max_newton: flags
@@ -112,39 +115,9 @@ impl Options {
                     .ok_or("autonomous shooting mesh size overflow")?
             }
         };
-        // A refined tuning mesh also needs tighter closure, especially
-        // for oscillators with slow amplitude restoration.
-        let precision = (128. / intervals as f64).powi(3).max(0.01);
-        let cfg = AutonomousShooting {
-            shooting: Shooting {
-                period,
-                max_newton: self.max_newton,
-                atol: 1e-9 * precision,
-                rtol: 2e-7 * precision,
-            },
-            probe,
-            v_cross: cross,
-            min_swing: swing * 0.25,
-            intervals,
-            mesh_rtol: 1e-3,
-        };
-        // A stiff internal link can lose digits when GMRES propagates
-        // corrections scaled by very different endpoint voltages. Move
-        // toward uniform scaling only on that stall. Each retry tightens
-        // closure and repeats both meshes and the independent replay.
-        let relative = cfg.shooting.rtol;
         let shoot = |v_cross, crossings, period| {
-            let mut cfg = AutonomousShooting { v_cross, ..cfg };
-            cfg.shooting.period = period;
-            let mut result = AutonomousOrbit::shoot_with_crossings(&sim, cfg, crossings);
-            for rtol in [relative / 8., relative / 64., 0.] {
-                if !result.as_ref().is_err_and(gmres_stalled) {
-                    break;
-                }
-                cfg.shooting.rtol = rtol;
-                result = AutonomousOrbit::shoot_with_crossings(&sim, cfg, crossings);
-            }
-            result
+            let cfg = self.section(intervals, period, probe, v_cross, swing * 0.25);
+            self.shoot_mesh(&sim, cfg, crossings)
         };
         let mut count = crossings;
         let orbit = loop {
@@ -171,6 +144,76 @@ impl Options {
         };
         resistances.check_orbit(orbit.samples())?;
         Ok((orbit, probe))
+    }
+
+    pub(crate) fn section(
+        &self,
+        intervals: usize,
+        period: f64,
+        probe: Node,
+        v_cross: f64,
+        min_swing: f64,
+    ) -> AutonomousShooting {
+        // A finer mesh also needs tighter closure, especially for
+        // oscillators with slow amplitude restoration.
+        let precision = (128. / intervals as f64).powi(3).max(0.01);
+        AutonomousShooting {
+            shooting: Shooting {
+                period,
+                max_newton: self.max_newton,
+                atol: 1e-9 * precision,
+                rtol: 2e-7 * precision,
+            },
+            probe,
+            v_cross,
+            min_swing,
+            intervals,
+            mesh_rtol: 1e-3,
+        }
+    }
+
+    pub(crate) fn shoot_mesh(
+        &self,
+        sim: &Simulator,
+        mut cfg: AutonomousShooting,
+        crossings: usize,
+    ) -> zams_solve::Result<AutonomousOrbit> {
+        loop {
+            // A stiff internal link can lose digits when GMRES propagates
+            // corrections scaled by very different endpoint voltages. Move
+            // toward uniform scaling only on that stall.
+            let relative = cfg.shooting.rtol;
+            let mut result = AutonomousOrbit::shoot_with_crossings(sim, cfg, crossings);
+            for rtol in [relative / 8., relative / 64., 0.] {
+                if !result.as_ref().is_err_and(gmres_stalled) {
+                    break;
+                }
+                cfg.shooting.rtol = rtol;
+                result = AutonomousOrbit::shoot_with_crossings(sim, cfg, crossings);
+            }
+            // Both solves closed but disagreed. Keep the same startup
+            // state and section and repeat both grids at tighter closure.
+            match result {
+                Err(zams_api::AmsError::ProtocolViolation(ref msg))
+                    if msg.starts_with("autonomous N/2N mesh disagreement:")
+                        && self.refine_to > 0 =>
+                {
+                    if cfg.intervals >= self.refine_to {
+                        return Err(zams_api::AmsError::ProtocolViolation(format!(
+                            "{msg}, try a finer mesh with --intervals"
+                        )));
+                    }
+                    cfg = self.section(
+                        2 * cfg.intervals,
+                        cfg.shooting.period,
+                        cfg.probe,
+                        cfg.v_cross,
+                        cfg.min_swing,
+                    );
+                }
+                _ => return result,
+            }
+        }
     }
 }
 

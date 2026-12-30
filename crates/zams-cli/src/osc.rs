@@ -4,13 +4,9 @@ use crate::{
     expr::scalar,
     outcome, parse_flags_with_inputs, periodic, quoted, Exit, Result,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Write,
-    path::Path,
-};
+use std::{collections::BTreeSet, io::Write, path::Path};
 use zams_solve::{
-    floquet::{AutonomousOrbit, AutonomousShooting, PhaseDiffusion, Shooting},
+    floquet::{AutonomousOrbit, PhaseDiffusion},
     ppv_adjoint::PpvAdjoint,
     Circuit, Method, Simulator,
 };
@@ -26,8 +22,8 @@ close on a nonzero rising-crossing orbit.
                      Derivatives use native units and a fixed phase section.
   --frequency DF,... Add nominal white SSB phase noise in dBc/Hz at offsets in Hz.
   --intervals N      With --sens, fix the two grids at N and 2N phase intervals.
-                     By default N starts at 128 and doubles up to 2048 when
-                     the isolated phase multiplier needs further resolution.
+                     By default N starts at 128 and doubles up to 4096 for
+                     orbit or adjoint disagreement or an unresolved phase mode.
   --max-newton N     Limit shooting corrections per mesh (default 12).
   --threads N        Workers for independent parameter derivatives (1..256).
   --format json      Print the analysis object. --json wraps it in zams.result/2.
@@ -104,6 +100,9 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         return Err("--intervals must be at least 2".into());
     }
     options.intervals = Some(intervals);
+    if !flags.contains_key("--intervals") {
+        options.refine_to = 4096;
+    }
     if !matches!(options.probe, Probe::Voltage(_)) {
         return Err("osc --sens requires a voltage probe".into());
     }
@@ -116,8 +115,7 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let circuit = deck.circuit()?;
     let names = parameters(&deck, &circuit, list.as_deref())?;
     let axes: Vec<_> = names.iter().map(String::as_str).collect();
-    let (orbit, result, mesh_error) =
-        differentiate(&deck, circuit, options, &flags, workers, &axes)?;
+    let (orbit, result, mesh_error) = differentiate(&deck, circuit, options, workers, &axes)?;
     let diffusion = PhaseDiffusion {
         c: result.c,
         f0_hz: result.f0_hz * orbit.probe_harmonic as f64,
@@ -134,7 +132,6 @@ fn differentiate(
     deck: &LoadedDeck,
     circuit: Circuit,
     options: periodic::autonomous::Options,
-    flags: &BTreeMap<String, String>,
     workers: usize,
     axes: &[&str],
 ) -> Result<(AutonomousOrbit, PpvAdjoint, f64)> {
@@ -142,54 +139,32 @@ fn differentiate(
     config.method = Method::TrBdf2;
     config.adaptive = false;
     config.initial_step = config.max_step;
-    let max_newton = flags
-        .get("--max-newton")
-        .map_or(Ok(12), |s| crate::integer(s))?;
-    let automatic = !flags.contains_key("--intervals");
     outcome::phase(Exit::Exec);
     let (mut orbit, probe) = options.shoot(deck)?;
     let swing = periodic::autonomous::swing(&orbit, probe);
     let checks = deck.resistances(&circuit)?;
     let mut sim = Simulator::new(circuit, config, vec![], false)?;
-    let mut intervals = orbit.samples().count() / 2;
-    // Match the closure tolerances used by autonomous::Options on each mesh.
-    let section = |intervals, period, v_cross| {
-        let precision = (128. / intervals as f64).powi(3).max(0.01);
-        AutonomousShooting {
-            shooting: Shooting {
-                period,
-                max_newton,
-                atol: 1e-9 * precision,
-                rtol: 2e-7 * precision,
-            },
-            probe,
-            v_cross,
-            min_swing: swing * 0.5,
-            intervals,
-            mesh_rtol: 1e-3,
-        }
-    };
     loop {
+        let intervals = orbit.samples().count() / 2;
         // Rebind the memoryless replay at the verified seam after startup.
         // The adjoint verifies closure on both meshes and each fine endpoint.
         let (time, state) = orbit.samples().next().ok_or("empty oscillator orbit")?;
         sim.time = time;
         sim.x = state.into();
         let cross = state[probe.0];
-        let cfg = section(intervals, orbit.period, cross);
+        let cfg = options.section(intervals, orbit.period, probe, cross, swing * 0.5);
         sim.config.osdi_workers = workers;
         match PpvAdjoint::from_orbit_checked(&sim, cfg, &orbit, axes) {
             Ok((result, error)) => return Ok((orbit, result, error)),
-            Err(zams_api::AmsError::FloquetUnresolved(_)) if automatic && intervals < 4096 => (),
+            Err(zams_api::AmsError::FloquetUnresolved(_)) if intervals < options.refine_to => (),
             Err(e) => return Err(e.into()),
         }
         // The waveform can converge before the neutral mode, sensitivity
         // or diffusion. Reuse the closed orbit without repeating startup.
-        intervals *= 2;
         sim.config.osdi_workers = 1;
-        orbit = AutonomousOrbit::shoot_with_crossings(
+        orbit = options.shoot_mesh(
             &sim,
-            section(intervals, orbit.period, cross),
+            options.section(2 * intervals, orbit.period, probe, cross, swing * 0.5),
             orbit.crossings,
         )?;
         checks.check_orbit(orbit.samples())?;
