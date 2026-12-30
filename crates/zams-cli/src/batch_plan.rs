@@ -318,9 +318,17 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     if opts.json {
         writeln!(out, "{}", report.json())?;
     } else if outcome::json() {
-        // CSV also reserves stdout, but has no place for control text.
+        // CSV reserves stdout but carries neither control text nor measurements.
         if !opts.json_report() || outcome::report().exit == Exit::Output {
-            std::io::stderr().write_all(&plan.console)?;
+            let mut err = std::io::stderr().lock();
+            err.write_all(&plan.console)?;
+            if report
+                .runs
+                .iter()
+                .any(|run| run.measurements.resolved().next().is_some())
+            {
+                write!(err, "{}", report.summary())?;
+            }
         }
     } else {
         out.write_all(&plan.console)?;

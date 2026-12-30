@@ -2393,6 +2393,34 @@ fn issue_1000_interrupted_flight_record_reports_the_flushed_prefix() {
 }
 
 #[test]
+fn issue_2072_csv_reports_deck_measurements_on_stderr() {
+    let b = Case::new();
+    b.write(
+        "meas.sp",
+        "DC level\nV1 a 0 2\nR1 a 0 1k\n.tran 1n 1n\n.print tran v(a)\n.meas tran vend find v(a) at=1n\n.end",
+    );
+    let run = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&b.0)
+            .args(["meas.sp", "-o", "out.csv"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let stderr = run(&[]);
+    assert_eq!(stderr.matches(".meas vend = 2.00000000e0").count(), 1);
+    assert_eq!(b.read("out.csv"), "time_s,v(a)\n0,2\n0.000000001,2\n");
+    assert!(!run(&["-o", "out.json"]).contains(".meas"));
+    let report = parse(&b.read("out.json"));
+    assert_eq!(
+        report["runs"].array()[0]["measurements"]["vend"].number(),
+        2.
+    );
+}
+
+#[test]
 fn issue_960_control_console_and_warnings_survive_machine_output() {
     let b = Case::issue("0960");
     let console = "ratio = 5.0000000000000000e-1\nhello\n";
