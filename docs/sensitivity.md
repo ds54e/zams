@@ -116,15 +116,25 @@ table supplies the nominal values for its columns.
 If any use of a parameter lacks an adjoint derivative, the whole column
 uses central differences of the full simulation (`central_fd`). For example,
 a parameter shared by a resistor and a coupling coefficient or a transient
-stop time normally requires two additional forward solves. Independent
-adaptive time grids can amplify integration error in a transient difference.
-If step counts differ, steps are repeatedly rejected or the two sides disagree,
-Zams checks two more pairs at tighter relative tolerances. The `fallback`
-field records this refinement. If the slopes disagree by more than 5%,
-Zams reports an unresolved derivative with exit 5 (`INCONCLUSIVE`).
+stop time normally requires two additional forward solves. At a bin boundary,
+Zams uses a second-order one-sided difference within the selected cell
+(`interior_fd`).
 
-At a bin boundary, the fallback uses a second-order one-sided stencil within the selected cell
-(`interior_fd`). A missing threshold crossing or loop metric stops
+Independent adaptive time grids can amplify integration error in either
+transient difference. If step counts differ, steps are repeatedly rejected
+or adjacent slopes disagree beyond the numerical tolerance, Zams compares
+two spacings at tighter relative tolerances. It reduces the spacing if a
+wider step leaves the model bin or parameter domain. One-sided differences
+include a new nominal solve at each tolerance. The `fallback` field records
+this refinement.
+
+Zams reports exit 5 (`INCONCLUSIVE`) if the refined slopes differ by more
+than 5% and their difference over the wider span exceeds four times
+`rtol * abs(nominal) + atol`. Here `rtol` is the tighter of the deck setting
+and 1e-7. The absolute tolerance is `vntol` for voltages, `abstol` for currents
+and the minimum time step for crossings.
+
+A missing threshold crossing or loop metric stops
 `sens --design` with exit 5 (`INCONCLUSIVE`). The same status applies
 when `mismatch tran` cannot find a requested trigger or target crossing.
 

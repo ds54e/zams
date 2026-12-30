@@ -567,6 +567,44 @@ fn relative_change(base: &LoadedDeck, side: &LoadedDeck) -> f64 {
     largest
 }
 
+// The two off-nominal evaluations are either opposite sides of x or
+// successive points on the same side. In the latter case h is signed.
+#[derive(Clone, Copy)]
+struct FdStencil {
+    x: f64,
+    h: f64,
+    interior: bool,
+}
+
+impl FdStencil {
+    fn points(self) -> [f64; 2] {
+        if self.interior {
+            [self.x + self.h, self.x + 2. * self.h]
+        } else {
+            [self.x - self.h, self.x + self.h]
+        }
+    }
+
+    fn slopes(self, nominal: &Metrics, a: &Metrics, b: &Metrics) -> Vec<f64> {
+        let [lo, hi] = self.points();
+        nominal
+            .iter()
+            .zip(a)
+            .zip(b)
+            .map(|((v, a), b)| {
+                if self.interior {
+                    (4. * (a.0 - v.0) - (b.0 - v.0)) / (2. * self.h)
+                } else {
+                    (b.0 - a.0) / (hi - lo)
+                }
+            })
+            .collect()
+    }
+}
+
+const COARSE_RTOL: f64 = 1e-7;
+const FINE_RTOL: f64 = 1e-8;
+
 impl Request<'_> {
     fn step(&self, deck: &LoadedDeck, name: &str, x: f64, work: &mut Work) -> f64 {
         const RELATIVE: f64 = 1e-5;
@@ -665,25 +703,53 @@ impl Request<'_> {
         Ok(result)
     }
 
+    // Compare errors in the units of the readout, before division by
+    // the parameter span. A second difference has absolute weights 1,2,1.
+    fn transient_floors(&self, base: &LoadedDeck, nominal: &Metrics) -> Result<Vec<f64>> {
+        let config = base.transient_config()?;
+        let rtol = config.rtol.min(COARSE_RTOL);
+        let current = base
+            .options
+            .get("abstol")
+            .map_or(Ok(1e-12), |s| scalar(s))?;
+        Ok(self
+            .probes
+            .iter()
+            .zip(nominal)
+            .map(|(probe, (v, _))| {
+                let atol = if probe.starts_with("rise(") || probe.starts_with("fall(") {
+                    config.min_step
+                } else if probe.starts_with(['i', 'I']) {
+                    current
+                } else {
+                    config.atol
+                };
+                4. * (rtol * v.abs() + atol)
+            })
+            .collect())
+    }
+
     // Independent adaptive grids can move the response more than a small
-    // parameter perturbation. Resolve a suspect column at two spacings and
-    // integration tolerances, preserving tighter user settings and model bins.
+    // parameter perturbation. Compare two spacings and integration tolerances,
+    // preserving tighter user settings and the nominal model bin.
     fn refine_transient(
         &self,
         name: &str,
-        x: f64,
-        h: f64,
+        stencil: FdStencil,
         base: &LoadedDeck,
+        nominal: &Metrics,
+        floors: &[f64],
         work: &mut Work,
     ) -> Result<Vec<f64>> {
         let unresolved = || {
             crate::Exit::Inconclusive
                 .error(format!("unresolved transient finite difference for {name}"))
         };
-        let mut pair = |step: f64, rtol: f64| -> Result<Vec<f64>> {
+        let mut slopes = |s: FdStencil, rtol: f64| -> Result<Vec<f64>> {
             let mut side = |y| -> Result<Metrics> {
                 let mut deck = self.load(Some((name, y)))?;
                 if !same_cell(base, &deck) {
+                    work.stencil += 1;
                     return Err(unresolved());
                 }
                 if deck.transient_config()?.rtol > rtol {
@@ -692,20 +758,43 @@ impl Request<'_> {
                 work.fd += 1;
                 self.solve(&deck, None, work)
             };
-            let (lo, hi) = (x - step, x + step);
+            let [lo, hi] = s.points();
             let a = side(lo)?;
             let b = side(hi)?;
-            Ok(a.iter()
-                .zip(b)
-                .map(|(a, b)| (b.0 - a.0) / (hi - lo))
-                .collect())
+            // A one-sided derivative also needs the center at this tolerance.
+            let center;
+            let v = if s.interior {
+                center = side(s.x)?;
+                &center
+            } else {
+                nominal
+            };
+            Ok(s.slopes(v, &a, &b))
         };
-        // A zero offset already has a scale chosen from the bound cards.
-        let step = if x == 0. { h } else { x.abs() * 1e-3 };
-        let coarse = pair(step, 1e-7)?;
-        let fine = pair(step * 0.5, 1e-8)?;
-        for (a, &b) in coarse.into_iter().zip(&fine) {
-            if !a.is_finite() || !b.is_finite() || (a - b).abs() > 0.05 * a.abs().max(b.abs()) {
+        // A wider perturbation improves signal to noise, but can leave a
+        // bin or domain (e.g. |k| <= 1). Retry down to the original spacing.
+        let mut s = stencil;
+        if s.x != 0. {
+            s.h = (s.x.abs() * 1e-3).copysign(stencil.h);
+        }
+        let (coarse, fine) = loop {
+            let result = slopes(s, COARSE_RTOL).and_then(|a| {
+                let half = FdStencil { h: s.h * 0.5, ..s };
+                Ok((a, slopes(half, FINE_RTOL)?))
+            });
+            match result {
+                Err(_) if s.h.abs() > stencil.h.abs() => {
+                    s.h = (s.h.abs() * 0.1).max(stencil.h.abs()).copysign(stencil.h);
+                }
+                other => break other?,
+            }
+        };
+        for ((a, &b), &floor) in coarse.into_iter().zip(&fine).zip(floors) {
+            let error = (a - b).abs();
+            if !a.is_finite()
+                || !b.is_finite()
+                || (error > 0.05 * a.abs().max(b.abs()) && error * (2. * s.h.abs()) > floor)
+            {
                 return Err(unresolved());
             }
         }
@@ -723,63 +812,74 @@ impl Request<'_> {
         work: &mut Work,
     ) -> Result<(&'static str, Vec<f64>)> {
         let mut sides = Vec::new();
+        let sample = |deck: &LoadedDeck, work: &mut Work| -> Result<_> {
+            work.fd += 1;
+            let before = (work.accepted, work.rejected);
+            let values = self.solve(deck, None, work)?;
+            let grid = (work.accepted - before.0, work.rejected - before.1);
+            Ok((values, grid))
+        };
         for y in [x - h, x + h] {
             match self.load(Some((name, y))) {
-                Ok(deck) if same_cell(base, &deck) => {
-                    work.fd += 1;
-                    let before = (work.accepted, work.rejected);
-                    let values = self.solve(&deck, None, work)?;
-                    let grid = (work.accepted - before.0, work.rejected - before.1);
-                    sides.push((y, values, grid));
-                }
+                Ok(deck) if same_cell(base, &deck) => sides.push((y, sample(&deck, work)?)),
                 Ok(_) => work.stencil += 1,
                 Err(e) if e.to_string().contains("bin gap") => work.stencil += 1,
                 Err(e) => return Err(e),
             }
         }
-        match sides.as_slice() {
-            [(_, a, left), (_, b, right)]
-                if self.analysis == "tran"
-                    // Even equal counts can hide different adaptive grids.
-                    // Allow a single shared cutback at startup or a corner.
-                    && (left != right
-                        || left.1 > 1
-                        || a.iter().zip(nominal).zip(b).any(|((a, v), b)| {
-                            let (lo, hi) = (v.0 - a.0, b.0 - v.0);
-                            (hi - lo).abs() > 0.05 * (hi.abs() + lo.abs())
-                        })) =>
-            {
-                Ok(("central_fd", self.refine_transient(name, x, h, base, work)?))
-            }
-            [(l, a, _), (r, b, _)] => Ok((
+        let mut sides = sides.into_iter();
+        let (y, (a, left)) = sides
+            .next()
+            .ok_or("no local FD stencil in selected model bin")?;
+        let (stencil, mode, (b, right)) = if let Some((_, side)) = sides.next() {
+            (
+                FdStencil {
+                    x,
+                    h,
+                    interior: false,
+                },
                 "central_fd",
-                a.iter()
-                    .zip(b)
-                    .map(|(a, b)| (b.0 - a.0) / (r - l))
-                    .collect(),
-            )),
-            [(y, near, _)] => {
-                // Never difference across a model cliff. Use a second-order
-                // one-sided stencil on the selected side of a shared edge.
-                let dx = y - x;
-                let far = self.load(Some((name, x + 2. * dx)))?;
-                if !same_cell(base, &far) {
-                    return Err("no interior FD stencil in selected model bin".into());
-                }
-                work.fd += 1;
-                let far = self.solve(&far, None, work)?;
-                Ok((
-                    "interior_fd",
-                    nominal
-                        .iter()
-                        .zip(near)
-                        .zip(far)
-                        .map(|((v, a), b)| (4. * (a.0 - v.0) - (b.0 - v.0)) / (2. * dx))
-                        .collect(),
-                ))
+                side,
+            )
+        } else {
+            // Never difference across a model cliff.
+            let s = FdStencil {
+                x,
+                h: y - x,
+                interior: true,
+            };
+            let far = self.load(Some((name, s.points()[1])))?;
+            if !same_cell(base, &far) {
+                return Err("no interior FD stencil in selected model bin".into());
             }
-            _ => Err("no local FD stencil in selected model bin".into()),
+            (s, "interior_fd", sample(&far, work)?)
+        };
+        if self.analysis == "tran" {
+            let floors = self.transient_floors(base, nominal)?;
+            // Even equal counts can hide different adaptive grids. Allow a
+            // single shared cutback at startup or a corner.
+            let suspect = left != right
+                || left.1 > 1
+                || a.iter()
+                    .zip(nominal)
+                    .zip(&b)
+                    .zip(&floors)
+                    .any(|(((a, v), b), &floor)| {
+                        let (lo, hi) = if stencil.interior {
+                            (a.0 - v.0, b.0 - a.0)
+                        } else {
+                            (v.0 - a.0, b.0 - v.0)
+                        };
+                        (hi - lo).abs() > floor.max(0.05 * (hi.abs() + lo.abs()))
+                    });
+            if suspect {
+                return Ok((
+                    mode,
+                    self.refine_transient(name, stencil, base, nominal, &floors, work)?,
+                ));
+            }
         }
+        Ok((mode, stencil.slopes(nominal, &a, &b)))
     }
 }
 fn numbers(values: impl IntoIterator<Item = f64>) -> String {
