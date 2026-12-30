@@ -753,6 +753,16 @@ pub(super) fn run(
             if !axes.is_empty() {
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }
+            // A standalone transient cannot see the modulated carrier or
+            // swept drive used by the HB solve. Never grade the original SIN.
+            if command == "envlp" || flags.contains_key("--drive-amplitudes") {
+                if let Some(monitor) = deck.soa.iter().find(|m| m.assertion) {
+                    return Err(crate::Exit::Input.error(crate::front::located_at(
+                        monitor.origin.as_ref(),
+                        ".assert or .biaschk is unsupported with envelope or swept HB drive",
+                    )));
+                }
+            }
             // MC must check the actual sampled circuit, not its schema deck.
             if command != "mc" {
                 crate::soa::check_assertions(&deck, crate::soa::Scope::Point(i))?;
