@@ -645,20 +645,15 @@ pub(crate) fn check_dialect(dialect: &str, text: &str) -> Result<Option<&'static
                 }
                 let (operands, _) = front::function_arguments(name, rest)?;
                 if let [x, y] = operands.as_slice() {
-                    if power {
-                        if !crate::expr::scalar(y).is_ok_and(|v| v.fract() == 0.) {
-                            errors.insert(POW);
+                    let (operand, message) = if power { (y, POW) } else { (x, PWR) };
+                    match crate::expr::scalar(operand) {
+                        Ok(v) if (power && v.fract() != 0.) || (!power && v < 0.) => {
+                            errors.insert(message);
                         }
-                    } else {
-                        match crate::expr::scalar(x) {
-                            Ok(v) if v < 0. => {
-                                errors.insert(PWR);
-                            }
-                            // A PDK formula can use temper and trigger HSPICE
-                            // detection before the base is bound in its cell.
-                            Err(_) => warning = Some(PWR),
-                            _ => {}
-                        }
+                        // PDK cells can be unused or bind a safe value only
+                        // at instantiation. Keep the strict check in compat.
+                        Err(_) => warning = Some(message),
+                        _ => {}
                     }
                 }
             }
@@ -668,14 +663,24 @@ pub(crate) fn check_dialect(dialect: &str, text: &str) -> Result<Option<&'static
         }
         ("hspice", ".tran") => {
             if let [_, first, step, last, ..] = front::comma_fields(args)?.as_slice() {
-                if let (Ok(t1), Ok(dt), Ok(t2)) = (
+                let option = |s: &str| {
+                    ["sweep", "uic", "startup", "="]
+                        .iter()
+                        .any(|k| s.eq_ignore_ascii_case(k))
+                };
+                match (
                     crate::expr::scalar(first),
                     crate::expr::scalar(step),
                     crate::expr::scalar(last),
                 ) {
-                    if dt > 0. && t2 > t1 {
+                    (Ok(t1), Ok(dt), Ok(t2)) if dt > 0. && t2 > t1 => {
                         return Err("HSPICE .tran with multiple step/stop intervals is unsupported. Use one interval".into());
                     }
+                    (Ok(_), Ok(_), Ok(_)) | (_, Ok(0.), _) => {}
+                    _ if !option(step) && !option(last) => {
+                        warning = Some("HSPICE .tran may specify multiple intervals. Zams reads the third and fourth values as TSTART and TMAX");
+                    }
+                    _ => {}
                 }
             }
         }

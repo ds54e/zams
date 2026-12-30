@@ -1407,6 +1407,49 @@ R1 $g_vcc o 1k
 }
 
 #[test]
+fn issue_1465_symbolic_pow_in_unused_library_warns_without_stopping_simulation() {
+    let dir = test_dir::create("hspice-library");
+    fs::write(
+        dir.join("unused.inc"),
+        ".subckt unused a b x=3 n=2\n.param y='pow(x,n)'\nR1 a b {y}\n.ends\n",
+    )
+    .unwrap();
+    let path = dir.join("input.sp");
+    let src =
+        "* library\n.option post\n.include unused.inc\n.param k='pow(2,3)'\nV1 a 0 {k}\n.op\n.end";
+    assert!(compat_report(&path, src, 3).contains("HSPICE pow"));
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        log.contains("unused.inc:2") && log.contains("HSPICE pow"),
+        "{log}"
+    );
+    assert!(!log.contains("input.sp:4"), "{log}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_1465_symbolic_tran_intervals_warn() {
+    let dir = test_dir::create("hspice-intervals");
+    let path = dir.join("intervals.sp");
+    let src = "* HSPICE\n.param dt1=1n t1=10n dt2=2n t2=20n\nV1 a 0 1\n.tran dt1 t1 dt2 t2\n.end";
+    assert!(compat_report(&path, src, 3).contains("multiple intervals"));
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("multiple intervals"),
+        "{out:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn issue_1465_ambiguous_dialect_cards_are_reported_before_simulation() {
     let dir = test_dir::create("dialect-ambiguities");
     fs::write(dir.join("relative.txt"), "0 0\n+1n 1\n+1n 1\n+2n 3\n").unwrap();
