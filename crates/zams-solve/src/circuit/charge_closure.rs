@@ -417,4 +417,50 @@ mod tests {
         assert_eq!(FloatPolicy::ac(&[0., 1.]), FloatPolicy::StrictConductive);
         Ok(())
     }
+
+    #[test]
+    fn conserved_charge_offsets_do_not_drive_the_external_waveform() -> Result<()> {
+        let c = parse_netlist(
+            "V1 in 0 PWL(0 1 1n 2 2n 1)\nR1 in out 1k\nC1 out a 2p\nR2 a b 2k\nC2 b 0 1p\nC3 out 0 1p",
+        )?;
+        let [a, b, out] = ["a", "b", "out"].map(|s| c.node(s).unwrap().0);
+        let run = |q0, workers| -> Result<Vec<[f64; 3]>> {
+            let mut worker = c.worker_clone()?;
+            worker.plan_floats(FloatPolicy::PassiveChargeClosure, &[Node(out)])?;
+            let plan = Arc::get_mut(worker.charge_closure.as_mut().unwrap()).unwrap();
+            plan.components[0].q0 = q0;
+            let cfg = Config {
+                osdi_workers: workers,
+                adaptive: false,
+                initial_step: 2e-11,
+                max_step: 2e-11,
+                ..Config::default()
+            };
+            let mut s = Simulator::new(worker, cfg, vec![], true)?;
+            let mut trace = Vec::new();
+            for _ in 0..96 {
+                trace.push([s.x[out], s.x[a], s.x[b]]);
+                let charge = 2e-12 * (s.x[a] - s.x[out]) + 1e-12 * s.x[b];
+                assert!((charge - q0).abs() < 1e-23);
+                s.step(2e-9)?;
+            }
+            Ok(trace)
+        };
+        let reference = run(0., 1)?;
+        for workers in [4, 8] {
+            let actual = run(0., workers)?;
+            for (p, q) in actual.iter().zip(&reference) {
+                assert_eq!(p.map(f64::to_bits), q.map(f64::to_bits));
+            }
+        }
+        for q in [-1.5e-12, 3e-12] {
+            for (p, r) in run(q, 1)?.iter().zip(&reference) {
+                assert!((p[0] - r[0]).abs() < 1e-11);
+                for i in [1, 2] {
+                    assert!((p[i] - r[i] - q / 3e-12).abs() < 1e-11);
+                }
+            }
+        }
+        Ok(())
+    }
 }

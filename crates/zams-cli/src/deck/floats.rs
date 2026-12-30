@@ -81,3 +81,53 @@ impl LoadedDeck {
         c.plan_floats(policy, &probes).map_err(outcome::execution)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cards::Cards, deck::DeckPlan};
+    use zams_solve::SpiceLine;
+
+    #[test]
+    fn only_implicit_observations_can_use_charge_closure() -> Result<()> {
+        let flags = BTreeMap::new();
+        let mut cards = Cards::default();
+        for line in [
+            "V1 in 0 1 AC 1",
+            "C1 in mid 2p",
+            "C2 mid 0 1p",
+            ".tran 1n 2n",
+            ".ac lin 2 1k 2k",
+        ] {
+            cards.lines.push(SpiceLine {
+                text: line.into(),
+                source: None,
+            });
+        }
+        let plan = DeckPlan::new(&cards, &flags, None)?;
+        let mut deck = plan.point(0, &plan.models)?;
+        let mut c = deck.circuit()?;
+        for kind in [Analysis::Tran, Analysis::Ac] {
+            for (key, value, allowed) in [
+                ("--probe", "v(in)", true),
+                ("--probe", "v(in,mid)", false),
+                ("--strict-dc-float", "on", false),
+            ] {
+                let cli = BTreeMap::from([(key.into(), value.into())]);
+                deck.bind_float_policy(&mut c, kind, &cli, std::iter::empty())?;
+                assert_eq!(c.charge_closure_note().is_some(), allowed);
+            }
+            deck.bind_float_policy(&mut c, kind, &flags, std::iter::empty())?;
+            assert!(c.charge_closure_note().unwrap().contains("Q_0 = 0"));
+            deck.saves.labels.push("v(mid)".into());
+            deck.bind_float_policy(&mut c, kind, &flags, std::iter::empty())?;
+            assert!(c.charge_closure_note().is_none());
+            deck.saves.labels.clear();
+        }
+        for kind in [Analysis::Dc, Analysis::Op, Analysis::Hb, Analysis::Pss] {
+            deck.bind_float_policy(&mut c, kind, &flags, std::iter::empty())?;
+            assert!(c.charge_closure_note().is_none());
+        }
+        Ok(())
+    }
+}
