@@ -2351,7 +2351,10 @@ impl<'a> DeckPlan<'a> {
         }
         if uic {
             crate::cards::parasitics::seed_series_capacitors(&mut deck);
-            // Newton guesses must never supply stored charge in a UIC run.
+        }
+        // Saltation projects stored charge without enabling .tran UIC.
+        // Neither startup may use Newton guesses as capacitor voltages.
+        if uic || self.flags.get("--startup").is_some_and(|s| s == "charge") {
             extra.retain(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)));
         }
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
