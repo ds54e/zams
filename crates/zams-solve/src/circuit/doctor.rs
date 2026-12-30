@@ -290,6 +290,17 @@ impl Circuit {
     pub fn switch_conductance(&self, index: usize) -> Option<f64> {
         self.switches.get(index).map(|s| 1. / s.resistance())
     }
+    /// Sample discrete contacts from their incoming hysteresis state without
+    /// changing the accepted circuit or using its post-event switch word.
+    pub fn with_switch_bias(&self, incoming: &[bool], bias: &[f64]) -> Result<Self> {
+        if bias.len() != self.core.init.len() {
+            return Err(error("switch bias has the wrong dimension"));
+        }
+        let mut sample = self.clone();
+        sample.seed_switch_state(incoming)?;
+        sample.update_switches(bias);
+        Ok(sample)
+    }
     /// Evaluate G and F cards using the assembled control nodes, including
     /// resolved branch references and delay taps.
     pub fn controlled_currents<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = (&'a str, f64)> {

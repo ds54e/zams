@@ -1012,6 +1012,7 @@ struct Interval {
 
 #[derive(Default)]
 struct Monitor {
+    switches: Vec<bool>,
     since: BTreeMap<(usize, String), Interval>,
     bands: Vec<SlewBand>,
     series: BTreeMap<String, zams_solve::Node>,
@@ -1251,6 +1252,16 @@ impl Monitor {
             return Ok(());
         }
         let active = Self::active(parts, c, x, t, l, out, &self.series);
+        // The solver lands discrete crossings on step boundaries. The
+        // endpoint already sees the new contacts, while the dense interior
+        // retains the incoming state. Sample the stage to include events
+        // that landed at the left boundary (e.g. a PWL corner).
+        let incoming = std::mem::replace(&mut self.switches, c.switch_state_snapshot());
+        let interior = step
+            .filter(|_| incoming != self.switches)
+            .map(|step| c.with_switch_bias(&incoming, &step.stage))
+            .transpose()?;
+        let c = interior.as_ref().unwrap_or(c);
         // A hit can start or end between accepted samples. Bracket changes on
         // the dense step instead of rounding the duration to two mesh points.
         let crossing = |key: &(usize, String), entering: bool, out: &mut Report| {

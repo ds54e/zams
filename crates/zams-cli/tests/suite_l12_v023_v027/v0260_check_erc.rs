@@ -1283,3 +1283,36 @@ fn slew_tracks_midband_motion_below_the_per_step_voltage_tolerance() {
         assert!((hit["value"].number() - 800e-6).abs() < 1e-12);
     }
 }
+
+#[test]
+fn dyn_highz_dates_hysteretic_switches_at_the_control_crossing() {
+    let args = [
+        "check",
+        "--erc",
+        "test.sp",
+        "--rules",
+        "dyn_highz",
+        "--node",
+        "x",
+        "--t-min",
+        "100n",
+    ];
+    for mesh in ["", " 0 1n"] {
+        let run = |model: &str, control: &str, exit| {
+            Fixture::new(&format!(
+                "switched load\n.model sw sw {model} ron=100 roff=1e13\nVDD vdd 0 1\n\
+                 Vc c 0 pwl({control})\nS1 x vdd c 0 sw\nC1 x 0 1p\n.tran 1u 1u{mesh}\n.end\n"
+            ))
+            .deterministic(&args, exit)
+        };
+        // Both closing thresholds are 0.6 V, reached at 130 ns.
+        for model in ["vt=0.6 vh=0", "vt=0.5 vh=0.1"] {
+            run(model, "0 0 260n 1.2", 1);
+        }
+        // Open at 300 ns, then either reclose after 70 ns or stay open.
+        let model = "vt=0.6 vh=0";
+        run(model, "0 1.2 150n 1.2 370n 0.32 370.2n 1.2", 0);
+        let d = run(model, "0 1.2 150n 1.2 370n 0.32", 1);
+        assert!((d["checks"].array()[1]["t_s"].number() - 300e-9).abs() < 1e-12);
+    }
+}
