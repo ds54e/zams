@@ -18203,6 +18203,28 @@ setup options temp=75 tnom=25
 }
 
 #[test]
+fn sheet_resistor_sensitivity_uses_nominal_ohms_per_copy() {
+    for (instance, model, factor) in [("m=2", "", 0.5), ("", "tc1=5m", 1.5)] {
+        let deck = Deck::new(&format!(
+            "sheet resistor divider
+V1 a 0 1
+R2 out 0 1k
+R1 a out rm l=10u w=1u {instance}
+.model rm r(rsh=100 {model})
+.temp 127
+.sens v(out)
+.end"
+        ));
+        let csv = output(deck.run_exact("sens", &[]));
+        assert_eq!(csv, output(deck.run("sens", &["--threads", "8"])));
+        let row = sensitivity_row(&csv, "r1");
+        close(row[0], 1000., 1e-12);
+        // d[R2 / (R2 + factor * R)] / dR, at R = R2 = 1 kOhm.
+        close(row[1], -factor / (1000. * (1_f64 + factor).powi(2)), 1e-15);
+    }
+}
+
+#[test]
 fn issue_0915_sens_differentiates_unmerged_card_values() {
     let dc = include_str!("../../../../tests/fixtures/issues/0915/dc.sp");
     for (probe, name, value, slope) in [
