@@ -610,15 +610,29 @@ impl Schedule {
 fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
     let mut depth = cards::SpiceDepth::default();
     let mut guards = 0usize;
+    let mut replacements = None;
     let deferred = cards.lines.iter().any(|line| {
         let cmd = cards::split(&line.text).0;
         if !depth.at_root(cmd) {
             return false;
         }
-        if cmd.eq_ignore_ascii_case(".if") {
+        // A single replacement can share a base plot. Repeated sweeps
+        // need the complete, ordered analysis list of each selected case.
+        if cmd.eq_ignore_ascii_case(".alter") && cards.control.alter_starts.is_empty() {
+            replacements = Some(BTreeSet::new());
+        } else if cmd.eq_ignore_ascii_case(".if") {
             guards += 1;
         } else if cmd.eq_ignore_ascii_case(".endif") {
             guards = guards.saturating_sub(1);
+        }
+        if let Some(seen) = &mut replacements {
+            if let Directive::Execute(kind @ (Analysis::Dc | Analysis::Ac | Analysis::Tran)) =
+                Directive::line(&line.text)
+            {
+                if !seen.insert(kind.name()) {
+                    return true;
+                }
+            }
         }
         guards != 0 && (cards::is_include(cmd) || Directive::line(&line.text).scheduled())
     });
@@ -658,7 +672,9 @@ fn select_analyses(cards: &mut Cards) -> Result<Schedule> {
     });
     cards.analysis = analysis;
     cards.inputs.append(&mut inputs);
-    protect_reports(&cards.inputs);
+    if outcome::active() {
+        protect_reports(&cards.inputs);
+    }
     selection?;
     if !controls.points.is_empty() && controls.points.len() != schedule.points.len() {
         return Err("conditional control grid mismatch".into());
@@ -3139,6 +3155,48 @@ mod tests {
                 .collect(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn issue_1397_alter_runs_each_replacement_sweep() -> Result<()> {
+        let report = run_cards(
+            "V1 a 0 1
+I1 b 0 0
+R1 a b 100
+.dc V1 0 1 1
+.meas dc vmin min v(b)
+.alter load
+.dc I1 0 5m 5m
+.dc V1 0.75 1 0.25",
+        )?;
+        let minima: Vec<_> = report
+            .runs
+            .iter()
+            .map(|r| (r.coordinates["alter"], r.measurements.resolved().next()))
+            .collect();
+        assert_eq!(
+            minima,
+            [
+                (0., Some(("vmin", 0.))),
+                (1., Some(("vmin", 0.5))),
+                (1., Some(("vmin", 0.75))),
+            ]
+        );
+        for (base, first, second) in [
+            (".tran 1u 4u", ".tran 1u 2u", ".tran 1u 1u"),
+            (".ac lin 5 1 5", ".ac lin 3 1 3", ".ac lin 2 1 2"),
+        ] {
+            let report = run_cards(&format!(
+                "V1 a 0 1 ac 1\nR1 a 0 1k\n{base}\n.alter pair\n{first}\n{second}\n.alter single\n{first}"
+            ))?;
+            let points: Vec<_> = report
+                .runs
+                .iter()
+                .map(|r| (r.coordinates["alter"], r.points))
+                .collect();
+            assert_eq!(points, [(0., 5), (1., 3), (1., 2), (2., 3)], "{base}");
+        }
+        Ok(())
     }
 
     #[test]
