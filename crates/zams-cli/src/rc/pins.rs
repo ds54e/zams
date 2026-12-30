@@ -113,7 +113,7 @@ pub(crate) struct PinBindings<'a> {
     global_names: BTreeSet<String>,
     pub(crate) has_bjt: bool,
     pending_globals: BTreeMap<String, String>,
-    dspf_ground: Option<&'a str>,
+    network: &'a Network,
     floating_return: Option<&'a Pin>,
     divider: char,
 }
@@ -341,7 +341,12 @@ impl Network {
     }
 
     fn ground_net(&self, name: &str) -> bool {
-        crate::front::is_spice_ground(name) || self.dspf_ground.as_deref() == Some(name)
+        crate::front::is_spice_ground(name)
+            || self
+                .dspf_ground
+                .as_ref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(name))
+            || self.spef_grounds.contains(name)
     }
 
     // A root may be mentioned only as metadata or as a coupling endpoint.
@@ -461,8 +466,7 @@ impl Network {
         let unbound = |net: &str| format!("island {island:?}: unbound extraction net {net:?}");
         for net in self.defined.0.keys().collect::<BTreeSet<_>>() {
             if !bound.contains(net.as_str())
-                && !crate::front::is_spice_ground(net)
-                && self.dspf_ground.as_ref() != Some(net)
+                && !self.ground_net(net)
                 && builder.existing_node(net).is_none()
                 && builder
                     .existing_node(&hierarchy_path(net, divider))
@@ -620,7 +624,7 @@ impl Network {
             global_names: BTreeSet::new(),
             has_bjt,
             pending_globals: BTreeMap::new(),
-            dspf_ground: self.dspf_ground.as_deref(),
+            network: self,
             divider,
         }
     }
@@ -912,16 +916,11 @@ impl PinBindings<'_> {
                     format!("cannot rebind ground formal {instance}:{term} to {new}").into(),
                 );
             }
-            let ground = |s: &str| {
-                s == "0"
-                    || s.eq_ignore_ascii_case("gnd")
-                    || self.dspf_ground.is_some_and(|g| s.eq_ignore_ascii_case(g))
-            };
             let connected = resolve(actual);
             if !(connected == hierarchy_path(&pin.net, divider)
                 || connected == escape_spice_name(&net)
                 || connected == escape_spice_name(new)
-                || (ground(&connected) && ground(&pin.net)))
+                || (self.network.ground_net(&connected) && self.network.ground_net(&pin.net)))
             {
                 let error = format!(
                     "extraction pin {instance}:{term} belongs to {}, deck connects {connected}",

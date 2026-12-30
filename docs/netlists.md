@@ -284,6 +284,8 @@ From the example directory, `zams dc --netlist route.sp --parasitics route.spef 
 
 `--parasitics FILE` also stamps DSPF RC networks. Each SPEF `*D_NET` or DSPF `*|NET` must have a unique canonical name after expansion. Put parallel resistors in the same block. For standalone reduction check `zams pdk rc --help` or [export a passive macromodel](pdk.md#passive-rc-export).
 
+With `--parasitics`, each SPEF `*GROUND_NETS` entry refers to node 0 unless the deck has a terminal on that net. For example, `*GROUND_NETS VSS` connects a capacitor's `VSS` plate to 0 in a deck without `VSS`. A deck with `Rret VSS 0 1k` keeps the capacitor on `VSS` and the return resistance in circuit.
+
 ### DSPF device ownership
 
 With `--parasitics FILE` the deck owns devices and the extraction supplies RC. Check warnings for ignored devices and missing instance pins. The `emir --dspf` alias keeps this behavior.

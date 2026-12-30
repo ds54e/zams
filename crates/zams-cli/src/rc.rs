@@ -211,6 +211,7 @@ pub struct Network {
     hierarchical_owners: BTreeSet<String>,
     formal_ports: Option<Vec<u32>>,
     dspf_ground: Option<String>,
+    spef_grounds: BTreeSet<String>,
     detached: BTreeSet<String>,
     dspf: Option<reduction::Dspf>,
     divider: Option<char>,
@@ -672,9 +673,13 @@ impl Network {
         Self::read(path, Import::Sensitivity)
     }
     fn read(path: &Path, import: Import<'_>) -> Result<Self> {
-        Self::read_with_return(path, import, None)
+        Self::read_with_returns(path, import, &BTreeSet::new())
     }
-    fn read_with_return(path: &Path, mut import: Import<'_>, driven: Option<&str>) -> Result<Self> {
+    fn read_with_returns(
+        path: &Path,
+        mut import: Import<'_>,
+        driven: &BTreeSet<&str>,
+    ) -> Result<Self> {
         let reduction = matches!(import, Import::Reduce(_));
         let rom = matches!(import, Import::Rom | Import::Sprim(_));
         let export = reduction || rom;
@@ -1049,7 +1054,7 @@ impl Network {
         }
         net.formal_ports = subckt_seen.then_some(ordered);
         if !spef {
-            if let Some(name) = driven {
+            if let Some(&name) = driven.first() {
                 if net.dspf_ground.as_deref() != Some(name) {
                     return Err("DSPF ground changed during import".into());
                 }
@@ -1091,6 +1096,9 @@ impl Network {
                 net.dspf = Some(layout);
             }
             spef_state.match_couplings(&mut net);
+            if !export {
+                net.resolve_spef_grounds(driven)?;
+            }
             spef_state.merge_shorts(&mut net);
             net.resolve_aliases(true);
         }
@@ -1135,19 +1143,34 @@ impl Network {
 
     // Ground aliases have already been folded into the branch indices when
     // the host (including its includes) becomes available. Only the exceptional
-    // case of a driven DSPF return needs to retain the original endpoints.
+    // case of a host return needs to retain the original endpoints.
     pub(crate) fn bind_ground(
         &mut self,
         path: &Path,
         cards: &mut crate::cards::Cards,
         source: Option<&str>,
     ) -> Result<()> {
-        let Some(ground) = self.dspf_ground.as_deref() else {
-            return Ok(());
-        };
-        if !crate::front::is_spice_ground(ground)
-            && Self::driven_return(ground, cards, source, &self.pins)?
-        {
+        let mut driven = BTreeSet::new();
+        if let Some(ground) = self.dspf_ground.as_deref() {
+            if !crate::front::is_spice_ground(ground)
+                && Self::driven_return(ground, cards, source, &self.pins)?
+            {
+                driven.insert(ground);
+            }
+        } else if !self.spef_grounds.is_empty() {
+            // Even a passive host terminal (e.g. a resistive return to
+            // ground) takes precedence. Model and parameter names do not.
+            let host = crate::front::Template::new(cards, 0)?
+                .elaborate(0, &mut BTreeSet::new())?
+                .0;
+            let nodes = host.terminal_names()?;
+            for name in &self.spef_grounds {
+                if nodes.contains_key(&zams_solve::escape_spice_name(name)) {
+                    driven.insert(name.as_str());
+                }
+            }
+        }
+        if !driven.is_empty() {
             let import = if self.island.is_some() {
                 Import::Island
             } else if self.wires.is_some() {
@@ -1157,7 +1180,7 @@ impl Network {
             } else {
                 Import::Parasitics
             };
-            let mut rebound = Self::read_with_return(path, import, Some(ground))?;
+            let mut rebound = Self::read_with_returns(path, import, &driven)?;
             rebound.island = self.island.take();
             *self = rebound;
             if cards.sens_rc.is_some() {
@@ -1298,6 +1321,27 @@ impl Network {
         }
         let root = find(&mut parent, root);
         Ok(driven.into_iter().any(|i| find(&mut parent, i) == root))
+    }
+
+    // Match mirrored couplings by their original endpoints first. Keep
+    // unused header names out of the arena and flatten lumped pin aliases
+    // so both the pin and its owner resolve directly to node zero.
+    fn resolve_spef_grounds(&mut self, driven: &BTreeSet<&str>) -> Result<()> {
+        self.spef_grounds
+            .retain(|name| !driven.contains(name.as_str()) && self.names.contains_key(name));
+        if self.spef_grounds.is_empty() {
+            return Ok(());
+        }
+        let zero = self.id("0")?;
+        for target in self.aliases.values_mut() {
+            if self.spef_grounds.contains(self.names.name(*target)) {
+                *target = zero;
+            }
+        }
+        for name in &self.spef_grounds {
+            self.aliases.insert(self.names[name], zero);
+        }
+        Ok(())
     }
 
     // Wait for the entire subcircuit header and all ground declarations.
@@ -1975,7 +2019,7 @@ impl SpefRecord {
             _ if spef_keyword(cmd) => 0,
             _ => match section {
                 Section::Names | Section::Ports if self.len == 2 => 2,
-                Section::Metadata => 1,
+                Section::Metadata | Section::Ground => 1,
                 // Stream unambiguous caps. When both widths are possible,
                 // defer the suffix until the next section keyword.
                 Section::Cap if self.len == 4 => {
@@ -2210,6 +2254,7 @@ enum Section {
     Header,
     Names,
     Metadata,
+    Ground,
     Conn,
     Ports,
     Cap,
@@ -2555,7 +2600,8 @@ impl Spef {
                     Section::Ports
                 };
             }
-            "*DEFINE" | "*POWER_NETS" | "*GROUND_NETS" => {
+            "*GROUND_NETS" => self.section = Section::Ground,
+            "*DEFINE" | "*POWER_NETS" => {
                 self.section = Section::Metadata;
             }
             // These attributes are metadata, but a truncated card must not
@@ -2725,6 +2771,14 @@ impl Spef {
                         format!("{kind}_spef_{}_{cmd}", self.net_index),
                         fields[0].1,
                     )?;
+                }
+            }
+            _ if self.section == Section::Ground && !spef_keyword(cmd) => {
+                let name = self.name(cmd, scratch)?;
+                if !crate::front::is_spice_ground(name)
+                    && net.spef_grounds.insert(name.to_ascii_lowercase())
+                {
+                    net.name_bytes = net.name_bytes.saturating_add(name.len());
                 }
             }
             _ if self.section == Section::Metadata && !spef_keyword(cmd) => {
@@ -3045,6 +3099,60 @@ C__zams_parasitic_1 out 0 0e0
         assert_eq!(net.name_bytes, 41);
         assert_eq!(pin_fields(&net), [(1, "xu/r1", "p", "xu/Σbus")]);
         assert!(net.circuit_aliases.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn spef_ground_nets_use_zero_unless_the_host_has_a_terminal() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("rc.sp");
+        let path = dir.0.join("caps.spef");
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        std::fs::write(
+            &path,
+            "*C_UNIT 1 PF\n*NAME_MAP\n*1 VSS\n*GROUND_NETS *1\nVSSA\n\
+             *POWER_NETS VDD\n*D_NET a 3\n*CAP\n1 a vss 1\n2 VSSA a 1\n3 a VDD 1\n*END",
+        )?;
+        for (extra, expected) in [
+            (".param vss=1", "0"),
+            ("Rret vss 0 1k", "vss"),
+            ("Vret VSS 0 -1", "vss"),
+        ] {
+            std::fs::write(
+                &host,
+                format!("* RC\nV1 vdd 0 1\nR1 vdd a 1k\n{extra}\n.end"),
+            )?;
+            let deck = crate::deck::load_deck(&host, &flags)?;
+            let caps = deck
+                .parasitics
+                .as_ref()
+                .unwrap()
+                .capacitances()
+                .map(|(p, n, _)| (p, n))
+                .collect::<Vec<_>>();
+            assert_eq!(caps, [("a", expected), ("0", "a"), ("a", "vdd")]);
+            let circuit = deck.circuit()?;
+            assert_eq!(circuit.node("vss").is_some(), expected == "vss");
+            circuit.dc(0., &zams_solve::linear::Backend::Auto)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spef_return_pin_binds_to_a_grounded_host_terminal() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let host = dir.0.join("rc.sp");
+        let path = dir.0.join("return.spef");
+        let flags = BTreeMap::from([("--parasitics".into(), path.display().to_string())]);
+        std::fs::write(&host, "* return\nV1 mid 0 1\nR1 mid 0 1k\n.end")?;
+        std::fs::write(
+            &path,
+            "*R_UNIT 1 OHM\n*GROUND_NETS VSS\n*D_NET VSS 0\n*CONN\n*I R1:n I\n\
+             *RES\n1 VSS R1:n 10\n*END",
+        )?;
+        let circuit = crate::deck::load_deck(&host, &flags)?.circuit()?;
+        let dc = circuit.dc(0., &zams_solve::linear::Backend::Auto)?;
+        assert!((dc[circuit.node("r1:n").unwrap().0] - 1. / 101.).abs() < 1e-12);
         Ok(())
     }
 

@@ -403,6 +403,7 @@ impl Network {
             names: self.names.clone(),
             divider: self.divider,
             dspf_ground: self.dspf_ground.clone(),
+            spef_grounds: self.spef_grounds.clone(),
             hierarchical_owners: self.hierarchical_owners.clone(),
             formal_ports: self.formal_ports.clone(),
             ports: self.ports.clone(),
