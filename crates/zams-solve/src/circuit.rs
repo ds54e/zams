@@ -18712,6 +18712,16 @@ impl Circuit {
         self.pulse_resets_after(time.next_down()).any(|t| t == time)
     }
 
+    /// A vertical knot within a repeating PWL has two levels at the
+    /// same time. Look up the incoming segment in the actual cycle.
+    pub fn is_repeating_pwl_jump(&self, time: f64) -> bool {
+        self.core.periodic_current_jumps.iter().any(|&i| {
+            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else { return false };
+            let [_, (end, incoming)] = p.segment(time.next_down()).0;
+            end == time && incoming != p.value(time)
+        })
+    }
+
     /// Return the incoming source view for a step landing on a jump.
     /// Keep the actual time for other sources and device evaluations.
     pub fn before_source_jump(&self, start: f64, end: f64) -> Option<Self> {

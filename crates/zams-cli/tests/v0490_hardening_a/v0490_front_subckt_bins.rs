@@ -390,6 +390,35 @@ R1 out 0 1k
 }
 
 #[test]
+fn repeating_pwl_prints_the_incoming_knot_and_launches_the_outgoing_ramp() {
+    let b = Bench::new();
+    for (repeat, edge) in [(" R=0", 1.), ("", 2.)] {
+        let deck = format!(
+            "V1 in 0 PWL(0 0 1 1 1 2 2 0){repeat}
+R1 in out 1k
+R2 out 0 1k
+.tran .25 4"
+        );
+        let csv = output(&b, "sim", &deck, "v(in),v(out)", "1");
+        let at = |index| {
+            let row = csv.lines().nth(index).unwrap();
+            let mut fields = row.split(',').map(|s| s.parse::<f64>().unwrap());
+            (
+                fields.next().unwrap(),
+                fields.next().unwrap(),
+                fields.next().unwrap(),
+            )
+        };
+        assert_eq!(at(4), (1., edge, edge / 2.));
+        assert_eq!(at(5), (1.25, 1.5, 0.75));
+        if !repeat.is_empty() {
+            assert_eq!(at(12), (3., edge, edge / 2.));
+            assert_eq!(at(13), (3.25, 1.5, 0.75));
+        }
+    }
+}
+
+#[test]
 fn mixed_hierarchy_is_byte_identical_across_thread_counts_and_default_edges() {
     let b = Bench::new();
     let body = ".option scale=1u parhier=local

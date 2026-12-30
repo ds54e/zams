@@ -403,8 +403,8 @@ pub(super) fn pulse_reset_sample<'a>(
     Ok(Some(Cow::Owned(state)))
 }
 
-// A jump prints the settled right limit. In static circuits charge LTE
-// cannot bound interpolation error, so project all rows together.
+// In static circuits charge LTE cannot bound interpolation error, so
+// project all rows together.
 pub(crate) enum PrintSample<'a> {
     State(Cow<'a, [f64]>),
     Dense(&'a DenseStep, f64, f64, &'a [bool]),
@@ -423,6 +423,11 @@ impl<'a> PrintSample<'a> {
         }
         if let Some(state) = pulse_reset_sample(sim, step, time)? {
             return Ok(Self::State(state));
+        }
+        // The first knot owns the exact print endpoint of a repeating
+        // PWL step. The outgoing interval and one-shot steps use sim.x.
+        if jump && time == step.end && sim.circuit.is_repeating_pwl_jump(time) {
+            return Ok(Self::State(Cow::Borrowed(&step.last)));
         }
         if time == step.end && (jump || project.is_some()) {
             return Ok(Self::State(Cow::Borrowed(&sim.x)));
