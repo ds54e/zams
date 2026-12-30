@@ -3163,7 +3163,7 @@ mod tests {
         assert!(in_bsim4_basin(&[vt; 12], &[0.; 12], vt));
         assert!(!in_bsim4_basin(&[vt.next_up(); 12], &[0.; 12], vt));
         let sibling = recipe.clone();
-        recipe.instance.push(("dtemp".into(), -1.));
+        recipe.instance.make_mut().push(("dtemp".into(), -1.));
         assert!(bsim4_basin_eligible(&recipe).is_none());
         assert!(sibling.instance.is_empty());
         assert_eq!(bsim4_basin_eligible(&sibling), Some(vt));

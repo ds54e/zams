@@ -29,8 +29,9 @@ use crate::tral::{Anchor, Baseline, Gauge};
 use bsim4_soa::{Input as Bsim4Input, Lane8, Params as Bsim4Params, SimdF64, Tile as Bsim4Tile};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use zams_osdi::{
@@ -223,6 +224,7 @@ pub(super) struct Libraries {
     tral_local_wake: Option<bool>,
     loaded: Vec<LoadedLibrary>,
     pub(super) recipes: Vec<(ArenaRecipe, PurityReport)>,
+    instance_pool: InstancePool,
     certificates: Arc<QualificationCache>,
     models: ModelCards,
 }
@@ -790,6 +792,142 @@ const MAX_MODEL_CARDS: usize = 1024;
 
 type ModelCards = Arc<std::sync::Mutex<BTreeMap<ModelCard, zams_osdi::InstanceTemplate>>>;
 
+// Builder-local indices. Only the shared lists survive circuit assembly.
+// IDs follow first use in deck order, independent of the hash seed.
+#[derive(Default)]
+struct InternTable<K, V> {
+    ids: HashMap<K, u32>,
+    values: Vec<V>,
+}
+
+impl<K: Eq + std::hash::Hash, V> InternTable<K, V> {
+    fn intern(&mut self, key: K, build: impl FnOnce(&K) -> V) -> Result<u32> {
+        use std::collections::hash_map::Entry;
+        match self.ids.entry(key) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let id = u32::try_from(self.values.len())
+                    .map_err(|_| error("too many distinct OSDI instance inputs"))?;
+                self.values.push(build(entry.key()));
+                entry.insert(id);
+                Ok(id)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct InstancePool {
+    symbols: InternTable<Arc<str>, Arc<str>>,
+    numeric: InternTable<Vec<(u32, u64)>, NumericInputs>,
+    strings: InternTable<Vec<(u32, u32)>, StringInputs>,
+}
+
+impl InstancePool {
+    fn symbol(&mut self, text: &str) -> Result<u32> {
+        if let Some(&id) = self.symbols.ids.get(text) {
+            return Ok(id);
+        }
+        self.symbols.intern(text.into(), Arc::clone)
+    }
+
+    // Preserve every assignment, including aliases and repeated names. A
+    // stencil searches backwards and setup replays the list forwards.
+    fn numeric(&mut self, inputs: &[(String, f64)]) -> Result<NumericInputs> {
+        let key = inputs
+            .iter()
+            .map(|(name, v)| Ok((self.symbol(name)?, v.to_bits())))
+            .collect::<Result<Vec<_>>>()?;
+        let symbols = &self.symbols.values;
+        let id = self.numeric.intern(key, |key| {
+            key.iter()
+                .map(|&(k, bits)| (symbols[k as usize].clone(), f64::from_bits(bits)))
+                .collect()
+        })?;
+        Ok(self.numeric.values[id as usize].clone())
+    }
+
+    fn strings(&mut self, inputs: &[(String, String)]) -> Result<StringInputs> {
+        let key = inputs
+            .iter()
+            .map(|(name, v)| Ok((self.symbol(name)?, self.symbol(v)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let symbols = &self.symbols.values;
+        let id = self.strings.intern(key, |key| {
+            key.iter()
+                .map(|&(k, v)| (symbols[k as usize].clone(), symbols[v as usize].clone()))
+                .collect()
+        })?;
+        Ok(self.strings.values[id as usize].clone())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct InstanceList<T, View = ()> {
+    entries: Arc<Vec<(Arc<str>, T)>>,
+    view: View,
+}
+
+type NumericInputs = InstanceList<f64, Arc<OnceLock<Vec<(String, f64)>>>>;
+type StringInputs = InstanceList<Arc<str>>;
+
+impl<T, View: Default> FromIterator<(Arc<str>, T)> for InstanceList<T, View> {
+    fn from_iter<I: IntoIterator<Item = (Arc<str>, T)>>(iter: I) -> Self {
+        Self {
+            entries: Arc::new(iter.into_iter().collect()),
+            view: View::default(),
+        }
+    }
+}
+
+// Setup and fingerprints borrow the interned entries directly.
+impl<'a, T, View> IntoIterator for &'a InstanceList<T, View> {
+    type Item = &'a (Arc<str>, T);
+    type IntoIter = std::slice::Iter<'a, (Arc<str>, T)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl<T, View> InstanceList<T, View> {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl std::ops::Deref for StringInputs {
+    type Target = [(Arc<str>, Arc<str>)];
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+// The BSIM4 and planar selectors accept String slices, as does the sweep
+// comparison. Materialize one read-only view per distinct list on demand.
+impl std::ops::Deref for NumericInputs {
+    type Target = [(String, f64)];
+    fn deref(&self) -> &Self::Target {
+        self.view.get_or_init(|| {
+            self.entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), *v))
+                .collect()
+        })
+    }
+}
+
+impl NumericInputs {
+    pub(super) fn make_mut(&mut self) -> &mut Vec<(Arc<str>, f64)> {
+        self.view = Arc::default();
+        Arc::make_mut(&mut self.entries)
+    }
+}
+
 /// Reapply the original card through native setup so all pointer slots bind to
 /// this worker's storage. Never copy a live model or instance byte block.
 #[derive(Clone)]
@@ -806,8 +944,8 @@ pub(super) struct ArenaRecipe {
     pub(super) model: Arc<str>,
     pub(super) inputs: Arc<ModelInputs>,
     pub(super) entity_seed: u32,
-    pub(super) instance: Vec<(String, f64)>,
-    pub(super) instance_strings: Box<[(String, String)]>,
+    pub(super) instance: NumericInputs,
+    pub(super) instance_strings: StringInputs,
     pub(super) terminals: Arc<[u32]>,
     pub(super) first: u32,
     pub(super) temp_c: f64,
@@ -2103,8 +2241,8 @@ impl CircuitBuilder {
             library: lib.clone(),
             model: card.model.clone(),
             inputs,
-            instance,
-            instance_strings: instance_strings.into_boxed_slice(),
+            instance: self.libraries.instance_pool.numeric(&instance)?,
+            instance_strings: self.libraries.instance_pool.strings(&instance_strings)?,
             terminals: terms.into(),
             first,
             temp_c: temperature,
