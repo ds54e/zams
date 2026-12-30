@@ -48,7 +48,7 @@ impl Vector {
         }
         Ok(())
     }
-    fn binary(self, op: &str, rhs: Self) -> Result<Self> {
+    fn binary(self, op: &str, rhs: Self, units: Units) -> Result<Self> {
         // Single operating points carry their own export scale, but act
         // as scalars in arithmetic (e.g. op2.i(v1) / op1.i(v1)).
         let scale = match (&self.scale, &rhs.scale) {
@@ -77,6 +77,7 @@ impl Vector {
             data.push(match op {
                 "==" if self.complex || rhs.complex => real(f64::from(a == b)),
                 "!=" if self.complex || rhs.complex => real(f64::from(a != b)),
+                "atan2" if units == Units::Degrees => real(scalar(a.re, b.re).to_degrees()),
                 _ if !complex => real(scalar(a.re, b.re)),
                 "+" => a + b,
                 "-" => a - b,
@@ -564,7 +565,7 @@ impl Parser<'_> {
                 (op == "&&" && z.re == 0.) || (op == "||" && z.re != 0.));
             let b = self.expr(rhs_min, active)?;
             self.masked = outer;
-            a = a.binary(op, b)?;
+            a = a.binary(op, b, self.units())?;
         }
         if min == 0 && core::take(&mut self.s, "?") {
             a = self.branches(a, ":", active)?;
@@ -654,7 +655,7 @@ impl Parser<'_> {
                 // individual node voltages need not be present in the plot.
                 let (a, b) = (probe_argument(a), probe_argument(b));
                 lookup(&format!("{prefix}{}({a},{b})", &func[..1]))
-                    .or_else(|_| probe(a)?.binary("-", probe(b)?))?
+                    .or_else(|_| probe(a)?.binary("-", probe(b)?, self.units()))?
             } else {
                 probe(probe_argument(args))?
             };
@@ -693,9 +694,9 @@ impl Parser<'_> {
             let hi = self.expr(0, active)?.number()?;
             Vector::scalar(core::limit(first.number()?, lo, hi).ok_or("invalid limit bounds")?)
         } else {
-            let mut v = first.binary(name, self.expr(0, active)?)?;
+            let mut v = first.binary(name, self.expr(0, active)?, self.units())?;
             while matches!(name, "min" | "max") && core::take(&mut self.s, ",") {
-                v = v.binary(name, self.expr(0, active)?)?;
+                v = v.binary(name, self.expr(0, active)?, self.units())?;
             }
             v
         };
@@ -785,6 +786,24 @@ fn shared_scalar_expression_parity() -> Result<()> {
         let cli = Expr::parse(text)?.constant_value()?;
         assert_eq!(cli.to_bits(), bits, "CLI {text}");
         assert_eq!(control.scalar(text)?.to_bits(), bits, "control {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_1415_atan2_obeys_angle_units() -> Result<()> {
+    let mut state = State::new(false, &[]);
+    for units in [Units::Degrees, Units::Radians, Units::Native] {
+        state.units = units;
+        assert_eq!(state.scalar("atan2(1,1)")?, state.scalar("atan(1)")?);
+        assert!((state.scalar("tan(atan2(1,1))")? - 1.).abs() < 1e-14);
+        let angles = state.eval("atan2(vector(2),-1)")?;
+        let expected = if units == Units::Degrees {
+            135.
+        } else {
+            3. * std::f64::consts::FRAC_PI_4
+        };
+        assert_eq!(angles.data[1].re, expected);
     }
     Ok(())
 }
