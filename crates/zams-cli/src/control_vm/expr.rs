@@ -407,6 +407,7 @@ impl State {
                 s: &lower,
                 depth: 0,
                 before_colon: false,
+                masked: false,
             };
             let result = parser.expr(0, true);
             let n = rest.len() - parser.s.len();
@@ -450,6 +451,7 @@ pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> 
         s,
         depth: 0,
         before_colon: false,
+        masked: false,
     };
     while !parser.s.is_empty() {
         parser.expr(0, false)?;
@@ -476,6 +478,7 @@ impl Context<'_> {
             s: &s,
             depth: 0,
             before_colon: false,
+            masked: false,
         };
         let v = parser.expr(0, active)?;
         if !parser.s.trim().is_empty() {
@@ -506,6 +509,7 @@ struct Parser<'a> {
     s: &'a str,
     depth: u32,
     before_colon: bool,
+    masked: bool,
 }
 impl Parser<'_> {
     fn units(&self) -> Units {
@@ -532,6 +536,10 @@ impl Parser<'_> {
             self.atom(active)?
         };
         loop {
+            // Check before indexing, comparing or reducing can hide a bad sample.
+            if active && !self.masked {
+                super::check_finite(&a)?;
+            }
             if core::take(&mut self.s, "[") {
                 let index = self.expr(0, active)?;
                 self.expect("]")?;
@@ -549,7 +557,13 @@ impl Parser<'_> {
             let Some((op, rhs_min)) = core::infix(&mut self.s, min, true) else {
                 break;
             };
+            // A decisive scalar masks the RHS values (0 && 1/0), but the
+            // RHS still supplies the length and scale for broadcasting.
+            let outer = self.masked;
+            self.masked |= matches!(a.data.as_slice(), [z] if
+                (op == "&&" && z.re == 0.) || (op == "||" && z.re != 0.));
             let b = self.expr(rhs_min, active)?;
+            self.masked = outer;
             a = a.binary(op, b)?;
         }
         if min == 0 && core::take(&mut self.s, "?") {
@@ -688,6 +702,27 @@ impl Parser<'_> {
         self.expect(")")?;
         Ok(result)
     }
+}
+
+#[test]
+fn issue_1414_reject_non_finite_intermediate_results() -> Result<()> {
+    let state = State::new(false, &[]);
+    for text in [
+        "max(ln(-0.5),-10)",
+        "ln(-0.5)>-1",
+        "min(1/0,3)",
+        "1/(1/0)",
+        "max(ln(vector(3)))",
+        "if(1/0>0,1,2)",
+    ] {
+        check_expression(text, |_| Ok(()))?;
+        let error = state.eval(text).err().expect(text);
+        assert_eq!(error.to_string(), "non-finite control expression", "{text}");
+    }
+    assert_eq!(state.scalar("if(0,1/0,3)")?, 3.);
+    assert_eq!(state.scalar("length(0&&vector(4))")?, 4.);
+    assert_eq!(state.scalar("length(1||vector(4))")?, 4.);
+    Ok(())
 }
 
 #[test]
