@@ -85,7 +85,10 @@ impl Model {
         let args = split(&rendered).1;
         let mut fields = OrderedParams::new();
         visit_model_params(model_parts(args).1, |name, expr| {
-            fields.push((name.to_ascii_lowercase(), expr.join(" ")));
+            fields.push((
+                name.to_ascii_lowercase(),
+                zams_solve::ModelToken::lex(&expr.join(" ")).text().into(),
+            ));
             Ok(())
         })?;
         let numeric = |key: &str| {

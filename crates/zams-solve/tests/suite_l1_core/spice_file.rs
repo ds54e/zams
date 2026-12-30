@@ -304,6 +304,13 @@ fn hierarchical_osdi_models_includes_and_both_mos_prefixes() -> zams_solve::Resu
 
 #[test]
 fn expression_and_hierarchy_diagnostics() {
+    // A provider can declare a string-valued gain. Do not interpret that
+    // token as a floating-point value before the descriptor is available.
+    let deck = parse_spice_str("title\n.model local native gain=NaN", None).unwrap();
+    assert_eq!(
+        deck.models["local"].strings,
+        [("gain".into(), "NaN".into())]
+    );
     for (card, diagnostic) in [
         ("R1 p 0 {missing}", "undefined parameter missing"),
         (".param a=b b={c} c=a", "circular .param"),
@@ -312,7 +319,7 @@ fn expression_and_hierarchy_diagnostics() {
         (".param bad={sqrt(-1)}", "non-finite"),
         (".option chgtol=missing/2", "undefined parameter missing"),
         (".option custom=1", "unknown .options name custom"),
-        (".model local native gain=NaN", "non-finite"),
+        (".model local r rsh=NaN", "non-finite"),
         (".param bad='4**'", "syntax"),
         (
             ".subckt a x\nXb x b\n.ends\n.subckt b y\nXa y a\n.ends\nXtop 0 a",

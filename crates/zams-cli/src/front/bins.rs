@@ -289,21 +289,33 @@ impl Compiled {
             if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return None;
             }
-            if name == "version"
-                && rhs.matches('.').count() > 1
-                && rhs.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            {
-                card.strings.push((name, rhs));
+            if name == "version" {
+                card.strings
+                    .push((name, zams_solve::ModelToken::lex(&rhs).text().into()));
                 continue;
             }
+            let Some(ty) =
+                zams_solve::ModelSchema::new(&card.model_type, None, None).parameter(&name)
+            else {
+                // A literal with no lexical reads can travel with a compiled
+                // bin. Preserve its spelling until the descriptor is known.
+                if zams_solve::expr::numeric_token_len(&rhs) != rhs.len() {
+                    return None;
+                }
+                card.strings.push((name, rhs));
+                continue;
+            };
             let value = if grouped_operand(&rhs) {
+                if ty == zams_osdi::ParamType::Int {
+                    return None;
+                }
                 let expr = Expr::parse(&rhs).ok()?;
                 dynamic.push((card.numeric.len(), rhs, expr));
                 0.
             } else {
                 rhs.parse::<f64>().ok().filter(|x| x.is_finite())?
             };
-            card.numeric.push((name, value));
+            card.numeric.push((name, ty.numeric(value)?));
         }
         Some(Self {
             card: Arc::new(card),
@@ -861,7 +873,11 @@ impl Card {
         for (i, field) in BIN_BOUNDS.iter().enumerate() {
             bounds[i] = match self.literals[i] {
                 Some(x) => x,
-                None => value(&self.bounds[i], env, key.named(field))?,
+                None => value(
+                    zams_solve::ModelToken::lex(&self.bounds[i]).text(),
+                    env,
+                    key.named(field),
+                )?,
             };
         }
         validate_bounds(name, bounds)?;

@@ -301,6 +301,16 @@ fn missing_bsim4(descriptor: &str) -> crate::api::AmsError {
 }
 
 impl CircuitBuilder {
+    pub(crate) fn model_descriptor<'a>(&self, card: &'a crate::ModelCard) -> Result<Option<(&OsdiLibrary, &'a str)>> {
+        let kind = card.model_type.as_str();
+        let name = if let Some(family) = Bsim::from_card(kind, &card.numeric) {
+            family.descriptor(kind, &card.numeric, &card.strings, &self.libraries)?
+        } else {
+            zams_osdi::vbic_descriptor(kind, &card.numeric, |name| self.libraries.find_model(name).is_some()).unwrap_or(kind)
+        };
+        Ok(self.libraries.find_model(name).map(|loaded| (loaded.library.as_ref(), name)))
+    }
+
     /// Force the built-in quasi-static BSIM4 evaluator for subsequent BSIM4
     /// cards, even when a descriptor has been loaded. The default prefers
     /// loaded descriptors. Unsupported cards require explicit OSDI setup.

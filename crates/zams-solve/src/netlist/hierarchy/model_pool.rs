@@ -1,16 +1,17 @@
 //! Point-local interning. Syntax belongs to a declaration, evaluated values
 //! to a call, and only the validated immutable payload can cross scopes.
 use super::{
-    bins, dotted_release, error, fields, model_assignments, model_string, Bin, Card, ModelBinding,
-    ModelCard, Result, Scope, SourceLine, SpiceDeck,
+    bins, error, fields, model_assignments, Bin, Card, ModelBinding, ModelCard, Result, Scope,
+    SourceLine, SpiceDeck,
 };
-use crate::netlist::{expr::model_value, located, parameter_error};
+use crate::netlist::{expr::model_value, located, parameter_error, ModelSchema, ModelToken};
 use std::{
     collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
 use zams_osdi::binning::BinBounds;
+use zams_osdi::ParamType;
 
 type Declarations = BTreeMap<String, (ModelBinding, Option<Bin>)>;
 
@@ -113,20 +114,34 @@ enum Input {
 
 impl Input {
     fn parse(key: &str, text: String) -> Self {
-        // Only fold complete numeric tokens. Use the same evaluator as for
-        // expressions, including the handling of signed zero and suffixes.
+        // A release identifier is never a scalar, even if it looks numeric.
         let token = text.strip_prefix(['+', '-']).unwrap_or(&text);
-        if !token.is_empty() && crate::expr::numeric_token_len(token) == token.len() {
+        if key != "version"
+            && !token.is_empty()
+            && crate::expr::numeric_token_len(token) == token.len()
+        {
             if let Ok(value) = super::value(&text, &Default::default()) {
-                // Keep noncanonical release tokens until LEVEL is known.
-                // Folding 3.20 and 3.200 together would bypass the allowlist.
-                if key != "version" || text == value.to_string() {
-                    return Self::Literal(value);
-                }
+                return Self::Literal(value);
             }
         }
         Self::Expression(text)
     }
+}
+
+pub(in crate::netlist) fn compact_model(
+    name: &str,
+    kind: &str,
+    rest: &[&str],
+    bindings: &super::ScopedValues,
+) -> Result<ModelCard> {
+    let declaration = Declaration::from_fields(name, kind, rest, None)?;
+    let scope = Scope {
+        values: bindings.clone(),
+        ..Default::default()
+    };
+    declaration
+        .evaluate(&scope, None, &mut false, &mut Scratch::default())
+        .map(|pair| pair.0)
 }
 
 impl Declaration {
@@ -136,27 +151,50 @@ impl Declaration {
         let [name, ty, rest @ ..] = &w[..] else {
             return Err(at(error("malformed .model")));
         };
+        Self::from_fields(name, ty, rest, line.source.clone()).map_err(at)
+    }
+
+    fn from_fields(
+        name: &str,
+        ty: &str,
+        rest: &[&str],
+        source: Option<SourceLine>,
+    ) -> Result<Self> {
         let kind = ty.to_ascii_lowercase();
         let native = !matches!(
             kind.as_str(),
             "d" | "c" | "r" | "res" | "sw" | "csw" | "npn" | "pnp" | "njf" | "pjf" | "ltra" | "mtl"
         );
-        let mut params = model_assignments(name, ty, rest).map_err(at)?;
+        let mut params = model_assignments(name, ty, rest)?;
+        if matches!(kind.as_str(), "r" | "res" | "c") {
+            for (key, _) in &params {
+                if key != "version" && crate::passive_parameter(&kind, key).is_none() {
+                    let warning = error(format!(".model {name}: unknown {kind} model parameter {key}, preserving as opaque text"));
+                    eprintln!("warning: {}", located(source.as_ref(), warning));
+                }
+            }
+        }
         let bounds = if native && bins::base_name(name).is_some() {
             Bin::take_bounds(&mut params)
         } else {
             vec![]
         };
         Ok(Self {
-            source: line.source,
-            name: (*name).into(),
-            kind,
+            source,
+            name: name.into(),
+            kind: kind.clone(),
             native,
             bounds,
             params: params
                 .into_iter()
                 .map(|(k, v)| {
-                    let input = Input::parse(&k, v);
+                    let input = if (!matches!(kind.as_str(), "nmos" | "pmos") || k == "level")
+                        && ModelSchema::new(&kind, None, None).parameter(&k).is_some()
+                    {
+                        Input::parse(&k, v)
+                    } else {
+                        Input::Expression(v)
+                    };
                     (k, input)
                 })
                 .collect(),
@@ -179,74 +217,120 @@ impl Declaration {
         tainted: &mut bool,
         scratch: &mut Scratch,
     ) -> Result<(ModelCard, Option<BinBounds>)> {
-        let mut num = |s: &str| model_value(s, &scope.values, tainted);
-        let bounds = Bin::evaluate_bounds(&self.name, &self.bounds, &mut num)?;
+        let mut num = |s: &str| model_value(ModelToken::lex(s).text(), &scope.values, tainted);
+        let mut scalar = |k: &str, input: &Input| match input {
+            Input::Literal(n) => Ok(*n),
+            Input::Expression(v) => num(v).map_err(|e| parameter_error(k, v, e)),
+        };
+        // Select the schema first. Keep the original order when materializing
+        // the card, including a LEVEL that follows dependent fields.
+        let level = self
+            .params
+            .iter()
+            .find(|(k, _)| k == "level")
+            .map(|(k, input)| scalar(k, input))
+            .transpose()?;
+        let version = self.params.iter().find_map(|(k, input)| match input {
+            Input::Expression(raw) if k == "version" => Some(ModelToken::lex(raw).text()),
+            _ => None,
+        });
+        let schema = ModelSchema::new(&self.kind, level, version);
         let mut card = ModelCard {
             model_type: self.kind.clone(),
             numeric: std::mem::take(&mut scratch.numeric),
             strings: vec![],
         };
         card.numeric.reserve(self.params.len());
-        let mut release = None;
         for (k, input) in &self.params {
-            let k = card.numeric_parameter(k)?;
-            let n = match input {
-                Input::Literal(n) => *n,
-                Input::Expression(v) => match num(v) {
-                    Ok(n) => {
-                        if k == "version" {
-                            let text = v.trim_matches('\'');
-                            let token = text.strip_prefix(['+', '-']).unwrap_or(text);
-                            if !token.is_empty()
-                                && crate::expr::numeric_token_len(token) == token.len()
-                            {
-                                release = Some((text, card.numeric.len(), None));
-                            }
+            let ty = schema.parameter(k);
+            match ty {
+                Some(ParamType::Version) => {
+                    let text = schema.version.unwrap();
+                    // Preserve the established diagnostic for unresolved BSIM3
+                    // revision references. Literal releases always stay text.
+                    if schema.bsim3() && text.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                        let name = text
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap();
+                        if !scope.values.contains_key(&name.to_ascii_lowercase()) {
+                            return Err(error(format!(
+                                "MODEL_UNAVAILABLE: invalid BSIM3 version {text:?} for {}: undefined parameter {name}",
+                                self.kind
+                            )));
                         }
-                        n
                     }
-                    Err(e)
-                        if self.native
-                            && k == "version"
-                            && !v.starts_with('"')
-                            && !dotted_release(v) =>
+                    if schema.bsim3()
+                        && text.matches('.').count() > 1
+                        && matches!(input, Input::Expression(raw) if matches!(ModelToken::lex(raw), ModelToken::Bare(_)))
+                        && !text.split('.').all(|part| {
+                            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                        })
                     {
-                        // An identifier may be an opaque string on another
-                        // model, but a BSIM3 release must resolve numerically.
-                        if model_string(v) {
-                            card.strings.push((k.into(), v.trim_matches('\'').into()));
-                        }
-                        release = Some((v, card.numeric.len(), Some(e)));
-                        continue;
+                        return Err(error(format!(
+                            "MODEL_UNAVAILABLE: invalid BSIM3 version {text:?} for {}",
+                            self.kind
+                        )));
                     }
-                    Err(_) if self.native && (model_string(v) || k == "version") => {
-                        card.strings
-                            .push((k.into(), v.trim_matches(['"', '\'']).into()));
-                        continue;
-                    }
-                    Err(e) => return Err(parameter_error(k, v, e)),
-                },
-            };
-            card.numeric.push((scratch.key(k), n));
-        }
-        // LEVEL may follow VERSION and can itself be an expression.
-        if let Some((text, index, failure)) = release {
-            use crate::circuit::Bsim;
-            if Bsim::from_card(&self.kind, &card.numeric) == Some(Bsim::Bsim3) {
-                if let Some(e) = failure {
-                    return Err(error(format!(
-                        "MODEL_UNAVAILABLE: invalid BSIM3 version {text:?} for {}: {e}",
-                        self.kind
-                    )));
+                    card.strings.push((scratch.key(k), text.into()));
                 }
-                card.numeric.remove(index);
-                card.strings.push(("version".into(), text.into()));
-            } else if let Some(e) = failure {
-                if !model_string(text) {
-                    return Err(parameter_error("version", text, e));
+                Some(ty @ (ParamType::Real | ParamType::Int)) => {
+                    let name = card.numeric_parameter(k)?;
+                    let x = if k == "level" {
+                        level.unwrap()
+                    } else {
+                        match (scalar(k, input), input) {
+                            (Ok(x), _) => x,
+                            // Internal grid records report nonnumeric operands
+                            // at the original analysis card, with the axis name.
+                            (Err(_), Input::Expression(raw))
+                                if self.kind == "grid" && raw.starts_with('"') =>
+                            {
+                                card.strings
+                                    .push((scratch.key(k), ModelToken::lex(raw).text().into()));
+                                continue;
+                            }
+                            (Err(e), _) => return Err(e),
+                        }
+                    };
+                    card.push_parameter(scratch.key(name), ty, x)?;
+                }
+                Some(ParamType::Str) | None => {
+                    // Preserve strict device diagnostics without evaluating
+                    // the operand of an unsupported native parameter.
+                    match self.kind.as_str() {
+                        "nmos" | "pmos" if level.is_none_or(|v| v == 1.) => {
+                            return Err(error(format!("unsupported MOS1 model parameter {k}")));
+                        }
+                        "__cli_nmos1" | "__cli_pmos1" => {
+                            return Err(error(format!("unsupported MOS1 model parameter {k}")));
+                        }
+                        "njf" | "pjf" => {
+                            return Err(error(format!(
+                                "invalid or unsupported JFET model parameter {k}"
+                            )))
+                        }
+                        "npn" | "pnp" => {
+                            return Err(error(format!("unsupported BJT model parameter {k}")))
+                        }
+                        "d" | "sw" | "csw" | "ltra" => {
+                            card.numeric_parameter(k)?;
+                        }
+                        _ => (),
+                    }
+                    let Input::Expression(raw) = input else {
+                        unreachable!()
+                    };
+                    let text = if self.native {
+                        ModelToken::lex(raw).text()
+                    } else {
+                        raw
+                    };
+                    card.strings.push((scratch.key(k), text.into()));
                 }
             }
         }
+        let bounds = Bin::evaluate_bounds(&self.name, &self.bounds, &mut num)?;
         // Bind the default where the model is declared, even if a descendant
         // uses it under a different nominal temperature.
         if let Some(tnom) = tnom {
@@ -302,6 +386,10 @@ pub(super) fn declare(
         if let Some(tnom) = tnom.filter(|_| declaration.native && !card.is_mos1()) {
             // A native descriptor need not expose TNOM as a model parameter.
             deck.osdi_tnom.insert(qualified.clone(), tnom);
+        }
+        if declaration.native && card.strings.iter().any(|(key, _)| key != "version") {
+            deck.model_scopes
+                .insert(qualified.clone(), scope.values.clone());
         }
         let binding = ModelBinding {
             name: qualified.clone(),

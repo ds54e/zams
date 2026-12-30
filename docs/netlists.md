@@ -227,6 +227,8 @@ For level-1 BJTs, omitted `RBM` defaults to `RB` at `TNOM`. The two resistances 
 
 Scalar SPICE R uses a 1 pΩ jumper at zero and floors smaller magnitudes to 1 pΩ. Negative R gives active conductance without Johnson noise.
 
+On a SPICE `.model` card, `level` and the literal `version` select the model before other fields are bound. A numeric field accepts `dw=-bias/2`, `dw={-bias/2}`, `dw='-bias/2'`, `dw="-bias/2"` and `dw={"-bias/2"}`. Use the braced spelling for portability. ngspice-47 can ignore the expression in bare double quotes. String parameters and version numbers retain their spelling, including trailing zeros. Unknown passive parameters produce a warning and remain opaque. OSDI inputs are resolved against the loaded descriptor in the scope of the declaration. Strict native device models reject unsupported keys.
+
 Sheet resistors use `rsh * (l - 2*dlr) / (w - 2*dw)` by default. The last spelling in each pair (`dw` or `narrow`, `dlr` or `short`) wins. Both effective dimensions must be positive. Zams warns and uses `dl` only when neither `dlr` nor `short` is present. ngspice-47 ignores `dl`. For legacy decks, `.options res2dw=0` subtracts `dw`, `dlr` and `dl` once. The spellings `narrow` and `short` always apply at both edges.
 
 Built-in resistors accept only isothermal `sw_et=0`. Set `isnoisy=0` on the model or `noisy=0` on a resistor to disable Johnson and flicker noise. Like ngspice, Zams warns about and ignores the SKY130 voltage coefficients `p2`, `q2`, `p3`, `q3`.

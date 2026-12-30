@@ -39,21 +39,6 @@ pub(super) fn hb_branch(
 pub(super) const VOLTAGE_COEFFICIENTS: [&str; 4] = ["p2", "q2", "p3", "q3"];
 const NOISE_FIELDS: [&str; 6] = ["af", "kf", "ef", "noise", "sw_et", "isnoisy"];
 
-pub(super) fn model_field(field: &str) -> Result<&str> {
-    Ok(match field {
-        "tc1r" => "tc1",
-        "tc2r" => "tc2",
-        "tref" => "tnom",
-        "narrow" | "short" | "dlr" => field,
-        "w" => "defw",
-        "r" => "res",
-        "noisy" => "isnoisy",
-        "rsh" | "res" | "dw" | "dl" | "defw" | "tc1" | "tc2" | "tnom" => field,
-        _ if NOISE_FIELDS.contains(&field) || VOLTAGE_COEFFICIENTS.contains(&field) => field,
-        _ => return Err(format!("unsupported resistor model parameter {field}").into()),
-    })
-}
-
 // Retain the drawn dimensions until the final scale and offset convention
 // are known, including for a behavioral R with explicit L and W.
 pub(super) struct Noise {
@@ -176,7 +161,6 @@ impl Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zams_solve::ResistorGeometry;
 
     #[test]
     fn noise_metadata_survives_fixed_and_sheet_binding() -> Result<()> {

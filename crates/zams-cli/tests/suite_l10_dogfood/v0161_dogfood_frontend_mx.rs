@@ -349,3 +349,48 @@ B1 a 0 V={log10(50*v(in))+atan(v(in)/2)+pwr(-v(in),3)+sgn(-v(in))+nint(0.75*v(in
     );
     close(deck.voltage("a"), -5. + std::f64::consts::FRAC_PI_4);
 }
+
+#[test]
+fn mixed_model_operands_are_typed_and_unknown_fields_warn_once() {
+    for dw in [r#""-tol/2-delta/2""#, r#"{"-tol/2-delta/2"}"#] {
+        let deck = Deck::new(&format!(
+            ".param tol=1 delta=1 rp=100 slope=0
+.model film r rsh=rp tc1r=slope dw={dw} extension={{unknown_symbol+1}}
+R1 a 0 film l=10 w=6
+R2 b 0 film l=10 w=6
+I1 0 a 1
+.op"
+        ));
+        let (out, log) = deck.run(&["dc", "--netlist", "test.sp", "--probe", "v(a)"]);
+        assert_eq!(
+            log.matches("unknown r model parameter extension").count(),
+            1,
+            "{log}"
+        );
+        close(out.lines().last().unwrap().parse().unwrap(), 125.);
+    }
+}
+
+#[test]
+fn model_warnings_are_stable_across_sweep_points() {
+    let deck = Deck::new(
+        ".param width=6
+.step param width list 6 8 10
+.model f r rsh=100 dl=1 dw=2 extension={missing}
+R1 a 0 f l=10 w=width
+R2 b 0 f l=10 w=width
+I1 0 a 1
+.op",
+    );
+    let (out, log) = deck.run(&["dc", "--netlist", "test.sp", "--probe", "v(a)"]);
+    for warning in [
+        "unknown r model parameter extension",
+        "ngspice-47 ignores dl",
+    ] {
+        assert_eq!(log.matches(warning).count(), 1, "{log}");
+    }
+    assert_eq!(out.lines().count(), 4);
+    for ((_, voltage), expected) in csv_samples(&out).zip([400., 200., 400. / 3.]) {
+        close(voltage, expected);
+    }
+}

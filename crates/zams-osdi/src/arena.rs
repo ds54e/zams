@@ -1460,19 +1460,13 @@ impl InstanceBuilder {
             // integer LEVEL denotes the model family, as in the SPICE router.
             103.
         } else {
-            // Allow a few ulps of scale-factor roundoff, but never round an
-            // out-of-range input back onto an i32 endpoint.
-            let nearest = value.round();
-            if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value)
-                || (value - nearest).abs() > 4. * f64::EPSILON * nearest.abs()
-            {
-                return Err(OsdiError::InvalidIntegerParam {
+            crate::ParamType::Int
+                .numeric(value)
+                .ok_or_else(|| OsdiError::InvalidIntegerParam {
                     scope,
                     name: name.into(),
                     value,
-                });
-            }
-            nearest
+                })?
         };
         if self.0.model().name.eq_ignore_ascii_case("bsimcmg_va")
             && name.eq_ignore_ascii_case("nfin")
@@ -1516,9 +1510,19 @@ impl InstanceBuilder {
         self.set(scope, name, Value::Int(value))
     }
     pub fn set_string_param(&mut self, scope: ParamScope, name: &str, value: &str) -> Result<()> {
-        if self.is_bsim_version(scope, name)
-            && self.0.scalar_parameter(scope, name)?.flags & PARA_TY_MASK == PARA_TY_REAL
+        if scope == ParamScope::Model
+            && name.eq_ignore_ascii_case("version")
+            && matches!(
+                self.0.scalar_parameter(scope, name)?.flags & PARA_TY_MASK,
+                PARA_TY_REAL | PARA_TY_INT
+            )
         {
+            if !self.is_bsim_version(scope, name) {
+                let number = value
+                    .parse()
+                    .map_err(|_| invalid(format!("invalid model version {value}")))?;
+                return self.set_param_numeric(scope, name, number);
+            }
             // Numeric BSIM descriptors concatenate the minor and patch digits
             // after the decimal point (3.2.4 -> 3.24, 4.8.0 -> 4.8).
             let number = if let Some((release, patch)) = value.rsplit_once('.')

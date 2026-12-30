@@ -72,8 +72,16 @@ fn scoped_families_select_per_instance_and_sweep_point() -> Result<()> {
                 ]
             );
             let card = &deck.models["xleft.mos%2e1"];
-            assert_eq!(card.numeric, [("gain".into(), 1.)]);
-            assert_eq!(card.strings, [("file".into(), "card.dat".into())]);
+            // Bin selection consumes the bounds only. Neither operand has
+            // a declared type until the native provider is selected.
+            assert!(card.numeric.is_empty());
+            assert_eq!(
+                card.strings,
+                [
+                    ("gain".into(), "1".into()),
+                    ("file".into(), "card.dat".into())
+                ]
+            );
         }
     }
     Ok(())

@@ -2036,40 +2036,8 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 Some(&location(line)),
             ));
         }
-        let mut card = ModelCard {
-            model_type: (*kind).into(),
-            numeric: Vec::new(),
-            strings: Vec::new(),
-        };
-        let params = hierarchy::model_assignments(model, kind, rest)
+        let card = hierarchy::compact_model(model, kind, rest, &bindings)
             .map_err(|e| located(Some(&location(line)), e))?;
-        for (key, value) in params {
-            let name = card.numeric_parameter(&key)?;
-            let val = if matches!(
-                card.model_type.as_str(),
-                "ltra"
-                    | "mtl"
-                    | "r"
-                    | "res"
-                    | "c"
-                    | "d"
-                    | "njf"
-                    | "pjf"
-                    | "npn"
-                    | "pnp"
-                    | "csw"
-                    | "sw"
-            ) {
-                eval(&value).map_err(|e| parameter_error(name, &value, e))?
-            } else {
-                number(&value)?
-            };
-            card.numeric.push((name.into(), val));
-        }
-        card.validate_jfet()?;
-        if BjtType::from_model(kind).is_some() {
-            card.bjt_model()?;
-        }
         models.insert(*model, card);
     }
     let option = |key: &str| options.get(key).map(|v| eval(v)).transpose();
@@ -2543,7 +2511,9 @@ pub(crate) fn located(
 
 mod expr;
 mod hierarchy;
+mod model_value;
 mod models;
+pub use model_value::{passive_parameter, ModelSchema, ModelToken};
 mod resistor;
 pub use resistor::ResistorGeometry;
 mod mos1;
@@ -2610,30 +2580,11 @@ impl ModelCard {
     fn numeric_parameter<'a>(&self, key: &'a str) -> Result<&'a str> {
         let (kind, key) = match self.model_type.as_str() {
             "d" => ("diode", diode_parameter(key)?),
-            "r" | "res" => (
-                "resistor",
-                match key {
-                    "r" | "res" => "res",
-                    "rsh" | "dl" | "dw" | "defw" | "sw_et" | "isnoisy" | "noise" | "kf" | "af"
-                    | "ef" => key,
-                    "w" => "defw",
-                    "short" | "narrow" | "dlr" => key,
-                    "tc1" | "tc1r" => "tc1",
-                    "tc2" | "tc2r" => "tc2",
-                    "tnom" | "tref" => "tnom",
-                    _ => return Err(error(format!("unsupported resistor model parameter {key}"))),
-                },
-            ),
-            "c" => {
-                if !matches!(
-                    key,
-                    "cap" | "cj" | "cjsw" | "tc1" | "tc2" | "tnom" | "defw" | "short" | "narrow"
-                ) {
-                    return Err(error(format!(
-                        "unsupported capacitor model parameter {key}"
-                    )));
-                }
-                ("capacitor", key)
+            kind @ ("r" | "res" | "c") => {
+                let name = if kind == "c" { "capacitor" } else { "resistor" };
+                let (canonical, _) = passive_parameter(kind, key)
+                    .ok_or_else(|| error(format!("unsupported {name} model parameter {key}")))?;
+                (name, canonical)
             }
             "csw" => {
                 if !matches!(key, "ron" | "roff" | "it" | "ih") {
@@ -2848,6 +2799,11 @@ pub struct SpiceDeck {
     pub model_bin_bounds: BTreeMap<String, [f64; 4]>,
     pub model_origins: BTreeMap<String, SourceLine>,
     pub option_origins: BTreeMap<String, SourceLine>,
+    // A native descriptor may be loaded after hierarchy and bin selection.
+    // Keep only the declaration scopes needed by its untyped operands.
+    model_scopes: BTreeMap<String, expr::ScopedValues>,
+    /// Unrecognized fields retained when a front end installs a bound OSDI card.
+    pub opaque_model_parameters: BTreeMap<String, Vec<(String, String)>>,
     // Local simulator TNOM in Celsius, keyed by qualified OSDI model name.
     osdi_tnom: BTreeMap<String, f64>,
     // Effective lexical defaults for elements, indexed by escaped instance path.
@@ -3235,6 +3191,8 @@ impl SpiceDeck {
             && self.meyer_mos1 == other.meyer_mos1
             && self.options == other.options
             && self.models == other.models
+            && self.model_scopes == other.model_scopes
+            && self.opaque_model_parameters == other.opaque_model_parameters
             && self.model_bin_bounds == other.model_bin_bounds
             && self.osdi_tnom == other.osdi_tnom
             && self.scope_tnom == other.scope_tnom
@@ -3299,6 +3257,9 @@ impl SpiceDeck {
             .and_then(|k| self.models.get_key_value(k))
         {
             local.models.insert(name.clone(), model.clone());
+            if let Some(scope) = self.model_scopes.get(name) {
+                local.model_scopes.insert(name.clone(), scope.clone());
+            }
         }
         if matches!(element.kind, 'm' | 'n') {
             local.libraries.clone_from(&self.libraries);
@@ -4252,27 +4213,49 @@ impl SpiceDeck {
                         use std::collections::btree_map::Entry;
                         let binding = match prepared.entry(key) {
                             Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => entry.insert(
-                                b.prepare_osdi_model(
-                                    &card.model_type,
-                                    &card.numeric,
-                                    &card.strings,
-                                    self.osdi_tnom.get(*model).copied().or(b.tnom),
-                                    element.nodes,
-                                )
-                                .map_err(|e| {
-                                    if card.model_type.eq_ignore_ascii_case("psp103va")
-                                        && e.to_string().contains("unknown OSDI model")
-                                    {
-                                        located(
-                                            loc,
-                                            error(format!("{e}, run `zams pdk install sg13g2`")),
-                                        )
+                            Entry::Vacant(entry) => {
+                                let bound;
+                                let card = if card.strings.iter().any(|(key, _)| key != "version") {
+                                    if let Some((lib, descriptor)) = b.model_descriptor(card)? {
+                                        bound = self.project_descriptor(
+                                            key,
+                                            lib,
+                                            descriptor,
+                                            |warning, _| {
+                                                eprintln!("warning: {warning}");
+                                            },
+                                        )?;
+                                        &bound
                                     } else {
-                                        located(loc, e)
+                                        card
                                     }
-                                })?,
-                            ),
+                                } else {
+                                    card
+                                };
+                                entry.insert(
+                                    b.prepare_osdi_model(
+                                        &card.model_type,
+                                        &card.numeric,
+                                        &card.strings,
+                                        self.osdi_tnom.get(*model).copied().or(b.tnom),
+                                        element.nodes,
+                                    )
+                                    .map_err(|e| {
+                                        if card.model_type.eq_ignore_ascii_case("psp103va")
+                                            && e.to_string().contains("unknown OSDI model")
+                                        {
+                                            located(
+                                                loc,
+                                                error(format!(
+                                                    "{e}, run `zams pdk install sg13g2`"
+                                                )),
+                                            )
+                                        } else {
+                                            located(loc, e)
+                                        }
+                                    })?,
+                                )
+                            }
                         };
                         if card.model_type.eq_ignore_ascii_case("bsimcmg_va") {
                             zams_osdi::mos::fin_geometry(

@@ -28,7 +28,7 @@ pub(super) struct Models {
     pub(super) resistor_nominals: BTreeMap<String, (f64, f64)>,
     pub(super) capacitor_nominals: BTreeMap<String, (f64, f64)>,
     devices: BTreeMap<String, BTreeMap<String, Geometry>>,
-    warned_models: HashSet<String>,
+    pub(super) warnings: BTreeSet<String>,
     pub(super) legacy_resistor_offsets: bool,
 }
 
@@ -122,9 +122,7 @@ impl Models {
                     zams_solve::ResistorGeometry::DL_WARNING
                 ),
             );
-            if self.warned_models.insert(warning.clone()) {
-                let _ = writeln!(std::io::stderr(), "warning: {warning}");
-            }
+            self.warnings.insert(warning);
         }
         assignments
             .into_iter()
@@ -134,12 +132,17 @@ impl Models {
                     ignored.push(field);
                     return Ok(());
                 }
-                let field = if resistor {
-                    resistor::model_field(&field)?
-                } else {
-                    capacitor::model_field(&field)?
+                let kind = if resistor { "r" } else { "c" };
+                let Some((field, ty)) = zams_solve::passive_parameter(kind, &field) else {
+                    // Unknown operands remain on the declaration, never in the numeric environment.
+                    return Ok(());
                 };
-                let x = frame.scope.value(&expr, key.named(field))?;
+                let x = frame
+                    .scope
+                    .value(zams_solve::ModelToken::lex(&expr).text(), key.named(field))?;
+                let x = ty
+                    .numeric(x)
+                    .ok_or_else(|| format!("expected integer model parameter {field}, got {x}"))?;
                 model.insert(field.into(), x);
                 Ok(())
             })
@@ -152,9 +155,7 @@ impl Models {
                     ignored.join(", ")
                 ),
             );
-            if self.warned_models.insert(warning.clone()) {
-                let _ = writeln!(std::io::stderr(), "warning: {warning}");
-            }
+            self.warnings.insert(warning);
         }
 
         let scope = frames.last().unwrap().scope;

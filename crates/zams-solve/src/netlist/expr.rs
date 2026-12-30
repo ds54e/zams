@@ -168,9 +168,10 @@ impl std::ops::DerefMut for Definitions {
 }
 
 /// Immutable bindings shared by declarations, instances and primitive cache keys.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ScopedValues(Option<Arc<Frame>>);
 
+#[derive(Debug)]
 struct Frame {
     parent: ScopedValues,
     local: Values,

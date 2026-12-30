@@ -17,6 +17,7 @@ mod model_pool;
 use bins::{Bin, BinFamily};
 use expansion::{Compiler, Paths};
 pub(super) use expansion::{ElementView, Expansion};
+pub(super) use model_pool::compact_model;
 use model_pool::ModelPool;
 
 // Reading and dropping nested definitions uses the worker stack. Instance
@@ -1886,16 +1887,6 @@ fn primitive_card(card: &Card) -> bool {
             | b't'
             | b'o'
     )
-}
-
-// Keep bare release identifiers identical to the quoted strings emitted by
-// front ends and their compiled bin caches. OSDI knows the descriptor type.
-fn dotted_release(value: &str) -> bool {
-    let text = value.trim_matches('\'');
-    text.matches('.').count() == 2
-        && text
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // An opaque native model can declare string-valued fields. Preserve literal
