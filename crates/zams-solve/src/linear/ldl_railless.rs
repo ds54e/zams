@@ -65,8 +65,9 @@ enum Pattern {
     Sparse {
         a: CscPattern,
         sources: Vec<usize>,
-        // Column starts and update targets indexed in caller order.
-        col_start: Vec<usize>,
+        // One column prefix per L entry in elimination order. Its end
+        // is the slot for the multiplier produced by that elimination.
+        updates: Vec<std::ops::Range<usize>>,
         row_idx: Vec<u32>,
     },
 }
@@ -264,24 +265,21 @@ impl Plan {
                 l_col_ptr[j + 1] += l_col_ptr[j];
             }
             let mut row_idx = vec![0; l_col_idx.len()];
+            let mut updates = Vec::with_capacity(l_col_idx.len());
             let mut next = parent;
             next.copy_from_slice(&l_col_ptr[..n]);
             for k in 0..n {
                 for &i in &l_col_idx[l_row_ptr[k]..l_row_ptr[k + 1]] {
                     let slot = &mut next[i as usize];
+                    updates.push(l_col_ptr[i as usize]..*slot);
                     row_idx[*slot] = order[k];
                     *slot += 1;
                 }
             }
-            // Use caller coordinates on both sides of the scatter. The
-            // column cursor then needs no inverse permutation per entry.
-            for (k, &j) in order.iter().enumerate() {
-                inverse[j as usize] = l_col_ptr[k];
-            }
             Pattern::Sparse {
                 a,
                 sources,
-                col_start: inverse,
+                updates,
                 row_idx,
             }
         });
@@ -370,7 +368,6 @@ pub struct LdlWorkspace {
     rhs4: Vec<[f64; 4]>,
     // Temporary column view for the up-looking updates.
     col_val: Vec<f64>,
-    next: Vec<usize>,
     factored: bool,
     sparse_ok: bool,
 }
@@ -391,7 +388,6 @@ impl LdlWorkspace {
             y: vec![0.0; cols],
             rhs4: vec![[0.; 4]; plan.n],
             col_val: vec![0.; slots],
-            next: vec![0; cols],
             factored: false,
             sparse_ok: false,
         }
@@ -498,7 +494,6 @@ impl Plan {
             || ws.d_parts.len() != self.n
             || ws.y.len() != cols
             || ws.col_val.len() != slots
-            || ws.next.len() != cols
         {
             return Err(FactorError::SymbolicMismatch);
         }
@@ -574,9 +569,8 @@ impl Plan {
         values: &[f64],
         ws: &mut LdlWorkspace,
     ) -> Result<(), FactorError> {
-        if let Pattern::Sparse { col_start, .. } = &self.pattern {
+        if let Pattern::Sparse { .. } = &self.pattern {
             ws.y.fill(0.);
-            ws.next.copy_from_slice(col_start);
         }
         let mut d_max: f64 = 0.0;
         let mut previous_inv = 0.;
@@ -627,7 +621,7 @@ impl Plan {
                 Pattern::Sparse {
                     a,
                     sources,
-                    col_start,
+                    updates,
                     row_idx,
                 } => {
                     for p in a.col_ptr[k]..a.col_ptr[k + 1] {
@@ -645,8 +639,10 @@ impl Plan {
                     for s in row {
                         let i = self.l_col_idx[s] as usize;
                         let yi = std::mem::take(&mut ws.y[i]);
-                        let slot = ws.next[i];
-                        let start = col_start[i];
+                        // Replay the same prefix on every refactor and
+                        // compensated retry, without mutable column cursors.
+                        let start = updates[s].start;
+                        let slot = updates[s].end;
                         let mut idx = &row_idx[start..slot];
                         let mut vals = &ws.col_val[start..slot];
                         while let Some((r, rest)) = idx.split_first_chunk::<8>() {
@@ -664,7 +660,6 @@ impl Plan {
                         debug_assert_eq!(row_idx[slot] as usize, col);
                         ws.col_val[slot] = l;
                         ws.l_val[s] = l;
-                        ws.next[i] = slot + 1;
                     }
                     if !COMPENSATE {
                         d += tail;
@@ -1276,6 +1271,30 @@ mod tests {
     fn packed_factor_and_solutions_match_at_every_worker_count() {
         let (a, b) = rc(6132, 1e-9, 1.);
         let (plan, values) = symmetric_csc(&a);
+        check_packed_solutions(plan, values, b);
+    }
+
+    #[test]
+    fn sparse_elimination_schedule_is_zero_ulp() {
+        // Cross-links force fill and nonempty scatter prefixes. The small
+        // shunt forces the cancelling final pivot to replay the schedule.
+        let (mut a, b) = rc(137, 1e-9, 0.);
+        for i in 11..a.dim() {
+            a.add(i, i, 0.125);
+            a.add(i - 11, i - 11, 0.125);
+            a.add(i, i - 11, -0.125);
+            a.add(i - 11, i, -0.125);
+        }
+        let (plan, values) = symmetric_csc(&a);
+        let Pattern::Sparse { updates, .. } = &plan.pattern else {
+            panic!("expected sparse updates");
+        };
+        assert_eq!(updates.len(), plan.factor_nnz());
+        assert!(updates.iter().any(|prefix| prefix.len() >= 8));
+        check_packed_solutions(plan, values, b);
+    }
+
+    fn check_packed_solutions(plan: Arc<Plan>, values: Vec<f64>, b: Vec<f64>) {
         let trace = || {
             let mut ws = LdlWorkspace::new(&plan);
             plan.factor_into(&values, &mut ws).unwrap();
