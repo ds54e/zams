@@ -143,6 +143,36 @@ fn matrix_is_a_preview_of_the_full_artifact() {
 }
 
 #[test]
+fn existing_matrix_tracks_resume_and_regrade_without_json() {
+    let deck = "divider\n.subckt cell in out\nR1 in out 1k\n.ends\nVin in 0 1\nXdut in out cell\nR2 out 0 1k\n.op\n.end";
+    let f = Fixture::new(deck);
+    let manifest = r#"{"schema":"zams.study/1","seed":1,"runs":1,"dut":"xdut",
+        "tests":[{"name":"t","netlist":"test.sp","analysis":"dc","capture":["v(out)"]}],
+        "specs":[{"name":"vout","test":"t","calc":"v(out)","min":0.4}]}"#;
+    std::fs::write(f.0.join("s.json"), manifest).unwrap();
+    std::fs::write(f.0.join("loose.json"), manifest.replace("0.4", "0.05")).unwrap();
+    let matrix = || String::from_utf8(f.bytes("out/spec_matrix.csv")).unwrap();
+    f.run(&["study", "run", "s.json", "--out", "out", "--json"], 0);
+    assert!(matrix().contains("PASS"));
+
+    std::fs::write(f.0.join("test.sp"), deck.replace("out 0 1k", "out 0 100")).unwrap();
+    f.run(&["study", "run", "s.json", "--out", "out", "--resume"], 1);
+    let failed = matrix();
+    assert!(failed.contains("FAIL"));
+    f.run(&["study", "report", "out", "--json"], 1);
+    assert_eq!(failed, matrix());
+
+    f.run(&["study", "report", "out", "--specs", "loose.json"], 0);
+    let passed = matrix();
+    assert!(passed.contains("PASS"));
+    f.run(
+        &["study", "report", "out", "--specs", "loose.json", "--json"],
+        0,
+    );
+    assert_eq!(passed, matrix());
+}
+
+#[test]
 fn sequential_yield_counts_violated_assertions_as_known_failures() {
     let f = Fixture::new("limits\nV1 out 0 2\nR1 out 0 1k\n.tran 1n 2n\n.assert v(out) 1\n.end");
     let doc = parse(&study(&f, "assert", "4", "64", "v(out) < 3", &[], 1));

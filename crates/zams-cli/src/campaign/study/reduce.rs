@@ -179,6 +179,9 @@ pub(super) fn report(
                 .transpose()
         })
         .collect::<std::io::Result<Vec<_>>>()?;
+    let matrix_path = dir.join("spec_matrix.csv");
+    let json_output = crate::outcome::json();
+    let publish_matrix = json_output || matrix_path.try_exists().map_err(crate::outcome::output)?;
     let mut matrix = Vec::new();
     let columns="point,corner,temp_c,spec,min,max,trials,passed,yield,ci_lo,ci_hi,confidence,mean,sigma,cpk,worst_margin,unresolved,coverage,soa,layout,verdict";
     let mut matrix_csv = format!("{columns}\n");
@@ -289,7 +292,7 @@ pub(super) fn report(
             let location = &snapshots[test].points[indices[test]];
             let temp = sample_temp(&s.tests[test], location, &l.calc);
             let summary = format!("{{{}{}}}", v.json(l), sample_field(temp));
-            if crate::outcome::json() {
+            if publish_matrix {
                 let fields = crate::machine::object(&summary)?;
                 let [lo, hi] = super::super::stop::interval(v.trials, v.passed, v.unresolved, 0.05);
                 let verdict = if v.passed + v.unresolved < v.trials {
@@ -342,7 +345,9 @@ pub(super) fn report(
                     ]
                     .join(",")
                 };
-                matrix.push(format!("[{}]", row(true)));
+                if json_output {
+                    matrix.push(format!("[{}]", row(true)));
+                }
                 matrix_csv.push_str(&row(false));
                 matrix_csv.push('\n');
             }
@@ -449,11 +454,13 @@ pub(super) fn report(
             .map_err(crate::outcome::output)?;
         crate::outcome::artifact(&path, &path, true).map_err(crate::outcome::output)?;
     }
-    if crate::outcome::json() {
-        let path = dir.join("spec_matrix.csv");
-        zams_cli::publish::write_atomic_synced(&path, matrix_csv.as_bytes())
+    if publish_matrix {
+        zams_cli::publish::write_atomic_synced(&matrix_path, matrix_csv.as_bytes())
             .map_err(crate::outcome::output)?;
-        crate::outcome::artifact(&path, &path, true).map_err(crate::outcome::output)?;
+        crate::outcome::artifact(&matrix_path, &matrix_path, true)
+            .map_err(crate::outcome::output)?;
+    }
+    if json_output {
         writeln!(
             crate::outcome::stdout(),
             r#"{},"runs":[{{"analysis":"spec_matrix","columns":[{}],"rows":[{}]}}]}}"#,

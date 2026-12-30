@@ -349,7 +349,8 @@ failure exits 1.
 ## Study spec matrix
 
 `study run` and `study report` with `--json` add a `spec_matrix` table in
-`runs` and publish all rows in `spec_matrix.csv`. The stored `report.json`
+`runs` and publish all rows in `spec_matrix.csv`. Later runs and reports
+refresh an existing matrix even without `--json`. The stored `report.json`
 retains its existing format. Each point and spec has a row with limits,
 counts, yield, marginal 95% exact bounds, mean, population sigma, Cpk,
 worst margin and verdict. Coverage is the resolved fraction. SOA is
