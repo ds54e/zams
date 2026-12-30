@@ -30,6 +30,46 @@ fn sine() -> Bench {
 }
 
 #[test]
+fn report_only_keeps_unresolved_jitter_without_masking_deck_measurements() {
+    let b = sine();
+    let run = || b.cosim_top("dut.sp", "dut", &["--no-wave", "--noise-scale", "0"]);
+    let binding = super::expect_code(run(), 5);
+    b.put(
+        "map.json",
+        &SINE_MAP.replace(r#""report":{"#, r#""report":{"report_only":true,"#),
+    );
+    let out = run();
+    let err = String::from_utf8_lossy(&out.stderr);
+    for metric in ["period", "c2c", "tie"] {
+        assert!(
+            err.contains(&format!(
+                "jitter_{metric}_sigma_excess_s: INCONCLUSIVE (report only)"
+            )),
+            "{err}"
+        );
+    }
+    let report = super::expect_code(out, 0);
+    assert_eq!(values(&binding), values(&report));
+    assert_eq!(
+        values(&report)["jitter_period_sigma_excess_s"],
+        "unresolved"
+    );
+    let csv = super::expect_code(mc(&b, "1", "1", &["--noise-scale", "0"]), 0);
+    assert_eq!(rows(&csv)[0]["status"], "ok");
+
+    let deck = std::fs::read_to_string(b.0.join("dut.sp")).unwrap();
+    b.put(
+        "dut.sp",
+        &deck.replace(".end", ".meas tran missing when v(diff)=100\n.end"),
+    );
+    let out = run();
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .any(|line| line == "missing: INCONCLUSIVE"));
+    super::expect_code(out, 5);
+}
+
+#[test]
 fn jitter_checkpoint_requires_the_same_measurement() {
     let b = sine();
     let map = SINE_MAP.replace("falling", "rising");

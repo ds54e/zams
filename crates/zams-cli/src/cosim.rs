@@ -2906,7 +2906,7 @@ impl Session {
                 .values
                 .extend(measured.report(floor.as_ref().unwrap_or(measured)));
         }
-        result.unresolved(start..result.values.len());
+        result.unresolved(start..result.values.len(), !self.map.report_only);
         Ok(result)
     }
 
@@ -3033,15 +3033,14 @@ impl TrialResult {
             crate::outcome::check(check);
         }
     }
-    fn unresolved(&mut self, range: std::ops::Range<usize>) {
+    fn unresolved(&mut self, range: std::ops::Range<usize>, binding: bool) {
         for (name, value) in &self.values[range] {
             if value.is_none() {
-                self.unresolved_scalars = true;
-                self.checks.push(crate::outcome::Check::new(
-                    name,
-                    "measurement",
-                    crate::Exit::Inconclusive,
-                ));
+                self.unresolved_scalars |= binding;
+                let mut check =
+                    crate::outcome::Check::new(name, "measurement", crate::Exit::Inconclusive);
+                check.binding = binding;
+                self.checks.push(check);
             }
         }
     }
@@ -4036,7 +4035,10 @@ fn exchange(
             event_hash: log.hash,
         };
         if !floor_only {
-            scalars.unresolved(0..scalars.values.len() - 4 * circuit.scalars.timing.len());
+            scalars.unresolved(
+                0..scalars.values.len() - 4 * circuit.scalars.timing.len(),
+                true,
+            );
         }
         Ok(scalars)
     })();
