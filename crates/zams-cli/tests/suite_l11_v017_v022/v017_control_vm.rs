@@ -1289,6 +1289,35 @@ fn control_native_tran_readings_and_raw_match_deck_run() {
 }
 
 #[test]
+fn issue_1469_alter_respects_grouped_source_terminals() {
+    let b = Bench::new();
+    for (spec, edit, expected) in [
+        ("AC 1 SIN(0 1 1meg)", "= 3", [1.5, 0.5]),
+        ("1", "= 3", [1.5, 0.]),
+        ("1 AC 1", "= 3", [1.5, 0.5]),
+        ("AC 1", "ac = 3", [0., 1.5]),
+    ] {
+        b.run(&format!(
+            "* grouped terminals
+V1 (in 0) {spec}
+Vref ref 0 AC 1
+R1 in out 1k
+R2 out 0 1k
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let bias=op1.v(out)
+let mag=vm(out)
+echo $&bias $&mag[0] > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
 fn alter_preserves_source_clauses() {
     let b = Bench::new();
     for spec in ["dc=1", "ac 1 dc 5", "PULSE (0 1 1n 1n 1n 10n 20n)"] {

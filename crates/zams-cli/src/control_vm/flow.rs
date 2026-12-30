@@ -310,19 +310,13 @@ fn replace(
         return crate::devices::replace_e_gain(name, tail, &number);
     }
     if !model && kind.starts_with(['v', 'i']) && matches!(param, "" | "dc" | "ac") {
-        let mut tokens = crate::front::tokens(card)?;
-        if tokens.len() < 3 {
-            return Err(format!("malformed source {name}").into());
-        }
+        let ([p, n], rhs) = crate::front::source_prefix(tail)?;
+        let mut tokens = crate::front::comma_fields(rhs)?;
         // AC and DC may be in either order. Preserve AC phase, waveform
         // arguments (including "PULSE (...)") and trailing source modifiers.
         let clause = if param == "ac" { "ac" } else { "dc" };
-        let position = |tokens: &[&str], key: &str| {
-            tokens[3..]
-                .iter()
-                .position(|v| v.eq_ignore_ascii_case(key))
-                .map(|i| i + 3)
-        };
+        let position =
+            |tokens: &[&str], key: &str| tokens.iter().position(|v| v.eq_ignore_ascii_case(key));
         for key in ["ac", "dc"] {
             if let Some(i) = position(&tokens, key) {
                 if tokens.get(i + 1) == Some(&"=") {
@@ -335,22 +329,21 @@ fn replace(
         } else if clause == "ac" {
             let at = tokens
                 .windows(2)
-                .skip(3)
                 .position(|w| w[1] == "=")
-                .map_or(tokens.len(), |i| i + 3);
+                .unwrap_or(tokens.len());
             tokens.splice(at..at, ["ac", &number]);
-        } else if tokens.get(3).is_none_or(|v| {
+        } else if tokens.first().is_none_or(|v| {
             v.eq_ignore_ascii_case("ac")
                 || matches!(
                     v.split('(').next().unwrap().to_ascii_lowercase().as_str(),
                     "pulse" | "pwl" | "sin" | "exp" | "sffm" | "am" | "trnoise" | "trrandom"
                 )
         }) {
-            tokens.splice(3..3, ["dc", &number]);
+            tokens.splice(0..0, ["dc", &number]);
         } else {
-            tokens[3] = &number;
+            tokens[0] = &number;
         }
-        return Ok(tokens.join(" "));
+        return Ok(format!("{name} {p} {n} {}", tokens.join(" ")));
     }
     // The short value names are device-specific. In particular, L is a
     // geometry parameter on MOSFETs, resistors and capacitors.
