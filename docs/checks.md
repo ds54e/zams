@@ -165,8 +165,10 @@ alias for `masks`. A file can hold both `measurements` and a channel.
 The `_db` forms take an array of masks with `hz`. Frequencies must lie in the
 measured band. Pulse and eye masks also require Nyquist in that band.
 Voltages assume a 1 V incident step at matched ports, with a
-linear edge of `rise_s`. Aggressors switch in step with the victim and are
-sampled at its peak.
+linear edge of `rise_s`. Each path's voltage and fit uncertainty scale by
+`sqrt(Zout/Zin)` using its port references. Loss and crosstalk in dB use
+the scattering parameters directly. Aggressors switch in step with the
+victim and are sampled at its peak.
 
 Each interval widens the model value by the fit error of its path. That error
 is the largest deviation at any file frequency, or the -60 dB fit limit if

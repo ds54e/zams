@@ -709,7 +709,7 @@ pub(crate) fn fit_standalone(path: &Path, text: &str, ports: usize) -> Result<Pa
 /// A fitted network with the measured band and the accuracy of the fit there.
 pub(crate) struct BoundedFit {
     pub model: PassiveModel,
-    /// Reference resistance in ohms for each physical port.
+    /// Reference resistance of each physical port, in ohms.
     pub references: Vec<f64>,
     /// First and last measured frequency.
     pub band: (f64, f64),

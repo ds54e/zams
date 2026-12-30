@@ -650,6 +650,31 @@ fn channel_crosstalk_closes_the_eye() {
 }
 
 #[test]
+fn channel_voltage_uses_each_paths_port_references() {
+    let dir = Case::new();
+    let (own, cross) = (0.8, 0.15);
+    write_channel(&dir, "pair.s4p", 2, own, cross);
+    let file = dir.0.join("pair.s4p");
+    let data = std::fs::read_to_string(&file).unwrap();
+    let spec = format!(
+        r#""channel":"../pair.s4p","ui_s":{UI:e},"aggressors":[[2,3]],
+        "masks":{{"pulse_peak_v":{{"upper":1.2}},"eye_height_v":{{"lower":0}},
+        "il_nyquist_db":{{"upper":10}},"xtalk_nyquist_db":{{"upper":-10}}}}"#
+    );
+    let equal = result_v2(&check_channel(&dir, &spec, &[]), 0, "PASS");
+    // Double the victim voltage and halve the aggressor voltage.
+    std::fs::write(&file, data.replacen("R 50", "R 25 100 400 50", 1)).unwrap();
+    let text = result_v2(&check_channel(&dir, &spec, &[]), 1, "FAIL");
+    let (lo, hi) = finding(&equal, "pulse_peak_v");
+    assert_eq!(finding(&text, "pulse_peak_v"), (2. * lo, 2. * hi));
+    let open = 2. * own * (1. - 2. * (-UI / TAU).exp()) - 0.5 * cross;
+    assert_exact(&text, "eye_height_v", open, 0.06);
+    for metric in ["il_nyquist_db", "xtalk_nyquist_db[2,3]"] {
+        assert_eq!(finding(&equal, metric), finding(&text, metric));
+    }
+}
+
+#[test]
 fn channel_flag_overrides_the_document() {
     let dir = Case::new();
     write_channel(&dir, "lp.s2p", 1, 1., 0.);

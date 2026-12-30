@@ -191,13 +191,6 @@ fn loss(gain: f64, error: f64) -> Result<(f64, f64)> {
     Ok((db(gain + error), db(gain - error)))
 }
 
-/// Scattering response and conversion to volts for a 1 V incident wave.
-struct VoltagePath {
-    kernel: StepKernel,
-    scale: f64,
-    error_v: f64,
-}
-
 /// Bit response cursors of one path, taken at the victim's sampling phase.
 struct Cursors {
     /// `Σ|h_k|`, including the main cursor of the victim.
@@ -236,7 +229,7 @@ fn harmonics(band: f64, ui: f64) -> f64 {
     }
 }
 
-/// Sum the cursors and bound the effect of a fit error of at most `error_v` at
+/// Sum the cursors and bound the effect of a fit error of at most `error` at
 /// every frequency up to `band` hertz.
 ///
 /// The spectrum of the sampled error is the error times the aliased bit
@@ -244,8 +237,15 @@ fn harmonics(band: f64, ui: f64) -> f64 {
 /// terms plus 2/(πj) for each further pair, which bounds the root sum square
 /// of the cursor errors. Cauchy-Schwarz bounds their absolute sum over
 /// every sampled cursor, including small model values.
-fn cursors(path: &VoltagePath, sample: f64, ui: f64, rise: f64, band: f64) -> Result<Cursors> {
-    let k = &path.kernel;
+fn cursors(
+    k: &StepKernel,
+    volts: f64,
+    sample: f64,
+    ui: f64,
+    rise: f64,
+    error: f64,
+    band: f64,
+) -> Result<Cursors> {
     // Anchor the grid at the actual peak. Reconstructing it from the
     // earliest cursor can round across a feedthrough discontinuity.
     let offset = ((k.delay() - sample) / ui).ceil();
@@ -253,7 +253,7 @@ fn cursors(path: &VoltagePath, sample: f64, ui: f64, rise: f64, band: f64) -> Re
     if !offset.is_finite() || offset.abs() >= (1_u64 << 52) as f64 {
         return Err("cannot resolve cursor phase".into());
     }
-    let tail = |i: usize| path.scale * k.bit_tail(at(i), ui, rise);
+    let tail = |i: usize| volts * k.bit_tail(at(i), ui, rise);
     let count = settled(tail, SETTLED);
     let mut sum = 0.;
     for i in 0..count {
@@ -261,9 +261,9 @@ fn cursors(path: &VoltagePath, sample: f64, ui: f64, rise: f64, band: f64) -> Re
     }
     let alias = (2. + harmonics(band, ui)) * std::f64::consts::FRAC_2_PI;
     Ok(Cursors {
-        sum: path.scale * sum,
+        sum: volts * sum,
         tail: tail(count),
-        error: (count.max(1) as f64).sqrt() * path.error_v * alias,
+        error: (count.max(1) as f64).sqrt() * error * alias,
         count,
     })
 }
@@ -414,27 +414,25 @@ impl Eye {
     fn new(spec: &ChannelSpec, fit: &BoundedFit, thru: (usize, usize), ui: f64) -> Result<Self> {
         let rise = spec.rise.unwrap_or(0.);
         let band = fit.band.1;
-        let path = |(output, input): (usize, usize)| -> Result<VoltagePath> {
-            let (output, input) = (output - 1, input - 1);
-            // A power wave of amplitude a has voltage a√R. Take the roots
-            // before dividing to avoid overflow in the impedance ratio.
-            let scale = fit.references[output].sqrt() / fit.references[input].sqrt();
-            Ok(VoltagePath {
-                kernel: fit.model.step_kernel(output, input)?,
-                scale,
-                error_v: scale * fit.error[output * fit.model.ports() + input],
-            })
+        let path = |(output, input): (usize, usize)| -> Result<(StepKernel, f64, f64)> {
+            let (out, src) = (output - 1, input - 1);
+            // S relates power waves. A 1 V incident wave launches 1/sqrt(Zin)
+            // and the matched receiver converts its wave back with sqrt(Zout).
+            let volts = fit.references[out].sqrt() / fit.references[src].sqrt();
+            let error = volts * fit.error[out * fit.model.ports() + src];
+            Ok((fit.model.step_kernel(out, src)?, volts, error))
         };
-        let signal = path(thru)?;
-        let (sample, main) = signal.kernel.bit_peak(ui, rise)?;
-        let main = signal.scale * main;
-        let near = sample_error(signal.error_v, ui, band);
-        let victim = cursors(&signal, sample, ui, rise, band)?;
+        let (kernel, volts, error) = path(thru)?;
+        let (sample, main) = kernel.bit_peak(ui, rise)?;
+        let main = volts * main;
+        let near = sample_error(error, ui, band);
+        let victim = cursors(&kernel, volts, sample, ui, rise, error, band)?;
         // h0 - Σ_{k≠0}|h_k|, with the main cursor counted once in the sum.
         let mut height = 2. * main - victim.sum;
         let (mut tail, mut width, mut count) = (victim.tail, victim.error, victim.count);
         for &aggressor in &spec.aggressors {
-            let c = cursors(&path(aggressor)?, sample, ui, rise, band)?;
+            let (kernel, volts, error) = path(aggressor)?;
+            let c = cursors(&kernel, volts, sample, ui, rise, error, band)?;
             height -= c.sum;
             tail += c.tail;
             width += c.error;
