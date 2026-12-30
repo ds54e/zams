@@ -165,6 +165,9 @@ impl<'a> Island<'a> {
     // Deck probes are local even when several islands have the same node.
     // Single-ended selections share the map's per-node waveform column.
     pub fn observe_deck(&mut self) -> Result<Vec<(String, [Node; 2])>> {
+        if self.deck.save_currents() {
+            return Err(".option savecurrents: cosim recordings support only voltages".into());
+        }
         let saves = &self.deck.saves;
         if saves.has_wildcards() {
             return Err("cosim requires explicit voltages for .save, .print and .probe".into());

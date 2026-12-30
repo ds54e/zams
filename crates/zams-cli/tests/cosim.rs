@@ -4464,6 +4464,37 @@ fn issue_1117_deck_outputs_use_the_committed_coupled_waveform() {
 }
 
 #[test]
+fn cosim_rejects_enabled_savecurrents_before_recording() {
+    let b = Bench::new();
+    b.put("dut.sv", "module sar(output wire q); assign q=1; endmodule");
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
+    );
+    let run = |options| {
+        b.put(
+            "dut.sp",
+            &format!("Recording\nVdd vdd 0 1\nRpad pad 0 1k\n{options}\n.tran 1p 4p\n.end"),
+        );
+        b.cosim("dut.sp", &["--digital-backend", "icarus", "--json"])
+    };
+    for options in [
+        ".option savecurrents",
+        ".options savecurrents=on\n.save v(pad)",
+    ] {
+        let report = json::parse(&expect_code(run(options), 3));
+        let message = report["diagnostics"].array()[0]["message"].string();
+        assert!(message.contains("savecurrents") && message.contains("only voltages"));
+        assert!(!b.0.join("cosim.xwf2").exists());
+    }
+    expect_code(
+        run(".option savecurrents\n.options savecurrents=off\n.save v(pad)"),
+        0,
+    );
+    assert!(b.wave("cosim.xwf2").labels().iter().any(|s| s == "v(pad)"));
+}
+
+#[test]
 fn dense_measurements_and_final_probes_survive_grid_changes_and_restore() {
     let b = Bench::new();
     b.put(
