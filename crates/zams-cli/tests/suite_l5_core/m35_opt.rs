@@ -892,3 +892,30 @@ fn m35_1_divider_gradient_against_centered_difference() {
         assert!(relative <= 2.3e-9, "{load} ohm load: {relative:e}");
     }
 }
+
+#[test]
+fn design_resistor_includes_enclosing_parallel_copies() {
+    for (inner, local) in [(1, 1), (3, 1), (3, 2)] {
+        let body = format!(
+            "V1 in 0 1
+X1 in out outer m=2
+.subckt outer a b
+X2 a b inner m={inner}
+.ends
+.subckt inner a b
+R1 a b {{rr}} m={local}
+.ends
+RL out 0 10k"
+        );
+        let (r, fd) = resistor_fd(&body, &["rr", "--probe", "v(out)"]);
+        assert_eq!(r.methods, ["adjoint"]);
+        let copies = f64::from(2 * inner * local);
+        let expected = -10_000. * copies / (10_000. * copies + 1000.).powi(2);
+        let d = r.columns[0][0];
+        assert!(
+            (d / expected - 1.).abs() < 1e-8,
+            "{body}: {d} vs {expected}"
+        );
+        assert!((d / fd - 1.).abs() < 1e-8, "{body}: {d} vs {fd}");
+    }
+}

@@ -71,9 +71,8 @@ impl Request<'_> {
         } else {
             load_single_deck(self.path, &flags, false, Some(self.analysis))?
         };
-        // The card stencil differentiates the already scaled R arguments.
-        // Keep the solver axes in those same effective ohms. Ordinary sens
-        // restores nominal ohms here and includes the scale in its derivative.
+        // The stencil sees R after local scaling. Keep only the solver's
+        // per-copy coordinate for multipliers inherited from X calls.
         deck.rf.resistor_nominals.clear();
         deck.retain_zero_capacitance = matches!(self.analysis, "ac" | "tran");
         if let Some(depth) = flags.get("--diffusion-depth") {
@@ -506,7 +505,12 @@ fn difference(a: &LoadedDeck, b: &LoadedDeck, span: f64) -> Option<Column> {
                 }
                 _ => return None,
             };
-            let delta = scalar(hi).ok()? - scalar(lo).ok()?;
+            let mut delta = scalar(hi).ok()? - scalar(lo).ok()?;
+            // Hierarchy expansion divides scalar R by the inherited M, but
+            // the solver differentiates the resistance of one copy.
+            if x.kind == 'r' && x.args.len() == 1 {
+                delta *= x.multiplier;
+            }
             if delta != 0. && d.insert(name.to_ascii_lowercase(), delta / span).is_some() {
                 return None;
             }
