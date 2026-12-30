@@ -1701,9 +1701,9 @@ fn spice_batch_card<'a>(
 
 // Use the same SPICE card for an up-front analysis and a metric selected
 // after reading the deck. Source bias is a separate choice.
-fn table_analysis(analysis: &str) -> &str {
+pub(crate) fn table_analysis(analysis: &str) -> &str {
     match analysis {
-        "sens" | "dcmatch" | "op" => "dc",
+        "sens" | "dcmatch" => "dc",
         "acmatch" | "ac-sens" => "ac",
         "hbmatch" => "hb",
         "settling" | "oscillator" => "tran",

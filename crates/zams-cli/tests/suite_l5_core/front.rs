@@ -9840,7 +9840,11 @@ Vg g 0 {bias}
     let run = |threads| output(deck.run("gm-id", &["--threads", threads, "--instance", "M1"]));
     let csv = run("1");
     assert_eq!(csv, run("20"));
-    assert_eq!(csv, output(deck.run("op", &[])));
+    assert_eq!(csv, output(deck.run("dc", &[])));
+    // Only the DC table defines bias. An independent OP needs a nominal value.
+    let op = deck.run("op", &[]);
+    assert_eq!(op.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&op.stderr).contains("undefined parameter bias"));
     assert!(csv.starts_with("corners,bias,instance,gm_S"), "{csv}");
     assert_eq!(csv.lines().count(), 4);
     assert!(csv.contains("\n0,-0,"), "{csv}");
@@ -9858,6 +9862,99 @@ Vg g 0 {bias}
         assert!(!bad.status.success() && bad.stdout.is_empty());
         assert!(String::from_utf8_lossy(&bad.stderr).contains("gm-id requires a .dc"));
     }
+}
+
+#[test]
+fn dc_data_leaves_operating_points_and_studies_at_nominal() {
+    let nominal = "reference
+.param code=0 rload=100
+V1 in 0 2
+R1 in out {1k+10*code}
+R2 out 0 {rload}
+.op";
+    let d = Deck::new(&format!(
+        "{nominal}\n.data cases rload\n1k\n.enddata\n.dc data=cases\n.end"
+    ));
+    d.write("control.sp", nominal);
+    assert_eq!(
+        output(d.run("dc", &["--probe", "v(out)"])),
+        "cases,rload,v(out)\n0,1000,1\n"
+    );
+    let mc = ["--runs", "1", "--probe", "v(out)", "--analysis", "op"];
+    for (cmd, args) in [("op", &[][..]), ("mc", &mc[..]), ("mc", &mc[..4])] {
+        assert_eq!(
+            output(d.run(cmd, args)),
+            output(d.run_netlist("control.sp", cmd, args))
+        );
+    }
+    let mixed = nominal.replace("reference", MIXED_CONTROL_HEADER);
+    d.write(
+        "mixed.scs",
+        &format!("{mixed}\n.data cases rload\n1k\n.enddata\n.dc data=cases\n.end"),
+    );
+    d.write("control.scs", &mixed);
+    assert_eq!(
+        output(d.run_netlist("mixed.scs", "op", &[])),
+        output(d.run_netlist("control.scs", "op", &[]))
+    );
+    d.write(
+        "targets.json",
+        r#"{"deck":"test.sp","analysis":"op",
+        "specs":[{"metric":"v(out)","min":0.9,"max":1.1}]}"#,
+    );
+    for (kind, plan) in [
+        (
+            "trim",
+            r#"{"deck":"test.sp","analysis":"op","probe":"v(out)",
+            "code_param":"code","code_min":0,"code_max":15,"target":1,"tol":0.02}"#,
+        ),
+        (
+            "faults",
+            r#"{"deck":"test.sp","analysis":"op","probe":"v(out)",
+            "detect_delta":0.3,"min_coverage":1,
+            "faults":[{"name":"short","kind":"short_to_gnd","node":"out"}]}"#,
+        ),
+        (
+            "center",
+            r#"{"schema":"zams.center/1","design_axes":["code"],"initial":[0],
+            "bounds":[[0,15]],"grid_step":[0],"radius":0.25,"radius_min":0.001,
+            "max_steps":8,"max_evals":64,"surfaces":[{"spec_name":"deck:targets.json",
+            "surface_id":0,"beta":0,"gradient":[0]}]}"#,
+        ),
+    ] {
+        d.write("plan.json", plan);
+        let run = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&d.0)
+            .args(["study", kind, "plan.json"])
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(1), "{kind}: {run:?}");
+    }
+}
+
+#[test]
+fn noise_sensitivity_uses_its_own_data_rows() {
+    let circuit = "noise rows
+.param rr=1k
+V1 in 0 DC 0 AC 1
+R1 in o {rr}
+C1 o 0 1n
+R2 o 0 10k
+.noise v(o) V1 lin 1 100k 100k";
+    let d = Deck::new(&format!(
+        "{circuit} sweep data=d\n.data d rr\n1k\n3k\n.enddata"
+    ));
+    d.write("step.sp", &format!("{circuit}\n.step rr list 1k 3k"));
+    let args = ["--analysis", "noise", "--probe", "v(o)", "--start", "100k"];
+    let csv = output(d.run("sens", &args));
+    let rows: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .map(|line| line.split_once(',').unwrap().1)
+        .collect();
+    let control = output(d.run_netlist("step.sp", "sens", &args));
+    assert_eq!(csv.matches(r#""r1""#).count(), 2, "{csv}");
+    assert!(rows.into_iter().eq(control.lines().skip(1)), "{csv}");
 }
 
 #[test]

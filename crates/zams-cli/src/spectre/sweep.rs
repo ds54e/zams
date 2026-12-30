@@ -1093,11 +1093,7 @@ fn take_spice_table(
             source: Some(l.origin.clone()),
         })
         .collect();
-    let analysis = match wanted {
-        "op" | "dcmatch" => "dc",
-        "acmatch" => "ac",
-        other => other,
-    };
+    let analysis = crate::cards::table_analysis(wanted);
     let rows = crate::rows::hspice(&mut spice, Some(analysis), single)?;
     let mut remaining = spice.into_iter().peekable();
     lines.retain_mut(|line| {
