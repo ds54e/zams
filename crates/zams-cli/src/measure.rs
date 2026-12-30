@@ -449,7 +449,7 @@ impl Edge {
             to,
         })
     }
-    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<(f64, f64)> {
+    fn hit(&self, arc: SignalArc, count: &mut u64, dc_scale: f64) -> Option<(f64, f64)> {
         let direction = match self.direction.as_str() {
             "rise" => Some(Direction::Rise),
             "fall" => Some(Direction::Fall),
@@ -461,6 +461,7 @@ impl Edge {
             direction,
             self.delay,
             self.to,
+            dc_scale,
         )?;
         zams_cli::crossing_contract::select_occurrence(count, self.count).then_some((hit, residual))
     }
@@ -1072,6 +1073,9 @@ impl Measure {
 
     fn bind(&self, c: &Circuit, deck: Option<&LoadedDeck>) -> Result<Reading<'_>> {
         let mut reading = self.unbound();
+        if let Some(dc) = deck.and_then(|d| d.dc.as_ref()) {
+            reading.accumulator.dc_scale = dc.start.abs().max(dc.stop.abs());
+        }
         if let Some(par) = &self.par {
             reading.par_inputs = par
                 .inputs
@@ -1122,6 +1126,7 @@ impl Measure {
         Accumulator {
             spec: self,
             prev: None,
+            dc_scale: 0.,
             invalid_time: None,
             result: None,
             voltage_scale: None,
@@ -1411,6 +1416,7 @@ impl VoltageScale {
 pub(crate) struct Accumulator<'a> {
     spec: &'a Measure,
     prev: Option<Sample>,
+    dc_scale: f64,
     // A malformed coordinate or contributing sample invalidates the stream
     // and must also prevent the partial result from being checkpointed.
     invalid_time: Option<&'static str>,
@@ -2057,7 +2063,7 @@ impl Accumulator<'_> {
             }
             return None;
         }
-        edge.hit(arc, &mut self.counts[i])
+        edge.hit(arc, &mut self.counts[i], self.dc_scale)
     }
 
     fn find(&mut self, arc: SignalArc, at: f64, component: Component) -> Option<f64> {
@@ -2072,6 +2078,10 @@ impl Accumulator<'_> {
         let SignalArc { t0, t, x, y, .. } = arc;
         if !self.valid_interval(t0, t) {
             return;
+        }
+        // Replayed DC vectors can arrive without a declared sweep.
+        if matches!(arc.kind, ArcKind::Dc) {
+            self.dc_scale = self.dc_scale.max(t0.abs()).max(t.abs());
         }
         match &self.spec.kind {
             Kind::Param(..) => (),

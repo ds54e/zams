@@ -757,6 +757,7 @@ impl SignalArc {
         direction: Option<Direction>,
         delay: f64,
         to: f64,
+        dc_scale: f64,
     ) -> Option<(f64, f64)> {
         if !self.defined() {
             return None;
@@ -769,8 +770,8 @@ impl SignalArc {
         let (chord, threshold) = self.crossing_chord(level, component);
         let (mut hit, mut residual) = chord.crossing(threshold);
         // A decimal limit and an interpolated crossing can round apart on
-        // the scale of the coordinate, especially on an offset sweep. Keep
-        // the one-ulp guard and cap the allowance relative to the chord so
+        // the scale of the coordinate, especially on an offset sweep.
+        // Cap the allowance relative to the chord so
         // sub-ulp crossings on very short steps remain distinguishable.
         let roundoff = |limit: f64| {
             let span = (self.t - self.t0).abs();
@@ -788,14 +789,18 @@ impl SignalArc {
             residual = 0.;
         }
         if hit > to || (hit == to && residual > 0.) {
-            // A DC grid point can round one ulp past a decimal TO even
-            // when its sample was snapped to the threshold. Apply the
-            // same bounded coordinate check as for an interpolated hit.
-            if (self.y == level && !matches!(self.kind, ArcKind::Dc))
-                || hit.next_down() > to
-                || !self.contains(to)
-                || (hit - to) + residual > roundoff(to)
-            {
+            // Cancellation in start + i * step can put a DC arrival several
+            // ulps above TO. Budget the grid and crossing roundoff in sweep
+            // units, retaining the short-chord cap and the incoming arc.
+            let tolerance = if matches!(self.kind, ArcKind::Dc) {
+                (2. * f64::EPSILON * dc_scale).min(f64::EPSILON.sqrt() * (self.t - self.t0).abs())
+            } else {
+                if self.y == level || hit.next_down() > to {
+                    return None;
+                }
+                roundoff(to)
+            };
+            if !self.contains(to) || (hit - to) + residual > tolerance {
                 return None;
             }
             hit = to;

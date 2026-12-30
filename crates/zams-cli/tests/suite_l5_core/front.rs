@@ -18488,6 +18488,24 @@ fn issue_0915_transient_export_perturbs_the_flattened_stamp_in_card_units() {
 }
 
 #[test]
+fn issue_1563_dc_when_accepts_rounded_arrivals_on_an_offset_grid() {
+    let deck = Deck::new(
+        "offset grid
+V1 o 0 0
+R1 o 0 1k
+.dc V1 -1 1 0.1
+.meas dc x WHEN v(o)=0.7 FROM=-1 TO=0.7
+.meas dc small WHEN v(o)=0.1 FROM=-1 TO=0.1
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    assert_eq!(m["x"].number(), 0.7);
+    // Even with a fused multiply-add the eleventh step is four ulps high.
+    assert_eq!(m["small"].number(), 0.1);
+}
+
+#[test]
 fn issue_1563_dc_when_includes_crossings_at_decimal_window_limits() {
     let deck = Deck::new(
         "absolute value
