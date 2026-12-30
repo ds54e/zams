@@ -2048,7 +2048,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             numeric: Vec::new(),
             strings: Vec::new(),
         };
-        let params = hierarchy::model_assignments(model, rest)
+        let params = hierarchy::model_assignments(model, kind, rest)
             .map_err(|e| located(Some(&location(line)), e))?;
         for (key, value) in params {
             let name = card.numeric_parameter(&key)?;

@@ -953,6 +953,23 @@ impl SpiceTemplate {
             .any(|end| cmd.eq_ignore_ascii_case(end))
     }
 
+    /// SPICE3 interpolation and timestep flags have no effect on the
+    /// fitted line model. Only bare keys in LTRA declarations are flags.
+    pub fn is_ltra_flag(kind: &str, key: &str) -> bool {
+        kind.eq_ignore_ascii_case("ltra")
+            && [
+                "steplimit",
+                "nosteplimit",
+                "lininterp",
+                "quadinterp",
+                "mixedinterp",
+                "truncnr",
+                "truncdontcut",
+            ]
+            .iter()
+            .any(|flag| key.eq_ignore_ascii_case(flag))
+    }
+
     /// A dotless include can also name a current source. Only a single
     /// quoted file or an explicit path disambiguates that spelling.
     pub fn is_include(cmd: &str, args: &str) -> bool {
@@ -1929,8 +1946,12 @@ fn model_string(value: &str) -> bool {
 
 // Check the folded keys before extracting bin bounds or evaluating any
 // values. MOS instance fields share the tokenizer but have their own rules.
-pub(super) fn model_assignments(name: &str, w: &[&str]) -> Result<Vec<(String, String)>> {
-    let params = model_params(w)?;
+pub(super) fn model_assignments(
+    name: &str,
+    kind: &str,
+    w: &[&str],
+) -> Result<Vec<(String, String)>> {
+    let params = device_params(w, |key| SpiceTemplate::is_ltra_flag(kind, key))?;
     let mut seen = BTreeSet::new();
     for (key, _) in &params {
         if !seen.insert(key) {
@@ -1942,11 +1963,7 @@ pub(super) fn model_assignments(name: &str, w: &[&str]) -> Result<Vec<(String, S
     Ok(params)
 }
 
-pub(super) fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
-    device_params(w, false)
-}
-
-fn device_params(w: &[&str], allow_off: bool) -> Result<Vec<(String, String)>> {
+fn device_params(w: &[&str], is_flag: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
     let mut params = Vec::with_capacity(w.len() / 3);
     let mut words: Vec<_> = w.iter().copied().rev().collect();
     while let Some(name) = words.pop() {
@@ -1956,9 +1973,8 @@ fn device_params(w: &[&str], allow_off: bool) -> Result<Vec<(String, String)>> {
             words.extend(fields(group)?.into_iter().rev());
             continue;
         }
-        // Only a bare MOS key selects the default zero-voltage start.
-        // Keep OFF as an operand, including in alternating pairs like W off.
-        if allow_off && name.eq_ignore_ascii_case("off") && words.last() != Some(&"=") {
+        // Preserve flag names as operands in alternating pairs such as W off.
+        if is_flag(name) && words.last() != Some(&"=") {
             continue;
         }
         if words.last() == Some(&"=") {
@@ -3034,7 +3050,9 @@ fn primitive(
             }
         }
         (b'm' | b'n', [model, rest @ ..]) => {
-            let mut params = device_params(rest, kind == b'm' && explicit_kind.is_none())?;
+            let allow_off = kind == b'm' && explicit_kind.is_none();
+            let mut params =
+                device_params(rest, |key| allow_off && key.eq_ignore_ascii_case("off"))?;
             let mut wnflag = scope.wnflag();
             for (key, v) in &mut params {
                 // Preserve string literals, including case and numeric-looking
