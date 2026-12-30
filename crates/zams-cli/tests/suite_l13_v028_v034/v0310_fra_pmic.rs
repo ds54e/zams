@@ -547,6 +547,35 @@ Rck ck 0 1k
 }
 
 #[test]
+fn pmic_device_limits_require_soa() {
+    let b = Bench::new("device-limits");
+    b.put("power.sp", POWER);
+    for kind in [
+        "load_step",
+        "line_step",
+        "soft_start",
+        "short_circuit",
+        "psrr",
+    ] {
+        b.put(
+            "plan.json",
+            &format!(
+                r#"{{"schema":"zams.pmic/1","tests":[{{"name":"t","netlist":"power.sp",
+                "devices":[{{"name":"R1","voltage":"v(x)","current":"i(Vtap)",
+                            "max_v":0.1,"max_i":0.1,"max_w":0.1}}],
+                "kind":"{kind}","probe":"v(x)","current":"i(Vtap)","target":1,"band":0.01,
+                "source":"Vin","frequencies":[1000],"release":"0.5u"}}]}}"#
+            ),
+        );
+        let error = b.run(&["study", "pmic", "plan.json", "--json"], 3);
+        assert!(
+            error.contains("devices") && error.contains("soa"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn pmic_suite_reports_devices_steps_startup_fault_and_psrr() {
     let b = Bench::new("study");
     b.put(
