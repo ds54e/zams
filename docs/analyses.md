@@ -81,6 +81,10 @@ point. White noise is included by default. Add `--flicker` for power laws
 and optionally `--noise-fmax` for the top pole in Hz. Both meshes use the
 same pole frequencies. A change in sigma above 2% at half step gives exit 5.
 
+With `.tran ... uic`, crossing and sampled noise use the same initial charge
+and flux as `sim`, including capacitor and inductor `ic=` values. Both meshes
+start with zero noise variance. Comparator input gain requires DC initialization.
+
 - `noise --netlist delay.sp --tdnoise --probe 'v(out)' --threshold .6 --direction rising`
   reports jitter in seconds. Use `--trigger 'v(clk)' --trigger-threshold .6`
   for delay jitter with correlated target and trigger. Each crossing is
