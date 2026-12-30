@@ -43,6 +43,14 @@ fn uses_temper(card: &str) -> bool {
     declared || front::card_references(card, "temper")
 }
 
+// A dotted SPICE title cannot select a dialect, start a control block,
+// request a transient or terminate the inventory at a leading .end.
+fn source_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
+    let first = split(src.lines().next().unwrap_or_default()).0;
+    let title = first.starts_with('.') && !crate::cards::is_root_directive(first);
+    src.lines().enumerate().skip(usize::from(title))
+}
+
 fn dialect(path: &Path, src: &str) -> &'static str {
     let ext = path
         .extension()
@@ -61,7 +69,7 @@ fn dialect(path: &Path, src: &str) -> &'static str {
             .is_some_and(|s| s.to_ascii_lowercase().contains("hspice"));
     let mut previous = "";
     let mut in_control = false;
-    for raw in src.lines() {
+    for (_, raw) in source_lines(src) {
         let card = physical_card(raw, None);
         if card.is_empty() || card.starts_with('*') {
             continue;
@@ -571,7 +579,7 @@ fn evaluate(
         sites,
         noise,
     } = report;
-    let tran = src.lines().any(|line| {
+    let tran = source_lines(src).any(|(_, line)| {
         let (cmd, args) = split(physical_card(line, None));
         cmd.eq_ignore_ascii_case(".tran") || split(args).0 == "tran"
     });
@@ -1263,7 +1271,7 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
         mut sites,
         noise,
     } = report;
-    for (i, raw) in src.lines().enumerate() {
+    for (i, raw) in source_lines(&src) {
         let line = physical_card(raw, None);
         let cmd = split(line).0.to_ascii_lowercase();
         if cmd == ".end" {

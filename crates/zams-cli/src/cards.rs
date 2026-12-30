@@ -1255,6 +1255,11 @@ fn is_protection_marker(cmd: &str) -> bool {
     matches!(cmd, ".protect" | ".unprotect" | ".prot" | ".unprot")
 }
 
+pub(crate) fn is_root_directive(cmd: &str) -> bool {
+    let cmd = lowercase(cmd);
+    is_include(&cmd) || cmd == ".title" || is_protection_marker(&cmd)
+}
+
 pub(crate) fn is_bare_include(cmd: &str, args: &str) -> bool {
     cmd.eq_ignore_ascii_case("include") && zams_solve::SpiceTemplate::is_include(cmd, args)
 }
@@ -2720,8 +2725,7 @@ impl Cards {
         }
         // Only the root deck has a title. Keep file directives visible
         // so an encrypted block is diagnosed at its opening marker.
-        let directive = is_include(&first) || first == ".title" || is_protection_marker(&first);
-        if header.is_some() || !directive {
+        if header.is_some() || !is_root_directive(&first) {
             self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         }
         let mut parsed = ParsedCards::default();
