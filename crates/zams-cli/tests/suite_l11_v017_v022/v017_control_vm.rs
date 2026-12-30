@@ -2402,3 +2402,62 @@ print v(out)
         });
     }
 }
+
+#[test]
+fn issue_1481_measurement_thresholds_expand_on_the_measured_plot() {
+    let deck = "half ramp
+.param rr=1k
+V1 in 0 pwl(0 0 10u 1)
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 1k 3k
+.control
+tran 0.1u 10u
+let half = maximum(v(out))/2
+meas tran t50 when v(out)=$&half
+print t50
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        let times = printed(out, "t50");
+        assert_eq!(times.len(), 2);
+        assert!(times.iter().all(|t| (t - 5e-6).abs() < 1e-15), "{out}");
+    });
+}
+
+#[test]
+fn issue_1481_output_substitutions_and_append_are_per_destination() {
+    let deck = "one file per plot
+.param rr=1k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 1k 3k
+.control
+op
+let bias = v(out)
+set filetype=ascii
+wrdata w_op2.txt v(in)
+write op2.raw v(in)
+wrdata w_$curplot.txt v(out)+$&bias
+write $curplot.raw v(out)+$&bias
+wrdata shared.txt v(out)+$&bias
+.endc
+.end";
+    both_modes(deck, |b, _| {
+        assert_eq!(b.numbers("shared.txt"), [1., 1., 1., 1.5]);
+        for (plot, value) in [("op1", 1.), ("op2", 1.5)] {
+            assert_eq!(b.numbers(&format!("w_{plot}.txt")), [1., value]);
+            let raw = b.read(&format!("{plot}.raw"));
+            assert_eq!(raw.matches("Values:").count(), 1, "{raw}");
+            assert_eq!(
+                raw.split_whitespace()
+                    .last()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap(),
+                value
+            );
+        }
+    });
+}

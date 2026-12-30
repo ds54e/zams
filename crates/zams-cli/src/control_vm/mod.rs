@@ -1109,6 +1109,7 @@ impl State {
     ) -> Result<()> {
         let p = &self.plots[&self.current];
         let (target, body) = cards::split(args);
+        let target = self.expand(target)?;
         // Plot selection is a deck error even after an earlier solve.
         *failure = Exit::Input;
         if !p.solved() {
@@ -1135,7 +1136,7 @@ impl State {
                     in_group(name, plot) || (prefer_sweep && report.runs[plot.run].analysis == "dc")
                 })
                 .map(|(name, plot)| (plot.run, report.runs[plot.run].analysis, name));
-            measurement_plot(target, plots)
+            measurement_plot(&target, plots)
                 .ok_or_else(|| {
                     format!(
                         "meas {target} must follow a matching analysis, active plot is {active}"
@@ -1143,11 +1144,13 @@ impl State {
                 })?
                 .clone()
         };
-        *failure = Exit::Exec;
         let saved = self.current.clone();
         for name in self.sweep_plots(&selected) {
             self.current = name;
-            let Some((key, values)) = self.measure_current(body, report)? else {
+            *failure = Exit::Input;
+            let body = self.expand(body)?;
+            *failure = Exit::Exec;
+            let Some((key, values)) = self.measure_current(&body, report)? else {
                 continue;
             };
             if self.current == selected && selected != saved {
@@ -1370,6 +1373,7 @@ impl State {
         args: &str,
         plan: &mut BatchPlan,
         plots: &mut Vec<Plot>,
+        destinations: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         let Some((_, file)) = plan
             .options
@@ -1377,11 +1381,11 @@ impl State {
             .iter()
             .find(|(kind, _)| *kind == FileKind::Raw)
         else {
-            return self.output("write", args, plan, plots);
+            return self.output("write", args, plan, plots, destinations);
         };
         let p = self.plots.get_mut(&self.current).unwrap();
         let Some(src) = p.source.as_ref().filter(|_| !args.is_empty()) else {
-            return self.output("write", args, plan, plots);
+            return self.output("write", args, plan, plots, destinations);
         };
         if p.solved() {
             // The run's first output can be a CSV or another non-RAW file.
@@ -1416,7 +1420,7 @@ impl State {
         }
         let index = p.output;
         let append = plots[index].append;
-        self.output("write", args, plan, plots)?;
+        self.output("write", args, plan, plots, destinations)?;
         plots[index].append = append;
         Ok(())
     }
@@ -1539,26 +1543,26 @@ impl State {
                 self.measure(args, report, self.group_start, &mut plan.failure)?
             }
             "wrdata" | "write" => {
-                let append = self.append;
+                let mut destinations = BTreeSet::new();
                 let current = self.current.clone();
                 for name in self.sweep_plots(&current) {
                     self.current = name;
+                    let args = self.expand(args)?;
                     if cmd.eq_ignore_ascii_case("write") {
                         // RAW vectors are resolved against the completed plot.
                         // Keep syntax and destination errors in their own phases.
-                        self.write_plot(args, plan, plots).inspect_err(|err| {
-                            if err.is::<expr::UnknownVector>() {
-                                plan.failure = Exit::Exec;
-                            }
-                        })?;
+                        self.write_plot(&args, plan, plots, &mut destinations)
+                            .inspect_err(|err| {
+                                if err.is::<expr::UnknownVector>() {
+                                    plan.failure = Exit::Exec;
+                                }
+                            })?;
                     } else {
-                        self.check_output_expressions(cards::file_arg(args)?.1)?;
-                        self.output("wrdata", args, plan, plots)?;
+                        self.check_output_expressions(cards::file_arg(&args)?.1)?;
+                        self.output("wrdata", &args, plan, plots, &mut destinations)?;
                     }
-                    self.append = true;
                 }
                 self.current = current;
-                self.append = append;
             }
             _ => {}
         }
@@ -1812,14 +1816,19 @@ impl Session<'_> {
                 break;
             }
             let mut execute = || -> Result<()> {
-                if cmd.eq_ignore_ascii_case("let") {
-                    return vm.let_binding(args);
-                }
-                if cmd.eq_ignore_ascii_case("print") || cmd.eq_ignore_ascii_case("echo") {
-                    return vm.display(cmd.eq_ignore_ascii_case("echo"), args, self.plan);
-                }
-                let expanded = vm.expand(args)?;
-                let args = expanded.as_str();
+                let expanded;
+                let args = match cmd.to_ascii_lowercase().as_str() {
+                    "let" => return vm.let_binding(args),
+                    "print" | "echo" => {
+                        return vm.display(cmd.eq_ignore_ascii_case("echo"), args, self.plan)
+                    }
+                    // These commands select their plots before expanding operands.
+                    "meas" | "measure" | "wrdata" | "write" => args,
+                    _ => {
+                        expanded = vm.expand(args)?;
+                        &expanded
+                    }
+                };
                 let site = (origin.file.clone(), origin.line);
                 if let Some(range) = self.plan.cases[self.index].dispatch.get(&site).cloned() {
                     // Keep the deck points of earlier sweeps together for

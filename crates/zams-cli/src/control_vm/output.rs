@@ -261,21 +261,25 @@ impl State {
         args: &str,
         plan: &mut BatchPlan,
         plots: &mut Vec<Plot>,
+        destinations: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         if cmd == "write" && args.is_empty() {
             return Ok(());
         }
         let (file, rest) = cards::file_arg(args)?;
+        // Without appendwrite, replace each destination once per command.
+        let mut append = |path: &Path| self.append || !destinations.insert(path.to_owned());
         if cmd == "write" {
             let path = Self::destination(file, true, plan)?;
-            self.write_raw(args, path, self.append, plan, plots)?;
+            let append = append(&path);
+            self.write_raw(args, path, append, plan, plots)?;
         } else {
             let mut bytes = vec![];
             self.wrdata(rest, &mut bytes)?;
             let path = Self::destination(file, false, plan)?;
             self.budget.reserve(0, 0, bytes.len())?;
             Text {
-                append: self.append,
+                append: append(&path),
                 bytes,
             }
             .stage(plan, path);
