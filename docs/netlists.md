@@ -164,8 +164,8 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   first positive frequency on the propagation delay grid, the fit adds
   lower frequencies even when the skin coefficient Rs is zero.
   On LTRA models, Zams accepts the bare ngspice flags `steplimit`,
-  `nosteplimit`, `lininterp`, `quadinterp`, `mixedinterp`, `truncnr` and
-  `truncdontcut`. They have no effect on the fit or time stepping.
+  `nosteplimit`, `nocontrol`, `lininterp`, `quadinterp`, `mixedinterp`,
+  `truncnr` and `truncdontcut`. They have no effect on the fit or time stepping.
 * **W and MTL lines** support one to four conductors. Give symmetric
   positive-definite L and C and positive-semidefinite loss matrices.
   The skin coefficient Rs multiplies `(1+j) sqrt(f)`. For Gd, Zams uses

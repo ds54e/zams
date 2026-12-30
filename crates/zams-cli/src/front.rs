@@ -9159,8 +9159,10 @@ impl ModelCache {
         if scope.local_tnom && (!materializes_local_tnom(kind) || routed) {
             return;
         }
+        // The dependency cache keys only on parameter text. Bare LTRA
+        // flags need the model kind to distinguish them from operands.
         if passive::model_kind(kind).is_some()
-            || matches!(kind.to_ascii_lowercase().as_str(), "csw" | "w")
+            || matches!(kind.to_ascii_lowercase().as_str(), "csw" | "w" | "ltra")
         {
             return;
         }

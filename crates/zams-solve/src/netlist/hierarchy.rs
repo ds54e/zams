@@ -960,6 +960,7 @@ impl SpiceTemplate {
             && [
                 "steplimit",
                 "nosteplimit",
+                "nocontrol",
                 "lininterp",
                 "quadinterp",
                 "mixedinterp",
