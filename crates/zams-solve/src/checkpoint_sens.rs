@@ -1540,7 +1540,7 @@ impl Circuit {
         self.check_wire_adjoint()?;
         if !self.switches.is_empty() {
             return Err(error(
-                "checkpointed adjoint does not support switches or hysteresis",
+                "checkpointed adjoint does not support switches or hysteresis (omit --checkpoints for fixed or smooth switches)",
             ));
         }
         if matches!(self.reduced_preset, Some(ReducedPreset::Mx { .. })) {

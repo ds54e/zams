@@ -1016,3 +1016,55 @@ Rg g 0 1k
         }
     }
 }
+
+#[test]
+fn transient_sens_omits_infinite_switch_resistance_only() {
+    // All literals are finite. The default Roff = 1/Gmin overflows.
+    for (vt, derivative) in [(0.5, -0.5), (3., 0.)] {
+        let deck = format!(
+            "* ideal open contact
+V1 in 0 2
+S1 in out in 0 contact
+R1 out 0 1
+.model contact sw(ron=1 vt={vt})
+.option gmin=1e-310
+.sens V(out)
+.tran 1n 20n
+.end"
+        );
+        let csv = stable_csv("sens", &deck, &["--analysis", "tran", "--top-k", "4"]);
+        assert!(!csv.contains("s1.roff"), "{csv}");
+        assert_eq!(sensitivity_row(&csv, "s1.ron"), [1., derivative]);
+        assert_eq!(sensitivity_row(&csv, "r1"), [1., -derivative]);
+    }
+}
+
+#[test]
+fn transient_sens_switches_require_full_tape_before_axis_selection() {
+    for vh in ["0", "-0.5"] {
+        let deck = format!(
+            "* fixed or smooth contact
+V1 in 0 2
+S1 in out in 0 contact
+R1 out 0 1
+.model contact sw(ron=1 roff=1k vt=1 vh={vh})
+.sens V(out)
+.tran 1n 20n
+.end"
+        );
+        assert!(success(&deck, &["--analysis", "tran"]).contains("s1.roff"));
+        for args in [
+            ["--checkpoints", "2"],
+            ["--probe", "tran(v(out),checkpoints=2)"],
+        ] {
+            let out = run(&deck, &args);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(3), "{error}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                error.contains("switches") && error.contains("omit --checkpoints"),
+                "{error}"
+            );
+        }
+    }
+}

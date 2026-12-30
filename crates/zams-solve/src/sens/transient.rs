@@ -96,9 +96,12 @@ impl Circuit {
         for (name, device) in self.core.sens_devices.ordinary() {
             match device {
                 Device::DiodeSeries(..) => axes.push(name.clone()),
-                Device::Switch(_) => {
+                Device::Switch(i) => {
                     axes.push(format!("{name}.ron"));
-                    axes.push(format!("{name}.roff"));
+                    // An ideal open has no finite resistance to perturb.
+                    if self.switches[*i].roff.is_finite() {
+                        axes.push(format!("{name}.roff"));
+                    }
                 }
                 _ => {}
             }
