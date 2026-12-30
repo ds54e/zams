@@ -1277,6 +1277,41 @@ tf V(0,out) Vdrive
 }
 
 #[test]
+fn transfer_includes_rshunt_in_current_gain_and_port_resistances() {
+    for (circuit, shunt, explicit, expected) in [
+        (
+            "C1 in 0 1p\n.tf i(Vin) Vin",
+            "1k",
+            "Rs in 0 1k",
+            [-0.001, 1000., 1000.],
+        ),
+        (
+            "R1 in x 1k\nC1 x 0 1p\n.tf v(x) Vin",
+            "1meg",
+            "Rs1 in 0 1meg\nRs2 x 0 1meg",
+            [1000. / 1001., 1e6 * 1001. / 2001., 1e6 / 1001.],
+        ),
+    ] {
+        let run = |cards: &str| {
+            let deck = Deck::new(&format!("shunts\nVin in 0 1\n{cards}\n{circuit}\n.end"));
+            let csv = output(deck.run("tf", &[]));
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .map(|x| x.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        for values in [run(&format!(".options rshunt={shunt}")), run(explicit)] {
+            assert_eq!(values.len(), 3);
+            for (value, reference) in values.into_iter().zip(expected) {
+                close(value, reference, 1e-10 * reference.abs());
+            }
+        }
+    }
+}
+
+#[test]
 fn open_transfer_ports_have_valid_csv_and_json_outputs() {
     let deck = Deck::new("open\nV1 in 0 1\n.tf I(V1) V1");
     assert_eq!(output(deck.run("tf", &[])), "gain,rin,rout\n0,inf,inf\n");

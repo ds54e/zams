@@ -2039,6 +2039,11 @@ fn write_numbers(out: &mut String, values: impl IntoIterator<Item = Option<f64>>
 // Prove this from connectivity before interpreting a tiny LU residual as a
 // conductance. A magnitude cutoff would erase real high-impedance loads.
 fn open_dc_port(deck: &LoadedDeck, c: &Circuit, source: &str) -> Option<bool> {
+    // The builder stamps a return from every named node to ground. These
+    // resistors are absent from the element cards traversed below.
+    if deck.options.contains_key("rshunt") {
+        return Some(false);
+    }
     if !deck.typed.is_empty()
         || !deck.nports.is_empty()
         || !deck.rf.lines.is_empty()
