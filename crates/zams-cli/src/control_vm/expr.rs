@@ -3,7 +3,7 @@ use super::{Rc, Result, Scale, State, Units};
 use std::io::Write as _;
 use zams_solve::{expr as core, Complex64 as Z};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Vector {
     pub data: Vec<Z>,
     pub complex: bool,

@@ -58,6 +58,8 @@ Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` compu
 
 A sweep shares one control flow and one set of circuit edits. After an analysis, `if`, `while` and `dowhile` evaluate the condition on every active plot. If the truth values differ, the script stops before taking a branch or continuing a loop. The same check applies to `foreach` lists and to the targets and values of `alter`, `alterparam` and `altermod`. Use `setplot op1` to decide from one plot, or run the points separately for independent decisions.
 
+Substitutions in `set` and writes to shared `const` variables must also agree across plots. For example, `let count=count+1` increments a shared counter once. If any plot has its own vector or measurement named `count`, an unqualified `let count=...` writes a local value on every plot and leaves `const.count` unchanged.
+
 In direct and batch runs, a `.control` block inside an `.alter` case runs only for that case. Cases without a local block inherit the base script or the deck analyses. Use `run` in a local block to execute the deck analyses with that case's changes.
 
 After `op`, `echo "out = $&v(out) V" "current = $&i(v1) A"` substitutes the two probe values and removes each pair of quotes. Device edits take effect in command order. For example, `alter @v1[dc] = 3` followed by `alter v1 = 5` sets the bias to 5 V. Use `alter r.x1.r1 = 3k` to change only R1 in X1. The `l` in `alter @m1[l] = 2u` sets channel length. It also selects length on modeled resistors and capacitors, and inductance on inductors. `reset` discards device edits and applies pending `alterparam` values.

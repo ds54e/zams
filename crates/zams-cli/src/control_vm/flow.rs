@@ -145,7 +145,7 @@ impl Flow {
             "foreach" => {
                 let (name, list) = cards::split(args);
                 let name = name.to_ascii_lowercase();
-                let list = vm.shared_value("foreach list", |vm| vm.expand(list))?;
+                let list = vm.shared_expansion("foreach list", list)?;
                 let mut values = crate::front::tokens(&list)?
                     .into_iter()
                     .map(str::to_owned)
@@ -465,12 +465,14 @@ pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
 impl State {
     // A sweep shares its program counter and circuit edits. Compare the
     // actual decision (including substitutions) before committing either.
-    fn shared_value<T: PartialEq>(
+    // Keep the current plot's provenance without requiring identical
+    // spellings for expressions that evaluate to the same decision.
+    pub(super) fn shared_value<T: PartialEq, P>(
         &mut self,
         what: &str,
-        evaluate: impl Fn(&Self) -> Result<T>,
-    ) -> Result<T> {
-        let value = evaluate(self)?;
+        evaluate: impl Fn(&Self) -> Result<(T, P)>,
+    ) -> Result<(T, P)> {
+        let (value, provenance) = evaluate(self)?;
         for mut plot in self.sweep_plots(&self.current) {
             if plot == self.current {
                 continue;
@@ -478,29 +480,42 @@ impl State {
             std::mem::swap(&mut self.current, &mut plot);
             let other = evaluate(self);
             std::mem::swap(&mut self.current, &mut plot);
-            if other? != value {
+            if other?.0 != value {
                 return Err(format!(
                     "{what} differs across .step or .alter plots {plot} and {}. Use setplot to select one run",
                     self.current
                 ).into());
             }
         }
-        Ok(value)
+        Ok((value, provenance))
+    }
+
+    pub(super) fn shared_expansion(&mut self, what: &str, text: &str) -> Result<String> {
+        if !text.contains('$') {
+            return self.expand(text);
+        }
+        let (expanded, ()) = self.shared_value(what, |vm| Ok((vm.expand(text)?, ())))?;
+        Ok(expanded)
     }
 
     fn condition(&mut self, expr: &str) -> Result<bool> {
-        self.shared_value("condition", |vm| Ok(vm.scalar(&vm.expand(expr)?)? != 0.))
+        let (decision, _) = self.shared_value("condition", |vm| {
+            let expanded = vm.expand(expr)?;
+            Ok((vm.scalar(&expanded)? != 0., expanded))
+        })?;
+        Ok(decision)
     }
 
     pub fn alter(&mut self, origin: &SourceLine, cmd: &str, args: &str) -> Result<()> {
-        let (name, param, value) = self.shared_value(cmd, |vm| {
+        let ((name, param, value), expanded) = self.shared_value(cmd, |vm| {
             let expanded = vm.expand(args)?;
             let (target, param, rhs) = alter_args(&expanded)?;
-            Ok((
+            let edit = (
                 target.to_ascii_lowercase(),
                 param.to_ascii_lowercase(),
                 vm.scalar(rhs)?,
-            ))
+            );
+            Ok((edit, expanded))
         })?;
         if cmd == "alterparam" {
             if !param.is_empty() {
@@ -519,7 +534,7 @@ impl State {
             edits.push(Edit {
                 param,
                 value,
-                command: format!("{origin}: .control {cmd} {args}"),
+                command: format!("{origin}: .control {cmd} {expanded}"),
             });
         }
         Ok(())
