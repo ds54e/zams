@@ -228,6 +228,10 @@ stub pin. For nested stubs or multiple drivers, use Xezim or Icarus.
 The [parity test](../crates/zams-cli/tests/v013_cross_backend_parity.rs)
 compares events, XWF2 and scoped FST bytes across backends.
 
+For native SV real inputs, the first analog sample wakes `always @(vin)`
+and `always @*` at time zero even when `vin` starts at 0 V. Later samples
+follow the receiver's configured thresholds.
+
 For a runner, bind a real port with `sample:real` or `sample:wreal` and a
 resolved contribution with `g,i:norton_net`. For example,
 `--runner-d2a "bus:4 echo:real g,i:norton_net"` groups the output pins in

@@ -195,7 +195,21 @@ impl RealPort {
         let signal = format!("native_{role}_{index}");
         writeln!(decl, "real {signal};").unwrap();
         match self {
-            Self::Input(_) => writeln!(decl, "assign {signal} = $bitstoreal({bits});"),
+            // Xezim initializes a real to +0. On the first +0 sample,
+            // change its sign bit and restore the exact word in the same
+            // active process. Listeners wake once and see only the reply.
+            Self::Input(_) => writeln!(
+                decl,
+                "`ifdef AMS_XEZIM
+                always @({bits}) begin
+                    if ($time == 0 && {bits} === 64'h0)
+                        {signal} = $bitstoreal(64'h8000000000000000);
+                    {signal} = $bitstoreal({bits});
+                end
+                `else
+                assign {signal} = $bitstoreal({bits});
+                `endif"
+            ),
             Self::Output(_) => writeln!(decl, "assign {bits} = $realtobits({signal});"),
         }
         .unwrap();

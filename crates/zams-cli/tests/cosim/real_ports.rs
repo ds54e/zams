@@ -189,6 +189,90 @@ endmodule"#
 }
 
 #[test]
+fn xezim_delivers_the_first_real_word_once_even_at_zero_volts() {
+    let Some(bin) = super::xezim::binary() else {
+        return;
+    };
+    for sensitivity in ["@(vin)", "@*"] {
+        for voltage in [0.0_f64, 0.001] {
+            let b = Bench::new();
+            b.put(
+                "dut.sp",
+                &format!("gain\nVin in 0 {voltage}\nRl out 0 1k\n.tran 1p 10p\n.end\n"),
+            );
+            b.put(
+                "map.json",
+                r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{
+                    "a2d_real":[{"port":"vin","node":"in","delta_abs":0.1}],
+                    "d2a_real":[{"port":"vout","node":"out","r_ohm":1}]}}}"#,
+            );
+            b.put(
+                "dut.sv",
+                &format!(
+                    r#"module sar(input real vin, output real vout);
+                    always {sensitivity} begin
+                        $display("sample %016h", $realtobits(vin));
+                        vout = 1.0 - vin;
+                    end
+                endmodule"#
+                ),
+            );
+            for mode in ["event", "sampled"] {
+                for sync in ["sv", "vpi"] {
+                    if sync == "vpi" && !cfg!(unix) {
+                        continue;
+                    }
+                    let name = format!("{mode}-{sync}");
+                    let common = ["--mode", mode, "--sync", sync];
+                    let ic = ["--digital-backend", "icarus", "--save-at", "0", &name];
+                    b.recording("dut.sp", "sar", "reference", &[&common[..], &ic].concat());
+                    let xe = [
+                        "--digital-backend",
+                        "xezim",
+                        "--digital-bin",
+                        bin.to_str().unwrap(),
+                    ];
+                    let text = b.compare_recordings(
+                        &["dut.sv"],
+                        &[&common[..], &xe].concat(),
+                        &["4", "8"],
+                    );
+                    let samples: Vec<_> =
+                        text.lines().filter(|s| s.starts_with("sample ")).collect();
+                    assert_eq!(
+                        samples,
+                        [format!("sample {:016x}", voltage.to_bits())],
+                        "{name} {sensitivity}"
+                    );
+                    let mut wave = b.wave("cosim.xwf2");
+                    assert_eq!(
+                        column(&mut wave, "r(vout)")[0].to_bits(),
+                        (1.0 - voltage).to_bits()
+                    );
+                    let restore = ["--restore", &name];
+                    b.recording(
+                        "dut.sp",
+                        "sar",
+                        "restored",
+                        &[&common[..], &xe, &restore].concat(),
+                    );
+                    for ext in ["events", "xwf2"] {
+                        let reference = b.bytes(&format!("reference.{ext}"));
+                        for stem in ["cosim", "restored"] {
+                            assert_eq!(
+                                b.bytes(&format!("{stem}.{ext}")),
+                                reference,
+                                "{name} {stem}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn native_real_icarus() {
     check_real_ports("icarus", "iverilog");
 }
