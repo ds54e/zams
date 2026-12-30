@@ -74,6 +74,38 @@ fn cubic_compression_and_equal_tone_intercepts_match_closed_form() {
 }
 
 #[test]
+fn shooting_compression_converges_with_an_inductive_emitter_lead() {
+    let deck = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sp/emitter_lead.sp");
+    for samples in ["128", "256"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(["rf", "--netlist"])
+            .arg(&deck)
+            .args([
+                "--f1",
+                "100meg",
+                "--rs",
+                "50",
+                "--rl",
+                "75",
+                "--p1db",
+                "--start-dbm",
+                "-60",
+                "--samples",
+                samples,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{samples} samples: {out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let dbm = report["rows"].array()[0].at(3);
+        // The 512-sample reference with explicit abstol=1e-13 is 18.57777 dBm.
+        assert!((dbm - 18.57777).abs() < 0.001, "{samples} samples: {dbm}");
+    }
+}
+
+#[test]
 fn requires_explicit_terminations_and_a_compression_bracket() {
     for (options, error) in [
         (vec!["--p1db", "--rl", "80"], "--rs"),

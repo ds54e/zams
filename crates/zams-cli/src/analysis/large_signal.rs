@@ -485,9 +485,14 @@ pub(super) fn prepare_sweep(
     {
         return Err("RF extraction requires DC bias sources and RF port drive".into());
     }
-    // Stage Newton residuals must resolve the much smaller mixing product.
-    // Use tighter RF defaults while honoring explicit deck tolerances.
-    for (key, default) in [("reltol", "1e-9"), ("abstol", "1e-15"), ("vntol", "1e-10")] {
+    // Keep tight tolerances for small mixing products. On refined shooting
+    // meshes, cancellation of C/h currents can leave ~0.1 pA of roundoff.
+    let abstol = if hb_harmonics.is_some() {
+        "1e-15"
+    } else {
+        "1e-13"
+    };
+    for (key, default) in [("reltol", "1e-9"), ("abstol", abstol), ("vntol", "1e-10")] {
         deck.options
             .entry(key.into())
             .or_insert_with(|| default.into());
