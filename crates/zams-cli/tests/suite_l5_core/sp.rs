@@ -5737,6 +5737,55 @@ fn periodic_osdi(b: &Bench) {
 }
 
 #[test]
+fn soa_checks_a_narrow_osdi_pulse_between_steps() {
+    let b = Bench::new();
+    periodic_osdi(&b);
+    let deck = "narrow current pulse
+V1 s 0 1
+Rs s a 1k
+N1 a 0 pm
+.model pm pulse r=1e12
+.assert v(a) 2
+.tran 100n 100u
+.end";
+    let out = b.analysis("soa", "pulse.sp", deck, &["--osdi", "periodic.osdi"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""violated":true"#), "{text}");
+    assert!(json::parse(&text)["peak_abs"].number() > 5.9, "{text}");
+}
+
+#[test]
+fn hb_checks_an_osdi_voltage_window_off_the_newton_grid() {
+    let b = Bench::new();
+    periodic_osdi(&b);
+    let deck = "narrow voltage window
+Vs i 0 SIN(0 1 1meg)
+Ro o 0 1k
+N1 i o mo
+.model mo window r=1k
+.end";
+    let out = b.analysis(
+        "hb",
+        "window.sp",
+        deck,
+        &[
+            "--osdi",
+            "periodic.osdi",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "7",
+            "--probe",
+            "v(o)",
+        ],
+    );
+    let msg = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{msg}");
+    assert!(msg.contains("harmonic truncation at K=7"), "{msg}");
+}
+
+#[test]
 fn hb_delayed_osdi_stamps_require_time_domain_shooting() {
     let b = Bench::new();
     periodic_osdi(&b);

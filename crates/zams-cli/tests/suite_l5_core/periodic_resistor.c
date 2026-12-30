@@ -6,8 +6,8 @@
 
 MOCK_EXPORT uint32_t OSDI_VERSION_MAJOR = 0, OSDI_VERSION_MINOR = 4;
 MOCK_EXPORT uint32_t OSDI_DESCRIPTOR_SIZE = sizeof(OsdiDescriptor);
-MOCK_EXPORT uint32_t OSDI_NUM_DESCRIPTORS = 4;
-MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[4];
+MOCK_EXPORT uint32_t OSDI_NUM_DESCRIPTORS = 6;
+MOCK_EXPORT OsdiDescriptor OSDI_DESCRIPTORS[6];
 
 static double voltage(Instance *i, OsdiSimInfo *s) {
     return s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
@@ -42,6 +42,25 @@ static uint32_t negative(void *h, void *inst, void *m, OsdiSimInfo *s) {
     return status;
 }
 
+static uint32_t pulse(void *h, void *inst, void *m, OsdiSimInfo *s) {
+    uint32_t status = eval(h, inst, m, s);
+    Instance *i = inst;
+    double x = (s->abstime - 66.66e-6) / 3e-9;
+    branch(i->f, i->g, 0, 1, -0.005 * exp(-x*x), 0.);
+    return status;
+}
+
+static uint32_t window(void *h, void *inst, void *m, OsdiSimInfo *s) {
+    uint32_t status = eval(h, inst, m, s);
+    Instance *i = inst;
+    double v = s->prev_solve[i->mapping[0]];
+    double x = (v - 0.3333) / 2e-4;
+    double peak = exp(-x*x);
+    i->f[1] -= peak;
+    i->g[N] += 2. * x * peak / 2e-4;
+    return status;
+}
+
 static void thermal(void *inst, void *model, double hz, double *dst) {
     (void)inst; (void)hz;
     dst[0] = 4. * 1.380649e-23 * 300.15 / ((Model *)model)->r;
@@ -70,4 +89,11 @@ MOCK_INIT(periodic_init) {
     d.eval = negative;
     d.load_noise = white;
     OSDI_DESCRIPTORS[3] = d;
+    d.num_noise_src = 0;
+    d.name = "pulse";
+    d.eval = pulse;
+    OSDI_DESCRIPTORS[4] = d;
+    d.name = "window";
+    d.eval = window;
+    OSDI_DESCRIPTORS[5] = d;
 }
