@@ -50,6 +50,7 @@ fn bsim4_preset(mode: zams_api::AdapterMode) -> u32 {
 fn stamp_flags(mode: EvalMode, preset: u32, exact: bool, retry: bool) -> u32 {
     let analysis = match mode.analysis {
         Analysis::Ac => abi::ANALYSIS_AC,
+        Analysis::Noise => abi::ANALYSIS_NOISE,
         Analysis::Tran if !exact && !retry && !mode.init => abi::ANALYSIS_TRAN | preset,
         Analysis::Tran => abi::ANALYSIS_TRAN,
         Analysis::Dc | Analysis::SourceStep(_) => abi::ANALYSIS_DC | abi::ANALYSIS_STATIC,

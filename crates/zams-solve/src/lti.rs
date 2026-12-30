@@ -1,6 +1,6 @@
 //! Small-signal analyses share the same frozen complex MNA matrix.
 use super::condense::reduced::rom_export::RcRom;
-use super::{terminal_bias, AcPoint, Circuit, Node, GROUND};
+use super::{terminal_bias, AcPoint, Analysis, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
 use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
 use crate::linear::noise_stream::{NoiseStreamPlan, SWEEP_CHUNKS as NS_SWEEP_CHUNKS};
@@ -355,11 +355,21 @@ impl FrozenMatrix {
         bias: &[f64],
         prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
     ) -> Result<Self> {
+        Self::freeze(circuit, t, bias, Analysis::Ac, prepare)
+    }
+
+    fn freeze(
+        circuit: &Circuit,
+        t: f64,
+        bias: &[f64],
+        analysis: Analysis,
+        prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
+    ) -> Result<Self> {
         let mut ac_delays = Vec::new();
         let (g, c) = circuit.bias_jacobians_with(
             t,
             bias,
-            super::Analysis::Ac,
+            analysis,
             None,
             circuit.core.osdi_absdelay.then_some(&mut ac_delays),
             prepare,
@@ -2417,7 +2427,7 @@ impl Circuit {
                     output,
                     rhs,
                 };
-                let attempt = self.with_phase_sweep(backend, |c, bias, matrix| {
+                let attempt = self.with_sweep(backend, Analysis::Noise, |c, bias, matrix| {
                     let thermal = crate::device::thermal_noise(c.core.temperature, 1.);
                     Ok(cut
                         .sources(c, bias)
@@ -2464,9 +2474,21 @@ impl Circuit {
         backend: &Backend,
         run: impl FnOnce(&Self, &[f64], FrozenMatrix) -> Result<T>,
     ) -> Result<T> {
+        self.with_sweep(backend, Analysis::Ac, run)
+    }
+
+    // Keep the operating point in DC. The transfer matrix must use the
+    // same analysis as the native source densities, including modal sweeps.
+    fn with_sweep<T>(
+        &self,
+        backend: &Backend,
+        analysis: Analysis,
+        run: impl FnOnce(&Self, &[f64], FrozenMatrix) -> Result<T>,
+    ) -> Result<T> {
         self.with_sweep_state(|circuit| {
             let bias = circuit.operating_point(None, None, backend)?;
-            run(circuit, &bias, FrozenMatrix::new(circuit, &bias)?)
+            let matrix = FrozenMatrix::freeze(circuit, 0., &bias, analysis, |_, _, _| {})?;
+            run(circuit, &bias, matrix)
         })
     }
 
@@ -2988,7 +3010,7 @@ impl Circuit {
         if output.0 == output.1 {
             return Err(error("noise output and reference nodes must be distinct"));
         }
-        self.with_phase_sweep(backend, |circuit, bias, matrix| {
+        self.with_sweep(backend, Analysis::Noise, |circuit, bias, matrix| {
             let ranking = top_k != 0 || group.is_some();
             let mut labels = Vec::new();
             let sources = circuit.stationary_noise(bias, ranking.then_some(&mut labels))?;

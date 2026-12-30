@@ -5291,6 +5291,7 @@ enum Analysis {
     // Preserve the exact source factor in native sample identities.
     SourceStep(u64),
     Ac,
+    Noise,
     Tran,
 }
 impl Analysis {
@@ -5391,7 +5392,7 @@ fn evaluate_cleared(
         enable_lim: mode.limit,
         tran: mode.analysis == Analysis::Tran,
     };
-    if mode.analysis == Analysis::Ac {
+    if matches!(mode.analysis, Analysis::Ac | Analysis::Noise) {
         dev.evaluate_ac(&point, out)
     } else {
         dev.evaluate(&point, out)

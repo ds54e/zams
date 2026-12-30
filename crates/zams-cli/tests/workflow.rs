@@ -5067,6 +5067,51 @@ esac
 }
 
 #[test]
+fn issue_1423_noise_matrix_and_sources_use_the_same_analysis() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "an",
+        r#"`include "disciplines.vams"
+module an(p,n); inout p,n; electrical p,n;
+  parameter integer w=0;
+  real g;
+  analog begin
+    g = (w==1 || (w==2 && analysis("noise"))) ? 2m : 1m;
+    I(p,n) <+ g*V(p,n);
+    I(p,n) <+ white_noise(4*1.380649e-23*300*g, "g");
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let run = |w, args: &[&str]| {
+        fs::write(
+            f.0.join("bench.sp"),
+            format!("noise\nV1 in 0 DC 1 AC 1\nR1 in a 1k noisy=0\nN1 a 0 mo\n.model mo an w={w}\n.noise v(a) V1 lin 1 1k 1k\n.ac lin 1 1k 1k\n.end\n"),
+        )
+        .unwrap();
+        f.success(&[args, &["--netlist", "bench.sp", "--osdi", "an.osdi"]].concat())
+    };
+    for args in [&["noise"][..], &["noise", "--top-k", "1"]] {
+        let csv = run(2, args);
+        assert_eq!(csv, run(1, args));
+        let psd: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let expected = 4. * 1.380649e-23 * 300. * 2e-3 / (3e-3 * 3e-3);
+        assert!((psd / expected - 1.).abs() < 1e-8, "{csv}");
+    }
+    let ac = &["ac", "--probe", "v(a)"];
+    assert_eq!(run(2, ac), run(0, ac));
+}
+
+#[test]
 fn typed_noise_ranks_combined_source_power_before_cutoff() {
     let f = Fixture::new();
     fs::write(
