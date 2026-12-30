@@ -108,7 +108,10 @@ Unavailable current data makes the path checks inconclusive unless a known
 path already proves a violation.
 `dyn_floatdcpath` checks for a high-impedance gate controlling a device on
 such a path. `dyn_nodecap` checks capacitance at sampled biases, including
-the terminal contributions of `C=`, `Q=` and `ddt` current laws. `slew`
+the terminal contributions of `C=`, `Q=` and `ddt` current laws. It refers
+junction storage through access resistances to the external pins and
+combines pins tied to the same net. Built-in BSIM4 devices also contribute
+to the net pairs in `op --info captab`. `slew`
 checks rising and falling 10–90% transitions against the specified swing.
 If an edge starts inside the band, returns through its entry threshold or
 remains unfinished at the stop time, the observed duration is a lower

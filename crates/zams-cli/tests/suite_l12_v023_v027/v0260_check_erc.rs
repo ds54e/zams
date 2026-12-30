@@ -730,6 +730,27 @@ fn dyn_nodecap_refers_series_junctions_to_external_pins() {
     }
 }
 #[test]
+fn dyn_nodecap_counts_each_jfet_and_shunt_once() {
+    let body = ".options cshunt=2p
+R1 a 0 1k
+R2 b 0 1k
+J1 a 0 0 j1
+J2 b 0 0 j2
+J3 a 0 0 j3
+.model j1 njf vto=-0.1 beta=1u cgd=3p
+.model j2 njf vto=-0.1 beta=1u cgd=11p rd=5
+.model j3 njf vto=-0.1 beta=1u cgd=7p";
+    // At zero bias Gds = 2 beta |Vto|. The external Cgd contribution
+    // is attenuated twice through RD. The shunt is on the public pin.
+    let b = 2e-12 + 11e-12 / (1.0_f64 + 5. * 2. * 1e-6 * 0.1).powi(2);
+    for (node, expected) in [("a", 12e-12), ("b", b)] {
+        let doc = check("dyn_nodecap", body, &["--node", node, "--cap-max", "0"], 1);
+        let cap = doc["checks"].array()[1]["value"].number();
+        assert!((cap - expected).abs() < 1e-20, "{node}: {cap:e}");
+    }
+}
+
+#[test]
 fn dyn_nodecap_keeps_meyer_storage_in_mixed_decks() {
     for extra in [
         "",

@@ -12,7 +12,7 @@ use zams_solve::{voltage, ChannelDrive, Circuit, MosType, SourceLine, SpiceEleme
 // particular neither OSDI nor the built-in BSIM4 evaluator owns a MOS1 slot.
 pub enum Stamp<'a> {
     Primitive(usize),
-    Jfet(Box<dyn Fn([f64; 3]) -> ChannelDrive>),
+    Jfet(usize, Box<dyn Fn([f64; 3]) -> ChannelDrive>),
     Osdi(usize),
     Bsim4(Rc<Bsim4Probe<'a>>),
 }
@@ -122,7 +122,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
         } else {
             None
         };
-        (Stamp::Primitive(index), mos)
+        (index, mos)
     };
     let mut probes = BTreeMap::new();
     let mut parts = vec![];
@@ -141,11 +141,12 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             });
             (Stamp::Bsim4(probe.clone()), Some(mos))
         } else if e.kind == 'j' && c.is_some() {
-            // A device with private RD/RS rows has no external-only probe.
-            // Keep the ordinary missing-sample path for that case.
+            // Both variants occupy a JFET charge slot. Private RD/RS
+            // rows only prevent the external-only channel probe.
+            let (i, _) = primitive(e.kind);
             match deck.jfet_channel_drive(e) {
-                Ok(channel) => (Stamp::Jfet(Box::new(channel)), None),
-                Err(_) => primitive(e.kind),
+                Ok(channel) => (Stamp::Jfet(i, Box::new(channel)), None),
+                Err(_) => (Stamp::Primitive(i), None),
             }
         } else if c.is_some() && osdi_instance(deck, e) {
             // Assembly order is authoritative. Probe aliases are for user
@@ -154,7 +155,8 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             native += 1;
             (Stamp::Osdi(i), None)
         } else {
-            primitive(e.kind)
+            let (i, mos) = primitive(e.kind);
+            (Stamp::Primitive(i), mos)
         };
         let mut pins: Vec<_> = e.nodes.iter().map(String::as_str).collect();
         let mut kind = if mos.is_some() { 'm' } else { e.kind };
@@ -276,14 +278,14 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             ),
             _ => continue,
         };
-        let (stamp, mos) = primitive(kind);
+        let (i, mos) = primitive(kind);
         parts.push(Part {
             name,
             kind,
             pins,
             law,
             value,
-            stamp,
+            stamp: Stamp::Primitive(i),
             mos,
             loc: loc.as_ref(),
         });
@@ -466,7 +468,7 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
             };
             let index = match &p.stamp {
                 Stamp::Primitive(i) => *i,
-                Stamp::Jfet(probe) => {
+                Stamp::Jfet(_, probe) => {
                     let [d, g, s] = p.pins.as_slice() else {
                         return Sample::default();
                     };

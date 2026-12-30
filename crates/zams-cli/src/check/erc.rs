@@ -1092,7 +1092,6 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
         }
     }
     let mut mos = c.mos1_points(x);
-    let mut jfet = 0;
     for p in parts {
         let caps = match p.stamp {
             Stamp::Osdi(i) => {
@@ -1108,12 +1107,7 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
             }
             Stamp::Primitive(i) if p.kind == 'q' => c.bjt_point(i, x).map(|p| p.caps),
             Stamp::Primitive(i) if p.kind == 'd' => c.diode_caps(i, x),
-            // Both probed and series-resistance JFETs consume a slot.
-            Stamp::Jfet(_) | Stamp::Primitive(_) if p.kind == 'j' => {
-                let caps = c.jfet_caps(jfet, x);
-                jfet += 1;
-                caps
-            }
+            Stamp::Jfet(i, _) | Stamp::Primitive(i) if p.kind == 'j' => c.jfet_caps(i, x),
             _ => continue,
         };
         let caps = caps.map_err(|e| format!("{}: {e}", p.name))?;

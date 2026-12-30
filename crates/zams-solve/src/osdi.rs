@@ -289,6 +289,7 @@ struct NativeBsim4 {
 }
 
 struct Bsim4Instance {
+    name: String,
     params: Bsim4Params<f64>,
     rows: [Node; 9],
     fingerprint: u64,
@@ -331,8 +332,8 @@ impl CircuitBuilder {
         model: &[(String, f64)],
         mut instance: Vec<(String, f64)>,
         terminals: &[Node],
-        temp_c: f64,
-        tnom_c: Option<f64>,
+        (temp_c, tnom_c): (f64, Option<f64>),
+        path: Option<&str>,
     ) -> Result<()> {
         Bsim::Bsim4.check_terminals(terminals)?;
         if terminals
@@ -374,6 +375,7 @@ impl CircuitBuilder {
             db.unwrap_or(b),
         ];
         self.libraries.native_bsim4.pending.push(Bsim4Instance {
+            name: path.unwrap_or(descriptor).to_owned(),
             params,
             rows,
             fingerprint: digest.0,
@@ -387,10 +389,24 @@ impl CircuitBuilder {
         let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
         for group in pending.chunks(Lane8::WIDTH) {
             let batch = Bsim4Device::new(group, gmin, self.libraries.native_bsim4.counts.clone());
-            let ports = batch.ports;
+            // Keep the solver's lane order and checkpoint layout. Public pins
+            // can follow private rows from earlier lanes and may be shared.
+            let mut ports: Vec<_> = batch
+                .lanes
+                .iter()
+                .flat_map(|lane| &lane[..4])
+                .copied()
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
             let index = self.register_device(None, Arc::new(batch), true);
-            if ports >= 2 {
-                self.record_charge_device("built-in BSIM4", index, ports);
+            if ports.len() >= 2 {
+                let names = group
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.charge_devices.push((names, index, ports.into()));
             }
         }
     }
@@ -398,7 +414,6 @@ impl CircuitBuilder {
 
 struct Bsim4Device {
     nodes: Vec<Node>,
-    ports: usize,
     lanes: Vec<[usize; 9]>,
     sparse_slots: Option<Vec<usize>>,
     resist: Vec<bool>,
@@ -419,16 +434,6 @@ struct Bsim4Scratch {
 impl Bsim4Device {
     fn new(group: &[Bsim4Instance], gmin: f64, counts: Option<Arc<[AtomicU64; 2]>>) -> Self {
         let mut nodes = Vec::new();
-        // Terminal charge reduction expects all public pins before the
-        // private access and body rows, even across lanes of one batch.
-        for device in group {
-            for &node in &device.rows[..4] {
-                if !nodes.contains(&node) {
-                    nodes.push(node);
-                }
-            }
-        }
-        let ports = nodes.len();
         let mut params = Vec::with_capacity(group.len());
         let mut digest = crate::fingerprint::Digest::new();
         digest.bytes(b"BSIM4.8.3 Lane8");
@@ -509,7 +514,6 @@ impl Bsim4Device {
         }
         Self {
             nodes,
-            ports,
             lanes,
             sparse_slots,
             resist,
@@ -1898,8 +1902,14 @@ impl CircuitBuilder {
                         "expected numeric BSIM4 instance parameter {name}"
                     )));
                 }
-                return self
-                    .add_native_bsim4(descriptor, numeric, instance, terminals, temp_c, *tnom_c);
+                return self.add_native_bsim4(
+                    descriptor,
+                    numeric,
+                    instance,
+                    terminals,
+                    (temp_c, *tnom_c),
+                    path,
+                );
             }
         };
         let lib = &card.library;
