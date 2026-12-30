@@ -657,10 +657,11 @@ fn verification_size(n: usize, behavioral: bool) -> usize {
 }
 
 impl Circuit {
-    // Typed analog laws flag unresolved peaks even when time invariant.
+    // Even a time-invariant OSDI or typed analog law can have a narrow
+    // voltage window with no tangent on the Newton grid.
     // Use the same grid for frequency bounds and the independent residual.
     fn needs_fine_hb_grid(&self) -> bool {
-        self.core.has_behavioral_sources || self.has_opaque_time_law()
+        self.traits().osdi || self.core.has_behavioral_sources || self.has_opaque_time_law()
     }
 
     /// White sources of named SPICE resistors in their assembled residual

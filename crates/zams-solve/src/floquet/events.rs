@@ -326,7 +326,8 @@ fn shoot_grid(
             advance(sim, cuts)?;
             periods += 1;
         }
-        sim.circuit.check_periodic_forcing(sim.time, cfg.period)?;
+        sim.circuit
+            .check_periodic_forcing(sim.time, cfg.period, &sim.x)?;
     }
     let mut krylov = GmresWorkspace::default();
     let mut corrections = 0;

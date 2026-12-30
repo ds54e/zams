@@ -17057,6 +17057,45 @@ R3 p 0 {{local}}
 }
 
 #[test]
+fn scalar_temp_replaces_each_data_row_and_its_label() {
+    for (analysis, card) in [
+        ("dc", ".dc V1 1 1 1"),
+        ("ac", ".ac lin 1 1k 1k"),
+        ("sim", ".tran 1n 2n"),
+    ] {
+        let src = format!(
+            "corner table
+.param r=1k
+V1 in 0 1 AC 1
+R1 in out 1k
+R2 out 0 {{r}} tc1=0.01
+.data corners r TEMP
+1k 40
+2k 50
+.enddata
+{card} sweep data=corners
+.end"
+        );
+        let deck = Deck::new(&src);
+        let run = |temp| deck.run(analysis, &["--probe", "v(out)", "--temp", temp]);
+        let hot = output(run("125"));
+        let control = Deck::new(&src.replace("1k 40", "1k 125").replace("2k 50", "2k 125"));
+        assert_eq!(
+            hot,
+            output(control.run(analysis, &["--probe", "v(out)"])),
+            "{analysis}"
+        );
+        if analysis == "dc" {
+            let first = hot.lines().nth(1).unwrap().rsplit(',').next().unwrap();
+            close(first.parse().unwrap(), 1.98 / 2.98, 1e-12);
+        }
+        let conflict = run("125,150");
+        assert_eq!(conflict.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("duplicate sweep axis temp"));
+    }
+}
+
+#[test]
 fn issue_908_data_columns_can_bind_through_a_selected_include() {
     let deck = Deck::new(
         "deferred load

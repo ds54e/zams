@@ -858,8 +858,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     let dir = Path::new(if cmd == "run" { get("--out")? } else { input });
     crate::outcome::phase(crate::Exit::Input);
     let (path, mut s, snapshots) = if cmd == "run" {
-        let path = zams_api::clean_canonicalize(Path::new(input))?;
-        let src = crate::source_text::read_input_text(&path, crate::source_text::MAX_CONFIG_BYTES)?;
+        let (path, target) = crate::source_text::input_paths(Path::new(input))?;
+        let src =
+            crate::source_text::read_input_text(&target, crate::source_text::MAX_CONFIG_BYTES)?;
         let study = Study::parse(&src)?;
         validate_plan(&study)?;
         let resume = flags.contains_key("--resume");

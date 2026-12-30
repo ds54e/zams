@@ -11,14 +11,20 @@ impl Cards {
     // the same value. A list still conflicts with the existing sweep axis.
     pub(crate) fn override_data_columns(&mut self) {
         let Some(table) = &mut self.rows else { return };
-        for set in &self.sets {
-            if !set.fallback && split(&set.card.text).0 == ".param" {
-                if let Some(i) = table.columns.iter().position(|k| k == &set.name) {
-                    for row in &mut table.rows {
-                        row[i] = set.initial;
-                    }
+        let mut replace = |name: &str, value| {
+            if let Some(i) = table.columns.iter().position(|k| k == name) {
+                for row in &mut table.rows {
+                    row[i] = value;
                 }
             }
+        };
+        for set in &self.sets {
+            if !set.fallback && split(&set.card.text).0 == ".param" {
+                replace(&set.name, set.initial);
+            }
+        }
+        if let Some(temp) = self.scalar_temp_override {
+            replace("temp", temp);
         }
     }
 }
@@ -101,6 +107,11 @@ impl Cards {
             return Err("--temp and --set require a SPICE or mixed Spectre/SPICE deck".into());
         }
         self.sets.extend(overrides.sets);
+        // Batch and wire analyses can select their table after this pass.
+        // Only a single validated value replaces a column.
+        if let Some(temp) = overrides.temp.as_ref().filter(|t| !t.contains(' ')) {
+            self.scalar_temp_override = Some(temp.parse()?);
+        }
         self.override_data_columns();
         let Some(temp) = overrides.temp else {
             return Ok(());

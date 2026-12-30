@@ -255,7 +255,7 @@ impl PeriodicOrbit {
             && max_periods > 1
             && sim.circuit.needs_pulse_startup();
         let start = if startup { period } else { origin };
-        sim.circuit.check_periodic_forcing(start, period)?;
+        sim.circuit.check_periodic_forcing(start, period, &sim.x)?;
         sim.time = origin;
         if startup {
             sim.advance(start)?;

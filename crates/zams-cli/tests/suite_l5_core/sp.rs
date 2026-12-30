@@ -5778,6 +5778,150 @@ fn periodic_osdi(b: &Bench) {
 }
 
 #[test]
+fn soa_checks_a_narrow_osdi_pulse_between_steps() {
+    let b = Bench::new();
+    periodic_osdi(&b);
+    let deck = "narrow current pulse
+V1 s 0 1
+Rs s a 1k
+N1 a 0 pm
+.model pm pulse r=1e12
+.assert v(a) 2
+.tran 100n 100u
+.end";
+    let out = b.analysis("soa", "pulse.sp", deck, &["--osdi", "periodic.osdi"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""violated":true"#), "{text}");
+    assert!(json::parse(&text)["peak_abs"].number() > 5.9, "{text}");
+}
+
+#[test]
+fn hb_checks_an_osdi_voltage_window_off_the_newton_grid() {
+    let b = Bench::new();
+    periodic_osdi(&b);
+    let deck = "narrow voltage window
+Vs i 0 SIN(0 1 1meg)
+Ro o 0 1k
+N1 i o mo
+.model mo window r=1k
+.end";
+    let out = b.analysis(
+        "hb",
+        "window.sp",
+        deck,
+        &[
+            "--osdi",
+            "periodic.osdi",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "7",
+            "--probe",
+            "v(o)",
+        ],
+    );
+    let msg = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{msg}");
+    assert!(msg.contains("harmonic truncation at K=7"), "{msg}");
+}
+
+#[test]
+fn fixed_clock_keeps_the_cycle_with_an_osdi_pulse() {
+    let b = Bench::new();
+    periodic_osdi(&b);
+    let deck = "clocked pulse
+V1 s 0 1
+Vc c 0 PULSE(0 1 0 20n 20n 460n 1u)
+Rc c a 1meg
+Rs s a 1k
+N1 a 0 pm
+.model pm pulse r=1e12
+.tran 20n 100u
+.end";
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "--osdi",
+            "periodic.osdi",
+            "--probe",
+            "v(a)",
+            "--fixed-clock",
+            "1u",
+        ];
+        args.extend_from_slice(extra);
+        success(b.analysis("sim", "clock.sp", deck, &args))
+    };
+    let exact = run(&["--max-skip-cycles", "1"]);
+    assert!(cell(&exact, 66, "max_v") > 4.);
+    let normal = run(&[]);
+    assert_eq!(normal.lines().count(), exact.lines().count());
+    assert_eq!(normal, exact);
+}
+
+#[test]
+fn pss_checks_osdi_forcing_even_when_the_initial_stamp_is_constant() {
+    let b = Bench::new();
+    periodic_osdi(&b);
+    // The conductance starts oscillating after 100 ns, beyond setup probes.
+    let deck = "delayed conductance
+V1 s 0 SIN(0 1 2meg)
+R1 s a 1k
+N1 a 0 mm
+.model mm smooth r=1k
+.tran 5n 2u
+.end";
+    let out = b.analysis(
+        "pss",
+        "late.sp",
+        deck,
+        &[
+            "--osdi",
+            "periodic.osdi",
+            "--period",
+            "0.5u",
+            "--probe",
+            "v(a)",
+        ],
+    );
+    let msg = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{msg}");
+    assert!(msg.contains("prescribed forcing does not repeat"), "{msg}");
+}
+
+#[test]
+fn pss_accepts_a_repeating_osdi_tone() {
+    let b = Bench::new();
+    periodic_osdi(&b);
+    let deck = "periodic current
+V1 s 0 1
+R1 s a 1k
+N1 a 0 mm
+.model mm tone r=1k
+.tran 5n 2u
+.end";
+    let text = success(b.analysis(
+        "pss",
+        "tone.sp",
+        deck,
+        &[
+            "--osdi",
+            "periodic.osdi",
+            "--period",
+            "1u",
+            "--probe",
+            "v(a)",
+        ],
+    ));
+    let values = csv(&text);
+    for row in values {
+        close(
+            row[1],
+            0.5 * (1. - (std::f64::consts::TAU * 1e6 * row[0]).sin()),
+        );
+    }
+}
+
+#[test]
 fn hb_delayed_osdi_stamps_require_time_domain_shooting() {
     let b = Bench::new();
     periodic_osdi(&b);

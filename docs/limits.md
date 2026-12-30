@@ -291,6 +291,12 @@ name and the file path.
   successive periods. A change stops HB and its PAC and PNoise analyses.
   Sampling can miss later or narrower changes. Use `pss`, `pss --pac` or
   `pss --pnoise` for models driven by `$abstime`.
+- For OSDI stamps that may depend on time, `sim --fixed-clock` disables
+  cycle skipping. Forced PSS compares each model at matching phases of
+  successive periods, both at the starting bias and with excited terminals.
+  This sampled check can miss changes between probes or after both periods.
+  Check the waveform over the full interval with a transient when a delayed
+  event is possible.
 - With `flicker=yes`, clocked noise accepts typed OSDI 0.4 white and
   flicker KCL currents together. Power laws with `0 <= exponent < 2`
   use the existing 19 poles. Signed flicker with a declared power law

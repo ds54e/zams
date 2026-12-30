@@ -4379,6 +4379,10 @@ impl CircuitBuilder {
                 .any(|(r, _)| r.library.version() == zams_osdi::AbiVersion::V0_5),
             osdi_accept: self.arenas.iter().any(zams_osdi::OsdiArena::has_accept),
             osdi_events: self.arenas.iter().any(zams_osdi::OsdiArena::has_events),
+            osdi_may_depend_on_time: self
+                .arenas
+                .iter()
+                .any(zams_osdi::OsdiArena::stamp_may_depend_on_time),
             osdi_final_step: self
                 .arenas
                 .iter()
@@ -5100,6 +5104,7 @@ struct DeviceLaws {
     osdi05: bool,
     osdi_accept: bool,
     osdi_events: bool,
+    osdi_may_depend_on_time: bool,
     osdi_absdelay: bool,
     osdi_final_step: bool,
     diode_charge_count: usize,
@@ -17642,8 +17647,8 @@ impl Circuit {
             })
     }
 
-    pub(crate) fn check_periodic_forcing(&self, start: f64, period: f64) -> Result<()> {
-        if !self.forcing_repeats(start, period) {
+    pub(crate) fn check_periodic_forcing(&self, start: f64, period: f64, x: &[f64]) -> Result<()> {
+        if !self.forcing_repeats(start, period) || !self.osdi_forcing_repeats(start, period, x)? {
             return Err(error(
                 "prescribed forcing does not repeat at the requested period",
             ));
@@ -17669,7 +17674,11 @@ impl Circuit {
     // A flat load permits clock skips only up to its next knot. Comparing
     // endpoint values alone would miss a pulse wholly inside a macro-step.
     pub(crate) fn periodic_until(&self, start: f64, period: f64) -> f64 {
-        if !self.core.smooth.is_empty() || !self.device_forcing_repeats(period) {
+        // Agreement on earlier cycles cannot bound a delayed OSDI pulse.
+        if self.core.osdi_may_depend_on_time
+            || !self.core.smooth.is_empty()
+            || !self.device_forcing_repeats(period)
+        {
             return start;
         }
         let mut limit = f64::INFINITY;
@@ -17736,7 +17745,9 @@ impl Circuit {
     }
 
     pub(crate) fn has_opaque_time_law(&self) -> bool {
-        self.core.devices.iter().any(|d| !d.0.soa_time_resolved()) || !self.core.smooth.is_empty()
+        self.core.osdi_may_depend_on_time
+            || self.core.devices.iter().any(|d| !d.0.soa_time_resolved())
+            || !self.core.smooth.is_empty()
     }
 
     /// Structural dependency block of each transient unknown, in solve order.
@@ -17787,6 +17798,7 @@ impl Circuit {
                 .sources
                 .iter()
                 .any(|(_, _, s)| !matches!(s, Source::Dc(_)))
+                || self.core.osdi_may_depend_on_time
                 || self.core.devices.iter().any(|d| !d.0.is_time_invariant())
                 || self.next_drive_break(time).is_some())
     }
@@ -17840,7 +17852,8 @@ impl Circuit {
     pub(crate) fn has_driven_nonlinear_component(&self, time: f64, uic: bool) -> bool {
         // Releasing initial charge or flux can drive a nonlinear transition
         // even when every independent source stays at its DC value.
-        if uic || !self.core.ic_nodes.is_empty() {
+        // An OSDI stamp can itself supply the drive on a DC-only deck.
+        if uic || !self.core.ic_nodes.is_empty() || self.core.osdi_may_depend_on_time {
             return self.traits().nonlinear();
         }
         if !self.has_driven_nonlinearity(time) {

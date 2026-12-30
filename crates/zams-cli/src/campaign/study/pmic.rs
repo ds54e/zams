@@ -455,11 +455,13 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
         } else {
             "tran"
         };
-        let mut inputs = crate::deck::load_inputs(&input, &flags, false, Some(analysis))?;
-        let mut deck = nominal_power_point(&mut inputs, &flags)?;
+        let mut flags = flags.clone();
         if p.kind == "soft_start" {
-            deck.uic = true;
+            // Resolve line ICs and charge seeds during elaboration.
+            flags.insert("--uic".into(), "true".into());
         }
+        let mut inputs = crate::deck::load_inputs(&input, &flags, false, Some(analysis))?;
+        let deck = nominal_power_point(&mut inputs, &flags)?;
         if let Some((failed, _)) = crate::soa::assess(&deck, crate::soa::Scope::Point(i))? {
             // The individual metric limits may all pass. Keep the mandatory
             // verdict visible in the text table as well as the JSON checks.
