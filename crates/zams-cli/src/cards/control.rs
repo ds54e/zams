@@ -1352,14 +1352,14 @@ mod tests {
                     format!("{header}\nV1 a 0 1\n.control\nop\n{end} $done\nR1 a 0 1k\n.end"),
                 )?;
                 let mut cards = Cards::default();
-                cards.read_root(&path, &mut Default::default())?;
+                cards.read_root(&path, &path, &mut Default::default())?;
                 assert!(cards.control.present);
             }
         }
         for end in [".endcontrol extra", ".endctrlong"] {
             fs::write(&path, format!("title\n.control\nop\n{end}\n.endc\n.end"))?;
             let err = Cards::default()
-                .read_root(&path, &mut Default::default())
+                .read_root(&path, &path, &mut Default::default())
                 .unwrap_err();
             assert!(err.to_string().contains(end), "{err}");
         }
