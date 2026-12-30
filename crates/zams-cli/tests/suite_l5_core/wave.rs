@@ -990,6 +990,77 @@ fn find_meas_and_aligned_diff_share_an_underflowing_interpolation_weight() {
 }
 
 #[test]
+fn aligned_diff_preserves_both_sides_of_instantaneous_edges() {
+    let f = Fixture::new();
+    f.trace("a", &[[0., 0.], [1., 0.], [1., 1.], [3., 1.], [3., 0.]]);
+    f.trace(
+        "dense",
+        &[
+            [0., 0.],
+            [0.5, 0.],
+            [1., 0.],
+            [1., 1.],
+            [2., 1.],
+            [3., 1.],
+            [3., 0.],
+        ],
+    );
+    for (a, b, points) in [("a", "a", 5.), ("a", "dense", 7.), ("dense", "a", 7.)] {
+        let report = f.diff_json(&[a, b, "--align"], 0);
+        assert_eq!(report["aligned_points"].number(), points);
+        let probe = &report["probes"].array()[0];
+        assert_eq!(probe["max_abs_err"].number(), 0.);
+        assert_eq!(probe["crossings_left"].number(), 2.);
+        assert_eq!(probe["crossings_right"].number(), 2.);
+        assert_eq!(probe["crossing_delta_s"].number(), 0.);
+    }
+
+    // Both cuts are inclusive. A difference confined to either side
+    // of a jump must survive alignment, even at the last timestamp.
+    f.trace("edited", &[[1., 0.25], [1., 1.], [3., 1.], [3., 0.5]]);
+    let report = f.diff_json(&["a", "edited", "--ttol", "0"], 1);
+    let probe = &report["probes"].array()[0];
+    assert_eq!(probe["aligned_points"].number(), 4.);
+    assert_eq!(probe["mismatches"].number(), 2.);
+    assert_eq!(probe["max_abs_err"].number(), 0.5);
+    assert_eq!(probe["worst_time"].number(), 3.);
+}
+
+#[test]
+fn aligned_diff_times_jumps_without_interpolating_across_them() {
+    let f = Fixture::new();
+    f.trace("a", &[[0., 0.], [1., 0.], [1., 1.], [3., 1.]]);
+    f.trace("b", &[[0., 0.], [2., 0.], [2., 1.], [3., 1.]]);
+    for (a, b) in [("a", "b"), ("b", "a")] {
+        // The post-jump value is at the right cut of the first window
+        // and the pre-jump value is at the left cut of the second.
+        let report = f.diff_json(&[a, b, "--ttol", "1"], 0);
+        let probe = &report["probes"].array()[0];
+        assert_eq!(probe["aligned_points"].number(), 6.);
+        assert_eq!(probe["max_abs_err"].number(), 0.);
+        assert_eq!(probe["crossing_delta_s"].number(), 1.);
+        let late = f.diff_json(&[a, b, "--ttol", "0.5", "--atol", "1"], 1);
+        assert!(matches!(
+            late["probes"].array()[0]["timing_mismatch"],
+            json::Json::True
+        ));
+    }
+
+    // Three rows at one time contain an intermediate voltage that the
+    // single ideal jump never visits, even with a wide timing tolerance.
+    f.trace(
+        "extra",
+        &[[0., 0.], [1., 0.], [1., 0.5], [1., 1.], [3., 1.]],
+    );
+    let report = f.diff_json(&["a", "extra", "--ttol", "2"], 1);
+    let probe = &report["probes"].array()[0];
+    assert_eq!(probe["aligned_points"].number(), 5.);
+    assert_eq!(probe["mismatches"].number(), 1.);
+    assert_eq!(probe["max_abs_err"].number(), 0.5);
+    assert_eq!(probe["crossing_delta_s"].number(), 0.);
+}
+
+#[test]
 fn aligned_diff_rejects_bad_tolerance_time_support_and_nonfinite_data() {
     let f = Fixture::new();
     f.trace("ok", &[[0., 0.], [1., 1.]]);

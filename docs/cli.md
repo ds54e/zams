@@ -322,6 +322,11 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 
 Query and find default to run 0. Diff and CSV/RAW export default to all runs. Specify a run for multi-run meas, four, fft or soa. For diagnostics see [limits](limits.md).
 
+Aligned diff keeps the before and after samples at each instantaneous
+change in adaptive co-simulation and accepted-step recordings. It compares
+equal-time rows in order and interpolates only between distinct times.
+The timing window includes both sides of a jump at either boundary.
+
 Aligned diff uses the midpoint of the combined swing for each probe and run.
 It skips automatic crossings when the swing spans at most 16 floating-point
 steps at the largest absolute amplitude in the overlap. Amplitude checks

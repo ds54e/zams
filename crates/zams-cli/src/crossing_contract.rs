@@ -144,6 +144,17 @@ pub fn crossings<'a>(
     wanted: Option<Direction>,
 ) -> Result<impl Iterator<Item = Crossing> + 'a, &'static str> {
     validate_axis(times)?;
+    crossings_on_axis(times, values, level, wanted)
+}
+
+/// Scan adjacent samples after the caller has checked the time domain.
+/// Recordings can include a zero-duration chord for an instantaneous jump.
+pub fn crossings_on_axis<'a>(
+    times: &'a [f64],
+    values: &'a [f64],
+    level: f64,
+    wanted: Option<Direction>,
+) -> Result<impl Iterator<Item = Crossing> + 'a, &'static str> {
     if times.len() != values.len() {
         return Err("waveform times and values have different lengths");
     }

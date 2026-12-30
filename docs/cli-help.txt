@@ -1755,7 +1755,8 @@ The default threshold is mid-swing for one probe and zero for a differential pai
 Use --wave-in FILE and --other FILE in place of positional input files.
 Output defaults to stdout. By default diff requires equal grids and uses zero tolerance.
 With --align, diff linearly interpolates the union of knots and both ends of each run's
-overlap. Times must increase strictly and samples must be finite. No extrapolation.
+overlap. Times must be nondecreasing. All times and samples must be finite.
+Equal times record both sides of a jump in order. No extrapolation.
 --ttol SEC (e.g. 10p) implies --align. At each point compare both ways against the closest
 amplitude within +/- SEC, clipped to the overlap. The larger error contributes to RMS.
 Both directions must meet --atol + --rtol times the larger absolute amplitude.
