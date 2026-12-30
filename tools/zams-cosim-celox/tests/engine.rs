@@ -317,6 +317,34 @@ endmodule",
 }
 
 #[test]
+fn inverted_reductions_in_procedures_functions_ports_and_generate_blocks() {
+    // At x=15 the combinational NAND is false, but saved changes only
+    // on the next rising edge. The comparison in the if widens to 4 bits.
+    let steps = "step x=0 clk=1\nstep x=15 clk=0\nstep clk=1\nstep x=1 clk=0\n";
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let args = format!("--engine {engine} -s Reductions reductions.sv");
+        assert_eq!(
+            run_fixture(&args, steps),
+            "outputs comb=1 saved=1 cond=5 func=1 port_y=1 gen_y=1\n\
+             outputs comb=0 saved=1 cond=2 func=1 port_y=0 gen_y=1\n\
+             outputs comb=0 saved=0 cond=2 func=1 port_y=0 gen_y=1\n\
+             outputs comb=0 saved=0 cond=5 func=0 port_y=0 gen_y=0\n"
+        );
+    }
+}
+
+#[test]
+fn veryl_inverted_reductions_widen_from_one_bit() {
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let args = format!("--engine {engine} -s Reductions reductions.veryl");
+        assert_eq!(
+            run_fixture(&args, "step x=0\nstep x=15\nstep x=1\n"),
+            "outputs a=1 b=1 c=1\noutputs a=0 b=0 c=1\noutputs a=0 b=1 c=0\n"
+        );
+    }
+}
+
+#[test]
 fn native_preprocessing_handles_relative_includes_builtins_and_options() {
     assert_eq!(
         run_fixture("-s Word include.sv", "step a=9\n"),
