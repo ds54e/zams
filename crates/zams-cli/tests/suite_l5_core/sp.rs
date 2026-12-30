@@ -2335,6 +2335,47 @@ C2 b 0 5f
 }
 
 #[test]
+fn bare_ltra_flags_leave_the_transient_unchanged() {
+    let b = Bench::new();
+    let simulate = |line: &str| {
+        let deck = format!(
+            "lossy line
+V1 s 0 PULSE(0 1 0 1n 1n 20n 50n)
+Rs s a 50
+{line}
+RL b 0 100
+.tran 0.1n 30n
+.end"
+        );
+        b.analysis("sim", "line.sp", &deck, &["--probe", "v(b)"])
+    };
+    let run = |params: &str| simulate(&format!("O1 a 0 b 0 lo\n.model lo LTRA {params}"));
+    let plain = "r=5 l=250n g=0 c=100p len=1";
+    let expected = success(run(plain));
+    let local = format!(
+        ".subckt line a b\nO1 a 0 b 0 lo\n.model lo LTRA {plain} nocontrol\n.ends\nX1 a b line"
+    );
+    assert_eq!(success(simulate(&local)), expected);
+    for params in [
+        format!("{plain} steplimit"),
+        format!("{plain} NoControl"),
+        "(NoStepLimit, r=5 l=250n lininterp g=0 c=100p len=1 truncnr)".into(),
+        format!("quadinterp {plain}\n+ truncdontcut mixedinterp"),
+    ] {
+        assert_eq!(success(run(&params)), expected);
+    }
+    for bad in [
+        "steplimit=1",
+        "steplimits",
+        "nocontrol=1",
+        "nocontrols",
+        "r",
+    ] {
+        assert!(!run(&format!("{plain} {bad}")).status.success(), "{bad}");
+    }
+}
+
+#[test]
 fn scalar_lossy_mtline_transient_matches_automatic_ltra_fit() {
     let b = Bench::new();
     // Skin loss requires a rational fit. LTRA uses the solver's automatic

@@ -232,10 +232,14 @@ fn read<T: AsRef<str>>(
         {
             continue;
         }
+        if SpiceTemplate::is_control_end(cmd) {
+            control = false;
+            continue;
+        }
         let cmd = if control {
             let cmd = cmd.to_ascii_lowercase();
             match cmd.as_str() {
-                ".control" | ".endc" | "pre_osdi" => cmd,
+                ".control" | "pre_osdi" => cmd,
                 _ => match control_analysis(&cmd) {
                     Some(name) => name.into(),
                     None => continue,
@@ -246,7 +250,6 @@ fn read<T: AsRef<str>>(
         };
         match cmd.as_str() {
             ".control" => control = true,
-            ".endc" => control = false,
             ".end" => break,
             _ if SpiceTemplate::is_include(&cmd, args) || cmd == "pre_osdi" => {
                 let (file, section) = if cmd == ".lib" {
@@ -942,6 +945,31 @@ pub struct SpiceTemplate {
     declared_temper: bool,
 }
 impl SpiceTemplate {
+    /// Recognize SPICE control block terminators as complete, case-insensitive words.
+    pub fn is_control_end(cmd: &str) -> bool {
+        [".endc", ".endctl", ".endcontrol"]
+            .iter()
+            .any(|end| cmd.eq_ignore_ascii_case(end))
+    }
+
+    /// SPICE3 interpolation and timestep flags have no effect on the
+    /// fitted line model. Only bare keys in LTRA declarations are flags.
+    pub fn is_ltra_flag(kind: &str, key: &str) -> bool {
+        kind.eq_ignore_ascii_case("ltra")
+            && [
+                "steplimit",
+                "nosteplimit",
+                "nocontrol",
+                "lininterp",
+                "quadinterp",
+                "mixedinterp",
+                "truncnr",
+                "truncdontcut",
+            ]
+            .iter()
+            .any(|flag| key.eq_ignore_ascii_case(flag))
+    }
+
     /// A dotless include can also name a current source. Only a single
     /// quoted file or an explicit path disambiguates that spelling.
     pub fn is_include(cmd: &str, args: &str) -> bool {
@@ -1918,8 +1946,12 @@ fn model_string(value: &str) -> bool {
 
 // Check the folded keys before extracting bin bounds or evaluating any
 // values. MOS instance fields share the tokenizer but have their own rules.
-pub(super) fn model_assignments(name: &str, w: &[&str]) -> Result<Vec<(String, String)>> {
-    let params = model_params(w)?;
+pub(super) fn model_assignments(
+    name: &str,
+    kind: &str,
+    w: &[&str],
+) -> Result<Vec<(String, String)>> {
+    let params = device_params(w, |key| SpiceTemplate::is_ltra_flag(kind, key))?;
     let mut seen = BTreeSet::new();
     for (key, _) in &params {
         if !seen.insert(key) {
@@ -1931,11 +1963,7 @@ pub(super) fn model_assignments(name: &str, w: &[&str]) -> Result<Vec<(String, S
     Ok(params)
 }
 
-pub(super) fn model_params(w: &[&str]) -> Result<Vec<(String, String)>> {
-    device_params(w, false)
-}
-
-fn device_params(w: &[&str], allow_off: bool) -> Result<Vec<(String, String)>> {
+fn device_params(w: &[&str], is_flag: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
     let mut params = Vec::with_capacity(w.len() / 3);
     let mut words: Vec<_> = w.iter().copied().rev().collect();
     while let Some(name) = words.pop() {
@@ -1945,9 +1973,8 @@ fn device_params(w: &[&str], allow_off: bool) -> Result<Vec<(String, String)>> {
             words.extend(fields(group)?.into_iter().rev());
             continue;
         }
-        // Only a bare MOS key selects the default zero-voltage start.
-        // Keep OFF as an operand, including in alternating pairs like W off.
-        if allow_off && name.eq_ignore_ascii_case("off") && words.last() != Some(&"=") {
+        // Preserve flag names as operands in alternating pairs such as W off.
+        if is_flag(name) && words.last() != Some(&"=") {
             continue;
         }
         if words.last() == Some(&"=") {
@@ -2104,6 +2131,35 @@ pub(super) fn tline_ic(text: &str, eval: impl Fn(&str) -> Result<f64>) -> Result
     Ok(values)
 }
 
+// Only the two bounds are frequencies. Strip units after splitting complete
+// expressions so identifiers, source names and the summary interval survive.
+fn frequency_bound(mut rest: &str, noise: bool) -> String {
+    use crate::expr;
+    let mut normalized = String::with_capacity(rest.len());
+    while let Some(c) = rest.chars().next() {
+        let len = if c.is_ascii_digit() || c == '.' {
+            expr::numeric_token_len(rest)
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            expr::identifier_len(rest)
+        } else {
+            c.len_utf8()
+        };
+        let (mut token, tail) = rest.split_at(len);
+        // Noise accepts trailing letters after a SPICE scale, as in 5Gig.
+        // Keep explicit Hz units strict so 1MegHzX still reports a typo.
+        if let Some((number, power, 1)) = expr::scale(token) {
+            let (scaled, unit) = token.split_at(number.len() + expr::scale_len(power));
+            let hertz = unit.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("hz"));
+            if unit.eq_ignore_ascii_case("hz") || (noise && power != 0 && !hertz) {
+                token = scaled;
+            }
+        }
+        normalized.push_str(token);
+        rest = tail;
+    }
+    normalized
+}
+
 fn frequency_sweep(
     scale: &str,
     mut fields: &[&str],
@@ -2116,10 +2172,15 @@ fn frequency_sweep(
         "oct" => AcScale::Oct,
         _ => return Err(error("expected LIN, DEC or OCT for AC sweep")),
     };
-    let mut read = |field: &str| {
+    let mut read = |field: &str, bound: bool| {
         let expr = next_expression(&mut fields)
             .map_err(|_| error("expected AC count, start and stop frequencies"))?;
-        scope.num(&expr).map_err(|e| match e {
+        let value = if bound && expr.bytes().any(|b| b.is_ascii_alphabetic()) {
+            scope.num(&frequency_bound(&expr, noise))
+        } else {
+            scope.num(&expr)
+        };
+        value.map_err(|e| match e {
             crate::api::AmsError::ProtocolViolation(msg) => error(format!(
                 "invalid AC frequency sweep: {field}={expr} (scale={}): {msg}",
                 scale.name()
@@ -2127,9 +2188,9 @@ fn frequency_sweep(
             e => e,
         })
     };
-    let points = read("point count")?;
-    let start = read("start")?;
-    let stop = read("stop")?;
+    let points = read("point count", false)?;
+    let start = read("start", true)?;
+    let stop = read("stop", true)?;
     // The optional ngspice summary interval affects only the per-source listing.
     // Check it after consuming all three expressions, which may span fields.
     match fields {
@@ -3023,7 +3084,9 @@ fn primitive(
             }
         }
         (b'm' | b'n', [model, rest @ ..]) => {
-            let mut params = device_params(rest, kind == b'm' && explicit_kind.is_none())?;
+            let allow_off = kind == b'm' && explicit_kind.is_none();
+            let mut params =
+                device_params(rest, |key| allow_off && key.eq_ignore_ascii_case("off"))?;
             let mut wnflag = scope.wnflag();
             for (key, v) in &mut params {
                 // Preserve string literals, including case and numeric-looking
@@ -3274,6 +3337,36 @@ mod tests {
     use super::{Path, SpiceTemplate, MAX_DEFINITION_DEPTH, MAX_EXPANSION_DEPTH};
     use crate::{linear::Backend, parse_spice_str, Result};
     use std::fmt::Write;
+
+    #[test]
+    fn noise_mil_bounds_keep_their_nondecimal_multiplier() -> Result<()> {
+        let parse = |start: &str| {
+            parse_spice_str(&format!("noise\n.noise v(out) Vin lin 2 {start} 1"), None)
+        };
+        let mil = parse("5mil")?.noise.unwrap().sweep.start;
+        assert_ne!(mil, parse("5m")?.noise.unwrap().sweep.start);
+        assert_eq!(mil, 5e-5 * 2.54);
+        assert!(parse("5milHz").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn noise_frequency_scales_apply_only_to_bound_literals() -> Result<()> {
+        let parse = |range: &str| {
+            parse_spice_str(
+                &format!("noise\n.param gain1gig=2\n.noise v(out) Vin lin {range}"),
+                None,
+            )
+        };
+        let expected = parse("2 1g 5g")?.noise.unwrap();
+        for range in ["2 1gig * 1 5Gig", "2 500MegHz * gain1gig 5000000kohm 1"] {
+            assert_eq!(parse(range)?.noise.unwrap(), expected);
+        }
+        for range in ["2Hz 1gig 5Gig", "2 1gig 5Gig 1Hz", "2 1gig 5Gig2"] {
+            assert!(parse(range).is_err(), "{range}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn noise_summary_interval_leaves_the_sweep_unchanged() -> Result<()> {
@@ -3903,6 +3996,24 @@ R1 aux 0 {V2}
                 assert_eq!(deck.parameters["copy"], 1000.);
                 assert_eq!(deck.elements()[0].args, [value]);
                 assert_eq!(deck.elements()[1].args, ["1000"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn control_end_aliases_resume_circuit_parsing() -> Result<()> {
+        for end in [".endc", ".EndCtl", ".ENDCONTROL"] {
+            let cards = format!("V1 a 0 1\n.control\nop\n{end} $done\nR1 a 0 1k\n.end");
+            let deck = parse_spice_str(&format!("title\n{cards}"), None)?;
+            let mixed = parse_spice_str(&format!("simulator lang=spice\n{cards}"), None)?;
+            for circuit in [
+                crate::parse_netlist(&cards)?,
+                deck.builtin_builder()?.build()?,
+                mixed.builtin_builder()?.build()?,
+            ] {
+                let x = circuit.dc(0., &Backend::Auto)?;
+                assert!((x[circuit.branch("v1").unwrap().0] + 1e-3).abs() < 1e-15);
             }
         }
         Ok(())

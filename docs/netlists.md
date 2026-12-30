@@ -53,7 +53,11 @@ DC operating point unchanged. Sensitivity and level 2 are unsupported.
 
 ## Input grammar
 
-Start a SPICE file with a title. Use `0` for ground, `*` for a comment line, `+` for continuation and `.end` to finish. Write element name, ordered nodes, then value or model and parameters. Commas may separate pins, as in `R1 out,0 1k m=2`. A source current is positive from its first node to its second. Use `X` for a subcircuit instance and keep its terminal order identical to `.subckt`.
+Start a SPICE file with a title. The first line is title text even when it begins with a dot. An explicit `.title`, `.include`, `.inc`, `.lib` or simulator language header can occupy that line. Protection markers are rejected even on the first line. Included files start directly with cards.
+
+If an existing root deck starts with `.param`, `.options`, `.ic` or `.temp`, insert a title above it so the card takes effect.
+
+Use `0` for ground, `*` for a comment line, `+` for continuation and `.end` to finish. Write element name, ordered nodes, then value or model and parameters. Commas may separate pins, as in `R1 out,0 1k m=2`. A source current is positive from its first node to its second. Use `X` for a subcircuit instance and keep its terminal order identical to `.subckt`.
 
 ```spice
 Parameterized divider
@@ -174,6 +178,9 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   C to refine the automatic transient fit. If `1/(2πRC)` falls below the
   first positive frequency on the propagation delay grid, the fit adds
   lower frequencies even when the skin coefficient Rs is zero.
+  On LTRA models, Zams accepts the bare ngspice flags `steplimit`,
+  `nosteplimit`, `nocontrol`, `lininterp`, `quadinterp`, `mixedinterp`,
+  `truncnr` and `truncdontcut`. They have no effect on the fit or time stepping.
 * **W and MTL lines** support one to four conductors. Give symmetric
   positive-definite L and C and positive-semidefinite loss matrices.
   The skin coefficient Rs multiplies `(1+j) sqrt(f)`. For Gd, Zams uses
@@ -195,7 +202,8 @@ SPICE ignores case. Use `meg` for 10⁶, `k` for 10³, `m` or `M` for 10⁻³, `
 ### Source and model behavior
 
 Write analysis cards with a leading dot, for example `.dc` or `.tran`.
-Inside `.control` use `dc` or `tran`. Outside that block, `Dc out 0 dm`
+Inside `.control` use `dc` or `tran`. End the block with `.endc`, `.endctl`
+or `.endcontrol`. Outside that block, `Dc out 0 dm`
 names a diode, `Tran` can name a transmission line and `Stb` can name a switch.
 
 Both `D1 out 0` and `D1 out 0 dm` are valid. If a model-less diode's second

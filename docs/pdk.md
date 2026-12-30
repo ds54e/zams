@@ -28,6 +28,12 @@ The output swings below 0.1 V and above 1.7 V. All eight ERC checks pass. To try
 
 A loaded BSIM4 descriptor takes precedence. The built-in engine rejects unsupported model and instance parameters. Use `bsim4_ecl.osdi` for BSIM4 device noise or parameter sensitivities. Named PDKs still need their model cards and required engines. `zams pdk doctor` checks those installations separately.
 
+The built-in engine checks effective parameters for each instance after
+length and width binning. For example, `pclm` must be positive and `dvt1`
+must be nonnegative. The reference oxide thickness `toxref` must be positive,
+and `lintnoi` must not exceed half the effective channel length.
+Setting `paramchk=0` leaves fatal checks active.
+
 ## Passive RC export
 
 Use `zams pdk rc --subckt-out` to turn a flat RC SPICE deck, DSPF or SPEF into a passive reduced-order model. List 1 to 64 distinct signal ports in pin order. Each internal node needs a DC path to a port or ground. Ports may be open at DC.

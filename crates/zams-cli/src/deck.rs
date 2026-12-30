@@ -646,13 +646,8 @@ impl LoadedDeck {
                 if !info.is_some_and(crate::analysis::op::mos_outputs) {
                     return None;
                 }
-            } else if e.kind != 'm'
-                || !e
-                    .args
-                    .first()
-                    .and_then(|name| self.models.get(name))
-                    .is_some_and(|card| card.is_mos1())
-            {
+            } else if !matches!(e.kind, 'm' | 'n') {
+                // The only non-OSDI M/N stamps are MOS1 and built-in BSIM4.
                 return None;
             }
             Some(e.name.as_str())

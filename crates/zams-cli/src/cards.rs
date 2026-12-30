@@ -1203,9 +1203,7 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
                     }
                 }
             }
-            if matches!(cmd.as_ref(), ".noise" | ".sens") {
-                normalize_frequency_units(&mut line.text);
-            } else if cmd == ".model" && args.ends_with('\\') {
+            if cmd == ".model" && args.ends_with('\\') {
                 // IP62 leaves a continuation marker before commented-out
                 // fields. Only this empty continuation denotes a default D.
                 // A plain "diode" can be an explicit OSDI descriptor.
@@ -1234,57 +1232,6 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
     Ok(())
 }
 
-// Noise and AC sensitivity use the native AC sweep parser too. Normalize
-// only START and STOP, leaving the output, input source and count intact.
-fn normalize_frequency_units(card: &mut String) {
-    use zams_solve::expr;
-    let (_, args) = split(card);
-    if !args
-        .as_bytes()
-        .windows(2)
-        .any(|s| s.eq_ignore_ascii_case(b"hz"))
-    {
-        return;
-    }
-    let Ok(fields) = crate::front::comma_fields(args) else {
-        return;
-    };
-    let Some([_, _, start, stop]) = fields
-        .windows(4)
-        .skip(2)
-        .find(|w| matches!(lowercase(w[0]).as_ref(), "lin" | "dec" | "oct"))
-    else {
-        return;
-    };
-    let begin = start.as_ptr() as usize - card.as_ptr() as usize;
-    let end = stop.as_ptr() as usize - card.as_ptr() as usize + stop.len();
-    let mut rest = &card[begin..end];
-    let mut normalized = String::with_capacity(rest.len());
-    while let Some(c) = rest.chars().next() {
-        let len = if c.is_ascii_digit() || c == '.' {
-            expr::numeric_token_len(rest)
-        } else if c.is_ascii_alphabetic() || c == '_' {
-            expr::identifier_len(rest)
-        } else {
-            c.len_utf8()
-        };
-        let (mut token, tail) = rest.split_at(len);
-        // Strip exactly Hz after the decimal and any scale. A valid bound
-        // must not legitimize a typo in the other bound or a malformed unit.
-        if let Some((number, power, 1)) = expr::scale(token) {
-            let (scaled, unit) = token.split_at(number.len() + expr::scale_len(power));
-            if unit.eq_ignore_ascii_case("hz") {
-                token = scaled;
-            }
-        }
-        normalized.push_str(token);
-        rest = tail;
-    }
-    if normalized.len() != end - begin {
-        card.replace_range(begin..end, &normalized);
-    }
-}
-
 // Lightweight scans only need the depth after the current SPICE card.
 // Leave unmatched boundary diagnostics to the full hierarchy reader.
 #[derive(Default)]
@@ -1303,6 +1250,15 @@ impl SpiceDepth {
 
 pub fn is_include(cmd: &str) -> bool {
     zams_solve::SpiceTemplate::is_include(cmd, "")
+}
+
+fn is_protection_marker(cmd: &str) -> bool {
+    matches!(cmd, ".protect" | ".unprotect" | ".prot" | ".unprot")
+}
+
+pub(crate) fn is_root_directive(cmd: &str) -> bool {
+    let cmd = lowercase(cmd);
+    is_include(&cmd) || cmd == ".title" || is_protection_marker(&cmd)
 }
 
 pub(crate) fn is_bare_include(cmd: &str, args: &str) -> bool {
@@ -2763,15 +2719,13 @@ impl Cards {
                 return Ok(());
             }
         }
-        if split(src.lines().next().unwrap_or_default())
-            .0
-            .eq_ignore_ascii_case("simulator")
-            && header.is_none()
-        {
+        let first = lowercase(split(src.lines().next().unwrap_or_default()).0);
+        if first == "simulator" && header.is_none() {
             return Err(format!("{}:1: unsupported simulator directive, use simulator lang=spice or simulator lang=spectre",path.display()).into());
         }
-        // A directive at the very start is never disposable title text.
-        if header.is_some() || !src.trim_start_matches([' ', '\t']).starts_with('.') {
+        // Only the root deck has a title. Keep file directives visible
+        // so an encrypted block is diagnosed at its opening marker.
+        if header.is_some() || !is_root_directive(&first) {
             self.title = lines.nth(header.unwrap_or(0)).map_or("", |(_, s)| s).into();
         }
         let mut parsed = ParsedCards::default();
@@ -3333,7 +3287,7 @@ impl ParsedCards {
                     )
                     .into());
                 }
-                ".protect" | ".unprotect" | ".prot" | ".unprot" => {
+                _ if is_protection_marker(&cmd) => {
                     return Err(format!("{}: unsupported protected or encrypted {cmd} block, provide a plaintext netlist without protection markers",source()).into());
                 }
                 ".sweep" => {
@@ -3360,7 +3314,7 @@ impl ParsedCards {
                         conditional_depth > 0,
                     ));
                 }
-                ".endc" => {
+                _ if zams_solve::SpiceTemplate::is_control_end(&cmd) => {
                     return Err(format!("{}:{}: invalid {raw}", path.display(), i + 1).into())
                 }
                 ".model" if bins::base(split(args).0).is_some() => {

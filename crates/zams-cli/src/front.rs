@@ -8814,7 +8814,7 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
         return Err(located(line, format!(".model {name}: missing model type")).into());
     }
     let mut seen = HashSet::new();
-    visit_model_params(params, |key, expr| {
+    visit_typed_model_params(kind, params, |key, expr| {
         if !parameter_name_start(key) || expr.contains(&"=") {
             return Err(format!("expected model parameter and value near {key}").into());
         }
@@ -8838,7 +8838,12 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
     .map_err(|e| located(line, format!(".model {name}: {e}")).into())
 }
 
-fn visit_model_params(
+fn visit_model_params(params: &str, visit: impl FnMut(&str, &[&str]) -> Result<()>) -> Result<()> {
+    visit_typed_model_params("", params, visit)
+}
+
+fn visit_typed_model_params(
+    kind: &str,
     params: &str,
     mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
 ) -> Result<()> {
@@ -8858,7 +8863,11 @@ fn visit_model_params(
         if group.is_empty() {
             return Err("expected model parameter and value".into());
         }
-        visit_param_fields(group, false, &mut visit)?;
+        visit_param_fields(
+            group,
+            |key| SpiceTemplate::is_ltra_flag(kind, key),
+            &mut visit,
+        )?;
     }
     Ok(())
 }
@@ -8875,13 +8884,12 @@ fn continues_operand(prev: &str) -> bool {
 
 fn visit_param_fields(
     mut rest: &[&str],
-    allow_off: bool,
+    is_flag: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&str, &[&str]) -> Result<()>,
 ) -> Result<()> {
     while let Some((&key, tail)) = rest.split_first() {
-        // Only a bare MOS instance key requests the default Newton start.
-        // Preserve OFF as a value in alternating pairs such as W off L 1u.
-        if allow_off && key.eq_ignore_ascii_case("off") && tail.first() != Some(&"=") {
+        // Preserve flag names as values in alternating pairs such as W off L 1u.
+        if is_flag(key) && tail.first() != Some(&"=") {
             rest = tail;
             continue;
         }
@@ -9157,8 +9165,10 @@ impl ModelCache {
         if scope.local_tnom && (!materializes_local_tnom(kind) || routed) {
             return;
         }
+        // The dependency cache keys only on parameter text. Bare LTRA
+        // flags need the model kind to distinguish them from operands.
         if passive::model_kind(kind).is_some()
-            || matches!(kind.to_ascii_lowercase().as_str(), "csw" | "w")
+            || matches!(kind.to_ascii_lowercase().as_str(), "csw" | "w" | "ltra")
         {
             return;
         }
@@ -9838,7 +9848,7 @@ fn native_model(
     let mut text = format!(".model {model} {kind}");
     let mut level = 1.;
     let mut version = None;
-    visit_model_params(params, |name, expr| {
+    visit_typed_model_params(kind, params, |name, expr| {
         if name.eq_ignore_ascii_case("tnom") {
             local_tnom = None;
         }

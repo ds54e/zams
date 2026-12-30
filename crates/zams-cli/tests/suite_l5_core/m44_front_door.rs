@@ -48,6 +48,37 @@ impl Bench {
 }
 
 #[test]
+fn dotted_spice_titles_do_not_execute_as_cards() {
+    let b = Bench::new();
+    let circuit = "V1 a 0 1\nR1 a b 1k\nR2 b 0 1k\n.op\n.end";
+    for title in [
+        ".options rshunt=1k",
+        ".options plotwinsize=0",
+        ".param gain='2'",
+        "  .probe test of a divider",
+        ".tran test of a divider",
+        ".param test of a divider",
+        ".end",
+        "R1 b 0 1k",
+    ] {
+        let deck = format!("{title}\n{circuit}");
+        let parsed = zams_solve::parse_spice_str(&deck, None).unwrap();
+        assert_eq!(parsed.elements().len(), 3, "{title}");
+        assert!(!parsed.parameters.contains_key("gain"), "{title}");
+        assert!(!parsed.options.contains_key("rshunt"), "{title}");
+        assert_eq!(numbers(rows(&b.deck(&deck))), [1., 0.5, -0.0005], "{title}");
+        assert_eq!(b.ok(&["op", "test.sp"]), "v(a),v(b),i(v1)\n1,0.5,-0.0005\n");
+        let compat = b.ok(&["compat", "test.sp"]);
+        assert!(compat.starts_with("Dialect spice ("), "{title}: {compat}");
+    }
+    b.write("shunt.inc", ".options rshunt=1k");
+    for header in ["title\n.options rshunt=1k", ".INCLUDE shunt.inc"] {
+        let deck = format!("{header}\n{circuit}");
+        assert!((numbers(rows(&b.deck(&deck)))[1] - 1. / 3.).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn spice_titles_and_macros_match_the_equivalent_subcircuit() {
     let b = Bench::new();
     let divider = "divider

@@ -149,7 +149,7 @@ impl SpiceTemplate {
                         let master = match kind {
                             b'r' | b'l' => Master::Passive(
                                 kind,
-                                super::hierarchy::model_assignments(name, rest).map_err(at)?,
+                                super::hierarchy::model_assignments(name, ty, rest).map_err(at)?,
                             ),
                             _ => Master::Builtin(kind),
                         };
@@ -1116,6 +1116,18 @@ Vref c 0 0",
         assert_eq!(deck.models["cm"].model_type, "c");
         Ok(())
     }
+    #[test]
+    fn spectre_reports_the_unmatched_spice_terminator_as_written() {
+        for end in [".endc", ".EndCtl", ".ENDCONTROL"] {
+            let src = format!("simulator lang=spectre\nsimulator lang=spice\n{end}");
+            let err = parse_spice_str(&src, None).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("<input>:3: unmatched {end}")),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn spectre_malformed_sweep_and_control_are_located() {
         for (body, line) in [

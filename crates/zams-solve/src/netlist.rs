@@ -1353,9 +1353,10 @@ impl SpiceComments {
                 || cmd.eq_ignore_ascii_case("pre_osdi");
             self.directive_dollar = cmd.starts_with('.')
                 && (self.pending_path
+                    || SpiceTemplate::is_control_end(cmd)
                     || [
                         ".endl", ".ends", ".eom", ".global", ".param", ".params", ".func",
-                        ".control", ".endc",
+                        ".control",
                     ]
                     .iter()
                     .any(|k| cmd.eq_ignore_ascii_case(k)));
@@ -1917,7 +1918,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         }
         match cmd {
             Some(".control") => control = true,
-            Some(".endc") => {
+            Some(cmd) if SpiceTemplate::is_control_end(cmd) => {
                 control = false;
                 lines.push((Cow::Borrowed(""), false));
                 continue;
@@ -2047,7 +2048,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             numeric: Vec::new(),
             strings: Vec::new(),
         };
-        let params = hierarchy::model_assignments(model, rest)
+        let params = hierarchy::model_assignments(model, kind, rest)
             .map_err(|e| located(Some(&location(line)), e))?;
         for (key, value) in params {
             let name = card.numeric_parameter(&key)?;

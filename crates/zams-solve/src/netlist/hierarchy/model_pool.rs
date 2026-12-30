@@ -141,7 +141,7 @@ impl Declaration {
             kind.as_str(),
             "d" | "c" | "r" | "res" | "sw" | "csw" | "npn" | "pnp" | "njf" | "pjf" | "ltra" | "mtl"
         );
-        let mut params = model_assignments(name, rest).map_err(at)?;
+        let mut params = model_assignments(name, &kind, rest).map_err(at)?;
         let bounds = if native && bins::base_name(name).is_some() {
             Bin::take_bounds(&mut params)
         } else {
