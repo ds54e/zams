@@ -1056,3 +1056,26 @@ RL out 0 1k",
     assert!((d * 9000. + 1.).abs() < 1e-8, "{r:?}");
     assert_eq!(d, fd);
 }
+
+#[test]
+fn design_crossing_after_opposite_projection_keeps_the_adjoint() {
+    for (current, bias, probe) in [("-1m", "2", "rise(e,-50m)"), ("1m", "-2", "fall(e,50m)")] {
+        let deck = Temp::write(&format!(
+            "* projection opposite to the requested edge
+.param r=1k
+I1 0 e PULSE(0 {current} 1u .1u .1u 20u 30u)
+L1 e x 10u
+Re x bias {{r}}
+V1 bias 0 PWL(0 0 2u 0 4u {bias})
+.options method=trbdf2
+.tran 50n 5u
+.end\n"
+        ));
+        let (r, _) = design(&deck, &["r", "--analysis", "tran", "--probe", probe]);
+        // After the negative (positive) jump, the bias ramp crosses at
+        // 2 us + (R * 1 mA - 50 mV) / (1 V/us) in either polarity.
+        assert_eq!(r.methods, ["adjoint"], "{r:?}");
+        assert!((r.y[0] - 2.95e-6).abs() < 1e-18, "{r:?}");
+        assert!((r.columns[0][0] - 1e-9).abs() < 1e-18, "{r:?}");
+    }
+}

@@ -1026,7 +1026,9 @@ impl AdjointTape {
         }
         let value = measurement.value()?;
         if let TransientObjective::Crossing {
-            node, threshold, ..
+            node,
+            threshold,
+            direction,
         } = objective
         {
             for (parent, outgoing) in &self.projections {
@@ -1036,8 +1038,12 @@ impl AdjointTape {
                 }
                 let left = incoming.x[node.0];
                 let right = outgoing[node.0];
-                if (left < threshold && right >= threshold)
-                    || (left > threshold && right <= threshold)
+                if (direction != CrossingDirection::Falling
+                    && left < threshold
+                    && right >= threshold)
+                    || (direction != CrossingDirection::Rising
+                        && left > threshold
+                        && right <= threshold)
                 {
                     return Err(crate::api::AmsError::CrossingUnresolved(
                         "threshold crossing at a source projection requires paired forward solves",
