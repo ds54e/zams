@@ -16858,41 +16858,16 @@ impl Circuit {
         })
     }
 
-    // A linear storage network already controls the response to a ramp.
-    // So does a MOS channel feeding a free storage node. Preserve the state
-    // interpolation check on those supplies, but never let a shared rail
-    // hide an independent nonlinear load (e.g. a diode across the source).
+    // Free storage already controls the trajectory in a dynamic network.
+    // Use the same path test as supply quadrature to retain current control
+    // on independent nonlinear loads, even on a shared rail. Diffusion
+    // charge can vanish in reverse bias and cannot provide that check.
     pub(crate) fn storage_controlled_current(&self, i: usize) -> bool {
         self.core.plans.storage_controlled_currents.get_or_init(|| {
-            let mut covered = vec![false; self.core.init.len()];
-            if !self.has_storage() {
-                return covered;
+            if !self.has_storage() || self.has_diffusion() {
+                return vec![false; self.core.init.len()];
             }
-            if !self.traits().nonlinear() && !self.traits().smooth_src {
-                for (law, _) in self.startup_voltage_sources() {
-                    covered[law.row.0] = true;
-                }
-                return covered;
-            }
-            if self.core.mos1_group.is_empty() {
-                return covered;
-            }
-            let free = self.free_linear_storage();
-            let mut feeds = vec![false; covered.len()];
-            for (_, mos) in &self.core.mos1_group {
-                let [d, _, s, _] = mos.terminals;
-                for (rail, load) in [(d, s), (s, d)] {
-                    if rail != GROUND && load != GROUND && free[load.0] && self.differential(load.0) {
-                        feeds[rail.0] = true;
-                    }
-                }
-            }
-            for (law, _) in self.startup_voltage_sources() {
-                let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
-                if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
-                    covered[law.row.0] = feeds[rail.0];
-                }
-            }
+            let mut covered = self.core.current_rows.clone();
             for (_, branch) in self.prescribed_current_rows() {
                 covered[branch] = false;
             }
