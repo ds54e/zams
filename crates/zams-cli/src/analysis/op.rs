@@ -807,6 +807,11 @@ impl StreamOpvars {
             .nodes
             .iter()
             .any(|(_, raw::BoundSignal(p, n, _))| !nodes.contains(p) || !nodes.contains(n))
+            // MOS1 series resistors move the channel onto unnamed drain
+            // and source nodes. Check the terminals actually being sampled.
+            || signals.mos1.values().any(|probe| {
+                probe.device.model().terminals.iter().any(|p| !nodes.contains(p))
+            })
             || (0..x.len())
                 .any(|i| !nodes.contains(&Node(i)) && circuit.osdi_node_name(i).is_some());
         let (circuit, state) = if private {

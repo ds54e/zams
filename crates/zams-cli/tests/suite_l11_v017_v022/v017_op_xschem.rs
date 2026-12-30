@@ -99,6 +99,35 @@ X1 d g cell
 .save v(g) @m.x1.m1[gm] @m.x1.m1[region] @m.x1.m1[id]";
 
 #[test]
+fn issue_1710_dc_raw_uses_intrinsic_mos1_terminals() {
+    for analysis in [
+        ".op",
+        ".dc vg 1 1.5 0.25",
+        ".dc vg 1 1.5 0.25 vd 1.5 1.8 0.3",
+    ] {
+        let b = Bench::new(&format!(
+            ".model nm nmos(level=1 vto=0.5 kp=200u lambda=0.02 rs=500 rd=300)
+M1 d g 0 0 nm w=20u l=1u
+Vd d 0 1.8
+Vg g 0 1.5
+.save v(d) v(g) i(vd) @m1[id] @m1[gm] @m1[vgs] @m1[vds] @m1[region]
+{analysis}"
+        ));
+        b.run(&["dc", "test.sp", "--raw-out", "test.raw", "--raw-ascii"]);
+        let raw = b.raw();
+        for (i, (supply, _)) in column(&raw, "i(vd)").into_iter().enumerate() {
+            let at = |key| column(&raw, key)[i].0;
+            let id = at("i(@m1[id])");
+            assert!(id > 0. && (id + supply).abs() < 1e-10, "{raw}");
+            assert!(at("@m1[gm]") > 0.);
+            assert_eq!(at("@m1[region]"), 2.);
+            assert!((at("v(@m1[vgs])") - (at("v(g)") - 500. * id)).abs() < 1e-7);
+            assert!((at("v(@m1[vds])") - (at("v(d)") - 800. * id)).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
 fn tran_recomputes_device_outputs_at_each_print_point() {
     let b = Bench::new(&format!(
         "{MOS}\nVd d 0 1.2\nVg g 0 pwl(0 0 4n 1.2)\n.tran 1n 4n"
