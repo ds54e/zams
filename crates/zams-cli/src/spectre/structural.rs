@@ -206,14 +206,9 @@ pub(super) fn compile(
     runs: &[ControlRun],
     cards: &mut Cards,
 ) -> Result<()> {
-    // Bind overlays before selecting individual batch declarations. The VM
-    // can share a scripted template except when a DC parameter selects an arm.
-    let batch = cards.invocation.sequential
-        && (!cards.control.present
-            || flat
-                .lines
-                .iter()
-                .any(|l| matches!(sweep::inline_dc(l), Ok(Some(_)))));
+    // The VM dispatches by command site, but each site still needs its
+    // own source bias, sweep rows and alter epoch before branch replay.
+    let batch = cards.invocation.sequential;
     let wanted = if batch { None } else { wanted };
     // A selected include or arm can supply its own amsd block. Always
     // merge it with the external config, never with the nominal block.
@@ -229,13 +224,6 @@ pub(super) fn compile(
     };
     cards.cosim_config =
         super::merge_config(source.external.as_deref().cloned(), flat.amsd.take())?;
-    if cards.invocation.sequential && !batch {
-        for (analysis, origin, lines) in alter::batch_analyses(&flat.lines)? {
-            cards
-                .spectre_batch
-                .push(super::BatchAnalysis::shared(analysis.run, origin, &lines));
-        }
-    }
     if source.alters.is_empty() || runs.len() > 1 {
         source.compile_epoch(None, flat.lines, runs, &[], false, cards)
     } else if batch {

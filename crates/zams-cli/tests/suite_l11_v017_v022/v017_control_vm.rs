@@ -2380,3 +2380,61 @@ print v(out)
         });
     }
 }
+
+#[test]
+fn issue_1390_structural_control_binds_each_analysis_and_sweep_point() {
+    let deck = |circuit, analyses, commands| {
+        format!(
+            "simulator lang=spectre
+parameters rr=1k
+{circuit}
+r1 (in out) resistor r=rr
+if (rr > 1500) {{ r9 (out 0) resistor r=1k }}
+{analyses}
+simulator lang=spice
+.control
+{commands}
+.endc"
+        )
+    };
+    let op = deck(
+        "v1 (in 0) vsource type=sine dc=1 sinedc=0.2 ampl=0.5 freq=10k
+r2 (out 0) resistor r=1k",
+        "",
+        "op\nprint v(out)",
+    );
+    both_modes(&op, |_, out| assert_eq!(printed(out, "v(out)"), [0.5]));
+    let ac = deck(
+        "v1 (in 0) vsource type=pulse dc=2 val0=0 val1=1 delay=1u period=10u width=5u mag=1
+D1 (out 0) dd
+model dd diode is=1e-14",
+        "",
+        "ac lin 1 1k 1k\nprint vm(out)",
+    );
+    both_modes(&ac, |_, out| {
+        assert!((printed(out, "vm(out)")[0] - 0.01897).abs() < 1e-5, "{out}");
+    });
+    for analyses in [
+        "s1 sweep param=rr values=[1k 2k] {\nd1 dc\n}",
+        "s1 sweep param=rr values=[1k 2k] {\na1 ac start=1k stop=10k dec=1\nd1 dc\n}",
+        "d1 dc\nal alter param=rr value=2k\nd2 dc",
+    ] {
+        let input = deck(
+            "v1 (in 0) vsource dc=1 mag=1\nr2 (out 0) resistor r=1k",
+            analyses,
+            "run\nprint v(out)",
+        );
+        both_modes(&input, |_, out| {
+            let values = printed(out, "v(out)");
+            assert!((values.last().unwrap() - 0.2).abs() < 1e-12, "{out}");
+            assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+            if analyses.contains("a1 ac") {
+                assert_eq!(out.matches("ac  2 points").count(), 2, "{out}");
+            }
+            if analyses.starts_with("s1") {
+                assert_eq!(values.len(), 2, "{out}");
+                assert_eq!(values[0], 0.5, "{out}");
+            }
+        });
+    }
+}

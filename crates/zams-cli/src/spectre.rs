@@ -881,35 +881,9 @@ impl BatchSelection {
 pub(crate) struct BatchAnalysis {
     pub kind: crate::cards::Analysis,
     pub origin: SourceLine,
-    // Structural sweeps share the template compiled for the selected arms.
+    // Index of the template compiled for this analysis and its selected arms.
     pub point: Option<usize>,
     pub selection: Option<BatchSelection>,
-}
-
-impl BatchAnalysis {
-    fn shared(
-        mut kind: crate::cards::Analysis,
-        origin: &SourceLine,
-        lines: &[input::Line],
-    ) -> Self {
-        if kind == crate::cards::Analysis::Dc
-            && lines.iter().any(|l| {
-                if l.spice {
-                    split(&l.text).0.eq_ignore_ascii_case(".op")
-                } else {
-                    split(&l.text).1 == "dc"
-                }
-            })
-        {
-            kind = crate::cards::Analysis::Op;
-        }
-        Self {
-            kind,
-            origin: origin.clone(),
-            point: None,
-            selection: None,
-        }
-    }
 }
 
 pub struct Template {
