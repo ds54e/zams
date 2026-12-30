@@ -1060,6 +1060,11 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
         }
     }
     if full {
+        // The channel and junctions are already in the diagonal. Only
+        // the intrinsic Meyer gate uses separate rate equations.
+        for caps in c.meyer_caps(x) {
+            add_caps(&mut values, &caps?);
+        }
         return Ok(values);
     }
     for &(p, n, cap) in c.fixed_capacitors() {

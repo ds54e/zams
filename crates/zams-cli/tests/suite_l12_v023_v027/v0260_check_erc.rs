@@ -552,6 +552,37 @@ fn dyn_nodecap() {
     );
 }
 #[test]
+fn dyn_nodecap_keeps_meyer_storage_in_mixed_decks() {
+    for extra in [
+        "",
+        "D1 0 vdd dz\n.model dz d is=1e-14",
+        "J1 vdd 0 0 jj\n.model jj njf vto=-1 beta=1u",
+    ] {
+        for (overlap, added) in [("", 0.), ("cgso=0.1n", 1e-15)] {
+            let body = format!(
+                "{extra}
+Rg g 0 1k
+MP out g vdd vdd pm w=20u l=1u
+MN out g 0 0 nm w=10u l=1u
+CL out 0 10f
+.model nm nmos level=1 vto=0.4 kp=200u tox=10n {overlap}
+.model pm pmos level=1 vto=-0.4 kp=80u tox=10n"
+            );
+            let doc = check(
+                "dyn_nodecap",
+                &body,
+                &["--node", "g", "--cap-max", "80f"],
+                1,
+            );
+            let hit = &doc["checks"].array()[1];
+            assert_eq!(hit["t_s"].number(), 0.);
+            // Full PMOS oxide and 2/3 of the NMOS oxide, plus overlap once.
+            let cap = hit["value"].number();
+            assert!((cap - (92.08e-15 + added)).abs() < 0.01e-15, "{cap:e}");
+        }
+    }
+}
+#[test]
 fn ideal_line_carries_a_drive_but_does_not_supply_one() {
     let rule = [
         "check",

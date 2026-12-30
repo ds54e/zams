@@ -444,6 +444,30 @@ impl Circuit {
             .map(move |(name, index, ports)| (name.as_str(), caps(*index, *ports)))
     }
 
+    /// Intrinsic gate storage missing from the nodal charge Jacobian.
+    /// Eliminate just the three Meyer rate rows. The channel already
+    /// stamps the overlap capacitances directly on these same nodes.
+    pub fn meyer_caps<'a>(
+        &'a self,
+        x: &'a [f64],
+    ) -> impl Iterator<Item = Result<TerminalCaps>> + 'a {
+        self.meyer_gates().map(move |gate| {
+            if x.len() != self.core.init.len() {
+                return Err(error("MOS1 bias dimension"));
+            }
+            check_bias(x, &gate.nodes)?;
+            let s = stamp(gate, x);
+            TerminalCaps::new(
+                ["d", "g", "s", "b"].map(String::from).into(),
+                gate.nodes[..4].to_vec(),
+                CapLaw::Meyer,
+                &s.jf,
+                s.jq,
+                &[0, 1, 2, 3],
+            )
+        })
+    }
+
     /// Junction charge referred to the external pins, including diffusion
     /// charge and any bottom/sidewall paths sharing a series resistance.
     pub fn diode_caps(&self, index: usize, x: &[f64]) -> Result<TerminalCaps> {
