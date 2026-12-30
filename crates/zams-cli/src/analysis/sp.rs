@@ -418,6 +418,7 @@ pub(super) fn run(
             located_at(origin, format!("SP frequency sweep: {e}"))
         }
     })?;
+    table.check_nport_band(deck, grid.iter().copied().fold(0., f64::max));
     let ports = deck.rf.analyzed_ports();
     let first = ports
         .first()

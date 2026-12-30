@@ -35,6 +35,10 @@ pub(super) fn run(
             .map(|s| scalar(s.trim()))
             .collect::<Result<Vec<_>>>()?,
     };
+    table.check_nport_band(
+        deck,
+        fund * k as f64 + offsets.iter().copied().fold(0., f64::max),
+    );
     let bands = flags
         .get("--sidebands")
         .map(String::as_str)

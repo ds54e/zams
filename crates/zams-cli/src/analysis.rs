@@ -1735,6 +1735,7 @@ pub(crate) struct Table {
     diagnostics: Vec<u8>,
     measurements: Vec<crate::measure::Measurements>,
     osdi_warnings: Vec<String>,
+    nport_warnings: Vec<String>,
     // A changed schema fails at the original position among point diagnostics.
     columns_at: usize,
     prefix: String,
@@ -2935,6 +2936,16 @@ fn mc_workers(flags: &Flags) -> Result<usize> {
 }
 
 impl Table {
+    // Collect at most one warning per instance on the actual analysis grid.
+    // Publication happens in deck order, including for parallel sweeps.
+    fn check_nport_band(&mut self, deck: &LoadedDeck, highest_hz: f64) {
+        self.nport_warnings.extend(
+            deck.nports
+                .iter()
+                .filter_map(|port| port.extrapolation_warning(highest_hz)),
+        );
+    }
+
     fn orbit(
         &mut self,
         c: &Circuit,

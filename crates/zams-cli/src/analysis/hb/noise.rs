@@ -598,7 +598,12 @@ pub(super) fn run(
     } else {
         "hbnoise"
     };
-    for hz in frequencies(deck, flags, "--pnoise", grid)? {
+    let offsets = frequencies(deck, flags, "--pnoise", grid)?;
+    table.check_nport_band(
+        deck,
+        fund * k as f64 + offsets.iter().copied().fold(0., f64::max),
+    );
+    for hz in offsets {
         let xf = (ranked || source.is_some() || rf)
             .then(|| circuit.hb_noise_transfers(&hb, hz, (output, GROUND)))
             .transpose()?;
@@ -797,6 +802,10 @@ pub(super) fn qp(
     }
     let tolerance = truncation_tolerance(flags)?;
     let grid = frequencies(deck, flags, "--pnoise", "hbnoise")?;
+    table.check_nport_band(
+        deck,
+        super::highest_tone(f1, f2, shape) + grid.iter().copied().fold(0., f64::max),
+    );
     let circuit = deck.circuit()?;
     let probe = parse_signal(deck, label)?.nodes(&circuit)?;
     circuit.set_osdi_workers(workers);

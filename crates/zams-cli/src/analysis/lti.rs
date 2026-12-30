@@ -437,6 +437,7 @@ pub(super) fn run(
     workers: usize,
 ) -> Result<()> {
     let freqs = prepare_sweep(deck, command, flags)?;
+    table.check_nport_band(deck, freqs.iter().copied().fold(0., f64::max));
     if flags.contains_key("--fra") {
         return fra::run(deck, flags, table, workers, &freqs);
     }

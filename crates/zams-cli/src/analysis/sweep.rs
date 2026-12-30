@@ -184,6 +184,7 @@ struct Output {
     measurements: Vec<crate::measure::Measurements>,
     counters: Option<PhaseCounters>,
     osdi_warnings: BTreeSet<String>,
+    nport_warnings: BTreeSet<String>,
     columns: Vec<String>,
     rows: Vec<String>,
     waveform_rows: Vec<WaveformRows>,
@@ -288,6 +289,15 @@ impl Output {
         for warning in table.osdi_warnings {
             if self.osdi_warnings.insert(warning.clone()) {
                 writeln!(err, "{warning}")?;
+            }
+        }
+        for warning in table.nport_warnings {
+            if self.nport_warnings.insert(warning.clone()) {
+                if crate::outcome::json() {
+                    crate::outcome::report().diagnostic("NPORT_OUT_OF_BAND", "warning", &warning);
+                } else {
+                    writeln!(err, "warning: {warning}")?;
+                }
             }
         }
         err.write_all(before)?;

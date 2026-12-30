@@ -278,6 +278,15 @@ pub(super) fn qp_lattice(deck: &LoadedDeck, flags: &Flags) -> Result<zams_solve:
     }
 }
 
+fn highest_tone(first: f64, second: f64, lattice: zams_solve::QpLattice) -> f64 {
+    match lattice {
+        zams_solve::QpLattice::Diamond { order } => first.max(second) * order as f64,
+        zams_solve::QpLattice::Box { k1_max, k2_max } => {
+            first * k1_max as f64 + second * k2_max as f64
+        }
+    }
+}
+
 // Verification grids and two-tone sample budgets are sized by the solver.
 // Keep their input diagnostics distinct from failures of the actual solve.
 pub(super) fn driven_error(error: zams_api::AmsError) -> Box<dyn std::error::Error> {
@@ -710,6 +719,10 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
             workers,
             &mut table.diagnostics,
         )?;
+        table.check_nport_band(
+            deck,
+            hb.frequency_hz * hb.harmonics.len().saturating_sub(1) as f64,
+        );
         return spectrum(label, &hb, p, n, summary, table, output);
     }
     if flags.contains_key("--cross-check") || flags.contains_key("--initial-amplitude") {
@@ -758,6 +771,7 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
     let orbit = if qp {
         let (first, second) = tones(deck, flags)?;
         let lattice = qp_lattice(deck, flags)?;
+        table.check_nport_band(deck, highest_tone(first, second, lattice));
         if let Some((rs, rl)) = imd3 {
             if !matches!(signal.probe, super::Probe::Voltage(_)) {
                 return Err(Usage.error("--imd3 requires a voltage --probe"));
@@ -783,6 +797,7 @@ fn analyze(deck: &LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) 
         Orbit::Two(quasiperiodic)
     } else {
         let (fund, k) = prepare(deck, flags)?;
+        table.check_nport_band(deck, fund * k as f64);
         if let Some(amplitudes) = amplitudes {
             if p == GROUND || n != GROUND || !matches!(signal.probe, super::Probe::Voltage(_)) {
                 return Err("--drive-amplitudes requires a single-ended voltage --probe".into());

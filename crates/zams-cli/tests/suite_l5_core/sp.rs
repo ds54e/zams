@@ -6097,3 +6097,98 @@ CG g 0 100f
         assert!((stiff / reference - 1.).abs() < 1e-6);
     }
 }
+
+#[test]
+fn nport_extrapolation_warns_on_sweeps_and_retained_harmonics() {
+    let bench = Bench::new();
+    fs::write(bench.0.join("limit.s1p"), "# GHz S RI R 50\n0 0 0\n2 0 0\n").unwrap();
+    let load = "measured load\nYlimit a 0 nport file=\"limit.s1p\"";
+    let drive = format!("{load}\nV1 s 0 AC 1 SIN(0 1 1g)\nRs s a 50\n.ac lin 2 2g 3g\n.noise v(a) V1 lin 2 2g 3g\n.end");
+    let ports = format!("{load}\nP1 a 0\n.sp lin 2 2g 3g\n.end");
+    for (mode, deck, flags) in [
+        ("ac", &drive, &["--probe", "v(a)"][..]),
+        ("sp", &ports, &[]),
+        ("noise", &drive, &[]),
+        (
+            "hb",
+            &drive,
+            &["--fund", "1g", "--harmonics", "3", "--probe", "v(a)"],
+        ),
+    ] {
+        let run = |extra: &[&str]| bench.analysis(mode, "load.sp", deck, &[flags, extra].concat());
+        let out = run(&[]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && err.contains("warning:"),
+            "{mode}: {out:?}"
+        );
+        let report = json::parse(&success(run(&["--json"])));
+        let warnings = report["diagnostics"].array();
+        assert_eq!(warnings.len(), 1, "{mode}");
+        let w = &warnings[0];
+        assert_eq!(w["code"].string(), "NPORT_OUT_OF_BAND");
+        assert_eq!(w["severity"].string(), "warning");
+        for part in ["ylimit", "limit.s1p", "3e9 Hz", "fmax 2e9 Hz"] {
+            assert!(err.contains(part), "{err}");
+            assert!(w["message"].string().contains(part));
+        }
+    }
+    // A CLI override can bring a deck's sweep back to the measured edge.
+    let out = bench.analysis(
+        "ac",
+        "load.sp",
+        &drive,
+        &["--probe", "v(a)", "--start", "2g", "--json"],
+    );
+    assert!(json::parse(&success(out))["diagnostics"].array().is_empty());
+}
+
+#[test]
+fn nport_pnoise_checks_the_highest_offset_sideband() {
+    let bench = Bench::new();
+    fs::write(
+        bench.0.join("limit.s1p"),
+        "# GHz S RI R 50\n0 0 0\n3.05 0 0\n",
+    )
+    .unwrap();
+    let deck = "measured load
+Ylimit a 0 nport file=\"limit.s1p\"
+I1 0 a SIN(0 1u 1g)
+R1 a 0 50
+.end";
+    let run = |tones: &[&str], offsets| {
+        let args = [
+            "--harmonics",
+            "3",
+            "--probe",
+            "v(a)",
+            "--pnoise",
+            offsets,
+            "--json",
+        ];
+        bench.analysis("hb", "load.sp", deck, &[tones, &args].concat())
+    };
+    let single = |offsets| json::parse(&success(run(&["--fund", "1g"], offsets)));
+    assert!(single("50meg")["diagnostics"].array().is_empty());
+    let report = single("100meg,10meg");
+    let warnings = report["diagnostics"].array();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["code"].string(), "NPORT_OUT_OF_BAND");
+    let message = warnings[0]["message"].string();
+    assert!(
+        message.contains("3.1e9 Hz") && message.contains("fmax 3.05e9 Hz"),
+        "{message}"
+    );
+
+    // The QP solver also checks the order-five certification grid. Keep
+    // that grid in band so only the translated order-three bin exceeds it.
+    fs::write(bench.0.join("limit.s1p"), "# GHz S RI R 50\n0 0 0\n5 0 0\n").unwrap();
+    let qp = run(&["--tones", "1g,0.87g"], "2.013g,10meg");
+    assert_eq!(qp.status.code(), Some(3));
+    let report = json::parse(std::str::from_utf8(&qp.stdout).unwrap());
+    assert!(report["diagnostics"]
+        .array()
+        .iter()
+        .any(|d| d["code"].string() == "NPORT_OUT_OF_BAND"
+            && d["message"].string().contains("5.013e9 Hz")));
+}

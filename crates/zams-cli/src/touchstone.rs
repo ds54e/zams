@@ -200,6 +200,7 @@ pub(super) struct Cache(Mutex<HashMap<FitKey, Network>>);
 
 pub(super) struct Bound {
     name: String,
+    file: PathBuf,
     pins: Vec<String>,
     network: Network,
     origin: SourceLine,
@@ -251,6 +252,7 @@ impl Cache {
         inputs.insert(canonical);
         Ok(Bound {
             name: instance.name,
+            file: instance.file,
             pins: instance.pins,
             network,
             origin: instance.origin,
@@ -313,6 +315,18 @@ impl Cache {
 }
 
 impl Bound {
+    pub(super) fn extrapolation_warning(&self, hz: f64) -> Option<String> {
+        let max = self.network.model.fit_band_hz()?;
+        (hz > max).then(|| {
+            format!(
+                "{}: nport {} extrapolates {} to {hz:e} Hz beyond Touchstone fmax {max:e} Hz",
+                self.origin,
+                self.name,
+                self.file.display()
+            )
+        })
+    }
+
     pub(crate) fn terminals(&self) -> (&str, &[String]) {
         (&self.name, &self.pins)
     }

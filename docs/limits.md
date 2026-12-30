@@ -372,6 +372,11 @@ dependencies.
 
 ## Measured channels and statistical eyes
 
+- AC, SP, noise and harmonic balance warn when the sweep or retained
+  harmonics exceed an nport file's highest frequency. Driven HB noise includes
+  the largest offset above the highest retained tone. Check
+  `NPORT_OUT_OF_BAND` in JSON diagnostics and use wider-band data to verify
+  extrapolated values. Two-tone HB rejects bins outside the fitted band.
 - Nport transient source bandwidth must fit inside the measured band.
   A smaller integration step cannot supply missing high-frequency data.
   Resolve flight times with less than half a cycle between adjacent
