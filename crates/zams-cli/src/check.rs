@@ -1,6 +1,7 @@
 //! Ordered qualification using the same CSV bytes as the simulation commands.
 use crate::probe_core::{phase_near, waveform_labels, PrintGrid, PrintSample};
 use crate::sim::append_csv_fields;
+use crate::solver_options::{resolve_preset, Preset, SolverOptions, Surface, MODE};
 use crate::wave::raw;
 use crate::{
     compile,
@@ -392,9 +393,13 @@ fn validate(cases: &[Case]) -> Result<()> {
         if case.netlist.as_os_str().is_empty() {
             return Err(format!("missing netlist for {:?}", case.name).into());
         }
-        if !matches!(case.preset.as_deref(), None | Some("cx" | "ax" | "mx")) {
-            return Err("preset requires cx, ax or mx".into());
-        }
+        Preset::parse(MODE, Surface::Check, case.preset.as_deref()).map_err(|_| {
+            if MODE == crate::solver_options::ResolutionMode::LegacyV076 {
+                "preset requires cx, ax or mx"
+            } else {
+                "preset requires cx or ax"
+            }
+        })?;
         let checks = &case.checks;
         for (field, value, maximum) in [
             ("max_abs_v", checks.max_abs_v, MAX_ABS_V),
@@ -1368,8 +1373,12 @@ impl<'a> Run<'a> {
 
     fn simulate(&mut self, flags: &BTreeMap<String, String>, path: &Path) -> Result<()> {
         let workers = crate::analysis::threads(flags)?;
-        let preset = flags.get("--preset").map_or("cx", String::as_str);
-        let mx = preset == "mx";
+        let mut inputs = BTreeMap::new();
+        if let Some(value) = flags.get("--preset") {
+            inputs.insert("--preset".into(), value.clone());
+        }
+        let solver = resolve_preset(MODE, Surface::Check, &mut inputs)?;
+        let mx = solver.preset.mx_defaults();
         let probes = deck::probe::list(&flags["--probe"])
             .map(deck::Probe::waveform)
             .collect::<Result<Vec<_>>>()?;
@@ -1377,9 +1386,13 @@ impl<'a> Run<'a> {
             deck::load_inputs(Path::new(&flags["--netlist"]), flags, false, Some("tran"))?;
         sim::control::requests(&cards, flags)?;
         let mut plan = deck::DeckPlan::new(&cards, flags, parasitics.clone())?;
-        if preset != "cx" {
-            let mut options =
-                crate::front::TransientOptions::new(true, mx.then_some(1e10), workers, parasitics);
+        if solver.optimize {
+            let mut options = crate::front::TransientOptions::new(
+                solver.fold,
+                solver.rc_fmax,
+                workers,
+                parasitics,
+            );
             if mx {
                 options.enable_mx_lumping(true, false);
             }
@@ -1394,24 +1407,15 @@ impl<'a> Run<'a> {
         sim::write_csv_header(&mut csv, &labels)?;
         for point in 0..plan.template.point_count() {
             let mut deck = plan.point(point, &plan.models)?;
-            if preset != "cx" {
+            if solver.optimize {
                 let stats = plan.template.take_optimizations(point)?;
-                deck.options
-                    .insert("v_bypass".into(), if mx { "1e-4" } else { "1e-6" }.into());
                 if mx {
-                    deck.options.insert("method".into(), "trap".into());
-                    deck.options.insert("errpreset".into(), "liberal".into());
-                    let rtol = deck.base.transient_config()?.rtol;
-                    if !rtol.is_finite() || rtol <= 0. {
-                        return Err("invalid Newton tolerance".into());
-                    }
-                    deck.options
-                        .insert("reltol".into(), format!("{:e}", rtol.max(2.5e-4)));
                     if let Some(network) = stats.network {
                         deck.parasitics = Some(network.into());
                     }
                 }
             }
+            solver.configure_deck(&mut deck, &inputs)?;
             for warning in deck.osdi_warnings(true) {
                 writeln!(io::stderr(), "{warning}")?;
             }
@@ -1426,7 +1430,7 @@ impl<'a> Run<'a> {
                     self.results.assertion_failure = Some((violated, soa));
                 }
             }
-            self.point(&deck, flags, &probes, &coords, &mut csv)?;
+            self.point(&deck, flags, &solver, &probes, &coords, &mut csv)?;
         }
         csv.flush()?;
         Ok(())
@@ -1436,6 +1440,7 @@ impl<'a> Run<'a> {
         &mut self,
         deck: &deck::LoadedDeck,
         flags: &BTreeMap<String, String>,
+        solver: &SolverOptions,
         probes: &[deck::Probe],
         coords: &[f64],
         csv: &mut dyn Write,
@@ -1462,7 +1467,7 @@ impl<'a> Run<'a> {
             &circuit,
             nodes.iter().flat_map(|&(p, n, _)| [p, n]),
         );
-        let (config, mut four) = transient_config(deck, &mut circuit, flags, stop)?;
+        let (config, mut four) = transient_config(deck, &mut circuit, flags, solver, stop)?;
         let resistances = deck.resistances(&circuit)?;
         let mut sim = sim::start_transient(deck, circuit, config, &resistances)?;
         // The cached prefix contains only positive print times. Emit the
@@ -1611,50 +1616,32 @@ fn transient_config(
     deck: &LoadedDeck,
     circuit: &mut zams_solve::Circuit,
     flags: &BTreeMap<String, String>,
+    solver: &SolverOptions,
     stop: f64,
 ) -> Result<(zams_solve::Config, Vec<crate::four::Reading>)> {
     let mut config = deck.noise_config(circuit, flags, stop)?;
-    let preset = flags.get("--preset").map_or("cx", String::as_str);
-    if preset != "cx" {
-        configure_reduced(preset, &mut config, circuit)?;
-    } else {
-        config.tral = Some(zams_solve::TralConfig::default());
+    solver.configure_analysis(&mut config);
+    if solver.preset != Preset::Cx {
+        config.step_ladder = solver.step_ladder;
+        config.chord_depth = solver.chord_depth.unwrap_or(2);
+        circuit.set_adapter_mode(if solver.preset == Preset::Ax {
+            zams_api::AdapterMode::Ax
+        } else {
+            zams_api::AdapterMode::Mx
+        })?;
+        if solver.preset.mx_defaults() {
+            circuit.tighten_initial_dc();
+        }
+        circuit.set_reduced_preset(solver.preset.configure_steps(
+            &mut config,
+            deck.tran_max_step(),
+            zams_api::ZamsEnv::from_env()?,
+        ));
     }
     let four = sim::configure_measurements(deck, circuit, stop, &mut config)?;
     config.osdi_workers = crate::analysis::threads(flags)?;
     config.observe_trajectory_hash = true;
     Ok((config, four))
-}
-
-// Match sim's AX/MX defaults before applying measurement and Fourier limits.
-fn configure_reduced(
-    preset: &str,
-    config: &mut zams_solve::Config,
-    circuit: &mut zams_solve::Circuit,
-) -> Result<()> {
-    use zams_solve::ReducedPreset;
-    config.step_ladder = true;
-    config.reduced_step_control = true;
-    config.reduced_newton = true;
-    config.tral = None;
-    circuit.set_adapter_mode(if preset == "ax" {
-        zams_api::AdapterMode::Ax
-    } else {
-        zams_api::AdapterMode::Mx
-    })?;
-    if preset == "ax" {
-        config.chord_depth = 3;
-        circuit.set_reduced_preset(Some(ReducedPreset::Ax));
-    } else {
-        config.chord_depth = 2;
-        circuit.tighten_initial_dc();
-        if config.adaptive && config.noise_fmax.is_none() && config.white_noise_seed.is_none() {
-            let reference_max_step = 4. * config.max_step;
-            config.max_step *= zams_api::env::ZamsEnv::from_env()?.max_step;
-            circuit.set_reduced_preset(Some(ReducedPreset::Mx { reference_max_step }));
-        }
-    }
-    Ok(())
 }
 
 // Bind everything needed to interpret the saved output in addition to the
@@ -2054,29 +2041,26 @@ fn parse(args: Vec<String>) -> Result<Option<Plan>> {
         let switch = matches!(arg.as_str(), "--incremental" | "--verify-cold");
         std::iter::once(arg).chain(switch.then(|| "on".to_owned()))
     });
-    let Some(flags) = parse_flags(
-        args,
-        &[
-            "--manifest",
-            "--netlist",
-            "--probe",
-            "--golden-csv",
-            "--analysis",
-            "--grid-mode",
-            "--max-abs-v",
-            "--max-abs-a",
-            "--preset",
-            "--threads",
-            "--determinism-threads",
-            "--osdi",
-            "--json",
-            "--incremental",
-            "--cache-dir",
-            "--prefix-time",
-            "--verify-cold",
-        ],
-    )?
-    else {
+    let mut allowed = vec![
+        "--manifest",
+        "--netlist",
+        "--probe",
+        "--golden-csv",
+        "--analysis",
+        "--grid-mode",
+        "--max-abs-v",
+        "--max-abs-a",
+        "--threads",
+        "--determinism-threads",
+        "--osdi",
+        "--json",
+        "--incremental",
+        "--cache-dir",
+        "--prefix-time",
+        "--verify-cold",
+    ];
+    allowed.extend(crate::solver_options::transient_flags(Surface::Check));
+    let Some(flags) = parse_flags(args, &allowed)? else {
         return Ok(None);
     };
     let incremental = flags.contains_key("--incremental");

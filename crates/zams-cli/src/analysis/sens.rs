@@ -297,7 +297,7 @@ pub(super) fn run(
             request,
             table,
             workers,
-            flags.get("--preset").is_some_and(|p| p == "ax"),
+            crate::solver_options::Surface::Sens.resolve(flags)?,
             flags.get("--emit-ngspice").map(String::as_str),
         );
     }
@@ -537,7 +537,11 @@ fn rank_breaks_bit_identical_contributions_by_name() -> Result<()> {
     Ok(())
 }
 
-fn transient_config(deck: &LoadedDeck, workers: usize, ax: bool) -> Result<zams_solve::Config> {
+fn transient_config(
+    deck: &LoadedDeck,
+    workers: usize,
+    solver: crate::solver_options::SolverOptions,
+) -> Result<zams_solve::Config> {
     let mut config = deck.transient_config()?;
     if config.method == zams_solve::Method::TrBdf2 {
         // TSTEP is a print interval. Seed the LTE controller from the
@@ -547,8 +551,7 @@ fn transient_config(deck: &LoadedDeck, workers: usize, ax: bool) -> Result<zams_
         config.initial_step = (0.01 * config.max_step).max(config.min_step);
     }
     config.osdi_workers = workers;
-    config.reduced_newton = ax;
-    config.reduced_step_control = ax;
+    solver.configure_analysis(&mut config);
     Ok(config)
 }
 
@@ -580,7 +583,7 @@ fn transient(
     request: Transient<'_>,
     table: &mut Table,
     workers: usize,
-    ax: bool,
+    solver: crate::solver_options::SolverOptions,
     emit_dir: Option<&str>,
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("transient sens requires a .tran card")?;
@@ -595,7 +598,7 @@ fn transient(
     if !deck.ic.is_empty() {
         return Err("transient sens does not support .ic clamp release at DC startup".into());
     }
-    if ax {
+    if solver.preset == crate::solver_options::Preset::Ax {
         c.set_reduced_preset(Some(ReducedPreset::Ax));
     }
     if request.schedule.is_some() {
@@ -623,7 +626,7 @@ fn transient(
         return Err("transient sens requires a ground-referenced V(node) or I(branch)".into());
     }
     check_terminal_current(deck, &c, output)?;
-    let config = transient_config(deck, workers, ax)?;
+    let config = transient_config(deck, workers, solver)?;
     let axes = transient_parameters(deck, &c)?;
     if axes.params.is_empty() && axes.shorted.is_empty() {
         return Err("no supported transient sensitivity parameters".into());

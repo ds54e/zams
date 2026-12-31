@@ -555,6 +555,13 @@ fn finish_key(
             params.word(u64::from_le_bytes(*b"REDSTEP1"));
         }
     }
+    // Preserve legacy keys when step policy follows the Newton selection.
+    if config
+        .mx_step_policy
+        .is_some_and(|enabled| enabled != config.reduced_newton)
+    {
+        params.word(u64::from_le_bytes(*b"MXSTEP01"));
+    }
     // Explicit certified TRAL can have identical settings without Newton bypass.
     if circuit.checkpoint_osdi_bypass() {
         params.words(&[u64::from_le_bytes(*b"OSBYPASS"), 1]);

@@ -249,8 +249,9 @@ impl<'a> ScalarRequest<'a> {
     ) -> Result<zams_solve::Simulator> {
         let resistances = deck.resistances(&c)?;
         let (_, stop) = deck.tran.ok_or("missing .tran")?;
-        let (mut config, _) =
-            crate::sim::measurement_config(deck, &c, self.flags, stop).map_err(TrialInputError)?;
+        let (mut config, _) = crate::solver_options::Surface::McTran
+            .measurement_config(deck, &c, self.flags, stop)
+            .map_err(TrialInputError)?;
         config.osdi_workers = 1;
         crate::sim::noise::seed_trial(&mut config, run);
         fidelity.configure_steps(&mut config);

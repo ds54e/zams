@@ -101,7 +101,12 @@ impl Options {
                         return Err("expected --threads 1..=20 once".into());
                     }
                 }
-                "--accuracy" => {
+                "--accuracy"
+                    if crate::solver_options::transient_flags(
+                        crate::solver_options::Surface::BatchPlan,
+                    )
+                    .any(|flag| flag == arg) =>
+                {
                     if args.next() != Some("fast") {
                         return Err("--accuracy requires fast".into());
                     }
@@ -1680,7 +1685,12 @@ impl BatchPlan {
                     }
                 }
                 if matches!(kind, Analysis::Tran | Analysis::Four) {
-                    crate::sim::configure_accuracy(&mut deck, self.fast, false)?;
+                    crate::sim::configure_accuracy(
+                        &mut deck,
+                        self.fast,
+                        false,
+                        crate::solver_options::MODE,
+                    )?;
                 }
                 deck.retain_zero_capacitance =
                     kind == Analysis::Sens && deck.sens.as_ref().and_then(|s| s.sweep).is_some();

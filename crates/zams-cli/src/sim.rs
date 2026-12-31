@@ -12,6 +12,11 @@ mod windows;
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
 use crate::measure::{Peaks, Projection};
 use crate::probe_core::{voltage_difference, waveform_labels, PrintGrid, PrintSample};
+#[cfg(test)]
+use crate::solver_options::{apply_preset, newton_and_step_ladder, reduced_mode};
+use crate::solver_options::{
+    resolve_preset, transient_flags, Preset, ResolutionMode, Surface, MODE,
+};
 use crate::wave::raw;
 use crate::{ngspice_binary, number, output_path, Result, Scratch};
 
@@ -290,94 +295,71 @@ fn parse_sim_flags(
             &[fixed_clock::FLAGS, crate::solver_options::FLAGS].concat(),
         );
     }
-    crate::parse_flags(
-        args,
-        &[
-            "--netlist",
-            "--probe",
-            "--actimes",
-            "--stbtimes",
-            "--uic",
-            "--wave-out",
-            "--raw-out",
-            "--raw-ascii",
-            "--strict-dc-float",
-            "--wave-format",
-            "--wave-grid",
-            "--csv-initial",
-            "--save-state",
-            "--forensics-out",
-            "--checkpoint-on-failure",
-            "--save-at",
-            "--restart",
-            "--restore",
-            "--checkpoint-in",
-            "--checkpoint-out",
-            "--noise-fmax",
-            "--noise-fmin",
-            "--noise-seed",
-            "--noise-flicker",
-            "--noise-scale",
-            "--parasitics",
-            "--param-seed",
-            "--temp",
-            "--set",
-            "--vams",
-            "--typed-vams",
-            "--top",
-            "--cache-dir",
-            "--incremental",
-            "--verify-cold",
-            "--osdi",
-            "--openvaf-bin",
-            "--osdi-dir",
-            "--method",
-            "--reltol",
-            "--errpreset",
-            "--preset",
-            "--sparse-lu-mode",
-            "--ordering-policy",
-            "--accuracy",
-            "--rc-fmax",
-            "--condense",
-            "--reduced-newton",
-            "--step-ladder",
-            "--chord-depth",
-            "--tral",
-            "--tral-certify",
-            "--cmin",
-            "--threads",
-            "--batch-mode",
-            "--profile-phase0",
-            "--profile",
-            "--verbose",
-            "--phase-counters",
-            "--info-out",
-            "--json-out",
-            "--flight-record",
-            "--verify-ngspice",
-            "--atol",
-            "--rtol",
-            "--error-bars",
-            "--error-bars-depth",
-        ],
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Preset {
-    Cx,
-    Ax,
-    Mx,
-    Vx,
+    let mut allowed = vec![
+        "--netlist",
+        "--probe",
+        "--actimes",
+        "--stbtimes",
+        "--uic",
+        "--wave-out",
+        "--raw-out",
+        "--raw-ascii",
+        "--strict-dc-float",
+        "--wave-format",
+        "--wave-grid",
+        "--csv-initial",
+        "--save-state",
+        "--forensics-out",
+        "--checkpoint-on-failure",
+        "--save-at",
+        "--restart",
+        "--restore",
+        "--checkpoint-in",
+        "--checkpoint-out",
+        "--noise-fmax",
+        "--noise-fmin",
+        "--noise-seed",
+        "--noise-flicker",
+        "--noise-scale",
+        "--parasitics",
+        "--param-seed",
+        "--temp",
+        "--set",
+        "--vams",
+        "--typed-vams",
+        "--top",
+        "--cache-dir",
+        "--incremental",
+        "--verify-cold",
+        "--osdi",
+        "--openvaf-bin",
+        "--osdi-dir",
+        "--cmin",
+        "--threads",
+        "--profile",
+        "--verbose",
+        "--phase-counters",
+        "--info-out",
+        "--json-out",
+        "--flight-record",
+        "--verify-ngspice",
+        "--atol",
+        "--rtol",
+        "--error-bars",
+        "--error-bars-depth",
+    ];
+    allowed.extend_from_slice(crate::solver_options::FLAGS);
+    allowed.extend(transient_flags(Surface::Sim));
+    crate::parse_flags(args, &allowed)
 }
 
 pub(super) fn configure_accuracy(
     deck: &mut zams_solve::SpiceDeck,
     fast: bool,
     mx: bool,
+    mode: ResolutionMode,
 ) -> Result<()> {
-    if !fast && !deck.options.contains_key("chgtol") {
+    if mode == ResolutionMode::CanonicalRev31 || (!fast && !deck.options.contains_key("chgtol")) {
         return Ok(());
     }
     if mx {
@@ -415,243 +397,6 @@ pub(super) fn configure_accuracy(
         cfg.atol
     )?;
     Ok(())
-}
-
-impl Preset {
-    fn mx_defaults(self) -> bool {
-        matches!(self, Self::Mx | Self::Vx)
-    }
-
-    fn v_bypass(self) -> f64 {
-        match self {
-            Self::Cx => 0.,
-            Self::Ax => 1e-6,
-            Self::Mx | Self::Vx => 1e-4,
-        }
-    }
-
-    fn configure_deck(
-        self,
-        deck: &mut zams_solve::SpiceDeck,
-        flags: &std::collections::BTreeMap<String, String>,
-    ) -> Result<()> {
-        // Request the native batch threshold before building the circuit.
-        // Leave cx's exact default and checkpoint options untouched. The
-        // independent TRAL radius and Newton tolerances are not substitutes.
-        if self.v_bypass() != 0. {
-            deck.options
-                .insert("v_bypass".into(), format!("{:e}", self.v_bypass()));
-        }
-        // Resolve overrides before building the circuit so native Newton
-        // bypass and transient LTE see the same effective tolerance.
-        for (flag, key) in [
-            ("--method", "method"),
-            ("--errpreset", "errpreset"),
-            ("--reltol", "reltol"),
-        ] {
-            if let Some(value) = flags.get(flag) {
-                deck.options.insert(key.into(), value.clone());
-            }
-        }
-        if self.mx_defaults() && !flags.contains_key("--reltol") {
-            let rtol = deck.transient_config()?.rtol;
-            if !rtol.is_finite() || rtol <= 0. {
-                return Err("invalid Newton tolerance".into());
-            }
-            deck.options
-                .insert("reltol".into(), format!("{:e}", rtol.max(2.5e-4)));
-        }
-        Ok(())
-    }
-
-    fn configure_steps(
-        self,
-        config: &mut zams_solve::Config,
-        tmax: Option<f64>,
-        env: &zams_api::env::ZamsEnv,
-    ) -> Option<zams_solve::ReducedPreset> {
-        use zams_solve::ReducedPreset;
-        config.reduced_step_control = self != Self::Cx && config.reduced_newton;
-        if !config.reduced_step_control {
-            return None;
-        }
-        if self == Self::Ax {
-            return Some(ReducedPreset::Ax);
-        }
-        if !config.adaptive || config.noise_fmax.is_some() || config.white_noise_seed.is_some() {
-            return None;
-        }
-        // Apply before measurement, Fourier and source sampling limits.
-        // VX shares MX's TSTEP fallback, but an explicit TMAX bounds
-        // both the adaptive proposal and the edge-resolution reference.
-        let ceiling = match (self, tmax) {
-            (Self::Vx, Some(limit)) => limit,
-            _ => f64::INFINITY,
-        };
-        let reference_max_step = (config.max_step * 4.).min(ceiling);
-        config.max_step = (config.max_step * env.max_step).min(ceiling);
-        Some(ReducedPreset::Mx { reference_max_step })
-    }
-}
-
-fn apply_preset(
-    flags: &mut std::collections::BTreeMap<String, String>,
-) -> Result<(Preset, Option<f64>, TralConfig)> {
-    let preset = match flags.remove("--preset").as_deref() {
-        None | Some("cx") => Preset::Cx,
-        Some("ax") => Preset::Ax,
-        Some("mx") => Preset::Mx,
-        Some("vx") => Preset::Vx,
-        _ => return Err("--preset requires cx, ax, mx or vx".into()),
-    };
-    if preset == Preset::Vx {
-        for key in [
-            "--restart",
-            "--save-state",
-            "--checkpoint-on-failure",
-            "--incremental",
-            "--noise-fmax",
-            "--noise-fmin",
-            "--noise-seed",
-            "--noise-flicker",
-            "--noise-scale",
-        ] {
-            if flags.contains_key(key) {
-                return Err(format!("--preset vx is incompatible with {key}").into());
-            }
-        }
-        if crate::on_off(flags, "--tral")? == Some(true)
-            || crate::on_off(flags, "--tral-certify")? == Some(true)
-        {
-            return Err("--preset vx requires --tral off".into());
-        }
-        if flags.contains_key("--reduced-newton") && reduced_mode(flags)? != ReducedMode::On {
-            return Err("--preset vx requires --reduced-newton on".into());
-        }
-    }
-    let mx = preset.mx_defaults();
-    let mut tral = TralConfig::default();
-    if preset != Preset::Cx {
-        if mx {
-            flags
-                .entry("--method".into())
-                .or_insert_with(|| "trap".into());
-            flags
-                .entry("--errpreset".into())
-                .or_insert_with(|| "liberal".into());
-            tral.rho_v = 2.5e-4;
-            tral.certify = true;
-        } else {
-            flags
-                .entry("--chord-depth".into())
-                .or_insert_with(|| "3".into());
-            flags.entry("--tral".into()).or_insert_with(|| "off".into());
-        }
-        flags
-            .entry("--reduced-newton".into())
-            .or_insert_with(|| "on".into());
-    }
-    let fmax = flags
-        .get("--rc-fmax")
-        .map(|s| number("--rc-fmax", s))
-        .transpose()?
-        .or(mx.then_some(1e10));
-    if fmax.is_some_and(|f| f * 0.001 <= 0. || !(std::f64::consts::TAU * f).is_finite()) {
-        return Err("--rc-fmax requires a positive finite band edge".into());
-    }
-    Ok((preset, fmax, tral))
-}
-
-// Match sky130() and planar() in bsim4_ecl_osdi.c after routing and sweep substitution.
-// The solver applies instance selectors after the card, with the last value winning.
-fn uses_mx_bypass(deck: &LoadedDeck, circuit: &zams_solve::Circuit) -> Result<bool> {
-    if zams_osdi::OsdiArena::batch_override() == Some(false) {
-        return Ok(false);
-    }
-    let mut other_osdi = false;
-    let mut planar = false;
-    for (i, device) in deck
-        .elements()
-        .iter()
-        .filter(|e| crate::deck::osdi_instance(deck, e))
-        .enumerate()
-    {
-        if !circuit
-            .osdi_model_info(i)
-            .is_some_and(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"))
-        {
-            other_osdi = true;
-            continue;
-        }
-        let card = &deck.models[&device.args[0]];
-        let (params, _) = device.args[1..].as_chunks::<2>();
-        let selector = |name: &str, default| {
-            if let Some([_, value]) = params
-                .iter()
-                .rev()
-                .find(|[k, _]| k.eq_ignore_ascii_case(name))
-            {
-                return crate::expr::scalar(value);
-            }
-            Ok(card
-                .numeric
-                .iter()
-                .rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map_or(default, |(_, value)| *value))
-        };
-        // The Berkeley setup rejects nonzero transient and AC NQS selectors.
-        if selector("rgatemod", 0.)? != 0.
-            || selector("igcmod", 0.)? != 0.
-            || selector("igbmod", 0.)? != 0.
-        {
-            continue;
-        }
-        let body = selector("rbodymod", 0.)?;
-        if body == 0. {
-            // A real Berkeley descriptor retains the collapsed body node.
-            planar = planar || circuit.osdi_node(i, "bi").is_some();
-        } else if body == 1.
-            && selector("rdsmod", 0.)? == 0.
-            && selector("capmod", 2.)? == 2.
-            && selector("mobmod", 0.)? == 0.
-            && selector("diomod", 1.)? == 1.
-            && selector("permod", 1.)? == 1.
-            && circuit.osdi_node(i, "bi").is_some()
-        {
-            return Ok(true);
-        }
-    }
-    // TRAL is bank-wide. Preserve generic C replay in heterogeneous OSDI
-    // banks while allowing certified latency on planar BSIM4 chains.
-    Ok(other_osdi && planar)
-}
-
-fn reduced_mode(flags: &std::collections::BTreeMap<String, String>) -> Result<ReducedMode> {
-    match flags.get("--reduced-newton").map(String::as_str) {
-        None | Some("off") => Ok(ReducedMode::Off),
-        Some("" | "on") => Ok(ReducedMode::On),
-        Some("auto") => Ok(ReducedMode::Auto),
-        Some(value) => {
-            Err(format!("--reduced-newton requires on, off or auto, got {value:?}").into())
-        }
-    }
-}
-
-// Before a circuit is available, auto counts as off.
-fn newton_and_step_ladder(
-    flags: &std::collections::BTreeMap<String, String>,
-) -> Result<(bool, bool)> {
-    let reduced_newton = reduced_mode(flags)? == ReducedMode::On;
-    let step_ladder = match flags.get("--step-ladder").map(String::as_str) {
-        None => reduced_newton,
-        Some("" | "on" | "sqrt2") => true,
-        Some("off") => false,
-        Some(value) => {
-            return Err(format!("--step-ladder requires on or off, or sqrt2, got {value:?}").into())
-        }
-    };
-    Ok((reduced_newton, step_ladder))
 }
 
 const COLD_MISMATCH: &str = "--verify-cold mismatch: verify_cold_0_ulp=false";
@@ -1625,7 +1370,7 @@ fn run_with_output(
             }
         }
     }
-    let mut options = crate::solver_options::SolverOptions::take(&mut flags)?;
+    let mut options = crate::solver_options::RunOptions::take(&mut flags)?;
     let failure_checkpoint = flags.contains_key("--checkpoint-on-failure");
     if failure_checkpoint || flags.contains_key("--forensics-out") {
         for flag in ["--actimes", "--stbtimes", "--incremental"] {
@@ -1667,35 +1412,16 @@ fn run_with_output(
         return options.finish("sim");
     }
     flags.insert("info command".into(), "sim".into());
-    let explicit_preset = flags.contains_key("--preset");
-    let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
-    let sparse_lu_mode = match flags.remove("--sparse-lu-mode").as_deref() {
-        None | Some("cross-stage") => SparseLuMode::CrossStageRefactor,
-        Some("full") => SparseLuMode::FullFactorPerStage,
-        Some("stale-lu-gmres") => SparseLuMode::StaleLuGmres,
-        Some(value) => {
-            return Err(crate::Exit::Usage.error(format!(
-                "--sparse-lu-mode requires cross-stage, full or stale-lu-gmres, got {value:?}"
-            )))
-        }
-    };
-    let ordering_policy = match flags.remove("--ordering-policy").as_deref() {
-        None | Some("amd") => OrderingPolicy::AmdDefault,
-        Some("auto-pex") => OrderingPolicy::AutoPex,
-        Some("nd") => OrderingPolicy::NestedDissection,
-        Some(value) => {
-            return Err(crate::Exit::Usage.error(format!(
-                "--ordering-policy requires amd, auto-pex or nd, got {value:?}"
-            )))
-        }
-    };
+    let mut solver = resolve_preset(MODE, Surface::Sim, &mut flags)?;
+    let preset = solver.preset;
+    let fmax = solver.rc_fmax;
     let error_bars = ErrorBars::take(&mut flags, preset)?;
     let fast = match flags.remove("--accuracy").as_deref() {
         None => false,
         Some("fast") => true,
         _ => return Err("--accuracy requires fast".into()),
     };
-    let fold = preset != Preset::Cx;
+    let fold = solver.fold;
     raw::validate_flags(&flags)?;
     let verify_cold = flags.contains_key("--verify-cold");
     let cache_dir = if flags.contains_key("--incremental") {
@@ -1727,25 +1453,10 @@ fn run_with_output(
         crate::outcome::report().threads = Some(solver_workers);
     }
     // Validate explicit options before loading any deck or native model.
-    let condense = crate::on_off(&flags, "--condense")?;
-    let reduced_mode = reduced_mode(&flags)?;
-    let (reduced_newton, step_ladder) = newton_and_step_ladder(&flags)?;
-    let chord_depth = flags
-        .get("--chord-depth")
-        .map(|s| {
-            crate::integer::<u8>(s)
-                .ok()
-                .filter(|n| (1..=4).contains(n))
-                .ok_or_else(|| {
-                    format!("--chord-depth requires an integer from 1 through 4, got {s:?}")
-                })
-        })
-        .transpose()?;
-    let requested_tral = crate::on_off(&flags, "--tral")?;
-    let certify = crate::on_off(&flags, "--tral-certify")?;
-    if certify == Some(true) && requested_tral == Some(false) {
-        return Err("--tral-certify requires --tral on".into());
-    }
+    solver.finish_sim(&flags)?;
+    let reduced_mode = solver.reduced_mode;
+    let requested_tral = solver.requested_tral;
+    let certify = solver.certify;
     let cli_probes = flags
         .get("--probe")
         .into_iter()
@@ -1787,7 +1498,7 @@ fn run_with_output(
     crate::outcome::phase(crate::Exit::Input);
     let (mut cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
     options.loaded();
-    let static_rc = explicit_preset
+    let static_rc = solver.prune_stubs
         && !verify
         && parasitics.is_none()
         && !flags.contains_key("--temp")
@@ -1814,7 +1525,7 @@ fn run_with_output(
     // DeckPlan only passes annotated extractions to the pin binder.
     // Inline TICER also needs the ordinary DSPF/SPEF branches.
     // Keep the streaming parser unless a topology pass was requested.
-    let optimize = !unchanged && (explicit_preset || fmax.is_some());
+    let optimize = !unchanged && solver.optimize;
     let optimizations = optimize
         .then(|| crate::front::TransientOptions::new(fold, fmax, workers, parasitics.clone()));
     let mut plan = DeckPlan::new(&cards, &flags, parasitics)?;
@@ -1873,12 +1584,12 @@ fn run_with_output(
         && (flags.contains_key("--wave-out")
             || (crate::outcome::active() && !crate::outcome::report().csv_files.is_empty()));
     if let Some(mut options) = optimizations {
-        options.prune_stubs = explicit_preset;
+        options.prune_stubs = solver.prune_stubs;
         options.has_cmin = flags.contains_key("--cmin");
         if preset.mx_defaults() {
             // Lumping changes the circuit that auto inspects, so it needs
             // an explicit request.
-            options.enable_mx_lumping(reduced_newton, profile);
+            options.enable_mx_lumping(reduced_mode == ReducedMode::On, profile);
         }
         let mut protected = Vec::new();
         for probe in cli_probes.iter().chain(&card_probes) {
@@ -2055,8 +1766,8 @@ fn run_with_output(
             if preset == Preset::Vx {
                 noise::reject_unsupported(&deck, "--preset vx")?;
             }
-            preset.configure_deck(&mut deck, &flags)?;
-            configure_accuracy(&mut deck, fast, preset.mx_defaults())?;
+            solver.configure_deck(&mut deck, &flags)?;
+            configure_accuracy(&mut deck, fast, preset.mx_defaults(), MODE)?;
             let mut reduced_fmax = None;
             let stats = if optimize {
                 plan.template.take_optimizations(point)?
@@ -2314,13 +2025,12 @@ fn run_with_output(
                 Preset::Vx => zams_api::AdapterMode::Vx,
             })?;
             config.reduced_newton = reduced_mode.resolve(&circuit);
+            solver.configure_policy(&mut config);
             circuit.set_reduced_preset(preset.configure_steps(
                 &mut config,
                 deck.tran_max_step(),
                 solver_env,
             ));
-            config.sparse_lu_mode = sparse_lu_mode;
-            config.ordering_policy = ordering_policy;
             let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
             let flicker = config.noise_flicker;
             if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -2351,9 +2061,9 @@ fn run_with_output(
                         .reference_lines(point, &cards, &mut Default::default())
                 })
                 .transpose()?;
-            config.condense = condense.unwrap_or(config.condense);
+            config.condense = solver.condense.unwrap_or(config.condense);
             // The ladder follows the resolved mode unless it was set explicitly.
-            config.step_ladder = step_ladder
+            config.step_ladder = solver.step_ladder
                 || (reduced_mode == ReducedMode::Auto
                     && config.reduced_newton
                     && !flags.contains_key("--step-ladder"));
@@ -2361,21 +2071,17 @@ fn run_with_output(
                 config.step_ladder_policy = zams_solve::StepLadder::Sqrt2;
             }
             // Chord depth follows the assembled adapter independently of latency.
-            let bsim4_mx = preset.mx_defaults()
-                && (0..)
-                    .map_while(|i| circuit.osdi_model_info(i))
-                    .any(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"));
+            let bsim4_mx = preset.mx_defaults() && circuit.has_bsim4_ecl();
             config.chord_depth =
-                chord_depth.unwrap_or(if bsim4_mx { 2 } else { config.chord_depth });
-            let adapter_bypass =
-                preset == Preset::Mx && bsim4_mx && uses_mx_bypass(&deck, &circuit)?;
-            let default_tral = supports_tral
-                && match preset {
-                    // Preserve the implicit legacy default when no preset was requested.
-                    Preset::Cx => !explicit_preset,
-                    Preset::Ax | Preset::Vx => false,
-                    Preset::Mx => !adapter_bypass,
-                };
+                solver
+                    .chord_depth
+                    .unwrap_or(if bsim4_mx { 2 } else { config.chord_depth });
+            let adapter_bypass = preset == Preset::Mx
+                && bsim4_mx
+                && circuit
+                    .uses_mx_bypass(&deck, |device| crate::deck::osdi_instance(&deck, device))?;
+            let default_tral = supports_tral && solver.default_tral && !adapter_bypass;
+            let tral_defaults = solver.tral_defaults;
             config.tral = requested_tral
                 .unwrap_or(default_tral)
                 .then_some(TralConfig {
@@ -2383,8 +2089,7 @@ fn run_with_output(
                     ..tral_defaults
                 });
             circuit.set_explicit_ax_static_qr(
-                explicit_preset
-                    && preset == Preset::Ax
+                preset == Preset::Ax
                     && reduced_mode == ReducedMode::On
                     && config.reduced_newton
                     && config.tral.is_none(),
@@ -2405,8 +2110,8 @@ fn run_with_output(
                 let load = |extracted| -> Result<LoadedDeck> {
                     let mut reference =
                         crate::analysis::info::reference(&flags, point, true, extracted)?;
-                    preset.configure_deck(&mut reference, &flags)?;
-                    configure_accuracy(&mut reference, fast, preset.mx_defaults())?;
+                    solver.configure_deck(&mut reference, &flags)?;
+                    configure_accuracy(&mut reference, fast, preset.mx_defaults(), MODE)?;
                     Ok(reference)
                 };
                 let full = (fold || pruned).then(|| load(true)).transpose()?;

@@ -443,7 +443,12 @@ pub(crate) fn transient_config(
     if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
         return Err("expected a positive finite .tran interval and stop time".into());
     }
-    let (mut config, _) = super::measurement_config(deck, circuit, &Default::default(), stop)?;
+    let (mut config, _) = crate::solver_options::Surface::BatchPlan.measurement_config(
+        deck,
+        circuit,
+        &Default::default(),
+        stop,
+    )?;
     super::noise::seed_trial(&mut config, trial);
     Ok(config)
 }

@@ -176,7 +176,8 @@ fn transient(
             .collect::<Vec<_>>();
         sim::append_csv_fields(&mut line, &coords);
     }
-    let (mut config, _) = sim::measurement_config(deck, &circuit, flags, stop)?;
+    let (mut config, _) =
+        crate::solver_options::Surface::Study.measurement_config(deck, &circuit, flags, stop)?;
     if config.noise_fmax.is_some() {
         return Err("requires independent noise stream".into());
     }

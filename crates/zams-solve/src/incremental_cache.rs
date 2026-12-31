@@ -277,6 +277,12 @@ fn encode_config(c: &Config, w: &mut Encoder) {
     if c.reduced_newton {
         w.word(crate::circuit::PASSIVE_BORDER_TAG);
     }
+    // Preserve legacy keys when step policy follows the Newton selection.
+    if c.mx_step_policy
+        .is_some_and(|enabled| enabled != c.reduced_newton)
+    {
+        w.word(u64::from_le_bytes(*b"MXSTEP01"));
+    }
     if c.sqrt2_ladder() {
         w.word(u64::from_le_bytes(*b"SQRT2GR1"));
     }

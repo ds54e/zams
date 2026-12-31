@@ -981,7 +981,8 @@ pub(in crate::analysis) fn settling(deck: &crate::deck::LoadedDeck, flags: &Flag
     let c = deck.circuit()?;
     let pair = deck.resolve_pair(flags.get("--probe").ok_or("settling requires --probe")?, &c)?;
     let r = deck.resistances(&c)?;
-    let (config, _) = crate::sim::measurement_config(deck, &c, flags, stop)?;
+    let (config, _) =
+        crate::solver_options::Surface::Study.measurement_config(deck, &c, flags, stop)?;
     let mut sim = crate::sim::start_transient(deck, c, config, &r)?;
     let jumps = crate::sim::prepare_transient(&mut sim, deck, &r)?;
     r.advance(&mut sim, cap.start)?;

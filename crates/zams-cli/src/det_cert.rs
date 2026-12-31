@@ -57,11 +57,14 @@ impl Plan {
             return Err("--probe requires one voltage node".into());
         }
         let probe = deck::Probe::Voltage(node.to_ascii_lowercase()).to_string();
-        let preset = match preset {
-            "cx" => Preset::Cx,
-            "ax" => Preset::Ax,
-            "mx" => Preset::Mx,
-            _ => return Err("--preset requires cx, ax or mx".into()),
+        use crate::solver_options::{Preset as TransientPreset, Surface};
+        let inputs = BTreeMap::from([("--preset".into(), preset.to_owned())]);
+        let solver = Surface::Cert.resolve(&inputs)?;
+        let preset = match solver.preset {
+            TransientPreset::Cx => Preset::Cx,
+            TransientPreset::Ax => Preset::Ax,
+            TransientPreset::Mx => Preset::Mx,
+            TransientPreset::Vx => return Err("--preset requires cx, ax or mx".into()),
         };
         let mut threads = workers
             .split(',')
@@ -389,18 +392,21 @@ fn arguments(mut args: Vec<String>) -> Result<Option<BTreeMap<String, String>>> 
         );
     }
     help::normalize(&mut args)?;
+    let mut allowed = vec![
+        "--netlist",
+        "--probe",
+        "--workers",
+        "--thread-set",
+        "--out",
+        "--verify",
+        "--json",
+    ];
+    allowed.extend(crate::solver_options::transient_flags(
+        crate::solver_options::Surface::Cert,
+    ));
     parse_flags_with_inputs(
         args.into_iter().skip(1),
-        &[
-            "--netlist",
-            "--probe",
-            "--preset",
-            "--workers",
-            "--thread-set",
-            "--out",
-            "--verify",
-            "--json",
-        ],
+        &allowed,
         |_, _| false,
         |_| Ok("--netlist"),
     )

@@ -335,7 +335,9 @@ impl Metric {
     fn levels(&self, deck: &LoadedDeck, flags: &Flags, n: usize) -> Result<Vec<Level>> {
         let fine = if self.transient {
             let (_, stop) = deck.tran.ok_or("missing .tran")?;
-            let config = crate::sim::measurement_config(deck, &deck.circuit()?, flags, stop)?.0;
+            let config = crate::solver_options::Surface::McTran
+                .measurement_config(deck, &deck.circuit()?, flags, stop)?
+                .0;
             Level {
                 max_step: config.max_step,
                 rtol: config.rtol,
@@ -401,7 +403,8 @@ impl Metric {
             });
         }
         let (_, stop) = deck.tran.ok_or("missing .tran")?;
-        let (mut config, _) = crate::sim::measurement_config(deck, &c, flags, stop)?;
+        let (mut config, _) =
+            crate::solver_options::Surface::McTran.measurement_config(deck, &c, flags, stop)?;
         config.osdi_workers = 1;
         if let Some((fine, model)) = level {
             if config.max_step != fine.max_step || config.rtol != fine.rtol {

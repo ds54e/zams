@@ -137,13 +137,17 @@ use zams_solve::SpiceDeck;
 #[cfg(feature = "embedded")]
 pub use batch_plan::embedded;
 
-// A positional deck with an explicit transient preset uses the same
+// A positional deck with a transient solver option uses the same
 // parser, output validation and publication rules as sim --netlist.
 fn transient_preset_alias(args: &mut Vec<String>) {
     let Some(i) = args.iter().position(|a| a != "--json") else {
         return;
     };
-    if batch_plan::deck_name(&args[i]) && args[i + 1..].iter().any(|a| a == "--preset") {
+    if batch_plan::deck_name(&args[i])
+        && args[i + 1..]
+            .iter()
+            .any(|a| solver_options::positional_sim_option(solver_options::MODE, a))
+    {
         args.splice(i..i, ["sim".into(), "--netlist".into()]);
     }
 }
@@ -519,7 +523,11 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     transient_preset_alias(&mut args);
-    let launch = solver_options::relaunch(&args);
+    let launch = if solver_options::MODE == solver_options::ResolutionMode::CanonicalRev31 {
+        env_compat::validate_startup(env::vars_os().map(|(key, _)| key)).map(|()| None)
+    } else {
+        solver_options::relaunch(&args).map_err(outcome::execution)
+    };
     if let Ok(Some(code)) = launch {
         return code;
     }
@@ -559,7 +567,7 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
     // Taking the writer transfers the stream permanently, even if RPC
     // unwinds. Until that point it remains available for usage errors.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        launch.map_err(outcome::execution)?;
+        launch?;
         run(&mut writer)
     })) {
         Ok(Ok(code)) => {

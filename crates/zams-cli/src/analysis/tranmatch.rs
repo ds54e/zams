@@ -67,7 +67,7 @@ pub(super) fn measure(
     parameters: &[zams_solve::DcMismatchParameter],
     workers: usize,
 ) -> Result<TimingSensitivity> {
-    mesh(deck, &c)?.measure(deck, c, readout, parameters, workers)
+    mesh(deck, &c, Some(readout.flags))?.measure(deck, c, readout, parameters, workers)
 }
 
 pub(super) fn voltage_probe(deck: &LoadedDeck, c: &Circuit, expr: &str) -> Result<(Node, Node)> {
@@ -140,10 +140,20 @@ pub(super) struct Mesh {
     jump: bool,
 }
 
-pub(super) fn mesh(deck: &LoadedDeck, c: &Circuit) -> Result<Mesh> {
+pub(super) fn mesh(deck: &LoadedDeck, c: &Circuit, flags: Option<&Flags>) -> Result<Mesh> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let mut config = deck.transient_config()?;
-    config.method = zams_solve::Method::TrBdf2;
+    if let Some(flags) = flags {
+        crate::solver_options::Surface::MismatchTran
+            .resolve(flags)?
+            .configure_analysis(&mut config);
+    }
+    // Time-domain noise shares this mesh but always records TR-BDF2.
+    if flags.is_none()
+        || crate::solver_options::MODE == crate::solver_options::ResolutionMode::LegacyV076
+    {
+        config.method = zams_solve::Method::TrBdf2;
+    }
     let elements = deck.elements();
     let mut windings = elements
         .iter()
@@ -208,7 +218,7 @@ type Transient = (
 );
 
 pub(super) fn start(deck: &LoadedDeck, c: Circuit, workers: usize) -> Result<Transient> {
-    mesh(deck, &c)?.start(deck, c, workers)
+    mesh(deck, &c, None)?.start(deck, c, workers)
 }
 
 impl Mesh {

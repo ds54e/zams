@@ -7,6 +7,69 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const PREFIX: &str = "ZAMS_";
+
+// Exact suffixes from the startup manifest. Testing and retired solver
+// overrides are deliberately absent. LIB remains until the second wave.
+pub(crate) const STARTUP_ALLOWLIST: &[&str] = &[
+    // class_a_locator
+    "CACHE_DIR",
+    "DIGITAL_BIN",
+    "OPENVAF_BIN",
+    "OSDI_DIR",
+    "SKY130_MODELS",
+    // class_b_passthrough
+    "BIN",
+    "BUILD_SHA",
+    "CELOX_RUNNER",
+    "DEST",
+    "ENTRY",
+    "FST_INSPECT",
+    "INSTALL_DIR",
+    "REFERENCE_HOST_TIMEOUT",
+    "REQUIRE_B01_PROFILE",
+    "REQUIRE_CELOX",
+    "REQUIRE_FSTAPI",
+    "REQUIRE_FST_ORACLE",
+    "REQUIRE_NGSPICE",
+    "REQUIRE_OPENSTA",
+    "REQUIRE_OSDI",
+    "REQUIRE_PDK_BUNDLES",
+    "REQUIRE_STA",
+    "REQUIRE_VALGRIND",
+    "REQUIRE_VERILATOR",
+    "REQUIRE_VERYL",
+    "REQUIRE_XEZIM",
+    "TEST_CLI",
+    "TEST_OBJCACHE",
+    "TEST_OBJECTS",
+    "TIER3_DIR",
+    "VPI_MUTE_STDOUT",
+    "VPI_SOCK",
+    "VPI_STDOUT_FD",
+    "ZIP",
+    "ZLIB_INCLUDE",
+    // delete_wave2_v0781
+    "LIB",
+];
+
+/// Inspect names only. Do not copy environment values into diagnostics.
+pub(crate) fn validate_startup(names: impl IntoIterator<Item = OsString>) -> crate::Result<()> {
+    for name in names {
+        if let Some(suffix) = name.as_encoded_bytes().strip_prefix(PREFIX.as_bytes()) {
+            if !STARTUP_ALLOWLIST
+                .iter()
+                .any(|allowed| suffix == allowed.as_bytes())
+            {
+                return Err(
+                    crate::Exit::Usage.error(format!("unsupported environment variable {name:?}"))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reject malformed arguments before either binary can act on a partial command.
 pub fn arguments() -> Result<Vec<String>, String> {
     // Even commands that only hit an in-memory cache must reject relative
@@ -172,7 +235,7 @@ mod tests {
             SV_BIN,
             CACHE_DIR,
         ] {
-            assert!(setting.0[0].starts_with("ZAMS_"));
+            assert!(setting.0[0].starts_with(PREFIX));
             if setting.0 != SV_BIN.0 {
                 assert_eq!(setting.0.len(), 1);
             }

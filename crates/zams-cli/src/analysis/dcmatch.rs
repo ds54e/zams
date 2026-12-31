@@ -900,7 +900,7 @@ pub(super) fn run(
         }
         // A draw can move a pole across a step subdivision boundary.
         // Hold the nominal RL mesh fixed on both sides of the difference.
-        mesh = Some(tranmatch::mesh(deck, &c)?);
+        mesh = Some(tranmatch::mesh(deck, &c, Some(flags))?);
         Some(Ok(c))
     } else if command == "dcmatch" && !ledger.is_empty() {
         // A draw can change model bins even when the nominal model cannot

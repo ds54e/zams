@@ -385,7 +385,8 @@ impl Job<'_> {
                 "tran" => {
                     let (_, stop) = deck.tran.ok_or("missing .tran")?;
                     let pair = deck.resolve_pair(probe, &c)?;
-                    let (mut config, _) = crate::sim::measurement_config(&deck, &c, flags, stop)?;
+                    let (mut config, _) = crate::solver_options::Surface::Study
+                        .measurement_config(&deck, &c, flags, stop)?;
                     config.osdi_workers = 1;
                     crate::sim::noise::seed_trial(&mut config, run);
                     let mut sim = crate::sim::start_transient(&deck, c, config, &r)?;

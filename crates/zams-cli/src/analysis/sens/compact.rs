@@ -282,7 +282,11 @@ impl Request {
             .cloned()
             .map(TransientParameter::Osdi)
             .collect();
-        let config = transient_config(deck, workers, false)?;
+        let config = transient_config(
+            deck,
+            workers,
+            crate::solver_options::Surface::Sens.resolve(&Default::default())?,
+        )?;
         let resistances = deck.resistances(&c)?;
         let mut sim = resistances
             .start(c, config, vec![])

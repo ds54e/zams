@@ -428,7 +428,6 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
                 "--top-k",
                 "--emit-ngspice",
                 "--analysis",
-                "--preset",
             ],
         ),
         "op" => (
@@ -697,7 +696,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             command,
             "op" | "dc" | "ac" | "noise" | "stb" | "sp" | "hb" | "mc"
         );
-    let allowed = [
+    let mut allowed = [
         &[
             "--netlist",
             "--osdi",
@@ -786,6 +785,15 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         typed_flags,
     ]
     .concat();
+    use crate::solver_options::{transient_flags, Surface};
+    match command {
+        "sens" => allowed.extend(transient_flags(Surface::Sens)),
+        "tranmatch" => allowed.extend(transient_flags(Surface::MismatchTran)),
+        "mc" if args.windows(2).any(|w| w == ["--analysis", "tran"]) => {
+            allowed.extend(transient_flags(Surface::McTran));
+        }
+        _ => {}
+    }
     let mut args = args;
     // These are switches only for the indicated commands. In particular,
     // --sens still takes an operand in the periodic analyses.
@@ -1051,7 +1059,7 @@ fn json_format(flags: &Flags) -> Result<bool> {
 }
 
 fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
-    let mut options = crate::solver_options::SolverOptions::take(&mut flags)?;
+    let mut options = crate::solver_options::RunOptions::take(&mut flags)?;
     // Reject invalid solver names before loading any deck or native model.
     if command == "hb" {
         hb::preconditioner(&flags)?;

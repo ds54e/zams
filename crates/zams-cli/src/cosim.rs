@@ -1874,9 +1874,9 @@ fn configure(
             return Err(format!("--max-step must be >= {:e} seconds", config.min_step).into());
         }
     }
-    if let Some(preset) = flags.get("--errpreset") {
-        config.errpreset = preset.parse()?;
-    }
+    crate::solver_options::Surface::Cosim
+        .resolve(flags)?
+        .configure_cosim(deck, &mut config);
     Ok(config)
 }
 
@@ -2271,7 +2271,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--noise-seed",
         "--noise-flicker",
         "--noise-scale",
-        "--errpreset",
         "--profile",
         "--islands",
         "--probe",
@@ -2290,6 +2289,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--verify-cold",
         "--verify-timing",
     ];
+    options.extend(crate::solver_options::transient_flags(
+        crate::solver_options::Surface::Cosim,
+    ));
     options.extend(DECK_FLAGS);
     options.extend(SV_FLAGS);
     options.extend(INCLUDE_FLAGS);

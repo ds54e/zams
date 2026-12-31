@@ -145,7 +145,9 @@ impl Bench {
             .iter()
             .map(|p| c.node(&p.node).ok_or("missing probe"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let (config, _) = super::super::transient_config(&deck, &mut c, &self.flags, self.stop)?;
+        let options = crate::solver_options::Surface::Check.resolve(&self.flags)?;
+        let (config, _) =
+            super::super::transient_config(&deck, &mut c, &self.flags, &options, self.stop)?;
         let r = deck.resistances(&c)?;
         let mut solver = sim::start_transient(&deck, c, config, &r)?;
         let jumps = sim::prepare_transient(&mut solver, &deck, &r)?;

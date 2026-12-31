@@ -1,4 +1,5 @@
 //! Solver options shared by the transient and small-signal command parsers.
+mod transient;
 use crate::{outcome, regular_output_path, sim, Result};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -6,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 use std::{env, fs};
+pub(crate) use transient::*;
 
 pub const FLAGS: &[&str] = &["--batch-mode", "--profile-phase0"];
 
@@ -115,7 +117,7 @@ impl Destination {
     }
 }
 
-pub struct SolverOptions {
+pub struct RunOptions {
     batch: Option<BatchMode>,
     profile: Option<Phase0>,
 }
@@ -127,7 +129,7 @@ struct Phase0 {
     planned: Option<(Instant, usize)>,
 }
 
-impl SolverOptions {
+impl RunOptions {
     pub fn take(flags: &mut BTreeMap<String, String>) -> Result<Self> {
         let batch = flags
             .remove("--batch-mode")
@@ -206,9 +208,9 @@ impl SolverOptions {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<SolverOptions> {
+    fn parse(args: &[&str]) -> Result<RunOptions> {
         let mut flags = crate::parse_flags(args.iter().map(|s| s.to_string()), FLAGS)?.unwrap();
-        let options = SolverOptions::take(&mut flags)?;
+        let options = RunOptions::take(&mut flags)?;
         assert!(flags.is_empty());
         Ok(options)
     }
