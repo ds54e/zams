@@ -321,6 +321,7 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
     let releases = [
         ("", false),
         ("4.5", true),
+        ("4.500000e+0", true),
         ("4.50", true),
         ("4.5.0", true),
         ("4.6", true),
@@ -342,10 +343,10 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
             .output()?;
         assert!(output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
-        let expected = releases
-            .iter()
-            .filter(|(_, warn)| *warn)
-            .map(|(raw, _)| format!("warning: BSIM4 version={raw} evaluated with 4.8.3 equations"));
+        let expected = releases.iter().filter(|(_, warn)| *warn).map(|&(raw, _)| {
+            let release = if raw == "4.500000e+0" { "4.5" } else { raw };
+            format!("warning: BSIM4 version={release} evaluated with 4.8.3 equations")
+        });
         assert_eq!(
             stderr.lines().collect::<Vec<_>>(),
             expected.collect::<Vec<_>>()
@@ -384,13 +385,19 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
     for (raw, _) in releases {
         load(raw)?;
     }
+    // A dangling exponent sign fails before model selection.
+    let malformed = load("4.500000e+").unwrap_err().to_string();
+    assert!(
+        malformed.contains("expected model parameter and value near version"),
+        "{malformed}"
+    );
     for raw in [
         "4.8.x",
         "4..5",
         "4.5.",
         "4.50.1",
         "4.9",
-        "4.500000e+0",
+        "4.900000e+0",
         "bogus",
     ] {
         let error = load(raw).unwrap_err().to_string();

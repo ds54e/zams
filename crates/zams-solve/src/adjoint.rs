@@ -1238,6 +1238,10 @@ impl AdjointTape {
         mut pending: AnchorAdjoints,
         jumps: &mut JumpAdjoints,
     ) -> Result<R> {
+        let terminal_current = rhs.last_mut().is_some_and(|seed| {
+            let seed = seed.as_mut();
+            self.circuit.branch_rows().any(|row| seed[row.0] != 0.)
+        });
         let mut work = vec![0.; self.injectable.len()];
         for (k, stage) in self.stages.iter().enumerate().rev() {
             let (parents, tail) = rhs.split_at_mut(k + 1);
@@ -1265,8 +1269,21 @@ impl AdjointTape {
                 );
             }
             visit(k + 1, stage, lambda);
-            for hist in &stage.history {
-                hist.propagate(
+            for (i, hist) in stage.history.iter().enumerate() {
+                // A terminal branch current directly observes dQ/dt. Derive
+                // the left coefficient from the rounded middle coefficient
+                // so constant charge cancels at short steps. Keep the usual
+                // rounding for voltage seeds and all earlier state updates.
+                let mut history = History { ..*hist };
+                if terminal_current
+                    && k + 1 == self.stages.len()
+                    && i == 0
+                    && stage.history.len() == 2
+                    && self.steps[stage.step - 1].method == Method::TrBdf2
+                {
+                    history.charge = stage.alpha - stage.history[1].charge;
+                }
+                history.propagate(
                     &self.biases[hist.parent],
                     lambda,
                     parents[hist.parent].as_mut(),

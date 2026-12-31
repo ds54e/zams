@@ -566,12 +566,38 @@ impl Circuit {
     // A chain of independent sources can prescribe a plate voltage even
     // when its own source has no ground terminal. Floating source trees
     // still have a free common mode and must retain their total charge.
-    pub(crate) fn prescribed_charge_rows(&self) -> Result<Vec<bool>> {
-        let mut sources = self.uic_sources()?;
-        for i in sources.supernodes.into_iter().flatten() {
-            sources.released[i] = false;
+    pub(crate) fn prescribed_charge_rows(&self) -> Vec<bool> {
+        // UIC also releases rows whose impulses cancel in a weighted
+        // charge sum. Those rows can still carry state across a reset.
+        let mut driven = vec![false; self.core.init.len()];
+        for i in self.pinned_supply_branches().into_keys() {
+            driven[i] = self.differential(i);
         }
-        Ok(sources.released)
+        driven
+    }
+
+    fn pinned_supply_branches(&self) -> BTreeMap<usize, usize> {
+        let c = &self.core;
+        // Orient each independent voltage tree toward ground. A change at
+        // a pinned junction flows into its supply (possibly a zero-volt
+        // meter), never sideways into another load on that rail.
+        let mut edges = BTreeMap::<Node, Vec<_>>::new();
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+            edges.entry(p).or_default().push((n, law.row.0));
+            edges.entry(n).or_default().push((p, law.row.0));
+        }
+        let mut pinned = BTreeMap::new();
+        let mut pending = vec![GROUND];
+        while let Some(node) = pending.pop() {
+            for (next, branch) in edges.remove(&node).unwrap_or_default() {
+                if edges.contains_key(&next) {
+                    pinned.insert(next.0, branch);
+                    pending.push(next);
+                }
+            }
+        }
+        pinned
     }
 
     pub(crate) fn voltage_jump_sources(&self) -> Result<UicSources> {
@@ -594,25 +620,7 @@ impl Circuit {
         if !c.q.derivatives.iter().any(|d| d.flux && d.gain != 0.) {
             return feedback;
         }
-        // Orient each independent voltage tree toward ground. A change at
-        // a pinned junction flows into its supply (possibly a zero-volt
-        // meter), never sideways into another load on that rail.
-        let mut edges = BTreeMap::<Node, Vec<_>>::new();
-        for (law, _) in self.startup_voltage_sources() {
-            let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
-            edges.entry(p).or_default().push((n, law.row.0));
-            edges.entry(n).or_default().push((p, law.row.0));
-        }
-        let mut pinned = BTreeMap::new();
-        let mut pending = vec![GROUND];
-        while let Some(node) = pending.pop() {
-            for (next, branch) in edges.remove(&node).unwrap_or_default() {
-                if edges.contains_key(&next) {
-                    pinned.insert(next.0, branch);
-                    pending.push(next);
-                }
-            }
-        }
+        let pinned = self.pinned_supply_branches();
         let mut currents = BTreeMap::<usize, Vec<usize>>::new();
         for i in 0..c.init.len() {
             if self.source_branch(i) {

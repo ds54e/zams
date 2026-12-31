@@ -770,14 +770,25 @@ fn transient_requires_a_tran_card_and_a_ground_referenced_voltage() {
     let src = deck();
     for (text, probe, message) in [
         (src.replace(".tran 62.5p 2n", ""), "v(out)", ".tran"),
-        (src.clone(), "i(vbias)", "V(node)"),
-        (src, "v(out,mid)", "ground"),
+        (src.clone(), "v(0)", "V(node)"),
+        (src.clone(), "i(missing)", "unknown probe"),
+        (src.clone(), "v(out,mid)", "ground"),
     ] {
         let out = run(&text, &["--probe", &format!("tran({probe},checkpoints=4)")]);
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(!out.status.success() && out.stdout.is_empty());
         assert!(error.contains(message), "{error}");
     }
+    // A settled branch current is valid for the adjoint. The ngspice
+    // exporter still requires a ground-referenced voltage.
+    let probe = ["--probe", "tran(i(vbias),checkpoints=4)"];
+    let current = success(&src, &probe);
+    assert_eq!(current, success(&src, &["--probe", "tran(i(vbias))"]));
+    assert!(sensitivity_row(&current, "vbias.dc")[1].abs() < 1e-12);
+    assert!(sensitivity_row(&current, "r1")[1] < 0.);
+    let out = run(&src, &[&probe[..], &["--emit-ngspice", "."]].concat());
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("V(node)"));
 }
 
 fn assert_startup_rejected(src: &str, expected: &str) {

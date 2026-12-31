@@ -841,7 +841,7 @@ fn projection<'a>(
     }
     // An ideal rail can supply charge at reset. Keep its KCL to determine
     // the source current and conserve charge only on the free plates.
-    let driven = c.prescribed_charge_rows()?;
+    let driven = c.prescribed_charge_rows();
     let anchored = |group: &[usize]| !driven.is_empty() && group.iter().any(|&i| driven[i]);
     if driven.contains(&true) {
         let (g, q) = c.transient_jacobians(post.t, post.x)?;

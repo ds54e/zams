@@ -353,6 +353,7 @@ struct Plan<'a> {
     edges: &'a [f64],
     first_steps: Mutex<u64>,
     first_seed: JumpSeed,
+    promoted: [bool; 2],
     tolerances: &'a Tolerances,
 }
 
@@ -471,8 +472,9 @@ impl Worker {
         Ok(Self { sim, root })
     }
 
-    fn reset(&mut self, warm: f64) -> Result<&mut Simulator> {
+    fn reset(&mut self, warm: f64, promoted: [bool; 2]) -> Result<&mut Simulator> {
         self.sim.restore(&self.root)?;
+        self.sim.circuit.set_dense_promoted(promoted);
         self.sim.trajectory_hash = 0;
         if warm != self.sim.time {
             self.sim.time = warm;
@@ -505,14 +507,14 @@ impl Job {
         match self {
             Self::Probe(i) => {
                 let trial = worker
-                    .reset(plan.edges[i - 1])
+                    .reset(plan.edges[i - 1], plan.promoted)
                     .map_err(failed)
                     .and_then(|sim| plan.probe(sim, i));
                 Reply::Probe(i, trial.map(Box::new))
             }
             Self::Predict(i) => {
                 let trial = worker
-                    .reset(plan.edges[i - 1])
+                    .reset(plan.edges[i - 1], plan.promoted)
                     .map_err(failed)
                     .and_then(|sim| {
                         let initial = sim.stats.accepted;
@@ -930,7 +932,8 @@ pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result
     if !team.overlap_live {
         windows.push(active(sim, edges[1], Seam::Initial)?);
     }
-    let plan = Plan {
+    let mut plan = Plan {
+        promoted: sim.circuit.dense_promoted(),
         config,
         edges: &edges,
         first_seed,
@@ -954,6 +957,30 @@ pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result
     let mut blocked = team.dispatch(&plan, jobs, &mut prefix, &mut slots)?;
     while let Some(reason) = blocked {
         let i = prefix.windows.len();
+        // A dense retry in the live prefix can promote later solves to
+        // sparse LU. Rerun both the dither and the prediction on that
+        // backend before comparing histories. Never edit an old endpoint.
+        let promoted = prefix.sim.circuit.dense_promoted();
+        if matches!(reason, Rejection::History | Rejection::Nominal)
+            && promoted != plan.promoted
+            && !prefix.sim.needs_window_replay()
+            && fine_sweeps.len() < 3
+        {
+            plan.promoted = promoted;
+            slots[i - 1..].fill_with(Slot::default);
+            let mut jobs = vec![
+                Job::Correct(
+                    i,
+                    Box::new(prefix.sim.window_checkpoint()?),
+                    prefix.sim.stats.accepted,
+                ),
+                Job::Probe(i),
+            ];
+            jobs.extend((i + 1..config.periods).flat_map(|k| [Job::Predict(k), Job::Probe(k)]));
+            fine_sweeps.push((i..config.periods).collect());
+            blocked = team.dispatch(&plan, jobs, &mut prefix, &mut slots)?;
+            continue;
+        }
         if reason == Rejection::Nominal
             && !prefix.sim.needs_window_replay()
             && fine_sweeps.len() < 3

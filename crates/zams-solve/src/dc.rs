@@ -1202,7 +1202,7 @@ impl Circuit {
                         leaf.unreduce(w.matrix.entries_mut());
                     }
                 }
-                if r.abs() > cap {
+                if r.abs() > cap && self.core.passive_rlc {
                     let bound = self.series_roundoff(&w.matrix, x, i);
                     if !bound.is_finite() || r.abs() > tol + bound {
                         return false;

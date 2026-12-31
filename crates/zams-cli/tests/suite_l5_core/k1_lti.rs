@@ -182,8 +182,8 @@ fn verify_ngspice_omits_only_the_zams_check_cards() {
         return;
     }
     let bench = Bench::new("verify-checks");
-    let run = |checks| {
-        let deck = format!(
+    let deck = |checks: &str| {
+        format!(
             "RC
 V1 a 0 PULSE(0 1 10n 1n 1n 50n 100n)
 R1 a b 1k
@@ -191,9 +191,11 @@ C1 b 0 1p
 {checks}
 .tran 1n 100n 0 0.05n
 .end"
-        );
+        )
+    };
+    let run = |checks| {
         bench.output(
-            &deck,
+            &deck(checks),
             "sim",
             &[
                 "--probe",
@@ -213,12 +215,20 @@ C1 b 0 1p
         assert_eq!(violated.status.code(), Some(1), "{card}");
         assert!(String::from_utf8_lossy(&violated.stderr).contains(".assert violated"));
     }
-    // A passing assertion requests monitor evaluation in sim. Only the SOA limit fails.
-    let violated = run(".assert v(b) 1.5\n.soa v(b) 0.1");
+    // A passing assertion requests monitor evaluation in sim. Only the
+    // advisory limit fails. Explicit SOA analysis makes that limit binding.
+    let cards = ".assert v(b) 1.5\n.soa v(b) 0.1";
+    assert_eq!(success(run(cards)), expected);
+    let checks = fs::read_to_string(bench.0.join("checks.json")).unwrap();
+    assert!(
+        checks.contains(r#""kind":"soa","status":"FAIL","binding":false"#),
+        "{checks}"
+    );
+    let violated = bench.output(&deck(cards), "sim", &["--soa", "--json-out", "checks.json"]);
     assert_eq!(violated.status.code(), Some(1));
     let checks = fs::read_to_string(bench.0.join("checks.json")).unwrap();
     assert!(
-        checks.contains(r#""kind":"soa","status":"FAIL""#),
+        checks.contains(r#""kind":"soa","status":"FAIL","binding":true"#),
         "{checks}"
     );
 }
