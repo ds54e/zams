@@ -685,3 +685,60 @@ fn signed_install_rejects_substitution() {
         "{err}"
     );
 }
+
+#[test]
+fn issue_1530_compat_reports_unsupported_mismatch_and_noise_devices() {
+    let b = Bench::new();
+    let bsim4 = "M1 x in 0 0 mn w=10u l=1u\n.model mn nmos level=54 vth0=.4 k1=.53 k2=-.0186";
+    let line = "T1 x 0 out 0 z0=50 td=1n";
+    let delay = "G1 x out in 0 1m td=1n";
+    let random_load = |device| deck(device).replace("R1 x out 10", "R1 x out {agauss(10,0.1,1)}");
+    for (device, analyses, reason) in [
+        (
+            "J1 x in 0 jn\n.model jn njf vto=-2 beta=1m",
+            "acmatch noise-sens",
+            "JFET_UNSUPPORTED element=j1",
+        ),
+        (
+            "Q1 x in 0 qn\n.model qn npn bf=100 tf=10p ptf=20",
+            "acmatch noise-sens",
+            "BJT_PTF_UNSUPPORTED element=q1",
+        ),
+        (bsim4, "noise-sens", "BSIM4_UNSUPPORTED element=m1"),
+        (
+            delay,
+            "dcmatch acmatch tranmatch noise-sens",
+            "TD_UNSUPPORTED element=g1",
+        ),
+        (line, "tranmatch", "TLINE_UNSUPPORTED element=t1"),
+    ] {
+        b.write("deck.sp", &random_load(device));
+        for mode in analyses.split_whitespace() {
+            let out = b.run(&format!("compat deck.sp --analysis {mode}"));
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+            assert!(
+                report.contains(&format!("{reason} analysis={mode}")),
+                "{report}"
+            );
+        }
+    }
+    // Complete paired solves do not use the unsupported adjoint stamps.
+    for (input, mode) in [
+        (random_load(bsim4), "acmatch"),
+        (
+            random_load("M1 x in 0 0 mn w=10u l=1u\n.model mn nmos level=1 vto=-2 kp=200u"),
+            "acmatch",
+        ),
+        (
+            deck(&format!(
+                "{line}\nS1 out 0 in 0 sw\n.model sw sw ron={{agauss(10,0.1,1)}} roff=1meg vt=0.5"
+            )),
+            "tranmatch",
+        ),
+    ] {
+        b.write("deck.sp", &input);
+        let out = b.run(&format!("compat deck.sp --analysis {mode}"));
+        assert!(out.status.success(), "{out:?}");
+    }
+}

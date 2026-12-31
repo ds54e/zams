@@ -13,6 +13,8 @@ use std::{collections::BTreeSet, sync::OnceLock};
 use zams_osdi::{abi, ParamScope};
 use zams_solve::{adjoint::ScopedParam, Complex64, DcMismatchParameter};
 
+const DEFAULT_HALF_STEP: f64 = 0.001;
+
 pub(super) const HELP: &str = "Estimate first-order DC mismatch at zero statistical draw.
   --probe EXPR          v(node), v(positive,negative), or i(branch). Overrides the deck output.
   --probe rank(spec,corner,sigma_mc,n_runs,EXPR)  Rank devices by absolute signed variance share.
@@ -161,6 +163,64 @@ impl Layout {
             mapping: arena.scatter().node_mapping.clone(),
             external: arena.scatter().local_to_external.clone(),
         }
+    }
+}
+
+// Built-in BSIM4 has an AC stamp but no analytic bias gradient. Even
+// independent load draws can move that bias, so pair the whole sweep.
+fn pair_ac_sweep(deck: &LoadedDeck) -> bool {
+    deck.elements()
+        .iter()
+        .any(|e| deck.builtin_bsim4_instance(e))
+}
+
+// The startup adjoint cannot reverse the coupled flux projection.
+fn pair_transient(deck: &LoadedDeck) -> bool {
+    deck.extra
+        .iter()
+        .any(|(e, _)| matches!(e, crate::devices::Extra::Mutual(..)))
+}
+
+impl DeckPlan<'_> {
+    // A delay only precludes analytic projections. For a candidate refusal
+    // classify the same nominal perturbations as mismatch, without solving.
+    pub(crate) fn mismatch_uses_adjoint(&self, index: usize, command: &str) -> Result<bool> {
+        let ledger = DrawLedger::default();
+        let center = self.frozen_point(index, &ledger, &self.models)?;
+        if command == "acmatch" && pair_ac_sweep(&center)
+            || command == "tranmatch" && pair_transient(&center)
+        {
+            return Ok(false);
+        }
+        // With no draw sites, report the element capability for the
+        // requested analysis just as for other static compat checks.
+        if ledger.is_empty() {
+            return Ok(true);
+        }
+        let layouts: Vec<_> = center
+            .elements()
+            .iter()
+            .filter(|e| osdi_instance(&center, e))
+            .map(|_| OnceLock::new())
+            .collect();
+        let hz = center
+            .ac
+            .as_ref()
+            .filter(|_| command == "acmatch")
+            .map(|ac| ac.start);
+        for key in ledger.sites().labels.keys() {
+            let perturb = |delta| {
+                let side = DrawLedger::batch(std::iter::once(*key), delta);
+                let shifted = self.frozen_point(index, &side, &self.models)?;
+                changes(&center, &shifted, &layouts, command, hz)
+            };
+            let lo = perturb(-DEFAULT_HALF_STEP)?;
+            let hi = perturb(DEFAULT_HALF_STEP)?;
+            if !lo.paired && !hi.paired && (lo.axes != hi.axes || lo.drives != hi.drives) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -810,7 +870,9 @@ pub(super) fn run(
         None
     };
     let flags = readout.flags;
-    let h = scalar(flags.get("--h").map_or("0.001", String::as_str))?;
+    let h = flags
+        .get("--h")
+        .map_or(Ok(DEFAULT_HALF_STEP), |s| scalar(s))?;
     if h <= 0. {
         return Err("--h must be positive".into());
     }
@@ -850,21 +912,8 @@ pub(super) fn run(
         hidden_waves(d, &other)
     };
     let hidden = bind(deck, &ledger)?;
-    // Built-in BSIM4 has an AC stamp but no analytic bias gradient. Even
-    // independent load draws can move that bias, so pair the whole sweep.
-    let paired_ac = command == "acmatch"
-        && deck
-            .elements()
-            .iter()
-            .any(|e| deck.builtin_bsim4_instance(e));
-    // The startup adjoint cannot reverse the coupled flux projection.
-    // Differentiate the complete trajectory for each active draw, since
-    // even a load change can affect both winding currents at startup.
-    let coupled_start = command == "tranmatch"
-        && deck
-            .extra
-            .iter()
-            .any(|(e, _)| matches!(e, crate::devices::Extra::Mutual(..)));
+    let paired_ac = command == "acmatch" && pair_ac_sweep(deck);
+    let coupled_start = command == "tranmatch" && pair_transient(deck);
     // Native DC axes live inside a deck point. Clamp the swept sources on
     // both sides of every draw so their original cards contribute no loading.
     // A caller requesting one bias has already set all source values.
