@@ -320,6 +320,26 @@ impl Edits {
     }
 }
 
+#[test]
+fn issue_1462_alter_edits_only_top_level_source_clauses() -> Result<()> {
+    for (source, target, expected) in [
+        ("PWL file=ac AC=1 45", "ac", "PWL file = ac AC 3 45"),
+        ("PWL file=w.txt AC", "ac", "PWL file = w.txt AC 3"),
+        ("PWL file=w.txt", "ac", "PWL file = w.txt ac 3"),
+        ("SIN(0 1 1k) Rser=1 DC 0.2", "", "SIN(0 1 1k) Rser = 1 DC 3"),
+        ("AC SIN(0 1 1k) Rser=1", "ac", "AC 3 SIN(0 1 1k) Rser = 1"),
+        ("AC portnum 1 z0 50", "ac", "AC 3 portnum 1 z0 50"),
+        ("AC distof1 2", "ac", "AC 3 distof1 2"),
+    ] {
+        let card = format!("V1 x 0 {source}");
+        assert_eq!(
+            replace(&card, target, 3., false, |_, _| false)?,
+            format!("V1 x 0 {expected}")
+        );
+    }
+    Ok(())
+}
+
 fn replace(
     card: &str,
     param: &str,
@@ -334,18 +354,16 @@ fn replace(
         return crate::devices::replace_e_gain(name, tail, &number);
     }
     if !model && kind.starts_with(['v', 'i']) && matches!(param, "" | "dc" | "ac") {
-        let mut tokens = crate::front::tokens(card)?;
-        if tokens.len() < 3 {
-            return Err(format!("malformed source {name}").into());
-        }
+        let ([p, n], rhs) = crate::front::source_prefix(tail)?;
+        let mut tokens = crate::front::comma_fields(rhs)?;
         // AC and DC may be in either order. Preserve AC phase, waveform
         // arguments (including "PULSE (...)") and trailing source modifiers.
         let clause = if param == "ac" { "ac" } else { "dc" };
+        // Options can precede either clause. An assignment value such as
+        // the filename in FILE=ac is not a clause keyword.
         let position = |tokens: &[&str], key: &str| {
-            tokens[3..]
-                .iter()
-                .position(|v| v.eq_ignore_ascii_case(key))
-                .map(|i| i + 3)
+            (0..tokens.len())
+                .find(|&i| tokens[i].eq_ignore_ascii_case(key) && (i == 0 || tokens[i - 1] != "="))
         };
         for key in ["ac", "dc"] {
             if let Some(i) = position(&tokens, key) {
@@ -354,27 +372,38 @@ fn replace(
                 }
             }
         }
+        let starts_clause = |i: usize| {
+            let Some(word) = tokens.get(i) else {
+                return true;
+            };
+            let name = word.split('(').next().unwrap();
+            tokens.get(i + 1) == Some(&"=")
+                || crate::front::positional_waveform(&tokens, i)
+                || crate::front::voltage_port_option(word)
+                || ["ac", "dc", "trnoise", "trrandom", "distof1", "distof2"]
+                    .iter()
+                    .any(|key| name.eq_ignore_ascii_case(key))
+        };
         if let Some(i) = position(&tokens, clause) {
-            *tokens.get_mut(i + 1).ok_or("missing source value")? = &number;
+            // A bare AC implies unity. The next field can already belong
+            // to the bias, transient waveform or instance options.
+            if clause == "ac" && starts_clause(i + 1) {
+                tokens.insert(i + 1, &number);
+            } else {
+                *tokens.get_mut(i + 1).ok_or("missing source value")? = &number;
+            }
         } else if clause == "ac" {
-            let at = tokens
-                .windows(2)
-                .skip(3)
-                .position(|w| w[1] == "=")
-                .map_or(tokens.len(), |i| i + 3);
-            tokens.splice(at..at, ["ac", &number]);
-        } else if tokens.get(3).is_none_or(|v| {
-            v.eq_ignore_ascii_case("ac")
-                || matches!(
-                    v.split('(').next().unwrap().to_ascii_lowercase().as_str(),
-                    "pulse" | "pwl" | "sin" | "exp" | "sffm" | "am" | "trnoise" | "trrandom"
-                )
-        }) {
-            tokens.splice(3..3, ["dc", &number]);
+            // FILE= belongs to PWL. Insert only before a separate option.
+            let end = crate::front::parameters::assignment_keys(&tokens)
+                .find(|(_, key)| !key.eq_ignore_ascii_case("file"))
+                .map_or(tokens.len(), |(i, _)| i);
+            tokens.splice(end..end, ["ac", &number]);
+        } else if starts_clause(0) {
+            tokens.splice(0..0, ["dc", &number]);
         } else {
-            tokens[3] = &number;
+            tokens[0] = &number;
         }
-        return Ok(tokens.join(" "));
+        return Ok(format!("{name} {p} {n} {}", tokens.join(" ")));
     }
     if !model && value_field(&kind, param) {
         use crate::front::parameters::{split_assignments, unique_assignment};

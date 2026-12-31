@@ -119,7 +119,11 @@ pub use osdi::{
     DeckModelCache, MosOperatingPoint, NewtonTiming, PelgromMismatch, PelgromParameter,
 };
 use osdi::{Libraries, Native};
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Instant,
+};
 pub use thermal::{ThermalAudit, ThermalStatus};
 pub(crate) const SPICE_STORAGE_REFERENCE: f64 = 1e-14;
 pub(crate) const DEVICE_CHARGE_FLOOR: f64 = 1e-18;
@@ -3719,12 +3723,14 @@ impl CircuitBuilder {
     // nonzero harmonic this is the same row divided by jω.
     // At DC (including HB bin zero) it selects the otherwise undetermined
     // current split. Shooting has no neutral mode.
-    fn constrain_parallel_flux(&mut self) -> Result<BTreeMap<Node, FluxLoop>> {
+    fn constrain_parallel_flux(
+        &mut self,
+        laws: &BTreeMap<Node, (Node, Node, usize)>,
+    ) -> Result<BTreeMap<Node, FluxLoop>> {
         let mut first = BTreeMap::new();
         let mut loops = BTreeMap::new();
         // Prefer a scalar tree, including its mutual terms. For two
         // behavioral windings bind_flux_constraint sets the scale.
-        let laws = self.winding_laws();
         let behavioral = laws.iter().map(|(&row, &(p, n, _))| (p, n, row, 0.));
         for (p, n, row, l) in self.inductors.iter().copied().chain(behavioral) {
             let (pin, tree, other) = *first.entry((p.min(n), p.max(n))).or_insert((p, row, l));
@@ -3976,7 +3982,8 @@ impl CircuitBuilder {
         let numerical_shunts = shunt_start..self.linear_branches.len();
         self.stamp_stiff_links();
         self.constrain_jumper_loops();
-        let flux_loops = self.constrain_parallel_flux()?;
+        let winding_laws = self.winding_laws();
+        let flux_loops = self.constrain_parallel_flux(&winding_laws)?;
         // A parallel chord already has an integrated flux constraint in place of KVL.
         self.ideal_turns
             .retain(|s, (p, _)| !flux_loops.contains_key(p) && !flux_loops.contains_key(s));
@@ -4418,6 +4425,15 @@ impl CircuitBuilder {
             && self
                 .libraries
                 .allows_dc_prediction(&self.voltage_terminals, &self.arenas);
+        // The local ringing screen counts only diagonal magnetic energy.
+        let passive_network = !coupled_windings
+            && self.tlines.is_empty()
+            && self.delay_taps.is_empty()
+            && self.channels.is_empty()
+            && self.controlled_sources == 0
+            && !traits.nonlinear()
+            && self.devices.is_empty()
+            && self.norton_ports.is_empty();
         let laws = DeviceLaws {
             // A PWL input need not produce a linear output through a
             // static I(V) law or behavioral source. Preserve the restart
@@ -4438,6 +4454,7 @@ impl CircuitBuilder {
                     )
                 }),
             has_behavioral_sources: !behavioral_sources.is_empty(),
+            has_winding_laws: !winding_laws.is_empty(),
             difference_inputs: self.difference_inputs,
             aperiodic_behavioral_sources: behavioral_sources
                 .iter()
@@ -4449,16 +4466,8 @@ impl CircuitBuilder {
                 .collect(),
             prediction_topology,
             dc_prediction: prediction_topology && osdi::predictable_models(&self.libraries.recipes),
-            // The local ringing screen counts only diagonal magnetic energy.
-            passive_rlc: !coupled_windings
-                && self.tlines.is_empty()
-                && self.delay_taps.is_empty()
-                && self.channels.is_empty()
-                && self.controlled_sources == 0
-                && !traits.nonlinear()
-                && self.devices.is_empty()
-                && self.norton_ports.is_empty()
-                && self.drivers.is_empty(),
+            passive_rlc: passive_network && self.drivers.is_empty(),
+            passive_network,
             rf_ports: self.rf_ports,
             itl1: self.itl1.unwrap_or(100),
             gmin: self.gmin.unwrap_or(Self::DEFAULT_GMIN),
@@ -4999,6 +5008,15 @@ pub(crate) struct HistoryLte {
 // Per-row voltage drops (p, n, scale) subject to common-mode cancellation.
 type WireDrops = BTreeMap<usize, Vec<(usize, usize, f64)>>;
 
+// A shared step controller must honor every driven storage component.
+// Local corrections can still operate on independent storage rows.
+#[derive(Clone, Debug)]
+struct BridgeStorage {
+    replay: bool,
+    independent: Vec<bool>,
+    unbiased_pads: BTreeSet<Node>,
+}
+
 // A plan is valid for exactly one assembled parameter set. Read-only
 // workers share the cells through Arc<Core>. A parameter edit retires
 // the entire group before Workspace::new binds numeric storage to it.
@@ -5009,6 +5027,8 @@ struct NumericalPlans {
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
     feedthrough: std::sync::OnceLock<Vec<Feedthrough>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
+    bridge_storage: std::sync::OnceLock<BridgeStorage>,
+    stepped_outputs: std::sync::OnceLock<Vec<Node>>,
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
     storage_controlled_currents: std::sync::OnceLock<Vec<bool>>,
@@ -5177,9 +5197,11 @@ struct DeviceLaws {
     flux_loops: BTreeMap<Node, FluxLoop>,
     die: thermal::Die,
     has_behavioral_sources: bool,
+    has_winding_laws: bool,
     difference_inputs: BTreeMap<Node, [Node; 2]>,
     aperiodic_behavioral_sources: Vec<usize>,
     passive_rlc: bool,
+    passive_network: bool,
     prediction_topology: bool,
     dc_prediction: bool,
     temperature: f64,
@@ -17488,6 +17510,16 @@ impl Circuit {
             .fold(0., f64::max)
     }
 
+    pub(crate) fn stepped_voltage_pins(&self) -> &[Node] {
+        if self.core.stepped_voltages.is_empty() {
+            return &[];
+        }
+        self.core
+            .plans
+            .stepped_outputs
+            .get_or_init(|| self.resistive_step_outputs())
+    }
+
     pub(crate) fn voltage_steps<'a>(
         &'a self,
         first: &'a [f64],
@@ -17755,6 +17787,16 @@ impl Circuit {
             }
         }
         changed
+    }
+
+    // Explicit partial of F = Gx - b(t) for independent piecewise-linear
+    // forcing. A step starting at a knot uses the outgoing slope.
+    pub(crate) fn source_flow_slope(&self, t: f64, flow: &mut [f64]) {
+        for (p, n, source) in &self.core.sources {
+            let slope = source.slope(t);
+            inject(flow, self.core.representative(*p), -slope);
+            inject(flow, self.core.representative(*n), slope);
+        }
     }
 
     pub(crate) fn autonomous_after(&self, start: f64) -> bool {
@@ -18138,6 +18180,17 @@ impl Circuit {
                     .any(|(i, kind)| *kind == StorageKind::Device && !self.source_branch(i)))
     }
 
+    // A behavioral flux law stores -Phi on the branch row. Its rate
+    // changes when a current constraint projects the winding voltage.
+    pub(crate) fn winding_voltage_jump(&self, before: &[f64], after: &[f64]) -> bool {
+        self.core.has_winding_laws
+            && self.core.q.kind.iter().enumerate().any(|(i, kind)| {
+                *kind == StorageKind::Device
+                    && self.source_branch(i)
+                    && (after[i] - before[i]).abs() > self.flow_atol(i)
+            })
+    }
+
     // A constant ideal voltage drop transmits a slope to the other terminal.
     // Ground ends a path. Joining through it would couple unrelated supplies.
     fn capacitive_drives(&self) -> Vec<usize> {
@@ -18218,6 +18271,10 @@ impl Circuit {
     // charge. Dually, a current constraint on inductor flux can jump the
     // algebraic voltage across the winding. Project both at fixed Q.
     pub(crate) fn capacitive_source_corner(&self, t: f64) -> bool {
+        self.storage_source_corner(t, true)
+    }
+
+    pub(crate) fn storage_source_corner(&self, t: f64, include_voltage: bool) -> bool {
         // Match the rounding allowance used when landing on a stop a
         // few ulps beyond an independent source breakpoint.
         let before = (t - 8. * f64::EPSILON * t).next_down();
@@ -18235,13 +18292,16 @@ impl Circuit {
             let incoming = if t == 0. { 0. } else { source.slope(before) };
             source.slope(t) != incoming
         };
-        self.core
-            .plans
-            .capacitive_drives
-            .get_or_init(|| self.capacitive_drives())
-            .iter()
-            .any(|&index| changed(&self.core.sources[index].2))
-            || (!self.core.inductors.is_empty()
+        (include_voltage
+            && self.core
+                .plans
+                .capacitive_drives
+                .get_or_init(|| self.capacitive_drives())
+                .iter()
+                .any(|&index| changed(&self.core.sources[index].2)))
+            // L(i) uses a derivative auxiliary instead of a scalar winding
+            // stamp, but the same current slope fixes its outgoing voltage.
+            || ((!self.core.inductors.is_empty() || self.core.has_winding_laws)
                 && self.core.sources.iter().any(|(p, n, source)| {
                     // Voltage sources inject into a branch row. Independent
                     // currents inject into nodal KCL (in either orientation).
@@ -18442,6 +18502,78 @@ impl Circuit {
         }
     }
 
+    fn bridge_storage(&self) -> &BridgeStorage {
+        self.core.plans.bridge_storage.get_or_init(|| {
+            let mut plan = BridgeStorage {
+                replay: true,
+                independent: Vec::new(),
+                unbiased_pads: BTreeSet::new(),
+            };
+            if !self.has_storage() {
+                return plan;
+            }
+            let pads: Vec<_> = self.drivers.iter().map(|d| d.pad).collect();
+            // The structural graph includes switch controls, line ends and
+            // delay taps. Only unobserved, fixed DC rails separate components.
+            let Ok(topology) = self.connected_components(&pads) else {
+                return plan;
+            };
+            let pads: BTreeSet<_> = pads.into_iter().collect();
+            let clamps: BTreeSet<_> = self.core.ic_nodes.iter().copied().collect();
+            plan.independent.resize(self.core.init.len(), false);
+            plan.replay = self.traits().osdi;
+            for rows in topology.components {
+                if !rows
+                    .iter()
+                    .any(|n| self.core.storage_rows[n.0] || self.core.native_storage[n.0])
+                {
+                    continue;
+                }
+                if rows.iter().any(|n| pads.contains(n)) {
+                    plan.replay = true;
+                    if !rows.iter().any(|n| clamps.contains(n)) {
+                        plan.unbiased_pads
+                            .extend(rows.iter().filter(|n| pads.contains(n)));
+                    }
+                } else {
+                    for n in rows {
+                        plan.independent[n.0] = true;
+                    }
+                }
+            }
+            // Map pulls are ordinary resistor stamps. Honor a deck pull
+            // identically, even when it opposes the first DUT drive.
+            if !plan.unbiased_pads.is_empty() {
+                let rails: BTreeSet<_> = self
+                    .drivers
+                    .iter()
+                    .flat_map(|d| [d.vdd, d.vss, GROUND].map(|rail| (d.pad, rail)))
+                    .collect();
+                for &(p, n, _) in &self.core.resistors {
+                    if rails.contains(&(p, n)) {
+                        plan.unbiased_pads.remove(&p);
+                    }
+                    if rails.contains(&(n, p)) {
+                        plan.unbiased_pads.remove(&n);
+                    }
+                }
+            }
+            plan
+        })
+    }
+
+    pub(crate) fn released_storage_pad(&self, pad: Node) -> bool {
+        self.bridge_storage().unbiased_pads.contains(&pad)
+    }
+
+    pub(crate) fn needs_bridge_replay(&self) -> bool {
+        !self.drivers.is_empty() && self.bridge_storage().replay
+    }
+
+    pub(crate) fn independent_storage_row(&self, i: usize) -> bool {
+        self.bridge_storage().independent.get(i) == Some(&true)
+    }
+
     // BE evaluates the conductance at the endpoint. Integrate the known
     // linear forcing separately, so a change of mesh cannot inject charge.
     // Only correct independent currents driving grounded capacitor rows.
@@ -18454,7 +18586,8 @@ impl Circuit {
                 return true;
             }
             let i = node.0;
-            self.core.q.pat.row(i).len() == 1
+            (!self.needs_bridge_replay() || self.independent_storage_row(i))
+                && self.core.q.pat.row(i).len() == 1
                 && self.linear_capacitance(i).is_some()
                 && !self
                     .core
@@ -18463,7 +18596,7 @@ impl Circuit {
                     .iter()
                     .any(|&(j, _)| self.source_branch(j))
         };
-        self.core.passive_rlc
+        self.core.passive_network
             && self.core.shorts.is_empty()
             && self.switches.is_empty()
             && p != n
@@ -18471,7 +18604,7 @@ impl Circuit {
             && free_plate(n)
     }
     pub(crate) fn euler_ramp_history(&self, t: f64, end: f64, history: &mut [f64]) -> bool {
-        if !self.core.passive_rlc
+        if !self.core.passive_network
             || !self.core.shorts.is_empty()
             || !self.switches.is_empty()
             || self.core.q.pat.nnz() == 0
@@ -23844,7 +23977,8 @@ impl Circuit {
     ) -> bool {
         // In a general DAE the explicit RLC stamps need not account for all
         // storage and losses. Resolve the candidate by step refinement there.
-        if !self.core.passive_rlc || !self.core.shorts.is_empty() {
+        if !self.core.passive_network || self.needs_bridge_replay() || !self.core.shorts.is_empty()
+        {
             return true;
         }
         // RC networks cannot sustain a free oscillation. A near-lossless

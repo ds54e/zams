@@ -95,6 +95,7 @@ pub(super) struct ScalarSink<'a> {
     pub adc: Option<adc::Aperture>,
     pub groups: Vec<Vec<crate::measure::Reading<'a>>>,
     pub projections: Vec<Option<crate::measure::CommittedProjection>>,
+    pub modulation_jumps: Vec<Vec<f64>>,
     pub four: Vec<Vec<crate::four::Reading>>,
     pub probes: Vec<(String, Probe)>,
 }
@@ -183,11 +184,12 @@ impl ScalarSink<'_> {
                 }
             }
         }
+        let jumps = &self.modulation_jumps[group];
         if let Some(projection) = &self.projections[group] {
-            return projection.sample(&mut self.groups[group], segment, quantum);
+            return projection.sample(&mut self.groups[group], segment, quantum, jumps);
         }
         for measure in &mut self.groups[group] {
-            measure.sample_committed(segment, quantum);
+            measure.sample_committed(segment, quantum, jumps);
         }
         Ok(())
     }

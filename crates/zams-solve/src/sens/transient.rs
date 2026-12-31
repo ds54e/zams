@@ -89,6 +89,31 @@ impl Circuit {
         Ok(sim)
     }
 
+    /// Additional transient axes determined by the assembled device stamps.
+    /// A diode without a series branch has no independent resistance axis.
+    pub fn transient_device_parameters(&self) -> Vec<String> {
+        let mut axes = Vec::new();
+        for (name, device) in self.core.sens_devices.ordinary() {
+            match device {
+                Device::DiodeSeries(..) => axes.push(name.clone()),
+                Device::Switch(i) => {
+                    axes.push(format!("{name}.ron"));
+                    // An ideal open has no finite resistance to perturb.
+                    if self.switches[*i].roff.is_finite() {
+                        axes.push(format!("{name}.roff"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (name, device) in self.transistors() {
+            for (axis, _) in device.parameters() {
+                axes.push(format!("{name}.{axis}"));
+            }
+        }
+        axes
+    }
+
     /// Private rows of one diode in assembly order, for pairing an isolated
     /// transient stamp with the same instance in a full circuit. Each series
     /// resistor introduces an intrinsic anode and, for a stiff link, a KVL
@@ -199,6 +224,45 @@ impl Circuit {
                         derivative += contract(w, rows, -1., 0.);
                     }
                     value
+                } else if let Some((i, axis)) = key.rsplit_once('.').and_then(|(base, axis)| {
+                    if !matches!(axis, "ron" | "roff") {
+                        return None;
+                    }
+                    Some((self.switch_index(base)?, axis))
+                }) {
+                    let s = &self.switches[i];
+                    let on = axis == "ron";
+                    let r = if on { s.ron } else { s.roff };
+                    if !r.is_finite() {
+                        return Err(unknown());
+                    }
+                    let branch = self.core.switch_branches.get(&i).copied();
+                    let rows = branch.map_or((s.p, s.n), |row| (row, GROUND));
+                    let rows = (self.residual_row(rows.0), self.residual_row(rows.1));
+                    // A discrete switch cannot change state on a smooth tape.
+                    // Smooth contacts interpolate conductances at each stage.
+                    if !(on && branch.is_some() && r < s.branch_ron()) {
+                        for (_, x, _, w) in samples {
+                            let dv = voltage(x, s.p) - voltage(x, s.n);
+                            let df = if s.hysteresis < 0. {
+                                let (p, n) = s.control.ok_or_else(unknown)?;
+                                let (f, _) = crate::device::SmoothSwitch::fraction(
+                                    voltage(x, p) - voltage(x, n),
+                                    s.threshold,
+                                    -s.hysteresis,
+                                );
+                                -dv * (if on { f } else { 1. - f }) / r / r
+                            } else if s.on != on {
+                                0.
+                            } else if let Some(row) = branch.filter(|_| on) {
+                                -voltage(x, row)
+                            } else {
+                                -dv / r / r
+                            };
+                            derivative += contract(w, rows, df, 0.);
+                        }
+                    }
+                    r
                 } else if let Some((device, axis)) = unique(
                     self.transistors().filter_map(|(name, device)| {
                         let (base, axis) = key.rsplit_once('.')?;

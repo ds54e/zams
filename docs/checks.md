@@ -159,6 +159,63 @@ priority over INCONCLUSIVE (exit 5). A missing trajectory leaves dynamic
 checks inconclusive. An unresolved driven nonlinear peak on `sim --soa`
 also stays inconclusive unless a sample proves an excess.
 
+## HSPICE and LTspice compatibility
+
+Use [`zams compat DECK`](netlists.md#deck-compatibility) before running
+a deck. The detected dialect determines which checks apply.
+
+### HSPICE
+
+HSPICE accepts single-quoted expressions, `temper`, E-source `vol=`,
+G-source `cur=`, POLY and `.alter`. Linear E and G sources may include the
+`VCVS` and `VCCS` keywords, respectively. In detected HSPICE decks, `GND!`
+and `GROUND` also name node zero. A formal subcircuit pin shadows the
+matching alias throughout that cell, including cards read from files. For example,
+with `.subckt load p gnd!` and `X1 out bias load`, `gnd!` connects to
+`bias` and `ground` still denotes zero. Use `zams compat DECK` to validate
+`.data` tables, `sweep monte=N` and `sweep optimize=opt1` before a direct run.
+The `accurate` preset supplies
+`reltol=1e-5 abstol=1e-13 vntol=1e-7` unless explicitly set. Output
+controls `post`, `probe` and `ingold` retain the selected Zams output format.
+
+A `.data` table applies only to the analysis that references it. For
+example, `.dc data=cases` supplies rows to `zams dc`, `zams sens` in DC
+mode and `zams mismatch dc`. It leaves the nominal parameters and temperature
+in place for `zams op`, HB, RF and pole-zero analyses. If a parameter
+exists only in the DC table, `zams op` exits with code 3 when the circuit
+needs it. Define a nominal value with `.param` or use `zams dc` to run
+the rows. `zams sens --analysis noise` uses the table on the `.noise` card.
+
+Use a single step/stop pair for `.tran`. Zams rejects increasing multi-interval
+schedules and warns when symbolic values may specify a second interval.
+
+HSPICE truncates the exponent of `pow` and preserves the base sign in `pwr`.
+In `.param`, `.params` and `.func`, Zams rejects a fractional literal
+exponent for `pow` and a negative literal base for `pwr`. A symbolic
+exponent or base, respectively, triggers a warning during simulation and
+an unsupported card in `compat`. These checks exclude model values,
+subcircuit defaults, instance parameters and E/G laws.
+Supply plaintext without `.protect` or `.unprotect` markers.
+
+### LTspice
+
+LTspice supports parameter list steps, measurements, coupled coils,
+`Q=` and `flux=` laws with `x` denoting capacitor voltage or winding current.
+On C, L and V, `Rser` adds a series resistor. `Rpar` and `Cpar` shunt the
+external terminals. `plotwinsize=0` requests uncompressed samples.
+
+Nodes with the `$G_` prefix are global throughout an LTspice deck.
+Explicit declarations such as `.global $G_VCC` are also accepted.
+Write absolute PWL times both inline and in waveform files. Zams rejects
+relative `+` times. In device laws use `abs(x)**y` for LTspice `pwr(x,y)`
+and `!(x>0.5)` for logical negation.
+
+For decks detected as LTspice, `compat` checks B-sources, `.func` bodies
+and `R=`, `Q=` and `flux=` laws. It flags `^` because LTspice uses Boolean
+XOR and Zams uses exponentiation. It also flags ambiguous `if(x,a,b)`
+conditions. Write `if(x>0.5,a,b)` to preserve the LTspice
+threshold when running with Zams, which tests for a nonzero condition.
+
 ## Check signal-integrity masks
 
 Save measured intervals as `si.json`, then run `zams check si si.json --json`.

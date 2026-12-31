@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::circuit::sens::{
-    difference, diode_partials, point, Device, ParameterPair, ParameterStencil, Stamp,
+    difference, diode_partials, point, Device, ParameterPair, ParameterStencil, SourceBias, Stamp,
 };
 use crate::{voltage, Node, SensitivityTable};
 
@@ -501,7 +501,7 @@ impl Circuit {
                         Device::Source {
                             index: source.index,
                             polar: None,
-                            include_dc: true,
+                            bias_axis: SourceBias::Independent,
                         },
                     ));
                 }

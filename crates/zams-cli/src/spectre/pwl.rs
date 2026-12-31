@@ -9,6 +9,9 @@ use std::{
 };
 use zams_solve::{SourceLine, SpiceLine};
 
+pub(crate) const RELATIVE_TIME: &str =
+    "LTspice PWL times starting with + are relative. Use absolute times";
+
 pub(crate) type Points = Arc<[(f64, f64)]>;
 
 pub(crate) fn scaled(mut points: Points, m: f64) -> Result<Points> {
@@ -32,6 +35,7 @@ fn file_path(origin: &SourceLine, file: &str) -> PathBuf {
 
 #[derive(Default)]
 pub(crate) struct Files {
+    pub(crate) ltspice: bool,
     pub(crate) campaign: Option<Arc<crate::cards::CampaignSources>>,
     data: RwLock<BTreeMap<(PathBuf, bool), Points>>,
     // Prebound cards can read immutable waveform data directly on every die.
@@ -67,15 +71,16 @@ impl Files {
             // Hash exactly what we parse, before BOM removal and line decoding.
             let bytes = reader.bytes()?;
             campaign.record(path, &bytes)?;
-            Self::parse(path, spectre, SourceText::from_bytes(&bytes))?
+            self.parse(path, spectre, SourceText::from_bytes(&bytes))?
         } else {
-            Self::parse(path, spectre, reader)?
+            self.parse(path, spectre, reader)?
         };
         data.insert(key, points.clone());
         Ok(points)
     }
 
     fn parse(
+        &self,
         path: &Path,
         spectre: bool,
         mut reader: SourceText<impl std::io::BufRead>,
@@ -121,6 +126,9 @@ impl Files {
             let number = |s: &str| -> Result<f64> {
                 if spectre { super::number(s) } else { scalar(s) }.map_err(|_| diagnostic().into())
             };
+            if self.ltspice && !spectre && pair.0.starts_with('+') {
+                return Err(format!("{}:{line}: {RELATIVE_TIME}", path.display()).into());
+            }
             let t = number(pair.0)?;
             let v = number(pair.1)?;
             if t < 0. || points.last().is_some_and(|&(prev, _)| t < prev) {

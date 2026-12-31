@@ -15,7 +15,25 @@ use zams_solve::{
 };
 
 type Column = BTreeMap<String, f64>;
-type Metrics = Vec<(f64, Column)>;
+type Metrics = Vec<Metric>;
+
+struct Metric {
+    value: f64,
+    gradient: Column,
+    // Forward crossings carry the local voltage tolerance in seconds.
+    // An instantaneous jump has no slew-dependent timing uncertainty.
+    crossing_atol: Option<f64>,
+}
+
+impl Metric {
+    fn new(value: f64, gradient: Column) -> Self {
+        Self {
+            value,
+            gradient,
+            crossing_atol: None,
+        }
+    }
+}
 
 fn single_point<T>(points: Vec<T>) -> Result<T> {
     let [point]: [T; 1] = points.try_into().map_err(|_| "expected one design point")?;
@@ -29,6 +47,7 @@ struct Work {
     reverse: usize,
     stencil: usize,
     fd: usize,
+    refined: bool,
     accepted: u64,
     rejected: u64,
     // Timing is opt-in calibration telemetry, never used for search decisions.
@@ -71,9 +90,8 @@ impl Request<'_> {
         } else {
             load_single_deck(self.path, &flags, false, Some(self.analysis))?
         };
-        // The card stencil differentiates the already scaled R arguments.
-        // Keep the solver axes in those same effective ohms. Ordinary sens
-        // restores nominal ohms here and includes the scale in its derivative.
+        // The stencil sees R after local scaling. Keep only the solver's
+        // per-copy coordinate for multipliers inherited from X calls.
         deck.rf.resistor_nominals.clear();
         deck.retain_zero_capacitance = matches!(self.analysis, "ac" | "tran");
         if let Some(depth) = flags.get("--diffusion-depth") {
@@ -125,7 +143,11 @@ impl Request<'_> {
             ("rise(", CrossingDirection::Rising),
             ("fall(", CrossingDirection::Falling),
         ] {
-            if let Some(pair) = probe.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
+            if let Some(pair) = probe
+                .split_at_checked(prefix.len())
+                .filter(|(head, _)| head.eq_ignore_ascii_case(prefix))
+                .and_then(|(_, s)| s.strip_suffix(')'))
+            {
                 let (name, level) = pair.split_once(',').ok_or("expected NODE,LEVEL")?;
                 let (node, _) = deck.resolve_pair(&format!("v({name})"), c)?;
                 return Ok(Objective::Crossing {
@@ -157,6 +179,8 @@ impl Request<'_> {
             .map(|p| self.objective(deck, &c, p))
             .collect::<Result<Vec<_>>>()?;
         let mut config = deck.transient_config()?;
+        let vntol = config.atol;
+        config.uic = deck.uic;
         config.osdi_workers = self.workers;
         let axes = keys.map(|_| transient_parameters(deck, &c)).transpose()?;
         let resistances = deck.resistances(&c)?;
@@ -193,7 +217,7 @@ impl Request<'_> {
                     let result = tape.objective_gradient(obj, &params, self.workers);
                     work.nanos[2] += start.elapsed().as_nanos();
                     let (v, g) = result?;
-                    Ok((
+                    Ok(Metric::new(
                         v,
                         names
                             .iter()
@@ -209,6 +233,7 @@ impl Request<'_> {
             .check(sim.time, &sim.x)
             .map_err(crate::outcome::execution)?;
         while sim.time < stop {
+            let incoming = sim.x.clone();
             let (step, _) = sim.step(stop)?;
             resistances
                 .check_endpoint(&sim, &step)
@@ -229,6 +254,12 @@ impl Request<'_> {
                         -1.
                     };
                     let f = |u| sign * (step.node_at(node, u) - threshold);
+                    // At a source slope change the outgoing projection can
+                    // jump at fixed charge before this polynomial begins.
+                    if sign * (voltage(&incoming, node) - threshold) < 0. && f(0.) >= 0. {
+                        *hit = Some((step.start, 0.));
+                        continue;
+                    }
                     // Split a quadratic at its vertex to catch two roots in one step.
                     let a = 2. * (f(1.) + f(0.) - 2. * f(0.5));
                     let mid = if a == 0. {
@@ -246,14 +277,23 @@ impl Request<'_> {
                                     r = u
                                 }
                             }
-                            *hit = Some(step.start + r * (step.end - step.start));
+                            // Differentiate the same dense quadratic at the root.
+                            // Its coordinate runs from 0 to 1 over this step.
+                            let dt = step.end - step.start;
+                            let slew = (f(1.) - f(0.) + a * (2. * r - 1.)).abs() / dt;
+                            let atol = vntol / slew;
+                            // A grazing root must not give an infinite error budget.
+                            *hit = Some((
+                                step.start + r * dt,
+                                if atol.is_finite() { atol } else { 0. },
+                            ));
                             break;
                         }
                     }
                     // The dense polynomial ends on the incoming side of a
                     // jump. The settled state at the same time owns its edge.
                     if hit.is_none() && f(1.) < 0. && sign * (sim.voltage(node) - threshold) >= 0. {
-                        *hit = Some(step.end);
+                        *hit = Some((step.end, 0.));
                     }
                 }
             }
@@ -264,16 +304,23 @@ impl Request<'_> {
             .into_iter()
             .zip(hits)
             .map(|(obj, hit)| {
-                Ok((
-                    match obj {
-                        Objective::Terminal(n) => voltage(&sim.x, n),
-                        Objective::Differential { p, n } => voltage(&sim.x, p) - voltage(&sim.x, n),
-                        _ => hit.ok_or_else(|| {
+                let (value, crossing_atol) = match obj {
+                    Objective::Terminal(n) => (voltage(&sim.x, n), None),
+                    Objective::Differential { p, n } => {
+                        (voltage(&sim.x, p) - voltage(&sim.x, n), None)
+                    }
+                    _ => {
+                        let (time, atol) = hit.ok_or_else(|| {
                             crate::Exit::Inconclusive.error("no threshold crossing")
-                        })?,
-                    },
-                    Column::new(),
-                ))
+                        })?;
+                        (time, Some(atol))
+                    }
+                };
+                Ok(Metric {
+                    value,
+                    gradient: Column::new(),
+                    crossing_atol,
+                })
             })
             .collect()
     }
@@ -331,7 +378,7 @@ impl Request<'_> {
                     if m.derivatives.len() != report.parameters.len() {
                         return Err(format!("incomplete STB derivatives for {name}").into());
                     }
-                    Ok((
+                    Ok(Metric::new(
                         m.value,
                         report
                             .parameters
@@ -348,7 +395,7 @@ impl Request<'_> {
             .iter()
             .map(|s| deck.resolve_pair(s, &c))
             .collect::<Result<Vec<_>>>()?;
-        let plain = |v| (v, Column::new());
+        let plain = |v| Metric::new(v, Column::new());
         let start = Instant::now();
         let values = match self.analysis {
             "dc" if grad => table(
@@ -438,7 +485,7 @@ impl Request<'_> {
         let result = self.measure(deck, keys, work);
         work.nanos[usize::from(tape)] += start.elapsed().as_nanos() - (work.nanos[2] - reverse);
         let values = result?;
-        if values.len() != self.probes.len() || values.iter().any(|(v, _)| !v.is_finite()) {
+        if values.len() != self.probes.len() || values.iter().any(|m| !m.value.is_finite()) {
             return Err("missing or nonfinite metric".into());
         }
         Ok(values)
@@ -467,7 +514,7 @@ fn table(t: SensitivityTable, magnitude: bool) -> Result<Metrics> {
                     return Err("ambiguous derivative".into());
                 }
             }
-            Ok((if magnitude { v.abs() } else { v.re }, d))
+            Ok(Metric::new(if magnitude { v.abs() } else { v.re }, d))
         })
         .collect()
 }
@@ -507,7 +554,13 @@ fn difference(a: &LoadedDeck, b: &LoadedDeck, span: f64) -> Option<Column> {
                 }
                 _ => return None,
             };
-            let delta = scalar(hi).ok()? - scalar(lo).ok()?;
+            let mut delta = scalar(hi).ok()? - scalar(lo).ok()?;
+            // Hierarchy expansion divides scalar R by the inherited M, but
+            // the solver differentiates the resistance of one copy. Both
+            // sides must match the nominal M above or the column uses FD.
+            if x.kind == 'r' && x.args.len() == 1 {
+                delta *= x.multiplier;
+            }
             if delta != 0. && d.insert(name.to_ascii_lowercase(), delta / span).is_some() {
                 return None;
             }
@@ -553,6 +606,44 @@ fn relative_change(base: &LoadedDeck, side: &LoadedDeck) -> f64 {
     }
     largest
 }
+
+// The two off-nominal evaluations are either opposite sides of x or
+// successive points on the same side. In the latter case h is signed.
+#[derive(Clone, Copy)]
+struct FdStencil {
+    x: f64,
+    h: f64,
+    interior: bool,
+}
+
+impl FdStencil {
+    fn points(self) -> [f64; 2] {
+        if self.interior {
+            [self.x + self.h, self.x + 2. * self.h]
+        } else {
+            [self.x - self.h, self.x + self.h]
+        }
+    }
+
+    fn slopes(self, nominal: &Metrics, a: &Metrics, b: &Metrics) -> Vec<f64> {
+        let [lo, hi] = self.points();
+        nominal
+            .iter()
+            .zip(a)
+            .zip(b)
+            .map(|((v, a), b)| {
+                if self.interior {
+                    (4. * (a.value - v.value) - (b.value - v.value)) / (2. * self.h)
+                } else {
+                    (b.value - a.value) / (hi - lo)
+                }
+            })
+            .collect()
+    }
+}
+
+const COARSE_RTOL: f64 = 1e-7;
+const FINE_RTOL: f64 = 1e-8;
 
 impl Request<'_> {
     fn step(&self, deck: &LoadedDeck, name: &str, x: f64, work: &mut Work) -> f64 {
@@ -652,6 +743,113 @@ impl Request<'_> {
         Ok(result)
     }
 
+    // Compare errors in the units of the readout, before division by
+    // the parameter span. A second difference has absolute weights 1,2,1.
+    fn transient_floors(
+        &self,
+        base: &LoadedDeck,
+        nominal: &Metrics,
+        a: &Metrics,
+        b: &Metrics,
+    ) -> Result<Vec<f64>> {
+        let config = base.transient_config()?;
+        let rtol = config.rtol.min(COARSE_RTOL);
+        let current = base
+            .options
+            .get("abstol")
+            .map_or(Ok(1e-12), |s| scalar(s))?;
+        Ok(self
+            .probes
+            .iter()
+            .zip(nominal)
+            .enumerate()
+            .map(|(i, (probe, v))| {
+                // Both stencil points are forward solves even when the nominal
+                // uses a tape. Use the better resolved edge so a single shallow
+                // crossing cannot mask a timing discontinuity.
+                let atol = match (a[i].crossing_atol, b[i].crossing_atol) {
+                    (Some(left), Some(right)) => config.min_step.max(left.min(right)),
+                    _ if probe.starts_with(['i', 'I']) => current,
+                    _ => config.atol,
+                };
+                4. * (rtol * v.value.abs() + atol)
+            })
+            .collect())
+    }
+
+    // Independent adaptive grids can move the response more than a small
+    // parameter perturbation. Compare two spacings and integration tolerances,
+    // preserving tighter user settings and the nominal model bin.
+    fn refine_transient(
+        &self,
+        name: &str,
+        stencil: FdStencil,
+        base: &LoadedDeck,
+        nominal: &Metrics,
+        floors: &[f64],
+        work: &mut Work,
+    ) -> Result<Vec<f64>> {
+        let unresolved = || {
+            crate::Exit::Inconclusive
+                .error(format!("unresolved transient finite difference for {name}"))
+        };
+        let mut slopes = |s: FdStencil, rtol: f64| -> Result<Vec<f64>> {
+            let mut side = |y| -> Result<Metrics> {
+                let mut deck = self.load(Some((name, y)))?;
+                if !same_cell(base, &deck) {
+                    work.stencil += 1;
+                    return Err(unresolved());
+                }
+                if deck.transient_config()?.rtol > rtol {
+                    deck.base.options.insert("reltol".into(), rtol.to_string());
+                }
+                work.fd += 1;
+                self.solve(&deck, None, work)
+            };
+            let [lo, hi] = s.points();
+            let a = side(lo)?;
+            let b = side(hi)?;
+            // A one-sided derivative also needs the center at this tolerance.
+            let center;
+            let v = if s.interior {
+                center = side(s.x)?;
+                &center
+            } else {
+                nominal
+            };
+            Ok(s.slopes(v, &a, &b))
+        };
+        // A wider perturbation improves signal to noise, but can leave a
+        // bin or domain (e.g. |k| <= 1). Retry down to the original spacing.
+        let mut s = stencil;
+        if s.x != 0. {
+            s.h = (s.x.abs() * 1e-3).copysign(stencil.h);
+        }
+        let (coarse, fine) = loop {
+            let result = slopes(s, COARSE_RTOL).and_then(|a| {
+                let half = FdStencil { h: s.h * 0.5, ..s };
+                Ok((a, slopes(half, FINE_RTOL)?))
+            });
+            match result {
+                Err(_) if s.h.abs() > stencil.h.abs() => {
+                    s.h = (s.h.abs() * 0.1).max(stencil.h.abs()).copysign(stencil.h);
+                }
+                other => break other?,
+            }
+        };
+        for ((a, &b), &floor) in coarse.into_iter().zip(&fine).zip(floors) {
+            let error = (a - b).abs();
+            if !a.is_finite()
+                || !b.is_finite()
+                || (error > 0.05 * a.abs().max(b.abs()) && error * (2. * s.h.abs()) > floor)
+            {
+                return Err(unresolved());
+            }
+        }
+        work.refined = true;
+        Ok(fine)
+    }
+
     fn fallback(
         &self,
         name: &str,
@@ -662,47 +860,74 @@ impl Request<'_> {
         work: &mut Work,
     ) -> Result<(&'static str, Vec<f64>)> {
         let mut sides = Vec::new();
+        let sample = |deck: &LoadedDeck, work: &mut Work| -> Result<_> {
+            work.fd += 1;
+            let before = (work.accepted, work.rejected);
+            let values = self.solve(deck, None, work)?;
+            let grid = (work.accepted - before.0, work.rejected - before.1);
+            Ok((values, grid))
+        };
         for y in [x - h, x + h] {
             match self.load(Some((name, y))) {
-                Ok(deck) if same_cell(base, &deck) => {
-                    work.fd += 1;
-                    sides.push((y, self.solve(&deck, None, work)?));
-                }
+                Ok(deck) if same_cell(base, &deck) => sides.push((y, sample(&deck, work)?)),
                 Ok(_) => work.stencil += 1,
                 Err(e) if e.to_string().contains("bin gap") => work.stencil += 1,
                 Err(e) => return Err(e),
             }
         }
-        match sides.as_slice() {
-            [(l, a), (r, b)] => Ok((
+        let mut sides = sides.into_iter();
+        let (y, (a, left)) = sides
+            .next()
+            .ok_or("no local FD stencil in selected model bin")?;
+        let (stencil, mode, (b, right)) = if let Some((_, side)) = sides.next() {
+            (
+                FdStencil {
+                    x,
+                    h,
+                    interior: false,
+                },
                 "central_fd",
-                a.iter()
-                    .zip(b)
-                    .map(|(a, b)| (b.0 - a.0) / (r - l))
-                    .collect(),
-            )),
-            [(y, near)] => {
-                // Never difference across a model cliff. Use a second-order
-                // one-sided stencil on the selected side of a shared edge.
-                let dx = y - x;
-                let far = self.load(Some((name, x + 2. * dx)))?;
-                if !same_cell(base, &far) {
-                    return Err("no interior FD stencil in selected model bin".into());
-                }
-                work.fd += 1;
-                let far = self.solve(&far, None, work)?;
-                Ok((
-                    "interior_fd",
-                    nominal
-                        .iter()
-                        .zip(near)
-                        .zip(far)
-                        .map(|((v, a), b)| (4. * (a.0 - v.0) - (b.0 - v.0)) / (2. * dx))
-                        .collect(),
-                ))
+                side,
+            )
+        } else {
+            // Never difference across a model cliff.
+            let s = FdStencil {
+                x,
+                h: y - x,
+                interior: true,
+            };
+            let far = self.load(Some((name, s.points()[1])))?;
+            if !same_cell(base, &far) {
+                return Err("no interior FD stencil in selected model bin".into());
             }
-            _ => Err("no local FD stencil in selected model bin".into()),
+            (s, "interior_fd", sample(&far, work)?)
+        };
+        if self.analysis == "tran" {
+            let floors = self.transient_floors(base, nominal, &a, &b)?;
+            // Even equal counts can hide different adaptive grids. Allow a
+            // single shared cutback at startup or a corner.
+            let suspect = left != right
+                || left.1 > 1
+                || a.iter()
+                    .zip(nominal)
+                    .zip(&b)
+                    .zip(&floors)
+                    .any(|(((a, v), b), &floor)| {
+                        let (lo, hi) = if stencil.interior {
+                            (a.value - v.value, b.value - a.value)
+                        } else {
+                            (v.value - a.value, b.value - v.value)
+                        };
+                        (hi - lo).abs() > floor.max(0.05 * (hi.abs() + lo.abs()))
+                    });
+            if suspect {
+                return Ok((
+                    mode,
+                    self.refine_transient(name, stencil, base, nominal, &floors, work)?,
+                ));
+            }
         }
+        Ok((mode, stencil.slopes(nominal, &a, &b)))
     }
 }
 fn numbers(values: impl IntoIterator<Item = f64>) -> String {
@@ -906,9 +1131,9 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         let gradient = map.and_then(|m| {
             metrics
                 .iter()
-                .map(|(_, d)| {
+                .map(|metric| {
                     m.iter()
-                        .map(|(axis, scale)| Some(d.get(axis)? * scale))
+                        .map(|(axis, scale)| Some(metric.gradient.get(axis)? * scale))
                         .sum::<Option<f64>>()
                         .filter(|v| v.is_finite())
                 })
@@ -944,6 +1169,12 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
                 .take(limit)
                 .map(|p| column(&p.name, p.nominal, "adjoint", &[p.derivative])),
         );
+    }
+    if work.refined {
+        if !reason.is_empty() {
+            reason.push_str(". ");
+        }
+        reason.push_str("refined adaptive transient finite differences");
     }
     let bins = deck
         .selected_cells
@@ -982,7 +1213,7 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         r#"{{"analysis":{},"probes":[{}],"values":[{}],"parameters":[{}],"bins":[{}],"inputs":[{}],"fallback":{},"work":{{"plain":{},"taped":{},"adjoints":{},"stencils":{},"fd":{},"accepted":{},"rejected":{},"replays":0}}{profile}}}"#,
         quoted(req.analysis),
         crate::quoted_list(&req.probes),
-        numbers(metrics.iter().map(|p| p.0)),
+        numbers(metrics.iter().map(|p| p.value)),
         columns.join(","),
         bins.join(","),
         inputs.join(","),

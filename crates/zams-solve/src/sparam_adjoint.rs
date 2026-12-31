@@ -13,7 +13,7 @@
 //! solves per frequency in total. They share one DC factorization across the
 //! grid. Only local contractions and storage scale with the parameter count.
 
-use super::sens::{difference, diode_capacitance_partials, Device};
+use super::sens::{difference, diode_capacitance_partials, Device, SourceBias};
 use super::{lti, voltage, Circuit, CircuitBuilder, Diode, Node, RfPort, Source, GROUND};
 use crate::device::{DiodeCapacitance, DiodeModel, MeyerGate};
 use crate::linear::Backend;
@@ -397,7 +397,7 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
                 Device::Source {
                     index: source.index,
                     polar: None,
-                    include_dc: true,
+                    bias_axis: SourceBias::Independent,
                 },
             ));
         }
@@ -428,7 +428,7 @@ fn builder_parameters(circuit: &Circuit) -> Result<Vec<(String, Device)>> {
             Device::Source {
                 index,
                 polar: None,
-                include_dc: true,
+                bias_axis: SourceBias::Independent,
             },
         ));
     }

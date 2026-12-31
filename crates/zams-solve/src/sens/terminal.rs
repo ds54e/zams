@@ -487,7 +487,7 @@ impl Sweep<'_> {
             } else if let Some((unit, p, n)) = pulse_axis(c, param) {
                 let ramp = cfg.method == Method::BackwardEuler
                     && cfg.adaptive
-                    && c.drivers.is_empty()
+                    && cfg.noise_seed().is_none()
                     && c.euler_ramp_plate(p, n);
                 for s in samples {
                     let weight = |node: Node| {

@@ -11,7 +11,9 @@ use std::io::{Read, Write};
 // v17 recognizes IP62 placeholder diodes and installed PDK includes.
 // v18 preserves indexed pins and extracted names in continued SPICE cards.
 // v19 selects the installed SG13CMOS5L typical corner for plain includes.
-const SCHEMA: &[u8] = b"zams-spice-cards-v19";
+// v20 retains cards following .end in included files.
+// v21 preserves $G_ node names on .global declarations.
+const SCHEMA: &[u8] = b"zams-spice-cards-v21";
 const MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Default)]
@@ -759,6 +761,40 @@ mod tests {
                 .1;
             Ok((hits, value.to_bits()))
         }
+    }
+
+    #[test]
+    fn issue_1464_root_end_is_independent_of_cached_include_syntax() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let leaf = zams_api::clean_canonicalize(&fixture.pdk.0.join("leaf.inc"))?;
+        fs::write(&leaf, "* shared\nR1 a 0 1k\n.end\nR2 b 0 1k\n")?;
+        fs::write(
+            fixture.pdk.0.join("deck.sp"),
+            "* wrapper\n.include leaf.inc",
+        )?;
+        for hits in [0, 1] {
+            let mut cache = CardCache::default();
+            cache
+                .disk
+                .directory
+                .set(Disk::open_directory(fixture.cache.0.clone()))
+                .unwrap();
+            let read = |cache: &mut CardCache, file: &Path| -> Result<Vec<String>> {
+                let mut cards = Cards::default();
+                cards.read_root(file, file, cache)?;
+                Ok(cards.lines.into_iter().map(|line| line.text).collect())
+            };
+            assert_eq!(read(&mut cache, &leaf)?, ["R1 a 0 1k"]);
+            assert!(cache.sections.is_empty());
+            assert_eq!(cache.disk.hits, 0);
+            let root = zams_api::clean_canonicalize(&fixture.pdk.0.join("deck.sp"))?;
+            assert_eq!(read(&mut cache, &root)?, ["R1 a 0 1k", "R2 b 0 1k"]);
+            assert!(cache.sections.contains_key(&(leaf.clone(), None)));
+            assert_eq!(read(&mut cache, &leaf)?, ["R1 a 0 1k"]);
+            assert_eq!(read(&mut cache, &root)?, ["R1 a 0 1k", "R2 b 0 1k"]);
+            assert_eq!(cache.disk.hits, hits);
+        }
+        Ok(())
     }
 
     #[test]

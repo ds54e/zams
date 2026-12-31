@@ -1388,24 +1388,18 @@ fn sample_readings(
 // exchange. Its final input update may already have replaced them at SEAL.
 pub(super) struct CommittedProjection {
     grid: crate::probe_core::PrintGrid,
-    jumps: Vec<f64>,
     config: zams_solve::Config,
     generation: Option<u64>,
     circuit: Circuit,
 }
 
 impl CommittedProjection {
-    pub(super) fn new(
-        deck: &LoadedDeck,
-        sim: &zams_solve::Simulator,
-        jumps: Vec<f64>,
-    ) -> Option<Self> {
+    pub(super) fn new(deck: &LoadedDeck, sim: &zams_solve::Simulator) -> Option<Self> {
         let Projection::Measurements(grid) = crate::sim::measurement_projection(deck, sim) else {
             return None;
         };
         Some(Self {
             grid,
-            jumps,
             config: sim.config.clone(),
             generation: None,
             circuit: sim.circuit.clone(),
@@ -1426,6 +1420,7 @@ impl CommittedProjection {
         readings: &mut [Reading],
         segment: &zams_solve::CommittedSegment,
         tick: crate::cosim::Tick,
+        jumps: &[f64],
     ) -> Result<()> {
         let step = segment.step;
         let times = [segment.start, segment.end].map(|t| tick.measure_seconds(t));
@@ -1449,13 +1444,13 @@ impl CommittedProjection {
                 peaks.0.push(reading);
                 continue;
             }
-            reading.sample_committed(segment, tick);
+            reading.sample_committed(segment, tick, jumps);
         }
         if !peaks.0.is_empty() {
             if segment.fraction(segment.start) == 0. {
                 peaks.sample(c, start, &step.first)?;
             }
-            self.grid.interior(times, &self.config, &self.jumps, |t| {
+            self.grid.interior(times, &self.config, jumps, |t| {
                 peaks.sample(c, t, &project(t)?)
             })?;
             if let Some(right) = segment.right_limit {
@@ -1599,6 +1594,7 @@ impl Reading<'_> {
         &mut self,
         segment: &zams_solve::CommittedSegment,
         tick: crate::cosim::Tick,
+        jumps: &[f64],
     ) {
         if let Kind::Supply(s) = &self.accumulator.spec.kind {
             // Clip and subtract on the bridge's 64.64 clock before rounding to
@@ -1620,11 +1616,27 @@ impl Reading<'_> {
             return;
         }
         let times = [segment.start, segment.end];
-        self.sample_dense(
-            segment.step,
-            times.map(|at| segment.fraction(at)),
-            times.map(|at| tick.measure_seconds(at)),
-        );
+        let bounds = times.map(|at| segment.fraction(at));
+        let seconds = times.map(|at| tick.measure_seconds(at));
+        let step = segment.step;
+        if matches!(self.accumulator.spec.kind, Kind::Deriv(..))
+            && step.start == step.end.next_down()
+            && jumps.binary_search_by(|td| td.total_cmp(&step.end)).is_ok()
+        {
+            // TD.next_down() and TD are the two limits of one instant. Keep
+            // the incoming slope already selected by DERIV AT. A genuine
+            // jump must still invalidate it, even when both times round to TD.
+            let td = seconds[1];
+            let [mut left, right] = bounds.map(|u| self.values(td, |n| segment.step.node_at(n, u)));
+            let slope = self.accumulator.result.unwrap_or(0.);
+            let tol = derivative_tolerance(left[0].abs().max(right[0].abs()), slope, td);
+            if tol.is_finite() && (left[0] - right[0]).abs() <= tol {
+                left[0] = right[0];
+            }
+            self.accumulator.record_segment((td, left), (td, right));
+        } else {
+            self.sample_dense(segment.step, bounds, seconds);
+        }
         if let Some(right) = segment.right_limit {
             self.sample(tick.measure_seconds(segment.end), |n| {
                 zams_solve::voltage(right, n)

@@ -2,8 +2,8 @@
 //! Each invocation retains its SPICE instance name and local model namespace.
 use crate::{
     cards::{
-        lowercase, split, CardCache, Cards, Directive, Include, IncludePaths, IncludeReplay,
-        IncludeSite, IncludeTarget, SourceMode,
+        commercial::GroundPorts, lowercase, split, CardCache, Cards, Directive, Include,
+        IncludePaths, IncludeReplay, IncludeSite, IncludeTarget, SourceMode,
     },
     deck::{DcList, LibraryRequest},
     devices::Extra,
@@ -58,7 +58,10 @@ use crate::spectre::{
     sampling::Replay,
     statistics::{Trial, Variation},
 };
-pub(crate) use sources::{has_pattern, is_voltage_port, prefix as source_prefix, Sources};
+pub(crate) use sources::{
+    has_pattern, is_voltage_port, positional_waveform, prefix as source_prefix,
+    voltage_port_option, Sources,
+};
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::{
     global_node_devices, lexical_scopes, port_scopes, PortScope, ReferenceHierarchy,
@@ -71,7 +74,7 @@ use instance::{bipolar_instance, instance_text, mos_header, scale_geometry};
 
 type Env = BTreeMap<String, f64>;
 type IncludeSites = Vec<(IncludeSite, Rc<ParsedInclude>)>;
-type IncludeKey = (Arc<Path>, String, bool);
+type IncludeKey = (Arc<Path>, String, bool, GroundPorts);
 
 struct ParsedInclude {
     replay: IncludeReplay,
@@ -130,7 +133,9 @@ impl ExpansionReplay {
 #[derive(Default)]
 struct IncludeCache {
     directives: BTreeMap<IncludeKey, Rc<ParsedInclude>>,
-    files: BTreeMap<(IncludeTarget, bool), Rc<ParsedInclude>>,
+    // Lowered lines depend on the caller's ground ports. The underlying
+    // syntax in CardCache stays shareable across all callers.
+    files: BTreeMap<(IncludeTarget, bool, GroundPorts), Rc<ParsedInclude>>,
     syntax: CardCache,
     eager: IncludeReplay,
 }
@@ -160,25 +165,31 @@ impl IncludeCache {
 
     #[cfg(test)]
     fn load(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
-        self.select(line, &mut ExpansionReplay::default())
+        self.select(
+            line,
+            &mut ExpansionReplay::default(),
+            GroundPorts::default(),
+        )
     }
 
     fn select(
         &mut self,
         line: &SpiceLine,
         replay: &mut ExpansionReplay,
+        ports: GroundPorts,
     ) -> Result<Rc<ParsedInclude>> {
         let origin = line.source.as_ref().ok_or("missing include origin")?;
         let key = (
             origin.file.clone(),
             line.text.clone(),
             self.syntax.sourcepath.confined(origin),
+            ports,
         );
         if let Some(file) = self.directives.get(&key) {
             return replay.cached(line, file);
         }
         let include = Include::search(&line.text, origin, &self.syntax.sourcepath)?;
-        let target = (include.target.clone(), include.confined);
+        let target = (include.target.clone(), include.confined, ports);
         let file = if let Some(file) = self.files.get(&target) {
             // A different caller may close a cycle through an eager child.
             if file.inputs.contains(origin.file.as_ref()) {
@@ -186,7 +197,8 @@ impl IncludeCache {
             }
             replay.cached(line, file)?
         } else {
-            let cards = Cards::included(&include, &mut self.syntax, &mut replay.budget)?;
+            let cards =
+                Cards::included_with_ports(&include, &mut self.syntax, &mut replay.budget, ports)?;
             let file = self.parsed(cards)?;
             replay.files.insert(Rc::as_ptr(&file));
             self.files.insert(target, file.clone());
@@ -11388,17 +11400,24 @@ impl<'a> Expansion<'a> {
         Ok(sections)
     }
 
-    fn load_include(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
+    fn load_include(&mut self, line: &SpiceLine, scope: &Scope) -> Result<Rc<ParsedInclude>> {
         let mut cache = self.include_cache.borrow_mut();
         let accounting = self.include_replay.get_or_insert_with(|| ExpansionReplay {
             budget: cache.eager.clone(),
             ..Default::default()
         });
         let Some(replay) = &mut self.spectre_hierarchy else {
-            return cache.select(line, accounting);
+            let ports =
+                GroundPorts::new(|name| cache.syntax.hspice() && scope.ports.contains_key(name));
+            return cache.select(line, accounting, ports);
         };
         let origin = line.source.as_ref().ok_or("missing include origin")?;
-        let key = (origin.file.clone(), line.text.clone(), false);
+        let key = (
+            origin.file.clone(),
+            line.text.clone(),
+            false,
+            GroundPorts::default(),
+        );
         if let Some(file) = cache.directives.get(&key) {
             return accounting.cached(line, file);
         }
@@ -11447,7 +11466,7 @@ impl<'a> Expansion<'a> {
                 state.functions.declare(line, &state.alter_functions)?;
             } else if selected.is_some() && saw_guard && nested == 0 {
                 if crate::cards::is_include(cmd) {
-                    let file = self.load_include(line)?;
+                    let file = self.load_include(line, scope)?;
                     state
                         .functions
                         .hoist(file.lines.iter(), &state.alter_functions)?;
@@ -11685,7 +11704,7 @@ impl<'a> Expansion<'a> {
             let file = if let Some(loaded) = files.remove(&index) {
                 loaded
             } else {
-                match self.load_include(line) {
+                match self.load_include(line, scope) {
                     // The effective override may disable this guard. Report
                     // file errors only if the replay really selects the site.
                     Err(_)

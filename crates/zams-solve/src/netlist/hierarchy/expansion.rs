@@ -11,6 +11,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 // historical literal parser once, independently of parameter arithmetic.
 #[derive(Clone, Debug, Default)]
 pub(in crate::netlist) struct RcColumns {
+    pub(super) named_ground: bool,
     kind: Vec<u8>,
     pins: Vec<[u32; 2]>,
     value: Vec<f64>,
@@ -100,6 +101,7 @@ impl RcColumns {
             });
         }
         let rc = Arc::get_mut(cards.last_mut().unwrap().rc.as_mut().unwrap()).unwrap();
+        rc.named_ground |= p.eq_ignore_ascii_case("gnd") || n.eq_ignore_ascii_case("gnd");
         rc.kind.push(cmd.as_bytes()[0].to_ascii_lowercase());
         let mut pin = |name| {
             let name = super::terminal_name(name, false);

@@ -426,7 +426,7 @@ fn eager_sections_and_deferred_trees_charge_by_target() -> Result<()> {
             }),
         };
         for replay in [&mut cold, &mut warm] {
-            cache.select(&line, replay)?;
+            cache.select(&line, replay, GroundPorts::default())?;
             assert_eq!(
                 replay.budget.used,
                 i * (crate::spectre::REPLAY_OVERHEAD + 1)

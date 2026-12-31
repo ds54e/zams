@@ -679,7 +679,10 @@ pub(super) fn conditional_temperature(
     workers: usize,
 ) -> Result<()> {
     let point = table.run;
-    let mut at = |temp: f64, outer: Option<f64>| -> Result<()> {
+    let mut at = |temp: f64, outer: Option<f64>, start: bool| -> Result<()> {
+        if start {
+            table.dc_continuation = Some(Box::default());
+        }
         let mut flags = readout.flags.clone();
         flags.insert("--temp".into(), temp.to_string());
         let (cards, rc) = crate::deck::load_inputs(
@@ -737,21 +740,21 @@ pub(super) fn conditional_temperature(
     };
     match dc_sweep(deck, readout.flags)? {
         Some(SourceSweep::Single { values, .. }) => {
-            for t in values {
-                at(t, None)?;
+            for (i, t) in values.into_iter().enumerate() {
+                at(t, None, i == 0)?;
             }
         }
         Some(SourceSweep::Nested { inner, outer }) if inner.source.eq_ignore_ascii_case("temp") => {
             let temps = inner.values()?;
             for y in outer.values()? {
-                for &t in &temps {
-                    at(t, Some(y))?;
+                for (i, &t) in temps.iter().enumerate() {
+                    at(t, Some(y), i == 0)?;
                 }
             }
         }
         Some(SourceSweep::Nested { outer, .. }) => {
             for t in outer.values()? {
-                at(t, None)?;
+                at(t, None, false)?;
             }
         }
         None => return Err("missing temperature sweep".into()),
@@ -762,29 +765,10 @@ pub(super) fn conditional_temperature(
 pub(super) fn run(
     deck: &mut LoadedDeck,
     ledger: DrawLedger,
-    readout: Readout<'_>,
-    table: &mut Table,
-    workers: usize,
-    elaborate: impl Fn(&DrawLedger) -> Result<LoadedDeck> + Sync,
-) -> Result<()> {
-    run_point(deck, ledger, readout, table, workers, elaborate, None)
-}
-
-// Each side of a paired difference follows its own branch of the curve.
-#[derive(Default)]
-pub(super) struct CurveHistory {
-    nominal: RebuiltDc,
-    sides: std::sync::Mutex<BTreeMap<(u64, bool), RebuiltDc>>,
-}
-
-pub(super) fn run_point(
-    deck: &mut LoadedDeck,
-    ledger: DrawLedger,
     mut readout: Readout<'_>,
     table: &mut Table,
     workers: usize,
     elaborate: impl Fn(&DrawLedger) -> Result<LoadedDeck> + Sync,
-    history: Option<&mut CurveHistory>,
 ) -> Result<()> {
     let ranking = match &table.campaign_rank {
         Some((spec, _)) => Some((
@@ -1036,6 +1020,12 @@ pub(super) fn run_point(
         }
         Ok((delta, shifted))
     };
+    let mut history = table.dc_continuation.take();
+    // Workers take ownership of their draw's two seeds. The lock protects
+    // only the map transfer, never elaboration or a circuit solve.
+    let paired_history = history
+        .as_mut()
+        .map(|h| std::sync::Mutex::new(&mut h.paired));
     let sides = |i: usize| -> std::result::Result<_, (crate::Exit, String)> {
         let label = ordered[i].1;
         let context = |e: Box<dyn std::error::Error>| {
@@ -1051,7 +1041,7 @@ pub(super) fn run_point(
         }
         // Solve the complete draw on both sides, including any shared
         // primitive changes, then leave its analytic column empty.
-        let solve = |mut shifted: LoadedDeck, positive| -> Result<PairedValues> {
+        let solve = |mut shifted: LoadedDeck, rebuilt: Option<&mut RebuiltDc>| -> Result<_> {
             if let Some(grid) = &frequencies {
                 let c = shifted.circuit()?;
                 let output = shifted.resolve_pair(readout.probe, &c)?;
@@ -1084,15 +1074,11 @@ pub(super) fn run_point(
                 }
             }
             let mut values = PairedValues::default();
-            let key = (keys[i], positive);
-            let mut side = history
-                .as_ref()
-                .map(|curve| curve.sides.lock().unwrap().remove(&key).unwrap_or_default());
             scalar_points(
                 &mut shifted,
                 dc.as_ref(),
                 None,
-                side.as_mut(),
+                rebuilt,
                 |d, mut point, _, _| {
                     let value = if let Some(mesh) = &mesh {
                         transient_measure(d, point.circuit, mesh, readout, None, 1)?.0
@@ -1103,13 +1089,16 @@ pub(super) fn run_point(
                     Ok(())
                 },
             )?;
-            if let (Some(curve), Some(side)) = (&history, side) {
-                curve.sides.lock().unwrap().insert(key, side);
-            }
             Ok(values)
         };
-        let lo = solve(lo, false).map_err(context)?;
-        let hi = solve(hi, true).map_err(context)?;
+        let mut seeds = paired_history
+            .as_ref()
+            .map(|map| map.lock().unwrap().remove(&keys[i]).unwrap_or_default());
+        let lo = solve(lo, seeds.as_mut().map(|s| &mut s[0])).map_err(context)?;
+        let hi = solve(hi, seeds.as_mut().map(|s| &mut s[1])).map_err(context)?;
+        if let (Some(map), Some(seeds)) = (&paired_history, seeds) {
+            map.lock().unwrap().insert(keys[i], seeds);
+        }
         let difference = |hi: Vec<Complex64>, lo: Vec<Complex64>| {
             hi.into_iter()
                 .zip(lo)
@@ -1322,7 +1311,7 @@ pub(super) fn run_point(
     }
     let prefix = table.prefix.len();
     let mut point = 0;
-    let rebuilt = history.map(|curve| &mut curve.nominal);
+    let rebuilt = history.as_mut().map(|h| &mut h.nominal);
     scalar_points(deck, dc.as_ref(), Some(c), rebuilt, |d, mut bias, y, x| {
         table.prefix.truncate(prefix);
         for value in [y.or(outer), x.or(inner)].into_iter().flatten() {
@@ -1340,6 +1329,7 @@ pub(super) fn run_point(
         Ok(())
     })?;
     table.prefix.truncate(prefix);
+    table.dc_continuation = history;
     Ok(())
 }
 
@@ -1366,7 +1356,7 @@ impl ScalarPoint<'_> {
             || self
                 .rebuilt
                 .as_ref()
-                .is_some_and(|r| !r.solution.is_empty());
+                .is_some_and(|h| !h.solution.is_empty());
         self.settle(deck, None)?;
         if continuing && nonlinear {
             // The adjoint solves a private OP without a guess argument. Give
@@ -1385,7 +1375,11 @@ impl ScalarPoint<'_> {
 
     fn settle(&mut self, deck: &LoadedDeck, bias: Option<(&str, f64)>) -> Result<&[f64]> {
         if let Some(history) = &mut self.rebuilt {
-            let x = history.solve(deck, &mut self.circuit, bias, &mut None)?;
+            // Restamping can change node and switch order. Use the same
+            // name-based continuation as the ordinary DC sweep.
+            let x = history
+                .solve(deck, &mut self.circuit, bias, &mut None)
+                .map_err(crate::outcome::execution)?;
             self.seed.switches = self.circuit.switch_state_snapshot();
             return Ok(self.seed.solution.insert(x));
         }

@@ -926,6 +926,7 @@ impl<'a> Circuit<'a> {
             probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
             groups: Vec::new(),
             projections: Vec::new(),
+            modulation_jumps: Vec::new(),
             four: Vec::new(),
         };
         let mut ac_stb = ac_stb::bind(flags, &mut groups, &scalars, map, stop, mode, quantum)?;
@@ -966,6 +967,7 @@ impl<'a> Circuit<'a> {
                     zams_solve::Source::Pwl(jumps.iter().map(|td| (td.next_down(), 0.)).collect()),
                 );
             }
+            scalars.modulation_jumps.push(jumps);
             if let Some(fmax) = config.noise_fmax.filter(|_| config.noise_scale == 0.) {
                 let cell = 0.5 / fmax;
                 if cell < stop.0 as f64 * quantum.seconds() {
@@ -1064,12 +1066,11 @@ impl<'a> Circuit<'a> {
             noisy |= config.noise_fmax.is_some();
             deck.validate_noise_config(&circuit, &config)?;
             let checks = deck.resistances(&circuit)?;
-            prepared.push((deck, jumps, circuit, config, group.guards, checks));
+            prepared.push((deck, circuit, config, group.guards, checks));
         }
         // Bind every island's measurements before a numerical failure on one
         // die can interrupt initialization of the remaining groups.
-        for (i, (deck, jumps, circuit, config, guards, checks)) in prepared.into_iter().enumerate()
-        {
+        for (i, (deck, circuit, config, guards, checks)) in prepared.into_iter().enumerate() {
             let sim = checks.start(circuit, config, guards).map_err(|err| {
                 let detail = err.to_string();
                 if detail.contains("singular") || detail.contains("operating point") {
@@ -1085,7 +1086,7 @@ impl<'a> Circuit<'a> {
             })?;
             scalars
                 .projections
-                .push(crate::measure::CommittedProjection::new(deck, &sim, jumps));
+                .push(crate::measure::CommittedProjection::new(deck, &sim));
             for guard in sim.boundary_guards() {
                 if power.guard(guard.slot) {
                     continue;
@@ -1345,6 +1346,7 @@ impl<'a> Circuit<'a> {
             bits
         };
         let effective = self.power.drive(bits, &self.senses, &self.host.bits)?;
+        let first = tick.0 == 0 && !self.drives.is_empty() && self.drives[0].is_none();
         let mut changes = drive_changes(&mut self.drives, &effective)?;
         for change in &mut changes {
             let slot = change.slot as usize;
@@ -1388,6 +1390,15 @@ impl<'a> Circuit<'a> {
         if fields.next().is_some() {
             return Err("unexpected fields in cosim drive frame".into());
         }
+        let released = if first {
+            // OPEN has already exposed the released senses. Re-bias only
+            // when the DUT cannot have used them to compute its first word.
+            let open_loop =
+                self.senses.is_empty() && self.rnm.meters.is_empty() && !self.power.active();
+            self.bridge.initialize_logic_dc(&changes, open_loop)?
+        } else {
+            Vec::new()
+        };
         self.generation = self
             .generation
             .checked_add(u64::from(!changes.is_empty()))
@@ -1419,6 +1430,18 @@ impl<'a> Circuit<'a> {
         self.sample_wires(tick)?;
         let deliver_next = self.power.edge || !events.is_empty();
         self.observe(&events, log)?;
+        if !released.is_empty() {
+            let active: Vec<_> = released
+                .iter()
+                .map(|&i| self.labels[i as usize].as_str())
+                .collect();
+            eprintln!(
+                "warning: COSIM-DC-RELEASED: logic pins {} were released during DC. \
+                 Time-zero drives preserve the resulting charge and flux. \
+                 Use a matching pull-up, pull-down or .ic to set the initial state.",
+                active.join(", ")
+            );
+        }
         Ok(Settlement {
             deliver_next,
             feedback,

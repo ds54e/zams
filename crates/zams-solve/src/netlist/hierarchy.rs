@@ -1792,6 +1792,7 @@ impl<'a> Elaborator<'a> {
                 continue;
             };
             if let Some(rc) = &first.rc {
+                deck.named_ground |= scope.prefix == 0 && rc.named_ground;
                 current.remaining = rest;
                 self.charge(rc.len())?;
                 if self.compact
@@ -1854,6 +1855,9 @@ impl<'a> Elaborator<'a> {
                 let sub = names
                     .pop()
                     .ok_or_else(|| at(error("missing subcircuit name")))?;
+                deck.named_ground |= !explicit
+                    && scope.prefix == 0
+                    && names.iter().any(|n| n.eq_ignore_ascii_case("gnd"));
                 let definition =
                     find_subcircuit(scope.lexical.iter().map(|frame| frame.block), &sub);
                 if !explicit
@@ -2761,7 +2765,7 @@ fn element(
         kind,
         w,
         source,
-        Some((&deck.expansion.paths, globals)),
+        Some((&deck.expansion.paths, globals, &mut deck.named_ground)),
     )?;
     if matches!(element.kind, 'v' | 'i')
         && scope.element_steps.contains_key(cmd)
@@ -3098,7 +3102,7 @@ fn primitive(
     explicit_kind: Option<u8>,
     w: &[&str],
     source: Option<&SourceLine>,
-    flat: Option<(&Paths, &BTreeSet<String>)>,
+    flat: Option<(&Paths, &BTreeSet<String>, &mut bool)>,
 ) -> Result<ParsedPrimitive> {
     // Only four-pin GF180 X symbols resolved to a model reach this reader.
     let kind = explicit_kind.unwrap_or_else(|| match cmd.as_bytes()[0].to_ascii_lowercase() {
@@ -3201,6 +3205,14 @@ fn primitive(
     } else {
         pins
     };
+    // Preserve the spelling for port discovery, but keep one electrical
+    // ground row. A model, parameter or subcircuit-local name cannot opt in.
+    let flat = flat.map(|(paths, globals, named_ground)| {
+        *named_ground |= explicit_kind.is_none()
+            && scope.prefix == 0
+            && pins.iter().any(|n| n.eq_ignore_ascii_case("gnd"));
+        (paths, globals)
+    });
     let mut nodes: Vec<_> = pins
         .iter()
         .map(|n| terminal_name(n, explicit_kind.is_some()))

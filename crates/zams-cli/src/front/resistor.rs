@@ -136,6 +136,7 @@ pub(super) enum Geometry {
     },
     Sheet {
         ohms_per_square: f64,
+        multiplier: f64,
         length: f64,
         width: Option<f64>,
         default_width: f64,
@@ -168,7 +169,8 @@ impl Geometry {
             return Err(format!("{cmd}: drawn length and width must be positive").into());
         }
         Ok(Self::Sheet {
-            ohms_per_square: rsh * multiplier,
+            ohms_per_square: *rsh,
+            multiplier,
             length,
             width,
             default_width,
@@ -177,14 +179,16 @@ impl Geometry {
         })
     }
 
-    pub fn resistance(&self, scale: f64, per_side: bool) -> Result<f64> {
-        let r = match *self {
+    // Return the stamped resistance and the nominal resistance of one copy.
+    pub fn resistance(&self, scale: f64, per_side: bool) -> Result<(f64, f64)> {
+        let (r, nominal) = match *self {
             Self::Fixed {
                 nominal,
                 multiplier,
-            } => nominal * multiplier,
+            } => (nominal * multiplier, nominal),
             Self::Sheet {
                 ohms_per_square,
+                multiplier,
                 length,
                 width,
                 default_width,
@@ -200,13 +204,17 @@ impl Geometry {
                         return Err(format!("{field} must be finite and positive").into());
                     }
                 }
-                ohms_per_square * (l / w)
+                let squares = l / w;
+                (
+                    ohms_per_square * multiplier * squares,
+                    ohms_per_square * squares,
+                )
             }
         };
         if !r.is_finite() || r <= 0. {
             return Err("model resistance must be finite and positive".into());
         }
-        Ok(r)
+        Ok((r, nominal))
     }
 }
 
