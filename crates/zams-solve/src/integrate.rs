@@ -3735,14 +3735,30 @@ impl Simulator {
         // For adaptive RC steps a sub-budget voltage ripple alone does
         // not justify two more Newton solves. Keep the magnetic energy,
         // switch and diode-clamp checks independent of this voltage screen.
-        let rc_budget = (method == Method::SpiceTrap
-            && self.adaptive_analog()
+        let rc = self.adaptive_analog()
             && self.config.errpreset != ErrPreset::Liberal
             && !matches!(c.reduced_preset, Some(crate::ReducedPreset::Mx { .. }))
             && !c.has_diodes()
             && !c.has_inductors()
-            && c.switches.is_empty())
-        .then(|| self.config.trtol.unwrap_or(7.) * self.config.errpreset.budget());
+            && c.switches.is_empty();
+        let rc_budget = (method == Method::SpiceTrap && rc)
+            .then(|| self.config.trtol.unwrap_or(7.) * self.config.errpreset.budget());
+        // A grounded linear capacitor has a single voltage scale for
+        // both Q and current. This conversion is invalid for a moving
+        // second plate, a nonlinear charge law or a truncated stencil.
+        let cx = self.adaptive_analog()
+            && !self.config.reduced_step_control
+            && c.reduced_preset.is_none()
+            && self.config.errpreset == ErrPreset::Moderate
+            && self.config.min_step < self.config.max_step;
+        let full_rc = cx && rc && history.len() == 2 && !c.is_corner(end);
+        let scalar_cap = |i| {
+            if full_rc && !c.diffusion_row(i) && HistoryTolerance::electrical(c, i) {
+                c.startup_rc(i).map(|(cap, _)| cap)
+            } else {
+                None
+            }
+        };
         // Match the explicit history floor on passive electrical rows.
         // On a device or a moving second plate, a small net charge can
         // hide opposing branch currents, so retain the voltage check.
@@ -3821,6 +3837,30 @@ impl Simulator {
             let rate_reversal = rate_reverses(i, d0, d1);
             if (!state_reversal && !rate_reversal) || !c.differential(i) {
                 return false;
+            }
+            if !opposed(self.x[i], x[i]) {
+                if let Some(cap) = scalar_cap(i) {
+                    // The damping stencil already passed Gear's own DD3
+                    // check. A sub-tolerance voltage turn alone is quiet.
+                    if method == Method::Gear2 && delta.abs() <= state_tol {
+                        return false;
+                    }
+                    // At a smooth extremum the two secants interpolate
+                    // the start rate exactly for quadratic V, even on an
+                    // uneven grid. Bound the discrepancy over h in coulombs.
+                    // Keep probing repeated turns and stiff rate flips.
+                    if let Some(budget) = rc_budget {
+                        let prev_h = self.time - old.time;
+                        let slope = (h * prior / prev_h + prev_h * delta / h) / (h + prev_h);
+                        let allowance = cap * budget * state_tol;
+                        if !opposed(prior, old.x[i] - history[0].x[i])
+                            && h * (d0 - cap * slope).abs() <= allowance
+                            && (2. * (q[i] - self.accepted.q[i]) - h * (d0 + d1)).abs() <= allowance
+                        {
+                            return false;
+                        }
+                    }
+                }
             }
             // Opposing endpoint rates can anticipate the first sawtooth
             // after a restart, before two alternating increments exist.
@@ -4033,12 +4073,7 @@ impl Simulator {
         if tm <= self.time || tm >= end {
             return Ok(Ringing::Quiet);
         }
-        let cx = method == Method::SpiceTrap
-            && self.adaptive_analog()
-            && !self.config.reduced_step_control
-            && c.reduced_preset.is_none()
-            && self.config.errpreset == ErrPreset::Moderate
-            && self.config.min_step < self.config.max_step;
+        let cx = cx && method == Method::SpiceTrap;
         // The passive energy screen cannot account for the active
         // devices sustaining an LC oscillator. Only RC may arm Damp.
         let active_lc = cx
@@ -4166,7 +4201,20 @@ impl Simulator {
                     && (d1 + flow[i]).abs()
                         > self.config.trtol.unwrap_or(7.)
                             * (c.flow_atol(i) + self.config.rtol * d0.abs().max(d1.abs()));
-                (unresolved && !(cx_rc && smooth_turn(i, d0, d1)))
+                // Near zero current a relative current comparison alone
+                // can reject a resolved turn. Require agreement in voltage
+                // AND in the charge moved by the current error over h.
+                // A sign disagreement on refinement still wins below.
+                let resolved = || {
+                    scalar_cap(i).is_some_and(|cap| {
+                        let budget = self.config.trtol.unwrap_or(7.) * voltage_tol(i);
+                        !opposed(self.x[i], x[i])
+                            && !opposed(x[i], last[i])
+                            && (x[i] - last[i]).abs() <= budget
+                            && h * (d1 + flow[i]).abs() <= cap * budget
+                    })
+                };
+                (unresolved && !resolved() && !(cx_rc && smooth_turn(i, d0, d1)))
                     || rate_reverses(i, d1, -flow[i])
                     || opposed(x[i] - self.x[i], last[i] - self.x[i])
             };
@@ -9376,6 +9424,55 @@ mod ringing_retry_tests;
 #[cfg(test)]
 mod ringing_tests {
     use super::*;
+
+    #[test]
+    fn grounded_rc_distinguishes_smooth_turns_from_alternating_rates() -> Result<()> {
+        let c = crate::parse_netlist("R1 p 0 1\nC1 p 0 1")?;
+        let config = Config {
+            method: Method::SpiceTrap,
+            max_step: 2.,
+            rtol: 1e-4,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], false)?;
+        // V = 1 - 0.02 (t - 2.5)^2 on a nonuniform mesh. At t = 2,
+        // both endpoint rates and the voltage secants will change sign.
+        let sample = |time, v| ChargeSample {
+            time,
+            x: Arc::from([v]),
+            q: Arc::from([v]),
+        };
+        let previous = sample(1., 0.955);
+        sim.controller.charge_history.push(sample(0., 0.875));
+        sim.controller.charge_history.push(previous.clone());
+        sim.controller.previous = Some(previous);
+        sim.time = 2.;
+        sim.x = Arc::from([0.995]);
+        sim.accepted.q = sim.x.clone();
+        let mut probes = |method, last, start, end: f64| -> Result<bool> {
+            sim.accepted.qdot = Arc::from([start]);
+            let mut scratch = TrialScratch::default();
+            *scratch.endpoint.charge.buffer() = vec![last];
+            scratch.endpoint.flow = vec![-end];
+            let verdict = sim
+                .ringing(4., method, &[last], 0.3, false, &mut scratch)
+                .map_err(|e| e.cause)?;
+            // Half steps alone refill the history buffer.
+            if scratch.history.is_empty() {
+                assert_eq!(verdict, Ringing::Quiet);
+            }
+            Ok(!scratch.history.is_empty())
+        };
+        assert!(!probes(Method::SpiceTrap, 0.955, 0.02, -0.06)?);
+        // The same net charge can conceal an alternating current. An
+        // unbalanced full step must also retain the refinement check.
+        assert!(probes(Method::SpiceTrap, 0.955, 1., -1.04)?);
+        assert!(probes(Method::SpiceTrap, 0.955, 0.02, -1.04)?);
+        // Gear uses one voltage tolerance, independent of Trap's TRTOL.
+        assert!(!probes(Method::Gear2, 0.99495, 0.02, -0.01)?);
+        assert!(probes(Method::Gear2, 0.9948, 0.02, -0.01)?);
+        Ok(())
+    }
 
     #[test]
     fn cx_requires_two_resolved_rate_flips_under_refinement() {
