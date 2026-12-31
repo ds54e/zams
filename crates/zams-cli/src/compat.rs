@@ -316,6 +316,7 @@ type NoiseIssues = Rc<RefCell<BTreeMap<IncludeSite, String>>>;
 struct Inventory {
     entries: Vec<Entry>,
     sites: Sites,
+    ignored_outputs: Sites,
     noise: NoiseIssues,
 }
 
@@ -578,6 +579,7 @@ fn evaluate(
     let Inventory {
         entries,
         sites,
+        ignored_outputs,
         noise,
     } = report;
     let tran = source_lines(src).any(|(_, line)| {
@@ -738,6 +740,17 @@ fn evaluate(
     crate::rc::stitch::substitute(&mut cards, flags)?;
     if batch && controls.is_some() {
         crate::batch_plan::select_control(&mut cards)?;
+    }
+    for (origin, text) in &cards.control.program {
+        if let Some(reason) = crate::cards::ControlBlock::ignored_output(split(text).0) {
+            if ignored_outputs.insert((origin.file.clone(), origin.line)) {
+                entries.push(Entry {
+                    origin: origin.clone(),
+                    card: text.clone(),
+                    issue: Some(reason.into()),
+                });
+            }
+        }
     }
     use crate::cards::{Analysis, Directive};
     let controls = controls.map(|declarations| ControlProgram {
@@ -1315,6 +1328,7 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
     let Inventory {
         mut entries,
         mut sites,
+        ignored_outputs,
         noise,
     } = report;
     for (i, raw) in source_lines(&src) {
@@ -1409,7 +1423,7 @@ fn run_with_output(args: &[String], mut out: impl Write) -> Result<ExitCode> {
     for entry in &entries {
         sites.remove(&(entry.origin.file.clone(), entry.origin.line));
     }
-    let silent = sites.len();
+    let silent = sites.len() + ignored_outputs.len();
     for (file, line) in sites {
         entries.push(Entry {
             origin: SourceLine { file, line },

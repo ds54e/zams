@@ -774,6 +774,33 @@ wrdata op.dat v(out)
 }
 
 #[test]
+fn issue_1604_control_file_commands_write_or_report_each_omission() {
+    let b = Bench::new();
+    let deck = "files\nV1 x 0 1\nR1 x 0 1k\n.control\nop\ngnuplot gp v(x)\nhardcopy h.ps v(x)\nwrite\n.endc\n.end";
+    let out = b.command(deck).arg("bench.sp").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stderr).unwrap();
+    for site in [
+        "bench.sp:6: .control gnuplot",
+        "bench.sp:7: .control hardcopy",
+    ] {
+        assert!(log.contains(site), "{log}");
+    }
+    let raw = fs::read(b.0.join("rawspice.raw")).unwrap();
+    assert!(raw.starts_with(b"Title:"));
+    let out = b
+        .command(deck)
+        .args(["compat", "bench.sp"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let report = String::from_utf8(out.stdout).unwrap();
+    for text in ["gnuplot gp v(x)", "hardcopy h.ps v(x)", "2 silent ignores"] {
+        assert!(report.contains(text), "{report}");
+    }
+}
+
+#[test]
 fn control_errors_do_not_publish_partial_results() {
     for cmd in [
         "if 0\nop",

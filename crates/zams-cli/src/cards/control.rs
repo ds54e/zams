@@ -698,6 +698,11 @@ fn analysis(name: &str) -> bool {
 }
 
 impl ControlBlock {
+    pub(crate) fn ignored_output(cmd: &str) -> Option<&'static str> {
+        (cmd.eq_ignore_ascii_case("gnuplot") || cmd.eq_ignore_ascii_case("hardcopy"))
+            .then_some("file output is unsupported, use wrdata FILE or write FILE")
+    }
+
     // The batch interpreter dispatches explicit sweeps separately and
     // still needs every ordinary analysis in place for a bare run.
     fn overrides_deck(&self, card: &str) -> bool {
@@ -782,12 +787,17 @@ impl ControlBlock {
             outputs: Vec::new(),
             steps: Vec::new(),
         };
-        Self::commands(invocation, lines, opening, args, |origin, command| {
+        Self::commands(invocation, lines, opening, args, |origin, mut command| {
             if !invocation.sequential && matches!(block.outputs.last(), Some((_, _, Output::Quit)))
             {
                 return Ok(());
             }
             if invocation.sequential {
+                // Use the ordinary RAW destination checks and staging for the
+                // ngspice default, including any explicit CLI override.
+                if command.eq_ignore_ascii_case("write") {
+                    command.push_str(" rawspice.raw");
+                }
                 block.program.push((origin.clone(), command.clone()));
                 let (cmd, args) = split(&command);
                 match lowercase(cmd).as_ref() {
@@ -955,7 +965,7 @@ impl ControlBlock {
                 }
                 return Ok(());
             }
-            // Default output and listing settings have no effect in batch mode.
+            // Named analyses do not run the script's default write.
             "write" | "set" if args.is_empty() => return Ok(()),
             "save" | "write" | "wrdata" | "set" | "unset" | "quit" => {
                 let output = output_directive(&cmd, args, invocation).map_err(|e| {
@@ -1002,9 +1012,10 @@ impl ControlBlock {
                 })?;
                 return Ok(());
             }
-            // Historical display-only commands in xschem batch decks.
-            "plot" | "iplot" | "gnuplot" | "hardcopy" | "echo" | "display" | "remzerovec"
-            | "acct" | "rusage" | "listing" => return Ok(()),
+            // The VM diagnoses skipped file commands only if reached.
+            name if Self::ignored_output(name).is_some() => return Ok(()),
+            "plot" | "iplot" | "echo" | "display" | "remzerovec" | "acct" | "rusage"
+            | "listing" => return Ok(()),
             "option" | "options" => {
                 let (temp, settings) = Self::option_settings(args, invocation).map_err(|e| {
                     format!("{origin}: invalid .control command: {cmd} {args} ({e})")

@@ -1675,7 +1675,7 @@ impl State {
             return self.output("write", args, plan, plots, destinations);
         };
         let p = self.plots.get_mut(&self.current).unwrap();
-        let Some(src) = p.source.as_ref().filter(|_| !args.is_empty()) else {
+        let Some(src) = p.source.as_ref() else {
             return self.output("write", args, plan, plots, destinations);
         };
         if p.solved() {
@@ -2317,6 +2317,14 @@ impl Session<'_> {
             pc += 1;
             if cmd.eq_ignore_ascii_case("quit") {
                 break;
+            }
+            if let Some(reason) = cards::ControlBlock::ignored_output(cmd) {
+                let warning = format!("{origin}: .control {text}: {reason}");
+                if !self.report.warnings.contains(&warning) {
+                    writeln!(std::io::stderr(), "warning: {warning}")?;
+                    self.report.warnings.push(warning);
+                }
+                continue;
             }
             let mut execute = || -> Result<()> {
                 if cmd.eq_ignore_ascii_case("let") {
