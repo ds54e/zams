@@ -1091,13 +1091,14 @@ R2 out 0 1k
 
 #[test]
 fn why_pex_eco_split_supply_uses_node_voltages_even_at_zero_output() {
+    // Place the balanced observation row before the two stiff rails.
     let c = Case::new(
         "balanced divider
-V1 hi 0 1.2
-V2 lo 0 -1.2
-R1 hi out 1k
-R2 out lo 1k
-R3 hi lo 0.1
+V1 zhi 0 1.2
+V2 zlo 0 -1.2
+R1 zhi out 1k
+R2 out zlo 1k
+R3 zhi zlo 0.1
 .op
 .meas dc vo find v(out) at=0
 .end",
@@ -1107,11 +1108,11 @@ R3 hi lo 0.1
     let header = "*SPEF\n*R_UNIT 1 OHM\n*D_NET out 0\n*RES";
     c.write(
         "old.spef",
-        &format!("{header}\n1 out hi 120\n2 out lo 120\n*END"),
+        &format!("{header}\n1 out zhi 120\n2 out zlo 120\n*END"),
     );
     c.write(
         "new.spef",
-        &format!("{header}\n2 out lo 120\n3 out hi 35\n1 out hi 120\n4 out lo 35\n*END"),
+        &format!("{header}\n2 out zlo 120\n3 out zhi 35\n1 out zhi 120\n4 out zlo 35\n*END"),
     );
     for spec in ["v(out)", "vo"] {
         let j = deterministic(&c, &[ECO, &["--spec", spec, "--json"]].concat());

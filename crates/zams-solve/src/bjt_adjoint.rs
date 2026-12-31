@@ -1819,7 +1819,18 @@ Q1 b b 0 qm 2 {local}
                 let (p, g) = r.gradients[key];
                 let h = p * 4e-4 * fraction;
                 let fd = (bandgap_point(t, key, h)? - bandgap_point(t, key, -h)?) / (2. * h);
-                let mixed = (slope(key, h)? - slope(key, -h)?) / (2. * h);
+                // Differencing two nearly equal slopes amplifies the last
+                // bit of four independent OP solves. A wider, fourth-order
+                // temperature stencil keeps both parameter steps resolved.
+                let thermal = |offset| -> Result<f64> {
+                    let diff = |step| -> Result<f64> {
+                        Ok(bandgap_point(t + step, key, offset)?
+                            - bandgap_point(t - step, key, offset)?)
+                    };
+                    let step = 4. * dt;
+                    Ok((8. * diff(step)? - diff(2. * step)?) / (12. * step))
+                };
+                let mixed = (thermal(h)? - thermal(-h)?) / (2. * h);
                 assert!(relative(g.v_bg_dc, fd) <= 1e-6, "{key} Vbg");
                 let err = relative(g.dv_bg_dt, mixed);
                 assert!(err <= 1e-6, "{key} dVbg/dT relative error {err:e}");

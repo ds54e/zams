@@ -248,7 +248,7 @@ fn floating_array_rejects_common_mode_charge() -> Result<()> {
             assert_eq!(q[p.0], -expected);
         }
         let (_, jac) = c.transient_jacobians(0., &x)?;
-        assert_eq!(jac.get(top.0, top.0), N as f64 * unit);
+        assert_eq!(jac.get(top.0, top.0), (0..N).fold(0., |c, _| c + unit));
         assert_eq!(jac.nnz(), 11 * N + 1);
         let mut incompatible = q.clone();
         incompatible[top.0] *= 1.1;

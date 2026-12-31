@@ -11,10 +11,10 @@ mod tests {
     // Eliminating n0 makes the loads a clique. A chain off the last load
     // contributes exactly one more strict L entry per link.
     fn rc_star(loads: usize, links: usize) -> Result<Circuit> {
-        let mut deck = String::from("I1 0 n0 AC 1\n");
+        let mut deck = String::from("I1 0 n0000 AC 1\n");
         for i in 1..=loads + links {
             let j = if i <= loads { 0 } else { i - 1 };
-            deck += &format!("R{i} n{j} n{i} 1k\nRg{i} n{i} 0 10k\nC{i} n{i} 0 1p\n");
+            deck += &format!("R{i} n{j:04} n{i:04} 1k\nRg{i} n{i:04} 0 10k\nC{i} n{i:04} 0 1p\n");
         }
         parse_netlist(&deck)
     }
@@ -71,7 +71,7 @@ mod tests {
             let view = c.inspect_operating_point(&Backend::Auto)?;
             let (a, g, cap) = view.ac_pencil().unwrap();
             assert_eq!(a.n, loads + links + 1);
-            assert_eq!(c.inspect_node_index("n0"), Some(0));
+            assert_eq!(c.inspect_node_index("n0000"), Some(0));
             assert_eq!(view.complex_sym_plan().unwrap().factor_nnz(), a.n - 1);
             // At 1 GHz the long ladder's tail underflows. A failed residual
             // check sends the whole sweep to LU, including its DC point.

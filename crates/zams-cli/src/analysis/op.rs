@@ -425,7 +425,7 @@ impl DeviceIndex {
             let mut names = BTreeMap::new();
             let mut instances = 0;
             let mut bsim4 = 0;
-            for (slot, e) in deck.elements().iter().enumerate() {
+            for (slot, e) in deck.assembly_order() {
                 let entry = if osdi_instance(deck, e) {
                     let entry = DeviceSlot::Element(slot, Some(instances));
                     instances += 1;
@@ -483,9 +483,10 @@ pub(crate) fn transient_terminal(
         DeviceSlot::Element(i, None) => {
             let e = &deck.elements()[i];
             let index = || {
-                deck.elements()[..i]
-                    .iter()
-                    .filter(|elem| elem.kind == e.kind && !osdi_instance(deck, elem))
+                deck.assembly_order()
+                    .into_iter()
+                    .take_while(|&(slot, _)| slot != i)
+                    .filter(|(_, elem)| elem.kind == e.kind && !osdi_instance(deck, elem))
                     .count()
             };
             match e.kind {
@@ -603,8 +604,9 @@ impl Signals {
 
     fn bind_default_opvars(&mut self, deck: &LoadedDeck, c: &Circuit) -> Result<()> {
         let instances = deck
-            .elements()
-            .iter()
+            .assembly_order()
+            .into_iter()
+            .map(|(_, e)| e)
             .filter(|e| osdi_instance(deck, e))
             .enumerate();
         for (index, element) in instances {
@@ -1210,8 +1212,9 @@ pub(super) fn table(
     }
     let selected = selected.map(|s| deck.element_name(s)).transpose()?;
     let mut instances = deck
-        .elements()
-        .iter()
+        .assembly_order()
+        .into_iter()
+        .map(|(_, e)| e)
         .filter(|e| osdi_instance(deck, e))
         .enumerate()
         .filter(|(_, e)| selected.is_none_or(|s| e.name.eq_ignore_ascii_case(s)))

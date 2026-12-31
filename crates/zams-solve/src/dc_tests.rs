@@ -3874,7 +3874,7 @@ fn retry_access_kcl_joins_degree_two_resistor_ring() -> Result<()> {
     }
     b.add_osdi_instance("control_probe", &[], &[], &[], &[nodes[0], GROUND], 27.)?;
     let c = b.build()?;
-    let mut a = c.core.g.clone();
+    let mut a = Matrix::clone(&c.core.g);
     let g = 2_f64.powi(-30);
     let rhs = [1. + g, -1. + g, g, g];
     // No end row meets the one-hop criterion. The floating ring is
@@ -4483,6 +4483,15 @@ fn dc_initial_guess_checks_warmstarts_before_assembly() -> Result<()> {
             let mut seed = c.initial();
             seed[branch] = value;
             seed[out] = f64::NAN;
+            // Voltage rows now precede branch rows. Check both the
+            // first failing row and the isolated branch diagnostic.
+            assert_eq!(
+                c.dc_op(0., &seed, &Backend::Sparse),
+                Err(error(format!(
+                    "non-finite DC initial guess: origin=warmstart row={out} name=out value=NaN dim=3"
+                )))
+            );
+            seed[out] = 0.;
             let expected = |origin: &str| {
                 error(format!(
                     "non-finite DC initial guess: origin={origin} row={branch} \

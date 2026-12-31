@@ -93,6 +93,9 @@ mod machine;
 mod measure;
 mod mtline;
 mod native;
+#[cfg(test)]
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native_fixture;
 mod opt;
 mod osc;
 mod outcome;

@@ -120,7 +120,7 @@ pub fn parts<'a>(
     let mut probes = BTreeMap::new();
     let mut parts = vec![];
     let mut native = 0;
-    for e in deck.elements() {
+    for (ordinal, e) in deck.assembly_order() {
         let (stamp, mos) = if deck.builtin_bsim4_instance(e) {
             // Share a four-terminal probe for identical expanded cards.
             let mos = Mos::bsim4(deck, e, bsim4_thresholds.next());
@@ -174,17 +174,23 @@ pub fn parts<'a>(
             ('g', _) => None,
             _ => scalar(),
         };
-        parts.push(Part {
-            name: &e.name,
-            kind,
-            pins,
-            loc: e.location.as_ref(),
-            stamp,
-            mos,
-            value,
-            law: None,
-        });
+        parts.push((
+            ordinal,
+            Part {
+                name: &e.name,
+                kind,
+                pins,
+                loc: e.location.as_ref(),
+                stamp,
+                mos,
+                value,
+                law: None,
+            },
+        ));
     }
+    // Model and terminal slots follow assembly, reports follow the deck.
+    parts.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    let mut parts: Vec<_> = parts.into_iter().map(|(_, part)| part).collect();
     for (e, loc) in &deck.extra {
         let (name, kind, pins, law, value): (&str, char, Vec<&str>, _, _) = match e {
             Extra::Behavior {

@@ -969,15 +969,14 @@ Rload out 0 100k",
 
     #[test]
     fn active_observer_keeps_release_candidate_waveform_bits_across_workers() -> Result<()> {
-        // Observer-free rc/v0.73.0 (2568fadc). Only SpiceTrap changed
-        // since v0.70.0 (403 accepted steps instead of 388). Include every
+        // Canonical row order on the rc/v0.73.0 case. Include every
         // dense stage, time, method, solution and charge across jumps.
         for (method, baseline) in [
-            (BackwardEuler, 0xef3bae81a00ba022),
-            (Trapezoidal, 0x0281d3b0fbf00978),
-            (SpiceTrap, 0x31ee7e00e89def75),
-            (TrBdf2, 0xb612cdc4ae97636e),
-            (Gear2, 0x15331a6f8744a3e1),
+            (BackwardEuler, 0x6c52c5afe96b9502),
+            (Trapezoidal, 0x85a1a5b24f02832f),
+            (SpiceTrap, 0x27e029791bf3209d),
+            (TrBdf2, 0x6c79c3e052ca7a64),
+            (Gear2, 0xc2a0129ffece5d1e),
         ] {
             let mut reference = None;
             for workers in [1, 4, 8] {

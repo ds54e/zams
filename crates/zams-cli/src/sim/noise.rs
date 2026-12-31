@@ -257,14 +257,17 @@ impl LoadedDeck {
             config.noise_fmin = Some(low);
         }
         config.noise_stop = Some(stop);
-        config.noise_names = self
-            .elements()
-            .iter()
-            .filter(|e| crate::deck::osdi_instance(self, e))
-            .map(|e| self.display_name(&e.name).to_owned())
-            .collect();
+        config.noise_names = self.osdi_noise_names();
         config.noise_scale = scale;
         Ok(config)
+    }
+
+    pub(crate) fn osdi_noise_names(&self) -> std::sync::Arc<[String]> {
+        self.assembly_order()
+            .into_iter()
+            .filter(|(_, e)| crate::deck::osdi_instance(self, e))
+            .map(|(_, e)| self.display_name(&e.name).to_owned())
+            .collect()
     }
 }
 
@@ -341,7 +344,7 @@ mod tests {
         Ok(())
     }
 
-    // Captured from rc/v0.70.0 on x86-64 Linux. The normal generator uses
+    // Canonical contributor order on x86-64 Linux. The normal generator uses
     // platform libm, so only pin the golden bytes on this platform.
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
@@ -372,10 +375,10 @@ mod tests {
         ]);
         run_with_output(args, || Ok(Box::new(io::sink())))?;
         for (file, len, hash) in [
-            (csv, 1854, 0x3fec7aece3c77ff0),
-            (wave, 1090, 0xa8878e39ac06ec21),
+            (csv, 1854, 0xfaca11da61e5897c),
+            (wave, 1090, 0xdfaca7e78e6a0613),
             // SOLVPOL2 binds the effective post-optimization policy.
-            (checkpoint, 689, 0xca86592a6ac46dc5),
+            (checkpoint, 689, 0x2f0b4c100c737a2e),
         ] {
             let bytes = fs::read(&file)?;
             assert_eq!(

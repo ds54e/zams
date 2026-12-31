@@ -4058,7 +4058,7 @@ mod tests {
         let mut reduced = plan.matrix.clone();
         let mut trace = Vec::new();
         for (step, k) in [0., 1.25, 1.25, 4., 0.].into_iter().enumerate() {
-            let mut matrix = g.clone();
+            let mut matrix = Matrix::clone(g);
             matrix.add_scaled(c, k);
             let mut rhs: Vec<_> = (0..a.dim()).map(|i| (i % 5) as f64 * 0.03).collect();
             let mut diode = |i, j: Option<usize>, v: f64| {

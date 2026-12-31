@@ -66,6 +66,8 @@ use factors::{CachedLinearLu, CachedNewtonLu, CachedSchur, FactorCaches, LuUpdat
 mod circuit_fork;
 #[path = "circuit_probe.rs"]
 mod circuit_probe;
+#[path = "circuit/flow.rs"]
+mod flow;
 #[path = "circuit/flux.rs"]
 mod flux;
 pub(crate) use circuit_probe::ProbeBiases;
@@ -790,40 +792,92 @@ fn invalid_matrix_entry(kind: &str, i: Node, j: Node, v: f64, dim: usize) -> Str
     )
 }
 
-fn assemble_linear<const CHARGE: bool>(
-    dim: usize,
-    entries: Vec<(Node, Node, f64)>,
-) -> Result<Matrix> {
-    assemble_entries::<CHARGE>(dim, entries, std::iter::empty())
+use zams_pattern::{SlotMap, StampKey};
+
+type Entry = (Node, Node, f64);
+
+// Each reader visits unique qualified paths in lexical order. The rank
+// therefore identifies the whole path without copying it into every pin.
+// Unnamed builder contributions have one implicit root and a local sequence.
+#[derive(Default)]
+struct LinearStamps {
+    entries: Vec<(Entry, StampKey)>,
+    path: usize,
+    kind: u8,
+    ordinal: usize,
 }
 
-fn assemble_entries<const CHARGE: bool>(
-    dim: usize,
-    entries: Vec<(Node, Node, f64)>,
-    structural: impl Iterator<Item = (Node, Node, f64)>,
-) -> Result<Matrix> {
-    let kind = if CHARGE { "capacitance" } else { "conductance" };
-    // CSC of the transpose gives Matrix its sorted rows. Only capacitance
-    // uses compensation. Conductance must match successive Matrix::add.
-    let triplets = entries
-        .into_iter()
-        .map(|term| (term, false))
-        .chain(structural.map(|term| (term, true)))
-        .filter_map(|((i, j, v), keep_zero)| {
-            if (i != GROUND && i.0 >= dim) || (j != GROUND && j.0 >= dim) || !v.is_finite() {
-                return Some(Err(error(invalid_matrix_entry(kind, i, j, v, dim))));
-            }
-            (i != GROUND && j != GROUND && (v != 0. || keep_zero)).then_some(Ok((j.0, i.0, v)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if triplets.is_empty() {
-        return Ok(Matrix::new(dim));
+impl LinearStamps {
+    fn begin(&mut self, path: usize, kind: u8) {
+        self.path = path;
+        self.kind = kind;
+        self.ordinal = 0;
     }
-    let (pattern, values) = crate::sparse_lu::CscPattern::from_triplets::<CHARGE>(dim, &triplets);
-    drop(triplets);
-    // Keep both large linear matrices in CSR for repeated sweeps.
-    let packed = values.len() >= crate::linear::CHUNK_ROWS;
-    Ok(Matrix::from_transposed_csc(pattern, values, packed))
+
+    fn push(&mut self, entry: Entry) {
+        let key = StampKey {
+            path: self.path,
+            kind: self.kind,
+            ordinal: self.ordinal,
+        };
+        self.entries.push((entry, key));
+        self.ordinal += 1;
+    }
+
+    fn extend(&mut self, entries: impl IntoIterator<Item = Entry>) {
+        for entry in entries {
+            self.push(entry);
+        }
+    }
+
+    fn assemble<const CHARGE: bool>(&self, dim: usize) -> Result<Matrix> {
+        let kind = if CHARGE { "capacitance" } else { "conductance" };
+        let entries = &self.entries;
+        let mut inputs = Vec::with_capacity(entries.len());
+        for (index, &((i, j, v), key)) in entries.iter().enumerate() {
+            if (i != GROUND && i.0 >= dim) || (j != GROUND && j.0 >= dim) || !v.is_finite() {
+                return Err(error(invalid_matrix_entry(kind, i, j, v, dim)));
+            }
+            // Mutual flux retains its declared slot even at zero coupling.
+            if i != GROUND && j != GROUND && (v != 0. || key.kind == MUTUAL) {
+                inputs.push(index);
+            }
+        }
+        let map = SlotMap::bind(inputs, |k| {
+            let ((i, j, _), key) = entries[k];
+            ((i.0, j.0), key)
+        })
+        .map_err(error)?;
+        let mut col_ptr = vec![0; dim + 1];
+        let mut row_idx = Vec::with_capacity(map.groups().len());
+        let mut values = Vec::with_capacity(row_idx.capacity());
+        for ((i, j), sum) in map.reduce(|k| entries[k].0 .2) {
+            col_ptr[i + 1] += 1;
+            row_idx.push(j);
+            values.push(sum);
+        }
+        for i in 0..dim {
+            col_ptr[i + 1] += col_ptr[i];
+        }
+        let pattern = crate::sparse_lu::CscPattern {
+            n: dim,
+            col_ptr,
+            row_idx,
+        };
+        let packed = values.len() >= crate::linear::CHUNK_ROWS;
+        Ok(Matrix::from_transposed_csc(pattern, values, packed))
+    }
+}
+
+const CONTROL: u8 = 1;
+const EXTENSION: u8 = 2;
+const GENERATED: u8 = 3;
+const MUTUAL: u8 = 4;
+
+fn assemble_linear<const CHARGE: bool>(dim: usize, entries: Vec<Entry>) -> Result<Matrix> {
+    let mut stamps = LinearStamps::default();
+    stamps.extend(entries);
+    stamps.assemble::<CHARGE>(dim)
 }
 
 impl ChargeModel {
@@ -989,7 +1043,7 @@ impl ChargeModel {
     }
 }
 
-// Linear two-terminal stamps have already been reduced in card order. Bind
+// Linear two-terminal stamps have already been reduced in path order. Bind
 // the two sorted rows to the final CSR pattern in one pass. Store G-only
 // coordinates in the full reset image, and pair G and C at every reactive
 // slot so repeated stages need only one stream of coefficients.
@@ -1501,7 +1555,10 @@ pub struct CircuitBuilder {
     jfet_ic: Vec<JfetIc>,
     names: crate::names::Nodes,
     init: Vec<f64>,
-    g: Vec<(Node, Node, f64)>,
+    instance_rank: usize,
+    stamp_paths: flow::Origins,
+    source_keys: Vec<StampKey>,
+    g: LinearStamps,
     sens_devices: sens::Devices,
     resistors: Vec<(Node, Node, f64)>,
     resistor_noise_streams: Vec<u64>,
@@ -1515,7 +1572,7 @@ pub struct CircuitBuilder {
     capacitors: Vec<(Node, Node, f64)>,
     has_negative_capacitance: bool,
     linear_branches: Vec<(Node, Node, Node, Node, f64)>,
-    q: Vec<(Node, Node, f64)>,
+    q: LinearStamps,
     named_sources: BTreeMap<String, NamedSource>,
     sources: Vec<(Node, Node, Source)>,
     // Optional DC operating bias of an otherwise time-varying source.
@@ -1606,6 +1663,32 @@ fn resolve_probe(names: &crate::names::Nodes, name: &str) -> Option<Node> {
 }
 
 impl CircuitBuilder {
+    pub(crate) fn begin_instance(&mut self, ordinal: usize) {
+        self.sens_devices.card = Some(ordinal);
+        self.instance_rank += 1;
+        let path = self.instance_rank;
+        self.g.begin(path, 0);
+        self.q.begin(path, 0);
+    }
+
+    pub(crate) fn instance_rank(&self) -> usize {
+        self.g.path
+    }
+
+    pub(crate) fn has_netlist_instances(&self) -> bool {
+        self.instance_rank > 0
+    }
+
+    pub(crate) fn begin_control(&mut self, rank: usize) {
+        self.g.begin(rank, CONTROL);
+    }
+
+    pub(crate) fn finish_instances(&mut self) {
+        self.sens_devices.card = None;
+        self.g.begin(usize::MAX, EXTENSION);
+        self.q.begin(usize::MAX, EXTENSION);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1629,8 +1712,12 @@ impl CircuitBuilder {
         let conductances = counts.resistors + counts.vccs;
         self.linear_branches
             .reserve(conductances + 2 * kvl + counts.vcvs);
-        self.g.reserve(4 * (conductances + kvl) + 2 * counts.vcvs);
-        self.q.reserve(4 * counts.capacitors + counts.inductors);
+        self.g
+            .entries
+            .reserve(4 * (conductances + kvl) + 2 * counts.vcvs);
+        self.q
+            .entries
+            .reserve(4 * counts.capacitors + counts.inductors);
         self.resistors.reserve(counts.resistors);
         self.inductors.reserve(counts.inductors);
         self.capacitors.reserve(counts.capacitors);
@@ -1719,8 +1806,8 @@ impl CircuitBuilder {
         self.capacitors.reserve(c);
         self.caps.reserve(c);
         self.linear_branches.reserve(r);
-        self.g.reserve(4 * r);
-        self.q.reserve(4 * c);
+        self.g.entries.reserve(4 * r);
+        self.q.entries.reserve(4 * c);
     }
     pub fn share_names(&mut self, arena: Arc<crate::NameArena>) {
         self.names.share(arena);
@@ -1983,7 +2070,7 @@ impl CircuitBuilder {
         if r <= limit && p != GROUND && n != GROUND && self.valid_port_pair(p, n) {
             // Nonlinear terminals may be registered later.
             self.stiff_links
-                .push((index, self.linear_branches.len(), self.g.len()));
+                .push((index, self.linear_branches.len(), self.g.entries.len()));
         }
         self.stamp_vccs(p, n, p, n, g);
     }
@@ -2446,7 +2533,7 @@ impl CircuitBuilder {
             && !self.probe_stiff_links
             && !terminals.is_empty()
             && self.kvl.is_empty()
-            && self.q.is_empty()
+            && self.q.entries.is_empty()
             && self.arenas.is_empty()
             && self.diodes.is_empty()
             && self.switches.is_empty()
@@ -2503,7 +2590,12 @@ impl CircuitBuilder {
             let row = self.branch_kvl(p, n, None, None);
             self.kvl.last_mut().unwrap().control_term = Some(term);
             self.linear_branches[term] = (row, GROUND, row, GROUND, -r);
-            self.g[start..start + 4].copy_from_slice(&Self::quad(row, GROUND, row, GROUND, -r));
+            for (dst, term) in self.g.entries[start..start + 4]
+                .iter_mut()
+                .zip(Self::quad(row, GROUND, row, GROUND, -r))
+            {
+                dst.0 = term;
+            }
             self.resistor_branches.insert(index, row);
         }
     }
@@ -2815,11 +2907,28 @@ impl CircuitBuilder {
         self.source_bias.push(Some(value));
         Ok(())
     }
+    fn bind_source(&mut self) {
+        let path = self.g.path;
+        let kind = self.g.kind;
+        let ordinal = self
+            .source_keys
+            .last()
+            .filter(|key| (key.path, key.kind) == (path, kind))
+            .map_or(0, |key| key.ordinal + 2);
+        self.source_keys.push(StampKey {
+            path,
+            kind,
+            ordinal,
+        });
+    }
+
     pub fn current(&mut self, p: Node, n: Node, s: Source) {
+        self.bind_source();
         self.sources.push((n, p, s))
     }
     pub fn voltage(&mut self, p: Node, n: Node, s: Source) -> Node {
         let b = self.branch_kvl(p, n, None, Some(self.sources.len()));
+        self.bind_source();
         self.sources.push((b, GROUND, s));
         self.voltage_terminals.extend([p, n]);
         b
@@ -3367,6 +3476,7 @@ impl CircuitBuilder {
         }
         self.diode_instances
             .push(DiodeInstance::Standard(self.diodes.len()));
+        self.stamp_paths.junctions.push(self.g.path);
         self.diodes.push(Diode {
             charge_device,
             diffusion_only: area > 0. && cap.diffusion_only(),
@@ -3579,6 +3689,7 @@ impl CircuitBuilder {
         if damping {
             self.damping_devices.push(self.devices.len());
         }
+        self.stamp_paths.devices.push(self.g.path);
         self.devices.push(Device(d));
         self.devices.len() - 1
     }
@@ -3913,14 +4024,19 @@ impl CircuitBuilder {
         let mut flux = BTreeMap::<Node, Vec<(Node, f64)>>::new();
         for (row, col, q) in self
             .q
+            .entries
             .iter()
-            .copied()
+            .map(|&(entry, _)| entry)
             .chain(Self::mutual_flux(&self.windings))
         {
             flux.entry(row).or_default().push((col, -q));
         }
-        self.g.retain(|(row, ..)| !loops.contains_key(row));
-        self.q.retain(|(row, ..)| !loops.contains_key(row));
+        self.g
+            .entries
+            .retain(|((row, ..), _)| !loops.contains_key(row));
+        self.q
+            .entries
+            .retain(|((row, ..), _)| !loops.contains_key(row));
         self.kvl.retain(|law| {
             if !loops.contains_key(&law.row) {
                 return true;
@@ -4052,6 +4168,8 @@ impl CircuitBuilder {
                 .bind(&mut self, &control)
                 .map_err(|e| crate::netlist::located(loc.as_ref(), e))?;
         }
+        self.g.begin(usize::MAX, GENERATED);
+        self.q.begin(usize::MAX, GENERATED);
         if let Some(e) = self.names.failure.take() {
             return Err(e);
         }
@@ -4291,7 +4409,10 @@ impl CircuitBuilder {
         // Integrated chord equations already include their mutual flux.
         let flux =
             Self::mutual_flux(&self.windings).filter(|(row, ..)| !flux_loops.contains_key(row));
-        let q = assemble_entries::<true>(dim, self.q, flux)?;
+        self.q.begin(usize::MAX, MUTUAL);
+        self.q.extend(flux);
+        let q = self.q.assemble::<true>(dim)?;
+        drop(self.q);
         let mut pat = Matrix::frozen_pattern(dim, |i| q.row(i));
         let layouts = osdi::BoundLayout::collect(&self.arenas);
         let native = !layouts.is_empty();
@@ -4459,7 +4580,28 @@ impl CircuitBuilder {
             diffusion_rows,
             corners,
         };
-        let g = assemble_linear::<false>(dim, self.g)?;
+        // Both pins survive until after sorting, including opposite
+        // injections into a tied row. Sample each waveform just once.
+        let pin = |i: usize| {
+            let (p, n, _) = self.sources[i / 2];
+            if i.is_multiple_of(2) {
+                p
+            } else {
+                n
+            }
+        };
+        let source_slots = SlotMap::bind(
+            (0..2 * self.sources.len())
+                .filter(|&i| pin(i) != GROUND)
+                .collect(),
+            |i| {
+                let mut key = self.source_keys[i / 2];
+                key.ordinal += i % 2;
+                (pin(i), key)
+            },
+        )
+        .map_err(error)?;
+        let g = self.g.assemble::<false>(dim)?;
         // A Meyer input presents a load through its private rate equations
         // even though its gate has no nodal charge row. Only strengthen the
         // drain regularization when no gate, linear path or storage loads it.
@@ -4487,6 +4629,32 @@ impl CircuitBuilder {
                 }
             }
         }
+        // Preserve the unreduced G terms when they can interleave with a
+        // device tangent. Linear-only decks need just the once-folded G.
+        let flow = if self.instance_rank > 0
+            && (!self.devices.is_empty() || !self.diodes.is_empty())
+            && !native
+            && self.drivers.is_empty()
+            && self.switches.is_empty()
+            && self.channels.is_empty()
+            && self.tlines.is_empty()
+            && self.norton_ports.is_empty()
+            && self.delay_taps.is_empty()
+            && self.smooth.is_empty()
+            && self.transitions.is_empty()
+        {
+            Some(Arc::new(self.stamp_paths.bind(
+                &self.g.entries,
+                &source_slots,
+                &self.source_keys,
+                &self.devices,
+                &self.diodes,
+            )?))
+        } else {
+            None
+        };
+        drop(self.g);
+        let g = flow::Conductance::new(g, flow);
         let stateful = self.arenas.iter().any(osdi::needs_snapshot);
         // The LTE history starts with assembled rows, followed by each device's
         // compact local storage rows in scatter order.
@@ -4698,6 +4866,9 @@ impl CircuitBuilder {
                 .sources
                 .iter()
                 .any(|(_, _, s)| matches!(s, Source::Pulse(_) | Source::RepeatingPwl(_))),
+            netlist: self.instance_rank > 0,
+            source_slots,
+            bound_sources: self.sources.len(),
             sources: self.sources,
             source_bias: self.source_bias,
             diodes: self.diodes,
@@ -4774,7 +4945,7 @@ impl CircuitBuilder {
             let core = Arc::make_mut(&mut circuit.core);
             core.retire_plans();
             core.native_stamps.take();
-            core.g.copy_values(&g);
+            core.g.restamp(g);
             core.q.lin.copy_values(&q.lin);
             core.q.pat.copy_values(&q.pat);
             std::mem::swap(&mut core.q.lin, &mut q.lin);
@@ -5301,7 +5472,7 @@ struct Core {
     caps: Vec<(Node, Node)>,
     shorts: Vec<(Node, Node)>,
     names: crate::names::Nodes,
-    g: Matrix,
+    g: flow::Conductance,
     q: ChargeModel,
     traits: Traits,
     smooth: Vec<SmoothCurrent>,
@@ -5458,6 +5629,9 @@ struct DeviceLaws {
     has_negative_capacitance: bool,
     linear_branches: Vec<(Node, Node, Node, Node, f64)>,
     named_sources: BTreeMap<String, NamedSource>,
+    netlist: bool,
+    source_slots: SlotMap<Node>,
+    bound_sources: usize,
     sources: Vec<(Node, Node, Source)>,
     // Optional DC operating bias of an otherwise time-varying source.
     source_bias: Vec<Option<f64>>,
@@ -12365,6 +12539,8 @@ struct Workspace {
     drivers: Vec<[Slots; 2]>,
     diodes: Vec<Slots>,
     rhs: Vec<f64>,
+    flow: Option<flow::Bound>,
+    source_values: Vec<f64>,
     injection_tails: InjectionTails,
 }
 // Coordinate stencils are shared by assembly and structural diagnostics.
@@ -12441,7 +12617,7 @@ impl ContactStencils {
     // Assembly needs slots for every future drive. Only an InitialDc witness
     // can discard the open legs before merging them with other stamps.
     fn flow_pattern(&self, core: &Core, initial: Option<&Circuit>) -> Matrix {
-        let mut pattern = core.g.clone();
+        let mut pattern = Matrix::clone(&core.g);
         for (i, legs) in self.drivers.iter().enumerate() {
             let conductances = initial.map(|c| c.drivers[i].conductances(0.));
             for (side, st) in legs.iter().enumerate() {
@@ -12904,6 +13080,10 @@ impl Workspace {
             dc_leaves,
             dc_contacts,
             dc_reduced: false,
+            flow: core.g
+                .plan
+                .as_ref()
+                .map(|plan| plan.resolve(&pattern, core.diodes.len())),
             matrix: pattern,
             rc,
             stamped_coefficient: None,
@@ -12936,6 +13116,7 @@ impl Workspace {
             drivers,
             diodes,
             rhs: vec![0.; g.dim()],
+            source_values: vec![0.; core.bound_sources],
             injection_tails: InjectionTails::new(core),
         }
     }
@@ -13011,11 +13192,36 @@ impl Workspace {
         let perturb = eq.perturb();
         self.rhs.fill(0.);
         self.injection_tails.0.fill(0.);
+        for (i, dst) in self.source_values.iter_mut().enumerate() {
+            *dst = circuit.source_value(perturb, i, t, self.mode.analysis == Analysis::Tran);
+        }
+        let value = |i: usize| {
+            let v = self.source_values[i / 2];
+            if i.is_multiple_of(2) {
+                v
+            } else {
+                -v
+            }
+        };
+        if self.injection_tails.0.is_empty() {
+            for (row, sum) in circuit.core.source_slots.reduce(value) {
+                self.rhs[row.0] = sum;
+            }
+        } else {
+            // Floating-group projection also consumes the low words.
+            for (row, pins) in circuit.core.source_slots.groups() {
+                for &i in pins {
+                    self.injection_tails.add(&mut self.rhs, row, value(i));
+                }
+            }
+        }
         let mut add = |node, value| self.injection_tails.add(&mut self.rhs, node, value);
-        for (i, (p, n, _)) in circuit.core.sources.iter().enumerate() {
+        // FRA appends synthetic tones to a private replay after binding.
+        for i in circuit.core.bound_sources..circuit.core.sources.len() {
+            let (p, n, _) = circuit.core.sources[i];
             let v = circuit.source_value(perturb, i, t, self.mode.analysis == Analysis::Tran);
-            add(*p, v);
-            add(*n, -v);
+            add(p, v);
+            add(n, -v);
         }
         if self.mode.analysis == Analysis::Tran {
             for &(row, flux) in &circuit.trapped_flux {
@@ -13046,7 +13252,7 @@ impl Workspace {
         projected
     }
 
-    // Local terminal laws are independent. Scatter in netlist and terminal
+    // Local terminal laws are independent. Scatter in path and terminal
     // order only after joining, including on residual-only visits.
     fn evaluate_devices(
         &mut self,
@@ -13116,7 +13322,7 @@ impl Workspace {
             for batch in batches {
                 let indices = batch.each_ref().map(|(i, _)| i - start);
                 // Mixed devices (including Meyer gates) stay in their
-                // original slots. Scatter reads those slots in netlist order.
+                // original slots. Scatter reads those slots in path order.
                 for i in indices {
                     for (j, d) in part[cursor..i].iter_mut().enumerate() {
                         let dev = &*core.devices[start + cursor + j].0;
@@ -13383,7 +13589,8 @@ impl Workspace {
         // generic local buffers on transient Newton visits. The absolute
         // restamp still saves terminal currents for prepared_balance.
         let mos = &circuit.core.mos1_group;
-        let resist = mos.len() >= 4
+        let resist = self.flow.is_none()
+            && mos.len() >= 4
             && mos.len() == devices.len()
             && !circuit.core.traits.nl_charge
             && form != StampForm::Raw
@@ -13449,6 +13656,25 @@ impl Workspace {
             }
             self.dc_reduced = !self.dc_leaves.is_empty() || !self.dc_contacts.is_empty();
         }
+        // Projection and leaf elimination replace equations. For the
+        // original MNA rows gather independent and nonlinear forcing
+        // together, leaving G alone for the residual subtraction below.
+        let flow = circuit.core.g.plan.as_ref().filter(|_| {
+            !projected
+                && !self.dc_reduced
+                && circuit.core.bound_sources == circuit.core.sources.len()
+                && circuit.trapped_flux.is_empty()
+        });
+        if let Some(plan) = flow {
+            plan.offsets(
+                self.flow.as_mut().unwrap(),
+                (&circuit.core.diodes, &self.prepared),
+                &self.source_values,
+                x,
+                delta,
+                &mut self.rhs,
+            );
+        }
         // Sum the static coefficients before multiplying by x. Summing
         // rounded G*x terms can move an otherwise isolated return by mV.
         let floating_stage = projected && matches!(eq, Equation::Transient(..));
@@ -13485,7 +13711,9 @@ impl Workspace {
             && self.shorts.is_empty()
             && self.floating.is_none()
             && circuit.implicit_rows().is_empty();
-        let seed_rc = seed_delta && osdi::seed_charge(devices.len(), self.native.as_deref());
+        let seed_rc = flow.is_none()
+            && seed_delta
+            && osdi::seed_charge(devices.len(), self.native.as_deref());
         if let (true, Equation::Transient(k, _)) = (seed_rc, eq) {
             if let Err(e) = self.rc.stamp(entries, self.workers, |v, _, c| *v += k * c) {
                 self.constant_devices = None;
@@ -13493,62 +13721,67 @@ impl Workspace {
                 return;
             }
         }
-        // An ideal contact replaces its tied pin's KCL with a voltage
-        // constraint. Stamp conduction on that pin before the short merges
-        // the rows. Only untied junctions can reuse the projected Q slots.
-        for (d, slots) in circuit.core.diodes.iter().zip(&self.diodes) {
-            if floating_stage && d.projected_junction(&self.prepared).is_some() {
-                continue;
-            }
-            let v = voltage(x, d.p) - voltage(x, d.n);
-            let (_, i, g) = d.tangent(v);
-            let offset = if delta { -i } else { g * v - i };
-            slots.add(entries, g);
-            if floating_stage && !self.shorts.is_empty() {
-                self.injection_tails.add(&mut self.rhs, d.p, offset);
-                self.injection_tails.add(&mut self.rhs, d.n, -offset);
-            } else {
-                inject(&mut self.rhs, d.p, offset);
-                inject(&mut self.rhs, d.n, -offset);
-            }
-        }
-        #[cfg(any(test, feature = "profiling-counters"))]
-        let scatter = (!devices.is_empty()).then(|| crate::profiling::Phase::Scatter.enter());
-        if mos_delta {
-            // DiodeCharge has identically zero F and JF.
-            for (index, m) in mos {
-                let d = &self.prepared[*index];
-                PreparedDevice::scatter_delta::<4>(
-                    &m.terminals,
-                    &d.jf,
-                    &d.out.f,
-                    &d.out.jf,
-                    1.,
-                    entries,
-                    &mut self.rhs,
-                );
-            }
-        } else if resist {
-            for ((_, m), d) in mos.iter().zip(&mut self.prepared) {
-                d.stamp_resist(m, x, delta, entries, &mut self.rhs);
-            }
+        if let Some(plan) = flow {
+            plan.jacobian(self.flow.as_ref().unwrap(), &self.prepared, entries);
+            self.limited = self.prepared.iter().any(|d| d.flags.limited);
         } else {
-            for (dev, prepared) in devices.iter().zip(&self.prepared) {
-                self.limited |= prepared.flags.limited;
-                prepared.scatter(
-                    dev.0.nodes(),
-                    &prepared.jf,
-                    &prepared.out.f,
-                    delta,
-                    &prepared.out.jf,
-                    1.,
-                    entries,
-                    &mut self.rhs,
-                );
+            // An ideal contact replaces its tied pin's KCL with a voltage
+            // constraint. Stamp conduction on that pin before the short merges
+            // the rows. Only untied junctions can reuse the projected Q slots.
+            for (d, slots) in circuit.core.diodes.iter().zip(&self.diodes) {
+                if floating_stage && d.projected_junction(&self.prepared).is_some() {
+                    continue;
+                }
+                let v = voltage(x, d.p) - voltage(x, d.n);
+                let (_, i, g) = d.tangent(v);
+                let offset = if delta { -i } else { g * v - i };
+                slots.add(entries, g);
+                if floating_stage && !self.shorts.is_empty() {
+                    self.injection_tails.add(&mut self.rhs, d.p, offset);
+                    self.injection_tails.add(&mut self.rhs, d.n, -offset);
+                } else {
+                    inject(&mut self.rhs, d.p, offset);
+                    inject(&mut self.rhs, d.n, -offset);
+                }
             }
+            #[cfg(any(test, feature = "profiling-counters"))]
+            let scatter = (!devices.is_empty()).then(|| crate::profiling::Phase::Scatter.enter());
+            if mos_delta {
+                // DiodeCharge has identically zero F and JF.
+                for (index, m) in mos {
+                    let d = &self.prepared[*index];
+                    PreparedDevice::scatter_delta::<4>(
+                        &m.terminals,
+                        &d.jf,
+                        &d.out.f,
+                        &d.out.jf,
+                        1.,
+                        entries,
+                        &mut self.rhs,
+                    );
+                }
+            } else if resist {
+                for ((_, m), d) in mos.iter().zip(&mut self.prepared) {
+                    d.stamp_resist(m, x, delta, entries, &mut self.rhs);
+                }
+            } else {
+                for (dev, prepared) in devices.iter().zip(&self.prepared) {
+                    self.limited |= prepared.flags.limited;
+                    prepared.scatter(
+                        dev.0.nodes(),
+                        &prepared.jf,
+                        &prepared.out.f,
+                        delta,
+                        &prepared.out.jf,
+                        1.,
+                        entries,
+                        &mut self.rhs,
+                    );
+                }
+            }
+            #[cfg(any(test, feature = "profiling-counters"))]
+            drop(scatter);
         }
-        #[cfg(any(test, feature = "profiling-counters"))]
-        drop(scatter);
         if let Some(native) = &mut self.native {
             let gmin = circuit.core.gmin;
             let mode = self.mode.with_sources(perturb);
@@ -13583,6 +13816,8 @@ impl Workspace {
             }
         }
         let entries = self.matrix.entries_mut();
+        // Gmin stepping is a per-iteration shunt. Add it after the flow
+        // fold, without changing the bound linear conductance.
         if perturb.g != 0. {
             for i in circuit.dc_shunts(perturb) {
                 let k = self.voltage_slots[i.0];

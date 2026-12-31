@@ -111,6 +111,7 @@ impl Circuit {
                 hz,
                 &mut rhs,
                 Factors::Pivoted(&mut lane),
+                &matrix,
             )
         };
         let at = |root: StabilityPoint| -> Result<StbMismatchPoint> {

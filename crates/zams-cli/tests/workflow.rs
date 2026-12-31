@@ -2711,9 +2711,14 @@ fn issue_1248_ngspice_verifies_named_bjt_area() {
         return;
     }
     let f = Fixture::new();
+    // Keep the load after both Q1 and X1.Q1 in assembly order so the
+    // bitwise comparison isolates area syntax from summation order.
     let deck = "BJT follower
 V1 in 0 SIN(0.8 0.1 1meg)
-R1 in out 200
+.subckt link a b
+R1 a b 200
+.ends
+Xr in out link
 C1 out 0 50p
 Q1 out out 0 qm 2
 .model qm NPN(bf=100)
@@ -4952,8 +4957,12 @@ fn uic_vbic_retry_names_the_device() {
         return;
     }
     let f = Fixture::new();
+    // Forward-bias N1 enough to exercise the retry on Rev. 3.1. A quiet
+    // N2 comes first in the source but follows N1 in the native arena.
     let deck = include_str!("../../zams-solve/tests/support/v0161/vbic4.sp")
-        .replace("pre_osdi osdi/vbic_1p3.osdi\n", "");
+        .replace("pre_osdi osdi/vbic_1p3.osdi\n", "")
+        .replace("v(b)=0.8", "v(b)=0.85")
+        .replace("N1 c b", "N2 0 0 0 0 dut\nN1 c b");
     fs::write(f.0.join("bench.sp"), deck).unwrap();
     let run = f.run(&[
         "sim",
@@ -4966,7 +4975,7 @@ fn uic_vbic_retry_names_the_device() {
     let log = String::from_utf8(run.stderr).unwrap();
     assert!(run.status.success(), "{log}");
     assert_eq!(
-        log.matches("OSDI n1 (instance 0) uic jump failed").count(),
+        log.matches("OSDI n1 (instance 1) uic jump failed").count(),
         1,
         "{log}"
     );
@@ -9089,9 +9098,9 @@ R2 silent 0 1k
         let f = Fixture::new();
         fs::write(f.0.join("bench.sp"), DECK).unwrap();
         let ordinary = fail(&f, &[]);
-        // Golden CSV and postmortem bytes from rc/v0.70.0.
+        // Original CSV and canonical-row postmortem bytes.
         assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stdout), 0x94c6a4cc179b2a71);
-        assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stderr), 0xada3946d58f3a75a);
+        assert_eq!(fnv1a(FNV_OFFSET, &ordinary.stderr), 0xd259903ad114620e);
         let last = "0.0000000014999999999998492";
         let reference = fail(
             &f,
@@ -9150,9 +9159,9 @@ R2 silent 0 1k
         assert!(json.ends_with(concat!(
             r#""residuals":[{"equation_index":4,"name":"bad","residual":-2,"dx":2,"ratio":2000000000000},"#,
             r#"{"equation_index":5,"name":"tied","residual":-2,"dx":2,"ratio":2000000000000},"#,
-            r#"{"equation_index":0,"name":"in","residual":-0.00000000000000000002710505431213761,"dx":0,"ratio":0.00000002710505431213761},"#,
-            r#"{"equation_index":1,"name":"i(vbias)","residual":-0,"dx":0,"ratio":0},"#,
-            r#"{"equation_index":2,"name":"out","residual":-0,"dx":0,"ratio":0}]}"#,
+            r#"{"equation_index":0,"name":"in","residual":-0,"dx":0,"ratio":0},"#,
+            r#"{"equation_index":1,"name":"out","residual":-0,"dx":0,"ratio":0},"#,
+            r#"{"equation_index":2,"name":"silent","residual":-0,"dx":0,"ratio":0}]}"#,
             "\n"
         )), "{json}");
 

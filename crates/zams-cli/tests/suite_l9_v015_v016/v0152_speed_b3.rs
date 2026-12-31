@@ -147,7 +147,7 @@ fn mx_requires_an_instantiated_bsim4_adapter_and_honors_tral_on() {
 }
 
 // The fast wire poles trigger ringing probes during the switching edges.
-// Step counts and trajectory hashes below are from v0.15.1 on x86-64 Linux with glibc.
+// Keep the v0.15.1 step counts and the canonical trajectory hashes on x86-64 Linux with glibc.
 const STIFF_CHAIN: &str = "Stiff RC inverter chain
 .model n nmos(level=1 vto=0.5 kp=200u lambda=0.05)
 .model p pmos(level=1 vto=-0.5 kp=80u lambda=0.05)
@@ -214,7 +214,7 @@ fn liberal_cx_preserves_ungated_rc_accuracy() {
         // Preserve the original scalar when overriding the LTE budget.
         &["--errpreset", "liberal", "--reltol", "1e-4"],
         "610",
-        "cce8862c4ee79844",
+        "f9d4aee6e5fd9768",
         0.0003,
     );
 }
@@ -235,8 +235,8 @@ fn moderate_mx_preserves_ungated_rc_trajectory() {
     check_stiff_chain(
         &[&mx[..], &["--tral", "off"]].concat(),
         "300",
-        "6df1d152d9118cb0",
+        "0f01d14483532e92",
         0.0015,
     );
-    check_stiff_chain(&mx, "300", "6df1d152d9118cb0", 0.0015);
+    check_stiff_chain(&mx, "300", "0f01d14483532e92", 0.0015);
 }

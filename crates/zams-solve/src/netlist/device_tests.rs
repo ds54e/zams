@@ -983,9 +983,12 @@ fn semiconductor_capacitors_use_local_tnom_unless_overridden() -> Result<()> {
     let template = crate::SpiceTemplate::from_stream(text.lines().map(|s| (s, None)))?;
     for deck in [template.point(0)?, template.point_flat(0)?] {
         let c = deck.builtin_builder()?.build()?;
-        let caps = c.history_capacitors();
+        // C7 and X1.C1 now share one redundant history stencil. Check
+        // all seven physical values, including both copies of that stamp.
+        let caps = c.fixed_capacitors();
         assert_eq!(caps.len(), 7);
-        for (cap, tnom) in caps.iter().zip([25., 30., 40., 60., 25., 40., 25.]) {
+        assert_eq!(c.history_capacitors().len(), 6);
+        for (cap, tnom) in caps.iter().zip([25., 25., 30., 40., 60., 25., 40.]) {
             assert_eq!(cap.2, 1e-12 * (1. + 0.005 * (27. - tnom)));
         }
     }

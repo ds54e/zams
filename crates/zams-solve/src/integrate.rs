@@ -7787,11 +7787,14 @@ impl Simulator {
         self.circuit.native_exact_step(false);
         self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {
+            use crate::api::AmsError::{ProtocolViolation, TransientLandingLimit};
             if !crate::circuit::is_fatal_osdi_error(cause)
                 && !crate::circuit::is_storage_error(cause)
             {
-                if let (Some(failure), crate::api::AmsError::ProtocolViolation(message)) =
-                    (storage_failure, &mut *cause)
+                if let (
+                    Some(failure),
+                    ProtocolViolation(message) | TransientLandingLimit(message),
+                ) = (storage_failure, &mut *cause)
                 {
                     message.push_str(&format!("\n{failure}"));
                 }
@@ -7802,7 +7805,7 @@ impl Simulator {
             self.circuit.clear_stage_tangent();
             self.circuit.restore_rejected_trial(&self.accepted.native)?;
             if self.stats.rejected > prior_rejected {
-                if let crate::api::AmsError::ProtocolViolation(message) = cause {
+                if let ProtocolViolation(message) | TransientLandingLimit(message) = cause {
                     use std::fmt::Write;
                     write!(
                         message,
@@ -9698,7 +9701,7 @@ impl Simulator {
             });
             return Ok((s, events.crossings));
         }
-        Err(error("transient landing iteration limit"))
+        Err(crate::api::AmsError::TransientLandingLimit(String::new()))
     }
     /// Deliver FINAL_STEP at the accepted end of an analysis. Calls to
     /// step and advance may stop at intermediate communication points.

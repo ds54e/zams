@@ -1434,10 +1434,6 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
 mod json;
 
 #[cfg(test)]
-#[path = "../../zams-osdi/tests/support/native.rs"]
-mod native;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -1724,8 +1720,8 @@ mod tests {
         let (_dir, mut flags) = rail("R1 n0 load 10 W=1u layer=M1\n")?;
         flags.remove("--solver");
         flags.insert("--thermal-audit".into(), String::new());
-        let model = native::build_dir().join("et.osdi");
-        native::compile(
+        let model = crate::native_fixture::build_dir().join("et.osdi");
+        crate::native_fixture::compile(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_et.c"),
             &model,
             &[],

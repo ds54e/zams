@@ -500,6 +500,8 @@ pub(in crate::netlist) struct Expansion {
 }
 
 pub(in crate::netlist) struct ElementView<'a> {
+    pub ordinal: usize,
+    pub cap_index: usize,
     pub path: u32,
     pub literal: Option<f64>,
     pub name: &'a str,
@@ -711,23 +713,58 @@ impl Expansion {
         &self,
         flat: &[SpiceElement],
         builder: &mut CircuitBuilder,
+        legacy_checkpoint_order: bool,
         mut f: impl FnMut(&mut CircuitBuilder, ElementView) -> Result<()>,
     ) -> Result<()> {
         // Many runs can share one port. Distinct symbols give a lower bound
         // on the number of (defining path, symbol) bindings.
         let mut ports = HashMap::with_capacity(self.symbols.len());
-        let max_slots = self
-            .templates
-            .iter()
-            .map(|t| t.terminals.len())
-            .max()
-            .unwrap_or(0);
-        let mut slots = Vec::with_capacity(max_slots);
         let mut nodes = Vec::new();
         let mut args = Vec::new();
-        for segment in self.segments(flat) {
-            match segment {
-                Segment::Flat(e) => {
+        // A run can straddle flat cards or another run in lexical order.
+        // Sort handles, keeping shared arguments and connectivity in the IR.
+        // The original ordinal indexes AC metadata and never breaks a tie.
+        // Bind a disjoint slice per run, even for instances of the same
+        // template. Interleaved names can switch runs on every card.
+        let mut total = 0;
+        let segments: Vec<_> = self
+            .segments(flat)
+            .map(|part| {
+                let start = total;
+                if let Segment::Bound(_, t, _) = &part {
+                    total += t.terminals.len();
+                }
+                (part, start)
+            })
+            .collect();
+        let mut order = Vec::with_capacity(flat.len() + self.element_count);
+        let mut paths = String::new();
+        let mut cap_index = 0;
+        for (segment, (part, _)) in segments.iter().enumerate() {
+            let (prefix, count) = match part {
+                Segment::Flat(_) => (String::new(), 1),
+                Segment::Bound(run, t, _) => (self.paths.qualify(run.path, ""), t.len()),
+            };
+            for i in 0..count {
+                let (local, kind) = match part {
+                    Segment::Flat(e) => (e.name.as_str(), e.kind),
+                    Segment::Bound(_, t, _) => (t.name(i), t.kind(i)),
+                };
+                let start = paths.len();
+                paths.push_str(&prefix);
+                paths.push_str(local);
+                order.push((start..paths.len(), segment, i, order.len(), cap_index));
+                cap_index += usize::from(kind == 'c');
+            }
+        }
+        if !legacy_checkpoint_order {
+            order.sort_unstable_by(|a, b| paths[a.0.clone()].cmp(&paths[b.0.clone()]));
+        }
+        drop(paths);
+        let mut slots = vec![None; total];
+        for (_, segment, i, ordinal, cap_index) in order {
+            match segments[segment] {
+                (Segment::Flat(e), _) => {
                     nodes.clear();
                     nodes.extend(
                         e.nodes
@@ -739,6 +776,8 @@ impl Expansion {
                     f(
                         builder,
                         ElementView {
+                            ordinal,
+                            cap_index,
                             path: 0,
                             literal: None,
                             name: &e.name,
@@ -751,82 +790,71 @@ impl Expansion {
                         },
                     )?;
                 }
-                Segment::Bound(run, t, params) => {
+                (Segment::Bound(run, t, params), base) => {
                     let mut name = self.paths.qualify(run.path, "");
                     let prefix_len = name.len();
-                    slots.clear();
-                    slots.resize(t.terminals.len(), None);
-                    // Packed runs share one file. Lend its line to the
-                    // stamp and only clone it for the first use of a slot.
-                    let mut site = t.rc.as_ref().and_then(|rc| rc.location(0));
-                    for (i, pins) in t.devices() {
-                        let location = if let Some(rc) = &t.rc {
-                            if let Some(loc) = &mut site {
-                                loc.line = rc.line[i] as usize;
-                            }
-                            site.as_ref()
-                        } else {
-                            t.locations[i].as_ref()
-                        };
-                        // Allocate on first use, never ahead of an intervening
-                        // branch or native internal row. Ports can refer to any
-                        // ancestor, so cache by defining path AND symbol.
-                        nodes.clear();
-                        for &pin in pins {
-                            let slot = pin as usize;
-                            let first = slots[slot].is_none();
-                            let node =
-                                *slots[slot].get_or_insert_with(|| match &t.terminals[slot] {
-                                    Terminal::Port(port) => {
-                                        let binding = self.binding(run, *port);
-                                        *ports.entry(binding).or_insert_with(|| {
-                                            builder.node(&self.port_name(binding))
-                                        })
-                                    }
-                                    Terminal::Global(label) => builder.node(label),
-                                    Terminal::Interned(id) => {
-                                        name.truncate(prefix_len);
-                                        name.push_str(t.rc.as_ref().unwrap().nodes.name(*id));
-                                        builder.node(&name)
-                                    }
-                                    Terminal::Local(label) => {
-                                        name.truncate(prefix_len);
-                                        name.push_str(label);
-                                        builder.node(&name)
-                                    }
-                                });
-                            // Unpacked runs can mix generated and located
-                            // cards, so an earlier pin may have no site.
-                            if (first || t.rc.is_none()) && node != crate::GROUND {
-                                if let Some(loc) = location {
-                                    builder.record_source_line(node, loc.clone());
+                    let pins = match &t.rc {
+                        Some(rc) => rc.pins[i].as_slice(),
+                        None => &t.pins[t.offsets[i] as usize..t.offsets[i + 1] as usize],
+                    };
+                    let site = t.location(i);
+                    let location = site.as_ref();
+                    // Cache by defining path AND symbol. Ports can refer
+                    // to any ancestor and can collapse multiple pins.
+                    nodes.clear();
+                    for &pin in pins {
+                        let slot = pin as usize;
+                        let node =
+                            *slots[base + slot].get_or_insert_with(|| match &t.terminals[slot] {
+                                Terminal::Port(port) => {
+                                    let binding = self.binding(run, *port);
+                                    *ports
+                                        .entry(binding)
+                                        .or_insert_with(|| builder.node(&self.port_name(binding)))
                                 }
-                            }
-                            nodes.push(node);
+                                Terminal::Global(label) => builder.node(label),
+                                Terminal::Interned(id) => {
+                                    name.truncate(prefix_len);
+                                    name.push_str(t.rc.as_ref().unwrap().nodes.name(*id));
+                                    builder.node(&name)
+                                }
+                                Terminal::Local(label) => {
+                                    name.truncate(prefix_len);
+                                    name.push_str(label);
+                                    builder.node(&name)
+                                }
+                            });
+                        // Lexical order need not match physical line order.
+                        // Cache the node identity, but visit every location.
+                        if let Some(loc) = location {
+                            builder.record_source_line(node, loc.clone());
                         }
-                        name.truncate(prefix_len);
-                        name.push_str(t.name(i));
-                        args.clear();
-                        if let Some(rc) = &t.rc {
-                            args.push(rc.text(i));
-                        } else {
-                            args.extend(params.args[i].iter().map(String::as_str));
-                        }
-                        f(
-                            builder,
-                            ElementView {
-                                path: run.path,
-                                literal: t.rc.as_ref().map(|rc| rc.value[i]),
-                                name: &name,
-                                kind: t.kind(i),
-                                nodes: &nodes,
-                                args: &args,
-                                location,
-                                ac: params.ac.get(i).copied().flatten(),
-                                multiplier: params.multipliers.get(i).copied().unwrap_or(1.),
-                            },
-                        )?;
+                        nodes.push(node);
                     }
+                    name.truncate(prefix_len);
+                    name.push_str(t.name(i));
+                    args.clear();
+                    if let Some(rc) = &t.rc {
+                        args.push(rc.text(i));
+                    } else {
+                        args.extend(params.args[i].iter().map(String::as_str));
+                    }
+                    f(
+                        builder,
+                        ElementView {
+                            ordinal,
+                            cap_index,
+                            path: run.path,
+                            literal: t.rc.as_ref().map(|rc| rc.value[i]),
+                            name: &name,
+                            kind: t.kind(i),
+                            nodes: &nodes,
+                            args: &args,
+                            location,
+                            ac: params.ac.get(i).copied().flatten(),
+                            multiplier: params.multipliers.get(i).copied().unwrap_or(1.),
+                        },
+                    )?;
                 }
             }
         }
@@ -1039,6 +1067,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_rc_reports_earliest_terminal_line_in_either_name_order() -> Result<()> {
+        for (first, last) in [("R9", "R2"), ("R2", "R9")] {
+            let mut text = String::new();
+            for i in 1..=super::super::PACK_THRESHOLD {
+                match i {
+                    5 => writeln!(text, "{first} a c 1k"),
+                    10 => writeln!(text, "{last} a b 2k"),
+                    _ => writeln!(text, "C{i} b 0 1p"),
+                }
+                .unwrap();
+            }
+            let deck = located_template(&text)?.point(0)?;
+            assert_eq!(deck.expansion.runs.len(), 1);
+            assert!(deck.expansion.templates[0].rc.is_some());
+            let circuit = deck.builtin_builder()?.build()?;
+            let a = circuit.node("a").unwrap().0;
+            let witness = crate::StructuralSingularity {
+                unmatched: a,
+                columns: vec![a],
+                rows: vec![],
+            };
+            let report = circuit.structural_origins(&witness, crate::ConstraintAnalysis::Dc, 0.);
+            assert!(report.contains("terminal at array.sp:5)"), "{report}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_interleaved_pex_runs_keep_distinct_terminal_bindings() -> Result<()> {
+        // Each run uses different local indices for the same ladder.
+        // Zero-padded names alternate runs at every R and C stamp.
+        let mut text = String::new();
+        const N: usize = 2048;
+        for parity in 0..2 {
+            if parity == 1 {
+                writeln!(text, "Vdrive n0 0 1").unwrap();
+            }
+            for i in (parity..N).step_by(2) {
+                let j = i + 1;
+                writeln!(text, "R{i:06} n{i} n{j} 1\nC{i:06} n{j} 0 1f").unwrap();
+            }
+        }
+        let deck = located_template(&text)?.point(0)?;
+        assert_eq!(deck.expansion.runs.len(), 2);
+        assert!(deck.expansion.templates.iter().all(|t| t.rc.is_some()));
+        let mut builder = deck.builtin_builder()?;
+        assert_eq!(builder.resistor_count(), N);
+        let end = builder.existing_node(&format!("n{N}")).unwrap();
+        builder.resistor(end, crate::GROUND, N as f64);
+        let c = builder.build()?;
+        let x = c.dc(0., &Backend::Sparse)?;
+        assert!((x[end.0] - 0.5).abs() < 1e-9);
+        Ok(())
     }
 
     #[test]
@@ -1829,11 +1913,13 @@ mod tests {
         }
         hierarchy.push_str("Xa p level0\nXb p level0 gain={gain+1}");
         let mut flat = String::from("V1 p 0 1\n");
-        for start in [5, 100] {
+        // Preserve the independent flat oracle's card sequence. Assign
+        // names so that Rlocal precedes Xnext at each scope when folded.
+        for (cell, start) in [5, 100].into_iter().enumerate() {
             let deepest = start + DEPTH - 1;
-            writeln!(flat, "Rleaf{start} p 0 {}", 3 + 200 + 201).unwrap();
+            writeln!(flat, "R{cell}leaf p 0 {}", 3 + 200 + 201).unwrap();
             for gain in (start..=deepest).rev() {
-                writeln!(flat, "R{gain} p 0 {gain}").unwrap();
+                writeln!(flat, "R{cell}{:02} p 0 {gain}", gain - start).unwrap();
             }
         }
         check_flat_reference(&hierarchy, &flat)

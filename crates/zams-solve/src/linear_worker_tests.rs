@@ -2309,11 +2309,11 @@ fn nearly_consistent_rhs_does_not_mask_rank_loss() {
 
 #[test]
 fn direct_star_rejects_cancelled_rail_in_spice_op() -> Result<()> {
-    let mut deck = String::from("* cancelled rail\nRpos rail 0 0.1\n");
+    let mut deck = String::from("* cancelled rail\nRpos bus 0 0.1\n");
     for i in 1..=32 {
-        deck.push_str(&format!("R{i} rail n{i} 5\n"));
+        deck.push_str(&format!("R{i} bus n{i} 5\n"));
     }
-    deck.push_str("Gneg rail 0 rail 0 -10\nI0 0 rail 1m\nI1 0 n1 100m\n.end");
+    deck.push_str("Gneg bus 0 bus 0 -10\nI0 0 bus 1m\nI1 0 n1 100m\n.end");
     let c = crate::parse_netlist(&deck)?;
     let (a, _) = c.jacobians(0., &c.initial())?;
     assert!(matches!(

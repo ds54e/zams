@@ -196,22 +196,22 @@ fn ax_static_qr_rejects_mixed_unsupported_laws() {
 fn ax_static_qr_preset_isolation_matches_87aae2e1() {
     let dir = fixture::build_dir();
     let deck = controlled_load("Cg out 0 Q='100f*(x+v(ctl)*v(ctl))'\nRg out 0 R='1k+200*v(ctl)'");
-    // Reproduce the original VX golden at its historical effective 12 ps.
+    // Pin the canonical VX trajectory at the historical effective 12 ps.
     // Also pin the same circuit at the declared 2 ps below.
     fs::write(dir.join("dut.sp"), deck.replace("0 2p", "0 12p")).unwrap();
     let (_, legacy) = success(run(&dir, "vx", 1, &[]));
     assert_eq!(field(&legacy, "reduced_newton_active="), "false");
-    assert_eq!(field(&legacy, "trajectory_hash="), "d110023d4a9ca89a");
+    assert_eq!(field(&legacy, "trajectory_hash="), "57651429bd601846");
     fs::write(dir.join("dut.sp"), deck).unwrap();
     // Hash all accepted states, including the unobserved passive voltage.
     for (preset, options, hash) in [
-        ("cx", &[][..], "4028ed29d042981a"),
-        ("cx", &["--reduced-newton", "on"], "4028ed29d042981a"),
-        ("mx", &[], "d110023d4a9ca89a"),
-        ("vx", &[], "694a6e266f90406a"),
-        ("ax", &["--reduced-newton", "on"], "3fcfb1ba2184f609"),
-        ("ax", &["--reduced-newton", "off"], "b582ba93ada9dbf1"),
-        ("ax", &["--tral", "on"], "b582ba93ada9dbf1"),
+        ("cx", &[][..], "031d4dd243129ff9"),
+        ("cx", &["--reduced-newton", "on"], "031d4dd243129ff9"),
+        ("mx", &[], "57651429bd601846"),
+        ("vx", &[], "91cce05afe96b678"),
+        ("ax", &["--reduced-newton", "on"], "e85e4932bf6aaffb"),
+        ("ax", &["--reduced-newton", "off"], "c016168397697cca"),
+        ("ax", &["--tral", "on"], "c016168397697cca"),
     ] {
         let (_, log) = success(run(&dir, preset, 1, options));
         let active = preset == "ax" && options == ["--reduced-newton", "on"];
@@ -229,7 +229,7 @@ fn ax_static_qr_preset_isolation_matches_87aae2e1() {
     // AX now retains its step policy independently of reduced Newton.
     // Pin both the AX and unpruned CX sensitivities on their own grids.
     for (preset, expected) in [
-        ("ax", "-0.000016568104129294107"),
+        ("ax", "-0.00001656810412929411"),
         ("cx", "-0.000016568104140846687"),
     ] {
         let (sens, _) = success(
@@ -264,7 +264,7 @@ fn ax_static_qr_preset_isolation_matches_87aae2e1() {
     let hash = field(&log, "trajectory_hash=");
     assert_ne!(hash, "unavailable");
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    assert_eq!(hash, "5bea531865eedeaa");
+    assert_eq!(hash, "12ea557c77f25e14");
     let (_, legacy) = success(run(&dir, "ax", 4, &["--tral", "on"]));
     assert_eq!(hash, field(&legacy, "trajectory_hash="));
 }
@@ -324,12 +324,12 @@ Vin in 0 PWL(0 0 1n 0.1)
 fn legacy_trajectories_match_base0_and_vx_is_explicit() {
     let dir = fixture::build_dir();
     fs::write(dir.join("dut.sp"), CAPACITORS).unwrap();
-    // Complete accepted-state hashes from 5d02241e on this deterministic
+    // Canonical accepted-state hashes on this deterministic
     // linear deck. No reliance on text precision or an installed reference.
     for (preset, expected) in [
-        ("cx", "62ac125ea4ee4bcb"),
-        ("ax", "c6e2c266f92ac3f2"),
-        ("mx", "abeca3f434e31b16"),
+        ("cx", "8d9f12c2507bf8b2"),
+        ("ax", "06d4718f4560a2f1"),
+        ("mx", "4e71dafc5112d19d"),
     ] {
         let (_, log) = success(run(&dir, preset, 1, &[]));
         assert_eq!(field(&log, "trajectory_hash="), expected, "{preset}");
@@ -337,7 +337,7 @@ fn legacy_trajectories_match_base0_and_vx_is_explicit() {
     }
     let (a, log) = success(run(&dir, "vx", 1, &[]));
     assert_eq!(field(&log, "dormant_evals="), "0");
-    assert_eq!(field(&log, "trajectory_hash="), "c6e2c266f92ac3f2");
+    assert_eq!(field(&log, "trajectory_hash="), "06d4718f4560a2f1");
     assert_eq!(a, success(run(&dir, "ax", 1, &[])).0);
     // Without an explicit TMAX, VX and MX share both the scaled step
     // ceiling and the edge-resolution reference.
@@ -362,7 +362,7 @@ fn vx_rejects_incompatible_flags_and_deck_noise() {
     fs::write(dir.join("dut.sp"), CAPACITORS).unwrap();
     let (_, log) = success(run(&dir, "vx", 1, &["--reduced-newton", "off"]));
     assert_eq!(field(&log, "reduced_newton_active="), "false");
-    assert_eq!(field(&log, "trajectory_hash="), "9ca9be41f0b5a885");
+    assert_eq!(field(&log, "trajectory_hash="), "78544eeccb25444d");
     let retired = run(&dir, "vx", 1, &["--reduced-newton", "auto"]);
     assert_eq!(retired.status.code(), Some(2));
     assert!(

@@ -5913,8 +5913,8 @@ fn solve_constraints(
         col_rows
     };
     let incidence = || index_rows(&original);
-    let residual = |x: &[f64]| {
-        let mut rows = original.clone();
+    let residual = |original: &[ConstraintRow], x: &[f64]| {
+        let mut rows = original.to_vec();
         for (row, rhs, _) in &mut rows {
             // Accumulate both the product error and the addition error
             // before solving for the correction in physical units.
@@ -5937,7 +5937,8 @@ fn solve_constraints(
         // femtofarad row. Use equilibrated pivots for refinement too.
         let mut x = equilibrated_jump(original.clone(), col_rows, required.end, false)?;
         for _ in 0..2 {
-            let correction = equilibrated_jump(residual(&x), incidence(), required.end, false)?;
+            let correction =
+                equilibrated_jump(residual(&original, &x), incidence(), required.end, false)?;
             for (v, d) in x.iter_mut().zip(correction) {
                 *v += d;
             }
@@ -5947,7 +5948,9 @@ fn solve_constraints(
         // including on the tangent used to approach the final bias.
         let mut err = constraint_error(&original, &x);
         if err > 0. {
-            if let Ok(delta) = equilibrated_jump(residual(&x), incidence(), required.end, true) {
+            if let Ok(delta) =
+                equilibrated_jump(residual(&original, &x), incidence(), required.end, true)
+            {
                 let y: Vec<_> = x.iter().zip(delta).map(|(v, d)| v + d).collect();
                 let next = constraint_error(&original, &y);
                 if next < err {
@@ -6001,7 +6004,12 @@ fn solve_constraints(
             // Refine only after both pivot orders failed verification. Keep
             // the original free-variable gauge and recheck every original row.
             for _ in 0..2 {
-                let delta = eliminate(residual(&x), incidence(), required.clone(), false)?;
+                let delta = eliminate(
+                    residual(&original, &x),
+                    incidence(),
+                    required.clone(),
+                    false,
+                )?;
                 for (v, d) in x.iter_mut().zip(delta) {
                     *v += d;
                 }
@@ -6066,6 +6074,30 @@ fn solve_constraints(
         {
             if constraint_error(&original, &y) == 0. {
                 return Ok(y);
+            }
+        }
+    }
+    // A small winding or charge equation can be lost beneath a much
+    // larger pivot. Correct the residual in the original units and
+    // accept only after checking every original row.
+    if jump_kcl.is_some() && required.end <= ORDERED_CONSTRAINT_LIMIT {
+        for alternate in [false, true] {
+            let mut y = x.clone();
+            for _ in 0..2 {
+                let Ok(correction) = eliminate_ordered(
+                    residual(&original, &y),
+                    index_rows(&original),
+                    required.clone(),
+                    alternate,
+                ) else {
+                    break;
+                };
+                for (v, d) in y.iter_mut().zip(correction) {
+                    *v += d;
+                }
+                if constraint_error(&original, &y) == 0. {
+                    return Ok(y);
+                }
             }
         }
     }
@@ -7046,6 +7078,24 @@ mod markowitz_jump_tests {
             JumpSolve::Strict,
         )?;
         Ok([x[0], x[1], x[n]])
+    }
+
+    #[test]
+    fn small_jump_refinement_recovers_the_weak_row_and_rejects_conflicts() -> Result<()> {
+        // The first two constraints mix a unit state with two 10 fA
+        // currents. Subtracting the large terms loses the current sum.
+        let mut rows = vec![
+            (BTreeMap::from([(0, 0.1), (2, 0.1)]), 0.100000000000001, 0.),
+            (BTreeMap::from([(1, 0.1), (2, 1e-12)]), 1.001e-12, 0.),
+            (BTreeMap::from([(0, 1.), (1, 1.)]), 2e-14, 0.),
+        ];
+        let solve = |rows| jump_state_and_rates(rows, 3, true, &[], 0., 0., JumpSolve::Strict);
+        let x = solve(rows.clone())?;
+        assert!((x[0] + x[1] - 2e-14).abs() < 1e-24);
+        assert_eq!(x[2], 1.);
+        rows.push((rows[2].0.clone(), 3e-14, 0.));
+        assert!(solve(rows).is_err());
+        Ok(())
     }
 
     #[test]

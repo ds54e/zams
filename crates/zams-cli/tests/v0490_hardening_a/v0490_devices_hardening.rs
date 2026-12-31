@@ -273,12 +273,23 @@ fn control_lookup_and_switch_scaling_errors_identify_the_card() {
 fn dc_multiplier_and_area_match_explicit_parallel_devices() {
     let b = Bench::new();
     // Remove the per-junction numerical shunt to isolate physical area scaling.
-    let bias = format!("Vin in 0 .45\nVs s 0 1\nRs s 0 2k\n.option gmin=0\n{MODELS}");
-    let current = |cards: &str| csv(&b, &format!("{bias}\n{cards}"), "dc", "i(vin)", "1");
+    // Clamp the base and collector separately at the same voltage. Compare
+    // both currents bitwise without rounding their sum in a shared row.
+    let bias =
+        format!("Vin in 0 .45\nVbase base 0 .45\nVs s 0 1\nRs s 0 2k\n.option gmin=0\n{MODELS}");
+    let current = |cards: &str| {
+        csv(
+            &b,
+            &format!("{bias}\n{cards}"),
+            "dc",
+            "i(vin),i(vbase)",
+            "1",
+        )
+    };
     for (kind, body) in [
         ("R", "in 0 1k"),
         ("D", "in 0 dm"),
-        ("Q", "in in 0 bm"),
+        ("Q", "in base 0 bm"),
         ("J", "in 0 0 jm"),
         ("M", "in in 0 0 nm w=1u l=1u"),
         ("M", "in in 0 0 n4 nf=2 w=2u l=160n"),

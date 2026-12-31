@@ -375,25 +375,30 @@ fn prepare(netlist: &str, ports: Ports<'_>) -> Result<(Circuit, Drives, Vec<f64>
     }
     let x = circuit.operating_point(None, None, &Backend::Sparse)?;
     let mut tape = Tape::default();
-    let mut instances = circuit.transient_mos1_instances();
     let mut models = circuit.mos_models();
+    // Keep parameter columns in declaration order. The circuit exposes
+    // device names and their models together in qualified path order.
+    let mut intrinsic = BTreeMap::new();
+    for (name, gate) in circuit.transient_mos1_instances() {
+        let Some(m) = models.next().filter(|_| !gate) else {
+            return Err(error("missing intrinsic MOS1 instance or model"));
+        };
+        intrinsic.insert(name, m);
+    }
     for e in deck.elements() {
         match e.kind {
             'm' => {
-                let (Some((name, false)), Some(m)) = (instances.next(), models.next()) else {
-                    return Err(error("missing intrinsic MOS1 instance or model"));
-                };
-                if !name.eq_ignore_ascii_case(&e.name) {
-                    return Err(error("inconsistent MOS1 assembly order"));
-                }
-                tape.mos(name, m, &x)?;
+                let m = intrinsic
+                    .remove(e.name.as_str())
+                    .ok_or_else(|| error("missing intrinsic MOS1 instance or model"))?;
+                tape.mos(&e.name, m, &x)?;
             }
             'r' | 'c' => tape.passive(&circuit, e, &x)?,
             _ => (),
         }
     }
 
-    if instances.count() != 0 || models.count() != 0 {
+    if !intrinsic.is_empty() || models.count() != 0 {
         return Err(error("unbound MOS1 instance or model"));
     }
     Ok((circuit, drives, x, tape))

@@ -1874,34 +1874,40 @@ fn run_with_stats(
                 return Err("inconsistent sweep output columns".into());
             }
             probes = signals;
-            let live_pins = probes.iter().any(|probe| {
-                matches!(probe, Probe::Device(label)
-                if crate::analysis::op::transient_terminal(&deck, &circuit, label).is_some())
-            });
-            let mut devices = crate::analysis::op::Signals::default();
-            let mut device_columns = Vec::new();
-            let mut transforms = Vec::with_capacity(probes.len());
-            let nodes = probes
-                .iter()
-                .map(|probe| {
-                    let label = probe.to_string();
-                    if live_pins
-                        && matches!(probe, Probe::Device(_))
-                        && raw::bind_static(&deck, &circuit, &label).is_err()
-                    {
-                        devices
-                            .bind_label(&deck, &circuit, &label)
-                            .map_err(|e| card_outputs.error(&label, e))?;
-                        device_columns.push(transforms.len());
-                        transforms.push(None);
-                        return Ok((zams_solve::GROUND, zams_solve::GROUND));
-                    }
-                    let raw::BoundSignal(p, n, law) = raw::bind_signal(&deck, &circuit, &label)
-                        .map_err(|e| card_outputs.error(&label, e))?;
-                    transforms.push(Some(law));
-                    Ok((p, n))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let bind_outputs = |deck: &LoadedDeck, circuit: &zams_solve::Circuit| -> Result<_> {
+                let live_pins = probes.iter().any(|probe| {
+                    matches!(probe, Probe::Device(label)
+                        if crate::analysis::op::transient_terminal(deck, circuit, label).is_some())
+                });
+                let mut devices = crate::analysis::op::Signals::default();
+                let mut device_columns = Vec::new();
+                let mut transforms = Vec::with_capacity(probes.len());
+                let nodes = probes
+                    .iter()
+                    .map(|probe| {
+                        let label = probe.to_string();
+                        if live_pins
+                            && matches!(probe, Probe::Device(_))
+                            && raw::bind_static(deck, circuit, &label).is_err()
+                        {
+                            devices
+                                .bind_label(deck, circuit, &label)
+                                .map_err(|e| card_outputs.error(&label, e))?;
+                            device_columns.push(transforms.len());
+                            transforms.push(None);
+                            return Ok((zams_solve::GROUND, zams_solve::GROUND));
+                        }
+                        let raw::BoundSignal(p, n, law) =
+                            raw::bind_signal(deck, circuit, &label)
+                                .map_err(|e| card_outputs.error(&label, e))?;
+                        transforms.push(Some(law));
+                        Ok((p, n))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((nodes, devices, device_columns, transforms, live_pins))
+            };
+            let (mut nodes, mut devices, mut device_columns, mut transforms, mut live_pins) =
+                bind_outputs(&deck, &circuit)?;
             let mut drives = crate::devices::retain_explicit_drives(
                 drives,
                 &circuit,
@@ -2161,6 +2167,10 @@ fn run_with_stats(
                     let path = Path::new(path);
                     let (mut sim, context) =
                         deck.restart(circuit, config, path).map_err(init_error)?;
+                    // A legacy image can restore a different row layout.
+                    // Bind the requested labels to the validated state.
+                    (nodes, devices, device_columns, transforms, live_pins) =
+                        bind_outputs(&deck, &sim.circuit)?;
                     if sim.config.osdi_workers != solver_workers {
                         sim.config.osdi_workers = solver_workers;
                         sim.circuit.set_osdi_workers(solver_workers);
@@ -3491,14 +3501,25 @@ pub fn start_transient(
         static NOTICES: std::sync::Mutex<std::collections::BTreeSet<String>> =
             std::sync::Mutex::new(std::collections::BTreeSet::new());
         let mut osdi_warnings = NOTICES.lock().unwrap();
-        let names: Vec<_> = deck
+        // The warning index follows assembly order. The displayed instance
+        // number counts only OSDI cards, in declaration order.
+        let mut ordinals = vec![None; deck.elements().len()];
+        for (index, (slot, _)) in deck
             .elements()
             .iter()
-            .filter(|e| crate::deck::osdi_instance(deck, e))
-            .map(|e| e.name.as_str())
+            .enumerate()
+            .filter(|(_, e)| crate::deck::osdi_instance(deck, e))
+            .enumerate()
+        {
+            ordinals[slot] = Some(index);
+        }
+        let names: Vec<_> = deck
+            .assembly_order()
+            .into_iter()
+            .filter_map(|(slot, e)| Some((ordinals[slot]?, e.name.as_str())))
             .collect();
         for &(index, message) in &sim.uic_warnings {
-            let name = names.get(index).copied().unwrap_or("unnamed");
+            let (index, name) = names.get(index).copied().unwrap_or((index, "unnamed"));
             let warning = format!("warning: OSDI {name} (instance {index}) {message}");
             if osdi_warnings.insert(warning.clone()) {
                 writeln!(io::stderr(), "{warning}")?;

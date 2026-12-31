@@ -104,13 +104,13 @@ fn multibin_bsim4_savings_and_bitwise_dc_transient() -> Result<()> {
     let expected = waveform(&reference)?;
     let actual = waveform(&deck)?;
     assert_eq!(actual, expected);
-    // Measured with the same array() and waveform() on 5b1ecf1dd, before
-    // either elaboration path used the declaration parser or literal folding.
+    // Canonical row and contributor order. Both elaboration paths
+    // must still agree on every word before the digest is checked.
     let hash = actual.iter().fold(crate::FNV_OFFSET, |h, word| {
         crate::fnv1a(h, &word.to_le_bytes())
     });
     assert_eq!(actual.len(), 222);
-    assert_eq!(hash, 0x7af3_22b4_64fa_a5e1);
+    assert_eq!(hash, 0x380a_8312_e9dc_b5b8);
     eprintln!(
         "BSIM4 1024 x 16: {total}/{total} -> 16/{total} cards, {before:?} -> {after:?} ({:.2}x), {} identical DC/TRAN words, FNV-1a {hash:#018x}",
         before.as_secs_f64() / after.as_secs_f64(), actual.len()

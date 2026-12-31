@@ -49,6 +49,7 @@ impl AcExcitation {
     ) -> Result<Self> {
         let mut sources = BTreeMap::new();
         let mut sums = BTreeMap::<Node, (Z, Z)>::new();
+        let canonical = builder.has_netlist_instances();
         let mut active = false;
         for (name, ((p, n), ac)) in drives {
             let value = match source {
@@ -64,6 +65,12 @@ impl AcExcitation {
             for (row, z) in [(p, value), (n, value * -1.)] {
                 if row != GROUND {
                     let (hi, lo) = sums.entry(row).or_default();
+                    // Mirror ac_rhs, including roundoff, so the opposing
+                    // injections test the exact RHS of this circuit.
+                    if canonical {
+                        *hi += z;
+                        continue;
+                    }
                     let (re, dr) = two_sum(hi.re, z.re);
                     let (im, di) = two_sum(hi.im, z.im);
                     *hi = Z::new(re, im);
@@ -80,8 +87,8 @@ impl AcExcitation {
 
         // Test the difference *before* solving, so a tiny missing drive is
         // never masked by roundoff in Y x. The circuit sums in name order.
-        // Append -hi then -lo to each row. This cancels hi exactly, leaving -lo
-        // to cancel the circuit's final correction. These zero-DC injections
+        // Append -hi, then -lo for builders with compensated phasors.
+        // These zero-DC injections
         // add no unknowns, conductance, charge or load to the operating point.
         let last = last.clone();
         let mut rows = BTreeMap::new();

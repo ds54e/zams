@@ -24,28 +24,30 @@ fn t2_interleaved_shared_rail() -> Result<()> {
         let mut cards = String::from(
             "rail\n.model big resistor R=1e-20\n.model small resistor R=1\n.model cap quadratic\n",
         );
+        // Preserve the rail/lo/hi matrix oracle and seven-card cycle
+        // using canonical node names and fixed-width instance indices.
         for i in 0..count {
             let device = match i % 7 {
-                0 => "rail lo big",
-                3 => "rail hi big",
-                1 | 5 => "rail lo cap",
-                _ => "rail lo small",
+                0 => "a_rail b_lo big",
+                3 => "a_rail c_hi big",
+                1 | 5 => "a_rail b_lo cap",
+                _ => "a_rail b_lo small",
             };
-            cards.push_str(&format!("N{i} {device}\n"));
+            cards.push_str(&format!("N{i:04} {device}\n"));
         }
         let mut deck = parse_spice_str(&(cards + ".end"), None)?;
         deck.libraries.extend(libs.clone());
         // SAFETY: both models are compiled from the in-tree C fixtures.
         let c = unsafe { deck.build_circuit()? };
         let mut x = c.initial();
-        x[c.node("hi").unwrap().0] = 1.;
-        x[c.node("lo").unwrap().0] = -1.;
+        x[c.node("c_hi").unwrap().0] = 1.;
+        x[c.node("b_lo").unwrap().0] = -1.;
         for workers in [1, 2, 4, 8, 20] {
             c.set_osdi_workers(workers);
             let mut digest = 0xcbf29ce484222325_u64;
             let mut add = |v: f64| digest = (digest ^ v.to_bits()).wrapping_mul(0x100000001b3);
             for rail in [0., 0.125, -0.5] {
-                x[c.node("rail").unwrap().0] = rail;
+                x[c.node("a_rail").unwrap().0] = rail;
                 for v in c.flow(0., &x)?.into_iter().chain(c.charges(&x)?) {
                     add(v);
                 }
@@ -80,7 +82,7 @@ fn t2_interleaved_shared_rail() -> Result<()> {
         sim.advance(2e-6)?;
         assert_eq!(
             sim.trajectory_digest(),
-            Some(0x7664_eb7a_501b_9917),
+            Some(0x2645_4851_f208_3f93),
             "{workers}T"
         );
     }

@@ -137,7 +137,7 @@ impl HbDeltaCache {
         Ok(Self {
             orbit,
             stamps,
-            linear: [circuit.core.g.clone(), circuit.core.q.lin.clone()],
+            linear: [Matrix::clone(&circuit.core.g), circuit.core.q.lin.clone()],
             drive: system.drive,
             jacobian,
             lu,

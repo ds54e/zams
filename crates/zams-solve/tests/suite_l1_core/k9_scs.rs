@@ -33,11 +33,27 @@ fn compare(sp: &str, scs: &str) {
     let b = unsafe { actual.build_circuit() }.unwrap();
     let out = b.node("out").unwrap();
     assert_eq!(a.node("out"), Some(out));
-    assert_eq!(a.branch("vdrive"), b.branch("drive"));
+    // The two dialects use different instance names. Match branch
+    // unknowns by corresponding devices, including the drive itself.
+    let mut rows: Vec<_> = (0..a.initial().len()).collect();
+    for (spice, spectre) in reference.elements().iter().zip(actual.elements()) {
+        match (a.branch(&spice.name), b.branch(&spectre.name)) {
+            (Some(i), Some(j)) => rows[i.0] = j.0,
+            (None, None) => (),
+            _ => panic!("unmatched branch {}", spice.name),
+        }
+    }
+    assert_eq!(
+        rows[a.branch("vdrive").unwrap().0],
+        b.branch("drive").unwrap().0
+    );
+    let mut permutation = rows.clone();
+    permutation.sort_unstable();
+    assert!(permutation.into_iter().eq(0..rows.len()));
     let dc = a.dc(0., &Backend::Auto).unwrap();
     let bias = b.dc(0., &Backend::Auto).unwrap();
     assert_eq!(dc.len(), bias.len());
-    for (i, (a, b)) in dc.iter().zip(&bias).enumerate() {
+    for (i, (a, b)) in dc.iter().zip(rows.iter().map(|&i| &bias[i])).enumerate() {
         assert!((a - b).abs() <= 1e-9, "DC unknown {i}: {a} != {b}");
     }
     let mut a = Simulator::new(a, config, vec![], true).unwrap();
@@ -47,7 +63,7 @@ fn compare(sp: &str, scs: &str) {
         let t = f64::from(sample) * 0.5e-9;
         a.advance(t).unwrap();
         b.advance(t).unwrap();
-        for (i, (a, b)) in a.x.iter().zip(b.x.iter()).enumerate() {
+        for (i, (a, b)) in a.x.iter().zip(rows.iter().map(|&i| &b.x[i])).enumerate() {
             assert!(
                 (a - b).abs() <= reltol * a.abs().max(b.abs()),
                 "transient unknown {i} at {t}: {a} != {b}"

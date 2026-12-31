@@ -112,23 +112,25 @@ fn nominal_nfet_m_equals_parallel_tt_devices() -> Result<()> {
     // parameters. Equal voltage clamps remove load-line movement.
     let header = CHAIN.split_once("Vdd ").unwrap().0;
     let mut text = format!("{header}Vg g 0 1.2\n");
+    // Keep each multiplier adjacent to its copies in canonical assembly order.
     for k in [2, 3, 7] {
         let cell = "g 0 0 sky130_fd_pr__nfet_01v8 w=1 l=0.15";
         writeln!(
             text,
-            "Vm{k} d{k} 0 1\nVp{k} p{k} 0 1\nXm{k} d{k} {cell} m={k}"
+            "Vm{k} d{k} 0 1\nVp{k} p{k} 0 1\nX{k}m d{k} {cell} m={k}"
         )
         .unwrap();
         for i in 0..k {
-            writeln!(text, "Xp{k}_{i} p{k} {cell}").unwrap();
+            writeln!(text, "X{k}p{i} p{k} {cell}").unwrap();
         }
     }
     let Some(c) = sky130(&text)? else {
         return Ok(());
     };
     let state = super::State::dc(c)?;
-    // The enabled TT bank also supplies a well-resolved DC direction.
-    for report in state.probe(&state.direction(&[("g", 1.)])) {
+    // Begin at 8 mV so the quadratic region spans two decades before
+    // cancellation dominates the centered difference.
+    for report in state.probe(&state.direction(&[("g", 8.)])) {
         assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
     }
     let (c, x) = (&state.circuit, &state.x);

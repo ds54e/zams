@@ -18861,7 +18861,11 @@ fn issue_1315_osdi_n_and_m_cards_follow_the_same_channel() {
 fn issue_0901_bjt_parasitic_pins_end_before_instance_options() {
     let source = include_str!("../../../../tests/fixtures/issues/0901/m.sp");
     let wire = include_str!("../../../../tests/fixtures/issues/0901/wire.spef");
-    let hand = source.replace("Q1 col base", "Rw base b1 10\nQ1 col b1");
+    // The extracted base pins are qualified names after the collector.
+    // Use the same canonical row permutation for the hand-wired oracle.
+    let hand = source
+        .replace("Q1 col base", "Rw base b1 10\nQ1 col b1")
+        .replace("col", "a_col");
     let expected = output(Deck::new(&hand).run("dc", &["--probe", "i(vcc)"]));
     for card in [
         "qmod m=2",
@@ -20449,7 +20453,8 @@ simulator lang=spice
     );
     assert_eq!(
         simulate("I1 0 i 1m\nL1 i 0 1u Rser=100 m=2 ic=0.1m", "uic"),
-        simulate("I1 0 i 1m\nRs i x 100 m=2\nL1 x 0 1u m=2 ic=0.1m", "uic")
+        // The generated series node sorts before i.
+        simulate("I1 0 i 1m\nRs i a 100 m=2\nL1 a 0 1u m=2 ic=0.1m", "uic")
     );
 }
 

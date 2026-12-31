@@ -17,6 +17,9 @@ pub enum AmsError {
         line: usize,
         message: String,
     },
+    /// Event landing exhausted its iteration budget. The suffix carries
+    /// any storage diagnostics and step rejection histogram.
+    TransientLandingLimit(String),
     ProtocolViolation(String),
     /// A speculative analog step failed with the current drives. The host
     /// may yield to the digital peer before `before` and retry after input.
@@ -47,6 +50,9 @@ impl fmt::Display for AmsError {
                 f,
                 "analog lookahead failed after the prefix ending at {before:?}: {cause}"
             ),
+            Self::TransientLandingLimit(details) => {
+                write!(f, "transient landing iteration limit{details}")
+            }
             Self::ProtocolViolation(msg) => write!(f, "{msg}"),
         }
     }

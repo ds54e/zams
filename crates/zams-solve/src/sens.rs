@@ -56,6 +56,9 @@ pub(super) struct SeriesPort {
 // passive runs. Most analyses never request the owned sensitivity list.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Devices {
+    // Reporting order is independent of the numerical device indices.
+    pub(super) card: Option<usize>,
+    ordinals: Vec<usize>,
     other: Vec<Entry>,
     names: String,
     rc: Vec<(usize, usize, Passive)>,
@@ -71,7 +74,15 @@ impl Devices {
     pub(super) fn reserve(&mut self, n: usize) {
         self.other.reserve(n);
     }
+    fn in_card_order(&self) -> impl Iterator<Item = &Entry> {
+        let entries = self.expanded();
+        let mut order: Vec<_> = (0..entries.len()).collect();
+        order.sort_by_key(|&i| self.ordinals[i]);
+        order.into_iter().map(|i| &entries[i])
+    }
+
     pub(super) fn push(&mut self, e: Entry) {
+        self.ordinals.push(self.card.unwrap_or(usize::MAX));
         if let Some(all) = self.all.get_mut() {
             all.push(e)
         } else {
@@ -79,6 +90,7 @@ impl Devices {
         }
     }
     fn passive(&mut self, name: &str, d: Passive) {
+        self.ordinals.push(self.card.unwrap_or(usize::MAX));
         if let Some(all) = self.all.get_mut() {
             all.push((name.into(), d.device()));
             return;
@@ -1374,7 +1386,7 @@ impl Circuit {
     }
 
     fn sens_partials(&self, bias: &[f64], ac: bool) -> Result<Partials> {
-        let mut parts = self.collect_partials(bias, ac, self.core.sens_devices.iter())?;
+        let mut parts = self.collect_partials(bias, ac, self.core.sens_devices.in_card_order())?;
         for device in &self.core.devices {
             let dev = &device.0;
             if dev.behavioral_source().is_none() {
@@ -1664,6 +1676,10 @@ impl Circuit {
                 }
             }
         }
+        // A winding's column also receives both flux terms from every
+        // incident K card. Fold them in path order without reordering
+        // the public parameter columns, which follow the input deck.
+        couplings.sort_unstable_by(|a, b| parts.labels[a.0].0.cmp(&parts.labels[b.0].0));
         for (j, (a, b), (la, lb), k) in couplings {
             let inductor = |b| {
                 inductors
@@ -2577,6 +2593,68 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, ThreadId};
+
+    #[test]
+    fn shuffled_sens_shared_winding_is_bit_exact() -> Result<()> {
+        let mut cards = [
+            "Vin in 0 1 AC 1 32",
+            "Rp in p {r}",
+            "Lp p 0 1u",
+            "Ra a 0 {2*r}",
+            "La a 0 1u",
+            "Rb b 0 {3*r}",
+            "Lb b 0 1u",
+            "Rc c 0 {4*r}",
+            "Lc c 0 1u",
+        ];
+        let mut couplings = [("ka", "la", 0.4), ("kb", "lb", -0.3), ("kc", "lc", 0.2)];
+        let mut reference = None;
+        for shuffle in 0..18 {
+            let deck = crate::parse_spice_str(
+                &format!(
+                    "Shared winding\n.param r=17\n{}\n.sens V(p) AC DEC 3 10k 100meg",
+                    cards.join("\n")
+                ),
+                None,
+            )?;
+            // Like the CLI, bind K cards after resolving all named windings.
+            let mut builder = deck.builtin_builder()?;
+            let primary = builder.lookup_branch("lp")?;
+            for (name, other, k) in couplings {
+                let secondary = builder.lookup_branch(other)?;
+                builder.mutual_inductance(name, (primary, secondary), (1e-6, 1e-6), k);
+            }
+            let c = builder.build()?;
+            let sens = deck.sens.unwrap();
+            let hz = sens.sweep.unwrap().frequencies()?;
+            let table = c.ac_sensitivity(&hz, sens.output.resolve(&c)?, &Backend::Sparse)?;
+            let columns: std::collections::BTreeMap<_, _> = table
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| {
+                    let bits: Vec<_> = table
+                        .points
+                        .iter()
+                        .map(|p| {
+                            let v = p.derivatives[i];
+                            (v.re.to_bits(), v.im.to_bits())
+                        })
+                        .collect();
+                    (name.clone(), bits)
+                })
+                .collect();
+            assert!(columns["lp"].iter().any(|&(re, _)| re != 0));
+            assert_eq!(
+                &columns,
+                reference.get_or_insert_with(|| columns.clone()),
+                "shuffle {shuffle}"
+            );
+            cards.rotate_left(1);
+            couplings.swap(0, 1 + shuffle % 2);
+        }
+        Ok(())
+    }
 
     #[test]
     fn skipped_primitives_do_not_reserve_device_names() {

@@ -665,11 +665,11 @@ C1 out 0 0.15915494309189535
         let gain = table.points[2].gains[0];
         let direct = c.hb_pxf(&orbit, 0.1, (probe, GROUND))?.points[2].gains[0];
         assert_eq!(gain, direct);
-        assert_eq!(point.output_psd, 1.691261604059175e-22);
+        assert_eq!(point.output_psd, 1.6912616040591738e-22);
         assert_eq!(point.half_band_psd, point.output_psd);
         assert_eq!(
             (gain * density.sqrt()).abs().powi(2),
-            1.6912616040591742e-22
+            1.6912616040591733e-22
         );
     }
     Ok(())
@@ -1366,13 +1366,18 @@ fn sg13g2_psp103_mixer_vs_shooting_time_average(
     close(psd, native.output_psd[0][0].re, 1e-3);
     assert_eq!(psd.to_bits(), shooting(20)?.to_bits());
     // Disable only the number/mobility fluctuation noise on the TT card.
-    for (key, v) in &mut deck.models.get_mut("sg13g2_lv_nmos_psp").unwrap().numeric {
-        if matches!(
-            key.as_str(),
-            "nfalw" | "nfblw" | "nfclw" | "nfaedgelw" | "nfbedgelw" | "nfcedgelw"
-        ) {
-            *v = 0.;
-        }
+    // These descriptor-specific coefficients remain text until assembly.
+    let model = deck.models.get_mut("sg13g2_lv_nmos_psp").unwrap();
+    for key in [
+        "nfalw",
+        "nfblw",
+        "nfclw",
+        "nfaedgelw",
+        "nfbedgelw",
+        "nfcedgelw",
+    ] {
+        let (_, value) = model.strings.iter_mut().find(|(k, _)| k == key).unwrap();
+        *value = "0".into();
     }
     let c = unsafe { deck.build_circuit()? };
     let out = c.node("out").unwrap();

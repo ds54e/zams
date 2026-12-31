@@ -317,7 +317,12 @@ impl Grid<'_> {
         let wire = largest(report.branches.iter().map(super::thermal_rise))?;
         let branch = super::thermal_branch(report, wire)?;
         let rise = super::thermal_rise(branch);
-        let capacity = if rise > branch.delta_t_k {
+        // A flat trace starts at thermal equilibrium. The transient
+        // recurrence and the full-window integral can round to opposite
+        // sides of that same peak. Break a numerical tie in favor of the
+        // steady derivative, without rounding the reported temperature.
+        let accumulation_error = count as f64 * f64::EPSILON * rise.abs();
+        let capacity = if rise - branch.delta_t_k > accumulation_error {
             SelfHeating::CAPACITY
         } else {
             0.

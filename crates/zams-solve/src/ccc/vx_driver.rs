@@ -1253,7 +1253,7 @@ impl<'a> Engine<'a> {
         let mut local = LocalStamp::default();
         let mut lin = Matrix::new(self.rows.len());
         for (j, &i) in self.rows.iter().enumerate() {
-            for (matrix, scale) in [(&core.g, 1.), (&core.q.lin, k)] {
+            for (matrix, scale) in [(&*core.g, 1.), (&core.q.lin, k)] {
                 for &(col, v) in matrix.row(i) {
                     let p = self.index[col];
                     if p != usize::MAX {

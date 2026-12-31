@@ -66,7 +66,12 @@ fn find_cuts(
             pin,
         });
     };
-    for (device, e) in devices.iter().enumerate() {
+    // Keep cut indices in the editable deck while consuming model
+    // iterators in circuit order. Extra sources are appended last.
+    let count = deck.elements().len();
+    let order = deck.assembly_order().into_iter().map(|(i, _)| i);
+    for device in order.chain(count..devices.len()) {
+        let e = &devices[device];
         let nodes = e
             .nodes
             .iter()
@@ -297,6 +302,8 @@ fn find_cuts(
                 paths[from].push((to, e));
             }
         }
+        // Present skipped cuts in the order of the original devices.
+        gate_caps.sort_unstable_by_key(|&(device, ..)| device);
         for (device, d, g, s) in gate_caps {
             // Either end of the channel can be the output. Report the
             // device only once when both ends share a component.
