@@ -8654,7 +8654,7 @@ impl Simulator {
                     && h <= floor
                     && floor <= 1e-18
                     && lte_rejected
-                    && !algebraic_only
+                    && (!algebraic_only || c.has_inductors())
                     && self.adaptive_analog()
                     && (self.config.uic || !c.dc_clamps().is_empty())
                     && !c.traits().osdi

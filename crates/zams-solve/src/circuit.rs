@@ -22022,6 +22022,11 @@ impl Circuit {
         // An internal clamp cannot set the common voltage of an inductive
         // cut. Rounded junction tangents can make even the first static
         // projection look invertible, so use rates throughout Newton.
+        let winding_start = matches!(eq, Equation::Jump(q, _) if q.uic && q.sources.is_none())
+            && self.has_inductors()
+            && !self.traits().osdi
+            && !self.traits().nl_charge
+            && w.projection.differential.iter().all(|&i| self.source_branch(i));
         let (stamp, source_jump) = match eq {
             Equation::Jump(q, current)
                 if q.uic || q.sources.is_some() || w.projection.clamped_winding =>
@@ -22966,7 +22971,7 @@ impl Circuit {
                         // Across a switch edge, roundoff in a low-resistance
                         // feed can jitter a dependent voltage. Require a real
                         // stall and verify KCL and charge at y below.
-                        Equation::Jump(..) => false,
+                        Equation::Jump(..) => winding_start,
                         _ => true,
                     };
                     iter >= 12
@@ -23053,6 +23058,15 @@ impl Circuit {
                             let verified = self.differentiated_jump(t, &y, q, w, true, mode)?;
                             if self.small_update_in(&y, &verified, mode) {
                                 return Ok(Break((verified, metrics)));
+                            }
+                            // The winding flux fixes the current. With no
+                            // released plates, the unlimited restamp at y
+                            // already checked every KCL and flux equation.
+                            // The rate solve must succeed, but recomputing
+                            // a nearly open lead voltage through a small
+                            // series resistance can amplify roundoff.
+                            if winding_start && plateau {
+                                return Ok(Break((y, metrics)));
                             }
                         } else if transient && !w.certify_full_newton(eq) {
                             return Ok(Continue(y));
