@@ -1689,3 +1689,84 @@ fn ac_draw_preserves_card_phase_at_zero_and_signed_magnitude() -> Result<()> {
     assert_eq!(hi.axes[&phase], (30., 150.));
     Ok(())
 }
+
+#[test]
+fn bsim4_dcmatch_instance_axes_match_central_draw_replay() -> Result<()> {
+    let lib = zams_cli::env_compat::osdi_dir(None)?.join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        return Ok(());
+    }
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("mismatch.sp");
+    let flags = Flags::from([("--osdi".into(), lib.to_string_lossy().into_owned())]);
+    for (mos, sign) in [("nmos", 1.), ("pmos", -1.)] {
+        for (axis, mean, width, direction) in [("delvto", 0., 0.01, 1.), ("mulu0", 1., 0.05, -sign)]
+        {
+            std::fs::write(
+                &path,
+                format!(
+                    "BSIM4 mismatch\n.param draw=agauss({mean},{width},1)\n\
+                 .model dut {mos} level=54 vth0={}\nVdd dd 0 {}\nVg g 0 {}\n\
+                 Rload dd out 1k\nM1 out g 0 0 dut w=2u l=1u {axis}={{draw}}\n.end",
+                    sign * 0.45,
+                    sign * 1.5,
+                    sign * 1.1
+                ),
+            )?;
+            let (cards, _) = crate::deck::load_inputs(&path, &flags, false, Some("dcmatch"))?;
+            let plan = DeckPlan::new(&cards, &flags, None)?;
+            let cache = crate::deck::ModelCache::default();
+            let elaborate = |side: &DrawLedger| plan.frozen_point(0, side, &cache);
+            let ledger = DrawLedger::default();
+            let mut deck = elaborate(&ledger)?;
+            let discovery = DrawLedger::default();
+            elaborate(&discovery)?;
+            let sites = discovery.sites();
+            let keys: BTreeSet<_> = sites.labels.keys().copied().collect();
+            assert_eq!(keys.len(), 1);
+            let key = *keys.first().unwrap();
+
+            // Independently replay opposite standardized Monte Carlo draws,
+            // rebuilding and solving the complete circuit on both sides.
+            let solve = |z| -> Result<_> {
+                let draw =
+                    DrawLedger::full_replay(BTreeMap::from([(key, z)]), BTreeMap::new(), &keys)?;
+                let shifted = elaborate(&draw)?;
+                draw.verify_replay()?;
+                let c = shifted.circuit()?;
+                assert_eq!(c.osdi_model_info(0).unwrap().name, "bsim4_ecl");
+                Ok(c.dc(0., &Backend::Auto)?[c.node("out").unwrap().0])
+            };
+            let h = 0.01;
+            let central = (solve(h)? - solve(-h)?) / (2. * h);
+            assert!(central * direction > 1e-6, "{mos} {axis}: {central:e}");
+
+            let mut table = Table::default();
+            run(
+                &mut deck,
+                ledger,
+                Readout {
+                    command: "dcmatch",
+                    probe: "v(out)",
+                    flags: &flags,
+                },
+                &mut table,
+                1,
+                elaborate,
+            )?;
+            let column = table
+                .columns
+                .iter()
+                .position(|k| k == "sensitivity")
+                .unwrap();
+            assert_eq!(table.rows.lines().count(), 1);
+            let actual: f64 = table.rows.trim().split(',').nth(column).unwrap().parse()?;
+            let relative = (actual / central - 1.).abs();
+            eprintln!(
+                "BSIM4 {mos} {axis}: dcmatch={actual:e} central={central:e} relative={relative:e}"
+            );
+            assert!(relative < 1e-6, "{mos} {axis}: {actual:e} vs {central:e}");
+        }
+    }
+    Ok(())
+}

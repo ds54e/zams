@@ -313,3 +313,91 @@ fn faults_checks_only_the_golden_deck() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn bsim4_version_literals_and_warnings() -> Result<()> {
+    // Capture the real stderr writer in a fresh copy of this test binary.
+    // Repeated instances of a card must not repeat its diagnostic.
+    let releases = [
+        ("", false),
+        ("4.5", true),
+        ("4.50", true),
+        ("4.5.0", true),
+        ("4.6", true),
+        ("4.62", true),
+        ("4.6.5", true),
+        ("4.7", true),
+        ("4.8", false),
+        ("4.8.0", false),
+        ("4.8.3", false),
+        ("4.83", false),
+        ("4.8.12", false),
+    ];
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if env::var("CLI_TEST_CHILD").as_deref() != Ok(name) {
+        let output = Command::new(env::current_exe()?)
+            .args(["--exact", name])
+            .env("CLI_TEST_CHILD", name)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr)?;
+        let expected = releases
+            .iter()
+            .filter(|(_, warn)| *warn)
+            .map(|(raw, _)| format!("warning: BSIM4 version={raw} evaluated with 4.8.3 equations"));
+        assert_eq!(
+            stderr.lines().collect::<Vec<_>>(),
+            expected.collect::<Vec<_>>()
+        );
+        return Ok(());
+    }
+
+    let dir = Scratch::new()?;
+    let path = dir.0.join("versions.sp");
+    let load = |raw: &str| -> Result<_> {
+        let field = if raw.is_empty() {
+            String::new()
+        } else {
+            format!("version={raw}")
+        };
+        fs::write(
+            &path,
+            format!(
+                "version routing\n.model n nmos level=54 {field}\nVd d 0 1\n\
+             M1 d d 0 0 n w=2u l=1u\nM2 d d 0 0 n w=1u l=1u\n.end"
+            ),
+        )?;
+        let deck = crate::deck::load_deck(&path, &Default::default())?;
+        let model = &deck.models["n"];
+        assert_eq!(model.model_type, "bsim4_ecl");
+        assert_eq!(
+            model
+                .strings
+                .iter()
+                .find(|(k, _)| k == "version")
+                .map(|(_, v)| v.as_str()),
+            (!raw.is_empty()).then_some(raw)
+        );
+        deck.circuit()
+    };
+    for (raw, _) in releases {
+        load(raw)?;
+    }
+    for raw in [
+        "4.8.x",
+        "4..5",
+        "4.5.",
+        "4.50.1",
+        "4.9",
+        "4.500000e+0",
+        "bogus",
+    ] {
+        let error = load(raw).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("unsupported BSIM4 version={raw},")),
+            "{raw}: {error}"
+        );
+    }
+    Ok(())
+}

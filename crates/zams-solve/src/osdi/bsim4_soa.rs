@@ -4476,6 +4476,56 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
     }
 
     #[test]
+    fn bsim4_instance_shifts_match_scalar_in_each_lane() {
+        for sign in [1., -1.] {
+            let cases = [
+                "",
+                "mulu0=1",
+                "delvto=0",
+                "dtemp=0",
+                "mulu0=1.25",
+                "delvto=0.05",
+                "dtemp=40",
+                "mulu0=0.85 delvto=-0.05 dtemp=-15",
+            ]
+            .map(|params| {
+                let mut c = sky(sign, false, 3);
+                c.instance.extend(parse(params));
+                c
+            });
+            // Compare all currents, charges, both Jacobians and limiter
+            // histories against independent Lane1 evaluations.
+            width::<Lane8>(&cases);
+            let tile = batch::<Lane8>(&cases);
+            let bits = |lane| {
+                values(&tile, lane)
+                    .into_iter()
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            for lane in 1..4 {
+                assert_eq!(bits(lane), bits(0));
+            }
+            // Positive DELVTO raises Vtn and makes Vtp less negative.
+            let id = |lane| sign * tile.current[0].lane(lane);
+            assert!(id(0) > 0. && id(4) > id(0));
+            assert!(sign * (id(5) - id(0)) < 0.);
+            // The temperature coefficient depends on gate overdrive.
+            // Compare against a separately configured ambient temperature.
+            let mut hot = cases[0].clone();
+            hot.temp += 40.;
+            assert_ne!(id(6), id(0));
+            assert_eq!(
+                bits(6),
+                values(&hot.scalar(), 0)
+                    .into_iter()
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn mixed_tiles_and_padded_tails_are_bit_exact() {
         assert_eq!(std::mem::align_of::<Tile<Lane8>>(), 64);
         assert_eq!(std::mem::size_of::<Lane8>(), 64);
