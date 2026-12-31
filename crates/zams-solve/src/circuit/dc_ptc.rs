@@ -110,6 +110,43 @@ impl Work {
 }
 
 impl DcSearch<'_> {
+    // Both positions in the recovery order must restore the same native
+    // image, including on failure. Only the audited endpoint earns stage 7.
+    pub(super) fn try_ptc(
+        &self,
+        guess: &[f64],
+        require_rank: bool,
+        diagnostic: &mut String,
+    ) -> Result<Option<Vec<f64>>> {
+        let c = self.circuit;
+        self.resume()?;
+        let result = c.record_stage("implicit_ptc", || self.implicit_ptc(guess, require_rank));
+        self.resume()?;
+        match result {
+            Err(e) if is_fatal_osdi_error(&e) => Err(e),
+            Ok(root) => {
+                let mut w = c.workspace.lock().unwrap();
+                w.dc_stats.stage = 7;
+                w.dc_stats.portfolio_index = None;
+                Ok(Some(root))
+            }
+            Err(e) => {
+                // Keep the original error for generic native limiters.
+                if c.implicit_ptc
+                    || !c.traits().osdi
+                    || !c.core.mos1_group.is_empty()
+                    || c.core
+                        .recipes
+                        .iter()
+                        .any(|(r, _)| dc_root::native_mos(&r.model))
+                {
+                    diagnostic.push_str(&format!("; PTC: {e}"));
+                }
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) fn implicit_ptc(&self, _seed: &[f64], require_rank: bool) -> Result<Vec<f64>> {
         check_stop(self.stop)?;
         // A shallow view retains the caller's workspace, model history
