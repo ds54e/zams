@@ -104,7 +104,7 @@ Spectre net, port and instance names accept `\<`, `\>`, `\[`, `\]`, `\+`, `\-` a
 
 Append `d1 dc dev=bias values=[0 1 0.5]` to visit those source voltages in order. The divider produces 0, 0.5 and 0.25 V at `out`. Repeated values and reversals keep the previous operating point for DC continuation.
 
-After `simulator lang=spice`, select a SPICE section with `.lib "models.lib" tt`. [Element and temperature sweeps](sweeps.md#element-and-temperature-sweeps) work here too. In SPICE parameter and resistor expressions, `temper` reads operating temperature in °C. Each Monte Carlo trial draws fresh `agauss` and `gauss` values.
+After `simulator lang=spice`, select a SPICE section with `.lib "models.lib" tt`. [Element and temperature sweeps](sweeps.md#element-and-temperature-sweeps) work here too. In SPICE parameter and resistor expressions, `temper` reads operating temperature in °C. With `.param temp=3`, `.step param temp list 1 2` varies that parameter independently of `temper`. Each Monte Carlo trial draws fresh `agauss` and `gauss` values.
 
 Spectre source parameters `mag` and `pacmag` default to zero. A phase alone supplies no excitation. In Spectre expressions, `2**3**2` evaluates to 512, `-2**2` to 4 and `2==1<1` to 0. SPICE keeps left-associative powers.
 
