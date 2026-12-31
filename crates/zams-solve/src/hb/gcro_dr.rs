@@ -225,7 +225,10 @@ impl GcroDr {
             return result;
         }
         let mut plain = Self::new(super::NEWTON_RESTART, 0);
-        let retry = plain.solve(b, 1e-10, left, apply);
+        // A high impedance can put the KCL target below cancellation
+        // noise in the KVL products. Only the Newton retry may return a
+        // stalled direction, subject to the same guard as block GMRES.
+        let retry = plain.solve_with_stall_limit(b, 1e-10, left, super::NEWTON_STALL_RTOL, apply);
         self.work.matvecs += plain.work.matvecs;
         self.work.iterations += plain.work.iterations;
         self.work.restarts += 1 + plain.work.restarts;
@@ -240,6 +243,17 @@ impl GcroDr {
         b: &[f64],
         tol: f64,
         max_iters: usize,
+        apply: impl FnMut(&[f64], &mut [f64]),
+    ) -> Result<Vector, GcroError> {
+        self.solve_with_stall_limit(b, tol, max_iters, 0., apply)
+    }
+
+    fn solve_with_stall_limit(
+        &mut self,
+        b: &[f64],
+        tol: f64,
+        max_iters: usize,
+        stall_rtol: f64,
         mut apply: impl FnMut(&[f64], &mut [f64]),
     ) -> Result<Vector, GcroError> {
         use GcroError::*;
@@ -370,6 +384,9 @@ impl GcroDr {
             }
             if after >= before * (1. - 32. * f64::EPSILON) {
                 if stalled || breakdown {
+                    if after <= stall_rtol * rhs {
+                        return Ok(x);
+                    }
                     return Err(Stagnation);
                 }
                 stalled = true;

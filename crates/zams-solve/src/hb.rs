@@ -83,6 +83,9 @@ const MAX_COLLOCATION: usize = (4 * MAX_HARMONICS).next_power_of_two();
 // ladder. After a restart, allow space for all 2K+1 real harmonics of
 // one such node plus the drive direction, including on the mixing grid.
 const NEWTON_RESTART: usize = 2 * MAX_HARMONICS + 2;
+// Inexact Newton directions must still reduce the fresh linear defect
+// by four decades. Backtracking and nonlinear convergence remain mandatory.
+const NEWTON_STALL_RTOL: f64 = 1e-4;
 const VERIFY_RTOL: f64 = 1e-6;
 const MAX_TRUNCATION_RTOL: f64 = 1e-4;
 
@@ -1191,9 +1194,10 @@ impl DrivenSystem {
                 Err(_) => {
                     blocks.extend(k)?;
                     x = match self.continue_drive(x.clone(), &mut blocks, |a| a) {
-                        Err(e) if bin == 1
-                            && self.system.workers[0].has_inductors()
-                            && !is_fatal_osdi_error(&e) =>
+                        Err(e)
+                            if bin == 1
+                                && self.system.workers[0].has_inductors()
+                                && !is_fatal_osdi_error(&e) =>
                         {
                             self.restart_locked(x, &mut blocks, e)?
                         }
@@ -1276,13 +1280,7 @@ impl DrivenSystem {
     // A second motional arm can have nearly equal, large plate voltages.
     // Rounding their conductance products separately injects a fictitious
     // current that the high-Q block amplifies in the line search.
-    fn linear_balance(
-        &self,
-        row: usize,
-        omega: f64,
-        x: &[Z],
-        rhs: (Z, f64),
-    ) -> (Z, f64) {
+    fn linear_balance(&self, row: usize, omega: f64, x: &[Z], rhs: (Z, f64)) -> (Z, f64) {
         if !self.system.load.is_some_and(|load| load.clamp)
             || !self.system.workers[0].has_inductors()
         {
@@ -1326,13 +1324,14 @@ impl DrivenSystem {
             let block = &mut residual[bin];
             for (row, &linear) in self.devices.linear_rows.iter().enumerate() {
                 if linear {
-                    block[row] = self.linear_balance(
-                        row,
-                        self.system.omega * bin as f64,
-                        tone,
-                        (Z::default(), 0.),
-                    )
-                    .0;
+                    block[row] = self
+                        .linear_balance(
+                            row,
+                            self.system.omega * bin as f64,
+                            tone,
+                            (Z::default(), 0.),
+                        )
+                        .0;
                 }
             }
             for &(row, col, gain) in &self.system.waves[bin] {
@@ -1371,12 +1370,8 @@ impl DrivenSystem {
         {
             let (scale, tolerance) = match self.devices.linear_rows.get(row) {
                 Some(true) => {
-                    let (value, scale) = self.linear_balance(
-                        row,
-                        system.omega * bin as f64,
-                        tone,
-                        rhs,
-                    );
+                    let (value, scale) =
+                        self.linear_balance(row, system.omega * bin as f64, tone, rhs);
                     *r = value;
                     // A homogeneous equation can have a zero solution in
                     // this bin (e.g. a DC supply clamp). Its own terms then

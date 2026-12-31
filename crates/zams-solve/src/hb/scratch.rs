@@ -103,15 +103,12 @@ impl HbGmresScratch {
             return Ok(());
         }
         let mut matvecs = 0;
-        // Even a stalled direction must remove four orders of magnitude
-        // of the linear defect. Backtracking and the full HB residual
-        // still decide acceptance and convergence, respectively.
         let dx = self.krylov.solve_with_stall_limit(
             &self.rhs,
             1e-14,
             1e-10,
             NEWTON_RESTART,
-            1e-4,
+            NEWTON_STALL_RTOL,
             |v, out| {
                 matvecs += 1;
                 self.matvec.apply_into(v, out, blocks, &mut multiply)
