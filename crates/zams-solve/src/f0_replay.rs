@@ -11,6 +11,7 @@ mod sky130;
 
 const STEPS: [f64; 6] = [1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8];
 const FLOOR: f64 = 1e-10;
+const DEFECT_LIMIT: f64 = 1e-5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Verdict {
@@ -26,7 +27,7 @@ enum Verdict {
 struct Evidence {
     boundary: bool,
     active: bool,
-    fd_scale: [[f64; STEPS.len()]; 2],
+    lost_resolution: bool,
     multiple_roots: bool,
 }
 
@@ -55,16 +56,10 @@ fn classify(errors: &[f64], evidence: &Evidence) -> Verdict {
     // accepting a fortuitous crossing of the analytic value at a coarser h.
     if errors.windows(3).any(|w| {
         let min = w.iter().copied().fold(f64::INFINITY, f64::min);
-        min > 1e-5 && w.iter().all(|&e| e <= 1.1 * min)
+        min > DEFECT_LIMIT && w.iter().all(|&e| e <= 1.1 * min)
     }) {
         Verdict::Fail
-    } else if evidence
-        .fd_scale
-        .iter()
-        .any(|group| group.contains(&0.) && group.iter().any(|&scale| scale > 0.))
-    {
-        // A disappearing finite difference can hide an omitted stamp at
-        // small h, even when a different unit group remains well resolved.
+    } else if evidence.lost_resolution {
         Verdict::Unknown
     } else if errors.windows(2).any(|w| w.iter().all(|&e| e <= FLOOR)) || quadratic(errors) {
         Verdict::Pass
@@ -306,6 +301,7 @@ struct Report {
 struct Probe {
     product: Vec<f64>,
     previous_gap: Vec<f64>,
+    had_defect: Vec<bool>,
     errors: [f64; 6],
     evidence: Evidence,
 }
@@ -315,6 +311,7 @@ impl Probe {
         Self {
             product: matrix.product(v),
             previous_gap: vec![f64::INFINITY; v.len()],
+            had_defect: vec![false; v.len()],
             errors: [0.; 6],
             evidence: Evidence::default(),
         }
@@ -327,18 +324,15 @@ impl Probe {
         let unit =
             |row| usize::from(circuit.source_branch(row) || circuit.is_osdi_flow_unknown(row));
         let mut norm = [0_f64; 2];
-        let mut defect = [0_f64; 2];
+        let difference = |row: usize| (plus[row] - minus[row]) / (2. * h);
         for (row, &analytic) in self.product.iter().enumerate() {
-            let fd = (plus[row] - minus[row]) / (2. * h);
+            let fd = difference(row);
             if !fd.is_finite() || !analytic.is_finite() {
                 self.errors[i] = f64::INFINITY;
                 return;
             }
             let group = unit(row);
-            let scale = &mut self.evidence.fd_scale[group][i];
-            *scale = scale.max(fd.abs());
             norm[group] = norm[group].max(analytic.abs()).max(fd.abs());
-            defect[group] = defect[group].max((analytic - fd).abs());
         }
         for (row, gap_before) in self.previous_gap.iter_mut().enumerate() {
             let (a, b, c) = (minus[row], center[row], plus[row]);
@@ -346,16 +340,20 @@ impl Probe {
             // On a smooth law the one-sided gap decays at least linearly.
             let gap = ((c - b) - (b - a)).abs() / h;
             let noise = 64. * f64::EPSILON * a.abs().max(b.abs()).max(c.abs()) / h;
-            let group = unit(row);
-            if gap > noise.max(1e-6 * norm[group]) && gap >= 0.5 * *gap_before {
+            let scale = norm[unit(row)];
+            if gap > noise.max(1e-6 * scale) && gap >= 0.5 * *gap_before {
                 self.evidence.boundary = true;
             }
             *gap_before = gap;
-        }
-        for (scale, difference) in norm.into_iter().zip(defect) {
+            // Steps decrease. A resolved neighbour in the same unit group
+            // cannot rule out roundoff hiding this row's earlier defect.
+            let fd = difference(row);
+            self.evidence.lost_resolution |= self.had_defect[row] && fd == 0.;
             if scale > 0. {
                 self.evidence.active = true;
-                self.errors[i] = self.errors[i].max(difference / scale);
+                let error = (self.product[row] - fd).abs() / scale;
+                self.had_defect[row] |= error > DEFECT_LIMIT;
+                self.errors[i] = self.errors[i].max(error);
             }
         }
     }
@@ -470,6 +468,32 @@ fn omitted_stamp_rounding_to_zero_with_and_without_exact_kvl() -> Result<()> {
             assert_eq!(report.errors, [1., 1., third, 0., 0., 0.]);
             assert_eq!(report.verdict, expected, "KVL={kvl} {report:?}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn resolved_kcl_row_cannot_mask_an_omitted_stamp() -> Result<()> {
+    let state = State::dc(fixture("Two KCL rows\nV1 a 0 0\nV2 b 0 0\n.end")?)?;
+    let (mut j, _) = state.jacobians()?;
+    let a = state.circuit.node("a").unwrap().0;
+    let b = state.circuit.node("b").unwrap().0;
+    let v1 = state.circuit.branch("v1").unwrap().0;
+    j.add(a, v1, -j.get(a, v1));
+    for slope in [1e-12, 1e-11] {
+        let v = state.direction(&[("v1", slope), ("v2", 1e-9)]);
+        let mut probe = Probe::new(&j, &v);
+        let sample = |s: f64| {
+            let mut values = vec![0.; v.len()];
+            values[a] = 1. + slope * s;
+            values[b] = 1e-9 * s;
+            values
+        };
+        for (i, h) in STEPS.into_iter().enumerate() {
+            probe.record(&state.circuit, i, &sample(-h), &sample(0.), &sample(h));
+        }
+        let report = probe.finish();
+        assert_eq!(report.verdict, Verdict::Unknown, "slope={slope} {report:?}");
     }
     Ok(())
 }

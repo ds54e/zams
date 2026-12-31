@@ -85,6 +85,8 @@ fn chain_replays_device_history_on_both_sides_of_each_probe() -> Result<()> {
     let col = last.circuit.node("in").unwrap().0;
     let v = last.direction(&[("in", 1.)]);
     let (mut j, q) = last.jacobians()?;
+    let [clean, _] = last.compare(&v, [&j, &q])?;
+    assert_eq!(clean.verdict, Verdict::Pass, "{clean:?}");
     let row = (0..v.len())
         .filter(|&r| !last.circuit.source_branch(r) && !last.circuit.is_osdi_flow_unknown(r))
         .max_by(|&a, &b| j.get(a, col).abs().total_cmp(&j.get(b, col).abs()))
