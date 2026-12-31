@@ -3,6 +3,11 @@
 set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 cd "$(git rev-parse --show-toplevel)"
+replay_only=false
+if [[ ${1:-} == --replay-only ]]; then
+    replay_only=true
+    shift
+fi
 head=$(git rev-parse HEAD)
 if (( $# )); then
     base=$(git merge-base -- HEAD "$1" 2>/dev/null) || {
@@ -20,6 +25,66 @@ elif ! base=$(git merge-base HEAD a476169866eb3de00c323802cc8909db8021823c 2>/de
     fi
 fi
 printf 'invariants base: %s\n' "$base" >&2
+python3 - "$base" <<'PY'
+import json, pathlib, re, subprocess, sys
+
+base = sys.argv[1]
+
+def git(*args):
+    return subprocess.check_output(['git', *args]).decode(errors='surrogateescape')
+
+# Public replay firewall. Check the actual merge-base patch even when the
+# working copy or index has already removed a committed leak.
+private = re.compile(r'/(?:home|Users|srv/zams-private)/|[A-Z]:\\')
+schemas = {'replay.manifest/1', 'zams.replay.scoreboard/1'}
+grandfathered = ('tests/fixtures/', 'crates/zams-cli/pdk/')
+
+def public_file(name, content, additions):
+    if private.search(additions):
+        sys.exit(f'{name}: private path in added lines')
+    path = pathlib.PurePosixPath(name.lower())
+    if path.suffix in ('.sp', '.cir', '.scs') and len(content.splitlines()) > 100:
+        if 'selftest' not in path.parts and not path.stem.startswith('selftest_'):
+            sys.exit(f'{name}: replay deck exceeds 100 lines')
+    # Inspect the complete JSON object, including escaped or duplicate keys.
+    if content.lstrip('\ufeff \t\r\n').startswith(('{', '[')):
+        def inspect(pairs):
+            for key, value in pairs:
+                if key == 'schema' and isinstance(value, str) and value in schemas:
+                    sys.exit(f'{name}: private replay JSON')
+        try:
+            json.loads(content.lstrip('\ufeff'), object_pairs_hook=inspect)
+        except json.JSONDecodeError:
+            pass
+
+def working_file(name):
+    path = pathlib.Path(name)
+    if path.is_symlink():
+        return str(path.readlink())
+    return path.read_bytes().decode(errors='surrogateescape')
+
+for revision, source in [([base+'...HEAD'], 'HEAD:'), (['--cached', 'HEAD'], ':'),
+                         ([], None)]:
+    options = ['--no-renames', '--no-ext-diff', '--no-textconv', *revision]
+    changed = git('diff', '--name-only', '--diff-filter=AMT', '-z', *options, '--')
+    for name in changed.split('\0')[:-1]:
+        if name.startswith(grandfathered):
+            continue
+        patch = git('--literal-pathspecs', 'diff', '--unified=0', '--no-color', '--text',
+                    *options, '--', name)
+        # Skip file headers, including +++ paths. A payload may itself start with ++.
+        additions = '\n'.join(line[1:] for line in patch.partition('\n@@')[2].split('\n')
+                              if line.startswith('+'))
+        content = git('show', source+name) if source else working_file(name)
+        public_file(name, content, additions)
+for name in git('ls-files', '--others', '--exclude-standard', '-z').split('\0')[:-1]:
+    if not name.startswith(grandfathered):
+        content = working_file(name)
+        public_file(name, content, content)
+PY
+if "$replay_only"; then
+    exit 0
+fi
 git diff --exit-code "$base" -- 'docs/status.*' docs/timings.json 'docs/subsystems.*'
 python3 - "$base" "$script_dir" <<'PY'
 from collections import Counter
