@@ -845,10 +845,13 @@ impl Card {
             0.
         };
         let mut vbm = b("vbm", -3.);
+        // Resolve supported bin terms even when the base parameter is
+        // absent. Only the base keys select explicit body coefficients.
+        let [k1_bin, k2_bin] = ["k1", "k2"].map(p);
         let (k1, mut k2) = if self.has("k1") || self.has("k2") {
             (
-                if self.has("k1") { p("k1") } else { 0.53 },
-                if self.has("k2") { p("k2") } else { -0.0186 },
+                if self.has("k1") { k1_bin } else { 0.53 },
+                if self.has("k2") { k2_bin } else { -0.0186 },
             )
         } else {
             let xt = b("xt", 1.55e-7);
@@ -1223,8 +1226,9 @@ impl Card {
             ];
         }
         let mut well = 0.;
+        // Extractors supply geometry independently of the model's WPE switch.
+        let mut sc = ["sca", "scb", "scc"].map(z);
         if z("wpemod") == 1. {
-            let mut sc = ["sca", "scb", "scc"].map(z);
             let x = z("sc");
             if x > 0. && !["sca", "scb", "scc"].iter().any(|k| self.has(k)) {
                 let y = x + w;
@@ -1369,12 +1373,17 @@ impl Card {
         let vt0 = KB_Q * self.tnom;
         let thermal = eg0 / vt0 - band_gap(self.temp) / (KB_Q * self.temp);
         let scale = exp64((thermal + side("xtis", "xtid", 3.) * log64(ratio)) / emission);
+        // Resolve the card independently of this finger's diffusion.
+        // An empty junction suppresses even the gate-edge current.
+        let bottom = side("jss", "jsd", 1e-4);
+        let wall = side("jsws", "jswd", 0.);
+        let gate = side("jswgs", "jswgd", 0.);
         let isat = if area == 0. && perimeter == 0. {
             0.
         } else {
-            area * (side("jss", "jsd", 1e-4) * scale).max(0.)
-                + perimeter * (side("jsws", "jswd", 0.) * scale).max(0.)
-                + edge * (side("jswgs", "jswgd", 0.) * scale).max(0.)
+            area * (bottom * scale).max(0.)
+                + perimeter * (wall * scale).max(0.)
+                + edge * (gate * scale).max(0.)
         };
         let ijth = side("ijthsfwd", "ijthdfwd", 0.1).max(0.);
         let vf = if isat > 0. {
@@ -4411,6 +4420,38 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             assert!(accepts(params, "l=1e-6 w=2e-6"), "{params}");
         }
         assert!(accepts("pclm=-0.1 lpclm=0.08 ngate=1e31", short));
+    }
+
+    #[test]
+    fn bsim4_empty_diffusion_consumes_densities_without_gate_edge_current() {
+        let model =
+            parse("level=14 jss=1e-5 jsws=1e-12 jswgs=1e-12 jsd=2e-5 jswd=2e-12 jswgd=2e-12");
+        let qualify = |geometry| qualify_bsim4_soa(&model, &parse(geometry), 27., None).unwrap();
+        let zero = qualify("ad=0 pd=0 as=0 ps=0");
+        assert_eq!(zero.junction.map(|j| j.isat), [0., 0.]);
+        let active = qualify("ad=0 pd=0 as=1e-12 ps=4e-6");
+        assert!(active.junction[0].isat > 0.);
+        assert_eq!(active.junction[1].isat, 0.);
+        assert!(qualify_bsim4_soa(
+            &parse("jswgg=1e-12"),
+            &parse("ad=0 pd=0 as=0 ps=0"),
+            27.,
+            None
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn bsim4_inactive_layout_and_body_bins_leave_setup_unchanged() {
+        let qualify = |model, instance| {
+            qualify_bsim4_soa(&parse(model), &parse(instance), 27., None).unwrap()
+        };
+        let base = qualify("", "");
+        let layout = qualify("lk2=1e-3", "sca=2 scb=0.02 scc=0.002");
+        assert_eq!(layout.k2ox, base.k2ox);
+        assert_eq!(layout.vth0, base.vth0);
+        let fingers = qualify("jswd=1e-12", "nf=2");
+        assert_eq!(fingers.junction[1].isat, 0.);
     }
 
     #[test]
