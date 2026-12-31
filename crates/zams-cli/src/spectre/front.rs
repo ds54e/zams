@@ -1929,10 +1929,17 @@ impl Declarations {
             }
             [directive @ ("ic" | "nodeset"), args @ ..] if matches!(args, [_, "=", ..]) => {
                 let mut card = format!(".{directive}");
-                for (node, value) in super::parameters::assignments(args)? {
+                // Declaration collection already checked the circuit names.
+                // Parameter keys have a narrower alphabet than these nets.
+                let mut seen = BTreeSet::new();
+                super::parameters::visit(args, |node, value| {
                     check_ground(node)?;
-                    card.push_str(&format!(" v({node})={{{}}}", expression(&value)?));
-                }
+                    if !seen.insert(node.to_ascii_lowercase()) {
+                        return Err(format!("duplicate {directive} node {node}").into());
+                    }
+                    card.push_str(&format!(" v({node})={{{}}}", expression(&value.join(" "))?));
+                    Ok(())
+                })?;
                 spice(card)
             }
             [name, "info", args @ ..] => {

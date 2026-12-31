@@ -49,12 +49,15 @@ impl super::SpiceTemplate {
         }
         let command = line.split_whitespace().next().unwrap_or_default();
         let save = command == "save";
+        // Each assignment on an initial condition card can name another net.
+        let initial = matches!(command, "ic" | "nodeset");
         let instance_end = line.len() - line.trim_start().len() + command.len();
         let mut chars = line.char_indices();
         let mut out = String::new();
         let mut start = 0;
         while let Some((i, c)) = chars.next() {
             match c {
+                '=' if initial => continue,
                 '=' | '"' | '\'' => break,
                 '\\' => {
                     let Some((j, escaped)) = chars.next() else {

@@ -71,20 +71,21 @@ fn merge_config(
 
 fn fields(s: &str) -> Result<Vec<&str>> {
     let words = crate::front::grouped_fields(s, true)?;
-    if !matches!(words.first(), Some(&("ic" | "nodeset"))) || !s.contains("!=") {
+    if !matches!(words.first(), Some(&("ic" | "nodeset"))) || !s.contains(['!', '>', '<']) {
         return Ok(words);
     }
-    // At an assignment boundary the '!' belongs to a global node name.
+    // At an assignment boundary a trailing !, < or > belongs to the node.
     // Keep comparisons intact in values, including after a spaced operator.
     let mut out: Vec<&str> = Vec::with_capacity(words.len() + 2);
     for word in words {
-        if let Some((node, value)) = word.split_once("!=").filter(|(node, _)| {
-            SpiceTemplate::spectre_parameter_name(node)
+        if let Some((node, value)) = word.split_once('=').filter(|(node, _)| {
+            node.ends_with(['!', '<', '>'])
+                && SpiceTemplate::spectre_circuit_name(node)
                 && out
                     .last()
                     .is_some_and(|prev| crate::front::option_value_len(&[prev, word]) == 1)
         }) {
-            out.extend([&word[..node.len() + 1], "="]);
+            out.extend([node, "="]);
             if !value.is_empty() {
                 out.push(value);
             }

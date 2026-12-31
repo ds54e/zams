@@ -605,3 +605,33 @@ fn malformed_scopes_and_directives_fail_before_specialization() {
         rejected(&b, site, reason);
     }
 }
+
+#[test]
+fn escaped_initial_nodes_use_the_same_names_as_terminals_and_saves() {
+    let b = Bench::new();
+    for (node, public) in [(r"d\<0\>", "d<0>"), (r"d\-", "d-"), (r"d\+", "d+")] {
+        for separator in ["=", " = "] {
+            deck(
+                &b,
+                &format!(
+                    r"simulator lang=spectre
+parameters k=2
+r1 ({node} 0) resistor r=1k
+r2 (aux 0) resistor r=1k
+c1 ({node} 0) capacitor c=1n
+nodeset {node}{separator}0.3 aux=k>=1
+ic aux=0 {node}{separator}(k>=1)*0.1
+save {node}
+tr tran stop=1u step=1u"
+                ),
+            );
+            let run = b.run(&["top.scs", "-o", "trace.csv"], true);
+            assert!(String::from_utf8_lossy(&run.stderr).contains(".ic=0.1 overrides .nodeset=0.3"));
+            let csv = b.text("trace.csv");
+            assert!(
+                csv.starts_with(&format!("time_s,v({public})\n0,0.1\n")),
+                "{csv}"
+            );
+        }
+    }
+}
