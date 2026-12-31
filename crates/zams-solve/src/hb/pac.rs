@@ -272,7 +272,7 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Probe)
+        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Probe, &[])
     }
 
     /// Signed transfer table as in hb_pxf, with the orbit certified
@@ -283,7 +283,8 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        let mut table = self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Autonomous)?;
+        let mut table =
+            self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Autonomous, &[])?;
         // Solve on the same basis as the timing adjoint, then report -K..K.
         let skip = table.points.len() / 2 - (orbit.harmonics.len() - 1);
         table.points.truncate(table.points.len() - skip);
@@ -345,7 +346,20 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
     ) -> Result<XfTable> {
-        let mut table = self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Noise)?;
+        self.hb_noise_transfers_with_rows(orbit, f_out, output, &[])
+    }
+
+    /// Include unit RHS drives in assembled row order for noise attribution.
+    /// These columns need no physical source or modification of the orbit.
+    pub fn hb_noise_transfers_with_rows(
+        &self,
+        orbit: &HarmonicBalance,
+        f_out: f64,
+        output: (Node, Node),
+        row_names: &[String],
+    ) -> Result<XfTable> {
+        let mut table =
+            self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Noise, row_names)?;
         // A balanced mixer can leave roundoff in a cancelled band. Noise
         // referral divides by |gain|². Scale each source separately so a
         // weak source remains usable alongside a much stronger one.
@@ -370,10 +384,18 @@ impl Circuit {
         f_out: f64,
         output: (Node, Node),
         analysis: SidebandAnalysis,
+        row_names: &[String],
     ) -> Result<XfTable> {
         let selector = self.output_selector(output)?;
+        if !row_names.is_empty() && row_names.len() != selector.len() {
+            return Err(error("HB noise drive count does not match assembled rows"));
+        }
         let system = self.hb_sideband_system(orbit, f_out, analysis)?;
-        let (sources, drives) = self.xf_drives();
+        let (mut sources, mut drives) = self.xf_drives();
+        for (i, name) in row_names.iter().enumerate() {
+            sources.push(XfSource::Current(name.clone()));
+            drives.push(self.xf_row_drive(Node(i)));
+        }
         // Attribution must use the same refined transfer as the PSD,
         // including the low words on differential drive rows.
         let center = match analysis {

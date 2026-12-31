@@ -5734,6 +5734,54 @@ Ce buf 0 1n
 }
 
 #[test]
+fn issue_1510_hb_ranks_series_noise_on_promoted_branch_rows() {
+    let bench = Bench::new();
+    let deck = "* biased diode with rs = 1 ohm, 50 ohm load through an inductor
+Vcc vcc 0 3
+Vin in 0 SIN(0 10m 1meg)
+R3 vcc a 1k
+C2 in a 1n
+D2 a 0 dm
+L1 a out 1u
+R2 out 0 50
+.model dm d is=1e-14 rs=1
+.tran 5n 5u
+.end";
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "5",
+            "--probe",
+            "v(out)",
+            "--pnoise",
+            "100k",
+        ];
+        args.extend(extra);
+        success(bench.analysis("hb", "diode.sp", deck, &args))
+    };
+    let total = cell(&run(&[]), 0, "output_psd");
+    assert!((total / 7.886e-19 - 1.).abs() < 1e-4);
+    for (flags, power, rest) in [
+        (["--top-k", "3"], "contributor_psd", "others_psd"),
+        (["--group-by", "instance"], "group_psd", "residual_psd"),
+    ] {
+        let text = run(&flags);
+        let mut sum = cell(&text, 0, rest);
+        for (i, name) in ["r2", "r3", "d2"].iter().enumerate() {
+            assert!(text
+                .lines()
+                .nth(i + 1)
+                .unwrap()
+                .contains(&format!("\"{name}\"")));
+            sum += cell(&text, i, power);
+        }
+        assert!((sum / total - 1.).abs() < 1e-10);
+    }
+}
+
+#[test]
 fn hb_pnoise_floating_junctions_match_shooting_and_keep_attribution() {
     let bench = Bench::new();
     for (device, model, bias, resistance) in [

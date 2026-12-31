@@ -6,7 +6,7 @@ use crate::{deck::Contributor, periodic::noise as devices, rf::NoiseChannel};
 use std::collections::BTreeMap;
 use zams_solve::{
     floquet::{NoiseSource, NoiseSpectrum},
-    Complex64 as Z, Source, XfSource, XfTable,
+    Complex64 as Z, XfSource, XfTable,
 };
 
 const KB: f64 = 1.380649e-23;
@@ -501,14 +501,6 @@ pub(super) fn run(
     let output = b.aux_unknown();
     b.vccs(output, GROUND, output, GROUND, 1.);
     b.vccs(output, GROUND, p, n, -1.);
-    let mut row_names = Vec::new();
-    if ranked {
-        for i in 0..output.0 {
-            let name = format!(" noise row {i}");
-            b.named_current(&name, GROUND, Node(i), Source::Dc(0.), Z::default())?;
-            row_names.push(name);
-        }
-    }
     let mut circuit = deck.finish_circuit(b)?;
     let native_lines = if ranked || deck.rf.native_line_meters {
         LinePower::collect(deck, &circuit)?
@@ -555,6 +547,15 @@ pub(super) fn run(
         .orbit(&circuit, fund, k)
         .map_err(super::driven_error)?;
     deck.resistances(&circuit)?.check_hb(&hb)?;
+    // Assembly can promote a stiff series resistance to its own KVL row.
+    // Use the final orbit dimension, including all such branch unknowns.
+    let row_names: Vec<_> = if ranked {
+        (0..hb.harmonics[0].len())
+            .map(|i| format!(" noise row {i}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     check_conversion_energy(&circuit, &hb, tolerance, "noise")?;
     let units = psd_units(label);
     let mut columns = vec!["frequency_hz", "output_psd", "units", "half_band_psd"];
@@ -609,7 +610,7 @@ pub(super) fn run(
     let port_noise = !rf && deck.rf.analyzed_ports().iter().any(|p| p.spectre);
     for hz in offsets {
         let xf = (ranked || source.is_some() || rf || port_noise)
-            .then(|| circuit.hb_noise_transfers(&hb, hz, (output, GROUND)))
+            .then(|| circuit.hb_noise_transfers_with_rows(&hb, hz, (output, GROUND), &row_names))
             .transpose()?;
         let mut attribution = xf
             .as_ref()

@@ -2928,6 +2928,13 @@ impl Circuit {
         Ok(XfTable { sources, points })
     }
 
+    pub(super) fn xf_row_drive(&self, row: Node) -> XfDrive {
+        XfDrive {
+            rows: (self.residual_row(row), GROUND),
+            scale: 1.,
+        }
+    }
+
     pub(crate) fn xf_drives(&self) -> (Vec<XfSource>, Vec<XfDrive>) {
         let mut sources = Vec::new();
         let mut drives = Vec::new();
