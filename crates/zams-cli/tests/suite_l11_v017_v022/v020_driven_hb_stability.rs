@@ -551,3 +551,48 @@ R2 b 0 1k
         "{csv}"
     );
 }
+
+#[test]
+fn issue_1519_two_tone_varactor_matches_charge_and_rate_forms() {
+    let spectrum = |law| {
+        let deck = format!(
+            "two-tone varactor
+V1 s1 0 SIN(0 5m 10meg)
+V2 s2 s1 SIN(0 5m 13meg)
+R1 s2 a 1k
+{law}
+R2 b 0 500
+.tran .25n 3u
+.end"
+        );
+        let csv = success(run(
+            &deck,
+            &[
+                "hb",
+                "--tones",
+                "10meg,13meg",
+                "--harmonics",
+                "5",
+                "--probe",
+                "v(b)",
+            ],
+        ));
+        ["\"v(b)\",1,0,", "\"v(b)\",1,-1,"].map(|bin| {
+            let row = csv
+                .lines()
+                .skip(1)
+                .position(|line| line.starts_with(bin))
+                .unwrap();
+            value(&csv, row, "amplitude")
+        })
+    };
+    let charge = spectrum("C5 a b q='5p*(v(a,b)+0.1*v(a,b)^2)'");
+    for law in [
+        "C5 a b c='5p*(1+0.2*v(a,b))'",
+        "B5 a b I=ddt(5p*(v(a,b)+0.1*v(a,b)^2))",
+    ] {
+        for (got, want) in spectrum(law).into_iter().zip(charge) {
+            assert!((got / want - 1.).abs() < 1e-8, "{law}: {got} vs {want}");
+        }
+    }
+}
