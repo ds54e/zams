@@ -4384,6 +4384,7 @@ impl CircuitBuilder {
         let mut native_storage = vec![false; dim];
         let mut has_native_flow_storage = false;
         let mut implicit_storage = Vec::new();
+        let mut indirect_states = Vec::new();
         let mut native_voltage_rows = Vec::new();
         let mut storage_rows: Vec<_> = (0..dim)
             .map(|i| q.kind[i] == StorageKind::Device || !q.pat.row(i).is_empty())
@@ -4408,6 +4409,12 @@ impl CircuitBuilder {
                     implicit_storage.push((start + slot, gains));
                 }
                 let map = arena.scatter();
+                for (row, col) in arena.indirect_state_pairs() {
+                    indirect_states.push((
+                        map.local_to_external[row] as usize,
+                        map.local_to_external[col] as usize,
+                    ));
+                }
                 storage_rows.resize(start + map.local_to_external.len(), false);
                 for (&(row, col), reactive) in map.jacobian.iter().zip(arena.reactive_entries()) {
                     if reactive && row != zams_osdi::abi::GROUND && col != zams_osdi::abi::GROUND {
@@ -4444,6 +4451,7 @@ impl CircuitBuilder {
                 }
             }
             implicit_storage.sort_unstable_by_key(|&(i, _)| i);
+            indirect_states.sort_unstable();
             gmin_nodes.retain(|n| !thermal[n.0]);
             gmin_nodes.sort_unstable();
             gmin_nodes.dedup();
@@ -4658,6 +4666,7 @@ impl CircuitBuilder {
             std::mem::swap(&mut core.q.pat, &mut q.pat);
             core.q = q;
             core.implicit_storage = implicit_storage;
+            core.indirect_states = indirect_states;
             core.laws = laws;
             core.refresh_row_flags();
             core.prepare_history_caps(&counts);
@@ -4780,6 +4789,7 @@ impl CircuitBuilder {
             storage_rows,
             native_storage,
             implicit_storage,
+            indirect_states,
             native_voltage_rows,
             auxiliary_rows: self.auxiliary_rows,
             row_flags: Vec::new(),
@@ -5162,6 +5172,8 @@ struct Core {
     storage_rows: Vec<bool>,
     native_storage: Vec<bool>,
     implicit_storage: Vec<(usize, [f64; 2])>,
+    // Assembled (rate row, state column) pairs in row order.
+    indirect_states: Vec<(usize, usize)>,
     native_voltage_rows: Vec<bool>,
     auxiliary_rows: Vec<Node>,
     row_flags: Vec<u8>,

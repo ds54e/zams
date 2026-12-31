@@ -241,6 +241,39 @@ endmodule"#,
 }
 
 #[test]
+fn osdi_dc_excess_phase_is_independent_of_picosecond_delay() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module lag(c,b,e); inout c,b,e; electrical c,b,e,n;
+  parameter real td=1;
+  real vt,fw,rev;
+  analog begin
+    vt=$temperature*8.617333e-5;
+    fw=1e-16*(limexp(V(b,e)/vt)-1);
+    rev=1e-16*(limexp(V(b,c)/vt)-1);
+    V(n) : ddt(V(n)) == (fw-V(n))/td;
+    I(c,e) <+ V(n)-rev;
+    I(b,e) <+ fw/100;
+    I(b,c) <+ rev;
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let [slow, fast] = ["1n", "3p"].map(|td| {
+        let deck = format!(
+            "excess phase\n.model mm lag td={td}\nN1 d g 0 mm\nVdd vdd 0 3\n\
+             Rl vdd d 500\nVin in 0 0.75\nRs in g 1k\n.op\n.end"
+        );
+        f.osdi_dc(&deck, "v(d)")[0]
+    });
+    assert!((slow - 2.828408).abs() < 1e-6);
+    assert!((fast - slow).abs() < 1e-10);
+}
+
+#[test]
 fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
     let f = Fixture::new();
     let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"

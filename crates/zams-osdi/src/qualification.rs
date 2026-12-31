@@ -90,6 +90,30 @@ impl FixedIntegral {
 }
 
 impl OsdiArena {
+    /// Compact (equation, potential) slots for indirect ddt(V(n)) laws.
+    /// Only a private dimensionless equation with one constant off-diagonal
+    /// storage derivative can use the potential to bound rate roundoff.
+    pub fn indirect_state_pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let m = self.model();
+        let map = self.scatter();
+        m.implicit_states.iter().filter_map(move |&node| {
+            let row = map.node_mapping[node];
+            let mut storage = m
+                .jac
+                .iter()
+                .filter(|j| j.nodes.node_1 as usize == node && j.react_ptr_off != u32::MAX);
+            let entry = storage.next()?;
+            let col = map.node_mapping[entry.nodes.node_2 as usize];
+            (row != col
+                && storage.next().is_none()
+                && entry.flags & JACOBIAN_ENTRY_REACT_CONST != 0
+                && map.slot_class.get(row as usize) == Some(&SlotClass::Internal)
+                && map.slot_class.get(col as usize) == Some(&SlotClass::Internal)
+                && map.node_mapping.iter().filter(|&&s| s == row).count() == 1)
+                .then_some((row as usize, col as usize))
+        })
+    }
+
     /// Compact slots storing Q = x and their direct voltage and current gains.
     /// Probe each configured instance since identical layouts can have different gains.
     pub fn integrator_gains(&mut self) -> Result<Vec<(usize, [f64; 2])>> {
