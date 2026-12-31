@@ -396,8 +396,16 @@ pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional:
     let ordered = if r.time_axes_identical && mode == Mode::Linear {
         a.v.iter().zip(b.v).all(|(x, y)| (x - y).abs() <= l.epsilon)
     } else {
+        // Subtracting independently rounded endpoints of translated
+        // windows can put their positive spans a couple of ULPs apart.
+        // A common start still requires the same stop time.
+        let equal_span = if shift == 0. {
+            a.t.last() == b.t.last()
+        } else {
+            a.span().to_bits().abs_diff(b.span().to_bits()) <= 2
+        };
         shift.abs() <= l.delta
-            && a.span() == b.span()
+            && equal_span
             && aligned(a, b, shift, &sa, &sb)
             && aligned(b, a, -shift, &sb, &sa)
     };

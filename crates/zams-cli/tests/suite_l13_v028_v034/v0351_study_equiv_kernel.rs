@@ -1081,3 +1081,33 @@ fn pvt_and_single_pair_reject_fifos_without_a_writer() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn issue_1523_translated_windows_allow_subtraction_roundoff_only() {
+    let limits = Limits {
+        epsilon: 1e-12,
+        delta: 20e-12,
+        ..L
+    };
+    let a = Trace {
+        t: &[5e-9, 20e-9],
+        v: &[0., 1.],
+    };
+    let b = Trace {
+        t: &[5.002e-9, 20.002e-9],
+        ..a
+    };
+    for (x, y) in [(a, b), (b, a)] {
+        check(compare(x, y, limits, Mode::Linear, true), "PASS", 0);
+    }
+    // Flat traces isolate the duration test from the voltage checks.
+    let flat = Trace { v: &[0., 0.], ..a };
+    for t in [[5.002e-9, 20.003e-9], [5e-9, 20e-9_f64.next_up()]] {
+        let longer = Trace { t: &t, ..flat };
+        check(
+            compare(flat, longer, limits, Mode::Linear, true),
+            "ORDER_VIOLATED",
+            1,
+        );
+    }
+}
