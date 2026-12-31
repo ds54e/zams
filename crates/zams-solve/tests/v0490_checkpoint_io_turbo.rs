@@ -60,8 +60,8 @@ fn save(sim: &Simulator) -> Result<Vec<u8>> {
 
 // Complete save_analog_with_context output from 106c1645 for populated(2, 1).
 // Includes the original fingerprints, controller history, context and checksum.
-fn baseline() -> Vec<u8> {
-    let hex = concat!(
+fn legacy() -> Vec<u8> {
+    unhex(concat!(
         "5a414d53434b50001277de8a00bfa4b5a9b203a5dcf4bb260100000000000000",
         "f13aed8897a920a30214214275bc9d3e00000000000000f07f02000000000000",
         "008bc65e780dfcefbfe48b029c1d00eebf02000000000000008bc65e780dfcaf",
@@ -79,11 +79,34 @@ fn baseline() -> Vec<u8> {
         "0000000000000000000000000000000000000000632bd020db97773e00000000",
         "0000000000000000000000000000000000000000000000000000000005000000",
         "0000000000637574fff8fe8535110395ea",
-    );
+    ))
+}
+
+fn unhex(hex: &str) -> Vec<u8> {
     (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect()
+}
+
+// Rev 3.1 changes only the parameter fingerprint, inserts a length-prefixed
+// SOLVPOL2 record before the caller context, and updates the checksum.
+fn baseline() -> Vec<u8> {
+    let mut image = legacy();
+    image[16..24].copy_from_slice(&unhex("a33f07a5137cc4f4"));
+    image.splice(
+        508..508,
+        unhex(concat!(
+            "9900000000000000534f4c56504f4c320004002d431cebe2361a3f11ea2d8199",
+            "97713d3a8c30e28e79453e0000000000000000b03e000000000000f03f000000",
+            "0000000000000000000000000000000001000000000000000000000000000000",
+            "004812095ecfa4ad9623aa7ffb6a4c972205a16c943532d8eb494b7b89b12d0f",
+            "2ee3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8",
+            "55",
+        )),
+    );
+    image[682..].copy_from_slice(&unhex("a3208d3f1ebccc56"));
+    image
 }
 
 fn seal(image: &mut [u8]) {
@@ -147,6 +170,7 @@ fn byte_exact_restart_and_rejection() -> Result<()> {
         assert_eq!(save(&dest)?, before, "failed restart changed live state");
         Ok(())
     };
+    reject(&legacy())?;
     for cut in 0..original.len() {
         reject(&original[..cut])?;
         let mut damaged = original.clone();
@@ -165,7 +189,7 @@ fn byte_exact_restart_and_rejection() -> Result<()> {
     for offset in [
         57, 81, 105, 130, 203, // x, q, qdot, truncation, delta
         260, 284, 308, 324, 348, 380, 404, // previous and both history samples
-        428, 508, // probe count and caller context
+        428, 508, 669, // probe count, SOLVPOL2 and caller context
     ] {
         for length in [u64::MAX, (1 << 61) + 2] {
             let mut bad = original.clone();
