@@ -226,16 +226,17 @@ fn margins(report: &str) -> [f64; 4] {
     })
 }
 
-#[test]
-fn setup_hold_replayed_clock_cannot_follow_its_toggle_output() {
+fn replayed_clock(launch: &str) -> Bench {
     let b = Bench::new();
     b.put(
         "dut.sv",
-        "`timescale 1ps/1ps
+        &format!(
+            "`timescale 1ps/1ps
 module dut(input ck, output reg q);
   initial q=0;
-  always @(posedge ck) q<=~q;
-endmodule",
+  always @({launch} ck) q<=~q;
+endmodule"
+        ),
     );
     b.put(
         "dut.sp",
@@ -248,10 +249,22 @@ Rq q 0 10k
 .tran 20p 10n
 .end",
     );
-    let map = r#"{"schema_version":3,"structure":{"settings":{"vdd":1.0},"ports":{
-        "a2d":[{"port":"ck","node":"a"}],"d2a":[{"port":"q","node":"q"}]}},
-        "checks":{"setup_hold":[{"name":"io","data":"q","clock":"ck","setup_ps":100,"hold_ps":0}]}}"#;
-    b.put("map.json", map);
+    b
+}
+
+fn replay_map(limits: &str) -> String {
+    format!(
+        r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":1.0}},"ports":{{
+        "a2d":[{{"port":"ck","node":"a"}}],"d2a":[{{"port":"q","node":"q"}}]}}}},
+        "checks":{{"setup_hold":[{{"name":"io","data":"q","clock":"ck",{limits}}}]}}}}"#
+    )
+}
+
+#[test]
+fn setup_hold_replayed_clock_cannot_follow_its_toggle_output() {
+    let b = replayed_clock("posedge");
+    let map = replay_map(r#""setup_ps":100,"hold_ps":0"#);
+    b.put("map.json", &map);
     for (td, tick) in [
         ("td=1.00005n", "1ps"),
         ("td=1.0005n", "100fs"),
@@ -302,6 +315,48 @@ Rq q 0 10k
     let [setup, hold, ..] = margins(&report);
     assert!((setup - 1.9e-9).abs() < 1e-12, "{report}");
     assert!((hold + 1.7e-15).abs() < 1e-18, "{report}");
+}
+
+#[test]
+fn replayed_clock_hold_counts_only_selected_capture_edges() {
+    // Each delay puts the launching edge just past DRIVE on replay. A falling
+    // launch is half a cycle after the default capture, but coincident with
+    // a falling capture. The 10 ns run has five rises and four falls.
+    for (launch, td, edge, captures, slack_ps) in [
+        ("posedge", "td=1.00005n", None, 5., -100.),
+        ("negedge", "td=1.00001n", None, 5., 900.),
+        ("negedge", "td=1.00001n", Some("falling"), 4., -100.),
+        ("negedge", "td=1.00001n", Some("both"), 9., -100.),
+    ] {
+        let b = replayed_clock(launch);
+        let mut limits = String::from(r#""hold_ps":100"#);
+        if let Some(edge) = edge {
+            limits.push_str(&format!(r#","clock_edge":"{edge}""#));
+        }
+        b.put("map.json", &replay_map(&limits));
+        let report = super::expect_code(
+            b.cosim_top(
+                "dut.sp",
+                "dut",
+                &[
+                    "--digital-backend",
+                    "icarus",
+                    "--no-wave",
+                    "--json",
+                    "--set",
+                    td,
+                ],
+            ),
+            i32::from(slack_ps < 0.),
+        );
+        let doc = super::json::parse(&report);
+        let timing = &doc["summary"]["timing"].array()[0];
+        for domain in ["physical", "wire"] {
+            assert_eq!(timing[domain]["captures"].number(), captures, "{report}");
+            let hold = timing[domain]["worst"].array()[0]["slack_s"].number();
+            assert!((hold * 1e12 - slack_ps).abs() < 1., "{report}");
+        }
+    }
 }
 
 #[test]

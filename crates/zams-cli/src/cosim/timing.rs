@@ -550,7 +550,8 @@ impl Check {
             if previous.is_none() && !resolved {
                 continue;
             }
-            if s.edge.is_some_and(|e| e != high) {
+            // Only a selected clock edge may arm a launch during replay.
+            if !s.qualifies(high) {
                 if resolved && i == 0 && previous.is_none() {
                     self.wire.pending.fill(None);
                 }
@@ -767,7 +768,7 @@ impl Check {
                 Transition::Departure { rising, .. } | Transition::Arrival(rising) => rising,
             };
             let logical = rising ^ matches!(s.pin.transfer, super::map::Transfer::Invert);
-            let qualifies = s.edge.is_none_or(|e| e == logical);
+            let qualifies = s.qualifies(logical);
             let initial = s.level.is_none();
             let level = *s.level.get_or_insert(!rising);
             if let Transition::Departure { voltage, .. } = event {
@@ -1101,6 +1102,12 @@ impl Check {
     }
 }
 impl Signal {
+    // Wire and physical edges use the same polarity at the DUT, including
+    // inverted receivers and checks configured for falling or both edges.
+    fn qualifies(&self, logical: bool) -> bool {
+        self.edge.is_none_or(|edge| edge == logical)
+    }
+
     fn suppress_seed(
         &mut self,
         kind: Kind,
