@@ -339,6 +339,26 @@ impl DrivenSystem {
 }
 
 impl Circuit {
+    /// Split a single-tone IQ drive into a circuit held at the SIN offsets
+    /// and a peak phasor per equation. Use the same source signs, scaling
+    /// and phases as the stationary HB solve, including port injections.
+    pub fn hb_envelope_forcing(&self, f0: f64) -> Result<(Circuit, Vec<Z>)> {
+        if self
+            .core
+            .sources
+            .iter()
+            .any(|(_, _, s)| !matches!(s, Source::Dc(_) | Source::Analytic(_)))
+        {
+            return Err(error("IQ envelope requires a single-tone SIN drive"));
+        }
+        let (bias, [mut drive]) = self.hb_drives([f0], [1])?;
+        let mut peak = drive.remove(0);
+        for z in &mut peak {
+            *z = *z * 2.;
+        }
+        Ok((self.hb_biased_worker(bias)?, peak))
+    }
+
     /// Check fast-time Floquet stability of a lumped envelope point computed
     /// by an external integrator, such as the complex I/Q solver.
     pub fn check_envelope_stability(&self, point: &HarmonicBalance) -> Result<()> {

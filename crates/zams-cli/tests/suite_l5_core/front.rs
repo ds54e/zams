@@ -16941,6 +16941,50 @@ fn verified_ic_release_solves_the_first_positive_print_time() {
 }
 
 #[test]
+fn issue_1504_iq_rotates_the_carrier_once_and_preserves_its_offset() {
+    let run = |source: &str| {
+        let deck = Deck::new(&format!(
+            "Nonlinear IQ load
+{source}
+R1 in out 1k
+C1 out 0 10p
+B1 out 0 I=0.1m*v(out)+0.05m*v(out)*v(out)
+.hb 10meg 9"
+        ));
+        let text = output(deck.run_exact(
+            "hb",
+            &[
+                "--envelope",
+                "--dtau",
+                "1u",
+                "--iq",
+                "1,0;0.5,0.5;0.5,0.5",
+                "--probe",
+                "v(out)",
+                "--format",
+                "json",
+            ],
+        ));
+        let report = json::parse(&text);
+        let rows = report["rows"].array();
+        let last = rows.as_chunks::<10>().0.last().unwrap();
+        (last[0].at(6), last[1].at(8), last[1].at(9))
+    };
+    let (dc, peak, phase) = run("V1 in 0 SIN(0 0.1 10meg)");
+    close(peak, 0.05592, 1e-5);
+    for source in [
+        "V1 in 0 SIN(0 0.1 10meg 0 0 30)",
+        // The Norton equivalent has a distinct OP bias and scaled SIN offset.
+        "V1 in 0 -0.02\nI1 0 out DC 0.2m SIN(0.01m 0.05m 10meg 0 0 30) m=2",
+    ] {
+        let (bias, amplitude, angle) = run(source);
+        close(bias, dc, 1e-10);
+        close(amplitude, peak, 1e-10);
+        close(angle, phase + 30., 1e-7);
+    }
+}
+
+#[test]
 fn iq_turn_off_preserves_zero_and_the_next_carrier() {
     let deck = Deck::new(
         "IQ turn-off
