@@ -4035,8 +4035,8 @@ pub struct FrozenStability {
     /// Count of growing closed-loop modes, independent of probe observability.
     /// None for unresolved poles or a non-lumped or oversized pencil.
     pub rhp_poles: Option<usize>,
-    /// A pass requires a resolved pole check and a positive phase margin.
-    /// A missing phase crossing (e.g. two real poles) leaves GM empty.
+    /// A pass requires no growing modes and a complete unity-gain crossing.
+    /// Individual margins need not be positive for a stable closed loop.
     pub stable: Option<bool>,
 }
 
@@ -4252,7 +4252,6 @@ impl FrozenStability {
                 unity = Some((hz, pm));
             }
         };
-        let mut failed = rhp_poles.is_some_and(|n| n > 0);
         let mut unity_plateau = false;
         for &point in &points {
             // Warm up unwrapping from below the requested band and fill
@@ -4277,6 +4276,12 @@ impl FrozenStability {
                     }
                     sample(hz)?
                 };
+                // DC STB starts negative real gain at -180 degrees. The
+                // first warm-up sample can approach that ray from above,
+                // where atan2 alone would start a full turn higher.
+                if previous.is_none() && b.return_ratio.re < 0. {
+                    phase = -180.;
+                }
                 let a = previous.replace(b).unwrap_or(b);
                 let last = phase;
                 let before = a.return_ratio.abs();
@@ -4329,23 +4334,21 @@ impl FrozenStability {
                         if p.return_ratio.re < 0. {
                             let gm = -20. * p.return_ratio.abs().log10();
                             phase_crossing.get_or_insert((p.frequency_hz, gm));
-                            failed |= gm <= 0.;
                         }
                     }
                 }
             }
             phase_deg.push(phase);
         }
-        failed |= unity.is_some_and(|(_, pm)| pm <= 0.);
         if unity_plateau || points.len() == 1 {
             unity = None;
         }
-        let stable = if failed {
-            Some(false)
-        } else if rhp_poles == Some(0) && unity.is_some() && stop.return_ratio.abs() <= 1. {
-            Some(true)
-        } else {
-            None
+        // A single ray crossing cannot decide the net encirclement of -1.
+        // Use the closed-loop modes, retaining the sweep coverage requirement.
+        let stable = match rhp_poles {
+            Some(0) if unity.is_some() && stop.return_ratio.abs() <= 1. => Some(true),
+            Some(1..) => Some(false),
+            _ => None,
         };
         let (unity_gain_hz, phase_margin_deg) = unity.unzip();
         let (phase_crossing_hz, gain_margin_db) = phase_crossing.unzip();
