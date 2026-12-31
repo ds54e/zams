@@ -17443,6 +17443,14 @@ impl Circuit {
             .as_deref()
             .unwrap_or(&self.core.capacitors)
     }
+    pub(crate) fn has_nonlinear_devices_and_caps(&self) -> bool {
+        // The active LC ringing screen stays narrower than feedback
+        // control, which also covers inductive loads without capacitors.
+        self.core.memoryless_nonlinear_ramp
+            || (self.traits().nl_static
+                && !self.core.devices.is_empty()
+                && !self.core.capacitors.is_empty())
+    }
     pub(crate) fn needs_feedback_control(&self) -> bool {
         // A winding contributes flux history but cannot bound interpolation
         // error at the output of a separate nonlinear resistive stage.
