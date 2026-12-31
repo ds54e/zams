@@ -847,6 +847,8 @@ struct TrialScratch {
     lte: LteScratch,
     #[cfg(test)]
     accepted_lte: f64,
+    #[cfg(test)]
+    replay_rejections: Option<Vec<crate::circuit::f0_replay::State>>,
 }
 
 // Unlimited Jacobian samples can still write limiter state and destroy
@@ -7663,6 +7665,11 @@ impl Simulator {
         self.step_reporting(limit, CrossingReport::All)
     }
 
+    #[cfg(test)]
+    pub(crate) fn replay_rejections(&mut self) -> &mut Vec<crate::circuit::f0_replay::State> {
+        self.scratch.replay_rejections.get_or_insert_default()
+    }
+
     pub(crate) fn step_reporting(
         &mut self,
         limit: f64,
@@ -8644,6 +8651,17 @@ impl Simulator {
             let waive_lte = (escaping || impulse || junction_start) && euler;
             let err = if waive_lte { err.min(1.) } else { err };
             if let Some(top) = lte_failure.filter(|_| !waive_lte) {
+                // Save the converged candidate before the retry changes end,
+                // recycles last and rolls the device arenas back.
+                #[cfg(test)]
+                if let Some(trace) = &mut scratch.replay_rejections {
+                    trace.push(crate::circuit::f0_replay::State::rejected(
+                        c,
+                        end,
+                        &last,
+                        &endpoint.native,
+                    ));
+                }
                 self.stats.failures.record(end, h, Failure::Lte(top));
                 // A forward-biased junction can discharge its initial
                 // overdrive inside the smallest interval. Only after LTE
