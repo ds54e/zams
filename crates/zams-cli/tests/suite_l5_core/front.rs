@@ -18900,7 +18900,13 @@ R1 a out rm l=10u w=1u {instance}
 
 #[test]
 fn nested_resistor_sensitivity_retains_fixed_and_sheet_nominals_after_scaling() {
-    for (geometry, model) in [("", "res=1k"), ("l=11 w=2", "rsh=100 dl=1u dw=1u")] {
+    // Both offset conventions leave a 10 µm by 1 µm sheet after scaling.
+    for (geometry, model, options) in [
+        ("", "res=1k", ""),
+        ("l=11 w=2", "rsh=100 dl=1u dw=1u", " res2dw=0"),
+        ("l=12 w=3", "rsh=100 dl=1u dw=1u", ""),
+        ("l=12 w=3", "rsh=100 dlr=1u dw=1u", ""),
+    ] {
         let deck = Deck::new(&format!(
             "nested parallel resistors
 V1 a 0 1
@@ -18911,7 +18917,7 @@ R1 p n rm {geometry} m=2
 .ends
 X1 a out film m=3
 .temp 127
-.options scale=1u
+.options scale=1u{options}
 .sens v(out)
 .end"
         ));
