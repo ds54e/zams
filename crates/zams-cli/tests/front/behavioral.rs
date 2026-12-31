@@ -15,6 +15,36 @@ fn check_dc(deck: &Deck, probe: &str, expected: f64) {
 }
 
 #[test]
+fn issue_1524_logistic_source_crosses_the_exp_overflow_threshold() {
+    let law = "B1 c 0 V='1.8/(1+exp((v(a)-0.9)*2000))'";
+    let deck = Deck::new(&format!(
+        "logistic comparator\nVa a 0 1.8\n{law}\nR1 c 0 1k\n.dc Va 0 1.8 0.9"
+    ));
+    let dc = output(deck.run_exact("dc", &["--probe", "v(c)"]));
+    let samples: Vec<f64> = dc
+        .lines()
+        .skip(1)
+        .map(|row| row.rsplit(',').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(samples, [1.8, 0.9, 0.]);
+
+    let ramp = Deck::new(&format!(
+        "filtered comparator
+Va a 0 PWL(0 0 100n 1.8)
+{law}
+R1 c d 1k
+C1 d 0 1p
+.tran 1n 100n
+.meas tran high find v(d) at=40n
+.meas tran low find v(d) at=95n"
+    ));
+    let doc = json::parse(&output(ramp.run("sim", &["--probe", "v(d)", "--json"])));
+    let values = &doc["runs"].array()[0]["measurements"];
+    close(values["high"].number(), 1.8, 1e-12);
+    assert!(values["low"].number().abs() < 1e-20);
+}
+
+#[test]
 fn high_gain_behavioral_feedback_resolves_small_differential_inputs() {
     for law in [
         "B1 out 0 V='100k*(v(ref)-v(m))'",
