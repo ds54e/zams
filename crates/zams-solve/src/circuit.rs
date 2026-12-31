@@ -1994,11 +1994,31 @@ impl CircuitBuilder {
         }
     }
 
-    // The nodal DC solver already balances stiff islands. Split only
-    // leads whose return is within a few rounding errors of disappearing
-    // from the diagonal.
-    fn masks_dc_return(lead: f64, shunt: f64) -> bool {
-        lead >= Self::DC_SERIES_LIMIT.recip() && shunt > 0. && shunt <= 8. * f64::EPSILON * lead
+    // Rounding lead + shunt can cost EPSILON * lead / shunt in relative
+    // return accuracy. At 1e9 this is already about 2e-7.
+    const WEAK_RETURN_RATIO: f64 = 1e9;
+
+    fn dc_return_ratio(&self) -> f64 {
+        // A floating voltage source fixes only a difference, so a weak
+        // shunt can still set the common mode. A grounded supply already
+        // fixes the rail. Preserve its nodal transient stamps until the
+        // shunt is within a few rounding errors of disappearing.
+        if self.series_branch_mode == SeriesBranchMode::Dc
+            || self
+                .voltage_terminals
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&[p, n]| p != GROUND && n != GROUND)
+        {
+            Self::WEAK_RETURN_RATIO
+        } else {
+            1. / (8. * f64::EPSILON)
+        }
+    }
+
+    fn masks_dc_return(lead: f64, shunt: f64, ratio: f64) -> bool {
+        lead >= Self::DC_SERIES_LIMIT.recip() && shunt > 0. && lead >= ratio * shunt
     }
 
     fn weak_return_links(&self, junctions: Option<&std::collections::BTreeSet<Node>>) -> Vec<bool> {
@@ -2086,6 +2106,7 @@ impl CircuitBuilder {
         // must not change the dimension of a nodal Newton block.
         let returns_only =
             junctions.is_none() && self.series_branch_mode != SeriesBranchMode::SmallSignal;
+        let return_ratio = self.dc_return_ratio();
         let mut pending: Vec<_> = if returns_only {
             self.resistors.iter().filter_map(|&(p, n, r)| {
                 let (rail, _) = circuit_components::grounded_rail(p, n)?;
@@ -2112,9 +2133,10 @@ impl CircuitBuilder {
                 && self.series_branch_mode == SeriesBranchMode::Standard
                 && terms.last().is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
             let weak = if returns_only && !following {
-                Self::masks_dc_return(g(term), other)
+                Self::masks_dc_return(g(term), other, return_ratio)
             } else {
-                g(term) >= 1e9 * other && (!returns_only || g(term) >= Self::DC_SERIES_LIMIT.recip())
+                g(term) >= Self::WEAK_RETURN_RATIO * other
+                    && (!returns_only || g(term) >= Self::DC_SERIES_LIMIT.recip())
             };
             if series || weak {
                 promote[term] = true;
@@ -2149,8 +2171,9 @@ impl CircuitBuilder {
                 .iter()
                 .map(|&(_, t, _)| self.linear_branches[t].4)
                 .fold(0., f64::max);
+            let ratio = self.dc_return_ratio();
             self.resistors.iter().any(|&(p, n, r)| {
-                (p == GROUND || n == GROUND) && Self::masks_dc_return(peak, r.recip())
+                (p == GROUND || n == GROUND) && Self::masks_dc_return(peak, r.recip(), ratio)
             })
         };
         let returns = masked.then(|| self.weak_return_links(None));

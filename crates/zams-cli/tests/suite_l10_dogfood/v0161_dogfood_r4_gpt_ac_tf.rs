@@ -816,27 +816,25 @@ fn issue_1487_weak_return_survives_a_low_resistance_lead() {
 
 #[test]
 fn issue_1487_floating_ammeter_preserves_the_weak_dc_return() {
-    let c = Case::new(
-        "* floating current probe
-I1 0 a 1p
-Vm a m 0
-R1 m b 100u
-R2 b 0 1e12
-.op
-.end",
-    );
-    let op = c.success(&["op", "dut.sp"]);
-    let rows = numeric_rows(&op);
-    let value = |name| {
-        let column = op
-            .lines()
-            .next()
-            .unwrap()
-            .split(',')
-            .position(|s| s == name);
-        rows[0][column.unwrap()]
-    };
-    // Vm constrains only the difference V(a) - V(m). All 1 pA reaches R2.
-    close(value("v(b)"), 1., 1e-13);
-    close(value("i(vm)"), 1e-12, 1e-25);
+    // With a 100 µΩ lead these returns span conductance ratios 1e9..1e16.
+    // Vm fixes only V(a) - V(m), so all of I1 reaches R2 and V(b) = 1 V.
+    for shunt in [1e5, 1e6, 4.8e6, 1e7, 1e8, 1e9, 1e10, 4.8e10, 1e11, 1e12] {
+        let current = 1. / shunt;
+        let c = Case::new(&format!(
+            "* floating current probe\nI1 0 a {current:e}\nVm a m 0\nR1 m b 100u\nR2 b 0 {shunt:e}\n.op\n.end\n"
+        ));
+        let op = c.success(&["op", "dut.sp"]);
+        let rows = numeric_rows(&op);
+        let value = |name| {
+            let column = op
+                .lines()
+                .next()
+                .unwrap()
+                .split(',')
+                .position(|s| s == name);
+            rows[0][column.unwrap()]
+        };
+        close(value("v(b)"), 1., 1e-13);
+        close(value("i(vm)"), current, current * 1e-13);
+    }
 }
