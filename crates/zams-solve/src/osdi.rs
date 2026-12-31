@@ -84,7 +84,16 @@ fn check_bsim4_version(
 ) -> Result<()> {
     let numeric;
     let release = if let Some(text) = version(strings) {
-        text.trim()
+        let text = text.trim();
+        // SKY130A writes numeric releases as strings such as 4.500000e+0.
+        // Normalize only supported exponent forms, leaving dotted releases intact.
+        match text.parse::<f64>() {
+            Ok(value) if text.contains(['e', 'E']) && (4.5..4.9).contains(&value) => {
+                numeric = value.to_string();
+                &numeric
+            }
+            _ => text,
+        }
     } else if let Some(value) = version(params) {
         numeric = format!("{value:?}");
         &numeric
