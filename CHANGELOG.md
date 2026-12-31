@@ -2,6 +2,17 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.74.0] - 2026-12-31
+
+See the [release notes](.github/release-notes/v0.74.0.md) for model validation and checkpoint compatibility.
+
+- **OpenRAM hierarchy.** Reuse deterministic subcircuit scopes and MOS prototypes while preserving each instance’s pins and local model names.
+- **SKY130 memory use.** Share repeated model operands and specialize nominal mismatch wrappers. Nested overrides and random draws stay private. Nominal `AGAUSS` now requires nonnegative absolute variation and a positive sigma count.
+- **Transient ringing.** Refine suspected trapezoidal oscillations with half steps to protect high-Q tanks and resolved magnetic transients.
+- **DC and RC performance.** Try audited cold pseudo-transient continuation (PTC) before static retries on eligible singular large MOS systems. Screen grounded RC reversals against voltage and charge error.
+- **Source charge (R2.17).** Track charge delivered on accepted steps across five integration methods without adding matrix rows. Checkpoint writers can opt in to saving charge history.
+- **Release tooling.** Package reproducible Opus audits, rebalance Linux and Windows test jobs and require a complete Windows Full run for release.
+
 ## [0.73.0] - 2026-12-31
 
 See the [release notes](.github/release-notes/v0.73.0.md) for resistor geometry and startup changes.
