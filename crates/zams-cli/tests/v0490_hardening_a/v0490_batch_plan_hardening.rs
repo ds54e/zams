@@ -946,6 +946,76 @@ const MATRIX: &[&str] = &[
 ];
 
 #[test]
+fn study_mc_10000_trials_merge_one_and_four_shards_bit_for_bit() {
+    // Study shards partition PVT cases, not the trial stream within each case.
+    let c = Case::new();
+    c.write(
+        "divider.sp",
+        "* Gaussian supply\n.param v=1 dv=agauss(0,.1,1)\nVin in 0 {v+dv}\nR1 in out 1k\nR2 out 0 1k\n.end",
+    );
+    let capture = |index, count| {
+        let part = format!("{index}/{count}");
+        let dir = format!("parts-{count}/{index}");
+        c.run(
+            &[
+                "study",
+                "mc",
+                "--netlist",
+                "divider.sp",
+                "--analysis",
+                "dc",
+                "--probe",
+                "v(out)",
+                "--set",
+                "v=1,2,3,4",
+                "--seed",
+                "42",
+                "--runs",
+                "2500",
+                "--threads",
+                "4",
+                "--shard",
+                &part,
+                "--campaign",
+                &dir,
+            ],
+            0,
+        );
+    };
+    capture(1, 1);
+    std::thread::scope(|scope| {
+        for i in 1..=4 {
+            let capture = &capture;
+            scope.spawn(move || capture(i, 4));
+        }
+    });
+    let merge = |count| {
+        let dir = format!("merged-{count}");
+        let report = c.run(
+            &[
+                "study",
+                "mc",
+                "--campaign",
+                &dir,
+                "--merge-shards",
+                &format!("parts-{count}"),
+            ],
+            0,
+        );
+        let doc = json::parse(&report);
+        let overall = &doc["summary"]["overall"];
+        assert_eq!(overall["passed"].number(), 10_000.);
+        assert_eq!(overall["metrics"].array()[0]["count"].number(), 10_000.);
+        report
+    };
+    assert_eq!(merge(1), merge(4));
+    for file in ["trials.zlg", "report.json", "report.csv"] {
+        let data = |k| fs::read(c.0.join(format!("merged-{k}/{file}"))).unwrap();
+        assert!(data(1) == data(4), "{file}");
+    }
+}
+
+#[test]
 fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
     let c = shard_fixture();
     let run = |dir: &str, threads: &str, extra: &[&str]| {

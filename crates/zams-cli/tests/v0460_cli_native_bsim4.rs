@@ -592,6 +592,189 @@ fn cold_home_inverter_and_ring_dc_tran_ac() {
     }
 }
 
+#[cfg(test)]
+mod offline {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use zams_cli::pdk_install::{hex, sha256_bytes};
+
+    // Keep Zams away from any checkout-local third_party/osdi. Each Bench has
+    // fresh data roots. No inherited overrides, startup files or tool search path.
+    fn invoke(exe: &Path, b: &Bench, args: &[&str], threads: &str, exit: i32) -> (String, String) {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(&b.0)
+            .env_clear()
+            .env("HOME", b.0.join("home"))
+            .env("XDG_CACHE_HOME", b.0.join("cache"))
+            .env("PATH", b.0.join("home"))
+            .args(args)
+            .args(["--netlist", "case.sp", "--threads", threads])
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(b.0.join("stdout")).unwrap())
+            .stderr(fs::File::create(b.0.join("stderr")).unwrap());
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        set_child_temp_dir(&mut cmd, &b.0);
+        // File-backed output avoids blocking on a full pipe while checking the deadline.
+        let mut child = cmd.spawn().unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(15) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("timeout: {args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let log = b.text("stderr");
+        assert_eq!(status.code(), Some(exit), "{args:?}: {log}");
+        assert!(!log.contains("panicked"), "{log}");
+        (b.text("stdout"), log)
+    }
+
+    fn trajectory(log: &str, warm: bool) -> &str {
+        assert!(log.contains(&format!("cache_hit={warm} ")), "{log}");
+        assert!(log.contains("verify_cold_0_ulp=true"), "{log}");
+        let mut records = log
+            .lines()
+            .filter_map(|s| s.strip_prefix("startup_timings="));
+        let record = records.next().unwrap();
+        assert!(records.next().is_none());
+        let timings = json::parse(record);
+        assert!(matches!(&timings, json::Json::Object(o) if o.len() == 5));
+        assert_eq!(timings["osdi_load_ns"].number(), 0.);
+        for field in ["parse_ns", "qualify_ns", "build_ns", "solve_ns"] {
+            let ns = timings[field].number();
+            assert!(ns > 0. && ns.fract() == 0., "{record}");
+        }
+        log.split_once("trajectory_hash=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+    }
+
+    // scripts/check_offline_coldstart.sh also forbids network syscalls for
+    // this entire process tree, including the analyses launched by check.
+    #[test]
+    fn offline_cold_start_bsim4() {
+        let install = Bench::new();
+        let exe = install
+            .0
+            .join(format!("zams{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(env!("CARGO_BIN_EXE_zams"), &exe).unwrap();
+        let inverter = deck(54, INVERTER);
+        let sky130 = format!(".lib sky130 tt\n{inverter}");
+        let psp = inverter
+            .replace("nmos level=54", "psp103va")
+            .replace("pmos level=54", "psp103va");
+        let mut dc_digest = String::new();
+        for (args, count) in [
+            ("op", 1),
+            ("dc --probe v(out)", 7),
+            ("ac --probe v(out)", 9),
+            (
+                "sim --probe v(out) --profile --incremental --cache-dir cache --verify-cold",
+                150,
+            ),
+            (
+                "mc --source Vin --mean .85 --sigma .05 --seed 42 --runs 9 --probe v(out)",
+                9,
+            ),
+            (
+                "check --analysis dc --probe v(out) --thread-set 1,4,8 --json",
+                1,
+            ),
+        ] {
+            let args: Vec<_> = args.split_whitespace().collect();
+            let mut reference = None;
+            for threads in ["1", "4", "8"] {
+                let b = Bench::new();
+                b.deck(&inverter);
+                for warm in [false, true] {
+                    let (mut output, log) = invoke(&exe, &b, &args, threads, 0);
+                    if args[0] == "check" {
+                        // Wall time and provenance vary. Compare the digest of every CSV byte.
+                        let report = json::parse(&output);
+                        assert_eq!(report["schema"].string(), "zams.result/3");
+                        assert_eq!(report["status"].string(), "PASS");
+                        let cases = report["summary"]["cases"].array();
+                        assert_eq!(cases.len(), count);
+                        let case = &cases[0];
+                        assert!(matches!(case["determinism_0_ulp"], json::Json::True));
+                        output = case["csv_sha256"].string().to_owned();
+                        assert_eq!(output, dc_digest);
+                    } else {
+                        // CSV round-trips binary64, including signed zero.
+                        assert_eq!(output.lines().count(), count + 1);
+                        for cell in output.lines().skip(1).flat_map(|row| row.split(',')) {
+                            assert!(cell.parse::<f64>().unwrap().is_finite());
+                        }
+                        if args[0] == "sim" {
+                            output.push_str(trajectory(&log, warm));
+                        }
+                    }
+                    assert_eq!(
+                        &output,
+                        reference.get_or_insert_with(|| output.clone()),
+                        "{args:?} {threads}T warm={warm}"
+                    );
+                }
+            }
+            if args[0] == "dc" {
+                dc_digest = hex(&sha256_bytes(reference.unwrap().as_bytes()));
+            }
+
+            let library_error = if args[0] == "check" {
+                "missing input file"
+            } else {
+                "OSDI library"
+            };
+            for (body, extra, missing, reason) in [
+                (
+                    &inverter,
+                    &["--osdi", "absent.osdi"][..],
+                    "absent.osdi",
+                    library_error,
+                ),
+                (&sky130, &[], "sky130", "zams pdk install sky130"),
+                (&psp, &[], "psp103va", "zams pdk install sg13g2"),
+            ] {
+                let b = Bench::new();
+                b.deck(body);
+                let mut failed = args.clone();
+                failed.extend_from_slice(extra);
+                let (out, log) = invoke(&exe, &b, &failed, "4", 3);
+                assert!(log.contains(missing) && log.contains(reason), "{log}");
+                if args[0] == "check" {
+                    assert_eq!(
+                        json::parse(&out)["diagnostics"].array()[0]["code"].string(),
+                        "INPUT"
+                    );
+                } else {
+                    assert!(out.is_empty(), "{out}");
+                }
+            }
+            if args[0] == "mc" {
+                let b = Bench::new();
+                b.deck(&psp);
+                let mut summary = args;
+                summary.extend(["--report", "summary"]);
+                let (out, log) = invoke(&exe, &b, &summary, "1", 3);
+                assert!(
+                    out.is_empty() && log.contains("zams pdk install sg13g2"),
+                    "{out} {log}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn cold_home_defaults_to_node_voltages_without_a_provider_directory() {
     let b = Bench::new();
