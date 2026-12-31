@@ -59,7 +59,11 @@ static void initialize(Instance *i, Model *m) { (void)i; (void)m; }
 static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     (void)m;
     i->op = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[2]];
+#ifdef CUTOFF_GMIN
+    branch(i->f, i->g, 0, 2, CUTOFF_GMIN * i->op, CUTOFF_GMIN);
+#else
     branch(i->f, i->g, 0, 2, i->op, 1.);
+#endif
 #ifdef VX_CHARGE
     // Smooth MOS capacitor with a nonlinear gate-to-bulk charge in fC.
     double v = s->prev_solve[i->mapping[1]] - s->prev_solve[i->mapping[3]];
