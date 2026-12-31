@@ -1,5 +1,5 @@
 use crate::abi::*;
-use crate::{InstanceBuilder, OsdiError, Result, ScatterMap, SlotClass};
+use crate::{InstanceBuilder, OsdiArenaConfig, OsdiError, Result, ScatterMap, SlotClass};
 use libloading::Library;
 #[cfg(unix)]
 use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
@@ -1356,8 +1356,16 @@ impl OsdiLibrary {
         })
     }
     pub fn instance(self: &Arc<Self>, name: &str) -> Result<InstanceBuilder> {
+        self.instance_with_config(name, OsdiArenaConfig::legacy(false))
+    }
+
+    pub fn instance_with_config(
+        self: &Arc<Self>,
+        name: &str,
+        config: OsdiArenaConfig,
+    ) -> Result<InstanceBuilder> {
         Ok(self
-            .instances(&[name])?
+            .instances_with_config(&[name], config)?
             .pop()
             .expect("one requested instance"))
     }
@@ -1365,6 +1373,14 @@ impl OsdiLibrary {
     /// Allocate disjoint instance regions and scratch in one fixed batch allocation.
     /// Identically configured models are shared after setup. Builders are returned in netlist order.
     pub fn instances(self: &Arc<Self>, names: &[&str]) -> Result<Vec<InstanceBuilder>> {
+        self.instances_with_config(names, OsdiArenaConfig::legacy(false))
+    }
+
+    pub fn instances_with_config(
+        self: &Arc<Self>,
+        names: &[&str],
+        config: OsdiArenaConfig,
+    ) -> Result<Vec<InstanceBuilder>> {
         let mut ids = Vec::with_capacity(names.len());
         for &name in names {
             let id = self
@@ -1374,7 +1390,7 @@ impl OsdiLibrary {
                 .ok_or_else(|| OsdiError::UnknownModel(name.into()))?;
             ids.push(id);
         }
-        InstanceBuilder::allocate(self, &ids)
+        InstanceBuilder::allocate(self, &ids, config)
     }
 }
 

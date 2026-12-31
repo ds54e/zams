@@ -122,7 +122,7 @@ impl OsdiArena {
         if !self.has_events() {
             return Ok(());
         }
-        let slots = &self.lib.models[self.id].events;
+        let slots = &self.lib.models[self.id as usize].events;
         let mut used = HashSet::new();
         for d in &slots.delays {
             for node in [d.y_node, d.z_node] {
@@ -192,7 +192,7 @@ impl OsdiArena {
         let Some(history) = &runtime.events else {
             return;
         };
-        for (tr, curve) in self.lib.models[self.id]
+        for (tr, curve) in self.lib.models[self.id as usize]
             .events
             .transitions
             .iter()
@@ -222,7 +222,7 @@ impl OsdiArena {
     }
 
     pub(super) fn stamp_delays(&mut self, time: f64, flags: u32, mode: EvalMode) -> Result<()> {
-        let m = &self.lib.models[self.id];
+        let m = &self.lib.models[self.id as usize];
         let Transient::Osdi05(runtime) = &self.transient else {
             return Ok(());
         };
@@ -278,7 +278,7 @@ impl OsdiArena {
         let time = step.time;
         h.accepted_time = Some(time);
         h.finished = false;
-        let slots = &self.lib.models[self.id].events;
+        let slots = &self.lib.models[self.id as usize].events;
         h.corner = step.corner || h.next == Some(time);
         h.next = None;
         let mut schedule = |t: f64| {

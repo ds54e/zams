@@ -727,7 +727,7 @@ impl OsdiArena {
         };
         let lane = Lane {
             active,
-            layout: &self.lib.models[self.id].layout,
+            layout: &self.lib.models[self.id as usize].layout,
             current: self.current,
             storage: &mut self.storage,
         };
@@ -756,7 +756,7 @@ impl OsdiArena {
                 0
             };
         }
-        let l = &self.lib.models[self.id].layout;
+        let l = &self.lib.models[self.id as usize].layout;
         let next = (!self.current) as usize;
         let limiting = flags & ENABLE_LIM != 0;
         // History orientation can change the rounded reverse drops even
@@ -791,7 +791,7 @@ impl OsdiArena {
         else {
             unreachable!()
         };
-        let l = &self.lib.models[self.id].layout;
+        let l = &self.lib.models[self.id as usize].layout;
         let next = (!self.current) as usize;
         let anchor = &h.anchor;
         let last = &mut h.last;

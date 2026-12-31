@@ -532,7 +532,7 @@ impl OsdiArena {
             }));
         if lookup.model.as_ptr() != Arc::as_ptr(&self.configured_model) {
             class.card.normalize(
-                self.id,
+                self.id as usize,
                 self.tnom,
                 self.gmin,
                 self.configured_model.tolerances,

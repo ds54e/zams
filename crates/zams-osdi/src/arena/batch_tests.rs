@@ -894,3 +894,60 @@ fn check_mixed_fingers(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>) -> Resu
     assert_eq!(*counts.lock().unwrap(), [7]);
     Ok(())
 }
+
+#[test]
+fn concurrent_arena_configs_are_isolated() -> Result<()> {
+    let [_, mos] = devices();
+    let native = OsdiArenaConfig {
+        batch: BatchPolicy::Native,
+        fast_residual: false,
+    };
+    let solo = OsdiArenaConfig {
+        batch: BatchPolicy::Scalar,
+        fast_residual: true,
+    };
+    let build = |cfg| {
+        mos.instance_with_config("mos4", cfg)?
+            .setup(300., &[0, 1, GROUND, GROUND], 2)
+    };
+    let mut arenas = [build(native)?, build(solo)?];
+    let start = std::sync::Barrier::new(2);
+    let eval = |arenas: &mut [OsdiArena]| {
+        // Only a singleton V1 callback returns FINISH at this time.
+        OsdiArena::eval_mapped_batch(
+            arenas,
+            &[0., 0.9],
+            std::iter::repeat_n(&[0, 1][..], arenas.len()),
+            43.,
+            ANALYSIS_TRAN,
+            1e-12,
+            MappedStamp::Residual,
+            |_| {},
+        )
+    };
+    let finish = Err(OsdiError::EvalFailed {
+        flags: EVAL_RET_FLAG_FINISH,
+    });
+    std::thread::scope(|scope| {
+        for (arena, expected) in arenas.iter_mut().zip([finish.clone(), Ok(())]) {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..32 {
+                    assert_eq!(eval(std::slice::from_mut(arena)), expected);
+                }
+            });
+        }
+    });
+    // The same image and configured model must still split at the policy
+    // boundary in a single call, even after rebuilding worker instances.
+    let templates = arenas.each_ref().map(OsdiArena::instance_template);
+    let mut workers = InstanceTemplate::grouped_builders(templates.iter())?
+        .map(|b| b.setup(300., &[0, 1, GROUND, GROUND], 2))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!([workers[0].config(), workers[1].config()], [native, solo]);
+    assert_eq!(eval(&mut workers), finish);
+    workers.reverse();
+    assert_eq!(eval(&mut workers), finish);
+    Ok(())
+}

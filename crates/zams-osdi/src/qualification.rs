@@ -145,7 +145,7 @@ impl OsdiArena {
         }
         let start = self.snapshot();
         let lib = self.lib.clone();
-        let model = &lib.models[self.id];
+        let model = &lib.models[self.id as usize];
         let mut bias = vec![0.; self.active_nodes()];
         for scale in [0., 0.75] {
             self.drive_probe(&mut bias, scale);
@@ -216,7 +216,7 @@ impl OsdiArena {
     fn probe_integrals(&mut self, start: &OsdiStateSnapshot) -> Result<Box<[FixedIntegral]>> {
         let mut bias = vec![0.; self.active_nodes()];
         let lib = self.lib.clone();
-        let model = &lib.models[self.id];
+        let model = &lib.models[self.id as usize];
         // A zero gain at a finite set of biases cannot rule out gated feedback.
         // PSP NQS shares one sparsity pattern across all nine collocation
         // points, but the configured point count disables the trailing inputs.

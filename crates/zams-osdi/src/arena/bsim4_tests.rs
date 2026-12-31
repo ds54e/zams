@@ -974,7 +974,7 @@ fn mx_borrowed_bits_follow_indexed_hits_and_binding_failures() -> Result<()> {
         for (&i, a) in [3, 8, 11].iter().zip(&arenas).take(bits.len()) {
             assert!(bits.contains(&(i, a.last_eval_bits())));
         }
-        if pass == 1 && OsdiArena::batch_policy() != BatchPolicy::Scalar {
+        if pass == 1 && arenas[0].config().batch != BatchPolicy::Scalar {
             let exact = RET_ANCHOR_HIT | RET_UNCHANGED_JAC | RET_JAC_RESIDENT;
             assert_eq!(
                 bits,
@@ -1297,5 +1297,123 @@ fn mx_limiter_mask_distinguishes_replay_and_signed_zero_in_one_chunk() -> Result
     }
     assert_eq!(arenas[2].state_slice()[6].to_bits(), 0);
     assert_eq!(OsdiArena::limiter_dirty_mask(arenas.iter().zip(&saved)), 0);
+    Ok(())
+}
+
+fn residual_trace(lanes: &mut [OsdiArena], start: usize) -> Result<Vec<Vec<u64>>> {
+    let count = lanes.len();
+    let mut trace = vec![Vec::new(); count];
+    let rows: Vec<_> = (0..count)
+        .map(|i| [0, 1, 2, 3, 4, 5, 6].map(|j| 7 * i as u32 + j))
+        .collect();
+    for pass in 0..17 {
+        let x: Vec<_> = (start..start + count)
+            .flat_map(|i| {
+                let d = ((i + pass) % 17) as f64 / 8. - 1.;
+                [d, 0.9 + d * 0.35, -0., -0.1, -0.09, -0.1, -0.12]
+            })
+            .collect();
+        let mut emitted = 0;
+        OsdiArena::eval_mapped_batch(
+            lanes,
+            &x,
+            rows.iter().map(|r| r.as_slice()),
+            0.,
+            ANALYSIS_TRAN | if pass % 2 == 0 { ENABLE_LIM } else { 0 },
+            1e-12,
+            MappedStamp::Residual,
+            |out| {
+                assert!(out.jr.is_empty() && out.jq.is_empty());
+                trace[emitted].extend(crate::mock::fingerprint(out));
+                emitted += 1;
+            },
+        )?;
+        assert_eq!(emitted, count);
+        for (sample, lane) in trace.iter_mut().zip(&*lanes) {
+            sample.extend(lane.state_slice().iter().map(|v| v.to_bits()));
+        }
+    }
+    Ok(trace)
+}
+
+#[test]
+fn berkeley_and_scalar_residuals_match_bits_across_batch_and_worker_boundaries() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let lib = mx_library(dir)?;
+    let run = |config, count: usize, workers: usize| -> Result<_> {
+        let mut slab = InstanceSlab::new_with_config(&lib, "bsim4_ecl", count, config)?;
+        let mut arenas = (0..count)
+            .map(|_| {
+                let mut card = slab.take(None)?;
+                card.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+                card.setup(300.15, &[0, 1, 2, 3], 4)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            let mut rest = arenas.as_mut_slice();
+            for worker in 0..workers {
+                let start = worker * count / workers;
+                let len = (worker + 1) * count / workers - start;
+                let (lanes, tail) = rest.split_at_mut(len);
+                rest = tail;
+                jobs.push(scope.spawn(move || residual_trace(lanes, start)));
+            }
+            let mut trace = Vec::with_capacity(count);
+            for job in jobs {
+                trace.extend(job.join().unwrap()?);
+            }
+            Ok(trace)
+        })
+    };
+    assert_eq!(OsdiArenaConfig::default(), OsdiArenaConfig::auto(false));
+    let t = OsdiArena::BATCH_WIDTH;
+    for count in [1, t - 1, t, t + 1] {
+        let ordinary = run(OsdiArenaConfig::auto(false), count, 1)?;
+        let fast = run(OsdiArenaConfig::auto(true), count, 1)?;
+        // Direct currents differ in rounding on this sweep. Ignoring the
+        // switch would otherwise let every equality below pass.
+        assert_ne!(ordinary, fast);
+        for workers in [1, 4, 8] {
+            for batch in [BatchPolicy::Berkeley, BatchPolicy::Scalar] {
+                for (fast_residual, expected) in [(false, &ordinary), (true, &fast)] {
+                    let config = OsdiArenaConfig {
+                        batch,
+                        fast_residual,
+                    };
+                    let actual = run(config, count, workers)?;
+                    assert_eq!(actual.len(), count);
+                    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                        assert_eq!(
+                            a, b,
+                            "{config:?}, {count} lanes, {workers} workers, lane {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_berkeley_residual_modes_keep_their_own_rounding() -> Result<()> {
+    let Some(dir) = fixtures() else { return Ok(()) };
+    let lib = mx_library(dir)?;
+    let make = |fast| {
+        let mut card = lib.instance_with_config("bsim4_ecl", OsdiArenaConfig::auto(fast))?;
+        card.set_int_param(ParamScope::Model, "rbodymod", 1)?;
+        card.setup(300.15, &[0, 1, 2, 3], 4)
+    };
+    let mut lanes = [make(false)?, make(true)?];
+    let mut mixed = [make(false)?, make(true)?];
+    let [a, b] = &mut lanes;
+    let (ordinary, fast) = std::thread::scope(|scope| {
+        let job = scope.spawn(|| residual_trace(std::slice::from_mut(a), 0));
+        let fast = residual_trace(std::slice::from_mut(b), 1);
+        (job.join().unwrap(), fast)
+    });
+    let expected = [ordinary?.remove(0), fast?.remove(0)];
+    assert_eq!(residual_trace(&mut mixed, 0)?, expected);
     Ok(())
 }
