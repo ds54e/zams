@@ -986,7 +986,7 @@ fn stat_scope_rejects_collapsed_mismatch_and_partial_process_shadowing() {
         "parallel.scs",
         &SCOPE_PAIR.replace("A (a) cell", "A (a) cell m=4"),
     );
-    assert!(dir.check(&["scope", "parallel.scs"], 1).contains("m=4"));
+    dir.check(&["scope", "parallel.scs"], 0);
     dir.check(&["scope", "parallel.scs", "--variation", "process"], 0);
     dir.write(
         "partial.sp",
@@ -1039,6 +1039,29 @@ x1 a b pair
     );
     let text = dir.check(&["scope", "diff.sp"], 0);
     assert!(text.contains("x1.xn.r1, x1.xp.r1"), "{text}");
+}
+
+#[test]
+fn issue_1540_only_spectre_instance_copies_average_mismatch() {
+    let dir = Fixture::new();
+    let deck = "simulator lang=spectre
+parameters dv=0
+statistics { mismatch { vary dv dist=gauss std=0.02 } }
+subckt cell (a b)
+R1 (a b) resistor r=1k*(1+dv)
+ends cell
+X1 (in out) cell m=4
+";
+    let args = ["scope", "copies.scs", "--variation", "mismatch"];
+    dir.write("copies.scs", deck);
+    assert!(dir.check(&args, 0).contains("x1.r1"));
+    dir.write("copies.scs", &deck.replace("(1+dv)", "(1+dv) m=3"));
+    assert!(dir.check(&args, 1).contains("x1.r1 m=3 collapses"));
+
+    dir.write("copies.sp", "shared\n.subckt cell p\n.param dv=agauss(0,1,1)\nr1 p 0 {1k+dv}\n.ends\nx1 in cell m=4\n.end\n");
+    assert!(dir
+        .check(&["scope", "copies.sp"], 1)
+        .contains("m=4 collapses"));
 }
 
 #[test]
