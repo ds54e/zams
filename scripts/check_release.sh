@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run from a checkout with a populated Cargo cache and the pinned OSDI bundle.
+# For separate dev and release builds under the selected Cargo target, use
+# env -u RUSTC_WRAPPER CARGO_INCREMENTAL=0 ZAMS_PARALLEL_T3=1 ./scripts/check_release.sh
 set -euo pipefail
 unset CDPATH
 if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
@@ -68,6 +70,19 @@ elif (( $# )); then
   exit 2
 fi
 
+# Rule B is opt-in. Keep the metadata-only and ordinary sequential paths intact.
+parallel=${ZAMS_PARALLEL_T3:-0}
+case "$parallel" in
+  0) ;;
+  1)
+    if [[ ${CARGO_INCREMENTAL:-} != 0 || -v RUSTC_WRAPPER ]]; then
+      echo "Parallel T3 requires CARGO_INCREMENTAL=0 and RUSTC_WRAPPER unset" >&2
+      exit 2
+    fi
+    ;;
+  *) echo "ZAMS_PARALLEL_T3 must be 0 or 1" >&2; exit 2 ;;
+esac
+
 cd "$(dirname "$0")/.."
 bundle=${ZAMS_OSDI_DIR:-third_party/osdi}
 if [[ ! -d "$bundle" ]]; then
@@ -96,32 +111,82 @@ fi
 unset ZAMS_OSDI_DIR XEZIM_AMS_OSDI_DIR
 target_dir=$(release_target)
 
-cargo fmt --all -- --check
-./scripts/check_docs.sh
+dev_checks() {
+  cargo fmt --all -- --check
+  ./scripts/check_docs.sh
 
-core=tools/zams-cosim-runner-core/Cargo.toml
-CARGO_NET_OFFLINE=true cargo fmt --manifest-path "$core" --all -- --check
-cargo clippy --offline --locked --manifest-path "$core" --workspace --all-targets -- -D warnings
-cargo test --offline --locked --manifest-path "$core" --workspace
+  local cli_features core=tools/zams-cosim-runner-core/Cargo.toml
+  CARGO_NET_OFFLINE=true cargo fmt --manifest-path "$core" --all -- --check
+  cargo clippy --offline --locked --manifest-path "$core" --workspace --all-targets -- -D warnings
+  cargo test --offline --locked --manifest-path "$core" --workspace
 
-cargo clippy --offline --locked --workspace --all-targets -- -D warnings
-RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked --workspace
+  cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+  RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked --workspace
 
-# Keep test support and research solvers out of the default CLI.
-cli_features=$(cargo tree --offline --locked -e features -p zams-cli --format '{f}')
-if [[ $cli_features == *test-support* ]]; then
-  echo "The shipped zams-cli graph must not enable test-support" >&2
-  exit 1
+  # Keep test support and research solvers out of the default CLI.
+  cli_features=$(cargo tree --offline --locked -e features -p zams-cli --format '{f}')
+  if [[ $cli_features == *test-support* ]]; then
+    echo "The shipped zams-cli graph must not enable test-support" >&2
+    exit 1
+  fi
+  if [[ $cli_features == *legacy-islands* ]]; then
+    echo "The default zams-cli build must not enable legacy-islands" >&2
+    exit 1
+  fi
+  RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked -p zams-solve --features legacy-islands
+}
+
+release_sha256() {
+  if [[ ! -f $REL_BIN || ! -x $REL_BIN || $(realpath -- "$REL_BIN") != "$REL_BIN" ]]; then
+    echo "Missing or redirected release executable: $REL_BIN" >&2
+    return 1
+  fi
+  sha256sum < "$REL_BIN" | cut -d ' ' -f1
+}
+
+if (( parallel )); then
+  # Use disjoint children of the selected Cargo target, including custom slots.
+  mkdir -p "$target_dir"
+  target_dir=$(cd "$target_dir" && pwd -P)
+  TARGET_T3_REL="$target_dir/target-t3-rel"
+  TARGET_T3_DEV="$target_dir/target-t3-dev"
+  if [[ -L $TARGET_T3_REL || -L $TARGET_T3_DEV || $TARGET_T3_REL -ef $TARGET_T3_DEV ]]; then
+    echo "Parallel T3 requires distinct target directories" >&2
+    exit 1
+  fi
+
+  unset ZAMS_BIN
+  # Override any shared build.build-dir as well as Cargo's final output path.
+  CARGO_TARGET_DIR="$TARGET_T3_REL" CARGO_BUILD_BUILD_DIR="$TARGET_T3_REL" \
+    cargo build --offline --locked --workspace --release &
+  rel_pid=$!
+  (
+    export CARGO_TARGET_DIR="$TARGET_T3_DEV" CARGO_BUILD_BUILD_DIR="$TARGET_T3_DEV" ZAMS_BIN=""
+    dev_checks
+  ) &
+  dev_pid=$!
+
+  # Reap both jobs even when the first fails under errexit.
+  rel_rc=0 dev_rc=0
+  wait "$rel_pid" || rel_rc=$?
+  wait "$dev_pid" || dev_rc=$?
+  if (( rel_rc || dev_rc )); then
+    echo "Parallel T3 failed (release=$rel_rc dev=$dev_rc)" >&2
+    exit "$((rel_rc ? rel_rc : dev_rc))"
+  fi
+
+  export CARGO_TARGET_DIR="$TARGET_T3_REL" CARGO_BUILD_BUILD_DIR="$TARGET_T3_REL"
+  REL_BIN="$TARGET_T3_REL/release/zams"
+  release_sha=$(release_sha256)
+  echo "T3 release SHA-256 at barrier: $release_sha  $REL_BIN"
+else
+  dev_checks
+  cargo build --offline --locked --workspace --release
+  REL_BIN="$target_dir/release/zams"
 fi
-if [[ $cli_features == *legacy-islands* ]]; then
-  echo "The default zams-cli build must not enable legacy-islands" >&2
-  exit 1
-fi
-RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked -p zams-solve --features legacy-islands
 
-cargo build --offline --locked --workspace --release
 # Compare the complete byte stream. Command substitution strips trailing newlines.
-python3 - "$target_dir/release/zams" "$version" <<'PY'
+python3 - "$REL_BIN" "$version" <<'PY'
 import subprocess, sys
 try:
     result = subprocess.run([sys.argv[1], "--version"], capture_output=True)
@@ -132,11 +197,24 @@ if result.returncode or result.stderr or result.stdout != f"zams {sys.argv[2]}\n
              f"stdout {result.stdout!r}, stderr {result.stderr!r})")
 PY
 
+if (( parallel )); then
+  ZAMS_BIN="$REL_BIN" ./scripts/check_docs.sh
+fi
+
 export ZAMS_OSDI_DIR="$bundle"
 cargo test --offline --locked --release -p zams-cli --test workflow -- --ignored --test-threads=2
 # The silicon corpus and certification tests share the consolidated PDK target.
 cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk silicon_corpus:: -- --ignored --test-threads=2
 cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk pdk_certification:: -- --test-threads=4
 ./scripts/zams-bench.sh --verify
+
+if (( parallel )); then
+  verified_sha=$(release_sha256)
+  if [[ $verified_sha != "$release_sha" ]]; then
+    echo "Release SHA-256 changed during verification: $release_sha -> $verified_sha" >&2
+    exit 1
+  fi
+  echo "T3 release SHA-256 verified: $verified_sha  $REL_BIN"
+fi
 
 echo "v$version release gate passed"
