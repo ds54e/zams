@@ -27,6 +27,8 @@ from urllib.parse import unquote, urlsplit
 
 if sys.version_info < (3, 9):
     sys.exit("check_docs needs Python 3.9 or newer")
+from scripts.check_workspace_dag import CURRENT, check_lock
+
 try:
     from tomllib import loads as parse_toml
 except ModuleNotFoundError:
@@ -103,13 +105,14 @@ def external_pins(packages):
     return Counter((p["name"], p["version"], p["source"], p.get("checksum"))
                    for p in packages if "source" in p)
 
-# Keep the root dependency budget independent of the optional runner workspaces.
-root_pins = external_pins(check_lock_versions("Cargo.lock"))
+# Share the DAG gate's exact package roster, versions, edges and external pins.
+if Counter(workspace["members"]) != Counter(f"crates/{name}" for name in CURRENT):
+    fail(f"Cargo.toml: expected workspace members {sorted(CURRENT)}")
+try:
+    root_pins = external_pins(check_lock())
+except (OSError, ValueError, KeyError, TypeError) as error:
+    fail(str(error))
 external = sorted(pin[:2] for pin in root_pins.elements())
-lock = read("Cargo.lock")
-if (len(lock.splitlines()) != 65 or not lock.endswith("\n")
-        or [n for n, _ in external] != ["cfg-if", "libloading", "windows-link"]):
-    fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
 
 for path in ("tests_icarus_vpi/solver_bridge/Cargo.lock",
              "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
