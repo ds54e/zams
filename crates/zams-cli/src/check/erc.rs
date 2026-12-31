@@ -1177,8 +1177,12 @@ impl Transition {
     }
 }
 
+// A path's ordered terminal pair distinguishes opposite currents even when
+// both endpoints of a step exceed i-min. High-Z intervals have no direction.
+type IntervalKey = (usize, String, Option<(usize, usize)>);
+
 struct Active<'a> {
-    keys: BTreeSet<(usize, String)>,
+    keys: BTreeSet<IntervalKey>,
     network: Option<gth::Network<'a>>,
 }
 
@@ -1190,7 +1194,7 @@ struct Interval {
 #[derive(Default)]
 struct Monitor {
     switches: Vec<bool>,
-    since: BTreeMap<(usize, String), Interval>,
+    since: BTreeMap<IntervalKey, Interval>,
     bands: Vec<SlewBand>,
     series: BTreeMap<String, zams_solve::Node>,
     distributed: BTreeSet<zams_solve::Node>,
@@ -1505,7 +1509,7 @@ impl Monitor {
         let c = interior.as_ref().unwrap_or(c);
         // A hit can start or end between accepted samples. Bracket changes on
         // the dense step instead of rounding the duration to two mesh points.
-        let crossing = |key: &(usize, String), entering: bool, out: &mut Report| {
+        let crossing = |key: &IntervalKey, entering: bool, out: &mut Report| {
             let Some(step) = step else { return t };
             let mut bias = vec![0.; x.len()];
             let mut lo = 0.;
@@ -1524,7 +1528,7 @@ impl Monitor {
             }
             step.time_at(hi)
         };
-        let duration = |key: &(usize, String), interval: &Interval, end: f64, out: &mut Report| {
+        let duration = |key: &IntervalKey, interval: &Interval, end: f64, out: &mut Report| {
             let start = interval.start;
             let dwell = end - start;
             if dwell >= l.t {
@@ -1588,7 +1592,7 @@ impl Monitor {
                 match net.verdict(name) {
                     gth::Verdict::Pass => (),
                     gth::Verdict::Fail => {
-                        keys.insert((HIGHZ, name.to_owned()));
+                        keys.insert((HIGHZ, name.to_owned(), None));
                     }
                     gth::Verdict::Unknown(Some(i)) => {
                         out.missing(HIGHZ, &parts[i], "terminal conductance")
@@ -1666,15 +1670,15 @@ impl Monitor {
                 out.missing(FLOAT_PATH, p, "terminal current");
                 continue;
             };
-            for (&from, &input) in p.pins.iter().zip(currents) {
+            for (i, (&from, &input)) in p.pins.iter().zip(currents).enumerate() {
                 if input <= l.i {
                     continue;
                 }
-                for (&to, &output) in p.pins.iter().zip(currents) {
+                for (j, (&to, &output)) in p.pins.iter().zip(currents).enumerate() {
                     if output < -l.i && from != to {
                         forward.entry(from).or_default().push(to);
                         reverse.entry(to).or_default().push(from);
-                        paths.push((from, to, p));
+                        paths.push((from, to, p, (i, j)));
                     }
                 }
             }
@@ -1685,7 +1689,7 @@ impl Monitor {
         // A series supply delivering power can also feed a local load
         // returning to its lower terminal. Its own current runs uphill, so
         // a separate path back is still required. A meter adds no rails.
-        for &(from, to, p) in &paths {
+        for &(from, to, p, _) in &paths {
             if matches!(p.kind, 'v' | 'e' | 'h') && volts(from) < volts(to) {
                 rails.extend([from, to]);
             }
@@ -1699,16 +1703,16 @@ impl Monitor {
                 &reverse,
                 rails.iter().copied().filter(|s| volts(s) < volts(source)),
             );
-            for &(a, b, p) in &paths {
+            for &(a, b, p, direction) in &paths {
                 if downstream.contains(a) && upstream.contains(b) {
                     if out.rules.contains_key(&PATH) {
-                        keys.insert((PATH, p.name.to_owned()));
+                        keys.insert((PATH, p.name.to_owned(), Some(direction)));
                     }
                     if let Some(net) = gate_drive.filter(|_| p.kind == 'm') {
                         match net.verdict(p.pins[1]) {
                             gth::Verdict::Pass => (),
                             gth::Verdict::Fail => {
-                                keys.insert((FLOAT_PATH, p.name.to_owned()));
+                                keys.insert((FLOAT_PATH, p.name.to_owned(), Some(direction)));
                             }
                             gth::Verdict::Unknown(_) => {
                                 out.missing(FLOAT_PATH, p, "known gate conductance")

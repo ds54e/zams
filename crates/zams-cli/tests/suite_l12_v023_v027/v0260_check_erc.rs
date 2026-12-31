@@ -669,6 +669,23 @@ fn dyn_dcpath() {
     }
 }
 #[test]
+fn dyn_dcpath_splits_reversals_between_accepted_samples() {
+    // Both pulses exceed 1 mA for 883 ps. The reversal spends 17 ps below it.
+    for middle in ["", "0.9n 0"] {
+        let body = format!(
+            "V1 a 0 PWL(0 0 0.1n 1.2 0.8n 1.2 {middle} 1n -1.2 1.7n -1.2 1.8n 0 3n 0)\nR1 a 0 100"
+        );
+        check("dyn_dcpath", &body, &[], 0);
+        // A longer second pulse still fails, dated from the negative threshold.
+        let long = body.replace("1.7n", "2n").replace("1.8n", "2.1n");
+        let report = check("dyn_dcpath", &long, &[], 1);
+        let hit = &report["checks"].array()[1];
+        assert_eq!(hit["object"].string(), "r1");
+        assert!((hit["t_s"].number() - 0.908333333e-9).abs() < 1e-15);
+    }
+}
+
+#[test]
 fn dyn_floatdcpath() {
     let m = ".model m nmos(level=1 vto=.3 kp=.01)\nMpath vdd g 0 0 m w=1u l=1u";
     oracle(
