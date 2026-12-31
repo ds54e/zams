@@ -5,6 +5,9 @@ use super::{voltage, Backend, Circuit, EvalMode, Matrix, Result};
 use crate::{integrate::NativeImage, parse_spice_str, Config, Simulator};
 use std::sync::Arc;
 
+mod conservation;
+mod s0;
+
 const STEPS: [f64; 6] = [1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8];
 const FLOOR: f64 = 1e-10;
 
