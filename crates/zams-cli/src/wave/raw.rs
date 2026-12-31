@@ -460,6 +460,10 @@ pub enum RawType {
     Current,
     VoltageDensity,
     CurrentDensity,
+    VoltageSquared,
+    CurrentSquared,
+    VoltageSquaredDensity,
+    CurrentSquaredDensity,
     SParameter,
     Phase,
     Decibel,
@@ -479,6 +483,10 @@ impl RawType {
             Self::Current => "current",
             Self::VoltageDensity => "voltage-density",
             Self::CurrentDensity => "current-density",
+            Self::VoltageSquared => "voltage^2",
+            Self::CurrentSquared => "current^2",
+            Self::VoltageSquaredDensity => "voltage^2-density",
+            Self::CurrentSquaredDensity => "current^2-density",
             Self::SParameter => "s-param",
             Self::Phase => "phase",
             Self::Decibel => "decibel",
@@ -648,6 +656,7 @@ pub enum RawAnalysis {
     Tran,
     Noise {
         current_input: bool,
+        squared: bool,
     },
     Stb,
     Sp(usize),
@@ -767,7 +776,29 @@ impl RawAnalysis {
         let current_input = deck
             .independent_sources()
             .any(|(name, voltage, _)| !voltage && name.eq_ignore_ascii_case(source));
-        Self::Noise { current_input }
+        Self::Noise {
+            current_input,
+            squared: false,
+        }
+    }
+
+    /// Output noise is always voltage. Only input-referred noise can be current.
+    pub(crate) fn noise_types(self, integrated: bool) -> Option<(RawType, RawType)> {
+        let Self::Noise {
+            current_input,
+            squared,
+        } = self
+        else {
+            return None;
+        };
+        use RawType::*;
+        let (voltage, current) = match (integrated, squared) {
+            (false, false) => (VoltageDensity, CurrentDensity),
+            (false, true) => (VoltageSquaredDensity, CurrentSquaredDensity),
+            (true, false) => (Voltage, Current),
+            (true, true) => (VoltageSquared, CurrentSquared),
+        };
+        Some((voltage, if current_input { current } else { voltage }))
     }
 
     // The short name identifies the underlying analysis in a trial header.
@@ -781,6 +812,9 @@ impl RawAnalysis {
             Self::Dc(..) => ("DC transfer characteristic", "dc"),
             Self::Ac => ("AC Analysis", "ac"),
             Self::Tran => ("Transient Analysis", "tran"),
+            Self::Noise { squared: true, .. } => {
+                ("Noise Spectral Density Curves - (V^2 or A^2)/Hz", "noise")
+            }
             Self::Noise { .. } => ("Noise Spectral Density Curves", "noise"),
             Self::Stb => ("Stability Analysis", "stb"),
             Self::Sp(_) => ("SP Analysis", "sp"),
@@ -811,22 +845,15 @@ impl RawAnalysis {
                     vars.push((signal.as_ref().to_owned(), RawType::NoType));
                 }
             }
-            Self::Noise { current_input } => {
-                vars.push(("onoise_spectrum".into(), RawType::VoltageDensity));
-                let input = if current_input {
-                    RawType::CurrentDensity
-                } else {
-                    RawType::VoltageDensity
-                };
+            Self::Noise { .. } => {
+                let (output, input) = self.noise_types(false).unwrap();
+                vars.push(("onoise_spectrum".into(), output));
                 vars.push(("inoise_spectrum".into(), input));
                 for source in signals {
                     let source = source.as_ref();
                     probe::validate_name(source, "noise contributor")
                         .map_err(|e| invalid(e.to_string()))?;
-                    vars.push((
-                        format!("onoise_{}", source.to_ascii_lowercase()),
-                        RawType::VoltageDensity,
-                    ));
+                    vars.push((format!("onoise_{}", source.to_ascii_lowercase()), output));
                 }
             }
             Self::Stb | Self::Sp(_) | Self::Pnoise if !signals.is_empty() => {
@@ -1089,6 +1116,7 @@ pub fn noise_plot<'a>(
         encoding,
         analysis: RawAnalysis::Noise {
             current_input: false,
+            squared: false,
         },
         signals: contributors,
         rows,

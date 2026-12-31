@@ -512,21 +512,17 @@ impl State {
         custom: &mut bool,
     ) -> (String, raw::RawType) {
         let key = name.to_ascii_lowercase();
-        if matches!(src.analysis, RawAnalysis::Noise { .. }) && p.saved.contains(&key) {
-            let current = matches!(
-                src.analysis,
-                RawAnalysis::Noise {
-                    current_input: true
-                }
-            ) && key.starts_with("inoise_");
-            let kind = match (src.axes == 0, current) {
-                (true, true) => raw::RawType::Current,
-                (true, false) => raw::RawType::Voltage,
-                (false, true) => raw::RawType::CurrentDensity,
-                (false, false) => raw::RawType::VoltageDensity,
-            };
-            (key, kind)
-        } else if matches!(
+        if let Some((output, input)) = src.analysis.noise_types(src.axes == 0) {
+            if p.saved.contains(&key) {
+                let kind = if key.starts_with("inoise_") {
+                    input
+                } else {
+                    output
+                };
+                return (key, kind);
+            }
+        }
+        if matches!(
             src.analysis,
             RawAnalysis::Four | RawAnalysis::Tf | RawAnalysis::Sens(_)
         ) && p.vars.contains_key(&key)
@@ -599,7 +595,13 @@ impl RawSchema {
                 }
                 plot.analysis.names().0
             }
-            RawAnalysis::Noise { .. } if self.axes == 0 => "Integrated Noise",
+            RawAnalysis::Noise { squared, .. } if self.axes == 0 => {
+                if squared {
+                    "Integrated Noise - V^2 or A^2"
+                } else {
+                    "Integrated Noise"
+                }
+            }
             RawAnalysis::Op
             | RawAnalysis::Tran
             | RawAnalysis::Ac

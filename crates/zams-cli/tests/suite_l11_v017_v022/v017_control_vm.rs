@@ -1044,6 +1044,51 @@ end
 }
 
 #[test]
+fn sqrnoise_raw_units_follow_the_stored_plot_after_unset() {
+    let b = Bench::new();
+    for (source, input) in [("V1", "voltage"), ("I1", "current")] {
+        b.run(&format!(
+            "* divider noise
+{source} x 0 dc 0 ac 1
+R1 x y 1k
+R2 y 0 1k
+.control
+set filetype=ascii
+set sqrnoise
+noise v(y) {source} lin 2 1k 2k
+unset sqrnoise
+write total.raw
+setplot noise1
+write density.raw
+write in.raw inoise_spectrum
+noise v(y) {source} lin 2 1k 2k
+set sqrnoise
+write default.raw
+.endc
+.end"
+        ));
+        let total = b.read("total.raw");
+        let density = b.read("density.raw");
+        assert!(
+            total.contains("Plotname: Integrated Noise - V^2 or A^2"),
+            "{total}"
+        );
+        assert!(density.contains("Plotname: Noise Spectral Density Curves - (V^2 or A^2)/Hz"));
+        assert!(total.contains("onoise_total\tvoltage^2"));
+        assert!(total.contains(&format!("inoise_total\t{input}^2")));
+        assert!(density.contains("onoise_spectrum\tvoltage^2-density"));
+        for raw in [density, b.read("in.raw")] {
+            assert!(raw.contains(&format!("inoise_spectrum\t{input}^2-density")));
+        }
+        let default = b.read("default.raw");
+        assert!(
+            default.contains(&format!("inoise_total\t{input}\n")),
+            "{default}"
+        );
+    }
+}
+
+#[test]
 fn noise_exports_spectrum_by_name_and_active_totals_to_raw() {
     let b = Bench::new();
     let noise = "noise v(y) V1 lin 3 1 101";

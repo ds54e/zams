@@ -990,7 +990,7 @@ impl State {
 
     pub(super) fn store<'a>(
         &mut self,
-        plot: Plot,
+        mut plot: Plot,
         deck: &LoadedDeck,
         run: &Run,
         (index, output, point): (usize, usize, SweepPoint),
@@ -1018,6 +1018,10 @@ impl State {
         let axes = plot.axes().len();
         let noise = kind == "noise";
         let scale = Data::scale_name(&plot, deck, kind);
+        // The script may change sqrnoise before writing either saved plot.
+        if let RawAnalysis::Noise { squared, .. } = &mut plot.analysis {
+            *squared = self.square;
+        }
         data.store_vectors(&plot, axes, noise, self.square);
         data.setup_axes(&plot, axes, scale);
         if noise {
