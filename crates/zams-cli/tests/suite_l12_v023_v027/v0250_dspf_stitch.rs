@@ -1086,6 +1086,27 @@ R3 mid 0 1k
 }
 
 #[test]
+fn stitched_dspf_rc_keeps_dollars_and_continuations_after_comments() {
+    let c = Case::new(DECK);
+    c.write("x.dspf", DSPF);
+    let reference = rows(&c.run(DC, 0))[0].at(0);
+    c.write("d.sp", &DECK.replace("m1 ", "m$1 "));
+    let layout = DSPF.replace("M1", "M$1");
+    for comment in ["$ via", "// metal1", "; layer"] {
+        let rc = layout
+            .replace(" 100 $l=2u", &format!(" {comment}\n+ 100 {comment}"))
+            .replace(
+                "Cw M$1:D 0 1f",
+                &format!("C$w M$1:D {comment}\n+ 0 1f {comment}"),
+            );
+        c.write("x.dspf", &rc);
+        assert_eq!(rows(&c.run(DC, 0))[0].at(0), reference);
+        c.write("x.dspf", &rc.replace("+ 100 ", "+ 100 extra "));
+        fails(&c, DC, 7);
+    }
+}
+
+#[test]
 fn stitched_dspf_double_slashes_reach_the_solver_on_device_terminals() {
     let c = Case::new(DECK);
     c.write("x.dspf", DSPF);

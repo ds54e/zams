@@ -401,21 +401,39 @@ fn parse_cell(path: &Path) -> Result<Cell> {
         }
         // Strip each physical comment before folding the next '+' line.
         let device = instances && device_card(head);
+        let rc = !instances && super::dspf_branch(head).is_some();
         let mut comments = zams_solve::SpiceComments::default();
-        let mut text = if device {
-            crate::cards::dspf_device_text(head, &mut comments)
-        } else {
-            head
-        }
-        .to_owned();
-        while let Some((_, tail)) = lines.next_if(|(_, s)| s.starts_with('+')) {
-            let tail = &tail[1..];
-            text.push(' ');
-            text.push_str(if device {
-                crate::cards::dspf_device_text(tail, &mut comments)
+        let mut text = String::new();
+        let mut fields = 0;
+        let mut part = head;
+        loop {
+            if device {
+                text.push_str(crate::cards::dspf_device_text(part, &mut comments));
+            } else if rc {
+                // Use the extraction scanner's field boundaries across '+' lines.
+                // M$1:d and a//b are names, whereas 50$via ends the card value.
+                let mut block = None;
+                let record = super::dspf_record(
+                    part,
+                    &mut block,
+                    line as u64,
+                    '/',
+                    None,
+                    Some((line as u64, fields)),
+                );
+                if block.is_some() {
+                    return Err(error(path, line, 7, head, "unterminated RC comment"));
+                }
+                fields += record.split_whitespace().take(4 - fields).count();
+                text.push_str(&record);
             } else {
-                tail
-            });
+                text.push_str(part);
+            }
+            let Some((_, tail)) = lines.next_if(|(_, s)| s.starts_with('+')) else {
+                break;
+            };
+            text.push(' ');
+            part = &tail[1..];
         }
         let (cmd, args) = split(&text);
         let bad = |msg: &str| error(path, line, 7, cmd, msg);
@@ -481,9 +499,8 @@ fn parse_cell(path: &Path) -> Result<Cell> {
                     }),
                 });
             }
-            _ if !instances && tag.starts_with(['r', 'c']) && state.owner.is_some() => {
-                let record = text.split(['$', ';']).next().unwrap();
-                super::dspf(record, &mut state, &mut cell.rc, line as u64)
+            _ if rc && state.owner.is_some() => {
+                super::dspf(&text, &mut state, &mut cell.rc, line as u64)
                     .map_err(|e| bad(&e.to_string()))?;
             }
             _ => return Err(bad("unsupported DSPF record or delimiter")),
