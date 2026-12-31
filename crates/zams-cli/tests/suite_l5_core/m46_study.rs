@@ -498,6 +498,30 @@ fn island_study(f: &Case, bias: &str) -> String {
 }
 
 #[test]
+fn issue_1533_from_test_binds_only_declaring_islands() {
+    let f = Case::new();
+    f.write("pre.sp", "bias\n.subckt cell p\nR1 p 0 1k\n.ends\nXdut b cell\nV1 a 0 5000\n.dc V1 5000 5000 1\n.end");
+    for bias in ["ra", "rl"] {
+        island_study(&f, bias);
+        let study = manifest(
+            r#"{"name":"p","netlist":"pre.sp","analysis":"dc","capture":["v(a)"],
+                "calc":[{"name":"r","op":"value","input":"v(a)"}]},
+               {"name":"t","netlist":"a.sp","params":{"rl":{"from_test":"p","calc":"r"}},
+                "analysis":{"kind":"cosim","top":"dut","connect":"map.json","sv":"dut.sv","digital_backend":"icarus"},
+                "capture":["v(ib.in)","v(ia.x)"]}"#,
+            r#"{"name":"in","test":"t","calc":"v(ib.in)","min":0.8},
+               {"name":"x","test":"t","calc":"v(ia.x)","min":0.8}"#,
+            2,
+        );
+        let report = f.run(&study, bias, 0);
+        let specs = report["overall"]["specs"].array();
+        assert!((specs[0]["mean"].number() - 5. / 6.).abs() < 1e-10);
+        let expected = if bias == "ra" { 0.9 } else { 5. / 6. };
+        assert!((specs[1]["mean"].number() - expected).abs() < 1e-10);
+    }
+}
+
+#[test]
 fn study_cosim_sweeps_the_product_of_island_points() {
     let f = Case::new();
     let study = island_study(&f, "ra").replace(r#""sets":{}"#, r#""sets":{"rl":["10k","100"]}"#);
