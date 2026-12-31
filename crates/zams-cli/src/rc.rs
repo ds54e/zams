@@ -221,6 +221,7 @@ pub struct Network {
     detached: BTreeSet<String>,
     dspf: Option<reduction::Dspf>,
     divider: Option<char>,
+    delimiter: Option<char>,
     aliases: HashMap<u32, u32>,
     name_bytes: usize,
     pins: Vec<pins::Pin>,
@@ -272,6 +273,10 @@ impl PortTies {
 }
 
 impl Network {
+    fn delimiter(&self) -> char {
+        self.delimiter.unwrap_or(':')
+    }
+
     pub(crate) fn arena(&self) -> std::sync::Arc<zams_solve::NameArena> {
         self.names.clone()
     }
@@ -830,7 +835,8 @@ impl Network {
                         || !net.names.is_empty()
                         || dspf_state.owner.is_some()
                         || net.dspf_ground.is_some()
-                        || net.divider.is_some())
+                        || net.divider.is_some()
+                        || net.delimiter.is_some())
                 {
                     return Err(format!(
                         "{}:{count}: unexpected *SPEF after DSPF records",
@@ -1074,13 +1080,12 @@ impl Network {
         // A partial extraction can reach a host net only through a branch
         // in another net's block. With an explicit divider, give that net
         // the same path as a declared owner. Keep pin and tap names literal.
-        let declared_divider = if spef {
-            spef_state.divider
-        } else {
-            net.divider
-        };
-        if let Some(divider) = declared_divider.filter(|_| !export) {
-            let delimiter = spef_state.delimiter.unwrap_or(':');
+        if spef {
+            net.divider = spef_state.divider;
+            net.delimiter = spef_state.delimiter;
+        }
+        if let Some(divider) = net.divider.filter(|_| !export) {
+            let delimiter = net.delimiter();
             for (name, id) in net.arena().iter() {
                 if name.starts_with('x') && !name.contains(delimiter) && !net.ports.contains(&id) {
                     net.record_owner(name, divider);
@@ -1144,7 +1149,7 @@ impl Network {
                 true
             });
             net.coordinates.shrink_to_fit();
-            map.finish(&net, spef_state.delimiter.unwrap_or(':'));
+            map.finish(&net);
             if !reduction {
                 map.restore(&net)
                     .map_err(|e| format!("{}: invalid wire provenance: {e}", path.display()))?;
@@ -1672,13 +1677,19 @@ struct DspfState {
 fn dspf(s: &str, state: &mut DspfState, net: &mut Network, line: u64) -> Result<()> {
     let mut w = s.split_whitespace();
     let Some(cmd) = w.next() else { return Ok(()) };
-    if cmd.eq_ignore_ascii_case("*|DIVIDER") {
-        let token = w.next().ok_or("missing DSPF divider")?;
+    if cmd.eq_ignore_ascii_case("*|DIVIDER") || cmd.eq_ignore_ascii_case("*|DELIMITER") {
+        let (field, kind) = if cmd.eq_ignore_ascii_case("*|DIVIDER") {
+            (&mut net.divider, "divider")
+        } else {
+            (&mut net.delimiter, "delimiter")
+        };
+        let invalid = || format!("invalid DSPF {kind}");
+        let token = w.next().ok_or_else(|| format!("missing DSPF {kind}"))?;
         let value = match token.strip_prefix('"') {
-            Some(quoted) => quoted.strip_suffix('"').ok_or("invalid DSPF divider")?,
+            Some(quoted) => quoted.strip_suffix('"').ok_or_else(invalid)?,
             None => token,
         };
-        net.divider = Some(value.parse().map_err(|_| "invalid DSPF divider")?);
+        *field = Some(value.parse().map_err(|_| invalid())?);
         return Ok(());
     }
     if cmd.eq_ignore_ascii_case("*|GROUND_NET") {

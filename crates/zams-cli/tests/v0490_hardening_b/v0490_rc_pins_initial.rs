@@ -185,6 +185,54 @@ fn extracted_controlled_sources_bind_grouped_output_pairs() {
 }
 
 #[test]
+fn issue_1609_dspf_delimiter_survives_reduction_of_hierarchical_stubs() {
+    let b = Bench::new();
+    b.deck("V1 in 0 AC 1\nX1 in 0 cell\n.subckt cell a z\nR1 a mid 1k\nR2 mid z 1k\n.ends\n.ac lin 1 1g 1g");
+    let run = |file| b.ok(&["ac", "case.sp", "--probe", "i(v1)", "--parasitics", file]);
+    let spef = "*DIVIDER /\n*DELIMITER |\n*R_UNIT 1 OHM\n*C_UNIT 1 FF
+*D_NET X1/mid 150
+*CONN
+*I X1/R1|2 B
+*I X1/R2|1 B
+*CAP
+1 X1/mid|1 50
+2 X1/mid|2 100
+*RES
+1 X1/R1|2 X1/mid|1 10
+2 X1/mid|1 X1/R2|1 10
+3 X1/mid|1 X1/mid|2 200
+*END";
+    fs::write(b.0.join("stub.spef"), spef).unwrap();
+    let expected = run("stub.spef");
+    let dspf = "*|DIVIDER /
+*|DELIMITER \"|\"
+*|NET X1/mid 150f
+*|I (X1/R1|2 X1/R1 2 B)
+*|I (X1/R2|1 X1/R2 1 B)
+C1 X1/mid|1 0 50f
+C2 X1/mid|2 0 100f
+R1 X1/R1|2 X1/mid|1 10
+R2 X1/mid|1 X1/R2|1 10
+R3 X1/mid|1 X1/mid|2 200";
+    pins(&b, dspf);
+    assert_eq!(run("pins.dspf"), expected);
+    for input in ["stub.spef", "pins.dspf"] {
+        b.ok(&[
+            "pdk",
+            "rc",
+            "--netlist",
+            input,
+            "--reduce",
+            "out.dspf",
+            "--rtol",
+            "0",
+        ]);
+        assert!(b.text("out.dspf").contains("*|DELIMITER |\n"));
+        assert_eq!(run("out.dspf"), expected);
+    }
+}
+
+#[test]
 fn quoted_dspf_divider_works_for_bias_emir_and_rc_inspection() {
     let b = Bench::new();
     b.deck("V1 a 0 1\nR1 a b 1k\nRL b 0 1k\n.op");

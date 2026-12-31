@@ -772,6 +772,13 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     if let Some(divider) = n.divider.filter(|_| !early_divider) {
         writeln!(out, "*|DIVIDER {}", escape(&divider.to_string(), divider))?;
     }
+    if let Some(delimiter) = n.delimiter {
+        writeln!(
+            out,
+            "*|DELIMITER {}",
+            escape(&delimiter.to_string(), divider)
+        )?;
+    }
     // Pin owners retain the declared name even when RC endpoints map to 0.
     if let Some(ground) = &n.dspf_ground {
         writeln!(out, "*|GROUND_NET {}", escape(ground, divider))?;

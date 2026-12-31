@@ -86,7 +86,7 @@ impl Network {
             let pins: BTreeSet<_> = self.pins.iter().map(|p| p.node).collect();
             if self.names.iter().any(|(s, id)| {
                 !pins.contains(&id)
-                    && s.rsplit_once(':').is_some_and(|(dev, t)| {
+                    && s.rsplit_once(self.delimiter()).is_some_and(|(dev, t)| {
                         dev.starts_with(['m', 'x', 'q', 'd', 'r', 'c'])
                             && matches!(t, "d" | "s" | "g" | "b" | "p" | "n" | "c" | "e")
                     })
@@ -206,7 +206,7 @@ impl Network {
                 || self.defined.0.contains_key(name)
                 || zams_solve::spice_terminal_instance(key)
                     .is_some_and(|head| head.starts_with('x'))
-                || !name.contains(':') && self.defined.0.is_empty()
+                || !name.contains(self.delimiter()) && self.defined.0.is_empty()
             {
                 fixed.insert(id);
             }

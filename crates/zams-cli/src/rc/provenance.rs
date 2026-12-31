@@ -189,7 +189,8 @@ impl WireMap {
         self.records[self.cap_indices[index]].kind = "";
     }
 
-    pub(super) fn finish(&mut self, net: &Network, delimiter: char) {
+    pub(super) fn finish(&mut self, net: &Network) {
+        let delimiter = net.delimiter();
         self.records.retain(|p| !p.kind.is_empty());
         self.cap_indices = Vec::new();
         let names = net.extraction_names();
@@ -402,6 +403,7 @@ impl Network {
         let mut out = Self {
             names: self.names.clone(),
             divider: self.divider,
+            delimiter: self.delimiter,
             dspf_ground: self.dspf_ground.clone(),
             spef_grounds: self.spef_grounds.clone(),
             hierarchical_owners: self.hierarchical_owners.clone(),
@@ -477,7 +479,7 @@ impl Network {
                 if let Some(name) = roots.get(&node) {
                     return out.id(name);
                 }
-                if let Some((name, _)) = names[node as usize].split_once(':') {
+                if let Some((name, _)) = names[node as usize].split_once(self.delimiter()) {
                     let display = escape(name, divider);
                     if !keep(&display)
                         && p.aggressor_net
