@@ -2660,7 +2660,7 @@ impl Circuit {
                     match trial {
                         Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                         Ok(root)
-                            if self.dc_balanced(t, &root, terms)?
+                            if matches!(self.dc_balanced(t, &root, terms), Ok(true))
                                 && self
                                     .accept_dc_root(t, &root, terms)
                                     .is_ok_and(|r| r.open == 0 && !r.index_two) =>
