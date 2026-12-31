@@ -935,10 +935,11 @@ impl LoadedDeck {
     }
 
     pub fn assertion_circuit(&self) -> Result<Circuit> {
-        if self.transient_probes.is_some() || self.extra.is_empty() {
+        if self.transient_probes.is_some() && self.line_domain == crate::mtline::Domain::Transient {
             return self.circuit();
         }
-        self.finish_circuit(self.observed_builder(Observer::Assertions)?)
+        let (builder, _) = self.assemble(false, None, Some(Observer::Assertions))?;
+        self.finish_circuit(builder)
     }
 
     pub fn sensitivity_circuit(&self) -> Result<Circuit> {
@@ -1324,8 +1325,15 @@ impl LoadedDeck {
             return Ok(b);
         }
         self.rf.stamp(&mut b, observer.as_mut())?;
+        // Assertions run their own transient even for a frequency-domain
+        // analysis. Keep the requested analysis on its original line model.
+        let line_domain = if matches!(observer, Some(Observer::Assertions)) {
+            crate::mtline::Domain::Transient
+        } else {
+            self.line_domain
+        };
         for line in &self.rf.lines {
-            line.stamp(&mut b, self.line_domain, channels.as_deref_mut())
+            line.stamp(&mut b, line_domain, channels.as_deref_mut())
                 .map_err(|e| {
                     format!(
                         "{}: {}: {e}",

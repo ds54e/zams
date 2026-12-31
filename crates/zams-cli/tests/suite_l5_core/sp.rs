@@ -2358,6 +2358,38 @@ const PAIR: &str = "W1 N=2 a b 0 c d 0 RLGCMODEL=pair L=0.1
 + Lo=250n 40n 250n Co=100p -10p 100p";
 
 #[test]
+fn rlgc_assertion_uses_transient_lines_without_changing_the_analysis() {
+    let b = Bench::new();
+    let deck = "terminated W line
+V1 a 0 DC 0 AC 1 SIN(0 1 1meg)
+R1 a b 50
+W1 b 0 c 0 RLGCMODEL=wm N=1 L=.2
+.model wm W MODELTYPE=RLGC N=1 Lo=250n Co=100p Ro=10
+R2 c 0 50
+.ac lin 1 1meg 1meg
+.noise v(c) V1 lin 1 1meg 1meg
+.dc V1 0 1 1
+.tran 10n 300n
+.assert v(c) max=5
+.end";
+    let control = deck.replace(".assert v(c) max=5\n", "");
+    for cmd in ["op", "ac", "dc", "noise", "hb"] {
+        let args: &[&str] = match cmd {
+            "ac" | "dc" => &["--probe", "v(c)"],
+            "hb" => &["--fund", "1meg", "--harmonics", "3", "--probe", "v(c)"],
+            _ => &[],
+        };
+        let run = |src| b.analysis(cmd, "w.sp", src, args);
+        let result = success(run(deck));
+        assert!(!result.is_empty(), "{cmd}");
+        assert_eq!(result, success(run(&control)), "{cmd}");
+        let bad = run(&deck.replace("max=5", "max=0.1"));
+        assert_eq!(bad.status.code(), Some(1), "{cmd} {bad:?}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains(r#""violated":true"#));
+    }
+}
+
+#[test]
 fn mtline_reflections_and_checkpoint() {
     let bench = Bench::new();
     let deck = format!(
