@@ -93,7 +93,12 @@ fn verify(src: &str, stop: f64, expected: [&str; 2]) -> Fixture {
     let report = run("1");
     let parallel = result::serial_provenance(&run("4"));
     // Artifact names are identical under separate export directories.
-    assert_eq!(report, parallel.replace(r#""path":"4/"#, r#""path":"1/"#));
+    assert_eq!(
+        report,
+        parallel
+            .replace(r#""path":"4/"#, r#""path":"1/"#)
+            .replace(r#""path":"4\\"#, r#""path":"1\\"#)
+    );
     let manifest = cross_check(&f, stop, expected);
     check_primitive_work(&manifest);
     let params = manifest["parameters"].array();

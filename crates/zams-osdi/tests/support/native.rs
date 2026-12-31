@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use std::env::{consts::EXE_SUFFIX, current_exe, temp_dir};
 
 pub fn build_dir() -> PathBuf {
+    #[cfg(not(target_os = "linux"))]
+    zams_osdi::set_staging_directory(std::env::temp_dir());
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // Unit tests do not always have CARGO_TARGET_TMPDIR. Honor the worker's
     // isolated scratch directory in both unit and integration test processes.
@@ -35,6 +37,8 @@ pub fn build_dir() -> PathBuf {
 }
 
 pub fn compile(source: &Path, output: &Path, flags: &[&str]) {
+    #[cfg(not(target_os = "linux"))]
+    zams_osdi::set_staging_directory(std::env::temp_dir());
     let shared = output.extension().is_some_and(|ext| ext == "osdi");
     let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock");
     let dir = output.parent().unwrap();

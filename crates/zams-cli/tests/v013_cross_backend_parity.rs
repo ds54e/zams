@@ -271,6 +271,7 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
     let dir = Dir(test_dir::create("v013-parity"));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
     cmd.current_dir(&dir.0)
+        .env_remove("ZAMS_VERYL_RUNNER")
         .args([
             "cosim",
             "--netlist",

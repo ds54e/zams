@@ -56,6 +56,8 @@ pub use library::set_staging_directory;
 mod lifecycle;
 pub use lifecycle::Lifecycle;
 mod limiter;
+#[cfg(all(test, not(target_os = "linux")))]
+extern crate self as zams_osdi;
 #[cfg(test)]
 #[path = "../tests/support/mock.rs"]
 mod mock;
