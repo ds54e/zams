@@ -206,6 +206,41 @@ endmodule"#,
 }
 
 #[test]
+fn osdi_qualifies_noise_branch_current_and_preserves_its_gain() {
+    let f = Fixture::new();
+    if !f.compile_osdi(
+        "dut",
+        r#"`include "disciplines.vams"
+module cor(d,g,s); inout d,g,s; electrical d,g,s,n;
+  branch (n) nn; branch (n) nr;
+  parameter real k=0.3;
+  analog begin
+    I(nn) <+ white_noise(1e-20,"ind");
+    I(nr) <+ V(nr);
+    I(d,s) <+ 1m*(V(d,s)+V(g,s)) + k*I(nn) + white_noise(1e-22,"ch");
+  end
+endmodule"#,
+    ) {
+        return;
+    }
+    let deck = "correlation\n.model mm cor\nN1 d g 0 mm\nVin g 0 0.7 ac 1\n\
+                .noise v(d) vin lin 2 1k 2k\n.end";
+    assert!((f.osdi_dc(deck, "v(d)")[0] + 0.7).abs() < 1e-12);
+    let csv = f.success(&["noise", "bench.sp", "--osdi", "dut.osdi"]);
+    let psd: f64 = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The 1 kΩ output sees (0.3² * 1e-20 + 1e-22) A²/Hz.
+    assert!((psd / 1e-15 - 1.).abs() < 1e-10, "{csv}");
+}
+
+#[test]
 fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
     let f = Fixture::new();
     let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"

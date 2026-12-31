@@ -594,6 +594,67 @@ impl OsdiArena {
         )
     }
 
+    // OpenVAF can keep residual slots for a sensed noise current and its
+    // terminating conductance even when their gains exist only in the
+    // linearization. Require a private current equation driven solely by a
+    // grounded noise source. An ordinary branch with noise still needs FD.
+    fn noise_transfer_columns(&self) -> Vec<usize> {
+        const CONSTANT_G: u32 = JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_RESIST_CONST;
+        let m = self.model();
+        let map = self.scatter();
+        let private = |node: usize| {
+            let slot = map.node_mapping[node];
+            node >= m.terminals
+                && slot != GROUND
+                && map.node_mapping.iter().filter(|&&s| s == slot).count() == 1
+        };
+        let mut columns = Vec::new();
+        for &node in &m.noise_nodes {
+            let col = map.node_mapping[node] as usize;
+            if map.slot_class.get(col) == Some(&SlotClass::SmallSignal) {
+                columns.push(col);
+                continue;
+            }
+            let flow = node as u32;
+            if m.node_class[node] != SlotClass::Flow
+                || m.flow_residual[node] != FlowResidual::Current
+                || !private(node)
+                || !m.noise_sources.iter().any(|(_, p)| {
+                    (p.node_1 == flow && p.node_2 == GROUND)
+                        || (p.node_2 == flow && p.node_1 == GROUND)
+                })
+            {
+                continue;
+            }
+            let mut row = m.jac.iter().filter(|j| j.nodes.node_1 == flow);
+            let Some(diagonal) = row.next() else { continue };
+            if row.next().is_some()
+                || diagonal.nodes.node_2 != flow
+                || diagonal.flags & CONSTANT_G != CONSTANT_G
+                || diagonal.react_ptr_off != u32::MAX
+            {
+                continue;
+            }
+            columns.push(col);
+            // A parallel load sees just its own potential and the sensed
+            // current. Never extend this rule to a terminal or a tied slot.
+            for j in m.jac.iter().filter(|j| j.nodes.node_2 == flow) {
+                let r = j.nodes.node_1;
+                let i = r as usize;
+                if m.node_class[i] == SlotClass::Internal
+                    && private(i)
+                    && j.flags & CONSTANT_G == CONSTANT_G
+                    && m.jac.iter().all(|e| {
+                        e.nodes.node_1 != r || e.nodes.node_2 == r || e.nodes.node_2 == flow
+                    })
+                {
+                    columns.push(map.node_mapping[i] as usize);
+                }
+            }
+        }
+        columns
+    }
+
     // With eval frozen, the DC RHS is affine in prev_solve with slope G.
     // The transient RHS has slope G + alpha*C. Subtract its alpha=0 load
     // from its alpha=1 load to isolate charge for implicit noise equations.
@@ -603,14 +664,9 @@ impl OsdiArena {
         let Some(dc) = m.spice_rhs_dc else {
             return columns;
         };
-        let map = self.scatter();
         let len = self.active_nodes() + 1; // ABI mapping includes ground.
         let (inst, model) = self.data();
-        for &node in &m.noise_nodes {
-            let col = map.node_mapping[node] as usize;
-            if map.slot_class.get(col) != Some(&SlotClass::SmallSignal) {
-                continue;
-            }
+        for col in self.noise_transfer_columns() {
             columns.entry(col).or_insert_with(|| {
                 // SAFETY: The ABI loader belongs to this live model. Both disjoint slices span
                 // the mapped rows plus ground.
@@ -643,7 +699,10 @@ impl OsdiArena {
     // cigid = migid * sqrt(S_igig) / sqid, sid = MULT * sqid^2.
     fn psp_noise_transfer(&mut self, bias: &[f64]) -> Result<Option<(usize, Vec<f64>)>> {
         let m = self.model();
-        if !matches!(m.name.as_str(), "PSP103VA" | "PSP103TVA" | "PSPNQS103VA") {
+        if !matches!(
+            m.name.as_str(),
+            "PSP103VA" | "PSP103TVA" | "PSPNQS103VA" | "PSP104VA"
+        ) {
             return Ok(None);
         }
         let Some((source, (_, pair))) =
@@ -685,7 +744,7 @@ impl OsdiArena {
             let node = self
                 .node_names()
                 .iter()
-                .position(|n| n == name)
+                .position(|n| n.eq_ignore_ascii_case(name))
                 .ok_or_else(|| invalid("missing PSP intrinsic noise terminal"))?;
             let slot = self.scatter().node_mapping[node];
             transfer[if slot == GROUND {

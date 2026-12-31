@@ -1586,6 +1586,7 @@ impl Model {
                             | ("hisimhv_va"|"hisimhv_n4_va"|"hisimhv_n5_va","qi"|"qb"|"qbd")
                             | ("hicumL2va", "xf1" | "xf2" | "xf" | "n1" | "n2")
                             | ("PSP103VA" | "PSP103TVA" | "PSPNQS103VA", "NOI")
+                            | ("PSP104VA", "noi")
                     ) || (matches!(node_name.as_str(), "xf1" | "xf2")
                         && crate::vbic_module(&model_name).is_some()));
                 nodes.push(node_name);
