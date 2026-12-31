@@ -173,7 +173,6 @@ fn changes(
 ) -> Result<Changes> {
     let dynamic = command != "dcmatch";
     let supports_pairs = matches!(command, "dcmatch" | "acmatch" | "tranmatch");
-    let gain_supported = matches!(command, "acmatch" | "stbmatch" | "hbmatch");
     let mut drives = Vec::new();
     let elements = center.elements();
     if elements.len() != side.elements().len() || center.libraries != side.libraries {
@@ -482,9 +481,9 @@ fn changes(
                     e.name.clone()
                 }
                 'v' | 'i' if command == "tranmatch" && combined_sine(args) && i == 1 => continue,
-                'e' | 'g' if gain_supported && args.len() == 1 => e.name.clone(),
+                'e' | 'g' if args.len() == 1 => e.name.clone(),
                 // F/H retain the controlling branch as their first argument.
-                'f' | 'h' if gain_supported && args.len() == 2 && i == 1 => e.name.clone(),
+                'f' | 'h' if args.len() == 2 && i == 1 => e.name.clone(),
                 'v' | 'i' if args.len() == 1 || (args[0] == "dc" && i == 1) => {
                     format!("{}.dc", e.name)
                 }

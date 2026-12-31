@@ -1181,3 +1181,29 @@ K1 L1 L2 0.5
         relative(tee_spread, spread, 1e-8);
     }
 }
+
+#[test]
+fn spectre_controlled_gain_draws_match_dc_and_transient_sigmas() {
+    for (cell, sigma) in [
+        ("G1 (0 b a 0) vccs gm=1m*(1+dv)", 0.028),
+        ("E1 (x 0 a 0) vcvs gain=1+dv\nR1 (x b) resistor r=1k", 0.028 / 3.),
+        ("R1 (a x) resistor r=1k\nVs (x b) vsource dc=0\nF1 (0 b) cccs gain=0.5*(1+dv) probe=Vs", 0.000875),
+        ("R2 (a x) resistor r=1k\nVs (x 0) vsource dc=0\nH1 (y 0) ccvs rm=1k*(1+dv) probe=Vs\nR1 (y b) resistor r=1k", 0.028 / 3.),
+    ] {
+        let deck = format!("simulator lang=spectre
+parameters dv=0
+statistics {{ mismatch {{ vary dv dist=gauss std=0.02 }} }}
+subckt cell (a b)
+{cell}
+ends cell
+V1 (in 0) vsource dc=0.7
+X1 (in out) cell
+R9 (out 0) resistor r=2k
+t1 tran stop=10n step=1n");
+        for mode in ["dc", "tran"] {
+            let csv = run_parallel(&deck, &["mismatch", mode], &["--probe", "v(out)"], 0, &["4", "8"]).0;
+            let row = csv.lines().find(|line| line.starts_with("\"mismatch.x1.dv\",")).unwrap();
+            relative(row.split(',').nth(3).unwrap().parse().unwrap(), sigma, 1e-8);
+        }
+    }
+}
