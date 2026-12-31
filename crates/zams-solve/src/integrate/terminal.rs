@@ -24,12 +24,24 @@ pub(super) struct PinState {
 }
 
 impl Circuit {
+    // An ordinary step can reuse the accepted rate. A projection must
+    // supply its own right limit, even when the state itself is continuous.
+    pub(super) fn check_terminal_rates(&self, rates: Option<&[f64]>) -> Result<()> {
+        if self.terminal_history.is_some() && rates.is_none() {
+            return Err(error(
+                "missing projected rates for tracked terminal currents",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn project_terminal_history(
         &mut self,
         time: f64,
         x: &[f64],
         rates: Option<&[f64]>,
     ) -> Result<()> {
+        self.check_terminal_rates(rates)?;
         if let Some(history) = &self.terminal_history {
             let keys = history.pins.iter().map(|p| p.terminal).collect::<Vec<_>>();
             self.terminal_history = Some(Arc::new(TerminalHistory::initial(
@@ -112,6 +124,13 @@ impl Simulator {
 }
 
 impl TerminalHistory {
+    pub(super) fn same_pins(&self, other: &Self) -> bool {
+        self.pins
+            .iter()
+            .map(|p| p.terminal)
+            .eq(other.pins.iter().map(|p| p.terminal))
+    }
+
     fn initial(
         c: &Circuit,
         x: &[f64],
@@ -155,6 +174,19 @@ impl TerminalHistory {
         rates: Option<&[f64]>,
         post: Option<&Accepted>,
     ) -> Result<Self> {
+        // The event circuit starts as a clone of the incoming circuit.
+        // Only a completed projection may replace the integrated endpoint.
+        let outgoing = if let Some(post) = post {
+            let history = post
+                .circuit
+                .terminal_history
+                .as_deref()
+                .filter(|h| h.end == step.end && self.same_pins(h))
+                .ok_or_else(|| error("missing or stale terminal history after event"))?;
+            Some(history)
+        } else {
+            None
+        };
         let h = step.end - step.start;
         let method = step.method;
         let previous_h = sim
@@ -184,7 +216,6 @@ impl TerminalHistory {
             let stage = stage_solved
                 .then(|| law.pin_stamp(device, &step.stage, step.time_at(step.middle), None))
                 .transpose()?;
-            let outgoing = post.and_then(|p| p.circuit.terminal_history.as_ref());
             for old in group {
                 let terminal = old.terminal;
                 let i = terminal.pin;
@@ -361,6 +392,113 @@ D1 a k dd
             assert!(sum.abs() <= 1e-12, "{:?} sum={sum:e}", group[0].0.device);
         }
         Ok(bits)
+    }
+
+    #[test]
+    fn switch_event_preserves_both_ammeter_limits_and_outgoing_history() -> Result<()> {
+        for method in METHODS {
+            let c = crate::parse_netlist(
+                "Vdrive in 0 PWL(0 0 40p -0.5)
+Vgate g 0 PWL(0 0 30p 1)
+S1 in out g 0 sm
+.model sm sw(ron=1k roff=10k vt=0.5 vh=0)
+Vmeter a out 0
+D1 a 0 dd
+.model dd d is=1e-16 cjo=30f",
+            )?;
+            let meter = c.branch("vmeter").unwrap();
+            let pin = Terminal {
+                device: TerminalDevice::Diode(0),
+                pin: 0,
+            };
+            let config = Config {
+                method,
+                initial_step: 2e-12,
+                max_step: 2e-12,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut plain = Simulator::new(c.worker_clone()?, config.clone(), vec![], true)?;
+            let mut sim = Simulator::new(c, config, vec![], true)?;
+            sim.track_terminal_currents(&[pin])?;
+            let mut switched = false;
+            let mut resumed = false;
+            while sim.time < 28e-12 {
+                let (step, _) = sim.step(28e-12)?;
+                plain.step(28e-12)?;
+                assert_eq!(sim.trajectory_hash, plain.trajectory_hash, "{method:?}");
+                let current = sim.terminal_current(pin)?;
+                let defect = current + sim.x[meter.0];
+                assert!(
+                    defect.abs() <= 1e-12,
+                    "{method:?} t={} {defect:e}",
+                    sim.time
+                );
+                if switched {
+                    resumed |= step.method == method;
+                } else if sim.circuit.switches[0].on {
+                    let incoming = sim.circuit.terminal_sample(pin, step.end, true)?;
+                    assert!((incoming + step.last[meter.0]).abs() <= 1e-12);
+                    assert!((incoming - current).abs() > 1e-6);
+                    switched = true;
+                }
+            }
+            assert!(switched && resumed, "{method:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_terminal_projections_are_rejected() -> Result<()> {
+        let (mut sim, probes) = edge(Method::Trapezoidal, 1)?;
+        sim.track_terminal_currents(&[probes[0].0])?;
+        let before = sim.accepted.clone();
+        let history = before.circuit.terminal_history.as_ref().unwrap();
+        let (step, _) = sim.step(2e-12)?;
+        assert!(history.advance(&sim, &step, None, Some(&before)).is_err());
+        assert!(sim
+            .circuit
+            .project_terminal_history(sim.time, &sim.x, None)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_key_and_restore_require_the_tracked_pins() -> Result<()> {
+        use crate::incremental_cache::{PrefixCacheKey, PrefixInputs};
+
+        let (mut sim, probes) = edge(Method::TrBdf2, 1)?;
+        let time = 12e-12;
+        let key = |sim: &Simulator| PrefixCacheKey::compute(sim, time, &PrefixInputs::default());
+        let legacy = key(&sim)?;
+        let drain = probes[0].0;
+        let gate = probes[1].0;
+        sim.track_terminal_currents(&[drain])?;
+        let tracked = key(&sim)?;
+        assert_ne!(tracked, legacy);
+        sim.advance(time)?;
+        assert_eq!(key(&sim)?, tracked);
+        let mut bytes = vec![];
+        sim.save_analog(&mut bytes)?;
+
+        let (mut dest, _) = edge(Method::TrBdf2, 1)?;
+        dest.track_terminal_currents(&[gate])?;
+        assert_ne!(key(&dest)?, tracked);
+        assert!(dest.restart_verified_prefix(&bytes).is_err());
+        assert_eq!(dest.time, 0.);
+        dest.terminal_current(gate)?;
+        dest.track_terminal_currents(&[drain])?;
+        dest.restart_verified_prefix(&bytes)?;
+        assert_eq!(
+            dest.terminal_current(drain)?.to_bits(),
+            sim.terminal_current(drain)?.to_bits()
+        );
+        sim.track_terminal_currents(&[])?;
+        bytes.clear();
+        sim.save_analog(&mut bytes)?;
+        assert!(dest.restart_verified_prefix(&bytes).is_err());
+        dest.terminal_current(drain)?;
+        Ok(())
     }
 
     #[test]

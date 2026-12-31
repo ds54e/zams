@@ -188,6 +188,9 @@ impl PrefixCacheKey {
         w.float(inputs.temperature);
         w.float(inputs.tnom);
         w.blob(inputs.extra);
+        if let Some(history) = &sim.circuit.terminal_history {
+            history.encode_prefix_pins(&mut w);
+        }
         w.blob(b"solver");
         match sim.circuit.reduced_preset {
             None => w.blob(b"cx"),

@@ -211,6 +211,106 @@ M1 d g 0 0 dut w=10u l=1u
 }
 
 #[test]
+fn tran_builtin_currents_keep_their_ordinals_after_osdi_bipolar() {
+    let b = Bench::new(
+        "pre_osdi ./vbic.osdi
+.model oq vbic13_4t
+Vq1 c1 0 0.3
+Q1 c1 0 0 0 0 oq
+.model np npn is=1e-16 bf=100 cje=20f cjc=12f
+Vq2 c2 0 1.1
+Vq3 c3 0 1.1
+Vb2 b2 0 PWL(0 0.55 50p 0.6)
+Vb3 b3 0 PWL(0 0.65 50p 0.71)
+Q2 c2 b2 0 np
+Q3 c3 b3 0 np
+.model dd d is=1e-16 cjo=30f
+Vd2 d2 0 0.56
+Vd3 d3 0 0.69
+D2 d2 0 dd
+D3 d3 0 dd
+.model nj njf beta=20u vto=-1
+Vj2 j2 0 0.2
+Vj3 j3 0 0.7
+J2 j2 0 0 nj
+J3 j3 0 0 nj
+.save i(vq1) @q2[ic] i(vq2) @q3[ic] i(vq3) @d2[id] i(vd2) @d3[id] i(vd3) @j2[id] i(vj2) @j3[id] i(vj3)
+.tran 1p 40p 0 2p",
+    );
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_resistor.c");
+    native::compile(&source, &b.0.join("vbic.osdi"), &["-DVBIC_TERMINAL_PROBE"]);
+    b.run(&[
+        "sim",
+        "test.sp",
+        "--wave-grid",
+        "accepted",
+        "--raw-out",
+        "test.raw",
+        "--raw-ascii",
+    ]);
+    let raw = b.raw();
+    // The VBIC fixture draws 0.3 mA through its collector-base resistor.
+    assert!((column(&raw, "i(vq1)")[0].0 + 0.3e-3).abs() <= 1e-12);
+    for (kind, pin) in [("q", "ic"), ("d", "id"), ("j", "id")] {
+        let [a, b] = [2, 3].map(|i| {
+            let name = format!("{kind}{i}");
+            let currents = column(&raw, &format!("i(@{name}[{pin}])"));
+            let meter = column(&raw, &format!("i(v{name})"));
+            assert!(currents.len() > 1);
+            for (current, reading) in currents.iter().zip(meter) {
+                assert!(
+                    (current.0 + reading.0).abs() <= 1e-12,
+                    "{name} {current:?} {reading:?}"
+                );
+            }
+            currents[0].0
+        });
+        assert!((a - b).abs() > 1e-6, "{kind}");
+    }
+}
+
+#[test]
+fn incremental_drain_current_replays_displacement_on_a_cache_hit() {
+    // Keep the channel off so the overlap capacitance supplies the signal.
+    let b = Bench::new(
+        "Vd d 0 1.2
+Vg g 0 PWL(0 0 10p 0 50p 0.3)
+M1 d g 0 0 nm w=10u l=1u
+.model nm nmos level=1 vto=0.4 kp=100u tox=10n cgso=1n cgdo=1n
+.tran 1p 60p 0 2p",
+    );
+    let [cold, warm] = [false, true].map(|hit| {
+        let output = b.output(&[
+            "sim",
+            "test.sp",
+            "--probe",
+            "@m1[id],i(vd)",
+            "--wave-grid",
+            "accepted",
+            "--raw-out",
+            "test.raw",
+            "--raw-ascii",
+            "--incremental",
+            "--cache-dir",
+            "prefixes",
+            "--verify-cold",
+        ]);
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains(&format!("cache_hit={hit}")), "{log}");
+        assert!(log.contains("verify_cold_0_ulp=true"), "{log}");
+        b.raw()
+    });
+    assert_eq!(cold, warm);
+    let drain = column(&warm, "i(@m1[id])");
+    assert!(drain.iter().any(|i| i.0.abs() > 1e-6));
+    for (current, meter) in drain.iter().zip(column(&warm, "i(vd)")) {
+        assert!((current.0 + meter.0).abs() <= 1e-12);
+    }
+}
+
+#[test]
 fn tran_terminal_checkpoint_replays_every_accepted_pin_bit() {
     let b = Bench::new(
         "Vd d 0 1.2

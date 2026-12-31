@@ -21831,7 +21831,14 @@ impl Circuit {
                 }
                 match result? {
                     Break(solution) => return Ok(solution),
-                    Continue(next) => x = std::borrow::Cow::Owned(next),
+                    Continue(next) => {
+                        // A later tangent can be full rank even if this one
+                        // needed a differentiated jump.
+                        if matches!(eq, Equation::Jump(..)) {
+                            w.jump_rates = None;
+                        }
+                        x = std::borrow::Cow::Owned(next);
+                    }
                 }
                 followup_image = None;
                 i += 1;
@@ -21872,6 +21879,29 @@ impl Circuit {
         // correction. Neither establishes uniqueness of the tangent.
         let result = result.and_then(|solution| {
             w.certify_condensed_rank()?;
+            // A full-rank charge projection determines the state without
+            // solving for rates. Recover just the missing right limit for
+            // tracked pins, keeping the accepted Newton state unchanged.
+            if let Equation::Jump(q, current) = eq {
+                if self.terminal_history.is_some() && w.jump_rates.is_none() {
+                    let x = &solution.0;
+                    w.mode = EvalMode::SAMPLE;
+                    w.stamp_locked(
+                        self,
+                        t,
+                        x,
+                        Equation::Differentiated(current),
+                        arenas.as_deref_mut(),
+                    );
+                    if let Some(e) = w.native_error.take() {
+                        return Err(e.into());
+                    }
+                    let verified = self.differentiated_jump(t, x, q, &mut w, true, q.mode)?;
+                    if !self.small_update_in(x, &verified, q.mode) {
+                        return Err(error("terminal rate projection changed the jump state").into());
+                    }
+                }
+            }
             Ok(solution)
         });
         if matches!(eq, Equation::Transient(..)) {

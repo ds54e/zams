@@ -5595,6 +5595,7 @@ impl Simulator {
                 }
             };
             floating_group = jump.floating_group;
+            self.circuit.check_terminal_rates(jump.rates.as_deref())?;
             probe_rates = jump.rates;
             let right = jump.x;
             let rate = negative(c.flow(t, &right)?);

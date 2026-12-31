@@ -443,7 +443,7 @@ pub(crate) fn transient_terminal(
             let index = || {
                 deck.elements()[..i]
                     .iter()
-                    .filter(|elem| elem.kind == e.kind)
+                    .filter(|elem| elem.kind == e.kind && !osdi_instance(deck, elem))
                     .count()
             };
             match e.kind {

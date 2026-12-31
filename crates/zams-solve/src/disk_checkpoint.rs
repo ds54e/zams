@@ -29,26 +29,42 @@ const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
 // the controller. No method is inferred from the configured preference.
 const PROBE_QDT: &[u8; 8] = b"PROBQDT1";
 
-impl TerminalHistory {
-    fn encode(&self, w: &mut Encoder) {
+impl crate::Terminal {
+    fn encode(self, w: &mut Encoder) {
         use crate::TerminalDevice::*;
+        let (kind, index) = match self.device {
+            Mos1(i) => (0, i),
+            Bjt(i) => (1, i),
+            Jfet(i) => (2, i),
+            Diode(i) => (3, i),
+            Bsim4(i) => (4, i),
+            Osdi(i) => (5, i),
+        };
+        w.word(kind);
+        w.word(index as u64);
+        w.word(self.pin as u64);
+    }
+}
+
+impl TerminalHistory {
+    // Bind waveform prefixes to the current law and sorted physical pins.
+    // The evolving charges and rates belong only in the checkpoint.
+    pub(crate) fn encode_prefix_pins(&self, w: &mut Encoder) {
+        w.blob(PROBE_QDT);
+        w.word(self.pins.len() as u64);
+        for p in &self.pins {
+            p.terminal.encode(w);
+        }
+    }
+
+    fn encode(&self, w: &mut Encoder) {
         w.0.extend_from_slice(PROBE_QDT);
         w.word((24 + self.pins.len() * 80) as u64);
         w.float(self.start);
         w.float(self.middle);
         w.word(self.pins.len() as u64);
         for p in &self.pins {
-            let (kind, index) = match p.terminal.device {
-                Mos1(i) => (0, i),
-                Bjt(i) => (1, i),
-                Jfet(i) => (2, i),
-                Diode(i) => (3, i),
-                Bsim4(i) => (4, i),
-                Osdi(i) => (5, i),
-            };
-            w.word(kind);
-            w.word(index as u64);
-            w.word(p.terminal.pin as u64);
+            p.terminal.encode(w);
             for v in [p.previous_q, p.q, p.rate]
                 .into_iter()
                 .chain(p.current)
@@ -995,6 +1011,15 @@ impl Simulator {
         } else {
             None
         };
+        // A cached waveform already contains rows for the requested pins.
+        // Reject a mismatched image before installing any of its state.
+        if matches!(restore, Restore::VerifiedPrefix) {
+            match (&circuit.terminal_history, &cp.terminal_history) {
+                (None, None) => {}
+                (Some(requested), Some(saved)) if requested.same_pins(saved) => {}
+                _ => return Err(error("prefix checkpoint terminal current pins mismatch")),
+            }
+        }
         let context_len = r.size()?;
         if r.0.len() != context_len {
             return Err(invalid());
