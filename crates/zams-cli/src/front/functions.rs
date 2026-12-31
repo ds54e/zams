@@ -500,6 +500,8 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     }
     let invocation = crate::cards::Invocation::default();
     let mut spice = false;
+    let mut includes = false;
+    let mut controls = BTreeSet::new();
     let mut cards = Vec::<SpiceLine>::new();
     let file: Arc<Path> = path.into();
     let mut output: Vec<_> = src.lines().map(Cow::Borrowed).collect();
@@ -508,6 +510,11 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     while let Some((i, raw)) = lines.next() {
         let text = crate::cards::physical_card(raw, Some(&mut physical));
         let (cmd, args) = split(text);
+        includes |= if spice {
+            crate::cards::is_include(cmd) || crate::cards::is_bare_include(cmd, args)
+        } else {
+            cmd == "include"
+        };
         if cmd == "simulator" {
             spice = grouped_fields(args, true)?.as_slice() == ["lang", "=", "spice"];
         } else if spice && cmd.eq_ignore_ascii_case(".control") {
@@ -528,6 +535,7 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
                     output[next..index].fill(Cow::Borrowed(""));
                     next = index + 1;
                     if crate::cards::ControlBlock::accepts_functions(&text) {
+                        controls.insert(source.line);
                         cards.push(SpiceLine {
                             text,
                             source: Some(source),
@@ -566,11 +574,12 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     {
         return Ok(None);
     }
-    // A selected file may call a function declared in the parent deck.
-    // Keep root definitions visible until the include has been expanded.
-    let keep = cards
-        .iter()
-        .any(|l| crate::cards::is_include(split(&l.text).0));
+    // A selected file can supply or shadow a function in any scope. Bind
+    // calls once the include and library sections have been flattened by
+    // included_functions. Only control commands are consumed before then.
+    if includes && controls.is_empty() {
+        return Ok(None);
+    }
     let mut conditions = MixedConditions::default();
     let mut scopes = vec![(0, Functions::default())];
     let mut scope = 0;
@@ -592,7 +601,7 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
                     );
                 }
                 scopes[scope].1.declare(line, &BTreeSet::new())?;
-                if !keep || scope != 0 {
+                if !includes {
                     line.text.clear();
                 }
             }
@@ -608,7 +617,9 @@ pub(crate) fn mixed_functions(src: &str, path: &Path) -> Result<Option<String>> 
     conditions.finish()?;
     let bound = Functions::bind_scopes(scopes)?;
     for (scope, line) in active {
-        bound[scope].line(line)?;
+        if !includes || controls.contains(&line.source.as_ref().unwrap().line) {
+            bound[scope].line(line)?;
+        }
     }
     for line in cards {
         output[line.source.unwrap().line - 1] = Cow::Owned(line.text);
