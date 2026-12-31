@@ -47,6 +47,12 @@ static void bind_device(Device *x) {
 static void *access_param(void *inst, void *card, uint32_t id, uint32_t flags) {
     Device *x = inst;
     Card *m = card;
+    // Expose the signed rows used by load_q, including the source row
+    // absent from the native ask table. D and S charge lives on di and si.
+    if (id >= NP+NO) {
+        static const int row[] = {4, 1, 5, 3};
+        return x && id < NP+NO+4 ? &x->q[row[id-NP-NO]] : NULL;
+    }
     if (id >= NP) return x && id < NP+NO ? &x->op[id-NP] : NULL;
     if (flags & ACCESS_FLAG_INSTANCE) {
         if (!x || id >= NI) return NULL;
@@ -224,7 +230,7 @@ OsdiDescriptor OSDI_DESCRIPTORS[] = {{
     .name=DESCRIPTOR, .num_nodes=N, .num_terminals=4, .nodes=nodes,
     .num_jacobian_entries=NJ, .jacobian_entries=entries, .num_collapsible=2,
     .collapsible=pairs, .collapsed_offset=OFF(collapse), .node_mapping_offset=OFF(map),
-    .num_params=NP, .num_instance_params=NI, .num_opvars=NO, .param_opvar=parameters,
+    .num_params=NP, .num_instance_params=NI, .num_opvars=NO+4, .param_opvar=parameters,
     .bound_step_offset=UINT32_MAX, .jacobian_ptr_resist_offset=OFF(jr),
     .instance_size=sizeof(Device), .model_size=sizeof(Card),
     .setup_model=setup_model, .setup_instance=setup, .access=access_param, .eval=evaluate,

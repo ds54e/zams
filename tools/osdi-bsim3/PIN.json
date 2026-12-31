@@ -8,8 +8,41 @@
   "COPYING": "6d939001e899ede403277fb37124c2af6f1cf92926465cd8f4bf59859e06f579",
   "B3TERMS_OF_USE": "9d3a286e73db496419ffd4fb433795f500cca09616e6fcfa3106d30f4baf34d9",
   "osdi.h": "0f3eeb9ef3c9f0bea9b3c59f34c632555e2367f6e28722e219d8c3f1d655a16f",
+  "license": "LicenseRef-BSIM3v3",
+  "toolchain": {
+    "release": "GCC 11.5.0-17 (EL9), x86_64-redhat-linux",
+    "sha256": {
+      "gcc": "5c66eaf9d5eaf0031f7abc8b6cbd762191778fcc6b25ba43033c169f4c7f0067",
+      "cc1": "47c58bf262124ed5bf0381afce6734482ba0fc0db93b01e8de895d909f526593",
+      "collect2": "d2502b6b1d856e244e21c4535bfa8e5dda8fc9f8d38b9c7777ebf42a55e3c8eb",
+      "as": "923c110ba60c3aee37a65a90796b1c7c4a9fd23c1a586e1bb26f1332bd655dbb",
+      "ld": "f770413685aed2ffcbf85c229327e12815810bfb6a4a7c80e6e3df0c43b34de5"
+    },
+    "flags": [
+      "-std=c11", "-O2", "-m64", "-march=x86-64", "-mtune=generic", "-fPIC",
+      "-fno-fast-math", "-ffp-contract=off", "-fno-tree-vectorize", "-frandom-seed=bsim3",
+      "-fno-ident", "-shared", "-Wl,-z,defs", "-Wl,--build-id=none", "-I.", "-I.."
+    ]
+  },
+  "openvaf-r": {
+    "release": "v24.0.2mob-linux-x86_64",
+    "sha256": "ca1037be094cbfecb1249a1f220c9c390bc265015dd177ec27800ed365d6ef3a",
+    "runtime": {
+      "ld-linux-x86-64.so.2": "1d7133d7b9f94465978b2ae8d21ca3751c8dfaaecaa2d462aeaf1ec50e5c3a90",
+      "libLLVM.so.18.1": "1246c92320d131d99459f2e9ce48a792c8f7322ad76e35f6a89c4810203000a4"
+    },
+    "flags": ["--target", "x86_64-unknown-linux", "--target_cpu", "generic", "-O", "2"]
+  },
   "models": {
-    "bsim3v32": {"version": "3.2.4", "directory": "bsim3v32"},
-    "bsim3v3": {"version": "3.3.0", "directory": "bsim3"}
+    "bsim3v32": {
+      "version": "3.2.4",
+      "directory": "bsim3v32",
+      "sha256": "b820ce354ecf15f92cb32314cd5e8b33a51a3f3c0a42b5100b504fe6d793b882"
+    },
+    "bsim3v3": {
+      "version": "3.3.0",
+      "directory": "bsim3",
+      "sha256": "14fb7bfd78f9b7796d0a7c0d9e5d9be2eb1aabb31a4dda3bb64ff843eff9bbc8"
+    }
   }
 }
