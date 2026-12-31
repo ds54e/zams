@@ -245,8 +245,10 @@ impl CircuitBuilder {
         let inputs = Arc::new(Inputs(inputs));
         for guard in guards {
             let inputs = inputs.clone();
-            self.rate_guards
-                .push(RateGuard(Arc::new(move |t| inputs.eval(t, SourceLimit::Normal, &guard))));
+            self.rate_guards.push(RateGuard {
+                rate_source,
+                side: Arc::new(move |t| inputs.eval(t, SourceLimit::Normal, &guard)),
+            });
         }
         Some(inputs)
     }
@@ -323,11 +325,13 @@ impl std::fmt::Debug for DerivativeGuard {
     }
 }
 
-// Expression knees can jump the rate between two waveform breakpoints.
-// Land on the first representable instant on the new side, so the same
-// left-limit and fixed-charge projection used for PWL applies there too.
+// Both kinds of guard locate the first representable instant on the new
+// side. Only a source prescribing the derivative jumps at a slope change.
 #[derive(Clone)]
-pub(super) struct RateGuard(Arc<dyn Fn(f64) -> bool + Send + Sync>);
+pub(super) struct RateGuard {
+    pub(super) rate_source: bool,
+    side: Arc<dyn Fn(f64) -> bool + Send + Sync>,
+}
 
 impl std::fmt::Debug for RateGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -337,7 +341,7 @@ impl std::fmt::Debug for RateGuard {
 
 impl RateGuard {
     pub(super) fn changes(&self, start: f64, end: f64) -> bool {
-        (self.0)(start) != (self.0)(end)
+        (self.side)(start) != (self.side)(end)
     }
 }
 
@@ -591,16 +595,25 @@ impl Circuit {
         })
     }
 
+    pub(crate) fn prescribed_slope_corner(&self, t: f64) -> bool {
+        t > 0.
+            && self
+                .core
+                .rate_guards
+                .iter()
+                .any(|g| !g.rate_source && g.changes(t.next_down(), t))
+    }
+
     pub(crate) fn limit_rate_crossings(&self, start: f64, mut end: f64) -> f64 {
         for guard in &self.core.rate_guards {
-            let side = (guard.0)(start);
-            if (guard.0)(end) == side {
+            let side = (guard.side)(start);
+            if (guard.side)(end) == side {
                 continue;
             }
             let mut left = start;
             while left.next_up() < end {
                 let mid = left.midpoint(end);
-                if (guard.0)(mid) == side {
+                if (guard.side)(mid) == side {
                     left = mid;
                 } else {
                     end = mid;

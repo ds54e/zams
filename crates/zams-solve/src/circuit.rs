@@ -18172,6 +18172,7 @@ impl Circuit {
             .binary_search_by(|b| b.total_cmp(&t))
             .is_ok()
             || self.next_periodic_break(t.next_down()) == Some(t)
+            || self.prescribed_slope_corner(t)
             || self.drivers.is_corner(t)
             || self
                 .norton_drives
@@ -19747,7 +19748,7 @@ impl Circuit {
             .core
             .rate_guards
             .iter()
-            .any(|g| g.changes(start, end))
+            .any(|g| g.rate_source && g.changes(start, end))
             .then_some(end);
         let td = fixed
             .into_iter()

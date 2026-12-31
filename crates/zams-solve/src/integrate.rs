@@ -5870,6 +5870,10 @@ impl Simulator {
         let corner = outgoing.is_some()
             || exp_corner
             || (self.at_initial_dc() && c.initial_source_jump())
+            // Like an independent PWL, a continuous behavioral source can
+            // change a capacitor current or winding voltage on the outgoing
+            // segment without a switch event at the incoming endpoint.
+            || c.prescribed_slope_corner(t) && c.needs_slope_projection()
             // A fixed TR stage also needs the outgoing L di/dt after a
             // current corner, both in its history and in the dense step.
             || (self.config.adaptive || (method == Method::TrBdf2 && c.has_inductors()))

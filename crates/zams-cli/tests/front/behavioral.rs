@@ -1842,6 +1842,34 @@ endmodule
 }
 
 #[test]
+fn pwl_time_voltage_knees_preserve_both_transient_adjoints() {
+    for drive in ["B1 a 0 v", "E1 a 0 value"] {
+        let deck = format!(
+            "RC divider
+{drive}=pwl(time,0,1,0.2u,3,0.5u,1,0.9u,2)
+R1 a c 1k
+R2 c 0 1k
+C1 c 0 100p
+.tran 5n 1u
+.end"
+        );
+        let terminal = |r| {
+            let d = Deck::new(&deck.replace("a c 1k", &format!("a c {r}")));
+            last_value(&output(d.run("sim", &["--probe", "v(c)"])), 1)
+        };
+        let fd = (terminal(1010) - terminal(990)) / 20.;
+        let d = Deck::new(&deck);
+        let sens = output(d.run("sens", &["--analysis", "tran", "--probe", "v(c)"]));
+        let r1 = sens.lines().find(|row| row.starts_with("\"r1\",")).unwrap();
+        close(r1.split(',').nth(2).unwrap().parse().unwrap(), fd, 1e-7);
+
+        let mm = Deck::new(&deck.replace("R1 a c 1k", ".param rr=agauss(1k,10,1)\nR1 a c {rr}"));
+        let report = output(mm.run("tranmatch", &["--probe", "v(c)"]));
+        close(last_value(&report, 3), -10. * fd, 1e-6);
+    }
+}
+
+#[test]
 fn issue_1334_clamped_voltage_recovers_both_ramp_currents() {
     let ramp = include_str!("../../../../tests/fixtures/issues/1334/b.sp");
     let pwl = ramp.replace(
