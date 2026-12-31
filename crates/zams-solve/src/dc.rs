@@ -3,9 +3,7 @@
 use super::*;
 #[path = "dc_local.rs"]
 mod dc_local;
-#[path = "circuit/dc_ptc.rs"]
 mod dc_ptc;
-#[path = "circuit/dc_root.rs"]
 mod dc_root;
 use crate::api::AmsError;
 use crate::integrate::NativeImage;

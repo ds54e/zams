@@ -39,19 +39,14 @@ pub use sens::{
 mod sweep;
 pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunction};
 
-#[path = "circuit/vsrc_forest.rs"]
 mod vsrc_forest;
-#[path = "circuit/uic_affine.rs"]
 mod uic_affine;
 pub use uic_affine::UicStats;
 #[path = "circuit/capacitance.rs"]
 mod capacitance;
-#[path = "circuit/charge_closure.rs"]
 mod charge_closure;
-#[path = "circuit/voltage_forest.rs"]
 mod voltage_forest;
 pub use charge_closure::FloatPolicy;
-#[path = "circuit/star_mesh.rs"]
 mod star_mesh;
 #[path = "circuit/terminal.rs"]
 mod terminal;
