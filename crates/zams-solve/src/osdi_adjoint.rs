@@ -25,7 +25,7 @@ use crate::{
 };
 use std::sync::Arc;
 use zams_osdi::abi::{ANALYSIS_DC, ANALYSIS_STATIC, ANALYSIS_TRAN, ENABLE_LIM};
-use zams_osdi::{InstanceEvalOutput, OsdiArena, OsdiStateSnapshot};
+use zams_osdi::{InstanceEvalOutput, OsdiArena, OsdiStateSnapshot, SlotClass};
 
 const DC: u32 = ANALYSIS_DC | ANALYSIS_STATIC;
 
@@ -134,6 +134,7 @@ struct Lane {
     gmin: f64,
     arena: OsdiArena,
     law: Law,
+    scale: Vec<[f64; 2]>,
 }
 
 impl Lane {
@@ -174,6 +175,7 @@ impl Lane {
             gmin,
             arena,
             law: Law::default(),
+            scale: Vec::new(),
         })
     }
 
@@ -199,6 +201,29 @@ impl Lane {
                 }
                 Ok(())
             })?;
+            // Near zero Vds channel terms can cancel at either rail. Use
+            // ||J_row||_1 * ||V_device||_inf: the drain may be at ground
+            // while the gate is biased. Keep non-voltage columns separate
+            // and condition current and charge in their own units.
+            let voltage = |i: usize| {
+                matches!(
+                    out.scatter.slot_class[i],
+                    SlotClass::Terminal | SlotClass::Internal
+                )
+            };
+            let bias = (0..self.rows.len())
+                .filter(|&i| voltage(i))
+                .map(|i| b.x[self.rows[i]].abs())
+                .fold(0., f64::max);
+            self.scale.clear();
+            self.scale.resize(self.rows.len(), [0.; 2]);
+            for k in out.scatter.active_jacobian_indices() {
+                let (r, c) = out.scatter.jacobian[k];
+                let c = c as usize;
+                let v = if voltage(c) { bias } else { b.x[self.rows[c]] };
+                self.scale[r as usize][0] += (out.jr[k] * v).abs();
+                self.scale[r as usize][1] += (out.jq[k] * v).abs();
+            }
         }
         Law::read(out, self.instance, b.time)
     }
@@ -243,7 +268,7 @@ impl Axis {
     // dependent history. Extrapolate the two centered local slopes. A jump
     // or kink can cancel in a centered difference, so also check the even
     // differences against the nominal law (including parameter-given bits).
-    fn partial(&self, center: f64, [p, m, pp, mm]: [f64; 4]) -> Result<f64> {
+    fn partial(&self, center: f64, [p, m, pp, mm]: [f64; 4], conditioning: f64) -> Result<f64> {
         let [fine, coarse] = self.spans;
         let a = (p - m) / fine;
         let b = (pp - mm) / coarse;
@@ -254,8 +279,9 @@ impl Axis {
             .into_iter()
             .map(f64::abs)
             .fold(0., f64::max);
-        let roundoff = 128. * f64::EPSILON * scale;
+        let roundoff = 128. * f64::EPSILON * scale + 8. * f64::EPSILON * conditioning;
         if !slope.is_finite()
+            || !roundoff.is_finite()
             || !ratio.is_finite()
             || ratio <= 1.
             || even.abs() > roundoff + 1e-5 * (p - m).abs()
@@ -382,13 +408,21 @@ impl Bank {
         self.axes
             .iter()
             .map(|axis| {
-                let nominal = &self.lanes[axis.instance].law;
+                let nominal = &self.lanes[axis.instance];
                 let sides = [0, 1, 2, 3].map(|i| &self.lanes[axis.first + i].law);
-                (0..nominal.f.len())
+                (0..nominal.law.f.len())
                     .map(|r| {
                         Ok((
-                            axis.partial(nominal.f[r], sides.map(|s| s.f[r]))?,
-                            axis.partial(nominal.q[r], sides.map(|s| s.q[r]))?,
+                            axis.partial(
+                                nominal.law.f[r],
+                                sides.map(|s| s.f[r]),
+                                nominal.scale[r][0],
+                            )?,
+                            axis.partial(
+                                nominal.law.q[r],
+                                sides.map(|s| s.q[r]),
+                                nominal.scale[r][1],
+                            )?,
                         ))
                     })
                     .collect()
@@ -1060,6 +1094,23 @@ mod tests {
 
     const STOP: f64 = 1.;
     const BASE: [f64; 9] = [350., 160., 1e-3, 7e-4, 1.2e-6, 1e-6, 0.025, 80000., 1e11];
+
+    #[test]
+    fn sens_cancellation_allowance_is_local_and_still_rejects_kinks() {
+        let axis = Axis {
+            column: 0,
+            instance: 0,
+            first: 0,
+            spans: [2., 4.],
+        };
+        let noisy = [1e-14 + 1e-17, -1e-14, 2e-14, -2e-14];
+        assert!(axis.partial(0., noisy, 0.).is_err());
+        let slope = axis.partial(0., noisy, 0.01).unwrap();
+        assert!((slope - 1e-14).abs() < 1e-17);
+        assert!(axis
+            .partial(0., [1e-14, 1e-14, 2e-14, 2e-14], 0.01)
+            .is_err());
+    }
 
     fn parameters() -> Vec<TransientParameter> {
         let mut axes: Vec<_> = ["RD", "RG", "CD", "CG"]

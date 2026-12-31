@@ -1,5 +1,5 @@
 //! Compare complete compact sensitivity tables with independently re-elaborated
-//! DC points and forward transients. Only the two PDK cases need external files.
+//! DC points and forward transients. Only the PDK cases need external files.
 #![forbid(unsafe_code)]
 
 #[allow(dead_code)]
@@ -543,6 +543,77 @@ N1 out g 0 0 nch w={{width}} l={{length}}
             ("n1.l", "length", 0.5e-6),
             (&format!("nch.{field}"), "vt", value),
         ],
+    );
+}
+
+fn check_inverter(input: &str, references: [(&str, f64); 3], tolerance: f64) {
+    let Some(library) = installed_model("bsim4_ecl.osdi") else {
+        eprintln!("optional library bsim4_ecl.osdi absent");
+        return;
+    };
+    let b = Bench::new();
+    b.deck(&format!(
+        "VDD vdd 0 1.2
+VIN in 0 PULSE({input} 0.2n 0.2n 0.2n 1.3n 10n)
+RG in g 1k
+N1 out g 0 0 nch w=1u l=0.1u
+N2 out g vdd vdd pch w=2u l=0.1u
+C1 out 0 20f
+.model nch bsim4_ecl type=1 vth0=0.4 toxe=2n k1=0.5 k2=0.01
+.model pch bsim4_ecl type=-1 vth0=-0.4 u0=0.015 toxe=2n k1=0.5 k2=0.01
+.options reltol=1e-6
+.tran 5p 0.4n
+.sens v(out)"
+    ));
+    let report = table(
+        &b,
+        &[
+            "--compact",
+            "osdi",
+            "--osdi",
+            library.to_str().unwrap(),
+            "--param",
+            &references.map(|(name, _)| name).join(","),
+        ],
+    );
+    // Independent centered transients at reltol=1e-10 and h/|p|=5e-5.
+    for (name, reference) in references {
+        let row = report["rows"]
+            .array()
+            .iter()
+            .find(|r| r.array()[0].string() == name)
+            .unwrap();
+        let gradient = row.at(2);
+        assert!(
+            (gradient / reference - 1.).abs() < tolerance,
+            "{name}: {gradient}"
+        );
+    }
+}
+
+#[test]
+fn sens_osdi_conducting_pmos_at_the_supply_rail() {
+    check_inverter(
+        "0 1.2",
+        [
+            ("n2.w", 105034.18),
+            ("n2.l", 258874.18),
+            ("pch.vth0", -0.129123),
+        ],
+        1e-3,
+    );
+}
+
+#[test]
+fn sens_osdi_conducting_nmos_at_ground() {
+    check_inverter(
+        "1.2 0",
+        [
+            ("n1.w", -67211.51),
+            ("n1.l", -48435.84),
+            ("nch.vth0", -0.161848),
+        ],
+        3e-3,
     );
 }
 
