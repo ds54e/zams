@@ -11,7 +11,7 @@ use std::{
 };
 use zams_cli::{
     rnm_check::{self, Step},
-    xwf2::Reader,
+    zwf::Reader,
 };
 use zams_solve::{api::*, *};
 

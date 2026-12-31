@@ -92,7 +92,7 @@ Rp p 0 1k
 
     // Alternating sides of the cut must not turn consecutive transitions
     // into repeated crossings of the same bit in the BER fit.
-    let mut trace = zams_cli::xwf2::Writer::new(
+    let mut trace = zams_cli::zwf::Writer::new(
         fs::File::create(c.0.join("long.zwf")).unwrap(),
         &["time_s".into(), "v(p)".into()],
     )

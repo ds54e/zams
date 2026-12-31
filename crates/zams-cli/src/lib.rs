@@ -28,7 +28,7 @@ pub mod rpc_core;
 pub mod source_text;
 use zams_api::{clean_canonicalize, spectre_line};
 pub mod vams;
-pub mod xwf2;
+pub mod zwf;
 
 #[cfg(test)]
 #[path = "../tests/support/test_dir.rs"]
@@ -136,8 +136,10 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 use zams_solve::SpiceDeck;
 
-#[cfg(feature = "embedded")]
-pub use batch_plan::embedded;
+// Run the native session and sensitivity regressions in the ordinary CLI harness.
+#[cfg(test)]
+#[path = "../../../tools/zams-capi/src/lib.rs"]
+mod session_tests;
 
 // A positional deck with a transient solver option uses the same
 // parser, output validation and publication rules as sim --netlist.

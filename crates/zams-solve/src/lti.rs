@@ -1,5 +1,5 @@
 //! Small-signal analyses share the same frozen complex MNA matrix.
-use super::condense::reduced::rom_export::RcRom;
+use super::reduced::rom_export::RcRom;
 use super::{terminal_bias, AcPoint, Analysis, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
 use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
@@ -2011,7 +2011,7 @@ impl PortLift {
         p: usize,
         order: usize,
     ) -> Result<Vec<Self>> {
-        use super::condense::lanczos3d::Border;
+        use super::schur::lanczos3d::Border;
         use crate::linear::ldl_railless::{LdlWorkspace, Plan};
         let (g, gb) = Border::split(g, p)?;
         let (c, cb) = Border::split(c, p)?;

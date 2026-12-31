@@ -416,9 +416,9 @@ mod tests {
     #[test]
     fn sky130_sar_fft_256_wave_bins_match_direct_dft() -> Result<()> {
         let dir = crate::Scratch::new()?;
-        let path = dir.0.join("sar.xwf2");
+        let path = dir.0.join("sar.zwf");
         let mut writer =
-            zams_cli::xwf2::Writer::new(File::create(&path)?, &["time_s".into(), "d".into()])?;
+            zams_cli::zwf::Writer::new(File::create(&path)?, &["time_s".into(), "d".into()])?;
         // B01 stimulus with a quarter-sample phase offset. Add a one-LSB
         // alternating error so a doubled Nyquist bin cannot pass unnoticed.
         let mut codes = [0.; 256];

@@ -24,12 +24,12 @@ type Columns = Vec<Vec<f64>>;
 type Products = Vec<(f64, f64)>;
 
 fn dot(x: &[f64], y: &[f64]) -> f64 {
-    debug_assert_eq!(x.len(), y.len());
+    assert_eq!(x.len(), y.len());
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
 fn axpy(dst: &mut [f64], scale: f64, src: &[f64]) {
-    debug_assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), src.len());
     for (a, b) in dst.iter_mut().zip(src) {
         *a += scale * b;
     }

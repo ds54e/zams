@@ -1,7 +1,7 @@
 //! Exact Schur complements for independent, positive capacitor stars.
 //! Keep physical MNA numbering outside the solve. In particular no reduced
 //! coordinates are visible to history, device callbacks or waveform readers.
-use super::{condense, AcPoint, Circuit, Matrix, Node, GROUND};
+use super::{schur, AcPoint, Circuit, Matrix, Node, GROUND};
 use crate::Complex64;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -18,7 +18,7 @@ pub(super) struct Star {
 #[derive(Debug)]
 pub(super) struct Mesh {
     pub stars: Vec<Star>,
-    pub transient: OnceLock<Option<Arc<condense::Plan>>>,
+    pub transient: OnceLock<Option<Arc<schur::Plan>>>,
     pub kept: Vec<usize>,
     pub local: Vec<usize>,
 }

@@ -10,7 +10,7 @@ use zams_cli::{
         Kind::{Real, Vector, Wire},
         Writer as Fst,
     },
-    xwf2::Writer,
+    zwf::Writer,
 };
 
 #[path = "../support/test_dir.rs"]

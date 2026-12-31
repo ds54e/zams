@@ -48,7 +48,7 @@ fn rc_holds_at_the_actual_exchange() {
     );
     let samples = |name: &str| {
         let mut reader =
-            zams_cli::xwf2::Reader::open(std::fs::File::open(b.0.join(name)).unwrap()).unwrap();
+            zams_cli::zwf::Reader::open(std::fs::File::open(b.0.join(name)).unwrap()).unwrap();
         let col = reader.labels().iter().position(|v| v == "v(out)").unwrap();
         reader
             .samples(col, 0..30)
@@ -157,7 +157,7 @@ fn real_drive_is_frozen_without_suffix_hdl() {
     let events = String::from_utf8(b.bytes("held.events")).unwrap();
     assert_eq!(events.lines().filter(|s| s.contains("d2a_real")).count(), 2);
     let mut wave =
-        zams_cli::xwf2::Reader::open(std::fs::File::open(b.0.join("held.zwf")).unwrap()).unwrap();
+        zams_cli::zwf::Reader::open(std::fs::File::open(b.0.join("held.zwf")).unwrap()).unwrap();
     let idx = wave.labels().iter().position(|s| s == "v(out)").unwrap();
     let v = wave.samples(idx, 0..wave.rows()).unwrap();
     assert!((v.last().unwrap() - 0.5).abs() < 0.001);

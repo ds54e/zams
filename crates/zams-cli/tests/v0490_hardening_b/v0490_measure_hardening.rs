@@ -6,7 +6,7 @@ use crate::{
     json::{self, Json},
 };
 use std::fs::File;
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 fn check_parity(serial: &str, parallel: &str) -> Json {
     // Both result/3 envelopes record the actual worker count. Compare

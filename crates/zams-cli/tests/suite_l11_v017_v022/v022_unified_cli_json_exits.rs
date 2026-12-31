@@ -2054,7 +2054,7 @@ fn issue_1023_json_export_needs_a_file_for_the_converted_data() {
 fn issue_1026_wave_reports_use_typed_rows_and_bound_stdout() {
     let b = Case::new();
     let file = fs::File::create(b.0.join("clock.zwf")).unwrap();
-    let mut writer = zams_cli::xwf2::Writer::new(file, &["time_s".into(), "v(a)".into()]).unwrap();
+    let mut writer = zams_cli::zwf::Writer::new(file, &["time_s".into(), "v(a)".into()]).unwrap();
     for i in 0..=4000 {
         writer.row(&[f64::from(i), f64::from(i % 2)]).unwrap();
     }

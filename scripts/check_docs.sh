@@ -118,22 +118,21 @@ except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
 root_pins = external_pins(check_lock_versions("Cargo.lock", packages))
 external = sorted(pin[:2] for pin in root_pins.elements())
 
-for path in ("tests_icarus_vpi/solver_bridge/Cargo.lock",
-             "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
+for path in ("tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
              "tools/zams-cosim-veryl/Cargo.lock", "tools/zams-fair-bench/Cargo.lock"):
     check_lock_versions(path)
 
 # Each external pin may occur at most as often as it does in the root lock.
-capi_lock = Path("tools/zams-capi/Cargo.lock")
-extra = external_pins(check_lock_versions(capi_lock)) - root_pins
+bridge_lock = Path("tests_icarus_vpi/solver_bridge/Cargo.lock")
+extra = external_pins(check_lock_versions(bridge_lock)) - root_pins
 if extra:
     names = sorted({pin[0] for pin in extra})
-    fail(f"{capi_lock}: unexpected external crates {names} (duplicate or mismatched Cargo.lock pin)")
+    fail(f"{bridge_lock}: unexpected external crates {names} (duplicate or mismatched Cargo.lock pin)")
 
-capi_manifest = capi_lock.with_name("Cargo.toml")
-for crate, dep in parse_toml(read(capi_manifest)).get("dependencies", {}).items():
+bridge_manifest = bridge_lock.with_name("Cargo.toml")
+for crate, dep in parse_toml(read(bridge_manifest)).get("dependencies", {}).items():
     if not isinstance(dep, dict) or "path" not in dep:
-        fail(f"{capi_manifest}: expected a path dependency for {crate}")
+        fail(f"{bridge_manifest}: expected a path dependency for {crate}")
 
 # Apply the benchmark policy before the stable release pins, including for RCs.
 notes = f".github/release-notes/v{ver}.md"
@@ -227,9 +226,6 @@ for manifest in sorted(Path("tools").glob("*/Cargo.toml")):
         celox_rust = tool_rust
     elif tool_rust != rust:
         fail(f"{manifest}: expected Rust {rust}")
-    # C-ABI paths and pins were checked against the root lock above.
-    if manifest == capi_manifest:
-        continue
     locked = parse_toml(read(manifest.with_name("Cargo.lock")))["package"]
     for crate, dep in tool.get("dependencies", {}).items():
         if isinstance(dep, dict) and "path" in dep:

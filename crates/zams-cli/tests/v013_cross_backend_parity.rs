@@ -23,7 +23,7 @@ use zams_cli::{
         Kind::{Real, Vector, Wire},
         Writer,
     },
-    xwf2::Reader,
+    zwf::Reader,
 };
 
 const DECK: &str = "Cross-backend parity

@@ -3,7 +3,7 @@
 mod support;
 use std::{fs::File, process::Command};
 use support::{json::Json, Case};
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 const DECK: &str = "delay and drop
 V1 in 0 pulse(0 1 1n 10p 10p 10n 20n) ac 1

@@ -231,8 +231,7 @@ fn vector_and_wave_inputs_reject_named_pipes_without_blocking() {
     .unwrap();
     fs::write(case.0.join("log"), "#tick_fs=1\n").unwrap();
     let wave = fs::File::create(case.0.join("good.zwf")).unwrap();
-    let mut writer =
-        zams_cli::xwf2::Writer::new(wave, &["time_s".into(), "v(out)".into()]).unwrap();
+    let mut writer = zams_cli::zwf::Writer::new(wave, &["time_s".into(), "v(out)".into()]).unwrap();
     writer.row(&[0., 1.]).unwrap();
     writer.finish().unwrap();
     for args in [

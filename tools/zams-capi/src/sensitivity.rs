@@ -1,7 +1,7 @@
 //! One solver adjoint supplies all selected derivatives at the current bias.
 #![forbid(unsafe_code)]
 
-use crate::{ffi::builtin_builder, invalid, session::Columns, solve, Error, Result};
+use super::{builtin_builder, invalid, session::Columns, solve, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use zams_solve::{expr, linear::Backend, Circuit, Node, SpiceDeck, GROUND};
 

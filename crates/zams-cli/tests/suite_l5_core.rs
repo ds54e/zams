@@ -84,5 +84,5 @@ mod sp;
 #[path = "suite_l5_core/wave.rs"]
 mod wave;
 
-#[path = "suite_l5_core/xwf2.rs"]
-mod xwf2;
+#[path = "suite_l5_core/zwf.rs"]
+mod zwf;

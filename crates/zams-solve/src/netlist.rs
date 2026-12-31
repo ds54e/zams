@@ -4078,7 +4078,8 @@ impl SpiceDeck {
             .build()
     }
 
-    pub(crate) fn builtin_builder(&self) -> Result<CircuitBuilder> {
+    /// Build a deck using only built-in devices. Reject external model libraries.
+    pub fn builtin_builder(&self) -> Result<CircuitBuilder> {
         let reject = || error("native libraries require the explicit deck builder");
         if !self.libraries.is_empty() {
             return Err(reject());

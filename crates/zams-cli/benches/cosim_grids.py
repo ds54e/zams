@@ -24,8 +24,8 @@ def measure(zams, bundle, work, name):
             timing = {}
             for grid in (["uniform", "adaptive"] if pair % 2 else ["adaptive", "uniform"]):
                 tag = f"{name}-{threads}-{pair}-{grid}"
-                wave, log = work / (tag + ".xwf2"), work / (tag + ".events")
-                cmd = common + ["--threads", threads, "--wave-grid", grid, "--wave", wave, "--event-log", log]
+                wave, log = work / (tag + ".zwf"), work / (tag + ".events")
+                cmd = common + ["--threads", threads, "--wave-grid", grid, "--wave-out", wave, "--event-log", log]
                 start = perf_counter()
                 result = check_output(cmd, cwd=work, text=True)
                 wall = perf_counter() - start

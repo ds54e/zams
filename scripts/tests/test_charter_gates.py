@@ -16,6 +16,7 @@ ROOT = SCRIPTS.parent
 SOLVE = "crates/zams-solve/src/"
 LIB = SOLVE + "lib.rs"
 CAPI = "tools/zams-capi/"
+BRIDGE = "tests_icarus_vpi/solver_bridge/"
 DEBUG_ASSERTS = ("debug_assert!(ok)", "debug_assert_eq!(a, b)", "debug_assert_ne!(a, b)")
 
 
@@ -209,13 +210,16 @@ class Invariants(GateTest):
     def test_c_abi_exports_and_existing_constants(self):
         path = CAPI + "ffi/api.rs"
         constant = "const ZAMS_GROUND: usize = 0;\n"
-        self.write(path, constant)
+        paths = (path, CAPI + "src/lib.rs")
+        for file in paths:
+            self.write(file, constant)
         base = self.commit()
         export = 'pub unsafe extern "C" fn zams_entry() {}\n'
-        self.write(path, constant + export)
-        self.write(CAPI + "src/lib.rs", export)
-        self.commit("Add C exports")
         self.invariants(base)
+        for file in paths:
+            self.write(file, constant + export)
+            self.invariants(base, error=file + " added restricted tokens")
+            self.write(file, constant)
 
     def test_c_abi_restricted_tokens(self):
         base = self.commit()
@@ -858,8 +862,8 @@ class DocsLock(GateTest):
         for path in ("scripts/check_docs.sh", "scripts/workspace_lock.py", "scripts/cargo_toml.py",
                      "scripts/check_docs_bench_sep.py", "scripts/check_workspace_dag.py", "scripts/rust_source.py",
                      "crates/zams-cli/src/cosim/map/schema.rs",
-                     "docs/cosim-checks.md", "tests_icarus_vpi/solver_bridge/Cargo.lock",
-                     CAPI + "Cargo.toml"):
+                     "docs/cosim-checks.md", BRIDGE + "Cargo.lock",
+                     BRIDGE + "Cargo.toml"):
             self.copy(path)
         for path in (ROOT / "tools").glob("*/Cargo.lock"):
             self.copy(path.relative_to(ROOT))
@@ -876,42 +880,42 @@ class DocsLock(GateTest):
         self.check("./scripts/check_docs.sh", error="expected workspace members")
 
     def test_rejects_stale_zams_packages_and_new_external_crates(self):
-        capi = CAPI + "Cargo.lock"
-        lock = (ROOT / capi).read_text()
+        bridge = BRIDGE + "Cargo.lock"
+        lock = (ROOT / bridge).read_text()
         version = (ROOT / "VERSION").read_text()
-        self.write(capi, lock.replace(f'version = "{version}"', 'version = "0.0.0"', 1))
-        self.check("./scripts/check_docs.sh", error=capi + ": expected Zams package versions")
-        self.write(capi, lock + '\n[[package]]\nname = "extra"\nversion = "1.0.0"\n'
+        self.write(bridge, lock.replace(f'version = "{version}"', 'version = "0.0.0"', 1))
+        self.check("./scripts/check_docs.sh", error=bridge + ": expected Zams package versions")
+        self.write(bridge, lock + '\n[[package]]\nname = "extra"\nversion = "1.0.0"\n'
                    'source = "registry+https://example.invalid"\n')
-        self.check("./scripts/check_docs.sh", error=capi + ": unexpected external crates ['extra']")
+        self.check("./scripts/check_docs.sh", error=bridge + ": unexpected external crates ['extra']")
 
-    def test_root_pin_checked_even_if_capi_matches(self):
-        for path in ("Cargo.lock", CAPI + "Cargo.lock"):
+    def test_root_pin_checked_even_if_bridge_matches(self):
+        for path in ("Cargo.lock", BRIDGE + "Cargo.lock"):
             self.write(path, (ROOT / path).read_text().replace("4e7648", "000000"))
         self.check("./scripts/check_docs.sh", error="Cargo.lock: unexpected external pins for ['cfg-if']")
 
-    def test_requires_capi_lock(self):
-        capi = CAPI + "Cargo.lock"
-        (self.repo / capi).unlink()
-        self.check("./scripts/check_docs.sh", error=capi + ": missing required lockfile")
+    def test_requires_bridge_lock(self):
+        bridge = BRIDGE + "Cargo.lock"
+        (self.repo / bridge).unlink()
+        self.check("./scripts/check_docs.sh", error=bridge + ": missing required lockfile")
 
     def test_rejects_changed_or_duplicate_external_pins(self):
-        capi = CAPI + "Cargo.lock"
-        lock = (self.repo / capi).read_text()
-        error = capi + ": unexpected external crates"
+        bridge = BRIDGE + "Cargo.lock"
+        lock = (self.repo / bridge).read_text()
+        error = bridge + ": unexpected external crates"
         for field, value in (("version", "99.0.0"), ("source", "git+https://example.invalid/repo"),
                              ("checksum", "0" * 64), ("checksum", None)):
             with self.subTest(field=field, value=value):
                 line = next(s for s in lock.splitlines() if s.startswith(f'{field} = "'))
                 changed = f'{field} = "{value}"' if value else ""
-                self.write(capi, lock.replace(line, changed, 1))
+                self.write(bridge, lock.replace(line, changed, 1))
                 self.check("./scripts/check_docs.sh", error=error)
         first_package = lock.split("[[package]]", 2)[1]
-        self.write(capi, lock + "\n[[package]]" + first_package)
+        self.write(bridge, lock + "\n[[package]]" + first_package)
         self.check("./scripts/check_docs.sh", error=error)
 
-    def test_rejects_non_path_capi_dependency(self):
-        manifest = CAPI + "Cargo.toml"
+    def test_rejects_non_path_bridge_dependency(self):
+        manifest = BRIDGE + "Cargo.toml"
         text = (self.repo / manifest).read_text()
         self.write(manifest, text.replace("[dependencies]", '[dependencies]\nextra = "1"'))
         self.check("./scripts/check_docs.sh", error=manifest + ": expected a path dependency for extra")

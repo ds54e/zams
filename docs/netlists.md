@@ -337,7 +337,7 @@ Qualification covers extracted SPICE cases from Magic and KLayout and a Zams DSP
 
 ### XWF2 file layout
 
-The [XWF2 writer](../crates/zams-cli/src/xwf2.rs) stores multibyte fields in little-endian order.
+The [ZWF writer](../crates/zams-cli/src/zwf.rs) stores multibyte fields in little-endian order.
 
 1. The header starts with `ZAMSWF2\0`, two u32 values for column count and group capacity, then length-prefixed UTF-8 labels.
 2. Each row group stores one block per column. The first byte selects raw binary64 (0), a repeated value (1), XOR deltas (2) or decimal integer deltas (3). Both delta encodings use LZ4.

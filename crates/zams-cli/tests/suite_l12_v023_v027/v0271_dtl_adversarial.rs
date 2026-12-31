@@ -295,7 +295,7 @@ fn serde_manifest(rows: &[(&str, &str)]) -> String {
 /// §2.1: the empty branch must match the uninterrupted `--restart` bit-for-bit.
 /// We write a DTL with the header only and no edges; the branch must be
 /// indistinguishable from plain `--restart` on every artefact that is replay-
-/// independent (`xwf2`, `fst`, `events`, trajectory and event hashes).
+/// independent (`zwf`, `fst`, `events`, trajectory and event hashes).
 #[test]
 fn empty_dtl_branch_matches_plain_restore_0_ulp() {
     let b = Bench::new();

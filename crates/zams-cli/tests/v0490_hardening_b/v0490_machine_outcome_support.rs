@@ -6,7 +6,7 @@ use crate::{
     json::{parse, Json},
 };
 use std::fs;
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 const DIVIDER: &str = "V1 in 0 2\nR1 in out 1k\nR2 out 0 1k\n.tran 1n 3n\n.dc V1 1 4 1";
 

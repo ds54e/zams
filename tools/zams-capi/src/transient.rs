@@ -1,13 +1,12 @@
 //! Solver-native transient paths. A fork changes only registered, memoryless
 //! loads. Stored charge, integration history and the noise clock stay intact.
-use crate::{ffi::builtin_builder, invalid, reports::number, solve, Error, Result};
+use super::{builtin_builder, invalid, reports::number, solve, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use zams_solve::{
     expr::scalar,
     hash_state,
     snap_fork::{CanonicalSnapshot, ForkCampaign},
-    watch_abort::{CompiledWatch, WatchSpec, WatchVerdict},
     AnalogSolverBridge, Circuit, Config, DcDrive, NortonPortId, Simulator, SpiceDeck, SpiceElement,
     SpiceTemplate, FNV_OFFSET, GROUND,
 };
@@ -97,66 +96,6 @@ impl Noise {
     }
 }
 
-pub enum Clause {
-    NoRailCollapse {
-        min_voltage: f64,
-        after_t: f64,
-    },
-    MustCrossBy {
-        threshold: f64,
-        rising: bool,
-        deadline: f64,
-    },
-    SettleWithinBy {
-        target: f64,
-        band: f64,
-        hold_duration: f64,
-        deadline: f64,
-    },
-}
-
-impl Clause {
-    fn compile(self, circuit: &Circuit, name: &str, duration: f64) -> Result<CompiledWatch> {
-        let probe = circuit
-            .node(name)
-            .ok_or_else(|| Error::Missing(format!("unknown probe {name}")))?;
-        match self {
-            Self::NoRailCollapse {
-                min_voltage,
-                after_t,
-            } => WatchSpec::NoRailCollapse {
-                probe,
-                min_voltage,
-                after_t,
-            },
-            Self::MustCrossBy {
-                threshold,
-                rising,
-                deadline,
-            } => WatchSpec::MustCrossBy {
-                probe,
-                threshold,
-                rising,
-                deadline,
-            },
-            Self::SettleWithinBy {
-                target,
-                band,
-                hold_duration,
-                deadline,
-            } => WatchSpec::SettleWithinBy {
-                probe,
-                target,
-                band,
-                hold_duration,
-                deadline,
-            },
-        }
-        .compile(duration)
-        .map_err(|e| invalid(e.to_string()))
-    }
-}
-
 pub struct Input {
     template: Arc<SpiceTemplate>,
     overrides: BTreeMap<String, f64>,
@@ -171,7 +110,7 @@ impl Input {
         overrides: BTreeMap<String, f64>,
         workers: usize,
     ) -> Result<Self> {
-        let deck = crate::session::single_point(
+        let deck = crate::session_tests::session::single_point(
             &template,
             &overrides,
             "expected a single transient point",
@@ -259,15 +198,6 @@ impl Input {
             edits: (!ports.is_empty()).then_some((self, ports)),
         })
     }
-
-    pub fn run(&self, noise: Option<Noise>, watch: Option<(&str, Clause)>) -> Result<Trace> {
-        let (circuit, config, _) = self.build(&[], noise)?;
-        trace(
-            Simulator::new(circuit, config, vec![], true).map_err(solve)?,
-            self.stop,
-            watch,
-        )
-    }
 }
 
 type Ports = BTreeMap<usize, NortonPortId>;
@@ -301,7 +231,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn fork(&self, edits: &[(&str, f64)], watch: Option<(&str, Clause)>) -> Result<Trace> {
+    pub fn fork(&self, edits: &[(&str, f64)]) -> Result<Trace> {
         let mut sim = self.mark.fork().map_err(solve)?;
         if !edits.is_empty() {
             let (input, ports) = self.edits.as_ref().ok_or_else(|| {
@@ -319,7 +249,7 @@ impl Snapshot {
                 }
                 values.insert(key, v);
             }
-            let new = crate::session::single_point(
+            let new = crate::session_tests::session::single_point(
                 &input.template,
                 &values,
                 "expected a single transient point",
@@ -352,7 +282,7 @@ impl Snapshot {
                     .map_err(solve)?;
             }
         }
-        trace(sim, self.stop, watch)
+        trace(sim, self.stop)
     }
 }
 
@@ -361,12 +291,7 @@ pub struct Trace {
     pub report: String,
 }
 
-fn trace(mut sim: Simulator, stop: f64, spec: Option<(&str, Clause)>) -> Result<Trace> {
-    let start = sim.time;
-    let prefix = sim.stats.accepted;
-    let mut watch = spec
-        .map(|(name, c)| c.compile(&sim.circuit, name, stop - start))
-        .transpose()?;
+fn trace(mut sim: Simulator, stop: f64) -> Result<Trace> {
     let mut probes: Vec<_> = sim.circuit.named_voltages().collect();
     probes.sort_by_key(|&(name, _)| name);
     let mut columns = vec![("time_s".to_string(), Vec::new())];
@@ -377,7 +302,6 @@ fn trace(mut sim: Simulator, stop: f64, spec: Option<(&str, Clause)>) -> Result<
     );
     let nodes: Vec<_> = probes.into_iter().map(|(_, n)| n).collect();
     let mut hash = FNV_OFFSET;
-    let mut failed = false;
     loop {
         if sim.time == stop {
             sim.finish_transient().map_err(solve)?;
@@ -395,38 +319,14 @@ fn trace(mut sim: Simulator, stop: f64, spec: Option<(&str, Clause)>) -> Result<
         for (&node, col) in nodes.iter().zip(&mut columns[1..]) {
             col.1.push(sim.voltage(node));
         }
-        if let Some(w) = &mut watch {
-            failed = w.observe(sim.time - start, &sim.x).map_err(solve)?
-                == WatchVerdict::IrreversiblyFailed;
-        }
-        if failed || sim.time == stop {
+        if sim.time == stop {
             break;
         }
         let (step, _) = sim.step(stop).map_err(solve)?;
         sim.recycle_step(step);
     }
-    let aborted = sim.time < stop;
-    let abort_time = if aborted {
-        number(sim.time)?
-    } else {
-        "null".into()
-    };
-    let clause = watch
-        .as_ref()
-        .and_then(CompiledWatch::violated_clause)
-        .map_or_else(|| "null".to_string(), |i| i.to_string());
     let report = format!(
-        concat!(
-            r#"{{"aborted":{},"abort_time":{},"violated_clause":{},"passed":{},"#,
-            r#""waveform_hash":"{:016x}","prefix_steps":{},"accepted_steps":{},"final_time":{}}}"#
-        ),
-        aborted,
-        abort_time,
-        clause,
-        !failed,
-        hash,
-        prefix,
-        sim.stats.accepted - prefix,
+        r#"{{"waveform_hash":"{hash:016x}","final_time":{}}}"#,
         number(sim.time)?
     );
     Ok(Trace { columns, report })
@@ -435,7 +335,7 @@ fn trace(mut sim: Simulator, stop: f64, spec: Option<(&str, Clause)>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::Session;
+    use crate::session_tests::session::Session;
     use zams_solve::snap_fork::Scenario;
 
     #[test]
@@ -464,7 +364,7 @@ mod tests {
         let reference = campaign.fork_and_run(&scenarios, 4).map_err(solve)?;
         assert!(reference.prefix_steps_saved > 0);
         for (r, run) in loads.into_iter().zip(reference.scenarios) {
-            let actual = snapshot.fork(&[("load", r)], None)?;
+            let actual = snapshot.fork(&[("load", r)])?;
             assert!(actual
                 .report
                 .contains(&format!(r#""waveform_hash":"{:016x}""#, run.waveform_hash)));

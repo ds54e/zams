@@ -580,7 +580,7 @@ mod tests {
     use super::super::tests::four_way;
     use super::*;
     use std::fs::File;
-    use zams_cli::xwf2::Writer;
+    use zams_cli::zwf::Writer;
 
     #[test]
     fn four_way_endpoint_fold_bits() {
@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn four_way_eye_scan_bits() -> Result<()> {
         let dir = crate::Scratch::new()?;
-        let path = dir.0.join("eye.xwf2");
+        let path = dir.0.join("eye.zwf");
         let mut w = Writer::new(
             File::create(&path)?,
             &["time_s".into(), "P".into(), "N".into()],
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn trailing_nan_does_not_mask_an_unresolvable_clock_index() -> Result<()> {
         let dir = crate::Scratch::new()?;
-        let path = dir.0.join("eye.xwf2");
+        let path = dir.0.join("eye.zwf");
         // Project an unchecked clock column to exercise recordings with gaps in time.
         let mut w = Writer::new(File::create(&path)?, &["clock".into(), "P".into()])?;
         for row in [[0., 0.], [1e30, f64::NAN], [f64::NAN, 0.]] {

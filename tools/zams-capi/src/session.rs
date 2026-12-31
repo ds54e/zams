@@ -2,10 +2,9 @@
 //! operation that replaces the immutable input snapshot.
 #![forbid(unsafe_code)]
 
-use crate::{
-    ffi::builtin_builder,
-    invalid, plot, sensitivity,
-    transient::{Input, Noise, Trace},
+use super::{
+    builtin_builder, invalid, plot, sensitivity,
+    transient::{Input, Noise},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
@@ -15,7 +14,7 @@ use zams_solve::{SpiceDeck, SpiceTemplate};
 
 pub(crate) const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 
-pub(crate) use zams_batch::embedded::{AnalysisKind, Columns, Error};
+pub(crate) use crate::batch_plan::snapshot::{AnalysisKind, Columns, Error};
 
 struct Deck {
     // Closed, title-normalized input for independent cold parsing. Includes
@@ -30,7 +29,7 @@ enum Parsed {
         saves: Vec<String>,
         parameters: BTreeSet<String>,
     },
-    Batch(Box<zams_batch::embedded::Deck>),
+    Batch(Box<crate::batch_plan::snapshot::Deck>),
 }
 
 pub(crate) struct Session {
@@ -287,7 +286,7 @@ impl Session {
             })
         }) {
             let batch =
-                zams_batch::embedded::Deck::parse_with_workers(&source, None, self.workers)?;
+                crate::batch_plan::snapshot::Deck::parse_with_workers(&source, None, self.workers)?;
             Parsed::Batch(Box::new(batch))
         } else {
             Self::solver_deck(lines)?
@@ -379,18 +378,6 @@ impl Session {
             .map_err(|e| Error::Parse(e.to_string()))?;
         plot::probes(&circuit, saves)?;
         Ok(())
-    }
-
-    pub fn source_file(&mut self, path: &str) -> Result<(), Error> {
-        let path = Path::new(path);
-        if path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("scs"))
-        {
-            return Err(Error::Unsupported("expected a SPICE deck".into()));
-        }
-        let text = read_file(path, MAX_SOURCE_BYTES)?;
-        self.source(&text, Some(path))
     }
 
     fn deck(&self) -> Result<&Arc<Deck>, Error> {
@@ -487,15 +474,6 @@ impl Session {
             compare(kind, &result, &self.cold()?.run(kind)?)?;
         }
         Ok(result)
-    }
-
-    pub fn eval_tran_noise(&self, noise: Noise, verify_cold: bool) -> Result<Trace, Error> {
-        let trace = self.transient()?.run(Some(noise), None)?;
-        if verify_cold {
-            let cold = self.cold()?.transient()?.run(Some(noise), None)?;
-            compare(AnalysisKind::Tran, &trace.columns, &cold.columns)?;
-        }
-        Ok(trace)
     }
 
     pub fn op_sens(&self, probe: &str, names: &[&str]) -> Result<Columns, Error> {

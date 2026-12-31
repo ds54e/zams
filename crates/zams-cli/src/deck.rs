@@ -1559,8 +1559,8 @@ pub(super) fn single_point(
 
 pub struct DeckPlan<'a> {
     hspice: bool,
-    #[cfg(feature = "embedded")]
-    embedded: bool,
+    #[cfg(test)]
+    snapshot: bool,
     stitched: &'a crate::rc::stitch::Origins,
     requested: String,
     deferred_sources: Option<Mutex<BTreeSet<PathBuf>>>,
@@ -1925,8 +1925,8 @@ impl SpiceText {
 fn check_spice_text(cards: &crate::cards::Cards) -> Result<bool> {
     // The session has already checked its UTF-8 snapshot and disallows
     // deferred includes. Never reopen the original path during an edit.
-    #[cfg(feature = "embedded")]
-    if cards.embedded {
+    #[cfg(test)]
+    if cards.snapshot {
         return Ok(false);
     }
     if !cards.spectre.is_empty() {
@@ -2109,8 +2109,8 @@ impl<'a> DeckPlan<'a> {
             None
         };
         Ok(Self {
-            #[cfg(feature = "embedded")]
-            embedded: cards.embedded,
+            #[cfg(test)]
+            snapshot: cards.snapshot,
             hspice: cards.preloaded.hspice(),
             stitched: &cards.stitched,
             deferred_sources,
@@ -2489,9 +2489,9 @@ impl<'a> DeckPlan<'a> {
         }
         let spectre = sampled.as_ref().or(spectre);
         let osdi_start = self.flags.contains_key("--profile").then(Instant::now);
-        #[cfg(feature = "embedded")]
-        if self.embedded {
-            crate::embedded::check_dependencies(&deck, &rf)?;
+        #[cfg(test)]
+        if self.snapshot {
+            crate::batch_plan::snapshot::check_dependencies(&deck, &rf)?;
         }
         let ahdl = spectre.filter(|s| !s.ahdl.is_empty());
         if ahdl.is_some() && (!deck.libraries.is_empty() || self.artifact.is_some()) {

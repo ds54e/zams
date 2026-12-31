@@ -8,7 +8,7 @@ use std::{
     io::{BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
-use zams_cli::xwf2;
+use zams_cli::zwf;
 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
@@ -36,7 +36,7 @@ impl Format {
             .take(96)
             .read_to_end(&mut bytes)?;
         Ok(match self {
-            Self::Wave => bytes.starts_with(xwf2::MAGIC),
+            Self::Wave => bytes.starts_with(zwf::MAGIC),
             Self::Events => event_header(&bytes),
             Self::Observe => bytes.starts_with(b"#zams.observe/1\n"),
             Self::Vcd => matches!(
@@ -375,7 +375,7 @@ impl Recordings {
         let writer = |output: &Output| File::create(output.file()).map(BufWriter::new);
         let mut vcd = self.vcd.as_ref().map(writer).transpose()?;
         let fst = self.fst.as_ref().map(writer).transpose()?;
-        let mut recording = xwf2::Reader::open(File::open(&self.wave.path)?)?;
+        let mut recording = zwf::Reader::open(File::open(&self.wave.path)?)?;
         let cols: Vec<_> = (0..recording.labels().len()).collect();
         vcd::export(
             vcd::Outputs {

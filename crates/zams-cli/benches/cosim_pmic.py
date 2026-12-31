@@ -34,7 +34,7 @@ def compare(binaries, scratch, grid):
                 assert waste <= 9600 and renewals > 0, fields
             if pair:
                 times[i].append(float(fields["analog_reserve_ms"]))
-        for name in ["cosim.xwf2", "cosim.events"]:
+        for name in ["cosim.zwf", "cosim.events"]:
             assert (dirs[0] / name).read_bytes() == (dirs[1] / name).read_bytes(), (grid, name)
     ratio = median(new / old for old, new in zip(*times))
     print(f"{grid}: reserve ms baseline={times[0]}, candidate={times[1]}, "

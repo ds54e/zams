@@ -1,7 +1,7 @@
 #[path = "../v0300/mod.rs"]
 mod v0300;
 use v0300::*;
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 fn recording(data: &[f64]) -> Bench {
     let b = Bench::new();

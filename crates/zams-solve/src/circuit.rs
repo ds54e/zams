@@ -71,13 +71,14 @@ mod flow;
 #[path = "circuit/flux.rs"]
 mod flux;
 pub(crate) use circuit_probe::ProbeBiases;
-#[path = "condense.rs"]
-mod condense;
-use condense::lanczos3d::{Band, LanczosBlock, ModalPencil};
-use condense::reduced::modal::{ModalOptions, ModalPassiveBlock};
+#[path = "circuit/schur.rs"]
+mod schur;
+use schur::reduced;
+use schur::lanczos3d::{Band, LanczosBlock, ModalPencil};
+use reduced::modal::{ModalOptions, ModalPassiveBlock};
 #[doc(hidden)]
-pub use condense::reduced::PassiveSchur;
-pub(crate) use condense::reduced::PASSIVE_BORDER_TAG;
+pub use reduced::PassiveSchur;
+pub(crate) use reduced::PASSIVE_BORDER_TAG;
 #[path = "tline.rs"]
 mod tline;
 use tline::Line;
@@ -5392,8 +5393,8 @@ struct NumericalPlans {
     dc_blocks: std::sync::OnceLock<Result<Arc<dc::Blocks>>>,
     newton_plan: std::sync::OnceLock<Result<crate::linear::NewtonPlan>>,
     ordered_plans: [std::sync::OnceLock<Arc<factors::NewtonSlot>>; 3],
-    condense_plan: std::sync::OnceLock<Option<Arc<condense::Plan>>>,
-    tral_condense_plan: std::sync::OnceLock<Option<Arc<condense::Plan>>>,
+    condense_plan: std::sync::OnceLock<Option<Arc<schur::Plan>>>,
+    tral_condense_plan: std::sync::OnceLock<Option<Arc<schur::Plan>>>,
     tral_chord_columns: std::sync::OnceLock<bool>,
     checkpoint_key: std::sync::OnceLock<Result<(u64, u64)>>,
     flow_branches: std::sync::OnceLock<Vec<Vec<usize>>>,
@@ -6322,7 +6323,7 @@ impl Circuit {
             return Ok(());
         };
         let core = &self.core;
-        if x.len() <= condense::reduced::MIN_MODAL_ROWS
+        if x.len() <= reduced::MIN_MODAL_ROWS
             || self.modal_rc.is_some()
             || core.has_negative_capacitance
             || !core.ic_nodes.is_empty()
@@ -6932,7 +6933,7 @@ struct ReducedProfile {
     recovery: ReducedRecovery,
     ax_lumped_caps: Option<(usize, usize)>,
     timings: crate::profiling::StageTimings,
-    phases: condense::ReducePhaseStats,
+    phases: schur::ReducePhaseStats,
     probe_anchor_hits: u64,
     probe_anchor_misses: u64,
     frozen_endpoint_attempts: u64,
@@ -6993,7 +6994,7 @@ impl ReducedProfile {
         }
     }
 
-    fn record_phases(&mut self, old: condense::ReducePhaseStats, new: condense::ReducePhaseStats) {
+    fn record_phases(&mut self, old: schur::ReducePhaseStats, new: schur::ReducePhaseStats) {
         let p = &mut self.phases;
         p.cache_hits += new.cache_hits - old.cache_hits;
         p.cache_misses += new.cache_misses - old.cache_misses;
@@ -7049,7 +7050,7 @@ impl ReducedProfile {
         )
     }
 
-    fn report(&mut self, full_phases: Option<condense::ReducePhaseStats>) {
+    fn report(&mut self, full_phases: Option<schur::ReducePhaseStats>) {
         if !std::mem::take(&mut self.pending) {
             return;
         }
@@ -7272,7 +7273,7 @@ impl ReducedEntryImage {
 // entry. Opaque models and shared pools use the ordinary full checkpoint.
 #[derive(Debug, Default)]
 struct LimiterRollback {
-    dirty: condense::DirtySlots,
+    dirty: schur::DirtySlots,
     saved: Vec<Option<zams_osdi::OsdiStateSnapshot>>,
 }
 
@@ -7669,7 +7670,7 @@ struct ReducedNewton {
     boundary_span: Option<std::ops::Range<usize>>,
     interior: Vec<usize>,
     index: Vec<usize>,
-    assembler: Option<condense::reduced::ReducedDomainAssembler<true>>,
+    assembler: Option<reduced::ReducedDomainAssembler<true>>,
     fuse_charge: bool,
     // Independent passive plates (row, shunt conductance, self capacitance).
     vx_plates: Vec<(usize, f64, f64)>,
@@ -7691,7 +7692,7 @@ struct ReducedNewton {
     fresh_full: bool,
     exact_native_stamp: bool,
     // A complete comparison is valid only until the CSC banks exchange.
-    dirty_cols: condense::DirtySlots,
+    dirty_cols: schur::DirtySlots,
     factored_current: bool,
     linear_key: Option<factors::LinearKey>,
     dirty_ready: bool,
@@ -8342,10 +8343,10 @@ impl ReducedNewton {
                 ),
                 None => (None, None),
             };
-            let mut passive = condense::reduced::PassiveSchur::new_timed(g, c, m, workers)
+            let mut passive = reduced::PassiveSchur::new_timed(g, c, m, workers)
                 .map_err(|_| "invalid_passive_partition")?;
             passive.prepare_endpoint_origins();
-            let mut assembler = condense::reduced::ReducedDomainAssembler::new(passive, &symbolic)
+            let mut assembler = reduced::ReducedDomainAssembler::new(passive, &symbolic)
                 .map_err(|_| "invalid_reduced_pattern")?;
             assembler.bind_rows(n, &boundary, &interior);
             assembler.modal = modal.map(Box::new);
@@ -8483,7 +8484,7 @@ impl ReducedNewton {
             devices,
             device_slots,
             exact_native_stamp: false,
-            dirty_cols: condense::DirtySlots::new(m),
+            dirty_cols: schur::DirtySlots::new(m),
             factored_current: false,
             linear_key: None,
             dirty_ready: false,
@@ -8562,7 +8563,7 @@ impl ReducedNewton {
             block.dedup();
             shape.max_comp_n = shape.max_comp_n.max(n);
             shape.max_comp_b = shape.max_comp_b.max(block.len());
-            if !condense::reduced::border_fits(n, block.len(), block.len()) {
+            if !reduced::border_fits(n, block.len(), block.len()) {
                 *keep = true;
                 shape.retained_components += 1;
                 shape.retained_rows += n;
@@ -9282,7 +9283,7 @@ impl ReducedNewton {
         value
     }
 
-    fn phases(&self) -> condense::ReducePhaseStats {
+    fn phases(&self) -> schur::ReducePhaseStats {
         self.assembler
             .as_ref()
             .map_or_else(Default::default, |p| p.stats())
@@ -12470,7 +12471,7 @@ struct Workspace {
     #[cfg(test)]
     certificates: Certificates,
     compare_entry_columns: bool,
-    condense: Option<Box<condense::State>>,
+    condense: Option<Box<schur::State>>,
     reduced: Option<Box<ReducedNewton>>,
     lanczos_setup: LanczosSetup,
     reduced_ineligible: Option<&'static str>,
@@ -13127,7 +13128,7 @@ impl Workspace {
 
     fn direct_csc_slots<'a>(
         factors: &'a mut FactorCaches,
-        condense: Option<&'a condense::State>,
+        condense: Option<&'a schur::State>,
     ) -> &'a [usize] {
         if let Some(state) = condense {
             state.slots()
@@ -14684,13 +14685,13 @@ impl Workspace {
         {
             if state.active() {
                 let mut y = self.newton_scratch.take_iterate();
-                let system = condense::System {
+                let system = schur::System {
                     matrix: a,
                     values,
                     rhs: &self.rhs,
                     workers: self.workers,
                 };
-                let stamp = condense::Stamp {
+                let stamp = schur::Stamp {
                     k,
                     iter,
                     mode: lu_mode,
@@ -14698,9 +14699,9 @@ impl Workspace {
                     calls: &mut self.lu_calls,
                 };
                 match state.try_iteration(system, stamp, &mut y, policy, &mut self.timing) {
-                    condense::Iteration::Solved(metrics) => return Ok((y, metrics)),
-                    condense::Iteration::Fallback => {}
-                    condense::Iteration::VerifyRank => rank_check = Some(values),
+                    schur::Iteration::Solved(metrics) => return Ok((y, metrics)),
+                    schur::Iteration::Fallback => {}
+                    schur::Iteration::VerifyRank => rank_check = Some(values),
                 }
                 self.newton_scratch.recycle(y);
             }

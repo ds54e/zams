@@ -1,6 +1,6 @@
 //! Run the public Norton examples twice, each time with fresh output files.
 use std::{env, fs, io::Cursor, path::Path, process::Command};
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 #[path = "../support/test_dir.rs"]
 mod test_dir;

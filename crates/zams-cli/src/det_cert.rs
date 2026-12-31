@@ -10,7 +10,7 @@ use std::{
     path::Path,
     process::Command,
 };
-use zams_cli::{cosim_config::reader::Json, pdk_install::hex, publish, xwf2::Reader};
+use zams_cli::{cosim_config::reader::Json, pdk_install::hex, publish, zwf::Reader};
 use zams_solve::determinism_cert::{
     certify_reproducibility, CertReport, CertRun, CertVerdict,
     DeterminismClass::{D0StrictZeroUlp, D1SameBinaryCrossThread},

@@ -21,8 +21,9 @@ use zams_solve::{linear::Backend, Circuit, Complex64, DcopCache, SpiceLine};
 mod bisection;
 #[path = "control_vm/mod.rs"]
 mod control_vm;
-#[cfg(feature = "embedded")]
-pub mod embedded;
+#[cfg(test)]
+pub(crate) mod snapshot;
+mod snapshot_tests;
 pub(crate) use control_vm::{
     alter_args, alter_path, check_expression, check_vector_list, saved_vector, select_control,
     DeviceEdits, ExpressionTable, FrequencyData,
@@ -1946,10 +1947,7 @@ impl BatchPlan {
                 // Publishing checks also sets the process verdict. Only the
                 // selected trial owns a run, even for an exact endpoint hit.
                 if !deck.soa.is_empty() && matches!(kind, Analysis::Tran | Analysis::Four) {
-                    let point = Some(run_index);
-                    #[cfg(feature = "embedded")]
-                    let point = point.filter(|_| !self.cards.embedded);
-                    run.soa = crate::soa::batch(&deck, point)?;
+                    run.soa = crate::soa::batch(&deck, Some(run_index))?;
                 }
                 for reason in run.measurements.diagnostics() {
                     report
@@ -3158,7 +3156,7 @@ fn publish(
                         &axes.iter().cloned().collect::<Vec<_>>(),
                     );
                     columns.extend_from_slice(&schema[1..]);
-                    let mut writer = zams_cli::xwf2::Writer::new(out, &columns)?;
+                    let mut writer = zams_cli::zwf::Writer::new(out, &columns)?;
                     for plot in group {
                         if plot.columns() != schema {
                             return Err("ZWF requires a common waveform schema".into());

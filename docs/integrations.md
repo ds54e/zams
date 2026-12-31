@@ -251,12 +251,20 @@ zams wave export cosim.zwf --format fst --events cosim.events --out out.fst
 
 The default scopes are `cosim.analog` and `cosim.digital`. Use `--trace-layout flat` for scalar labels. A multi-run analog recording requires a specific `--run N` for FST.
 
-## C and Python sessions
+## Running from C or Python
 
-Use [libzams and pyzams](../tools/zams-capi/README.md) to load SPICE once,
-change parameters or temperature, and run OP, DC, transient, AC, S-parameter
-and noise analyses in memory. Clone a session with `zams_session_clone` or
-use `ZamsSessionPool` for parallel sweeps. Set `verify_cold=True` to compare
-each result bit for bit with a fresh parse and solve. The [C99 header](../tools/zams-capi/include/zams.h) defines
-handle ownership and status codes. The [Python wrapper](../python/pyzams.py)
-returns read-only vector views that remain valid after the session closes.
+Invoke the CLI as a child process and read its [JSON result](contract.md).
+Pass each argument separately, check the exit code and keep stderr separate
+from the result. For parameter sweeps, use [a single deck with
+`.step`](sweeps.md). The in-process C library is retired.
+
+```python
+import json
+import subprocess
+
+run = subprocess.run(
+    ["zams", "sim", "rc.sp", "--probe", "v(out)", "--json"],
+    check=True, capture_output=True, text=True,
+)
+result = json.loads(run.stdout)
+```

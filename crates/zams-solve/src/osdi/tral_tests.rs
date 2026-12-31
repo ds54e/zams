@@ -700,7 +700,7 @@ fn osdi_bypass_mixed_tiles_reuse_only_clean_same_stage_tangents() -> Result<()> 
 fn osdi_bypass_keeps_condensation_and_chords() -> Result<()> {
     let mut b = tests::delayed_resistor("series2")?;
     b.set_osdi_bypass(true);
-    super::super::condense::tests::devices(b, 256, 0)
+    super::super::schur::tests::devices(b, 256, 0)
 }
 
 #[test]

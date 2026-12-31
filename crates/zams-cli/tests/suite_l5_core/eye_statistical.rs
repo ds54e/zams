@@ -12,7 +12,7 @@ use std::{
     path::Path,
     process::Command,
 };
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 use zams_solve::{parse_spice_str, Config, Simulator, Source, GROUND};
 
 const UI: f64 = 40e-12;

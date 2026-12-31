@@ -2,7 +2,7 @@
 //! validating the whole stream, including plots after the selected one.
 use super::*;
 use std::io::Read;
-use zams_cli::xwf2::Writer as Wave;
+use zams_cli::zwf::Writer as Wave;
 
 const CAP: usize = 256 << 20;
 const MAX_FIELDS: usize = 65535;

@@ -126,7 +126,7 @@ fn instantiated_cards(deck: &SpiceDeck) -> impl Iterator<Item = (&str, &zams_sol
         })
 }
 
-#[cfg(any(test, feature = "embedded"))]
+#[cfg(test)]
 pub(super) fn required_engines(deck: &SpiceDeck) -> BTreeSet<Engine> {
     let mut needed = BTreeSet::new();
     for engine in instantiated_cards(deck).filter_map(|(_, card)| {

@@ -220,7 +220,7 @@ impl Plan {
                 front.retain(|&i| !eliminated[i]);
                 front.sort_unstable();
                 front.dedup();
-                debug_assert!(front.len() <= MAX_FRONT);
+                assert!(front.len() <= MAX_FRONT);
                 let start = edges.len();
                 let slot = |i, j| input(i, j).or_else(|| fill[i].get(&j).copied());
                 edges.extend(front.iter().filter_map(|&i| Some((i, slot(i, k)?))));
@@ -474,7 +474,7 @@ impl State {
         changed: Option<&DirtySlots>,
         forward_rhs: Option<&[f64]>,
     ) -> Result<()> {
-        debug_assert!(forward_rhs.is_none() || changed.is_none());
+        assert!(forward_rhs.is_none() || changed.is_none());
         if let Some(changed) = changed {
             self.mark_changes(plan, changed);
         } else {

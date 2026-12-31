@@ -1,6 +1,6 @@
 use super::*;
 use crate::machine::object;
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 #[derive(Debug, PartialEq)]
 struct Run {

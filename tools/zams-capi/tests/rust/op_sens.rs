@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::session::{AnalysisKind, Error, Session};
+use crate::session_tests::session::{AnalysisKind, Error, Session};
 
 const DIVIDER: &str =
     "divider\n.param top=1k bottom=2k\nV1 in 0 2\nR1 in out {top}\nR2 out 0 {bottom}\n.end";

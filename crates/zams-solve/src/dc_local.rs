@@ -362,7 +362,7 @@ fn split_wide_nets(g: &Matrix, keep: &mut [bool]) {
                 }
             }
         }
-        if pins > 64 || !condense::reduced::border_fits(net.len(), pins, pins) {
+        if pins > 64 || !reduced::border_fits(net.len(), pins, pins) {
             for &i in &net {
                 keep[i] = g.row(i).iter().filter(|&&(j, v)| i != j && v != 0.).count() > 2;
             }

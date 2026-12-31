@@ -127,7 +127,7 @@ C1 out 0 1p
     }
     // A unit plateau followed by a three-second linear ramp to zero.
     // The entire ramp straddles a recording block boundary.
-    let mut writer = zams_cli::xwf2::Writer::new(
+    let mut writer = zams_cli::zwf::Writer::new(
         fs::File::create(b.0.join("ramp.zwf")).unwrap(),
         &["time_s".into(), "v(out)".into()],
     )

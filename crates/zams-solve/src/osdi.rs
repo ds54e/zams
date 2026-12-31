@@ -15011,23 +15011,23 @@ mod tests {
 
     #[test]
     fn condense_osdi_chains_and_chord() -> Result<()> {
-        super::super::condense::tests::compare(delayed_resistor("tnom")?, true, false)
+        super::super::schur::tests::compare(delayed_resistor("tnom")?, true, false)
     }
 
     #[test]
     fn condense_osdi_private_rows_chords_and_tral() -> Result<()> {
-        super::super::condense::tests::devices(delayed_resistor("series2")?, 256, 0)
+        super::super::schur::tests::devices(delayed_resistor("series2")?, 256, 0)
     }
 
     #[test]
     fn condense_osdi_few_devices_and_300_chains() -> Result<()> {
-        super::super::condense::tests::devices(delayed_resistor("series2")?, 8, 600)
+        super::super::schur::tests::devices(delayed_resistor("series2")?, 8, 600)
     }
 
     #[test]
     fn condense_osdi_whole_device_limits_and_ic() -> Result<()> {
-        super::super::condense::tests::enrollment(delayed_resistor("series7")?, 7)?;
-        super::super::condense::tests::enrollment(delayed_resistor("series9")?, 9)
+        super::super::schur::tests::enrollment(delayed_resistor("series7")?, 7)?;
+        super::super::schur::tests::enrollment(delayed_resistor("series9")?, 9)
     }
 
     #[test]

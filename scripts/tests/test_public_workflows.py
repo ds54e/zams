@@ -151,7 +151,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
         jobs = workflow_jobs(ci_text)
-        self.assertEqual(len(check_names(jobs)), 24)
+        self.assertEqual(len(check_names(jobs)), 23)
         for job, legs in (("test", LINUX_LEGS), ("test-windows", FAST_WINDOWS_LEGS)):
             self.assertEqual(check_names({job: jobs[job]}), [f"{job} ({leg})" for leg in legs])
             self.assertNotIn("continue-on-error", jobs[job])
@@ -163,12 +163,12 @@ class PublicWorkflows(unittest.TestCase):
             ci_text.index("Install MSYS2 Icarus Verilog"),
         )
         gate = jobs["ci-gate"]
-        self.assertIn("needs: [docs, lint, embedded, check-windows-cross, test, test-windows, "
+        self.assertIn("needs: [docs, lint, check-windows-cross, test, test-windows, "
                       "test-macos, cosim-runners, release]", gate)
         checks = gate.partition('if [[ "$RUN_CODE" == "false" ]]; then')[2]
         fast_path, _, code_path = checks.partition("else")
         for job, result in (("test-macos", "MAC_RES"), ("check-windows-cross", "WIN_CROSS_RES"),
-                            ("test", "TEST_RES"), ("test-windows", "WIN_RES"), ("embedded", "EMBEDDED_RES")):
+                            ("test", "TEST_RES"), ("test-windows", "WIN_RES")):
             self.assertIn(f"{result}: ${{{{ needs.{job}.result }}}}", gate)
             self.assertIn(f'test "${result}" = "skipped"', fast_path)
             self.assertIn(f'test "${result}" = "success"', code_path)
@@ -181,12 +181,10 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", ci_text)
         self.assertIn("Add-MpPreference -ExclusionPath", ci_text)
 
-    def test_embedded_library_runs_in_public_ci(self):
-        job = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["embedded"]
-        self.assertIn("needs.docs.outputs.run_code != 'false'", job)
-        self.assertEqual(cargo_test_commands(job), [
-            "cargo test --offline --locked -p zams-cli --lib --features embedded --no-fail-fast",
-        ])
+    def test_cli_library_runs_in_default_public_ci(self):
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        self.assertNotIn("embedded", jobs)
+        self.assertIn("-p zams-cli --lib --bins", jobs["test"])
 
     def test_linux_test_dependencies(self):
         body = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())["test"]
@@ -631,7 +629,7 @@ class PublicWorkflows(unittest.TestCase):
         check(False, full_run=dict(full, status="in_progress"))
         check(False, full_run=dict(full, conclusion="failure"))
         check(False, full_run=dict(full, head_repository={"full_name": "other/zams"}))
-        for job in ("ci-gate", "embedded", "check-windows-cross",
+        for job in ("ci-gate", "check-windows-cross",
                     *(f"test-windows ({leg})" for leg in FAST_WINDOWS_LEGS)):
             with self.subTest(job=job):
                 check(False, skip_public=job)

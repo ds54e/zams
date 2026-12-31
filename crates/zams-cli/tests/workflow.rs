@@ -3462,7 +3462,7 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
     assert!(plain.status.success(), "{log}");
     assert!(
         log.contains(
-            "condense=false step_ladder=false chord_depth=1 tral_enabled=false tral_certify=false"
+            "profile solver step_ladder=false chord_depth=1 tral_enabled=false tral_certify=false"
         ),
         "{log}"
     );
@@ -3485,7 +3485,7 @@ fn transient_solver_defaults_and_pvt_switches_are_visible_in_profile() {
     assert!(run.status.success(), "{log}");
     assert!(
         log.contains(
-            "condense=false step_ladder=true chord_depth=3 tral_enabled=true tral_certify=true"
+            "profile solver step_ladder=true chord_depth=3 tral_enabled=true tral_certify=true"
         ),
         "{log}"
     );

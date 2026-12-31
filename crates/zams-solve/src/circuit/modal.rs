@@ -26,12 +26,12 @@ const MAX_ORDER: usize = 512;
 type Columns = Vec<Vec<f64>>;
 
 fn dot(x: &[f64], y: &[f64]) -> f64 {
-    debug_assert_eq!(x.len(), y.len());
+    assert_eq!(x.len(), y.len());
     x.iter().zip(y).map(|(&a, &b)| a * b).sum()
 }
 
 fn axpy(dst: &mut [f64], a: f64, x: &[f64]) {
-    debug_assert_eq!(dst.len(), x.len());
+    assert_eq!(dst.len(), x.len());
     for (v, &u) in dst.iter_mut().zip(x) {
         *v += a * u;
     }

@@ -2,7 +2,7 @@
 //! Jacobians share exact anchors. Unlimited samples use independent pin storage.
 #![forbid(unsafe_code)]
 
-use super::condense::{gather_slots, DirtySlots};
+use super::schur::{gather_slots, DirtySlots};
 use super::*;
 use crate::linear::{parallel_jobs, workers_for, CHUNK_CSC, CHUNK_ROWS};
 use zams_osdi::{abi, InstanceEvalOutput, MappedStamp, OsdiArena, OsdiStateSnapshot};

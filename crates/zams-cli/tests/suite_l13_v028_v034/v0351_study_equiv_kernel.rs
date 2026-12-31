@@ -2,7 +2,7 @@
 mod equiv;
 use equiv::{compare, Limits, Mode, Report, Trace};
 use std::{fs::File, process::Command};
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 const L: Limits = Limits {
     epsilon: 0.,

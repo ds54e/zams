@@ -1,4 +1,4 @@
-"""End-to-end ABI 2 tests. Set ZAMS_LIB to the freshly built shared library."""
+"""End-to-end ABI 2 tests. Requires an externally installed ABI 2 library."""
 
 import concurrent.futures
 import copy

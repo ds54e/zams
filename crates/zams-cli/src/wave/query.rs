@@ -8,7 +8,7 @@ use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
 use zams_cli::fst::{Kind, Writer};
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 mod diff;
 mod events;
@@ -1249,7 +1249,7 @@ mod tests {
     fn recording(values: &[f64]) -> Result<Scratch> {
         let dir = Scratch::new()?;
         let labels = ["time_s", "v(out)"].map(String::from);
-        let mut w = zams_cli::xwf2::Writer::new(File::create(dir.0.join("wave"))?, &labels)?;
+        let mut w = zams_cli::zwf::Writer::new(File::create(dir.0.join("wave"))?, &labels)?;
         for (i, value) in values.iter().enumerate() {
             w.row(&[i as f64, *value])?;
         }
@@ -1349,7 +1349,7 @@ mod tests {
         let b = dir.0.join("right");
         let labels = ["time_s", "v(a,b)", "flat\"line"].map(String::from);
         for (path, gain) in [(&a, 1.), (&b, 2.)] {
-            let mut writer = zams_cli::xwf2::Writer::new(File::create(path)?, &labels)?;
+            let mut writer = zams_cli::zwf::Writer::new(File::create(path)?, &labels)?;
             for (i, value) in [-0., 1., 0., -1.].into_iter().enumerate() {
                 writer.row(&[i as f64, gain * value, -0.])?;
             }
@@ -1396,7 +1396,7 @@ mod tests {
         let b = dir.0.join("right");
         let labels = ["time_s", "x"].map(String::from);
         for (path, value) in [(&a, 1.), (&b, 1_f64.next_up())] {
-            let mut writer = zams_cli::xwf2::Writer::new(File::create(path)?, &labels)?;
+            let mut writer = zams_cli::zwf::Writer::new(File::create(path)?, &labels)?;
             for v in [-1., value] {
                 writer.start_run();
                 writer.row(&[-0., v])?;
@@ -1438,11 +1438,11 @@ mod tests {
     #[test]
     fn headerless_events_accept_only_an_initial_bom_and_keep_failed_exports_intact() -> Result<()> {
         let dir = Scratch::new()?;
-        let input = dir.0.join("input wave.xwf2");
+        let input = dir.0.join("input wave.zwf");
         let log = dir.0.join("pin events");
         let dest = dir.0.join("output wave.vcd");
         let mut w =
-            zams_cli::xwf2::Writer::new(File::create(&input)?, &["time_s".into(), "d(q)".into()])?;
+            zams_cli::zwf::Writer::new(File::create(&input)?, &["time_s".into(), "d(q)".into()])?;
         w.row(&[0., 0.])?;
         w.row(&[1e-12, 1.])?;
         w.finish()?;
@@ -1589,9 +1589,9 @@ mod tests {
 
     fn export_channels(format: &str) -> Result<Output> {
         let dir = Scratch::new()?;
-        let path = dir.0.join("channels.xwf2");
+        let path = dir.0.join("channels.zwf");
         let labels = ["time_s", "v(a,b)", "i(src)", "v(z)"].map(String::from);
-        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?;
+        let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?;
         // Short runs share the output buffer, and the last crosses a storage block.
         for run in 0..5 {
             writer.start_run();
@@ -1624,7 +1624,7 @@ mod tests {
             let dir = Scratch::new()?;
             let path = dir.0.join("wave");
             let mut writer =
-                zams_cli::xwf2::Writer::new(File::create(&path)?, &labels.map(String::from))?;
+                zams_cli::zwf::Writer::new(File::create(&path)?, &labels.map(String::from))?;
             for run in runs {
                 writer.start_run();
                 for row in *run {
@@ -1732,9 +1732,9 @@ mod tests {
     #[test]
     fn raw_window_preserves_run_title_units_and_binary_layout() -> Result<()> {
         let dir = Scratch::new()?;
-        let path = dir.0.join("input.xwf2");
+        let path = dir.0.join("input.zwf");
         let labels = ["step", "time_s", "v(a,b)", "i(src)", "d(bit)"].map(String::from);
-        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?;
+        let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?;
         writer.row(&[1., 0., 0., 0., 0.])?;
         writer.start_run();
         writer.row(&[2., 0., 0., 0., 0.])?;
@@ -1771,10 +1771,10 @@ mod tests {
     #[test]
     fn raw_rejects_invalid_time_and_probe_metadata() -> Result<()> {
         let dir = Scratch::new()?;
-        let path = dir.0.join("input.xwf2");
+        let path = dir.0.join("input.zwf");
         let labels =
             ["time_s", "v()", "v(a,)", "i(a,b)", "i(src", "v(a)\nBinary:"].map(String::from);
-        zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?.finish()?;
+        zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;
         let mut reader = Reader::open(File::open(path)?)?;
         for cols in [&[][..], &[1, 0], &[0, 0]] {
             assert!(raw_variables(&reader, cols).is_err());
@@ -1796,7 +1796,7 @@ mod tests {
     #[test]
     fn raw_rejects_control_and_whitespace_in_sweep_and_signal_labels() -> Result<()> {
         let dir = Scratch::new()?;
-        let path = dir.0.join("input.xwf2");
+        let path = dir.0.join("input.zwf");
         let labels = [
             "step\nBinary:",
             "bias\taxis",
@@ -1808,7 +1808,7 @@ mod tests {
             "a\u{2003}b",
         ]
         .map(String::from);
-        zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?.finish()?;
+        zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;
         let reader = Reader::open(File::open(path)?)?;
         let time = reader.time_column()?;
         for (col, label) in labels.iter().enumerate() {
@@ -1830,9 +1830,9 @@ mod tests {
     #[test]
     fn raw_header_rejects_malformed_final_names_before_writing() -> Result<()> {
         let dir = Scratch::new()?;
-        let path = dir.0.join("input.xwf2");
+        let path = dir.0.join("input.zwf");
         let labels = ["time_s", "state"].map(String::from);
-        zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?.finish()?;
+        zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?.finish()?;
         let mut reader = Reader::open(File::open(path)?)?;
         let mut vars = raw_variables(&reader, &[0, 1])?;
         let window = Window {
@@ -1861,8 +1861,8 @@ mod tests {
         assert!(raw_counts(&(0..u64::MAX / 8 + 1), 1).is_err());
 
         let dir = Scratch::new()?;
-        let path = dir.0.join("input.xwf2");
-        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &["time_s".into()])?;
+        let path = dir.0.join("input.zwf");
+        let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &["time_s".into()])?;
         writer.row(&[0.])?;
         writer.finish()?;
         let mut reader = Reader::open(File::open(path)?)?;
@@ -1884,10 +1884,10 @@ mod tests {
     #[test]
     fn raw_reordered_probes_match_little_endian_rows_across_blocks() -> Result<()> {
         let dir = Scratch::new()?;
-        let path = dir.0.join("input.xwf2");
+        let path = dir.0.join("input.zwf");
         let mut labels = vec!["time_s".into()];
         labels.extend((1..12).map(|i| format!("v({i})")));
-        let mut writer = zams_cli::xwf2::Writer::new(File::create(&path)?, &labels)?;
+        let mut writer = zams_cli::zwf::Writer::new(File::create(&path)?, &labels)?;
         let cols = [0, 11, 1, 7, 4, 5, 9, 8, 3, 2];
         let mut expected = Vec::new();
         for i in 0..8195 {

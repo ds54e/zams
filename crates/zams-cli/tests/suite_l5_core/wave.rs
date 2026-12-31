@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, Cursor, Read};
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use zams_cli::xwf2::Writer;
+use zams_cli::zwf::Writer;
 
 #[path = "../support/result.rs"]
 mod result;
@@ -14,7 +14,7 @@ struct WaveFixture<const FLAT: bool>(PathBuf);
 impl<const FLAT: bool> WaveFixture<FLAT> {
     fn new() -> Self {
         // The GTKWave compiler runs in a different working directory.
-        Self(std::path::absolute(test_dir::create("xwf2 wave")).unwrap())
+        Self(std::path::absolute(test_dir::create("zwf wave")).unwrap())
     }
     fn writer(&self, name: &str, labels: &[&str]) -> Writer<File> {
         Writer::new(

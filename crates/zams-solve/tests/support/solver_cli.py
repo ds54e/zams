@@ -10,7 +10,7 @@ import tempfile
 
 
 def check_accuracy(binary, directory):
-    """Exercise solver results through the deck reader and a real XWF2 recording."""
+    """Exercise solver results through the deck reader and a real ZWF recording."""
     def run(*args):
         result = subprocess.run([binary, *args], cwd=directory, capture_output=True, text=True)
         assert result.returncode == 0, (args, result.stderr)
@@ -65,12 +65,12 @@ run ac freq=10M"""
         assert math.isclose(mag, expected, rel_tol=1e-11)
 
     ramp = "recorded ramp\nV1 out 0 PWL(0 0 1u 1)\n.tran 10n 1u\n.end"
-    solve("sim", ramp, "--probe", "v(out)", "--wave-out", "ramp.xwf2")
+    solve("sim", ramp, "--probe", "v(out)", "--wave-out", "ramp.zwf")
     for args in [
-        ("wave", "zoom", "--wave-in", "ramp.xwf2", "--start", "0", "--end", "1e-6"),
-        ("wave", "find", "ramp.xwf2", "--cross", "0.5"),
-        ("wave", "query", "ramp.xwf2"),
-        ("wave", "export", "ramp.xwf2", "--format", "csv"),
+        ("wave", "zoom", "--wave-in", "ramp.zwf", "--start", "0", "--end", "1e-6"),
+        ("wave", "find", "ramp.zwf", "--cross", "0.5"),
+        ("wave", "query", "ramp.zwf"),
+        ("wave", "export", "ramp.zwf", "--format", "csv"),
     ]:
         reference = run(*args, "--probe", "v(out)")
         assert reference and run(*args, "--probe", "V(OUT)") == reference
@@ -98,7 +98,7 @@ def check(binary, directory):
         for n in ("1", "20"):
             flags = (*args, "--threads", n)
             state = directory / f"flight-{n}.chk"
-            save = ("--save-at", "2.8e-9", "--save-state", state) if restart else ()
+            save = ("--save-at", "2.8ns", "--save-state", state) if restart else ()
             cold = run(deck, "sim", *flags, *save)
             if restart:
                 warm = run(deck, "sim", *flags, "--restart", state)
@@ -157,11 +157,15 @@ D1 out 0 dx
         (".options temp=60\n.temp 40", [40]),
         (".temp 10\n.option temp=20\n.temp 30\n.options temp=40 tnom=27 TEMP = 50 + 10", [30]),
         (".step param x list 3 5\n.temp 20\n.option temp={10*x+10}", [20, 20]),
-        (".temp 30\n.temp 60 40\n.option temp=20", [60, 40]),
+        (".temp 60 40\n.option temp=20", [60, 40]),
     ]:
         for follower in ("", "E1 other 0 monitor 0 1"):
             assert dc(options, follower, "monitor") == expected
             assert dc(options, follower, "out") == [reference[t] for t in expected]
+
+    # A temperature list must be the only active .temp card.
+    run("diode\n.temp 30\n.temp 60 40\n.option temp=20\nV1 monitor 0 {temp}",
+        "dc", "--probe", "v(monitor)", error="duplicate sweep axis temp")
 
     ring = "modulated ring\nVclk clk 0 SIN(0 1 1meg)\n"
     for a, b in zip("abc", "bca"):

@@ -469,7 +469,7 @@ fn four_state_bus_round_trips_msb_first_at_one_and_four_threads() {
 #[test]
 fn vcd_export_rejects_bad_event_headers_times_and_values_without_publishing() {
     let b = Bench::new();
-    let mut w = zams_cli::xwf2::Writer::new(
+    let mut w = zams_cli::zwf::Writer::new(
         fs::File::create(b.0.join("in.zwf")).unwrap(),
         &["time_s".into(), "d(q)".into()],
     )

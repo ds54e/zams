@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     process::{Command, Output},
 };
-use zams_cli::xwf2::Reader;
+use zams_cli::zwf::Reader;
 
 struct Case(PathBuf);
 impl Drop for Case {

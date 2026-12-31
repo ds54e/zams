@@ -2,7 +2,7 @@
 # Linux C99 consumer and exact dynamic symbol set.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-lib=${ZAMS_LIB:?Set ZAMS_LIB to the absolute path of libzams.so}
+lib=${1:?Pass the absolute path of an external ABI 2 library}
 work=$(mktemp -d "${TMPDIR:-/tmp}/zw.XXXXXXXXXX")
 export TMPDIR="$work" CLAUDE_CODE_TMPDIR="$work"
 trap 'rm -f -- "${work:?}/smoke" "$work/analyses" "$work/rf_pool" "$work/op_sens" && rmdir -- "$work"' EXIT

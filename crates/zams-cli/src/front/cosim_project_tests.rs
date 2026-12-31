@@ -21,7 +21,7 @@ fn diagnostic(dir: &Path) -> String {
         ("-f", "project.f"),
         ("--netlist", "dut.sp"),
         ("--connect", "map.json"),
-        ("--wave-out", "out.xwf2"),
+        ("--wave-out", "out.zwf"),
         ("--event-log", "out.events"),
     ]
     .into_iter()

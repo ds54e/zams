@@ -100,7 +100,8 @@ fn sim_profiles_condensation_only_when_timed() {
     assert!(!disabled.contains("profile condense "));
     assert!(!log.contains("profile condense "));
     for profile in [disabled, log] {
-        assert!(profile.contains("condense=false"), "{profile}");
+        assert!(profile.contains("profile solver step_ladder="), "{profile}");
+        assert!(!profile.contains("condense="), "{profile}");
         let mut phases = 0;
         for line in profile.lines().filter(|s| s.starts_with("profile phase=")) {
             let wall = line

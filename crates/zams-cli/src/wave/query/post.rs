@@ -9,7 +9,7 @@ use crate::{
 use std::io::Write as _;
 use std::{fs::File, io, ops::Range, path::Path};
 use zams_cli::crossing_contract::ArcKind;
-use zams_cli::xwf2::TreeSpan;
+use zams_cli::zwf::TreeSpan;
 
 mod adc;
 mod eye;
@@ -192,7 +192,7 @@ enum RunTemperature {
 // Measurement operands must be bound before we know the probe projection.
 // Only a temp coordinate preceding time_s supplies an operating temperature.
 fn run_temperature(file: &mut File, run: Option<u64>) -> Result<RunTemperature> {
-    let mut axes = zams_cli::xwf2::Reader::open_filtered_by(
+    let mut axes = zams_cli::zwf::Reader::open_filtered_by(
         file,
         |label| matches!(label, "time_s" | "temp") || label.starts_with("temp("),
         std::convert::identity,
@@ -568,7 +568,7 @@ fn peak(r: &mut Recording, mut rows: Range<u64>, signal: Input, prune: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zams_cli::xwf2::Writer;
+    use zams_cli::zwf::Writer;
 
     // Each scan is serial. Run the same independent cases on real workers
     // and compare by case number, regardless of completion order.
@@ -637,7 +637,7 @@ mod tests {
     fn four_way_segment_endpoint_bits() -> Result<()> {
         const N: u64 = 8192;
         let dir = crate::Scratch::new()?;
-        let path = dir.0.join("segments.xwf2");
+        let path = dir.0.join("segments.zwf");
         let row = |i: u64| {
             let p = [-0., 0., 1.25, -2., f64::from_bits(0x7ff8_0000_0000_0023)][i as usize % 5];
             [i as f64, p, (i % 7) as f64 - 3.]

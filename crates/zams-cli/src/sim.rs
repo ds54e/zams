@@ -1936,7 +1936,7 @@ fn run_with_stats(
                 if record_temperature {
                     columns.insert(0, "temp".into());
                 }
-                recording = Some((zams_cli::xwf2::Writer::new(file, &columns)?, stage, path));
+                recording = Some((zams_cli::zwf::Writer::new(file, &columns)?, stage, path));
             }
             if !axes.is_empty() && (verbose || !deck.measures.is_empty() || !deck.four.is_empty()) {
                 writeln!(io::stderr(), "sweep {point} {{{coordinate_json}}}")?;
@@ -3011,8 +3011,7 @@ fn run_with_stats(
                             ""
                         };
                         writeln!(io::stderr(),
-                    "profile solver condense={} step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}{reduced}",
-                    sim.config.condense,
+                    "profile solver step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}{reduced}",
                     if sim.config.step_ladder_policy == zams_solve::StepLadder::Sqrt2 {
                         "sqrt2"
                     } else if sim.config.step_ladder { "true" } else { "false" },
@@ -3028,7 +3027,7 @@ fn run_with_stats(
                         {
                             writeln!(
                                 io::stderr(),
-                                "profile condense condense_reduce_s={:.9} condense_expand_s={:.9}",
+                                "profile schur reduce_s={:.9} expand_s={:.9}",
                                 stats.condense_reduce_time.as_secs_f64(),
                                 stats.condense_expand_time.as_secs_f64(),
                             )?;
@@ -4366,7 +4365,7 @@ Rbad out out R='{law}'
     #[test]
     fn auto_pex_mos_mesh_matches_amd_and_is_bit_exact_across_threads() -> Result<()> {
         use crate::machine::object;
-        use zams_cli::xwf2::Reader;
+        use zams_cli::zwf::Reader;
 
         let (deck, probes) = mos_pex_mesh()?;
         let simulate = |options: &str, threads: usize| -> Result<_> {
@@ -4782,7 +4781,7 @@ Rbad out out R='{law}'
     #[test]
     fn vx_honors_tmax_and_tracks_tight_reference_edges() -> Result<()> {
         use crate::probe_core::crossing_coordinate;
-        use zams_cli::xwf2::Reader;
+        use zams_cli::zwf::Reader;
 
         // A 20 ps print grid would hide the accepted steps and bias the edges.
         let edges = |options: &str, cap: f64| -> Result<_> {
@@ -4838,7 +4837,7 @@ Roff top 0 1e24
 .tran 5p 2.8n 0 0.5p
 .end";
         let bytes = accepted_waveform(deck, "v(b),v(a),v(top)", "--preset vx")?;
-        let mut wave = zams_cli::xwf2::Reader::open(io::Cursor::new(bytes))?;
+        let mut wave = zams_cli::zwf::Reader::open(io::Cursor::new(bytes))?;
         let n = wave.rows();
         assert!(n > 5600);
         let b = wave.samples(1, 0..n)?;
@@ -4861,7 +4860,7 @@ Roff top 0 1e24
         };
         // The lossless recording includes time and every mesh voltage, including signed zeros.
         let serial = run(1)?;
-        let mut wave = zams_cli::xwf2::Reader::open(io::Cursor::new(&serial))?;
+        let mut wave = zams_cli::zwf::Reader::open(io::Cursor::new(&serial))?;
         assert_eq!(wave.labels().len(), probes.split(',').count() + 1);
         let times = wave.samples(0, 0..wave.rows())?;
         assert_eq!(times.last(), Some(&2.4e-9));

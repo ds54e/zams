@@ -318,7 +318,7 @@ This release rolls up v0.45.0 through v0.58.0. See the [release notes](.github/r
 
 - **Five-conversion SAR ADC benchmarks.** With 8 threads on AWS EC2 `c8a.2xlarge`, median wall times fell by 6.6% to about 11% from v0.37.0. Full-RC takes 65.24 s (`ax`, 8.36×) and 30.02 s (`mx`, 18.17×). C-only takes 45.79 s (`ax`, 7.85×) and 19.60 s (`mx`, 18.34×). Both presets match all five codes on each extraction. See the [cached ngspice-47 baselines and waveform errors](docs/benchmarks-history.md#v0380-sky130-11-bit-sar-adc).
 - **OSDI execution.** A flat-offset, register-fused execution tape handles five-row Schur elimination and endpoint assembly with 0-ULP parity from 1T to 20T. All four SAR trajectory hashes match v0.37.0.
-- **Extracted networks.** Opt-in single-point block Lanczos reduction in [`lanczos3d.rs`](crates/zams-solve/src/condense/lanczos3d.rs) achieved a 3.45× speedup on a separate 35,000-node 3D RC+CC BSIM4 transient. Failed checks trigger an exact PassiveSchur retry.
+- **Extracted networks.** Opt-in single-point block Lanczos reduction in [`lanczos3d.rs`](crates/zams-solve/src/circuit/lanczos3d.rs) achieved a 3.45× speedup on a separate 35,000-node 3D RC+CC BSIM4 transient. Failed checks trigger an exact PassiveSchur retry.
 - **Frontend startup.** Indexed protected-node lookup, shared identical leaf definitions and overlapping independent work cut SAR frontend startup time by 43% with 0-ULP parity.
 - **Co-simulation.** A portable host monitor checks power domains, brownouts and resets across `icarus`, `verilator`, `ghdl`, `nvc` and `xezim`. SKY130 gate-level power-pin checks require a live canary response. See the [release notes](.github/release-notes/v0.38.0.md) for setup and limits.
 

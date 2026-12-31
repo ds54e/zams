@@ -97,7 +97,7 @@ jobs:
             return 1
           }
           require_run public-ci.yml "$repo/actions/workflows/public-ci.yml/runs?head_sha=$sha&status=success&per_page=100" \
-            "ci-gate" "embedded" "check-windows-cross" "release" "test-macos" \
+            "ci-gate" "check-windows-cross" "release" "test-macos" \
             "test (solve-a)" "test (solve-b)" "test (solve-c)" "test (solve-d)" \
             "test (cli-0)" "test (cli-1)" "test (cli-2)" "test (cli-3)" "test (cli-4)" \
             "test (cli-5)" "test (cli-6)" \
