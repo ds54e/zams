@@ -875,6 +875,26 @@ meas ac mixed max vdb(in)+log10(frequency)
 }
 
 #[test]
+fn control_ac_cannot_hide_a_pole_inside_a_finite_measurement() {
+    let b = Bench::new();
+    b.deck(
+        "V1 in 0 DC 0 AC 1
+R1 in 0 1k
+.control
+ac lin 3 0 2
+meas ac hidden max min(1/frequency,3)
+meas ac valid max vdb(in)
+.endc",
+    );
+    let out = b.run(&["-b", "case.sp", "--json"], false);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let results = &doc["runs"].array()[0]["measurements"];
+    assert!(matches!(results["hidden"], Json::Null), "{doc:?}");
+    assert_eq!(results["valid"].number(), 0.);
+}
+
+#[test]
 fn noise_plot_uses_frequency_for_clipped_vector_measurements() {
     let b = Bench::new();
     b.deck(

@@ -411,6 +411,14 @@ impl State {
     pub(super) fn eval(&self, s: &str) -> Result<Vector> {
         Context::Plot(self).eval(s)
     }
+    pub(super) fn eval_ac_operand(&self, s: &str) -> Result<Vector> {
+        match Context::AcOperand(self).eval(s) {
+            // An invalid intermediate must not be hidden by a reduction.
+            // Mark this measurement unresolved and continue with the next.
+            Err(e) if e.is::<super::NonFinite>() => Ok(Vector::scalar(f64::NAN)),
+            result => result,
+        }
+    }
     pub(super) fn measurement_scalar(&self, s: &str) -> Result<f64> {
         // Preserve scalar expressions such as mean(vdd) and vdd[1].
         // Retry a waveform result with parameters ahead of probe aliases.
@@ -509,6 +517,7 @@ pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> 
 
 enum Context<'a> {
     Plot(&'a State),
+    AcOperand(&'a State),
     Accepted(&'a State),
     Limit(&'a State),
     Check(&'a dyn Fn(&str) -> Result<()>),
@@ -562,7 +571,10 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn units(&self) -> Units {
         match self.context {
-            Context::Plot(state) | Context::Accepted(state) | Context::Limit(state) => state.units,
+            Context::Plot(state)
+            | Context::AcOperand(state)
+            | Context::Accepted(state)
+            | Context::Limit(state) => state.units,
             Context::Check(_) => Units::Native,
         }
     }
@@ -584,6 +596,15 @@ impl Parser<'_> {
             self.atom(active)?
         };
         loop {
+            // Only the finished real AC operand goes straight to the
+            // accumulator. It accepts -inf for zero magnitude in dB alone.
+            if matches!(self.context, Context::AcOperand(_))
+                && self.depth == 1
+                && self.s.trim().is_empty()
+                && !a.complex
+            {
+                break;
+            }
             // Check before indexing, comparing or reducing can hide a bad sample.
             if active && !self.masked {
                 super::check_finite(&a)?;
@@ -639,10 +660,15 @@ impl Parser<'_> {
         let lookup = |name: &str| {
             match self.context {
                 Context::Limit(state) if active => return state.lookup_limit(name),
-                Context::Plot(state) if active => return state.lookup(name),
+                Context::Plot(state) | Context::AcOperand(state) if active => {
+                    return state.lookup(name)
+                }
                 Context::Accepted(state) if active => return state.accepted_vector(name),
                 Context::Check(check) => check(name)?,
-                Context::Plot(_) | Context::Accepted(_) | Context::Limit(_) => (),
+                Context::Plot(_)
+                | Context::AcOperand(_)
+                | Context::Accepted(_)
+                | Context::Limit(_) => (),
             }
             Ok(Vector::scalar(0.))
         };

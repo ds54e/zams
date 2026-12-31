@@ -1544,7 +1544,11 @@ impl State {
             &p.scale.axis,
             &p.scale.outer,
             |key, phase| {
-                let v = self.eval(key)?;
+                let v = if spec.analysis == "ac" {
+                    self.eval_ac_operand(key)?
+                } else {
+                    self.eval(key)?
+                };
                 v.check_scale(&p.scale)?;
                 // A saved difference can stand alone. When the plot also
                 // has both terminals, retain their scale for crossing tests.
@@ -1861,12 +1865,21 @@ fn check_delimiters(text: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct NonFinite;
+impl std::fmt::Display for NonFinite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("non-finite control expression")
+    }
+}
+impl std::error::Error for NonFinite {}
+
 fn check_finite(value: &Vector) -> Result<()> {
     if value.data.iter().any(|z| {
         let open = value.open_resistance && z.re == f64::INFINITY && z.im == 0.;
         !open && (!z.re.is_finite() || !z.im.is_finite())
     }) {
-        return Err("non-finite control expression".into());
+        return Err(NonFinite.into());
     }
     Ok(())
 }
