@@ -808,6 +808,7 @@ struct TrialScratch {
     mid_charge: Vec<f64>,
     hash_worker: Option<std::sync::mpsc::SyncSender<HashJob>>,
     tral_components: Option<TralComponents>,
+    repair_origin: bool,
     history_tolerances: Option<HistoryTolerances>,
     // Derived exclusively from accepted samples. Never serialized.
     accepted_dd3: Vec<Differences>,
@@ -2342,7 +2343,7 @@ impl CrossingBatch {
 }
 
 // Restore the accepted native image even if rebuilding the charge fails.
-fn retry_jump_charge(
+fn retry_exact_charge(
     circuit: &Circuit,
     image: &Option<NativeImage>,
     t: f64,
@@ -2350,7 +2351,7 @@ fn retry_jump_charge(
     q: &[f64],
 ) -> Result<Option<Vec<f64>>> {
     circuit.native_restore(image)?;
-    let charge = circuit.exact_jump_charge(t, x, q);
+    let charge = circuit.exact_tral_charge(t, x, q);
     circuit.native_restore(image)?;
     charge
 }
@@ -2409,7 +2410,7 @@ fn settle_events(
                     circuit.switches = switches;
                     circuit.floating_jump = floating_jump;
                     let charge =
-                        retry_jump_charge(circuit, &image, t, &seed.x_minus, &seed.q_minus);
+                        retry_exact_charge(circuit, &image, t, &seed.x_minus, &seed.q_minus);
                     let Some(q) = charge? else { return Err(e) };
                     let target = exact_seed.insert(crate::JumpSeed {
                         x_minus: seed.x_minus.clone(),
@@ -5773,7 +5774,16 @@ impl Simulator {
             Ok::<_, TrialFailure>((x, report))
         };
         let sample = self.current_sample()?;
-        let q = sample.q.as_ref();
+        // A synchronized retry can switch from an affine accepted endpoint
+        // to the native charge law. The resulting fixed charge offset cannot
+        // shrink with h. Re-evaluate the origin for this trial only, including
+        // the embedded Euler half step, without changing accepted history.
+        let repaired = if std::mem::take(&mut scratch.repair_origin) {
+            retry_exact_charge(c, &sample.native, t, &self.x, &sample.q)?
+        } else {
+            None
+        };
+        let q = repaired.as_deref().unwrap_or(&sample.q);
         let linear_charge = match &mut scratch.linear_charge {
             Some((topology, plan)) if Arc::ptr_eq(topology, &c.topology) => plan.as_ref(),
             cache => cache
@@ -5850,7 +5860,7 @@ impl Simulator {
                             && c.tral.is_some()
                             && !crate::circuit::is_fatal_osdi_error(&e) =>
                     {
-                        let charge = retry_jump_charge(c, &sample.native, t, &self.x, q);
+                        let charge = retry_exact_charge(c, &sample.native, t, &self.x, q);
                         let Some(exact) = charge? else {
                             return Err(e.into());
                         };
@@ -8187,6 +8197,7 @@ impl Simulator {
             }
             self.circuit
                 .begin_linear_trial(self.config.sqrt2_ladder() && end == cap);
+            scratch.repair_origin = false;
             if let Some(config) = self.circuit.tral {
                 let c = &self.circuit;
                 let image = self
@@ -8212,20 +8223,26 @@ impl Simulator {
                 // certification on intrinsic-only networks at the reference
                 // tolerance. Explicit storage (including floating plates)
                 // or tighter tolerances always require the exact landing.
-                // Gear drops its incoming history at a corner. Keep the
-                // outgoing Euler sample native too: it and the landing
-                // supply both charges for the first BDF2 step. Recompute
-                // from the accepted origin so every retry uses the same law.
-                let gear_start = self.config.method == Method::Gear2
-                    && self.config.adaptive
-                    && self.controller.previous.is_none()
-                    && self.time > 0.
-                    && c.is_corner(self.time);
-                let exact_corner = (landing || gear_start)
+                // Trap and Gear drop their history at a corner. Keep the
+                // outgoing Euler sample native too. The next step uses it
+                // with either native dense-output charges or the BDF2 stencil.
+                let multistep_start =
+                    matches!(self.config.method, Method::Gear2 | Method::SpiceTrap)
+                        && self.config.adaptive
+                        && self.controller.previous.is_none()
+                        && self.time > 0.
+                        && c.is_corner(self.time);
+                let exact_corner = (landing || multistep_start)
                     && (self.config.rtol.min(c.newton_tolerances()[0]) < 1e-4
                         || !c.history_capacitors().is_empty()
                         || (self.config.adaptive && !c.stateful()));
                 let sync = sync_tral || end == limit || exact_corner;
+                scratch.repair_origin = sync_tral
+                    && lte_rejected
+                    && !config.certify
+                    && self.adaptive_analog()
+                    && method == Method::BackwardEuler
+                    && needs_repair();
                 if !c.reduced_newton {
                     // Full Newton uses motion on any unknown, even at a stop.
                     // Wake pure devices together for one repair step, but
@@ -8241,7 +8258,7 @@ impl Simulator {
                     // disables ordinary native Newton probes. With a native
                     // landing and no stale anchors to repair, use the same
                     // unlimited balance checks as a non-TRAL restart.
-                    let native_restart = gear_start && exact_corner;
+                    let native_restart = multistep_start && exact_corner;
                     if (!moving && !native_restart) || needs_repair() {
                         c.begin_full_tral(
                             image,

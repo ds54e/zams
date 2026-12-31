@@ -15796,9 +15796,9 @@ impl Circuit {
         };
         n.repair_history(history, t, x, q)
     }
-    /// A failed projection may have woken a device whose accepted charge
-    /// was affine. Rebuild only the jump target, leaving DAE history intact.
-    pub(crate) fn exact_jump_charge(
+    /// Rebuild a rejected projection or integration target after waking
+    /// affine devices. The accepted charge remains untouched.
+    pub(crate) fn exact_tral_charge(
         &self,
         t: f64,
         x: &[f64],

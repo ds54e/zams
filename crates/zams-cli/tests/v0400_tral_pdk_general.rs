@@ -252,3 +252,66 @@ fn mx_selects_latency_per_bsim4_card() {
         ]
     );
 }
+
+const BSIM4_CARDS: &str = ".model bn nmos(level=54 toxe=2.2n toxp=2n toxm=2.2n vth0=0.38 u0=0.04 eu=1.67 ua=1e-9 ub=1e-18 uc=0 vsat=1e5
++ k1=0.5 k2=0 ndep=2e17 xj=5e-8 cgso=0.2n cgdo=0.2n cgbo=0 cjs=1m cjsws=0.1n cjswgs=0.1n rdsw=150 pclm=1.2 agidl=0)
+.model bp pmos(level=54 toxe=2.2n toxp=2n toxm=2.2n vth0=-0.38 u0=0.012 eu=1.67 ua=1e-9 ub=1e-18 uc=0 vsat=1e5
++ k1=0.5 k2=0 ndep=2e17 xj=5e-8 cgso=0.2n cgdo=0.2n cgbo=0 cjs=1m cjsws=0.1n cjswgs=0.1n rdsw=150 pclm=1.2 agidl=0)";
+
+#[test]
+fn tral_bsim4_comparator_with_source_ammeter_survives_charge_wakes() {
+    let library = osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !library.is_file() {
+        eprintln!("optional Berkeley adapter missing at {}", library.display());
+        return;
+    }
+    let dir = native::build_dir();
+    let deck = format!(
+        "StrongARM with a source current probe
+{BSIM4_CARDS}
+vdd vdd 0 DC 1.8
+vck ck 0 PULSE(0 1.8 1n 50p 50p 2n 4n)
+vip ip 0 DC 0.95 SIN(0.9 0.05 60meg)
+vim im 0 DC 0.9
+mt t ck 0 0 bn w=3.45u l=0.18u
+m1 x ip t 0 bn w=13.4u l=0.18u
+m2 y im t 0 bn w=11u l=0.18u
+m3 op om x 0 bn w=3.41u l=0.18u
+m4 om op y2 0 bn w=5.94u l=0.18u
+va y y2 DC 0
+m5 op om vdd vdd bp w=5.34u l=0.18u
+m6 om op vdd vdd bp w=8.51u l=0.18u
+m7 op ck vdd vdd bp w=7.78u l=0.18u
+m8 om ck vdd vdd bp w=1.57u l=0.18u
+c1 op 0 3.38f
+c2 om 0 21.7f
+m9 q op vdd vdd bp w=3.43u l=0.18u
+m10 q op 0 0 bn w=3.66u l=0.18u
+cq q 0 1.59f
+.tran 20p 20n
+.meas tran vom FIND v(om) AT=12.5n
+.end"
+    );
+    fs::write(dir.join("comp.sp"), deck).unwrap();
+    for method in [&[][..], &["--method", "be"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&dir)
+            .args(["sim", "comp.sp", "--osdi"])
+            .arg(&library)
+            .args(method)
+            .args(["--profile", "-o", "out.csv"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            out.status.success() && log.contains("tral_enabled=true"),
+            "{log}"
+        );
+        let vom = log.lines().find_map(|s| s.strip_prefix("vom = ")).unwrap();
+        // Both methods with latency disabled agree within 12 uV.
+        assert!(
+            (vom.parse::<f64>().unwrap() - 1.79923).abs() < 5e-5,
+            "{log}"
+        );
+    }
+}
