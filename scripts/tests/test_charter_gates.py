@@ -56,10 +56,10 @@ class GateTest(unittest.TestCase):
         for manifest in ROOT.glob("crates/*/Cargo.toml"):
             self.copy(manifest.relative_to(ROOT))
 
-    def check(self, *args, error=None):
+    def check(self, *args, error=None, error_code=1):
         proc = subprocess.run(args, cwd=self.repo, env=self.env, capture_output=True,
                               text=True, timeout=30)
-        self.assertEqual(proc.returncode, 1 if error else 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, error_code if error else 0, proc.stdout + proc.stderr)
         if error:
             self.assertIn(error, proc.stderr)
         return proc.stderr
@@ -693,6 +693,25 @@ class TrackLocks(GateTest):
             with self.subTest(key=key):
                 self.write(path, policy.replace(key, "other"))
                 self.dag(error="invalid Rev 3.0 R3.6 track locks")
+
+    def test_ban_covers_dangling_symlink_and_unpopulated_submodule(self):
+        path = "tools/zams-fuzz"
+        (self.repo / "tools").mkdir()
+        (self.repo / path).symlink_to("missing")
+        self.commit("Add dangling symlink")
+        self.dag(error="banned path " + path)
+        (self.repo / path).unlink()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},{path}")
+        self.git("commit", "--quiet", "-m", "Replace symlink with gitlink")
+        self.dag(error="banned path " + path)
+
+    def test_track_requires_explicit_base_for_committed_edits(self):
+        path = SOLVE + "condense.rs"
+        self.write(path, "fn changed() {}")
+        self.commit("Edit locked solver code")
+        self.check(sys.executable, SCRIPTS / "check_workspace_dag.py", "--track", "S1",
+                   error="--track requires --base", error_code=2)
+        self.dag("--track", "S1", error="S1 feature work excluded in " + path)
 
     def test_s1_and_s2_locks_allow_retirement_and_unrelated_paths(self):
         self.dag("--track", "S1")

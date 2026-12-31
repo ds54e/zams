@@ -2,7 +2,8 @@
 """Check workspace package boundaries, locked external pins and restricted Rust constructs.
 
 By default verify the current census and compare local changes with HEAD.
---base REF checks additions per source file against a specific commit.
+--base REF checks additions per source file against a specific commit and
+is required for --track.
 All dependency kinds count, including inactive target configurations.
 """
 
@@ -275,10 +276,14 @@ def check_track_locks(before, after, track, post_f4b):
             or policy["banned"] != ["tools/zams-fuzz"] or set(rules) != set(required)
             or any(not isinstance(rules[k], list) or sorted(rules[k]) != v for k, v in required.items())):
         raise ValueError(f"{path}: invalid Rev 3.0 R3.6 track locks")
+    # Gitlinks and dangling symlinks have no regular file in the source snapshot.
+    banned = git("ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
+                 *policy["banned"])
+    if banned:
+        file = os.fsdecode(banned).partition("\0")[0]
+        raise ValueError(f"{path}: banned path {file}")
     excluded = rules["always"] + (rules["post_f4b"] if post_f4b else [])
     for file in sorted(after):
-        if any(file.is_relative_to(root) for root in policy["banned"]):
-            raise ValueError(f"{path}: banned path {file}")
         if track in rules["tracks"] and (file not in before or before[file]):
             if any(file.is_relative_to(p) if p.endswith("/") else file == Path(p) for p in excluded):
                 raise ValueError(f"{path}: {track} feature work excluded in {file}")
@@ -345,6 +350,8 @@ def main():
     parser.add_argument("--track", choices=("S1", "S2"), help="check feature changes on this track")
     parser.add_argument("--post-f4b", action="store_true", help="apply the legacy HB lock after F4b")
     args = parser.parse_args()
+    if args.track and not args.base:
+        parser.error("--track requires --base")
     if args.post_f4b and not args.track:
         parser.error("--post-f4b requires --track")
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n"))
