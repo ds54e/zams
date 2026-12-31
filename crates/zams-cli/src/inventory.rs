@@ -329,7 +329,6 @@ impl Law {
 pub struct Sample {
     pub currents: Vec<f64>,
     pub conductance: Option<f64>,
-    pub bjt_junctions: [Option<f64>; 3],
     // Keep directional derivatives and slew separate from the passive G_th stamp.
     pub drive: Option<ChannelDrive>,
     // A terminal Jacobian can establish a passive drive even when the
@@ -503,8 +502,7 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                 }
                 'q' => {
                     let currents = bjt.get(index).cloned().unwrap_or_default();
-                    let (point, junctions) = c.bjt_point_with_junctions(index, x).ok().unzip();
-                    let bjt_junctions = junctions.map(|g| g.map(channel)).unwrap_or_default();
+                    let point = c.bjt_point(index, x).ok();
                     let series = c.bjt_series_resistance(index);
                     let conductance = point.as_ref().and_then(|p| {
                         // The collector row keeps physical pin order. In
@@ -527,7 +525,6 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     Sample {
                         currents,
                         conductance,
-                        bjt_junctions,
                         drive,
                         ..Sample::default()
                     }

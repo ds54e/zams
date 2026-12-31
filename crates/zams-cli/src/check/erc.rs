@@ -1582,7 +1582,7 @@ impl Monitor {
         let samples = inventory::sample(parts, c, x, t, true);
         let network =
             (out.rules.contains_key(&HIGHZ) || out.rules.contains_key(&FLOAT_PATH)).then(|| {
-                let mut net = gth::Network::new(c, parts, &samples, l.g);
+                let mut net = gth::Network::new(c, parts, &samples, x, l.g);
                 net.add_drives(c, parts, &samples, x, t);
                 net
             });

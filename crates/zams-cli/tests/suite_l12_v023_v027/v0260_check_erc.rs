@@ -454,6 +454,36 @@ fn issue_1527_dyn_highz_measures_bjt_base_junction_drive() {
 }
 
 #[test]
+fn issue_1527_dyn_highz_reflects_emitter_and_collector_resistance_into_the_base() {
+    for (kind, rail, supply, current) in [("npn", "0", "hi", "10u"), ("pnp", "hi", "0", "-10u")] {
+        for (collector, emitter, resistor, model) in [
+            (supply, "e", format!("Re e {rail} 1k"), ""),
+            (supply, rail, String::new(), "re=1k"),
+            ("c", supply, format!("Rc c {rail} 1k"), ""),
+            (rail, supply, String::new(), "rc=1k"),
+        ] {
+            let deck = format!(
+                "Vcc hi 0 3\nIb 0 b {current}\nQ1 {collector} b {emitter} q\n{resistor}\n.model q {kind} bf=100 br=100 is=1e-16 {model}"
+            );
+            // Rin = Vt/Ib + (BF + 1) Re = 103.59 kohm at 27 C.
+            // Swapping C and E gives the same result with BR and Rc.
+            for (limit, exit) in [("9.64u", 0), ("9.66u", 1)] {
+                check("dyn_highz", &deck, &["--node", "b", "--g-min", limit], exit);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1527_dyn_highz_does_not_certify_a_coupled_emitter_load() {
+    let deck = "Vcc hi 0 3\nIb 0 b 10u\nQ1 hi b e q\nRe e 0 1k\nRfb b e 1meg\n.model q npn bf=100 is=1e-16";
+    // Rfb couples the base to the load. Only the Rfb + Re path is certain.
+    for (limit, exit) in [("0.9u", 0), ("100u", 5)] {
+        check("dyn_highz", deck, &["--node", "b", "--g-min", limit], exit);
+    }
+}
+
+#[test]
 fn dyn_highz_saturated_bjt_holds_a_discharged_gate() {
     // At 18 mV the collector current settles to zero. Grounding the
     // base instead leaves the gate genuinely floating after M2 turns off.

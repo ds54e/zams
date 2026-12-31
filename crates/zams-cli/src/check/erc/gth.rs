@@ -5,7 +5,7 @@ use super::{
     driven, link, link_channels, reach_avoiding, through, uncertain_current, voltage, Circuit,
     Graph, Part,
 };
-use crate::inventory::Sample;
+use crate::inventory::{Sample, Stamp};
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
@@ -46,7 +46,13 @@ pub(super) struct Network<'a> {
 }
 
 impl<'a> Network<'a> {
-    pub fn new(c: &'a Circuit, parts: &[Part<'a>], samples: &[Sample], minimum: f64) -> Self {
+    pub fn new(
+        c: &'a Circuit,
+        parts: &[Part<'a>],
+        samples: &[Sample],
+        x: &[f64],
+        minimum: f64,
+    ) -> Self {
         let mut names = vec!["0"];
         let mut ids = BTreeMap::from([("0", 0), ("gnd", 0)]);
         let mut id = |name| {
@@ -65,6 +71,8 @@ impl<'a> Network<'a> {
         }
         let mut branches = Vec::new();
         let mut biased = Vec::new();
+        let mut bjts = Vec::new();
+        let mut ce = Vec::new();
         let mut connect = |part, a, b, g: Option<f64>| {
             let (a, b) = (ids[a], ids[b]);
             if a != b && g.is_none_or(|value| value > 0.) {
@@ -98,13 +106,8 @@ impl<'a> Network<'a> {
                 'm' | 'q' | 'j' if p.pins.len() >= 3 => {
                     let end = p.pins[2];
                     if p.kind == 'q' {
-                        let [bc, be, ce] = s.bjt_junctions;
-                        connect(i, b, a, bc);
-                        connect(i, b, end, be);
-                        connect(i, a, end, ce);
+                        bjts.push((i, [ids[a], ids[b], ids[end]]));
                     }
-                    // Only the controlled channel is excluded from the
-                    // passive bound. Its base junctions remain passive.
                     if g.is_some()
                         && s.drive.is_some_and(|d| {
                             d.current.is_finite() && d.current != 0. && (d.gm != 0. || d.gmbs != 0.)
@@ -112,6 +115,16 @@ impl<'a> Network<'a> {
                     {
                         if a != end && g.is_some_and(|v| v > 0.) {
                             biased.push(Branch {
+                                a: ids[a],
+                                b: ids[end],
+                                part: i,
+                                g,
+                            });
+                        }
+                    } else if p.kind == 'q' {
+                        // Keep this transistor's own channel out of its load.
+                        if a != end && g != Some(0.) {
+                            ce.push(Branch {
                                 a: ids[a],
                                 b: ids[end],
                                 part: i,
@@ -166,6 +179,47 @@ impl<'a> Network<'a> {
                     }
                 }
             }
+        }
+        if !bjts.is_empty() {
+            // A passive component with one BJT terminal is an independent
+            // one-port. Shared or unresolved loads cannot certify a base.
+            let loads = Bound::new(names.len(), &branches, false);
+            let component = |i: usize| loads.vertices[loads.group[i]].component;
+            let mut ports = vec![0; loads.components.len()];
+            for &(_, pins) in &bjts {
+                for pin in pins {
+                    ports[component(pin)] += 1;
+                }
+            }
+            for (part, [collector, base, emitter]) in bjts {
+                if loads.group[base] == 0 {
+                    continue;
+                }
+                let load = |i| {
+                    if i == base || loads.group[i] == 0 {
+                        Some(f64::INFINITY)
+                    } else if ports[component(i)] == 1 && loads.missing(i).is_none() {
+                        loads.exact(i)
+                    } else {
+                        None
+                    }
+                };
+                let g = match parts[part].stamp {
+                    Stamp::Primitive(index) => load(collector)
+                        .zip(load(emitter))
+                        .and_then(|(gc, ge)| c.bjt_base_conductance(index, x, [gc, ge])),
+                    _ => None,
+                };
+                if g != Some(0.) {
+                    branches.push(Branch {
+                        a: base,
+                        b: 0,
+                        part,
+                        g,
+                    });
+                }
+            }
+            branches.extend(ce);
         }
         // A biased controlled channel and its opposing load must not pool
         // their slopes to certify a drive. Keep the full small-signal G_th
@@ -592,7 +646,13 @@ fn erc_highz_brackets_unidentified_osdi_pins_and_nonfinite_samples() {
         ..Sample::default()
     };
     let uncertain = |p: &Part, s: &Sample| {
-        let net = Network::new(&c, std::slice::from_ref(p), std::slice::from_ref(s), 1e-3);
+        let net = Network::new(
+            &c,
+            std::slice::from_ref(p),
+            std::slice::from_ref(s),
+            &[],
+            1e-3,
+        );
         assert!(matches!(net.verdict("o"), Verdict::Unknown(Some(0))));
     };
     for kind in ['n', 'r', 'd', 's', 'w'] {

@@ -739,16 +739,6 @@ impl Core {
 
 impl Circuit {
     pub fn bjt_point(&self, index: usize, x: &[f64]) -> Result<DevicePoint> {
-        Ok(self.bjt_point_with_junctions(index, x)?.0)
-    }
-
-    /// Also return the passive base junction network in external B-C, B-E,
-    /// C-E order, with access resistances at this bias and no netlist GMIN.
-    pub fn bjt_point_with_junctions(
-        &self,
-        index: usize,
-        x: &[f64],
-    ) -> Result<(DevicePoint, [f64; 3])> {
         if x.len() != self.core.init.len() {
             return Err(error("BJT bias dimension"));
         }
@@ -780,28 +770,6 @@ impl Circuit {
         } else {
             -s.jf[1..4].iter().sum::<f64>()
         };
-        let n = b.nodes().len();
-        let access = |pin: usize| {
-            let i = ext[pin];
-            if i == pin {
-                0.
-            } else {
-                s.jf[i * n + i].recip()
-            }
-        };
-        // Add both base rows to cancel the internal Rb stamp, including
-        // its bias derivatives. The off-diagonals then isolate each diode.
-        let junction = |pin: usize| {
-            let mut g = -s.jf[n + pin];
-            if ext[1] != 1 {
-                g -= s.jf[ext[1] * n + pin];
-            }
-            g / (1. + g * access(pin))
-        };
-        let (bc, be, rb) = (junction(0), junction(2), access(1));
-        // Eliminate the shared internal base only once.
-        let scale = 1. + rb * (bc + be);
-        let junctions = [bc / scale, be / scale, bc * (rb * be / scale)];
         b.add_netlist_leakage(&mut s.jf);
         let nodes = ext.map(|i| b.nodes()[i]);
         let caps = TerminalCaps::new(
@@ -813,19 +781,50 @@ impl Circuit {
             &ext,
         )?;
         let sign = b.polarity();
-        Ok((
-            DevicePoint {
-                caps,
-                ft,
-                gm,
-                gds,
-                reversed: sign * (local[0] - local[2]) < 0.,
-                drive: sign * (local[1] - local[2]),
-                vov: None,
-                headroom: -sign * (local[1] - local[0]),
-            },
-            junctions,
-        ))
+        Ok(DevicePoint {
+            caps,
+            ft,
+            gm,
+            gds,
+            reversed: sign * (local[0] - local[2]) < 0.,
+            drive: sign * (local[1] - local[2]),
+            vov: None,
+            headroom: -sign * (local[1] - local[0]),
+        })
+    }
+
+    /// Small-signal base input with independent collector and emitter loads
+    /// in siemens. Infinity denotes a clamped terminal. Exclude netlist GMIN.
+    pub fn bjt_base_conductance(&self, index: usize, x: &[f64], loads: [f64; 2]) -> Option<f64> {
+        let b = self.core.bjts.get(index)?;
+        if x.len() != self.core.init.len() {
+            return None;
+        }
+        check_bias(x, b.nodes()).ok()?;
+        let mut g = stamp(b.as_ref(), x).jf;
+        let n = b.nodes().len();
+        let [c, base, e, sub] = b.external_pins();
+        let mut fixed = vec![base, sub];
+        for (pin, load) in [c, e].into_iter().zip(loads) {
+            if load.is_nan() || load < 0. {
+                return None;
+            }
+            if load == f64::INFINITY || b.nodes()[pin] == b.nodes()[base] {
+                fixed.push(pin);
+            } else {
+                g[pin * n + pin] += load;
+            }
+        }
+        // Eliminate the loaded C/E rows together with the private access
+        // nodes. Applying the terminal projection to G itself gives its
+        // Schur complement, preserving gm in both directions of operation.
+        let y = reduce(&g, g.clone(), &fixed).ok()?;
+        let input: f64 = fixed
+            .iter()
+            .zip(y)
+            .filter_map(|(&pin, slope)| (b.nodes()[pin] == b.nodes()[base]).then_some(slope))
+            .sum();
+        input.is_finite().then_some(input.max(0.))
     }
 
     pub(super) fn with_osdi_bias<T>(

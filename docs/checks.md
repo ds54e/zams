@@ -123,6 +123,10 @@ and return INCONCLUSIVE if the run is shorter than `--t-min`.
 `dyn_highz` checks connectivity to a drive above `--g-min`.
 For built-in MOS devices it checks drain-to-source conduction separately
 from body junction leakage.
+For a BJT base, it includes the effect of transistor gain on collector and
+emitter resistance, including model access resistors. If a load is shared
+with another BJT terminal and cannot be reduced independently, the base
+check is INCONCLUSIVE unless another path establishes sufficient drive.
 For NJF and PJF devices, `floating_gate` follows the drain–source connection
 and `dyn_highz` tests the channel conductance at each sampled bias. If
 `RD` or `RS` hides the internal bias and the selected net has no other
