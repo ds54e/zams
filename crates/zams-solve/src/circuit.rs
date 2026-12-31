@@ -23572,6 +23572,42 @@ impl Circuit {
                 *v += b;
             }
         }
+        // A junction can store orders of magnitude more charge than
+        // its load. If both charges already match, the Newton increment
+        // on this isolated, nonsingular pair is exactly zero. Use those
+        // two voltage constraints directly to avoid subtracting junction
+        // tangents to recover a tiny load. Retain both rate equations.
+        let fixed_pair = |i: usize| {
+            if !self.has_diodes()
+                || native.is_some()
+                || target.sources.is_some()
+                || self.source_branch(i)
+                || qx[i] != target.charge[i]
+            {
+                return false;
+            }
+            let [(a, _), (b, _)] = *q.row(i) else {
+                return false;
+            };
+            let j = if a == i { b } else { a };
+            if qx[j] != target.charge[j]
+                || q.row(j).len() != 2
+                || self.source_branch(j)
+                || !self.differential(j)
+            {
+                return false;
+            }
+            let coupling = -q.get(i, j);
+            let d = q.get(i, i);
+            let e = q.get(j, j);
+            coupling > 0.
+                && coupling == -q.get(j, i)
+                && d.min(e) >= coupling
+                && d.max(e) > coupling * (1. + 64. * f64::EPSILON)
+                && d.max(e) - coupling < coupling / 1024.
+                && !workspace.projection.summed[i]
+                && !workspace.projection.summed[j]
+        };
         let mut dq_dt = vec![0.; n];
         let mut db = vec![0.; n];
         let mut tails = InjectionTails::new(&self.core);
@@ -23747,7 +23783,11 @@ impl Circuit {
                 equations.push(derivative(&[i]))
             } else {
                 if !target.released(i) {
-                    let mut charge = charge_equation(&[i]);
+                    let mut charge = if fixed_pair(i) {
+                        (BTreeMap::from([(i, 1.)]), x[i], 0.)
+                    } else {
+                        charge_equation(&[i])
+                    };
                     if winding(i) && self.core.passive_rlc && self.core.shorts.is_empty() {
                         // At a node incident only on windings and current
                         // sources the voltage rate is free. Use its column

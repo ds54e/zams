@@ -6652,3 +6652,42 @@ fn battery_capacitor_roundoff_does_not_collapse_trap_steps() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn switch_jump_keeps_a_separate_loaded_diode_in_balance() -> Result<()> {
+    // References from the same diode circuit without the switch.
+    for (model, load, reference) in [
+        (
+            "is=1e-8 cjo=100p rs=50m",
+            "Cd d 0 100n\nCw w 0 1f",
+            0.400804,
+        ),
+        ("is=1e-8 cjo=1n rs=50m", "Cd d 0 100n\nCw w 0 1f", 0.157570),
+        ("is=1e-14 cjo=1n rs=5", ".options cshunt=1f", 0.155112),
+    ] {
+        let deck = crate::parse_spice_str(
+            &format!(
+                "independent switch and diode
+             Vm ma 0 pulse(0 1 .3u 1n 1n .4u 1u)
+             Vd d 0 1
+             S1 d b ma 0 sw
+             R1 b 0 1k
+             .model sw sw(vt=.5 vh=0 ron=1k roff=1e9)
+             V2 u 0 sin(0 1 1meg)
+             D2 u w d
+             R2 w 0 1k
+             {load}
+             .model d d({model})
+             .tran 10n 5u"
+            ),
+            None,
+        )?;
+        let c = deck.builtin_builder()?.build()?;
+        let w = c.node("w").unwrap();
+        let mut sim = Simulator::new(c, deck.transient_config()?, vec![], true)?;
+        sim.advance(5e-6)?;
+        let v = sim.voltage(w);
+        assert!((v - reference).abs() < 5e-5, "{model}: {v}");
+    }
+    Ok(())
+}
