@@ -369,6 +369,7 @@ pub struct Bjt {
     depletion: [DepletionKnee; 4],
     intrinsic_cjc: f64,
     transit_slope: f64,
+    phase_rows: Option<[Node; 2]>,
     constant_qb: bool,
     has_charge: bool,
     multiplier: f64,
@@ -448,7 +449,7 @@ impl Bjt {
         if !(model.tf * model.ptf.to_radians()).is_finite() {
             return Err(error("non-finite BJT TF * PTF excess delay"));
         }
-        let transit_slope = if model.vtf == 0. {
+        let transit_slope = if model.vtf <= 0. {
             0.
         } else {
             1. / (1.44 * model.vtf)
@@ -603,6 +604,7 @@ impl Bjt {
             ],
             intrinsic_cjc,
             transit_slope,
+            phase_rows: None,
             has_charge: m.cje != 0. || m.cjc != 0. || m.cjs != 0. || m.tf != 0. || m.tr != 0.,
             constant_qb: [m.vaf, m.var, m.ikf, m.ikr]
                 .into_iter()
@@ -703,19 +705,27 @@ impl Bjt {
         let m = &self.model;
         if m.xtf != 0. && vbe > 0. {
             let slope = self.transit_slope;
-            let ratio = if m.itf == 0. {
+            let ratio = if m.itf <= 0. {
                 1.
             } else {
                 ifwd / (ifwd + m.itf)
             };
-            let extra = m.tf * m.xtf * (vbc * slope).exp() * ratio * ratio;
-            // The voltage exponential can overflow before multiplication
-            // by a small transit time. Keep all finite products unchanged.
-            let extra = if extra.is_finite() {
-                extra
+            // Clamp the voltage factor only beyond the representable
+            // TF*XTF product, leaving room for its derivatives. Even exp(720)
+            // times a small TF can be valid. A clipped factor has zero slope.
+            let exponent = vbc * slope;
+            let product = m.tf * m.xtf * exponent.min(700.).exp();
+            let (extra, slope) = if exponent < 700. && (product * slope.max(1.)).is_finite() {
+                (product, slope)
             } else {
-                (m.tf.ln() + m.xtf.ln() + vbc * slope + 2. * ratio.ln()).exp()
+                let log_extra = m.tf.ln() + m.xtf.ln() + exponent;
+                let limit = 700. - slope.max(1.).ln();
+                (
+                    log_extra.min(limit).exp(),
+                    if log_extra > limit { 0. } else { slope },
+                )
             };
+            let extra = extra * ratio * ratio;
             (
                 m.tf + extra,
                 m.tf + extra * (3. - 2. * ratio),
@@ -726,7 +736,7 @@ impl Bjt {
         }
     }
 
-    fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
+    fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp, tran: bool) -> (f64, f64, f64) {
         let n = self.nodes.len();
         // Avoid four dynamic clears on the common fixed-size, reused stamp.
         if n == 4
@@ -791,6 +801,44 @@ impl Bjt {
             .enumerate()
         {
             out.jf[n * row..n * row + 3].copy_from_slice(&[-bc, be + bc, -be]);
+        }
+        if self.phase_rows.is_some() {
+            // Weil-McNamee states per copy: y = filtered signed If/qb,
+            // z = td * dy/dt. DC initializes y at equilibrium and z at zero.
+            // Only C' and E' exchange the difference. Reverse transport,
+            // leakage, base current and all junction charges stay instantaneous.
+            let (y, z) = (n - 2, n - 1);
+            let forward = sign * ifwd * inv_qb;
+            let feedback = if root > 0. {
+                ifwd * inv_qb / rolloff / denominator
+            } else {
+                0.
+            };
+            let be = gf * (inv_qb - feedback / m.ikf) - ifwd / rolloff * early_slope / m.var;
+            let bc = -gr * (feedback / m.ikr) - ifwd / rolloff * early_slope / m.vaf;
+            let difference = x[y] - forward;
+            out.f[y] = difference + x[z];
+            out.f[z] = x[z];
+            out.jf[y * n + y] = 1.;
+            out.jf[y * n + z] = 1.;
+            out.jf[z * n + z] = 1.;
+            for (col, value) in [bc, -be - bc, be].into_iter().enumerate() {
+                out.jf[y * n + col] = value;
+            }
+            if tran {
+                for (row, direction) in [(0, 1.), (2, -1.)] {
+                    out.f[row] += direction * difference;
+                    out.jf[row * n + y] = direction;
+                    for col in 0..3 {
+                        out.jf[row * n + col] += direction * out.jf[y * n + col];
+                    }
+                }
+                let td = self.excess_delay();
+                out.q[y] = td / 3. * x[z];
+                out.q[z] = -td * x[y];
+                out.jq[y * n + z] = td / 3.;
+                out.jq[z * n + y] = -td;
+            }
         }
         let terminal = self.substrate_terminal();
         let sub_sign = if terminal == 0 { sign } else { -sign };
@@ -889,11 +937,24 @@ impl Bjt {
         self.model.tf * self.model.ptf.to_radians()
     }
 
+    pub(crate) fn bind_phase(&mut self, rows: [Node; 2]) {
+        self.nodes.extend(rows);
+        self.phase_rows = Some(rows);
+    }
+
+    pub(crate) fn copies(&self) -> f64 {
+        self.multiplier
+    }
+
+    pub(crate) fn phase_rows(&self) -> Option<[Node; 2]> {
+        self.phase_rows
+    }
+
     // SPICE delays gm + go, the intrinsic collector derivative with
     // respect to Vbe at fixed Vbc. Exclude all series and base currents.
     pub(crate) fn excess_stamp(&self, bias: &[f64]) -> [(Node, Node, f64); 4] {
         let mut stamp = LocalStamp::default();
-        self.stamp_intrinsic(bias, &mut stamp);
+        self.stamp_intrinsic(bias, &mut stamp, false);
         let gain = -stamp.jf[2] * self.multiplier;
         let (c, b, e) = (self.nodes[0], self.nodes[1], self.nodes[2]);
         [(c, b, gain), (c, e, -gain), (e, b, -gain), (e, e, gain)]
@@ -903,7 +964,7 @@ impl Bjt {
     // crossings before taking absolute values. Return them in branch order.
     pub(crate) fn noise_bias(&self, bias: &[f64]) -> (f64, [f64; 3]) {
         let mut stamp = LocalStamp::default();
-        let (rb, _, _) = self.stamp_intrinsic(bias, &mut stamp);
+        let (rb, _, _) = self.stamp_intrinsic(bias, &mut stamp, false);
         // Separate the substrate shot source from the terminal current.
         stamp.f[self.substrate_terminal()] += stamp.f[3];
         (rb, [stamp.f[0], stamp.f[1], stamp.f[3]])
@@ -1314,7 +1375,14 @@ impl DeviceEval for Bjt {
     fn has_nonlinear_charge(&self) -> bool {
         self.has_charge
     }
+    fn charge_conserving_terminals(&self) -> bool {
+        // The last two rows are state equations, outside terminal KCL.
+        self.phase_rows.is_none()
+    }
     fn charge_entry(&self, row: usize, col: usize) -> bool {
+        if self.phase_rows.is_some() && row >= self.nodes.len() - 2 {
+            return col >= self.nodes.len() - 2 && row != col;
+        }
         let m = self.model;
         let pair = |a, b| (row == a || row == b) && (col == a || col == b);
         ((m.cje != 0. || m.tf != 0.) && pair(1, 2))
@@ -1327,6 +1395,14 @@ impl DeviceEval for Bjt {
                 && col == 0)
     }
     fn resist_entry(&self, row: usize, col: usize) -> bool {
+        if self.phase_rows.is_some() {
+            let y = self.nodes.len() - 2;
+            if row >= y || col >= y {
+                return (row == y && (col < 3 || col >= y))
+                    || (row == y + 1 && col == row)
+                    || (matches!(row, 0 | 2) && col == y);
+            }
+        }
         (row < 3 && col < 3)
             || (self.model.iss != 0.
                 && [3, self.substrate_terminal()].contains(&row)
@@ -1366,8 +1442,23 @@ impl DeviceEval for Bjt {
         alpha
     }
 
+    fn evaluate_ac(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        let flags = self.evaluate(point, out);
+        if self.phase_rows.is_some() {
+            // Frozen AC uses gm+go at fixed Vbc. Reserve the state rows for
+            // the finite PZ pencil without loading the instantaneous stamp.
+            let n = self.nodes.len();
+            out.jf[(n - 2) * n..].fill(0.);
+            for row in n - 2..n {
+                out.f[row] = point.x[row];
+                out.jf[row * n + row] = 1.;
+            }
+        }
+        flags
+    }
+
     fn evaluate(&self, p: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
-        let (rb, dr_be, dr_bc) = self.stamp_intrinsic(p.x, out);
+        let (rb, dr_be, dr_bc) = self.stamp_intrinsic(p.x, out, p.tran);
         let stride = self.nodes.len();
         for (pin, r) in [self.model.rc, rb, self.model.re].into_iter().enumerate() {
             let ext = self.external[pin];
@@ -1464,6 +1555,263 @@ Qrev c b out 0 m 1.5 m=1.3
                 )
             },
         )
+    }
+
+    #[test]
+    fn bjt_transit_time_bias_and_limits() -> Result<()> {
+        let model = BjtModel {
+            tf: 100e-12,
+            xtf: 2.,
+            vtf: 0.7,
+            itf: 1e-4,
+            ..Default::default()
+        };
+        let pins = [Node(0), Node(1), Node(2), Node(3)];
+        let b = Bjt::new(BjtType::Npn, pins, model, 300.15)?;
+        let (tf, d_if, d_bc) = b.transit_time(0.7, -0.5, model.itf);
+        let extra = model.tf * 0.5 * (-0.5 / (1.44 * model.vtf)).exp();
+        assert!((tf - model.tf - extra).abs() < 1e-25);
+        assert!((d_if - model.tf - 2. * extra).abs() < 1e-25);
+        assert!((d_bc - extra / (1.44 * model.vtf)).abs() < 1e-25);
+        assert_eq!(
+            b.transit_time(-0.2, 0., -model.itf),
+            (model.tf, model.tf, 0.)
+        );
+        let b = Bjt::new(
+            BjtType::Npn,
+            pins,
+            BjtModel {
+                vtf: 0.,
+                itf: 0.,
+                ..model
+            },
+            300.15,
+        )?;
+        assert_eq!(
+            b.transit_time(0.7, -0.5, 1e-4),
+            (3. * model.tf, 3. * model.tf, 0.)
+        );
+        let b = Bjt::new(BjtType::Npn, pins, BjtModel { vtf: 1e-6, ..model }, 300.15)?;
+        let (tf, d_if, d_bc) = b.transit_time(0.7, 0.5, model.itf);
+        assert!(tf.is_finite() && d_if.is_finite());
+        assert_eq!(d_bc, 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn bjt_phase_kcl_and_state_jacobians() -> Result<()> {
+        for kind in [BjtType::Npn, BjtType::Pnp] {
+            let model = BjtModel {
+                tf: 92e-12,
+                ptf: 20.,
+                xtf: 1.1,
+                vtf: 0.7,
+                itf: 1e-4,
+                tr: 20e-12,
+                vaf: 50.,
+                var: 90.,
+                ikf: 3e-4,
+                ikr: 4e-4,
+                cje: 5e-15,
+                cjc: 18e-15,
+                cjs: 30e-15,
+                ..Default::default()
+            };
+            let mut b = Bjt::new(kind, [Node(0), Node(1), Node(2), Node(3)], model, 300.15)?
+                .parallel(2.)?;
+            b.bind_phase([Node(4), Node(5)]);
+            let eval = |x: &[f64]| {
+                let mut stamp = LocalStamp::default();
+                b.evaluate(
+                    &EvalPoint {
+                        x,
+                        time: 1e-12,
+                        init_lim: false,
+                        enable_lim: false,
+                        tran: true,
+                    },
+                    &mut stamp,
+                );
+                stamp
+            };
+            let x = [0.1, 0.71, 0., -0.1, 6e-5, 1e-5].map(|v| v * kind.sign());
+            let stamp = eval(&x);
+            for (values, jac) in [(&stamp.f, &stamp.jf), (&stamp.q, &stamp.jq)] {
+                let balanced = |v: &[f64]| {
+                    v.iter().sum::<f64>().abs() <= 1e-14 * v.iter().map(|x| x.abs()).sum::<f64>()
+                };
+                assert!(balanced(&values[..4]));
+                for j in 0..6 {
+                    assert!(balanced(&[jac[j], jac[6 + j], jac[12 + j], jac[18 + j]]));
+                }
+            }
+            for j in 0..6 {
+                let h = if j < 4 { 1e-6 } else { 1e-9 };
+                let mut delta = x;
+                delta[j] += h;
+                let hi = eval(&delta);
+                delta[j] -= 2. * h;
+                let lo = eval(&delta);
+                for i in 0..6 {
+                    for (deriv, plus, minus) in [
+                        (stamp.jf[6 * i + j], hi.f[i], lo.f[i]),
+                        (stamp.jq[6 * i + j], hi.q[i], lo.q[i]),
+                    ] {
+                        let fd = (plus - minus) / (2. * h);
+                        let tol = 2e-7 * deriv.abs()
+                            + 16. * f64::EPSILON * (plus.abs() + minus.abs()) / h;
+                        assert!(
+                            (fd - deriv).abs() <= tol,
+                            "{kind:?} ({i},{j}) {fd:e} vs {deriv:e}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bjt_phase_analytic_ac_hb_and_pz() -> Result<()> {
+        use crate::{linear::Backend, parse_netlist, Complex64, XfSource, GROUND};
+        let deck = |ptf| {
+            format!("Vcc cc 0 2\nRc cc c 100\nVb b 0 sin(0.7 5m 1g)\nQ1 c b 0 qmod m=2\n.model qmod npn(is=1e-16 tf=100p ptf={ptf})")
+        };
+        let control = parse_netlist(&deck(0))?;
+        let c = parse_netlist(&deck(20))?;
+        let out = c.node("c").unwrap();
+        let td = 100e-12 * 20_f64.to_radians();
+        let gain = |c: &crate::Circuit| -> Result<_> {
+            let table = c.xf_sweep(&[0., 1e9, 1e10], (out, GROUND), &Backend::Auto)?;
+            let index = table
+                .sources
+                .iter()
+                .position(|v| *v == XfSource::Voltage("vb".into()))
+                .unwrap();
+            Ok(table
+                .points
+                .into_iter()
+                .map(|pt| (pt.frequency_hz, pt.gains[index]))
+                .collect::<Vec<_>>())
+        };
+        let check = |hz: f64, actual: Complex64, reference: Complex64| {
+            let angle = -std::f64::consts::TAU * hz * td;
+            let expected = reference * Complex64::new(angle.cos(), angle.sin());
+            assert!(
+                (actual - expected).abs() < 2e-7 * expected.abs(),
+                "{hz} {actual:?} {expected:?}"
+            );
+        };
+        for ((hz, a), (_, b)) in gain(&c)?.into_iter().zip(gain(&control)?) {
+            check(hz, a, b);
+        }
+        let hb = c.harmonic_balance(1e9, 5)?;
+        let zero = control.harmonic_balance(1e9, 5)?;
+        for h in 1..=3 {
+            check(
+                h as f64 * 1e9,
+                hb.harmonics[h][out.0],
+                zero.harmonics[h][out.0],
+            );
+        }
+        let pz = c.pole_zero(Some(XfSource::Voltage("vb".into())), (out, GROUND))?;
+        assert_eq!(pz.poles.len(), 2);
+        for p in pz.poles {
+            assert!((p.re * td + 1.5).abs() < 1e-9);
+            assert!((p.im.abs() * td - 3_f64.sqrt() / 2.).abs() < 1e-9);
+        }
+        assert!(pz.max_relative_error.unwrap() < 1e-6);
+        // Cbe also depends on Vbc. The two far zeros expose a tiny XF
+        // feedthrough through the BC leakage above both phase poles.
+        let modulated = parse_netlist("Vc v 0 1.2\nRc v c 50\nVb b 0 0.7\nQ1 c b 0 qmod\n.model qmod npn(is=1e-16 tf=100p ptf=20 xtf=2 vtf=.7 itf=40u)")?;
+        let pz = modulated.pole_zero(
+            Some(XfSource::Voltage("vb".into())),
+            (modulated.node("c").unwrap(), GROUND),
+        )?;
+        assert!(pz.max_relative_error.unwrap() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn bjt_phase_variable_step_recursion_checkpoint() -> Result<()> {
+        use crate::{parse_netlist, Config, Method, Simulator};
+        let deck = "Vc c 0 1.2\nVb b 0 PWL(0 0.68 200p 0.72)\nQ1 c b 0 qmod\n.model qmod npn(is=1e-16 tf=100p ptf=20 xtf=2 vtf=.7 itf=40u)";
+        let td = 100e-12 * 20_f64.to_radians();
+        let vt = 300.15 * (1.380649e-23 / 1.602176634e-19);
+        for method in [
+            Method::BackwardEuler,
+            Method::SpiceTrap,
+            Method::Gear2,
+            Method::TrBdf2,
+        ] {
+            let config = Config {
+                method,
+                initial_step: 12e-12,
+                max_step: 12e-12,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(parse_netlist(deck)?, config.clone(), vec![], true)?;
+            sim.enable_charge_ledger();
+            assert!(sim.circuit.passive_linear_decomposition().g_lin.is_empty());
+            let pins = sim.circuit.bjt_nodes(0);
+            let (b, y, z) = (pins[1].0, pins[4].0, pins[5].0);
+            for i in [y, z] {
+                assert!(sim.charge_ledger().unwrap().get(Node(i)).is_none());
+            }
+            let mut restored: Option<Simulator> = None;
+            let mut older = sim.x[y];
+            let mut previous_h = 1.;
+            for step in 0..20 {
+                let old = sim.x[y];
+                let t = sim.time;
+                let stop = t + [4e-12, 9e-12, 6e-12][step % 3];
+                sim.step(stop)?;
+                let h = sim.time - t;
+                let r = h / td;
+                // Only the base stores physical charge in this fixture.
+                assert_eq!(
+                    sim.source_charge_ledger().stored_charge,
+                    sim.accepted_charge()[b]
+                );
+                let input = 1e-16 * (sim.x[b] / vt).exp_m1();
+                let expected =
+                    ((1. + 3. * r) * old + h / previous_h * (old - older) + 3. * r * r * input)
+                        / (1. + 3. * r + 3. * r * r);
+                assert!(
+                    (sim.x[y] - expected).abs() < 2e-17,
+                    "{method:?} step {step}: {} vs {expected}",
+                    sim.x[y]
+                );
+                assert!((sim.x[z] - (sim.x[y] - old) / r).abs() < 2e-17);
+                previous_h = h;
+                older = old;
+                if let Some(other) = &mut restored {
+                    other.step(stop)?;
+                    assert_eq!(sim.time.to_bits(), other.time.to_bits());
+                    assert!(sim
+                        .x
+                        .iter()
+                        .zip(other.x.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    assert_eq!(sim.trajectory_hash, other.trajectory_hash);
+                    assert_eq!(sim.source_charge_ledger(), other.source_charge_ledger());
+                } else if step == 8 {
+                    let mut data = Vec::new();
+                    sim.save_analog_with_source_charge(&mut data)?;
+                    restored = Some(
+                        Simulator::from_analog_checkpoint(
+                            parse_netlist(deck)?,
+                            config.clone(),
+                            true,
+                            &data[..],
+                        )?
+                        .0,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

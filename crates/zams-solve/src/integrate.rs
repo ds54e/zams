@@ -743,6 +743,7 @@ impl ChargeLedger {
                 c.has_charge_storage(i)
                     && HistoryTolerance::electrical(c, i)
                     && !c.is_osdi_flow_unknown(i)
+                    && !c.bjt_phase_row(i)
                     && !(meyer[i] && c.device_storage(i))
             })
             .map(|i| ChargeError {
@@ -2752,7 +2753,6 @@ impl Simulator {
         // A fresh run may consume a live simulator's circuit. Share the
         // immutable assembly and plans only. Replaying a checkpoint uses
         // separate entry points that explicitly restore its accepted state.
-        circuit.reject_bjt_delay()?;
         circuit.clear_evolution();
         circuit = circuit.start_transient(config.uic)?;
         let typed_start = guards.len();
@@ -5740,6 +5740,11 @@ impl Simulator {
                     channel.correct_midpoint_rhs(time, end, history);
                 }
             }
+            let phase =
+                startup
+                    .as_ref()
+                    .unwrap_or(c)
+                    .phase_stage(time - t, k, &self.accepted.q, history);
             if (recording || ledger.is_some()) && matches!(role, Endpoint) {
                 final_k = Some(k);
                 if recording {
@@ -5751,9 +5756,16 @@ impl Simulator {
                 None => (c, prediction.unwrap_or(base)),
             };
             let _newton = Integrate::Newton.enter();
-            circuit
+            let (x, mut report) = phase
+                .as_ref()
+                .unwrap_or(circuit)
                 .factored_stage(time, guess, k, history, &self.config.backend, factors)
-                .map_err(|failure| TrialFailure::newton(time, prediction.is_some(), failure))
+                .map_err(|failure| TrialFailure::newton(time, prediction.is_some(), failure))?;
+            if phase.is_some() {
+                // Endpoint rates and diagnostics use the unscaled DAE.
+                report.discard_balance();
+            }
+            Ok::<_, TrialFailure>((x, report))
         };
         let sample = self.current_sample()?;
         let q = sample.q.as_ref();
@@ -6480,6 +6492,11 @@ impl Simulator {
                 .zip(&scratch.defect_history)
                 .enumerate()
             {
+                let flow = if c.bjt_phase_row(i) {
+                    (k * h) * flow
+                } else {
+                    flow
+                };
                 let scaled_charge = k * charge;
                 let rate = scaled_charge - history;
                 let defect = (flow + rate).abs();
@@ -6620,11 +6637,14 @@ impl Simulator {
         // Estimate the error from a separate solution with the delayed jumps
         // on their chord. The accepted endpoint and dense output keep the
         // physical TR stage.
-        let observed = if let Some((time, k, rhs)) = observed_stage {
+        let observed = if let Some((time, k, mut rhs)) = observed_stage {
             c.native_restore(&sample.native)?;
             let circuit = startup.as_ref().unwrap_or(c);
             let backend = &self.config.backend;
-            let solved = circuit
+            let phase = circuit.phase_stage(time - t, k, &self.accepted.q, &mut rhs);
+            let solved = phase
+                .as_ref()
+                .unwrap_or(circuit)
                 .factored_stage(time, &mid, k, &rhs, backend, &mut None)
                 .map_err(|failure| TrialFailure::newton(time, false, failure))?;
             let x = c.midpoint_state(solved);

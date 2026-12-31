@@ -1519,6 +1519,7 @@ pub struct CircuitBuilder {
     diodes: Vec<Diode>,
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
+    bjt_phase: Vec<(usize, [Node; 2])>,
     jfets: Vec<Arc<crate::device::jfet::Jfet>>,
     charge_devices: Vec<(String, usize, Box<[usize]>)>,
     devices: Vec<Device>,
@@ -3538,7 +3539,14 @@ impl CircuitBuilder {
     }
 
     /// Register a BJT and return its index in BJT assembly order.
-    pub fn bjt(&mut self, bjt: Bjt) -> usize {
+    pub fn bjt(&mut self, mut bjt: Bjt) -> usize {
+        if bjt.excess_delay() != 0. {
+            // The accepted x and Q already participate in every snapshot,
+            // retry and portable/disk checkpoint. No history in shared models.
+            let rows = [self.aux_unknown(), self.aux_unknown()];
+            self.bjt_phase.push((self.devices.len(), rows));
+            bjt.bind_phase(rows);
+        }
         self.diffusion_nodes.extend(bjt.diffusion_terminals());
         let bjt = Arc::new(bjt);
         self.register_device(None, bjt.clone(), true);
@@ -4580,6 +4588,7 @@ impl CircuitBuilder {
             diodes: self.diodes,
             diode_instances: self.diode_instances,
             bjts: self.bjts,
+            bjt_phase: self.bjt_phase,
             jfets: self.jfets,
             charge_devices: self.charge_devices,
             breaks,
@@ -4863,6 +4872,7 @@ impl CircuitBuilder {
             dc_block_local: true,
             rail_rows: None,
             line_history,
+            phase_scale: 1.,
             active_clamps: None,
             charge_closure: None,
             star_mesh: None,
@@ -5330,6 +5340,7 @@ struct DeviceLaws {
     diodes: Vec<Diode>,
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
+    bjt_phase: Vec<(usize, [Node; 2])>,
     jfets: Vec<Arc<crate::device::jfet::Jfet>>,
     charge_devices: Vec<(String, usize, Box<[usize]>)>,
     devices: Vec<Device>,
@@ -5660,6 +5671,7 @@ pub struct Circuit {
     star_mesh: Option<Arc<star_mesh::Mesh>>,
     tight_initial_dc: bool,
     pub(crate) line_history: Arc<[LineHistory]>,
+    phase_scale: f64,
     pub(crate) channels: Arc<[crate::passive::Channel]>,
     pub(crate) legacy_line_model: bool,
     transaction: Arc<std::sync::Mutex<()>>,
@@ -9059,7 +9071,7 @@ impl ReducedNewton {
 
     fn stamp_iteration(
         &mut self,
-        core: &Core,
+        circuit: &Circuit,
         w: &mut Workspace,
         t: f64,
         k: f64,
@@ -9068,6 +9080,7 @@ impl ReducedNewton {
     ) -> std::result::Result<(), ReducedFailure> {
         use crate::profiling::Stage;
         use ReducedFailure::*;
+        let core = &circuit.core;
         let assembly = Stage::Assembly.enter();
         let profiled = assembly.is_some();
         if !self.probe_rhs.is_empty() {
@@ -9089,7 +9102,7 @@ impl ReducedNewton {
             ..EvalMode::SAMPLE
         };
         if !core.devices.is_empty() {
-            w.evaluate_devices(core, t, &self.x, w.workers, false)
+            w.evaluate_devices(circuit, t, &self.x, w.workers, false)
                 .map_err(|e| Nonconverged.or_fatal(e))?;
         }
         self.dirty_ready = false;
@@ -9810,7 +9823,7 @@ impl ReducedNewton {
                 if entry_probe {
                     self.scratch.probe_tolerances = None;
                 }
-                self.stamp_iteration(core, w, t, k, history, false)?;
+                self.stamp_iteration(circuit, w, t, k, history, false)?;
                 probe_limits = (w.limited, self.scratch.has_limit_correction());
                 let norm = self.scaled_residual(circuit);
                 let before = frozen_norm.take();
@@ -9927,7 +9940,7 @@ impl ReducedNewton {
                 self.rhs.copy_from_slice(&self.base);
                 w.limited = false;
             } else {
-                self.stamp_iteration(core, w, t, k, history, true)?;
+                self.stamp_iteration(circuit, w, t, k, history, true)?;
             }
             let elapsed = start.elapsed();
             // A declined frozen probe can be restamped at the same iterate.
@@ -10138,7 +10151,7 @@ impl ReducedNewton {
                 // the packed rows to the candidate, but it is still in y.
                 stage.restore_iteration(w)?;
                 std::mem::swap(&mut self.x, &mut self.y);
-                self.stamp_iteration(core, w, t, k, history, true)?;
+                self.stamp_iteration(circuit, w, t, k, history, true)?;
                 std::mem::swap(&mut self.x, &mut self.y);
                 if w.limited || self.scratch.has_limit_correction() {
                     return Err(Nonconverged);
@@ -12813,6 +12826,30 @@ impl Workspace {
     // order only after joining, including on residual-only visits.
     fn evaluate_devices(
         &mut self,
+        circuit: &Circuit,
+        t: f64,
+        x: &[f64],
+        workers: usize,
+        mos_delta: bool,
+    ) -> Result<()> {
+        self.evaluate_local_devices(&circuit.core, t, x, workers, mos_delta)?;
+        if circuit.phase_scale != 1. {
+            for &(i, _) in &circuit.core.bjt_phase {
+                let stamp = &mut self.prepared[i].out;
+                let n = stamp.f.len();
+                for v in stamp.f[n - 2..]
+                    .iter_mut()
+                    .chain(&mut stamp.jf[(n - 2) * n..])
+                {
+                    *v *= circuit.phase_scale;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate_local_devices(
+        &mut self,
         core: &Core,
         t: f64,
         x: &[f64],
@@ -13159,7 +13196,7 @@ impl Workspace {
             } else {
                 1
             };
-            if let Err(e) = self.evaluate_devices(&circuit.core, t, x, workers, mos_delta) {
+            if let Err(e) = self.evaluate_devices(circuit, t, x, workers, mos_delta) {
                 self.native_error = Some(e);
                 return;
             }
@@ -13884,7 +13921,7 @@ impl Workspace {
         let assembly = crate::profiling::Stage::Assembly.enter();
         self.stamp_sources(circuit, t, eq);
         if !self.prepared.is_empty() {
-            self.evaluate_devices(&circuit.core, t, x, self.workers, false)?;
+            self.evaluate_devices(circuit, t, x, self.workers, false)?;
         }
         match self.stamp_direct::<false>(&circuit.core, t, x, eq, arenas) {
             Err(e) if is_fatal_osdi_error(&e) => return Err(e),
@@ -14654,7 +14691,8 @@ impl Circuit {
     }
 
     /// C′, B′, E′ and substrate, followed by the external C, B, E rows for
-    /// nonzero series resistances. Index BJTs in assembly order.
+    /// nonzero series resistances, then the two excess-phase states when
+    /// TF and PTF are active. Index BJTs in assembly order.
     pub fn bjt_nodes(&self, index: usize) -> &[Node] {
         self.core.bjts[index].nodes()
     }
@@ -15284,10 +15322,43 @@ impl Circuit {
         self.bias_jacobians(t, x, Analysis::Ac, None, None)
     }
 
+    pub(crate) fn bjt_phase_row(&self, row: usize) -> bool {
+        // Pairs are consecutive and allocated in device order.
+        self.core
+            .bjt_phase
+            .binary_search_by(|&(_, [y, z])| row.clamp(y.0, z.0).cmp(&row))
+            .is_ok()
+    }
+
+    // Apply backward differences to both private equations even inside
+    // Trap/Gear/TR-BDF2. With h measured from the accepted point, scaling
+    // only their F rows gives k*h*F + k*Q = k*Q_old. Eliminating z gives
+    // (1+3r+3r²)y = (1+3r)y_old + r*z_old + 3r²*If/qb, r=h/td.
+    // The circuit view lasts one Newton solve. No trial changes accepted state.
+    pub(crate) fn phase_stage(
+        &self,
+        h: f64,
+        k: f64,
+        q: &[f64],
+        history: &mut [f64],
+    ) -> Option<Self> {
+        if self.core.bjt_phase.is_empty() || h <= 0. {
+            return None;
+        }
+        for &(_, rows) in &self.core.bjt_phase {
+            for Node(i) in rows {
+                history[i] = k * q[i];
+            }
+        }
+        let mut stage = self.clone();
+        stage.phase_scale = k * h;
+        Some(stage)
+    }
+
     pub(crate) fn reject_bjt_delay(&self) -> Result<()> {
         if self.core.bjts.iter().any(|b| b.excess_delay() != 0.) {
             return Err(error(
-                "BJT PTF excess phase is supported only in DC and small-signal frequency sweeps",
+                "nonzero BJT PTF requires a frequency-dependent small-signal stamp",
             ));
         }
         Ok(())
@@ -18824,6 +18895,10 @@ impl Circuit {
                     }
                 }
             }
+            for &(_, [y, z]) in &self.core.bjt_phase {
+                include[y.0] = false;
+                include[z.0] = false;
+            }
             for gate in self.meyer_gates() {
                 for rate in &gate.nodes[4..] {
                     include[rate.0] = false;
@@ -20566,6 +20641,18 @@ impl Circuit {
                     local,
                     out,
                 );
+                if self.phase_scale != 1.
+                    && self
+                        .core
+                        .bjt_phase
+                        .binary_search_by_key(&index, |&(i, _)| i)
+                        .is_ok()
+                {
+                    let n = out.f.len();
+                    for f in &mut out.f[n - 2..] {
+                        *f *= self.phase_scale;
+                    }
+                }
                 // DC merit samples bypass the prepared stamps. Q is absent
                 // from the merit norm, but a trial still needs a valid law.
                 if !tran && storage_error.is_none() {

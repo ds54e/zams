@@ -397,7 +397,7 @@ fn issue_854_compat_uses_bound_models() {
         ),
         (
             "Q1 a b 0 np\n.model np npn(tf=1n ptf=10)",
-            "tran pz hb pss pac pnoise",
+            "pss pac pnoise",
             "BJT_PTF_UNSUPPORTED",
         ),
         ("Q1 a b 0 np\n.model np npn", "sens", "BJT_UNSUPPORTED"),

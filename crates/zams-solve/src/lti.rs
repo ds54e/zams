@@ -345,17 +345,17 @@ impl FrozenMatrix {
     // Linearize at an arbitrary instant and state, e.g. a frozen transient
     // snapshot. `new` is exactly `at(circuit, 0., bias)`.
     fn at(circuit: &Circuit, t: f64, bias: &[f64]) -> Result<Self> {
-        Self::at_with(circuit, t, bias, |_, _, _| {})
+        Self::freeze(circuit, t, bias, Analysis::Ac, None, false, |_, _, _| {})
     }
 
-    // Apply any KCL row operations before freezing both matrices in CSC order.
+    // The PZ pencil and its independent XF check must use the same rational model.
     fn at_with(
         circuit: &Circuit,
         t: f64,
         bias: &[f64],
         prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
     ) -> Result<Self> {
-        Self::freeze(circuit, t, bias, Analysis::Ac, None, prepare)
+        Self::freeze(circuit, t, bias, Analysis::Ac, None, true, prepare)
     }
 
     fn freeze(
@@ -364,6 +364,7 @@ impl FrozenMatrix {
         bias: &[f64],
         analysis: Analysis,
         mesh: Option<&super::star_mesh::Mesh>,
+        rational_phase: bool,
         prepare: impl FnOnce(&mut Matrix, &mut Matrix, &[super::PreparedDevice]),
     ) -> Result<Self> {
         let mut ac_delays = Vec::new();
@@ -373,7 +374,33 @@ impl FrozenMatrix {
             analysis,
             None,
             circuit.core.osdi_absdelay.then_some(&mut ac_delays),
-            prepare,
+            |g, c, devices| {
+                if rational_phase {
+                    for bjt in &circuit.core.bjts {
+                        let Some([y, z]) = bjt.phase_rows() else {
+                            continue;
+                        };
+                        let td = bjt.excess_delay();
+                        // AC starts with identity state rows. Drive y+z by
+                        // (gm+go)*Vbe, with z=s*td*y and s*td*z/3 in row y.
+                        let local = terminal_bias(bjt.as_ref(), bias);
+                        let terms = bjt.excess_stamp(&local);
+                        let [(collector, _, _), (_, _, _), (emitter, _, _), _] = terms;
+                        for (row, col, gain) in terms {
+                            super::stamp(g, circuit.residual_row(row), col, -gain);
+                        }
+                        for (_, col, gain) in &terms[..2] {
+                            super::stamp(g, y, *col, -*gain);
+                        }
+                        super::stamp(g, circuit.residual_row(collector), y, 1.);
+                        super::stamp(g, circuit.residual_row(emitter), y, -1.);
+                        g.add(y.0, z.0, 1.);
+                        c.add(y.0, z.0, td / 3.);
+                        c.add(z.0, y.0, -td);
+                    }
+                }
+                prepare(g, c, devices);
+            },
         )?;
         let (g, c) = match mesh {
             Some(m) => m.pencil(&g, &c),
@@ -422,7 +449,7 @@ impl FrozenMatrix {
             add_delay(td, &[(Node(z), Node(y), -1.)], false)?;
         }
         for bjt in &circuit.core.bjts {
-            if bjt.excess_delay() != 0. {
+            if !rational_phase && bjt.excess_delay() != 0. {
                 let local = terminal_bias(bjt.as_ref(), bias);
                 let mut stamp = bjt.excess_stamp(&local);
                 for (row, _, _) in &mut stamp {
@@ -2499,7 +2526,8 @@ impl Circuit {
     ) -> Result<T> {
         self.with_sweep_state(|circuit| {
             let bias = circuit.operating_point(None, None, backend)?;
-            let matrix = FrozenMatrix::freeze(circuit, 0., &bias, analysis, None, |_, _, _| {})?;
+            let matrix =
+                FrozenMatrix::freeze(circuit, 0., &bias, analysis, None, false, |_, _, _| {})?;
             run(circuit, &bias, matrix)
         })
     }
@@ -2811,7 +2839,7 @@ impl Circuit {
             None if self.charge_closure.is_some() && !frequencies.contains(&0.) => self
                 .with_sweep_state(|c| {
                     let bias = c.ac_bias(backend)?;
-                    FrozenMatrix::freeze(c, 0., &bias, Analysis::Ac, mesh, |_, _, _| {})
+                    FrozenMatrix::freeze(c, 0., &bias, Analysis::Ac, mesh, false, |_, _, _| {})
                 })?,
             None => self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?,
             Some((t, state)) => self.with_frozen_state(t, state, |_, _, matrix| Ok(matrix))?,

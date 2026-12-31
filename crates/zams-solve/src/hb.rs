@@ -706,6 +706,26 @@ impl Circuit {
         self.reset_replay_caches();
     }
 
+    // Replace the two sampled Bessel equations by y+z=If/qb and
+    // z+(D-1)*(y+z)=0. Thus y=D*If/qb for every signed harmonic, even
+    // under large-signal drive. Wave terms enter both residual and tangent.
+    pub(super) fn bjt_waves(&self, hz: f64, terms: &mut Vec<WaveTerm>) {
+        if hz == 0. || self.core.bjt_phase.is_empty() {
+            return;
+        }
+        for bjt in &self.core.bjts {
+            let Some([y, z]) = bjt.phase_rows() else {
+                continue;
+            };
+            let angle = TAU * (hz * bjt.excess_delay());
+            let m = bjt.copies();
+            let correction = (phase(-angle) - Z::new(1., 0.)) * m;
+            terms.push((y.0, z.0, Z::new(0., -m * angle / 3.)));
+            terms.push((z.0, y.0, correction + Z::new(0., m * angle)));
+            terms.push((z.0, z.0, correction));
+        }
+    }
+
     fn hb_wave_terms(&self, hz: f64) -> Result<Vec<WaveTerm>> {
         let mut terms = Vec::new();
         // The tree already enforces each chord voltage at DC. Match DC
@@ -716,6 +736,7 @@ impl Circuit {
                 terms.push((i, i, Z::new(-1., 0.)));
             }
         }
+        self.bjt_waves(hz, &mut terms);
         self.core.for_each_delay_stamp(|td, stamp| {
             let delay = phase(-TAU * (hz * td));
             for &(row, col, g) in stamp {
@@ -760,7 +781,6 @@ impl Circuit {
     }
 
     fn hb_validate_devices(&self) -> Result<()> {
-        self.reject_bjt_delay()?;
         if self.core.osdi_absdelay {
             return Err(error("OSDI absdelay is unsupported in harmonic balance"));
         }

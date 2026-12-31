@@ -179,9 +179,45 @@ Run `zams stb crates/zams-cli/examples/stb_feedback.sp --sens C1,C3 --format jso
 
 Both `stb --sens` and `eye --sens` take flattened card parameters. Each row gives the metric's `value`, the parameter's `nominal` value, its signed derivative `sensitivity` and their product `normalized`. For example, increasing a capacitor by 1% changes the metric by approximately `0.01 * normalized`. Each metric ranks parameters by absolute impact, retaining input order for ties. Use `--format json` for the full table or omit it for CSV.
 
-AC and noise multiply intrinsic BJT forward transport gain by `exp(-j * omega * TF * PTF * pi / 180)`. DC is unchanged. Transient and HB reject nonzero delay. AC and noise sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`) and `mismatch stb` reject nonzero BJT `PTF`.
-
 Point both `--diff-probes Vp,Vn` from return to drive. Each mode is measured with the other closed.
+
+### Level-1 BJT transit time and excess phase
+
+For forward bias, the diffusion charge is `TF_eff * If / qb`, where
+`TF_eff = TF * (1 + XTF * exp(Vbc / (1.44 * VTF)) * (If / (If + ITF))^2)`.
+Voltages use the intrinsic junctions and the device polarity. `ITF` scales with area.
+Zero `VTF` or `ITF` makes the corresponding factor one. Reverse bias uses nominal
+`TF`. The charge Jacobian includes both voltage derivatives, including the
+effect of collector voltage on base-emitter charge.
+
+`PTF` specifies degrees at `1 / (2 * pi * TF)` Hz. The delay
+`td = TF * PTF * pi / 180` uses nominal `TF`. It leaves DC, depletion
+charge, reverse transport, and base current unchanged.
+
+- AC and noise multiply the intrinsic forward gain `gm + go` by
+  `exp(-j * omega * td)`. Driven HB applies that phase to each signed
+  harmonic of the forward transport current.
+- Transient uses the Weil–McNamee filter `1 / (1 + s*td + (s*td)^2/3)`.
+  For a step of length `h`, set `r = h / td`. The filtered current satisfies
+  `(1 + 3*r + 3*r^2) * y = (1 + 3*r) * y_old + r * z_old + 3*r^2 * If/qb`,
+  with `z = (y - y_old) / r`. The two private states start at `If/qb` and
+  zero at the operating point. Each trial starts from the accepted states,
+  which are included in checkpoints. Use a maximum step well below `td`
+  to resolve the response. Zero delay adds no states.
+- Pole-zero analysis and its transfer check use the same second-order
+  rational filter on the forward gain. Its high-frequency magnitude and
+  phase differ from the pure delay in an AC sweep.
+
+For a reference check, clamp the collector at 1.2 V and drive the base of
+a grounded-emitter NPN (`IS=1e-16 BF=100 TF=100p PTF=20`) at 0.7 V.
+At 30 °C, ngspice 44.2 gave 12.56637° of collector current lag at 1 GHz
+and 125.66371° at 10 GHz, consistent with the pure delay. For a 10 mV
+pulse with 20 ps edges and a 0.25 ps maximum step, the accepted transient
+samples followed the variable-step recurrence above to within 10 fA
+using the initial operating point to infer the reference thermal voltage.
+
+AC and noise sensitivity, `mismatch ac` (including `--cmrr` and `--psrr`)
+and `mismatch stb` reject nonzero BJT `PTF`.
 
 ## RF
 

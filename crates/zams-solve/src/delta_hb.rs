@@ -702,6 +702,7 @@ fn excitation(c: &Circuit, f0: f64, k: usize) -> Result<Spectrum> {
 
 fn waves(circuit: &Circuit, hz: f64) -> Result<Vec<Wave>> {
     let mut terms = Vec::new();
+    circuit.bjt_waves(hz, &mut terms);
     circuit.core.for_each_delay_stamp(|delay, stamp| {
         let gain = phasor(-TAU * (hz * delay));
         for &(row, col, v) in stamp {

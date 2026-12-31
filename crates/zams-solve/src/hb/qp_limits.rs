@@ -112,6 +112,7 @@ impl Budget {
             core.diodes,
             core.diode_instances,
             core.bjts,
+            core.bjt_phase,
             core.devices,
             core.smooth,
             core.breaks,
@@ -186,6 +187,7 @@ impl Budget {
         circuit
             .core
             .for_each_delay_stamp(|_, terms| common.charge::<WaveTerm>(&[2, bands, terms.len()]))?;
+        common.charge::<WaveTerm>(&[2, bands, 3, circuit.core.bjt_phase.len()])?;
         for channel in circuit.channels.iter() {
             let ports = channel.waves.len();
             common.charge::<WaveTerm>(&[2, bands, ports, ports])?;
@@ -290,6 +292,7 @@ impl QpOptions {
         circuit
             .core
             .for_each_delay_stamp(|_, terms| common.charge::<usize>(&[terms.len()]))?;
+        common.charge::<usize>(&[3, circuit.core.bjt_phase.len()])?;
         for channel in circuit.channels.iter() {
             let ports = channel.waves.len();
             common.charge::<usize>(&[ports, ports])?;

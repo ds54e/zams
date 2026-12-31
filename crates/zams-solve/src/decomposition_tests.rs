@@ -405,7 +405,7 @@ fn reduced_iterations_only_read_the_boundary_after_rhs_reduction() -> Result<()>
     let mut reference = None;
     for jacobian in [true, false, true] {
         assert!(plan
-            .stamp_iteration(&c.core, &mut w, 0., k, &history, jacobian)
+            .stamp_iteration(&c, &mut w, 0., k, &history, jacobian)
             .is_ok());
         assert!(plan.rhs.iter().all(|v| v.is_finite()));
         let bits = plan.rhs.iter().map(|v| v.to_bits()).collect::<Vec<_>>();

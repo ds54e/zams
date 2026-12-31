@@ -73,7 +73,7 @@ pub fn support(e: Element<'_>, analysis: &str) -> Result<(), Refusal> {
         (FoundryDiode, "sens") => ("DIODE_UNSUPPORTED", "foundry diode parameter sensitivity is unsupported"),
         (Mos1,"pnoise") => ("MOS1_UNSUPPORTED","built-in level-1 MOS (MOS1) does not support periodic or transient noise"),
         (Bjt | BjtExcessPhase,"sens") => ("BJT_UNSUPPORTED","BJT parameter sensitivity is unsupported"),
-        (BjtExcessPhase,"tran" | "trannoise" | "pz" | "hb" | "pss" | "pac" | "pnoise") => ("BJT_PTF_UNSUPPORTED","nonzero BJT PTF excess phase is unsupported"),
+        (BjtExcessPhase,"pss" | "pac" | "pnoise") => ("BJT_PTF_UNSUPPORTED","nonzero BJT PTF excess phase is unsupported"),
         (TransmissionLine, "pz") => ("TLINE_UNSUPPORTED", "pole-zero analysis requires a lumped G+sC model without delays or scattering channels"),
         (TransmissionLine, "sens") => ("TLINE_UNSUPPORTED", "Tline parameter sensitivity is unsupported"),
         (TransmissionLine, "noise-sens") => ("TLINE_UNSUPPORTED", "transmission lines are unsupported in noise sensitivity"),

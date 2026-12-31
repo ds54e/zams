@@ -279,7 +279,9 @@ impl Circuit {
             let xf = matrix.parallel_sweep(&grid, workers, |hz, lu, work| {
                 let mut h = Vec::new();
                 let mut scratch;
-                let refined = if transfer.summed_rows.is_empty() {
+                // Above both phase poles the remaining forward response
+                // can be as small as the junction leakage conductance.
+                let refined = if transfer.summed_rows.is_empty() && self.core.bjt_phase.is_empty() {
                     h.clone_from(&transfer.selector);
                     lu.solve_transpose(&mut h, work);
                     None
