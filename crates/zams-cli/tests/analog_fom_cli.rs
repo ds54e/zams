@@ -442,6 +442,35 @@ fn sampled_enob(levels: &[f64], adc: bool) -> f64 {
 }
 
 #[test]
+fn fom_converter_fine_steps_resolve_a_single_settling_band_crossing() {
+    let deck = "One-bit RC DAC
+Vdd vdd 0 1
+V0 bit0 0 PWL(0 0 50.3n 0 52.3n 1 400n 1)
+R1 bit0 out 10k
+C1 out 0 2p
+R2 out 0 90k
+.tran 0.05n 400n
+.end";
+    let args = [
+        "--bits",
+        "1",
+        "--param",
+        "R1",
+        "--settle",
+        "vdd,bit0,.47,.1,.9,.009",
+    ];
+    // The 2 ns ramp drives an 18 ns pole. At 1% error the output moves
+    // by only 10 uV per 20 ps step, below the 16 uV contact tolerance.
+    let expected = 50.3e-9 + 18e-9 * (900. * (2_f64 / 18.).exp_m1()).ln();
+    for step in ["0.05n 400n", "1n 400n 0 0.02n"] {
+        let net = deck.replace("0.05n 400n", step);
+        let doc = json::parse(&run("converter", &net, &args, "1"));
+        let t = metric(&doc, "t_settle")["value"].number();
+        assert!((t - expected).abs() < 1e-12, "{step}: {t}");
+    }
+}
+
+#[test]
 fn converter_settling_honors_tmax_independently_of_display_step() {
     let deck = "Two-bit RC DAC
 V0 in 0 PWL(0 0 1n 0 2n 1)

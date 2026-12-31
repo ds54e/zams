@@ -221,6 +221,48 @@ fn basis(u: f64) -> [f64; 3] {
     ]
 }
 
+// A small time step can put several consecutive knots within the voltage
+// tolerance. Require the whole run to traverse that interval once. The
+// derivative of each dense quadratic is linear, so its endpoints suffice.
+fn crossing_span(
+    steps: &[DenseStep],
+    i: usize,
+    node: Node,
+    level: Reference,
+    tol: f64,
+) -> Result<std::ops::Range<usize>> {
+    let ambiguous = || error("ambiguous crossing near a step boundary");
+    let offset = |x: &[f64]| x[node.0] - level.v;
+    let (mut first, mut last) = (i, i);
+    while offset(&steps[first].first).abs() <= tol {
+        first = first.checked_sub(1).ok_or_else(ambiguous)?;
+    }
+    while offset(&steps[last].last).abs() <= tol {
+        last += 1;
+        if last == steps.len() {
+            return Err(ambiguous());
+        }
+    }
+    let direction = offset(&steps[last].last).signum();
+    if direction * offset(&steps[first].first) >= -tol {
+        return Err(ambiguous());
+    }
+    let floor = 64. * f64::EPSILON * level.v.abs();
+    for step in &steps[first..=last] {
+        let p = step.sample_polynomial(offset);
+        // A nonzero residual at the roundoff floor cannot select which
+        // step owns the root. Exact joins have a separate slope check.
+        if !all_finite(&[p.a, p.b, p.c])
+            || (p.c != 0. && p.c.abs() <= floor)
+            || direction * p.b <= floor
+            || direction * (2. * p.a + p.b) <= floor
+        {
+            return Err(ambiguous());
+        }
+    }
+    Ok(first..last + 1)
+}
+
 // Check the vertex even if there is no sign change. Two roots of the same
 // boundary can lie inside a single accepted step with both endpoints in band.
 fn edges(
@@ -229,7 +271,7 @@ fn edges(
     node: Node,
     level: Reference,
     tol: f64,
-    band: bool,
+    checked: &mut std::ops::Range<usize>,
 ) -> Result<Vec<Edge>> {
     let step = &steps[i];
     let h = step.end - step.start;
@@ -239,25 +281,25 @@ fn edges(
         return Err(error("grazing or non-finite step-response crossing"));
     }
     let mut roots = p.roots();
-    if p.c.abs() <= tol || right.abs() <= tol {
+    let near = p.c.abs() <= tol || right.abs() <= tol;
+    if near && !checked.contains(&i) {
+        *checked = crossing_span(steps, i, node, level, tol)?;
+    }
+    if p.c == 0. {
+        // The previous step owns the shared endpoint.
+        roots.retain(|&u| u != 0.);
+    }
+    if right == 0. {
         // An input ramp often lands exactly on a mesh point. A simple join
         // has a unique derivative only when its two physical slopes agree.
-        // On the settling boundary any unresolved contact can move last exit.
-        if band || p.c.abs() <= tol || right != 0. || i + 1 == steps.len() {
-            return Err(error("ambiguous crossing near a step boundary"));
-        }
         let next = &steps[i + 1];
         let incoming = (2. * p.a + p.b) / h;
         let outgoing = next.polynomial(node).b / (next.end - next.start);
         if !outgoing.is_finite() || (incoming - outgoing).abs() > 1e-10 * incoming.abs() {
             return Err(error("grazing or ambiguous crossing at a waveform corner"));
         }
-        // Pin the known endpoint root and recover any earlier root by Vieta.
+        // The validated span is monotone. Pin its unique root.
         roots.clear();
-        let other = p.c / p.a;
-        if (0. ..1.).contains(&other) {
-            roots.push(other);
-        }
         roots.push(1.);
     }
     roots
@@ -266,7 +308,7 @@ fn edges(
             let slope = 2. * p.a * u + p.b;
             let inv_slope = h / slope;
             let time = step.time_at(u);
-            if slope.abs() <= tol
+            if (!near && slope.abs() <= tol)
                 || !all_finite(&[slope, slope / h, inv_slope, time])
                 || inv_slope == 0.
                 || time <= step.start
@@ -293,8 +335,9 @@ fn first_edge(
     direction: CrossingDirection,
     tol: f64,
 ) -> Result<Edge> {
+    let mut checked = 0..0;
     for i in 0..steps.len() {
-        for edge in edges(steps, i, node, level, tol, false)? {
+        for edge in edges(steps, i, node, level, tol, &mut checked)? {
             if match direction {
                 CrossingDirection::Rising => edge.inv_slope > 0.,
                 CrossingDirection::Falling => edge.inv_slope < 0.,
@@ -313,11 +356,12 @@ fn last_entry(steps: &[DenseStep], node: Node, levels: &Levels) -> Result<Edge> 
     if error_v >= levels.band.v - levels.tol {
         return Err(error("unsettled or ambiguous at the stop time"));
     }
+    let mut checked = [0..0, 0..0];
     for i in (0..steps.len()).rev() {
         let mut latest: Option<Edge> = None;
-        for side in [-1., 1.] {
+        for (side, span) in [-1., 1.].into_iter().zip(&mut checked) {
             let boundary = levels.target.plus(side, levels.band);
-            for edge in edges(steps, i, node, boundary, levels.tol, true)? {
+            for edge in edges(steps, i, node, boundary, levels.tol, span)? {
                 if side * edge.inv_slope < 0.
                     && latest.as_ref().is_none_or(|other| other.time < edge.time)
                 {
@@ -822,8 +866,8 @@ impl Objectives {
 /// source waveforms fixed.
 ///
 /// Requires smooth TR-BDF2 stages without projections or hidden state.
-/// A band contact within 16 times the simulator's voltage tolerance or
-/// the roundoff floor at a knot or stationary point is ambiguous.
+/// Near a threshold, consecutive knots within the voltage tolerance must
+/// form a monotone crossing. Exact knot hits require matching physical slopes.
 /// Grazing, ambiguous band contact and missing crossings return errors.
 pub fn settling_adjoint(
     sim: &mut Simulator,
@@ -1274,6 +1318,38 @@ Rload vdd 0 1024",
         close(r.e_sw.gradient[2], 4. / 1024.);
         close(r.edp.gradient[2], 0.);
         Ok(())
+    }
+
+    #[test]
+    fn settling_near_knots_reject_touch_reversal_and_corner() {
+        let edge = |values: &[f64]| {
+            let steps: Vec<_> = values
+                .windows(2)
+                .enumerate()
+                .map(|(i, v)| DenseStep {
+                    start: i as f64,
+                    end: (i + 1) as f64,
+                    middle: GAMMA,
+                    method: Method::TrBdf2,
+                    first: vec![v[0]].into(),
+                    last: vec![v[1]].into(),
+                    stage: vec![v[0] + GAMMA * (v[1] - v[0])],
+                })
+                .collect();
+            first_edge(
+                &steps,
+                Node(0),
+                Reference { v: 0., dv: 0. },
+                CrossingDirection::Either,
+                1.,
+            )
+        };
+        assert!(edge(&[2., 0.2, 0., 0.1, 2.]).is_err());
+        assert!(edge(&[-2., 0.2, -0.1, 2.]).is_err());
+        assert!(edge(&[-2., 0., 3.]).is_err());
+        let crossing = edge(&[2., 0.5, -0.25, -2.]).unwrap();
+        assert!((crossing.time - 5. / 3.).abs() < 1e-14);
+        assert!((crossing.inv_slope + 4. / 3.).abs() < 1e-14);
     }
 
     #[test]
