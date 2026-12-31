@@ -62,8 +62,27 @@ fn solve(a: &Matrix, rhs: &mut [f64]) -> Check<()> {
     Ok(())
 }
 
-fn full_rank(a: &Matrix) -> bool {
-    solve(a, &mut vec![0.; a.dim()]).is_ok()
+// Charge rank probes, including unsuccessful trials, to the same
+// deterministic allowance as continuation. Ordinary audits have no limit.
+pub(super) struct Budget(pub u64);
+
+impl Budget {
+    fn reserve(&mut self) -> Check<()> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or("PTC factorization budget exhausted")?;
+        Ok(())
+    }
+
+    fn full_rank(&mut self, a: &Matrix) -> Check<bool> {
+        // An equilibrated scalar pivot needs no sparse factorization.
+        if a.dim() <= 1 {
+            return Ok(a.dim() == 0 || (a.get(0, 0).is_finite() && a.get(0, 0) != 0.));
+        }
+        self.reserve()?;
+        Ok(solve(a, &mut vec![0.; a.dim()]).is_ok())
+    }
 }
 
 type Row = BTreeMap<usize, f64>;
@@ -139,21 +158,26 @@ fn eliminate(a: &Matrix, carry: Option<&Matrix>) -> Check<Matrix> {
     Ok(aa)
 }
 
-fn pencil(j: &Matrix, c: &Matrix) -> Check<bool> {
+fn pencil(j: &Matrix, c: &Matrix, budget: &mut Budget) -> Check<bool> {
     for alpha in PENCIL_RATES {
         let mut a = Matrix::new(j.dim());
         a.add_scaled(j, 1.);
         a.add_scaled(c, alpha);
-        if !full_rank(&a) {
+        if !budget.full_rank(&a)? {
             return Err("singular projected DC pencil");
         }
     }
-    Ok(!full_rank(&eliminate(c, Some(j))?))
+    Ok(!budget.full_rank(&eliminate(c, Some(j))?)?)
 }
 
+#[cfg(test)]
 fn descriptor(j: &Matrix, c: &Matrix, inductive: bool) -> Check<Report> {
+    classify(j, c, inductive, &mut Budget(u64::MAX))
+}
+
+fn classify(j: &Matrix, c: &Matrix, inductive: bool, budget: &mut Budget) -> Check<Report> {
     let mut report = Report::default();
-    if full_rank(j) && !inductive {
+    if budget.full_rank(j)? && !inductive {
         return Ok(report);
     }
     // A block must be independent in both operators. A capacitor can
@@ -185,7 +209,7 @@ fn descriptor(j: &Matrix, c: &Matrix, inductive: bool) -> Check<Report> {
             a
         };
         let g = block(j);
-        if !full_rank(&g) {
+        if !budget.full_rank(&g)? {
             let k = eliminate(&g, None)?.dim();
             report.open += k;
             if report.open > MAX_OPEN {
@@ -194,13 +218,13 @@ fn descriptor(j: &Matrix, c: &Matrix, inductive: bool) -> Check<Report> {
             if k == 0 {
                 return Err("uncertified DC pivot");
             }
-            report.index_two |= pencil(&g, &block(c))?;
+            report.index_two |= pencil(&g, &block(c), budget)?;
         } else if inductive {
             // An L/I cutset may have a nonsingular DC Jacobian but a
             // deficient algebraic block. A regular pencil is a warning.
             let cap = block(c);
-            if !full_rank(&eliminate(&cap, Some(&g))?) {
-                report.index_two |= pencil(&g, &cap)?;
+            if !budget.full_rank(&eliminate(&cap, Some(&g))?)? {
+                report.index_two |= pencil(&g, &cap, budget)?;
             }
         }
         for &i in ids {
@@ -219,9 +243,19 @@ struct Cut {
     magnitude: f64,
     // A vanished derivative of a nonlinear device is not a KCL identity.
     active: bool,
+    // Sum of the omitted, individually identified off-junction pivots.
+    // None distinguishes a genuine passive cut from a zero-GMIN MOS.
+    cutoff: Option<f64>,
 }
 
 impl Cut {
+    fn conserved(&self) -> bool {
+        let current = self.external + self.tail;
+        current.is_finite()
+            && self.magnitude.is_finite()
+            && current.abs() <= 64. * f64::EPSILON * self.magnitude
+    }
+
     fn inject(&mut self, current: f64) {
         let (hi, lo) = crate::linear::two_sum(self.external, current);
         self.external = hi;
@@ -236,10 +270,23 @@ impl Cut {
     }
 }
 
+pub(super) fn native_mos(model: &str) -> bool {
+    use zams_osdi::mos::{is_bsim3, is_bsim4, is_psp103};
+    is_bsim3(model) || is_bsim4(model) || is_psp103(model)
+}
+
 // Discover strong conducting groups before assembly. On a weak cut sum
 // *only* crossing branch stamps. A 1 S internal branch must never enter
 // the sum that determines a 1 fS common-mode pivot.
-fn cuts(c: &Circuit, t: f64, terms: DcTerms, x: &[f64], j: &Matrix, p: &VoltageForest) -> Vec<Cut> {
+fn cuts(
+    c: &Circuit,
+    t: f64,
+    terms: DcTerms,
+    x: &[f64],
+    j: &Matrix,
+    p: &VoltageForest,
+    quasi: bool,
+) -> Vec<Cut> {
     let n = x.len();
     let mut sets = Components::new(n + 1);
     let mut first = vec![None; p.dim];
@@ -362,11 +409,35 @@ fn cuts(c: &Circuit, t: f64, terms: DcTerms, x: &[f64], j: &Matrix, p: &VoltageF
         }
     }
     let mut w = c.workspace.lock().unwrap();
-    for (dev, stamp) in c.core.devices.iter().zip(&w.prepared) {
+    for (index, (dev, stamp)) in c.core.devices.iter().zip(&w.prepared).enumerate() {
         let pins = dev.0.nodes();
+        // Only a registered channel in cutoff can expose a diffusion.
+        // Never classify a small resistor or an arbitrary vanishing
+        // nonlinear derivative as an open circuit.
+        let off = quasi
+            .then(|| {
+                let group = &c.core.mos1_group;
+                let k = group.binary_search_by_key(&index, |e| e.0).ok()?;
+                let m = &group[k].1;
+                (m.overdrive(x) <= 0. && m.gmin <= c.core.gmin).then_some(m)
+            })
+            .flatten();
         for (i, &node) in pins.iter().enumerate() {
             if let Some(k) = id(node) {
                 let cut = &mut groups[k];
+                if let Some(m) = off.filter(|_| matches!(i, 0 | 2)) {
+                    // Separate the model GMIN from injected current before
+                    // summation. A real body current vetoes this shortcut.
+                    let leak = m.gmin * (x[node.0] - voltage(x, pins[3]));
+                    let g = stamp.out.jf[4 * i + i];
+                    if g >= 0.
+                        && g <= c.core.gmin
+                        && (stamp.out.f[i] - leak).abs() <= 8. * f64::EPSILON * leak.abs()
+                    {
+                        *cut.cutoff.get_or_insert(0.) += g;
+                        continue;
+                    }
+                }
                 cut.inject(stamp.out.f[i]);
                 for (l, &other) in pins.iter().enumerate() {
                     cut.derivative(other, stamp.out.jf[i * pins.len() + l]);
@@ -379,13 +450,43 @@ fn cuts(c: &Circuit, t: f64, terms: DcTerms, x: &[f64], j: &Matrix, p: &VoltageF
         let mut a = j.clone();
         a.entries_mut().iter_mut().for_each(|e| e.1 = 0.);
         native.resist(&mut a, &mut vec![0.; n], None);
-        for &i in c.core.layouts.iter().flat_map(|l| l.rows()) {
-            if let Some(k) = at[i] {
-                groups[k].active = true;
+        let mut mos = vec![false; n];
+        for (instance, (layout, (recipe, _))) in
+            c.core.layouts.iter().zip(c.core.recipes.iter()).enumerate()
+        {
+            let model = quasi && native_mos(&recipe.model);
+            let pins = model.then(|| c.osdi_mos_terminals(instance)).flatten();
+            for &i in layout.rows() {
+                if let Some(k) = at[i] {
+                    let eligible = model
+                        && (pins.is_some_and(|[d, _, s, _]| d.0 == i || s.0 == i)
+                            || layout.internal_rows().any(|r| r == i));
+                    groups[k].active |= !eligible;
+                    mos[i] |= eligible;
+                }
             }
         }
         for (i, &k) in at[..n].iter().enumerate() {
             if let Some(k) = k {
+                // For native MOS rows require a passive junction stencil
+                // and zero affine current, even below global ABSTOL.
+                let g = a.get(i, i);
+                if mos[i] && g >= 0. && g <= c.core.gmin {
+                    let mut sum = Cut::default();
+                    sum.inject(native.f[i]);
+                    let mut crossing = 0.;
+                    for &(l, v) in a.row(i) {
+                        if l != i {
+                            crossing += if v > 0. { f64::INFINITY } else { -v };
+                        }
+                        sum.inject(-v * x[l]);
+                    }
+                    if crossing <= g && sum.conserved() {
+                        *groups[k].cutoff.get_or_insert(0.) += g;
+                        continue;
+                    }
+                }
+                groups[k].active |= mos[i];
                 groups[k].inject(native.f[i]);
                 for &(l, v) in a.row(i) {
                     groups[k].derivative(Node(l), v);
@@ -394,6 +495,9 @@ fn cuts(c: &Circuit, t: f64, terms: DcTerms, x: &[f64], j: &Matrix, p: &VoltageF
         }
     }
     groups.retain_mut(|cut| {
+        if cut.cutoff.is_some_and(|g| g > c.core.gmin || cut.active) {
+            return false;
+        }
         cut.tangent.retain(|_, g| *g != 0.);
         // Singletons already have a directly stamped row. Keep their
         // open cuts to test conservation below the global current floor.
@@ -443,7 +547,67 @@ fn certify_storage(open: &[&Cut], cap: &Matrix) -> Check<()> {
         .map_err(|_| "unphysical open-mode storage")
 }
 
+pub(super) struct Mode {
+    nodes: Vec<usize>,
+    target: f64,
+    pub(super) cutoff: bool,
+}
+
+impl Mode {
+    pub(super) fn passive(group: &charge_closure::Component) -> Self {
+        Self {
+            nodes: group.nodes.iter().map(|n| n.0).collect(),
+            target: group.q_neutral,
+            cutoff: false,
+        }
+    }
+
+    pub(super) fn index(&self) -> usize {
+        self.nodes[0]
+    }
+
+    // One Coulomb equation per mode. Rebuild the derivative from the
+    // current physical capacitance, never from the pseudo-time tangent.
+    pub(super) fn stamp(
+        &self,
+        x: &[f64],
+        q: &[f64],
+        cap: &Matrix,
+        j: &mut Matrix,
+        f: &mut [f64],
+    ) -> bool {
+        let i = self.index();
+        let row = charge_row(cap, &self.nodes);
+        let scale = self.target.abs()
+            + row
+                .iter()
+                .map(|(&k, v)| v.abs() * (1. + x[k].abs()))
+                .sum::<f64>();
+        f[i] = summed_kcl(&self.nodes, q, &[]) - self.target;
+        j.replace_row(i, row.into_iter().collect());
+        f[i].is_finite() && scale.is_finite() && f[i].abs() <= 1e-8 * scale
+    }
+}
+
 pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Report> {
+    probe(c, t, x, terms, &mut Budget(u64::MAX))?.verdict
+}
+
+// A polish can use the correction of a rejected point, never its
+// verdict. The accepted point gets a fresh, independent CLEAN audit.
+pub(super) struct Probe {
+    pub(super) modes: Vec<Mode>,
+    pub(super) dx: Vec<f64>,
+    pub(super) verdict: Check<Report>,
+}
+
+pub(super) fn probe(
+    c: &Circuit,
+    t: f64,
+    x: &[f64],
+    terms: DcTerms,
+    budget: &mut Budget,
+) -> Check<Probe> {
     let p = VoltageForest::new(c, t, terms)
         .map_err(|_| "invalid ideal voltage forest or source cycle")?;
     if !crate::linear::all_finite(&p.offset) {
@@ -464,12 +628,12 @@ pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Rep
     {
         return Err("unbalanced clean KCL or KVL");
     }
-    let (mut j, mut f) = {
+    let f = {
         let w = c.workspace.lock().unwrap();
         if w.mode.limit || w.limited || w.used_probe_jacobian || w.used_probe_residual {
             return Err("limited or bypassed clean stamp");
         }
-        (w.matrix.clone(), w.newton_scratch.flow.r.clone())
+        w.newton_scratch.flow.r.clone()
     };
     c.check_island_charge(x)
         .map_err(|_| "unbalanced island charge")?;
@@ -478,16 +642,59 @@ pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Rep
     if !crate::linear::all_finite(&flow) {
         return Err("non-finite voltage tree current");
     }
-    let mut jp = p.project_jacobian(&j);
-    let mut cp = p.project_cap(&cap);
-    let cuts = cuts(c, t, terms, x, &j, &p);
+    let mut verify = |quasi| {
+        let mut system = c.workspace.lock().unwrap().matrix.clone();
+        let cuts = cuts(c, t, terms, x, &system, &p, quasi);
+        let mut dx = f.clone();
+        let (report, modes) = project(c, &p, &cuts, &cap, &mut system, &mut dx, budget)?;
+        let mut neutral = true;
+        for mode in &modes {
+            neutral &= mode.stamp(x, &q, &cap, &mut system, &mut dx);
+        }
+        budget.reserve()?;
+        solve(&system, &mut dx)?;
+        let verdict = if neutral {
+            check_step(c, x, &dx).map(|()| report)
+        } else {
+            Err("unbalanced neutral charge")
+        };
+        Ok(Probe { modes, dx, verdict })
+    };
+    // A small pivot alone never overrides a resolved DC equation.
+    // Reconsider rank only if the physical residual passed and the
+    // unregularized correction or null-mode certificate failed.
+    let result = verify(false);
+    if matches!(
+        &result,
+        Ok(Probe {
+            verdict: Err("clean Newton correction exceeds tolerance"),
+            ..
+        }) | Err("uncertified DC null mode")
+    ) && (!c.core.mos1_group.is_empty() || c.traits().osdi)
+    {
+        return verify(true);
+    }
+    result
+}
+
+fn project(
+    c: &Circuit,
+    p: &VoltageForest,
+    cuts: &[Cut],
+    cap: &Matrix,
+    j: &mut Matrix,
+    f: &mut [f64],
+    budget: &mut Budget,
+) -> Check<(Report, Vec<Mode>)> {
+    let mut jp = p.project_jacobian(j);
+    let mut cp = p.project_cap(cap);
     let mut open = Vec::new();
-    for cut in &cuts {
+    for cut in cuts {
         let i = cut.nodes[0];
         let k = p.column[i].ok_or("invalid projected cut")?;
         let current = cut.external + cut.tail;
         if cut.tangent.is_empty() {
-            if !current.is_finite() || current.abs() > 64. * f64::EPSILON * cut.magnitude {
+            if !cut.conserved() {
                 return Err("external current into open island");
             }
             if cut.active && !c.is_charge_row(i) {
@@ -509,41 +716,42 @@ pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Rep
         // Apply the same left row operation to C even when the only
         // physical storage is on a different node of the component.
         jp.replace_row(k, project(&cut.tangent));
-        cp.replace_row(k, project(&charge_row(&cap, &cut.nodes)));
+        cp.replace_row(k, project(&charge_row(cap, &cut.nodes)));
         if !cut.tangent.is_empty() {
             j.replace_row(i, cut.tangent.iter().map(|(&l, &v)| (l, v)).collect());
             f[i] = current;
         }
     }
-    let report = descriptor(&jp, &cp, c.has_inductors())?;
+    let report = classify(&jp, &cp, c.has_inductors(), budget)?;
     if report.open != open.len() {
         return Err("uncertified DC null mode");
     }
     if !open.is_empty() {
-        certify_storage(&open, &cap)?;
+        certify_storage(&open, cap)?;
     }
-    for cut in open {
-        let i = cut.nodes[0];
-        let target = c
-            .charge_closure
-            .as_ref()
-            .and_then(|plan| plan.components.iter().find(|g| g.nodes[0].0 == i))
-            .map_or(0., |group| group.q_neutral);
-        let row = charge_row(&cap, &cut.nodes);
-        let scale = target.abs()
-            + row
-                .iter()
-                .map(|(&k, v)| v.abs() * (1. + x[k].abs()))
-                .sum::<f64>();
-        f[i] = summed_kcl(&cut.nodes, &q, &[]) - target;
-        if !f[i].is_finite() || f[i].abs() > 1e-8 * scale {
-            return Err("unbalanced neutral charge");
-        }
-        j.replace_row(i, row.into_iter().collect());
+    if report.index_two && open.iter().any(|cut| cut.cutoff.is_some()) {
+        return Err("quasi-island requires an index-one DC pencil");
     }
-    solve(&j, &mut f)?;
-    check_step(c, x, &f)?;
-    Ok(report)
+    let modes = open
+        .into_iter()
+        .map(|cut| {
+            let target = c
+                .charge_closure
+                .as_ref()
+                .and_then(|plan| {
+                    plan.components
+                        .iter()
+                        .find(|g| g.nodes[0].0 == cut.nodes[0])
+                })
+                .map_or(0., |group| group.q_neutral);
+            Mode {
+                nodes: cut.nodes.clone(),
+                target,
+                cutoff: cut.cutoff.is_some(),
+            }
+        })
+        .collect();
+    Ok((report, modes))
 }
 
 fn check_step(c: &Circuit, x: &[f64], f: &[f64]) -> Check<()> {
