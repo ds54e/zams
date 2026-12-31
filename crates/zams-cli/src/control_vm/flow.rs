@@ -77,6 +77,43 @@ impl Flow {
             stack: vec![],
         })
     }
+
+    // Device reads need a live bias solution. Use the paired loop bounds
+    // even when the solve precedes the foreach that consumes its plot.
+    pub fn bind_devices(&self, program: &[(SourceLine, String)], vm: &mut State) -> Result<()> {
+        let mut loops = Vec::new();
+        let mut budget = Budget::default();
+        for (pc, (origin, text)) in program.iter().enumerate() {
+            let (cmd, args) = cards::split(text);
+            let reads = match cards::lowercase(cmd).as_ref() {
+                "foreach" => {
+                    let (name, list) = cards::split(args);
+                    loops.push((self.target[pc], name, list));
+                    continue;
+                }
+                "end" if loops.last().is_some_and(|&(end, ..)| end == pc) => {
+                    loops.pop();
+                    continue;
+                }
+                "print" | "let" | "wrdata" | "write" | "meas" | "measure" | "if" | "while"
+                | "dowhile" => args,
+                // An edit target such as @{$n}[w] is not a device read.
+                "alter" | "altermod" | "alterparam" => split_alter(args).1,
+                _ => continue,
+            };
+            for part in reads.split('@').skip(1) {
+                if let Some((device, _)) = part.split_once(']') {
+                    if device.contains('[') && !device.contains(char::is_whitespace) {
+                        let label = format!("@{}]", device.to_ascii_lowercase());
+                        vm.bind_device(label, &loops, &mut budget)
+                            .map_err(|e| format!("{origin}: .control {text}: {e}"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Check both arms of data-dependent branches. Literal predicates
     // are known before solving, so do not bind analyses in the other arm.
     pub fn select(control: &mut cards::ControlState) -> Result<BTreeSet<cards::IncludeSite>> {
@@ -527,6 +564,57 @@ pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
 }
 
 impl State {
+    fn bind_device(
+        &mut self,
+        label: String,
+        loops: &[(usize, &str, &str)],
+        budget: &mut Budget,
+    ) -> Result<()> {
+        if !label.contains('$') {
+            self.devices.insert(label);
+            return Ok(());
+        }
+        // Only vary names used by this probe. Repeated references share
+        // one value and an inner loop shadows the outer binding.
+        let mut bindings = BTreeMap::new();
+        let mut count = 1usize;
+        for tail in label.split('$').skip(1) {
+            let name = substitution_name(tail, false);
+            if bindings.contains_key(name) {
+                continue;
+            }
+            let Some((_, _, list)) = loops
+                .iter()
+                .rev()
+                .find(|(_, key, _)| key.eq_ignore_ascii_case(name))
+            else {
+                // Leave runtime-only substitutions to the consumer. A
+                // template is never a valid RAW observable.
+                return Ok(());
+            };
+            let values = crate::front::tokens(list)?;
+            count = count.saturating_mul(values.len());
+            crate::limits::points("control device probes", count)?;
+            bindings.insert(name, values);
+        }
+        // Reuse command expansion for both $name and {$name}. These
+        // temporary bindings are discarded before the program runs.
+        for mut i in 0..count {
+            for (&name, values) in &bindings {
+                self.strings
+                    .insert(name.into(), values[i % values.len()].into());
+                i /= values.len();
+            }
+            let probe = self.expand(&label)?;
+            budget.reserve(0, 1, probe.len())?;
+            if !probe.contains('$') {
+                self.devices.insert(probe.to_ascii_lowercase());
+            }
+        }
+        self.strings.clear();
+        Ok(())
+    }
+
     // A sweep shares its program counter and circuit edits. Compare the
     // actual decision (including substitutions) before committing either.
     // Keep the current plot's provenance without requiring identical

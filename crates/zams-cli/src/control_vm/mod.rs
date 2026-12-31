@@ -536,11 +536,18 @@ impl Data {
     }
 }
 
+fn substitution_name(text: &str, vector: bool) -> &str {
+    let len = text
+        .bytes()
+        .take_while(|c| {
+            c.is_ascii_alphanumeric() || *c == b'_' || (vector && matches!(*c, b'.' | b'#'))
+        })
+        .count();
+    &text[..len]
+}
+
 impl State {
     fn new(batch: bool, program: &[(SourceLine, String)]) -> Self {
-        // Device asks need a live bias solution. Bind them before the
-        // solver drops the circuit, using the same sampler as .save.
-        let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
         let mut four_commands = BTreeSet::new();
         let mut probe_choices = BTreeMap::<String, BTreeSet<String>>::new();
@@ -594,20 +601,6 @@ impl State {
                     tran_commands.insert(args.to_owned());
                 }
             }
-            let reads = match cmd.as_str() {
-                "print" | "let" | "wrdata" | "write" | "meas" | "measure" | "if" | "while"
-                | "dowhile" => args,
-                // An edit target such as @{$n}[w] is not a device read.
-                "alter" | "altermod" | "alterparam" => flow::split_alter(args).1,
-                _ => continue,
-            };
-            for part in reads.split('@').skip(1) {
-                if let Some((device, _)) = part.split_once(']') {
-                    if device.contains('[') && !device.contains(char::is_whitespace) {
-                        devices.insert(format!("@{}]", device.to_ascii_lowercase()));
-                    }
-                }
-            }
         }
         Self {
             budget: Default::default(),
@@ -641,7 +634,7 @@ impl State {
             ascii: false,
             append: false,
             wr: Default::default(),
-            devices,
+            devices: BTreeSet::new(),
             tran_commands,
             four_commands,
             probe_choices,
@@ -1198,13 +1191,8 @@ impl State {
         while let Some((before, tail)) = rest.split_once('$') {
             let vector = tail.starts_with('&');
             let name = tail.strip_prefix('&').unwrap_or(tail);
-            let mut end = name
-                .bytes()
-                .take_while(|c| {
-                    c.is_ascii_alphanumeric() || *c == b'_' || (vector && matches!(*c, b'.' | b'#'))
-                })
-                .count();
-            let base = &name[..end];
+            let base = substitution_name(name, vector);
+            let mut end = base.len();
             // Keep the whole probe and any following sample index. Stop at
             // the matching delimiter so surrounding expression syntax stays intact.
             if vector && end > 0 {
@@ -1966,6 +1954,7 @@ pub(super) fn execute(
         vm.budget = budget;
         vm.raw_budget = raw_budget;
         let flow = flow::Flow::compile(script)?;
+        flow.bind_devices(script, &mut vm)?;
         let mut session = Session {
             active: active.as_ref(),
             implicit_at: plan.cases[index]

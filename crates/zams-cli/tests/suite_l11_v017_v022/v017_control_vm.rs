@@ -875,6 +875,41 @@ quit
 }
 
 #[test]
+fn issue_1620_foreach_device_and_parameter_probes_are_bound_before_analysis() {
+    let b = Bench::new();
+    let deck = "device table
+Vd d 0 1.8
+Vg g 0 0.9
+Rd d x 1k
+M1 x g 0 0 nm w=10u l=1u
+M2 x g 0 0 nm w=20u l=1u
+.model nm nmos level=1 vto=0.5 kp=100u lambda=0.05
+.control
+op
+foreach n m1 m2
+  foreach p id gm gds
+    print @{$n}[$p]
+  end
+end
+tran 1n 10n
+foreach n m1 m2
+  let i = @{$n}[id]
+  print i[3]
+end
+.endc
+.end";
+    let out = b.run(deck);
+    let currents = printed(&out, "i[3]");
+    assert_eq!(currents.len(), 2);
+    for (name, current) in ["m1", "m2"].into_iter().zip(currents) {
+        let id = printed(&out, &format!("@{name}[id]"))[0];
+        assert!((current - id).abs() < 1e-12, "{out}");
+        assert!(printed(&out, &format!("@{name}[gm]"))[0] > id, "{out}");
+        assert!(printed(&out, &format!("@{name}[gds]"))[0] > 0., "{out}");
+    }
+}
+
+#[test]
 fn device_asks_and_complex_expressions_share_the_evaluator() {
     let b = Bench::new();
     b.run(
