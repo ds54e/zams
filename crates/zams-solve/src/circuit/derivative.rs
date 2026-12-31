@@ -93,8 +93,12 @@ impl CircuitBuilder {
             return None;
         }
         let path = self.prescribed_path(p, n)?;
-        let &[(index, sign)] = path.as_slice() else { return None };
-        let Source::Pwl(points) = &self.sources[index].2 else { return None };
+        let &[(index, sign)] = path.as_slice() else {
+            return None;
+        };
+        let Source::Pwl(points) = &self.sources[index].2 else {
+            return None;
+        };
         if self.source_bias.get(index).is_some_and(Option::is_some)
             || points.windows(2).any(|w| w[0].0 >= w[1].0)
         {
@@ -126,9 +130,9 @@ impl CircuitBuilder {
         self.stamp_vccs(row, GROUND, row, GROUND, 1.);
         let law = move |time, limit| match limit {
             SourceLimit::Dc => (0., Some(0.)),
-            SourceLimit::Incoming { onset: Some(td), .. } if time >= td => {
-                rate(td.next_down(), SourceLimit::Normal)
-            }
+            SourceLimit::Incoming {
+                onset: Some(td), ..
+            } if time >= td => rate(td.next_down(), SourceLimit::Normal),
             _ => rate(time, limit),
         };
         self.prescribed_rates.push(binding);
@@ -206,7 +210,9 @@ impl CircuitBuilder {
             device: self.devices.len(),
             ports: ports.into(),
         };
-        Some(self.stamp_rate(binding, move |t, limit| (inputs.eval(t, limit, &evaluate), None)))
+        Some(self.stamp_rate(binding, move |t, limit| {
+            (inputs.eval(t, limit, &evaluate), None)
+        }))
     }
 
     /// Land on a continuous source law's slope changes, including clamps
@@ -262,7 +268,9 @@ impl Inputs {
         let (values, rates) = data.split_at_mut(self.0.len());
         for (i, path) in self.0.iter().enumerate() {
             for (sign, wave) in path {
-                let (time, value) = limit.pwl_sample(wave, t).unwrap_or_else(|| (t, wave.value(t)));
+                let (time, value) = limit
+                    .pwl_sample(wave, t)
+                    .unwrap_or_else(|| (t, wave.value(t)));
                 values[i] += sign * value;
                 rates[i] += sign * wave.slope(time);
             }

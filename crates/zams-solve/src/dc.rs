@@ -1326,7 +1326,7 @@ impl Circuit {
                 && !w.limited
                 && alpha == 1.
                 && self.search_balanced(&flow.r, &flow.scale))
-                .then(|| self.bsim4_terminal_norm(&flow.r, r));
+            .then(|| self.bsim4_terminal_norm(&flow.r, r));
             let mut storage_failure = None;
             let mut uphill = None;
             for attempt in 0..32 {
@@ -2848,7 +2848,9 @@ impl Circuit {
                         watchdog: Watchdog::AccessKcl,
                         ..search.terms
                     };
-                    if let Ok(root) = self.record_stage("bsim4_access", || search.newton(guess, retry)) {
+                    if let Ok(root) =
+                        self.record_stage("bsim4_access", || search.newton(guess, retry))
+                    {
                         if self.dc_balanced(t, &root, terms)? {
                             return Ok(root);
                         }

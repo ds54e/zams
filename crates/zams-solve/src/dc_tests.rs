@@ -808,7 +808,12 @@ fn dc_roundoff_on_high_voltage_series_resistors_keeps_net_kcl() -> Result<()> {
             1.08e6,
             47.4e-6,
         ),
-        ("V1 a 0 3300\nR1 a out 100u\nRL out 0 1g", 3300., 1e9, 100e-6),
+        (
+            "V1 a 0 3300\nR1 a out 100u\nRL out 0 1g",
+            3300.,
+            1e9,
+            100e-6,
+        ),
     ] {
         let c = crate::parse_netlist(deck)?;
         let mut x = c.dc(0., &Backend::Auto)?;
@@ -4546,7 +4551,10 @@ MAR blb wl qb 0 nm w=0.5u l=0.15u
             let idd = x[c.branch("vdd").unwrap().0];
             // ngspice-47 reference for #1440. Both nodes move off the hinted rails.
             assert!((lo - 1.101_840_78e-9).abs() < 1e-15, "{low} = {lo:e}");
-            assert!((hi - 1.799_999_989_694_085).abs() < 1e-14, "{high} = {hi:e}");
+            assert!(
+                (hi - 1.799_999_989_694_085).abs() < 1e-14,
+                "{high} = {hi:e}"
+            );
             assert!((idd + 5.400_059_63e-12).abs() < 1e-18, "i(vdd) = {idd:e}");
             Ok(x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
         };

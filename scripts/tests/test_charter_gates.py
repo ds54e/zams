@@ -711,6 +711,7 @@ class WorkspaceLock(GateTest):
         self.copy_workspace()
         self.copy("arch/track-locks.toml")
         self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write("crates/zams-pattern/src/lib.rs", "#![forbid(unsafe_code)]")
         self.base = self.commit()
         self.lock = (self.repo / "Cargo.lock").read_text()
 
@@ -783,6 +784,7 @@ class TrackLocks(GateTest):
         self.copy_workspace()
         self.copy("arch/track-locks.toml")
         self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.write("crates/zams-pattern/src/lib.rs", "#![forbid(unsafe_code)]")
         self.write(SOLVE + "condense.rs", "fn old() {}")
         self.base = self.commit()
 

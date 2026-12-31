@@ -8,6 +8,9 @@ pub mod manifest;
 #[cfg(test)]
 pub mod mock;
 pub mod noise;
+mod spectre_comments;
+#[doc(hidden)]
+pub use spectre_comments::spectre_line;
 pub mod time;
 pub mod types;
 

@@ -352,7 +352,7 @@ impl Circuit {
         analysis: ConstraintAnalysis,
         clamps: &[Node],
     ) -> Result<Option<StructuralSingularity>> {
-        use crate::sparse_lu::{CscPattern, match_columns};
+        use crate::sparse_lu::{match_columns, CscPattern};
         // Read symbolic support only. A device can have a zero derivative at
         // this iterate and a nonzero one at the solution.
         let csc = if analysis == ConstraintAnalysis::Jump {
@@ -1207,11 +1207,10 @@ mod tests {
             if initial == 0.5 {
                 assert!((sim?.voltage(out) - 0.5).abs() < 1e-12);
             } else {
-                assert!(
-                    sim.unwrap_err()
-                        .to_string()
-                        .contains("initial condition out")
-                );
+                assert!(sim
+                    .unwrap_err()
+                    .to_string()
+                    .contains("initial condition out"));
             }
         }
         Ok(())

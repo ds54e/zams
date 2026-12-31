@@ -39,7 +39,12 @@ fn floating_jump_follows_snapshots_and_checkpoints() -> Result<()> {
     // Scale the counterexample down so the rank-deficient projection
     // still needs recovery, but the net defect (2^-70 C) is below 1e-21 C.
     let c = 2_f64.powi(-52);
-    let mut sim = Simulator::new(dynamic_floating_circuit(c)?, Config::default(), vec![], true)?;
+    let mut sim = Simulator::new(
+        dynamic_floating_circuit(c)?,
+        Config::default(),
+        vec![],
+        true,
+    )?;
     let before = sim.snapshot()?;
     let mut untagged = Vec::new();
     sim.save_analog(&mut untagged)?;
@@ -141,9 +146,8 @@ fn isolated_pulse_load_with_an_unrelated_charge_free_device() -> Result<()> {
 
 #[test]
 fn floating_charge_components() -> Result<()> {
-    let c = crate::parse_netlist(
-        "Ca a 0 1p\nCb b 0 1p\nCw wl 0 1p\nVwl wl 0 1\nCz z 0 1p\nRx x 0 1k",
-    )?;
+    let c =
+        crate::parse_netlist("Ca a 0 1p\nCb b 0 1p\nCw wl 0 1p\nVwl wl 0 1\nCz z 0 1p\nRx x 0 1k")?;
     let n = c.initial().len();
     let [a, b, wl, z] = ["a", "b", "wl", "z"].map(|name| c.node(name).unwrap().0);
     let mut g = Matrix::new(n);
@@ -731,8 +735,7 @@ fn stiff_diode_series_kvl_preserves_current_and_thermal_noise() -> Result<()> {
                 assert!((sens.points[0].derivatives[i].re / expected - 1.).abs() < 1e-10);
             }
             let hz = [1e8];
-            let y =
-                c.map_ac_frequencies(&hz, None, workers, &Backend::Auto, |p| p.x[supply.0])?[0];
+            let y = c.map_ac_frequencies(&hz, None, workers, &Backend::Auto, |p| p.x[supply.0])?[0];
             let noise =
                 c.ranked_noise_sweep(&hz, (supply, GROUND), "v1", 4, workers, &Backend::Auto)?;
             let series = noise[0]
@@ -838,10 +841,9 @@ fn bjt_diffusion_rows_use_only_active_prime_terminals() -> Result<()> {
             ] {
                 model.set(name, value)?;
             }
-            let bjt =
-                Bjt::with_prime_nodes(crate::BjtType::Npn, pins, model, 300.15, 1., || {
-                    b.private_node()
-                })?;
+            let bjt = Bjt::with_prime_nodes(crate::BjtType::Npn, pins, model, 300.15, 1., || {
+                b.private_node()
+            })?;
             let intrinsic = bjt.nodes()[..3].to_vec();
             b.bjt(bjt);
             let c = b.build()?;
@@ -1527,14 +1529,7 @@ fn sparse_newton_reuses_compensated_residual_and_correction() -> Result<()> {
                 if direct {
                     // On the same stamp only the interior solve can skip
                     // refinement. A strict RHS must still get it below.
-                    lu.solve_csc_into(
-                        &a,
-                        &csc,
-                        &rhs,
-                        workers,
-                        &mut x,
-                        RankPolicy::InteriorNewton,
-                    )?;
+                    lu.solve_csc_into(&a, &csc, &rhs, workers, &mut x, RankPolicy::InteriorNewton)?;
                     assert_eq!(x, raw);
                 }
                 ALLOCATIONS.set(Some(0));
@@ -1824,9 +1819,15 @@ fn resistive_mos_bank_matches_raw_terminal_stamps() -> Result<()> {
         let flow = c.prepared_balance(&mut w, 0., &x)?.flow;
         w.stamp_newton(&c, 0., &x, eq, None, false);
         assert!(matrix.into_iter().eq(w.matrix.value_bits()));
-        assert!(rhs.iter().zip(&w.rhs).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(rhs
+            .iter()
+            .zip(&w.rhs)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
         let actual = c.prepared_balance(&mut w, 0., &x)?.flow;
-        assert!(flow.iter().zip(actual).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(flow
+            .iter()
+            .zip(actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     Ok(())
 }
@@ -1853,14 +1854,16 @@ fn small_mos_stage_matches_full_newton_and_rejects_device_charge() -> Result<()>
         for v in [0.4, -0.02] {
             let x = [1., v, 0.];
             let history = [0., v, 0.];
-            let (expected, full) = c.newton(
-                t,
-                &x,
-                Equation::Transient(k, &history),
-                &Backend::Auto,
-                &mut None,
-                &AtomicBool::new(false),
-            ).map_err(|e| e.cause)?;
+            let (expected, full) = c
+                .newton(
+                    t,
+                    &x,
+                    Equation::Transient(k, &history),
+                    &Backend::Auto,
+                    &mut None,
+                    &AtomicBool::new(false),
+                )
+                .map_err(|e| e.cause)?;
             let stage = c.mos_stage(t, &x, k, &history);
             if cap != 0. {
                 assert!(stage.is_none());
@@ -2353,7 +2356,9 @@ fn source_edge_time_counts_starts_before_stop_without_clipping() -> Result<()> {
 #[test]
 fn issue_2099_single_shot_pulse_returns_low_after_seven_ns() -> Result<()> {
     let c = crate::parse_netlist("V1 p 0 PULSE(0 1 0 1n 1n 5n)")?;
-    let Source::Pulse(pulse) = c.core.sources[0].2 else { unreachable!() };
+    let Source::Pulse(pulse) = c.core.sources[0].2 else {
+        unreachable!()
+    };
     for period in [pulse.period, f64::INFINITY] {
         let p = PulseWaveform { period, ..pulse };
         assert_eq!(p.fall_end(), p.rise + p.width + p.fall);
@@ -2547,10 +2552,7 @@ fn coincident_pulse_end_merges_three_source_rc_corner() -> Result<()> {
 
 #[test]
 fn coincident_periodic_and_delayed_edges_preserve_triangle_current() -> Result<()> {
-    for clock in [
-        "Vc c 0 PWL(0 0 8.5n 1 42.5n 1 51n 0 85n 0) R=0",
-        "",
-    ] {
+    for clock in ["Vc c 0 PWL(0 0 8.5n 1 42.5n 1 51n 0 85n 0) R=0", ""] {
         let text = format!(
             "Triangle and unrelated clocks
              Vt t 0 PULSE(0 1 0 42.5n 42.5n 0 85n)
@@ -2742,8 +2744,7 @@ fn empty_bridge_ticks_allocate_nothing() {
             ordinal: 0,
         },
     );
-    let sim =
-        Simulator::new(b.build().unwrap(), Config::default(), vec![guard], false).unwrap();
+    let sim = Simulator::new(b.build().unwrap(), Config::default(), vec![guard], false).unwrap();
     let mut bridge = AnalogSolverBridge::new(sim, 1., 8).unwrap();
     let Certification::Clear(proofs) = bridge.negotiate(None, 0).unwrap() else {
         panic!()
@@ -3368,11 +3369,7 @@ fn rejected_certificate_continues_newton_with_checked_solves() -> Result<()> {
     let run = |preset, inject| -> Result<_> {
         let mut b = CircuitBuilder::new();
         let mut prev = b.node("in");
-        b.voltage(
-            prev,
-            GROUND,
-            crate::Source::Pwl(vec![(0., 0.), (1e-6, 1.)]),
-        );
+        b.voltage(prev, GROUND, crate::Source::Pwl(vec![(0., 0.), (1e-6, 1.)]));
         for _ in 0..80 {
             let p = b.private_node();
             b.resistor(prev, p, 10.);

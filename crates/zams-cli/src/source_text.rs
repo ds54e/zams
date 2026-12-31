@@ -342,7 +342,7 @@ fn check_record(
     let error = match std::str::from_utf8(line) {
         Ok(text) => {
             if c_comments {
-                let _ = zams_solve::SpiceTemplate::spectre_line(text, block, 1);
+                let _ = crate::spectre_line(text, block, 1);
             }
             return Ok(());
         }
@@ -369,7 +369,7 @@ fn check_record(
                     marked.push('\0');
                 }
             }
-            !zams_solve::SpiceTemplate::spectre_line(&marked, block, 1).contains('\0')
+            !crate::spectre_line(&marked, block, 1).contains('\0')
         }
     };
     let title = first && prefix.first().is_some_and(u8::is_ascii_alphabetic);

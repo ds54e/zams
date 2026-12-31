@@ -98,7 +98,7 @@ class WorkspaceGraph(GateTest):
         try:
             os.chdir(self.repo)
             members, _, _ = workspace_graph()
-            totals = census(members, base or self.base)
+            totals = census(members, base or self.base, None, False)
             if base is None:
                 verify_head(totals)
         finally:
@@ -211,8 +211,6 @@ class WorkspaceGraph(GateTest):
     def test_lock_layout_does_not_change_package_identity(self):
         # Declared additions use the semantic pin budget beyond the G1 layout.
         self.package("zams-ir")
-        with (self.repo / "Cargo.lock").open("a") as out:
-            out.write('\n[[package]]\nname = "zams-ir"\nversion = "1"\n')
         lock = (self.repo / "Cargo.lock").read_text()
         for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text"):
             self.write("Cargo.lock", change)

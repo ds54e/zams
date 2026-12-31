@@ -228,7 +228,7 @@ fn digital_edges_share_the_analog_triangle_corner() -> Result<()> {
     for i in 1..20 {
         let tick = PhysTime::at(SvTick(i * 7500));
         group.advance(tick)?;
-        let (mut replay, _, _) = group.input_checkpoint(tick, &mut None)?;
+        let (mut replay, _, _) = group.input_checkpoint(tick, true, &mut None)?;
         assert!(replay.circuit.is_corner(replay.time), "{i} {}", replay.time);
         let step = replay.step(150e-9)?.0;
         assert!(step.end - step.start > 1e-16);

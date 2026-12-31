@@ -315,14 +315,23 @@ fn missing_bsim4(descriptor: &str) -> crate::api::AmsError {
 }
 
 impl CircuitBuilder {
-    pub(crate) fn model_descriptor<'a>(&self, card: &'a crate::ModelCard) -> Result<Option<(&OsdiLibrary, &'a str)>> {
+    pub(crate) fn model_descriptor<'a>(
+        &self,
+        card: &'a crate::ModelCard,
+    ) -> Result<Option<(&OsdiLibrary, &'a str)>> {
         let kind = card.model_type.as_str();
         let name = if let Some(family) = Bsim::from_card(kind, &card.numeric) {
             family.descriptor(kind, &card.numeric, &card.strings, &self.libraries)?
         } else {
-            zams_osdi::vbic_descriptor(kind, &card.numeric, |name| self.libraries.find_model(name).is_some()).unwrap_or(kind)
+            zams_osdi::vbic_descriptor(kind, &card.numeric, |name| {
+                self.libraries.find_model(name).is_some()
+            })
+            .unwrap_or(kind)
         };
-        Ok(self.libraries.find_model(name).map(|loaded| (loaded.library.as_ref(), name)))
+        Ok(self
+            .libraries
+            .find_model(name)
+            .map(|loaded| (loaded.library.as_ref(), name)))
     }
 
     /// Force the built-in quasi-static BSIM4 evaluator for subsequent BSIM4
@@ -380,12 +389,14 @@ impl CircuitBuilder {
         // must never hide an unsupported selector on the model.
         let (temp, delta) = zams_osdi::mos::take_bsim_temperature_inputs(&mut instance);
         let temp_c = temp.unwrap_or(temp_c + delta);
-        let params = bsim4_soa::checked_params(model, &instance, temp_c, tnom_c)
-            .map_err(|reason| match reason {
-                bsim4_soa::CardError::Unsupported => missing_bsim4(descriptor),
-                bsim4_soa::CardError::Invalid(key, value) => error(format!(
-                    "unsupported built-in BSIM4 card: invalid effective {key}={value}"
-                )),
+        let params =
+            bsim4_soa::checked_params(model, &instance, temp_c, tnom_c).map_err(|reason| {
+                match reason {
+                    bsim4_soa::CardError::Unsupported => missing_bsim4(descriptor),
+                    bsim4_soa::CardError::Invalid(key, value) => error(format!(
+                        "unsupported built-in BSIM4 card: invalid effective {key}={value}"
+                    )),
+                }
             })?;
         let mut digest = crate::fingerprint::Digest::new();
         digest.numbers(&[temp_c]);
@@ -1137,11 +1148,13 @@ fn thermal_capacities(arena: &mut OsdiArena, initial: &[f64], capacity: &mut [f6
 }
 
 fn bipolar_descriptor(model: &str) -> bool {
-    [zams_osdi::VBIC_GENERIC, "hicum", "mextram"].iter().any(|prefix| {
-        model
-            .get(..prefix.len())
-            .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
-    })
+    [zams_osdi::VBIC_GENERIC, "hicum", "mextram"]
+        .iter()
+        .any(|prefix| {
+            model
+                .get(..prefix.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(prefix))
+        })
 }
 
 fn nominal_warning(
@@ -1336,7 +1349,10 @@ impl Circuit {
         read: impl FnOnce(zams_osdi::InstanceEvalOutput<'_>) -> Result<()>,
     ) -> Result<()> {
         let w = self.workspace.lock().unwrap();
-        let native = w.native.as_ref().ok_or_else(|| error("no OSDI instances"))?;
+        let native = w
+            .native
+            .as_ref()
+            .ok_or_else(|| error("no OSDI instances"))?;
         let mut pool = native.pool.lock().unwrap();
         let arena = pool
             .devices
@@ -3184,7 +3200,10 @@ impl Circuit {
     /// scoped simulator options and external row mapping. Sampling it cannot
     /// change the live device history.
     pub fn osdi_probe_arena(&self, instance: usize) -> Result<OsdiArena> {
-        let (recipe, _) = self.core.recipes.get(instance)
+        let (recipe, _) = self
+            .core
+            .recipes
+            .get(instance)
             .ok_or_else(|| error(format!("unknown OSDI instance {instance}")))?;
         recipe.build()
     }
@@ -3236,12 +3255,16 @@ impl Circuit {
     pub fn osdi_mos_terminals(&self, instance: usize) -> Option<[Node; 4]> {
         let recipe = &self.core.recipes.get(instance)?.0;
         let roles = recipe.library.mos_roles(&recipe.model).ok()?;
-        roles.dgsb.iter().all(|&i| i < recipe.terminals.len()).then(|| {
-            roles.dgsb.map(|i| match recipe.terminals[i] {
-                abi::GROUND => GROUND,
-                pin => Node(pin as usize),
+        roles
+            .dgsb
+            .iter()
+            .all(|&i| i < recipe.terminals.len())
+            .then(|| {
+                roles.dgsb.map(|i| match recipe.terminals[i] {
+                    abi::GROUND => GROUND,
+                    pin => Node(pin as usize),
+                })
             })
-        })
     }
 
     /// Observe a native instance at a converged time-zero operating point.
@@ -5904,7 +5927,11 @@ impl ReducedDevicePlan {
         let mut unchanged = 0u32;
         if let Some(lanes) = vx {
             (*hits, summary.wakes) = vx::evaluate(
-                lanes, batch, request, |j| self.binding(first + j), history,
+                lanes,
+                batch,
+                request,
+                |j| self.binding(first + j),
+                history,
                 |j, out, bits, stamp| {
                     lane_bits[j] = bits;
                     if request.need_jacobian {
@@ -7385,9 +7412,11 @@ impl Layout {
             if outputs.next().is_none()
                 && pins[0] != pins[1]
                 && map.jacobian.contains(&(branch, p))
-                && map.jacobian.iter().zip(arena.reactive_entries()).all(|(&(r, c), q)| {
-                    r != branch || (!q && (c == branch || pins.contains(&c)))
-                })
+                && map
+                    .jacobian
+                    .iter()
+                    .zip(arena.reactive_entries())
+                    .all(|(&(r, c), q)| r != branch || (!q && (c == branch || pins.contains(&c))))
             {
                 voltage_switches.push((flow, pins));
             }
@@ -10716,7 +10745,9 @@ impl Native {
             .iter()
             .peekable();
         for (i, d) in self.devices.iter_mut().enumerate() {
-            let anchor = image.filter(|_| d.eligible).and_then(|s| s.anchors[i].as_ref());
+            let anchor = image
+                .filter(|_| d.eligible)
+                .and_then(|s| s.anchors[i].as_ref());
             d.limiter_bias = biases
                 .next_if(|(lane, _)| *lane == i)
                 .map(|(_, bias)| bias.clone());
@@ -18428,7 +18459,10 @@ mod tests {
         let flow = map.external_node(4).unwrap() as usize;
         let c = builder.build()?;
         // The flow row in this descriptor has a current residual.
-        assert_eq!(c.passive_linear_decomposition().active.controlled_sources, 0);
+        assert_eq!(
+            c.passive_linear_decomposition().active.controlled_sources,
+            0
+        );
         let theta = pins[2].0;
         let p = pins[0].0;
         let dim = c.initial().len();
@@ -20305,7 +20339,10 @@ mod tests {
                 waveform.extend(bsim4_waveform_bits(&sim));
             }
             let stats = sim.tral_stats();
-            assert_eq!(sim.circuit.solver_policy()?.adapter, zams_api::AdapterMode::Vx);
+            assert_eq!(
+                sim.circuit.solver_policy()?.adapter,
+                zams_api::AdapterMode::Vx
+            );
             assert!(stats.latent_hits > 0 && stats.wake_events > 0, "{stats:?}");
             waveform.extend([stats.latent_hits, stats.wake_events]);
             Ok(waveform)

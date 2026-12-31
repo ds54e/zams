@@ -928,7 +928,13 @@ fn exact_retry_success_is_counted_without_a_latch() -> Result<()> {
         c.workspace.lock().unwrap().reduced_recovery,
         ReducedRecovery::default()
     );
-    c.workspace.lock().unwrap().reduced.as_mut().unwrap().row_norms[0][0] = f64::INFINITY;
+    c.workspace
+        .lock()
+        .unwrap()
+        .reduced
+        .as_mut()
+        .unwrap()
+        .row_norms[0][0] = f64::INFINITY;
     stage()?.unwrap();
     let w = c.workspace.lock().unwrap();
     assert_eq!(w.reduced_recovery.exact_retry_succeeded, 1);
@@ -976,7 +982,13 @@ fn shamanskii_terminal_probe_certifies_without_another_jacobian() -> Result<()> 
 fn mos1_junction_charges_use_local_dc_and_reduced_newton() -> Result<()> {
     use crate::{parse_netlist, Config, Method, Simulator};
 
-    for caps in ["cj=1m", "cjsw=1e-10", "cbd=1f", "cbs=1f", "cj=1m cjsw=1e-10"] {
+    for caps in [
+        "cj=1m",
+        "cjsw=1e-10",
+        "cbd=1f",
+        "cbs=1f",
+        "cj=1m cjsw=1e-10",
+    ] {
         let deck = format!(
             "* Junctions on both polarities with a passive output ladder
 .model mn nmos level=1 vto=0.45 kp=300u lambda=0.1 {caps}
@@ -1007,17 +1019,28 @@ C3 out 0 2f"
                 ..Default::default()
             };
             let mut sim = Simulator::new(c, config, vec![], true)?;
-            assert_eq!(sim.circuit.dc_stats().scc_local_blocks > 0, reduced_newton, "{caps}");
+            assert_eq!(
+                sim.circuit.dc_stats().scc_local_blocks > 0,
+                reduced_newton,
+                "{caps}"
+            );
             assert!(sim.x[out] > 1.7);
             let mut trace = Vec::new();
             let mut timings = crate::profiling::StageTimings::default();
             while sim.time < 100e-12 {
                 timings.measure(|| sim.step(100e-12))?;
-                trace.push((sim.time.to_bits(), [d, x, y, out].map(|i| sim.x[i].to_bits())));
+                trace.push((
+                    sim.time.to_bits(),
+                    [d, x, y, out].map(|i| sim.x[i].to_bits()),
+                ));
             }
             assert!(sim.x[out] < 0.1);
             let w = sim.circuit.workspace.lock().unwrap();
-            assert_eq!(w.reduced_profile.as_ref().unwrap().active, reduced_newton, "{caps}");
+            assert_eq!(
+                w.reduced_profile.as_ref().unwrap().active,
+                reduced_newton,
+                "{caps}"
+            );
             Ok(trace)
         };
         let full = run(false, 1)?;
@@ -1027,7 +1050,11 @@ C3 out 0 2f"
             assert_eq!(t, u);
             for (&v, &w) in a.iter().zip(b) {
                 let delta = (f64::from_bits(v) - f64::from_bits(w)).abs();
-                assert!(delta <= 1e-6, "{caps} at {} s: {delta} V", f64::from_bits(*t));
+                assert!(
+                    delta <= 1e-6,
+                    "{caps} at {} s: {delta} V",
+                    f64::from_bits(*t)
+                );
             }
         }
         for workers in [4, 8] {
@@ -1110,8 +1137,7 @@ fn reduced_newton_mixed_stamps_reuse_private_inputs_across_workers() -> Result<(
         let mut input_storage = None;
         for step in 0..4 {
             history[1] = step as f64 * 1e-10;
-            let stage =
-                |c: &Circuit| c.stage(step as f64, &guess, 1., &history, &Backend::Sparse);
+            let stage = |c: &Circuit| c.stage(step as f64, &guess, 1., &history, &Backend::Sparse);
             let (expected, _) = stage(&full)?;
             let (x, _) = stage(&c)?;
             assert!(x.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-9));
@@ -1795,10 +1821,16 @@ fn reduced_rail_restart_zero_ulp() -> Result<()> {
         (256, Gear2, true),
         (256, TrBdf2, false),
     ] {
-        check_rail_restart(CircuitBuilder::new(), cells, method, weak_gate, |b, d, g| {
-            b.mos1(Mos1::new(crate::MosType::Nmos, d, g, GROUND, GROUND));
-            Ok(())
-        })?;
+        check_rail_restart(
+            CircuitBuilder::new(),
+            cells,
+            method,
+            weak_gate,
+            |b, d, g| {
+                b.mos1(Mos1::new(crate::MosType::Nmos, d, g, GROUND, GROUND));
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }
@@ -2398,8 +2430,7 @@ fn reduced_tral_indexed_endpoint_propagates_compacted_batch_failure() -> Result<
     }
     let library = crate::native::build_dir().join("endpoint_probe.osdi");
     crate::native::compile(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/support/mock_quadratic.c"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_quadratic.c"),
         &library,
         &["-DMOCK_BATCH", "-DBATCH_PROBE"],
     );
@@ -3171,7 +3202,13 @@ fn repeated_reduced_fallbacks_latch_without_changing_bits() -> Result<()> {
         new.circuit.workspace.lock().unwrap().reduced_ineligible,
         Some("reduced_fallback_latched")
     );
-    let latch = new.circuit.workspace.lock().unwrap().reduced_recovery.first_latch;
+    let latch = new
+        .circuit
+        .workspace
+        .lock()
+        .unwrap()
+        .reduced_recovery
+        .first_latch;
     assert_eq!(latch.map(|l| (l.cause, l.eta)), Some(("rank", None)));
     // Each failed stage factored the reduced matrix before giving up.
     assert_eq!(old_factors - new_factors, stages - 2);
@@ -3209,7 +3246,10 @@ fn reduced_fallback_streak_follows_every_snapshot_kind() -> Result<()> {
         let mut image = Vec::new();
         sim.save_analog(&mut image)?;
         // Images are unchanged unless there is something to record.
-        assert_eq!(image.len() - untagged.len(), if streak == 0 { 0 } else { 16 });
+        assert_eq!(
+            image.len() - untagged.len(),
+            if streak == 0 { 0 } else { 16 }
+        );
 
         let mut resumed = build()?;
         resumed.restart_analog(&image[..])?;
@@ -3482,7 +3522,11 @@ fn auto_reduction_requires_a_large_dominant_interior_within_budget() -> Result<(
         (683, 3, true, false),
     ] {
         let c = build(ports, chain, wide)?;
-        assert_eq!(ReducedMode::Auto.resolve(&c), expected, "{ports} {chain} {wide}");
+        assert_eq!(
+            ReducedMode::Auto.resolve(&c),
+            expected,
+            "{ports} {chain} {wide}"
+        );
         // Resolving must not leave a plan or an ineligibility behind.
         let w = c.workspace.lock().unwrap();
         assert!(w.reduced.is_none() && w.reduced_ineligible.is_none());
@@ -3567,7 +3611,10 @@ fn lu_updates_match_the_workspace_refactor_count_across_evictions() -> Result<()
         }
     }
     assert!(sources.contains("reduced") && sources.contains("full"));
-    assert!(sources.iter().any(|s| s.starts_with("condense")), "{sources:?}");
+    assert!(
+        sources.iter().any(|s| s.starts_with("condense")),
+        "{sources:?}"
+    );
     Ok(())
 }
 

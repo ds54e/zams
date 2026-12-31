@@ -1,6 +1,6 @@
-use std::io::Write as _;
 use crate::postmortem::{NewtonEvidence, StageFailure, TopFive};
 use crate::NortonRamp;
+use std::io::Write as _;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zams_osdi::SlotClass;
@@ -40,8 +40,8 @@ mod sweep;
 pub(crate) use sweep::retryable_prediction_error;
 pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunction};
 
-mod vsrc_forest;
 mod uic_affine;
+mod vsrc_forest;
 pub use uic_affine::UicStats;
 #[path = "circuit/capacitance.rs"]
 mod capacitance;
@@ -52,8 +52,8 @@ mod star_mesh;
 #[path = "circuit/terminal.rs"]
 mod terminal;
 mod terminal_current;
-pub use terminal_current::{Terminal, TerminalDevice};
 pub use terminal::{CapLaw, DevicePoint, Mos1Probe, Mos1Sample, Reduction, TerminalCaps};
+pub use terminal_current::{Terminal, TerminalDevice};
 #[path = "circuit_components.rs"]
 mod circuit_components;
 pub use circuit_components::{
@@ -62,12 +62,12 @@ pub use circuit_components::{
 #[path = "circuit/factors.rs"]
 mod factors;
 use factors::{CachedLinearLu, CachedNewtonLu, CachedSchur, FactorCaches, LuUpdates};
-#[path = "circuit/flux.rs"]
-mod flux;
 #[path = "circuit_fork.rs"]
 mod circuit_fork;
 #[path = "circuit_probe.rs"]
 mod circuit_probe;
+#[path = "circuit/flux.rs"]
+mod flux;
 pub use circuit_probe::probe_overrides;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "condense.rs"]
@@ -96,8 +96,9 @@ mod dc;
 #[path = "circuit/doctor.rs"]
 mod doctor;
 mod forensics;
-pub use forensics::{FailureCapture, FailureReport, FailureRow};
 pub use doctor::{ConvergenceTrace, RecoveryAttempt, Residual, RowId};
+pub use forensics::{FailureCapture, FailureReport, FailureRow};
+pub mod energy;
 #[cfg_attr(
     not(test),
     allow(
@@ -108,7 +109,6 @@ pub use doctor::{ConvergenceTrace, RecoveryAttempt, Residual, RowId};
 #[path = "osdi.rs"]
 mod osdi;
 mod thermal;
-pub mod energy;
 pub use crate::sparse_lu::ordering::SymbolicCostModel;
 pub use crate::tral::{TralArenaStats, TralConfig, TralStats};
 use crate::{
@@ -201,7 +201,11 @@ pub const SOURCE_SNAP_REL: f64 = 8. * f64::EPSILON;
 enum SourceLimit {
     Dc,
     Normal,
-    Incoming { start: f64, end: f64, onset: Option<f64> },
+    Incoming {
+        start: f64,
+        end: f64,
+        onset: Option<f64>,
+    },
     OutgoingPwl(f64),
 }
 
@@ -209,7 +213,9 @@ impl SourceLimit {
     // Return the time for the segment's slope and the exact boundary level.
     // Independent wraps can round to one stop alongside an unrelated corner.
     fn pwl_sample(self, source: &Source, t: f64) -> Option<(f64, f64)> {
-        let Source::RepeatingPwl(p) = source else { return None };
+        let Source::RepeatingPwl(p) = source else {
+            return None;
+        };
         match self {
             Self::Incoming { start, end, .. } => {
                 let (wrap, _) = p.reset_level(end)?;
@@ -1631,8 +1637,10 @@ impl CircuitBuilder {
         self.diodes.reserve(counts.diodes);
         self.diode_instances.reserve(counts.diodes);
         self.bjts.reserve(counts.bjts);
-        self.devices.reserve(counts.bjts + counts.jfets + counts.mos);
-        self.damping_devices.reserve(counts.bjts + counts.jfets + counts.mos);
+        self.devices
+            .reserve(counts.bjts + counts.jfets + counts.mos);
+        self.damping_devices
+            .reserve(counts.bjts + counts.jfets + counts.mos);
         self.sens_devices
             .reserve(counts.elements - counts.bjts - counts.resistors - counts.capacitors);
     }
@@ -2168,10 +2176,13 @@ impl CircuitBuilder {
             junctions.is_none() && self.series_branch_mode != SeriesBranchMode::SmallSignal;
         let return_ratio = self.dc_return_ratio();
         let mut pending: Vec<_> = if returns_only {
-            self.resistors.iter().filter_map(|&(p, n, r)| {
-                let (rail, _) = circuit_components::grounded_rail(p, n)?;
-                (r > 0. && rail.0 < incident.len()).then_some((rail.0, false))
-            }).collect()
+            self.resistors
+                .iter()
+                .filter_map(|&(p, n, r)| {
+                    let (rail, _) = circuit_components::grounded_rail(p, n)?;
+                    (r > 0. && rail.0 < incident.len()).then_some((rail.0, false))
+                })
+                .collect()
         } else {
             (0..incident.len()).map(|i| (i, false)).collect()
         };
@@ -2191,7 +2202,9 @@ impl CircuitBuilder {
             // with competing low-resistance paths on both ends.
             let series = junctions.is_some()
                 && self.series_branch_mode == SeriesBranchMode::Standard
-                && terms.last().is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
+                && terms
+                    .last()
+                    .is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
             let weak = if returns_only && !following {
                 Self::masks_dc_return(g(term), other, return_ratio)
             } else {
@@ -2390,7 +2403,10 @@ impl CircuitBuilder {
             && self.switches.is_empty()
             && self.smooth.is_empty()
             && self.controlled_sources == 0
-            && self.sources.iter().all(|(_, _, s)| matches!(s, Source::Dc(_)))
+            && self
+                .sources
+                .iter()
+                .all(|(_, _, s)| matches!(s, Source::Dc(_)))
         {
             for pin in self.sources.iter().flat_map(|&(p, n, _)| [p, n]) {
                 if pin != GROUND && !terminals.contains(&pin) {
@@ -2530,7 +2546,9 @@ impl CircuitBuilder {
             .names
             .values()
             .copied()
-            .filter(|n| *n != GROUND && !self.die.nodes.contains(n) && !self.shunt_exclusions.contains(n))
+            .filter(|n| {
+                *n != GROUND && !self.die.nodes.contains(n) && !self.shunt_exclusions.contains(n)
+            })
             .collect();
         nodes.sort_unstable();
         nodes.dedup();
@@ -2892,7 +2910,13 @@ impl CircuitBuilder {
 
     /// Keep a constant behavioral voltage in the KVL law without making
     /// the branch an independently sweepable source.
-    pub fn dependent_voltage_with_offset(&mut self, name: &str, p: Node, n: Node, offset: f64) -> Result<Node> {
+    pub fn dependent_voltage_with_offset(
+        &mut self,
+        name: &str,
+        p: Node,
+        n: Node,
+        offset: f64,
+    ) -> Result<Node> {
         let key = self.available_source_name(name)?;
         let branch = self.voltage(p, n, Source::Dc(offset));
         self.branches.insert(key, branch);
@@ -3405,7 +3429,10 @@ impl CircuitBuilder {
     }
     /// Attach a permanent EEnet capacitor to the return of the indicated leg.
     pub fn norton_capacitance(&mut self, id: NortonPortId, c: f64) -> Result<()> {
-        let port = self.norton_ports.get_mut(id.0).ok_or_else(|| error("unknown Norton port"))?;
+        let port = self
+            .norton_ports
+            .get_mut(id.0)
+            .ok_or_else(|| error("unknown Norton port"))?;
         if port.fixed_cap.is_some() || !c.is_finite() || c < 0. {
             return Err(error("COSIM-EE-CAP: invalid or duplicate C"));
         }
@@ -3622,9 +3649,15 @@ impl CircuitBuilder {
                 [pin, bulk]
             };
             let charge = DiodeCharge::mos_junction(
-                nodes, m.multiplier, cj, m.pb, m.mj, 0.5,
+                nodes,
+                m.multiplier,
+                cj,
+                m.pb,
+                m.mj,
+                0.5,
                 (temp + 273.15, nominal + 273.15),
-            ).map_err(|e| error(format!("invalid MOS1 junction capacitance for {name}: {e}")))?;
+            )
+            .map_err(|e| error(format!("invalid MOS1 junction capacitance for {name}: {e}")))?;
             self.register_diode_charge(charge);
         }
         Ok(self.named_mos1_at(name, m, temp, None, 0, caps.map(|c| usize::from(c != 0.))))
@@ -3709,7 +3742,9 @@ impl CircuitBuilder {
     // A compact model cannot decide whether a wired temperature port has
     // an external DC path. Resolve deferred grounds once all devices exist.
     fn ground_idle_thermal_ports(&mut self) {
-        let mut idle: std::collections::BTreeSet<Node> = self.arenas.iter()
+        let mut idle: std::collections::BTreeSet<Node> = self
+            .arenas
+            .iter()
             .flat_map(|a| &a.scatter().thermal_ground_requests)
             .map(|&id| Node(id as usize))
             .collect();
@@ -4459,7 +4494,8 @@ impl CircuitBuilder {
                     .enumerate()
                 {
                     native_storage[row as usize] |= storage_rows[start + slot];
-                    has_native_flow_storage |= class == SlotClass::Flow && storage_rows[start + slot];
+                    has_native_flow_storage |=
+                        class == SlotClass::Flow && storage_rows[start + slot];
                     let is_thermal = class == SlotClass::Thermal;
                     thermal.push(is_thermal);
                     thermal[row as usize] |= is_thermal;
@@ -6741,8 +6777,7 @@ impl ReducedProfile {
         p.schur_solve_ns += new.schur_solve_ns - old.schur_solve_ns;
         p.assemble_red_ns += new.assemble_red_ns - old.assemble_red_ns;
         p.expand_ns += new.expand_ns - old.expand_ns;
-        p.interior_refine_attempts +=
-            new.interior_refine_attempts - old.interior_refine_attempts;
+        p.interior_refine_attempts += new.interior_refine_attempts - old.interior_refine_attempts;
         p.interior_refine_recovered +=
             new.interior_refine_recovered - old.interior_refine_recovered;
         self.timings.reduce_gather_s = p.gather_b_ns as f64 * 1e-9;
@@ -6791,29 +6826,39 @@ impl ReducedProfile {
             return;
         }
         if let Some((before, after)) = self.ax_lumped_caps {
-            let _ = writeln!(std::io::stderr(), "profile ax_lumped_caps={before}->{after}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "profile ax_lumped_caps={before}->{after}"
+            );
         }
         if self.active {
             let _ = writeln!(std::io::stderr(), "profile reduced_newton_active=true");
-            let _ = writeln!(std::io::stderr(),
+            let _ = writeln!(
+                std::io::stderr(),
                 "profile probe_anchor_hits={} probe_anchor_misses={}",
-                self.probe_anchor_hits, self.probe_anchor_misses,
+                self.probe_anchor_hits,
+                self.probe_anchor_misses,
             );
         } else {
-            let _ = writeln!(std::io::stderr(),
+            let _ = writeln!(
+                std::io::stderr(),
                 "profile reduced_newton_active=false fallback_reason={}",
                 self.reason.unwrap_or("no_reduced_stage")
             );
         }
         let _ = writeln!(std::io::stderr(), "{}", self.shape_line());
         let _ = writeln!(std::io::stderr(), "{}", self.updates_line());
-        let _ = writeln!(std::io::stderr(),
+        let _ = writeln!(
+            std::io::stderr(),
             "profile frozen_endpoint_attempts={} frozen_endpoint_failed={}",
-            self.frozen_endpoint_attempts, self.frozen_endpoint_failed,
+            self.frozen_endpoint_attempts,
+            self.frozen_endpoint_failed,
         );
-        let _ = writeln!(std::io::stderr(),
+        let _ = writeln!(
+            std::io::stderr(),
             "profile reduced_recovery frozen_expand_fallback={} exact_retry_succeeded={}",
-            self.recovery.frozen_expand_fallback, self.recovery.exact_retry_succeeded,
+            self.recovery.frozen_expand_fallback,
+            self.recovery.exact_retry_succeeded,
         );
         if let Some(line) = self.recovery.latch_line() {
             let _ = writeln!(std::io::stderr(), "{line}");
@@ -7586,10 +7631,14 @@ impl ReducedNewton {
         // Certify the original RC stamps, including boundary coupling.
         let lump = circuit.reduced_newton && !matches!(modal, Some(ModalReduction::Lanczos { .. }));
         let request = modal.filter(|_| matches!(setup, LanczosSetup::Fresh));
-        let mut plan = Self::build_tangent_observed(circuit, workers, pattern, lump, shape, request)?;
+        let mut plan =
+            Self::build_tangent_observed(circuit, workers, pattern, lump, shape, request)?;
         if let Some(ModalReduction::Lanczos { .. }) = modal {
             if let LanczosSetup::Reuse(block) = std::mem::take(setup) {
-                plan.assembler.as_mut().ok_or("missing_passive_partition")?.lanczos = Some(block);
+                plan.assembler
+                    .as_mut()
+                    .ok_or("missing_passive_partition")?
+                    .lanczos = Some(block);
                 plan.mapped_history = false;
             } else if !plan.uses_lanczos() {
                 *setup = LanczosSetup::Declined;
@@ -9473,8 +9522,9 @@ impl ReducedNewton {
         // native miss. Reuse it for rollback instead of taking a second
         // copy and displacing the accepted snapshot from the pool.
         let vx_rollback = self.scratch.probe_anchor_hits != 0 && native.has_dormancy();
-        let skipped = (!vx_rollback && (self.scratch.probe_anchor_hits != 0 || native.has_latent()))
-            .then(|| native.pool.lock().unwrap().native_snapshot());
+        let skipped = (!vx_rollback
+            && (self.scratch.probe_anchor_hits != 0 || native.has_latent()))
+        .then(|| native.pool.lock().unwrap().native_snapshot());
         self.advance(1., true);
         let balance = match self.sample_endpoint(circuit, w, t, k, stage, true) {
             Ok((None, _)) if vx_rollback => {
@@ -9724,8 +9774,8 @@ impl ReducedNewton {
         // Ax and Mx can carry the boundary LU across a wider prediction
         // even with private rows. The ordinary entry stamp rebuilds the
         // private pivots and RHS before testing the live chord defect.
-        let wide_entry = circuit.reduced_newton
-            && (self.private_count == 0 || circuit.reduced_preset.is_some());
+        let wide_entry =
+            circuit.reduced_newton && (self.private_count == 0 || circuit.reduced_preset.is_some());
         let mut entry = self.carry.take().filter(|&used| {
             chords
                 && used < circuit.chord_depth
@@ -9916,7 +9966,12 @@ impl ReducedNewton {
                             w.timing.chord_solves += 1;
                             let carry = (smooth && step <= 0.01).then_some(depth + 1);
                             return Ok(self.finish_stage(
-                                circuit, w, iter + 1, metrics, balance, carry,
+                                circuit,
+                                w,
+                                iter + 1,
+                                metrics,
+                                balance,
+                                carry,
                             ));
                         }
                         // The restored bias needs a fresh correction. Do not
@@ -9982,7 +10037,9 @@ impl ReducedNewton {
             // Preserve its veto even if the replacement stamp is clean.
             let limited = probe_limits.0 || w.limited;
             let correction = probe_limits.1 || self.scratch.has_limit_correction();
-            w.newton_scratch.limited_nr.record_limits(limited, correction);
+            w.newton_scratch
+                .limited_nr
+                .record_limits(limited, correction);
             // VX restamps ordinary motion in place. A failed residual or
             // a TRAL wake revokes the chord on the first replacement stamp.
             let current = w.native.as_ref().map_or(0, |n| n.chord_wakes());
@@ -12895,9 +12952,8 @@ impl Workspace {
         let _phase = crate::profiling::Phase::Eval.enter();
         let mode = self.mode;
         let group = &core.mos1_group;
-        let check = |i: usize, d: &PreparedDevice| {
-            check_storage(&*core.devices[i].0, &d.local, &d.out)
-        };
+        let check =
+            |i: usize, d: &PreparedDevice| check_storage(&*core.devices[i].0, &d.local, &d.out);
         if group.len() < 4 {
             crate::linear::parallel(&mut self.prepared, workers, DEVICE_GRAIN, |i, d| {
                 d.evaluate(&*core.devices[i].0, t, x, mode);
@@ -13211,17 +13267,19 @@ impl Workspace {
             && matches!(eq, Equation::Transient(..));
         if resist && direct {
             // Independent evaluations, followed by the usual ordered CSC scatter.
-            if let Err(e) = crate::linear::parallel(&mut self.prepared, self.workers, DEVICE_GRAIN, |i, d| {
-                let m = &mos[i].1;
-                let bias = m.terminals.map(|node| voltage(x, node));
-                let (f, jf) = m.resist_only(&bias);
-                d.flags = Default::default();
-                d.out.f.clear();
-                d.out.f.extend_from_slice(&f);
-                d.out.jf.clear();
-                d.out.jf.extend_from_slice(&jf);
-                Ok(())
-            }) {
+            if let Err(e) =
+                crate::linear::parallel(&mut self.prepared, self.workers, DEVICE_GRAIN, |i, d| {
+                    let m = &mos[i].1;
+                    let bias = m.terminals.map(|node| voltage(x, node));
+                    let (f, jf) = m.resist_only(&bias);
+                    d.flags = Default::default();
+                    d.out.f.clear();
+                    d.out.f.extend_from_slice(&f);
+                    d.out.jf.clear();
+                    d.out.jf.extend_from_slice(&jf);
+                    Ok(())
+                })
+            {
                 self.native_error = Some(e);
                 return;
             }
@@ -14309,8 +14367,8 @@ impl Workspace {
         let dispatch_again = sparse && iter == 0 && requires_numeric_dispatch(plan, a);
         // A dense retry can promote the normal pattern mid-stage. Like a
         // new jump pattern, it needs symbolic analysis and fresh pivots.
-        let new_pattern = cache.is_none()
-            || (ordered && cache.as_ref().is_some_and(|c| &c.backend != plan));
+        let new_pattern =
+            cache.is_none() || (ordered && cache.as_ref().is_some_and(|c| &c.backend != plan));
         if sparse && (jump || new_pattern) && !requires_numeric_dispatch(plan, a) {
             if let Some(order) = order {
                 CachedNewtonLu::prepare(cache, a, plan, self.workers, order.plan(a))?;
@@ -14384,7 +14442,8 @@ impl Workspace {
                     // Consecutive Trap half steps often share k but differ
                     // in the MOS tangent. Compare the assembled columns and
                     // recertify entry pivots before reusing any of the LU.
-                    let compare = iter != 0 || self.compare_entry_columns
+                    let compare = iter != 0
+                        || self.compare_entry_columns
                         || matches!(eq, Equation::Transient(k, _) if factor.same_coefficient(k));
                     if let (Equation::Transient(k, _), Some(values), None, true) =
                         (eq, csc, active, compare)
@@ -14479,7 +14538,8 @@ impl Workspace {
                     return Ok((x, metrics));
                 }
                 // Repeat ordinary dispatch, including its sparse retry.
-            } else if cache_linear && &previous.lu.backend == plan
+            } else if cache_linear
+                && &previous.lu.backend == plan
                 && crate::linear::partition_candidate(plan, a)
             {
                 let start = Instant::now();
@@ -14500,7 +14560,8 @@ impl Workspace {
         }
         // A frozen normal stamp can reuse the same cuts and local CSC
         // schedules even when the coefficients and history both change.
-        let cache_partition = nonlinear && crate::linear::partition_candidate(plan, a)
+        let cache_partition = nonlinear
+            && crate::linear::partition_candidate(plan, a)
             && matches!(eq, Equation::Dc(_) | Equation::Transient(..))
             && self.floating.is_none();
         if cache_partition && factors.is_none() {
@@ -14839,7 +14900,8 @@ impl Circuit {
 
 impl Diode {
     fn projected_junction(&self, prepared: &[PreparedDevice]) -> Option<usize> {
-        self.charge_device.filter(|&i| prepared[i].rows == [self.p, self.n])
+        self.charge_device
+            .filter(|&i| prepared[i].rows == [self.p, self.n])
     }
 
     fn current(&self, bias: &[f64]) -> f64 {
@@ -15251,13 +15313,16 @@ impl Circuit {
     // A series stamp moves the noise injection to KVL, but power and
     // voltage measurements still refer to the physical resistor pins.
     pub(crate) fn named_resistor(&self, name: &str) -> Option<(Node, Node, f64, Option<Node>)> {
-        self.core.sens_devices.iter().find_map(|(key, device)| match device {
-            sens::Device::Resistor(i, ..) if key.eq_ignore_ascii_case(name) => {
-                let (p, n, r) = self.core.resistors[*i];
-                Some((p, n, r, self.core.resistor_branches.get(i).copied()))
-            }
-            _ => None,
-        })
+        self.core
+            .sens_devices
+            .iter()
+            .find_map(|(key, device)| match device {
+                sens::Device::Resistor(i, ..) if key.eq_ignore_ascii_case(name) => {
+                    let (p, n, r) = self.core.resistors[*i];
+                    Some((p, n, r, self.core.resistor_branches.get(i).copied()))
+                }
+                _ => None,
+            })
     }
 
     pub(crate) fn stiff_currents(&self) -> BTreeMap<(Node, Node, u64), Node> {
@@ -15392,7 +15457,9 @@ impl Circuit {
 
     pub(crate) fn reject_bjt_ptf(&self, analysis: &str) -> Result<()> {
         if self.core.has_bjt_ptf {
-            return Err(error(format!("{analysis} does not support nonzero BJT PTF")));
+            return Err(error(format!(
+                "{analysis} does not support nonzero BJT PTF"
+            )));
         }
         Ok(())
     }
@@ -16107,7 +16174,9 @@ impl Circuit {
             && core.external_devices.iter().all(|&i| {
                 let d = &core.devices[i].0;
                 d.ax_static_qr_eligible()
-                    && d.nodes().iter().all(|&n| n == GROUND || !core.current_rows[n.0])
+                    && d.nodes()
+                        .iter()
+                        .all(|&n| n == GROUND || !core.current_rows[n.0])
             })
             && !self.has_unsupported_reduced_elements()
     }
@@ -16216,7 +16285,10 @@ impl Circuit {
     /// Device index, intrinsic [gate, drain/source] nodes and initial voltage
     /// for each JFET gate junction, in gate-drain then gate-source order.
     pub fn jfet_ics(&self) -> impl ExactSizeIterator<Item = (usize, [Node; 2], f64)> + '_ {
-        self.core.jfet_ic.iter().map(|ic| (ic.device, ic.nodes(), ic.volts))
+        self.core
+            .jfet_ic
+            .iter()
+            .map(|ic| (ic.device, ic.nodes(), ic.volts))
     }
     // Only the component containing ground has an absolute voltage.
     // Walk it once, independent of source order and polarity. Explicit
@@ -16271,9 +16343,11 @@ impl Circuit {
     // ddt) can have a nonzero seed without any initial terminal voltage.
     // They must not cause supply-connected storage to be precharged.
     fn uic_terminal_bias(&self) -> bool {
-        self.core.init.iter().enumerate().any(|(i, &v)| {
-            v != 0. && self.core.private_nodes.binary_search(&Node(i)).is_err()
-        })
+        self.core
+            .init
+            .iter()
+            .enumerate()
+            .any(|(i, &v)| v != 0. && self.core.private_nodes.binary_search(&Node(i)).is_err())
     }
 
     // Sampling Q can itself reject a speculative OSDI terminal bias. Restore
@@ -16837,7 +16911,14 @@ impl Circuit {
         let id = |v: Node| if v == GROUND { n as u32 } else { v.0 as u32 };
         let mut edges = Vec::with_capacity(self.core.resistors.len() + self.core.capacitors.len());
         for &(p, m, r) in &self.core.resistors {
-            edges.push((id(p), id(m), Branch { g: r.recip(), c: 0. }));
+            edges.push((
+                id(p),
+                id(m),
+                Branch {
+                    g: r.recip(),
+                    c: 0.,
+                },
+            ));
         }
         for &(p, m, c) in &self.core.capacitors {
             edges.push((id(p), id(m), Branch { g: 0., c }));
@@ -16860,7 +16941,9 @@ impl Circuit {
             tails.add(&mut b, n, -value);
         }
         tails.finish(&mut b);
-        crate::linear::all_finite(&b).then_some(b).ok_or(AmgError::NonFinite)
+        crate::linear::all_finite(&b)
+            .then_some(b)
+            .ok_or(AmgError::NonFinite)
     }
 
     /// Sparse RC candidate for automatic transient configuration. The stage
@@ -17429,8 +17512,7 @@ impl Circuit {
                     let nodes = dev.0.nodes();
                     for (col, &pin) in nodes.iter().enumerate() {
                         let pin = self.residual_row(pin);
-                        if pin != GROUND
-                            && (0..nodes.len()).any(|row| dev.0.charge_entry(row, col))
+                        if pin != GROUND && (0..nodes.len()).any(|row| dev.0.charge_entry(row, col))
                         {
                             sets.join(dim, pin.0);
                         }
@@ -17780,7 +17862,12 @@ impl Circuit {
                     }
                 }
             }
-            for d in self.core.diodes.iter().filter(|d| d.charge_device.is_none()) {
+            for d in self
+                .core
+                .diodes
+                .iter()
+                .filter(|d| d.charge_device.is_none())
+            {
                 let p = d.series_resistor.map_or(d.p, |r| self.core.resistors[r].0);
                 if let Some(&l) = incident.get(&p) {
                     pins.insert(p, l);
@@ -18216,7 +18303,9 @@ impl Circuit {
     // unknowns or breakpoints because the sine starts at zero.
     pub(crate) fn add_test_tone(&mut self, row: Node, tone: Source) {
         self.edit_sources();
-        Arc::make_mut(&mut self.core).sources.push((row, GROUND, tone));
+        Arc::make_mut(&mut self.core)
+            .sources
+            .push((row, GROUND, tone));
     }
 
     // Change only the AC swing on a private replay. Keep pulse edges and
@@ -18354,7 +18443,11 @@ impl Circuit {
     }
 
     fn forcing_repeats(&self, start: f64, period: f64) -> bool {
-        let independent = self.core.sources.iter().all(|(_, _, s)| s.repeats(start, period));
+        let independent = self
+            .core
+            .sources
+            .iter()
+            .all(|(_, _, s)| s.repeats(start, period));
         let devices = self.device_forcing_repeats(period);
         // Smooth callback sources expose values and slopes, but no symbolic
         // waveform. Compare both across the requested strobe at several phases.
@@ -18574,9 +18667,10 @@ impl Circuit {
         }
         // Even storage in this component can follow an ideal ramp exactly
         // and contribute no step error through a narrow conduction window.
-        topology.components.iter().any(|rows| {
-            rows.iter().any(|n| driven[n.0]) && rows.iter().any(|n| nonlinear[n.0])
-        })
+        topology
+            .components
+            .iter()
+            .any(|rows| rows.iter().any(|n| driven[n.0]) && rows.iter().any(|n| nonlinear[n.0]))
     }
 
     /// Compare energy-storage variables and device voltages to the initial
@@ -18718,17 +18812,23 @@ impl Circuit {
         // without coupling a control to other loads through ground.
         let mut controls = BTreeMap::<usize, Vec<usize>>::new();
         for law in &core.kvl {
-            let Some(term) = law.control_term else { continue };
+            let Some(term) = law.control_term else {
+                continue;
+            };
             let (_, _, p, n, _) = core.linear_branches[law.voltage_term];
-            let Some((out, _)) = circuit_components::grounded_rail(p, n) else { continue };
+            let Some((out, _)) = circuit_components::grounded_rail(p, n) else {
+                continue;
+            };
             let (_, _, a, b, gain) = core.linear_branches[term];
             if gain == 0. || a == b {
                 continue;
             }
             for node in [a, b] {
                 if node != GROUND && !self.source_branch(node.0) {
-                    controls.entry(sets.root(core.representative(out).0))
-                        .or_default().push(sets.root(core.representative(node).0));
+                    controls
+                        .entry(sets.root(core.representative(out).0))
+                        .or_default()
+                        .push(sets.root(core.representative(node).0));
                 }
             }
         }
@@ -18781,7 +18881,8 @@ impl Circuit {
             source.slope(t) != incoming
         };
         (include_voltage
-            && self.core
+            && self
+                .core
                 .plans
                 .capacitive_drives
                 .get_or_init(|| self.capacitive_drives())
@@ -18829,7 +18930,10 @@ impl Circuit {
     }
 
     fn feedthrough_rows(&self) -> &[Feedthrough] {
-        self.core.plans.feedthrough.get_or_init(|| self.find_feedthrough_rows())
+        self.core
+            .plans
+            .feedthrough
+            .get_or_init(|| self.find_feedthrough_rows())
     }
 
     fn find_feedthrough_rows(&self) -> Vec<Feedthrough> {
@@ -19507,7 +19611,8 @@ impl Circuit {
     pub(crate) fn check_channels(&self, analysis: &str) -> Result<()> {
         use zams_api::support::{support, Kind};
         if !self.channels.is_empty() {
-            support(self.channel_element(Kind::Nport), analysis).map_err(|e| error(e.to_string()))?;
+            support(self.channel_element(Kind::Nport), analysis)
+                .map_err(|e| error(e.to_string()))?;
         }
         Ok(())
     }
@@ -19707,7 +19812,9 @@ impl Circuit {
     // Only the restart jumps. Ordinary pulse corners change slope only.
     fn pulse_resets_after(&self, start: f64) -> impl Iterator<Item = f64> + '_ {
         self.core.pulse_resets.iter().filter_map(move |&i| {
-            let Source::Pulse(p) = &self.core.sources[i].2 else { return None };
+            let Source::Pulse(p) = &self.core.sources[i].2 else {
+                return None;
+            };
             let next = p.points(start)[4].0;
             (next > start).then_some(next)
         })
@@ -19728,7 +19835,9 @@ impl Circuit {
     /// same time. Look up the incoming segment in the actual cycle.
     pub fn is_repeating_pwl_jump(&self, time: f64) -> bool {
         self.core.periodic_current_jumps.iter().any(|&i| {
-            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else { return false };
+            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else {
+                return false;
+            };
             let [_, (end, incoming)] = p.segment(time.next_down()).0;
             end == time && incoming != p.value(time)
         })
@@ -19757,7 +19866,11 @@ impl Circuit {
             .chain(crossing)
             .min_by(f64::total_cmp)?;
         (td <= end).then(|| Self {
-            source_limit: SourceLimit::Incoming { start, end, onset: Some(td) },
+            source_limit: SourceLimit::Incoming {
+                start,
+                end,
+                onset: Some(td),
+            },
             ..self.clone()
         })
     }
@@ -19765,15 +19878,18 @@ impl Circuit {
     // Current steps and changes of slope also trigger a projection, but
     // only a voltage discontinuity can require an ideal source impulse.
     pub(crate) fn voltage_source_jump(&self, incoming: &Self, t: f64) -> bool {
-        self.core.q.pat.nnz() != 0 && self.startup_voltage_sources().any(|(_, i)| {
-            incoming.source_value(DcTerms::CLEAN, i, t, true)
-                != self.source_value(DcTerms::CLEAN, i, t, true)
-        })
+        self.core.q.pat.nnz() != 0
+            && self.startup_voltage_sources().any(|(_, i)| {
+                incoming.source_value(DcTerms::CLEAN, i, t, true)
+                    != self.source_value(DcTerms::CLEAN, i, t, true)
+            })
     }
 
     fn pwl_resets_at(&self, t: f64) -> impl Iterator<Item = f64> + '_ {
         self.core.pwl_resets.iter().filter_map(move |&i| {
-            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else { return None };
+            let Source::RepeatingPwl(p) = &self.core.sources[i].2 else {
+                return None;
+            };
             p.reset_level(t).map(|(wrap, _)| wrap)
         })
     }
@@ -19785,7 +19901,11 @@ impl Circuit {
         self.pwl_resets_at(end)
             .any(|wrap| start < wrap && wrap < sample)
             .then(|| Self {
-                source_limit: SourceLimit::Incoming { start, end, onset: None },
+                source_limit: SourceLimit::Incoming {
+                    start,
+                    end,
+                    onset: None,
+                },
                 ..self.clone()
             })
     }
@@ -19822,7 +19942,12 @@ impl Circuit {
         if let Some((_, level)) = self.source_limit.pwl_sample(source, t) {
             return level * terms.alpha;
         }
-        if let SourceLimit::Incoming { start, onset: Some(td), .. } = self.source_limit {
+        if let SourceLimit::Incoming {
+            start,
+            onset: Some(td),
+            ..
+        } = self.source_limit
+        {
             if t >= td {
                 // Interpolate up to the first knot at the edge. Normal
                 // evaluation selects the last knot for the outgoing state.
@@ -20008,7 +20133,8 @@ impl Circuit {
             if source.next_periodic_break(edge).is_some_and(|t| t <= limit) {
                 return false;
             }
-            if matches!(source, Source::RepeatingPwl(p) if p.reset_level(limit).is_some_and(|(wrap, _)| wrap == edge)) {
+            if matches!(source, Source::RepeatingPwl(p) if p.reset_level(limit).is_some_and(|(wrap, _)| wrap == edge))
+            {
                 continue;
             }
             if other.replace(edge).is_some_and(|t| t != edge) {
@@ -20150,7 +20276,9 @@ impl Circuit {
             .min_by(f64::total_cmp);
         let stop = exact.map_or(limit, |e| e.min(limit));
         match arrival {
-            Some(a) if a <= stop && stop - a <= crate::passive::arrival_roundoff(stop) => Some(stop),
+            Some(a) if a <= stop && stop - a <= crate::passive::arrival_roundoff(stop) => {
+                Some(stop)
+            }
             _ => exact.into_iter().chain(arrival).min_by(f64::total_cmp),
         }
     }
@@ -20202,7 +20330,12 @@ impl Circuit {
     }
     // Sample the built-in contribution to KCL without disturbing a native
     // model's endpoint, limiter history or pending transient trial.
-    pub(crate) fn builtin_flow_into(&self, t: f64, x: &[f64], flow: &mut FlowScratch) -> Result<()> {
+    pub(crate) fn builtin_flow_into(
+        &self,
+        t: f64,
+        x: &[f64],
+        flow: &mut FlowScratch,
+    ) -> Result<()> {
         self.physical_flow_into(t, x, DcTerms::CLEAN, true, None, None, flow);
         finite_sample(&flow.r)?;
         Ok(())
@@ -20845,19 +20978,24 @@ impl Circuit {
             }
         }
         for channel in self.channels.iter() {
-            channel.stamp(t, !tran, |start| self.source_corner(start), |law| {
-                for ((&row, &bias), gains) in channel
-                    .waves
-                    .iter()
-                    .zip(&law.bias)
-                    .zip(law.gain.chunks_exact(channel.waves.len()))
-                {
-                    add(row, bias);
-                    for (&col, &g) in channel.waves.iter().zip(gains) {
-                        add(row, g * x[col.0]);
+            channel.stamp(
+                t,
+                !tran,
+                |start| self.source_corner(start),
+                |law| {
+                    for ((&row, &bias), gains) in channel
+                        .waves
+                        .iter()
+                        .zip(&law.bias)
+                        .zip(law.gain.chunks_exact(channel.waves.len()))
+                    {
+                        add(row, bias);
+                        for (&col, &g) in channel.waves.iter().zip(gains) {
+                            add(row, g * x[col.0]);
+                        }
                     }
-                }
-            });
+                },
+            );
         }
         for (index, sw) in self.switches.iter().enumerate() {
             let dv = voltage(x, sw.p) - voltage(x, sw.n);
@@ -21687,7 +21825,11 @@ impl Circuit {
         );
         let mut gate = w.stage_tangent.as_ref().map(|c| c.gate).unwrap_or_default();
         let mut entry_outcome = None;
-        let carried = if auxiliary { None } else { w.stage_tangent.take().filter(|c| c.armed) };
+        let carried = if auxiliary {
+            None
+        } else {
+            w.stage_tangent.take().filter(|c| c.armed)
+        };
         if carried.is_some() {
             // A pivoted full solve certifies chords only within its own stage.
             // Require reuse_stage on the full CSC across the stage boundary.
@@ -21738,7 +21880,9 @@ impl Circuit {
         if fixed_sparse && !matches!(eq, Equation::Jump(..)) {
             let Workspace {
                 matrix,
-                sparse: FactorCaches { sparse, ordered, .. },
+                sparse: FactorCaches {
+                    sparse, ordered, ..
+                },
                 workers,
                 ..
             } = &mut *w;
@@ -21748,13 +21892,7 @@ impl Circuit {
                 Some(o) => (&mut sparse[0], o.plan(matrix)),
                 None => (&mut sparse[0], amd),
             };
-            CachedNewtonLu::prepare(
-                cache,
-                matrix,
-                plan,
-                *workers,
-                shared,
-            )?;
+            CachedNewtonLu::prepare(cache, matrix, plan, *workers, shared)?;
         }
         // Direct CSC and seeded native stamps can fold k*dQ into dF.
         // Implicit rows need the separate tangents to recognize a reset.
@@ -21865,9 +22003,7 @@ impl Circuit {
                 // one stage per tangent. With no storage, reducing h cannot
                 // spread that work across steps. Leave room to verify the
                 // final stage after traversing the algebraic unknowns.
-                Equation::Transient(..) if self.core.q.pat.nnz() == 0 => {
-                    100.max(guess.len() + 3)
-                }
+                Equation::Transient(..) if self.core.q.pat.nnz() == 0 => 100.max(guess.len() + 3),
                 _ => 100,
             };
             let transient = matches!(eq, Equation::Transient(..));
@@ -22068,7 +22204,9 @@ impl Circuit {
                     && (w.jacobian_corrected
                         || w.native.as_ref().is_some_and(|n| n.has_limit_correction()));
                 if transient && !modified {
-                    w.newton_scratch.limited_nr.record_limits(w.limited, stamp_corrected);
+                    w.newton_scratch
+                        .limited_nr
+                        .record_limits(w.limited, stamp_corrected);
                 }
                 #[cfg(test)]
                 if self.reduced_newton
@@ -22690,7 +22828,10 @@ impl Circuit {
                         }
                         // A purely relative error is unreliable on nearly
                         // open diode rows. Use the full KCL test there too.
-                        _ if !plateau && self.core.devices.is_empty() && differentiated.is_none() => {
+                        _ if !plateau
+                            && self.core.devices.is_empty()
+                            && differentiated.is_none() =>
+                        {
                             a.backward_error(&y, b) <= 1e-10
                         }
                         _ => (0..y.len()).all(|i| {
@@ -23083,9 +23224,9 @@ impl Circuit {
             p != GROUND
                 && n != GROUND
                 && p != n
-                && [p, n].iter().all(|node| {
-                    ((x[node.0] - y[node.0]) - change).abs() <= 1e-9
-                })
+                && [p, n]
+                    .iter()
+                    .all(|node| ((x[node.0] - y[node.0]) - change).abs() <= 1e-9)
         })
     }
 
@@ -23412,23 +23553,24 @@ impl Circuit {
             // transient plateau, subtract only the signed change explained
             // by the linear conductances on an incident KCL row. Exclude
             // companion conductances (kC) and retain the unlimited restamp.
-            matches!(eq, Equation::Transient(..)) && self.core.g.row(i).iter().any(|&(r, _)| {
-                let sign = self.core.g.get(r, i);
-                if self.source_branch(r) || sign.abs() != 1. {
-                    return false;
-                }
-                let mut residual = sign * (a - b);
-                for &(j, g) in self.core.g.row(r) {
-                    if !self.source_branch(j) && g != 0. {
-                        let dv = x[j] - y[j];
-                        if dv.abs() > vntol {
-                            return false;
-                        }
-                        residual += g * dv;
+            matches!(eq, Equation::Transient(..))
+                && self.core.g.row(i).iter().any(|&(r, _)| {
+                    let sign = self.core.g.get(r, i);
+                    if self.source_branch(r) || sign.abs() != 1. {
+                        return false;
                     }
-                }
-                residual.abs() <= tolerance
-            })
+                    let mut residual = sign * (a - b);
+                    for &(j, g) in self.core.g.row(r) {
+                        if !self.source_branch(j) && g != 0. {
+                            let dv = x[j] - y[j];
+                            if dv.abs() > vntol {
+                                return false;
+                            }
+                            residual += g * dv;
+                        }
+                    }
+                    residual.abs() <= tolerance
+                })
         })
     }
 
@@ -24087,7 +24229,10 @@ impl Circuit {
                             }
                         }
                     }
-                    if native.is_some() && target.mode == JumpSolve::Refined && !self.core.thermal[i] {
+                    if native.is_some()
+                        && target.mode == JumpSolve::Refined
+                        && !self.core.thermal[i]
+                    {
                         charge.2 = charge.2.max(self.jump_charge_floor(&q, i));
                     }
                     equations.push(charge);
@@ -24233,7 +24378,14 @@ impl Circuit {
                 floating_group,
                 rates,
             } = self
-                .jump_with_current(t, &seed.x_minus, &seed.q_minus, current, constraints, backend)
+                .jump_with_current(
+                    t,
+                    &seed.x_minus,
+                    &seed.q_minus,
+                    current,
+                    constraints,
+                    backend,
+                )
                 .inspect_err(|_| self.capture_event_failure(t, &seed.x_minus))?;
             if floating_group {
                 self.record_floating_jump(t);
@@ -24624,7 +24776,10 @@ impl DcTerms {
         // vertical PWL edge at zero. Transient stages use the outgoing level.
         let waveform = || match &core.sources[index].2 {
             Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. })
-                if !tran && t == 0. => points[0].1,
+                if !tran && t == 0. =>
+            {
+                points[0].1
+            }
             source => source.value(t),
         };
         let bias = match (self.swept, self.swept2) {
