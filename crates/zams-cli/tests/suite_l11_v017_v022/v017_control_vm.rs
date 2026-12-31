@@ -4724,3 +4724,22 @@ M1 d g 0 0 mn W=10u L=1u
             .unwrap(),
     );
 }
+
+#[test]
+fn issue_1642_control_setup_preserves_embedded_analysis_tables() {
+    let b = Bench::new();
+    for card in [
+        ".hb 1meg 3",
+        ".stb Vp dec 1 1k 1meg",
+        ".xf v(b) dec 1 1k 1meg",
+    ] {
+        let deck = format!(
+            "RC\nV1 a 0 DC 0 AC 1 SIN(0 1 1meg)\nVp a a1 0\nR1 a1 b 1k\nC1 b 0 100p\n{card}\n.end"
+        );
+        let setup = deck.replace(".end", ".control\nset noaskquit\n.endc\n.end");
+        for flags in [vec!["bench.sp"], vec!["bench.sp", "--json"]] {
+            let run = |text| success(b.command(text).args(&flags).output().unwrap());
+            assert_eq!(run(&setup), run(&deck), "{card}");
+        }
+    }
+}

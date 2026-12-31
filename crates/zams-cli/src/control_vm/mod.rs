@@ -329,7 +329,6 @@ pub(super) struct State {
     four_commands: BTreeSet<String>,
     probe_choices: BTreeMap<String, BTreeSet<String>>,
     tran_readings_only: bool,
-    pub(super) analyses_only: bool,
     tran_samples_before: usize,
     accepted: Accepted,
 }
@@ -552,15 +551,9 @@ impl State {
         let mut four_commands = BTreeSet::new();
         let mut probe_choices = BTreeMap::<String, BTreeSet<String>>::new();
         let mut tran_readings_only = true;
-        let mut analyses_only = true;
         for (_, text) in program {
             let (cmd, args) = cards::split(text);
             let cmd = cmd.to_ascii_lowercase();
-            analyses_only &= matches!(cmd.as_str(), "quit" | "reset" | "option" | "options")
-                || matches!(
-                    Directive::parse(&cmd),
-                    Directive::Run | Directive::Execute(_)
-                );
             // Only a straight-line program with no vector consumers can
             // dispense with a copy of the print grid. Check the actual
             // measurement bindings separately for each elaborated point.
@@ -639,7 +632,6 @@ impl State {
             four_commands,
             probe_choices,
             tran_readings_only,
-            analyses_only,
             tran_samples_before: 0,
             accepted: Accepted::default(),
         }
@@ -928,7 +920,11 @@ impl State {
         self.assertions.values().any(|checked| !checked)
     }
 
-    pub(super) fn begin_step(&mut self) {
+    pub(super) fn begin_step(&mut self, kind: Analysis) {
+        if kind.table_only() {
+            // Do not silently export the preceding waveform as this result.
+            self.current = "const".into();
+        }
         self.sweeps.push(Vec::new());
     }
 

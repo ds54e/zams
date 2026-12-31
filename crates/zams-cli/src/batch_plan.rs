@@ -397,6 +397,14 @@ impl Analysis {
         measure::plot_analysis(self.name())
     }
 
+    // These analyses populate the report table without a waveform grid.
+    fn table_only(self) -> bool {
+        matches!(
+            self,
+            Self::Stb | Self::Xf | Self::Hb | Self::Pss | Self::Pnoise | Self::Hbxf
+        )
+    }
+
     fn axis(self) -> AxisKind {
         match self {
             Self::Op | Self::Tf | Self::Sens => AxisKind::Scalar,
@@ -1283,7 +1291,7 @@ impl BatchPlan {
         let i = run.index;
         self.failure = Exit::Input;
         if let Some(state) = &mut vm {
-            state.begin_step();
+            state.begin_step(self.steps[i].analysis);
         }
         let scoped = self.steps[i].spectre;
         let spice = scoped.is_none() && self.cards.spectre.is_empty();
@@ -1468,13 +1476,6 @@ impl BatchPlan {
         let group = self.step_group(run.index);
         let kind = step.analysis;
         let analysis = step.measurement_analysis();
-        if let Some(state) = &vm {
-            // STB and XF report tables without RAW vectors. A program that
-            // only schedules analyses has no consumer for a captured plot.
-            if state.analyses_only && matches!(kind, Analysis::Stb | Analysis::Xf) {
-                vm = None;
-            }
-        }
         self.cards.dc_resistor = None;
         let shared_axis = if kind == Analysis::Dc {
             batch_dc_grid(&mut self.cards, vm.is_some())?
@@ -1789,6 +1790,13 @@ impl BatchPlan {
                     }
                     return Ok(None);
                 }
+                let workers = self
+                    .options
+                    .workers
+                    .unwrap_or_else(|| vm.as_ref().map_or(1, |s| s.workers));
+                // Keep script settings and validation above, but only account
+                // for and store a live plot when this solve produces one.
+                let mut vm = vm.as_deref_mut().filter(|_| !kind.table_only());
                 let start = plots.len();
                 for dest in &step.writes {
                     let mut plot = Plot::new(dest, kind, &deck, &circuit, run_index, point)?;
@@ -1856,10 +1864,7 @@ impl BatchPlan {
                         rebuild: rebuild.clone(),
                         parameter: parameter.as_ref(),
                         outer_value,
-                        workers: self
-                            .options
-                            .workers
-                            .unwrap_or_else(|| vm.as_ref().map_or(1, |s| s.workers)),
+                        workers,
                         vm: vm.as_deref_mut(),
                     },
                 )?;
@@ -2701,7 +2706,11 @@ impl Plot {
             | Analysis::Pss
             | Analysis::Pnoise
             | Analysis::Hbxf => {
-                return Err(format!("use --json for embedded {}", kind.name()).into())
+                return Err(format!(
+                    "embedded {} has no waveform output, use --json for the result table",
+                    kind.name()
+                )
+                .into())
             }
             Analysis::Tf => (RawAnalysis::Tf, None),
             Analysis::Four => (RawAnalysis::Four, None),
