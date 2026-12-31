@@ -561,6 +561,71 @@ print v(q) v(y)
 }
 
 #[test]
+fn issue_1507_altermod_matches_aliases_in_both_directions() {
+    let mos = "MOS threshold
+V1 in 0 2
+V2 vcc 0 3
+M1 d in 0 0 nm w=10u l=1u
+R1 vcc d 100
+.model nm nmos (VT0=0.25 + 0.25, kp=100u)
+.control
+EDIT
+op
+print v(d)
+.endc
+.end";
+    let diode = "diode capacitance
+V1 in 0 dc 2 ac 1
+D1 0 a dm
+R1 in a 1k
+.model dm d is=1e-14 cjo=10p pb=0.6
+.control
+EDIT
+ac lin 1 1meg 1meg
+print vm(a)
+.endc
+.end";
+    let b = Bench::new();
+    for (deck, model, key, alias, value, probe, expected) in [
+        (mos, "nm", "VT0", "vto", "1", "v(d)", 2.95),
+        (diode, "dm", "cjo", "cj0", "50p", "vm(a)", 0.9888029),
+        (diode, "dm", "pb", "vj", "0.9", "vm(a)", 0.9993880),
+    ] {
+        let run = |text: &str, target: &str| {
+            let edit = format!("altermod {target}={value}");
+            printed(&b.run(&text.replace("EDIT", &edit)), probe)
+        };
+        let control = run(deck, &format!("{model} {key}"));
+        assert!((control[0] - expected).abs() < 1e-7);
+        assert_eq!(run(deck, &format!("{model} {alias}")), control);
+        assert_eq!(run(deck, &format!("@{model}[{alias}]")), control);
+        assert_eq!(
+            run(&deck.replace(key, alias), &format!("{model} {key}")),
+            control
+        );
+    }
+    for (deck, key, duplicate, edit, error) in [
+        (
+            mos,
+            "VT0",
+            "vto=0.3 VT0",
+            "altermod nm vto=1",
+            "conflicting MOS1 threshold",
+        ),
+        (
+            diode,
+            "cjo",
+            "cj0=2p cjo",
+            "altermod dm cj0=50p",
+            "duplicate diode model parameter",
+        ),
+    ] {
+        let err = b.fail(&deck.replace(key, duplicate).replace("EDIT", edit));
+        assert!(err.contains(error), "{err}");
+    }
+}
+
+#[test]
 fn altermod_changes_model_then_reset_restores_it() {
     let b = Bench::new();
     b.run(

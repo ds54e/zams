@@ -5374,9 +5374,7 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
         let mut fields = Vec::new();
         let mut level = None;
         visit_typed_model_params(kind, params, |key, rhs| {
-            let offset = |s: &str| s.as_ptr().addr() - line.text.as_ptr().addr();
-            let last = rhs.last().unwrap();
-            let span = offset(rhs[0])..offset(last) + last.len();
+            let span = model_value_span(&line.text, rhs);
             if key.eq_ignore_ascii_case("level") {
                 level = zams_solve::ModelToken::lex(&line.text[span.clone()])
                     .text()
@@ -9152,6 +9150,41 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
         Ok(())
     })
     .map_err(|e| located(line, format!(".model {name}: {e}")).into())
+}
+
+// The model parser returns nonempty operands borrowed from the logical card.
+fn model_value_span(card: &str, rhs: &[&str]) -> std::ops::Range<usize> {
+    let offset = |s: &str| s.as_ptr().addr() - card.as_ptr().addr();
+    let last = rhs.last().unwrap();
+    offset(rhs[0])..offset(last) + last.len()
+}
+
+pub(super) fn replace_model_value(card: &str, param: &str, value: &str) -> Result<String> {
+    let (kind, params) = model_parts(split(card).1);
+    // Compare aliases only within their model family. In particular MOS PB
+    // is not diode VJ, and PMOS VTH uses a different sign convention.
+    let aliases: &[&str] = match (kind.to_ascii_lowercase().as_str(), param) {
+        ("nmos" | "pmos" | "njf" | "pjf", "vto" | "vt0") => &["vto", "vt0"],
+        ("d" | "diode", "cj0" | "cjo" | "cj") => &["cj0", "cjo", "cj"],
+        ("d" | "diode", "vj" | "pb") => &["vj", "pb"],
+        _ => &[param],
+    };
+    let mut span = None;
+    visit_typed_model_params(kind, params, |key, rhs| {
+        // Leave any second occurrence intact for normal duplicate checking.
+        if span.is_none() && aliases.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+            span = Some(model_value_span(card, rhs));
+        }
+        Ok(())
+    })?;
+    let mut text = card.to_owned();
+    if let Some(span) = span {
+        text.replace_range(span, value);
+    } else {
+        let end = card.trim_end().len() - usize::from(params.starts_with('('));
+        text.insert_str(end, &format!(" {param}={value}"));
+    }
+    Ok(text)
 }
 
 fn visit_model_params(params: &str, visit: impl FnMut(&str, &[&str]) -> Result<()>) -> Result<()> {

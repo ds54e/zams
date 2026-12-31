@@ -575,22 +575,11 @@ fn replace(
     if param.is_empty() {
         return Err("missing alter parameter".into());
     }
-    let (prefix, args) = if model {
-        let (model, body) = cards::split(tail);
-        let split = body.find(['(', ' ', '\t']).unwrap_or(body.len());
-        (
-            format!("{name} {model} {}", &body[..split]),
-            body[split..]
-                .trim()
-                .trim_start_matches('(')
-                .trim_end_matches(')'),
-        )
-    } else {
-        (name.to_string(), tail)
-    };
-    let mut fields = crate::front::comma_fields(args)?;
-    if !model
-        && kind.starts_with('d')
+    if model {
+        return crate::front::replace_model_value(card, param, &number);
+    }
+    let mut fields = crate::front::comma_fields(tail)?;
+    if kind.starts_with('d')
         && param == "area"
         && fields
             .get(3)
@@ -606,7 +595,7 @@ fn replace(
     } else {
         fields.extend([param, "=", &number]);
     }
-    Ok(format!("{prefix} {}", fields.join(" ")))
+    Ok(format!("{name} {}", fields.join(" ")))
 }
 
 pub(super) fn split_alter(args: &str) -> (&str, &str) {
