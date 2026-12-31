@@ -69,6 +69,14 @@ impl JumpMargin {
 }
 
 impl CrossingSpec {
+    fn prescribed_voltage(&self, circuit: &crate::Circuit) -> bool {
+        match self.terms.as_slice() {
+            [(p, _)] => circuit.is_prescribed_voltage(*p, GROUND),
+            [(p, a), (n, b)] if *a == -*b => circuit.is_prescribed_voltage(*p, *n),
+            _ => false,
+        }
+    }
+
     fn add_seed(&self, row: &mut [f64], scale: f64) -> Result<()> {
         for &(node, weight) in &self.terms {
             if node != GROUND {
@@ -444,6 +452,8 @@ impl AdjointTape {
     /// Differentiate a simple crossing on the recorded, fixed mesh. Each step
     /// owns (start, end], so an endpoint uses the incoming slope exactly once.
     /// Short steps can establish guard resolution across a monotone edge.
+    /// With no parameters, an exact touch of a prescribed voltage does
+    /// not count toward the requested crossing occurrence.
     pub fn crossing_gradient(
         &self,
         crossing: &CrossingSpec,
@@ -476,13 +486,14 @@ impl AdjointTape {
         let mut jumps = self.jump_adjoints()?;
         let target_spec = target;
         let trigger_spec = trigger;
-        let target = self.seed_crossing(target, 1., &mut rhs, &mut jumps)?;
+        let nominal = params.is_empty();
+        let target = self.seed_crossing(target, 1., &mut rhs, &mut jumps, nominal)?;
         let trigger = trigger
-            .map(|spec| self.seed_crossing(spec, -1., &mut rhs, &mut jumps))
+            .map(|spec| self.seed_crossing(spec, -1., &mut rhs, &mut jumps, nominal))
             .transpose()?;
         let time = target.time - trigger.as_ref().map_or(0., |p| p.time);
         let mut margins = Vec::new();
-        if params.is_empty() && workers > 0 {
+        if nominal && workers > 0 {
             return Ok(TimingSensitivity {
                 time,
                 parameters: Vec::new(),
@@ -535,6 +546,7 @@ impl AdjointTape {
         sign: f64,
         rhs: &mut [Vec<f64>],
         projections: &mut JumpAdjoints,
+        nominal: bool,
     ) -> Result<CrossingPoint<'_>> {
         if spec.occurrence == 0
             || !spec.threshold.is_finite()
@@ -561,6 +573,8 @@ impl AdjointTape {
                 guard(stage)
             }
         };
+        const TURN: &str = "grazing crossing at transient boundary";
+        let mut missing = "requested transient crossing not found";
         let mut remaining = spec.occurrence;
         let mut jumps = Vec::new();
         let mut start = 0;
@@ -641,7 +655,13 @@ impl AdjointTape {
                     let incoming = checked_slew(2. * p.a + p.b, step.h)?;
                     let rate = checked_slew(q.b, next.h)?;
                     if rate.signum() != incoming.signum() {
-                        return Err(CrossingUnresolved("grazing crossing at transient boundary"));
+                        // A prescribed voltage that touches the threshold exactly
+                        // does not change sides. For nominal timing we can keep
+                        // looking, but a perturbation may create or remove edges.
+                        if !nominal || right != 0. || !spec.prescribed_voltage(&self.circuit) {
+                            return Err(CrossingUnresolved(TURN));
+                        }
+                        missing = TURN;
                     }
                     outgoing_rate = Some(rate);
                 }
@@ -657,6 +677,9 @@ impl AdjointTape {
                 let slew = checked_slew(slope, step.h)?;
                 if u == 1. && right == 0. {
                     if let Some(rate) = outgoing_rate {
+                        if slew.signum() != rate.signum() {
+                            continue;
+                        }
                         check_corner(slew, rate)?;
                     }
                 }
@@ -732,7 +755,7 @@ impl AdjointTape {
             start = end;
             left = right;
         }
-        Err(CrossingUnresolved("requested transient crossing not found"))
+        Err(CrossingUnresolved(missing))
     }
 
     fn scatter_crossing(

@@ -91,7 +91,7 @@ impl AdjointTape {
             let mut rhs = vec![vec![0.; self.injectable.len()]; self.biases.len()];
             let mut jumps = self.jump_adjoints()?;
             let mut seed = |spec, sign| {
-                self.seed_crossing(spec, sign, &mut rhs, &mut jumps)
+                self.seed_crossing(spec, sign, &mut rhs, &mut jumps, false)
                     .map_err(|e| AmsError::NoiseUnresolved(e.to_string()))
             };
             let point = seed(spec, 1.)?;
