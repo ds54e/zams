@@ -637,7 +637,7 @@ impl DcPredictor {
 
 // Speculation may land on a singular tangent or overflow a stamp. Keep
 // configuration errors and fatal device evaluations visible to the caller.
-fn retryable_prediction_error(msg: &str) -> bool {
+pub(crate) fn retryable_prediction_error(msg: &str) -> bool {
     matches!(
         msg,
         "Newton iteration limit"

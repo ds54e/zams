@@ -37,6 +37,7 @@ pub use sens::{
 };
 #[path = "sweep.rs"]
 mod sweep;
+pub(crate) use sweep::retryable_prediction_error;
 pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunction};
 
 mod vsrc_forest;
