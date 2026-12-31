@@ -7244,3 +7244,31 @@ op1 dc";
         assert_eq!(bad.status.code(), Some(3), "{bad:?}");
     }
 }
+
+#[test]
+fn issue_1538_conditional_source_keeps_independent_binary_calls() {
+    let source = |dc, mag| {
+        format!(
+            "simulator lang=spectre
+parameters x=0
+V1 (a 0) vsource dc={dc} mag={mag}
+R1 (a 0) resistor r=1K
+ac1 ac start=1K stop=2K lin=2"
+        )
+    };
+    let ac = |dc, mag| run("ac", &source(dc, mag), &["--probe", "v(a)"]);
+    let expected = success(ac("1", "4"));
+    for dc in [
+        "1",
+        "x==0 ? 1 : pow(x,-1)",
+        "if(x==0,1,min(ln(x),0))",
+        "1+(x && pow(x,-1))",
+        "(1 || pow(x,-1))",
+    ] {
+        for mag in ["min(7,4,8)", "max(1,4,2)", "pow(-2,2)", "pow(-2,3)+12"] {
+            assert_eq!(success(ac(dc, mag)), expected, "{dc} {mag}");
+        }
+        let invalid = ac(dc, "pow(-2,0.5)");
+        assert_eq!(invalid.status.code(), Some(3), "{invalid:?}");
+    }
+}
