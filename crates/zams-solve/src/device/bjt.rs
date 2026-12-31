@@ -623,7 +623,7 @@ impl Bjt {
     }
 
     // SUBS defaults to vertical (+1) for NPN and lateral (-1) for PNP.
-    fn substrate_terminal(&self) -> usize {
+    pub(crate) fn substrate_terminal(&self) -> usize {
         usize::from(self.model.lateral.unwrap_or(self.kind == BjtType::Pnp))
     }
 

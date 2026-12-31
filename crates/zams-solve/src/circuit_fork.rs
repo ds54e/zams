@@ -138,6 +138,7 @@ impl Workspace {
             dc_stats: Default::default(),
             dc_scratch: None,
             floating_groups: Vec::new(),
+            jump_rates: None,
             sparse: Default::default(),
             lu_calls: (0, 0),
             other_factorizations: 0,

@@ -23,6 +23,7 @@ pub struct PortableCheckpoint {
     // A cold start without DC need not be an explicit UIC start.
     uic_start: bool,
     floating_jump: Option<f64>,
+    terminal_history: Option<Arc<TerminalHistory>>,
     dense_promoted: [bool; 2],
     reduced_fallbacks: ReducedFallbacks,
     // Disk and clock-window restarts replay limiters. Portable branches exclude them.
@@ -223,6 +224,11 @@ impl PortableCheckpoint {
             + 2 * size_of::<usize>()
             + size_of_val(&*self.probes)
             + self.probes.capacity() * size_of::<CurrentProbe>()
+            + self.terminal_history.as_ref().map_or(0, |h| {
+                2 * size_of::<usize>()
+                    + size_of_val(&**h)
+                    + h.pins.capacity() * size_of::<terminal::PinState>()
+            })
     }
 
     pub(crate) fn validate(
@@ -295,6 +301,7 @@ impl PortableCheckpoint {
         circuit.evolution = state.evolution;
         circuit.channels = state.channels;
         circuit.floating_jump = self.floating_jump;
+        circuit.terminal_history.clone_from(&self.terminal_history);
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.set_reduced_fallbacks(self.reduced_fallbacks);
         circuit.transitions = self.transitions.clone();
@@ -561,6 +568,7 @@ impl Simulator {
             || self.event_shooting
             || self.flight_record.enabled()
             || self.charge_ledger().is_some()
+            || c.terminal_history.is_some()
             || c.has_delay_history()
             || c.has_adapter_bypass()
             || c.affine_probe_limits(self.config.condense).is_some()
@@ -700,6 +708,7 @@ impl Simulator {
             initial_dc: a.initial_dc,
             uic_start: self.time == 0. && self.config.uic,
             floating_jump: self.circuit.floating_jump,
+            terminal_history: self.circuit.terminal_history.clone(),
             dense_promoted: self.circuit.dense_promoted(),
             reduced_fallbacks: self.circuit.reduced_fallbacks(),
             // Keep the accepted limiter bits paired with a.tral. A dormant

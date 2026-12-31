@@ -1,5 +1,6 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
+mod terminal;
 use crate::circuit::{
     JumpConstraints, PredictionRange, ReducedFallbacks, JUNCTION_STEP, SOURCE_SNAP_REL,
 };
@@ -15,6 +16,7 @@ use crate::{
 pub use checkpoint::PortableCheckpoint;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::{ops::Range, sync::Arc};
+pub(crate) use terminal::TerminalHistory;
 
 /// Scales the normalized LTE budget at transient step acceptance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1698,6 +1700,7 @@ pub struct SimSnapshot {
     ledger: Option<SnapshotData<ChargeLedger>>,
     run_inputs: Option<Arc<crate::circuit::RunInputs>>,
     floating_jump: Option<f64>,
+    terminal_history: Option<Arc<TerminalHistory>>,
     bypass_bank: Option<Arc<BypassSnapshot>>,
     dense_promoted: [bool; 2],
     reduced_fallbacks: ReducedFallbacks,
@@ -1758,6 +1761,7 @@ impl SimSnapshot {
         circuit.native_restore(&native)?;
         circuit.evolution.clone_from(&self.evolution);
         circuit.floating_jump = self.floating_jump;
+        circuit.terminal_history.clone_from(&self.terminal_history);
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.line_history = self.line_history.clone();
         circuit.channels = self.channels.clone();
@@ -2087,6 +2091,7 @@ impl Drop for TrialFallbacks<'_> {
 }
 
 struct Trial {
+    probe_rates: Option<Box<[f64]>>,
     hashed: Option<(Arc<[f64]>, std::sync::mpsc::Receiver<u64>)>,
     floating_group: bool,
     smooth_mx: bool,
@@ -2360,6 +2365,7 @@ fn settle_events(
                 if jump.floating_group {
                     circuit.record_floating_jump(t);
                 }
+                circuit.project_terminal_history(t, &jump.x, jump.rates.as_deref())?;
                 x = jump.x.into();
             }
             cell = Some(frozen);
@@ -2444,6 +2450,7 @@ impl Simulator {
             ledger: self.scratch.ledger.clone(),
             run_inputs: self.circuit.run_inputs.clone(),
             floating_jump: self.circuit.floating_jump,
+            terminal_history: self.circuit.terminal_history.clone(),
             bypass_bank: self.circuit.snapshot_bypass(),
             dense_promoted: self.circuit.dense_promoted(),
             reduced_fallbacks: self.circuit.reduced_fallbacks(),
@@ -5549,6 +5556,7 @@ impl Simulator {
         // on the unconstrained manifold, even on a fixed mesh.
         let release_ic = self.releasing_ic();
         let mut floating_group = false;
+        let mut probe_rates = None;
         let (mut first, qdot) = if startup.is_none() && cell.is_none() && (release_ic || corner) {
             // The projected right limit seeds both this dense step and the
             // previous sample used by the next Trap/Gear midpoint.
@@ -5587,6 +5595,7 @@ impl Simulator {
                 }
             };
             floating_group = jump.floating_group;
+            probe_rates = jump.rates;
             let right = jump.x;
             let rate = negative(c.flow(t, &right)?);
             c.native_restore(&sample.native)?;
@@ -7075,6 +7084,7 @@ impl Simulator {
             self.circuit.recycle_endpoint(x);
         }
         Ok(Trial {
+            probe_rates,
             hashed: pending,
             floating_group,
             smooth_mx,
@@ -7920,6 +7930,7 @@ impl Simulator {
                 sync_tral |= numerical_rejects >= 2;
             };
             let Trial {
+                probe_rates,
                 hashed,
                 floating_group,
                 smooth_mx,
@@ -8688,6 +8699,19 @@ impl Simulator {
             let _commit = Integrate::Commit.enter();
             // Every retry, cut and event projection is now resolved. Use the
             // right limit for a jump and publish the post-accept snapshot.
+            let terminal_history = self
+                .circuit
+                .terminal_history
+                .as_ref()
+                .map(|history| {
+                    history.advance(
+                        self,
+                        &s,
+                        probe_rates.as_deref(),
+                        post.as_ref().map(|(p, _)| p),
+                    )
+                })
+                .transpose()?;
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
             endpoint.circuit.accept_dormancy(
@@ -8865,6 +8889,13 @@ impl Simulator {
                 self.circuit = accepted.circuit.clone();
                 self.x = accepted.x.clone();
                 self.accepted = accepted;
+            }
+            if let Some(history) = terminal_history {
+                self.circuit.terminal_history = Some(Arc::new(history));
+                self.accepted
+                    .circuit
+                    .terminal_history
+                    .clone_from(&self.circuit.terminal_history);
             }
             // Publish only the accepted trial's projection. A rejected
             // attempt must not invalidate an independent tape or replay.

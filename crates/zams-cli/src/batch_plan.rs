@@ -2173,11 +2173,18 @@ fn solve<'a>(
                 Ok(())
             };
             let run_index = trial.unwrap_or(0);
+            let terminals = table
+                .iter()
+                .map(|(signals, _)| signals)
+                .chain(plots.iter().filter_map(|p| p.bias.as_ref()))
+                .flat_map(|signals| signals.terminals())
+                .collect();
             control::transient(
                 deck,
                 circuit,
                 run_index,
                 &mut readings,
+                terminals,
                 accepted,
                 |time, c, read| {
                     run.points += 1;

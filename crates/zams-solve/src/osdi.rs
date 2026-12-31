@@ -468,6 +468,51 @@ impl std::fmt::Debug for Bsim4Device {
 }
 
 impl Circuit {
+    pub(super) fn bsim4_terminal_count(&self) -> usize {
+        self.core.bsim4_batches.iter().map(|b| b.lanes.len()).sum()
+    }
+
+    pub(super) fn bsim4_pin_stamp(
+        &self,
+        mut index: usize,
+        x: &[f64],
+        rates: Option<&[f64]>,
+    ) -> Result<Vec<[f64; 3]>> {
+        for batch in &self.core.bsim4_batches {
+            if index < batch.lanes.len() {
+                let inputs = batch.inputs(|i| voltage(x, batch.nodes[i]));
+                let mut scratch = batch.scratch.lock().unwrap();
+                scratch.unlimited = false;
+                if rates.is_some() {
+                    scratch.tile.eval_batch(&inputs[..batch.lanes.len()]);
+                } else {
+                    scratch
+                        .tile
+                        .eval_residual_batch(&inputs[..batch.lanes.len()]);
+                }
+                let tile = &scratch.tile;
+                return Ok((0..4)
+                    .map(|p| {
+                        let rate = rates.map_or(0., |dx| {
+                            tile.c[p]
+                                .iter()
+                                .zip(batch.lanes[index])
+                                .map(|(cap, i)| cap.lane(index) * voltage(dx, batch.nodes[i]))
+                                .sum()
+                        });
+                        [
+                            tile.current[p].lane(index),
+                            tile.charge[p].lane(index),
+                            rate,
+                        ]
+                    })
+                    .collect());
+            }
+            index -= batch.lanes.len();
+        }
+        Err(error("unknown built-in BSIM4 instance"))
+    }
+
     /// Signed currents into D, G, S and B in built-in BSIM4 assembly order.
     /// Sample the converged bias before scattering shared or grounded pins.
     pub fn builtin_bsim4_currents<'a>(
@@ -2957,6 +3002,27 @@ impl Circuit {
             .library
             .model_info()
             .find(|m| m.name.eq_ignore_ascii_case(&recipe.model))
+    }
+
+    pub(super) fn osdi_pin_count(&self, index: usize) -> Option<usize> {
+        Some(self.core.recipes.get(index)?.0.terminals.len())
+    }
+
+    /// Map an external current name to its physical descriptor pin.
+    pub fn osdi_current_pin(&self, index: usize, name: &str) -> Option<usize> {
+        let recipe = &self.core.recipes.get(index)?.0;
+        let pins = recipe.library.terminal_names(&recipe.model)?;
+        let pins = &pins[..pins.len().min(recipe.terminals.len())];
+        if let Ok(roles) = recipe.library.mos_roles(&recipe.model) {
+            if let Some(i) = ["id", "ig", "is", "ib"].iter().position(|&s| s == name) {
+                return Some(roles.dgsb[i]).filter(|&p| p < pins.len());
+            }
+        }
+        if name == "i" && pins.len() == 2 {
+            return Some(0);
+        }
+        let terminal = name.strip_prefix('i')?;
+        pins.iter().position(|s| s.eq_ignore_ascii_case(terminal))
     }
 
     /// External D/G/S/B nodes as bound to the selected descriptor, before

@@ -85,6 +85,10 @@ impl Devices {
         self.names.push_str(name);
         self.rc.push((self.other.len(), self.names.len(), d));
     }
+    // Stable device indices even after lazy expansion of passive runs.
+    pub(super) fn non_passives(&self) -> &[Entry] {
+        &self.other
+    }
     pub(super) fn ordinary(&self) -> &[Entry] {
         self.all.get().unwrap_or(&self.other)
     }

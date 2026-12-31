@@ -739,16 +739,7 @@ impl State {
             vectors.extend_from_slice(selected);
             // Saves restrict node and branch vectors. Device queries need
             // live samples even when omitted from the default export list.
-            if kind == Analysis::Tran {
-                // The program-wide scan includes references from other plots.
-                // Explicit saves in selected still go through strict binding.
-                for label in &self.devices {
-                    let probe = raw::Observable::parse(label)?;
-                    if crate::analysis::op::check_mos_current(deck, c, &probe).is_ok() {
-                        vectors.push(label.clone());
-                    }
-                }
-            } else if matches!(kind, Analysis::Op | Analysis::Dc) {
+            if matches!(kind, Analysis::Tran | Analysis::Op | Analysis::Dc) {
                 vectors.extend(self.devices.iter().cloned());
             }
             vectors.sort();

@@ -423,6 +423,7 @@ pub(crate) fn transient(
     circuit: zams_solve::Circuit,
     trial: u64,
     readings: &mut [crate::measure::Reading],
+    mut terminals: Vec<zams_solve::Terminal>,
     mut accepted: impl FnMut(f64, &[f64]) -> Result<()>,
     mut emit: impl FnMut(f64, &zams_solve::Circuit, &dyn Fn(zams_solve::Node) -> f64) -> Result<()>,
 ) -> Result<()> {
@@ -434,6 +435,8 @@ pub(crate) fn transient(
     super::noise::seed_trial(&mut config, trial);
     let resistances = deck.resistances(&circuit)?;
     let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
+    terminals.extend(crate::measure::terminal_probes(readings));
+    sim.track_terminal_currents(&terminals)?;
     crate::measure::sample_at(readings, &sim.circuit, 0., &sim.x)?;
     accepted(0., &sim.x)?;
     // Capture the initial bias before releasing any startup clamps.

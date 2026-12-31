@@ -255,6 +255,9 @@ impl<'a> ScalarRequest<'a> {
         crate::sim::noise::seed_trial(&mut config, run);
         fidelity.configure_steps(&mut config);
         let mut sim = crate::sim::start_transient(deck, c, config, &resistances)?;
+        sim.track_terminal_currents(
+            &crate::measure::terminal_probes(measures).collect::<Vec<_>>(),
+        )?;
         crate::measure::sample_at(measures, &sim.circuit, sim.time, &sim.x)?;
         let jumps = crate::sim::prepare_transient(&mut sim, deck, &resistances)?;
         let start = counters

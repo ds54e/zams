@@ -609,12 +609,6 @@ impl LoadedDeck {
         probes
     }
 
-    // Print points carry the solution but no per-device charge history.
-    // Keep the drain operating-point output, as in ngspice's BSIM4 saves.
-    pub(crate) fn mos_current_available(&self, param: &str) -> bool {
-        self.transient_probes.is_none() || !matches!(param, "ig" | "is" | "ib")
-    }
-
     // Only the assembled circuit knows which devices have a named current
     // unknown (for example, a switch with switch=branch). Device probes have
     // no branch and use GROUND as the unused slot. Keep public names
@@ -633,11 +627,6 @@ impl LoadedDeck {
             .into_iter()
             .map(|(name, node)| (Probe::Current(name), node))
             .collect();
-        // The scalar transient writer can read branch unknowns, but cannot
-        // evaluate device currents from a single voltage difference.
-        if matches!(self.transient_probes, Some(TransientProbes::Scalar)) {
-            return saved;
-        }
         let mut index = 0;
         let ordinary = self.elements().iter().filter_map(|e| {
             if osdi_instance(self, e) {
@@ -664,9 +653,6 @@ impl LoadedDeck {
             }
             let name = crate::analysis::op::raw_device_name(self, name);
             for param in ["id", "ig", "is", "ib"] {
-                if !self.mos_current_available(param) {
-                    continue;
-                }
                 saved.push((
                     Probe::Device(format!("@{name}[{param}]")),
                     zams_solve::GROUND,
