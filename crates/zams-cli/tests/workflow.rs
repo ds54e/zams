@@ -306,6 +306,68 @@ endmodule"#,
 }
 
 #[test]
+fn pss_osdi_smooth_mixer_matches_native_with_and_without_newton_limiting() {
+    let f = Fixture::new();
+    let deck = "resistive mixer
+Vin in 0 dc 1 ac 1 sin(1 0.1 1meg)
+R1 in o 1k
+C1 o 0 20p
+.tran 5n 4u 2u 5n";
+    let modulation = "1m*(1+0.5*sin(6.283185307179586*1e6*time))";
+    let run = |device: &str, library: &[&str]| {
+        fs::write(f.0.join("bench.sp"), format!("{deck}\n{device}\n.end")).unwrap();
+        ["pss", "pac", "pnoise"].map(|cmd| {
+            let mut args = vec![
+                cmd,
+                "--netlist",
+                "bench.sp",
+                "--period",
+                "1u",
+                "--probe",
+                "v(o)",
+            ];
+            if cmd != "pss" {
+                args.extend(["--frequency", "10k"]);
+            }
+            args.extend_from_slice(library);
+            f.success(&args)
+        })
+    };
+    let reference = run(&format!("B1 o 0 I='{modulation}*v(o)'"), &[]);
+    for voltage in ["V(p,n)", r#"$limit(V(p,n),"pnjlim",$vt,0.6)"#] {
+        let model = format!(
+            r#"`include "disciplines.vams"
+module mixer(p,n); inout p,n; electrical p,n;
+analog begin
+  I(p,n) <+ {}*{voltage};
+  $bound_step(10n);
+end
+endmodule"#,
+            modulation.replace("time", "$abstime")
+        );
+        if !f.compile_osdi("mixer", &model) {
+            return;
+        }
+        let actual = run("N1 o 0 e\n.model e mixer", &["--osdi", "mixer.osdi"]);
+        for (csv, expected) in actual.iter().zip(&reference) {
+            let values = |s: &str| {
+                s.lines()
+                    .skip(1)
+                    .flat_map(|row| row.split(','))
+                    .map(|x| x.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let (a, b) = (values(csv), values(expected));
+            assert_eq!(a.len(), b.len());
+            assert!(!a.is_empty());
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() <= 1e-8 * y.abs().max(1e-20), "{x} vs {y}");
+            }
+        }
+    }
+}
+
+#[test]
 fn issue_1367_osdi_passive_names_cannot_drop_model_parameters() {
     let f = Fixture::new();
     let compiled = f.compile_osdi("names", r#"`include "disciplines.vams"

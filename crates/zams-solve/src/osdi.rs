@@ -2504,9 +2504,8 @@ impl Circuit {
             && self.core.recipes.iter().all(|(_, r)| {
                 r.periodic_memoryless()
                     || (!r.time_independent
-                        && r.num_states == 0
+                        && r.unlimited_memoryless
                         && r.repeatable
-                        && r.bias_independent
                         && r.snapshot_replays
                         && r.limiter_replays)
             })

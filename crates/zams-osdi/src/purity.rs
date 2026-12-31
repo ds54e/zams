@@ -89,6 +89,9 @@ pub struct PurityReport {
     /// Unlimited DC and transient outputs passed the repeat, bias-history and time probes.
     /// A model may still need a snapshot to roll back Newton limiter state.
     pub unlimited_pure: bool,
+    /// Unlimited stamps agree at the same time after different bias, limiter
+    /// and time histories. Explicit time dependence is allowed.
+    pub unlimited_memoryless: bool,
     pub snapshot_replays: bool,
     pub limiter_replays: bool,
     pub charge_conserved: bool,
@@ -189,6 +192,7 @@ impl PurityReport {
             let mut snapshot_replays = true;
             let mut time_independent = true;
             let mut unlimited_pure = false;
+            let mut unlimited_memoryless = false;
             let mut charge_conserved = true;
             let mut max_col_sum = 0.0_f64;
             // Full evaluations have four node vectors, two Jacobians and two scalar words.
@@ -225,6 +229,7 @@ impl PurityReport {
                 // speculative evaluation is perfectly repeatable.
                 let mut independent_of_time =
                     !arena.model_uses_abstime() && !arena.has_accept() && !arena.has_events();
+                let mut independent_of_time_history = true;
                 let mut first_tran_time = None;
                 for (mode, time) in [
                     (ANALYSIS_DC, 0.0),
@@ -311,7 +316,8 @@ impl PurityReport {
                                     Ok(())
                                 };
                             step(arena, &mut reference)?;
-                            independent_of_time &= reference == scratch;
+                            independent_of_time_history &= reference == scratch;
+                            independent_of_time &= independent_of_time_history;
                             step(arena, &mut scratch)?;
                             snapshot_replays &= scratch == reference;
                         } else {
@@ -321,7 +327,9 @@ impl PurityReport {
                     }
                 }
                 if limit == 0 {
-                    unlimited_pure = repeats && independent_of_bias_history && independent_of_time;
+                    unlimited_memoryless =
+                        repeats && independent_of_bias_history && independent_of_time_history;
+                    unlimited_pure = unlimited_memoryless && independent_of_time;
                 }
                 repeatable &= repeats;
                 bias_independent &= independent_of_bias_history;
@@ -358,6 +366,7 @@ impl PurityReport {
                 repeatable,
                 bias_independent,
                 unlimited_pure,
+                unlimited_memoryless,
                 snapshot_replays,
                 limiter_replays,
                 charge_conserved,
@@ -391,6 +400,7 @@ mod tests {
         repeatable: true,
         bias_independent: true,
         unlimited_pure: true,
+        unlimited_memoryless: true,
         snapshot_replays: true,
         limiter_replays: true,
         charge_conserved: true,
@@ -425,6 +435,7 @@ mod tests {
                 repeatable: false,
                 bias_independent: false,
                 unlimited_pure: false,
+                unlimited_memoryless: false,
                 limiter_replays: false,
                 ..PURE
             }

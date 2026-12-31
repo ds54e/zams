@@ -2427,6 +2427,7 @@ fn transient_time_dependence_is_reported() {
     let report = a.purity_report();
     assert_eq!(report.num_states, 0);
     assert!(!report.time_independent && !report.unlimited_pure);
+    assert!(report.unlimited_memoryless);
     assert!(report.repeatable && report.bias_independent && report.snapshot_replays);
     assert!(matches!(report.purity, Purity::Stateful { .. }));
 }
@@ -2442,6 +2443,7 @@ fn transient_history_that_requires_a_time_step_is_reported() {
     let report = a.purity_report();
     assert!(report.repeatable && report.bias_independent);
     assert!(!report.time_independent && report.snapshot_replays);
+    assert!(!report.unlimited_memoryless);
     assert!(!report.unlimited_pure);
     assert!(matches!(report.purity, Purity::Stateful { .. }));
 }
