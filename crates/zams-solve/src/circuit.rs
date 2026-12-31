@@ -23162,7 +23162,32 @@ impl Circuit {
                         .sum::<f64>()
                 })
                 .fold(0., f64::max);
-            scale.is_finite() && change <= abstol + relative + 8. * f64::EPSILON * scale
+            let tolerance = abstol + relative + 8. * f64::EPSILON * scale;
+            if !scale.is_finite() || change <= tolerance {
+                return scale.is_finite();
+            }
+            // A small voltage correction across a series resistor can
+            // move the driving branch current by more than ABSTOL. On a
+            // transient plateau, subtract only the signed change explained
+            // by the linear conductances on an incident KCL row. Exclude
+            // companion conductances (kC) and retain the unlimited restamp.
+            matches!(eq, Equation::Transient(..)) && self.core.g.row(i).iter().any(|&(r, _)| {
+                let sign = self.core.g.get(r, i);
+                if self.source_branch(r) || sign.abs() != 1. {
+                    return false;
+                }
+                let mut residual = sign * (a - b);
+                for &(j, g) in self.core.g.row(r) {
+                    if !self.source_branch(j) && g != 0. {
+                        let dv = x[j] - y[j];
+                        if dv.abs() > vntol {
+                            return false;
+                        }
+                        residual += g * dv;
+                    }
+                }
+                residual.abs() <= tolerance
+            })
         })
     }
 

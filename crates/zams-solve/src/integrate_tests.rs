@@ -2636,6 +2636,57 @@ fn native_switch_output_capacitor_keeps_full_lte() -> Result<()> {
 }
 
 #[test]
+fn package_inductance_at_mos_gate_edge() -> Result<()> {
+    for (supply, rg, model, reference) in [
+        (5, 10, "", 14.9907),
+        (5, 100, "cbd=1n rd=30m", 12.9486),
+        (48, 10, "cbd=1n rd=30m", 14.8857),
+    ] {
+        let deck = crate::parse_spice_str(
+            &format!(
+                "Package leads
+Vdc d 0 {supply}
+Ld d d2 10n
+Rl d2 d 1k
+M1 d2 g s s mm w=1 l=1u
+.model mm nmos level=1 vto=4 kp=20u cgso=2n cgdo=0.1n {model}
+Ls s 0 5n
+Rg dr g {rg}
+Vd dr 0 PWL(0 -5 1u -5 1.02u 15)
+.tran 10n 2u
+.end"
+            ),
+            None,
+        )?;
+        let circuit = deck.builtin_builder()?.build()?;
+        let gate = circuit.node("g").unwrap();
+        for method in [
+            Method::BackwardEuler,
+            Method::Gear2,
+            Method::TrBdf2,
+            Method::SpiceTrap,
+        ] {
+            let config = Config {
+                method,
+                ..deck.transient_config()?
+            };
+            let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
+            while sim.time < 2e-6 {
+                let (step, _) = sim.step(2e-6)?;
+                if step.start < 1.5e-6 && step.end >= 1.5e-6 {
+                    let vg = step.node_at(gate, (1.5e-6 - step.start) / (step.end - step.start));
+                    assert!(
+                        (vg / reference - 1.).abs() < 0.01,
+                        "{method:?} {supply} {rg}: {vg}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn off_mos_milliohm_drain_keeps_quiescent_steps() -> Result<()> {
     for overlap in ["", "cgdo=0.3n"] {
         for (bus, load, lead) in [(48., 1., "1m"), (48., 1., "0.5m"), (52., 0.5, "1m")] {
