@@ -680,7 +680,7 @@ fn analyze(
     resistances.check_implicit_dc(&c)?;
     // Publish the binding checks and carry their verdict into the standalone
     // EM/IR envelope as well. A passing wire or thermal audit cannot clear it.
-    let mut status = match crate::soa::assess(&deck, crate::soa::Scope::Batch(0))? {
+    let mut status = match crate::soa::assess(&deck, crate::soa::Scope::Point(0))? {
         Some((true, _)) => Status::Fail,
         Some((false, _)) => Status::Inconclusive,
         None => Status::Pass,

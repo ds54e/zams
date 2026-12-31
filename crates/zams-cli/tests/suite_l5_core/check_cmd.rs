@@ -1918,3 +1918,49 @@ P2 b 0 port=2 z0=50
         assert!((peak - expected).abs() < 1e-6, "{peak}");
     }
 }
+
+#[test]
+fn issue_1557_passing_assertion_keeps_soa_advisory() {
+    let dir = Fixture::new();
+    for (limit, code) in [("5", 0), ("0.9", 1)] {
+        dir.write(
+            "both.sp",
+            &format!(
+                "mixed limits
+V1 in 0 AC 1 PULSE(0 1 0 1n 1n 1u 2u)
+R1 in out 1k
+R2 out 0 1k
+.tran 10n 1u
+.ac dec 1 1 10
+.soa v(out) 0.1
+.assert v(in) {limit}
+.end"
+            ),
+        );
+        let result = dir.invoke(&["sim", "both.sp", "--probe", "v(out)", "--json"], code);
+        let doc = json::parse(std::str::from_utf8(&result.stdout).unwrap());
+        let checks = doc["checks"].array();
+        let soa = checks.iter().find(|c| c["kind"].string() == "soa").unwrap();
+        assert_eq!(soa["status"].string(), "FAIL");
+        assert!(matches!(soa["binding"], Json::False));
+        dir.invoke(&["sim", "both.sp", "--soa"], 1);
+        for args in [
+            &["ac", "both.sp", "--probe", "v(out)"][..],
+            &["op", "both.sp"],
+            &["check", "--netlist", "both.sp"],
+            &[
+                "mc",
+                "--netlist",
+                "both.sp",
+                "--analysis",
+                "tran",
+                "--runs",
+                "2",
+                "--probe",
+                "v(out)",
+            ],
+        ] {
+            dir.invoke(args, code);
+        }
+    }
+}
