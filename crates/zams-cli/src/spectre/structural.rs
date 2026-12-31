@@ -1290,7 +1290,6 @@ pub(super) fn declarations(lines: &[Line]) -> Result<front::Declarations> {
     let declarations = front::Declarations::collect(lines, true)?;
     let mut guards = super::parameters::Guards::default();
     let mut openings = Vec::new();
-    let mut models = BTreeSet::new();
     for (i, line) in lines.iter().enumerate() {
         if guards.guarded(line) {
             continue;
@@ -1309,15 +1308,11 @@ pub(super) fn declarations(lines: &[Line]) -> Result<front::Declarations> {
                 )
                 .into());
             }
-        } else if let Some(name) = front::model_name(line) {
-            if !line.spice && super::split(super::split(&line.text).1).1.is_empty() {
-                return Err(format!("{}: expected model name and type", line.origin).into());
-            }
-            if declarations.cell(i, name)
-                || !models.insert((openings.last().copied(), name.to_ascii_lowercase()))
-            {
-                return Err(format!("{}: duplicate model {name}", line.origin).into());
-            }
+        } else if !line.spice
+            && front::model_name(line).is_some()
+            && super::split(super::split(&line.text).1).1.is_empty()
+        {
+            return Err(format!("{}: expected model name and type", line.origin).into());
         }
     }
     if let Some(&start) = openings.last() {

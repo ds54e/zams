@@ -41,6 +41,32 @@ fn success(output: Output) -> String {
 }
 
 #[test]
+fn spectre_spice_resistor_wrapper_can_share_its_model_name() {
+    let model = ".model RND r rsh=100";
+    let cell = ".subckt rnd a b l=10 w=1\nR0 a b rnd w={w} l={l}\n.ends";
+    for (first, last) in [(cell, model), (model, cell)] {
+        for load in ["X1 a out rnd", "R1 a out 1k"] {
+            let deck = format!(
+                "simulator lang=spectre
+V1 (a 0) vsource dc=1
+simulator lang=spice
+{first}
+{last}
+{load}
+R2 out 0 1k"
+            );
+            let out = success(run_with_extension(
+                "dc",
+                &deck,
+                "scs",
+                &["--probe", "v(out)"],
+            ));
+            assert_eq!(out, "v(out)\n0.5\n");
+        }
+    }
+}
+
+#[test]
 fn sampled_hierarchy_respects_local_model_shadowing_outer_cell() {
     let deck = "simulator lang=spectre
 subckt load (a b)

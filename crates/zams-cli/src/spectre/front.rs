@@ -1011,9 +1011,30 @@ enum Master {
 #[derive(Default)]
 struct Scope {
     parent: Option<usize>,
-    masters: BTreeMap<String, Master>,
+    cells: BTreeMap<String, (Master, bool)>,
+    models: BTreeMap<String, (Master, bool)>,
     families: BTreeMap<String, Master>,
     dotted_ports: BTreeSet<String>,
+}
+
+impl Scope {
+    // Only two SPICE declarations can share a spelling across namespaces.
+    // The device prefix resolves SPICE calls. A Spectre call sees the cell
+    // wrapper before its implementation model.
+    fn declare(&mut self, key: String, master: Master, spice: bool) -> bool {
+        let (own, other) = if matches!(master, Master::Cell(_)) {
+            (&mut self.cells, &self.models)
+        } else {
+            (&mut self.models, &self.cells)
+        };
+        if other
+            .get(&key)
+            .is_some_and(|&(_, from_spice)| !spice || !from_spice)
+        {
+            return false;
+        }
+        own.insert(key, (master, spice)).is_none()
+    }
 }
 
 pub(super) fn model_name(line: &Line) -> Option<&str> {
@@ -1106,12 +1127,7 @@ impl Declarations {
                 });
                 let key = name.to_ascii_lowercase();
                 taken.insert(key.clone());
-                if scopes[current]
-                    .masters
-                    .insert(key, Master::Ahdl(id))
-                    .is_some()
-                    && !cells_only
-                {
+                if !scopes[current].declare(key, Master::Ahdl(id), false) && !cells_only {
                     return Err(
                         format!("{}: duplicate Spectre declaration {name}", line.origin).into(),
                     );
@@ -1121,10 +1137,10 @@ impl Declarations {
             if cells_only {
                 if let Some(name) = model_name(line) {
                     // Only the distinction between cell and non-cell matters here.
-                    scopes[current]
-                        .masters
-                        .entry(name.to_ascii_lowercase())
-                        .or_insert(Master::Osdi);
+                    if !scopes[current].declare(name.to_ascii_lowercase(), Master::Osdi, line.spice)
+                    {
+                        return Err(format!("{}: duplicate model {name}", line.origin).into());
+                    }
                     continue;
                 }
                 if !line.opens_cell() && !line.closes_cell() {
@@ -1170,11 +1186,11 @@ impl Declarations {
                     }
                     let child = scopes.len();
                     masters.push(BTreeMap::new());
-                    if scopes[current]
-                        .masters
-                        .insert(name.to_ascii_lowercase(), Master::Cell(child))
-                        .is_some()
-                    {
+                    if !scopes[current].declare(
+                        name.to_ascii_lowercase(),
+                        Master::Cell(child),
+                        line.spice,
+                    ) {
                         return Err(format!(
                             "{}: duplicate Spectre declaration {name}",
                             line.origin
@@ -1267,11 +1283,7 @@ impl Declarations {
                                 .insert(base.to_ascii_lowercase(), native);
                         }
                     }
-                    if scopes[current]
-                        .masters
-                        .insert(name.to_ascii_lowercase(), native)
-                        .is_some()
-                    {
+                    if !scopes[current].declare(name.to_ascii_lowercase(), native, line.spice) {
                         return Err(format!("{}: duplicate model {name}", line.origin).into());
                     }
                 }
@@ -1474,10 +1486,11 @@ impl Declarations {
         let key = name.to_ascii_lowercase();
         crate::front::lexical_scopes(&self.scopes, Some(from), |s| s.parent).find_map(|frame| {
             frame
-                .masters
+                .cells
                 .get(&key)
-                .or_else(|| frame.families.get(&key))
-                .copied()
+                .or_else(|| frame.models.get(&key))
+                .map(|&(master, _)| master)
+                .or_else(|| frame.families.get(&key).copied())
         })
     }
     fn unique_name(&mut self, mut tag: String) -> String {
