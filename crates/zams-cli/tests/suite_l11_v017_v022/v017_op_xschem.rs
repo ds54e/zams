@@ -1557,6 +1557,45 @@ fn temperature_list_preserves_order_and_recomputes_temper() {
 }
 
 #[test]
+fn issue_1614_hot_subcircuit_resistor_observables_include_parallel_copies() {
+    let b = Bench::new(
+        "V1 a 0 2
+X1 a 0 cell m=2
+.subckt cell a b
+R1 a b 1k tc1=1m dtemp=10
+.ends
+.save @r.x1.r1[i] @r.x1.r1[p] @r.x1.r1[r] i(v1)
+.op
+.tran 1n 2n
+.meas tran pk max i(r.x1.r1)",
+    );
+    let out = b.run(&["-b", "-r", "test.raw", "test.sp", "--raw-ascii"]);
+    let raw = b.raw();
+    let r = 1010. / 2.;
+    assert_eq!(raw.matches("Title: ").count(), 2);
+    for plot in raw.split("Title: ").skip(1) {
+        for (label, expected) in [
+            ("i(@r.x1.r1[i])", 2. / r),
+            ("@r.x1.r1[p]", 4. / r),
+            ("@r.x1.r1[r]", r),
+            ("i(v1)", -2. / r),
+        ] {
+            for (value, _) in column(plot, label) {
+                assert!((value - expected).abs() < 1e-12, "{plot}");
+            }
+        }
+    }
+    let pk: f64 = out
+        .split_once(".meas pk = ")
+        .unwrap()
+        .1
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((pk - 2. / r).abs() < 1e-11, "{out}");
+}
+
+#[test]
 fn issue_1264_resistor_observables_follow_the_effective_resistance() {
     for (params, r) in [
         ("dtemp=10", 1000.),

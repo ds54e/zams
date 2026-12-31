@@ -246,9 +246,14 @@ pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
     }
     if let Some(DeviceSlot::Element(i, _)) = DeviceIndex::get(deck, c, key) {
         let element = &deck.elements()[i];
-        // The front end has already applied the temperature coefficients.
-        // A trailing dtemp pair preserves the device temperature for noise.
-        let resistance = match element.args.as_slice() {
+        // The front end folds local scaling and temperature coefficients.
+        // With dtemp retained for noise, hierarchy passes inherited copies
+        // to the stamp as a trailing m pair instead of folding them into R.
+        let (args, copies) = match element.args.as_slice() {
+            [args @ .., key, m] if key == "m" => (args, Some(m)),
+            args => (args, None),
+        };
+        let resistance = match args {
             [r] => Some(r),
             [r, key, _] if key == "dtemp" => Some(r),
             _ => None,
@@ -256,7 +261,8 @@ pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
         if let ('r', Some(r), [p, n]) = (element.kind, resistance, element.nodes.as_slice()) {
             let p = c.probe_node(p).ok_or("unknown resistor terminal")?;
             let n = c.probe_node(n).ok_or("unknown resistor terminal")?;
-            let (r, branch) = c.spice_resistor_probe(p, n, crate::expr::scalar(r)?);
+            let m = copies.map_or(Ok(1.), |m| crate::expr::scalar(m))?;
+            let (r, branch) = c.spice_resistor_probe(p, n, crate::expr::scalar(r)? / m);
             if let Some(row) = branch {
                 // In series form the sample is I, so power is I²R.
                 match param.as_str() {
