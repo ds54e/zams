@@ -287,6 +287,64 @@ fn repeated_sv_paths_preserve_compilation_order_and_checkpoint_identity() {
 }
 
 #[test]
+fn inverted_reductions_are_one_bit_before_context_sizing() {
+    let dir = std::env::temp_dir().join(format!("celox-reductions-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("dut.sv"),
+        "`define NOR(x) ~|x
+module dut(input logic [3:0] x, output logic [3:0] a,b,c,d,e,f,g);
+    assign a = `NOR(x);
+    assign b = ~&x;
+    assign c = ~^x;
+    assign d = 4'd5 & ~|x;
+    assign e = ^~(x[3:0]);
+    assign f = x ~^ 4'b0011;
+    assign g = ~(|x);
+endmodule",
+    )
+    .unwrap();
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let args = format!("--standalone --engine {engine} -s dut dut.sv");
+        let out = invoke_in(&dir, &args, "step x=9\nstep x=0\n");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "outputs a=0 b=1 c=1 d=0 e=1 f=5 g=14\noutputs a=1 b=1 c=1 d=1 e=1 f=12 g=15\n"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn inverted_reductions_in_procedures_functions_ports_and_generate_blocks() {
+    // At x=15 the combinational NAND is false, but saved changes only
+    // on the next rising edge. The comparison in the if widens to 4 bits.
+    let steps = "step x=0 clk=1\nstep x=15 clk=0\nstep clk=1\nstep x=1 clk=0\n";
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let args = format!("--engine {engine} -s Reductions reductions.sv");
+        assert_eq!(
+            run_fixture(&args, steps),
+            "outputs comb=1 saved=1 cond=5 func=1 port_y=1 gen_y=1\n\
+             outputs comb=0 saved=1 cond=2 func=1 port_y=0 gen_y=1\n\
+             outputs comb=0 saved=0 cond=2 func=1 port_y=0 gen_y=1\n\
+             outputs comb=0 saved=0 cond=5 func=0 port_y=0 gen_y=0\n"
+        );
+    }
+}
+
+#[test]
+fn veryl_inverted_reductions_widen_from_one_bit() {
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let args = format!("--engine {engine} -s Reductions reductions.veryl");
+        assert_eq!(
+            run_fixture(&args, "step x=0\nstep x=15\nstep x=1\n"),
+            "outputs a=1 b=1 c=1\noutputs a=0 b=0 c=1\noutputs a=0 b=1 c=0\n"
+        );
+    }
+}
+
+#[test]
 fn native_preprocessing_handles_relative_includes_builtins_and_options() {
     assert_eq!(
         run_fixture("-s Word include.sv", "step a=9\n"),

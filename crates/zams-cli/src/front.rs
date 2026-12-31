@@ -4703,6 +4703,8 @@ impl<'a> Template<'a> {
         }
         let mut data = Expansion {
             hierarchy_warnings: Some(&self.cards.option_warnings),
+            stitched_probes: (!self.cards.stitched.probe_paths.is_empty())
+                .then(|| Rc::new(self.cards.stitched.probe_paths.clone())),
             osdi_ports: bindings.ports,
             batch_analysis: self
                 .cards
@@ -8628,6 +8630,7 @@ struct Scope {
     view_path: String,
     spectre: bool,
     expressions: Rc<ExprCache>,
+    stitched_probes: Option<Rc<BTreeSet<String>>>,
     // Extracted devices bypass the solver's hierarchy expansion.
     multiplier: f64,
     // A selected include can still declare m as a local parameter.
@@ -8769,7 +8772,17 @@ impl Scope {
     // are resolved. Bind literal dots just like pins, preserving encoded paths.
     fn behavior_probe(&self, expr: &Expr, globals: &BTreeSet<String>) -> Expr {
         let terminal = |name: &str| {
-            if name.contains('%') {
+            // DSPF names containing ':' normally bind literally. Only
+            // treat a tap found in a substituted cell as a relative path
+            // when the first component names an instance in this scope.
+            let stitched = self.stitched_probes.as_ref().is_some_and(|paths| {
+                let name = lowercase(name);
+                paths.contains(name.as_ref())
+                    && name
+                        .split_once('.')
+                        .is_some_and(|(head, _)| self.instances.contains(head))
+            });
+            if name.contains('%') || stitched {
                 self.probe_node(name, globals)
             } else {
                 self.node(name, globals)
@@ -10165,6 +10178,7 @@ struct MeasurementDeclaration {
 
 #[derive(Default)]
 struct Expansion<'a> {
+    stitched_probes: Option<Rc<BTreeSet<String>>>,
     inspect: Option<&'a mut InspectBlock<'a>>,
     temperature_reset: Option<&'a crate::cards::ControlState>,
     hierarchy_warnings: Option<&'a std::sync::Mutex<BTreeSet<String>>>,
@@ -11694,7 +11708,11 @@ impl<'a> Expansion<'a> {
         self.model_cache =
             (!self.reference && !self.collecting_temperature && self.statistics.is_none())
                 .then(ModelCache::default);
-        let scope = || Scope::point(coordinates.clone());
+        let stitched_probes = self.stitched_probes.take();
+        let scope = || Scope {
+            stitched_probes: stitched_probes.clone(),
+            ..Scope::point(coordinates.clone())
+        };
         self.pending_network = network;
         self.render(root, &[], scope(), out)?;
         // A conditional or deferred include may supply the transient analysis.
@@ -13534,6 +13552,7 @@ impl<'a> Expansion<'a> {
                         view_path,
                         spectre: scope.spectre,
                         expressions: scope.expressions.clone(),
+                        stitched_probes: scope.stitched_probes.clone(),
                         multiplier: scope.multiplier,
                         pending_m,
                         process_values: scope.process_values.clone(),
