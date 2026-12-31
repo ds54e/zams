@@ -296,10 +296,9 @@ impl Circuit {
             let recipes = Arc::make_mut(&mut Arc::make_mut(core).recipes);
             for &(index, name, value) in overrides {
                 let (recipe, _) = &mut recipes[index];
-                recipe
-                    .instance
-                    .retain(|(key, _)| !key.eq_ignore_ascii_case(name));
-                recipe.instance.push((name.into(), value));
+                let instance = recipe.instance.make_mut();
+                instance.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+                instance.push((name.into(), value));
                 recipe.common_mode = None;
             }
         }
