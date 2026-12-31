@@ -4,7 +4,7 @@ use crate::{
     measure::{transient_step, Measure, Projection},
 };
 use zams_solve::{
-    linear::Backend, Circuit, CircuitBuilder, Config, Method, Simulator, Source, GROUND,
+    linear::Backend, Circuit, CircuitBuilder, Config, Method, Node, Simulator, Source, GROUND,
 };
 
 // A borrowed view keeps both the built-in pin contracts and elaborated
@@ -42,6 +42,20 @@ impl Target<'_> {
     pub fn sequential(self) -> bool {
         self.reference.is_some_and(cells::Cell::sequential)
     }
+    // Keep the nominal, LVF and Monte Carlo fixtures identical. An isolated
+    // ammeter plate adds a charge constraint to the DFF Gear solve.
+    pub(super) fn stamp_load(self, b: &mut CircuitBuilder, y: Node, load: f64) -> Result<()> {
+        let plate = if self.template() == "DFF" {
+            y
+        } else {
+            let cap = b.private_node();
+            b.named_voltage("vmeter", y, cap, Source::Dc(0.), Default::default())?;
+            cap
+        };
+        b.capacitor(plate, GROUND, load);
+        Ok(())
+    }
+
     pub fn template(self) -> &'static str {
         self.reference.map_or("", |c| c.name)
     }
@@ -130,17 +144,7 @@ impl<'a> Bench<'a> {
             b.capacitor(y, GROUND, self.spec.comp);
         }
         match fixture {
-            // The isolated plate of an ideal ammeter adds a charge
-            // constraint to the Gear solve. A grounded load has a known
-            // branch law, so measure it without perturbing the DFF.
-            Fixture::Load(load) if self.cell.template() == "DFF" => {
-                b.capacitor(y, GROUND, load);
-            }
-            Fixture::Load(load) => {
-                let cap = b.private_node();
-                b.named_voltage("vmeter", y, cap, Source::Dc(0.), Default::default())?;
-                b.capacitor(cap, GROUND, load);
-            }
+            Fixture::Load(load) => self.cell.stamp_load(&mut b, y, load)?,
             Fixture::Bias => {
                 b.named_voltage("vpad", y, GROUND, Source::Dc(0.), Default::default())?;
             }

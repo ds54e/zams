@@ -215,6 +215,36 @@ settle_ps = 70
 }
 
 #[test]
+fn issue_1512_dff_lvf_keeps_nominal_clock_load() {
+    let b = Bench::new();
+    fs::write(
+        b.0.join("cell.toml"),
+        "cell = \"DFF\"\nslews_ps = [20]\nloads_ff = [5]\nsettle_ps = 200\n",
+    )
+    .unwrap();
+    b.ok(&[
+        "char",
+        "--liberty",
+        "cell.toml",
+        "--out",
+        "cell.lib",
+        "--lvf",
+    ]);
+    let lib = b.text("cell.lib");
+    for name in [
+        "cell_rise",
+        "cell_fall",
+        "rise_transition",
+        "fall_transition",
+    ] {
+        assert_eq!(
+            table(&lib, name, "early", 1, 1),
+            table(&lib, name, "late", 1, 1)
+        );
+    }
+}
+
+#[test]
 fn lvf_preserves_xor2_input_contacts_and_arc_conditions() {
     let b = Bench::new();
     fs::write(
