@@ -63,7 +63,7 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
     if mode != "both" && cards.statistics.is_some() {
         flags.insert("--variation".into(), mode.into());
     }
-    let plan = deck::DeckPlan::new(&cards, &flags, rc)?;
+    let plan = deck::DeckPlan::for_scope(&cards, &flags, rc)?;
     // Keep the waveform elaboration for draw discovery, including a draw
     // on a waveform that a DC-only deck never uses. Bind a second view only
     // when the declared analyses also need independent-source biases.
@@ -81,7 +81,7 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                 Some(bias) => bias,
                 slot @ None => {
                     let (cards, rc) = bias_inputs.as_ref().map_err(|e| e.to_string())?;
-                    let bias = deck::DeckPlan::new(cards, &flags, rc.clone())?;
+                    let bias = deck::DeckPlan::for_scope(cards, &flags, rc.clone())?;
                     if bias.template.point_count() != plan.template.point_count() {
                         return Err("bias and waveform scope grids differ".into());
                     }

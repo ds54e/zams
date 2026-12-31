@@ -2079,3 +2079,23 @@ C1 b 0 1p
         assert!(text.contains(r#""verify_cold_0_ulp":true"#));
     }
 }
+
+#[test]
+fn issue_1528_stat_scope_ignores_startup_in_both_source_views() {
+    let dir = Fixture::new();
+    let deck = "RC with independent bias and waveform
+.param p=agauss(0,1,1)
+V1 a 0 DC {1+agauss(0,.01,1)} SIN(1 .1 1k)
+R1 a b '1k*(1+0.05*p)'
+C1 b 0 1n ic=0.1
+.op
+.tran 10n 2u
+.end";
+    let audit = |text| {
+        dir.write("rc.sp", text);
+        dir.check(&["scope", "rc.sp"], 0)
+    };
+    let dc = audit(deck);
+    assert!(dc.contains("r1") && dc.contains("v1"), "{dc}");
+    assert_eq!(audit(&deck.replace("2u", "2u uic")), dc);
+}
