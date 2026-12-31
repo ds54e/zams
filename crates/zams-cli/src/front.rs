@@ -3345,6 +3345,8 @@ impl<'a> Template<'a> {
         if swaps.is_none() && deferred_views.is_none() {
             subcircuits::check_calls(&cards.lines)?;
         }
+        // Bind schematic DSPF expressions in each selected instance scope.
+        specialize |= cards.stitched.has_passive_checks();
         let expand_reference = specialize || parameters::needs_expansion(&cards.lines);
         let body = if uic || expand_reference || solver_only {
             // Keep literal spans through block selection whenever rendering
@@ -4443,6 +4445,7 @@ impl<'a> Template<'a> {
                 hb_spectrum: *hb_spectrum,
                 ngspice,
                 reference_instance: instance,
+                stitches: Some(&case.cards.stitched),
                 seed: DrawKey::new(case.seed, 0),
                 waves: Some(&self.cards.waves),
                 include_cache: IncludeCache::for_cards(self.cards),
@@ -4757,6 +4760,7 @@ impl<'a> Template<'a> {
             hierarchy_warnings: Some(&self.cards.option_warnings),
             stitched_probes: (!self.cards.stitched.probe_paths.is_empty())
                 .then(|| Rc::new(self.cards.stitched.probe_paths.clone())),
+            stitches: Some(&self.cards.stitched),
             osdi_ports: bindings.ports,
             batch_analysis: self
                 .cards
@@ -10378,6 +10382,7 @@ struct Expansion<'a> {
     layout: Option<Box<BoundLayout>>,
     views: Option<Box<views::Resolver>>,
     control: Option<ControlSelection<'a>>,
+    stitches: Option<&'a crate::rc::stitch::Origins>,
     device_edits: Option<&'a BTreeMap<String, crate::batch_plan::DeviceEdits>>,
     model_edits: Option<&'a BTreeMap<String, crate::batch_plan::DeviceEdits>>,
     edited: BTreeSet<String>,
@@ -12024,6 +12029,7 @@ impl<'a> Expansion<'a> {
                 temperature: self.temperature,
                 grid_temperature: self.grid_temperature,
                 control: self.control.take(),
+                stitches: self.stitches,
                 device_edits: self.device_edits,
                 model_edits: self.model_edits,
                 statistics: self.statistics,
@@ -12666,6 +12672,11 @@ impl<'a> Expansion<'a> {
                         && defaults.values().any(|expr| reads_multiplier(expr))))
             {
                 layout.blocked.insert(scope.path.clone());
+            }
+        }
+        if !self.collecting_temperature {
+            if let Some(stitches) = self.stitches {
+                stitches.check_passives(&b.name, |expr| bound_value(expr, &scope.env))?;
             }
         }
         // Release the potentially large top-level defaults before descending.
@@ -13848,7 +13859,9 @@ impl<'a> Expansion<'a> {
                     self.active.pop();
                     let multiplier = match result {
                         Ok(multiplier) => multiplier,
-                        Err(e) if self.exhausted => return Err(e),
+                        Err(e) if self.exhausted || e.is::<crate::outcome::CodedError>() => {
+                            return Err(e)
+                        }
                         Err(e) => {
                             let error = located(l, e);
                             if let Some(includes) = checkpoint {

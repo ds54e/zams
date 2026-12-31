@@ -276,7 +276,44 @@ pub(crate) struct Origins {
     pub probe_paths: BTreeSet<String>,
     pub masters: BTreeMap<String, String>,
     pub wires: BTreeMap<String, Vec<(usize, String)>>,
+    passives: BTreeMap<String, Vec<PassiveCheck>>,
 }
+
+#[derive(Clone)]
+struct PassiveCheck {
+    source: SourceLine,
+    name: String,
+    expression: String,
+    extracted: f64,
+}
+
+impl Origins {
+    pub(crate) fn has_passive_checks(&self) -> bool {
+        !self.passives.is_empty()
+    }
+
+    pub(crate) fn check_passives(
+        &self,
+        master: &str,
+        eval: impl Fn(&str) -> Result<f64>,
+    ) -> Result<()> {
+        if let Some(checks) = self.passives.get(master) {
+            for check in checks {
+                if eval(&check.expression).ok() != Some(check.extracted) {
+                    return Err(error(
+                        &check.source.file,
+                        check.source.line,
+                        5,
+                        &check.name,
+                        "conflicting device model or value",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Request {
     path: PathBuf,
@@ -614,7 +651,8 @@ fn check_ownership(
     cell: &mut Cell,
     lines: &[SpiceLine],
     matched: &MatchedScope,
-) -> Result<()> {
+) -> Result<Vec<PassiveCheck>> {
+    let mut passives = Vec::new();
     let path = &req.path;
     let (start, end) = matched.defs[matched.index];
     let body = &lines[start + 1..end];
@@ -713,7 +751,25 @@ fn check_ownership(
                 .zip(&d.values)
                 .all(|(a, b)| same_value(a, b))
         {
-            return Err(fail(5, "conflicting device model or value"));
+            // A cell can have different parameter bindings at each call.
+            // Defer only a scalar passive expression against a literal.
+            match (original.values.as_slice(), d.values.as_slice()) {
+                ([expr], [value])
+                    if d.name.starts_with(['r', 'c', 'l']) && expr.starts_with(['{', '\'']) =>
+                {
+                    passives.push(PassiveCheck {
+                        source: SourceLine {
+                            file: path.as_path().into(),
+                            line: d.line,
+                        },
+                        name: d.name.clone(),
+                        expression: expr.clone(),
+                        extracted: scalar(value)
+                            .map_err(|_| fail(5, "conflicting device model or value"))?,
+                    });
+                }
+                _ => return Err(fail(5, "conflicting device model or value")),
+            }
         }
         if original.nodes.len() != d.nodes.len() {
             return Err(fail(6, "device terminal count mismatch"));
@@ -815,7 +871,7 @@ fn check_ownership(
             return Err(error(path, cell.line, 6, key.0, "unmatched *|I terminal"));
         }
     }
-    Ok(())
+    Ok(passives)
 }
 
 struct MatchedScope {
@@ -1025,7 +1081,7 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
         cell.bind_ground(cards, &globals, flags.get("--source").map(String::as_str))
             .map_err(|e| error(path, cell.line, 7, "*|GROUND_NET", e))?;
         let body = &lines[start + 1..end];
-        check_ownership(req, &mut cell, lines, &matched)?;
+        let passives = check_ownership(req, &mut cell, lines, &matched)?;
         let MatchedScope { defs, chain, .. } = matched;
         let mut replacement: Vec<_> = body
             .iter()
@@ -1082,6 +1138,9 @@ pub(crate) fn substitute(cards: &mut Cards, flags: &BTreeMap<String, String>) ->
             }
             let (i, target) = child.unwrap();
             retarget(&mut lines[i], &target)?;
+        }
+        if !passives.is_empty() {
+            cards.stitched.passives.insert(owner.clone(), passives);
         }
         cards.stitched.wires.insert(owner, cell.rc.resistor_owners);
         cards.inputs.insert(zams_api::clean_canonicalize(path)?);

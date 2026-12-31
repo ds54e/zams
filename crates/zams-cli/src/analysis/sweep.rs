@@ -15,8 +15,24 @@ struct Point {
 
 struct PointError {
     code: crate::Exit,
-    message: String,
+    diagnostic: PointDiagnostic,
     keep_previous: bool,
+}
+
+// Keep the device, source location and hint when a worker returns a
+// structured error. Arbitrary deck errors need not implement Send.
+enum PointDiagnostic {
+    Coded(Box<crate::outcome::CodedError>),
+    Message(String),
+}
+
+impl PointError {
+    fn into_error(self) -> Box<dyn std::error::Error> {
+        match self.diagnostic {
+            PointDiagnostic::Coded(error) => error,
+            PointDiagnostic::Message(message) => self.code.error(message),
+        }
+    }
 }
 
 // Each rebuilt bias has a fresh circuit and bindings. Keep the actual samples
@@ -256,7 +272,7 @@ impl Output {
             .collect()
     }
 
-    fn commit(&mut self, point: Point) -> Result<()> {
+    fn commit(&mut self, mut point: Point) -> Result<()> {
         let mut table = point.table;
         table.emit_phase_warning()?;
         // A DC source sweep can retain its prefix. Independent PXF offsets
@@ -303,18 +319,19 @@ impl Output {
         err.write_all(before)?;
         // Only the first failing point in deck order owns the report. Keep
         // the solved prefix even if publication changes the exit to Output.
-        let fail = |out: &mut Self, error: &PointError| {
+        let fail = |out: &mut Self, error: PointError| {
             out.incomplete = error.keep_previous || table.keep_partial_rows;
-            let cause = error.code.error(&error.message);
+            let code = error.code;
+            let cause = error.into_error();
             if let Some(output) = &table.forensics {
-                if error.code == crate::Exit::Exec {
+                if code == crate::Exit::Exec {
                     out.incomplete = true;
                     return Err(output.failure(cause, None, None));
                 }
             }
             Err(cause)
         };
-        if let Some(error) = point.error.as_ref().filter(|_| !partial) {
+        if let Some(error) = point.error.take_if(|_| !partial) {
             err.write_all(after)?;
             return fail(self, error);
         }
@@ -424,7 +441,7 @@ impl Output {
             // the ordered diagnostics copied above.
             self.rows.push(table.rows);
         }
-        if let Some(error) = &point.error {
+        if let Some(error) = point.error {
             return fail(self, error);
         }
         Ok(())
@@ -938,20 +955,23 @@ pub(super) fn run(
                 let code = crate::outcome::classify(e.as_ref());
                 let keep_previous =
                     location.is_some() && matches!(code, crate::Exit::Input | crate::Exit::Exec);
-                let message = if whole_points {
+                let error = if whole_points {
                     let at = location.unwrap_or_else(|| {
                         plan.template.point_parameters(i).map_or_else(
                             |_| format!("sweep {i}"),
                             |coords| sweep_location(i, &coords),
                         )
                     });
-                    format!("{at}: {e}")
+                    crate::outcome::context(at, e)
                 } else {
-                    e.to_string()
+                    e
                 };
                 PointError {
                     code,
-                    message,
+                    diagnostic: match error.downcast::<crate::outcome::CodedError>() {
+                        Ok(coded) => PointDiagnostic::Coded(coded),
+                        Err(other) => PointDiagnostic::Message(other.to_string()),
+                    },
                     keep_previous,
                 }
             }),
@@ -1053,7 +1073,7 @@ fn forensics_write_error_keeps_solver_diagnostic_and_partial_rows() -> Result<()
     std::fs::create_dir(path)?;
     let error = PointError {
         code: crate::Exit::Exec,
-        message: "singular matrix".into(),
+        diagnostic: PointDiagnostic::Message("singular matrix".into()),
         keep_previous: false,
     };
     let mut output = Output::default();

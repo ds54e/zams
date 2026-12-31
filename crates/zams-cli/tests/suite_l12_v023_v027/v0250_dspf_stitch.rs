@@ -712,6 +712,51 @@ fn cosim_and_mc_apply_the_same_stitch_as_the_include_card() {
 }
 
 #[test]
+fn issue_1536_stitch_checks_passives_at_each_selected_call() {
+    let deck = "divider
+.param rv=5k cv=1p
+V1 a 0 1
+X1 a y cell rx={rv}
+Rl y 0 5k
+.subckt cell a y rx=1k
+R1 a y {rx}
+C1 y 0 {cv}
+.ends
+.end";
+    let c = Case::new(deck);
+    c.write(
+        "x.dspf",
+        "*|DSPF 1.3
+.subckt cell a y
+*|NET y 1f
+*|I (R1:2 R1 2 X 0 0 0)
+Rw y R1:2 1
+Cw y 0 1f
+* Instance Section
+R1 a R1:2 5000
+C1 y 0 1p
+.ends",
+    );
+    let value = rows(&c.run(DC, 0))[0].at(0);
+    assert!((value - 5000. / 10001.).abs() < 1e-12);
+    for bad in [
+        deck.replace("cv=1p", "cv=2p"),
+        deck.replace("rx={rv}", "rx=4k"),
+    ] {
+        c.write("d.sp", &bad);
+        fails(&c, DC, 5);
+    }
+    let two = deck.replace("Rl y", "X2 a z cell rx=2k\nRl y");
+    c.write("d.sp", &two);
+    fails(&c, DC, 5);
+    c.write(
+        "d.sp",
+        &two.replace("V1 a", ".dspf_include x.dspf inst=x1\nV1 a"),
+    );
+    assert_eq!(rows(&c.run(&DC[..4], 0))[0].at(0), value);
+}
+
+#[test]
 fn issue_1544_stitch_keeps_the_model_include_in_a_child_wrapper() {
     let model = ".model n nmos level=1 kp=100u vto=0.4";
     let wrapper = ".subckt nfet d g s b w=1u l=1u
