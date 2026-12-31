@@ -499,6 +499,28 @@ impl Network {
         )))
     }
 
+    // MOS cutoff creates a slowly decaying current spectrum. Continue the
+    // isolated crossing found by the amplitude scan on a private basis,
+    // keeping the clamp, motional admittance and stability tests intact.
+    fn refine_mos(&mut self, mut point: Point) -> Result<Point> {
+        let k = REFINED_HARMONICS / 2;
+        self.driven.system.n = 2 * pac::conversion_grid(k);
+        self.driven.system.waves.resize_with(k + 1, Vec::new);
+        self.blocks.extend(k)?;
+        point.x.resize(k + 1, vec![Z::default(); point.x[0].len()]);
+        // Keep the bracket local to the original branch. Losing its sign
+        // change or reversing its slope must still refuse the orbit.
+        let lo = self.tuned(&point, point.a * 0.99, None)?;
+        let hi = self.tuned(&point, point.a * 1.01, None)?;
+        let root = self.root(lo, hi)?;
+        // Resolve aliasing of the weak harmonics before the independent
+        // physical check. Startup and pulling use the adjoint sampling grid.
+        self.driven.system.n *= 8;
+        let refined = self.tuned(&root, root.a, None)?;
+        self.check_crossing(&refined)?;
+        Ok(refined)
+    }
+
     fn pull(&mut self, x: &Point) -> Result<f64> {
         let mut derivative = |pf: f64| -> Result<f64> {
             let mut shifted = |sign: f64| -> Result<f64> {
@@ -729,43 +751,32 @@ impl Circuit {
             return Err(error(format!("resonator SF={sf:.9} must exceed one")));
         }
         let seed_a = (2. * 1.380649e-23 * self.core.temperature / arm.l).sqrt();
-        let start = network.tuned(&dc, seed_a, None)?;
-        let point = network.ladder(&start, sf)?;
-        let orbit = lift.orbit(&network, &point);
-        if !(lo..=hi).contains(&orbit.frequency_hz)
-            || !(lo..=hi).contains(&(arm.ws * (1. + arm.tune(z0)) / TAU))
-        {
-            return Err(error(
-                "resonator oscillation frequency outside the search band",
-            ));
-        }
-        let defect = (point.z + arm.impedance(point.delta)).abs();
-        if !defect.is_finite() || defect > 1e-6 * arm.r {
-            return Err(error("resonator impedance residual exceeds 1e-6 ESR"));
-        }
-        // Validate the reconstructed nodes and branch currents on an
-        // independent physical grid. This supplements the ESR-scale test.
-        let n = 2 * orbit.fft_size + 1;
-        let system = self.autonomous_system(
-            self.autonomous_bias()?,
-            TAU * orbit.frequency_hz,
-            options.harmonics,
-            n,
-        )?;
-        let check =
-            system.evaluate_grid(&orbit.harmonics, 0., SampleMode::Verify, n, n / 2, None)?;
-        if scaled_peak(
-            &check.residual,
-            &check.scale,
-            &check.roundoff,
-            system.omega,
-            VERIFY_RTOL,
-        ) > 1.
-        {
+        let mut start = network.tuned(&dc, seed_a, None)?;
+        let mut point = network.ladder(&start, sf)?;
+        let (orbit, defect) = loop {
+            let orbit = lift.orbit(&network, &point);
+            if !(lo..=hi).contains(&orbit.frequency_hz)
+                || !(lo..=hi).contains(&(arm.ws * (1. + arm.tune(z0)) / TAU))
+            {
+                return Err(error(
+                    "resonator oscillation frequency outside the search band",
+                ));
+            }
+            let defect = (point.z + arm.impedance(point.delta)).abs();
+            if !defect.is_finite() || defect > 1e-6 * arm.r {
+                return Err(error("resonator impedance residual exceeds 1e-6 ESR"));
+            }
+            if self.resonator_balanced(&orbit, options.harmonics)? {
+                break (orbit, defect);
+            }
+            if !open.core.mos1_group.is_empty() && point.x.len() <= MAX_HARMONICS + 1 {
+                point = network.refine_mos(point)?;
+                continue;
+            }
             // An overtone can resolve the selected arm but leave a large
             // omitted harmonic. Verify the whole circuit at higher order
             // before projecting back to the requested spectrum.
-            if open.has_inductors() && options.harmonics < MAX_HARMONICS {
+            if open.has_inductors() && point.x.len() <= MAX_HARMONICS {
                 let mut refined = self.harmonic_balance_resonator(
                     open,
                     AutoHb {
@@ -781,11 +792,18 @@ impl Circuit {
             return Err(error(
                 "unresolved lifted resonator HB orbit on coprime grid",
             ));
-        }
+        };
         let report = if report {
             // Same full-circuit check as hb_auto_adjoint, with extra mesh
             // refinement for the numerical value of the reported margin.
             let adjoint = self.compute_adjoint(&orbit, self.autonomous_bias()?, true)?;
+            if point.x.len() > MAX_HARMONICS + 1 {
+                network.driven.system.n = 2 * pac::conversion_grid(point.x.len() - 1);
+                start
+                    .x
+                    .resize(point.x.len(), vec![Z::default(); start.x[0].len()]);
+                start = network.tuned(&start, seed_a, None)?;
+            }
             let pull_ppm_per_pf = network.pull(&point)?;
             let (t_start_s, t_90_s, coupled) =
                 network.startup(&start, &point, z0.re).map_err(|mut e| {
@@ -812,7 +830,37 @@ impl Circuit {
         } else {
             None
         };
-        Ok(ResonatorPoint { orbit, report })
+        Ok(ResonatorPoint {
+            orbit: self.project_auto(orbit, options.harmonics),
+            report,
+        })
+    }
+
+    // Validate all reconstructed nodes and branch currents independently
+    // of the ESR-scale test. The oversampled solve already has many more
+    // bins than the retained order, so its next odd grid suffices.
+    fn resonator_balanced(&self, orbit: &HarmonicBalance, requested: usize) -> Result<bool> {
+        let k = orbit.harmonics.len() - 1;
+        let n = if k > requested {
+            orbit.fft_size + 1
+        } else {
+            2 * orbit.fft_size + 1
+        };
+        let system =
+            self.autonomous_system(self.autonomous_bias()?, TAU * orbit.frequency_hz, k, n)?;
+        let check =
+            system.evaluate_grid(&orbit.harmonics, 0., SampleMode::Verify, n, n / 2, None)?;
+        // Keep the local test on every requested bin. Check the entire
+        // spectrum, including the private tail, against the same row-wise
+        // AC peaks as autonomous HB and the timing adjoint.
+        let local = scaled_peak(
+            &check.residual[..=requested],
+            &check.scale,
+            &check.roundoff,
+            system.omega,
+            VERIFY_RTOL,
+        );
+        Ok(local <= 1. && Verification::default().measure(&check, system.omega, VERIFY_RTOL) <= 1.)
     }
 }
 

@@ -286,6 +286,10 @@ impl Mos1 {
         }
     }
 
+    pub(crate) fn junction_transition(vt: f64) -> [f64; 2] {
+        [-3.003 * vt, -3.001 * vt]
+    }
+
     // Junction current and its first three voltage derivatives, before
     // GMIN and parallel copies. The offset adjoint differentiates G twice.
     #[inline]
@@ -293,8 +297,7 @@ impl Mos1 {
         // A hard switch at -3 VT skips Is*exp(-3) in KCL. Keep Shockley
         // through the knee and reach the exact reverse plateau within
         // 0.1% of its voltage, so deep reverse bias adds no conductance.
-        let lo = -3.003 * vt;
-        let hi = -3.001 * vt;
+        let [lo, hi] = Self::junction_transition(vt);
         if v <= lo {
             return [-isat, 0., 0., 0.];
         }

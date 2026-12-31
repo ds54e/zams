@@ -774,6 +774,7 @@ struct MosGrid {
 
 impl MosGrid {
     fn new(c: &Circuit, x: &[Vec<Z>], panels: usize, retained: usize) -> Result<Self> {
+        use crate::{DeviceEval, Mos1};
         let state = |theta: f64| {
             let mut s: Vec<_> = x[0].iter().map(|z| z.re).collect();
             for (h, band) in x.iter().enumerate().skip(1) {
@@ -787,6 +788,29 @@ impl MosGrid {
         let mut cuts: Vec<_> = (0..=panels).map(|i| i as f64 / panels as f64).collect();
         let states = super::synthesize(x, panels);
         for (_, mos) in &c.core.mos1_group {
+            // The body diode leaves its reverse plateau over only 0.002 VT.
+            // Both edges can fall between consecutive quadrature nodes.
+            let mut junctions = Vec::new();
+            mos.dc_junctions(&mut |p, n, isat, vt| {
+                if isat > 0. && p != n {
+                    junctions.push((p, n, Mos1::junction_transition(vt)));
+                }
+            });
+            for (p, n, knots) in junctions {
+                let coeff: Vec<_> = x
+                    .iter()
+                    .map(|band| {
+                        let v = |pin: Node| band.get(pin.0).copied().unwrap_or_default();
+                        v(p) - v(n)
+                    })
+                    .collect();
+                let swing = 2. * coeff[1..].iter().map(|z| z.abs()).sum::<f64>();
+                if knots.iter().any(|k| (k - coeff[0].re).abs() <= swing) {
+                    let mut phases = Vec::new();
+                    super::tangent::region_phases(&coeff, &knots, &mut phases)?;
+                    cuts.extend(phases.into_iter().map(|theta| theta / TAU));
+                }
+            }
             let regions = |s: &[f64]| {
                 let v = mos.terminals.map(|node| crate::voltage(s, node));
                 let (_, _, u, vds) = mos.op_bias(&v);

@@ -100,6 +100,56 @@ fn fundamental(csv: &str) -> [f64; 3] {
 }
 
 #[test]
+fn resonator_hb_refines_the_mos_cutoff_before_reporting() {
+    let deck = "10 MHz Pierce crystal oscillator, level-1 NMOS
+Vdd vdd 0 1.8
+Rb vdd d 20k
+M1 d g 0 0 nn w=4u l=1u
+Rf d g 100k
+C1 g 0 12p
+C2 d 0 12p
+Lm g m1 10m
+Rm m1 m2 30
+Cm m2 d 25.33f
+C0 g d 2p
+.model nn nmos vto=0.5 kp=200u lambda=0.05
+.end";
+    let flags = |order| {
+        [
+            "--autonomous",
+            "--probe",
+            "v(g,d)",
+            "--fund-band",
+            "9.7meg,10.5meg",
+            "--harmonics",
+            order,
+            ARM[0],
+            ARM[1],
+        ]
+    };
+    let csv = success(run(deck, &flags("7")));
+    let hz = value(&csv, "f0_hz");
+    // Independent free-running HB with the entire motional arm present.
+    assert!((hz - 10_015_974.806).abs() < 0.1, "{hz}");
+    assert!((value(&csv, "neg_r_ohm") + 30.).abs() <= 30e-6);
+    let start = value(&csv, "t_start_s");
+    assert!(start > 0. && value(&csv, "t_90_s") > start);
+    assert!(value(&csv, "mu2_abs") < 1.);
+    let spectrum = success(run(deck, &[&flags("7")[..], &["--spectrum"]].concat()));
+    assert_eq!(spectrum.lines().count(), 9);
+    let [f, amp, ..] = fundamental(&spectrum);
+    assert_eq!(hz, f);
+    assert!((amp - 1.1791075).abs() < 1e-5);
+
+    // The wider device also crosses the body-diode transition. Its
+    // conversion Jacobian must agree on both quadrature grids.
+    let wide = deck.replace("w=4u", "w=8u");
+    let csv = success(run(&wide, &flags("31")));
+    assert!((value(&csv, "f0_hz") - 10_015_980.48).abs() < 0.1);
+    assert!(value(&csv, "mu2_abs") < 1.);
+}
+
+#[test]
 fn issue_2001_pierce_high_q_full_hb_and_mc() {
     let deck = "10 MHz Pierce
 .param lx=20m cx=12.665f
