@@ -1114,6 +1114,60 @@ fn refused_hb_offset(out: std::process::Output) -> String {
 }
 
 #[test]
+fn mc_hb_port_bias_matches_an_explicit_series_resistor() {
+    let d = Deck::new();
+    let run = |source| {
+        d.write(&format!(
+            "diode mixer
+{source}
+Vlo lo 0 sin(0 0.1 10meg)
+Rlo lo b 1k
+R1 a b 50
+D1 b 0 dm
+R2 b 0 1k
+.model dm d is=1e-14
+.end"
+        ));
+        let csv = d.run(
+            "mc",
+            &[
+                "--analysis",
+                "hb",
+                "--fund",
+                "10meg",
+                "--harmonics",
+                "5",
+                "--runs",
+                "3",
+                "--source",
+                "V1",
+                "--mean",
+                "0.6",
+                "--sigma",
+                "0.05",
+                "--probe",
+                "v(b)",
+            ],
+        );
+        csv.lines()
+            .skip(1)
+            .map(|row| {
+                let fields: Vec<_> = row.split(',').collect();
+                assert_eq!(fields[2], "ok");
+                [1, 5].map(|i| fields[i].parse::<f64>().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let port = run("V1 a 0 dc 0.6 portnum 1 z0 50");
+    let plain = run("V1 s 0 dc 0.6\nR0 s a 50");
+    assert_eq!(port.len(), 3);
+    for ([draw, h1], [bias, reference]) in port.into_iter().zip(plain) {
+        assert_eq!(draw, bias);
+        assert!((h1 - reference).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn sampled_waveform_becomes_dc_without_changing_other_hb_drives() {
     let d = Deck::new();
     for source in ["SIN(4 2 1k)", "PWL(0 1 1m 2)", "DC 4"] {

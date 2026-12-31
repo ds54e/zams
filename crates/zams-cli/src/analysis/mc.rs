@@ -1042,9 +1042,7 @@ pub(super) fn run(
             return Err(format!("MC --source {name} is also the .dc sweep axis").into());
         }
         if analysis == "hb" {
-            die.op_bias.take();
-            let (_, bias) = die.source_bias(name, value);
-            return Ok(die.base.set_hb_source(name, bias)?);
+            return die.set_hb_source(name, value);
         }
         die.set_dc_source(name, value)
     };

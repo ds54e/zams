@@ -889,6 +889,14 @@ impl LoadedDeck {
     }
 
     pub fn set_dc_source(&mut self, name: &str, value: f64) -> Result<()> {
+        self.set_source_bias(name, value, false)
+    }
+
+    pub(super) fn set_hb_source(&mut self, name: &str, value: f64) -> Result<()> {
+        self.set_source_bias(name, value, true)
+    }
+
+    fn set_source_bias(&mut self, name: &str, value: f64, hb: bool) -> Result<()> {
         self.op_bias.take();
         let name = self.element_name(name)?.to_owned();
         let (_, value) = self.source_bias(&name, value);
@@ -898,6 +906,11 @@ impl LoadedDeck {
             }
             port.dc = value;
             return Ok(());
+        }
+        // Port drives have only a DC bias and an optional AC phasor. For
+        // ordinary HB sources the solver must also edit the SIN offset.
+        if hb {
+            return Ok(self.base.set_hb_source(&name, value)?);
         }
         for (extra, _) in &mut self.extra {
             if let crate::devices::Extra::FileSource {
