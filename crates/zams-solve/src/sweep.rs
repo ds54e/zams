@@ -1242,6 +1242,19 @@ impl Circuit {
         let mut sets = super::circuit_components::Components::new(0);
         self.dc_voltage_components(false, Some(law.voltage_term), &mut sets);
         let ground = self.core.init.len();
+        // An insulated gate carries no DC current into its own node, but
+        // shifting its potential relative to the channel drives transconductance
+        // across the cut. Couple all device terminals before testing for an open.
+        for d in &self.core.devices {
+            for &node in d.0.nodes() {
+                sets.join(node.0.min(ground), ground);
+            }
+        }
+        for layout in self.core.layouts.iter() {
+            for &row in layout.rows() {
+                sets.join(row, ground);
+            }
+        }
         let mut component = |node: Node| sets.root(node.0.min(ground));
         let positive = component(a);
         if positive == component(b) {
