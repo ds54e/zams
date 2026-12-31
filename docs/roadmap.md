@@ -4,14 +4,14 @@ See the [changelog](../CHANGELOG.md) for shipped features. Plans may change
 and carry no dates. Fixes for incorrect results take priority over new work.
 The CLI, schemas and runner protocols may change before 1.0.
 
-## v0.75.0
+## v0.76.0
 
 Record reproducible accuracy and phase-timing baselines for the current
 solver. Use them to evaluate changes to workspace package boundaries.
 
 ## Workspace packages
 
-Pilot a leaf-package extraction within the workspace dependency rules.
+Use the `zams-pattern` extraction to evaluate further package splits.
 Move tests with the code they cover and compare solver results and timings
 with the recorded baselines before proceeding.
 

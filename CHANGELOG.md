@@ -2,6 +2,18 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.75.0] - 2026-12-31
+
+See the [release notes](.github/release-notes/v0.75.0.md) for restart and campaign guidance.
+
+- **G1.** The new `zams-pattern` leaf crate handles sparse matrix structure, slot maps and block ordering for `zams-solve`.
+- **D5+D2.** Check native device Jacobians across DC, AC and temperature. `--noise-fmin` sets the transient flicker band independently of stop time. Sampled spectral density error was `<= 0.226%` for tested non-pink `e in {0.6, 0.8, 1.2, 1.7}` over `10 kHz..25 MHz` and `<= 0.7%` for pink `e=1.0` over `100 kHz..4 MHz`.
+- **D1.** Tracked terminal currents include displacement current via `I_k = F_k + D_n Q_k`. The optional `PROBQDT1` checkpoint record preserves accepted history.
+- **S3a.** `--forensics-out` writes failure forensics JSON. `--checkpoint-on-failure` saves the last accepted transient state when available.
+- **B-Shard.** `campaign --shard K/M` partitions PVT cases. `--merge-shards` checks coverage and replays trials in serial order.
+- **Q3-Hygiene.** Verify BSIM4 header provenance with `cc -M`, enforce the release archive `.osdi` denylist and update REUSE attribution.
+- **Velocity Phase 3 (L3).** Promote a successful release dry run after verifying artifact digests, file inventories and the target tag.
+
 ## [0.74.0] - 2026-12-31
 
 See the [release notes](.github/release-notes/v0.74.0.md) for model validation and checkpoint compatibility.

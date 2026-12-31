@@ -8,7 +8,7 @@ version = 1
 path = [
     ".github/actions/setup-zams/action.yml", ".github/workflows/*.yml",
     ".github/release-notes/*.md", ".gitattributes", ".gitignore",
-    "Cargo.lock", "Cargo.toml", "AGENTS.md", "VERSION",
+    "Cargo.lock", "Cargo.toml", "AGENTS.md", "VERSION", "llms.txt",
     "bench/**", "ci/**", "examples/cosim-norton/**", "python/**", "tests/**",
     "CHANGELOG.md", "CONTRIBUTING.md", "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
     "crates/**", "scripts/**", "tests_icarus_vpi/**", "tools/**",
