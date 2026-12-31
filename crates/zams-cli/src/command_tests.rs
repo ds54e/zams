@@ -1,5 +1,5 @@
 //! Exercise command handlers with their binding checks and exit classifications.
-use crate::{analysis::campaign::study, machine, outcome, sim, Exit, Result, Scratch};
+use crate::{analysis::campaign::study, machine, outcome, Exit, Result, Scratch};
 use std::{
     env, fs,
     process::{Command, ExitCode},
@@ -135,10 +135,12 @@ fn actimes_rejects_csv_before_opening_the_deck() -> Result<()> {
 
 #[test]
 fn actimes_validates_solver_environment() -> Result<()> {
-    isolated(&[(sim::OSDI_BATCH, "7")], || {
-        let err = actimes("1u", &[]).unwrap_err();
+    let key = format!("{}OSDI_BATCH", crate::env_compat::PREFIX);
+    isolated(&[(&key, "7")], || {
+        let err =
+            crate::env_compat::validate_startup(env::vars_os().map(|(key, _)| key)).unwrap_err();
         assert_eq!(outcome::classify(err.as_ref()), Exit::Usage);
-        assert!(err.to_string().contains(sim::OSDI_BATCH));
+        assert!(err.to_string().contains(&key));
         Ok(())
     })
 }
@@ -391,6 +393,7 @@ fn bsim4_version_literals_and_warnings() -> Result<()> {
         malformed.contains("expected model parameter and value near version"),
         "{malformed}"
     );
+    load("4.500000e+0")?; // SKY130A normalizes this spelling to 4.5.
     for raw in [
         "4.8.x",
         "4..5",

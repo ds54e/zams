@@ -1868,8 +1868,6 @@ impl CircuitBuilder {
     }
 
     /// Enable voltage bypass during transient Newton solves with exact endpoint checks.
-    /// Overrides ZAMS_OSDI_BYPASS, which defaults to off and is sampled
-    /// when the first OSDI instance is bound.
     pub fn set_osdi_bypass(&mut self, enabled: bool) {
         self.libraries.bypass = Some(enabled);
         for (recipe, _) in &mut self.libraries.recipes {
@@ -1879,7 +1877,6 @@ impl CircuitBuilder {
 
     /// Localize certified TRAL defect wakes to devices incident to the
     /// discrepant rows. The default preserves whole-bank certification.
-    /// Overrides ZAMS_TRAL_LOCAL_WAKE=1, sampled at the first OSDI binding.
     /// This setting has no effect with TRAL disabled.
     pub fn set_tral_local_wake(&mut self, enabled: bool) {
         self.libraries.tral_local_wake = Some(enabled);
@@ -8521,7 +8518,7 @@ impl Circuit {
         };
         Ok(zams_api::SolverPolicy {
             env: *self.core.env,
-            osdi_batch: OsdiArena::batch_override(),
+            osdi_batch: None,
             adapter,
         })
     }
@@ -16058,19 +16055,7 @@ mod tests {
 
     #[test]
     fn tral_indexed_batches_cross_holes_and_separate_init_lim() -> Result<()> {
-        // The V1 probe stops only on a four-lane call at t=42. Isolate the
-        // process-wide opt-in so scalar execution cannot pass this test.
-        const CHILD: &str = "ZAMS_TEST_TRAL_INDEXED";
-        if crate::solve_env::test_input(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, "1")
-                .env("ZAMS_OSDI_BATCH", "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return Ok(());
-        }
+        // The V1 probe stops only on a four-lane call at t=42.
         let library = crate::native::build_dir().join("tral_probe.osdi");
         crate::native::compile(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_limiter.c"),
@@ -16100,6 +16085,9 @@ mod tests {
         );
         let mut w = c.workspace.lock().unwrap();
         let n = w.native.as_mut().unwrap();
+        for arena in &mut n.pool.lock().unwrap().devices {
+            arena.set_batch_policy(zams_osdi::BatchPolicy::Native);
+        }
         n.begin_trial(Default::default(), None, 0., false);
         n.eval(0., &[0.; 4], EvalMode::SAMPLE, 0., false)?;
         let image = n.finish_trial().unwrap();
@@ -16162,32 +16150,11 @@ mod tests {
 
     #[test]
     fn reduced_mixed_native_batch_scalar_and_workers_zero_ulp() -> Result<()> {
-        // The arena reads the environment once per process. Isolate both
-        // modes from the rest of the suite, including parallel tests.
-        const CHILD: &str = "ZAMS_TEST_REDUCED_BATCH";
-        if crate::solve_env::test_input(CHILD).is_none() {
-            let run = |batch: &str| {
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        std::thread::current().name().unwrap(),
-                        "--nocapture",
-                    ])
-                    .env(CHILD, "1")
-                    .env("ZAMS_OSDI_BATCH", batch)
-                    .output()
-                    .unwrap();
-                assert!(output.status.success(), "{output:?}");
-                String::from_utf8(output.stdout)
-                    .unwrap()
-                    .lines()
-                    .find_map(|line| line.split_once("reduced-bits ").map(|(_, bits)| bits))
-                    .expect("child emitted a reduced stamp")
-                    .to_owned()
-            };
-            assert_eq!(run("0"), run("1"));
-            return Ok(());
-        }
+        assert_eq!(reduced_mixed_trace(false)?, reduced_mixed_trace(true)?);
+        Ok(())
+    }
+
+    fn reduced_mixed_trace(native: bool) -> Result<Vec<u64>> {
         let mock = crate::native::build_dir().join("probe.osdi");
         crate::native::compile(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c"),
@@ -16253,6 +16220,13 @@ mod tests {
             let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
             let mut w = c.workspace.lock().unwrap();
             let n = w.native.as_mut().unwrap();
+            for arena in &mut n.pool.lock().unwrap().devices {
+                arena.set_batch_policy(if native {
+                    zams_osdi::BatchPolicy::Native
+                } else {
+                    zams_osdi::BatchPolicy::Scalar
+                });
+            }
             let initial = n.snapshots();
             let mut scratch = ReducedScratch::default();
             let mut run = |workers, t| -> Result<Vec<u64>> {
@@ -16290,11 +16264,10 @@ mod tests {
             bits.extend(serial);
             if model == "mos4" {
                 // Only a real four-lane V1 call stops at t=42.
-                assert_eq!(run(1, 42.).is_err(), OsdiArena::batch_override().unwrap());
+                assert_eq!(run(1, 42.).is_err(), native);
             }
         }
-        println!("reduced-bits {bits:?}");
-        Ok(())
+        Ok(bits)
     }
 
     #[test]
@@ -20435,7 +20408,7 @@ mod tests {
         };
         // Fresh processes exercise the real OnceLock without racing other
         // tests or changing the parent process environment.
-        if let Some(trace) = crate::solve_env::test_input(CHILD) {
+        if let Some(trace) = crate::osdi_dir::test_input(CHILD) {
             let trace = PathBuf::from(trace);
             let enabled = trace.ends_with("on.bits");
             if enabled {
@@ -20482,7 +20455,7 @@ mod tests {
         let report = dir.join("ccc.log");
         let run = |enabled| {
             let trace = dir.join(if enabled { "on.bits" } else { "off.bits" });
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut child = std::process::Command::new(crate::native::current_exe().unwrap());
             child
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(CHILD, &trace);
@@ -20781,25 +20754,9 @@ mod tests {
         let Some((path, true)) = bsim4_fixture() else {
             return Ok(());
         };
-        // Keep the verified ZAMS_OSDI_DIR and isolate each flag value from
-        // parallel tests, including runs where the parent already opted in.
-        assert!(zams_api::ZamsEnv::parse([("ZAMS_EXPERIMENTAL_ANCHOR", "true")]).is_err());
-        const CHILD: &str = "ZAMS_TEST_EXPECT_ANCHOR";
-        let Some(expected) = crate::solve_env::test_input(CHILD) else {
-            for value in [None, Some("0"), Some("1")] {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                child
-                    .args(["--exact", std::thread::current().name().unwrap()])
-                    .env(CHILD, if value == Some("1") { "1" } else { "0" })
-                    .env_remove("ZAMS_EXPERIMENTAL_ANCHOR");
-                if let Some(value) = value {
-                    child.env("ZAMS_EXPERIMENTAL_ANCHOR", value);
-                }
-                let output = child.output().unwrap();
-                assert!(output.status.success(), "{value:?} {output:?}");
-            }
-            return Ok(());
-        };
+        for value in ["true", "1", "0"] {
+            assert!(zams_api::ZamsEnv::parse([("ZAMS_EXPERIMENTAL_ANCHOR", value)]).is_err());
+        }
         let mut b = CircuitBuilder::new();
         // SAFETY: the pinned Berkeley fixture implements the OSDI descriptor.
         unsafe { b.load_osdi_library(&path)? };
@@ -20817,8 +20774,8 @@ mod tests {
         for circuit in [&c, &c.worker_clone()?] {
             let w = circuit.workspace.lock().unwrap();
             let pool = w.native.as_ref().unwrap().pool.lock().unwrap();
-            assert_eq!(matches!(pool.strict.as_slice(), [Some(_)]), expected == "1");
-            assert_eq!(pool.strict_revoked.is_some(), expected == "1");
+            assert!(matches!(pool.strict.as_slice(), [None]));
+            assert!(pool.strict_revoked.is_none());
         }
         Ok(())
     }

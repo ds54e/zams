@@ -33,9 +33,6 @@ fn ax_generation_certifies_physical_slots_and_refreshes_rhs() -> Result<()> {
     };
     let lib = load_berkeley_fixture(dir)?;
     assert!(lib.has_ax_resident_jacobian());
-    if OsdiArena::batch_override() == Some(false) {
-        return Ok(());
-    }
     let mut a = device(&lib)?;
     let mut pins = PINS;
     let first = a.eval_transient_stamp(&pins, 0., AX, 1e-12, 1e9)?;

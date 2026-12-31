@@ -19,7 +19,7 @@ pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's
   --top-k N            With --sens, limit each entry and frequency to N parameters
                        ranked by absolute d|Sij|/dp in SI units. At zero magnitude
                        this derivative is null (empty in CSV) and rank uses |dSij/dp|.
-                       Omit mixed mode, Touchstone and RAW output. Use --format json
+                       Omit mixed mode, Touchstone and RAW output. Use --json
                        for all rows. --json records one solver worker per frequency.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
@@ -34,7 +34,7 @@ zams sp FILE.ts --passivity audit|project [--threads auto|N] [--json]
   --max-delta X        Bound the Frobenius change over the grid, X >= 0 (default unlimited).
 Touchstone nport inputs read and causally fit .s1p through .s64p.
 zams sp step FILE.sNp --stop S [OPTIONS] fits a regular Touchstone file (256 MiB max)
-and writes time_s plus one entry's response as CSV, or zams.result/2 with --json.
+and writes time_s plus one entry's response as CSV, or zams.result/3 with --json.
   --entry OUT,IN        Scattering entry (default 2,1, or 1,1 for .s1p)
   --response step|ramp|pulse   Unit step (default), ramp of --rise S or pulse of --width S
   --points N            Uniform samples from 0 through --stop (default 1001)

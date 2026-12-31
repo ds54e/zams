@@ -301,7 +301,7 @@ impl Recordings {
         let files = Self {
             wave: create(
                 Format::Wave,
-                flags.get("--wave-out").map_or("cosim.xwf2", String::as_str),
+                flags.get("--wave-out").map_or("cosim.zwf", String::as_str),
             )?,
             events: create(
                 Format::Events,
@@ -441,7 +441,7 @@ pub(super) fn source_inputs(
         "-f",
         "--connect",
         "--config",
-        "--restore",
+        "--restart",
         "--veryl",
         "--digital-bin",
         "--sv-bin",
@@ -457,12 +457,8 @@ pub(super) fn source_inputs(
             inputs.insert(path);
         }
     }
-    for setting in [
-        env_compat::DIGITAL_BIN,
-        env_compat::SV_BIN,
-        env_compat::VERYL_RUNNER,
-    ] {
-        if let Some(path) = setting
+    {
+        if let Some(path) = env_compat::DIGITAL_BIN
             .get()
             .and_then(|p| zams_api::clean_canonicalize(Path::new(&p)).ok())
         {

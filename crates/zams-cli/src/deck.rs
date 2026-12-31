@@ -1092,7 +1092,7 @@ impl LoadedDeck {
             .and_then(|h| h.get(16..24))
         {
             let saved = u64::from_le_bytes(word.try_into()?);
-            if (1..=20).contains(&saved) {
+            if (1..=256).contains(&saved) {
                 config.osdi_workers = saved as usize;
             }
         }

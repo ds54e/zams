@@ -103,7 +103,6 @@ use outcome::Exit;
 mod parser_cases;
 mod pdk;
 mod periodic;
-mod personality;
 mod power;
 mod probe_core;
 mod pvt;
@@ -153,6 +152,13 @@ fn transient_preset_alias(args: &mut Vec<String>) {
 }
 
 fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        zams_osdi::set_staging_directory(env::temp_dir());
+        if let Ok(path) = env::current_exe() {
+            zams_solve::incremental_cache::set_host_executable(path);
+        }
+    }
     let mut args = env_compat::arguments().map_err(|message| {
         // Empty operands are rejected before the command parser sees them.
         let mut args = env::args_os().skip(1);
@@ -162,7 +168,7 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
             }
             Some("pdk") if args.next().is_some_and(|sub| sub == "doctor") => {
                 // Path validation can fail before doctor gets to parse its flags.
-                if args.any(|arg| arg == "--format") && args.next().is_some_and(|v| v == "json") {
+                if args.any(|arg| arg == "--json") {
                     if let Err(e) = pdk::doctor_error_json(
                         &message,
                         "Check arguments and absolute path overrides, then rerun zams pdk doctor.",
@@ -175,14 +181,14 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
             _ => message.into(),
         }
     })?;
+    if let Some(dir) = env_compat::OSDI_DIR.absolute_path()? {
+        zams_solve::set_toolchain_directory(dir);
+    }
     cards::configure_startup(&mut args).map_err(usage_error)?;
-    if personality::detected()
-        && !matches!(
-            args.first().map(String::as_str),
-            Some("pdk" | "__pdk-probe" | "__osdi-probe")
-        )
-    {
-        return personality::dispatch(&args);
+    solver_options::validate_surface(&args)?;
+    if args == ["help", "expert"] {
+        writeln!(io::stdout(), "{}", help::EXPERT)?;
+        return Ok(ExitCode::SUCCESS);
     }
     // Accept the dialect switch before a command or positional deck too.
     if args.len() > 1 && args[0] == "--ngspice-compat" {
@@ -236,13 +242,7 @@ fn run(writer: &mut Option<ReservedStdout>) -> Result<ExitCode> {
     if batch_plan::handles(&args) {
         return batch_plan::run(&args);
     }
-    // Recognize the shorthand before help normalization drops the deck.
-    // Bare zoom --help still redirects to wave zoom.
-    if matches!(args.as_slice(), [cmd, arg, ..] if cmd == "zoom" && deck_name(arg)) {
-        args.insert(0, "fork".into());
-    }
     help::normalize(&mut args)?;
-    help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
         if matches!(cmd.as_str(), "pmic" | "aging") {
             return power::run(cmd, rest);
@@ -360,8 +360,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
-        Some("campaign") => analysis::campaign::run(false, args),
-        Some("yield" | "six-sigma") => yield_signoff::run(args),
+        Some("yield") => yield_signoff::run(args),
         Some("fork") => fork_study::run(args.as_slice()),
         Some("fom") => analog_fom::run(args.as_slice()),
         Some("swcap") => swcap::run(args),
@@ -386,7 +385,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
        zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
        zams pdk check-bin --netlist FILE --instance NAME [OPTIONS]
        zams pdk rc --netlist FILE.dspf|FILE.spef [OPTIONS]
-       zams pdk inspect --osdi FILE [--format csv|json | --json]
+       zams pdk inspect --osdi FILE [--format csv | --json | --json]
 {}",
                 help::INSTALL
             )?;
@@ -414,9 +413,9 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         ) => analysis::run(cmd, args.collect()),
         Some("cosim") => cosim::run(args.collect()),
         Some(cmd @ ("pss" | "pac" | "pnoise")) => periodic::run(cmd, args.collect()),
-        Some("rc" | "rom" | "reduce") => rom::run(args.collect()),
+        Some("rc") => rom::run(args.collect()),
         Some("why") => why::run(args.collect()),
-        Some("sim" | "tran") => sim::run(args.collect()),
+        Some("sim") => sim::run(args.collect()),
         Some("wave") => wave::run(args.collect()),
         Some("zoom") => wave::zoom(args.collect()),
         None => Err("missing subcommand (see --help)".into()),
@@ -523,19 +522,14 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     transient_preset_alias(&mut args);
-    let launch = if solver_options::MODE == solver_options::ResolutionMode::CanonicalRev31 {
-        env_compat::validate_startup(env::vars_os().map(|(key, _)| key)).map(|()| None)
-    } else {
-        solver_options::relaunch(&args).map_err(outcome::execution)
-    };
-    if let Ok(Some(code)) = launch {
-        return code;
-    }
-    let (json, sim_csv) = machine::presentation_mode(&args);
-    let (files, reports) = if personality::detected()
-        || analysis::passive_step::handles(&args)
-        || det_cert::handles(&args)
+    if let Err(e) = env_compat::validate_startup(env::vars_os().map(|(key, _)| key))
+        .and_then(|_| help::validate_public(&args))
     {
+        let _ = writeln!(io::stderr(), "zams: {e}");
+        return Exit::Usage.code();
+    }
+    let json = args.iter().any(|arg| arg == "--json");
+    let (files, reports) = if analysis::passive_step::handles(&args) || det_cert::handles(&args) {
         (false, Vec::new())
     } else {
         machine::capture_files(&args)
@@ -543,11 +537,10 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
     let threads = args
         .windows(2)
         .find(|p| p[0] == "--threads")
-        .and_then(|p| p[1].parse().ok());
+        .and_then(|p| analysis::worker_count("--threads", &p[1]).ok());
     outcome::start(json || files, threads);
-    outcome::report().sim_csv = sim_csv;
     outcome::report().json_files = reports;
-    let mut writer = if outcome::json() && !sim_csv {
+    let mut writer = if outcome::json() {
         match reserve_stdout() {
             Ok(w) => Some(w),
             Err(_) => return outcome::Exit::Output.code(),
@@ -566,10 +559,7 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
     outcome::report().no_clobber = command == "cosim" && args.iter().any(|a| a == "--no-clobber");
     // Taking the writer transfers the stream permanently, even if RPC
     // unwinds. Until that point it remains available for usage errors.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        launch?;
-        run(&mut writer)
-    })) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut writer))) {
         Ok(Ok(code)) => {
             let mut r = outcome::report();
             if code != ExitCode::SUCCESS {
@@ -599,7 +589,7 @@ pub fn cli_main(redirect_stdout: fn() -> io::Result<()>) -> ExitCode {
             outcome::report().internal_failure();
         }
     }
-    if outcome::json() && (sim_csv || writer.is_some()) {
+    if outcome::json() && writer.is_some() {
         let doc = machine::finish(command, &args);
         if let Some(out) = writer.as_mut().filter(|_| json) {
             if let Err(e) = writeln!(out, "{doc}").and_then(|_| out.flush()) {

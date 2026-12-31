@@ -1,6 +1,28 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    // A linked worktree may keep HEAD and the branch in different directories.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    if let Some(head) = git(&["rev-parse", "HEAD"]) {
+        println!("cargo:rustc-env=BUILD_GIT_SHA={head}");
+        for name in [
+            Some("HEAD".to_owned()),
+            git(&["symbolic-ref", "-q", "HEAD"]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+    }
+
     // Include the actual Cargo target in offline Verilog-A cache identities.
     println!(
         "cargo:rustc-env=AHDL_TARGET={}",

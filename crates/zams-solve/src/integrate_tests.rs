@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn trapezoidal_defect_captures_rounded_endpoint() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("trap-rounded-{}.zfr", std::process::id()));
+    let path = crate::native::temp_dir().join(format!("trap-rounded-{}.zfr", std::process::id()));
     let config = Config {
         method: Method::Trapezoidal,
         adaptive: false,

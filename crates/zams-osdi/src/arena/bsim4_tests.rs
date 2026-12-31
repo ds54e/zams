@@ -27,7 +27,7 @@ pub(super) fn fixtures() -> Option<&'static PathBuf> {
 #[test]
 fn direct_caps_match_dense_b4acld_bits_dc_ac_tran() {
     let Some(dir) = fixtures() else { return };
-    let parity = dir.join(format!("parity{}", std::env::consts::EXE_SUFFIX));
+    let parity = dir.join(format!("parity{}", crate::mock::EXE_SUFFIX));
     let result = Command::new(parity).output().unwrap();
     assert!(result.status.success(), "{result:?}");
 }
@@ -383,7 +383,7 @@ fn bsim4_releases_size_after_concurrent_arena_drops() -> Result<()> {
 #[test]
 fn transient_bypass_options_apply_in_a_fresh_process() {
     let Some(dir) = fixtures() else { return };
-    let result = Command::new(dir.join(format!("parity{}", std::env::consts::EXE_SUFFIX)))
+    let result = Command::new(dir.join(format!("parity{}", crate::mock::EXE_SUFFIX)))
         .arg("--ab")
         .output()
         .unwrap();

@@ -97,6 +97,9 @@ impl LoadedDeck {
                 .saves
                 .labels
                 .iter()
+                // A transient .save selects output only. In particular it must
+                // not change the initial charge law for a capacitor leaf.
+                .filter(|_| kind != Tran)
                 .map(String::as_str)
                 .chain(cli)
                 .chain(vectors)
@@ -267,7 +270,7 @@ mod tests {
             assert!(c.charge_closure_note().unwrap().contains("Q_0 = 0"));
             deck.saves.labels.push("v(mid)".into());
             deck.bind_float_policy(&mut c, kind, &flags, std::iter::empty())?;
-            assert!(c.charge_closure_note().is_none());
+            assert_eq!(c.charge_closure_note().is_some(), kind == Analysis::Tran);
             deck.saves.labels.clear();
         }
         for kind in [Analysis::Dc, Analysis::Op, Analysis::Hb, Analysis::Pss] {

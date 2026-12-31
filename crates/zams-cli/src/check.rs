@@ -38,10 +38,10 @@ pub(super) fn scope_mode(args: &[String]) -> bool {
                 .any(|s| matches!(s.as_str(), "--variation" | "--seed")))
 }
 
-const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
+const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--thread-set 1,4] [--json] [--osdi PATH]
        zams check --netlist FILE [--analysis tran|dc|ac|noise] [--probe EXPR] [--golden-csv FILE]
                   [--grid-mode strict|pwl] [--max-abs-v VOLTS] [--max-abs-a AMPS]
-                  [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
+                  [--thread-set 1,4] [--preset cx|ax] [--json] [--osdi PATH]
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
 
@@ -140,7 +140,7 @@ Example JSON manifest
   --max-abs-v VOLTS        Maximum voltage error (default 0.002 V, zero allowed).
   --max-abs-a AMPS         Additional absolute current error cap.
   --threads N              Solver workers per run (1..256, default 1).
-  --determinism-threads    Run at 1 and each distinct additional worker count,
+  --thread-set    Run at 1 and each distinct additional worker count,
                            including --threads if supplied.
                            Require identical waveform CSV SHA-256 (0 ULP).
   --incremental            Save or resume a checkpoint for each sweep point.
@@ -393,13 +393,8 @@ fn validate(cases: &[Case]) -> Result<()> {
         if case.netlist.as_os_str().is_empty() {
             return Err(format!("missing netlist for {:?}", case.name).into());
         }
-        Preset::parse(MODE, Surface::Check, case.preset.as_deref()).map_err(|_| {
-            if MODE == crate::solver_options::ResolutionMode::LegacyV076 {
-                "preset requires cx, ax or mx"
-            } else {
-                "preset requires cx or ax"
-            }
-        })?;
+        Preset::parse(MODE, Surface::Check, case.preset.as_deref())
+            .map_err(|_| "preset requires cx or ax")?;
         let checks = &case.checks;
         for (field, value, maximum) in [
             ("max_abs_v", checks.max_abs_v, MAX_ABS_V),
@@ -447,19 +442,16 @@ fn validate(cases: &[Case]) -> Result<()> {
 
 fn thread_counts(flags: &BTreeMap<String, String>) -> Result<Vec<usize>> {
     let mut counts = Vec::new();
-    if let Some(list) = flags.get("--determinism-threads") {
+    if let Some(list) = flags.get("--thread-set") {
         for token in list.split(',') {
-            let n = token
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| "expected --determinism-threads 1,N")?;
-            if !(1..=20).contains(&n) || counts.contains(&n) {
-                return Err("--determinism-threads requires distinct counts in 1..20".into());
+            let n = crate::analysis::worker_count("--thread-set", token.trim())?;
+            if counts.contains(&n) {
+                return Err("--thread-set requires distinct counts in 1..256".into());
             }
             counts.push(n);
         }
         if counts.len() < 2 || counts[0] != 1 {
-            return Err("expected --determinism-threads 1,N with N > 1".into());
+            return Err("expected --thread-set 1,N with N > 1".into());
         }
     }
     if flags.contains_key("--threads") {
@@ -1728,7 +1720,6 @@ fn simulate(
 ) -> Result<Measurements> {
     let command = analysis.command();
     let mut sim = Command::new(std::env::current_exe()?);
-    sim.env("ZAMS_NGSPICE_COMPAT", "native");
     sim.arg(command).args(crate::cards::startup_args());
     for (key, value) in flags {
         sim.args([key, value]);
@@ -1739,7 +1730,7 @@ fn simulate(
     if analysis == Analysis::Tran {
         sim.arg("-o")
             .arg(path)
-            .arg("--json-out")
+            .arg("-o")
             .arg(path.with_extension("json"));
     } else {
         sim.stdout(File::create(path)?);
@@ -2051,7 +2042,7 @@ fn parse(args: Vec<String>) -> Result<Option<Plan>> {
         "--max-abs-v",
         "--max-abs-a",
         "--threads",
-        "--determinism-threads",
+        "--thread-set",
         "--osdi",
         "--json",
         "--incremental",

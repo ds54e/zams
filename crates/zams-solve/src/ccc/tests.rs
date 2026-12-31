@@ -425,7 +425,7 @@ fn b01_topology(path: std::ffi::OsString) -> Result<Circuit> {
 
 #[test]
 fn b01_ccc_worker_determinism() -> Result<()> {
-    let Some(path) = crate::solve_env::test_input("ZAMS_B01_PEX") else {
+    let Some(path) = crate::osdi_dir::test_input("ZAMS_B01_PEX") else {
         return Ok(());
     };
     let c = b01_topology(path)?;
@@ -455,7 +455,7 @@ fn b01_ccc_worker_determinism() -> Result<()> {
 
 #[test]
 fn b01_ccc_snapshot_restore() -> Result<()> {
-    let Some(path) = crate::solve_env::test_input("ZAMS_B01_PEX") else {
+    let Some(path) = crate::osdi_dir::test_input("ZAMS_B01_PEX") else {
         return Ok(());
     };
     check_snapshot(b01_topology(path)?)

@@ -1,6 +1,6 @@
 pub(super) const USAGE: &str =
     "Usage: zams cosim deck.sp dut.sv --top MODULE --connect MAP.json [OPTIONS]
-       zams cosim --ie-report CONFIG | --ie-report --connect MAP.json [--format table|json]
+       zams cosim --ie-report CONFIG | --ie-report --connect MAP.json [--format table | --json]
        zams cosim --help map    Show the connection-map schema and examples
 
 Inputs (mix positional files and flags, one per role)
@@ -25,10 +25,10 @@ Digital simulation
   --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs uses VPI or runner V4)
 
 Recordings and results
-  --json                          Emit one zams.result/2 document on stdout
+  --json                          Emit one zams.result/3 document on stdout
                                   Send DUT text, island reports and profiles to stderr
-  -o FILE, --out FILE             Repeat for .zwf/.xwf2, .events, .fst, .vcd or .json
-  --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
+  -o FILE, --out FILE             Repeat for .zwf, .events, .fst, .vcd or .json
+  --wave-out FILE                 ZWF waveform (default cosim.zwf)
   --event-log FILE                Transitions (default cosim.events)
   --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
   --observe-out FILE.observe      Record passive RTL changes separately from boundary events
@@ -41,10 +41,11 @@ Recordings and results
                                   recording options, --min-pulse-ps and --save-at
   --probe LIST                    Final v(node[,ref]), d(port), r(port) and .meas tran
   --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
-  --save-at T_PS FILE             Save a new checkpoint at or after T_PS
-  --restore FILE                  Resume from a saved checkpoint
+  --save-state FILE               Save a new checkpoint (default at stop)
+  --save-at TIME                  Save at or after a time with units, e.g. 2ns
+  --restart FILE                  Resume from a saved checkpoint
   --branch-stim FILE              Replay #zams.dtl/1 host inputs after the actual cut (or zero)
-  --held-drive                    With --restore, hold digital drives through analog stop
+  --held-drive                    With --restart, hold digital drives through analog stop
   --incremental                   Reuse a verified coupled prefix (single run)
   --incremental-dir DIR           Cache directory (default .zams/cosim)
   --prefix-time SEC               First sealed boundary at or after SEC (default halfway)

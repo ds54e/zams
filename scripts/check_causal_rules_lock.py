@@ -43,7 +43,7 @@ def verify(repo, binary_git_sha, rules_file, rules_hash_commit, rules_file_sha25
     def git(*args):
         process = subprocess.run(
             ["git", "--no-replace-objects", "--literal-pathspecs",
-             "-c", "advice.graftFileDeprecated=false", *args],
+             "-c", "core.commitGraph=false", "-c", "advice.graftFileDeprecated=false", *args],
             cwd=repo, env=env, capture_output=True,
         )
         if process.returncode:

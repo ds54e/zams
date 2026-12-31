@@ -29,7 +29,7 @@ fn complex_frequency_scale(labels: &[String]) -> bool {
 }
 
 const HELP: &str = "Usage: zams wave COMMAND FILE.zwf [OPTIONS]
-Indexed recordings may use .zwf or .xwf2.
+Use .zwf for indexed recordings.
   summary FILE [--signals A,B] [--max-signals N] [--from X] [--to Y] [--run N] [--json]
                                                    Compact JSON statistics for one run (default 8 signals)
   zoom   --wave-in FILE --probe LABEL --start SEC --end SEC [--run N]
@@ -38,9 +38,9 @@ Indexed recordings may use .zwf or .xwf2.
          [--dir a2d|d2a|a2d_real|d2a_real|observe] [--edge rising|falling|any]
          [--start SEC] [--end SEC] [--json] [-o OUT.csv]
                                                    Preview 20 rows in JSON or stream all as CSV
-  query  FILE --probe A,B [--format csv|json] [--out FILE]
+  query  FILE --probe A,B [--format csv | --json] [--out FILE]
                                                    Read named signals, requiring samples
-  diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
+  diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv | --json] [--cross LEVEL]
          [--align] [--ttol SEC]                    Compare samples or align adaptive time grids
   zoom   FILE --probe LABEL --start SEC --end SEC  Summarize sample count, minimum and maximum
   find   FILE --probe LABEL --cross LEVEL          List interpolated threshold crossings

@@ -435,7 +435,7 @@ impl DigitalBackend {
         flags: &BTreeMap<String, String>,
         icarus_only: Option<&str>,
     ) -> Result<Self> {
-        let unified = unified(flags)?;
+        unified(flags)?;
         let legacy = flags.get("--xezim-bin");
         let explicit = flags
             .get("--digital-backend")
@@ -448,35 +448,17 @@ impl DigitalBackend {
                 "--xezim-bin selects xezim and conflicts with the supplied SV options".into(),
             );
         }
-        let env_backend = env_compat::SV_BACKEND.get().filter(|_| !unified);
-        let env_bin = env_compat::SV_BIN
-            .selected()
-            .filter(|_| !unified)
-            .filter(|(name, _)| {
-                icarus_only.is_none()
-                    || (*name != "XEZIM_BIN"
-                        && env_backend.as_deref().is_none_or(|v| v == "icarus"))
-            });
-        let backend = match (explicit, legacy, env_backend.as_deref()) {
-            (Some(name), _, _) => name,
-            (_, Some(_), _) => "xezim",
+        let backend = match (explicit, legacy) {
+            (Some(name), _) => name,
+            (_, Some(_)) => "xezim",
             _ if icarus_only.is_some() => "icarus",
-            (_, _, Some(name)) => name
-                .to_str()
-                .ok_or("SV backend must be icarus, xezim or cmd")?,
-            _ if matches!(env_bin, Some(("XEZIM_BIN", _)))
-                && !flags.contains_key("--sv-bin")
-                && env_compat::DIGITAL_BIN.get().is_none() =>
-            {
-                "xezim"
-            }
             _ => "auto",
         };
         if flags.contains_key("--digital-engine") && backend != "cmd" {
             return Err(ENGINE_BACKENDS.into());
         }
         if backend == "auto" && icarus_only.is_none() && !flags.contains_key("--sv-backend") {
-            return auto_sv(flags, env_bin.map(|(_, bin)| bin), || Ok(false));
+            return auto_sv(flags, None, || Ok(false));
         }
         if !matches!(backend, "icarus" | "xezim" | "cmd") {
             return Err(format!(
@@ -492,13 +474,10 @@ impl DigitalBackend {
                 .into());
             }
         }
-        let legacy_env = env_bin
-            .filter(|(name, _)| *name != "XEZIM_BIN" || backend == "xezim")
-            .map(|(_, value)| value);
         Ok(match backend {
-            "icarus" => Self::Icarus(program(flags, legacy_env, Some("iverilog"))?),
-            "xezim" => Self::Xezim(program(flags, legacy_env, Some("xezim"))?),
-            _ => Self::Cmd(program(flags, legacy_env, None)?),
+            "icarus" => Self::Icarus(program(flags, None, Some("iverilog"))?),
+            "xezim" => Self::Xezim(program(flags, None, Some("xezim"))?),
+            _ => Self::Cmd(program(flags, None, None)?),
         })
     }
 

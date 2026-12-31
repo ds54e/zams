@@ -70,7 +70,7 @@ Optimize one or more .param values using DC or terminal transient adjoints.
                         Pareto includes endpoint searches. Multifidelity counts
                         high-fidelity solves (default 100) and reports savings
                         versus verifying every low-fidelity evaluation.
-  --threads auto|N      Workers for independent tasks (1 through 256, default 20).
+  --threads auto|N      Workers for independent tasks (1 through 256, default 1).
   --json                Report parameters, responses, margins and convergence.";
 
 // Workers share independent tasks. Each individual circuit uses one worker.

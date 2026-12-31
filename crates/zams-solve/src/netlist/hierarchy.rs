@@ -4617,7 +4617,8 @@ Mfixed d g GND 0 GF180MCU_FD_PR__{alias}.01 l=2 w={{width}} nf=2"
 
     #[test]
     fn passive_model_names_do_not_shadow_bare_parameter_values() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("zams-passives-{}.sp", std::process::id()));
+        let path =
+            crate::native::temp_dir().join(format!("zams-passives-{}.sp", std::process::id()));
         std::fs::write(
             &path,
             "passive parameter scope

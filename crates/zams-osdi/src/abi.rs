@@ -51,7 +51,7 @@ pub const FINAL_STEP: u32 = 1 << 18;
 /// 1 µV. Transient SKY130 accepts changed limiter history after an unlimited
 /// step in the same orientation. Set `ZAMS_AX_HISTORY_FREE=0` to opt out.
 pub const EVAL_BYPASS_AX: u32 = 1 << 30;
-/// Transient SKY130 uses `ZAMS_MX_RADIUS_UV` (default 100 µV). Other MX
+/// Transient SKY130 uses a 100 µV radius. Other MX
 /// evaluations use 100 µV. Options are fixed during model setup.
 pub const EVAL_BYPASS_MX: u32 = 1 << 29;
 // Opt in to private per-lane return bits without changing the V1 stride.

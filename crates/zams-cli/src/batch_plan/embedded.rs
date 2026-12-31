@@ -105,8 +105,8 @@ pub struct Deck {
 }
 
 fn options(workers: usize) -> Outcome<Options> {
-    if !(1..=20).contains(&workers) {
-        return Err(Error::Invalid("expected 1..20 workers".into()));
+    if !(1..=256).contains(&workers) {
+        return Err(Error::Invalid("expected 1..256 workers".into()));
     }
     Ok(Options {
         workers: Some(workers),

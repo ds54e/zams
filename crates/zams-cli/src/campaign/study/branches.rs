@@ -123,7 +123,7 @@ impl Batch {
         }
         let output = Command::new(&self.executable)
             .current_dir(&dir)
-            .args(["cosim", "--json", "--restore"])
+            .args(["cosim", "--json", "--restart"])
             .arg(&self.image)
             .arg("--branch-stim")
             .arg(&b.stim)

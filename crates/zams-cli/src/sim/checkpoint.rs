@@ -1,4 +1,4 @@
-use crate::{deck::LoadedDeck, measure, number, Result, Scratch};
+use crate::{deck::LoadedDeck, measure, Result, Scratch};
 use std::io::Write as _;
 use std::{fs, path::Path};
 use zams_solve::{Circuit, Node, Simulator, GROUND};
@@ -87,7 +87,7 @@ impl<'a> Pending<'a> {
         stop: f64,
     ) -> Result<Self> {
         let time = when
-            .map(|s| number("--save-at", s))
+            .map(crate::numeric::checkpoint_time)
             .transpose()?
             .unwrap_or(stop);
         if time < start || time > stop {

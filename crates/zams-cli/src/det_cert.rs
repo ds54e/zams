@@ -17,7 +17,7 @@ use zams_solve::determinism_cert::{
     IsaTier, Preset,
 };
 
-const HELP: &str = "Usage: zams cert FILE.sp --probe NODE [--preset cx|ax|mx] [--workers 1,4] [--out FILE] [--json]
+const HELP: &str = "Usage: zams cert FILE.sp --probe NODE [--preset cx|ax] [--thread-set 1,4] [--out FILE] [--json]
        zams cert FILE.sp --verify FILE [--json]
 Alias: zams check --cert FILE.sp [OPTIONS]
 Certify one transient voltage on the .tran print grid. D0 repeats the 1-worker
@@ -25,14 +25,13 @@ solve. D1 compares worker counts in the same binary. Both require zero ULP
 across times, voltages and the first midrange crossing time (first sample
 for a flat signal). Signed zeros differ. No cross-preset accuracy claim.
   --probe NODE          Select one node, e.g. out or 'v(out)'.
-  --preset cx|ax|mx     Use this sim preset for every solve (default cx).
-  --workers LIST        Distinct counts from 1 through 256 including 1 and
+  --preset cx|ax     Use this sim preset for every solve (default cx).
+  --thread-set LIST        Distinct counts from 1 through 256 including 1 and
                         at least one other count (default 1,4).
-  --thread-set LIST     Alias for --workers, e.g. 1,2,4.
   --out FILE            Save a passing JSON certificate with binary64 bits.
   --verify FILE         Repeat the saved settings and compare all bits and
                         SHA-256 digests. Explicit settings must match.
-  --json                Report checks and digests in zams.result/2.
+  --json                Report checks and digests in zams.result/3.
 Exit 1 on mismatch, 2 on usage errors and 3 on invalid input.";
 
 pub(super) fn handles(args: &[String]) -> bool {
@@ -68,12 +67,7 @@ impl Plan {
         };
         let mut threads = workers
             .split(',')
-            .map(|n| {
-                n.parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=256).contains(n))
-                    .ok_or("expected --workers or --thread-set counts in 1..256")
-            })
+            .map(|n| crate::analysis::worker_count("--thread-set", n))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         threads.sort_unstable();
         if threads.len() < 2 || threads[0] != 1 || threads.windows(2).any(|w| w[0] == w[1]) {
@@ -111,8 +105,7 @@ impl Plan {
             .ok_or("missing --probe NODE")?;
         let preset = value("--preset").unwrap_or_else(|| saved.map_or("cx", Self::preset_name));
         let defaults = saved.map(Self::thread_list);
-        let workers = value("--workers")
-            .or_else(|| value("--thread-set"))
+        let workers = value("--thread-set")
             .or(defaults.as_deref())
             .unwrap_or("1,4");
         Self::new(probe, preset, workers)
@@ -201,10 +194,10 @@ struct TrialStats {
 impl TrialStats {
     fn parse(text: &str, requested: usize) -> Result<Self> {
         let doc = machine::object(text)?;
-        if doc.get("schema") != Some(&r#""zams.result/2""#)
+        if doc.get("schema") != Some(&r#""zams.result/3""#)
             || doc.get("command") != Some(&r#""sim""#)
         {
-            return Err("expected a zams.result/2 sim report".into());
+            return Err("expected a zams.result/3 sim report".into());
         }
         let provenance = machine::object(doc.get("provenance").ok_or("missing sim provenance")?)?;
         let threads = provenance
@@ -244,7 +237,7 @@ impl TrialStats {
 #[test]
 fn trial_requires_matching_child_threads() {
     let report = r#"{
-        "schema":"zams.result/2","command":"sim","provenance":{"threads":4},
+        "schema":"zams.result/3","command":"sim","provenance":{"threads":4},
         "runs":[{"phase_counters":{"structural_nnz":11}}]
     }"#;
     let stats = TrialStats::parse(report, 4).unwrap();
@@ -395,7 +388,6 @@ fn arguments(mut args: Vec<String>) -> Result<Option<BTreeMap<String, String>>> 
     let mut allowed = vec![
         "--netlist",
         "--probe",
-        "--workers",
         "--thread-set",
         "--out",
         "--verify",
@@ -422,9 +414,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .get("--netlist")
             .ok_or("cert requires a transient deck")?,
     );
-    if flags.contains_key("--workers") && flags.contains_key("--thread-set") {
-        return Err("specify only one of --workers and --thread-set".into());
-    }
     if flags.contains_key("--out") && flags.contains_key("--verify") {
         return Err("specify only one of --out and --verify".into());
     }

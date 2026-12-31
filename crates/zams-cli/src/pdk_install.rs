@@ -797,7 +797,6 @@ pub fn probe_library(path: &Path, digest: &str) -> Result<()> {
 pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: bool) -> Result<()> {
     check_digest(digest)?;
     let mut command = Command::new(std::env::current_exe()?);
-    command.env("ZAMS_NGSPICE_COMPAT", "native");
     command.arg("__osdi-probe").arg(path).arg(digest);
     if !structured {
         command.arg("--text");
@@ -832,7 +831,6 @@ pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: boo
 pub fn probe_engine(path: &Path, digest: &str) -> Result<(String, Option<String>)> {
     let output = run_probe(
         Command::new(std::env::current_exe()?)
-            .env("ZAMS_NGSPICE_COMPAT", "native")
             .arg("__pdk-probe")
             .arg(path)
             .arg(digest),

@@ -149,9 +149,7 @@ pub(super) fn mesh(deck: &LoadedDeck, c: &Circuit, flags: Option<&Flags>) -> Res
             .configure_analysis(&mut config);
     }
     // Time-domain noise shares this mesh but always records TR-BDF2.
-    if flags.is_none()
-        || crate::solver_options::MODE == crate::solver_options::ResolutionMode::LegacyV076
-    {
+    if flags.is_none() {
         config.method = zams_solve::Method::TrBdf2;
     }
     let elements = deck.elements();

@@ -15,8 +15,8 @@ use zams_solve::incremental_cache::{PrefixCacheKey, PrefixInputs};
 
 pub(super) fn validate(flags: &Flags, saving: bool) -> Result<()> {
     if flags.contains_key("--incremental") {
-        if saving || flags.contains_key("--restore") || flags.contains_key("--sweep") {
-            return Err("--incremental conflicts with --save-at, --restore and --sweep".into());
+        if saving || flags.contains_key("--restart") || flags.contains_key("--sweep") {
+            return Err("--incremental conflicts with --save-at, --restart and --sweep".into());
         }
     } else if ["--incremental-dir", "--prefix-time", "--verify-cold"]
         .iter()
@@ -145,6 +145,7 @@ pub(super) fn run(
     let pending = stage.0.join("prefix");
     let save = || Save {
         target,
+        seconds: None,
         path: pending.clone(),
         wire: Default::default(),
     };

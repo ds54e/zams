@@ -500,7 +500,6 @@ pub struct TransientOptions {
     lump_caps: bool,
     profile_lumping: bool,
     fmax: Option<f64>,
-    explicit_rc_fmax: bool,
     cli_noise_fmax: Option<String>,
     workers: usize,
     extraction: Option<Arc<crate::rc::Network>>,
@@ -510,14 +509,21 @@ pub struct TransientOptions {
     result: std::sync::Mutex<OptimizationStats>,
 }
 
+pub struct PrunedStub {
+    pub leaf: String,
+    pub neighbor: String,
+    pub capacitor: String,
+}
+
 #[derive(Default)]
 pub struct OptimizationStats {
     pub cap_count: usize,
     pub caps: usize,
     pub parallel_caps: usize,
     coupling_caps: usize,
-    lumped_caps: usize,
+    pub(crate) lumped_caps: usize,
     pub floating_stubs: usize,
+    pub stub_map: Vec<PrunedStub>,
     pub mos: usize,
     pub eliminated: usize,
     pub branches: (usize, usize),
@@ -569,7 +575,6 @@ impl TransientOptions {
             lump_caps: false,
             profile_lumping: false,
             fmax,
-            explicit_rc_fmax: false,
             cli_noise_fmax: None,
             workers,
             extraction,
@@ -579,15 +584,12 @@ impl TransientOptions {
     }
 
     pub fn configure_noise(&mut self, flags: &BTreeMap<String, String>) {
-        // The mx preset supplies an implicit fmax. A noise point needs an
-        // explicit request in addition to the per-point deck opt-in.
-        self.explicit_rc_fmax = flags.contains_key("--rc-fmax");
         self.cli_noise_fmax = flags.get("--noise-fmax").cloned();
     }
 
     fn noise_ticer(&self, deck: &SpiceDeck) -> Option<NoiseReductionStats> {
         let rc_fmax = self.fmax?;
-        if !self.explicit_rc_fmax || !option_bool(deck.options.get("trannoise_ticer")?)? {
+        if !option_bool(deck.options.get("trannoise_ticer")?)? {
             return None;
         }
         // Check the bound point, since a sweep can change the noise band.
@@ -1668,7 +1670,7 @@ impl BoundLayout {
         passives: &mut Vec<PassiveCard<'_>>,
         merge: bool,
         prune: Option<&HashSet<&str>>,
-    ) -> (usize, usize) {
+    ) -> (usize, Vec<PrunedStub>) {
         let mut first = HashMap::with_capacity(passives.len() / 2);
         let mut merged = 0;
         for i in 0..passives.len() {
@@ -1713,10 +1715,10 @@ impl BoundLayout {
             merged += 1;
         }
         if first.is_empty() {
-            return (0, 0);
+            return (0, Vec::new());
         }
         drop(first);
-        let mut pruned = 0;
+        let mut pruned = Vec::new();
         if let Some(protected) = prune {
             // Count every incident terminal after merging. A degree-one
             // endpoint on a C has exactly zero conductance. Even a very
@@ -1759,13 +1761,17 @@ impl BoundLayout {
                         *remaining -= 1;
                     }
                     line.text.clear();
-                    pruned += 1;
+                    pruned.push(PrunedStub {
+                        leaf: leaf.into(),
+                        neighbor: other.into(),
+                        capacitor: e.name.clone(),
+                    });
                     break;
                 }
             }
         }
         // TICER must see exactly the surviving branches and their new sums.
-        if merged + pruned != 0 {
+        if merged != 0 || !pruned.is_empty() {
             passives.retain(|card| !lines[card.line].text.is_empty());
         }
         (merged, pruned)
@@ -2168,7 +2174,7 @@ impl BoundLayout {
             if fold || prune {
                 // A separately stamped extraction can connect an apparent
                 // leaf through an alias or port outside the host deck.
-                (stats.parallel_caps, stats.floating_stubs) = self.fold_linear_caps(
+                (stats.parallel_caps, stats.stub_map) = self.fold_linear_caps(
                     deck,
                     lines,
                     &indices,
@@ -2176,6 +2182,7 @@ impl BoundLayout {
                     fold,
                     (prune && extraction.is_none()).then_some(&protected),
                 );
+                stats.floating_stubs = stats.stub_map.len();
             }
             let Some(fmax) = fmax else {
                 return Ok((stats, None));

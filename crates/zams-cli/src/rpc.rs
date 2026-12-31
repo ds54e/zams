@@ -7,7 +7,7 @@ Serve stateful JSON-RPC 2.0 over stdin and stdout until EOF.
 Send one request or batch per line. Start with session.open, then
 session.load_deck and sim.run. Replies are flushed after each line.
   --threads auto|N  Session workers (1 through 256, default 1, auto up to 8).
-  --json            Report CLI errors as zams.result/2 before startup.
+  --json            Report CLI errors as zams.result/3 before startup.
                     An active stream contains only JSON-RPC replies.";
 
 // Validate everything before taking the result stream from main.

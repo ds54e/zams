@@ -567,7 +567,7 @@ M1 d g s b pch w=4u l=0.15u
             ("*|NET p 0\nC1 p 0 2p\n".into(), "missing port"),
             (
                 "*|NET ghost 1p\n*|I (p Rp p B 0)\nCghost p 0 1p\n".into(),
-                "declares net ghost",
+                "belongs to ghost",
             ),
             (
                 format!("{DSPF}Rcross p n 1\n"),

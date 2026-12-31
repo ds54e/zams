@@ -16,10 +16,10 @@ use zams_cli::pdk_install::{
 };
 use zams_osdi::OsdiLibrary;
 
-const HELP: &str = "Usage: zams pdk doctor [--format text|json] [--dest DIR]
+const HELP: &str = "Usage: zams pdk doctor [--format text | --json] [--dest DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
-       zams pdk inspect --osdi FILE [--format csv|json | --json]
+       zams pdk inspect --osdi FILE [--format csv | --json | --json]
        zams pdk install {sg13g2,sg13cmos5l,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
 SG13CMOS5L (ihp-sg13cmos5l) uses psp103 and .lib sg13cmos5l mos_tt
@@ -1275,7 +1275,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         ["build", rest @ ..] => return build(rest),
         ["inspect", "--help" | "-h"] => writeln!(
             std::io::stdout(),
-            "Usage: zams pdk inspect --osdi FILE [--format csv|json | --json]
+            "Usage: zams pdk inspect --osdi FILE [--format csv | --json | --json]
 Repeat --osdi to list operating-point outputs from multiple trusted libraries."
         )?,
         ["--help" | "-h"] | ["install" | "doctor" | "rollback", "--help" | "-h"] => {

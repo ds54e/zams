@@ -30,10 +30,6 @@ pub(crate) use control_vm::{
 
 pub(crate) use crate::cli_support::deck_name;
 
-fn compat() -> bool {
-    env::var_os("ZAMS_NGSPICE_COMPAT").is_some_and(|v| v == "1")
-}
-
 pub fn handles(args: &[String]) -> bool {
     let Some(first) = args
         .iter()
@@ -42,18 +38,10 @@ pub fn handles(args: &[String]) -> bool {
         return args.iter().any(|a| a == "--json");
     };
     !matches!(first.as_str(), "--version" | "-V")
-        && (compat()
-            || deck_name(first)
+        && (deck_name(first)
             || matches!(
                 first.as_str(),
-                "--strict-dc-float"
-                    | "--accuracy"
-                    | "-b"
-                    | "--batch"
-                    | "-r"
-                    | "-o"
-                    | "--out"
-                    | "--json"
+                "--strict-dc-float" | "-b" | "--batch" | "-r" | "-o" | "--out" | "--json"
             )
             || first.starts_with("--out=")
             || first.starts_with("-o"))
@@ -67,7 +55,6 @@ struct Options {
     validate: bool,
     json: bool,
 
-    fast: bool,
     batch: bool,
     file: PathBuf,
     output: Vec<(FileKind, PathBuf)>,
@@ -96,21 +83,13 @@ impl Options {
                 }
                 "--json" => self.json = true,
                 "--threads" => {
-                    let n = args.next().ok_or("missing --threads")?.parse::<usize>()?;
-                    if !(1..=20).contains(&n) || self.workers.replace(n).is_some() {
-                        return Err("expected --threads 1..=20 once".into());
+                    let n = crate::analysis::worker_count(
+                        "--threads",
+                        args.next().ok_or("missing --threads")?,
+                    )?;
+                    if self.workers.replace(n).is_some() {
+                        return Err("expected --threads 1..=256 or auto once".into());
                     }
-                }
-                "--accuracy"
-                    if crate::solver_options::transient_flags(
-                        crate::solver_options::Surface::BatchPlan,
-                    )
-                    .any(|flag| flag == arg) =>
-                {
-                    if args.next() != Some("fast") {
-                        return Err("--accuracy requires fast".into());
-                    }
-                    self.fast = true;
                 }
                 "--raw-ascii" => self.ascii = true,
                 "--temp" | "--set" | "--osdi" => {
@@ -120,15 +99,11 @@ impl Options {
                         .ok_or_else(|| format!("missing value for {arg}"))?;
                     crate::collect_override(&mut self.overrides, arg.into(), value)?;
                 }
-                "--netlist" if compat() => {}
                 s if s == "-r"
                     || s == "--out"
                     || s.starts_with("--out=")
                     || s.starts_with("-o") =>
                 {
-                    if compat() && s != "-r" {
-                        return Err("-o/--out is ambiguous in ngspice mode (log or waveform). Use -r FILE.raw and redirect logs.".into());
-                    }
                     let value = match s {
                         "-o" | "--out" | "-r" => args
                             .next()
@@ -201,16 +176,6 @@ fn deck_inputs(path: &Path) -> BTreeSet<PathBuf> {
     cards.inputs
 }
 
-pub fn log_conflict(path: &Path, log: &Path) -> bool {
-    if zams_api::clean_canonicalize(path).is_ok_and(|p| p == log) {
-        return true;
-    }
-    if !log.exists() {
-        return false;
-    }
-    deck_inputs(path).contains(log)
-}
-
 fn protect_reports(inputs: &BTreeSet<PathBuf>) {
     outcome::report()
         .json_files
@@ -276,17 +241,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     // Keep native model messages off the result channel, as sim does.
     let mut out = crate::result_output()?;
     let mut report = Report::new("batch");
-    let mut opts = Options {
-        batch: compat(),
-        ..Default::default()
-    };
+    let mut opts = Options::default();
     if let Err(e) = opts.parse(args) {
         protect_existing_reports(&opts.file);
         return Err(e);
-    }
-    if compat() || crate::personality::detected() || crate::personality::batch_log().is_some() {
-        opts.overrides
-            .insert("--ngspice-compat".into(), "on".into());
     }
     outcome::phase(Exit::Input);
     report.input = Some(opts.file.display().to_string());
@@ -566,7 +524,6 @@ struct BatchPlan {
     text: BTreeMap<PathBuf, control_vm::Text>,
     console: Vec<u8>,
     cases: Vec<ControlCase>,
-    fast: bool,
     cards: Cards,
     steps: Vec<AnalysisPlan>,
     templates: Vec<Cards>,
@@ -1192,7 +1149,6 @@ impl BatchPlan {
             four: FourierBatch::default(),
             orbits: Default::default(),
             flags: opts.overrides.clone(),
-            fast: opts.fast,
         })
     }
 
@@ -1210,8 +1166,6 @@ impl BatchPlan {
         };
         let mut output = opts.output.clone();
         if opts.batch
-            && !crate::personality::detected()
-            && crate::personality::batch_log().is_none()
             && output.is_empty()
             && !cards.control.program.iter().any(|(_, text)| {
                 let (cmd, args) = cards::split(text);
@@ -1685,12 +1639,10 @@ impl BatchPlan {
                     }
                 }
                 if matches!(kind, Analysis::Tran | Analysis::Four) {
-                    crate::sim::configure_accuracy(
-                        &mut deck,
-                        self.fast,
-                        false,
-                        crate::solver_options::MODE,
-                    )?;
+                    let flags = Default::default();
+                    crate::solver_options::Surface::BatchPlan
+                        .resolve(&flags)?
+                        .configure_deck(&mut deck, &flags)?;
                 }
                 deck.retain_zero_capacitance =
                     kind == Analysis::Sens && deck.sens.as_ref().and_then(|s| s.sweep).is_some();
@@ -3031,12 +2983,8 @@ fn publish(
     if cli.len() != opts.output.len() {
         return Err("duplicate output path".into());
     }
-    let log = crate::personality::batch_log();
     let checked = |file: &Path| -> Result<PathBuf> {
         let path = output_path(file)?;
-        if log.as_ref() == Some(&path) {
-            return Err("ngspice log conflicts with deck output".into());
-        }
         if inputs.contains(&path) {
             return Err(format!("output would overwrite input {}", file.display()).into());
         }

@@ -421,7 +421,7 @@ assert not stdin.buffer.read()
         for (flag, name) in [
             ("--connect", "map.json"),
             ("--digital-bin", "peer"),
-            ("--wave-out", "wave.xwf2"),
+            ("--wave-out", "wave.zwf"),
             ("--event-log", "log.events"),
         ] {
             args.extend([flag.into(), path(name)]);
@@ -433,15 +433,15 @@ assert not stdin.buffer.read()
         }
         args.extend(extra.iter().map(|s| s.to_string()));
         run(args)?;
-        Ok((fs::read(path("wave.xwf2"))?, fs::read(path("log.events"))?))
+        Ok((fs::read(path("wave.zwf"))?, fs::read(path("log.events"))?))
     };
     let (a, b) = (path("a.ckpt"), path("b.ckpt"));
-    let reference = simulate("", &["--save-at", "1", &a])?;
-    let binary = simulate("binary-batch", &["--save-at", "1", &b])?;
+    let reference = simulate("", &["--save-at", "1ps", "--save-state", &a])?;
+    let binary = simulate("binary-batch", &["--save-at", "1ps", "--save-state", &b])?;
     assert_eq!(binary, reference);
     assert_eq!(fs::read(&a)?, fs::read(&b)?);
-    assert_eq!(simulate("hex", &["--restore", &b])?, reference);
-    assert_eq!(simulate("binary-batch", &["--restore", &a])?, reference);
+    assert_eq!(simulate("hex", &["--restart", &b])?, reference);
+    assert_eq!(simulate("binary-batch", &["--restart", &a])?, reference);
     assert_eq!(fs::read_to_string(path("peer.log"))?, "0\n1\n0\n1\n");
     Ok(())
 }

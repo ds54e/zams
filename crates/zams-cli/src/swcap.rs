@@ -52,12 +52,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     }
     let arg = |key| flags.get(key).map(String::as_str);
     let path = Path::new(arg("--netlist").ok_or("expected a SPICE deck (see swcap --help)")?);
-    let workers = arg("--threads")
-        .unwrap_or("1")
-        .parse::<usize>()
-        .ok()
-        .filter(|n| (1..=20).contains(n))
-        .ok_or("expected --threads 1..20")?;
+    let workers = crate::analysis::threads(&flags)?;
     let objective = arg("--objective");
     let load = || -> Result<LoadedDeck> {
         outcome::phase(Exit::Input);

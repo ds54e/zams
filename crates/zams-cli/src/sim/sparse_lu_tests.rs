@@ -36,12 +36,11 @@ Rload vdd n0 4k
         "v(n0),v(n48)".into(),
         "--wave-out".into(),
         wave.display().to_string(),
-        "--json-out".into(),
-        json.display().to_string(),
+        "--json".into(),
     ];
     args.extend(options.split_whitespace().map(str::to_owned));
     // The CLI's normal writer reserves stdout for the entire process.
-    run_with_output(args, || Ok(Box::new(io::sink())))?;
+    run_with_stats(args, || Ok(Box::new(io::sink())), Some(&json))?;
     Ok(Run {
         json: fs::read_to_string(json)?,
         wave: fs::read(wave)?,
@@ -56,7 +55,7 @@ fn omitted_mode_preserves_cross_stage_output() -> Result<()> {
         default.json,
         concat!(
             r#"{"schema_version":1,"tstop":2.4e-9,"t_last":2.4e-9,"#,
-            r#""tral_enabled":true,"latent_hits":0,"active_evals":0}"#,
+            r#""tral_enabled":false,"latent_hits":0,"active_evals":0}"#,
             "\n"
         )
     );

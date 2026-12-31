@@ -175,12 +175,13 @@ impl Snapshot {
         params: &[Parameters],
     ) -> Result<CampaignFingerprint> {
         let width = t.validate_grids(self)?;
-        let (_, mut settings) = crate::sim::check_solver_environment()?;
+        let mut settings = std::collections::BTreeMap::<String, String>::new();
         // The point digest covers file contents and effective corner values.
         // Bind the recipe too, independently of scheduling and report limits.
         let mut solver_flags = t.options.clone();
         solver_flags.insert("--netlist".into(), t.netlist.clone());
         solver_flags.insert("--threads".into(), "1".into());
+        settings.insert("solver_policy".into(), "SOLVPOL2".into());
         settings.insert("simulator_version".into(), env!("CARGO_PKG_VERSION").into());
         settings.insert("corners".into(), format!("{:?}", s.corners));
         settings.insert("temps".into(), format!("{:?}", s.temps));
@@ -192,7 +193,7 @@ impl Snapshot {
             }
             settings.insert(
                 "sv_backend".into(),
-                format!("{:?}", crate::env_compat::SV_BACKEND.get()),
+                format!("{:?}", solver_flags.get("--digital-backend")),
             );
         }
         settings.insert("capture".into(), format!("{:?}", t.capture));

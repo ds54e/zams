@@ -197,6 +197,8 @@ fn mx_gear_ratio(err: f64, r: f64, trtol: Option<f64>, spice: bool) -> f64 {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Effective deck settings that are no longer recoverable after elaboration.
+    pub policy_inputs: PolicyInputs,
     pub method: Method,
     /// Skip the transient operating point and project the initial charge (SPICE UIC).
     pub uic: bool,
@@ -226,8 +228,6 @@ pub struct Config {
     /// Select the reduced step and latency policy independently of the
     /// Newton algorithm. Unspecified retains the legacy solver API default.
     pub mx_step_policy: Option<bool>,
-    /// Retain the resolved charge tolerance even with the MX controller.
-    pub preserve_chgtol: bool,
     /// Maximum workers for transient device evaluation, native scatter and sparse LU.
     pub osdi_workers: usize,
     /// Extend the trajectory hash on accepted steps and jumps (default true).
@@ -276,9 +276,25 @@ pub struct Config {
     /// its `config` never reopen the file.
     pub flight_record_path: Option<std::path::PathBuf>,
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolicyInputs {
+    pub preset: zams_api::solvpol2::Preset,
+    pub cmin: f64,
+    pub v_bypass: f64,
+    pub tighten_initial_dc: bool,
+    pub mx_lumping: bool,
+    pub fold: bool,
+    pub prune_stubs: bool,
+    pub rc_fmax: Option<f64>,
+    pub ngspice_compat: bool,
+    pub strict_dc_float: bool,
+    pub shunt_policy: zams_api::solvpol2::ShuntPolicy,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            policy_inputs: PolicyInputs::default(),
             method: Method::TrBdf2,
             uic: false,
             errpreset: ErrPreset::default(),
@@ -291,7 +307,6 @@ impl Default for Config {
             reduced_newton: false,
             reduced_step_control: false,
             mx_step_policy: None,
-            preserve_chgtol: false,
             osdi_workers: 1,
             observe_trajectory_hash: true,
             white_noise_seed: None,
@@ -2758,14 +2773,6 @@ impl Simulator {
         dc: bool,
         prepare_band: bool,
     ) -> Result<Self> {
-        if !config.preserve_chgtol
-            && matches!(
-                circuit.reduced_preset,
-                Some(crate::ReducedPreset::Mx { .. })
-            )
-        {
-            config.chgtol = None;
-        }
         // A fresh run may consume a live simulator's circuit. Share the
         // immutable assembly and plans only. Replaying a checkpoint uses
         // separate entry points that explicitly restore its accepted state.

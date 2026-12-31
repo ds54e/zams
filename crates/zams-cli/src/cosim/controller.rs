@@ -7,10 +7,7 @@ use super::{
     io::{Binding, RunnerV4, PROTOCOL_V4},
     pipe, Flags, Mode, PreparedSv, Result, Scratch, Session,
 };
-use crate::{
-    digital::{self, PeerOutput, Reply},
-    env_compat,
-};
+use crate::digital::{self, PeerOutput, Reply};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -203,7 +200,7 @@ pub(super) fn resolve<'a>(
         name => name,
     };
     let (default, legacy_env) = match backend {
-        "veryl" => (Some("veryl-cosim"), env_compat::VERYL_RUNNER.get()),
+        "veryl" => (Some("veryl-cosim"), None),
         "celox" => (Some("celox-cosim"), None),
         "cmd" => (None, None),
         _ => {
@@ -782,9 +779,10 @@ mod tests {
         };
         let automatic = match controller(&flags) {
             Ok(runner) => {
-                if env_compat::DIGITAL_BIN.get().is_none() {
+                if crate::env_compat::DIGITAL_BIN.get().is_none() {
                     assert!(["zams-celox-cosim", "celox-cosim"].iter().any(|name| {
-                        runner.program.file_name() == env_compat::executable_path(*name).file_name()
+                        runner.program.file_name()
+                            == crate::env_compat::executable_path(*name).file_name()
                     }));
                 }
                 runner

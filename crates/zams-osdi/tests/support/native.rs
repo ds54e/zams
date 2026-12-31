@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[allow(unused_imports)]
+pub use std::env::{consts::EXE_SUFFIX, current_exe, temp_dir};
+
 pub fn build_dir() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    // DLLs can stay loaded for the whole process. Keep them in Cargo's
-    // scratch directory, falling back to the crate target for unit tests.
-    let root = option_env!("CARGO_TARGET_TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
-        .join("osdi-mock-build");
+    // Unit tests do not always have CARGO_TARGET_TMPDIR. Honor the worker's
+    // isolated scratch directory in both unit and integration test processes.
+    let root = std::env::temp_dir().join("osdi-mock-build");
     std::fs::create_dir_all(&root).unwrap();
     // Reserve a fresh directory even across concurrent threads, recycled PIDs,
     // or Windows NTFS delete-pending collisions (ERROR_ACCESS_DENIED).

@@ -152,10 +152,22 @@ impl ResultV3 {
         {
             return Err("invalid solvpol2_sha256".into());
         }
+        for value in [&policy.topology_digest, &policy.artifact_digest]
+            .into_iter()
+            .flatten()
+        {
+            if !is_hex(value) {
+                return Err("expected non-empty hex digest".into());
+            }
+        }
+        if self.verdict.is_pass() && !self.determinism.fp_control_word_ok {
+            return Err("PASS requires a valid floating-point control word".into());
+        }
         if !policy.permanent_shunt_siemens.is_finite() || policy.permanent_shunt_siemens < 0.0 {
             return Err("expected finite nonnegative permanent_shunt_siemens".into());
         }
-        if self.determinism.thread_count == 0 || self.determinism.trajectory_hash.trim().is_empty()
+        if !(1..=256).contains(&self.determinism.thread_count)
+            || !is_hex(&self.determinism.trajectory_hash)
         {
             return Err("missing thread count or trajectory hash".into());
         }
@@ -208,8 +220,9 @@ impl ResolvedPolicy {
 }
 
 fn is_hex(s: &str) -> bool {
-    s.bytes()
-        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn is_sha256(s: &str) -> bool {
@@ -567,8 +580,9 @@ mod tests {
         let policy = &mut result.resolved_policy;
         policy.customized = true;
         policy.solvpol2_sha256 = Some("1".repeat(64));
-        policy.topology_digest = Some("Ω\u{0}💡".into());
-        policy.artifact_digest = Some("\\\"\n\r\t\u{8}\u{c}".into());
+        policy.topology_digest = Some("0123".into());
+        policy.artifact_digest = Some("abc".into());
+        result.zams_version.push_str("Ω💡");
         result.rules_lock = Some(CausalRulesLock {
             rules_hash_sha256: "2".repeat(64),
             rules_hash_commit: "b".repeat(40),
@@ -593,6 +607,9 @@ mod tests {
         for (old, bad) in [
             ("zams.result/3", "zams.result/2"),
             ("PASS", "pass"),
+            ("fp_control_word_ok\":true", "fp_control_word_ok\":false"),
+            ("topology_digest\":null", "topology_digest\":\"\""),
+            ("artifact_digest\":null", "artifact_digest\":\"xz\""),
             ("PASS", "COMPLETED"),
             ("PASS", "INCONCLUSIVE"),
             (r#""preset":"cx","#, ""),

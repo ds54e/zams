@@ -1,6 +1,6 @@
 //! Transient option resolution. Keep user input distinct from defaults until
 //! each point's .options are available, before constructing its Newton system.
-use crate::{number, Exit, Result};
+use crate::{Exit, Result};
 use std::collections::BTreeMap;
 use zams_solve::{
     Config, ErrPreset, OrderingPolicy, ReducedMode, SparseLuMode, SpiceDeck, TralConfig,
@@ -10,11 +10,10 @@ type Flags = BTreeMap<String, String>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ResolutionMode {
-    LegacyV076,
     CanonicalRev31,
 }
 use ResolutionMode::*;
-pub(crate) const MODE: ResolutionMode = LegacyV076;
+pub(crate) const MODE: ResolutionMode = ResolutionMode::CanonicalRev31;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Surface {
@@ -65,7 +64,6 @@ enum Kind {
     Preset,
     Scalar(&'static str),
     Expert,
-    Legacy,
 }
 struct OptionSpec {
     flag: &'static str,
@@ -90,6 +88,10 @@ const OPTIONS: &[OptionSpec] = &[
     ),
     option("--method", Kind::Scalar("method"), SIM),
     option("--reltol", Kind::Scalar("reltol"), SIM),
+    option("--vntol", Kind::Scalar("vntol"), SIM),
+    option("--abstol", Kind::Scalar("abstol"), SIM),
+    option("--chgtol", Kind::Scalar("chgtol"), SIM),
+    option("--trtol", Kind::Scalar("trtol"), SIM),
     option(
         "--errpreset",
         Kind::Scalar("errpreset"),
@@ -99,34 +101,24 @@ const OPTIONS: &[OptionSpec] = &[
     option("--ordering-policy", Kind::Expert, SIM),
     option("--tral", Kind::Expert, SIM),
     option("--reduced-newton", Kind::Expert, SIM),
-    option("--accuracy", Kind::Legacy, &[Sim, Study, BatchPlan]),
-    option("--rc-fmax", Kind::Legacy, SIM),
-    option("--condense", Kind::Legacy, SIM),
-    option("--step-ladder", Kind::Legacy, SIM),
-    option("--chord-depth", Kind::Legacy, SIM),
-    option("--tral-certify", Kind::Legacy, SIM),
 ];
 
 impl OptionSpec {
     fn accepts(&self, mode: ResolutionMode, surface: Surface) -> bool {
         match mode {
-            LegacyV076 => self.surfaces.contains(&surface),
             CanonicalRev31 => match self.kind {
                 Kind::Preset => true,
                 Kind::Expert => surface.full(),
                 Kind::Scalar(_) => surface.full() || self.surfaces.contains(&surface),
-                Kind::Legacy => false,
             },
         }
     }
 }
 
-// Legacy positional decks use the batch planner for --accuracy. A
-// canonical solver override implies a transient even without --preset.
 pub(crate) fn positional_sim_option(mode: ResolutionMode, arg: &str) -> bool {
-    OPTIONS.iter().any(|option| {
-        option.flag == arg && option.kind != Kind::Legacy && option.accepts(mode, BatchPlan)
-    })
+    OPTIONS
+        .iter()
+        .any(|option| option.flag == arg && option.accepts(mode, BatchPlan))
 }
 
 pub(crate) fn transient_flags(surface: Surface) -> impl Iterator<Item = &'static str> {
@@ -158,15 +150,26 @@ impl Preset {
         surface: Surface,
         value: Option<&str>,
     ) -> Result<Self> {
-        let legacy_mx = mode == LegacyV076 && matches!(surface, Check | Cert);
+        let CanonicalRev31 = mode;
         match value {
             None | Some("cx") => Ok(Self::Cx),
             Some("ax") => Ok(Self::Ax),
-            Some("mx") if surface.full() || legacy_mx => Ok(Self::Mx),
+            Some("mx") if surface.full() => Ok(Self::Mx),
             Some("vx") if surface.full() => Ok(Self::Vx),
             _ if surface.full() => Err(Exit::Usage.error("--preset requires cx, ax, mx or vx")),
-            _ if legacy_mx => Err(Exit::Usage.error("--preset requires cx, ax or mx")),
             _ => Err(Exit::Usage.error("--preset requires cx or ax")),
+        }
+    }
+
+    pub(crate) fn report_policy(self, customized: bool) -> zams_api::result_v3::ResolvedPolicy {
+        zams_api::result_v3::ResolvedPolicy {
+            preset: format!("{self:?}").to_lowercase(),
+            customized,
+            solvpol2_sha256: None,
+            topology_digest: None,
+            artifact_digest: None,
+            pruned_floating_stubs: 0,
+            permanent_shunt_siemens: 0.,
         }
     }
 
@@ -184,23 +187,22 @@ impl Preset {
 
     #[cfg(test)]
     pub(crate) fn configure_deck(self, deck: &mut SpiceDeck, flags: &Flags) -> Result<()> {
-        self.apply_scalars(LegacyV076, deck, flags, None)
+        self.apply_scalars(
+            deck,
+            flags,
+            flags.get("--errpreset").map(|v| v.parse()).transpose()?,
+        )
     }
 
     fn apply_scalars(
         self,
-        mode: ResolutionMode,
         deck: &mut SpiceDeck,
         flags: &Flags,
         explicit_error: Option<ErrPreset>,
     ) -> Result<()> {
         if self.v_bypass() != 0. {
             let value = format!("{:e}", self.v_bypass());
-            if mode == LegacyV076 {
-                deck.options.insert("v_bypass".into(), value);
-            } else {
-                deck.options.entry("v_bypass".into()).or_insert(value);
-            }
+            deck.options.entry("v_bypass".into()).or_insert(value);
         }
         // Only a real CLI scalar replaces the corresponding deck entry.
         for option in OPTIONS {
@@ -210,28 +212,26 @@ impl Preset {
                 }
             }
         }
-        if mode == CanonicalRev31 {
-            if self.mx_defaults() {
-                deck.options
-                    .entry("errpreset".into())
-                    .or_insert_with(|| "liberal".into());
+        for key in ["reltol", "abstol", "vntol", "trtol", "chgtol"] {
+            if let Some(value) = deck.options.get(key) {
+                if crate::number(key, value)? <= 0. {
+                    return Err(format!("{key} must be finite and positive").into());
+                }
             }
-            // Missing method, vntol, abstol, trtol and chgtol retain the
-            // SPICE reader's base defaults. In particular method defaults to Trap.
-            let reltol = explicit_error
-                .map(expanded_reltol)
-                .unwrap_or(if self.mx_defaults() { 2.5e-4 } else { 1e-4 });
-            deck.options
-                .entry("reltol".into())
-                .or_insert_with(|| format!("{reltol:e}"));
-        } else if self.mx_defaults() && !flags.contains_key("--reltol") {
-            let rtol = deck.transient_config()?.rtol;
-            if !rtol.is_finite() || rtol <= 0. {
-                return Err("invalid Newton tolerance".into());
-            }
-            deck.options
-                .insert("reltol".into(), format!("{:e}", rtol.max(2.5e-4)));
         }
+        if self.mx_defaults() {
+            deck.options
+                .entry("errpreset".into())
+                .or_insert_with(|| "liberal".into());
+        }
+        // Missing method, vntol, abstol, trtol and chgtol retain the
+        // SPICE reader's base defaults. In particular method defaults to Trap.
+        let reltol = explicit_error
+            .map(expanded_reltol)
+            .unwrap_or(if self.mx_defaults() { 2.5e-4 } else { 1e-4 });
+        deck.options
+            .entry("reltol".into())
+            .or_insert_with(|| format!("{reltol:e}"));
         Ok(())
     }
     pub(crate) fn configure_steps(
@@ -265,36 +265,18 @@ impl Preset {
     }
 }
 
-pub(crate) fn reduced_mode(flags: &Flags) -> Result<ReducedMode> {
+fn reduced_mode(flags: &Flags) -> Result<ReducedMode> {
     match flags.get("--reduced-newton").map(String::as_str) {
         None | Some("off") => Ok(ReducedMode::Off),
-        Some("" | "on") => Ok(ReducedMode::On),
-        Some("auto") => Ok(ReducedMode::Auto),
-        Some(value) => {
-            Err(format!("--reduced-newton requires on, off or auto, got {value:?}").into())
-        }
+        Some("on") => Ok(ReducedMode::On),
+        _ => Err(Exit::Usage.error("--reduced-newton requires off or on")),
     }
-}
-
-// Before a circuit is available, auto counts as off.
-pub(crate) fn newton_and_step_ladder(flags: &Flags) -> Result<(bool, bool)> {
-    let reduced_newton = reduced_mode(flags)? == ReducedMode::On;
-    let step_ladder = match flags.get("--step-ladder").map(String::as_str) {
-        None => reduced_newton,
-        Some("" | "on" | "sqrt2") => true,
-        Some("off") => false,
-        Some(value) => {
-            return Err(format!("--step-ladder requires on or off, or sqrt2, got {value:?}").into())
-        }
-    };
-    Ok((reduced_newton, step_ladder))
 }
 
 /// Options needed before deck elaboration. The controller can be completed
 /// after sim has validated its other options (error bars can force TRAL off).
 #[derive(Clone, Copy)]
 pub(crate) struct SolverOptions {
-    mode: ResolutionMode,
     pub preset: Preset,
     explicit_error: Option<ErrPreset>,
     pub prune_stubs: bool,
@@ -310,8 +292,45 @@ pub(crate) struct SolverOptions {
     pub requested_tral: Option<bool>,
     pub step_ladder: bool,
     pub chord_depth: Option<u8>,
-    pub certify: Option<bool>,
-    pub condense: Option<bool>,
+}
+
+/// Validate restricted transient settings before any model or digital backend
+/// is opened. Sampling options such as MC --method belong to their own parser.
+pub(crate) fn validate_surface(args: &[String]) -> Result<()> {
+    let mut words = args
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !matches!(*s, "--json" | "--ngspice-compat"));
+    if args.iter().any(|arg| crate::help::is_help(arg)) {
+        return Ok(());
+    }
+    let surface = match (words.next(), words.next()) {
+        (Some("study"), Some("sim")) => Study,
+        (Some("why"), _) => Sim,
+        (Some("cert"), _) => Cert,
+        (Some("check"), _) => Check,
+        (Some("cosim"), _) => Cosim,
+        (Some("mc"), _) if args.windows(2).any(|p| p == ["--analysis", "tran"]) => McTran,
+        (Some("mismatch"), Some("tran")) => MismatchTran,
+        (Some("sens"), _) => Sens,
+        _ => return Ok(()),
+    };
+    let mut inputs = Flags::new();
+    for pair in args.windows(2) {
+        if OPTIONS
+            .iter()
+            .any(|o| o.flag == pair[0] && matches!(o.kind, Kind::Preset | Kind::Expert))
+        {
+            inputs.insert(pair[0].clone(), pair[1].clone());
+        }
+    }
+    let solver = resolve_preset(MODE, surface, &mut inputs)?;
+    if crate::outcome::json() {
+        // A grouped analysis can have many circuits. Describe its common
+        // settings without attaching a single point's digest to the group.
+        crate::outcome::report().policy = Some(solver.preset.report_policy(solver.customized));
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_preset(
@@ -325,10 +344,16 @@ pub(crate) fn resolve_preset(
             if !spec.accepts(mode, surface) {
                 return Err(Exit::Usage.error(format!("unsupported option {}", spec.flag)));
             }
+            if let Kind::Scalar("reltol" | "abstol" | "vntol" | "trtol" | "chgtol") = spec.kind {
+                if !matches!(crate::number(spec.flag,value),Ok(x) if x>0.) {
+                    return Err(
+                        Exit::Usage.error(format!("{} must be finite and positive", spec.flag))
+                    );
+                }
+            }
             if spec.kind == Kind::Expert {
                 customized = true;
-                if mode == CanonicalRev31
-                    && matches!(spec.flag, "--tral" | "--reduced-newton")
+                if matches!(spec.flag, "--tral" | "--reduced-newton")
                     && !matches!(value.as_str(), "off" | "on")
                 {
                     return Err(Exit::Usage.error(format!("{} requires off or on", spec.flag)));
@@ -354,61 +379,27 @@ pub(crate) fn resolve_preset(
                 return Err(format!("--preset vx is incompatible with {key}").into());
             }
         }
-        if crate::on_off(flags, "--tral")? == Some(true)
-            || crate::on_off(flags, "--tral-certify")? == Some(true)
-        {
+        if crate::on_off(flags, "--tral")? == Some(true) {
             return Err(Exit::Usage.error("--preset vx requires --tral off"));
-        }
-        if mode == LegacyV076
-            && flags.contains_key("--reduced-newton")
-            && reduced_mode(flags)? != ReducedMode::On
-        {
-            return Err("--preset vx requires --reduced-newton on".into());
         }
     }
 
-    // Legacy sim defers bad scalar diagnostics to the deck reader.
-    let explicit_error = if mode == CanonicalRev31 || surface == Cosim {
-        flags.get("--errpreset").map(|v| v.parse()).transpose()?
-    } else {
-        None
-    };
+    let explicit_error = flags
+        .get("--errpreset")
+        .map(|v| v.parse())
+        .transpose()
+        .map_err(|_| Exit::Usage.error("--errpreset requires conservative, moderate or liberal"))?;
     let mx = preset.mx_defaults();
     let fold = preset != Preset::Cx;
-    let prune_stubs = fold || (mode == LegacyV076 && surface.full() && explicit.is_some());
-    let mut tral_defaults = TralConfig::default();
+    let prune_stubs = fold;
+    let mut tral_defaults = TralConfig {
+        certify: true,
+        ..Default::default()
+    };
     if mx {
         tral_defaults.rho_v = 2.5e-4;
-        tral_defaults.certify = true;
     }
-    // Preserve the v0.76 expansion order and the actual flags consumed
-    // by downstream deck readers. Canonical defaults never become CLI input.
-    if mode == LegacyV076 && fold {
-        if mx {
-            flags
-                .entry("--method".into())
-                .or_insert_with(|| "trap".into());
-            flags
-                .entry("--errpreset".into())
-                .or_insert_with(|| "liberal".into());
-        } else {
-            flags
-                .entry("--chord-depth".into())
-                .or_insert_with(|| "3".into());
-            flags.entry("--tral".into()).or_insert_with(|| "off".into());
-        }
-        flags
-            .entry("--reduced-newton".into())
-            .or_insert_with(|| "on".into());
-    }
-    let fmax = flags
-        .get("--rc-fmax")
-        .map(|s| number("--rc-fmax", s))
-        .transpose()?
-        .or(mx.then_some(1e10));
-    if fmax.is_some_and(|f| f * 0.001 <= 0. || !(std::f64::consts::TAU * f).is_finite()) {
-        return Err("--rc-fmax requires a positive finite band edge".into());
-    }
+    let fmax = mx.then_some(1e10);
     let sparse_lu_mode = match flags.remove("--sparse-lu-mode").as_deref() {
         None | Some("cross-stage") => SparseLuMode::CrossStageRefactor,
         Some("full") => SparseLuMode::FullFactorPerStage,
@@ -430,17 +421,8 @@ pub(crate) fn resolve_preset(
         }
     };
 
-    let default_tral = match preset {
-        Preset::Cx => {
-            mode == LegacyV076
-                && (surface == Check
-                    || (explicit.is_none() && matches!(surface, Sim | Study | BatchPlan | McTran)))
-        }
-        Preset::Mx => surface != Check,
-        Preset::Ax | Preset::Vx => false,
-    };
+    let default_tral = preset == Preset::Mx;
     let mut options = SolverOptions {
-        mode,
         preset,
         explicit_error,
         prune_stubs,
@@ -460,10 +442,8 @@ pub(crate) fn resolve_preset(
         requested_tral: None,
         step_ladder: fold,
         chord_depth: (preset == Preset::Ax).then_some(3),
-        certify: None,
-        condense: None,
     };
-    if mode == CanonicalRev31 && options.customized {
+    if options.customized {
         options.requested_tral = crate::on_off(flags, "--tral")?;
         if flags.contains_key("--reduced-newton") {
             options.reduced_mode = reduced_mode(flags)?;
@@ -474,43 +454,13 @@ pub(crate) fn resolve_preset(
 
 impl SolverOptions {
     pub fn finish_sim(&mut self, flags: &Flags) -> Result<()> {
-        if self.mode == CanonicalRev31 {
-            // Error bars may have disabled TRAL since the preflight.
-            self.requested_tral = crate::on_off(flags, "--tral")?;
-            return Ok(());
-        }
-        let condense = crate::on_off(flags, "--condense")?;
-        let reduced_mode = reduced_mode(flags)?;
-        let (_, step_ladder) = newton_and_step_ladder(flags)?;
-        let chord_depth = flags
-            .get("--chord-depth")
-            .map(|s| {
-                crate::integer::<u8>(s)
-                    .ok()
-                    .filter(|n| (1..=4).contains(n))
-                    .ok_or_else(|| {
-                        format!("--chord-depth requires an integer from 1 through 4, got {s:?}")
-                    })
-            })
-            .transpose()?;
-        let requested_tral = crate::on_off(flags, "--tral")?;
-        let certify = crate::on_off(flags, "--tral-certify")?;
-        if certify == Some(true) && requested_tral == Some(false) {
-            return Err("--tral-certify requires --tral on".into());
-        }
-
-        self.condense = condense;
-        self.reduced_mode = reduced_mode;
-        self.step_ladder = step_ladder;
-        self.chord_depth = chord_depth;
-        self.requested_tral = requested_tral;
-        self.certify = certify;
+        // Error bars may have disabled TRAL since the preflight.
+        self.requested_tral = crate::on_off(flags, "--tral")?;
         Ok(())
     }
 
     pub fn configure_deck(&self, deck: &mut SpiceDeck, flags: &Flags) -> Result<()> {
-        self.preset
-            .apply_scalars(self.mode, deck, flags, self.explicit_error)
+        self.preset.apply_scalars(deck, flags, self.explicit_error)
     }
 
     // Analyses without sim's topology and native adapter passes start from
@@ -518,10 +468,8 @@ impl SolverOptions {
     pub fn configure_analysis(&self, config: &mut Config) {
         config.reduced_newton = self.reduced_mode == ReducedMode::On;
         config.reduced_step_control = self.preset != Preset::Cx;
-        if self.mode == CanonicalRev31 {
-            config.step_ladder = self.step_ladder;
-            config.chord_depth = self.chord_depth.unwrap_or(config.chord_depth);
-        }
+        config.step_ladder = self.step_ladder;
+        config.chord_depth = self.chord_depth.unwrap_or(config.chord_depth);
         config.tral = self
             .requested_tral
             .unwrap_or(self.default_tral)
@@ -533,19 +481,21 @@ impl SolverOptions {
         self.configure_analysis(config);
         if let Some(error) = self.explicit_error {
             config.errpreset = error;
-            if self.mode == CanonicalRev31 && !deck.options.contains_key("reltol") {
+            if !deck.options.contains_key("reltol") {
                 config.rtol = expanded_reltol(error);
             }
         }
     }
 
     pub fn configure_policy(&self, config: &mut Config) {
-        // Legacy latency and reference step control also consult the live circuit.
-        config.mx_step_policy = match self.mode {
-            LegacyV076 => None,
-            CanonicalRev31 => Some(self.preset != Preset::Cx),
+        use zams_api::solvpol2::Preset as WirePreset;
+        config.policy_inputs.preset = match self.preset {
+            Preset::Cx => WirePreset::Cx,
+            Preset::Ax => WirePreset::Ax,
+            Preset::Mx => WirePreset::Mx,
+            Preset::Vx => WirePreset::Vx,
         };
-        config.preserve_chgtol = self.mode == CanonicalRev31;
+        config.mx_step_policy = Some(self.preset != Preset::Cx);
         config.sparse_lu_mode = self.sparse_lu_mode;
         config.ordering_policy = self.ordering_policy;
     }
@@ -553,23 +503,8 @@ impl SolverOptions {
 
 #[cfg(test)]
 pub(crate) fn apply_preset(flags: &mut Flags) -> Result<(Preset, Option<f64>, TralConfig)> {
-    let options = resolve_preset(LegacyV076, Sim, flags)?;
+    let options = resolve_preset(MODE, Sim, flags)?;
     Ok((options.preset, options.rc_fmax, options.tral_defaults))
-}
-
-#[test]
-fn legacy_step_policy_defers_to_the_solver() -> Result<()> {
-    for preset in ["cx", "ax", "mx", "vx"] {
-        let mut flags = Flags::from([("--preset".into(), preset.into())]);
-        let solver = resolve_preset(LegacyV076, Sim, &mut flags)?;
-        let mut config = Config {
-            mx_step_policy: Some(true),
-            ..Default::default()
-        };
-        solver.configure_analysis(&mut config);
-        assert_eq!(config.mx_step_policy, None, "{preset}");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -603,7 +538,6 @@ mod contract_matrix {
             None,
         )?;
         solver.configure_deck(&mut deck, &flags)?;
-        crate::sim::configure_accuracy(&mut deck, false, solver.preset.mx_defaults(), solver.mode)?;
         let mut config = deck.transient_config()?;
         solver.configure_analysis(&mut config);
         Ok((solver, config))
@@ -808,9 +742,7 @@ mod contract_matrix {
             if surface == BatchPlan {
                 for key in ["--preset", "--reltol", "--tral", "--reduced-newton"] {
                     assert!(positional_sim_option(CanonicalRev31, key));
-                    assert_eq!(positional_sim_option(LegacyV076, key), key == "--preset");
                 }
-                assert!(!positional_sim_option(LegacyV076, "--accuracy"));
             }
             let cx = resolve_preset(CanonicalRev31, surface, &mut Flags::new())?;
             assert_eq!(cx.preset, Preset::Cx);

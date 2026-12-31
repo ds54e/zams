@@ -27,7 +27,7 @@ const HELP: &str =
   --probe 'v(P[,N])'   Report the final voltage. Required for zoom.
   --verify-cold     Compare every time and solution row with fresh runs at the same stops.
                     Reported step counts exclude these extra checks.
-  --json            Emit zams.result/2. Use -o FILE.json for all rows.
+  --json            Emit zams.result/3. Use -o FILE.json for all rows.
 
 Campaign (also zams fork FILE.sp)
   --at T            Checkpoint at 0 <= T < TSTOP. Edits take effect at T.

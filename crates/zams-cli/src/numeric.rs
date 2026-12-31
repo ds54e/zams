@@ -47,6 +47,25 @@ fn whole<T: FromStr>(sign: &str, digits: String, power: i64) -> Option<T> {
         .ok()
 }
 
+/// A checkpoint time is always an explicitly scaled duration.
+pub(crate) fn checkpoint_time(text: &str) -> crate::Result<f64> {
+    let n = text
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .len();
+    let unit = text[n..].to_ascii_lowercase();
+    if !matches!(
+        unit.as_str(),
+        "s" | "ms" | "us" | "ns" | "ps" | "fs" | "m" | "u" | "n" | "p" | "f"
+    ) {
+        return Err(crate::Exit::Usage.error("--save-at requires a time with units, e.g. 2ns"));
+    }
+    let time = crate::number("--save-at", text).map_err(crate::usage_error)?;
+    if time < 0. || !time.is_finite() {
+        return Err(crate::Exit::Usage.error("--save-at requires a finite nonnegative duration"));
+    }
+    Ok(time)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

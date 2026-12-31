@@ -68,7 +68,6 @@ mod circuit_fork;
 mod circuit_probe;
 #[path = "circuit/flux.rs"]
 mod flux;
-pub use circuit_probe::probe_overrides;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "condense.rs"]
 mod condense;
@@ -3859,11 +3858,6 @@ impl CircuitBuilder {
 
     /// Build the circuit and its solver workspace.
     ///
-    /// Set `ZAMS_FAST_SOLVE=1` before building to skip linear residual checks
-    /// and refinement on finite, pivot-screened sparse corrections in iterations
-    /// 0–2 of nonlinear transient Newton. The last correction is certified
-    /// before convergence, and the physical convergence test still applies. This can change rounding and the accepted trajectory. Leave
-    /// unset for checked solves throughout.
     pub fn build(self) -> Result<Circuit> {
         self.assemble(None)
     }

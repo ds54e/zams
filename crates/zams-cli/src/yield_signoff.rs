@@ -13,7 +13,7 @@ use zams_solve::six_sigma_e2e::{
 };
 
 const HELP: &str = "Usage: zams yield FILE.sp --node NODE --vary NAME=SD [OPTIONS]
-       zams six-sigma --netlist FILE.sp --node NODE --vary NAME=SD [OPTIONS]
+       zams yield --netlist FILE.sp --node NODE --vary NAME=SD [OPTIONS]
 Estimate the probability that a node voltage reaches or crosses a limit.
   --node NODE         Voltage to ground.
   --probe 'v(NODE)'   Alternative to --node. Explicit ground 'v(NODE,0)' is valid.
@@ -28,7 +28,7 @@ Estimate the probability that a node voltage reaches or crosses a limit.
   --seed N            Unsigned sampling seed (default 63).
   --threads auto|N    Parallel searches and draws (1 through 256, default 1).
                       Each SPICE solve uses one worker.
-  --json              Report both 95% intervals and the check in zams.result/2.
+  --json              Report both 95% intervals and the check in zams.result/3.
 
 Bind top-level .param names directly to R, C, DC sources, MOS1 W/L/VTO/KP/LAMBDA
 or diode IS. Use a single deck point with a strictly passing nominal voltage.

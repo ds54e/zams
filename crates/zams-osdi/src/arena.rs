@@ -372,9 +372,9 @@ impl MappedStamp {
     #[allow(non_upper_case_globals)]
     pub const FastResidual: BatchStamp = (Self::Residual, true);
 
-    /// Compatibility selection shared by the legacy solver and its SOLVPOL1 keys.
+    /// Residual mode shared by the solver and its numerical policy record.
     pub fn fast_residual_enabled(reduced_newton: bool) -> bool {
-        OsdiArenaConfig::legacy(reduced_newton).fast_residual
+        OsdiArenaConfig::auto(reduced_newton).fast_residual
     }
 }
 
@@ -400,22 +400,6 @@ impl OsdiArenaConfig {
         Self {
             batch: BatchPolicy::Berkeley,
             fast_residual: reduced_newton,
-        }
-    }
-
-    // Only the old CLI and key writers tie solo to ordinary residuals.
-    // Explicit constructors never consult the process environment.
-    pub(crate) fn legacy(reduced_newton: bool) -> Self {
-        match OsdiArena::batch_override() {
-            None => Self::auto(reduced_newton),
-            Some(native) => Self {
-                batch: if native {
-                    BatchPolicy::Native
-                } else {
-                    BatchPolicy::Scalar
-                },
-                fast_residual: native && reduced_newton,
-            },
         }
     }
 }
@@ -880,7 +864,7 @@ pub struct InstanceSlab {
 
 impl InstanceSlab {
     pub fn new(library: &Arc<OsdiLibrary>, model: &str, count: usize) -> Result<Self> {
-        Self::new_with_config(library, model, count, OsdiArenaConfig::legacy(false))
+        Self::new_with_config(library, model, count, OsdiArenaConfig::auto(false))
     }
 
     /// Set the policy for fresh instances. Template-based instances inherit
@@ -2064,6 +2048,12 @@ impl OsdiArena {
     pub fn configured_model(&self) -> &Arc<OsdiModel> {
         &self.configured_model
     }
+    /// Choose the callback grouping for this arena only. Residual arithmetic
+    /// and Taylor eligibility remain independent of grouping.
+    pub fn set_batch_policy(&mut self, policy: BatchPolicy) {
+        self.config.batch = policy;
+    }
+
     pub fn config(&self) -> OsdiArenaConfig {
         self.config
     }
@@ -3834,16 +3824,6 @@ impl OsdiArena {
         Self::eval_batch_slice(arenas, x, bindings, time, flags, bias, stamp, None, emit)
     }
 
-    /// Legacy CLI override used by unconfigured constructors and SOLVPOL1.
-    /// Explicit arenas never read this setting during dispatch.
-    pub fn batch_override() -> Option<bool> {
-        match std::env::var("ZAMS_OSDI_BATCH").as_deref() {
-            Ok("1") => Some(true),
-            Err(std::env::VarError::NotPresent) => None,
-            _ => Some(false),
-        }
-    }
-
     /// Drain a selection in ascending device order for eval_mapped_batch_indexed.
     /// Only set bits access the arena table. A caller can dispatch several
     /// disjoint flag groups without scanning holes or renumbering bindings.
@@ -3941,7 +3921,7 @@ impl OsdiArena {
         )
     }
 
-    /// Overrides `ZAMS_OSDI_BATCH` for this call. When `native` is true,
+    /// Sets the grouping policy for this call. When `native` is true,
     /// adjacent compatible instances share one native call if the descriptor
     /// and V1 callback belong to the same loaded image. Otherwise use scalar
     /// evaluation, including transient chords and accept hooks. On failure only
@@ -3963,13 +3943,7 @@ impl OsdiArena {
         } else {
             BatchPolicy::Scalar
         };
-        // Preserve the legacy opt-in for callers explicitly overriding the
-        // batch policy. Solver batches select their own mode per request.
         let (stamp, fast) = stamp.into();
-        let fast = fast
-            || (native
-                && matches!(stamp, MappedStamp::Residual)
-                && std::env::var_os("ZAMS_BSIM4_FAST_RESIDUAL").is_some_and(|v| v == "1"));
         Self::eval_batch_slice(
             arenas,
             x,
@@ -4110,8 +4084,11 @@ impl OsdiArena {
             // residuals use the same callback with a single lane.
             let berkeley =
                 first.num_states() == 12 && first.stateless_instance() && first.is_berkeley_bsim4();
+            let ordinary = berkeley && flags & (CALC_OP | CALC_NOISE | ANALYSIS_NOISE) == 0;
+            let taylor = ordinary && matches!(preset, EVAL_BYPASS_AX | EVAL_BYPASS_MX);
             let Some(eval) = first.lib.eval_batch.filter(|_| {
-                (berkeley && (!scalar || fast_residual)) || batch_policy == BatchPolicy::Native
+                (berkeley && (!scalar || fast_residual || taylor))
+                    || batch_policy == BatchPolicy::Native
             }) else {
                 let (i, a) = arenas.next().unwrap();
                 emit(
@@ -4129,8 +4106,6 @@ impl OsdiArena {
             let library = Arc::as_ptr(&first.lib);
             let tnom = first.tnom;
             let tolerances = first.configured_model.tolerances;
-            let ordinary = berkeley && flags & (CALC_OP | CALC_NOISE | ANALYSIS_NOISE) == 0;
-            let taylor = ordinary && !scalar && matches!(preset, EVAL_BYPASS_AX | EVAL_BYPASS_MX);
             // Only opt in for plain transient loads. Exclude initialization,
             // mixed analyses and any caller-supplied private flags.
             const ORDINARY_TRAN: u32 = ANALYSIS_TRAN
@@ -5992,7 +5967,7 @@ fn psp103_transient_residual_request_omits_both_jacobians() {
 #[test]
 #[ignore = "requires third_party/osdi"]
 fn bsim4_ecl_qualification() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("bsim4-{}", std::process::id()));
+    let dir = crate::mock::temp_dir().join(format!("bsim4-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let path = dir.join("bsim4_ecl.osdi");
     let mut build = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });

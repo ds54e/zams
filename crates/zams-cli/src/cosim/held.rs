@@ -12,13 +12,13 @@ impl std::error::Error for Detached {}
 
 pub(super) fn validate(flags: &Flags, save: bool) -> Result<()> {
     if flags.contains_key("--held-drive")
-        && (!flags.contains_key("--restore")
+        && (!flags.contains_key("--restart")
             || save
             || ["--sweep", "--incremental", "--verify-timing"]
                 .iter()
                 .any(|k| flags.contains_key(*k)))
     {
-        return Err(crate::Exit::Usage.error("--held-drive requires --restore without --save-at, --sweep, --incremental or --verify-timing"));
+        return Err(crate::Exit::Usage.error("--held-drive requires --restart without --save-at, --sweep, --incremental or --verify-timing"));
     }
     Ok(())
 }

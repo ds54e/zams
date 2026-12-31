@@ -384,6 +384,14 @@ impl SealedImage {
     }
 }
 
+/// Supply a private staging root on hosts without Linux sealed files.
+#[cfg(not(target_os = "linux"))]
+static STAGING_ROOT: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(not(target_os = "linux"))]
+pub fn set_staging_directory(path: PathBuf) {
+    let _ = STAGING_ROOT.set(path);
+}
+
 // Other hosts load an exclusive copy in a fresh private directory. Retain
 // its name until the library has been closed (particularly on Windows).
 #[cfg(not(target_os = "linux"))]
@@ -404,7 +412,11 @@ impl SealedImage {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        let base = crate::canonical::clean_canonicalize(&std::env::temp_dir())?;
+        let base = crate::canonical::clean_canonicalize(
+            STAGING_ROOT
+                .get()
+                .ok_or_else(|| io::Error::other("OSDI host must supply a staging directory"))?,
+        )?;
         let dir = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("zams-osdi-{}-{n}", std::process::id()));
@@ -1356,7 +1368,7 @@ impl OsdiLibrary {
         })
     }
     pub fn instance(self: &Arc<Self>, name: &str) -> Result<InstanceBuilder> {
-        self.instance_with_config(name, OsdiArenaConfig::legacy(false))
+        self.instance_with_config(name, OsdiArenaConfig::auto(false))
     }
 
     pub fn instance_with_config(
@@ -1373,7 +1385,7 @@ impl OsdiLibrary {
     /// Allocate disjoint instance regions and scratch in one fixed batch allocation.
     /// Identically configured models are shared after setup. Builders are returned in netlist order.
     pub fn instances(self: &Arc<Self>, names: &[&str]) -> Result<Vec<InstanceBuilder>> {
-        self.instances_with_config(names, OsdiArenaConfig::legacy(false))
+        self.instances_with_config(names, OsdiArenaConfig::auto(false))
     }
 
     pub fn instances_with_config(

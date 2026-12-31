@@ -282,7 +282,8 @@ pub struct Outcome {
     pub threads: Option<usize>,
     pub body: Vec<u8>,
     pub table: Option<TableLayout>,
-    pub sim_csv: bool,
+    pub policy: Option<zams_api::result_v3::ResolvedPolicy>,
+    pub trajectory: Option<u64>,
     pub no_clobber: bool,
     pub json_files: Vec<std::path::PathBuf>,
     pub csv_files: Vec<std::path::PathBuf>,
@@ -568,7 +569,7 @@ fn result_v2_projection_matches_live_envelope() {
             let live = object(&text).unwrap();
             let provenance = object(live["provenance"]).unwrap();
             let source = report.result_v2(binding);
-            assert_eq!(live["schema"], r#""zams.result/2""#);
+            assert_eq!(live["schema"], r#""zams.result/3""#);
             assert_eq!(live["status"], quoted(source.status));
             assert_eq!(live["exit_code"], source.exit_code.to_string());
             assert_eq!(provenance["zams_version"], quoted(source.zams_version));

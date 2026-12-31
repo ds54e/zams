@@ -89,7 +89,7 @@ impl Spec {
     }
 
     fn decks(&mut self, root: &Path, flags: &Flags) -> Result<()> {
-        let workers = threads(flags)?.min(20);
+        let workers = threads(flags)?;
         let name = |k: &str, default: &str| {
             self.names
                 .get(k)

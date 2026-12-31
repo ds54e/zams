@@ -1,8 +1,11 @@
 //! Canonical numerical policy identity for post-optimization verification.
-//! This codec is independent of the active SOLVPOL1 checkpoint writer.
+//! Checkpoints and incremental prefixes use the same validated representation.
 use crate::AdapterMode;
 
 mod sha256;
+pub fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    sha256::digest(bytes)
+}
 #[cfg(test)]
 mod tests;
 
@@ -11,11 +14,12 @@ const MAGIC: &[u8; 8] = b"SOLVPOL2";
 // Assign wire tags here so a change in a solver enum's declaration order
 // cannot silently change the serialized policy or admit an unknown tag.
 macro_rules! policy_enum {
-    ($name:ident { $($variant:ident = $tag:literal),+ }) => {
+    ($(#[$attr:meta])* $name:ident { $($(#[$item:meta])* $variant:ident = $tag:literal),+ }) => {
+        $(#[$attr])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[repr(u8)]
         pub enum $name {
-            $($variant = $tag),+
+            $($(#[$item])* $variant = $tag),+
         }
 
         impl $name {
@@ -29,7 +33,7 @@ macro_rules! policy_enum {
     };
 }
 
-policy_enum!(Preset { Cx = 0, Ax = 1, Mx = 2, Vx = 3 });
+policy_enum!(#[derive(Default)] Preset { #[default] Cx = 0, Ax = 1, Mx = 2, Vx = 3 });
 policy_enum!(Method { TrBdf2 = 0, BackwardEuler = 1, Trapezoidal = 2, SpiceTrap = 3, Gear2 = 4 });
 policy_enum!(ErrPreset { Moderate = 0, Liberal = 1, Conservative = 2 });
 policy_enum!(StepLadder { Off = 0, EighthOctave = 1, Sqrt2 = 2 });
@@ -140,8 +144,40 @@ impl Default for ResolvedSolverPolicy {
 
 impl ResolvedSolverPolicy {
     /// SHA-256 of exactly the canonical record, including its version tag.
-    pub fn digest(&self) -> [u8; 32] {
-        sha256::digest(&encode_solvpol2(self))
+    pub fn digest(&self) -> Result<[u8; 32], &'static str> {
+        Ok(sha256::digest(&encode_solvpol2(self)?))
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let positive = |v: f64| v.is_finite() && v > 0.;
+        let nonnegative = |v: f64| v.is_finite() && v >= 0.;
+        if ![
+            self.reltol,
+            self.abstol,
+            self.vntol,
+            self.max_step,
+            self.max_step_scale,
+        ]
+        .into_iter()
+        .all(positive)
+            || ![self.chgtol, self.trtol, self.rc_fmax]
+                .into_iter()
+                .flatten()
+                .all(positive)
+            || ![self.cmin, self.v_bypass].into_iter().all(nonnegative)
+            || ![self.shunt_policy.rshunt, self.shunt_policy.cshunt]
+                .into_iter()
+                .flatten()
+                .all(nonnegative)
+            || self
+                .tral
+                .is_some_and(|t| !positive(t.rho_v) || t.max_latent_steps == 0)
+            || matches!(self.mx_step_policy, MxStepPolicy::Mx {reference_max_step} if !positive(reference_max_step))
+            || !(1..=4).contains(&self.chord_depth)
+        {
+            return Err("invalid SOLVPOL2 numerical policy");
+        }
+        Ok(())
     }
 }
 
@@ -155,7 +191,8 @@ fn optional_float(out: &mut Vec<u8>, value: Option<f64>) {
 /// Encode in declaration order. Tags, flags, presence markers and chord
 /// depth occupy one byte each. Present values immediately follow their tag.
 /// Integers and binary64 bits are little-endian. Digests are raw bytes.
-pub fn encode_solvpol2(policy: &ResolvedSolverPolicy) -> Vec<u8> {
+pub fn encode_solvpol2(policy: &ResolvedSolverPolicy) -> Result<Vec<u8>, &'static str> {
+    policy.validate()?;
     // Every new field must be considered here, including nested settings.
     let ResolvedSolverPolicy {
         preset,
@@ -251,7 +288,7 @@ pub fn encode_solvpol2(policy: &ResolvedSolverPolicy) -> Vec<u8> {
     optional_float(&mut out, cshunt);
     out.extend(topology_digest);
     out.extend(artifact_digest);
-    out
+    Ok(out)
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -357,5 +394,6 @@ pub fn decode_solvpol2(bytes: &[u8]) -> Result<ResolvedSolverPolicy, &'static st
     if !r.0.is_empty() {
         return Err("trailing SOLVPOL2 bytes");
     }
+    policy.validate()?;
     Ok(policy)
 }

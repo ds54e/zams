@@ -115,23 +115,36 @@ pub(super) fn uses_vpi(path: &str) -> RestoreResult<bool> {
 
 pub(super) struct Save {
     pub target: u64,
+    pub seconds: Option<f64>,
     pub path: PathBuf,
     pub wire: Wire,
 }
 
 pub(super) fn save_option(args: &mut Vec<String>) -> Result<Option<Save>> {
-    let Some(i) = args.iter().position(|a| a == "--save-at") else {
+    let mut take = |key: &str| -> Result<Option<String>> {
+        let Some(i) = args.iter().position(|a| a == key) else {
+            return Ok(None);
+        };
+        if args.get(i + 1).is_none_or(|s| s.starts_with('-')) {
+            return Err(crate::Exit::Usage.error(format!("missing {key} value")));
+        }
+        args.remove(i);
+        Ok(Some(args.remove(i)))
+    };
+    let seconds = take("--save-at")?
+        .as_deref()
+        .map(crate::numeric::checkpoint_time)
+        .transpose()?;
+    let Some(file) = take("--save-state")? else {
+        if seconds.is_some() {
+            return Err(crate::Exit::Usage.error("--save-at requires --save-state"));
+        }
         return Ok(None);
     };
-    let operands = args
-        .get(i + 1..i + 3)
-        .filter(|v| v.iter().all(|s| !s.is_empty() && !s.starts_with('-')))
-        .ok_or("--save-at requires a target in ps and a checkpoint file")?;
-    let target = zams_cli::numeric::whole_ps(&operands[0])?;
-    let path = new_output("--save-at", &operands[1])?;
-    args.drain(i..i + 3);
+    let path = new_output("--save-state", &file)?;
     Ok(Some(Save {
-        target,
+        target: 0,
+        seconds,
         path,
         wire: Wire::default(),
     }))
@@ -777,7 +790,7 @@ impl Replay {
         if !meters.is_empty() {
             return Err("unexpected drift state".into());
         }
-        let path = self.temp.0.join("prefix.xwf2");
+        let path = self.temp.0.join("prefix.zwf");
         io::copy(
             &mut part(&mut self.image, self.wave.clone())?,
             &mut File::create_new(&path)?,
@@ -986,6 +999,7 @@ mod tests {
         let save = Save {
             path: dir.0.join("checkpoint"),
             target: 0,
+            seconds: None,
             wire: Wire::default(),
         };
         let stage = Scratch::in_dir(&dir.0)?;

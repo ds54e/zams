@@ -270,7 +270,11 @@ impl LoadedDeck {
 
 #[cfg(test)]
 mod tests {
-    use crate::{machine::object, sim::run_with_output, Result, Scratch};
+    use crate::{
+        machine::object,
+        sim::{run_with_output, run_with_stats},
+        Result, Scratch,
+    };
     use std::{fs, io};
 
     const RC: &str = "thermal RC\nR1 out 0 1k\nC1 out 0 1p\n.tran 100p 2n";
@@ -290,11 +294,10 @@ mod tests {
             "accepted".into(),
             "--wave-out".into(),
             wave.display().to_string(),
-            "--json-out".into(),
-            json.display().to_string(),
+            "--json".into(),
         ];
         args.extend(options.split_whitespace().map(str::to_owned));
-        run_with_output(args, || Ok(Box::new(io::sink())))?;
+        run_with_stats(args, || Ok(Box::new(io::sink())), Some(&json))?;
         Ok((fs::read(wave)?, fs::read_to_string(json)?))
     }
 
@@ -371,7 +374,8 @@ mod tests {
         for (file, len, hash) in [
             (csv, 1854, 0x3fec7aece3c77ff0),
             (wave, 1090, 0xa8878e39ac06ec21),
-            (checkpoint, 528, 0x37bd8ac742a33315),
+            // SOLVPOL2 binds the effective post-optimization policy.
+            (checkpoint, 689, 0xca86592a6ac46dc5),
         ] {
             let bytes = fs::read(&file)?;
             assert_eq!(

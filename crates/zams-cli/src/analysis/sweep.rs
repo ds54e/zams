@@ -489,8 +489,7 @@ impl Output {
                 crate::outcome::field("groups", format!("[{summaries}]"));
             }
         }
-        // Standalone --format json writes the complete table directly,
-        // bypassing the result/2 envelope that normally carries summaries.
+        // Internal table consumers receive their summaries alongside the rows.
         let mut standalone = Vec::new();
         for (key, values) in self.summaries {
             let rows = format!("[{}]", values.join(","));
@@ -695,11 +694,8 @@ pub(super) fn run(
     } else {
         worker_counts(dc_curves.as_ref().map_or(count, Vec::len), budget)
     };
-    if flags.contains_key("--parallel-dc") {
-        writeln!(
-            io::stderr(),
-            "dc deck_workers={outer} solver_workers={inner} source_biases=ordered"
-        )?;
+    if command == "dc" && flags.contains_key("--phase-counters") {
+        eprintln!("deck_workers={outer} solver_workers={inner}");
     }
     let spool = (command == "mc")
         .then(|| super::mc::Spool::new(inner, flags))

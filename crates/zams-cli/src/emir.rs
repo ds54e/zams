@@ -1356,7 +1356,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --tc1 1/K        Correct wire resistance at tile temperature for --rth-wire
   --thermal-audit  Polish DC and check native device power balance
   --osdi FILE      Load a trusted model library
-  --threads N      Solver workers (default 20)
+  --threads N      Solver workers (default 1)
   --solver auto|direct|amg  Default auto. AMG uses grounded nodal RC, current sources and TR-BDF2
 {}
   --self-heating   Wire resistance feedback with --solver amg (1 nJ/K per transient wire)
@@ -1368,7 +1368,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
 {}
   --reduction none Preserve original segments (only supported mode)
   --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
-  --json           Emit zams.result/2 with located segment checks",
+  --json           Emit zams.result/3 with located segment checks",
             crate::help::EMIR_PDN_HELP,
             crate::help::EMIR_SENS
         )?;
@@ -1386,7 +1386,7 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
     flags.insert("--spef".into(), String::new());
     sens::options(&mut flags)?;
     let heating = SelfHeating::parse(&flags)?;
-    let budget = crate::analysis::threads(&flags)?.min(20);
+    let budget = crate::analysis::threads(&flags)?;
     let workers = pdn::solver_workers(&flags, budget);
     if flags.contains_key("--pdn-solver") {
         crate::outcome::report().threads = Some(workers);

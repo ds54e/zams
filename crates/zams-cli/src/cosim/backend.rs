@@ -1,6 +1,6 @@
 //! Additional live peers use the same process and stdio handling as command wrappers.
 use super::{BoundaryRun, DigitalBackend, Flags, PreparedSv, Result, Scratch};
-use crate::{digital, env_compat};
+use crate::digital;
 use std::{ffi::OsString, path::PathBuf};
 use zams_cli::cosim_config::reader::Json;
 
@@ -60,22 +60,15 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
 
 impl Backend {
     pub(super) fn select(flags: &Flags) -> Result<Self> {
-        let unified = digital::unified(flags)?;
-        // XEZIM_BIN alone is a legacy rerun/forall override, not a cosim selection.
-        let legacy = env_compat::SV_BIN
-            .selected()
-            .filter(|(key, _)| !unified && *key != "XEZIM_BIN")
-            .map(|(_, path)| path);
-        let env_backend = env_compat::SV_BACKEND.get().filter(|_| !unified);
+        digital::unified(flags)?;
         let request = flags
             .get("--digital-backend")
             .or_else(|| flags.get("--sv-backend"))
             .map(String::as_str)
-            .or_else(|| flags.contains_key("--xezim-bin").then_some("xezim"))
-            .or_else(|| env_backend.as_ref().map(|s| s.to_str().unwrap_or_default()));
+            .or_else(|| flags.contains_key("--xezim-bin").then_some("xezim"));
         match request {
             None | Some("auto") if !flags.contains_key("--sv-backend") => {
-                return digital::auto_sv(flags, legacy, || needs_portable(flags)).map(Self::Sv);
+                return digital::auto_sv(flags, None, || needs_portable(flags)).map(Self::Sv);
             }
             Some("verilator") => (),
             _ => return DigitalBackend::from_flags(flags, None).map(Self::Sv),
@@ -83,7 +76,7 @@ impl Backend {
         if flags.contains_key("--xezim-bin") {
             return Err("--xezim-bin conflicts with --sv-backend verilator".into());
         }
-        let bin = digital::program(flags, legacy, Some("verilator"))?;
+        let bin = digital::program(flags, None, Some("verilator"))?;
         Ok(Self::Verilator(bin))
     }
 

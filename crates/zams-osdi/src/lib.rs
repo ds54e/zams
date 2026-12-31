@@ -51,6 +51,8 @@ pub mod binning;
 mod canonical;
 mod error;
 mod library;
+#[cfg(not(target_os = "linux"))]
+pub use library::set_staging_directory;
 mod lifecycle;
 pub use lifecycle::Lifecycle;
 mod limiter;

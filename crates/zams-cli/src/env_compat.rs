@@ -116,11 +116,7 @@ pub struct Setting(&'static [&'static str]);
 pub const OSDI_DIR: Setting = Setting(&["ZAMS_OSDI_DIR"]);
 pub const OPENVAF_BIN: Setting = Setting(&["ZAMS_OPENVAF_BIN"]);
 pub const SKY130_MODELS: Setting = Setting(&["ZAMS_SKY130_MODELS"]);
-pub const SV_BACKEND: Setting = Setting(&["ZAMS_SV_BACKEND"]);
 pub const DIGITAL_BIN: Setting = Setting(&["ZAMS_DIGITAL_BIN"]);
-pub const VERYL_RUNNER: Setting = Setting(&["ZAMS_VERYL_RUNNER"]);
-/// Only the external Xezim executable has a non-Zams fallback.
-pub const SV_BIN: Setting = Setting(&["ZAMS_SV_BIN", "XEZIM_BIN"]);
 pub const CACHE_DIR: Setting = Setting(&["ZAMS_CACHE_DIR"]);
 
 impl Setting {
@@ -221,24 +217,9 @@ mod tests {
 
     #[test]
     fn preferred_name_wins_and_empty_or_missing_values_fall_back() {
-        assert_eq!(
-            SV_BIN.lookup(|key| (key != "ZAMS_SV_BIN").then(|| key.into())),
-            Some(("XEZIM_BIN", "XEZIM_BIN".into()))
-        );
-        for setting in [
-            OSDI_DIR,
-            OPENVAF_BIN,
-            SKY130_MODELS,
-            DIGITAL_BIN,
-            VERYL_RUNNER,
-            SV_BACKEND,
-            SV_BIN,
-            CACHE_DIR,
-        ] {
+        for setting in [OSDI_DIR, OPENVAF_BIN, SKY130_MODELS, DIGITAL_BIN, CACHE_DIR] {
             assert!(setting.0[0].starts_with(PREFIX));
-            if setting.0 != SV_BIN.0 {
-                assert_eq!(setting.0.len(), 1);
-            }
+            assert_eq!(setting.0.len(), 1);
             for (i, &name) in setting.0.iter().enumerate() {
                 for missing in [None, Some(OsString::new())] {
                     let selected = setting.lookup(|key| {

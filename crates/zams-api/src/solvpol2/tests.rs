@@ -49,12 +49,12 @@ fn populated() -> ResolvedSolverPolicy {
 }
 
 fn round_trip(policy: &ResolvedSolverPolicy) -> Vec<u8> {
-    let bytes = encode_solvpol2(policy);
-    assert_eq!(bytes, encode_solvpol2(policy));
+    let bytes = encode_solvpol2(policy).unwrap();
+    assert_eq!(bytes, encode_solvpol2(policy).unwrap());
     let decoded = decode_solvpol2(&bytes).unwrap();
     assert_eq!(decoded, *policy);
-    assert_eq!(encode_solvpol2(&decoded), bytes);
-    assert_eq!(decoded.digest(), policy.digest());
+    assert_eq!(encode_solvpol2(&decoded).unwrap(), bytes);
+    assert_eq!(decoded.digest().unwrap(), policy.digest().unwrap());
     bytes
 }
 
@@ -79,7 +79,12 @@ fn solvpol2_canonical_records_include_defaults_and_match_sha256_vectors() {
         assert_eq!(&bytes[11..19], &policy.reltol.to_bits().to_le_bytes());
         assert_eq!(&bytes[len - 64..len - 32], &policy.topology_digest);
         assert_eq!(&bytes[len - 32..], &policy.artifact_digest);
-        let hex: String = policy.digest().iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = policy
+            .digest()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert_eq!(hex, digest);
     }
 }
@@ -87,14 +92,14 @@ fn solvpol2_canonical_records_include_defaults_and_match_sha256_vectors() {
 #[test]
 fn solvpol2_digest_binds_each_field_and_nested_value() {
     let base = populated();
-    let digest = base.digest();
+    let digest = base.digest().unwrap();
     let flip = |v: f64| f64::from_bits(v.to_bits() ^ 1);
     macro_rules! change {
         ($field:ident, $value:expr) => {{
             let mut other = base;
             other.$field = $value;
             round_trip(&other);
-            assert_ne!(other.digest(), digest, stringify!($field));
+            assert_ne!(other.digest().unwrap(), digest, stringify!($field));
         }};
     }
     change!(preset, Preset::Vx);
@@ -188,36 +193,28 @@ fn solvpol2_digest_binds_each_field_and_nested_value() {
 #[test]
 fn solvpol2_preserves_signed_zero_and_distinguishes_absent_options() {
     let mut policy = ResolvedSolverPolicy::default();
-    let original = policy.digest();
+    let original = policy.digest().unwrap();
     policy.cmin = -0.;
     round_trip(&policy);
-    assert_ne!(original, policy.digest());
+    assert_ne!(original, policy.digest().unwrap());
     policy.cmin = 0.;
     policy.shunt_policy.cshunt = Some(0.);
     round_trip(&policy);
-    assert_ne!(original, policy.digest());
+    assert_ne!(original, policy.digest().unwrap());
 }
 
 #[test]
 fn solvpol2_rejects_legacy_truncated_trailing_and_malformed_records() {
-    let legacy = crate::SolverPolicy {
-        env: crate::ZamsEnv::default(),
-        osdi_batch: None,
-        adapter: AdapterMode::Ax,
-    };
-    let mut bytes = Vec::new();
-    legacy.encode(|word| bytes.extend(word.to_le_bytes()));
-    assert!(bytes.starts_with(b"SOLVPOL1"));
-    assert!(decode_solvpol2(&bytes).is_err());
+    assert!(decode_solvpol2(b"SOLVPOL1").is_err());
     for policy in [ResolvedSolverPolicy::default(), populated()] {
-        let mut bytes = encode_solvpol2(&policy);
+        let mut bytes = encode_solvpol2(&policy).unwrap();
         for n in 0..bytes.len() {
             assert!(decode_solvpol2(&bytes[..n]).is_err(), "length {n}");
         }
         bytes.push(0);
         assert!(decode_solvpol2(&bytes).is_err());
     }
-    let valid = encode_solvpol2(&ResolvedSolverPolicy::default());
+    let valid = encode_solvpol2(&ResolvedSolverPolicy::default()).unwrap();
     let mut old_tag = valid.clone();
     old_tag[..8].copy_from_slice(b"SOLVPOL1");
     assert!(decode_solvpol2(&old_tag).is_err());
@@ -228,7 +225,7 @@ fn solvpol2_rejects_legacy_truncated_trailing_and_malformed_records() {
         assert!(decode_solvpol2(&bytes).is_err(), "offset {index}");
     }
     for index in [113, 114] {
-        let mut bytes = encode_solvpol2(&populated());
+        let mut bytes = encode_solvpol2(&populated()).unwrap();
         bytes[index] = 2;
         assert!(decode_solvpol2(&bytes).is_err());
     }
@@ -237,4 +234,33 @@ fn solvpol2_rejects_legacy_truncated_trailing_and_malformed_records() {
         bytes[11..19].copy_from_slice(&value.to_bits().to_le_bytes());
         assert!(decode_solvpol2(&bytes).is_err());
     }
+}
+
+#[test]
+fn rejects_invalid_policy_before_encoding() {
+    for value in [0., -1., f64::NAN, f64::INFINITY] {
+        let policy = ResolvedSolverPolicy {
+            reltol: value,
+            ..populated()
+        };
+        assert!(encode_solvpol2(&policy).is_err());
+        assert!(policy.digest().is_err());
+    }
+    for chord_depth in [0, 5] {
+        assert!(encode_solvpol2(&ResolvedSolverPolicy {
+            chord_depth,
+            ..populated()
+        })
+        .is_err());
+    }
+}
+
+#[test]
+fn sha256_two_block_padding_vector() {
+    let digest = sha256::digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex,
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
 }

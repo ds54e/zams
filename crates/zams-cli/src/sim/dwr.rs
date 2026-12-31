@@ -64,7 +64,6 @@ pub(crate) fn run(args: Vec<String>, json_flag: &str) -> Result<()> {
     let workers = flags
         .get("--threads")
         .map_or(Ok(1), |s| crate::analysis::worker_count("--threads", s))?;
-    super::check_solver_environment()?;
     outcome::phase(Exit::Input);
     let deck = deck::load_transient_deck(path, &flags)?;
     if outcome::json() {
@@ -224,7 +223,7 @@ fn publish(
         ("bound_ratio", json_number(bound_ratio)),
         ("digest", crate::quoted(&report.digest)),
     ];
-    if !outcome::json() || outcome::report().sim_csv {
+    if !outcome::json() {
         let mut out = std::io::stdout().lock();
         write!(out, "PASS DWR")?;
         for (key, value) in &fields {

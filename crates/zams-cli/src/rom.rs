@@ -79,11 +79,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         .and_then(|s| crate::integer::<usize>(s).ok())
         .filter(|&q| q > 0)
         .ok_or("--order requires a positive integer")?;
-    let workers = flags
-        .get("--threads")
-        .map_or(Some(1), |s| crate::integer(s).ok())
-        .filter(|w| (1..=20).contains(w))
-        .ok_or("--threads requires an integer from 1 through 20")?;
+    let workers = crate::analysis::threads(&flags)?;
     let rtol = flags
         .get("--rtol")
         .map(|s| crate::number("--rtol", s))

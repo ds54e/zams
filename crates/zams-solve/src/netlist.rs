@@ -3249,9 +3249,6 @@ impl crate::Circuit {
         deck: &SpiceDeck,
         routed: impl Fn(&SpiceElement) -> bool,
     ) -> std::result::Result<bool, String> {
-        if zams_osdi::OsdiArena::batch_override() == Some(false) {
-            return Ok(false);
-        }
         let mut other_osdi = false;
         let mut planar = false;
         for (i, device) in deck.elements().iter().filter(|e| routed(e)).enumerate() {

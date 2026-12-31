@@ -34,8 +34,8 @@ Use a titled SPICE deck with built-in models. Values accept SPICE scales.
   --param NAME,...   Select physical parameters by flattened name (repeatable).
                      Defaults to all supported axes. MOS1 fields are .w, .l,
                      .vto (signed), .kp and .lambda at operating temperature.
-  --threads N        1..20 workers for independent solves (default 1).
-  --json             Write summary.mode and summary.metrics in zams.result/2.
+  --threads N        1..256 workers for independent solves (default 1).
+  --json             Write summary.mode and summary.metrics in zams.result/3.
 Each metric ranks signed derivatives by descending |nominal * derivative|.
 Tied extrema retain every active branch. Provenance records the single
 reduction thread, independent of the worker budget.
@@ -114,7 +114,7 @@ pub(crate) const COMPACT_SENS_HELP: &str =
                        Use --param m1.w,m1.l,nch.vth0 for geometry and explicit real model fields.
   Both modes take --probe 'V(out[,ref])' or .sens V(out[,ref]). No AC sweep or noise.
   Omit --param for all BJT axes or OSDI W/L. Request other geometry and multipliers by name.
-  Read parameter, value, signed derivative and output_v with --format csv or --format json.";
+  Read parameter, value, signed derivative and output_v with --format csv or --json.";
 
 pub(crate) const RAW_HELP: &str = "SPICE3 raw output
   --raw-out FILE.raw    Write one plot per run in .step order (binary by default).
@@ -232,7 +232,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-pub const RETIRED: &[(&str, &str)] = &[
+pub const EXPERT: &str = "Expert transient options (set customized to true)
+  --sparse-lu-mode cross-stage|full|stale-lu-gmres
+  --ordering-policy amd|auto-pex|nd
+  --tral off|on             Always certified. vx requires off.
+  --reduced-newton off|on   Leaves the preset step policy unchanged.";
+
+// Migration hints only. Empty this table in v0.80.0.
+pub const REPLACED_BY_ENTRIES: &[(&str, &str)] = &[
     ("pvt", "study"),
     ("gm-id", "dc --gm-id"),
     ("tf", "dc --tf"),
@@ -253,28 +260,80 @@ pub const RETIRED: &[(&str, &str)] = &[
     ("four", "wave four"),
     ("fft", "wave fft"),
     ("wave slice", "wave query"),
+    ("tran", "sim"),
+    ("six-sigma", "yield"),
+    ("rom", "pdk rc"),
+    ("reduce", "pdk rc"),
+    ("campaign", "study mc"),
+    ("zoom FILE.sp", "fork zoom"),
+    ("--accuracy", "--errpreset"),
+    ("--tral-certify", "--tral on"),
+    ("--condense", "--preset"),
+    ("--step-ladder", "--preset"),
+    ("--chord-depth", "--preset"),
+    ("--batch-mode", "automatic batching"),
+    ("--restore", "--restart"),
+    ("--checkpoint-in", "--restart"),
+    ("--checkpoint-out", "--save-state"),
+    ("--wave-format", "--wave-out FILE.zwf"),
+    ("cosim --wave", "--wave-out FILE.zwf"),
+    ("--json-out", "--json or -o FILE.json"),
+    ("--format json", "--json or -o FILE.json"),
+    ("xwf2", "zwf"),
+    ("--workers", "--thread-set for cert or --jobs for mc"),
+    ("--determinism-threads", "--thread-set"),
+    ("--parallel-dc", "--threads"),
+    ("--profile-phase0", "--profile"),
+    ("--rc-fmax", "--preset mx"),
 ];
 
 // Grouped commands reuse analysis parsers named after the old commands.
 // Always print the spelling a user can actually invoke.
 pub fn invocation(parser: &str) -> &str {
-    RETIRED
+    REPLACED_BY_ENTRIES
         .iter()
         .find_map(|&(old, public)| (old == parser).then_some(public))
         .unwrap_or(parser)
 }
 
-pub fn reject_retired(args: &[String]) -> crate::Result<()> {
-    let Some(command) = args.first() else {
+pub fn validate_public(args: &[String]) -> crate::Result<()> {
+    let mut words = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !matches!(*a, "--json" | "--ngspice-compat" | "--help" | "-h" | "help"));
+    let Some(command) = words.next() else {
         return Ok(());
     };
-    let name = if command == "wave" && args.get(1).is_some_and(|s| s == "slice") {
-        "wave slice"
-    } else {
-        command
+    let sub = words.next().unwrap_or_default();
+    let name = match (command, sub) {
+        ("wave", "slice") => "wave slice",
+        ("zoom", deck) if crate::deck_name(deck) => "zoom FILE.sp",
+        _ => command,
     };
-    if let Some((_, replacement)) = RETIRED.iter().find(|(old, _)| *old == name) {
-        return Err(format!("retired command {name:?}. Use zams {replacement} instead.").into());
+    let reject = |old: &str| {
+        if let Some((_, new)) = REPLACED_BY_ENTRIES.iter().find(|(k, _)| *k == old) {
+            return Err(crate::Exit::Usage.error(format!("{old} replaced_by {new}")));
+        }
+        Ok(())
+    };
+    reject(name)?;
+    for (i, arg) in args.iter().enumerate() {
+        let (key, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        let value = inline.or_else(|| args.get(i + 1).map(String::as_str));
+        match key {
+            "--rc-fmax" if command == "sens" => (),
+            "--format" if value == Some("json") => reject("--format json")?,
+            "--wave" if command == "cosim" => reject("cosim --wave")?,
+            "-o" | "--out" | "--wave-out"
+                if value.is_some_and(|p| p.to_ascii_lowercase().ends_with(".xwf2")) =>
+            {
+                reject("xwf2")?
+            }
+            _ if key.starts_with("--") => reject(key)?,
+            _ => (),
+        }
     }
     Ok(())
 }
@@ -289,17 +348,16 @@ For SAR zoom add --inputs POS,NEG --vin V ... [--bits N] [--vref V] [--zoom-wind
 pub fn usage() -> String {
     let mut text = format!(
         "Usage: zams COMMAND [OPTIONS]
-Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..20, default 1)
+Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..256, default 1)
 Usage: zams -b [-r FILE.raw] <deck.sp>
 Usage: zams yield FILE.sp --node NODE --vary NAME=SD [--lower V] [--upper V] [--target-sigma N]
 {FORK_USAGE}
 Zams circuit and mixed-signal simulator
-Run zams yield --help (alias zams six-sigma) for rare-event SPICE yield checks.
+Run zams yield --help for rare-event SPICE yield checks.
 Run zams fork --help for checkpoint sweeps, cold verification and clocked SAR windows.
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
-  --preset cx|ax|mx|vx  Select transient settings (vx enables OSDI dormancy)
-  --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
-  --json         Emit one zams.result/2 document, except during an RPC session
+  --preset cx|ax|mx|vx  Select transient settings (default cx). See zams help expert.
+  --json         Emit one zams.result/3 document, except during an RPC session
   -h, --help     Show help
   -V, --version  Print the Zams version
 ",
@@ -320,7 +378,6 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
         writeln!(text, "  {name:<10} {description}").unwrap();
     }
     text.push_str("\nRun zams COMMAND --help for arguments.\n\
-        Use zams rom or zams reduce for pdk rc, including --method prima or pod-deim.\n\
         Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.\n\
         With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.\n\
         In why pex ECO mode, residual = new_metric - replay_all_metric. Replay keeps the old pin bindings.\n\
@@ -333,14 +390,11 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
 }
 
 pub const ROM: &str = "SPICE model order reduction
-  zams rom FILE.sp --method prima --order Q --ports A,B,... [--fmax HZ]
-  zams rom FILE.sp --method pod-deim --order Q
   zams pdk rc --netlist FILE.sp --method prima|pod-deim --order Q [OPTIONS]
 
-The rom and reduce aliases accept FILE.sp or --netlist FILE.sp. Omitting
---method selects the existing pdk rc modes above. For either method, start
+Omitting --method selects the existing pdk rc modes above. For either method, start
 the SPICE file with a title. Choose --order from 1 through the full dimension.
-Use --threads 1..20 (default 1) for independent jobs. Each solve uses one
+Use --threads 1..256 (default 1) for independent jobs. Each solve uses one
 worker. Save the certificate with --json -o FILE.json.
 
 PRIMA uses 1 to 64 distinct common-ground ports on a passive RC or RLC deck.
@@ -455,73 +509,70 @@ fn can_stand_alone(command: &str, flag: &str) -> bool {
             | ("ac", "--recycle")
             | ("study", "--prune" | "--soa")
             | ("sim" | "tran", "--dwr-audit")
-            | ("sim" | "tran" | "op" | "dc" | "ac", "--profile-phase0")
             | ("pmic" | "aging" | "osc" | "sp" | "noise", "--sens")
             | (
                 "emir",
                 "--sens" | "--thermal-sens" | "--self-heating" | "--thermal-audit"
             )
             | ("delta", "--sens" | "--pex-sens")
-    ) || crate::sim::is_switch(flag)
-        || matches!(
-            flag,
-            "--collapse-shorts"
-                | "--pac"
-                | "--pxf"
-                | "--pnoise"
-                | "--nf"
-                | "--blocker"
-                | "--load-pull"
-                | "--parallel-dc"
-                | "--auto-stop"
-                | "--verbose"
-                | "--verify-cold"
-                | "--strict-external-check"
-                | "--cold"
-                | "--audit"
-                | "--incremental"
-                | "--raw-ascii"
-                | "--strict-dc-float"
-                | "--json"
-                | "--spef"
-                | "--p1db"
-                | "--poles-only"
-                | "--hot-s"
-                | "--mixed-mode"
-                | "--ngspice-compat"
-                | "--sweep"
-                | "--sp"
-                | "--spectrum"
-                | "--imd3"
-                | "--no-clobber"
-                | "--no-wave"
-                | "--profile"
-                | "--phase-counters"
-                | "--op-info"
-                | "--islands"
-                | "--envelope"
-                | "--adaptive"
-                | "--periodic"
-                | "--all-op"
-                | "--loops"
-                | "--tian"
-                | "--fra"
-                | "--flicker"
-                | "--noise-flicker"
-                | "--uic"
-                | "--autonomous"
-                | "--poincare"
-                | "--power-breakdown"
-                | "--major-carry-only"
-                | "--cross-check"
-                | "--verify-ngspice"
-                | "--live"
-                | "--no-prune"
-                | "--align"
-                | "--bins"
-                | "--tdnoise"
-                | "--comparator"
-        )
+    ) || matches!(
+        flag,
+        "--collapse-shorts"
+            | "--pac"
+            | "--pxf"
+            | "--pnoise"
+            | "--nf"
+            | "--blocker"
+            | "--load-pull"
+            | "--auto-stop"
+            | "--verbose"
+            | "--verify-cold"
+            | "--strict-external-check"
+            | "--cold"
+            | "--audit"
+            | "--incremental"
+            | "--raw-ascii"
+            | "--strict-dc-float"
+            | "--json"
+            | "--spef"
+            | "--p1db"
+            | "--poles-only"
+            | "--hot-s"
+            | "--mixed-mode"
+            | "--ngspice-compat"
+            | "--sweep"
+            | "--sp"
+            | "--spectrum"
+            | "--imd3"
+            | "--no-clobber"
+            | "--no-wave"
+            | "--profile"
+            | "--phase-counters"
+            | "--op-info"
+            | "--islands"
+            | "--envelope"
+            | "--adaptive"
+            | "--periodic"
+            | "--all-op"
+            | "--loops"
+            | "--tian"
+            | "--fra"
+            | "--flicker"
+            | "--noise-flicker"
+            | "--uic"
+            | "--autonomous"
+            | "--poincare"
+            | "--power-breakdown"
+            | "--major-carry-only"
+            | "--cross-check"
+            | "--verify-ngspice"
+            | "--live"
+            | "--no-prune"
+            | "--align"
+            | "--bins"
+            | "--tdnoise"
+            | "--comparator"
+    )
 }
 
 // All command names are ASCII. Count edits in the user's spelling by character.
@@ -563,8 +614,8 @@ pub const SWCAP: &str = "Usage: zams swcap FILE.sp [--mode saltation|swcap] [OPT
   --netlist FILE        Alternative to the positional SPICE deck. Supply one .tran point.
   --set NAME=VALUE      Override a deck parameter before elaboration.
   --param NAME[,NAME...]  Select independent axes (repeatable, case insensitive).
-  --threads N           Use 1..20 workers for reverse columns (default 1).
-  --json                Write zams.result/2 with metrics and sensitivities in summary.
+  --threads N           Use 1..256 workers for reverse columns (default 1).
+  --json                Write zams.result/3 with metrics and sensitivities in summary.
 Rank by |parameter times derivative| for the selected objective. All values use SI units.
 The final forward trajectory sets provenance. Column workers leave every byte unchanged.
 
@@ -610,7 +661,7 @@ pub const INSTALL: &str =
     "Usage: zams pdk install (--from-archive FILE | --url URL | --offline) (--sha256 HEX | --sums FILE --sig FILE) [--dest DIR] [--cache-dir DIR]
        zams pdk build [bsim3] [--builder FILE] [-- ARGS...]
        zams pdk rollback [--dest DIR]
-       zams pdk doctor [--format text|json] [--dest DIR]
+       zams pdk doctor [--format text | --json] [--dest DIR]
        zams pdk install {sg13g2,sg13cmos5l,sky130,gf180mcu,bsim4-ecl,vbic,asap7,tr1um} [--from DIR]
        zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
 SG13CMOS5L (ihp-sg13cmos5l) uses psp103 and .lib sg13cmos5l mos_tt

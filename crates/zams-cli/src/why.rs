@@ -19,7 +19,7 @@ pub(crate) use layout::pex_layout;
 type Flags = std::collections::BTreeMap<String, String>;
 type Parasitics = Option<std::sync::Arc<crate::rc::Network>>;
 
-const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--preset cx|ax|mx|vx] [--live [--json]]
        zams why pex DECK --parasitics FILE --spec EXPR [--top-nets K] [--pair A,B]... [--json]
   pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
               Settling uses --probe EXPR, --initial V, --target V, --bits N and --start SEC.
@@ -49,7 +49,8 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
               Transient runs from initialization to --time (default .tran stop).
               DC runs a deck's .dc sweep when --time is omitted.
               Jump advances to --time and projects the state across the jump.
-  --json      Emit zams.why/1 for a live solve (alias --format json).
+  --json      Emit zams.why/1 for a live solve.
+  --preset    Show zero-current capacitor stubs removed at the first transient point.
   --driver-vams FILE --module NAME   Bind an event-driven Verilog-AMS module by port name.
                                      Static inspection uses its initial targets. Live tran executes its events.
   --typed-vams FILE [--top MODULE]   Bind a typed VAMS current law.
@@ -92,7 +93,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--spec") {
         return crate::analysis::wire::run(args);
     }
-    if args.iter().any(|a| a == "--json") || args.windows(2).any(|p| p == ["--format", "json"]) {
+    if args.iter().any(|a| a == "--json") {
         return report::run(args);
     }
     execute(args, &mut report::Report::default())
@@ -110,7 +111,7 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
             "--threads",
             "--cmin",
             "--json",
-            "--format",
+            "--preset",
             "--param-seed",
             "--parasitics",
             "--typed-vams",
@@ -143,9 +144,7 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
     if flags.contains_key("--threads") {
         crate::analysis::threads(&flags)?;
     }
-    if flags.get("--format").is_some_and(|s| s != "json") {
-        return Err("--format requires json".into());
-    }
+    let solver = crate::solver_options::Surface::Sim.resolve(&flags)?;
     if report.enabled && !flags.contains_key("--live") {
         return Err("JSON diagnostics require --live".into());
     }
@@ -166,6 +165,35 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
     let (mut cards, parasitics) = load_inputs(path, &flags, false, mode)?;
     if live {
         crate::outcome::phase(crate::Exit::Exec);
+    }
+    // Inspect the same optimized point as sim, but keep the original circuit
+    // for diagnostics so a removed leaf can still be located in the source.
+    if solver.prune_stubs && !flags.contains_key("--strict-dc-float") && cards.statistics.is_none()
+    {
+        let saves = cards.saves_for("tran");
+        let probes = saves
+            .labels
+            .iter()
+            .map(|s| crate::deck::Probe::waveform(s))
+            .collect::<Result<Vec<_>>>()?;
+        let mut options =
+            crate::front::TransientOptions::new(solver.fold, solver.rc_fmax, 1, parasitics.clone());
+        options.has_cmin = flags.contains_key("--cmin");
+        options.protect_outputs(&probes, saves.has_wildcards());
+        let mut plan = crate::deck::DeckPlan::new(&cards, &flags, parasitics.clone())?;
+        if plan.typed_ir().is_none() {
+            plan.template.enable_optimizations(options)?;
+            plan.point(0, &ModelCache::default())?;
+            report.stubs = plan.template.take_optimizations(0)?.stub_map;
+            if !report.enabled {
+                for stub in &report.stubs {
+                    eprintln!(
+                        "pruned floating stub {} via {} to {}",
+                        stub.leaf, stub.capacitor, stub.neighbor
+                    );
+                }
+            }
+        }
     }
     // Diagnostic replay rewrites the analysis cards and may report any site.
     cards.materialize_runs();

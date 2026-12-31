@@ -2262,7 +2262,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--top",
         "--connect",
         "--wave-out",
-        "--wave",
         "--event-log",
         "--observe-out",
         "--wave-grid",
@@ -2282,7 +2281,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--threads",
         "--branch-stim",
         "--held-drive",
-        "--restore",
+        "--restart",
         "--incremental",
         "--incremental-dir",
         "--prefix-time",
@@ -2332,11 +2331,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     stim::validate(&flags, save.is_some())?;
     held::validate(&flags, save.is_some())?;
     incremental::validate(&flags, save.is_some())?;
-    for (alias, key) in [
-        ("--wave", "--wave-out"),
-        ("--vcd", "--vcd-out"),
-        ("--fst", "--fst-out"),
-    ] {
+    for (alias, key) in [("--vcd", "--vcd-out"), ("--fst", "--fst-out")] {
         if let Some(path) = flags.remove(alias) {
             if flags.insert(key.into(), path).is_some() {
                 return Err(format!("choose one of {alias} and {key}").into());
@@ -2375,7 +2370,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--vcd-out",
             "--fst-out",
             "--min-pulse-ps",
-            "--restore",
+            "--restart",
             "--profile",
             "--islands",
         ] {
@@ -2433,7 +2428,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     crate::outcome::field("observe_sha256", crate::quoted(&session.map.observe_sha256));
     if flags.contains_key("--verify-timing") {
         let mut fine = flags.clone();
-        fine.remove("--restore");
+        fine.remove("--restart");
         let peer = session.prepare_sv(&fine, &include_dirs)?;
         session.verify_timing(&decks, &fine, &peer, &mut scalars)?;
         if !crate::outcome::json() {
@@ -2536,7 +2531,7 @@ impl Clock {
                     }
                 }
                 let supported = cfg!(unix) && !pipe_only;
-                if let ("auto", Some(path)) = (sync, flags.get("--restore")) {
+                if let ("auto", Some(path)) = (sync, flags.get("--restart")) {
                     supported && checkpoint::uses_vpi(path).map_err(crate::outcome::input)?
                 } else {
                     supported
@@ -3086,10 +3081,12 @@ impl CliRecording {
         let quantum = session.quantum;
         let stop = session.stop;
         if let Some(save) = &mut save {
-            save.target = save
-                .target
-                .checked_mul(quantum.per_ps())
-                .ok_or("--save-at exceeds tick range")?;
+            save.target = match save.seconds {
+                Some(t) => quantum
+                    .decimal_tick(t)
+                    .ok_or("--save-at requires a whole tick in range")?,
+                None => stop.0,
+            };
             if save.target > stop.0 {
                 return Err("--save-at exceeds transient stop".into());
             }
@@ -3210,7 +3207,7 @@ impl Session {
             map.check_save()?;
         }
         let replay = flags
-            .get("--restore")
+            .get("--restart")
             .map(|path| checkpoint::Replay::load(Path::new(path), self.vpi))
             .transpose()?;
         let named_islands =
@@ -4640,7 +4637,7 @@ mod tests {
         let flags = Flags::from([
             ("--sync".into(), "auto".into()),
             ("--sv-backend".into(), "icarus".into()),
-            ("--restore".into(), file.to_string_lossy().into_owned()),
+            ("--restart".into(), file.to_string_lossy().into_owned()),
         ]);
         fs::write(&file, b"ZAMSCOSIMCKP4abcdef123sync=vpi\n")?;
         assert!(!Clock::from_flags(&flags)?.vpi);

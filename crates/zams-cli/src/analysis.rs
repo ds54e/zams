@@ -119,14 +119,13 @@ const COMMON_HELP: &str =
   --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --spiceinit PATH      Select a startup file and trust its directory for relative osdi paths
-  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
+  --format csv | --json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
   --forensics-out FILE  Write zams.forensics/1 JSON on a DC solve failure. Worker count goes to stderr.
-  --threads auto|N      Worker budget, 1 through 256 (default 20).
+  --threads auto|N      Worker budget, 1 through 256 (default 1).
   --all-op              Search for distinct DC roots at one bias (non-exhaustive).
   --seeds N             Independent starts for --all-op (default 25).
   --max-ops N           Fail if more than N roots are found.
-  --parallel-dc [on|off] Use workers for independent deck points or within one solve
                        (default on). Off limits the entire analysis to one worker.
                        Source biases stay in order to preserve continuation and hysteresis.
   --source NAME --start X --stop Y --step D   Override the deck sweep.
@@ -192,7 +191,7 @@ const NOISE_HELP: &str =
                        RF inputs default to their Z0 at 290 K. Noise figure
                        excludes the source port and the first other port across the
                        output nodes. Other terminations contribute to DUT noise.
-                       Omit --group-by, --modal-cert and RAW output. Use --format json
+                       Omit --group-by, --modal-cert and RAW output. Use --json
                        for all rows. --json records one solver worker per frequency.
   --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
                        Omit --group-by and --top-k. Ineligible circuits and uncertified
@@ -321,8 +320,8 @@ In tran and cosim, the draw replaces the selected waveform for the entire trial.
                        Each yield and the joint yield divide passes by all requested trials.
   --min-yield PCT       Require joint yield >= PCT (0..100) at every corner. Requires --spec.
                        Reports min_yield_pct. Exit 1 below target, 2 for an invalid target.
-  --threads auto|N      Worker budget, 1 through 256 (default 20). Auto uses up to 8 CPUs.
-  --jobs auto|N         MC workers within the thread budget (alias --workers)";
+  --threads auto|N      Worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
+  --jobs auto|N         MC workers within the thread budget";
 
 pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
     if command == "rf" && args.iter().any(|a| a == "--pll-noise") {
@@ -480,7 +479,6 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--all-op",
                 "--seeds",
                 "--max-ops",
-                "--parallel-dc",
                 "--probe",
                 "--instance",
                 "--op-info",
@@ -654,7 +652,6 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--spec",
                 "--min-yield",
                 "--jobs",
-                "--workers",
                 "--seed",
                 "--threads",
             ],
@@ -886,11 +883,11 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         if mismatch(command) {
             writeln!(out, "  --threads auto|N      Workers, 1 through 256. Parallelize sweep points first, then draw sites.")?;
         } else if command == "eye" {
-            writeln!(out, "  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 20).")?;
+            writeln!(out, "  --threads auto|N      Workers for deck points or adjoint parameters, 1 through 256 (default 1).")?;
         } else if command == "pz" {
-            writeln!(out, "  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).")?;
+            writeln!(out, "  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 1).")?;
         } else if sweep_analysis && command != "dc" {
-            writeln!(out, "  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.")?;
+            writeln!(out, "  --threads auto|N      Sweep workers, 1 through 256 (default 1). Parallelize deck points first, then frequencies for a single point.")?;
         }
         if typed_analysis {
             writeln!(
@@ -1107,13 +1104,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if command == "op" {
         flags.insert("info command".into(), "op".into());
     }
-    let dc_workers = if command == "dc" {
-        let parallel = crate::on_off(&flags, "--parallel-dc")?.unwrap_or(true);
-        let budget = threads(&flags)?;
-        Some(if parallel { budget } else { 1 })
-    } else {
-        None
-    };
+    let dc_workers = (command == "dc").then_some(budget);
     if command == "mc" {
         if let Some(runs) = flags.remove("--numruns") {
             if flags.insert("--runs".into(), runs).is_some() {
@@ -3030,21 +3021,15 @@ pub(super) fn worker_count(key: &str, value: &str) -> Result<usize> {
 pub(super) fn threads(flags: &Flags) -> Result<usize> {
     flags
         .get("--threads")
-        .map_or(Ok(20), |value| worker_count("--threads", value))
+        .map_or(Ok(1), |value| worker_count("--threads", value))
 }
 
 fn mc_workers(flags: &Flags) -> Result<usize> {
     let budget = threads(flags)?;
-    let key = match (
-        flags.contains_key("--jobs"),
-        flags.contains_key("--workers"),
-    ) {
-        (true, true) => return Err("choose either --jobs or --workers".into()),
-        (true, false) => "--jobs",
-        (false, true) => "--workers",
-        (false, false) => return Ok(budget),
+    let Some(value) = flags.get("--jobs") else {
+        return Ok(budget);
     };
-    let jobs = worker_count(key, &flags[key])?;
+    let jobs = worker_count("--jobs", value)?;
     Ok(if flags.contains_key("--threads") {
         jobs.min(budget)
     } else {

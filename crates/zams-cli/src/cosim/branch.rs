@@ -60,7 +60,7 @@ impl Peer {
             "--netlist",
             "--connect",
             "--config",
-            "--restore",
+            "--restart",
             "--parasitics",
             "--dspf",
         ] {

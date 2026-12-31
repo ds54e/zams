@@ -421,7 +421,7 @@ fn finish_key(
     for g in guards {
         g.hash_definition(&mut layout, &mut params)?;
     }
-    policy.encode(|word| params.word(word));
+    params.bytes(&circuit.policy_record(config, policy)?);
     if config.spd_ldlt {
         params.word(crate::sparse_lu::ldl::FINGERPRINT);
     }

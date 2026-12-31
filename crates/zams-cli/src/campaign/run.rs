@@ -42,9 +42,7 @@ const HELP: &str = "Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     [--auto-stop --min-yield P [--alpha 0.05]]
     [--high-sigma [--scaled-sigma]] [--threshold V [--trigger EXPR]]
     [--shard K/M] [--json]
-       zams campaign [--shard K/M] [same options as study mc]
-       zams campaign --merge-shards PART... [--campaign DIR] [--threads N] [--json]
-Both commands accept --shard and --merge-shards.
+       zams study mc --merge-shards PART... [--campaign DIR] [--threads N] [--json]
 Use a distinct --campaign DIR for each shard. K and M are integers, 1 <= K <= M.
 Case i is the zero-based PVT point in campaign order, including all its MC trials.
 Shard K/M takes i = K-1, K-1+M, ... with the original seed and trial numbers.
@@ -451,6 +449,7 @@ fn campaign_error(e: CampaignError, resume: bool) -> Box<dyn std::error::Error> 
         {
             crate::outcome::output(e)
         }
+        _ if resume => crate::outcome::input(e),
         _ => Box::new(e),
     }
 }
@@ -523,7 +522,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
         .transpose()?;
     let request = if extract {
         if shard.is_some() {
-            return Err("--shard requires study mc or campaign".into());
+            return Err("--shard requires study mc".into());
         }
         Some(corner::Request::parse(&mut flags, &mut specs)?)
     } else {
@@ -537,7 +536,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
     };
     let dir = PathBuf::from(super::required(&flags, "--campaign")?);
     let resume = flags.remove("--resume").is_some();
-    let (_, mut settings) = crate::sim::check_solver_environment()?;
+    let mut settings = std::collections::BTreeMap::<String, String>::new();
     let analysis = super::required(&flags, "--analysis")?.to_owned();
     if !matches!(analysis.as_str(), "dc" | "ac" | "tran") {
         return Err("--analysis requires dc, ac or tran".into());
@@ -705,6 +704,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
     if let Some(rule) = &rule {
         rule.lock(&mut settings, &specs, points.len());
     }
+    settings.insert("solver_policy".into(), "SOLVPOL2".into());
     let mut fp = CampaignFingerprint {
         binary_identity: binary_identity()?.into(),
         analysis_kind: analysis.clone(),

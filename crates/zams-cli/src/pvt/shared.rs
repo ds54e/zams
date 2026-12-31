@@ -27,13 +27,13 @@ fn options(corner: &Corner) -> Option<Flags> {
             "--temp",
             "--param-seed",
             "--threads",
-            "--json-out",
+            "--json",
             "--osdi",
         ],
     )
     .ok()??;
-    if flags.get("--json-out").is_some_and(|path| path != "-") {
-        return None;
+    if crate::outcome::json() {
+        flags.insert("--json".into(), String::new());
     }
     flags.insert("info command".into(), "sim".into());
     Some(flags)
@@ -128,7 +128,7 @@ fn transient(
         return Err("requires independent sim".into());
     }
     let circuit = template.bind(deck)?;
-    let json = flags.contains_key("--json-out");
+    let json = flags.contains_key("--json");
     let mut labels = waveform_labels(axes);
     let mut signals = Vec::new();
     if let Some(list) = flags.get("--probe") {
@@ -318,9 +318,6 @@ pub(super) fn reports(corners: &[Corner], jobs: usize) -> Option<Vec<Output>> {
     if corners.len() == 1 && plan.template.point_count() == 1 {
         return None;
     }
-    if !sim::check_solver_environment().ok()?.1.is_empty() {
-        return None;
-    }
     let template = Template::new(&plan)?;
     let solve = |plan: &DeckPlan<'_>, flags: &Flags, workers, original| {
         let axes = plan.template.axes();
@@ -345,7 +342,7 @@ pub(super) fn reports(corners: &[Corner], jobs: usize) -> Option<Vec<Output>> {
         .ok()?;
         report(
             rows.into_iter().collect::<Option<_>>()?,
-            flags.contains_key("--json-out"),
+            flags.contains_key("--json"),
         )
     };
     if corners.len() == 1 {
@@ -485,7 +482,17 @@ Vdd dd 0 {{vcc}}
                     for (row, corner) in rows.iter().zip(&sweep) {
                         let expected = &previews[usize::from(corner.file == corners[1].file)];
                         assert!(row.status.success());
-                        assert_eq!(row.stdout, expected.body.as_bytes());
+                        let body = if flags[0].contains_key("--json") {
+                            crate::machine::render(
+                                "sim",
+                                &format!(r#"{{"runs":[{}]}}"#, expected.body),
+                                &Default::default(),
+                                false,
+                            )?
+                        } else {
+                            expected.body.clone()
+                        };
+                        assert_eq!(row.stdout, body.as_bytes());
                         assert_eq!(row.stderr, expected.log);
                     }
                 }
@@ -506,7 +513,7 @@ Vdd dd 0 {{vcc}}
                 ("--probe".into(), "v(out)".into()),
                 ("--set".into(), "vcc=1,1.1".into()),
                 ("--temp".into(), "-20,85".into()),
-                ("--json-out".into(), "-".into()),
+                ("--json".into(), String::new()),
             ],
         }];
         let shared = reports(&corners, 4).expect("supported in-process sweep");
