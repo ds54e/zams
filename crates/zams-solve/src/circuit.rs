@@ -23353,6 +23353,8 @@ struct DcTerms {
     swept: Option<(usize, f64)>,
     swept2: Option<(usize, f64)>,
     cold_init: bool,
+    // Number of real IC clamps preceding temporary Wave B holds.
+    physical_ic_count: Option<usize>,
     clamp_ic: bool,
     clamp_nodeset: bool,
     waveform_bias: bool,
@@ -23372,6 +23374,7 @@ impl DcTerms {
         swept: None,
         swept2: None,
         cold_init: false,
+        physical_ic_count: None,
         clamp_ic: false,
         clamp_nodeset: false,
         waveform_bias: false,
