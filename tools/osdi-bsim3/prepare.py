@@ -3,7 +3,7 @@
 import re
 
 
-def parameters(table):
+def parameters(table, v32):
     instance, model = table.split("IFparm BSIM3mPTable")
 
     def inputs(text):
@@ -11,8 +11,10 @@ def parameters(table):
             r'IOP\(\s*"(\w+)"\s*,\s*(\w+)\s*,\s*IF_(\w+)', text)}
 
     inst, card = inputs(instance), inputs(model)
-    # The descriptor selects the revision. Zams consumes LEVEL and VERSION.
-    del card["version"]
+    # Zams selects the family. The 3.2 tree still branches on the patch
+    # string, including the original "3.2" used by SKY130.
+    if not v32:
+        del card["version"]
     card["type"] = ("0", "INTEGER")
     params = {**inst, **card}
     op = dict(re.findall(r'^OP\(\s*"(\w+)"\s*,\s*(\w+)', instance, re.M))
@@ -21,10 +23,13 @@ def parameters(table):
     for name in [*params, *op]:
         kind = "INST" if name in inst else "MODEL" if name in card else "OPVAR"
         ty = params.get(name, (0, "REAL"))[1]
-        if ty not in ("REAL", "INTEGER", "FLAG"):
+        if ty not in ("REAL", "INTEGER", "FLAG", "STRING"):
             raise ValueError(f"unsupported type for {name}")
-        tag = "REAL" if ty == "REAL" else "INT"
+        tag = {"REAL": "REAL", "STRING": "STR"}.get(ty, "INT")
         yield f'{{(char*[]){{"{name}"}},0,"","",PARA_KIND_{kind}|PARA_TY_{tag},0}},'
+    for terminal in "dgsb":
+        yield (f'{{(char*[]){{"q{terminal}_terminal"}},0,"Signed terminal charge","C",'
+               'PARA_KIND_OPVAR|PARA_TY_REAL,0},')
     yield "};"
     for key, ids in (("iid", inst), ("mid", card)):
         values = ",".join(ids.get(n, ("0",))[0] for n in params)
@@ -51,7 +56,7 @@ def prepare(files, directory):
     src = {name.replace("v32", ""): normalize(data.decode())
            for name, data in files.items() if name.endswith((".h", ".c"))}
     table = src.pop("b3.c")
-    (directory / "parameters.h").write_text("\n".join(parameters(table)))
+    (directory / "parameters.h").write_text("\n".join(parameters(table, "b3v32.c" in files)))
     rows = list(bindings(src["b3set.c"]))
     if len(rows) != 22:
         raise ValueError("unexpected BSIM3 quasi-static stencil")

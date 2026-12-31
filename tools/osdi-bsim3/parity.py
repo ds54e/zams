@@ -1,13 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -B
 # SPDX-License-Identifier: Apache-2.0
-"""Compare Zams OSDI (1 and 4 workers) with native ngspice-47 BSIM3."""
+"""Compare Zams OSDI (1, 4 and 8 workers) with native ngspice-47 BSIM3."""
 import argparse
 from bisect import bisect_left
 import csv
 import hashlib
-import json
 import math
-import os
 from pathlib import Path
 import re
 import shutil
@@ -16,8 +14,9 @@ import subprocess
 import sys
 import tempfile
 
-HERE = Path(__file__).resolve().parent
-MODELS = json.loads((HERE / "PIN.json").read_text())["models"]
+import build
+from build import MODELS
+
 HEADERS = {
     "dc": ("source_value", "i(vd)"),
     "ac": ("frequency_hz", *(f"{part}(i({v}))" for v in ("vd", "vg")
@@ -39,12 +38,12 @@ def table(rows, width):
     return values
 
 
-def same_bits(one, four):
-    if len(one) != len(four):
-        raise ValueError("1T/4T row count mismatch")
-    for i, (a, b) in enumerate(zip(one, four)):
+def same_bits(one, other, threads=4):
+    if len(one) != len(other):
+        raise ValueError(f"1T/{threads}T row count mismatch")
+    for i, (a, b) in enumerate(zip(one, other)):
         if struct.pack(f">{len(a)}d", *a) != struct.pack(f">{len(b)}d", *b):
-            raise ValueError(f"1T/4T bit mismatch at row {i}: {a} vs {b}")
+            raise ValueError(f"1T/{threads}T bit mismatch at row {i}: {a} vs {b}")
 
 
 def check_grid(rows, grid):
@@ -79,14 +78,14 @@ def compare(name, actual, reference, atol, rtol=1e-6):
 
 def run(command, cwd):
     proc = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=120,
-                          env={**os.environ, "LC_ALL": "C"})
+                          env=build.compiler_env(cwd))
     if proc.returncode:
         raise ValueError(f"{command} exited {proc.returncode}\n{proc.stderr}\n{proc.stdout[-500:]}")
     return proc
 
 
 def measure(args, library, mode, body, grid):
-    with tempfile.TemporaryDirectory(prefix=f"bsim3-{mode}-") as tmp:
+    with tempfile.TemporaryDirectory(dir=args.work, prefix=f"bsim3-{mode}-") as tmp:
         work = Path(tmp)
         deck = f"BSIM3 {mode}\n.temp 27\n{body}\n"
         (work / "test.sp").write_text(deck + ".end\n")
@@ -96,14 +95,15 @@ def measure(args, library, mode, body, grid):
         if mode == "sim":
             cmd.extend(["--preset", "cx"])
         runs = []
-        for threads in ("1", "4"):
+        for threads in ("1", "4", "8"):
             rows = csv.reader(run(cmd + ["--threads", threads], work).stdout.splitlines())
             header = tuple(next(rows, ()))
             if header != HEADERS[mode]:
                 raise ValueError(f"unexpected {mode} columns: {header}")
             runs.append(table(rows, len(header)))
             check_grid(runs[-1], grid)
-        same_bits(*runs)
+            if len(runs) > 1:
+                same_bits(runs[0], runs[-1], threads)
 
         # Only the reference deck runs a control block. No .osdi, .include
         # or user startup file can redirect ngspice's built-in level 49.
@@ -145,16 +145,25 @@ def check_noise(args, lib, circuit, selector):
         compare(f"Noise {selector} {label} (A²/Hz)", *series, 0)
 
 
-def qualify(args, name, version):
+def library(args, name, expected=None):
     lib = args.osdi_dir / (name + ".osdi")
+    sidecar = lib.with_suffix(".osdi.sha256")
+    if lib.is_symlink() or sidecar.is_symlink():
+        raise ValueError(f"expected regular library and sidecar: {lib}")
     digest = hashlib.sha256(lib.read_bytes()).hexdigest()
-    if lib.with_suffix(".osdi.sha256").read_text().strip() != digest:
+    if sidecar.read_text().strip() != digest or (expected and digest != expected):
         raise ValueError(f"digest mismatch for {lib}")
-    with tempfile.TemporaryDirectory(prefix="bsim3-inspect-") as work:
+    audit = build.audit(lib)
+    with tempfile.TemporaryDirectory(dir=args.work, prefix="bsim3-inspect-") as work:
         inspection = run([args.zams, "pdk", "inspect", "--osdi", lib], work)
         descriptors = {r["descriptor"] for r in csv.DictReader(inspection.stdout.splitlines())}
         if descriptors != {name}:
             raise ValueError(f"expected only {name} in {lib}, found {sorted(descriptors)}")
+    return lib, digest, audit
+
+
+def qualify(args, name, version):
+    lib, digest, _ = library(args, name)
     print(f"{name} {version}  {digest}", flush=True)
     common = f"level=49 version={version} tox=8n"
     nmos = f".model nch nmos {common} vth0=0.5 u0=450"
@@ -215,27 +224,31 @@ M1 d g s 0 nch w=10u l=1u pd=12u ps=12u
     if version == "3.3.0":
         # Exercise 3.3's linear-region thermal correction and effective noise length.
         check_noise(args, lib, mos(drive="g", drain=0.1) + " lintnoi=100n", 6)
-    print("  All 1T/4T numeric columns identical (0 ULP)")
+    print("  All 1T/4T/8T numeric columns identical (0 ULP)")
 
 
-def main():
-    root = Path(os.environ.get("ZAMS_OSDI_DIR", HERE.parents[1] / "third_party/osdi"))
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--osdi-dir", type=Path, default=root / "osdi")
-    parser.add_argument("--ngspice", default=shutil.which("ngspice-47") or
-                        shutil.which("ngspice") or root / "bin/ngspice")
-    parser.add_argument("--zams", default=shutil.which("zams") or "zams")
+def arguments(parser):
+    parser.add_argument("--osdi-dir", type=Path, help="default: $WORK/osdi")
+    parser.add_argument("--ngspice", default=shutil.which("ngspice-47") or "ngspice")
+    parser.add_argument("--zams", default="zams")
     args = parser.parse_args()
-    args.osdi_dir = args.osdi_dir.resolve()
+    args.work = build.workspace()
+    args.osdi_dir = build.contained(args.work, args.osdi_dir or args.work / "osdi")
     for tool in ("zams", "ngspice"):
         path = shutil.which(str(getattr(args, tool)))
         if not path:
             parser.error(f"provide --{tool} PATH")
         setattr(args, tool, str(Path(path).absolute()))
-    ng = run([args.ngspice, "-v"], HERE)
+    ng = run([args.ngspice, "-v"], args.work)
     if not re.search(r"\bngspice-47(?=\s|$)", ng.stdout + ng.stderr):
         parser.error("requires ngspice-47")
-    print(run([args.zams, "--version"], HERE).stdout.strip(), "vs ngspice-47")
+    args.version = run([args.zams, "--version"], args.work).stdout.strip()
+    print(args.version, "vs ngspice-47")
+    return args
+
+
+def main():
+    args = arguments(argparse.ArgumentParser(description=__doc__))
     for name, spec in MODELS.items():
         qualify(args, name, spec["version"])
 
@@ -243,5 +256,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"parity failed: {error}")
