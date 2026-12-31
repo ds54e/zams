@@ -5294,7 +5294,7 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
         let (kind, params) = model_parts(args);
         let mut fields = Vec::new();
         let mut level = None;
-        visit_model_params(params, |key, rhs| {
+        visit_typed_model_params(kind, params, |key, rhs| {
             let offset = |s: &str| s.as_ptr().addr() - line.text.as_ptr().addr();
             let last = rhs.last().unwrap();
             let span = offset(rhs[0])..offset(last) + last.len();
