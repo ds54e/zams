@@ -23,9 +23,9 @@ schema = 1
 # feature = "crates/old/src/legacy.rs::legacy_response"
 # oracles = ["crates/new/tests/reference.rs::checks_independent_reference"]
 # authorization = "arch/decisions.md"
-# The deleted test must directly call the deleted top-level production
-# function in a default library or binary. The checker rejects surviving
-# definitions and verbatim implementations moved to another changed file.
+# The deleted test must directly call an unguarded top-level function in
+# a default library or binary. The checker scans all repository Rust files
+# for surviving definitions and changed files for verbatim implementations.
 # Cite one or more distinct, runnable replacement tests as path::function.
 # The authorization must already be in the Git base. Its file must contain
 # this exact line, substituting the record values and either Founder or Charter

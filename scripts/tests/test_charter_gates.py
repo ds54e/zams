@@ -408,12 +408,42 @@ class TestDispositions(GateTest):
         self.record(self.removal * 2)
         self.verify("duplicate disposition")
 
-    def test_unrelated_deleted_function_and_comment_are_insufficient(self):
-        case = self.case.replace("zams_solve::legacy::legacy_response()", "6 * 7 /* legacy_response() */")
+    def test_removed_function_cannot_move_outside_crates(self):
+        self.retire()
+        path = "tools/probe/src/lib.rs"
+        self.write(path, self.implementation)
+        self.commit("Move the implementation into a tool")
+        self.verify("feature still defined in " + path)
+        self.write(path, self.implementation.replace("legacy_response", "renamed"))
+        self.verify("implementation still present in " + path)
+        self.invariants("feature still defined in " + path)
+
+    def reject_call_evidence(self, body):
+        case = "#[test] fn response() { " + body + " }"
         self.write(self.source, case)
         self.base = self.commit()
         self.retire()
         self.record(self.removal.replace(self.digest, next(extract_tests(self.source, case)).body))
+        self.verify("cannot verify the tested production function")
+
+    def test_unrelated_deleted_function_and_comment_are_insufficient(self):
+        self.reject_call_evidence("assert_eq!(6 * 7, 42); /* legacy_response() */")
+
+    def test_local_definition_is_not_a_call(self):
+        self.reject_call_evidence("fn legacy_response() -> i32 { 42 }")
+
+    def test_call_to_a_shadowing_local_function_is_insufficient(self):
+        self.reject_call_evidence("fn legacy_response() -> i32 { 42 } assert_eq!(legacy_response(), 42);")
+
+    def test_method_is_not_a_call_to_the_production_function(self):
+        self.write(LIB, "pub mod legacy; pub struct Other; "
+                   "impl Other { pub fn legacy_response(self) -> i32 { 42 } }")
+        self.reject_call_evidence("assert_eq!(zams_solve::Other.legacy_response(), 42);")
+
+    def test_item_cfg_cannot_justify_a_loss(self):
+        self.write(self.feature, "#[cfg(any())] " + self.implementation)
+        self.base = self.commit()
+        self.retire()
         self.verify("cannot verify the tested production function")
 
     def test_unreachable_base_feature_cannot_justify_a_loss(self):

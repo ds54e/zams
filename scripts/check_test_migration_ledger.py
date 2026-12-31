@@ -327,6 +327,14 @@ def body_tokens(test, files):
     return function.body_tokens
 
 
+def calls_function(body, symbol):
+    # A local function can shadow an unqualified call anywhere in its block.
+    shadowed = any(body[i-1] == "fn" and body[i].removeprefix("r#") == symbol.removeprefix("r#")
+                   for i in range(1, len(body)))
+    return any(body[i:i+2] == (symbol, "(") and body[i-1] not in ("fn", ".")
+               and (not shadowed or body[i-1] == "::") for i in range(1, len(body)))
+
+
 def verify_removal(row, source, after, old, new, production):
     feature = row["feature"]
     filename, _, symbol = feature.rpartition("::")
@@ -345,15 +353,15 @@ def verify_removal(row, source, after, old, new, production):
     # An unrelated deleted file or a commented example cannot pay for a test.
     items = tuple(tokens(read_source(path, old[path])))
     functions = [body for attrs, head, body in declarations(items)
-                 if head[:2] == ("fn", symbol) and "test" not in attrs and body]
-    body = body_tokens(source, old)
-    if len(functions) != 1 or not any(body[i:i+2] == (symbol, "(") for i in range(len(body))):
+                 if head[:2] == ("fn", symbol) and body
+                 and not any(a.removeprefix("r#") in ("test", "cfg", "cfg_attr") for a in attrs)]
+    if len(functions) != 1 or not calls_function(body_tokens(source, old), symbol):
         raise ValueError(f"{feature}: cannot verify the tested production function")
-    # A renamed module can still define the function. Also reject its
+    # A definition can survive anywhere in the repository. Also reject its
     # unchanged token body reintroduced under a new name in a changed file.
     implementation = ("{", *functions[0], "}")
     for file in new:
-        if file.suffix != ".rs" or not file.is_relative_to("crates"):
+        if not file.name.endswith(".rs"):
             continue
         text = read_source(file, new[file])
         changed = file not in old or old[file] is not None
