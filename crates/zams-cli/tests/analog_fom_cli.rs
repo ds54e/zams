@@ -399,6 +399,25 @@ fn sram_uses_deck_spelling_for_dotted_storage_nodes() {
 }
 
 #[test]
+fn issue_1526_cell_junction_limits_use_nominal_model_currents() {
+    for (mode, deck, param, name) in [
+        ("sram", SRAM, "vs", "snm_read"),
+        ("comparator", CMP, "vcm", "t_decision"),
+    ] {
+        let hot = deck.replace(".end", ".temp 85\n.end");
+        let value = |src| {
+            let doc = json::parse(&run(mode, src, &["--param", param], "1"));
+            metric(&doc, name)["value"].number()
+        };
+        assert_eq!(value(&hot), value(&hot.replace("level=1", "level=1 is=0")));
+        let cold = deck
+            .replace(".end", ".temp -40\n.end")
+            .replace("level=1", "level=1 is=1p");
+        reject(mode, &cold, &["--param", param]);
+    }
+}
+
+#[test]
 fn symmetric_cell_keeps_both_active_lobes() {
     let deck = SRAM
         .replace("p2 w=115n l=51n", "p w=110n l=50n")

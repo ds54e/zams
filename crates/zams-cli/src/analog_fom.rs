@@ -778,6 +778,7 @@ fn dropout(
 // The two cell solvers expose fixed channel topologies. Match every card
 // by its terminals, including the body, and consume it exactly once.
 struct Cell<'a> {
+    deck: &'a LoadedDeck,
     remaining: Vec<&'a SpiceElement>,
     nodes: BTreeMap<&'static str, String>,
     circuit: Circuit,
@@ -806,6 +807,7 @@ impl<'a> Cell<'a> {
             return Err("unsupported device or auxiliary cell stamp".into());
         }
         Ok(Self {
+            deck,
             nodes,
             remaining: deck.elements().iter().collect(),
             circuit,
@@ -833,13 +835,21 @@ impl<'a> Cell<'a> {
             .circuit
             .mos1_instance(&e.name)
             .ok_or("expected built-in MOS1 cell")?;
+        // The channel uses the operating-temperature KP and VTO. Check
+        // junction parameters on the nominal card, before IS and JS scale.
+        let model = e
+            .args
+            .first()
+            .and_then(|name| self.deck.models.get(name))
+            .ok_or("missing MOS1 cell model")?;
         let pmos = pins[3] == "vdd";
         if (m.kind == MosType::Pmos) != pmos
             || m.multiplier != 1.
             || m.gamma != 0.
             || m.vth <= 0.
-            || m.js != 0.
-            || m.isat > 1e-14
+            || model.numeric.iter().any(|(key, value)| {
+                (key == "is" && *value > 1e-14) || (key == "js" && *value != 0.)
+            })
             || m.cox != 0.
             || m.cgdo != 0.
             || m.cgso != 0.
