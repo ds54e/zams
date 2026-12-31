@@ -829,7 +829,7 @@ impl<'a> Cell<'a> {
         Ok(self.remaining.swap_remove(i))
     }
 
-    fn mos(&mut self, pins: [&str; 4]) -> Result<(&'a str, &zams_solve::Mos1)> {
+    fn mos(&mut self, pins: [&str; 4], vdd: f64) -> Result<(&'a str, &zams_solve::Mos1)> {
         let e = self.take('m', &pins)?;
         let m = self
             .circuit
@@ -865,6 +865,21 @@ impl<'a> Cell<'a> {
                 e.name
             )
             .into());
+        }
+        // The cell equations omit both body junctions. Limit each
+        // reverse leakage to 0.01% of this device's full-on current,
+        // using the same operating temperature and supply as the cell.
+        let on_bias = if pmos {
+            [0., 0., vdd, vdd]
+        } else {
+            [vdd, vdd, 0., 0.]
+        };
+        let on = m.channel_drive(&on_bias).current.abs();
+        if !on.is_finite() || !m.isat.is_finite() || m.isat > 1e-4 * on {
+            return Err(format!(
+                "MOS1 junction leakage exceeds the channel-only limit at operating temperature for {}",
+                e.name
+            ).into());
         }
         Ok((&e.name, m))
     }
@@ -936,7 +951,7 @@ fn comparator(deck: &LoadedDeck, opt: &Options) -> Result<Report> {
         (ResetN, ["dn", "clk", "vdd", "vdd"]),
         (Tail, ["tail", "clk", "0", "0"]),
     ] {
-        let (name, m) = cell.mos(pins)?;
+        let (name, m) = cell.mos(pins, vdd)?;
         let fields = [
             W(device),
             L(device),
@@ -1052,7 +1067,7 @@ fn bitcell(deck: &LoadedDeck, opt: &Options) -> Result<Report> {
             [out, gate, "0", "0"],
             [out, "wl", bl, "0"],
         ] {
-            let (name, m) = cell.mos(pins)?;
+            let (name, m) = cell.mos(pins, vdd)?;
             axes.extend(mos_axes(name, m));
             devices.push(sram::Transistor {
                 kind: m.kind,

@@ -418,6 +418,30 @@ fn issue_1526_cell_junction_limits_use_nominal_model_currents() {
 }
 
 #[test]
+fn issue_1526_cell_checks_leakage_at_operating_temperature() {
+    for (mode, deck, param) in [("sram", SRAM, "vs"), ("comparator", CMP, "vcm")] {
+        let flags = ["--param", param];
+        run(
+            mode,
+            &deck.replace(".end", ".options temp=125\n.end"),
+            &flags,
+            "1",
+        );
+        let hot = deck.replace(".end", ".temp 200\n.end");
+        let error = reject(mode, &hot, &flags);
+        assert!(error["diagnostics"].array()[0]["message"]
+            .string()
+            .contains("junction leakage"));
+        run(
+            mode,
+            &hot.replace("level=1", "level=1 is=1e-17"),
+            &flags,
+            "1",
+        );
+    }
+}
+
+#[test]
 fn symmetric_cell_keeps_both_active_lobes() {
     let deck = SRAM
         .replace("p2 w=115n l=51n", "p w=110n l=50n")
@@ -594,7 +618,7 @@ fn converter_code_adjoints_sine_and_settling() {
     assert!((metric(&adc, "enob")["value"].number() - sampled_enob(&levels, true)).abs() < 2e-4);
 }
 
-fn reject(mode: &str, deck: &str, flags: &[&str]) {
+fn reject(mode: &str, deck: &str, flags: &[&str]) -> Json {
     let output = invoke(mode, deck, &[flags, &["--json"]].concat());
     assert!(
         matches!(output.status.code(), Some(2..=4)),
@@ -611,6 +635,7 @@ fn reject(mode: &str, deck: &str, flags: &[&str]) {
         .unwrap()
         .contains("\"sensitivities\""));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+    doc
 }
 
 #[test]

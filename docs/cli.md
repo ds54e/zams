@@ -152,6 +152,11 @@ For `fom ldo`, a grounded supply can use either terminal order.
 regulation and dropout voltage. Derivatives with respect to the source
 parameter follow the signed value on the card.
 
+`fom comparator` and `fom sram` use only the MOS1 channel. They require
+nominal `JS = 0` and `IS ≤ 1e-14 A`. At operating temperature each junction's
+saturation current must be at most 0.01% of the device's channel current
+with the full supply across both gate–source and drain–source.
+
 ## Sizing, edits and RPC
 
 Use `opt` to minimize a DC or terminal transient expression. Repeat `--param`
