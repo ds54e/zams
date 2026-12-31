@@ -1669,6 +1669,33 @@ sw sweep param=bias {range} {{
 }
 
 #[test]
+fn issue_1513_spectre_dc_steps_a_variable_or_temperature_inside_a_sweep() {
+    let deck = "simulator lang=spectre
+parameters r=1k v=0
+v1 (in 0) vsource dc=v
+r1 (in o) resistor r=r
+r2 (o 0) resistor r=1k
+sw sweep param=r values=[1k 3k] {
+  d dc param=v start=0 stop=1 step=0.5
+}";
+    let probe = ["--probe", "v(o)"];
+    assert_eq!(
+        deterministic("dc", deck, &probe),
+        "r,v,v(o)\n1000,0,0\n1000,0.5,0.25\n1000,1,0.5\n3000,0,0\n3000,0.5,0.125\n3000,1,0.25\n"
+    );
+
+    // Make the temperature visible in the divider as well as the row labels.
+    let temp = deck.replace("dc=v", "dc=temper").replace(
+        "param=v start=0 stop=1 step=0.5",
+        "param=temp start=0 stop=100 step=50",
+    );
+    assert_eq!(
+        deterministic("dc", &temp, &probe),
+        "r,temp,v(o)\n1000,0,0\n1000,50,25\n1000,100,50\n3000,0,0\n3000,50,12.5\n3000,100,25\n"
+    );
+}
+
+#[test]
 fn nested_spectre_pvt_sweeps_follow_declared_cartesian_order() {
     let circuit = "simulator lang=spectre
 parameters vdd=1 gain=1 ambient=temper
