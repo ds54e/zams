@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::dc_mismatch::{compensated_sum, factor_correlation, CorrelationFactor};
-use super::{Backend, Circuit, Device, Pair, Partials, SensitivityPoint, Stamp, Z};
+use super::{Backend, Circuit, Device, Pair, Partials, SensitivityPoint, SourceBias, Stamp, Z};
 use crate::{adjoint::ScopedParam, error, Result};
 
 #[derive(Clone, Debug)]
@@ -198,7 +198,7 @@ impl Circuit {
                     Device::Source {
                         index: source.index,
                         polar,
-                        include_dc: true,
+                        bias_axis: SourceBias::Independent,
                     },
                 )
             })

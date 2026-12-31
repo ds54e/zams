@@ -2,11 +2,11 @@
 //! Each invocation retains its SPICE instance name and local model namespace.
 use crate::{
     cards::{
-        lowercase, split, CardCache, Cards, Directive, Include, IncludePaths, IncludeReplay,
-        IncludeSite, IncludeTarget, SourceMode,
+        commercial::GroundPorts, lowercase, split, CardCache, Cards, Directive, Include,
+        IncludePaths, IncludeReplay, IncludeSite, IncludeTarget, SourceMode,
     },
     deck::{DcList, LibraryRequest},
-    devices::Extra,
+    devices::{Extra, Resistance},
     expr::Expr,
     measure::Measure,
     Result,
@@ -58,7 +58,10 @@ use crate::spectre::{
     sampling::Replay,
     statistics::{Trial, Variation},
 };
-pub(crate) use sources::{has_pattern, is_voltage_port, prefix as source_prefix, Sources};
+pub(crate) use sources::{
+    has_pattern, is_voltage_port, positional_waveform, prefix as source_prefix,
+    voltage_port_option, Sources,
+};
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::{
     global_node_devices, lexical_scopes, port_scopes, PortScope, ReferenceHierarchy,
@@ -71,7 +74,7 @@ use instance::{bipolar_instance, instance_text, mos_header, scale_geometry};
 
 type Env = BTreeMap<String, f64>;
 type IncludeSites = Vec<(IncludeSite, Rc<ParsedInclude>)>;
-type IncludeKey = (Arc<Path>, String, bool);
+type IncludeKey = (Arc<Path>, String, bool, GroundPorts);
 
 struct ParsedInclude {
     replay: IncludeReplay,
@@ -130,7 +133,9 @@ impl ExpansionReplay {
 #[derive(Default)]
 struct IncludeCache {
     directives: BTreeMap<IncludeKey, Rc<ParsedInclude>>,
-    files: BTreeMap<(IncludeTarget, bool), Rc<ParsedInclude>>,
+    // Lowered lines depend on the caller's ground ports. The underlying
+    // syntax in CardCache stays shareable across all callers.
+    files: BTreeMap<(IncludeTarget, bool, GroundPorts), Rc<ParsedInclude>>,
     syntax: CardCache,
     eager: IncludeReplay,
 }
@@ -160,25 +165,31 @@ impl IncludeCache {
 
     #[cfg(test)]
     fn load(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
-        self.select(line, &mut ExpansionReplay::default())
+        self.select(
+            line,
+            &mut ExpansionReplay::default(),
+            GroundPorts::default(),
+        )
     }
 
     fn select(
         &mut self,
         line: &SpiceLine,
         replay: &mut ExpansionReplay,
+        ports: GroundPorts,
     ) -> Result<Rc<ParsedInclude>> {
         let origin = line.source.as_ref().ok_or("missing include origin")?;
         let key = (
             origin.file.clone(),
             line.text.clone(),
             self.syntax.sourcepath.confined(origin),
+            ports,
         );
         if let Some(file) = self.directives.get(&key) {
             return replay.cached(line, file);
         }
         let include = Include::search(&line.text, origin, &self.syntax.sourcepath)?;
-        let target = (include.target.clone(), include.confined);
+        let target = (include.target.clone(), include.confined, ports);
         let file = if let Some(file) = self.files.get(&target) {
             // A different caller may close a cycle through an eager child.
             if file.inputs.contains(origin.file.as_ref()) {
@@ -186,7 +197,8 @@ impl IncludeCache {
             }
             replay.cached(line, file)?
         } else {
-            let cards = Cards::included(&include, &mut self.syntax, &mut replay.budget)?;
+            let cards =
+                Cards::included_with_ports(&include, &mut self.syntax, &mut replay.budget, ports)?;
             let file = self.parsed(cards)?;
             replay.files.insert(Rc::as_ptr(&file));
             self.files.insert(target, file.clone());
@@ -388,6 +400,7 @@ pub(super) fn select_spectre(
     crate::spectre::expression_temperatures(&mut root.params.defs, None);
     let replay = Replay::new(layout);
     let spice_temp = root.params.spice_temp(Some(&replay));
+    root.parameter_temp = spice_temp && grid.explicit_temp;
     let mut expansion = Expansion {
         spectre_hierarchy: Some(replay),
         ..Default::default()
@@ -396,7 +409,7 @@ pub(super) fn select_spectre(
         let Some(run) = parent(index)? else { continue };
         let mut coordinates = grid.spectre_coordinates(index, Env::new())?;
         coordinates.retain(|name, _| !grid.source_steps.contains(name));
-        if let Some(&t) = coordinates.get("temp") {
+        if let Some(&t) = coordinates.get("temp").filter(|_| !root.parameter_temp) {
             coordinates.insert("temper".into(), t);
             if spice_temp {
                 coordinates.remove("temp");
@@ -3172,6 +3185,7 @@ impl<'a> Template<'a> {
         };
         let mut specialize = !cards.sets.is_empty()
             || !cards.device_edits.is_empty()
+            || !cards.model_edits.is_empty()
             || deferred_views.is_some()
             || swaps.is_some()
             || cards.rows.is_some()
@@ -3446,6 +3460,9 @@ impl<'a> Template<'a> {
             }
             if let Some(step) = step_header(args) {
                 let name = step.name.to_ascii_lowercase();
+                if step.selects_temp_parameter() && root.params.defs.contains_key("temp") {
+                    root.parameter_temp = true;
+                }
                 if sources::step_source(args).is_none()
                     || sources::step_target(root, &name) != sources::StepTarget::Source
                 {
@@ -3815,6 +3832,25 @@ impl<'a> Template<'a> {
         }
         Ok((self, index, None))
     }
+
+    // Control plots from different analyses share the outer deck point.
+    // Rebuilt DC axes are samples of a plot, not additional sweep points.
+    pub(super) fn control_point(
+        &self,
+        index: usize,
+        shared_axis: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        let (case, mut step, ordinal) = self.case(index)?;
+        let axes = case.dc_axes();
+        for (name, values) in case.grid().axes().iter().rev() {
+            if shared_axis != Some(name.as_str()) && !axes.contains(&Some(name)) {
+                break;
+            }
+            step /= values.len();
+        }
+        Ok((ordinal.unwrap_or_default(), step))
+    }
+
     fn validate_rows(self) -> Result<Self> {
         if let Some(rows) = self.rows {
             let grid = self.grid();
@@ -4702,6 +4738,8 @@ impl<'a> Template<'a> {
         }
         let mut data = Expansion {
             hierarchy_warnings: Some(&self.cards.option_warnings),
+            stitched_probes: (!self.cards.stitched.probe_paths.is_empty())
+                .then(|| Rc::new(self.cards.stitched.probe_paths.clone())),
             osdi_ports: bindings.ports,
             batch_analysis: self
                 .cards
@@ -4868,6 +4906,10 @@ impl<'a> Template<'a> {
                 let mut out = Vec::new();
                 if !self.cards.device_edits.is_empty() {
                     data.device_edits = Some(&self.cards.device_edits);
+                    data.sources.apply_edits(&self.cards.device_edits);
+                }
+                if !self.cards.model_edits.is_empty() {
+                    data.model_edits = Some(&self.cards.model_edits);
                 }
                 data.render_point(
                     root,
@@ -6545,6 +6587,8 @@ struct Block<'a> {
     swept_analyses: Option<&'a BTreeSet<String>>,
     deferred_temperature: bool,
     guarded_temperature_list: bool,
+    // Only an explicit PARAM step can target a declared SPICE temp.
+    parameter_temp: bool,
     step_parameters: BTreeSet<String>,
     parameter_steps: Vec<&'a SpiceLine>,
     grid_lines: Vec<&'a SpiceLine>,
@@ -6894,6 +6938,9 @@ impl<'a> Block<'a> {
             )),
             // Limits accumulate, even when a case adds another bound on the same probe.
             ".soa" | ".assert" => None,
+            // After guard selection a local script replaces the whole base
+            // program, including any options preceding its first analysis.
+            ".control_block" => Some(cmd),
             ".op" | ".dc" | ".tf" | ".ac" | ".noise" | ".stb" | ".tran" | ".temp" | ".sens"
             | ".four" | ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise" | ".hbxf" | ".pnoise"
             | ".trannoise" => Some(cmd),
@@ -7326,11 +7373,10 @@ impl GridTemperature {
     }
 }
 
-// Both spellings select the physical axis in SPICE. Spectre decides
-// whether temper is independent after selecting the root declarations.
-fn swept_spice_temperature(coordinates: &Env) -> Option<f64> {
+fn swept_spice_temperature(root: &Block<'_>, coordinates: &Env) -> Option<f64> {
     coordinates
         .get("temp")
+        .filter(|_| !root.parameter_temp)
         .or_else(|| coordinates.get("temper"))
         .copied()
 }
@@ -7461,7 +7507,11 @@ pub(super) fn step_header(args: &str) -> Option<StepHeader<'_>> {
 }
 
 impl StepHeader<'_> {
-    fn is_temperature(self) -> bool {
+    pub(super) fn selects_temp_parameter(self) -> bool {
+        self.explicit_param && self.name.eq_ignore_ascii_case("temp")
+    }
+
+    pub(super) fn is_temperature(self) -> bool {
         self.name.eq_ignore_ascii_case("temp") || self.name.eq_ignore_ascii_case("temper")
     }
 
@@ -7545,6 +7595,8 @@ pub(super) struct StepGrid {
     pub(super) shape: SweepGrid,
     // Spectre resolves bare source targets before lowering the devices.
     pub(super) source_steps: BTreeSet<String>,
+    // Keep the original SPICE spelling when regenerating singleton axes.
+    pub(super) explicit_temp: bool,
     lists: BTreeMap<usize, StepList>,
     statistical: bool,
 }
@@ -7593,7 +7645,11 @@ impl StepList {
         // Reuse the scheduler's endpoint rounding, log scales and allocation
         // limits. A trial may move the points but cannot change their count.
         let header = step_header(args).ok_or("missing range header")?;
-        let mut grid = SweepGrid::default();
+        let mut grid = if !temperature && header.name.eq_ignore_ascii_case("temp") {
+            SweepGrid::with_parameter_temp()
+        } else {
+            SweepGrid::default()
+        };
         let mut index = 0;
         let mut first = 0.;
         let mut previous = 0.;
@@ -7793,10 +7849,9 @@ impl StepGrid {
                         .iter()
                         .map(|k| (k.clone(), coordinates[k]))
                         .collect();
-                    if let Some(&temp) = prefix
-                        .get("temp")
-                        .filter(|_| self.shape.is_temperature("temper"))
-                    {
+                    if let Some(&temp) = prefix.get("temp").filter(|_| {
+                        self.shape.is_temperature("temp") && self.shape.is_temperature("temper")
+                    }) {
                         prefix.insert("temper".into(), temp);
                     }
                     (Scope::point(prefix), key, trial)
@@ -7807,7 +7862,9 @@ impl StepGrid {
                     let expr = functions.expression(raw)?;
                     grid_operand(&expr, is_temp, rng.grid_operand(name, position), &mut |k| {
                         resolve_with(k, defs, &mut bindings.params, rng, &mut |k| {
-                            bindings.guards.check_param(k, name == "temp")?;
+                            bindings
+                                .guards
+                                .check_param(k, self.shape.is_temperature(name))?;
                             if let Some((scope, key, trial)) = &scope {
                                 return statistics::TrialBindings::varied(
                                     &mut samples,
@@ -7822,7 +7879,7 @@ impl StepGrid {
                         })
                     })
                 };
-                list.value(slot, values.len(), name == "temp", operand)
+                list.value(slot, values.len(), self.shape.is_temperature(name), operand)
                     .map_err(diagnostic)?
             } else {
                 values[slot]
@@ -7854,7 +7911,7 @@ impl GridGuards {
     fn for_prefix(root: &Block<'_>, prefix: &Env) -> Self {
         let mut unbound = root.step_parameters.clone();
         unbound.retain(|name| !prefix.contains_key(name));
-        if unbound.contains("temp") {
+        if unbound.contains("temp") && !root.parameter_temp {
             if !prefix.contains_key("temper") {
                 unbound.insert("temper".into());
             }
@@ -8017,7 +8074,7 @@ impl<'a> GridPlan<'a> {
             ..Default::default()
         };
         let mut scope = Scope::point(coordinates);
-        if let Some(&temp) = scope.overrides.get("temp") {
+        if let Some(&temp) = scope.overrides.get("temp").filter(|_| !root.parameter_temp) {
             scope.overrides.insert("temper".into(), temp);
             if self.defs.contains_key("temp") {
                 scope.overrides.remove("temp");
@@ -8127,10 +8184,13 @@ impl<'a> GridPlan<'a> {
             deferred: selection.is_some(),
             ..Default::default()
         };
+        let parameter_temp = source.is_some_and(|(root, _)| root.parameter_temp);
         let mut shared: Option<StepGrid> = None;
         for row in 0..row_count.max(1) {
             let mut grid = if self.independent_temper {
                 SweepGrid::with_independent_temper()
+            } else if parameter_temp {
+                SweepGrid::with_parameter_temp()
             } else {
                 SweepGrid::default()
             };
@@ -8154,6 +8214,7 @@ impl<'a> GridPlan<'a> {
                     .map(|(key, v)| (key.clone(), v))
                     .collect()
             };
+            let mut explicit_temp = false;
             for &(cmd, args, at) in &self.axes {
                 let mut parameters = parameters;
                 let step = if cmd.eq_ignore_ascii_case(".step") {
@@ -8161,6 +8222,7 @@ impl<'a> GridPlan<'a> {
                 } else {
                     None
                 };
+                explicit_temp |= step.is_some_and(StepHeader::selects_temp_parameter);
                 let temperature = cmd.eq_ignore_ascii_case(".temp")
                     || step.is_some_and(|s| grid.is_temperature(&lowercase(s.name)));
                 let mut defs = Cow::Borrowed(self.defs.as_ref());
@@ -8212,6 +8274,7 @@ impl<'a> GridPlan<'a> {
                  -> Result<Option<f64>> {
                     check_row_parameter(rows, k)?;
                     let axis = if !self.independent_temper
+                        && !parameter_temp
                         && k == "temper"
                         && outer.contains_key("temp")
                     {
@@ -8221,7 +8284,7 @@ impl<'a> GridPlan<'a> {
                     };
                     if let Some(&(x, deferred)) = outer
                         .get(axis)
-                        .filter(|_| k != "temp" || !defs.contains_key(k))
+                        .filter(|_| k != "temp" || parameter_temp || !defs.contains_key(k))
                     {
                         // Keep the existing restrictions on deck-selected axes.
                         // A CLI list supplies a known coordinate even when its
@@ -8420,7 +8483,10 @@ impl<'a> GridPlan<'a> {
                             .extend(rows.into_iter().flat_map(|r| r.parameters()).cloned());
                         list.inputs.extend(outer.keys().cloned());
                         list.defs = defs.into_owned();
-                        if !self.independent_temper && list.inputs.contains("temp") {
+                        if !self.independent_temper
+                            && !parameter_temp
+                            && list.inputs.contains("temp")
+                        {
                             list.defs.insert("temper".into(), "temp".into());
                         }
                     }
@@ -8479,6 +8545,7 @@ impl<'a> GridPlan<'a> {
             }
             let grid = StepGrid {
                 source_steps: source_steps.clone(),
+                explicit_temp,
                 shape: grid,
                 lists,
                 statistical,
@@ -8578,6 +8645,7 @@ impl ScopedName {
 // mutates Expr, so only unbound trees live here and each use gets a copy.
 #[derive(Default)]
 struct ExprCache {
+    live: RefCell<HashMap<String, Expr>>,
     parsed: RefCell<HashMap<String, Expr>>,
     #[cfg(test)]
     hits: std::cell::Cell<usize>,
@@ -8585,15 +8653,30 @@ struct ExprCache {
 
 impl ExprCache {
     fn parse(&self, raw: &str, seed: DrawKey) -> Result<Expr> {
-        if let Some(expr) = self.parsed.borrow().get(raw) {
+        self.cached(&self.parsed, raw, || parse_expression(raw, Some(seed)))
+    }
+
+    fn passive(&self, raw: &str, seed: DrawKey) -> Result<Expr> {
+        self.cached(&self.live, raw, || {
+            Expr::parse_live_with(raw, Some(seed), crate::expr::scalar, false)
+        })
+    }
+
+    fn cached(
+        &self,
+        cache: &RefCell<HashMap<String, Expr>>,
+        raw: &str,
+        parse: impl FnOnce() -> Result<Expr>,
+    ) -> Result<Expr> {
+        if let Some(expr) = cache.borrow().get(raw) {
             #[cfg(test)]
             self.hits.set(self.hits.get() + 1);
             return Ok(expr.clone());
         }
-        let expr = parse_expression(raw, Some(seed))?;
+        let expr = parse()?;
         // The parser embeds Gaussian samples and records frozen draw sites.
         if !statistical_expression(raw) {
-            self.parsed.borrow_mut().insert(raw.into(), expr.clone());
+            cache.borrow_mut().insert(raw.into(), expr.clone());
         }
         Ok(expr)
     }
@@ -8605,6 +8688,7 @@ struct Scope {
     view_path: String,
     spectre: bool,
     expressions: Rc<ExprCache>,
+    stitched_probes: Option<Rc<BTreeSet<String>>>,
     // Extracted devices bypass the solver's hierarchy expansion.
     multiplier: f64,
     // A selected include can still declare m as a local parameter.
@@ -8746,7 +8830,17 @@ impl Scope {
     // are resolved. Bind literal dots just like pins, preserving encoded paths.
     fn behavior_probe(&self, expr: &Expr, globals: &BTreeSet<String>) -> Expr {
         let terminal = |name: &str| {
-            if name.contains('%') {
+            // DSPF names containing ':' normally bind literally. Only
+            // treat a tap found in a substituted cell as a relative path
+            // when the first component names an instance in this scope.
+            let stitched = self.stitched_probes.as_ref().is_some_and(|paths| {
+                let name = lowercase(name);
+                paths.contains(name.as_ref())
+                    && name
+                        .split_once('.')
+                        .is_some_and(|(head, _)| self.instances.contains(head))
+            });
+            if name.contains('%') || stitched {
                 self.probe_node(name, globals)
             } else {
                 self.node(name, globals)
@@ -8794,7 +8888,8 @@ impl Scope {
         if globals.contains(n) {
             return ScopedName::flat(&zams_solve::escape_spice_name(n));
         }
-        if zams_solve::spice_terminal_instance(n).is_some_and(|head| self.instances.contains(head))
+        if n.split_once('.')
+            .is_some_and(|(head, tail)| !tail.is_empty() && self.instances.contains(head))
         {
             return ScopedName::flat(&self.path_to(n));
         }
@@ -10141,6 +10236,7 @@ struct MeasurementDeclaration {
 
 #[derive(Default)]
 struct Expansion<'a> {
+    stitched_probes: Option<Rc<BTreeSet<String>>>,
     inspect: Option<&'a mut InspectBlock<'a>>,
     temperature_reset: Option<&'a crate::cards::ControlState>,
     hierarchy_warnings: Option<&'a std::sync::Mutex<BTreeSet<String>>>,
@@ -10149,6 +10245,7 @@ struct Expansion<'a> {
     views: Option<Box<views::Resolver>>,
     control: Option<ControlSelection<'a>>,
     device_edits: Option<&'a BTreeMap<String, crate::batch_plan::DeviceEdits>>,
+    model_edits: Option<&'a BTreeMap<String, crate::batch_plan::DeviceEdits>>,
     edited: BTreeSet<String>,
     hb_spectrum: bool,
     dc_replaced: bool,
@@ -10322,9 +10419,25 @@ impl<'a> Expansion<'a> {
             spectre_hierarchy: Some(Replay::new(hierarchy)),
             seed: self.seed,
             globals: global_nodes(&hierarchy.lines),
+            // The native deck owns the resolved options, which are absent
+            // from the subset of cards replayed for these devices.
+            scale: deck
+                .options
+                .get("scale")
+                .map(|s| crate::expr::scalar(s))
+                .transpose()?,
             ..Default::default()
         };
         devices.render(&root, &[], scope, &mut Vec::new())?;
+        // Mixed cards bypass finish_bins. Attach behavioral noise before
+        // moving the remaining per-card overrides to the linear stamps.
+        devices.finish_passive_metadata()?;
+        self.rf
+            .resistor_noise
+            .append(&mut devices.rf.resistor_noise);
+        self.rf
+            .resistor_nominals
+            .append(&mut devices.rf.resistor_nominals);
         self.initial = devices.initial;
         self.startup.capacitors = devices.startup.capacitors;
         self.extra.append(&mut devices.extra);
@@ -10377,7 +10490,7 @@ impl<'a> Expansion<'a> {
         inputs: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         self.grid_temperature = Some((plan, row));
-        let selected = if let Some(temp) = swept_spice_temperature(coordinates) {
+        let selected = if let Some(temp) = swept_spice_temperature(root, coordinates) {
             SelectedTemperature {
                 operating: Some(temp),
                 temper: Some(temp),
@@ -10416,7 +10529,7 @@ impl<'a> Expansion<'a> {
     ) -> Result<SelectedTemperature> {
         // Resolve the circuit setting before evaluating device guards. A
         // single instantiated .temp can supply an otherwise absent setting.
-        let swept = swept_spice_temperature(coordinates);
+        let swept = swept_spice_temperature(root, coordinates);
         let mut temperature = swept;
         let mut seen = BTreeSet::new();
         loop {
@@ -10464,17 +10577,7 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
-        // Selection and statistics validation are complete. Avoid retaining
-        // their tables through bin selection and native hierarchy expansion.
-        if let Some(cache) = Rc::get_mut(&mut self.include_cache) {
-            *cache.get_mut() = IncludeCache::default();
-        }
-        self.globals.clear();
-        self.bound_devices.clear();
-        self.bound_statistics.clear();
-        self.passives
-            .finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
+    fn finish_passive_metadata(&mut self) -> Result<()> {
         self.rf
             .resistor_nominals
             .append(&mut self.passives.resistor_nominals);
@@ -10499,6 +10602,21 @@ impl<'a> Expansion<'a> {
                 *noise = self.rf.resistor_noise.remove(name);
             }
         }
+        Ok(())
+    }
+
+    fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
+        // Selection and statistics validation are complete. Avoid retaining
+        // their tables through bin selection and native hierarchy expansion.
+        if let Some(cache) = Rc::get_mut(&mut self.include_cache) {
+            *cache.get_mut() = IncludeCache::default();
+        }
+        self.globals.clear();
+        self.bound_devices.clear();
+        self.bound_statistics.clear();
+        self.passives
+            .finish(out, self.scale.unwrap_or(1.), self.ngspice)?;
+        self.finish_passive_metadata()?;
         // Geometry binding supplies the resistance only after scale is final.
         if !self.model_resistor_offsets.is_empty() {
             let syntax = self.resistor_syntax();
@@ -10773,9 +10891,7 @@ impl<'a> Expansion<'a> {
             let expr = if charge_or_flux {
                 Expr::parse_live(nominal, false)?
             } else {
-                scope
-                    .expressions
-                    .parse(&live_powers(nominal)?, seed.named(kind))?
+                scope.expressions.passive(nominal, seed.named(kind))?
             };
             let extra = storage::law(
                 &cmd,
@@ -10790,8 +10906,7 @@ impl<'a> Expansion<'a> {
             return Ok(None);
         }
         if kind == "r" && behavioral_resistance(nominal) {
-            let law = live_powers(nominal)?;
-            let mut resistance = scope.expressions.parse(&law, seed.named(kind))?;
+            let mut resistance = scope.expressions.passive(nominal, seed.named(kind))?;
             if self.reference {
                 // ngspice's behavioral R ignores the subcircuit TNOM. Apply
                 // the scoped correction once, keeping the live resistance law.
@@ -10825,15 +10940,13 @@ impl<'a> Expansion<'a> {
                 fold_resistance_zeros(&mut resistance);
             }
             let factor = factor / m / scope.multiplier;
-            // A linear extra uses ambient temperature for thermal noise.
-            if temp == circuit_temp
-                && resistance.independent(false)
-                && !self.passives.noise.contains_key(&scope.name(&cmd))
+            // The linear stamp reads any local temperature from resistor_kelvin.
+            if resistance.independent(false) && !self.passives.noise.contains_key(&scope.name(&cmd))
             {
                 let r = resistance.value(&[], 0.) * factor;
                 if exact_linear_resistance(r) {
                     self.extra.push((
-                        Extra::Resistor(scope.name(&cmd), [p, n], r),
+                        Extra::Resistor(scope.name(&cmd), [p, n], Resistance::Folded(r)),
                         line.source.clone(),
                     ));
                     return Ok(None);
@@ -10907,7 +11020,11 @@ impl<'a> Expansion<'a> {
             // Mixed-language R= cards are absent from the native deck. Keep
             // parameter-only expressions on the solver's linear resistor stamp.
             self.extra.push((
-                Extra::Resistor(scope.name(&cmd), terminals()?, x / scope.multiplier),
+                Extra::Resistor(
+                    scope.name(&cmd),
+                    terminals()?,
+                    Resistance::Card(x / scope.multiplier),
+                ),
                 line.source.clone(),
             ));
             return Ok(None);
@@ -11050,7 +11167,7 @@ impl<'a> Expansion<'a> {
             }
         }
         let parse_par = |body: &str| -> Result<Expr> {
-            let mut expr = Expr::parse_with_numbers(body.trim(), None, number)?;
+            let mut expr = Expr::parse_par(body.trim(), number)?;
             expr.bind(&mut |term| match term {
                 Expr::Name(key) => Ok(Expr::Number(lookup(&scope.env, key)?)),
                 _ => Ok(scope.behavior_probe(term, &self.globals)),
@@ -11320,17 +11437,24 @@ impl<'a> Expansion<'a> {
         Ok(sections)
     }
 
-    fn load_include(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
+    fn load_include(&mut self, line: &SpiceLine, scope: &Scope) -> Result<Rc<ParsedInclude>> {
         let mut cache = self.include_cache.borrow_mut();
         let accounting = self.include_replay.get_or_insert_with(|| ExpansionReplay {
             budget: cache.eager.clone(),
             ..Default::default()
         });
         let Some(replay) = &mut self.spectre_hierarchy else {
-            return cache.select(line, accounting);
+            let ports =
+                GroundPorts::new(|name| cache.syntax.hspice() && scope.ports.contains_key(name));
+            return cache.select(line, accounting, ports);
         };
         let origin = line.source.as_ref().ok_or("missing include origin")?;
-        let key = (origin.file.clone(), line.text.clone(), false);
+        let key = (
+            origin.file.clone(),
+            line.text.clone(),
+            false,
+            GroundPorts::default(),
+        );
         if let Some(file) = cache.directives.get(&key) {
             return accounting.cached(line, file);
         }
@@ -11379,7 +11503,7 @@ impl<'a> Expansion<'a> {
                 state.functions.declare(line, &state.alter_functions)?;
             } else if selected.is_some() && saw_guard && nested == 0 {
                 if crate::cards::is_include(cmd) {
-                    let file = self.load_include(line)?;
+                    let file = self.load_include(line, scope)?;
                     state
                         .functions
                         .hoist(file.lines.iter(), &state.alter_functions)?;
@@ -11617,7 +11741,7 @@ impl<'a> Expansion<'a> {
             let file = if let Some(loaded) = files.remove(&index) {
                 loaded
             } else {
-                match self.load_include(line) {
+                match self.load_include(line, scope) {
                     // The effective override may disable this guard. Report
                     // file errors only if the replay really selects the site.
                     Err(_)
@@ -11672,7 +11796,11 @@ impl<'a> Expansion<'a> {
         self.model_cache =
             (!self.reference && !self.collecting_temperature && self.statistics.is_none())
                 .then(ModelCache::default);
-        let scope = || Scope::point(coordinates.clone());
+        let stitched_probes = self.stitched_probes.take();
+        let scope = || Scope {
+            stitched_probes: stitched_probes.clone(),
+            ..Scope::point(coordinates.clone())
+        };
         self.pending_network = network;
         self.render(root, &[], scope(), out)?;
         // A conditional or deferred include may supply the transient analysis.
@@ -11728,6 +11856,7 @@ impl<'a> Expansion<'a> {
                 grid_temperature: self.grid_temperature,
                 control: self.control.take(),
                 device_edits: self.device_edits,
+                model_edits: self.model_edits,
                 statistics: self.statistics,
                 seed: self.seed,
                 waves: self.waves,
@@ -11789,7 +11918,10 @@ impl<'a> Expansion<'a> {
         }
         // Keep the physical coordinate when an embedded SPICE parameter
         // shadows the expression name. Native temp remains a sweep target.
-        if outer.is_empty() && b.params.spice_temp(self.spectre_hierarchy.as_ref()) {
+        if outer.is_empty()
+            && !b.parameter_temp
+            && b.params.spice_temp(self.spectre_hierarchy.as_ref())
+        {
             if let Some(temp) = scope.overrides.remove("temp") {
                 scope.overrides.entry("temper".into()).or_insert(temp);
             }
@@ -11915,7 +12047,7 @@ impl<'a> Expansion<'a> {
             // A swept temp replaces the option. Otherwise an authored temp
             // must not capture temper, even when selected by a later guard.
             defs.entry("temper".into()).or_insert_with(|| {
-                if scope.overrides.contains_key("temp") {
+                if !b.parameter_temp && scope.overrides.contains_key("temp") {
                     "temp".into()
                 } else {
                     ambient.into()
@@ -12016,6 +12148,7 @@ impl<'a> Expansion<'a> {
                 }
                 // Direct .alter definitions override the expanded base section.
                 block.requested = b.requested;
+                block.parameter_temp = b.parameter_temp;
                 block.dc_replaced = b.dc_replaced;
                 block.dc_resistors.clone_from(&b.dc_resistors);
                 block.children.extend(b.children.clone());
@@ -12162,9 +12295,13 @@ impl<'a> Expansion<'a> {
             // A block without deferred declarations skips the selection loop.
             // A temper sweep sets the ambient even when temp has its own value.
             replay.swept_temperature = if implicit_temper {
-                swept_spice_temperature(&scope.overrides)
+                swept_spice_temperature(b, &scope.overrides)
             } else {
-                scope.overrides.get("temp").copied()
+                scope
+                    .overrides
+                    .get("temp")
+                    .filter(|_| !b.parameter_temp)
+                    .copied()
             };
             if !b.params.defs.contains_key("temp") {
                 if let Some(temp) = replay.swept_temperature {
@@ -12435,6 +12572,31 @@ impl<'a> Expansion<'a> {
                     .map(Option::unwrap_or_default)
                 })?;
             &merged
+        };
+        // Patch the winning root declarations before either model binding
+        // or device rendering reads them. Local models keep their own scope.
+        let mut replacements = Vec::new();
+        let mut selected;
+        let lines = if let Some(edits) = self.model_edits.filter(|_| outer.is_empty()) {
+            selected = lines.clone();
+            for (name, edit) in edits {
+                let index = lines
+                    .iter()
+                    .position(|line| {
+                        let (cmd, args) = split(&line.text);
+                        cmd.eq_ignore_ascii_case(".model")
+                            && split(args).0.eq_ignore_ascii_case(name)
+                    })
+                    .ok_or_else(|| edit.missing(name))?;
+                let line = bins::Card::materialize_for_edit(lines[index], &b.bin_cards);
+                replacements.push((index, edit.apply(line, true, |_, _| false)?));
+            }
+            for (index, line) in &replacements {
+                selected[*index] = line;
+            }
+            &selected
+        } else {
+            lines
         };
         if let Some(config) = b.deferred_views {
             self.views = Some(Box::new(views::Resolver::new(config)?));
@@ -13486,6 +13648,7 @@ impl<'a> Expansion<'a> {
                         view_path,
                         spectre: scope.spectre,
                         expressions: scope.expressions.clone(),
+                        stitched_probes: scope.stitched_probes.clone(),
                         multiplier: scope.multiplier,
                         pending_m,
                         process_values: scope.process_values.clone(),

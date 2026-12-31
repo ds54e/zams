@@ -108,6 +108,35 @@ fn width(open: &[bool]) -> usize {
     (left + right + 1).min(PHASES)
 }
 
+// Estimate the four settled rails independently of the voltage range used
+// for the PDFs. Transition overshoot still belongs in the latter.
+fn pam4_spacing(samples: &[f64]) -> Result<f64> {
+    let centers = samples
+        .as_chunks::<PHASES>()
+        .0
+        .iter()
+        .map(|ui| ui[PHASES / 2]);
+    let low = centers.clone().fold(f64::INFINITY, f64::min);
+    let high = centers.clone().fold(f64::NEG_INFINITY, f64::max);
+    let half_step = (high - low) / 6.;
+    let cuts = [low + half_step, low.midpoint(high), high - half_step];
+    let mut rails: [Vec<f64>; 4] = Default::default();
+    for v in centers {
+        rails[cuts.partition_point(|&t| v > t)].push(v);
+    }
+    let mut medians = [0.; 4];
+    for (median, rail) in medians.iter_mut().zip(&mut rails) {
+        if rail.is_empty() {
+            return Err("missing symbol level at UI center".into());
+        }
+        rail.sort_unstable_by(f64::total_cmp);
+        *median = rail[(rail.len() - 1) / 2].midpoint(rail[rail.len() / 2]);
+    }
+    let [a, b, c, d] = medians;
+    // Keep the requested middle decision and space the outer two symmetrically.
+    Ok((c.midpoint(d) - a.midpoint(b)) / 2.)
+}
+
 pub(super) fn run(
     flags: &Flags,
     r: &mut Recording,
@@ -190,12 +219,13 @@ pub(super) fn run(
     for v in &mut samples {
         *v = (*v - lo) / dv;
     }
-    let thresholds: Vec<_> = (1..levels)
-        .map(|i| {
-            (threshold - lo) / dv
-                + (i as f64 - levels as f64 / 2.) * BINS as f64 / (levels - 1) as f64
-        })
-        .collect();
+    let middle = (threshold - lo) / dv;
+    let thresholds = if levels == 4 {
+        let spacing = pam4_spacing(&samples)?;
+        vec![middle - spacing, middle, middle + spacing]
+    } else {
+        vec![middle]
+    };
     let digits: Vec<_> = (0..symbols)
         .map(|i| thresholds.partition_point(|&t| samples[i * PHASES + PHASES / 2] > t))
         .collect();

@@ -463,6 +463,19 @@ pub(super) fn expression(s: &str) -> Result<String> {
 // literal conversion and operator grouping. The scalar grammar rejects @.
 const PROBE_ARGS: &str = "(@)";
 
+// Downstream probe parsers use commas and parentheses as syntax. Do not
+// let an escaped character turn a single node into a differential probe.
+fn decode_probe_names(value: &mut String) -> Result<()> {
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.next(), Some(',' | '(' | ')')) {
+            return Err("unsupported escaped probe delimiter".into());
+        }
+    }
+    zams_solve::SpiceTemplate::unescape_spectre_names(value);
+    Ok(())
+}
+
 // Return the normalized law and whether it reads a voltage or current probe.
 pub(super) fn behavior_expression(s: &str) -> Result<(String, bool)> {
     let mut probes = Vec::new();
@@ -478,7 +491,13 @@ pub(super) fn behavior_expression(s: &str) -> Result<(String, bool)> {
             .split_once(PROBE_ARGS)
             .ok_or("missing probe arguments")?;
         out.push_str(head);
-        out.push_str(args);
+        if args.contains('\\') {
+            let mut names = args.to_owned();
+            decode_probe_names(&mut names)?;
+            out.push_str(&names);
+        } else {
+            out.push_str(args);
+        }
         rest = tail;
     }
     out.push_str(rest);
@@ -677,7 +696,7 @@ impl Params {
             if value.trim().is_empty() {
                 return Err(format!("empty Spectre {key}").into());
             }
-            zams_solve::SpiceTemplate::unescape_spectre_names(value);
+            decode_probe_names(value)?;
             if matches!(key, "input" | "iprobe" | "oprobe") {
                 crate::deck::probe::validate_name(value.trim(), key)?;
             }
@@ -2284,7 +2303,11 @@ impl Declarations {
                 }
                 if matches!(*master, "capacitor" | "inductor") {
                     let mut params = Params::read(rest)?;
-                    if params.contains("ic") {
+                    // Keep the Spectre scale with the capacitor until its
+                    // instance parameters are evaluated in the native scope.
+                    if params.contains("ic")
+                        && !(*master == "capacitor" && params.contains("scale"))
+                    {
                         if pins.split_whitespace().count() != 2 {
                             return Err(format!("{master} requires two terminals").into());
                         }
@@ -2482,12 +2505,20 @@ impl Declarations {
                         format!("PWL({})", v.join(" "))
                     }
                     "pulse" => {
+                        let [rise, fall] = zams_solve::SpiceTemplate::spectre_edges(
+                            p.0.remove("rise"),
+                            p.0.remove("fall"),
+                            || {
+                                p.0.get("period")
+                                    .map_or_else(|| "0".into(), |t| format!("({t})*0.01"))
+                            },
+                        );
                         let mut args = vec![
                             p.expr("val0")?,
                             p.expr("val1")?,
                             p.optional("delay", "0")?,
-                            p.optional("rise", "0")?,
-                            p.optional("fall", "0")?,
+                            format!("{{{}}}", expression(&rise)?),
+                            format!("{{{}}}", expression(&fall)?),
                         ];
                         if p.0.contains_key("width") || p.0.contains_key("period") {
                             args.push(p.expr("width")?);
@@ -2608,6 +2639,11 @@ fn prbs(p: &mut Params) -> Result<String> {
     } else {
         number(&p.raw("bitrate")?)?.recip()
     };
+    let [rise, fall] = zams_solve::SpiceTemplate::spectre_edges(
+        p.0.remove("rise").map(|s| number(&s)).transpose()?,
+        p.0.remove("fall").map(|s| number(&s)).transpose()?,
+        || period / 10.,
+    );
     let mut get = |key, default| p.0.remove(key).map_or(Ok(default), |s| number(&s));
     let levels = [get("val0", 0.)?, get("val1", 1.)?];
     let bits = (0..count)
@@ -2618,15 +2654,7 @@ fn prbs(p: &mut Params) -> Result<String> {
             b'0' + high as u8
         })
         .collect::<Vec<_>>();
-    crate::cards::commercial::pattern(
-        &bits,
-        levels,
-        get("delay", 0.)?,
-        period,
-        get("rise", 0.)?,
-        get("fall", 0.)?,
-        true,
-    )
+    crate::cards::commercial::pattern(&bits, levels, get("delay", 0.)?, period, rise, fall, true)
 }
 
 #[cfg(test)]

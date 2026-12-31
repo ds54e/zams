@@ -160,6 +160,30 @@ impl Source {
         rise: f64,
         fall: f64,
     ) -> Result<Vec<(f64, f64)>> {
+        Self::binary_points(bits, levels, delay, period, rise, fall, false)
+    }
+
+    /// HSPICE PAT centres each ramp on the boundary between unlike bits.
+    pub fn pat_points(
+        bits: &[u8],
+        levels: [f64; 2],
+        delay: f64,
+        period: f64,
+        rise: f64,
+        fall: f64,
+    ) -> Result<Vec<(f64, f64)>> {
+        Self::binary_points(bits, levels, delay, period, rise, fall, true)
+    }
+
+    fn binary_points(
+        bits: &[u8],
+        levels: [f64; 2],
+        delay: f64,
+        period: f64,
+        rise: f64,
+        fall: f64,
+        centered: bool,
+    ) -> Result<Vec<(f64, f64)>> {
         const MAX_POINTS: usize = 1_000_000;
         if bits.len().saturating_mul(2) > MAX_POINTS {
             return Err(error(format!(
@@ -185,8 +209,17 @@ impl Source {
             let next = levels[(bit - b'0') as usize];
             if value != next {
                 let t = delay + i as f64 * period;
-                let end = t + if bit == b'1' { rise } else { fall };
-                points.extend([(t, value), (end, next)]);
+                let width = if bit == b'1' { rise } else { fall };
+                let (start, end) = if centered {
+                    // Consecutive full-period ramps can round past one another.
+                    (
+                        (t - width / 2.).max(points.last().unwrap().0),
+                        t + width / 2.,
+                    )
+                } else {
+                    (t, t + width)
+                };
+                points.extend([(start, value), (end, next)]);
                 value = next;
             }
         }
@@ -1297,6 +1330,7 @@ pub struct SpiceComments {
     quote: Option<char>,
     pending_path: bool,
     directive_dollar: bool,
+    global: bool,
 }
 
 impl SpiceComments {
@@ -1313,6 +1347,11 @@ impl SpiceComments {
             )
         };
         matches!(key, "PDK_ROOT" | "PDK").then_some((key, rest))
+    }
+
+    /// A dollar-prefixed LTspice supply can also be declared explicitly.
+    pub fn ltspice_global(text: &str) -> bool {
+        text.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("$G_"))
     }
 
     /// A standalone dollar starts a comment even on a device card.
@@ -1357,6 +1396,7 @@ impl SpiceComments {
                 || cmd.eq_ignore_ascii_case(".inc")
                 || cmd.eq_ignore_ascii_case(".lib")
                 || cmd.eq_ignore_ascii_case("pre_osdi");
+            self.global = cmd.eq_ignore_ascii_case(".global");
             self.directive_dollar = cmd.starts_with('.')
                 && (self.pending_path
                     || SpiceTemplate::is_control_end(cmd)
@@ -1370,10 +1410,12 @@ impl SpiceComments {
         };
         // Preserve device parameters such as $mfactor and dollars inside names.
         let attached = self.directive_dollar;
+        let global = self.global;
         let path_start = self.pending_path.then_some(raw.len() - args.len());
         let dollar_comment = |i| {
             let comment = (i == 0 || raw[..i].ends_with(char::is_whitespace))
                 && (attached || Self::dollar_comment(&raw[i..]))
+                && !(global && Self::ltspice_global(&raw[i..]))
                 && !(path_start == Some(i) && Self::pdk_variable(args).is_some());
             dollar_rule(i, comment)
         };
@@ -2839,6 +2881,8 @@ pub struct StbSweep {
 }
 #[derive(Clone, Debug, Default)]
 pub struct SpiceDeck {
+    /// A top-level SPICE terminal used the GND spelling of node zero.
+    pub named_ground: bool,
     pub instance_cells: BTreeMap<String, String>,
     /// Select before building a circuit. Source phasors and analysis cards
     /// alone do not identify the solve that will use it.

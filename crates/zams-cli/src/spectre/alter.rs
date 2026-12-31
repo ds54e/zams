@@ -738,12 +738,67 @@ fn replace_section(
     Ok(())
 }
 
-fn top_lines(state: &mut [Chunk]) -> impl Iterator<Item = &mut Line> {
+// Rebuild each analysis from its pristine cards, so reset restores the
+// original expressions and options can be applied in the same pass.
+pub(super) fn control_devices(
+    lines: &mut [Line],
+    edits: &BTreeMap<String, crate::batch_plan::DeviceEdits>,
+) -> Result<()> {
+    let masters = top_masters(lines)?;
+    let mut scope = ScopeDepth::default();
+    let mut found = BTreeSet::new();
+    for line in lines.iter_mut().filter(|l| scope.top_level(l)) {
+        let name = line.name().to_ascii_lowercase();
+        let Some(edit) = edits.get(&name) else {
+            continue;
+        };
+        if !found.insert(name.clone()) {
+            return Err(format!("ambiguous top-level alter target {name}").into());
+        }
+        if line.spice {
+            let card = zams_solve::SpiceLine {
+                text: std::mem::take(&mut line.text),
+                source: Some(line.origin.clone()),
+            };
+            line.text = edit.apply(&card, false, |_, _| false)?.text;
+            continue;
+        }
+        let words = fields(&line.text)?;
+        let header = device_header(&words, &masters)
+            .filter(|h| !masters.contains(&h.master.to_ascii_lowercase()))
+            .ok_or_else(|| edit.missing(&name))?;
+        let field = match header.master {
+            "vsource" | "isource" => "dc",
+            "resistor" => "r",
+            "capacitor" => "c",
+            "inductor" => "l",
+            _ => return Err(format!("unsupported Spectre alter target {name}").into()),
+        };
+        let mut params = Params::read(header.args)?;
+        params
+            .0
+            .insert(field.into(), edit.spectre_value(field)?.to_string());
+        line.text = format!(
+            "{} {}",
+            header.grouped(words[0]),
+            params.ordered_assignments(header.args)?
+        );
+    }
+    for (name, edit) in edits {
+        if !found.contains(name) {
+            return Err(edit.missing(name).into());
+        }
+    }
+    Ok(())
+}
+
+fn top_lines(state: &[Chunk]) -> impl Iterator<Item = ((usize, usize), &Line)> {
     let mut depth = ScopeDepth::default();
     state
-        .iter_mut()
-        .flat_map(|c| &mut c.lines)
-        .filter(move |l| depth.top_level(l))
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.lines.iter().enumerate().map(move |(j, l)| ((i, j), l)))
+        .filter(move |(_, l)| depth.top_level(l))
 }
 
 enum Target<'a> {
@@ -773,8 +828,8 @@ fn update(
     } else {
         BTreeSet::new()
     };
-    let mut selected: Option<&mut Line> = None;
-    for line in top_lines(state) {
+    let mut selected: Option<(usize, usize)> = None;
+    for (position, line) in top_lines(state) {
         let (first, rest) = split(&line.text);
         let candidate = match target {
             Target::Model(..) if line.spice => {
@@ -792,16 +847,16 @@ fn update(
         if !candidate {
             continue;
         }
-        if let Some(first) = selected {
+        if let Some((i, j)) = selected {
             return Err(format!(
                 "ambiguous top-level alter target {name} (at {} and {})",
-                first.origin, line.origin
+                state[i].lines[j].origin, line.origin
             )
             .into());
         }
-        selected = Some(line);
+        selected = Some(position);
     }
-    if let Some(line) = selected {
+    if let Some((i, j)) = selected {
         let mut record = |key: Option<&str>| -> Result<()> {
             let id = (name.to_owned(), key.map(str::to_owned));
             if let Some(first) = targets.insert(id, at.origin.clone()) {
@@ -813,6 +868,7 @@ fn update(
             }
             Ok(())
         };
+        let line = &state[i].lines[j];
         if line.spice && matches!(target, Target::Device(_, None)) {
             let mut fields = patch.0.iter();
             let (Some((param, value)), None) = (fields.next(), fields.next()) else {
@@ -821,14 +877,16 @@ fn update(
             record(Some(param))?;
             // The analysis is selected later. Preserve both the DC and
             // waveform clauses, including the original file's location.
-            line.text = sweep::spice_device_value(
+            state[i].lines[j].text = sweep::spice_device_value(
                 &line.text,
                 param,
                 &scalar(value)?,
                 crate::cards::SourceMode::Both,
+                state.iter().flat_map(|chunk| &chunk.lines),
             )?;
             return Ok(());
         }
+        let line = &mut state[i].lines[j];
         let words = fields(&line.text)?;
         let (mut prefix, args, osdi, mtline) = match &target {
             Target::Model(_, replacement) => {
@@ -1104,7 +1162,8 @@ fn apply(
                 .map(|n| (false, n))
                 .or_else(|| p.0.remove("mod").map(|n| (true, n)));
         p.finish()?;
-        if let Some((model, name)) = target {
+        if let Some((model, mut name)) = target {
+            zams_solve::SpiceTemplate::unescape_spectre_names(&mut name);
             let target = if model {
                 Target::Model(&name, None)
             } else {

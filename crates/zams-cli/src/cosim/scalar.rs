@@ -94,6 +94,8 @@ pub(super) struct ScalarSink<'a> {
     pub jitter: Option<jitter::Meter>,
     pub adc: Option<adc::Aperture>,
     pub groups: Vec<Vec<crate::measure::Reading<'a>>>,
+    pub projections: Vec<Option<crate::measure::CommittedProjection>>,
+    pub modulation_jumps: Vec<Vec<f64>>,
     pub four: Vec<Vec<crate::four::Reading>>,
     pub probes: Vec<(String, Probe)>,
 }
@@ -157,7 +159,7 @@ impl ScalarSink<'_> {
         group: usize,
         segment: &zams_solve::CommittedSegment<'_>,
         quantum: Tick,
-    ) {
+    ) -> Result<()> {
         // Seals clip the public interval, not the underlying accepted step.
         self.max_steps[group] = self.max_steps[group].max(segment.step.end - segment.step.start);
         if let Some(meter) = self.jitter.as_mut().filter(|m| m.group == group) {
@@ -175,14 +177,21 @@ impl ScalarSink<'_> {
             );
         }
         let window = self.adc.as_ref().and_then(adc::Aperture::window);
-        for measure in &mut self.groups[group] {
-            if let (Some(energy), Some(window)) = (&mut self.aperture_energy, window) {
+        if let (Some(energy), Some(window)) = (&mut self.aperture_energy, window) {
+            for measure in &self.groups[group] {
                 if let Some(de) = measure.aperture_energy(segment, quantum, window) {
                     energy.add(de);
                 }
             }
-            measure.sample_committed(segment, quantum);
         }
+        let jumps = &self.modulation_jumps[group];
+        if let Some(projection) = &self.projections[group] {
+            return projection.sample(&mut self.groups[group], segment, quantum, jumps);
+        }
+        for measure in &mut self.groups[group] {
+            measure.sample_committed(segment, quantum, jumps);
+        }
+        Ok(())
     }
 
     pub fn sample_seal(
@@ -200,7 +209,13 @@ impl ScalarSink<'_> {
         }
         for (i, group) in self.groups.iter_mut().enumerate() {
             for measure in group {
-                measure.sample_seal(solver, i, at, quantum.measure_seconds(at))?;
+                measure.sample_seal(
+                    solver,
+                    i,
+                    at,
+                    quantum.measure_seconds(at),
+                    self.projections[i].is_some(),
+                )?;
             }
         }
         Ok(())

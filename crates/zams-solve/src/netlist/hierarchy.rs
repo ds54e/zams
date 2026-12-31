@@ -36,7 +36,7 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 
 #[derive(Default)]
 struct Block {
-    instances: BTreeMap<String, Option<SourceLine>>,
+    instances: BTreeMap<String, usize>,
     globals: Vec<String>,
     // A selected operating card, unlike a local .param temper, also
     // supplies the physical temperature of devices in this instance.
@@ -752,11 +752,11 @@ fn block(
             }
             _ => {
                 if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
-                    if let Some(first) = body.instances.insert(cmd.clone(), card.source.clone()) {
+                    if let Some(first) = body.instances.insert(cmd.clone(), body.cards.len()) {
                         return Err(super::duplicate_name(
                             "subcircuit instance",
                             cmd,
-                            first.as_ref(),
+                            body.cards[first].source.as_ref(),
                             card.source.as_ref(),
                         ));
                     }
@@ -887,14 +887,60 @@ impl Scope<'_> {
     }
     // Ports already carry their caller's encoding.
     fn local_terminal<'b>(&self, name: &'b str) -> std::borrow::Cow<'b, str> {
-        if super::spice_terminal_instance(name).is_some_and(|head| {
-            self.lexical
-                .last()
-                .is_some_and(|frame| frame.block.instances.contains_key(head))
-        }) {
-            name.into()
+        let Some((head, tail)) = name.split_once('.') else {
+            return super::escape_spice_name(name);
+        };
+        let Some(frame) = self
+            .lexical
+            .last()
+            .filter(|f| !tail.is_empty() && f.block.instances.contains_key(head))
+        else {
+            return super::escape_spice_name(name);
+        };
+        if !tail.contains('.') {
+            return name.into();
+        }
+        // Follow declared calls only. Once a component is a net, any
+        // remaining dots belong to its local name, even on forward uses.
+        let mut blocks: Vec<_> = self.lexical.iter().map(|f| f.block).collect();
+        let mut block = frame.block;
+        let mut local = name;
+        while let Some((instance, rest)) = local.split_once('.') {
+            let Some(&slot) = block.instances.get(instance) else {
+                break;
+            };
+            local = rest;
+            if !local.contains('.') {
+                break;
+            }
+            let Some(master) = fields_with_pins(&block.cards[slot].args, 0..pin_limit(b'x'))
+                .and_then(|w| header(&w))
+                .ok()
+                .and_then(|(mut names, _)| names.pop())
+            else {
+                break;
+            };
+            let Some((i, child)) = blocks
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, b)| b.children.get(&master).map(|child| (i, child)))
+            else {
+                break;
+            };
+            blocks.truncate(i + 1);
+            blocks.push(child);
+            block = child;
+        }
+        if local.contains('.') {
+            format!(
+                "{}{}",
+                &name[..name.len() - local.len()],
+                local.replace('.', "%2e")
+            )
+            .into()
         } else {
-            super::escape_spice_name(name)
+            name.into()
         }
     }
     fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths) -> String {
@@ -953,11 +999,14 @@ impl Scope<'_> {
     // Device setup applies the root scale to the whole deck. Express local
     // geometry in those units so the same physical dimensions reach setup.
     fn local_geometry_factor(&self) -> f64 {
+        self.geometry_factor(self.geometry_scale())
+    }
+    fn geometry_factor(&self, scale: f64) -> f64 {
         let root = self
             .lexical
             .first()
             .map_or(1., |frame| frame.geometry_scale);
-        self.geometry_scale() / root
+        scale / root
     }
     fn wnflag(&self) -> bool {
         // BSIM4 bins use finger width unless a lexical option requests total width.
@@ -1027,8 +1076,10 @@ pub(super) fn single_point(
             "multiple deck points; use SpiceTemplate to elaborate each sweep point",
         ));
     }
-    template.checked_point(0, true, &[], label)
+    template.checked_point(template.grid(), 0, true, &[], label)
 }
+
+type SweepPoint = (BTreeMap<String, f64>, SpiceDeck);
 
 /// A parsed hierarchy shared by independent parameter and temperature runs.
 pub struct SpiceTemplate {
@@ -1037,6 +1088,8 @@ pub struct SpiceTemplate {
     spectre: bool,
     globals: BTreeSet<String>,
     grid: super::SweepGrid,
+    // One original directive per materialized axis, in declaration order.
+    sweep_cards: Vec<Card>,
     // Element paths are independent of sweep coordinates. Check the first
     // active expansion once, including packed RC runs and escaped names.
     unique_elements: std::sync::OnceLock<()>,
@@ -1317,6 +1370,7 @@ impl SpiceTemplate {
         }
         let mut ordinary = Vec::with_capacity(root.cards.len());
         let mut temperatures = Vec::new();
+        let mut sweep_cards = Vec::new();
         // An explicit Spectre temp axis also overrides a parameter named
         // temp. A temper axis leaves that parameter alone.
         let mut reads_temp = None;
@@ -1325,7 +1379,7 @@ impl SpiceTemplate {
             let at = |e| super::located(card.source.as_ref(), e);
             let mut reads = super::expr::TemperatureReads::default();
             if grid
-                .take_card_with_taint(&card.cmd, &card.args, |s, tainted| {
+                .take_card_with_taint(&card.cmd, &card.args, declared_temp, |s, tainted| {
                     super::expr::definition_value(s, &root.params, tainted, &mut reads)
                 })
                 .map_err(at)?
@@ -1335,9 +1389,10 @@ impl SpiceTemplate {
                         reads_temp.get_or_insert_with(|| card.source.clone());
                     }
                     if reads.temper {
-                        reads_temper.get_or_insert(card.source);
+                        reads_temper.get_or_insert_with(|| card.source.clone());
                     }
                 }
+                sweep_cards.push(card);
                 continue;
             }
             if !spectre && card.cmd == ".temp" {
@@ -1352,7 +1407,7 @@ impl SpiceTemplate {
             (
                 "temper",
                 reads_temper,
-                grid.is_temperature("temper") && grid.sweeps("temp"),
+                grid.is_temperature("temper") && grid.sweeps("temper"),
             ),
             (
                 "temp",
@@ -1384,6 +1439,7 @@ impl SpiceTemplate {
             spectre,
             globals,
             grid,
+            sweep_cards,
             unique_elements: Default::default(),
             meyer_mos1: false,
             declared_temp,
@@ -1402,31 +1458,111 @@ impl SpiceTemplate {
         &self.grid
     }
 
+    fn edited_grid(&self, values: &[(&str, f64)]) -> Result<super::SweepGrid> {
+        let mut defs = self.root.params.clone();
+        let mut replaced = BTreeSet::new();
+        let aliases_temper = self.grid.is_temperature("temper");
+        for &(name, value) in values {
+            let name = name.to_ascii_lowercase();
+            // A declared .step param temp can coexist with an ambient
+            // temper axis. Only collapse both names when they are aliases.
+            if aliases_temper && self.grid.is_temperature("temp") && self.grid.is_temperature(&name)
+            {
+                replaced.extend(["temp".to_owned(), "temper".to_owned()]);
+                defs.insert("temper".into(), value.to_string());
+                if !self.declared_temp {
+                    defs.insert("temp".into(), value.to_string());
+                }
+            } else {
+                replaced.insert(name.clone());
+                defs.insert(name, value.to_string());
+            }
+        }
+        let mut grid = if aliases_temper {
+            super::SweepGrid::default()
+        } else {
+            super::SweepGrid::with_independent_temper()
+        };
+        let sweeps_temper =
+            aliases_temper && self.grid.sweeps("temper") && !replaced.contains("temper");
+        let sweeps_temp = self.spectre
+            && self.grid.axes().iter().any(|(axis, _)| axis == "temp")
+            && !replaced.contains("temp");
+        for (card, (name, _)) in self.sweep_cards.iter().zip(self.grid.axes()) {
+            if replaced.contains(name) {
+                continue;
+            }
+            let mut reads = super::expr::TemperatureReads::default();
+            grid.take_card_with_taint(&card.cmd, &card.args, self.declared_temp, |s, tainted| {
+                super::expr::definition_value(s, &defs, tainted, &mut reads)
+            })
+            .map_err(|e| super::located(card.source.as_ref(), e))?;
+            // An edit can activate a previously unused conditional operand.
+            if card.cmd == ".step" {
+                for (key, read) in [
+                    ("temper", reads.temper && sweeps_temper),
+                    ("temp", reads.temp && sweeps_temp),
+                ] {
+                    if read {
+                        return Err(super::located(
+                            card.source.as_ref(),
+                            error(format!(
+                                ".step operands cannot depend on {key} during a temperature sweep"
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(grid)
+    }
+
+    /// Apply scalar overrides before evaluating sweep expressions. Each item
+    /// pairs the remaining coordinates with the deck elaborated at that point.
+    pub fn sweep_with_parameters<'a>(
+        &'a self,
+        params: &'a BTreeMap<String, f64>,
+    ) -> Result<impl ExactSizeIterator<Item = Result<SweepPoint>> + 'a> {
+        let values: Vec<_> = params.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        let edited = if values.is_empty() || self.sweep_cards.is_empty() {
+            None
+        } else {
+            Some(self.edited_grid(&values)?)
+        };
+        let count = edited.as_ref().unwrap_or(&self.grid).point_count();
+        Ok((0..count).map(move |index| {
+            let grid = edited.as_ref().unwrap_or(&self.grid);
+            let deck = self.checked_point(grid, index, true, &values, None)?;
+            Ok((grid.coordinates(index)?, deck))
+        }))
+    }
+
     /// Elaborate fresh elements, options and initial conditions for a Cartesian grid point.
     pub fn point(&self, index: usize) -> Result<SpiceDeck> {
-        self.checked_point(index, true, &[], None)
+        self.checked_point(&self.grid, index, true, &[], None)
     }
 
     /// Eager flat elaboration in the same primitive and unknown order as `point`.
     pub fn point_flat(&self, index: usize) -> Result<SpiceDeck> {
-        self.checked_point(index, false, &[], None)
+        self.checked_point(&self.grid, index, false, &[], None)
     }
 
     /// Override root parameters or temperature (degrees Celsius) before
     /// resolving dependent expressions, local models and device geometry.
     /// Each point starts at the template defaults and grid coordinates.
     pub fn point_with_parameters(&self, index: usize, values: &[(&str, f64)]) -> Result<SpiceDeck> {
-        self.checked_point(index, true, values, None)
+        self.checked_point(&self.grid, index, true, values, None)
     }
 
     fn checked_point(
         &self,
+        grid: &super::SweepGrid,
         index: usize,
         compact: bool,
         values: &[(&str, f64)],
         label: Option<&str>,
     ) -> Result<SpiceDeck> {
-        let deck = self.elaborate(index, compact, values, Some(ModelPool::default()))?;
+        let deck = self.elaborate(grid, index, compact, values, Some(ModelPool::default()))?;
         if self.unique_elements.get().is_none() {
             if let Some((name, first, second)) = deck.first_duplicate_element() {
                 let conflict = super::duplicate_element(&name, first, second);
@@ -1444,29 +1580,28 @@ impl SpiceTemplate {
 
     fn elaborate(
         &self,
+        grid: &super::SweepGrid,
         index: usize,
         compact: bool,
         values: &[(&str, f64)],
         models: Option<ModelPool>,
     ) -> Result<SpiceDeck> {
-        let (mut coordinates, mut tainted) = self.grid.coordinates_with_taint(index)?;
+        let (mut coordinates, mut tainted) = grid.coordinates_with_taint(index)?;
         let aliases_temper = self.grid.is_temperature("temper");
-        let expose_temp = coordinates.contains_key("temp");
+        let ambient_temp = self.grid.is_temperature("temp");
+        let expose_temp = self.grid.axes().iter().any(|(name, _)| name == "temp");
         for &(name, value) in values {
             let name = name.to_ascii_lowercase();
             let temperature = self.grid.is_temperature(&name);
             if !value.is_finite() || (temperature && value <= -273.15) {
                 return Err(error(format!("invalid value for {name}")));
             }
-            if !temperature
-                && !self.root.params.contains_key(&name)
-                && !coordinates.contains_key(&name)
-            {
+            if !temperature && !self.root.params.contains_key(&name) && !self.grid.sweeps(&name) {
                 return Err(error(format!("unknown sweep parameter {name}")));
             }
             // An explicit override replaces the entire axis, including its
             // provenance, even when the grid used the other spelling.
-            if temperature && aliases_temper {
+            if temperature && aliases_temper && ambient_temp {
                 let other = if name == "temp" { "temper" } else { "temp" };
                 coordinates.remove(other);
                 tainted.remove(other);
@@ -1476,7 +1611,7 @@ impl SpiceTemplate {
         }
         // Defaults already resolve an implicit temp through temper. Only
         // restore a missing temp if an override replaced that grid label.
-        if aliases_temper {
+        if aliases_temper && ambient_temp {
             if let Some(&t) = coordinates.get("temp") {
                 coordinates.insert("temper".into(), t);
                 if tainted.contains("temp") {
@@ -1491,7 +1626,7 @@ impl SpiceTemplate {
         }
         let (element_steps, mut overrides) =
             super::expr::sweep_bindings(&coordinates, &self.grid.element_steps);
-        if self.declared_temp {
+        if self.declared_temp && ambient_temp {
             overrides.remove("temp");
         }
         // Sweep values become decimal literals here. Preserve provenance for
@@ -1545,6 +1680,7 @@ impl SpiceTemplate {
         }
         if let Some(v) = coordinates
             .get("temp")
+            .filter(|_| ambient_temp)
             .or_else(|| coordinates.get("temper").filter(|_| aliases_temper))
         {
             deck.options.insert("temp".into(), v.to_string());
@@ -1560,6 +1696,7 @@ impl SpiceTemplate {
                 let mut point = values.to_vec();
                 point.push(("temper", *temp));
                 return self.elaborate(
+                    grid,
                     index,
                     compact,
                     &point,
@@ -1741,6 +1878,7 @@ impl<'a> Elaborator<'a> {
                 continue;
             };
             if let Some(rc) = &first.rc {
+                deck.named_ground |= scope.prefix == 0 && rc.named_ground;
                 current.remaining = rest;
                 self.charge(rc.len())?;
                 if self.compact
@@ -1803,6 +1941,9 @@ impl<'a> Elaborator<'a> {
                 let sub = names
                     .pop()
                     .ok_or_else(|| at(error("missing subcircuit name")))?;
+                deck.named_ground |= !explicit
+                    && scope.prefix == 0
+                    && names.iter().any(|n| n.eq_ignore_ascii_case("gnd"));
                 let definition =
                     find_subcircuit(scope.lexical.iter().map(|frame| frame.block), &sub);
                 if !explicit
@@ -2710,7 +2851,7 @@ fn element(
         kind,
         w,
         source,
-        Some((&deck.expansion.paths, globals)),
+        Some((&deck.expansion.paths, globals, &mut deck.named_ground)),
     )?;
     if matches!(element.kind, 'v' | 'i')
         && scope.element_steps.contains_key(cmd)
@@ -2733,18 +2874,39 @@ pub(super) fn instance_fields<'a, 's>(
     kind: u8,
     w: &'a [&'s str],
 ) -> Result<(std::borrow::Cow<'a, [&'s str]>, Option<usize>)> {
-    let (mut words, count): (std::borrow::Cow<'_, [_]>, _) =
-        if w.first().is_some_and(|v| v.starts_with('(')) {
-            let mut pins = terminals(&w[..1])?;
+    // Count expanded pins, not words. Leave grouped values, POLY dimensions
+    // and expressions on the right of assignments to their own readers.
+    // Only the first two pins are certain before MOS/native model lookup.
+    let limit = match kind {
+        b'm' | b'n' => 2,
+        _ => pin_limit(kind),
+    };
+    let mut words = std::borrow::Cow::Borrowed(w);
+    let mut count = None;
+    let mut i = 0;
+    while i < limit && i < words.len() {
+        let word = words[i];
+        if word == "="
+            || (i == 2 && matches!(kind, b'e' | b'g') && word.eq_ignore_ascii_case("poly"))
+        {
+            break;
+        }
+        if word.starts_with('(') {
+            let pins = terminals(&[word])?;
             if pins.contains(&"=") {
                 return Err(error("unexpected assignment in terminal list"));
             }
-            let count = pins.len();
-            pins.extend_from_slice(&w[1..]);
-            (pins.into(), Some(count))
+            if pins.is_empty() {
+                return Err(error("empty terminal group"));
+            }
+            let end = i + pins.len();
+            words.to_mut().splice(i..=i, pins);
+            i = end;
+            count = Some(i);
         } else {
-            (w.into(), None)
-        };
+            i += 1;
+        }
+    }
     // Keep only the last instance M before extracting a trailing scalar
     // multiplier. Inherited X copies still multiply that single value.
     // T lines have their own strict parameter grammar.
@@ -2909,6 +3071,32 @@ fn scale_geometry(params: &mut [String], scale: f64) -> Result<()> {
     Ok(())
 }
 
+// Spectre scale overrides the local geometry scale, even when an explicit
+// capacitance makes the dimensions irrelevant. SPICE scale multiplies C.
+fn capacitor_geometry(
+    scope: &Scope,
+    name: &str,
+    args: &mut Vec<String>,
+    spectre: bool,
+) -> Result<()> {
+    let start = args.len() % 2;
+    let mut scale = scope.geometry_scale();
+    if spectre {
+        if let Some(i) = args[start..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|[key, _]| key == "scale")
+        {
+            let i = start + 2 * i;
+            scale = super::number(&args[i + 1])?;
+            crate::device::positive_parameter(name, "scale", scale)?;
+            args.drain(i..i + 2);
+        }
+    }
+    scale_geometry(&mut args[start..], scope.geometry_factor(scale))
+}
+
 // Model-backed devices take an instance parameter. Merge it with a local
 // multiplier, leaving model parameters (e.g. diode grading coefficient M) alone.
 fn model_multiplier(args: &mut Vec<String>, m: f64, kind: u8) -> Result<()> {
@@ -3000,7 +3188,7 @@ fn primitive(
     explicit_kind: Option<u8>,
     w: &[&str],
     source: Option<&SourceLine>,
-    flat: Option<(&Paths, &BTreeSet<String>)>,
+    flat: Option<(&Paths, &BTreeSet<String>, &mut bool)>,
 ) -> Result<ParsedPrimitive> {
     // Only four-pin GF180 X symbols resolved to a model reach this reader.
     let kind = explicit_kind.unwrap_or_else(|| match cmd.as_bytes()[0].to_ascii_lowercase() {
@@ -3091,6 +3279,26 @@ fn primitive(
         return Err(error("missing terminals"));
     }
     let pins = poly.as_ref().map_or(&w[..count], |poly| &poly.pins);
+    // The model position now separates any remaining terminal groups from
+    // parenthesized instance expressions, including fields without '='.
+    let expanded_pins;
+    let pins = if mos.is_some() && pins[2..].iter().any(|pin| pin.starts_with('(')) {
+        expanded_pins = terminals(pins)?;
+        if expanded_pins.contains(&"=") {
+            return Err(error("unexpected assignment in terminal list"));
+        }
+        &expanded_pins
+    } else {
+        pins
+    };
+    // Preserve the spelling for port discovery, but keep one electrical
+    // ground row. A model, parameter or subcircuit-local name cannot opt in.
+    let flat = flat.map(|(paths, globals, named_ground)| {
+        *named_ground |= explicit_kind.is_none()
+            && scope.prefix == 0
+            && pins.iter().any(|n| n.eq_ignore_ascii_case("gnd"));
+        (paths, globals)
+    });
     let mut nodes: Vec<_> = pins
         .iter()
         .map(|n| terminal_name(n, explicit_kind.is_some()))
@@ -3311,9 +3519,8 @@ fn primitive(
         {
             e.push(scope.model(model)?.into());
             model_instance_args(kind, rest, &mut e, |s| scope.num(s))?;
-            // Semiconductor capacitors also use the deck scale at setup.
             if kind == b'c' {
-                scale_geometry(&mut e[1..], scope.local_geometry_factor())?;
+                capacitor_geometry(scope, cmd, &mut e, explicit_kind.is_some())?;
             }
             model_multiplier(&mut e, m, kind)?;
         }
@@ -3335,6 +3542,9 @@ fn primitive(
                 e.push(numeric_text(&pos.join(" "), scope)?);
             }
             model_instance_args(kind, fields, &mut e, |s| scope.num(s))?;
+            if explicit_kind == Some(b'c') {
+                capacitor_geometry(scope, cmd, &mut e, true)?;
+            }
             model_multiplier(&mut e, m, kind)?;
         }
         (b's' | b'd', params) if params.contains(&"=") => {
@@ -3402,7 +3612,7 @@ fn primitive(
                 copies.apply(scope.num(low)?)?,
                 copies.apply(scope.num(high)?)?,
             ];
-            let points = crate::Source::pattern_points(
+            let points = crate::Source::pat_points(
                 bits.trim_start_matches(['b', 'B']).as_bytes(),
                 levels,
                 scope.num(delay)?,
@@ -3677,6 +3887,36 @@ R1 m 0 1k
         assert_eq!(devices[1].args[0], "xtop.x1.vs");
         assert_eq!(devices[2].args[1], "xtop.x1.vs");
         assert_eq!(devices[3].args[0], "xtop.v%2elocal");
+        Ok(())
+    }
+
+    #[test]
+    fn individually_grouped_terminals_match_plain_pins() -> Result<()> {
+        let deck = parse_spice_str(
+            "separate pin groups
+             V1 (in) (0) (1)
+             R1 in (out) 1k
+             R2 (out) (0) (500+500)
+             L2 (out) (0) 1m
+             D2 (out) (0) dm
+             G1 (out 0) (in 0) 2m
+             M1 (out) (in) (0) (0) nch (w=2u l=1u)
+             M2 (out in) (0 0) nch w (1u + 1u) * 2 l 1u
+             .model nch nmos level=1
+             .model dm d",
+            None,
+        )?;
+        let elements = deck.elements();
+        assert_eq!(elements[0].nodes, ["in", "0"]);
+        assert_eq!(elements[1].nodes, ["in", "out"]);
+        for element in &elements[2..5] {
+            assert_eq!(element.nodes, ["out", "0"]);
+        }
+        assert_eq!(elements[2].args, ["1000"]);
+        assert_eq!(elements[5].nodes, ["out", "0", "in", "0"]);
+        assert_eq!(elements[6].nodes, ["out", "in", "0", "0"]);
+        assert_eq!(elements[7].nodes, elements[6].nodes);
+        assert_eq!(elements[7].args[2].parse::<f64>().unwrap(), 4e-6);
         Ok(())
     }
 

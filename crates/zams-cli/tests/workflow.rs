@@ -8299,3 +8299,71 @@ fn ngspice_hierarchical_sources_match_short_names_on_analysis_cards() {
     assert_ne!(literal.stdout, output.stdout);
     assert_eq!(literal.stdout, sweep("v%2ex1%2evm").stdout);
 }
+
+#[test]
+fn dcmatch_rebuilt_curves_continue_nominal_and_paired_switch_states() {
+    let f = Fixture::new();
+    for (tc, sweep) in [
+        ("tc1=0.01", "temp list 77 27 127 77 27 77 127"),
+        ("", "Rc list 1.5k 1k 2k 1.5k 1k 1.5k 2k"),
+    ] {
+        // Varying the switch copy count forces paired forward solves.
+        for (copies, load) in [
+            ("", "Rl vdd out {agauss(1k,10,1)}"),
+            ("m={agauss(1,0.01,1)}", "Iload 0 out 1m"),
+        ] {
+            fs::write(
+                f.0.join("bench.sp"),
+                format!(
+                    "* switch memory
+I1 0 c 1m
+Rc c 0 1k {tc}
+X1 out c contact {copies}
+.subckt contact a b
+S1 a 0 b 0 sm
+.ends
+.model sm sw vt=1.5 vh=0.3 ron=1 roff=1k
+V1 vdd 0 1
+{load}
+.param corner=1
+.step param corner list 1 2
+.dc {sweep}
+.end"
+                ),
+            )
+            .unwrap();
+            let run = |threads| {
+                f.success(&[
+                    "dcmatch",
+                    "--netlist",
+                    "bench.sp",
+                    "--probe",
+                    "v(out)",
+                    "--format",
+                    "json",
+                    "--threads",
+                    threads,
+                ])
+            };
+            let report = run("1");
+            for threads in ["4", "8"] {
+                assert_eq!(report, run(threads));
+            }
+            let parsed = json::parse(&report);
+            let rows = parsed["rows"].array();
+            // The same 1.5 V occurs after both ON and OFF. Each new
+            // corner starts OFF even though the previous curve ended ON.
+            let expected = [1000., 1000., 1., 1., 1000., 1000., 1.];
+            assert_eq!(rows.len(), 2 * expected.len());
+            for (row, r) in rows.iter().zip(expected.into_iter().cycle()) {
+                let (v, sigma) = if copies.is_empty() {
+                    (r / (1000. + r), 10. * r / ((1000. + r) * (1000. + r)))
+                } else {
+                    (r * 1e-3, r * 1e-5)
+                };
+                assert!((row.at(3) / v - 1.).abs() < 1e-7, "{sweep}: {report}");
+                assert!((row.at(5) / sigma - 1.).abs() < 1e-7, "{sweep}: {report}");
+            }
+        }
+    }
+}

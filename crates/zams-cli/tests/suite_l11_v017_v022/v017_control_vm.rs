@@ -80,9 +80,9 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) {
+fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) -> [json::Json; 3] {
     let b = Bench::new();
-    let reports = ["1", "4"].map(|workers| {
+    let reports = ["1", "4", "8"].map(|workers| {
         let mut cmd = b.command(deck);
         if batch {
             cmd.arg("-b");
@@ -95,15 +95,17 @@ fn check_measurements(deck: &str, batch: bool, expected: &[(usize, &str, f64)]) 
         json::parse(&success(out))
     });
     for &(run, name, reference) in expected {
-        let [one, four] = reports
+        let [one, four, eight] = reports
             .each_ref()
             .map(|report| report["runs"].array()[run]["measurements"][name].number());
         assert_eq!(one.to_bits(), four.to_bits(), "{name}");
+        assert_eq!(one.to_bits(), eight.to_bits(), "{name}");
         assert!(
             (one - reference).abs() <= 1e-12 * reference.abs().max(1.),
             "{name}: {one} vs {reference}"
         );
     }
+    reports
 }
 
 #[test]
@@ -1173,6 +1175,48 @@ write z.raw {expr}
 }
 
 #[test]
+fn foreach_splits_top_level_commas_only() {
+    let b = Bench::new();
+    b.run(
+        "divider
+V1 a 0 1
+R1 a b 1k
+R2 b 0 3k
+.control
+op
+foreach n a,b
+print v($n) >> nodes
+end
+foreach p v(a,b),v(b)
+print $p >> probes
+end
+foreach r 1k, 3k
+alter r2 = $r
+op
+print v(b) >> values
+end
+.endc
+.end",
+    );
+    let readings = |file| {
+        b.read(file)
+            .lines()
+            .map(|line| {
+                line.split_once('=')
+                    .unwrap()
+                    .1
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(readings("nodes"), [1., 0.75]);
+    assert_eq!(readings("probes"), [0.25, 0.75]);
+    assert_eq!(readings("values"), [0.5, 0.75]);
+}
+
+#[test]
 fn plot_variables_unitvec_and_foreach_filenames() {
     let b = Bench::new();
     b.run(
@@ -1337,6 +1381,101 @@ fn control_native_tran_readings_and_raw_match_deck_run() {
 }
 
 #[test]
+fn issue_1469_alter_respects_grouped_source_terminals() {
+    let b = Bench::new();
+    for (spec, edit, expected) in [
+        ("AC 1 SIN(0 1 1meg)", "= 3", [1.5, 0.5]),
+        ("1", "= 3", [1.5, 0.]),
+        ("1 AC 1", "= 3", [1.5, 0.5]),
+        ("AC 1", "ac = 3", [0., 1.5]),
+    ] {
+        b.run(&format!(
+            "* grouped terminals
+V1 (in 0) {spec}
+Vref ref 0 AC 1
+R1 in out 1k
+R2 out 0 1k
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let bias=op1.v(out)
+let mag=vm(out)
+echo $&bias $&mag[0] > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
+fn issue_1462_alter_preserves_bare_ac_neighbors_and_pat() {
+    let b = Bench::new();
+    for (spec, edit, expected) in [
+        ("dc 0 ac sin(0 1 1meg)", "ac = 3", [0., 3., 2.]),
+        ("AC SIN (0.2 1 1meg)", "ac = 3", [0.2, 3., 2.]),
+        ("ac dc 1", "ac = 3", [1., 3., 0.]),
+        ("dc 1 ac", "ac = 3", [1., 3., 0.]),
+        ("dc 0 ac 1 sin(0 1 1meg)", "ac = 3", [0., 3., 2.]),
+        ("PAT(1 0 0 1n 1n 0.1u b1010)", "= 0.3", [0.3, 0., 1.]),
+    ] {
+        b.run(&format!(
+            "* source clauses
+V1 x 0 {spec}
+Vref ref 0 AC 1
+R1 x 0 1k
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let mag=vm(x)
+tran 10n 4u
+let bias=op1.v(x)
+let swing=maximum(v(x))-minimum(v(x))
+echo $&bias $&ac1.mag[0] $&swing > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
+fn issue_1462_alter_finds_clauses_after_source_options() {
+    let b = Bench::new();
+    fs::write(b.0.join("w.txt"), "0 0\n1n 1\n2n 0\n").unwrap();
+    for (spec, edit, expected) in [
+        ("PWL file=w.txt AC 1", "ac = 3", [0., 3., 1.]),
+        ("PWL(0 0 1n 1) r=0 AC 1", "ac = 3", [0., 3., 1.]),
+        ("SIN(0 1 250meg) Rser=1 DC 0.2", "= 3", [3., 0., 2.]),
+        ("PWL file=w.txt", "= 3", [3., 0., 1.]),
+        ("PWL file=w.txt", "ac = 3", [0., 3., 1.]),
+    ] {
+        // Defer FILE binding until the selected card has been edited.
+        b.run(&format!(
+            "* edit mixed source clauses
+.if 1
+V1 x 0 {spec}
+.endif
+Vref ref 0 AC 1
+.control
+alter v1 {edit}
+op
+ac lin 1 1k 1k
+let mag=vm(x)
+tran 0.1n 4n
+let bias=op1.v(x)
+let swing=maximum(v(x))-minimum(v(x))
+echo $&bias $&ac1.mag[0] $&swing > source
+.endc
+.end"
+        ));
+        assert_eq!(b.numbers("source"), expected, "{spec}");
+    }
+}
+
+#[test]
 fn alter_preserves_source_clauses() {
     let b = Bench::new();
     for spec in ["dc=1", "ac 1 dc 5", "PULSE (0 1 1n 1n 1n 10n 20n)"] {
@@ -1464,6 +1603,330 @@ fn issue_894_hyperbolic_functions_keep_both_ac_components() {
         let large = printed(&out, "tanh(1000+j)");
         assert!((large[0] - 1.).abs() < 1e-14 && large[1].abs() < 1e-14);
     }
+}
+
+#[test]
+fn issue_1396_only_reached_options_apply_to_each_control_program() {
+    let divider = "divider\nV1 a 0 1\nR1 a b 1k\nR2 b 0 1k";
+    for (script, expected) in [
+        ("let q=0\nif q\noption rshunt=1k\nend", 0.5),
+        (
+            "let q=1\nif q<2\noption rshunt=100\nelse\noption rshunt=1k\nend",
+            1. / 12.,
+        ),
+        ("let n=0\nwhile n>5\noption rshunt=500\nlet n=n+1\nend", 0.5),
+    ] {
+        let deck = format!("{divider}\n.control\n{script}\nop\nprint v(b)\n.endc\n.end");
+        both_modes(&deck, |_, out| assert_eq!(printed(out, "v(b)"), [expected]));
+    }
+    let base = ".control\noption rshunt=100\nop\nprint v(b)\n.endc";
+    let empty = format!("{divider}\n.op\n{base}\n.alter\nR2 b 0 3k\n.control\n.endc\n.end");
+    both_modes(&empty, |_, out| {
+        assert_eq!(printed(out, "v(b)"), [1. / 12.]);
+        assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+    });
+    // An unreachable local block leaves both the base commands and their
+    // 100 ohm shunt in force for the changed 3k load.
+    let skipped = format!(
+        "{divider}\n{base}\n.alter\nR2 b 0 3k\n.if 0\n.control\noption rshunt=1k\nop\nprint v(b)\n.endc\n.endif\n.end"
+    );
+    both_modes(&skipped, |_, out| {
+        let values = printed(out, "v(b)");
+        assert_eq!(values.len(), 2, "{out}");
+        assert!((values[0] - 1. / 12.).abs() < 1e-14, "{out}");
+        assert!((values[1] - 3. / 34.).abs() < 1e-14, "{out}");
+    });
+    for (options, expected) in [("", 0.75), ("option rshunt=1k", 3. / 7.)] {
+        let local = format!(".control\n{options}\nop\nprint v(b)\n.endc");
+        for block in [local.clone(), format!(".if 1\n{local}\n.endif")] {
+            let deck = format!("{divider}\n{base}\n.alter\nR2 b 0 3k\n{block}\n.end");
+            both_modes(&deck, |_, out| {
+                let values = printed(out, "v(b)");
+                assert_eq!(values.len(), 2, "{out}");
+                assert!((values[0] - 1. / 12.).abs() < 1e-14, "{out}");
+                assert!((values[1] - expected).abs() < 1e-14, "{out}");
+            });
+        }
+    }
+}
+
+#[test]
+fn issue_1398_guarded_scripts_follow_step_and_alter_order() {
+    let deck = "guarded program
+.param debug=0
+V1 a 0 1
+R1 a b 1k
+R2 b 0 1k
+.if (debug==1)
+.control
+alter r2=3k
+op
+print v(b)
+.endc
+.endif
+.op";
+    for axis in [".alter\n.param debug=1", ".step param debug list 0 1"] {
+        both_modes(&format!("{deck}\n{axis}\n.end"), |_, out| {
+            assert_eq!(printed(out, "v(b)"), [0.75]);
+            assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+        });
+    }
+    // The implicit point must see the original R2, even when revisiting
+    // an earlier arm. Both visits must survive in the same output file.
+    for (points, expected) in [
+        ("1 0", vec![(1, 0.75), (0, 0.5)]),
+        ("0 1 0", vec![(0, 0.5), (1, 0.75), (0, 0.5)]),
+    ] {
+        let b = Bench::new();
+        success(
+            b.command(&format!("{deck}\n.step param debug list {points}\n.end"))
+                .args(["bench.sp", "-o", "points.csv"])
+                .output()
+                .unwrap(),
+        );
+        let csv = b.read("points.csv");
+        let mut rows = csv.lines();
+        assert_eq!(rows.next(), Some("debug,v(a),v(b),i(v1)"));
+        let points = rows
+            .map(|row| {
+                let mut cells = row.split(',');
+                (
+                    cells.next().unwrap().parse::<i32>().unwrap(),
+                    cells.nth(1).unwrap().parse::<f64>().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(points, expected, "{csv}");
+    }
+    let arms = deck.replace(
+        ".endif\n.op",
+        ".else\n.control\nalter r2=9k\nop\nprint v(b)\n.endc\n.endif",
+    );
+    for axis in [
+        ".step param debug list 0 1 0",
+        ".alter\n.param debug=1\n.alter\n.param debug=0",
+    ] {
+        both_modes(&format!("{arms}\n{axis}\n.end"), |_, out| {
+            assert_eq!(printed(out, "v(b)"), [0.9, 0.75, 0.9]);
+        });
+    }
+}
+
+#[test]
+fn issue_1398_unscripted_points_use_the_original_model_after_altermod() {
+    let deck = "guarded model edit
+.param debug=0
+V1 x 0 0.4
+D1 x 0 dm
+.model dm d(is=1e-12)
+.if (debug==1)
+.control
+altermod dm is=1e-11
+op
+.endc
+.endif
+.op
+.step param debug list 0 1 0
+.end";
+    let b = Bench::new();
+    success(
+        b.command(deck)
+            .args(["bench.sp", "-o", "points.csv"])
+            .output()
+            .unwrap(),
+    );
+    let csv = b.read("points.csv");
+    let mut rows = csv.lines();
+    assert_eq!(rows.next(), Some("debug,v(x),i(v1)"));
+    let currents: Vec<f64> = rows
+        .map(|row| row.rsplit_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(currents.len(), 3, "{csv}");
+    assert!((currents[1] / currents[0] - 10.).abs() < 1e-3, "{csv}");
+    assert_eq!(currents[2], currents[0], "{csv}");
+}
+
+#[test]
+fn issue_1399_guarded_analysis_cards_share_one_control_sweep() {
+    for (kind, first, second, expected) in [
+        ("dc", ".dc v1 0 1 0.5", ".dc v1 0 0.5 0.25", [0.75, 0.25]),
+        ("tran", ".tran 1n 2n", ".tran 2n 4n", [0.75, 0.5]),
+    ] {
+        let deck = format!(
+            "guarded {kind}
+.param k=1
+V1 a 0 1
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list 1 3
+.if (k>2)
+{second}
+.else
+{first}
+.endif
+.control
+run
+meas {kind} m max v(b)
+print m
+wrdata w.txt v(b)
+.endc
+.end"
+        );
+        both_modes(&deck, |b, out| {
+            assert_eq!(printed(out, "m"), expected);
+            assert_eq!(printed(out, ".meas m"), expected);
+            let rows = b.numbers("w.txt");
+            assert_eq!(rows.len(), 12);
+            assert_eq!([rows[5], rows[11]], expected);
+        });
+        // Revisit the first arm, with a second same-kind card in each
+        // selection. Only the last analysis of each point is current.
+        let repeated = deck
+            .replace("list 1 3", "list 1 3 1")
+            .replace(".if (k>2)", &format!("{first}\n.if (k>2)"));
+        both_modes(&repeated, |b, out| {
+            assert_eq!(printed(out, "m"), [expected[0], expected[1], expected[0]]);
+            assert_eq!(b.numbers("w.txt").len(), 18);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_keeps_ac_current_when_only_one_arm_has_tran() {
+    for (grid, expected) in [("1 3", [1.5, 1.5, 1., 1.]), ("3 1", [1., 1., 1.5, 1.5])] {
+        let deck = format!(
+            "unequal ac arms
+.param k=1
+V1 a 0 dc 1 ac 2
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list {grid}
+.if (k>2)
+.tran 2n 4n
+.ac lin 2 300 400
+.else
+.ac lin 2 100 200
+.endif
+.control
+run
+meas tran peak max v(b)
+print real(v(b))
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            assert_eq!(printed(out, ".meas peak"), [0.5]);
+            assert_eq!(printed(out, "real(v(b))"), expected);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_pairs_the_last_tran_in_unequal_arms() {
+    // The ramp reaches 0.5 V on the extra transient, 1.5 V and 2 V
+    // on the two final transients. Only the latter belong to the sweep.
+    for (grid, peaks, times) in [
+        ("1 3", [1.5, 2.], [0., 1e-9, 2e-9, 0., 2e-9, 4e-9]),
+        ("3 1", [2., 1.5], [0., 2e-9, 4e-9, 0., 1e-9, 2e-9]),
+    ] {
+        let deck = format!(
+            "unequal tran arms
+.param k=1
+V1 a 0 pwl(0 0 4n 4)
+R1 a b 1k
+R2 b 0 {{3k/k}}
+.step param k list {grid}
+.if (k>2)
+.tran 1n 1n
+.tran 2n 4n
+.else
+.tran 1n 2n
+.endif
+.control
+run
+meas tran peak max v(b)
+print time
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            assert_eq!(printed(out, ".meas peak"), peaks);
+            assert_eq!(printed(out, "time"), times);
+        });
+    }
+}
+
+#[test]
+fn issue_1399_shared_run_keeps_the_transient_current_after_four() {
+    let deck = "guarded Fourier analysis
+.param k=1
+V1 a 0 sin(0 1 1meg)
+R1 a b 1k
+R2 b 0 {3k/k}
+.step param k list 1 3 1
+.if (k>2)
+.tran 25n 2u
+.else
+.tran 10n 2u
+.endif
+.four 1meg v(b)
+.control
+run
+meas tran peak max v(b)
+print time[1]
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(b))"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, ".meas peak"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, "time[1]"), [10e-9, 25e-9, 10e-9]);
+    });
+}
+
+#[test]
+fn issue_1399_guarded_run_preserves_plot_and_raw_order_across_kinds() {
+    let deck = "guarded tran and ac
+.param k=1
+V1 a 0 dc 1 ac 2
+R1 a b 1k
+R2 b 0 {3k/k}
+.step param k list 1 3 1
+.if (k>2)
+.tran 2n 4n
+.ac lin 2 300 400
+.else
+.tran 1n 2n
+.ac lin 2 100 200
+.endif
+.control
+run
+meas tran peak max v(b)
+print real(v(b))
+setplot tran3
+print v(b)
+setplot ac2
+print frequency
+setplot tran2
+print time
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        // run leaves the last AC sweep current, including after meas tran.
+        assert_eq!(printed(out, ".meas peak"), [0.75, 0.5, 0.75]);
+        assert_eq!(printed(out, "real(v(b))"), [1.5, 1.5, 1., 1., 1.5, 1.5]);
+        assert_eq!(printed(out, "v(b)"), [0.75; 3]);
+        assert_eq!(printed(out, "frequency"), [300., 400.]);
+        assert_eq!(printed(out, "time"), [0., 2e-9, 4e-9]);
+    });
+    let b = Bench::new();
+    b.run(deck);
+    let bytes = fs::read(b.0.join("bench.raw")).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    let kinds: Vec<_> = raw
+        .lines()
+        .filter_map(|line| line.strip_prefix("Plotname: "))
+        .collect();
+    assert_eq!(kinds, ["Transient Analysis", "AC Analysis"].repeat(3));
 }
 
 #[test]
@@ -2555,4 +3018,1165 @@ print const.flag
         assert_eq!(printed(out, "v(out)"), [3., 3.]);
         assert_eq!(printed(out, "const.flag"), [0.]);
     });
+}
+
+#[test]
+fn issue_1386_plot_suffix_advances_on_name_collision_across_analyses() {
+    let b = Bench::new();
+    b.run(
+        "mixed plots
+v1 in 0 dc 1
+r1 in out 1k
+r2 out 0 1k
+.control
+op
+alter r2 = 3k
+op
+dc v1 0 1 0.5
+alter r2 = 9k
+dc v1 0 1 0.5
+let first = dc2.v(out)[2]
+echo $&first > value
+echo $curplot > names
+set curplot=new
+echo $curplot >> names
+destroy all
+dc v1 0 1 0.5
+echo $curplot >> names
+.endc
+.end",
+    );
+    assert_eq!(b.numbers("value"), [0.75]);
+    assert_eq!(
+        b.read("names").lines().collect::<Vec<_>>(),
+        ["dc3", "unknown3", "dc1"]
+    );
+}
+
+#[test]
+fn issue_1388_mixed_control_edits_apply_to_the_next_analysis() {
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=1k tc1=10m
+r2 (out 0) resistor r=1k
+simulator lang=spice
+.control
+op
+print v(out)
+alter r2 = 4k
+op
+print v(out)
+reset
+alter v1 = 4
+op
+print v(out)
+reset
+option temp=77
+op
+print v(out)
+.endc";
+    both_modes(deck, |_, out| {
+        let values = printed(out, "v(out)");
+        assert_eq!(values.len(), 4, "{out}");
+        for (got, want) in values.into_iter().zip([0.5, 0.8, 2., 0.4]) {
+            assert!((got - want).abs() < 1e-12, "{out}");
+        }
+    });
+    let b = Bench::new();
+    success(
+        b.command(deck)
+            .args(["compat", "bench.sp"])
+            .output()
+            .unwrap(),
+    );
+    let bad = b
+        .command(&deck.replace("alter r2", "alter nosuch"))
+        .arg("bench.sp")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(3), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("nosuch"));
+}
+
+#[test]
+fn issue_1389_control_edits_override_case_and_conditional_cards() {
+    let diode = "model edits
+v1 in 0 dc 1
+r1 in out 1k
+d1 out 0 dm";
+    for (model, commands, overlay) in [
+        (
+            ".model dm d is=1e-14",
+            "",
+            ".alter leaky\n.model dm d is=1e-12",
+        ),
+        (
+            ".param hot=1\n.if (hot)\n.model dm d is=1e-12\n.else\n.model dm d is=1e-14\n.endif",
+            "alterparam hot=0\nreset\naltermod dm is=1e-10\nop\nprint v(out)",
+            "",
+        ),
+    ] {
+        let deck = format!("{diode}\n{model}\n.control\naltermod dm is=1e-10\nop\nprint v(out)\n{commands}\n.endc\n{overlay}\n.end");
+        both_modes(&deck, |_, out| {
+            let bias = printed(out, "v(out)");
+            assert_eq!(bias.len(), 2, "{out}");
+            assert!((bias[0] - 0.403528).abs() < 1e-6, "{out}");
+            assert_eq!(bias[0].to_bits(), bias[1].to_bits(), "{out}");
+        });
+    }
+    for (command, card, expected) in [
+        ("option temp=50", ".temp 85", 1.23 / 2.23),
+        ("option rshunt=1k", ".options rshunt=500", 1. / 3.),
+    ] {
+        let deck = format!(
+            "case options
+v1 in 0 dc 1
+r1 in out 1k
+r2 out 0 1k tc1=10m
+.control
+{command}
+op
+print v(out)
+.endc
+.alter local
+{card}
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            let values = printed(out, "v(out)");
+            assert_eq!(values.len(), 2, "{out}");
+            assert!(values.iter().all(|v| (v - expected).abs() < 1e-12), "{out}");
+        });
+    }
+}
+
+#[test]
+fn issue_1390_structural_control_binds_each_analysis_and_sweep_point() {
+    let deck = |circuit, analyses, commands| {
+        format!(
+            "simulator lang=spectre
+parameters rr=1k
+{circuit}
+r1 (in out) resistor r=rr
+if (rr > 1500) {{ r9 (out 0) resistor r=1k }}
+{analyses}
+simulator lang=spice
+.control
+{commands}
+.endc"
+        )
+    };
+    let op = deck(
+        "v1 (in 0) vsource type=sine dc=1 sinedc=0.2 ampl=0.5 freq=10k
+r2 (out 0) resistor r=1k",
+        "",
+        "op\nprint v(out)",
+    );
+    both_modes(&op, |_, out| assert_eq!(printed(out, "v(out)"), [0.5]));
+    let ac = deck(
+        "v1 (in 0) vsource type=pulse dc=2 val0=0 val1=1 delay=1u period=10u width=5u mag=1
+D1 (out 0) dd
+model dd diode is=1e-14",
+        "",
+        "ac lin 1 1k 1k\nprint vm(out)",
+    );
+    both_modes(&ac, |_, out| {
+        assert!((printed(out, "vm(out)")[0] - 0.01897).abs() < 1e-5, "{out}");
+    });
+    for analyses in [
+        "s1 sweep param=rr values=[1k 2k] {\nd1 dc\n}",
+        "s1 sweep param=rr values=[1k 2k] {\na1 ac start=1k stop=10k dec=1\nd1 dc\n}",
+        "d1 dc\nal alter param=rr value=2k\nd2 dc",
+    ] {
+        let input = deck(
+            "v1 (in 0) vsource dc=1 mag=1\nr2 (out 0) resistor r=1k",
+            analyses,
+            "run\nprint v(out)",
+        );
+        both_modes(&input, |_, out| {
+            let values = printed(out, "v(out)");
+            assert!((values.last().unwrap() - 0.2).abs() < 1e-12, "{out}");
+            assert_eq!(out.matches("op  1 point").count(), 2, "{out}");
+            if analyses.contains("a1 ac") {
+                assert_eq!(out.matches("ac  2 points").count(), 2, "{out}");
+            }
+            if analyses.starts_with("s1") {
+                assert_eq!(values.len(), 2, "{out}");
+                assert_eq!(values[0], 0.5, "{out}");
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1391_inherited_control_files_keep_previous_cases() {
+    let deck = "case output
+.param rr=1k
+v1 in 0 dc 1
+r1 in out {rr}
+r2 out 0 1k
+.control
+op
+wrdata a.txt v(in)
+write a.raw v(in)
+echo replaced > e.txt
+wrdata a.txt v(out)
+write a.raw v(out)
+echo v = $&v(out) > e.txt
+print v(out) > p.txt
+.endc
+.alter one
+.param rr=3k
+.alter two
+.param rr=9k
+.control
+op
+echo own $&v(out)
+.endc
+.end";
+    both_modes(deck, |b, out| {
+        assert!(out.contains("own 0.1"), "{out}");
+        assert_eq!(b.read("e.txt"), "v = 0.5\nv = 0.25\n");
+        assert_eq!(printed(&b.read("p.txt"), "v(out)"), [0.5, 0.25]);
+        assert_eq!(b.numbers("a.txt"), [1., 0.5, 1., 0.25]);
+        let raw = fs::read(b.0.join("a.raw")).unwrap();
+        assert_eq!(raw.windows(9).filter(|w| *w == b"Plotname:").count(), 2);
+    });
+}
+
+#[test]
+fn issue_1429_signed_exponents_match_live_sources_in_passives_par_and_let() {
+    let b = Bench::new();
+    let bias = "signed exponents\nVx x 0 -1.5\nR0 x 0 1k";
+    let law = "2^-v(x)^2";
+    let expected = 2f64.powf(-2.25);
+    check_measurements(
+        &format!(
+            "{bias}
+I1 0 out 1m
+R1 out 0 R='1k*{law}'
+.tran 1n 2n
+.meas tran resistance find v(out) at=1n
+.meas tran expression find par('{law}') at=1n
+.end"
+        ),
+        false,
+        &[(0, "resistance", expected), (0, "expression", expected)],
+    );
+    b.run(&format!(
+        "{bias}\n.control\nop\nlet a={law}\necho $&a > result\n.endc\n.end"
+    ));
+    assert!((b.numbers("result")[0] - expected).abs() < 1e-12);
+    let ac = |expr: &str| {
+        let deck = format!(
+            "{bias}
+I1 0 c ac 1
+R1 c 0 1g
+C1 c 0 C='1p*{expr}'
+I2 0 l ac 1
+L1 l 0 L='1u*{expr}'
+.ac lin 1 1meg 1meg
+.print ac vm(c) vm(l)
+.end"
+        );
+        success(
+            b.command(&deck)
+                .args(["bench.sp", "-o", "cl.csv"])
+                .output()
+                .unwrap(),
+        );
+        b.read("cl.csv")
+    };
+    assert_eq!(ac("2**-v(x)^2"), ac("2^(-(v(x)^2))"));
+}
+
+#[test]
+fn issue_1454_control_device_measurements_match_accepted_card_readings() {
+    let b = Bench::new();
+    let circuit = "edge
+V1 a 0 PULSE(0 5 1.03u 10n 10n 2u 5u)
+V2 a b 0
+R1 b c 100
+C1 c 0 100p
+M1 d c 0 0 nm W=10u L=1u
+Vd dd 0 5
+V3 dd d 0
+.model nm NMOS(level=1 vto=0.6 kp=2e-4)
+.save all @r1[i] @r1[p] @m1[id]
+.tran 0.1u 5u";
+    let commands = "meas tran peak max @r1[i]
+meas tran charge integ @r1[i] from=0 to=2u
+meas tran drain find @m1[id] at=1.045u
+meas tran power max @r1[p]";
+    let cards = b.run(&format!(
+        "{circuit}\n{}\n.end",
+        commands.replace("meas ", ".meas ")
+    ));
+    assert!(printed(&cards, ".meas peak")[0] > 0.031);
+    both_modes(
+        &format!("{circuit}\n.control\nrun\n{commands}\n.endc\n.end"),
+        |_, out| {
+            for name in ["peak", "charge", "drain", "power"] {
+                let label = format!(".meas {name}");
+                assert_eq!(printed(out, &label), printed(&cards, &label), "{out}");
+            }
+        },
+    );
+}
+
+#[test]
+fn issue_1454_named_and_inline_probes_see_pulses_between_print_samples() {
+    let deck = "coarse grid
+v1 in 0 pwl(0 0 1.03u 0 1.04u 5 1.06u 5 1.07u 0)
+r1 in out1 1k
+r2 out1 x 1k
+v2 x 0 0
+r3 in out2 1k
+r4 out2 0 3k
+r5 in out3 3k
+r6 out3 0 1k
+.control
+tran 0.1u 5u
+set target=out3
+meas tran late max v($target)
+foreach n out1 out2
+  meas tran var_$n max v($n)
+end
+meas tran branch max v2#branch
+meas tran bare max out1
+meas tran quoted max 'v(out1)'
+meas tran plot max tran1.v(out1)
+meas tran diff max v(in)-v(out1)
+let sampled=v(out1)
+meas tran grid max sampled
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        for (key, expected) in [
+            ("late", 1.25),
+            ("var_out1", 2.5),
+            ("var_out2", 3.75),
+            ("branch", 0.0025),
+            ("bare", 2.5),
+            ("quoted", 2.5),
+            ("plot", 2.5),
+            ("diff", 2.5),
+            ("grid", 0.),
+        ] {
+            assert_eq!(printed(out, &format!(".meas {key}")), [expected], "{out}");
+        }
+    });
+}
+
+#[test]
+fn issue_1454_scalar_let_and_const_broadcast_between_print_samples() {
+    let deck = "narrow pulse
+V1 in 0 pwl(0 0 1.03u 0 1.04u 5 1.06u 5 1.07u 0)
+R1 in 0 1k
+.control
+let gain=3
+tran 0.1u 5u
+let k=2
+meas tran pk max v(in)*k
+meas tran scaled max gain*v(in)
+meas tran qualified max v(in)*const.gain
+let single=unitvec(1)
+meas tran indexed max v(in)*single
+let sampled=v(in)
+meas tran grid max sampled*k
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [10.], "{out}");
+        assert_eq!(printed(out, ".meas scaled"), [15.], "{out}");
+        assert_eq!(printed(out, ".meas qualified"), [15.], "{out}");
+        assert_eq!(printed(out, ".meas indexed"), [5.], "{out}");
+        assert_eq!(printed(out, ".meas grid"), [0.], "{out}");
+    });
+}
+
+#[test]
+fn issue_1454_accepted_expressions_start_at_tstart() {
+    let deck = "exclude startup
+V1 in 0 pwl(0 10 1m 10 1.5m 1)
+R1 in 0 1k
+.control
+tran 1u 3m 2m
+meas tran pk max v(in)*2
+meas tran area integ v(in)*2
+meas tran slope max deriv(v(in))
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [2.], "{out}");
+        assert_eq!(printed(out, ".meas area"), [0.002], "{out}");
+        assert_eq!(printed(out, ".meas slope"), [0.], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_expands_foreach_probes_after_tran() {
+    let deck = "choose a divider
+V1 in 0 sin(0 1 1k)
+R1 in out1 1k
+R2 out1 0 1k
+R3 in out2 1k
+R4 out2 0 3k
+.control
+tran 1u 3m
+foreach n out1 out2
+  fourier 1k v($n)
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(out1))"), [0.5], "{out}");
+        assert_eq!(printed(out, "h1(v(out2))"), [0.75], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_uses_late_set_on_the_selected_plot() {
+    let deck = "change the selection
+V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.control
+set n=in
+tran 1u 3m
+alter r2=3k
+tran 1u 3m
+set n=out
+set freq=1k
+four $freq v($n)
+setplot tran1
+set ref=in
+fourier 1k v($n) v($ref,$n)
+meas tran pk max v(out)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(out))"), [0.75, 0.5], "{out}");
+        assert_eq!(printed(out, "h1(v(in,out))"), [0.5], "{out}");
+        assert_eq!(printed(out, ".meas pk"), [0.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_uses_the_measured_period_of_each_transient() {
+    let deck = "measure the tone after a coarse print run
+.param hz=1k
+V1 in 0 sin(0 1 {hz})
+R1 in out 1k
+R2 out 0 1k
+.step param hz list 1k 2k
+.control
+tran 1m 4m
+meas tran per trig v(out) val=0 rise=1 targ v(out) val=0 rise=2
+let f0 = 1/per
+alter r2=3k
+fourier $&f0 v(out)
+print length(v(out))
+.endc
+.end";
+    let cases = deck
+        .replace(".step param hz list 1k 2k", "")
+        .replace(".endc\n.end", ".endc\n.alter faster\n.param hz=2k\n.end");
+    for input in [deck, &cases] {
+        both_modes(input, |_, out| {
+            assert_eq!(printed(out, "length(v(out))"), [5., 5.], "{out}");
+            let periods = printed(out, ".meas per");
+            let peaks = printed(out, "h1(v(out))");
+            assert_eq!(periods.len(), 2, "{out}");
+            assert_eq!(peaks.len(), 2, "{out}");
+            for (i, period) in [0.001, 0.0005].into_iter().enumerate() {
+                assert!((periods[i] - period).abs() < 1e-10, "{out}");
+                assert!((peaks[i] - 0.5).abs() < 1e-6, "{out}");
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1460_late_frequencies_clip_the_dense_trace_to_the_final_period() {
+    let deck = "two print samples, both at zero crossings
+V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.control
+tran 1m 3m 2m
+set n=out
+foreach freq 1k 2k
+  fourier $freq v($n) i(v1)
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        // The second window covers only the negative half-cycle.
+        let pi = std::f64::consts::PI;
+        for (key, expected) in [
+            ("h0(v(out))", [0., -1. / pi]),
+            ("h1(v(out))", [0.5, 2. / (3. * pi)]),
+            ("h1(i(v1))", [0.0005, 2e-3 / (3. * pi)]),
+        ] {
+            let actual = printed(out, key);
+            assert_eq!(actual.len(), 2, "{out}");
+            for (value, reference) in actual.into_iter().zip(expected) {
+                assert!(
+                    (value - reference).abs() < 1e-7 * expected[1].abs(),
+                    "{out}"
+                );
+            }
+        }
+    });
+    let err = Bench::new().fail(&deck.replace("freq 1k 2k", "freq 500"));
+    assert!(err.contains("complete fundamental period"), "{err}");
+}
+
+#[test]
+fn issue_1460_fourier_uses_selected_transient_after_edits_and_reset() {
+    let deck = "stored divider
+v1 in 0 sin(0 1 1k)
+r1 in out 1k
+r2 out 0 1k
+.control
+tran 1u 3m 0 1u
+alter r2=3k
+fourier 1k v(out)
+meas tran pk max v(out)
+tran 1u 3m 0 1u
+reset
+set temp=100
+fourier 1k v(out)
+setplot tran1
+fourier 1k v(out)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [0.5]);
+        assert_eq!(printed(out, "h1(v(out))"), [0.5, 0.75, 0.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_keeps_all_stepped_plots_for_later_commands() {
+    let deck = "stepped divider
+.param rr=1k
+V1 in 0 sin(0 1 10k)
+R1 in out {rr}
+R2 out 0 1k
+.step param rr list 1k 3k
+.save v(out)
+.control
+tran 1u 200u
+alter r2=3k
+fourier 10k v(out)
+meas tran pk max v(out)
+let m=maximum(v(out))
+print m
+wrdata step.txt v(out)
+.endc
+.end";
+    let cases = deck
+        .replace(".step param rr list 1k 3k", "")
+        .replace(".endc\n.end", ".endc\n.alter load\n.param rr=3k\n.end");
+    for input in [deck, &cases] {
+        both_modes(input, |b, out| {
+            for key in [".meas pk", "m", "h1(v(out))"] {
+                assert_eq!(printed(out, key), [0.5, 0.25], "{out}");
+            }
+            assert_eq!(b.read("step.txt").lines().count(), 402);
+        });
+    }
+}
+
+#[test]
+fn issue_1461_source_alias_cannot_hide_a_supply_variable() {
+    let deck = "voltage gain
+vin in 0 dc 0.5
+r1 in out 1k
+r2 out 0 1k
+.control
+let vin = 2
+alter vin = vin
+op
+let gain = v(out)/vin
+print vin gain i(vin) vin#branch op1.vin
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "vin"), [2.], "{out}");
+        assert_eq!(printed(out, "gain"), [0.5]);
+        for branch in ["i(vin)", "vin#branch", "op1.vin"] {
+            assert_eq!(printed(out, branch), [-1e-3]);
+        }
+    });
+}
+
+#[test]
+fn issue_1461_supply_loop_advances_across_operating_points() {
+    let deck = r#"supply loop
+vdd vcc 0 dc 0
+r1 vcc out 1k
+r2 out 0 1k
+.control
+let vdd = 1
+while vdd < 3.5
+alter vdd = vdd
+op
+echo "vdd $&vdd vcc $&v(vcc)"
+let vdd = vdd + 1
+end
+.endc
+.end"#;
+    both_modes(deck, |_, out| {
+        let rows: Vec<_> = out.lines().filter(|s| s.starts_with("vdd ")).collect();
+        assert_eq!(rows, ["vdd 1 vcc 1", "vdd 2 vcc 2", "vdd 3 vcc 3"]);
+    });
+}
+
+#[test]
+fn issue_1476_unset_units_restores_trig_and_mode_specific_phase() {
+    let deck = "phase
+V1 in 0 AC 1
+R1 in out 1k
+C1 out 0 1n
+.control
+ac lin 1 159154.943091895 159154.943091895
+set units=degrees
+print vp(out)
+unset UNITS
+let pf = cos(pi/3)
+print pf
+if pf < 0.8
+echo LOW
+end
+print vp(out)
+.endc
+.end";
+    let b = Bench::new();
+    for (output, phase) in [
+        (
+            success(b.command(deck).arg("bench.sp").output().unwrap()),
+            -45.,
+        ),
+        (b.run(deck), -std::f64::consts::FRAC_PI_4),
+    ] {
+        assert!((printed(&output, "pf")[0] - 0.5).abs() < 1e-12, "{output}");
+        assert!(output.contains("LOW\n"), "{output}");
+        let phases = printed(&output, "vp(out)");
+        assert_eq!(phases.len(), 2);
+        assert!((phases[0] + 45.).abs() < 1e-10 && (phases[1] - phase).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn issue_1477_all_reads_hyphenated_sensitivities_literally() {
+    let deck = "sensitivity
+V1 in 0 1
+R1 in out 1k
+R1-2 out 0 1k
+.control
+sens v(out)
+print all > values
+wrdata table all
+set filetype=ascii
+write signals.raw all
+let difference = r1-2
+print difference
+.endc
+.end";
+    both_modes(deck, |b, out| {
+        let raw = b.read("signals.raw");
+        let (header, data) = raw.split_once("Values:").unwrap();
+        assert!(header.contains("\tr1-2\t"), "{header}");
+        for value in [
+            printed(&b.read("values"), "r1-2")[0],
+            *b.numbers("table").last().unwrap(),
+            data.split_whitespace().last().unwrap().parse().unwrap(),
+        ] {
+            assert!((value - 2.5e-4).abs() < 1e-15, "{value}");
+        }
+        assert!((printed(out, "difference")[0] + 2.00025).abs() < 1e-14);
+    });
+}
+
+#[test]
+fn issue_1477_parameter_sweep_axis_in_all_and_expressions() {
+    let deck = "simulator lang=spectre
+parameters rp=1k
+v1 (in 0) vsource dc=1
+r1 (in out) resistor r=rp
+r2 (out 0) resistor r=1k
+d1 dc param=rp start=1k stop=3k step=1k
+simulator lang=spice
+.control
+run
+print all > values
+let g = v(out)*param-sweep
+print g
+.endc";
+    both_modes(deck, |b, out| {
+        assert_eq!(
+            printed(&b.read("values"), "param-sweep"),
+            [1000., 2000., 3000.]
+        );
+        let g = printed(out, "g");
+        assert_eq!(g.len(), 3);
+        for (value, expected) in g.iter().zip([500., 2000. / 3., 750.]) {
+            assert!((value - expected).abs() < 1e-10, "{out}");
+        }
+    });
+}
+
+#[test]
+fn issue_1478_setscale_and_unlet_apply_to_each_live_plot() {
+    for cases in [".step param rr list 1k 3k", ".alter load\n.param rr=3k"] {
+        let deck = format!(
+            "divider
+.param rr=1k
+V1 in 0 1
+R1 in out {{rr}}
+R2 out 0 1k
+.control
+op
+setscale out
+wrdata currents i(v1)
+dc v1 0 1 0.5
+let tmp = v(out)*1000
+let mv = tmp*2
+unlet tmp
+wrdata values all
+.endc
+{cases}
+.end"
+        );
+        both_modes(&deck, |b, _| {
+            assert_eq!(b.numbers("currents"), [0.5, -0.0005, 0.25, -0.00025]);
+            let values = b.read("values");
+            assert_eq!(values.lines().count(), 6);
+            for (row, mv) in values.lines().zip([0., 500., 1000., 0., 250., 500.]) {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                assert_eq!(fields.len(), 8, "{row}");
+                assert_eq!(fields[7].parse::<f64>().unwrap(), mv);
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1478_destroy_respects_sweep_and_explicit_selection() {
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.step R2 list 1k 3k
+.control
+op
+destroy
+setplot op1
+print v(out)
+.endc
+.end";
+    let err = Bench::new().fail(deck);
+    assert!(err.contains("unknown plot op1"), "{err}");
+    for command in ["destroy op2", "setplot op2\ndestroy"] {
+        both_modes(&deck.replace("destroy", command), |_, out| {
+            assert_eq!(printed(out, "v(out)"), [0.5]);
+        });
+    }
+}
+
+#[test]
+fn issue_1481_measurement_thresholds_expand_on_the_measured_plot() {
+    let deck = "half ramp
+.param rr=1k
+V1 in 0 pwl(0 0 10u 1)
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 1k 3k
+.control
+tran 0.1u 10u
+let half = maximum(v(out))/2
+meas tran t50 when v(out)=$&half
+print t50
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        let times = printed(out, "t50");
+        assert_eq!(times.len(), 2);
+        assert!(times.iter().all(|t| (t - 5e-6).abs() < 1e-15), "{out}");
+    });
+}
+
+#[test]
+fn issue_1481_output_substitutions_and_append_are_per_destination() {
+    let deck = "one file per plot
+.param rr=1k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 {rr}
+.step param rr list 1k 3k
+.control
+op
+let bias = v(out)
+set filetype=ascii
+wrdata w_op2.txt v(in)
+write op2.raw v(in)
+wrdata w_$curplot.txt v(out)+$&bias
+write $curplot.raw v(out)+$&bias
+wrdata shared.txt v(out)+$&bias
+.endc
+.end";
+    both_modes(deck, |b, _| {
+        assert_eq!(b.numbers("shared.txt"), [1., 1., 1., 1.5]);
+        for (plot, value) in [("op1", 1.), ("op2", 1.5)] {
+            assert_eq!(b.numbers(&format!("w_{plot}.txt")), [1., value]);
+            let raw = b.read(&format!("{plot}.raw"));
+            assert_eq!(raw.matches("Values:").count(), 1, "{raw}");
+            assert_eq!(
+                raw.split_whitespace()
+                    .last()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap(),
+                value
+            );
+        }
+    });
+}
+
+#[test]
+fn issue_1482_alter_overrides_direct_element_steps_until_reset() {
+    for (axis, edit, alias, swept, first, second) in [
+        (
+            "R2 list 1k 3k",
+            "r2 = 9k",
+            "@r2[resistance] = 4k",
+            [0.5, 0.75],
+            0.9,
+            0.8,
+        ),
+        ("V1 list 1 2", "v1 = 10", "@v1[dc] = 4", [0.5, 1.], 5., 2.),
+    ] {
+        let deck = format!(
+            "direct element step
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.step {axis}
+.control
+op
+print v(out)
+alter {edit}
+op
+print v(out)
+alter {alias}
+op
+print v(out)
+reset
+op
+print v(out)
+.endc
+.end"
+        );
+        both_modes(&deck, |_, out| {
+            let [a, b] = swept;
+            let expected = [a, b, first, first, second, second, a, b];
+            let values = printed(out, "v(out)");
+            assert_eq!(values.len(), expected.len(), "{out}");
+            for (value, reference) in values.iter().zip(expected) {
+                assert!((value - reference).abs() < 1e-14, "{out}");
+            }
+        });
+    }
+    // Editing the AC magnitude must leave the stepped DC bias intact.
+    let deck = "separate source fields
+V1 in 0 dc 1 ac 1
+R1 in 0 1k
+.step V1 list 1 2
+.control
+alter v1 ac = 3
+op
+print v(in)
+.endc
+.end";
+    both_modes(deck, |_, out| assert_eq!(printed(out, "v(in)"), [1., 2.]));
+}
+
+#[test]
+fn issue_1482_altermod_does_not_override_a_same_named_device_step() {
+    let deck = "separate model and device edits
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.model r2 R r=2k
+R3 in tap 1k
+R4 tap 0 r2
+.step R2 list 1k 3k
+.control
+altermod r2 r=4k
+op
+print v(out) v(tap)
+alter r2=9k
+altermod r2 r=1k
+op
+print v(out) v(tap)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "v(out)"), [0.5, 0.75, 0.9, 0.9]);
+        assert_eq!(printed(out, "v(tap)"), [0.8, 0.8, 0.5, 0.5]);
+    });
+}
+
+#[test]
+fn issue_1481_meas_expands_on_active_ac_before_reading_tran() {
+    for commands in [
+        ".control\ntran 0.1u 10u\nac lin 2 1 2",
+        ".tran 0.1u 10u\n.ac lin 2 1 2\n.control\nrun",
+        ".tran 0.1u 10u\n.ac lin 2 1 2\n.control",
+    ] {
+        for shadow in ["", "let tran1.thr = 0.1"] {
+            let deck = format!(
+                "active threshold
+V1 in 0 dc 0 ac 1 pwl(0 0 10u 1)
+R1 in 0 1k
+{commands}
+{shadow}
+let thr = 0.5
+meas tran t_$curplot when v(in)=$&thr
+print t_ac1
+echo $curplot
+.endc
+.end"
+            );
+            success(
+                Bench::new()
+                    .command(&deck)
+                    .args(["compat", "bench.sp"])
+                    .output()
+                    .unwrap(),
+            );
+            both_modes(&deck, |_, out| {
+                assert!(out.lines().any(|line| line == "ac1"), "{out}");
+                assert!((printed(out, "t_ac1")[0] - 5e-6).abs() < 1e-15, "{out}");
+            });
+        }
+    }
+}
+
+#[test]
+fn issue_1481_let_updates_each_measured_value_before_const() {
+    let deck = "scale crossing times to microseconds
+.param level=1
+V1 in 0 pwl(0 0 10u {level})
+R1 in 0 1k
+.control
+let t1 = 0
+tran 0.1u 10u
+meas tran t1 when v(in)=0.5
+let t1 = t1*1e6
+print t1
+print const.t1
+.endc
+.end";
+    let stepped = deck.replace(".control", ".step param level list 1 2 4\n.control");
+    for (input, expected) in [(deck, &[5.][..]), (stepped.as_str(), &[5., 2.5, 1.25][..])] {
+        both_modes(input, |_, out| {
+            let times = printed(out, "t1");
+            assert_eq!(times.len(), expected.len(), "{out}");
+            for (time, reference) in times.iter().zip(expected) {
+                assert!((time - reference).abs() < 1e-12, "{out}");
+            }
+            assert_eq!(printed(out, "const.t1"), [0.]);
+        });
+    }
+}
+
+#[test]
+fn issue_1481_cross_analysis_results_follow_original_sweep_points() {
+    let deck = "one threshold per AC plot
+.param level=0.2
+.step param level list 0.2 0.5 0.8
+V1 in 0 dc 0 ac 1 pwl(0 0 10u 1)
+R1 in 0 1k
+.control
+tran 0.1u 10u
+let thr = 0.1
+ac lin 2 1 2
+let thr = level
+meas tran t1 when v(in)=$&thr
+measure tran t2 find v(in) at=$&t1
+print t1 t2
+.endc
+.end";
+    for batch in [false, true] {
+        check_measurements(
+            deck,
+            batch,
+            &[
+                (0, "t1", 2e-6),
+                (0, "t2", 0.2),
+                (1, "t1", 5e-6),
+                (1, "t2", 0.5),
+                (2, "t1", 8e-6),
+                (2, "t2", 0.8),
+            ],
+        );
+    }
+    both_modes(deck, |_, out| {
+        let times = printed(out, "t1");
+        let levels = printed(out, "t2");
+        assert_eq!((times.len(), levels.len()), (3, 3), "{out}");
+        for (i, expected) in [0.2, 0.5, 0.8].into_iter().enumerate() {
+            assert!((times[i] - expected * 1e-5).abs() < 1e-15, "{out}");
+            assert!((levels[i] - expected).abs() < 1e-12, "{out}");
+        }
+    });
+    // The first AC plot is gone and the second transient is gone. The
+    // remaining third plots must still pair, even with holes on both sides.
+    let sparse = deck
+        .replace("meas tran", "destroy ac1\ndestroy tran2\nmeas tran")
+        .replace("print t1 t2", "print ac3.t2");
+    check_measurements(&sparse, true, &[(0, "t2", 0.1), (2, "t2", 0.8)]);
+    let ac_only = deck.replace("let thr = 0.1\n", "");
+    let selected = ac_only.replace("meas tran", "setplot ac2\nmeas tran");
+    // A row present only in the transient never had an AC sibling.
+    let rows = ac_only
+        .replace(
+            ".step param level list 0.2 0.5 0.8",
+            ".data levels level\n0.5\n0.8\n0.2\n.enddata",
+        )
+        .replace("tran 0.1u 10u", "tran 0.1u 10u sweep data=levels")
+        .replace("let thr = level", "let thr = 0.5");
+    for (input, point, skipped) in [(&selected, 1, [0, 2]), (&rows, 0, [1, 2])] {
+        for batch in [false, true] {
+            for report in
+                check_measurements(input, batch, &[(point, "t1", 5e-6), (point, "t2", 0.5)])
+            {
+                for run in skipped {
+                    let measurements = &report["runs"].array()[run]["measurements"];
+                    assert!(
+                        matches!(measurements, json::Json::Object(m) if !m.contains_key("t1")),
+                        "run {run}: {measurements:?}"
+                    );
+                }
+            }
+        }
+    }
+    let initialized = deck.replace(".control", ".control\nlet t1=0");
+    check_measurements(
+        &initialized,
+        true,
+        &[(0, "t2", 0.2), (1, "t2", 0.5), (2, "t2", 0.8)],
+    );
+    let cases = deck
+        .replace(".step param level list 0.2 0.5 0.8", "")
+        .replace(".endc", ".endc\n.alter high\n.param level=0.8");
+    check_measurements(&cases, true, &[(0, "t2", 0.2), (1, "t2", 0.8)]);
+}
+
+#[test]
+fn issue_1481_destroy_preserves_the_step_index_of_rebuilt_dc_curves() {
+    let deck = "rebuilt dc and live op
+.param pick=1k
+.step param pick list 1k 2k 3k
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+dc R1 1k 3k 1k
+let at_r = 3k
+op
+let at_r = pick
+destroy op1
+destroy dc3
+meas dc sample find v(out) at=$&at_r
+print op2.sample
+.endc
+.end";
+    // DC1 falls back to its own 3k limit. DC2 must still find OP2's 2k.
+    check_measurements(deck, true, &[(0, "sample", 0.25), (1, "sample", 1. / 3.)]);
+}
+
+#[test]
+fn issue_1481_unresolved_result_clears_the_active_copy() {
+    let deck = "stale measurement
+V1 in 0 dc 0 ac 1 pwl(0 0 10u 1)
+R1 in 0 1k
+.control
+tran 0.1u 10u
+ac lin 2 1 2
+meas tran t1 when v(in)=0.5
+meas tran t1 when v(in)=2
+echo $&t1 > stale
+.endc
+.end";
+    let b = Bench::new();
+    let err = b.fail(deck);
+    assert!(err.contains("unknown vector t1 in ac1"), "{err}");
+    assert!(!b.0.join("stale").exists());
+}
+
+#[test]
+fn issue_1481_multiword_meas_prefix_keeps_per_point_substitutions() {
+    // No print sample sees this pulse. The expanded prefix must bind the
+    // native probe before solving, just like a literal "meas tran".
+    let deck = r#"measurement prefix
+.param level=0.2
+.step param level list 0.2 0.5
+V1 in 0 pwl(0 0 1u 0 2u 1 3u 0 10u 0)
+R1 in 0 1k
+.control
+set cmd = "tran t50"
+tran 5u 10u
+meas $cmd when v(in)=$&level
+.endc
+.end"#;
+    for batch in [false, true] {
+        check_measurements(deck, batch, &[(0, "t50", 1.2e-6), (1, "t50", 1.5e-6)]);
+    }
+}
+
+#[test]
+fn issue_1481_failed_argument_expansion_is_an_input_error() {
+    for command in [
+        "meas $&missing t1 max v(in)",
+        "meas tran t1 when v(in)=$&missing",
+        "measure tran t1 when v(in)=$&first",
+        "wrdata $&missing v(in)",
+        "write bad.raw v(in)+$&first",
+    ] {
+        let deck = format!(
+            "invalid substitution
+.param level=0.2
+.step param level list 0.2 0.5
+V1 in 0 pwl(0 0 10u 1)
+R1 in 0 1k
+.control
+tran 0.1u 10u
+let tran1.first = 0.2
+{command}
+.endc
+.end"
+        );
+        for flags in [&[][..], &["-b"]] {
+            let b = Bench::new();
+            let out = b
+                .command(&deck)
+                .args(flags)
+                .args(["bench.sp", "--json"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(3), "{command}: {out:?}");
+            let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(report["exit_code"].number(), 3.);
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                err.contains("unknown vector") && err.contains("bench.sp:9:"),
+                "{err}"
+            );
+        }
+    }
 }

@@ -509,3 +509,40 @@ fn failed_optional_noise_step_does_not_block_drain_at_cell_edge() -> Result<()> 
     assert!(b.drain_through(at(1.25), &[0]).is_err());
     Ok(())
 }
+
+#[test]
+fn ramp_history_excludes_driven_storage_and_switch_controls_require_replay() -> Result<()> {
+    for (loaded, switched) in [(false, false), (true, false), (false, true)] {
+        let mut b = CircuitBuilder::new();
+        let [vdd, q, out] = ["vdd", "q", "out"].map(|name| b.node(name));
+        b.voltage(vdd, GROUND, Source::Dc(1.));
+        b.l2e(SsL2e::new(vdd, q, GROUND, 50., Coupling::Pin4));
+        for n in [q, out] {
+            b.resistor(n, GROUND, 1e6);
+            b.current(GROUND, n, Source::Pwl(vec![(0., 0.), (1., 1.)]));
+        }
+        b.capacitor(out, GROUND, 1.);
+        if loaded {
+            b.capacitor(q, GROUND, 1.);
+        }
+        if switched {
+            b.switch(crate::Switch {
+                p: vdd,
+                n: out,
+                control: Some((q, GROUND)),
+                ron: 10.,
+                roff: 1e12,
+                threshold: 0.5,
+                hysteresis: 0.05,
+                on: false,
+            });
+        }
+        let c = b.build()?;
+        assert_eq!(c.needs_bridge_replay(), loaded || switched);
+        let mut history = vec![0.; c.initial().len()];
+        assert_eq!(c.euler_ramp_history(0., 1., &mut history), !switched);
+        assert_eq!(history[q.0], 0.);
+        assert_eq!(history[out.0], if switched { 0. } else { -0.5 });
+    }
+    Ok(())
+}

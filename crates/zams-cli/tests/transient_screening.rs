@@ -445,6 +445,149 @@ fn export_requires_a_single_ended_voltage_and_no_sweep_or_ax() {
 }
 
 #[test]
+fn mismatch_distinguishes_inductor_jumps_from_smooth_crossings() {
+    for limit in ["", " 0 0.5n"] {
+        let f = Fixture::new(&format!(
+            "* Forced winding current
+I1 0 e PULSE(0 1m 1u .1u .1u 2u 10u)
+L1 e x 10u
+Re x 0 {{agauss(1k,10,1)}}
+.tran 50n 10u{limit}
+.end"
+        ));
+        let crossing = |probe| {
+            let run = |threads| {
+                f.run(
+                    &[
+                        "mismatch",
+                        "tran",
+                        "test.sp",
+                        "--probe",
+                        probe,
+                        "--threshold",
+                        "950m",
+                        "--direction",
+                        "falling",
+                        "--format",
+                        "json",
+                        "--threads",
+                        threads,
+                    ],
+                    0,
+                )
+            };
+            let one = run("1");
+            assert_eq!(one, run("4"));
+            assert_eq!(one, run("8"));
+            let table = parse(&one);
+            let row = &table["rows"].array()[0];
+            (row.at(1), row.at(3))
+        };
+        // The fall in L di/dt crosses 950 mV only when the pulse starts falling.
+        let (time, sigma) = crossing("v(e)");
+        assert!((time - 3.1e-6).abs() < 1e-18, "{time:e}");
+        assert_eq!(sigma, 0.);
+        let (time, sigma) = crossing("v(x)");
+        assert!((time - 3.105e-6).abs() < 1e-18, "{time:e}");
+        assert!((sigma - 0.95e-9).abs() < 1e-17, "{sigma:e}");
+        // The jump is 1.0 -> 0.9 V. Each limit moves by 10 mV rms.
+        // A 5 mV margin at either end cannot support zero timing spread.
+        for (threshold, reason) in [
+            ("0.9", "grazing"),
+            ("0.905", "voltage margin"),
+            ("0.995", "voltage margin"),
+        ] {
+            let [one, four, eight] = ["1", "4", "8"].map(|workers| {
+                Command::new(env!("CARGO_BIN_EXE_zams"))
+                    .current_dir(&f.0)
+                    .args([
+                        "mismatch",
+                        "tran",
+                        "test.sp",
+                        "--probe",
+                        "v(e)",
+                        "--threshold",
+                        threshold,
+                        "--direction",
+                        "falling",
+                        "--format",
+                        "json",
+                        "--threads",
+                        workers,
+                    ])
+                    .output()
+                    .unwrap()
+            });
+            assert_eq!(one, four);
+            assert_eq!(one, eight);
+            assert_eq!(one.status.code(), Some(5), "{threshold} {one:?}");
+            assert!(one.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&one.stderr).contains(reason),
+                "{one:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mismatch_rejects_a_threshold_touch_before_a_later_edge() {
+    for (peak, resistance, threshold, code) in [
+        ("0.5", "1k", 0.25, 5),
+        ("0.5 500n 0.5", "1k", 0.25, 5),
+        ("0.52", "1k", 0.25, 0),
+        // The 2:1 divider peaks at 0.3 V. Exercise a near miss and
+        // a pair of steep roots, independent of solve roundoff.
+        ("0.9", "2k", 0.3 + 1e-10, 5),
+        ("0.9", "2k", 0.3 - 1e-10, 5),
+        ("0.9", "2k", 0.3_f64.next_up(), 5),
+        ("0.9", "2k", 0.3_f64.next_down(), 5),
+    ] {
+        let f = Fixture::new(&format!(
+            "* A peak at 400 ns precedes a second rising edge at 1 us
+V1 in 0 pwl(0 0 100n 0 400n {peak} 900n 0 1200n 1.5)
+R1 in d {{agauss({resistance},30,3)}}
+R2 d 0 {{agauss(1k,30,3)}}
+.tran 10n 1300n
+.end"
+        ));
+        let run = |threads| {
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&f.0)
+                .args([
+                    "mismatch",
+                    "tran",
+                    "test.sp",
+                    "--probe",
+                    "v(d)",
+                    "--threshold",
+                    &threshold.to_string(),
+                    "--direction",
+                    "rising",
+                    "--format",
+                    "json",
+                    "--threads",
+                    threads,
+                ])
+                .output()
+                .unwrap()
+        };
+        let one = run("1");
+        assert_eq!(one, run("4"));
+        assert_eq!(one, run("8"));
+        assert_eq!(one.status.code(), Some(code), "{peak} {one:?}");
+        if code == 5 {
+            assert!(one.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&one.stderr).contains("grazing"));
+        } else {
+            let table = parse(std::str::from_utf8(&one.stdout).unwrap());
+            let time = table["rows"].array()[0].at(1);
+            assert!((time - (100e-9 + 300e-9 * 0.5 / 0.52)).abs() < 1e-18);
+        }
+    }
+}
+
+#[test]
 fn documented_non_sens_commands_accept_top_k() {
     let ranked = |command: &str, deck: &str| {
         let mut args: Vec<_> = command.split_whitespace().collect();

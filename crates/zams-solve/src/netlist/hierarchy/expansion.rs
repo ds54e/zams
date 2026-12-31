@@ -11,6 +11,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 // historical literal parser once, independently of parameter arithmetic.
 #[derive(Clone, Debug, Default)]
 pub(in crate::netlist) struct RcColumns {
+    pub(super) named_ground: bool,
     kind: Vec<u8>,
     pins: Vec<[u32; 2]>,
     value: Vec<f64>,
@@ -100,6 +101,7 @@ impl RcColumns {
             });
         }
         let rc = Arc::get_mut(cards.last_mut().unwrap().rc.as_mut().unwrap()).unwrap();
+        rc.named_ground |= p.eq_ignore_ascii_case("gnd") || n.eq_ignore_ascii_case("gnd");
         rc.kind.push(cmd.as_bytes()[0].to_ascii_lowercase());
         let mut pin = |name| {
             let name = super::terminal_name(name, false);
@@ -1123,8 +1125,8 @@ mod tests {
         // both elaborators see the same repeated instance name.
         t.root.cards.last_mut().unwrap().cmd = "x1".into();
         // Inspect both raw expansions before the public reader rejects them.
-        let compact = t.elaborate(0, true, &[], None)?;
-        let flat = t.elaborate(0, false, &[], None)?;
+        let compact = t.elaborate(t.grid(), 0, true, &[], None)?;
+        let flat = t.elaborate(t.grid(), 0, false, &[], None)?;
         assert!(t.point(0).unwrap_err().to_string().contains(expected));
         let duplicate = compact.first_duplicate_element();
         assert_eq!(duplicate, flat.first_duplicate_element());
@@ -1244,8 +1246,8 @@ mod tests {
             ("C1 p 0 1p\nR1 p 0 10\nc1 p 0 2p", "capacitor", "c1"),
         ] {
             let t = located_array(cards)?;
-            let compact = t.elaborate(0, true, &[], None)?;
-            let flat = t.elaborate(0, false, &[], None)?;
+            let compact = t.elaborate(t.grid(), 0, true, &[], None)?;
+            let flat = t.elaborate(t.grid(), 0, false, &[], None)?;
             let duplicate = compact.first_duplicate_element();
             assert_eq!(duplicate, flat.first_duplicate_element());
             let (actual, first, second) = duplicate.unwrap();

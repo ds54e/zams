@@ -40,7 +40,7 @@ pub(super) enum Binding {
 enum Geometry {
     C(capacitor::Geometry),
     D(diode::Rectangle),
-    R(resistor::Geometry),
+    R(resistor::Geometry, Option<(String, f64)>),
 }
 
 impl Models {
@@ -214,13 +214,10 @@ impl Models {
             }
             let multiplier = factor * scale / m;
             let geometry = resistor::Geometry::bind(cmd, &model, &instance, multiplier)?;
-            if let resistor::Geometry::Fixed { nominal, .. } = geometry {
-                if multiplier != 1. || scope.multiplier != 1. {
-                    self.resistor_nominals
-                        .insert(scope.name(cmd), (nominal, multiplier / scope.multiplier));
-                }
-            }
-            Geometry::R(geometry)
+            // Sheet resistance needs the final deck scale and offset convention.
+            let axis = (multiplier != 1. || scope.multiplier != 1.)
+                .then(|| (scope.name(cmd), multiplier / scope.multiplier));
+            Geometry::R(geometry, axis)
         } else {
             if m < 0. {
                 return Err(format!("{cmd}: m must be nonnegative").into());
@@ -265,10 +262,14 @@ impl Models {
                         continue;
                     };
                     match geometry {
-                        Geometry::R(g) => {
-                            let r = g
+                        Geometry::R(g, axis) => {
+                            let (r, nominal) = g
                                 .resistance(scale, self.resistor_offsets_per_side)
                                 .map_err(|e| located(line, format!("{cmd}: {e}")))?;
+                            if let Some((name, factor)) = axis {
+                                self.resistor_nominals
+                                    .insert(name.clone(), (nominal, *factor));
+                            }
                             write!(line.text, " {r:e}")?;
                         }
                         Geometry::C(g) => g.finish(line, scale, reference)?,

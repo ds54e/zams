@@ -240,16 +240,18 @@ impl Card {
         }
     }
 
-    // The visible line can be just a geometry header. Expand the complete
-    // card and detach this declaration from the immutable body before editing.
-    // Other bins and the original index used by reset remain shared.
-    pub(crate) fn materialize_for_edit(line: &mut SpiceLine, index: &mut Arc<Index>) {
-        if let Some(origin) = &line.source {
-            let key = (origin.line, origin.file.clone());
-            if let Some(card) = index.get(&key) {
-                line.text.clone_from(&card.selected().text);
-                Arc::make_mut(index).remove(&key);
-            }
+    // A selected declaration may still be a geometry header. Edit a copy
+    // of its full body so the original slot remains available for reset.
+    pub(super) fn materialize_for_edit<'a>(
+        line: &'a SpiceLine,
+        cache: &'a CardCache,
+    ) -> &'a SpiceLine {
+        match cache
+            .get(&std::ptr::from_ref(line).addr())
+            .and_then(|slot| slot.get())
+        {
+            Some(Ok(Some(card))) => card.selected(),
+            _ => line,
         }
     }
 

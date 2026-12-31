@@ -79,6 +79,92 @@ fn dotted_spice_titles_do_not_execute_as_cards() {
 }
 
 #[test]
+fn issue_1559_reports_and_cert_protect_deck_inputs() {
+    let b = Bench::new();
+    b.write(
+        "test.sp",
+        "external inputs
+.include models.inc
+V1 a 0 dc 1 ac 1 pwl file=stim.csv
+R1 a b {rx}
+C1 b 0 1n
+.tran 100n 10u
+.ac dec 1 1k 1meg
+.noise v(b) V1 dec 1 1k 1k
+.end",
+    );
+    b.write("models.inc", ".param rx=1k\n");
+    b.write("stim.csv", "0,0\n1u,1\n10u,1\n");
+    let reject = |args: &[&str], file: &str| {
+        let path = b.0.join(file);
+        let before = fs::read(&path).unwrap();
+        let (code, _, err) = b.run(args);
+        assert!(
+            code != 0 && err.contains("output would overwrite input"),
+            "{args:?} {code} {err}"
+        );
+        assert_eq!(fs::read(path).unwrap(), before, "{args:?}");
+    };
+    for cmd in ["ac", "op", "dc", "noise", "mc"] {
+        let mut args = vec![cmd, "--netlist", "test.sp", "-o", "stim.csv"];
+        if cmd != "op" {
+            args.extend(["--probe", "v(b)"]);
+        }
+        if cmd == "mc" {
+            args.extend(["--runs", "2"]);
+        }
+        reject(&args, "stim.csv");
+    }
+    for cmd in ["op", "sim"] {
+        reject(
+            &[cmd, "--netlist", "test.sp", "--json-out", "models.inc"],
+            "models.inc",
+        );
+    }
+    b.write(
+        "port.sp",
+        "two-port
+V1 a 0 pulse(0 1 0 100p 100p 5n 10n)
+R1 a b 50
+Y1 b 0 c 0 nport file=p.s2p
+R2 c 0 50
+.tran 100p 10n
+.end",
+    );
+    b.write(
+        "p.s2p",
+        "# GHz S RI R 50\n0.001 0.3 0 0.7 0 0.7 0 0.3 0\n100 0.3 0 0.7 0 0.7 0 0.3 0\n",
+    );
+    reject(
+        &["cert", "port.sp", "--probe", "c", "--out", "p.s2p"],
+        "p.s2p",
+    );
+    // Failed commands also publish JSON diagnostics by default.
+    for (deck, file) in [("test.sp", "stim.csv"), ("port.sp", "p.s2p")] {
+        b.write(file, "bad data");
+        reject(&["op", deck, "--json-out", file], file);
+    }
+    for args in [
+        ["op", "test.sp", "--bogus", "--json-out", "models.inc"],
+        ["op", "--bogus", "test.sp", "--json-out", "models.inc"],
+    ] {
+        assert_eq!(b.run(&args).0, 2);
+        assert_eq!(
+            fs::read_to_string(b.0.join("models.inc")).unwrap(),
+            ".param rx=1k\n"
+        );
+    }
+    b.write(
+        "broken.sp",
+        "partial load\n.include missing.inc\n.include models.inc\n.end",
+    );
+    reject(
+        &["op", "broken.sp", "--json-out", "models.inc"],
+        "models.inc",
+    );
+}
+
+#[test]
 fn spice_titles_and_macros_match_the_equivalent_subcircuit() {
     let b = Bench::new();
     let divider = "divider
@@ -673,6 +759,41 @@ Xmid out mid
     );
     let root = format!("{deck}\n.param x=7\n.option parhier=global");
     assert_eq!(first(&b.deck(&root)), 7.);
+}
+
+#[test]
+fn issue_1491_statistics_can_close_multiple_scopes_on_one_line() {
+    let b = Bench::new();
+    for process in [
+        "process {\n  vary r dist=gauss std=10\n} }",
+        "process { vary r dist=gauss std=10 } }",
+    ] {
+        let body = format!(
+            "statistics {{\n{process}
+V1 (a 0) vsource dc=1 mag=1
+R1 (a b) resistor r=r
+C1 (b 0) capacitor c=1n
+R2 (b 0) resistor r=1k"
+        );
+        let head = "simulator lang=spectre\nparameters r=1k";
+        let ac = "ac1 ac start=1 stop=1M dec=2";
+        let tran = "t1 tran stop=1u step=0.1u";
+        let dc = "d1 dc dev=V1 start=0 stop=2 step=1";
+        for (cards, expected) in [
+            (
+                format!("{ac}\n{body}\n{tran}"),
+                "ac  13 points\ntran  11 points",
+            ),
+            (
+                format!("{body}\n{tran}\n{ac}"),
+                "tran  11 points\nac  13 points",
+            ),
+            (format!("{body}\n{dc}"), "dc  3 points"),
+        ] {
+            b.write("test.scs", &format!("{head}\n{cards}"));
+            assert_eq!(b.ok(&["test.scs"]).trim(), expected, "{cards}");
+        }
+    }
 }
 
 #[test]

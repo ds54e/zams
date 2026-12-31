@@ -2,6 +2,26 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.72.0] - 2026-12-31
+
+The 13 Group B waves improve sweep execution, co-simulation and measurements. See the [release notes](.github/release-notes/v0.72.0.md) for migration examples.
+
+**Spectre compatibility.** Omit `start` on `tran` or specify a literal zero. Replace `start=tstart` with `start=0` even when `tstart` evaluates to zero. Use `outputstart` to delay samples while integrating from zero.
+
+- **Control programs.** Apply edits after case selection, bind Spectre guards per analysis, share plot numbering and preserve earlier text and RAW outputs. Refs #1386, #1387, #1388, #1389, #1390, #1391.
+- **Deck evaluation.** Expand grouped terminals, repeat alternate analyses and distinguish a stepped `temp` parameter from operating temperature. Honor angle units, reject nonfinite intermediate values and parse RPC deck comments consistently. Refs #1395, #1397, #1409, #1414, #1415, #1419.
+- **Co-simulation timing.** Retain delivered receiver levels across feedback and preserve ramp timing, short integration intervals and interior extrema in projected measurements. Refs #1372, #1373, #1374, #1376, #1431, #1434.
+- **Control measurements.** Evaluate probes and Fourier components on each stored transient. Respect amplifier options, signed exponents, extracted paths and supply variables. Refs #1420, #1429, #1433, #1454, #1460, #1461.
+- **Sensitivity.** Account for inherited resistance, device parameters, UIC and source corners. Continue mismatch runs along rebuilt DC curves and reject unstable slopes. Refs #1362, #1364, #1382, #1427, #1446, #1448.
+- **Analog startup.** Bias eligible open-loop logic outputs at DC, match named returns and preserve voltage and derivative limits at steps and delays. Refs #1435, #1436, #1437, #1438, #1525, #1554.
+- **Mismatch and timing.** Distinguish crossings from tangencies, retain inductive voltage jumps and switch landings, and report file-source and per-copy resistance sensitivities. Refs #1449, #1612, #1668, #1692, #1744.
+- **SPICE dialects.** Preserve source waveforms during AC and DC edits, read past included `.end` cards, diagnose ambiguous syntax and bind HSPICE ground and LTspice global supplies. Refs #1462, #1464, #1465, #1466, #1467, #1469.
+- **Extraction and HDL.** Retain DSPF probe taps and shunts, check MOS finger parameters, inherit library selections and honor connection resistances. Preserve RC slope events on replay and size inverted reductions to one bit in Celox. Refs #1407, #1489, #1585, #1662, #1691, #1696, #1792.
+- **Spectre scheduling.** Order conditional sweeps and alters, scope local options and passive models, and apply pulse and PRBS edge defaults. Refs #1396, #1398, #1399, #1471, #1473, #1474.
+- **Sweep plots.** Restore default units, apply vector and scale changes to selected plots, expand output arguments per point and retain element edits and capacitor geometry scaling. Refs #1476, #1477, #1478, #1479, #1481, #1482.
+- **Mixed decks.** Center PAT transitions on bit boundaries, retain resistor noise metadata, track escaped Spectre names and delimiters, protect inputs from report writes and include rounded DC window endpoints. Refs #1483, #1490, #1491, #1559, #1561, #1563.
+- **Sessions and analysis.** Rebuild edited sweep grids, separate include caches by parser mode and split expanded `foreach` lists at top-level commas. Measure PAM4 rail spacing at symbol centers and include vertical steps at rounded transient limits. Refs #1636, #1686, #1699, #1708, #1715.
+
 ## [0.71.0] (2026-12-31)
 
 The seven Group A waves improve transient accuracy, device measurements and RF analyses. See the [release notes](.github/release-notes/v0.71.0.md) for changes to startup currents and noise results.

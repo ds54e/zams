@@ -69,6 +69,27 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    // At a grounded linear storage row, KCL gives the instantaneous
+    // voltage derivative even when the dense interpolant is only a chord.
+    // Coupled plates rely on the dense fit alone, so a reversal smaller
+    // than the restart tolerance can go undetected there.
+    pub(super) fn rc_slope(self, sim: &Simulator) -> Option<(f64, f64)> {
+        let port = &sim.circuit.norton_ports()[self.port.0];
+        let rate = |node: Node| {
+            if node == crate::GROUND {
+                return Some((0., 0.));
+            }
+            let (cap, tau) = sim.circuit.startup_rc(node.0)?;
+            let rate = sim.accepted_qdot()[node.0] / cap;
+            // KCL can nearly cancel. Rounding the pad voltage still
+            // perturbs the rate on the scale of |V| G / C = |V| / tau.
+            Some((rate, rate.abs().max(sim.x[node.0].abs() / tau)))
+        };
+        let (pad, pad_scale) = rate(port.node)?;
+        let (reference, ref_scale) = rate(port.ref_node)?;
+        Some((pad - reference, pad_scale + ref_scale))
+    }
+
     pub(super) fn needs_outgoing_step(self, sim: &Simulator) -> bool {
         let port = &sim.circuit.norton_ports()[self.port.0];
         // At equality the band records which side owns the endpoint. The
@@ -185,6 +206,7 @@ impl Binding {
                 &trace,
                 &mut state,
                 sim.circuit.is_corner(s.end),
+                sim.config.rtol,
                 &include,
                 |u| {
                     check_limit(events, limit)?;

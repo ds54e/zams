@@ -171,6 +171,21 @@ pub enum BehaviorKind {
     },
 }
 
+// A constant-folded behavioral law has no scalar card parameter to vary.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Resistance {
+    Card(f64),
+    Folded(f64),
+}
+
+impl Resistance {
+    pub fn ohms(self) -> f64 {
+        match self {
+            Self::Card(r) | Self::Folded(r) => r,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 pub enum Extra {
     FileSource {
@@ -198,7 +213,7 @@ pub enum Extra {
         on: bool,
     },
     Mos1([String; 4], Box<SpectreMos1>, String, String),
-    Resistor(String, [String; 2], f64),
+    Resistor(String, [String; 2], Resistance),
     Nodeset(String, f64),
     Linear {
         name: String,
@@ -1275,7 +1290,7 @@ pub fn stamp(
             } else {
                 b.named_current(name, p, n, wave, *ac)?;
             }
-            b.record_sens_source(name, *polar)?;
+            b.record_sens_file_source(name, *polar)?;
         }
         if let Extra::Linear {
             name,
@@ -1322,6 +1337,16 @@ pub fn stamp(
     }
     for (index, (e, location)) in extra.iter().enumerate() {
         let loc = location.as_ref();
+        // Primitive terminals are already bound. A voltage control can
+        // spell the local component of a qualified probe with literal dots.
+        let control_node = |b: &mut CircuitBuilder, name: &str| {
+            if name.contains('.') {
+                if let Some(node) = b.probe_node(name) {
+                    return node;
+                }
+            }
+            b.node_at(name, loc)
+        };
         let control_branch = |b: &CircuitBuilder, name: &str, control: &str| {
             b.lookup_branch(control)
                 .map_err(|err| crate::front::located_at(loc, format!("{name}: {err}")))
@@ -1333,10 +1358,15 @@ pub fn stamp(
                 if let Some(Observer::ResistorNoise(owners)) = &mut observer {
                     owners.insert(NoiseStamp::Resistor(b.resistor_count()), name.clone());
                 }
-                if let Some(&kelvin) = resistor_kelvin.get(name) {
-                    b.spice_resistor_at(p, n, *resistance, kelvin)?;
-                } else {
-                    b.spice_resistor(p, n, *resistance);
+                match (*resistance, resistor_kelvin.get(name).copied()) {
+                    (Resistance::Card(r), kelvin) => {
+                        b.named_spice_resistor(name, p, n, r, kelvin)?
+                    }
+                    // A folded law has a noise temperature but no scalar .sens parameter.
+                    (Resistance::Folded(r), Some(kelvin)) => {
+                        b.spice_resistor_at(p, n, r, kelvin)?
+                    }
+                    (Resistance::Folded(r), None) => b.spice_resistor(p, n, r),
                 }
             }
             Extra::Mos1(pins, instance, name, _) => {
@@ -1427,7 +1457,7 @@ pub fn stamp(
                 } else {
                     [b.node_at(p, loc), b.node_at(n, loc)]
                 };
-                let input = input.each_ref().map(|s| b.node_at(s, loc));
+                let input = input.each_ref().map(|s| control_node(b, s));
                 transfer.stamp(b, output, input);
             }
             Extra::Linear {
@@ -1445,7 +1475,7 @@ pub fn stamp(
                 };
                 let (cp, cn) = match control {
                     Control::Voltage { p, n, td } => {
-                        let (cp, cn) = (b.node_at(p, loc), b.node_at(n, loc));
+                        let (cp, cn) = (control_node(b, p), control_node(b, n));
                         if let Some(td) = td.filter(|td| *td > 0.) {
                             let tap = b.delay_tap(td)?;
                             b.vccs(tap.a, GROUND, cp, cn, -1.);
@@ -1554,7 +1584,7 @@ pub fn stamp(
                         Expr::Input(i)
                     };
                     let (p, n) = match e {
-                        Expr::Voltage(p, n) => (b.node_at(p, loc), b.node_at(n, loc)),
+                        Expr::Voltage(p, n) => (control_node(b, p), control_node(b, n)),
                         Expr::Current(n) => {
                             uses_current = true;
                             (control_branch(b, name, n)?, GROUND)

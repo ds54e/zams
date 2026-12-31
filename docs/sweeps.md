@@ -28,6 +28,10 @@ Spectre `d1 dc param=vin start=0 stop=2 step=1` also produces one DC curve per c
 
 Spectre waveform sources use `dc` for DC and AC bias. For `type=sine`, `sinedc` sets the transient and harmonic-balance offset, defaulting to `dc`. Direct execution sweeps only analyses inside the `sweep` braces. Others retain nominal values. Interleaved `alter` cards affect subsequent analyses.
 
+For Spectre `type=pulse` and `type=prbs`, specifying only `rise` or `fall` sets both transition times. If both are omitted, a periodic pulse uses 1% of its period and PRBS uses 10% of its bit duration.
+
+Zams translates `type=pulse` to SPICE `PULSE`. Each zero transition time uses the transient print interval (`TSTEP`), including both edges of a one-shot pulse with no transition times specified. Set positive times to keep pulse edges independent of the print interval. For `type=prbs`, zero transition times give ideal steps.
+
 For a Spectre independent source, `sweep dev=drive param=dc values=[1 0.5 0 0.5]` around a DC operating point follows the list in order. Both direct execution and `zams dc` continue from the preceding solution, so a hysteretic switch can have different states on the two visits to 0.5 V.
 
 In a mixed Spectre deck, a SPICE `.four` card uses the preceding transient and its sweep, or the first transient if the card comes first. Run `dcmatch`, `acmatch` and `hbmatch` separately with `zams mismatch dc`, `zams mismatch ac` and `zams mismatch hb` respectively. Direct execution and `zams compat` report these cards as unsupported in batch mode.
@@ -54,17 +58,33 @@ For `zams -b circuit.sp`, put solver options first. Issue analyses inside `.cont
 .endc
 ```
 
+The `fourier` command uses the last complete period of the selected transient. After `tran`, you can select probes with literal `set` or `foreach` values. If `meas tran` returns a period in `per`, use `let f0 = 1/per` followed by `fourier $&f0 v(out)` to analyze each plot at its measured frequency. Later edits, temperature changes and `reset` leave the waveform intact. The transient stays current for subsequent commands.
+
 Across `.step` and `.alter`, `meas` measures each run and `let p=v(out)*2` computes a separate vector for each plot. `print p` and `echo "result = $&p"` report each plot in run order, including when redirected with `>` or `>>`. A literal message or a list of explicitly named vectors such as `print op1.p op2.p` prints once. `write` saves every RAW plot and `wrdata` concatenates text rows in run order. Use `setplot` to select one plot. A nested `dc` keeps all curves in one plot, including resistor and temperature sweeps. The vector `outer_value` gives the outer coordinate of each sample.
 
 A sweep shares one control flow and one set of circuit edits. After an analysis, `if`, `while` and `dowhile` evaluate the condition on every active plot. If the truth values differ, the script stops before taking a branch or continuing a loop. The same check applies to `foreach` lists and to the targets and values of `alter`, `alterparam` and `altermod`. Use `setplot op1` to decide from one plot, or run the points separately for independent decisions.
 
 Substitutions in `set` and writes to shared `const` variables must also agree across plots. For example, `let count=count+1` increments a shared counter once. If any plot has its own vector or measurement named `count`, an unqualified `let count=...` writes a local value on every plot and leaves `const.count` unchanged.
 
+With AC active after a transient, `meas tran t1 when v(out)=$&thr` reads
+`thr` from the AC plot at each sweep point and finds the crossing on the
+matching transient. Both plots receive `t1`, so a subsequent
+`meas tran t2 find v(in) at=$&t1` uses that point's crossing time.
+After `setplot ac2`, only the matching transient is measured. In a sweep,
+destroying an AC plot makes substitutions at that point use the transient
+plot. Points outside the AC sweep are skipped. A failed substitution in
+`meas`, `write` or `wrdata` gives input error 3.
+
+If `let t1 = 0` initializes `const.t1` before a transient, `meas tran t1`
+creates a separate value on each measured plot. On those plots,
+`let t1 = t1*1e6` updates each local value. A new AC plot created afterward
+still reads the initial zero until it gets its own `t1`.
+
 In direct and batch runs, a `.control` block inside an `.alter` case runs only for that case. Cases without a local block inherit the base script or the deck analyses. Use `run` in a local block to execute the deck analyses with that case's changes.
 
 After `op`, `echo "out = $&v(out) V" "current = $&i(v1) A"` substitutes the two probe values and removes each pair of quotes. Device edits take effect in command order. For example, `alter @v1[dc] = 3` followed by `alter v1 = 5` sets the bias to 5 V. Use `alter r.x1.r1 = 3k` to change only R1 in X1. The `l` in `alter @m1[l] = 2u` sets channel length. It also selects length on modeled resistors and capacitors, and inductance on inductors. `reset` discards device edits and applies pending `alterparam` values.
 
-`write FILE`, `write FILE all`, `wrdata FILE all` and `print all` include the plot's saved signals and its `let` vectors. A native `meas tran` probe such as `v(out)` uses accepted time steps even when a `let` supplies the threshold or window after the analysis. Measurements on computed vectors use their plot samples.
+`write FILE`, `write FILE all`, `wrdata FILE all` and `print all` include the plot's saved signals and its `let` vectors. A native `meas tran` probe such as `v(out)` uses accepted time steps even when a `let` supplies the threshold or window after the analysis. Device probes, branch aliases, quoted probes, literal `set` and `foreach` choices and inline expressions such as `v(in)-v(out)` also use accepted steps. Inline expressions start at `tstart` and can use scalar variables such as `k` in `v(in)*k`. Measurements on multi-sample `let` vectors use their plot samples.
 
 `reset` restores device values and solver options from the deck, including temperature, and applies pending `alterparam` changes. Existing plots remain available.
 
@@ -123,9 +143,11 @@ DC and transient measurements count an arrival at a plateau once. To absorb solv
 
 An inductor's `ic=` sets the current in each parallel copy. For example, `L1 out 0 1m ic=0.2m m=2` starts with 0.4 mA total and has an equivalent inductance of 0.5 mH. Parallel capacitors share the same initial voltage.
 
+Spectre `tran` integrates from time zero. Omit `start` or specify a literal zero. Use `outputstart=1u` to suppress output before 1 µs while retaining the circuit history from zero. SPICE `.tran` uses `TSTART` for the same output delay.
+
 ## Transient verification with ngspice
 
-Transient queries use print times and stop time. Recordings include the initial state if `TSTART` is zero. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
+With `TSTART` zero, `zams sim --probe` starts at the first positive print time. Recordings such as `zams deck.scs -o trace.csv` also include the initial state at zero. Both include the stop time. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.
 
 With ngspice available, run `zams sim --netlist divider.sp --probe 'v(out)' --verify-ngspice` from the example directory. Keep source, units and time grid fixed. For saved reference CSVs use the [check manifest](checks.md#check-manifest-v2).
 

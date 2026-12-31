@@ -2,7 +2,7 @@ mod real_mux;
 
 use super::Celox;
 use celox::Simulator;
-use celox_sv_syntax::{lex, Options, Preprocessor, SourceMap};
+use celox_sv_syntax::{lex, Declarations, ExprKind, Options, Preprocessor, SourceMap};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::fs;
@@ -167,6 +167,39 @@ fn sources<'a>(texts: &'a [(String, &Path)]) -> Vec<(&'a str, &'a Path)> {
         .collect()
 }
 
+// Celox 0.19 extends a reduction before applying the inversion. A
+// concatenation makes the entire unary expression self-determined so
+// the inversion operates on one bit even in a wider context.
+fn size_reductions(text: &mut String, path: &Path, hash: &mut blake3::Hasher) -> Result<()> {
+    if !["~|", "~&", "~^", "^~"].iter().any(|op| text.contains(op)) {
+        return Ok(());
+    }
+    let tree = Declarations::parse(text, path)?;
+    let mut edits = Vec::new();
+    for (_, expr) in tree.expression_nodes() {
+        if let ExprKind::Unary { operator, .. } = &expr.kind {
+            if matches!(operator.as_str(), "~|" | "~&" | "~^" | "^~") {
+                edits.push((tree.tokens[expr.tokens.start].origin.spelling.start, '{'));
+                edits.push((tree.tokens[expr.tokens.end - 1].origin.spelling.end, '}'));
+            }
+        }
+    }
+    if !edits.is_empty() {
+        edits.sort_unstable();
+        let mut sized = String::new();
+        let mut from = 0;
+        for (offset, brace) in edits {
+            sized.push_str(&text[from..offset]);
+            sized.push(brace);
+            from = offset;
+        }
+        sized.push_str(&text[from..]);
+        field(hash, sized.as_bytes());
+        *text = sized;
+    }
+    Ok(())
+}
+
 // These tags identify the elaborated design independently of the journal version.
 const MIXED_TAG: &str = "celox-0.19.0-mixed-v1";
 const INTERPRETER_TAG: &str = "celox-0.19.0-interpreter-v1";
@@ -223,6 +256,9 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         field(&mut hash, text.as_bytes());
     }
     let mut sv_texts = sv_sources(design, sv_paths, &mut hash)?;
+    for (text, path) in &mut sv_texts {
+        size_reductions(text, path, &mut hash)?;
+    }
     real_mux::guard(&mut sv_texts, &mut hash)?;
     // Keep existing journals valid for unchanged designs, but never replay
     // a journal made with the old, lossy pin connections.

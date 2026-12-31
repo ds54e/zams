@@ -194,6 +194,11 @@ impl InputDrive {
             s1: hi.clamp(0, 7) as u8,
         }
     }
+    fn from_change(change: &BoundaryChange, bit: u32, index: usize) -> Result<Self> {
+        let logic = Logic::from_bit(&change.value, bit)?;
+        let strength = change.strength.get(bit as usize).copied().unwrap_or((6, 6));
+        Ok(Self::decode(index, logic, strength))
+    }
     fn apply(self, sim: &mut Simulator) {
         sim.circuit
             .runtime_driver_mut(self.index)
@@ -1032,12 +1037,52 @@ impl Timeline {
         Ok(end)
     }
 
+    // A long run of equal steps can land just short of an exchange.
+    // Differencing charge over that tail loses half the significand or
+    // more. Give Trap/Gear the preceding interval to split against the
+    // actual deadline, without revising a seal, input or delivery.
+    fn input_origin(&self, t: PhysTime, left: &Mark) -> Result<Option<Mark>> {
+        let config = &self.sim.config;
+        if left.at <= self.committed
+            || left.at == t
+            || !config.adaptive
+            || !matches!(
+                config.method,
+                crate::Method::SpiceTrap | crate::Method::Gear2
+            )
+            || config.white_noise_seed.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(step) = &left.dense else {
+            return Ok(None);
+        };
+        let tail = t.diff_sec(left.at, self.tick_sec);
+        if tail > f64::EPSILON.sqrt() * (step.end - step.start)
+            || self.sim.circuit.is_corner(step.end)
+        {
+            return Ok(None);
+        }
+        let (prev, _) = self.bracket(PhysTime(left.at.0 - 1))?;
+        Ok((prev.at >= self.committed
+            && self.input_log.last().is_none_or(|r| r.at <= prev.at)
+            && self.delivered.values().all(|d| d.recorded <= prev.at))
+        .then_some(prev))
+    }
+
     fn input_checkpoint(
         &self,
         t: PhysTime,
+        keeps_history: bool,
         incoming: &mut Option<Arc<crate::DenseStep>>,
     ) -> Result<(Simulator, Mark, Vec<Queued>)> {
-        let (left, right) = self.bracket(t)?;
+        let (original, right) = self.bracket(t)?;
+        let earlier = if keeps_history {
+            self.input_origin(t, &original)?
+        } else {
+            None
+        };
+        let left = earlier.as_ref().unwrap_or(&original);
         let mut sim = self.sim.replay(&left.state)?;
         let end = self.input_end(&sim, left.at, t, right.as_ref())?;
         // Publications already consumed by the digital side fix the guard
@@ -1055,7 +1100,7 @@ impl Timeline {
             // A crossing at a PWL corner can be established by the open
             // interval on its right. Its incoming mesh mark predates that
             // observation even though both have the same physical timestamp.
-            let dense = if let Some(dense) = self.cached_successor(&left).and_then(|m| m.dense) {
+            let dense = if let Some(dense) = self.cached_successor(left).and_then(|m| m.dense) {
                 dense
             } else {
                 let (dense, _) = sim.step(self.natural_step_limit(left.at))?;
@@ -1087,19 +1132,32 @@ impl Timeline {
                 .map(|last| last.time)
         };
         let mut protected = Vec::new();
+        let mut protected_slopes = Vec::new();
         if let Some(right) = right {
             let dense = right.dense.unwrap();
             for binding in self.bindings.values() {
+                let id = binding.port.0;
+                let previous = sim.norton[id].slope_above;
                 // Use the original polynomial and physical-time rounding, including a
                 // crossing already consumed at precisely this input's timestamp.
                 binding.observe(
                     &mut sim,
                     &dense,
-                    &left.state.x,
+                    &original.state.x,
                     |time| Ok(self.physical(time)? <= t),
                     &mut norton_events,
                     norton::MAX_DENSE_PUBLICATIONS,
                 )?;
+                if sim.norton[id].slope_above.is_some()
+                    && previous != sim.norton[id].slope_above
+                    && protected_time((binding.part, binding.slot))
+                        .is_some_and(|time| time > dense.start)
+                {
+                    let port = &sim.circuit.norton_ports()[id];
+                    if let Some(tolerance) = port.replay_tolerance(&dense, sim.config.rtol) {
+                        protected_slopes.push((id, tolerance));
+                    }
+                }
             }
             for (index, g) in sim
                 .guards
@@ -1125,6 +1183,14 @@ impl Timeline {
         }
         while sim.time < end {
             let (dense, mut fresh) = sim.step_reporting(end, CrossingReport::Boundary)?;
+            if dense.end == end {
+                // Use the last *shortened* step, before applying the host
+                // drive. The original polynomial supplied the delivered side.
+                for &(id, tolerance) in &protected_slopes {
+                    let port = &sim.circuit.norton_ports()[id];
+                    sim.norton[id].replayed_slope = port.replay_slope(&dense, tolerance);
+                }
+            }
             // Filter a simultaneous batch once. Replay only the portion
             // after each consumed edge, in original guard order.
             if !protected.is_empty() {
@@ -1160,7 +1226,7 @@ impl Timeline {
             }
         }
         let queue = self.queue_events(norton_events, left.at, t, Vec::new())?;
-        Ok((sim, left, queue))
+        Ok((sim, earlier.unwrap_or(original), queue))
     }
 
     fn invalidate(&mut self, t: PhysTime) -> Result<()> {
@@ -1597,6 +1663,85 @@ impl AnalogSolverBridge {
         self.groups.get(i).map(|g| &g.sim)
     }
 
+    /// Recompute the initial operating point of an open-loop logic group
+    /// before its first settlement. Return only slots where a released bias
+    /// may still determine stored charge or flux. Each incoming slot may
+    /// control several physical legs, including the inactive return leg.
+    pub fn initialize_logic_dc(
+        &mut self,
+        changes: &[BoundaryChange],
+        open_loop: bool,
+    ) -> Result<Vec<u32>> {
+        self.check_setup_edit()?;
+        if self.phi != PhysTime(0) || self.generation != 0 {
+            return Err(error("logic DC initialization after start"));
+        }
+        let mut warnings = Vec::new();
+        for group in &mut self.groups {
+            let sim = &group.sim;
+            let c = &sim.circuit;
+            let can_bias = open_loop
+                && group.through == group.origin
+                && group.bindings.is_empty()
+                && sim.guards.is_empty()
+                && !sim.config.uic
+                && !c.traits().osdi
+                && !c.stateful();
+            let mut bias = Vec::new();
+            let mut rebias = false;
+            for change in changes {
+                let Some(inputs) = group.inputs.get(&change.slot) else {
+                    continue;
+                };
+                let mut mismatch = false;
+                let mut active = false;
+                let mut instant = true;
+                for &(bit, index) in inputs {
+                    let drive = InputDrive::from_change(change, bit, index)?;
+                    let d = c.driver(index);
+                    let rail = match drive.logic {
+                        Logic::High if drive.s1 != 0 => d.vdd,
+                        Logic::Low if drive.s0 != 0 => d.vss,
+                        _ => continue,
+                    };
+                    if !c.released_storage_pad(d.pad) {
+                        continue;
+                    }
+                    active = true;
+                    let [rtol, _, vntol] = c.newton_tolerances();
+                    let (v, target) = (sim.voltage(d.pad), sim.voltage(rail));
+                    mismatch |= (v - target).abs() > vntol + rtol * v.abs().max(target.abs());
+                    instant &= d.trise.unwrap_or(d.transition) == 0.
+                        && d.tfall.unwrap_or(d.transition) == 0.;
+                }
+                if active && can_bias && instant {
+                    // Include matching drives in the same solve. Another
+                    // driver on the pad can move it off its released level.
+                    rebias |= mismatch;
+                    for &(bit, index) in inputs {
+                        bias.push(InputDrive::from_change(change, bit, index)?);
+                    }
+                } else if mismatch {
+                    warnings.push(change.slot);
+                }
+            }
+            if rebias {
+                // A fresh start initializes charge, flux, switch state and
+                // controller history together. Never patch a voltage sample.
+                let mut circuit = c.clone();
+                for drive in bias {
+                    circuit
+                        .driver_mut(drive.index)
+                        .drive(0., drive.logic, drive.s0, drive.s1);
+                }
+                let start = Simulator::new(circuit, sim.config.clone(), Vec::new(), true)?;
+                group.anchor.state = start.snapshot()?;
+                group.sim = start;
+            }
+        }
+        Ok(warnings)
+    }
+
     /// Incoming measurement sample just before the first seal. An input
     /// projection at zero can also release IC clamps and cross source jumps.
     /// Start driven components at their settled values, but keep the initial
@@ -2005,6 +2150,7 @@ impl AnalogSolverBridge {
         }
         group.sim.norton[port.0].band = band;
         group.sim.norton[port.0].slope_above = None;
+        group.sim.norton[port.0].replayed_slope = None;
         group.bindings.insert(slot, binding);
         group.anchor.state = group.sim.snapshot()?;
         self.add_producer(part);
@@ -2538,9 +2684,7 @@ impl AmsBridge for AnalogSolverBridge {
                 if let Some(bindings) = group.inputs.get(&change.slot) {
                     bound = true;
                     for &(bit, index) in bindings {
-                        let logic = Logic::from_bit(&change.value, bit)?;
-                        let strength = change.strength.get(bit as usize).copied().unwrap_or((6, 6));
-                        let drive = InputDrive::decode(index, logic, strength);
+                        let drive = InputDrive::from_change(change, bit, index)?;
                         if group.drive_scratch[index].replace(drive).is_none() {
                             group.changed_drivers.push(index);
                         }
@@ -2571,7 +2715,15 @@ impl AmsBridge for AnalogSolverBridge {
             }
             group.advance(phi)?;
             let mut incoming = None;
-            let (mut sim, left, replay) = group.input_checkpoint(phi, &mut incoming)?;
+            // A real drive change cuts the integration history at the edge.
+            // Keep its incoming mesh intact. Only a snapshot or other no-op
+            // reuses the short tail in the next Trap/Gear difference.
+            let keeps_history = drives.is_empty()
+                && group.norton_edits.values().all(|edit| {
+                    group.sim.circuit.norton_drives[edit.binding.port.0].target == (edit.g, edit.j)
+                });
+            let (mut sim, left, replay) =
+                group.input_checkpoint(phi, keeps_history, &mut incoming)?;
             let seed = sim.jump_seed()?;
             let norton_edits: Vec<_> = group.norton_edits.values().copied().collect();
             for edit in &norton_edits {
@@ -2589,19 +2741,29 @@ impl AmsBridge for AnalogSolverBridge {
                 state.rounds = Some((phi, rounds));
             }
             let before = sim.guards.clone();
+            let rates: Vec<_> = group
+                .bindings
+                .values()
+                .filter(|b| sim.norton[b.port.0].replayed_slope.is_some())
+                .filter_map(|b| Some((*b, b.rc_slope(&sim)?)))
+                .collect();
             let mut crossings = apply_inputs(&mut sim, &seed, &drives, &norton_edits)?;
-            // At a threshold the open interval determines the new level.
-            // Re-sampling the equality during an unrelated drive must not
-            // undo that delivery. A real pad or rail jump still takes effect.
+            // A root can round just before phi, or move past it during
+            // replay on a shortened mesh. Preserve the delivered side through
+            // the original dense interval unless the pad or a rail jumps.
             for (index, guard) in before.iter().enumerate() {
                 if guard.can_enter_x()
-                    && group
-                        .delivered
-                        .get(&(guard.part, guard.slot))
-                        .is_some_and(|d| d.at == phi)
+                    && (guard.replaying_delivery()
+                        || group
+                            .delivered
+                            .get(&(guard.part, guard.slot))
+                            .is_some_and(|d| {
+                                (d.at <= phi && phi <= d.recorded)
+                                    || (d.at >= left.at && d.recorded > phi)
+                            }))
                     && guard.same_sample(&seed.x_minus, &sim.x)
                 {
-                    sim.guards[index].restore(guard.memory());
+                    sim.guards[index].restore_delivery(guard.memory());
                     crossings.retain(|e| {
                         (e.part, e.slot, e.driver) != (guard.part, guard.slot, guard.driver)
                     });
@@ -2617,6 +2779,15 @@ impl AmsBridge for AnalogSolverBridge {
                     &mut events,
                     usize::MAX,
                 )?;
+            }
+            // A real feedback step can be smaller than the interpolation
+            // error. Check both one-sided RC rates at exactly the drive time.
+            for (binding, (incoming_rate, incoming_scale)) in rates {
+                if binding.rc_slope(&sim).is_some_and(|(rate, scale)| {
+                    (rate - incoming_rate).abs() > 64. * f64::EPSILON * scale.max(incoming_scale)
+                }) {
+                    sim.norton[binding.port.0].replayed_slope = None;
+                }
             }
             self.prepared.push(Prepared {
                 group: i,

@@ -324,8 +324,8 @@ impl Trigger {
             Self::Crossing(e) => {
                 let direction = e.direction.to_ascii_uppercase();
                 let requested = e.count.map_or_else(|| "LAST".into(), |n| n.to_string());
-                let td = if e.delay.is_finite() {
-                    format!(" TD={}", e.delay)
+                let td = if e.start().is_finite() {
+                    format!(" TD={}", e.start())
                 } else {
                     String::new()
                 };
@@ -350,9 +350,14 @@ struct Edge {
     direction: String,
     count: Option<u64>,
     delay: f64,
+    from: f64,
     to: f64,
 }
 impl Edge {
+    fn start(&self) -> f64 {
+        self.delay.max(self.from)
+    }
+
     fn label(&self) -> String {
         match &self.probe.probe {
             // Control operands retain the complete expression.
@@ -445,11 +450,12 @@ impl Edge {
             level,
             direction: direction.into(),
             count,
-            delay: delay.unwrap_or(f64::NEG_INFINITY).max(from),
+            delay: delay.unwrap_or(f64::NEG_INFINITY),
+            from,
             to,
         })
     }
-    fn hit(&self, arc: SignalArc, count: &mut u64) -> Option<(f64, f64)> {
+    fn hit(&self, arc: SignalArc, count: &mut u64, dc_scale: f64) -> Option<(f64, f64)> {
         let direction = match self.direction.as_str() {
             "rise" => Some(Direction::Rise),
             "fall" => Some(Direction::Fall),
@@ -460,7 +466,8 @@ impl Edge {
             self.probe.component,
             direction,
             self.delay,
-            self.to,
+            (self.from, self.to),
+            dc_scale,
         )?;
         zams_cli::crossing_contract::select_occurrence(count, self.count).then_some((hit, residual))
     }
@@ -1072,6 +1079,9 @@ impl Measure {
 
     fn bind(&self, c: &Circuit, deck: Option<&LoadedDeck>) -> Result<Reading<'_>> {
         let mut reading = self.unbound();
+        if let Some(dc) = deck.and_then(|d| d.dc.as_ref()) {
+            reading.accumulator.dc_scale = dc.start.abs().max(dc.stop.abs());
+        }
         if let Some(par) = &self.par {
             reading.par_inputs = par
                 .inputs
@@ -1122,6 +1132,7 @@ impl Measure {
         Accumulator {
             spec: self,
             prev: None,
+            dc_scale: 0.,
             invalid_time: None,
             result: None,
             voltage_scale: None,
@@ -1374,7 +1385,7 @@ fn sample_readings(
     if let Projection::Measurements(grid) = grid {
         if peaks {
             let mut windows = Peaks::start(readings, step, &sim.circuit)?;
-            grid.interior(step, &sim.config, jumps, |time| {
+            grid.interior([step.start, step.end], &sim.config, jumps, |time| {
                 let state = project(time)?;
                 windows.sample(&sim.circuit, time, &state)
             })?;
@@ -1382,6 +1393,109 @@ fn sample_readings(
         }
     }
     Ok(())
+}
+
+// Keep the incoming drive stamps for the interval that ends at a digital
+// exchange. Its final input update may already have replaced them at SEAL.
+pub(super) struct CommittedProjection {
+    grid: crate::probe_core::PrintGrid,
+    config: zams_solve::Config,
+    generation: Option<u64>,
+    circuit: Circuit,
+}
+
+impl CommittedProjection {
+    pub(super) fn new(deck: &LoadedDeck, sim: &zams_solve::Simulator) -> Option<Self> {
+        let Projection::Measurements(grid) = crate::sim::measurement_projection(deck, sim) else {
+            return None;
+        };
+        Some(Self {
+            grid,
+            config: sim.config.clone(),
+            generation: None,
+            circuit: sim.circuit.clone(),
+        })
+    }
+
+    pub(super) fn capture(&mut self, circuit: &Circuit, generation: u64) -> Result<()> {
+        // Keep numerical scratch private and reuse it across quiet seals.
+        if self.generation != Some(generation) {
+            self.circuit = circuit.worker_clone()?;
+            self.generation = Some(generation);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sample(
+        &self,
+        readings: &mut [Reading],
+        segment: &zams_solve::CommittedSegment,
+        tick: crate::cosim::Tick,
+        jumps: &[f64],
+    ) -> Result<()> {
+        let step = segment.step;
+        let times = [segment.start, segment.end].map(|t| tick.measure_seconds(t));
+        let [start, end] = times;
+        let c = &self.circuit;
+        let project = |t| c.solve_consistent_ic_at_jump(t, &step.first, &self.config.backend);
+        let [u0, u1] = [segment.start, segment.end].map(|t| segment.fraction(t));
+        let mut peaks = Vec::new();
+        for reading in readings {
+            let spec = reading.accumulator.spec;
+            if let Kind::Find(_, at) = spec.kind {
+                // A true mesh endpoint keeps its incoming limit. A seal
+                // inside a speculative step still needs the point solve.
+                if at >= spec.tran_start
+                    && start < at
+                    && (at < end || (at == end && segment.right_limit.is_none()))
+                {
+                    reading.sample_at(c, at, &project(at)?)?;
+                    continue;
+                }
+            } else if reading.needs_extrema(step) {
+                // A smooth extremum can lie between print samples. Use the
+                // dense curve only to locate it, since the polynomial may
+                // overshoot the physical signal at a switch.
+                let turn = interior_turn(reading.curves(step)[0], u0, u1)
+                    .map(|u| interpolate(start, end, (u - u0) / (u1 - u0)));
+                peaks.push((reading, turn));
+                continue;
+            }
+            reading.sample_committed(segment, tick, jumps);
+        }
+        if !peaks.is_empty() {
+            // Insert each probe's turn in time order, once, without adding
+            // its samples to other probes or crossing a seal.
+            let mut previous = start;
+            let mut sample = |time: f64, state: &[f64]| -> Result<()> {
+                for (reading, turn) in &mut peaks {
+                    if let Some(t) = turn.filter(|&t| previous < t && t < time) {
+                        reading.sample_at(c, t, &project(t)?)?;
+                    }
+                    reading.sample_at(c, time, state)?;
+                }
+                previous = time;
+                Ok(())
+            };
+            if u0 == 0. {
+                sample(start, &step.first)?;
+            }
+            self.grid
+                .interior(times, &self.config, jumps, |t| sample(t, &project(t)?))?;
+            if let Some(right) = segment.right_limit {
+                sample(end, &step.last)?;
+                sample(end, right)?;
+            } else {
+                sample(end, &project(end)?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn interior_turn(q: Quadratic, u0: f64, u1: f64) -> Option<f64> {
+    let u = -0.5 * q.b / q.a;
+    (u0 < u && u < u1).then_some(u)
 }
 
 // Scalar slots belong to one sweep/run. Only measurements consumed by
@@ -1419,6 +1533,7 @@ impl VoltageScale {
 pub(crate) struct Accumulator<'a> {
     spec: &'a Measure,
     prev: Option<Sample>,
+    dc_scale: f64,
     // A malformed coordinate or contributing sample invalidates the stream
     // and must also prevent the partial result from being checkpointed.
     invalid_time: Option<&'static str>,
@@ -1514,6 +1629,7 @@ impl Reading<'_> {
         &mut self,
         segment: &zams_solve::CommittedSegment,
         tick: crate::cosim::Tick,
+        jumps: &[f64],
     ) {
         if let Kind::Supply(s) = &self.accumulator.spec.kind {
             // Clip and subtract on the bridge's 64.64 clock before rounding to
@@ -1535,11 +1651,27 @@ impl Reading<'_> {
             return;
         }
         let times = [segment.start, segment.end];
-        self.sample_dense(
-            segment.step,
-            times.map(|at| segment.fraction(at)),
-            times.map(|at| tick.measure_seconds(at)),
-        );
+        let bounds = times.map(|at| segment.fraction(at));
+        let seconds = times.map(|at| tick.measure_seconds(at));
+        let step = segment.step;
+        if matches!(self.accumulator.spec.kind, Kind::Deriv(..))
+            && step.start == step.end.next_down()
+            && jumps.binary_search_by(|td| td.total_cmp(&step.end)).is_ok()
+        {
+            // TD.next_down() and TD are the two limits of one instant. Keep
+            // the incoming slope already selected by DERIV AT. A genuine
+            // jump must still invalidate it, even when both times round to TD.
+            let td = seconds[1];
+            let [mut left, right] = bounds.map(|u| self.values(td, |n| segment.step.node_at(n, u)));
+            let slope = self.accumulator.result.unwrap_or(0.);
+            let tol = derivative_tolerance(left[0].abs().max(right[0].abs()), slope, td);
+            if tol.is_finite() && (left[0] - right[0]).abs() <= tol {
+                left[0] = right[0];
+            }
+            self.accumulator.record_segment((td, left), (td, right));
+        } else {
+            self.sample_dense(segment.step, bounds, seconds);
+        }
         if let Some(right) = segment.right_limit {
             self.sample(tick.measure_seconds(segment.end), |n| {
                 zams_solve::voltage(right, n)
@@ -1621,14 +1753,7 @@ impl Reading<'_> {
         }
         // Split on extrema of either differential probe (TRIG and TARG
         // can refer to different signals). Each resulting arc is monotone.
-        let mut cuts = curves.map(|q| {
-            let v = -0.5 * q.b / q.a;
-            if u0 < v && v < u1 {
-                v
-            } else {
-                u1
-            }
-        });
+        let mut cuts = curves.map(|q| interior_turn(q, u0, u1).unwrap_or(u1));
         cuts.sort_by(f64::total_cmp);
         let (mut u, mut t, mut x) = (u0, t0, start);
         for end in [cuts[0], cuts[1], u1] {
@@ -1662,7 +1787,17 @@ impl Reading<'_> {
         group: usize,
         at: zams_api::PhysTime,
         time: f64,
+        projected: bool,
     ) -> Result<()> {
+        // Projected windows already include the settled endpoint. Adding
+        // the dense interpolant at an interior seal can invent an extremum.
+        if projected
+            && time > 0.
+            && self.accumulator.spec.needs_projection(true)
+            && self.accumulator.prev.is_some_and(|(t, _)| t == time)
+        {
+            return Ok(());
+        }
         let values = self.try_operands(time, |node| bridge.group_voltage_at(group, at, node))?;
         let values = self.accumulator.spec.project_operands(time, values);
         if matches!(self.accumulator.spec.kind, Kind::Supply(_)) {
@@ -1948,7 +2083,14 @@ impl Accumulator<'_> {
                 let Some((start, end)) = bounds(0)? else {
                     return Ok(false);
                 };
-                if end < *a || start > *b {
+                // An instantaneous edge in the adjacent float can contribute
+                // either limit to a closed transient window.
+                let (lo, hi) = if self.spec.analysis == "tran" && !op.uses_integral() {
+                    (a.next_down(), b.next_up())
+                } else {
+                    (*a, *b)
+                };
+                if end < lo || start > hi {
                     return Ok(false);
                 }
                 let Some(extrema) = self.window.extrema else {
@@ -2059,13 +2201,13 @@ impl Accumulator<'_> {
             // An unknown chord inside the search interval makes the ordinal
             // of every subsequent arrival uncertain, including LAST.
             // A departure from the far boundary is outside the search.
-            if !(arc.t < edge.delay && arc.t0 <= edge.delay || arc.t > edge.to && arc.t0 >= edge.to)
-            {
+            let start = edge.start();
+            if !(arc.t < start && arc.t0 <= start || arc.t > edge.to && arc.t0 >= edge.to) {
                 self.invalid_time = Some("encountered a non-finite crossing sample");
             }
             return None;
         }
-        edge.hit(arc, &mut self.counts[i])
+        edge.hit(arc, &mut self.counts[i], self.dc_scale)
     }
 
     fn find(&mut self, arc: SignalArc, at: f64, component: Component) -> Option<f64> {
@@ -2080,6 +2222,10 @@ impl Accumulator<'_> {
         let SignalArc { t0, t, x, y, .. } = arc;
         if !self.valid_interval(t0, t) {
             return;
+        }
+        // Replayed DC vectors can arrive without a declared sweep.
+        if matches!(arc.kind, ArcKind::Dc) {
+            self.dc_scale = self.dc_scale.max(t0.abs()).max(t.abs());
         }
         match &self.spec.kind {
             Kind::Param(..) => (),
@@ -2643,12 +2789,13 @@ R1 x 0 1k
         let x = circuit.node("x").unwrap();
         let mut readings = start(&deck.measures, "tran", &circuit)?;
         let mut resets = Vec::new();
+        let config = crate::sim::control::transient_config(&deck, &circuit, 0)?;
         crate::sim::control::transient(
             &deck,
             circuit,
-            0,
+            config,
             &mut readings,
-            |_, _| Ok(()),
+            |_| Ok(()),
             |time, _, read| {
                 if time == 2e-9 || time == 4e-9 {
                     resets.push(read(x));
@@ -3640,6 +3787,25 @@ By y 0 V={2 + v(a) * v(a)}
             acc.record(10., [0., 0.]);
             acc.record(20., [end, 0.]);
             assert_eq!(acc.finish()?.1, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dc_when_bounds_grid_roundoff_on_both_sides() -> Result<()> {
+        for (window, sign) in [("from=0.5", -1.), ("to=0.5", 1.)] {
+            let when = Measure::parse(
+                &format!("dc hit when v(out)=1 {window}"),
+                str::to_owned,
+                str::to_owned,
+                crate::expr::scalar,
+            )?;
+            for (steps, expected) in [(3., Some(0.5)), (5., None)] {
+                let mut acc = when.accumulator();
+                acc.record(-1., [0., 0.]);
+                acc.record(0.5 + sign * steps * f64::EPSILON, [1., 0.]);
+                assert_eq!(acc.value(), expected, "{window} {steps}");
+            }
         }
         Ok(())
     }

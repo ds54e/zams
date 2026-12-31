@@ -273,6 +273,7 @@ pub struct SsE2l {
     vams: Option<(crate::vams::EventKind, f64)>,
     actions: Option<SnapshotData<Vec<crate::vams::Assignment>>>,
     pending: Option<(f64, Logic)>,
+    replayed: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Crossing {
@@ -287,13 +288,17 @@ pub(crate) struct GuardMemory {
     state: Logic,
     armed: [Arm; 2],
     pending: Option<(f64, Logic)>,
+    replayed: bool,
 }
 impl GuardMemory {
     // A snapshot must preserve the sign of a zero deadline, even though
     // ordinary equality (used by the periodic solver) ignores it.
     fn same_bits(self, other: Self) -> bool {
         let pending = |m: Self| m.pending.map(|(t, level)| (t.to_bits(), level));
-        self.state == other.state && self.armed == other.armed && pending(self) == pending(other)
+        self.state == other.state
+            && self.armed == other.armed
+            && self.replayed == other.replayed
+            && pending(self) == pending(other)
     }
 
     pub(crate) fn encode(self, w: &mut crate::disk_io::Encoder) {
@@ -301,14 +306,20 @@ impl GuardMemory {
         // Preserve the two flag bytes of existing guard snapshots.
         w.flag(self.armed[0] == Arm::Ready);
         w.0.push(self.armed[1] as u8);
-        w.flag(self.pending.is_some());
+        // A replay hold has no pending deadline. Keep the existing tags
+        // for ordinary idle and timed receivers.
+        w.0.push(if self.replayed {
+            2
+        } else {
+            u8::from(self.pending.is_some())
+        });
         if let Some((deadline, logic)) = self.pending {
             w.float(deadline);
             w.word(logic as u64);
         }
     }
     pub(crate) fn decode(r: &mut crate::disk_io::Decoder) -> Result<Self> {
-        Ok(Self {
+        let mut memory = Self {
             state: Logic::from_tag(r.word()?)?,
             armed: [
                 if r.flag()? { Arm::Ready } else { Arm::Spent },
@@ -319,11 +330,16 @@ impl GuardMemory {
                     _ => return Err(crate::disk_io::invalid()),
                 },
             ],
-            pending: r
-                .flag()?
-                .then(|| Ok((r.nonnegative()?, Logic::from_tag(r.word()?)?)))
-                .transpose()?,
-        })
+            pending: None,
+            replayed: false,
+        };
+        match r.0.split_off_first() {
+            Some(0) => (),
+            Some(1) => memory.pending = Some((r.nonnegative()?, Logic::from_tag(r.word()?)?)),
+            Some(2) => memory.replayed = true,
+            _ => return Err(crate::disk_io::invalid()),
+        }
+        Ok(memory)
     }
 }
 
@@ -440,12 +456,19 @@ impl SsE2l {
             state: self.state,
             armed: self.armed,
             pending: self.pending,
+            replayed: self.replayed,
         }
     }
     pub(crate) fn restore(&mut self, memory: GuardMemory) {
         self.state = memory.state;
         self.armed = memory.armed;
         self.pending = memory.pending;
+        self.replayed = memory.replayed;
+    }
+    pub(crate) fn restore_delivery(&mut self, memory: GuardMemory) {
+        let displaced = self.state != memory.state || self.waiting();
+        self.restore(memory);
+        self.replayed |= displaced && !self.waiting();
     }
     pub fn new(
         pad: Node,
@@ -473,6 +496,7 @@ impl SsE2l {
             vams: None,
             actions: None,
             pending: None,
+            replayed: false,
         }
     }
     /// Interpret a single voltage threshold as a directional Verilog-AMS event.
@@ -580,7 +604,53 @@ impl SsE2l {
             let v = |node| voltage(x, node);
             (self.guards(v), self.undervoltage(v))
         };
-        sample(before) == sample(after)
+        let (a, low) = sample(before);
+        let (b, next_low) = sample(after);
+        if low != next_low || a == b || !self.can_enter_x() {
+            return low == next_low && a == b;
+        }
+        // Charge projection can move the pad by a few ULPs. Never ignore
+        // even that much motion across a trip or an exact landing.
+        let scale = voltage(before, self.pad)
+            .abs()
+            .max(voltage(after, self.pad).abs());
+        a.into_iter()
+            .zip(b)
+            .zip([-self.epsilon_g, self.epsilon_g])
+            .all(|((x, y), trip)| {
+                (x - y).abs() <= 8. * f64::EPSILON * scale
+                    && x.partial_cmp(&trip) == y.partial_cmp(&trip)
+            })
+    }
+    pub(crate) fn replaying_delivery(&self) -> bool {
+        self.replayed
+    }
+    // A clipped replay can start strictly behind an already delivered
+    // crossing. Keep the delivery while the signal approaches that same
+    // surface. Equality and movement away remain ordinary observations.
+    fn approaching_delivery(&self, s: &DenseStep, left: f64, u: f64) -> bool {
+        let first = |n| s.node_at(n, left);
+        let sample = |n| s.node_at(n, u);
+        if let Some((dd, ss)) = self.uvlo_rails() {
+            let a = first(dd) - first(ss) - self.min_span;
+            let b = sample(dd) - sample(ss) - self.min_span;
+            if self.state != Logic::X && a < b && b < 0.
+                || self.state == Logic::X && a > b && b > 0.
+            {
+                return true;
+            }
+        }
+        if self.policy != GuardPolicy::X {
+            return false;
+        }
+        let [lo, hi] = self.guards(first);
+        let [l, h] = self.guards(sample);
+        match self.state {
+            Logic::Low => lo > l && l > -self.epsilon_g,
+            Logic::High => hi < h && h < self.epsilon_g,
+            Logic::X => lo < l && l < -self.epsilon_g || hi > h && h > self.epsilon_g,
+            _ => false,
+        }
     }
     pub(crate) fn supply_surface(&self, s: &DenseStep) -> Option<(Quadratic, f64)> {
         let (dd, ss) = self.uvlo_rails()?;
@@ -771,6 +841,7 @@ impl SsE2l {
         self.pending.is_some()
     }
     fn restore_level(&mut self, v: Logic) {
+        self.replayed = false;
         self.state = v;
         self.pending = None;
         if v == Logic::Low {
@@ -800,6 +871,7 @@ impl SsE2l {
         self.publication(t)
     }
     fn request(&mut self, t: f64, target: Logic) {
+        self.replayed = false;
         if target == self.state {
             self.pending = None
         } else if !self.pending.is_some_and(|(_, v)| v == target) {
@@ -812,6 +884,7 @@ impl SsE2l {
         }
     }
     fn request_sample(&mut self, t: f64, v: impl Fn(Node) -> f64) {
+        self.replayed = false;
         if self.undervoltage(&v) {
             // Power loss preempts even an already pending mid-band X. Arm
             // both levels so the pad can return to its pre-lockout level.
@@ -911,6 +984,14 @@ impl SsE2l {
             out.extend(self.flush(through));
             return Ok(out);
         }
+        // A replay can reverse before reaching the delivered threshold.
+        // Split there so each comparison uses the current direction.
+        let split_turn = |p: Quadratic, cuts: &mut GuardCuts| {
+            let turn = -p.b / (2. * p.a);
+            if turn > 0. && turn < 1. {
+                cuts.push(turn);
+            }
+        };
         let mut cuts = GuardCuts::new();
         cuts.push(0.);
         cuts.push(1.);
@@ -1024,6 +1105,9 @@ impl SsE2l {
                 if !p.is_finite() {
                     return Err(error("non-finite guard"));
                 }
+                if self.replayed {
+                    split_turn(p, &mut cuts);
+                }
                 for u in p.unit_roots() {
                     cuts.push(u);
                 }
@@ -1047,6 +1131,9 @@ impl SsE2l {
         if let Some((p, _)) = supply {
             if !p.is_finite() {
                 return Err(error("non-finite supply guard"));
+            }
+            if self.replayed {
+                split_turn(p, &mut cuts);
             }
             for u in p.unit_roots() {
                 cuts.push(u);
@@ -1074,6 +1161,9 @@ impl SsE2l {
                 continue;
             }
             let u = (w[0] + w[1]) * 0.5;
+            if self.replayed && self.approaching_delivery(s, w[0], u) {
+                continue;
+            }
             self.request_sample(a.max(resume), |n| s.node_at(n, u));
             out.extend(self.flush(b.min(through)));
         }
@@ -1401,6 +1491,57 @@ mod tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].value, Logic::High);
         assert_eq!(g.state(), Logic::High);
+        Ok(())
+    }
+
+    #[test]
+    fn replayed_x_receiver_survives_a_checkpoint_and_reports_a_real_return() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.policy = GuardPolicy::X;
+        g.initialize(&[0.76, 1., 0.]);
+        let delivered = g.memory();
+        g.jump(0., &[0.74, 1., 0.]);
+        g.restore_delivery(delivered);
+        let mut bytes = crate::disk_io::Encoder(Vec::new());
+        g.memory().encode(&mut bytes);
+        g.restore(GuardMemory::decode(&mut crate::disk_io::Decoder(&bytes.0))?);
+        let ramp = |start, a, b| DenseStep {
+            start,
+            end: start + 1.,
+            middle: 0.5,
+            method: crate::Method::TrBdf2,
+            first: [a, 1., 0.].into(),
+            stage: vec![(a + b) * 0.5, 1., 0.],
+            last: [b, 1., 0.].into(),
+        };
+        assert!(g.observe(&ramp(0., 0.74, 0.745))?.is_empty());
+        assert!(g.observe(&ramp(1., 0.745, 0.76))?.is_empty());
+        let edges = g.observe(&ramp(2., 0.76, 0.74))?;
+        assert_eq!(edges.len(), 1);
+        assert_eq!((edges[0].value, edges[0].time), (Logic::X, 2.5));
+        Ok(())
+    }
+
+    #[test]
+    fn replayed_x_receiver_reconciles_at_a_turn_below_the_threshold() -> Result<()> {
+        let mut g = ratio_receiver();
+        g.policy = GuardPolicy::X;
+        g.initialize(&[0.76, 1., 0.]);
+        let delivered = g.memory();
+        g.jump(0., &[0.74, 1., 0.]);
+        g.restore_delivery(delivered);
+        let turn = DenseStep {
+            start: 0.,
+            end: 1.,
+            middle: 0.5,
+            method: crate::Method::TrBdf2,
+            first: [0.74, 1., 0.].into(),
+            stage: vec![0.745, 1., 0.],
+            last: [0.74, 1., 0.].into(),
+        };
+        let edges = g.observe(&turn)?;
+        assert_eq!(edges.len(), 1);
+        assert_eq!((edges[0].value, edges[0].time), (Logic::X, 0.5));
         Ok(())
     }
 

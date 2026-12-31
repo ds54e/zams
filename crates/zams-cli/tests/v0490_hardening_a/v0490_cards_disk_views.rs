@@ -93,6 +93,56 @@ fn age(path: &Path) -> SystemTime {
 }
 
 #[test]
+fn include_cache_preserves_each_invocations_parse_in_both_orders() {
+    let check = |body: &str, include: &str, commands: [&[&str]; 2]| {
+        let b = Bench::new();
+        b.deck(body);
+        fs::write(b.0.join("cell.inc"), include).unwrap();
+        let run = |i: usize, cache: &str| {
+            let out = b
+                .command(commands[i])
+                .env("ZAMS_CACHE_DIR", b.0.join(cache))
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        let cold = [run(0, "first"), run(1, "second")];
+        assert_eq!(cold[0].0, Some(0), "{cold:?}");
+        for (i, cache) in [(0, "forward"), (1, "reverse")] {
+            assert_eq!(run(i, cache), cold[i]);
+            assert_eq!(run(1 - i, cache), cold[1 - i], "{:?}", commands[1 - i]);
+        }
+    };
+    let transient = "V1 in 0 1
+R1 in out 1k tc1=0.01
+.include cell.inc
+.tran 1n 5n
+.meas tran vout find v(out) at=4n";
+    let modes: [&[&str]; 2] = [&["case.sp"], &["sim", "case.sp"]];
+    check(
+        transient,
+        "** sch_path: dut.sch
+**** begin user architecture code
+.param rl=1k
+.end
+**** end user architecture code
+R2 out 0 {rl}
+",
+        modes,
+    );
+    check(transient, "R2 out 0 1k\n.opton temp=127\n", modes);
+    check(
+        "V1 in 0 1\nX1 in out rr\nR2 out 0 1k\n.include cell.inc\n.op",
+        ".subckt rr a b\nR1 a b 1k\n.probe v(b)\n.ends\n",
+        [&["op", "case.sp"], &["compat", "case.sp"]],
+    );
+}
+
+#[test]
 fn corrupt_truncated_and_oversized_entries_rebuild_byte_for_byte() {
     let b = fixture();
     let cold = sweep(&b, "1");

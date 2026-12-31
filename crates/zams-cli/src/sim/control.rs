@@ -416,28 +416,42 @@ fn collect(
     Ok(outputs)
 }
 
+pub(crate) fn transient_config(
+    deck: &crate::deck::LoadedDeck,
+    circuit: &zams_solve::Circuit,
+    trial: u64,
+) -> Result<zams_solve::Config> {
+    let (dt, stop) = deck.tran.ok_or("missing .tran")?;
+    if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
+        return Err("expected a positive finite .tran interval and stop time".into());
+    }
+    let (mut config, _) = super::measurement_config(deck, circuit, &Default::default(), stop)?;
+    super::noise::seed_trial(&mut config, trial);
+    Ok(config)
+}
+
+pub(crate) enum Observation<'a> {
+    Step(&'a zams_solve::DenseStep),
+    Sample(f64, &'a dyn Fn(zams_solve::Node) -> f64),
+}
+
 // Use the same print grid and dense interpolation as sim. A summary-only
 // batch needs the point count and measurements, but no stored waveform.
 pub(crate) fn transient(
     deck: &crate::deck::LoadedDeck,
     circuit: zams_solve::Circuit,
-    trial: u64,
+    config: zams_solve::Config,
     readings: &mut [crate::measure::Reading],
-    mut accepted: impl FnMut(f64, &[f64]) -> Result<()>,
+    mut observe: impl FnMut(Observation<'_>) -> Result<()>,
     mut emit: impl FnMut(f64, &zams_solve::Circuit, &dyn Fn(zams_solve::Node) -> f64) -> Result<()>,
 ) -> Result<()> {
     let (dt, stop) = deck.tran.ok_or("missing .tran")?;
-    if !dt.is_finite() || dt <= 0. || !stop.is_finite() || stop <= 0. {
-        return Err("expected a positive finite .tran interval and stop time".into());
-    }
-    let (mut config, _) = super::measurement_config(deck, &circuit, &Default::default(), stop)?;
-    super::noise::seed_trial(&mut config, trial);
     let resistances = deck.resistances(&circuit)?;
     let mut sim = super::start_transient(deck, circuit, config, &resistances)?;
     crate::measure::sample_at(readings, &sim.circuit, 0., &sim.x)?;
-    accepted(0., &sim.x)?;
     // Capture the initial bias before releasing any startup clamps.
     if deck.tran_start == 0. {
+        observe(Observation::Sample(0., &|n| sim.voltage(n)))?;
         emit(0., &sim.circuit, &|n| sim.voltage(n))?;
     }
     let jumps = super::prepare_transient(&mut sim, deck, &resistances)?;
@@ -453,8 +467,21 @@ pub(crate) fn transient(
         &resistances,
         readings,
         |sim, step, _, landing| {
+            observe(Observation::Step(step))?;
+            // TSTART can fall between solver endpoints. Include the boundary
+            // so a late integral covers the entire requested window.
+            if step.start < deck.tran_start && deck.tran_start < step.end {
+                let u = (deck.tran_start - step.start) / (step.end - step.start);
+                observe(Observation::Sample(deck.tran_start, &|n| {
+                    step.node_at(n, u)
+                }))?;
+            }
             for (time, state) in crate::measure::accepted_samples(step, sim) {
-                accepted(time, state)?;
+                if time >= deck.tran_start {
+                    observe(Observation::Sample(time, &|n| {
+                        zams_solve::voltage(state, n)
+                    }))?;
+                }
             }
             while !finished {
                 let (time, label) = grid.sample(index, &sim.config, &jumps);

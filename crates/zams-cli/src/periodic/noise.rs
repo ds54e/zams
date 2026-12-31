@@ -261,7 +261,11 @@ pub(crate) fn load(
         if let Extra::Resistor(name, [p, n], resistance) = extra {
             devices.push(Device {
                 name: deck.display_name(name).to_owned(),
-                law: Law::Resistor(node(c, p)?, node(c, n)?, resistor_noise(name, *resistance)),
+                law: Law::Resistor(
+                    node(c, p)?,
+                    node(c, n)?,
+                    resistor_noise(name, resistance.ohms()),
+                ),
             });
         }
     }

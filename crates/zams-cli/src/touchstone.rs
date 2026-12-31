@@ -224,6 +224,7 @@ impl Cache {
         let path = &instance.file;
         let canonical = crate::source_text::canonicalize_input(path)
             .map_err(|e| format!("{}: {}: {e}", instance.origin, path.display()))?;
+        crate::machine::protect_reports(|output| output == canonical)?;
         let mut network = self
             .load(&instance, &canonical, sources, lumped)
             .map_err(|e| {

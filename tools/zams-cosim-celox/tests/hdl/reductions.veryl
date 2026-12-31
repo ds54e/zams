@@ -1,0 +1,12 @@
+module Reductions (
+    x: input logic<4>,
+    a: output logic<4>,
+    b: output logic<4>,
+    c: output logic<4>,
+) {
+    always_comb {
+        a = ~|x;
+    }
+    assign b = ~&x;
+    assign c = ~^x;
+}

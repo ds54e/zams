@@ -8,6 +8,7 @@ use crate::sparse_lu::{CscPattern, SparseLuBackend};
 use crate::{adjoint::AdjointLu, error, Complex64 as Z, Result};
 use std::borrow::Cow;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use zams_osdi::{abi, OsdiArena, OsdiError, ParamScope};
 
 #[path = "sens/ac_mismatch.rs"]
@@ -206,6 +207,13 @@ pub(super) struct Mos1Stamps {
     pub series: std::ops::Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SourceBias {
+    Independent,
+    FileLevel,
+    ExternalSamples,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Device {
     Resistor(usize, f64, f64),
@@ -215,7 +223,7 @@ pub(super) enum Device {
     Source {
         index: usize,
         polar: Option<(f64, f64)>,
-        include_dc: bool,
+        bias_axis: SourceBias,
     },
     Diode {
         index: usize,
@@ -268,9 +276,24 @@ impl CircuitBuilder {
     }
 
     /// Register a named source supplied by a front end. Preserve the declared
-    /// phase in degrees even when the magnitude is zero. PWL samples passed
-    /// through this interface represent external data with no DC parameter.
+    /// phase in degrees even when the magnitude is zero. Externally supplied
+    /// PWL samples have no independent DC parameter.
     pub fn record_sens_source(&mut self, name: &str, polar: Option<(f64, f64)>) -> Result<()> {
+        self.register_source_axes(name, polar, SourceBias::ExternalSamples)
+    }
+
+    /// A file card exposes its operating level in DC sensitivity tables.
+    /// Its waveform has no independent bias axis for AC sensitivity.
+    pub fn record_sens_file_source(&mut self, name: &str, polar: Option<(f64, f64)>) -> Result<()> {
+        self.register_source_axes(name, polar, SourceBias::FileLevel)
+    }
+
+    fn register_source_axes(
+        &mut self,
+        name: &str,
+        polar: Option<(f64, f64)>,
+        pwl: SourceBias,
+    ) -> Result<()> {
         let source = self
             .named_sources
             .get(&name.to_ascii_lowercase())
@@ -279,16 +302,16 @@ impl CircuitBuilder {
             return Err(error("invalid AC source sensitivity"));
         }
         let index = source.index;
-        let include_dc = !matches!(
-            self.sources[index].2,
-            Source::Pwl(_) | Source::RepeatingPwl(_)
-        );
+        let bias_axis = match self.sources[index].2 {
+            Source::Pwl(_) | Source::RepeatingPwl(_) => pwl,
+            _ => SourceBias::Independent,
+        };
         self.sens_devices.push((
             name.into(),
             Device::Source {
                 index,
                 polar,
-                include_dc,
+                bias_axis,
             },
         ));
         Ok(())
@@ -362,7 +385,7 @@ impl CircuitBuilder {
             'v' | 'i' => Device::Source {
                 index: self.sources.len() - 1,
                 polar,
-                include_dc: true,
+                bias_axis: SourceBias::Independent,
             },
             _ => return,
         };
@@ -1275,7 +1298,9 @@ impl Circuit {
         Ok(())
     }
 
-    fn transistors(&self) -> impl Iterator<Item = (Cow<'_, str>, &dyn TransistorSensitivity)> {
+    pub(super) fn transistors(
+        &self,
+    ) -> impl Iterator<Item = (Cow<'_, str>, Arc<dyn TransistorSensitivity>)> {
         let names = &self.core.sens_devices;
         self.core
             .bjts
@@ -1284,13 +1309,13 @@ impl Circuit {
             .map(|(i, b)| {
                 (
                     card_name(&names.bjts, "bjt", i),
-                    b.as_ref() as &dyn TransistorSensitivity,
+                    b.clone() as Arc<dyn TransistorSensitivity>,
                 )
             })
             .chain(self.core.jfets.iter().enumerate().map(|(i, j)| {
                 (
                     card_name(&names.jfets, "jfet", i),
-                    j.as_ref() as &dyn TransistorSensitivity,
+                    j.clone() as Arc<dyn TransistorSensitivity>,
                 )
             }))
     }
@@ -1522,10 +1547,12 @@ impl Circuit {
                 Device::Source {
                     index,
                     polar,
-                    include_dc,
+                    bias_axis,
                 } => {
                     let (p, n, _) = self.core.sources[index];
-                    if include_dc {
+                    if matches!(bias_axis, SourceBias::Independent)
+                        || (!ac && matches!(bias_axis, SourceBias::FileLevel))
+                    {
                         let dc = DcTerms::CLEAN.source_value(index, &self.core, 0., false);
                         let j = parts.label(&format!("{name}.dc"), dc);
                         parts.stamp(j, (p, n), ground, 1., 0., 0.);

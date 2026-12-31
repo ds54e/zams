@@ -68,7 +68,9 @@ the solve without keeping the print grid.
   When commands need vectors, count each transient grid as points ×
   (saved signals + 1 for time), including both endpoints. For example,
   `tran 1n 1m` with three signals takes 4,000,004 samples. Parameters,
-  measurement data and `let` vectors also use sample space. Use `.save`
+  measurement data and `let` vectors also use sample space. A `fourier`
+  frequency supplied by variable substitution requires six samples per
+  retained solver step for each distinct probe. Use `.save`
   to narrow the selection. `destroy` releases the plot's vectors. The
   report keeps the run, so the plot count stays cumulative.
 - Staged outputs survive `destroy`. The default `-b` RAW file has its own
@@ -159,7 +161,9 @@ fallback. Errors on the retry propagate. A restart retains the saved state.
 
 Both full-tape and checkpointed transient adjoints reject `uic` startup
 at time zero. The initial charge projection can depend on the parameters
-being differentiated. The CLI also rejects `uic` with transient sensitivity.
+being differentiated. Plain transient `sens` rejects `uic`. With `--design`,
+Zams applies the specified initial conditions and uses paired forward solves
+for derivatives.
 
 - **Backward Euler with switches.** Some voltage-controlled switch decks
   still fail to converge with `--method be`, with TRAL enabled or disabled.

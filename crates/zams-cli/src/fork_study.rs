@@ -506,7 +506,7 @@ fn tree(deck: &Deck, opts: &Options<'_>) -> Result<Report> {
         .map(|s| assignment(s).map(|p| p.0))
         .collect::<Result<Vec<_>>>()?;
     let (circuit, ports) = deck.circuit(&names).map_err(outcome::input)?;
-    let probe = opts.probe(|name| circuit.node(name))?;
+    let probe = opts.probe(|name| circuit.probe_node(name))?;
     let mut nodes = vec![ForkNode {
         id: 0,
         parent: None,
@@ -818,7 +818,7 @@ fn zoom(deck: &Deck, opts: &Options<'_>) -> Result<Report> {
         .map_err(outcome::input)?;
     let ids = inputs.map(|names| names.map(|s| ports[&s.to_ascii_lowercase()]));
     let probe = opts
-        .probe(|name| circuit.node(name))?
+        .probe(|name| circuit.probe_node(name))?
         .ok_or("zoom requires --probe 'v(P[,N])'")?;
     let startup = ForkCampaign::startup(circuit.clone(), deck.config.clone(), vec![], at, end)
         .map_err(outcome::execution)?;

@@ -513,10 +513,20 @@ pub struct Stats {
     pub last_lte: f64,
     pub last_linear: Metrics,
 }
+
+/// Incoming differential dv/dt and the delivered step's restart allowance (V/s).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReplayedSlope {
+    pub rate: f64,
+    /// Absent only for a pending crossing restored from a tag 3 checkpoint.
+    pub tolerance: Option<f64>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct NortonObservation {
     pub band: usize,
     pub slope_above: Option<bool>,
+    pub replayed_slope: Option<ReplayedSlope>,
     pub v_pub: f64,
     pub i_pub: f64,
     pub charge: f64,
@@ -4480,7 +4490,7 @@ impl Simulator {
     fn adaptive_analog(&self) -> bool {
         self.config.adaptive
             && self.config.noise_seed().is_none()
-            && self.circuit.drivers.is_empty()
+            && !self.circuit.needs_bridge_replay()
     }
 
     fn reduced_step_control(&self) -> bool {
@@ -5561,9 +5571,11 @@ impl Simulator {
         let corner = outgoing.is_some()
             || exp_corner
             || (self.at_initial_dc() && c.initial_source_jump())
-            || self.config.adaptive
+            // A fixed TR stage also needs the outgoing L di/dt after a
+            // current corner, both in its history and in the dense step.
+            || (self.config.adaptive || (method == Method::TrBdf2 && c.has_inductors()))
                 && c.active_spans().is_none()
-                && c.capacitive_source_corner(t)
+                && c.storage_source_corner(t, self.config.adaptive)
                 && (matches!(method, Method::BackwardEuler | Method::TrBdf2)
                     || !c.nonlinear_nodal_charge());
         // A SPICE voltage clamp replaces KCL only during DC. Keep the
@@ -5629,7 +5641,7 @@ impl Simulator {
         let wiener = cell.is_none() && self.config.noise_seed().is_some();
         // Driven bridges replay the accepted waveform bit for bit. Preserve
         // their in-tolerance roundoff, including on the digital supply.
-        let replay = !c.drivers.is_empty() && !c.traits().osdi;
+        let replay = c.needs_bridge_replay() && !c.traits().osdi;
         // Fill the whole flat RHS in one pass. Only non-storage rows can
         // need the KCL correction, even when a storage charge is exactly zero.
         // A floating KCL sum can include an algebraic source terminal.
@@ -5652,7 +5664,9 @@ impl Simulator {
         let trap_row = |i: usize, k: f64| {
             let (v, d) = (q[i], qdot[i]);
             if (algebraic[i] & (v == 0.) & (d != 0.))
-                && !(replay && d.abs() <= c.flow_atol(i).min(1e-12))
+                && !(replay
+                    && !c.independent_storage_row(i)
+                    && d.abs() <= c.flow_atol(i).min(1e-12))
             {
                 0.
             } else {
@@ -5751,14 +5765,22 @@ impl Simulator {
         // A linear conductance ramp into a resistive load produces a curved
         // pad voltage even with no stored charge. Trap/Gear use a chord on
         // restart, so probe its midpoint before solving the full step.
-        let ramp_pads = c.drivers.iter().filter_map(|d| {
-            let i = d.pad.0;
-            if d.pad == crate::GROUND || c.differential(i) {
-                return None;
-            }
+        let logic_pads = c.drivers.iter().filter_map(|d| {
             let [up, down] = d.slopes(t);
-            (up + down != 0.).then_some(i)
+            (up + down != 0.).then_some(d.pad)
         });
+        // A Norton stamp can bend the voltage at either terminal as G
+        // changes, even when J falls in exact proportion to G.
+        let norton_pads = c
+            .norton_ports()
+            .iter()
+            .zip(c.norton_drives.iter())
+            .filter(|(_, drive)| drive.slopes(t).0 != 0.)
+            .flat_map(|(port, _)| [port.node, port.return_node]);
+        let ramp_pads = logic_pads
+            .chain(norton_pads)
+            .filter(|&pad| pad != crate::GROUND && !c.differential(pad.0))
+            .map(|pad| pad.0);
         let isolated = self.adaptive_analog() && h <= self.behavioral_step_resolution();
         let isolated_stage = isolated && matches!(method, Method::BackwardEuler | Method::TrBdf2);
         let probe_diode = isolated && self.control_diode_current() && c.has_behavioral_sources();
@@ -6121,7 +6143,11 @@ impl Simulator {
                     None
                 };
                 let hist = c.fill_active(&mut scratch.history, |i| q[i] / h);
-                let corrected = self.adaptive_analog() && c.euler_ramp_history(t, end, hist);
+                // Eligibility is local to both current-source terminals. A
+                // pad loading another capacitor still owns the replay mesh.
+                let corrected = self.config.adaptive
+                    && self.config.noise_seed().is_none()
+                    && c.euler_ramp_history(t, end, hist);
                 let (last, report) =
                     stage(Endpoint, end, &first, None, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
@@ -6245,9 +6271,14 @@ impl Simulator {
         }
         if trap_currents {
             c.recover_plate_currents(t..end, &first, &mut mid, &mut last, &mut endpoint.flow);
-            // Recover instantaneous currents at fixed charge. The incoming
-            // endpoint of a corner still belongs to the preceding segment.
-            if project_exp && !c.is_corner(end) && incoming.is_none() {
+            // An Euler restart gives the average voltage across a nonlinear
+            // winding. Seeding Trap with that average makes the error alternate
+            // on every following step. Recover the instantaneous voltage at
+            // fixed flux, just as for plate currents at fixed charge.
+            let project_flux =
+                spice && restart && corner && c.winding_voltage_jump(&sample.qdot, &qdot);
+            // A corner's incoming endpoint still belongs to the preceding segment.
+            if (project_exp || project_flux) && !c.is_corner(end) && incoming.is_none() {
                 let right = c.jump_with_current(
                     end,
                     &last,
@@ -6980,7 +7011,9 @@ impl Simulator {
                     // The ramp correction can cancel the embedded defect.
                     // Two half steps halve BE's leading local error, so double
                     // their discrepancy to estimate the full step's error.
-                    if let Some(fine) = refined_charge {
+                    if let Some(fine) =
+                        refined_charge.filter(|_| !replay || c.independent_storage_row(i))
+                    {
                         let doubled = 2. * (qe[i] - fine[i]).abs();
                         if doubled > defect {
                             return doubled;
@@ -8484,6 +8517,19 @@ impl Simulator {
                 method: step_method,
             };
             self.circuit.recycle_endpoint(last);
+            // Trap and Gear history can ring even on the first flat step
+            // after a jump. Replace only curves that escape the solved
+            // levels, before guards, replay and measurements share them.
+            // Only grounded discrete laws and their resistive taps qualify.
+            // A gated sine or a floating source can have a smooth peak.
+            for &pin in self.circuit.stepped_voltage_pins() {
+                let q = s.polynomial(pin);
+                let u = -0.5 * q.b / q.a;
+                if (0. ..1.).contains(&u) && s.node_at(pin, u) != s.bounded_node_at(pin, u) {
+                    let i = pin.0;
+                    s.stage[i] = s.first[i] + middle * (s.last[i] - s.first[i]);
+                }
+            }
             if voltage_step && self.circuit.has_storage() {
                 // Euler's branch current is the average that transfers the
                 // charge. Hold it over this interval, then recover the finite

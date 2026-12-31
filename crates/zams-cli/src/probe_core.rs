@@ -306,22 +306,24 @@ impl PrintGrid {
     // restart need no separate measurement cursor.
     pub(super) fn interior(
         &self,
-        step: &zams_solve::DenseStep,
+        [start, end]: [f64; 2],
         config: &zams_solve::Config,
         jumps: &[f64],
         mut sample: impl FnMut(f64) -> Result<()>,
     ) -> Result<()> {
-        let mut index = (((step.start - self.start) / self.dt) as u64).max(self.first_index());
+        // A cosim seal can round just past the final print time.
+        let end = end.min(self.end(config));
+        let mut index = (((start - self.start) / self.dt) as u64).max(self.first_index());
         let mut previous = None;
         loop {
             let (time, _) = self.sample(index, config, jumps);
-            if time >= step.end {
+            if time >= end {
                 return Ok(());
             }
             if previous.is_some_and(|last| time <= last) {
                 return Err("unrepresentable sample interval".into());
             }
-            if time > step.start {
+            if time > start {
                 sample(time)?;
             }
             previous = Some(time);
@@ -553,6 +555,18 @@ impl Window {
         op: Reduction,
     ) {
         let (t0, t) = (arc.t0, arc.t);
+        if !op.uses_integral() {
+            if let Some(time) = arc.jump_limit(bounds) {
+                // Both limits of a vertical edge belong to the closed window.
+                let extrema = self.extrema.get_or_insert(Extrema {
+                    min: (arc.x, time),
+                    max: (arc.x, time),
+                });
+                extrema.include(arc.x, time);
+                extrema.include(arc.y, time);
+                return;
+            }
+        }
         let Some((a, b)) = intersection(bounds, (t0.min(t), t0.max(t))) else {
             return;
         };
@@ -755,13 +769,34 @@ pub(crate) struct SignalArc {
 }
 
 impl SignalArc {
+    // PWL knots retain stamp rounding while measurement limits use decimal
+    // scaling. A vertical transient edge has no chord span to bound roundoff.
+    fn jump_limit(self, (from, to): (f64, f64)) -> Option<f64> {
+        if !matches!(self.kind, ArcKind::Tran)
+            || self.t0 != self.t
+            || self.x == self.y
+            || !self.x.is_finite()
+            || !self.y.is_finite()
+            || from > to
+        {
+            return None;
+        }
+        if self.t == from || self.t == to {
+            return Some(self.t);
+        }
+        [from, to].into_iter().find(|&limit| {
+            limit.is_finite() && (self.t.next_down() == limit || self.t.next_up() == limit)
+        })
+    }
+
     pub(crate) fn hit(
         self,
         level: f64,
         component: Component,
         direction: Option<Direction>,
         delay: f64,
-        to: f64,
+        (from, to): (f64, f64),
+        dc_scale: f64,
     ) -> Option<(f64, f64)> {
         if !self.defined() {
             return None;
@@ -771,16 +806,18 @@ impl SignalArc {
         if direction.is_some_and(|wanted| wanted != edge) {
             return None;
         }
+        let dc = matches!(self.kind, ArcKind::Dc);
+        let delay = if dc { delay } else { delay.max(from) };
+        if let Some(time) = self.jump_limit((delay, to)) {
+            return Some((time, 0.));
+        }
         let (chord, threshold) = self.crossing_chord(level, component);
         let (mut hit, mut residual) = chord.crossing(threshold);
-        // A decimal limit and an interpolated crossing can round apart on
-        // the scale of the coordinate, especially on an offset sweep. Keep
-        // the one-ulp guard and cap the allowance relative to the chord so
-        // sub-ulp crossings on very short steps remain distinguishable.
-        let roundoff = |limit: f64| {
-            let span = (self.t - self.t0).abs();
-            (f64::EPSILON * limit.abs().max(span)).min(f64::EPSILON.sqrt() * span)
-        };
+        // Cap roundoff relative to the chord so sub-ulp crossings on very
+        // short steps remain distinguishable. TD keeps its one-ulp guard.
+        let span = (self.t - self.t0).abs();
+        let cap = f64::EPSILON.sqrt() * span;
+        let roundoff = |limit: f64| (f64::EPSILON * limit.abs().max(span)).min(cap);
         if hit < delay || (hit == delay && residual < 0.) {
             if self.y == level
                 || hit.next_up() < delay
@@ -791,6 +828,21 @@ impl SignalArc {
             }
             hit = delay;
             residual = 0.;
+        }
+        if dc {
+            // Cancellation in start + i * step can leave a grid arrival
+            // several ulps outside either inclusive bound. An endpoint can
+            // fall just short of the bound on its incoming chord.
+            let (limit, miss) = if hit < from || (hit == from && residual < 0.) {
+                (from, (from - hit) - residual)
+            } else if hit > to || (hit == to && residual > 0.) {
+                (to, (hit - to) + residual)
+            } else {
+                return Some((hit, residual));
+            };
+            let tolerance = (4. * f64::EPSILON * dc_scale).min(cap);
+            return (miss <= tolerance && (self.y == level || self.contains(limit)))
+                .then_some((limit, 0.));
         }
         if hit > to || (hit == to && residual > 0.) {
             if self.y == level

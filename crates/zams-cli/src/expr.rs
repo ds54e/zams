@@ -355,12 +355,26 @@ impl Expr {
     ) -> Result<Self> {
         Self::parse_law(s, seed, number, Law::Measurement)
     }
+    // PAR uses live exponent grouping, but pwr(x,y) is abs(x)^y.
+    // Parse it directly so nested bases are counted once in the depth budget.
+    pub(super) fn parse_par(s: &str, number: NumberParser) -> Result<Self> {
+        let s = zams_solve::SpiceTemplate::normalize_micro_suffixes(s)?;
+        Self::parse_law(&s, None, number, Law::Live { allow_ddt: false })
+    }
     /// Live laws retain the sign of pwr(). Only B sources accept ddt().
     pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
+        Self::parse_live_with(s, None, scalar, allow_ddt)
+    }
+    pub(crate) fn parse_live_with(
+        s: &str,
+        seed: Option<DrawKey>,
+        number: NumberParser,
+        allow_ddt: bool,
+    ) -> Result<Self> {
         Self::parse_law(
             &crate::front::live_powers(s)?,
-            None,
-            scalar,
+            seed,
+            number,
             Law::Live { allow_ddt },
         )
     }
@@ -1158,6 +1172,17 @@ impl std::fmt::Display for ExpressionTooDeep {
 
 impl std::error::Error for ExpressionTooDeep {}
 
+// In live expressions a sign starts a new power chain even in an
+// exponent. 2^-x^2 means 2^(-(x^2)). Parameters keep scalar grouping.
+pub(crate) fn live_prefix(rest: &mut &str, min: u8) -> Option<(&'static str, u8)> {
+    let min = if rest.trim_start().starts_with(['+', '-']) {
+        0
+    } else {
+        min
+    };
+    core::prefix(rest, min)
+}
+
 enum Law {
     Syntax,
     Scalar,
@@ -1197,14 +1222,11 @@ impl Parser<'_> {
     // tree height too, since left-associative operators grow it in a loop.
     fn expression(&mut self, prec: u8, remaining: usize) -> Result<(Expr, usize)> {
         let child = remaining.checked_sub(1).ok_or(ExpressionTooDeep)?;
-        // In a live law a sign starts a new power chain even in an exponent.
-        // 2^-x^2 means 2^(-(x^2)). Parameters retain left-to-right grouping.
-        let prefix_min = match self.law {
-            Law::Live { .. } if self.rest.trim_start().starts_with(['+', '-']) => 0,
-            _ => prec,
+        let prefix = match self.law {
+            Law::Live { .. } => live_prefix(&mut self.rest, prec),
+            _ => core::prefix(&mut self.rest, prec),
         };
-        let (mut a, mut height) = if let Some((op, min)) = core::prefix(&mut self.rest, prefix_min)
-        {
+        let (mut a, mut height) = if let Some((op, min)) = prefix {
             let (arg, height) = self.expression(min, child)?;
             match op {
                 "+" => (arg, height),

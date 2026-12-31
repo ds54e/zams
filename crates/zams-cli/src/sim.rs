@@ -3676,7 +3676,7 @@ pub fn prepare_transient(
     crate::measure::modulation_jumps(deck)
 }
 
-fn measurement_projection(deck: &LoadedDeck, sim: &Simulator) -> Projection {
+pub(super) fn measurement_projection(deck: &LoadedDeck, sim: &Simulator) -> Projection {
     deck.tran
         .filter(|_| {
             let curved = curved_waveforms(sim);
@@ -4220,8 +4220,11 @@ pub(crate) fn stamp_cmin(
 ) -> Result<()> {
     let Some(value) = value else { return Ok(()) };
     let f = crate::number("--cmin", value).map_err(crate::usage_error)?;
-    if f <= 0. || !f.is_finite() {
-        return Err(crate::Exit::Usage.error("--cmin requires positive finite farads"));
+    if f == 0. {
+        return Ok(());
+    }
+    if f < 0. || !f.is_finite() {
+        return Err(crate::Exit::Usage.error("--cmin requires nonnegative finite farads"));
     }
     let nodes = builder.add_cmin(f);
     let total = f * nodes as f64;

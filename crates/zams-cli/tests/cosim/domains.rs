@@ -647,3 +647,35 @@ Ra a 0 1k
     run(&["--restore", "state"]);
     assert!(b.bytes("cosim.xwf2") == saved);
 }
+
+#[test]
+fn issue_1374_falling_supply_stays_locked_out_across_feedback_at_the_tick() {
+    let b = Bench::new();
+    b.put(
+        "dut.sv",
+        "`timescale 1ps/1fs\nmodule sar(input logic a, output logic q); assign q=a; endmodule",
+    );
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{
+        "a2d":[{"port":"a","node":"n","min_span_v":1.62}],"d2a":[{"port":"q","node":"q"}]}}}"#,
+    );
+    for end in [500, 490] {
+        b.put(
+            "dut.sp",
+            &format!("UVLO\nVdd vdd 0 PWL(0 1.8 {end}p 0 5n 0)\nV1 n 0 1.7\nR1 q 0 1k\n.tran 10p 5n\n.end"),
+        );
+        let out = b.compare_recordings(
+            &["dut.sv", "--digital-backend", "icarus"],
+            &["--probe", "d(a)"],
+            &["4", "8"],
+        );
+        let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
+        let levels: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.split_once("\ta2d\ta\t").map(|(_, v)| v))
+            .collect();
+        assert_eq!(levels, ["1", "x"], "{log}");
+        assert_eq!(super::boundary::scalar(&out, "d(a)"), 2.);
+    }
+}

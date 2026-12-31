@@ -1,5 +1,5 @@
 //! File-relative includes and section selection, before declaration lookup.
-use super::{error, fields, located};
+use super::{error, fields, located, structural::Declarations};
 use crate::{
     front::{MixedCard, MixedConditions},
     source_text::SourceText,
@@ -69,6 +69,15 @@ impl Line {
         {
             *inherited = true;
         }
+    }
+
+    fn structural_default(&self) -> bool {
+        let (cmd, args) = super::split(&self.text);
+        super::is_parameters(&self.text)
+            || [".param", ".temp", ".option", ".options"]
+                .iter()
+                .any(|name| cmd.eq_ignore_ascii_case(name))
+            || (!self.spice && super::split(args).0 == "options")
     }
 
     fn temperature_card(&self) -> bool {
@@ -247,8 +256,14 @@ pub(super) fn skip_string(chars: &mut std::str::CharIndices<'_>, quote: char) ->
 fn check_strings(text: &str) -> Result<()> {
     if text.contains(['"', '\'']) {
         let mut chars = text.char_indices();
-        while let Some((_, quote)) = chars.find(|(_, c)| matches!(c, '"' | '\'')) {
-            skip_string(&mut chars, quote)?;
+        while let Some((_, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' | '\'' => skip_string(&mut chars, c)?,
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -1081,14 +1096,13 @@ impl<'i> Reader<'i> {
                 self.cells += 1;
             } else if line.closes_cell() {
                 self.cells = self.cells.saturating_sub(1);
-            } else if self.cells == 0
-                && (super::is_parameters(&line.text)
-                    || [".param", ".temp", ".option", ".options"]
-                        .iter()
-                        .any(|name| cmd.eq_ignore_ascii_case(name))
-                    || (!spice && super::split(args).0 == "options"))
-            {
+            } else if self.cells == 0 && line.structural_default() {
                 self.flat.conditions.defaults = None;
+                if let Declarations::Selecting(later) = &mut self.flat.conditions.declarations {
+                    if later.front().is_some_and(|l| l.origin == line.origin) {
+                        later.pop_front();
+                    }
+                }
             }
             match cmd {
                 "simulator" => {
@@ -1323,7 +1337,28 @@ pub(super) fn select(
         .trim_start_matches('\u{feff}')
         .lines()
         .map(|raw| (raw, None));
-    reader.read(lines, path, dir, None, false)?;
+    reader.read(lines.clone(), path, dir, None, false)?;
+    if matches!(
+        reader.flat.conditions.declarations,
+        Declarations::Collecting
+    ) {
+        let first = std::mem::take(&mut reader.flat);
+        let mut scope = super::sweep::ScopeDepth::default();
+        let mut guards = super::parameters::Guards::default();
+        let later = first
+            .lines
+            .into_iter()
+            .filter(|l| scope.top_level(l) && !guards.guarded(l) && l.structural_default())
+            .collect();
+        reader.flat.conditions = first.conditions;
+        reader.flat.conditions.declarations = Declarations::Selecting(later);
+        if let Some(inventory) = &mut reader.flat.conditions.inventory {
+            inventory.clear();
+        }
+        reader.cells = 0;
+        reader.replayed = 0;
+        reader.read(lines, path, dir, None, false)?;
+    }
     let mut flat = finish(reader)?;
     included_functions(&mut flat, Default::default())?;
     Ok(flat)

@@ -29,12 +29,23 @@ impl ScopeDepth {
                 self.subckts = self.subckts.saturating_sub(1);
             }
         }
-        if !line.spice {
-            if line.text.starts_with('}') {
-                self.braces = self.braces.saturating_sub(1);
-            }
-            if line.text.ends_with('{') {
-                self.braces += 1;
+        if !line.spice && line.text.contains(['{', '}']) {
+            // A statistics card can open and close several scopes on one
+            // line. Quoted paths and strings do not contribute delimiters.
+            let mut chars = line.text.char_indices();
+            while let Some((_, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '{' => self.braces += 1,
+                    '}' => self.braces = self.braces.saturating_sub(1),
+                    '"' | '\'' => {
+                        // The input reader diagnoses unterminated strings.
+                        let _ = super::input::skip_string(&mut chars, c);
+                    }
+                    _ => {}
+                }
             }
         }
         top
@@ -117,11 +128,12 @@ pub(super) fn rebuild_dc(
 
 // An alter supplies a normalized Spectre expression, a sweep its row key.
 // Both replace only the nominal operand of the original SPICE card.
-pub(super) fn spice_device_value(
+pub(super) fn spice_device_value<'a>(
     text: &str,
     param: &str,
     value: &str,
     mode: SourceMode,
+    lines: impl Iterator<Item = &'a Line> + Clone,
 ) -> Result<String> {
     let (cmd, args) = split(text);
     if param.eq_ignore_ascii_case("dc") {
@@ -131,14 +143,20 @@ pub(super) fn spice_device_value(
     } else if cmd.starts_with(['r', 'R', 'c', 'C', 'l', 'L'])
         && cmd[..1].eq_ignore_ascii_case(param)
     {
-        return spice_passive(cmd, args, value);
+        return spice_passive(cmd, args, value, lines, false);
     }
     Err(format!("unsupported parameter {param} for SPICE device {cmd}").into())
 }
 
 // Keep the nominal operand separate from TC, IC and parallel copies. These
 // modifiers must be applied to every stepped value in the ordinary binder.
-fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
+fn spice_passive<'a>(
+    cmd: &str,
+    args: &str,
+    operand: &str,
+    lines: impl Iterator<Item = &'a Line> + Clone,
+    require_nominal: bool,
+) -> Result<String> {
     let fields = crate::front::comma_fields(args)?;
     let pins = if fields.first().is_some_and(|s| s.starts_with('(')) {
         1
@@ -155,16 +173,63 @@ fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
     {
         return Err(format!("cannot .step table value of {cmd}").into());
     }
-    let mut text = format!("{cmd} {} {{{operand}}}", pins.join(" "));
-    // A spaced expression is one nominal value. Otherwise keep positional
-    // operands after the value (e.g. the model in "R1 a b 1k rmod").
-    if value.len() > 1 && crate::expr::Expr::check_syntax(&value.join(" ")).is_err() {
-        text.push(' ');
-        text.push_str(&value[1..].join(" "));
+    let mut text = format!("{cmd} {}", pins.join(" "));
+    // As in the SPICE binder, either positional field can be the model.
+    let spaced = value.len() > 1 && crate::expr::Expr::check_syntax(&value.join(" ")).is_ok();
+    let is_model = |name: &str| {
+        if spaced {
+            return false;
+        }
+        let name = name.to_ascii_lowercase();
+        let bare = zams_solve::SpiceTemplate::spice_passive_value(tail).is_some();
+        let mut depth = ScopeDepth::default();
+        let mut found = false;
+        for line in lines.clone().filter(|l| depth.top_level(l)) {
+            if bare && declares(line, &name) {
+                return false;
+            }
+            if super::front::model_name(line).is_some_and(|m| m.eq_ignore_ascii_case(&name)) {
+                let kind = crate::front::model_parts(split(&line.text).1).0;
+                found = kind.eq_ignore_ascii_case(&cmd[..1])
+                    || match cmd.as_bytes()[0].to_ascii_lowercase() {
+                        b'r' => {
+                            kind.eq_ignore_ascii_case("res") || (!line.spice && kind == "resistor")
+                        }
+                        b'c' => !line.spice && kind == "capacitor",
+                        b'l' => !line.spice && kind == "inductor",
+                        _ => false,
+                    };
+            }
+        }
+        found
+    };
+    let (value, model) = match value {
+        [nominal @ .., name] if is_model(name) => (nominal, Some(name)),
+        [name, nominal @ ..] if is_model(name) => (nominal, Some(name)),
+        _ => (value, None),
+    };
+    if let Some(name) = model {
+        if !value.is_empty() {
+            crate::expr::Expr::check_syntax(&value.join(" "))?;
+        }
+        // The mixed reader takes a capacitor override as a model parameter.
+        if cmd.starts_with(['c', 'C']) {
+            text.push_str(&format!(" {name} cap={{{operand}}}"));
+        } else {
+            text.push_str(&format!(" {{{operand}}} {name}"));
+        }
+    } else {
+        text.push_str(&format!(" {{{operand}}}"));
+        if value.len() > 1 && !spaced {
+            text.push(' ');
+            text.push_str(&value[1..].join(" "));
+        }
     }
     let mut assigned = false;
     crate::front::parameters::visit_assignments(options, |name, rhs| {
-        if name.eq_ignore_ascii_case(&cmd[..1]) {
+        if name.eq_ignore_ascii_case(&cmd[..1])
+            || (cmd.starts_with(['c', 'C']) && name.eq_ignore_ascii_case("cap"))
+        {
             if assigned || !value.is_empty() {
                 return Err(format!("duplicate nominal value of {cmd}").into());
             }
@@ -175,7 +240,18 @@ fn spice_passive(cmd: &str, args: &str, operand: &str) -> Result<String> {
         Ok(())
     })?;
     if value.is_empty() && !assigned {
-        return Err(format!("missing nominal value of {cmd}").into());
+        if model.is_none() {
+            return Err(format!("missing nominal value of {cmd}").into());
+        }
+        // A named Spectre assignment supplies a new instance value. A
+        // SPICE .step or .dc must replace an existing nominal operand.
+        if require_nominal {
+            return Err(format!(
+                "cannot .step geometry-derived value of {}",
+                cmd.to_ascii_lowercase()
+            )
+            .into());
+        }
     }
     Ok(text)
 }
@@ -237,7 +313,7 @@ fn device_step(
     masters: &BTreeSet<String>,
     resistor: bool,
     aliases: &BTreeSet<String>,
-    operand: Option<&str>,
+    operand: Option<(&str, &[Line])>,
     mode: SourceMode,
 ) -> Result<Option<DeviceStep>> {
     let (cmd, args) = split(&line.text);
@@ -254,7 +330,7 @@ fn device_step(
             return Ok(None);
         }
         let text = operand
-            .map(|key| spice_passive(cmd, args, key))
+            .map(|(key, lines)| spice_passive(cmd, args, key, lines.iter(), true))
             .transpose()
             .map_err(at)?;
         return Ok(Some(DeviceStep::Operand(text)));
@@ -296,7 +372,7 @@ fn device_step(
     {
         return Ok(None);
     }
-    let text = if let Some(operand) = operand {
+    let text = if let Some((operand, _)) = operand {
         params.0.insert(key.into(), operand.into());
         Some(format!(
             "{} {}",
@@ -321,16 +397,22 @@ pub(super) fn bind_devices(
     }
     let masters = super::front::top_masters(lines)?;
     let mut scope = ScopeDepth::default();
-    for line in lines {
+    for i in 0..lines.len() {
+        let line = &lines[i];
         if !scope.top_level(line) {
             continue;
         }
         let name = line.name().to_ascii_lowercase();
         if let Some(operand) = devices.get(&name) {
-            if let Some(DeviceStep::Operand(Some(text))) =
-                device_step(line, &masters, false, &BTreeSet::new(), Some(operand), mode)?
-            {
-                line.text = text;
+            if let Some(DeviceStep::Operand(Some(text))) = device_step(
+                line,
+                &masters,
+                false,
+                &BTreeSet::new(),
+                Some((operand, lines)),
+                mode,
+            )? {
+                lines[i].text = text;
             }
         }
     }
@@ -504,8 +586,8 @@ pub(super) fn top_defaults(lines: &[Line]) -> Result<BTreeMap<String, String>> {
 }
 
 // Only a winning SPICE .param temp shadows the operating temperature.
-pub(super) fn defaults_with_temperature(
-    lines: &[Line],
+pub(super) fn defaults_with_temperature<'a>(
+    lines: impl IntoIterator<Item = &'a Line>,
 ) -> Result<(BTreeMap<String, String>, bool)> {
     let mut defs = BTreeMap::new();
     let mut operating = None;
@@ -671,9 +753,12 @@ impl Blocks {
             return Err(format!("{at}: nested sweep exceeds depth limit of {MAX_DEPTH}").into());
         }
         let name = split(&line.text).0;
-        let p = fields(args)
+        let mut p = fields(args)
             .and_then(|w| Params::read(&w))
             .map_err(|e| located(Some(at), e))?;
+        if let Some(dev) = p.0.get_mut("dev") {
+            zams_solve::SpiceTemplate::unescape_spectre_names(dev);
+        }
         if p.0.get("restart").is_some_and(|s| s != "no") {
             return Err(format!("{at}: Spectre sweep supports only restart=no").into());
         }
@@ -928,7 +1013,8 @@ fn direct_dc(line: &Line, instances: &BTreeSet<String>) -> Result<Option<Params>
     let mut p = fields(args)
         .and_then(|w| Params::read(&w))
         .map_err(|e| located(Some(&line.origin), e))?;
-    if let Some(name) = p.0.get("dev") {
+    if let Some(name) = p.0.get_mut("dev") {
+        zams_solve::SpiceTemplate::unescape_spectre_names(name);
         if !instances.contains(name) || p.0.get("param").is_some_and(|v| v != "dc") {
             return Ok(None);
         }
@@ -978,7 +1064,20 @@ fn device_axis(
 ) -> Result<(RowAxis, Device)> {
     let name = p.raw("dev")?;
     let param = p.0.remove("param").unwrap_or_else(|| "dc".into());
-    let key = format!("{name}_{param}").to_ascii_lowercase();
+    // The device lookup uses its decoded name, but the generated sweep
+    // coordinate must also be a valid scalar parameter identifier.
+    let mut key = String::new();
+    for ch in name.chars() {
+        if !line.spice && "<>[]+-.".contains(ch) {
+            use std::fmt::Write;
+            write!(key, "_{:02x}_", ch as u32)?;
+        } else {
+            key.push(ch);
+        }
+    }
+    key.push('_');
+    key.push_str(&param);
+    key.make_ascii_lowercase();
     if defs.contains_key(&key) {
         return Err(format!("duplicate sweep parameter {key}").into());
     }
@@ -1437,14 +1536,15 @@ fn bind_device(
     };
     let mut scope = ScopeDepth::default();
     let mut found = false;
-    for line in lines {
+    for i in 0..lines.len() {
+        let line = &lines[i];
         if !scope.top_level(line) {
             continue;
         }
         if line.spice {
             let cmd = split(&line.text).0;
             if !cmd.starts_with('.') && cmd.eq_ignore_ascii_case(name) {
-                line.text = spice_device_value(&line.text, &param, key, mode)
+                lines[i].text = spice_device_value(&line.text, &param, key, mode, lines.iter())
                     .map_err(|e| located(Some(&line.origin), e))?;
                 found = true;
             }
@@ -1471,7 +1571,7 @@ fn bind_device(
             params.0.remove(&param);
         }
         found = true;
-        line.text = format!(
+        lines[i].text = format!(
             "{} {} {param}={key}",
             header.grouped(name),
             params.ordered_assignments(header.args)?
@@ -1486,6 +1586,30 @@ fn bind_device(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn issue_1491_escaped_delimiters_do_not_change_scope() -> Result<()> {
+        let deck = r#"simulator lang=spectre
+save a\{ // }
+statistics {
+save b\}
+save c\" }
+op1 dc"#;
+        let flat = super::super::input::read(
+            deck,
+            Path::new("scope.scs"),
+            Path::new("."),
+            &mut Default::default(),
+        )?;
+        let mut scope = ScopeDepth::default();
+        let top: Vec<_> = flat
+            .lines
+            .iter()
+            .map(|line| scope.top_level(line))
+            .collect();
+        assert_eq!(top, [true, true, false, false, true]);
+        Ok(())
+    }
 
     #[test]
     fn restart_no_requires_an_innermost_dc_sweep() -> Result<()> {

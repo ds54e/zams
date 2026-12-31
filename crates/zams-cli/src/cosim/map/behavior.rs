@@ -266,14 +266,14 @@ fn compile(cm: &ConnectModuleDecl) -> Result<Behavior> {
                 }
                 Ok(Some(r))
             };
-            let rout = resistance("rout")?;
+            let rout = resistance("rout")?.or(resistance("r_on")?);
             Kind::Drive {
                 transfer: Transfer::compile(ratio(eval(0.)?), ratio(eval(1.)?))?,
                 times,
                 resistance: [
                     resistance("rhi")?.or(rout),
                     resistance("rlo")?.or(rout),
-                    resistance("rz")?,
+                    resistance("rz")?.or(resistance("r_off")?),
                 ],
             }
         }
@@ -393,6 +393,31 @@ mod tests {
         assert_eq!((rx.low_ratio, rx.high_ratio), (0.25, 0.85));
         std::fs::write(path, src.replace("1-d", "d"))?;
         assert_ne!(map.source, Map::parse_at(json, &dir.0)?.source);
+        Ok(())
+    }
+
+    #[test]
+    fn drive_resistance_aliases_follow_ie_card_precedence() -> Result<()> {
+        let dir = Scratch::new()?;
+        let json = r#"{"schema_version":3,"structure":{"connectmodules":["tx.vams"],
+            "ports":{"d2a":[{"port":"q","node":"q","connectmodule":"tx"}]}}}"#;
+        for (extra, expected) in [
+            ("", (1000., 1000., 2e9)),
+            (", rout=200, rhi=300, rz=1e8", (300., 200., 1e8)),
+        ] {
+            std::fs::write(
+                dir.0.join("tx.vams"),
+                format!(
+                    "connectmodule tx(input logic d, output electrical a);
+                 parameter real r_on=1000, r_off=2e9{extra};
+                 analog V(a) <+ d;
+                 endconnectmodule"
+                ),
+            )?;
+            let map = Map::parse_at(json, &dir.0)?;
+            let model = &map.d2a[0].electrical.ie.model;
+            assert_eq!((model.rhi, model.rlo, model.rz), expected);
+        }
         Ok(())
     }
 

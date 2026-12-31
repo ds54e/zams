@@ -47,6 +47,9 @@ impl Deck {
         self.command(name, cmd, args).output().unwrap()
     }
     fn run_exact(&self, cmd: &str, args: &[&str]) -> Output {
+        self.run_exact_workers(cmd, args, &["4"])
+    }
+    fn run_exact_workers(&self, cmd: &str, args: &[&str], workers: &[&str]) -> Output {
         let run = |n| {
             self.command("test.sp", cmd, args)
                 .args(["--threads", n])
@@ -56,7 +59,9 @@ impl Deck {
         };
         // CSV uses round-trip precision. Compare every field and diagnostic.
         let serial = run("1");
-        assert_eq!(serial, run("4"));
+        for &n in workers {
+            assert_eq!(serial, run(n));
+        }
         serial
     }
 }
@@ -873,6 +878,25 @@ fn issue_976_controlled_sources_read_hierarchical_branches() {
 }
 
 #[test]
+fn issue_1483_pat_centres_asymmetric_edges_on_bit_boundaries() {
+    let deck = Deck::new(
+        "HSPICE pattern
+V1 a 0 PAT (2 0 40p 20p 80p 400p b1010110)
+R1 a 0 1k
+.tran 1p 1.2n
+.meas tran fall50 WHEN v(a)=1 FALL=1
+.meas tran rise50 WHEN v(a)=1 RISE=1
+.meas tran at440p FIND v(a) AT=440p
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    close(m["fall50"].number(), 440e-12, 1e-22);
+    close(m["rise50"].number(), 840e-12, 1e-22);
+    close(m["at440p"].number(), 1., 1e-12);
+}
+
+#[test]
 fn issue_978_pat_binds_each_numeric_field_in_the_instance() {
     let deck = Deck::new(
         "pattern source
@@ -980,6 +1004,126 @@ fn issue_1013_file_pwl_keeps_vertical_steps_in_both_dialects() {
         assert_eq!(run.status.code(), Some(3));
         assert!(String::from_utf8_lossy(&run.stderr).contains("step.txt:3:"));
     }
+}
+
+#[test]
+fn issue_1490_folded_resistance_keeps_noise_temperature() {
+    let noise = |card| {
+        let deck = Deck::new(&format!(
+            "resistor noise
+I1 0 a DC 0 AC 1
+R1 a 0 {card}
+.noise V(a) I1 lin 3 1k 3k
+.end"
+        ));
+        output(deck.run("noise", &[]))
+    };
+    let heated = noise("R=1024 dtemp=50");
+    assert_ne!(heated, noise("R=1024"));
+    assert_eq!(noise("R={1024 + 0*abs(v(a))} dtemp=50"), heated);
+}
+
+#[test]
+fn issue_1490_folded_behavioral_resistance_has_no_scalar_sensitivity() {
+    let deck = Deck::new(
+        "folded resistance
+V1 in 0 1
+R1 in out R={1024 + 0*abs(v(in))}
+R2 out 0 1k
+R3 out 0 R={1024 + 0*abs(v(out))} dtemp=50
+.sens v(out)
+.end",
+    );
+    let csv = output(deck.run("sens", &[]));
+    let names: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .map(|row| row.split(',').next().unwrap())
+        .collect();
+    assert_eq!(names, [r#""v1.dc""#, r#""r2""#]);
+}
+
+#[test]
+fn issue_1490_mixed_scaled_resistor_matches_physical_dimensions() {
+    let deck = Deck::new("");
+    let scaled = "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R2 (out 0) resistor r=1k
+simulator lang=spice
+.options scale=1u
+.model film R(rsh=100 kf=1e-25 af=1 noise=-1)
+R1 in out film l=4 w=2 m=2
+R3 in out R=2k noisy=0
+C1 out 0 1n m=2
+.sens v(out) ac lin 1 1k 1k
+.noise v(out) V1 lin 1 1k 1k";
+    let physical = scaled
+        .replace(".options scale=1u", "")
+        .replace("l=4 w=2", "l=4u w=2u");
+    deck.write("scaled.scs", scaled);
+    deck.write("physical.scs", &physical);
+    for cmd in ["noise", "sens"] {
+        let csv = output(deck.run_netlist("scaled.scs", cmd, &[]));
+        assert_eq!(csv, output(deck.run_netlist("physical.scs", cmd, &[])));
+        if cmd == "sens" {
+            assert!(
+                csv.contains(r#""r1",200,"#) && csv.contains(r#""c1",0.000000001,"#),
+                "{csv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1490_mixed_spice_resistors_keep_noise_and_sensitivity() {
+    let deck = Deck::new("");
+    let args = ["--probe", "v(out)"];
+    let mixed = "simulator lang=spectre
+V1 (in 0) vsource dc=1 mag=1
+R2 (out 0) resistor r=1k
+simulator lang=spice";
+    for card in [
+        "R=1k noisy=0",
+        "R=1k dtemp=300",
+        "R='1k*(1+0.1*v(out))' noisy=0",
+    ] {
+        let body = format!("R1 in out {card}\n.noise v(out) V1 dec 1 1k 1k");
+        deck.write(
+            "test.sp",
+            &format!("reference\nV1 in 0 dc 1 ac 1\nR2 out 0 1k\n{body}"),
+        );
+        deck.write("test.scs", &format!("{mixed}\n{body}"));
+        assert_eq!(
+            output(deck.run_netlist("test.scs", "noise", &args)),
+            output(deck.run("noise", &args)),
+            "{card}"
+        );
+    }
+    for (card, slope) in [("R=2k", -1. / 9000.), ("R=2k noisy=0 m=2", -1. / 8000.)] {
+        deck.write("test.scs", &format!("{mixed}\nR1 in out {card}"));
+        let sens = output(deck.run_netlist("test.scs", "sens", &args));
+        let row = sensitivity_row(&sens, "r1");
+        assert_eq!(row[0], 2000.);
+        close(row[1], slope, 1e-18);
+    }
+    let driven = mixed.replace("vsource", "vsource type=sine ampl=1 freq=1M");
+    deck.write("test.scs", &format!("{driven}\nR1 in out R=1k noisy=0"));
+    let hb = output(deck.run_netlist(
+        "test.scs",
+        "hb",
+        &[
+            "--probe",
+            "v(out)",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "3",
+            "--pnoise",
+            "1k",
+        ],
+    ));
+    let psd = hb.lines().nth(1).unwrap().split(',').nth(1).unwrap();
+    close(psd.parse().unwrap(), 4.1440179735e-18, 1e-30);
 }
 
 #[test]
@@ -4411,6 +4555,28 @@ Mp2 qb q  d d p w=5u l=1u
 }
 
 #[test]
+fn issue_1464_end_only_terminates_the_root_deck() {
+    let deck = Deck::new(
+        "concatenated libraries
+V1 a 0 1
+R1 a b 1k
+.include all.inc
+.tran 1n 5n
+.end
+Rignored b 0 1k",
+    );
+    deck.write(
+        "all.inc",
+        "* vendor A\n.param rload=1k\n.END\n* vendor B\nC9 b 0 1p\nR3 b 0 {rload}\n.end",
+    );
+    let rows = deterministic_rows(&deck, "sim", "v(b)");
+    assert!(!rows.is_empty());
+    for row in rows {
+        close(row[1], 0.5, 1e-12);
+    }
+}
+
+#[test]
 fn alter_step_uses_only_selected_includes_and_locates_nested_directives() {
     let deck = Deck::new(
         "selected step
@@ -5028,6 +5194,140 @@ Vin out 0 2",
     d.write("test.sp","simulator lang=spectre\nmodel load osdi module=resistor\n+ resistance=1k label=\"Sample string\"\ncell (out 0) load\ndrive (out 0) vsource dc=1");
     let dc = output(d.run("dc", &["--probe", "i(drive)", "--osdi", "fixture.osdi"]));
     close(dc.lines().nth(1).unwrap().parse().unwrap(), -1e-3, 1e-12);
+}
+
+#[test]
+fn issue_1561_escaped_probe_delimiters_are_not_expression_syntax() {
+    let deck = Deck::new("");
+    for probe in [r"v(a\,b)", r"v(a\(b)", r"v(a\)b)", r"i(v\,1)"] {
+        deck.write(
+            "test.scs",
+            &format!(
+                "simulator lang=spectre
+v1 (a 0) vsource dc=2
+v2 (b 0) vsource dc=1
+b1 (y 0) bsource v=\"{probe}\"
+op1 dc"
+            ),
+        );
+        let run = deck.run_netlist("test.scs", "dc", &["--probe", "v(y)"]);
+        assert_eq!(run.status.code(), Some(3), "{probe}: {run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("escaped probe delimiter"),
+            "{probe}: {run:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_1561_direct_dc_rebinds_an_escaped_inline_source() {
+    let deck = Deck::new("");
+    deck.write(
+        "test.scs",
+        r"simulator lang=spectre
+v\<1\> (out 0) driver dc=0
+load (out 0) resistor r=1k
+inline subckt driver (p n) dc=0
+  driver (p n) vsource dc=2*dc
+ends driver
+dc1 dc dev=v\<1\> param=dc values=[0 0.5 1]",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &["--probe", "v(out)"])),
+        "v_3c_1_3e__dc,v(out)\n0,0\n0.5,1\n1,2\n"
+    );
+}
+
+#[test]
+fn issue_1561_dotted_device_has_a_valid_sweep_column() {
+    let deck = Deck::new("");
+    deck.write(
+        "test.scs",
+        "simulator lang=spectre
+v1 (in 0) vsource dc=1
+x1.r1 (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+sw sweep dev=x1.r1 param=r values=[1k 3k] {
+op1 dc
+}",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &["--probe", "v(d)"])),
+        "x1_2e_r1_r,v(d)\n1000,0.5\n3000,0.25\n"
+    );
+}
+
+#[test]
+fn issue_1561_escaped_sweep_devices_and_model_alters_bind_by_name() {
+    let deck = Deck::new("");
+    for (cmd, analysis) in [("dc", "op1 dc"), ("ac", "ac1 ac freq=1k")] {
+        let source = format!(
+            r"simulator lang=spectre
+v1 (in 0) vsource dc=1 mag=1
+r\<1\> (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+sw sweep dev=r\<1\> param=r values=[1k 3k] {{
+{analysis}
+}}"
+        );
+        deck.write("test.scs", &source);
+        deck.write("plain.scs", &source.replace(r"r\<1\>", "r1"));
+        let rows = |file| {
+            let csv = output(deck.run_netlist(file, cmd, &["--probe", "v(d)"]));
+            csv.split_once('\n').unwrap().1.to_owned()
+        };
+        assert_eq!(rows("test.scs"), rows("plain.scs"));
+    }
+    let model = r"simulator lang=spectre
+V1 (in 0) vsource dc=0.7
+model clamp\<1\> diode is=1p rs=1
+D1 (in 0) clamp\<1\>
+op1 dc
+a alter mod=clamp\<1\> param=rs value=100";
+    deck.write("test.scs", model);
+    deck.write("plain.scs", &model.replace(r"clamp\<1\>", "clamp"));
+    let current = |file| output(deck.run_netlist(file, "dc", &["--probe", "i(V1)"]));
+    assert_eq!(current("test.scs"), current("plain.scs"));
+}
+
+#[test]
+fn issue_1561_spectre_escaped_names_in_bsource_and_alter() {
+    let deck = Deck::new("");
+    for shunt in ["", "simulator lang=spice\n.options rshunt=1e12"] {
+        deck.write(
+            "test.scs",
+            &format!(
+                r"simulator lang=spectre
+v1 (in 0) vsource dc=1
+r1 (in d\<0\>) resistor r=1k
+r2 (d\<0\> 0) resistor r=1k
+b1 (y 0) bsource v=v(d\<0\>)*2
+save y d\<0\>
+op1 dc
+{shunt}"
+            ),
+        );
+        let csv = output(deck.run_netlist("test.scs", "dc", &[]));
+        let (header, row) = csv.split_once('\n').unwrap();
+        assert_eq!(header, "v(y),v(d<0>)");
+        let (y, d) = row.trim().split_once(',').unwrap();
+        close(y.parse().unwrap(), 1., 1e-9);
+        close(d.parse().unwrap(), 0.5, 1e-9);
+    }
+    deck.write(
+        "test.scs",
+        r"simulator lang=spectre
+v1 (in 0) vsource dc=1
+r\<1\> (in d) resistor r=1k
+r2 (d 0) resistor r=1k
+save d
+a alter dev=r\<1\> param=r value=3k
+op1 dc",
+    );
+    assert_eq!(
+        output(deck.run_netlist("test.scs", "dc", &[])),
+        "alter,v(d)\n1,0.25\n"
+    );
 }
 
 #[test]
@@ -10827,6 +11127,31 @@ fn issue_1338_port_axes_cover_noise_transient_and_driven_hb() {
 }
 
 #[test]
+fn pwl_file_dc_sensitivity_uses_initial_level_unless_overridden() {
+    let deck = Deck::new(
+        "divider
+V1 a 0 PWL FILE=w.txt AC 1
+I1 0 b DC 1m PWL FILE=w.txt
+R1 a b 1k
+R2 b 0 1k
+.sens v(b)
+.end",
+    );
+    deck.write("w.txt", "0 2\n1u 2\n2u 3\n");
+    let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
+    assert_eq!(sensitivity_row(&csv, "v1.dc"), [2., 0.5]);
+    assert_eq!(sensitivity_row(&csv, "i1.dc"), [0.001, 500.]);
+    let direct = output(
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&deck.0)
+            .arg("test.sp")
+            .output()
+            .unwrap(),
+    );
+    assert!(direct.contains("v1.dc = 5.00000000e-1"), "{direct}");
+}
+
+#[test]
 fn sensitivity_includes_file_phasors_and_current_controlled_switches() {
     for formulation in ["branch", "conductance"] {
         for (control, r, active) in [(1, 4., "w1.ron"), (0, 12., "w1.roff")] {
@@ -10847,7 +11172,7 @@ Ic 0 ctrl {control}
             let ac = output(deck.run("sens", &["--probe", "v(out)", "--start", "1000"]));
             let dc = output(deck.run("sens", &["--probe", "v(out)"]));
             assert!(!ac.contains("\"i2.") && !ac.contains("\"v1.dc\""));
-            assert!(!dc.contains(".ac") && !dc.contains("\"v1.dc\""));
+            assert!(!dc.contains(".ac"));
             let row = |csv: &str, label: &str| -> Vec<f64> {
                 let key = format!("\"{label}\",");
                 let values: Vec<_> = csv.lines().filter_map(|l| l.split_once(&key)).collect();
@@ -10855,6 +11180,8 @@ Ic 0 ctrl {control}
                 values[0].1.split(',').map(|v| v.parse().unwrap()).collect()
             };
             let gain = r / (4. + r);
+            close(row(&dc, "v1.dc")[1], gain, 1e-14);
+            close(row(&dc, "i2.dc")[1], 4. * gain, 1e-14);
             for (label, value, re, im) in [
                 ("v1.acmag", 2., 0., gain),
                 ("v1.acphase", 450., -2f64.to_radians() * gain, 0.),
@@ -18501,6 +18828,53 @@ setup options temp=75 tnom=25
 }
 
 #[test]
+fn sheet_resistor_sensitivity_uses_nominal_ohms_per_copy() {
+    for (instance, model, factor) in [("m=2", "", 0.5), ("", "tc1=5m", 1.5)] {
+        let deck = Deck::new(&format!(
+            "sheet resistor divider
+V1 a 0 1
+R2 out 0 1k
+R1 a out rm l=10u w=1u {instance}
+.model rm r(rsh=100 {model})
+.temp 127
+.sens v(out)
+.end"
+        ));
+        let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
+        let row = sensitivity_row(&csv, "r1");
+        close(row[0], 1000., 1e-12);
+        // d[R2 / (R2 + factor * R)] / dR, at R = R2 = 1 kOhm.
+        close(row[1], -factor / (1000. * (1_f64 + factor).powi(2)), 1e-15);
+    }
+}
+
+#[test]
+fn nested_resistor_sensitivity_retains_fixed_and_sheet_nominals_after_scaling() {
+    for (geometry, model) in [("", "res=1k"), ("l=11 w=2", "rsh=100 dl=1u dw=1u")] {
+        let deck = Deck::new(&format!(
+            "nested parallel resistors
+V1 a 0 1
+R2 out 0 1k
+.subckt film p n
+R1 p n rm {geometry} m=2
+.model rm r({model} tc1=5m)
+.ends
+X1 a out film m=3
+.temp 127
+.options scale=1u
+.sens v(out)
+.end"
+        ));
+        let csv = output(deck.run_exact_workers("sens", &[], &["4", "8"]));
+        let row = sensitivity_row(&csv, "x1.r1");
+        // Temperature scales each 1 kOhm copy by 1.5. Six copies give
+        // 250 ohms in the stamp and a factor of 0.25 in the derivative.
+        close(row[0], 1000., 1e-12);
+        close(row[1], -0.00016, 1e-15);
+    }
+}
+
+#[test]
 fn issue_0915_sens_differentiates_unmerged_card_values() {
     let dc = include_str!("../../../../tests/fixtures/issues/0915/dc.sp");
     for (probe, name, value, slope) in [
@@ -18699,6 +19073,65 @@ fn issue_0915_transient_export_perturbs_the_flattened_stamp_in_card_units() {
             .find_map(|s| s.strip_prefix("c1 c 0 "))
             .unwrap();
         close(c.parse::<f64>().unwrap() / value, 1., 1e-14);
+    }
+}
+
+#[test]
+fn issue_1563_dc_when_accepts_a_rounded_arrival_at_from() {
+    let deck = Deck::new(
+        "offset grid
+V1 o 0 0
+R1 o 0 1k
+.dc V1 -3 3 0.3
+.meas dc x WHEN v(o)=0.3 FROM=0.3
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    assert_eq!(m["x"].number(), 0.3);
+}
+
+#[test]
+fn issue_1563_dc_when_accepts_rounded_arrivals_on_an_offset_grid() {
+    let deck = Deck::new(
+        "offset grid
+V1 o 0 0
+R1 o 0 1k
+.dc V1 -1 1 0.1
+.meas dc x WHEN v(o)=0.7 FROM=-1 TO=0.7
+.meas dc small WHEN v(o)=0.1 FROM=-1 TO=0.1
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    assert_eq!(m["x"].number(), 0.7);
+    // Even with a fused multiply-add the eleventh step is four ulps high.
+    assert_eq!(m["small"].number(), 0.1);
+}
+
+#[test]
+fn issue_1563_dc_when_includes_crossings_at_decimal_window_limits() {
+    let deck = Deck::new(
+        "absolute value
+V1 o 0 0
+R1 o 0 1k
+B1 q 0 V=abs(v(o)-0.5)
+.dc V1 0 1 0.1
+.meas dc last WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.7
+.meas dc second WHEN v(q)=0.2 CROSS=2 FROM=0 TO=0.7
+.meas dc first WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.3
+.meas dc before WHEN v(q)=0.2 CROSS=LAST FROM=0 TO=0.699
+.end",
+    );
+    let report = batch_report(&deck, &[]);
+    let m = &report["runs"].array()[0]["measurements"];
+    for (name, expected) in [
+        ("last", 0.7),
+        ("second", 0.7),
+        ("first", 0.3),
+        ("before", 0.3),
+    ] {
+        close(m[name].number(), expected, 1e-15);
     }
 }
 
@@ -20229,4 +20662,96 @@ fn issue_1602_default_level_uses_the_same_breakdown_law() {
         "i(V1)",
     );
     close(cold[0], -1e-3, 1e-10);
+}
+
+#[test]
+fn issue_1433_external_terminals_reach_extracted_internal_names() {
+    for (local, reference) in [("m:1", "m:1"), ("vp.n1", "vp.n1"), ("vp.n1", "vp%2en1")] {
+        let deck = Deck::new(&format!(
+            "extracted
+V1 in 0 1
+Rq x1.{reference} z 1k
+R9 z 0 1k
+X1 in out cell
+.subckt cell a b
+R1 a {local} 1k
+R2 {local} b 1k
+.ends
+R3 out 0 1k
+E1 y 0 x1.{reference} 0 2
+.end"
+        ));
+        let csv = output(deck.run_exact("dc", &["--probe", "v(z),v(y)"]));
+        let row = csv.lines().nth(1).unwrap();
+        assert_eq!(row, "0.25,1", "{local}: {csv}");
+    }
+}
+
+#[test]
+fn issue_1433_dotted_instance_probes_and_fork_names() {
+    let deck = Deck::new(
+        "bias
+V1 in 0 1 ac 1
+X1.0 in cell
+.subckt cell a
+R1 a b 1k
+C1 b 0 1n
+R2 b 0 1k
+.ends
+.nodeset v(X1.0.b)=0.5
+.ic v(X1.0.b)=0.2
+.tran 0.1u 1u
+.noise v(X1.0.b) v1 lin 1 1k 1k
+.sens v(X1.0.b)
+.end",
+    );
+    output(deck.run("sim", &["--probe", "v(x1.0.b)"]));
+    for cmd in ["sens", "noise"] {
+        output(deck.run(cmd, &[]));
+    }
+    deck.write("fork.sp", "fork\n.param rr=10k\nV1 in 0 1\nR1 in a.n3 {rr}\nC1 a.n3 0 10p\nR2 a.n3 0 100k\n.tran 20n 2u\n.end");
+    let fork = |probe: &str| {
+        output(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&deck.0)
+                .args([
+                    "fork", "campaign", "fork.sp", "--at", "1u", "--branch", "rr=20k", "--probe",
+                    probe,
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(fork("v(a.n3)"), fork("v(a%2en3)"));
+}
+
+#[test]
+fn issue_1433_spef_coupling_and_aging_use_dotted_names() {
+    let deck = Deck::new(
+        "coupling\nV1 in 0 ac 1\nR1 in out 1k\nR2 out 0 1k\nR3 q.b 0 1\n.ac lin 1 1meg 1meg\n.end",
+    );
+    deck.write(
+        "wire.spef",
+        "*SPEF\n*C_UNIT 1 PF\n*D_NET out 600\n*CAP\n1 out q\\.b 600\n*END",
+    );
+    let csv = output(deck.run("ac", &["--parasitics", "wire.spef", "--probe", "v(out)"]));
+    let mag: f64 = csv
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .nth(3)
+        .unwrap()
+        .parse()
+        .unwrap();
+    close(
+        mag,
+        0.5 * ((1. + (std::f64::consts::TAU * 6e-4).powi(2))
+            / (1. + (501. * std::f64::consts::TAU * 6e-4).powi(2)))
+        .sqrt(),
+        1e-12,
+    );
+    deck.write("test.sp", "aging\nV1 in 0 .7\nV2 dd 0 1.8\nR1 dd out 1k\nM.1 out in 0 0 n w=10u l=1u\n.model n nmos(level=1 vto=.3 kp=200u)\n.end");
+    let aging = |device: &str| output(deck.run("aging", &["--sens", "--device", device]));
+    assert_eq!(aging("M.1"), aging("m%2e1"));
 }

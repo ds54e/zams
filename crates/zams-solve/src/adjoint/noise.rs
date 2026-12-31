@@ -89,17 +89,32 @@ impl AdjointTape {
     ) -> Result<TransientNoise> {
         let measure = |spec, trigger: Option<&CrossingSpec>| {
             let mut rhs = vec![vec![0.; self.injectable.len()]; self.biases.len()];
+            let mut jumps = self.jump_adjoints()?;
             let mut seed = |spec, sign| {
-                self.seed_crossing(spec, sign, &mut rhs)
+                self.seed_crossing(spec, sign, &mut rhs, &mut jumps, false)
                     .map_err(|e| AmsError::NoiseUnresolved(e.to_string()))
             };
             let point = seed(spec, 1.)?;
             if let Some(tr) = trigger {
                 let delay = point.time - seed(tr, -1.)?.time;
-                return self.noise_variance(rhs, delay, opts);
+                return self.noise_variance(rhs, jumps, delay, opts);
             }
-            let noise = self.noise_variance(rhs, point.time, opts)?;
-            if noise.sigma >= point.headroom_s {
+            for jump in &point.jumps {
+                for (i, &margin) in jump.voltage.iter().enumerate() {
+                    let mut voltage = vec![vec![0.; self.injectable.len()]; self.biases.len()];
+                    let mut limits = self.jump_adjoints()?;
+                    jump.seed(spec, i == 1, &mut voltage, &mut limits)
+                        .map_err(|e| AmsError::NoiseUnresolved(e.to_string()))?;
+                    if self.noise_variance(voltage, limits, margin, opts)?.sigma >= margin {
+                        return Err(AmsError::NoiseUnresolved(
+                            "grazing crossing: rms noise reaches a source jump voltage margin"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            let noise = self.noise_variance(rhs, jumps, point.time, opts)?;
+            if point.headroom_s.is_some_and(|s| noise.sigma >= s) {
                 return Err(AmsError::NoiseUnresolved(
                     "grazing crossing: rms noise reaches the local extremum".into(),
                 ));
@@ -118,17 +133,18 @@ impl AdjointTape {
     pub fn terminal_noise(&self, weights: &[f64], opts: NoiseOptions) -> Result<TransientNoise> {
         let rhs = self.terminal_weights(weights)?;
         let nominal = self.stage_output(&rhs);
-        self.noise_variance(rhs, nominal, opts)
+        self.noise_variance(rhs, self.jump_adjoints()?, nominal, opts)
     }
 
     fn noise_variance(
         &self,
         rhs: Vec<Vec<f64>>,
+        jumps: JumpAdjoints,
         nominal: f64,
         opts: NoiseOptions,
     ) -> Result<TransientNoise> {
         let mut lambda = vec![Vec::new(); rhs.len()];
-        self.reverse(rhs, |k, _, v| lambda[k] = v.to_vec())?;
+        self.reverse_with_jumps(rhs, |k, _, v| lambda[k] = v.to_vec(), jumps)?;
         let fmax = opts
             .fmax
             .unwrap_or_else(|| 0.5 / self.steps.iter().map(|s| s.h).fold(0., f64::max));

@@ -83,7 +83,7 @@ fn multibin_bsim4_savings_and_bitwise_dc_transient() -> Result<()> {
     let template = SpiceTemplate::from_stream(text.lines().map(|line| (line, None)))?;
     // Hold order, packing and solver settings fixed. Disable only the model pool.
     let start = Instant::now();
-    let reference = template.elaborate(0, true, &[], None)?;
+    let reference = template.elaborate(template.grid(), 0, true, &[], None)?;
     let before = start.elapsed();
     let start = Instant::now();
     let deck = template.point(0)?;
