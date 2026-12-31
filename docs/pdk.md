@@ -271,8 +271,7 @@ root against the registry and accepts trees without one.
 
 For the GF180MCU typical corner, set `.param fnoicor=0` before the
 `.lib` line unless your design settings already provide that noise selector.
-For SKY130 sheet resistors that specify a width correction on each side,
-use `.options res2dw=1`.
+SKY130 sheet resistors apply the width correction at both edges by default.
 
 The SKY130 `res_high_po_0p35` model has a known small-signal difference.
 At 27 °C in TT with `l=2` and 1 V bias, Zams gives 363.32 µS at 1 kHz,

@@ -4830,6 +4830,11 @@ impl<'a> Template<'a> {
                     )
                     .map_err(|e| located(line, e))?;
                 }
+                for (name, fields) in std::mem::take(&mut data.router.opaque) {
+                    if let Some(card) = deck.models.get_mut(&name) {
+                        card.strings.extend(fields);
+                    }
+                }
                 (deck, prepared.check_waveforms)
             }
             Body::Specialized {
@@ -5036,9 +5041,15 @@ impl<'a> Template<'a> {
                         .ok_or_else(|| format!("missing routed model {name}"))? =
                         Arc::unwrap_or_clone(card);
                 }
+                for (name, fields) in std::mem::take(&mut data.router.opaque) {
+                    if let Some(card) = deck.models.get_mut(&name) {
+                        card.strings.extend(fields);
+                    }
+                }
                 (deck, prepared.check_waveforms)
             }
         };
+        data.router.warnings = self.cards.option_warnings.clone();
         resolve_options(&mut deck, self.cards)?;
         if need_nominals {
             // Native hierarchy expansion folds M into the stamp. The SPICE
@@ -5277,6 +5288,45 @@ pub(super) fn normalize_spice_units(line: &mut SpiceLine) -> Result<()> {
     let (cmd, args) = split(&line.text);
     let cmd = lowercase(cmd);
     let bindings = matches!(cmd.as_ref(), ".param" | ".params" | ".step" | ".temp");
+    if cmd == ".model" {
+        // A unit-looking suffix can be part of a revision or a descriptor
+        // string. Normalize only the numeric spans, keeping the rest verbatim.
+        let (kind, params) = model_parts(args);
+        let mut fields = Vec::new();
+        let mut level = None;
+        visit_model_params(params, |key, rhs| {
+            let offset = |s: &str| s.as_ptr().addr() - line.text.as_ptr().addr();
+            let last = rhs.last().unwrap();
+            let span = offset(rhs[0])..offset(last) + last.len();
+            if key.eq_ignore_ascii_case("level") {
+                level = zams_solve::ModelToken::lex(&line.text[span.clone()])
+                    .text()
+                    .parse()
+                    .ok();
+            }
+            fields.push((key.to_ascii_lowercase(), span));
+            Ok(())
+        })
+        .map_err(|e| located(line, e))?;
+        let kind = kind.to_ascii_lowercase();
+        let schema = zams_solve::ModelSchema::new(&kind, level, None);
+        for (key, span) in fields.into_iter().rev() {
+            if matches!(
+                schema.parameter(&key),
+                Some(zams_osdi::ParamType::Real | zams_osdi::ParamType::Int)
+            ) {
+                let raw = &line.text[span.clone()];
+                let normalized =
+                    SpiceTemplate::normalize_micro_suffixes(raw).map_err(|e| located(line, e))?;
+                let text = crate::expr::normalize_literals(&normalized, true)
+                    .map_err(|e| located(line, e))?;
+                if text != raw {
+                    line.text.replace_range(span, &text);
+                }
+            }
+        }
+        return Ok(());
+    }
     let values = match cmd.as_ref() {
         // Measurement operands have their own unit parser.
         ".meas" | ".measure" | "pre_osdi" => return Ok(()),
@@ -8916,19 +8966,11 @@ pub(super) fn validate_model(line: &SpiceLine, args: &str) -> Result<()> {
             return Err(format!("expected model parameter and value near {key}").into());
         }
         let key = key.to_ascii_lowercase();
-        if !seen.insert(key.clone()) {
+        if !seen.insert(key.clone())
+            && !(passive::model_kind(kind) == Some("R")
+                && zams_solve::ResistorGeometry::is_offset(&key))
+        {
             return Err(format!("duplicate model parameter {key}").into());
-        }
-        // Passive model expressions are evaluated lazily at the device.
-        // Check the vocabulary before stripping the declaration to its type.
-        match passive::model_kind(kind) {
-            Some("R") => {
-                resistor::model_field(&key)?;
-            }
-            Some("C") => {
-                capacitor::model_field(&key)?;
-            }
-            _ => {}
         }
         Ok(())
     })
@@ -9017,8 +9059,12 @@ fn has_model_level(params: &str) -> bool {
 }
 
 fn model_level(name: &str, expr: &str, env: &ScopedEnv, seed: DrawKey) -> Result<f64> {
-    value(expr, env, seed.named("level"))
-        .map_err(|e| format!(".model {name}: invalid level expression {expr}: {e}").into())
+    value(
+        zams_solve::ModelToken::lex(expr).text(),
+        env,
+        seed.named("level"),
+    )
+    .map_err(|e| format!(".model {name}: invalid level expression {expr}: {e}").into())
 }
 
 fn foundry_kind(args: &str) -> Option<(&'static str, &str)> {
@@ -9077,7 +9123,7 @@ impl FoundryModel {
         let Some((_, level)) = params.iter().rev().find(|(key, _)| key == "level") else {
             return Ok(None);
         };
-        let level = eval(level)?;
+        let level = eval(zams_solve::ModelToken::lex(level).text())?;
         let descriptor = match (kind, level) {
             ("nmos" | "pmos", 54. | 14.) => "bsim4_ecl",
             ("nmos" | "pmos", 103.6) => "PSP103VA",
@@ -9222,16 +9268,13 @@ impl ModelCache {
         let mut names = BTreeSet::new();
         visit_model_params(params, |key, fields| {
             let expr = fields.join(" ");
-            if expr.starts_with('"')
-                || expr.parse::<f64>().is_ok()
-                || (key.eq_ignore_ascii_case("version")
-                    && expr.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-            {
+            let expr = zams_solve::ModelToken::lex(&expr).text();
+            if key.eq_ignore_ascii_case("version") || expr.parse::<f64>().is_ok() {
                 return Ok(());
             }
             // Use the expression binder so function names, suffixes and the
             // parameter names on the left of '=' never become dependencies.
-            let mut parsed = Expr::parse(&expr)?;
+            let mut parsed = Expr::parse(expr)?;
             if parsed.uses_time() {
                 return Err("time-dependent model operand".into());
             }
@@ -9372,6 +9415,19 @@ impl ModelCache {
                     };
                     Some(index)
                 };
+                // Keep untyped operands with their lexical bindings until the
+                // selected descriptor has resolved their types.
+                if slot.is_some_and(|i| {
+                    native[i].strings.iter().any(|(k, text)| {
+                        k != "version"
+                            && inputs
+                                .symbols
+                                .iter()
+                                .any(|(name, _)| zams_solve::expr::references_name(text, name))
+                    })
+                }) {
+                    continue;
+                }
                 candidates.push((i, inputs, slot));
             }
         }
@@ -9566,6 +9622,8 @@ pub(super) struct ModelRouter {
     cards: BTreeMap<String, RoutedCard>,
     folded_thermal: BTreeSet<String>,
     compiled: BTreeMap<String, Arc<zams_solve::ModelCard>>,
+    opaque: BTreeMap<String, Vec<(String, String)>>,
+    warnings: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 /// Selected before model hoisting. Width is the effective bin lookup width.
@@ -9590,17 +9648,15 @@ impl ModelRouter {
     ) -> Result<String> {
         let mut text = format!(".model {name} {}", model.descriptor);
         let mut bounds = Env::new();
+        let schema = zams_solve::ModelSchema::new(model.descriptor, None, None);
         for (key, expr) in &model.params {
             let seed = seed.named(key);
             if BIN_BOUNDS.contains(&key.as_str()) {
-                let x = scope.value(expr, seed)?;
+                let x = scope.value(zams_solve::ModelToken::lex(expr).text(), seed)?;
                 bounds.insert(key.clone(), x);
                 write!(text, " {key}={x:e}")?;
-            } else if key == "version"
-                && expr.matches('.').count() > 1
-                && expr.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            {
-                write!(text, " {key}=\"{expr}\"")?;
+            } else if key == "version" || schema.parameter(key).is_none() {
+                write!(text, " {key}={expr}")?;
             } else {
                 write!(text, " {key}={}", model_value(expr, &scope.env, seed)?)?;
             }
@@ -9703,7 +9759,16 @@ impl ModelRouter {
         // Spectre can enter through the native template without SPICE expansion.
         for (name, model) in &deck.models {
             let bounds = deck.model_bin_bounds.get(name);
-            if model.model_type == "bsimcmg_va" || bounds.is_some() && !model.is_mos1() {
+            // Direct N cards also need their typed parameters before analyses
+            // enumerate numeric model inputs (e.g. compact sensitivities).
+            if model.model_type == "bsimcmg_va"
+                || bounds.is_some() && !model.is_mos1()
+                || model.strings.iter().any(|(key, _)| key != "version")
+                    && libraries.iter().any(|lib| {
+                        lib.model_names()
+                            .any(|n| n.eq_ignore_ascii_case(&model.model_type))
+                    })
+            {
                 cards.entry(name.clone()).or_insert_with(|| RoutedCard {
                     source: deck.model_origins.get(name).cloned(),
                     bounds: bounds.map_or_else(Env::new, |values| {
@@ -9761,6 +9826,14 @@ impl ModelRouter {
                 missing.insert(name, error);
                 continue;
             };
+            let descriptor = card.model_type.clone();
+            if card.strings.iter().any(|(key, _)| key != "version") {
+                deck.bind_descriptor(&name, lib, &descriptor, |warning| {
+                    record_warning(&self.warnings, warning);
+                })
+                .map_err(|e| format!("{origin}model {name}: {e}"))?;
+            }
+            let card = deck.models.get_mut(&name).unwrap();
             let mut builder = lib.instance(&card.model_type)?;
             if card.model_type.eq_ignore_ascii_case("bsimcmg_va") {
                 if (routed.requires_descriptor
@@ -9907,6 +9980,12 @@ fn spice_metadata(key: &str) -> bool {
 }
 
 fn model_value(expr: &str, env: &ScopedEnv, key: DrawKey) -> Result<String> {
+    let token = zams_solve::ModelToken::lex(expr);
+    if matches!(token, zams_solve::ModelToken::DQuoted(_))
+        || matches!(token, zams_solve::ModelToken::Braced(s) if s.trim().starts_with('"'))
+    {
+        return Ok(format!("{:e}", value(token.text(), env, key)?));
+    }
     if statistical_expression(expr) || (!expr.starts_with(['\'', '"']) && dialect_expression(expr))
     {
         Ok(format!("{:e}", value(expr, env, key)?))
@@ -9931,28 +10010,33 @@ fn native_model(
     if !mos && !materializes_local_tnom(kind) {
         local_tnom = None;
     }
-    let named_bsim3 = zams_osdi::mos::is_bsim3(kind);
     let compat_diode = diode::needs_lowering(kind, params);
-    if local_tnom.is_none()
-        && !compat_diode
-        && !named_bsim3
-        && !has_model_level(params)
-        && !dialect_expression(params)
-    {
-        return group_values(&line.text, env, key);
-    }
     let model = split(args).0;
     let mut text = format!(".model {model} {kind}");
-    let mut level = 1.;
-    let mut version = None;
-    visit_typed_model_params(kind, params, |name, expr| {
-        if name.eq_ignore_ascii_case("tnom") {
+    let mut fields = Vec::new();
+    visit_typed_model_params(kind, params, |name, rhs| {
+        fields.push((name.to_owned(), rhs.join(" ")));
+        Ok(())
+    })?;
+    let level = fields
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("level"))
+        .map(|(_, v)| model_level(model, v, env, key))
+        .transpose()?;
+    let family = kind.to_ascii_lowercase();
+    let schema = zams_solve::ModelSchema::new(&family, level, None);
+    for (spelling, expr) in fields {
+        let name = spelling.to_ascii_lowercase();
+        if name == "tnom" {
             local_tnom = None;
         }
-        let expr = expr.join(" ");
-        if compat_diode && diode::current_limit(name) {
+        if compat_diode && diode::current_limit(&name) {
             // ngspice-47 does not apply these HSPICE reliability limits.
-            value(&expr, env, key.named(&name.to_ascii_lowercase()))?;
+            value(
+                zams_solve::ModelToken::lex(&expr).text(),
+                env,
+                key.named(&name),
+            )?;
             let _ = writeln!(
                 std::io::stderr(),
                 "warning: {}",
@@ -9963,53 +10047,17 @@ fn native_model(
                     )
                 )
             );
-            return Ok(());
+            continue;
         }
-        write!(text, " {name}=")?;
-        if (mos || named_bsim3) && name.eq_ignore_ascii_case("version") {
-            // LEVEL can follow VERSION and can itself be an expression.
-            version = Some((text.len(), expr));
-        } else if name.eq_ignore_ascii_case("level") {
-            level = model_level(model, &expr, env, key)?;
-            write!(text, "{level}")?;
-        } else {
-            text.push_str(&model_value(
-                &expr,
-                env,
-                key.named(&name.to_ascii_lowercase()),
-            )?);
+        write!(text, " {spelling}=")?;
+        match name.as_str() {
+            "version" => text.push_str(&expr),
+            _ if schema.parameter(&name).is_none() => text.push_str(&expr),
+            "level" => write!(text, "{}", level.unwrap())?,
+            _ => text.push_str(&model_value(&expr, env, key.named(&name))?),
         }
-        Ok(())
-    })?;
-    if let Some((offset, expr)) = version {
-        let bsim3 = named_bsim3 || matches!(level, 8. | 49. | 53.);
-        // Only BSIM3 needs literal spellings protected from unit normalization
-        // (3.3V must not become 3.3). Computed revisions are numeric inputs.
-        let token = expr.trim_matches('\'');
-        let value = if bsim3
-            && !token.is_empty()
-            && zams_solve::expr::numeric_token_len(token) == token.len()
-        {
-            format!("\"{token}\"")
-        } else {
-            let rendered = match model_value(&expr, env, key.named("version")) {
-                Err(e) if bsim3 => {
-                    return Err(format!(
-                        ".model {model}: MODEL_UNAVAILABLE: invalid BSIM3 version {expr:?}: {e}"
-                    )
-                    .into());
-                }
-                result => result?,
-            };
-            if bsim3 && rendered != expr {
-                rendered.parse::<f64>().map_or(rendered, |x| x.to_string())
-            } else {
-                rendered
-            }
-        };
-        text.insert_str(offset, &value);
     }
-    if let Some(tnom) = local_tnom.filter(|_| !mos || level == 1.) {
+    if let Some(tnom) = local_tnom.filter(|_| !mos || level.is_none_or(|v| v == 1.)) {
         write!(text, " tnom={tnom:e}")?;
     }
     Ok(text)
@@ -10465,6 +10513,13 @@ impl<'a> Expansion<'a> {
     }
 
     fn finish_bins(&mut self, out: &mut Vec<SpiceLine>) -> Result<()> {
+        for warning in std::mem::take(&mut self.passives.warnings) {
+            if let Some(set) = self.hierarchy_warnings {
+                record_warning(set, warning);
+            } else {
+                let _ = writeln!(std::io::stderr(), "warning: {warning}");
+            }
+        }
         // Selection and statistics validation are complete. Avoid retaining
         // their tables through bin selection and native hierarchy expansion.
         if let Some(cache) = Rc::get_mut(&mut self.include_cache) {
@@ -10484,7 +10539,7 @@ impl<'a> Expansion<'a> {
         for (name, noise) in std::mem::take(&mut self.passives.noise) {
             if let Some(model) = noise.resolve(
                 self.scale.unwrap_or(1.),
-                self.passives.resistor_offsets_per_side,
+                self.passives.legacy_resistor_offsets,
             )? {
                 self.rf.resistor_noise.insert(name, model);
             }
@@ -13718,7 +13773,7 @@ impl<'a> Expansion<'a> {
                             .map_err(|e| located(l, format!(".options {name}: {e}")))
                     };
                     if let Some(expr) = options.get("res2dw") {
-                        self.passives.resistor_offsets_per_side = flag("res2dw", expr)?;
+                        self.passives.legacy_resistor_offsets = !flag("res2dw", expr)?;
                     }
                     if let Some(expr) = options.get("wnflag") {
                         local_wnflag = Some(flag("wnflag", expr)?);
@@ -13779,7 +13834,25 @@ impl<'a> Expansion<'a> {
                     if let Some(kind) = passive::model_kind(kind) {
                         // Evaluate passive parameters only when an instance binds.
                         // Retain the type for lexical shadowing and zero-valued C.
-                        out.push(rendered(format!(".model {name} {kind}")));
+                        let text = format!(".model {name} {kind}");
+                        let passive = kind.to_ascii_lowercase();
+                        visit_model_params(model_parts(a).1, |key, fields| {
+                            let key = key.to_ascii_lowercase();
+                            if zams_solve::passive_parameter(&passive, &key).is_none()
+                                && !resistor::VOLTAGE_COEFFICIENTS.contains(&key.as_str())
+                            {
+                                self.passives.warnings.insert(located(l, format!(
+                                    ".model {name}: unknown {passive} model parameter {key}, preserving as opaque text"
+                                )));
+                                self.router
+                                    .opaque
+                                    .entry(scope.name(&name))
+                                    .or_default()
+                                    .push((key, fields.join(" ")));
+                            }
+                            Ok(())
+                        })?;
+                        out.push(rendered(text));
                     } else if let Some(Model::Diode(model)) = models.exact.get(&name) {
                         let mut text = model.text.clone();
                         if self.reference && scope.local_tnom && !model.has_tnom {

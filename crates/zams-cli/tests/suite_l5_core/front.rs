@@ -4979,6 +4979,42 @@ Vin out 0 0.1",
 
 #[cfg(unix)]
 #[test]
+fn descriptor_unknowns_do_not_inherit_other_models_numeric_fields() {
+    let d = Deck::new(
+        r#"typed descriptor
+pre_osdi fixture.osdi
+.param x=1
+.step param x list 1 2 3
+.subckt cell p a=1
+.model load resistor resistance="1000*a" scale={"a+1"} label="0003.20" vth0={missing}
+Nload p 0 load
+.ends
+X1 out cell a=x
+X2 out cell a=x
+Vin out 0 0.1"#,
+    );
+    compile_resistor(&d);
+    for workers in ["1", "4", "8"] {
+        let run = d.run("dc", &["--probe", "i(vin)", "--threads", workers]);
+        let warnings = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(
+            warnings
+                .matches("unknown resistor model parameter vth0")
+                .count(),
+            1,
+            "{warnings}"
+        );
+        let csv = output(run);
+        assert_eq!(csv.lines().count(), 4);
+        for (row, a) in csv.lines().skip(1).zip([1., 2., 3.]) {
+            let current = row.split(',').next_back().unwrap().parse().unwrap();
+            close(current, -0.0002 * (a + 1.) / a, 1e-15);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn spectre_alter_applies_osdi_aliases_in_epoch_order() {
     let deck = Deck::new(
         "simulator lang=spectre
@@ -7390,7 +7426,21 @@ Vprobe p n 0
                 );
             }
         }
-        deck.write("test.sp", &source.replace("vbe_max", "typo_max"));
+        for operand in ["88", "{undefined_limit}"] {
+            deck.write(
+                "test.sp",
+                &source.replace("vbe_max=88", &format!("typo_max={operand}")),
+            );
+            let run = dc();
+            let warnings = String::from_utf8_lossy(&run.stderr);
+            assert!(warnings.contains("test.sp:5"), "{warnings}");
+            assert_eq!(warnings.matches("model parameter typo_max").count(), 1);
+            close(amps(run), -(10. + polarity + 1. + 3. + 2.), 1e-10);
+        }
+        deck.write(
+            "test.sp",
+            &source.replace("vbe_max=88", "typo_max=88 TYPO_MAX=90"),
+        );
         let failure = dc();
         let err = String::from_utf8_lossy(&failure.stderr);
         assert!(
