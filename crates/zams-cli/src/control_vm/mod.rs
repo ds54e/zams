@@ -2352,8 +2352,8 @@ impl Session<'_> {
                     // These commands select their plots before expanding operands.
                     "meas" | "measure" | "wrdata" | "write" => args,
                     _ => {
-                        expanded = if command == "set" {
-                            vm.shared_expansion("set", args)?
+                        expanded = if matches!(command.as_str(), "set" | "option" | "options") {
+                            vm.shared_expansion(&command, args)?
                         } else {
                             vm.expand(args)?
                         };

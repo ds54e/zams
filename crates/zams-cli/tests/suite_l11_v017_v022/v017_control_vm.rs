@@ -2165,6 +2165,44 @@ print time
 }
 
 #[test]
+fn issue_1623_option_values_expand_at_each_execution() {
+    let b = Bench::new();
+    let deck = "divider
+V1 in 0 1
+R1 in out 1k
+R2 out 0 1k
+.control
+foreach r 1k 2k
+  option rshunt=$r
+  op
+  print v(out)
+end
+let g = 1k
+options rshunt=$&g
+op
+print v(out)
+reset
+foreach mode trap gear
+  foreach r 1e-3 1e-5
+    option method=$mode reltol=$r
+    tran 1u 10u
+    meas tran m max v(out)
+    print m
+  end
+end
+.endc
+.end";
+    let out = b.run(deck);
+    assert_eq!(printed(&out, "v(out)"), [1. / 3., 0.4, 1. / 3.]);
+    assert_eq!(printed(&out, "m"), [0.5; 4]);
+    let err = b.fail(&deck.replace("trap gear", "invalid"));
+    assert!(
+        err.contains("unsupported transient method invalid"),
+        "{err}"
+    );
+}
+
+#[test]
 fn issue_909_reset_restores_deck_temperature_and_shunt() {
     let b = Bench::new();
     let deck = include_str!("../../../../tests/fixtures/issues/0909/control.sp");
@@ -3168,6 +3206,7 @@ COMMAND
             "set x=$&v(out)\nif $x > 0.8\necho PASS\nend",
             "meas op flag max v(out)\nif flag > 0.8\necho PASS\nend",
             "set temp=v(out)\nop",
+            "option rshunt=$&v(out)\nop",
             "while $&v(out) > 0.8\nquit\nend",
             "dowhile v(out) > 0.8\nend",
             "foreach value $&v(out)\necho $value\nend",

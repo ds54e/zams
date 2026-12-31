@@ -1212,11 +1212,14 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
                 }
                 settings.push((key.into_owned(), None));
             }
+            // The sequential VM calls this parser again after expanding
+            // the current loop variables, just as for numeric options.
             ("method", [_, "=", method])
-                if !matches!(
-                    lowercase(method).as_ref(),
-                    "gear" | "trap" | "be" | "bdf" | "trbdf2"
-                ) =>
+                if (!invocation.sequential || !method.contains('$'))
+                    && !matches!(
+                        lowercase(method).as_ref(),
+                        "gear" | "trap" | "be" | "bdf" | "trbdf2"
+                    ) =>
             {
                 return Err(format!("unsupported transient method {method}").into());
             }
