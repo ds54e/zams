@@ -56,3 +56,8 @@ module Unpacked (
 }
 
 module Wide (data: input logic<129>, word: output logic<129>,) { assign word = data; }
+
+module SignedDiff (n: input logic<4>, k: input logic<4>, q: output logic<8>) {
+    let e: signed logic<8> = $signed(n - k);
+    assign q = e as 8;
+}

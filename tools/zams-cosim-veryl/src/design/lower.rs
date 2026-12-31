@@ -3,16 +3,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use veryl_analyzer::ir::{
-    Component, Declaration, Expression, Factor, IfStatement, Module, Op, Statement, TypeKind,
+    ArrayLiteralItem, Component, Declaration, Expression, Factor, ForBound, FunctionCall,
+    IfStatement, Module, Op, Statement, SystemFunctionKind, TypeKind, VarIndex, VarSelect,
 };
 use veryl_metadata::ResetType;
 use veryl_parser::resource_table::StrId;
+use veryl_simulator::ir::Value;
 
 pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identity: &mut String) {
     let mut lower = Lower {
         reset,
         children: HashMap::new(),
-        changed: false,
+        sync_low: false,
+        signed: false,
     };
     for component in &mut air.components {
         if let Component::Module(module) = component {
@@ -22,7 +25,10 @@ pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identit
             }
         }
     }
-    if lower.changed {
+    if lower.signed {
+        identity.push_str("\nsigned-operand-v1");
+    }
+    if lower.sync_low {
         identity.push_str("\nsync-low-v1");
     }
 }
@@ -30,14 +36,24 @@ pub(super) fn prepare(air: &mut super::Ir, top: StrId, reset: ResetType, identit
 struct Lower {
     reset: ResetType,
     children: HashMap<*const Component, Arc<Component>>,
-    changed: bool,
+    sync_low: bool,
+    signed: bool,
 }
 
 impl Lower {
     fn module(&mut self, module: &mut Module) {
+        for function in module.functions.values_mut() {
+            for body in &mut function.functions {
+                self.statements(&mut body.statements);
+            }
+        }
         for decl in &mut module.declarations {
             match decl {
+                Declaration::Comb(comb) => self.statements(&mut comb.statements),
                 Declaration::Inst(inst) => {
+                    for input in &mut inst.inputs {
+                        self.expr(&mut input.expr);
+                    }
                     let key = Arc::as_ptr(&inst.component);
                     if let Some(child) = self.children.get(&key) {
                         inst.component = child.clone();
@@ -49,6 +65,7 @@ impl Lower {
                     }
                 }
                 Declaration::Ff(ff) => {
+                    self.statements(&mut ff.statements);
                     let Some(reset) = &ff.reset else { continue };
                     let Some(net) = module.variables.get(&reset.id) else {
                         continue;
@@ -56,13 +73,144 @@ impl Lower {
                     if net.r#type.kind == TypeKind::ResetSyncLow
                         || (net.r#type.kind == TypeKind::Reset && self.reset == ResetType::SyncLow)
                     {
-                        self.changed |= sync_low(ff);
+                        self.sync_low |= sync_low(ff);
                     }
                 }
                 _ => {}
             }
         }
     }
+
+    fn statements(&mut self, body: &mut [Statement]) {
+        for statement in body {
+            match statement {
+                Statement::Assign(assign) => {
+                    self.expr(&mut assign.expr);
+                    for dst in &mut assign.dst {
+                        self.indices(&mut dst.index, &mut dst.select);
+                    }
+                }
+                Statement::If(branch) => {
+                    self.expr(&mut branch.cond);
+                    self.statements(&mut branch.true_side);
+                    self.statements(&mut branch.false_side);
+                }
+                Statement::IfReset(branch) => {
+                    self.statements(&mut branch.true_side);
+                    self.statements(&mut branch.false_side);
+                }
+                Statement::Case(case) => {
+                    self.expr(&mut case.case_target);
+                    for arm in &mut case.arms {
+                        self.statements(&mut arm.body);
+                    }
+                    self.statements(&mut case.default);
+                }
+                Statement::For(loop_) => {
+                    let (lo, hi) = loop_.range.bounds_mut();
+                    for bound in [lo, hi] {
+                        if let ForBound::Expression(expr) = bound {
+                            self.expr(expr);
+                        }
+                    }
+                    self.statements(&mut loop_.body);
+                }
+                Statement::FunctionCall(call) => self.call(call),
+                Statement::SystemFunctionCall(call) => self.system(&mut call.kind),
+                _ => {}
+            }
+        }
+    }
+
+    fn indices(&mut self, index: &mut VarIndex, select: &mut VarSelect) {
+        for e in index.expressions_mut().chain(&mut select.0) {
+            self.expr(e);
+        }
+        if let Some((_, e)) = &mut select.1 {
+            self.expr(e);
+        }
+    }
+
+    fn call(&mut self, call: &mut FunctionCall) {
+        for expr in call.inputs.values_mut() {
+            self.expr(expr);
+        }
+    }
+
+    fn system(&mut self, kind: &mut SystemFunctionKind) {
+        use SystemFunctionKind::*;
+        match kind {
+            Signed(arg) => {
+                self.expr(&mut arg.0);
+                // The simulator stamps the sign on the operand, but its
+                // store only extends leaves. Materialize the operand at
+                // its self-determined width before applying the sign.
+                if matches!(
+                    arg.0,
+                    Expression::Binary(..) | Expression::Unary(..) | Expression::Ternary(..)
+                ) {
+                    self.signed |= materialize(&mut arg.0);
+                }
+            }
+            Unsigned(arg) | IsUnknown(arg) | Onehot(arg) => self.expr(&mut arg.0),
+            Assert { cond, .. } => self.expr(&mut cond.0),
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, expr: &mut Expression) {
+        use Expression::*;
+        match expr {
+            Term(factor) => match factor.as_mut() {
+                Factor::Variable(_, index, select, _) => self.indices(index, select),
+                Factor::FunctionCall(call) => self.call(call),
+                Factor::SystemFunctionCall(call) => self.system(&mut call.kind),
+                _ => {}
+            },
+            Unary(_, x, _) => self.expr(x),
+            Binary(x, _, y, _) => {
+                self.expr(x);
+                self.expr(y);
+            }
+            Ternary(cond, yes, no, _) => {
+                self.expr(cond);
+                self.expr(yes);
+                self.expr(no);
+            }
+            Concatenation(items, _) => {
+                for (value, _) in items {
+                    self.expr(value);
+                }
+            }
+            StructConstructor(_, fields, _) => {
+                for (_, value) in fields {
+                    self.expr(value);
+                }
+            }
+            ArrayLiteral(items, _) => {
+                for item in items {
+                    let (ArrayLiteralItem::Value(value, _) | ArrayLiteralItem::Defaul(value)) =
+                        item;
+                    self.expr(value);
+                }
+            }
+        }
+    }
+}
+
+// A width cast lowers to a Resize in both engines, preserving both planes.
+fn materialize(expr: &mut Expression) -> bool {
+    let ct = expr.comptime().clone();
+    let Some(width) = ct.r#type.total_width().filter(|w| *w > 0) else {
+        return false;
+    };
+    let size = Expression::create_value(Value::new(width as u64, 32, false), ct.token);
+    let inner = std::mem::replace(
+        expr,
+        Expression::Term(Box::new(Factor::Unknown(Default::default()))),
+    );
+    *expr = Expression::Binary(Box::new(inner), Op::As, Box::new(size), Box::new(ct));
+    true
 }
 
 // The simulator swaps the branches for a low reset and tests the raw

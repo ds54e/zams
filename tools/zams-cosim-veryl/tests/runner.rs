@@ -556,3 +556,16 @@ fn sync_low_only_resets_on_a_clock_with_known_zero() {
         ],
     );
 }
+
+#[test]
+fn signed_difference_extends_from_its_own_width() {
+    for engine in ["interp", "auto"] {
+        assert_eq!(
+            run_fixture(
+                &format!("--engine {engine} -s SignedDiff words.veryl"),
+                "step n=14 k=4\nstep n=3 k=5\nstep n=5 k=3\n"
+            ),
+            "outputs q=250\noutputs q=254\noutputs q=2\n"
+        );
+    }
+}
