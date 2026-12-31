@@ -343,6 +343,7 @@ impl Study {
         };
         let mut schema = String::new();
         let mut seed = None;
+        let mut sets = Vec::new();
         j.object(|k, j| {
             match k {
                 "schema" => schema = j.string()?,
@@ -374,18 +375,13 @@ impl Study {
                     } else {
                         vec![scalar(j)?]
                     };
-                    // Map island names are case-sensitive. Only the local
-                    // SPICE parameter participates in case folding.
-                    let mut key = key.to_owned();
-                    let start = key.find('.').map_or(0, |i| i + 1);
-                    key[start..].make_ascii_lowercase();
                     if values.is_empty()
                         || key.contains(['=', '\0'])
                         || values.iter().any(|v| v.contains('\0'))
-                        || s.sets.insert(key, values).is_some()
                     {
                         return Err("invalid set axis".into());
                     }
+                    sets.push((key.to_owned(), values));
                     Ok(())
                 })?,
                 "tests" => s.tests = j.array(test)?,
@@ -403,6 +399,16 @@ impl Study {
             || !matches!(s.variation.as_str(), "all" | "mismatch" | "process")
         {
             return Err("invalid zams.study/1 manifest".into());
+        }
+        // A connect map can qualify a SPICE parameter with a case-sensitive
+        // island name. The tests may follow the sets in the manifest.
+        let mapped = s.tests.iter().any(|t| t.options.contains_key("--connect"));
+        for (mut key, values) in sets {
+            let start = key.find('.').filter(|_| mapped).map_or(0, |i| i + 1);
+            key[start..].make_ascii_lowercase();
+            if s.sets.insert(key, values).is_some() {
+                return Err("invalid set axis".into());
+            }
         }
         let mut names = BTreeSet::new();
         if s.tests
@@ -511,6 +517,27 @@ mod tests {
         parse("noise", r#""unit":"V/√Hz","kind":"psd","grid":[1000]"#).unwrap();
         parse("ac", r#""grid":[1000]"#).unwrap();
         parse("tran", r#""start":"1u","kind":"samples","n":1"#).unwrap();
+    }
+
+    #[test]
+    fn issue_1532_only_connect_maps_preserve_set_prefix_case() -> Result<()> {
+        for analysis in [r#""dc""#, r#"{"kind":"cosim","connect":"map.json"}"#] {
+            let study = format!(
+                r#"{{"schema":"zams.study/1","seed":1,"runs":1,"dut":"xdut",
+                "sets":{{"X1.RL":1,"BIAS":2}},
+                "tests":[{{"name":"test","analysis":{analysis},"netlist":"a.sp","capture":["v(x)"]}}]}}"#
+            );
+            let parsed = Study::parse(&study)?;
+            assert!(parsed.sets.contains_key("bias"));
+            let mapped = analysis.contains("connect");
+            assert!(parsed
+                .sets
+                .contains_key(if mapped { "X1.rl" } else { "x1.rl" }));
+            let duplicate = study.replace(r#""BIAS""#, r#""x1.rl""#);
+            assert_eq!(Study::parse(&duplicate).is_ok(), mapped);
+            assert!(Study::parse(&duplicate.replace("x1.rl", "X1.rl")).is_err());
+        }
+        Ok(())
     }
 
     #[test]
