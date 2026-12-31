@@ -520,12 +520,9 @@ pub(super) fn check(c: &Circuit, t: f64, x: &[f64], terms: DcTerms) -> Check<Rep
     let mut report = descriptor(&jp, &cp, c.has_inductors())?;
     // Test the physical pencil above, including the loop flux. Each
     // redundant winding KVL leaves one circulation free at DC. Use the
-    // builder's winding forest to check the selected zero chord currents
+    // active winding forest to check the selected zero chord currents
     // in the Newton correction, independently of the physical KVL check.
-    for &chord in &c.core.dc_chords {
-        if terms.clamp_ic && c.dc_clamps().contains(&chord) {
-            continue;
-        }
+    for &chord in terms.winding_chords(c).iter() {
         report.open = report
             .open
             .checked_sub(1)
@@ -796,6 +793,49 @@ mod tests {
                 assert_eq!(result.unwrap().open, 64);
             } else {
                 assert_eq!(result.unwrap_err(), "more than 64 deficient DC pivots");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn holding_any_winding_removes_only_its_dc_circulation() -> Result<()> {
+        for held in 0..3 {
+            for second_loop in [false, true] {
+                let mut b = CircuitBuilder::new();
+                let a = b.node("a");
+                let z = b.node("z");
+                let windings = [
+                    b.inductor(GROUND, a, 1e-6),
+                    b.inductor(a, z, 2e-6),
+                    b.inductor(z, GROUND, 3e-6),
+                ];
+                b.resistor(a, GROUND, 50.);
+                b.resistor(z, GROUND, 50.);
+                // The first two windings are tree edges, the third a chord.
+                b.spice_ic(windings[held], 1e-3);
+                let extra = second_loop.then(|| {
+                    let p = b.node("p");
+                    b.resistor(p, GROUND, 50.);
+                    [b.inductor(z, p, 1e-6), b.inductor(p, a, 1e-6)]
+                });
+                let mut c = b.build()?;
+                let x = c.initial_dc(&c.initial(), true, &Backend::Sparse)?;
+                assert_eq!(c.dc_clamps(), &[windings[held]]);
+                assert_eq!(c.dc_stats().clean_warning, None, "held L{}", held + 1);
+                assert_eq!(c.dc_stats().clean_open_modes, 0);
+                for row in windings {
+                    assert!((x[row.0] - 1e-3).abs() < 1e-15);
+                }
+                // A shared loop still needs its own zero-current chord.
+                for row in extra.into_iter().flatten() {
+                    assert!(x[row.0].abs() < 1e-15);
+                }
+                // Without the hold, the same circulation is inadmissible.
+                assert_eq!(
+                    c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap_err(),
+                    "clean Newton correction exceeds tolerance"
+                );
             }
         }
         Ok(())

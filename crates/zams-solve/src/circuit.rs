@@ -3811,25 +3811,12 @@ impl CircuitBuilder {
         if let Some(e) = self.names.failure.take() {
             return Err(e);
         }
-        // A forest of DC shorts already enforces KVL on each chord.
-        // Set the free chord currents to zero only in the DC solve.
-        let mut dc_chords = Vec::new();
-        if !self.inductors.is_empty() {
-            let ground = self.init.len();
-            let mut forest = circuit_components::Components::new(ground + 1);
-            for &(p, n, branch, l) in &self.inductors {
-                if !l.is_finite() || l <= 0. {
-                    return Err(error(format!(
-                        "inductor branch {}: inductance must be finite and positive, got {l:e} H",
-                        branch.0
-                    )));
-                }
-                let (a, b) = (p.0.min(ground), n.0.min(ground));
-                if forest.root(a) == forest.root(b) {
-                    dc_chords.push(branch);
-                } else {
-                    forest.join(a, b);
-                }
+        for &(_, _, branch, l) in &self.inductors {
+            if !l.is_finite() || l <= 0. {
+                return Err(error(format!(
+                    "inductor branch {}: inductance must be finite and positive, got {l:e} H",
+                    branch.0
+                )));
             }
         }
         // W controls may refer to a branch declared later in the deck.
@@ -3903,8 +3890,7 @@ impl CircuitBuilder {
         self.ideal_turns
             .retain(|s, (p, _)| !flux_loops.contains_key(p) && !flux_loops.contains_key(s));
         let coupled_windings = !self.windings.is_empty();
-        // Integrated flux already fixes the current split on these chords.
-        dc_chords.retain(|row| !flux_loops.contains_key(row));
+        let dc_chords = winding_chords(self.init.len(), &self.inductors, &flux_loops, &[]);
         self.ground_idle_thermal_ports();
         for (name, value, source) in std::mem::take(&mut self.initial_conditions) {
             let node = self
@@ -5084,6 +5070,32 @@ struct FluxLoop {
     sign: f64,
     scale: f64,
     nonlinear: Option<Arc<flux::ParallelFlux>>,
+}
+
+// A forest of active DC shorts enforces KVL on each chord. Integrated
+// flux equations and held currents replace KVL, so neither joins the tree.
+fn winding_chords(
+    ground: usize,
+    inductors: &[(Node, Node, Node, f64)],
+    flux_loops: &BTreeMap<Node, FluxLoop>,
+    held: &[Node],
+) -> Vec<Node> {
+    let mut chords = Vec::new();
+    if !inductors.is_empty() {
+        let mut forest = circuit_components::Components::new(ground + 1);
+        for &(p, n, row, _) in inductors {
+            if flux_loops.contains_key(&row) || held.contains(&row) {
+                continue;
+            }
+            let (a, b) = (p.0.min(ground), n.0.min(ground));
+            if forest.root(a) == forest.root(b) {
+                chords.push(row);
+            } else {
+                forest.join(a, b);
+            }
+        }
+    }
+    chords
 }
 
 #[derive(Clone, Debug)]
@@ -13163,7 +13175,7 @@ impl Workspace {
                 // Raw G also feeds AC, charge linearization and shooting.
                 // Keep it physical. Only DC Newton needs a current constraint.
                 if constrain_currents {
-                    for &Node(i) in &circuit.core.dc_chords {
+                    for &Node(i) in terms.winding_chords(circuit).iter() {
                         let slot = self.matrix.slot(i, i);
                         self.matrix.entries_mut()[slot].1 = -1.;
                         if delta {
@@ -23359,6 +23371,24 @@ impl DcTerms {
         g: 0.,
         alpha: 1.,
     };
+    fn winding_chords(self, circuit: &Circuit) -> std::borrow::Cow<'_, [Node]> {
+        let core = &circuit.core;
+        // A hold on a tree edge can turn a former chord into a tree edge.
+        // Keep Newton and the endpoint audit on the same circulation basis.
+        if self.clamp_ic
+            && !core.dc_chords.is_empty()
+            && circuit.dc_clamps().iter().any(|i| core.current_rows[i.0])
+        {
+            return std::borrow::Cow::Owned(winding_chords(
+                core.init.len(),
+                &core.inductors,
+                &core.flux_loops,
+                circuit.dc_clamps(),
+            ));
+        }
+        std::borrow::Cow::Borrowed(&core.dc_chords)
+    }
+
     fn clamps(self, circuit: &Circuit) -> impl Iterator<Item = (Node, f64)> + '_ {
         let hints = if self.clamp_nodeset {
             circuit.nodeset_clamps()
