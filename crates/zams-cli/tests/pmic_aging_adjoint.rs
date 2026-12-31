@@ -428,6 +428,102 @@ R1 dd out 5k
     assert!((wide["summary"]["delta_kp_over_kp"].number() / loss - 2.).abs() < 1e-7);
 }
 
+const BTI: &str = "device=M1
+mechanism=BTI
+polarity=nmos
+A=0.2 V/s^n
+Ea=0.025851999786435 eV
+gamma=1 1/V
+n=0.5 1
+Vmin=0 V
+Vmax=2 V
+Tmin=250 K
+Tmax=400 K
+lifetime=1 s
+";
+
+fn bti_history(case: &Case, law: &str) -> Json {
+    fs::write(case.0.join("law.txt"), law).unwrap();
+    fs::write(
+        case.0.join("die.csv"),
+        "device,time_s,temperature_K\nM1,0,300\nM1,1e-6,300\n",
+    )
+    .unwrap();
+    json::parse(&case.run(
+        &[
+            "sim",
+            "--soa",
+            "--netlist",
+            "test.sp",
+            "--aging",
+            "law.txt",
+            "--thermal-history",
+            "die.csv",
+        ],
+        0,
+    ))
+}
+
+#[test]
+fn issue_1426_bti_and_its_gradient_follow_the_active_source() {
+    for (kind, sign) in [("nmos", 1.), ("pmos", -1.)] {
+        let run = |pins| {
+            let case = Case::new(&format!(
+                "diode
+Vdd vdd 0 {}
+R1 vdd out 20k
+C1 out 0 1p
+M1 {pins} 0 m w=20u l=1u
+.model m {kind} level=1 vto={} kp=100u lambda=0.05
+.tran 10n 1u
+.end
+",
+                sign * 3.,
+                sign * 0.6
+            ));
+            let doc = json::parse(&case.run(
+                &[
+                    "aging", "test.sp", "--sens", "--a-hci", "0", "--param", "Vdd.dc", "--json",
+                ],
+                0,
+            ));
+            let s = &doc["summary"];
+            [
+                s["delta_vth"].number(),
+                s["aged"].number(),
+                s["sensitivities"].array()[0]["d_delta_vth"].number(),
+                bti_history(&case, &BTI.replace("nmos", kind))["delvto"].number(),
+            ]
+        };
+        let reference = run("out out 0");
+        assert!((reference[0] - 0.012838).abs() < 1e-6);
+        assert!((reference[3] - sign * 0.18383).abs() < 1e-5);
+        for (x, y) in run("0 out out").into_iter().zip(reference) {
+            assert!((x / y - 1.).abs() < 1e-9, "{kind} {x} vs {y}");
+        }
+    }
+}
+
+#[test]
+fn issue_1426_bti_recovery_tracks_reversal_during_a_ramp() {
+    let case = Case::new(
+        "reversal
+Vg g 0 1
+Vd d 0 PWL(0 -0.5 1u 0.5)
+Vb b 0 -0.5
+M1 d g 0 b m w=20u l=1u
+.model m nmos level=1 vto=0.6 kp=100u
+.tran 10n 1u
+.end
+",
+    );
+    let law =
+        format!("{BTI}recovery_fraction=0.4 1\nrecovery_beta=2 1\nvth_stress_threshold_v=1.25 V\n");
+    // The lower terminal is below -0.25 V for the first quarter only.
+    let alpha = bti_history(&case, &law)["alpha"].number();
+    assert!((alpha - 0.25).abs() < 1e-10, "{alpha}");
+}
+
 #[test]
 fn aging_coupled_bti_hci_bias_geometry_and_lifetime_fd() {
     let case = Case::new(MOS);
@@ -559,6 +655,17 @@ fn pmic_invalid_window_device_and_arguments_fail_closed() {
     Case::new(&BUCK.replace(".tran 2n 21u", "")).reject("pmic", &[], 3);
     Case::new(&BUCK.replace("21u", "21u uic")).reject("pmic", &[], 3);
     Case::new(&BUCK.replace(".end", ".assert v(out) max=0.1\n.end")).reject("pmic", &[], 3);
+}
+
+#[test]
+fn aging_sens_rejects_global_shunts_outside_the_device_list() {
+    for option in ["rshunt=20k", "cshunt=20f"] {
+        Case::new(&MOS.replace(".op", &format!(".options {option}\n.op"))).reject(
+            "aging",
+            &["--param", "rload"],
+            3,
+        );
+    }
 }
 
 #[test]

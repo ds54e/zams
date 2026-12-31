@@ -278,3 +278,155 @@ fn sinusoidal_current_starts_secondary_at_mutual_voltage() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn issue_1444_trap_resolves_secondary_voltage_after_a_source_corner() -> Result<()> {
+    // Two-pole step response of the winding equations, averaged over the
+    // 200 ns rise time for the ramp.
+    // Sample dense output so the observation times cannot shorten a trial step.
+    for (edge, k, samples) in [
+        (
+            10e-6,
+            0.95,
+            &[(10.01e-6, 0.8010), (10.02e-6, 0.7309), (10.1e-6, 0.3511)][..],
+        ),
+        (
+            10e-6,
+            0.5,
+            &[(10.01e-6, 0.3422), (10.02e-6, 0.3975), (10.1e-6, 0.1980)],
+        ),
+        (10.2e-6, 0.95, &[(10.3e-6, 0.1609)]),
+    ] {
+        let run = |workers, tight| -> Result<_> {
+            let mut b = CircuitBuilder::new();
+            let [input, a, z] = ["in", "a", "z"].map(|name| b.node(name));
+            b.voltage(
+                input,
+                GROUND,
+                Source::Pwl(vec![(0., 0.), (10e-6, 0.), (edge, 1.)]),
+            );
+            b.resistor(input, a, 100.);
+            let la = b.inductor(a, GROUND, 10e-6);
+            let lb = b.inductor(z, GROUND, 10e-6);
+            b.mutual_inductance("kx", (la, lb), (10e-6, 10e-6), k);
+            b.resistor(z, GROUND, 1e3);
+            let mut config =
+                parse_spice_str("* transformer\n.tran 2u 100u", None)?.transient_config()?;
+            config.osdi_workers = workers;
+            if tight {
+                config.rtol = 1e-6;
+            }
+            let tolerance = if tight { 2e-4 } else { 3e-3 };
+            let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+            let mut step = sim.step(100e-6)?.0;
+            let mut trace = Vec::new();
+            for &(time, expected) in samples {
+                while step.end < time {
+                    step = sim.step(100e-6)?.0;
+                }
+                let v = step.node_at(z, (time - step.start) / (step.end - step.start));
+                assert!((v - expected).abs() < tolerance, "k={k} t={time} v={v}");
+                trace.push((v.to_bits(), sim.trajectory_hash));
+            }
+            Ok(trace)
+        };
+        for tight in [false, true] {
+            let reference = run(1, tight)?;
+            for workers in [4, 8] {
+                assert_eq!(reference, run(workers, tight)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_ramp_from_rest_tracks_both_transformer_modes() -> Result<()> {
+    // L/R is 20 ns on each side. In turns-normalized coordinates the
+    // sum and difference modes have time constants 37 ns and 3 ns.
+    let response = |tau: f64| -tau * (-0.5 / tau).exp_m1();
+    let (slow, fast) = (response(37.), response(3.));
+    for k in [-0.85_f64, 0.85] {
+        let mut b = CircuitBuilder::new();
+        let [drive, p, s] = ["drive", "p", "s"].map(|name| b.node(name));
+        b.voltage(
+            drive,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (1e-9, 0.), (2e-9, 1.)]),
+        );
+        b.resistor(GROUND, s, 200.);
+        b.resistor(p, drive, 50.);
+        let ls = b.inductor(s, GROUND, 4e-6);
+        let lp = b.inductor(p, GROUND, 1e-6);
+        b.mutual_inductance("k", (ls, lp), (4e-6, 1e-6), k);
+        b.set_newton_tolerances(1e-4, 1e-12, 1e-6)?;
+        let config = parse_spice_str("* ramp\n.tran 500p 24n 0 50p", None)?.transient_config()?;
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        loop {
+            let step = sim.step(24e-9)?.0;
+            if step.end >= 1.5e-9 {
+                let u = (1.5e-9 - step.start) / (step.end - step.start);
+                assert!((step.node_at(p, u) - (slow + fast) / 2.).abs() < 3e-6);
+                assert!((step.node_at(s, u) - k.signum() * (slow - fast)).abs() < 5e-6);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_1444_slow_ramp_resolves_secondary_flux_from_rest() -> Result<()> {
+    // Each L/R is 1 us. The 100 us ramp starts after a quiet interval
+    // so the first adaptive step can span the 0.2 us leakage mode.
+    let mut b = CircuitBuilder::new();
+    let [drive, p, s] = ["drive", "p", "s"].map(|name| b.node(name));
+    b.voltage(
+        drive,
+        GROUND,
+        Source::Pwl(vec![(0., 0.), (10e-6, 0.), (110e-6, 1.)]),
+    );
+    b.resistor(drive, p, 100.);
+    b.resistor(s, GROUND, 100.);
+    let lp = b.inductor(p, GROUND, 100e-6);
+    let ls = b.inductor(s, GROUND, 100e-6);
+    b.mutual_inductance("k", (lp, ls), (100e-6, 100e-6), 0.8);
+    b.set_newton_tolerances(1e-3, 1e-12, 1e-6)?;
+    let circuit = b.build()?;
+    let times_us = [
+        10.1, 10.2, 10.5, 11., 12., 15., 60., 110., 110.2, 111., 115.,
+    ];
+    let run = |max_step: f64| -> Result<_> {
+        let config = Config {
+            method: Method::SpiceTrap,
+            rtol: 1e-3,
+            atol: 1e-6,
+            initial_step: max_step * 0.01,
+            max_step,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+        let mut step = sim.step(120e-6)?.0;
+        let mut trace = Vec::new();
+        // Dense samples leave the adaptive mesh unconstrained.
+        for us in times_us {
+            let time = us * 1e-6;
+            while step.end < time {
+                step = sim.step(120e-6)?.0;
+            }
+            trace.push(step.node_at(s, (time - step.start) / (step.end - step.start)));
+        }
+        Ok(trace)
+    };
+    let reference = run(5e-9)?;
+    // After 50 us the steady induced voltage is M/R times the 10 kV/s slope.
+    let plateau = 8e-3;
+    assert!((reference[6] - plateau).abs() < 1e-8);
+    for ((us, v), expected) in times_us.into_iter().zip(run(5e-6)?).zip(reference) {
+        assert!(
+            (v - expected).abs() < 1e-3 * plateau,
+            "{us} us: {v} vs {expected}"
+        );
+    }
+    Ok(())
+}

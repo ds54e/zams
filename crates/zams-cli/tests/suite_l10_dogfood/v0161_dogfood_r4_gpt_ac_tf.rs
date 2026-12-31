@@ -774,3 +774,67 @@ R2 b 0 1
     // Two parallel 1k branches drive the 1 ohm load: 1 / (500 + 1).
     close(rows[0][1], 1. / 501., 1e-14);
 }
+
+#[test]
+fn issue_1487_weak_return_survives_a_low_resistance_lead() {
+    for lead in ["Rs a b 1m", "Rs a b 100u", "Rs a c 1m\nRt c b 100u"] {
+        let c = Case::new(&format!(
+            "* weak return\nI1 0 a dc 1p ac 1p\n{lead}\nR1 b 0 1t\n.op\n.tran 1u 10u\n.sens v(b)\n.end\n"
+        ));
+        let run = |args: &[&str]| {
+            let solve = |threads| c.success(&[args, &["--threads", threads]].concat());
+            let serial = solve("1");
+            for workers in ["4", "8"] {
+                assert_eq!(serial, solve(workers));
+            }
+            serial
+        };
+        // All the applied current flows through R1, so dV(b)/dR1 = I1.
+        let op = run(&["op", "dut.sp"]);
+        let b = op
+            .lines()
+            .next()
+            .unwrap()
+            .split(',')
+            .position(|v| v == "v(b)")
+            .unwrap();
+        close(numeric_rows(&op)[0][b], 1., 1e-13);
+        let wave = numeric_rows(&run(&["sim", "dut.sp", "--probe", "v(b)"]));
+        close(wave.last().unwrap()[1], 1., 1e-13);
+        let sens = run(&["sens", "dut.sp"]);
+        let row = sens
+            .lines()
+            .find(|line| line.starts_with("\"r1\","))
+            .unwrap();
+        close(
+            row.rsplit(',').next().unwrap().parse().unwrap(),
+            1e-12,
+            1e-25,
+        );
+    }
+}
+
+#[test]
+fn issue_1487_floating_ammeter_preserves_the_weak_dc_return() {
+    // With a 100 µΩ lead these returns span conductance ratios 1e9..1e16.
+    // Vm fixes only V(a) - V(m), so all of I1 reaches R2 and V(b) = 1 V.
+    for shunt in [1e5, 1e6, 4.8e6, 1e7, 1e8, 1e9, 1e10, 4.8e10, 1e11, 1e12] {
+        let current = 1. / shunt;
+        let c = Case::new(&format!(
+            "* floating current probe\nI1 0 a {current:e}\nVm a m 0\nR1 m b 100u\nR2 b 0 {shunt:e}\n.op\n.end\n"
+        ));
+        let op = c.success(&["op", "dut.sp"]);
+        let rows = numeric_rows(&op);
+        let value = |name| {
+            let column = op
+                .lines()
+                .next()
+                .unwrap()
+                .split(',')
+                .position(|s| s == name);
+            rows[0][column.unwrap()]
+        };
+        close(value("v(b)"), 1., 1e-13);
+        close(value("i(vm)"), current, current * 1e-13);
+    }
+}

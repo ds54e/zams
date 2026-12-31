@@ -782,6 +782,8 @@ struct TrialScratch {
     rejected_edge: Option<Vec<f64>>,
     current_probe: Option<Box<NativeCurrentProbe>>,
     supplies: Option<SupplyCurrents>,
+    // The embedded quadrature still needs the solved stage in residual.
+    supply_flow: crate::circuit::FlowScratch,
     // Current, two DD3 lags, and the candidate. Only the current rate survives.
     solution: HistoryRing<4>,
     charge: HistoryRing<4>,
@@ -3344,10 +3346,13 @@ impl Simulator {
     fn state_rate_tolerance(&self, absolute: f64, h: f64, charge: f64, rate: f64) -> f64 {
         absolute / h + self.config.rtol * (charge / h).max(rate)
     }
-    fn control_feedback(&self) -> bool {
-        self.config.method == Method::SpiceTrap
+    fn control_feedback(&self, method: Method) -> bool {
+        self.config.method == method
+            // Gear's extra analog curvature check must not change the
+            // replay mesh of a digitally driven bridge.
+            && (method == Method::SpiceTrap || (method == Method::Gear2 && self.adaptive_analog()))
             && self.config.noise_seed().is_none()
-            && self.circuit.has_nonlinear_devices_and_caps()
+            && self.circuit.needs_feedback_control()
     }
 
     // Nonlinear and switching controls can make the mesh asymmetric even
@@ -3363,7 +3368,7 @@ impl Simulator {
             && self.adaptive_analog()
             && self.circuit.switches.is_empty();
         ((self.config.method == Method::Gear2 || linear_trap) && !self.circuit.traits().nonlinear())
-            || self.control_feedback()
+            || self.control_feedback(Method::SpiceTrap)
             || (matches!(self.config.method, Method::Gear2 | Method::SpiceTrap)
                 && self.current_driven_bias())
     }
@@ -3703,6 +3708,11 @@ impl Simulator {
         // On a device or a moving second plate, a small net charge can
         // hide opposing branch currents, so retain the voltage check.
         let charge_budget = self.config.chgtol.map(|q| self.config.rtol * q);
+        // A winding's voltage can alternate while the much larger common
+        // flux stays monotone. Keep the scalar rate-reversal probe for K
+        // cards. Only capacitive feedthrough needs the extra plate test.
+        let moving_plate =
+            |i| c.coupled_charge(i, &self.x, x) && !(c.source_branch(i) && c.has_mutual_flux(i));
         let suspect = |i: usize| {
             // Modal amplitudes are signed deviations from DC, so their
             // zero crossings are not physical voltage overshoots. DD3
@@ -3761,7 +3771,7 @@ impl Simulator {
                         && !c.device_storage(i)
                         && !c.integrator_storage(i)
                         && HistoryTolerance::electrical(c, i)
-                        && !c.coupled_charge(i, &self.x, x)
+                        && !moving_plate(i)
                 }) {
                     return false;
                 }
@@ -3827,7 +3837,7 @@ impl Simulator {
             };
             // Only walk the other plates when their motion can change the verdict.
             let coupled = coupled_suspect();
-            if scalar != coupled && c.coupled_charge(i, &self.x, x) {
+            if scalar != coupled && moving_plate(i) {
                 coupled
             } else {
                 scalar
@@ -3843,8 +3853,7 @@ impl Simulator {
             let sustained = opposite_signs(x[i] - self.x[i], prior)
                 & opposite_signs(prior, old.x[i] - history[0].x[i])
                 & opposite_signs(q[i] - charge, charge - old.q[i]);
-            if !sustained && (plan.candidates[i] == COUPLED_TURN || c.coupled_charge(i, &self.x, x))
-            {
+            if !sustained && (plan.candidates[i] == COUPLED_TURN || moving_plate(i)) {
                 return false;
             }
             suspect(i)
@@ -4177,7 +4186,7 @@ impl Simulator {
     // Reduced solves have their own defect controls and replay mesh. A
     // full-space current probe can also invalidate a projected RC stage.
     fn control_device_current(&self) -> bool {
-        matches!(self.config.method, Method::SpiceTrap | Method::Gear2)
+        self.config.method != Method::Trapezoidal
             && self.adaptive_analog()
             && self.config.min_step < self.config.max_step
             && !self.config.reduced_newton
@@ -4195,9 +4204,21 @@ impl Simulator {
         {
             *cache = None;
         }
-        let plan = cache.get_or_insert_with(|| SupplyCurrents {
-            topology: c.topology.clone(),
-            rows: c.prescribed_current_rows(),
+        let plan = cache.get_or_insert_with(|| {
+            let mut rows = c.prescribed_current_rows();
+            // The embedded stage normally checks the branch current directly.
+            // Where that would differentiate charge roundoff, check the
+            // nonlinear part of KCL on the voltage chord instead. This also
+            // covers TR-BDF2 steps using native charge history.
+            if matches!(self.config.method, Method::BackwardEuler | Method::TrBdf2)
+                && !c.traits().osdi
+            {
+                rows.retain(|&(_, j)| c.drives_differentiated_charge(j));
+            }
+            SupplyCurrents {
+                topology: c.topology.clone(),
+                rows,
+            }
         });
         &plan.rows
     }
@@ -5527,9 +5548,10 @@ impl Simulator {
         // A PWL reset can supply an impulse of charge to a MOS gate.
         // In that case let the first finite step resolve the jump, without
         // imposing the incoming charge at the new source voltage.
-        let outgoing = c
-            .after_pwl_jump(t)
-            .filter(|_| !self.defer_clock_projection && !c.nonlinear_nodal_charge());
+        let outgoing = c.after_pwl_jump(t).filter(|_| {
+            !(self.defer_clock_projection
+                || c.nonlinear_nodal_charge() && c.pwl_reset_drives_charge(t))
+        });
         let trap_currents = self.config.method == Method::SpiceTrap && self.adaptive_analog();
         let (exp_corner, project_exp) = if trap_currents {
             c.exp_projection(t)
@@ -6410,6 +6432,26 @@ impl Simulator {
                 )
                 .map(|(i, score)| (LteKind::Port, i, score));
 
+            // A large accumulated flux can hide a small induced voltage.
+            // For an exponential mode the midpoint chord error is at most
+            // (h/tau)^2 / 8 of its initial amplitude. On coarser meshes
+            // measure the actual bend, including the tail after a ramp.
+            let windings = c.loaded_winding_pair().filter(|&(_, tau)| {
+                spice
+                    && self.adaptive_analog()
+                    && tau > 0.
+                    && self.config.max_step > tau * (8. * self.config.rtol).sqrt()
+            });
+            let winding_voltages = windings
+                .filter(|_| !restart)
+                .into_iter()
+                .flat_map(|(pins, _)| pins)
+                .map(|Node(i)| {
+                    let bend = (mid[i] - 0.5 * (first[i] + last[i])).abs();
+                    let tol =
+                        self.config.atol + self.config.rtol * first[i].abs().max(last[i].abs());
+                    (LteKind::Algebraic, i, bend / tol)
+                });
             // The delay history uses linear launch segments. Check their
             // slope by predicting the new endpoint from the preceding
             // segment, even when this algebraic row stores no charge.
@@ -6469,13 +6511,13 @@ impl Simulator {
                     [&first, &last],
                     [&qdot, fe],
                     &mut scratch.supplies,
-                    (&mut scratch.bias, &mut scratch.residual),
+                    (&mut scratch.bias, &mut scratch.supply_flow),
                 )?
             };
             // A memoryless limiter or comparator can have a fast edge even
             // when the driving state is a linear phase ramp. Monitor the
             // area between its dense quadratic and chord over a max step.
-            let outputs = (spice && previous.is_some() && self.control_feedback())
+            let outputs = (previous.is_some() && self.control_feedback(method))
                 .then(|| c.feedback_rows().iter().copied())
                 .into_iter()
                 .flatten()
@@ -6511,6 +6553,7 @@ impl Simulator {
                     None
                 };
             let ports = ports
+                .chain(winding_voltages)
                 .chain(launches)
                 .chain(arrival)
                 .chain(junctions)
@@ -6713,8 +6756,9 @@ impl Simulator {
                     // A prescribed mesh (min == max) has no startup step
                     // to select. Keep its ordinary history LTE diagnostics.
                     // A delayed current edge can jump a winding's voltage
-                    // at fixed mutual flux. A resistively driven voltage
-                    // ramp also resets history, but leaves that rate continuous.
+                    // at fixed mutual flux. Even with continuous voltage,
+                    // a coupled winding can have a fast leakage transient
+                    // after a ramp. Check its assembled flux like self flux.
                     let startup_trap = adaptive_trap_start
                         && (t == 0.
                             || !c.traits().nl_charge
@@ -6722,9 +6766,29 @@ impl Simulator {
                                 && c.inductor_branches().any(|Node(i)| {
                                     (qdot[i] - sample.qdot[i]).abs() > c.flow_atol(i)
                                 })));
-                    // A ramp step bound only resolves the driving edge.
-                    // Check assembled charge on every storage row, including
-                    // grounded and floating terminals in the same network.
+                    // An unrelated device's nonlinear charge cannot bound
+                    // the response of a free linear storage row. Keep the
+                    // existing checks on prescribed and device terminals.
+                    // Reduced trajectories have their own defect governor
+                    // and must keep the same replay mesh across restarts.
+                    let free = (adaptive_trap_start
+                        && !startup_trap
+                        && !self.config.reduced_newton
+                        && c.reduced_preset.is_none())
+                    .then(|| c.free_linear_storage());
+                    // On a ramp from rest the step selector already bounds
+                    // the Euler area error by (h/ramp)^2. This only suffices
+                    // for winding flux when the ramp is faster than both
+                    // leakage modes. Keep the flux check on jumps and tails.
+                    let resolved_ramp = startup_trap
+                        && t > 0.
+                        && !corner
+                        && c.fast_winding_ramp(t, &first)
+                            .is_some_and(|ramp| h <= ramp * self.config.rtol.sqrt());
+                    let check_trap_row = |i: usize| {
+                        (startup_trap && !(resolved_ramp && c.has_mutual_flux(i)))
+                            || free.as_ref().is_some_and(|rows| rows[i])
+                    };
                     // Near Q=0 a nonlinear capacitor still has a voltage
                     // tolerance. Use dQ/dV to express it in charge units.
                     let capacitance = ((check_differential || switched || startup_trap)
@@ -6746,13 +6810,6 @@ impl Simulator {
                     }
                     let qdot = dense_rate.as_deref().unwrap_or(&qdot);
                     let limit_bias = self.limit_dc_bias();
-                    let continuous_winding = |i| {
-                        t > 0.
-                            && !corner
-                            && !switched
-                            && c.has_mutual_flux(i)
-                            && c.inductor_branches().any(|b| b.0 == i)
-                    };
                     let startup = |rows: Range<usize>| {
                         rows.map(row)
                             .filter(|&i| {
@@ -6760,7 +6817,7 @@ impl Simulator {
                                     && (check_differential
                                         || (adaptive_trap_start && c.derivative(i).is_some())
                                         || !c.differential(i)
-                                        || (startup_trap && !continuous_winding(i))
+                                        || check_trap_row(i)
                                         || (switched && qdot[i].abs() > fe[i].abs()))
                             })
                             .map(|i| {
@@ -6805,7 +6862,7 @@ impl Simulator {
                                     // ordinary charge scale even when a device
                                     // stamps the resistive part of the RC network.
                                     let tol = if !limit_bias
-                                        || (startup_trap
+                                        || (check_trap_row(i)
                                             && t > 0.
                                             && !switched
                                             && qdot[i].abs() > fe[i].abs()
@@ -6814,6 +6871,17 @@ impl Simulator {
                                         tol
                                     } else {
                                         self.limit_bias_tolerance(i, h, bias_cap, current_tol, tol)
+                                    };
+                                    // The Euler restart has no midpoint estimate.
+                                    // Limit the flux defect in volts even when
+                                    // the winding carries a large bias current.
+                                    let tol = if windings.is_some()
+                                        && check_trap_row(i)
+                                        && c.has_mutual_flux(i)
+                                    {
+                                        tol.min(current_tol.max(64. * f64::EPSILON * charge / h))
+                                    } else {
+                                        tol
                                     };
                                     // Euler's damping repeats at every noise edge. Bound
                                     // its charge defect relative to the charge moved
@@ -7006,8 +7074,12 @@ impl Simulator {
                             // terminal charge above. Interpolating the discretized
                             // source current can amplify roundoff as h falls.
                             let interpolated = first[i] + m * (last[i] - first[i]);
-                            let scale = c.interpolation_atol(i, self.config.atol)
-                                + self.config.rtol * first[i].abs().max(last[i].abs());
+                            let atol = if c.source_branch(i) && !c.storage_controlled_current(i) {
+                                c.current_tolerance()
+                            } else {
+                                c.interpolation_atol(i, self.config.atol)
+                            };
+                            let scale = atol + self.config.rtol * first[i].abs().max(last[i].abs());
                             let scale = if c.source_branch(i) {
                                 scale.max(pulse_charge(i, first[i].abs().max(last[i].abs())) / h)
                             } else {
@@ -7704,7 +7776,7 @@ impl Simulator {
         if self.control_diode_current()
             || !self.supply_rows(&mut scratch.supplies).is_empty()
             || scratch.current_probe.is_some()
-            || (self.control_feedback() && self.current_driven_bias())
+            || (self.control_feedback(Method::SpiceTrap) && self.current_driven_bias())
         {
             end = self
                 .circuit

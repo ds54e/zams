@@ -10863,8 +10863,8 @@ impl<'a> Expansion<'a> {
             self.extra.push((extra, line.source.clone()));
             return Ok(None);
         }
-        // Reduce local parallel copies to the effective value. A SPICE L
-        // card's IC is the initial current of the resulting branch.
+        // Reduce local parallel copies to the effective value. The native
+        // hierarchy reader applies any enclosing X multiplier separately.
         let x = scope.value(nominal, seed.named(kind))?;
         if m != 1. || factor != 1. || scope.multiplier != 1. {
             let scale = if kind == "c" {
@@ -10881,9 +10881,8 @@ impl<'a> Expansion<'a> {
         }
         if kind == "l" && m != 1. {
             // Mixed-language expansion passes text to the native reader,
-            // so keep M there for sensitivity. With IC, fold M here as the
-            // specified current already belongs to the combined branch.
-            if self.ngspice || (self.spectre_hierarchy.is_some() && ic.is_none()) {
+            // so let it scale both the inductance and the initial current.
+            if self.ngspice || self.spectre_hierarchy.is_some() {
                 let mut text = format!("{cmd} {} {:e} m={m:e}", pins.join(" "), x * factor);
                 if let Some(value) = ic {
                     write!(text, " ic={value:e}")?;
@@ -10918,6 +10917,8 @@ impl<'a> Expansion<'a> {
             self.resistor_syntax().emit(&mut text, offset)?;
         }
         if let Some(value) = ic.filter(|_| kind == "l" || self.ngspice) {
+            // Parallel windings add their currents while capacitors share voltage.
+            let value = if kind == "l" { value * m } else { value };
             write!(text, " ic={value:e}")?;
         }
         Ok(Some(text))

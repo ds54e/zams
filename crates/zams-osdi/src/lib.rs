@@ -40,7 +40,7 @@ mod scatter;
 pub use arena::{
     EvalBias, InstanceBuilder, InstanceEvalOutput, InstanceSlab, InstanceTemplate, MappedStamp,
     OsdiArena, OsdiBypassSnapshot, OsdiModel, OsdiStateSnapshot, ParamProbe, ParamScope,
-    QualificationCache, SIMULATOR_VERSION,
+    QualificationCache, SIMULATOR_VERSION, SavedBias,
 };
 pub use error::{OsdiError, OsdiInitErrorReport, Result};
 pub use library::{AbiVersion, ModelInfo, OpvarInfo, OsdiLibrary};

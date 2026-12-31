@@ -554,6 +554,19 @@ fn reject(mode: &str, deck: &str, flags: &[&str]) {
 }
 
 #[test]
+fn fixed_cells_reject_global_shunts() {
+    for (mode, deck) in [("sram", SRAM), ("comparator", CMP)] {
+        for option in ["rshunt=50k", "cshunt=20f"] {
+            reject(
+                mode,
+                &deck.replace(".end", &format!(".options {option}\n.end")),
+                &[],
+            );
+        }
+    }
+}
+
+#[test]
 fn rejects_bad_options_decks_and_experiments() {
     for flags in [
         &["--junk"][..],

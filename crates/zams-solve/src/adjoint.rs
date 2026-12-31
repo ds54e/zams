@@ -745,8 +745,12 @@ pub(crate) struct AdjointSteps {
 
 impl AdjointSteps {
     pub(crate) fn new(sim: &Simulator, strobe: f64) -> Result<Self> {
-        check_jump(&sim.circuit, sim.time)?;
         check_adjoint_start(sim)?;
+        Self::from_bias(sim, strobe)
+    }
+
+    fn from_bias(sim: &Simulator, strobe: f64) -> Result<Self> {
+        check_jump(&sim.circuit, sim.time)?;
         if !sim.circuit.supports_adjoint() {
             return Err(error("device does not support ADJOINT recording"));
         }
@@ -814,13 +818,17 @@ impl AdjointTape {
     /// Recording fails on a grazing radius, an ambiguous wake within a
     /// step, or a latent device whose anchor predates the recording.
     pub fn record(sim: &mut Simulator, strobe: f64) -> Result<Self> {
-        Self::record_with_stops(sim, &[strobe])
+        let steps = AdjointSteps::new(sim, strobe)?;
+        Self::record_with_stops(sim, &[strobe], steps)
     }
 
     // A single continuous tape across increasing, exact landing times.
     // Keep the current stop through any shorter steps the controller takes.
-    fn record_with_stops(sim: &mut Simulator, mut stops: &[f64]) -> Result<Self> {
-        let mut steps = AdjointSteps::new(sim, stops[0])?;
+    fn record_with_stops(
+        sim: &mut Simulator,
+        mut stops: &[f64],
+        mut steps: AdjointSteps,
+    ) -> Result<Self> {
         // Unlimited probes must not evict an accepted native image or train
         // the forward worker's caches between two latent steps.
         let circuit = if sim.circuit.tral_enabled() {

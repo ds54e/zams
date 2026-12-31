@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.70.0
+  tag=v0.71.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.70.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.70.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.71.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.71.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone --branch v0.70.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.70.0`.
+- Build from source with `git clone --branch v0.71.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.71.0`.
 
 ## Do this first
 
@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.70.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
+Expect `zams 0.71.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check the command and mode first, for example `zams mismatch dc --help`. Offline, look up the matching section of the [help transcript](cli-help.txt).
 
 `zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. Adding `--preset` to a positional deck selects the `sim` command and its limits. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
 
@@ -346,6 +346,8 @@ still apply. Use `--cross` to request a specific level even on a quiet node.
 
 `wave meas` evaluates `temper` in °C using the selected run's `temp` coordinate. Transient ZWF recordings preserve a specified temperature even for a single `.temp` or `.options temp=` value and across `.alter` runs. Recordings without a temperature coordinate use 27 °C.
 
-`wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
+For a transient deck, `wave fft --netlist` checks for folding from nonlinear mixing, behavioral sources, switches and pulse or PWL edges. It compares the requested harmonics with a dense Fourier projection on the same accepted steps. If they disagree, it reports amplitudes, phases and THD from the dense projection.
+
+For a recording, `wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
 
 See [eye measurements and clock recovery](analyses.md#eye-measurements-and-clock-recovery) for phase, jitter, lock intervals and BER estimates.

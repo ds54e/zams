@@ -360,10 +360,12 @@ fn evaluate<'a>(
 ) -> Result<(String, Option<(&'a Monitor, Exit)>)> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let mut pairs = bind(deck, &c, monitors.iter(), true)?;
+    let resistances = deck.resistances(&c)?;
+    let dc_start = !deck.uic && resistances.is_empty();
     // Resolution belongs to the stress trajectory even without .assert.
     // Keep these internal peaks out of the requested monitor reports.
     if let Some(a) = &aging {
-        for pair in std::iter::once(a.voltage).chain(a.current) {
+        for pair in a.voltage.resolution_pairs(&c, dc_start).chain(a.current) {
             pairs.push(zams_solve::SoaStress {
                 pair,
                 times: None,
@@ -372,8 +374,6 @@ fn evaluate<'a>(
             });
         }
     }
-    let resistances = deck.resistances(&c)?;
-    let dc_start = !deck.uic && resistances.is_empty();
     // soa_stresses observes every accepted endpoint, both sides of jumps,
     // and verified interior extrema. Give it the measurement trajectory,
     // including the source-frequency and Fourier limits used by .meas MAX.

@@ -158,22 +158,21 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   conditions. Write `if(x>0.5,a,b)` to preserve the LTspice
   threshold when running with Zams, which tests for a nonzero condition.
 * **Touchstone** reads and causally fits 1 through 64 ports.
-  Each input is limited to 256 MiB and 16,000,000 complex matrix elements
-  across all frequencies. Triangular data counts as a full matrix.
-  Supply one terminal pair per port, in file order. For example,
-  `Y1 a 0 b 0 nport file="link.s2p"`
-  rejects any measured maximum singular value above `1 + 5e-4` before
-  fitting. The `NPORT_NON_PASSIVE` report identifies the instance, data
-  file, frequency in Hz and maximum singular value. Add `passivity=clip`
-  to project each measured matrix onto the unit spectral-norm ball.
-  The same option works on Spectre nport instances. Strict fits must
-  reach −60 dB relative RMS error. Clipped fits must reach −50 dB against
-  the projected samples. Both the total and the worst entry must pass
-  on the training grid and on every fifth interior sample reserved for
-  validation in captures of six or more frequencies. The fitter discards
-  inferred port delays that shift phase by at most 1e-12 radians across
-  the measured band. This keeps phase roundoff on a flat response from
-  limiting the transient time step.
+  Each file is limited to 256 MiB and 16,000,000 complex entries across all
+  frequencies. Triangular matrices count as full. List one terminal pair per port
+  in file order. For example, `Y1 a 0 b 0 nport file="link.s2p"` rejects
+  measured singular values above `1 + 5e-4` before fitting.
+  `NPORT_NON_PASSIVE` reports the instance, file, frequency in Hz and
+  maximum singular value. In SPICE or Spectre, add `passivity=clip` to
+  project each measured matrix onto the unit spectral-norm ball.
+  Relative RMS error must be at most −60 dB for strict fits or −50 dB
+  against projected samples for clipped fits. The limit covers the full
+  matrix, each entry and the normalized terminal voltage (`1 + Sii`) and
+  current (`1 − Sii`) near shorts and opens. It applies on the training
+  grid and, for six or more frequencies, on every fifth interior sample
+  held out for validation. To keep phase roundoff on flat responses from
+  limiting the time step, Zams discards inferred port delays that shift
+  phase by at most 1e-12 radians across the measured band.
 * **Lossless T lines** accept `IC=v1,i1,v2,i2` for the differential
   voltage and inward current at each port. For example,
   `T1 a 0 b 0 Z0=50 TD=5n IC=2,0,2,0` starts charged to 2 V with
@@ -191,6 +190,11 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   a causal Djordjevic–Sarkar dielectric with C at infinite frequency,
   corners 1 kHz and 1 THz, and `delta C = Gd ln(fhi/flo) / pi²`.
   To choose explicit MTL corners, use FLO, FHI and DCij in place of Gd.
+
+With a discrete switch, a slow control ramp can launch a fast edge into an
+`nport` or a lossy line. The adaptive step limit accounts for fitted poles
+across the model bandwidth throughout the transient. Tightening `reltol`
+reduces this limit and can increase runtime even before a switch changes state.
 
 ### Numeric suffixes
 
@@ -219,9 +223,9 @@ On MOSFET and BJT cards, a bare `OFF` after the model requests the default zero-
 
 Transients start at DC by default. `.ic V(out)=1` clamps a node during initialization. `.nodeset V(out)=1` guides nonlinear bias selection. Zams releases hints after a preliminary solve, retaining them as guesses even if that solve is singular.
 
-`.option`, `.options` and their keys ignore case. Separate settings with spaces or commas. The equals sign is optional for `temp` and `tnom`, so `.option temp 77` and `.option temp=77` are equivalent. The last active value wins, except scalar `.temp` overrides `.options temp=`. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker and a later `.OPTIONS trannoise_flicker=off` disables it.
+`.option`, `.options` and their keys ignore case. Use spaces or commas between settings. For `temp` and `tnom`, `=` is optional. The last active value wins, except scalar `.temp` overrides `.options temp=`. For example, `.option trannoise_fmax=1Meg TRANNOISE_FLICKER` enables flicker and a later `.OPTIONS trannoise_flicker=off` disables it.
 
-Transient noise keeps the full RC network by default. To opt in to inline TICER, add `.options trannoise_ticer=1` and pass an explicit `--rc-fmax` to `zams sim`. The implicit `mx` cutoff alone leaves the network intact. For example, `.trannoise fmax=500Meg` with `--rc-fmax 1G` checks the reduction through 5 GHz. The noise band edge stays at 500 MHz. The cutoff is the larger of the requested RC band edge and ten times the noise band edge.
+Transient noise keeps the full RC network even with the implicit `mx` cutoff. Inline TICER requires `.options trannoise_ticer=1` and an explicit `zams sim --rc-fmax`. The cutoff is the larger of that value and ten times the noise band edge. For example, `.trannoise fmax=500Meg` with `--rc-fmax 1G` checks reduction through 5 GHz and keeps noise at 500 MHz.
 
 The noise pass preserves saved nodes and both terminals of resistors with local temperatures, custom noise or nominal scaling. It skips device folding, coupling lumping, stub pruning and any pivot requiring negative mutual capacitance clipping. Saving all nodes disables reduction. Use `--verbose` or the `ticer` object in `--json-out` to check `noise_f_cut` in Hz, `noise_guard`, protection counts and rejected pivots. A reduced network uses independent noise streams keyed by branch identity, so compare noise power across topologies. With zero eliminations the original streams remain in use.
 For transient noise, `sim --noise-fmax auto`, `.trannoise fmax=auto` and
@@ -269,7 +273,7 @@ SPICE `nmos` and `pmos` default to level 1. MOS1 adds flicker to channel thermal
 
 Append `ON` or `OFF` to a voltage switch model name on the instance to initialize inside the hysteresis band. Negative `VH` or `IH` selects a tanh conductance transition with that absolute half-width and `ROFF` or `RON` outside.
 
-Unknown or invalid options fail. Compatibility options such as `acct` and `klu` warn and have no effect. `post` and `probe` preserve output format. Use `itl1` for the DC Newton iteration limit, `rshunt` or `cshunt` for resistance or capacitance from each named node to ground and `defw` for default MOS1 width. Replace unsupported ngspice `rseries` with explicit series resistors.
+Unknown or invalid options fail. Compatibility options such as `acct` and `klu` warn and have no effect. `post` and `probe` preserve output format. Use `itl1` for the DC Newton iteration limit, `rshunt` or `cshunt` for resistance or capacitance from each named node to ground and `defw` for default MOS1 width. The specialized models in `aging --sens`, `fom sram`, `fom comparator` and `swcap --mode swcap` reject global shunts. For `aging --sens`, use explicit resistor or capacitor cards. Replace unsupported ngspice `rseries` with explicit series resistors.
 
 Node shunts can change the solved bias and the current drawn from a supply.
 MOS1 saves and `dc --gm-id` tables use that bias and exclude the shunts

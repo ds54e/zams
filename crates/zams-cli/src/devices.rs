@@ -1659,15 +1659,16 @@ pub fn stamp(
                     voltage,
                     1.,
                 );
-                if transient && !derivatives.is_empty() && delay.is_none() {
-                    // A comparator contributing alongside a rate can switch
-                    // independently of the differentiated argument.
-                    let law = if voltage {
+                let timed = (voltage_law || current_law || resistor.is_some()) && expr.uses_time();
+                if transient && delay.is_none() && (timed || !derivatives.is_empty()) {
+                    let law = if resistor.is_some() {
+                        DerivativeLaw::Resistance
+                    } else if voltage {
                         DerivativeLaw::Voltage
                     } else {
                         DerivativeLaw::Current
                     };
-                    derivative_guards(&expr, &nodes, b, law);
+                    discrete_guards(&expr, &nodes, b, law, derivatives.is_empty());
                 }
                 // A prescribed current corner can jump a winding voltage just
                 // as a prescribed voltage corner can jump a capacitor current.
@@ -2032,7 +2033,13 @@ fn constant_scale(expr: &Expr, divisor: bool) -> f64 {
     }
 }
 
-fn derivative_guards(law: &Expr, nodes: &[Node], b: &mut CircuitBuilder, quantity: DerivativeLaw) {
+fn discrete_guards(
+    law: &Expr,
+    nodes: &[Node],
+    b: &mut CircuitBuilder,
+    quantity: DerivativeLaw,
+    time_only: bool,
+) {
     fn collect(expr: &Expr, levels: &mut Vec<Expr>) {
         match expr {
             Expr::Neg(x) | Expr::Table(_, x) | Expr::Pwl(_, x) => collect(x, levels),
@@ -2058,6 +2065,27 @@ fn derivative_guards(law: &Expr, nodes: &[Node], b: &mut CircuitBuilder, quantit
     }
     let mut levels = Vec::new();
     collect(law, &mut levels);
+    // An entire window can lie between two samples with identical values.
+    // Schedule its bounds separately, then bracket the actual law change
+    // with the same short Euler step used for a switched derivative.
+    let mut times = Vec::new();
+    levels.retain(|level| {
+        if let Some(t) = crate::expr::knots::time_step(level) {
+            times.push(t);
+            true
+        } else {
+            !time_only
+        }
+    });
+    if !times.is_empty() {
+        crate::expr::knots::sort_unique(&mut times);
+        b.prescribed_slope_guards(
+            &[],
+            times
+                .into_iter()
+                .map(|edge| move |t: f64, _: &[f64], _: &[f64]| t >= edge),
+        );
+    }
     if !levels.is_empty() {
         let law = law.clone();
         b.derivative_guards(
@@ -2134,7 +2162,7 @@ fn bind_derivatives(
                     difference_inputs(&arg, nodes),
                 );
                 if transient && gain != 0. && !arg.is_continuous_expr() {
-                    derivative_guards(&arg, nodes, b, DerivativeLaw::Argument(pair[1]));
+                    discrete_guards(&arg, nodes, b, DerivativeLaw::Argument(pair[1]), false);
                 }
                 nodes.extend(pair);
                 derivatives.push((row, arg));

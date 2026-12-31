@@ -20,7 +20,7 @@ pub(super) enum PrescribedRate {
 }
 
 impl CircuitBuilder {
-    /// Watch discrete factors in a live derivative law. A factor can
+    /// Watch discrete factors in a live behavioral law. A factor can
     /// switch at a continuous knee, so retain the complete law too.
     pub fn derivative_guards(
         &mut self,
@@ -582,6 +582,9 @@ impl Circuit {
                     DerivativeLaw::Argument(row) => self.absolute_charge_tolerance(row.0),
                     DerivativeLaw::Current => self.current_tolerance(),
                     DerivativeLaw::Voltage => self.core.flux_rate_atol,
+                    // The instantaneous R row has no absolute current or
+                    // voltage allowance. Ignore only arithmetic roundoff.
+                    DerivativeLaw::Resistance => 0.,
                 };
                 (a - b).abs() > roundoff.max(allowance)
             })

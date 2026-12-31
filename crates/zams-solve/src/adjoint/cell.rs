@@ -1590,7 +1590,13 @@ fn reverse_step(
     if !all_finite(&times) {
         return Err(error("non-finite cell timing sensitivity").into());
     }
-    if let Some(Timing::Phase(trace)) = timing {
+    if let Some(
+        Timing::Phase(trace)
+        | Timing::Section {
+            trace: Some(trace), ..
+        },
+    ) = timing
+    {
         trace.interval(start, step, weights)?;
     }
     for (p, (wf, wq)) in points.iter().zip(weights) {

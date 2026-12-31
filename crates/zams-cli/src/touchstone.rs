@@ -614,23 +614,33 @@ impl Samples<'_> {
             .fold(0., f64::max)
             .max(f64::MIN_POSITIVE);
         let score = |model: &PassiveModel| {
-            let mut sums = vec![[0., 0.]; 2 * n * n];
+            let mut sums = vec![[0.; 4]; 2 * n * n];
             for (i, &f) in self.hz.iter().enumerate() {
                 for (k, a) in model.scattering(f).into_iter().enumerate() {
                     let b = self.scattering[i * n * n + k];
                     let pair = &mut sums[usize::from(hold(i)) * n * n + k];
                     pair[0] += ((a - b).abs() / peak).powi(2);
                     pair[1] += (b.abs() / peak).powi(2);
+                    // At a near short or open, a tiny reflection error can
+                    // swamp the terminal voltage (1+Sii) or current (1-Sii).
+                    if k / n == k % n && peak >= 0.5 {
+                        let one = Z::new(1., 0.);
+                        pair[2] += ((one + b).abs() / peak).powi(2);
+                        pair[3] += ((one - b).abs() / peak).powi(2);
+                    } else {
+                        pair[2] = pair[1];
+                        pair[3] = pair[1];
+                    }
                 }
             }
             sums.chunks_exact(n * n)
                 .map(|rows| {
                     let mut total = [0., 0.];
                     let mut worst = 0_f64;
-                    for &[e, y] in rows {
+                    for &[e, y, voltage, current] in rows {
                         total[0] += e;
                         total[1] += y;
-                        worst = worst.max(e / y.max(1e-20));
+                        worst = worst.max(e / y.min(voltage).min(current).max(1e-20));
                     }
                     worst.max(total[0] / total[1].max(1e-24))
                 })

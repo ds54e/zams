@@ -47,6 +47,13 @@ impl Circuit {
         orbit: &AutonomousOrbit,
     ) -> Result<Option<PhaseResponse<'a>>> {
         let radius = orbit.transverse_radius()?;
+        // The slowest transverse decay is -ln(rho) * f0 / (2 pi).
+        // If it lies above the entire period-noise band [0, f0/2],
+        // keep the full shooting adjoint. A short Fourier expansion can
+        // lose fast edges and distort even the zero-offset sensitivity.
+        if -radius.ln() >= std::f64::consts::PI {
+            return Ok(None);
+        }
         let n = orbit.samples().count().saturating_sub(1);
         let k = MAX_HARMONICS.min(n.saturating_sub(1) / 4);
         if k == 0 {

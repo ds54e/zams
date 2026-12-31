@@ -622,7 +622,7 @@ impl Core {
     }
 
     // TLINHST1 order is stable: two-port lines first, then scalar taps.
-    fn delays(&self) -> impl Iterator<Item = f64> + '_ {
+    pub(super) fn delays(&self) -> impl Iterator<Item = f64> + '_ {
         self.tlines
             .iter()
             .map(|line| line.spec.td)
@@ -711,7 +711,10 @@ impl Circuit {
                 .map(|w| w.transient_bandwidth(stop))
                 .chain(self.transitions.iter().map(|tr| tr.bandwidth()))
                 .fold(self.device_tone_frequency().max(ramp.recip()), f64::max);
-            let jump = self.core.source_jumps.first().is_some_and(|&t| t <= stop)
+            // A discrete contact can launch a full-band step even when its
+            // control is a slow ramp. Its crossing time is solution-dependent.
+            let jump = self.has_discrete_switches()
+                || self.core.source_jumps.first().is_some_and(|&t| t <= stop)
                 || self.next_pulse_reset(0.).is_some_and(|t| t <= stop);
             for channel in self.channels.iter() {
                 bound = bound.min(channel.modal_step_limit(hz, jump, self.core.tolerances[0]));

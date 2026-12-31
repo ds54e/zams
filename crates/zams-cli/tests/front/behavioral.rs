@@ -2247,6 +2247,139 @@ fn issue_1158_transient_source_derivative_reaches_mismatch() {
 }
 
 #[test]
+fn issue_1586_branch_chord_uses_current_tolerance() {
+    let deck = Deck::new(
+        "Diode current below VNTOL
+V1 a 0 PWL(0 0 10u 0.45 20u 0)
+D1 a 0 dm
+.model dm D(is=1e-14 n=1)
+.tran 1u 20u
+.meas tran i9 FIND i(V1) AT=9u
+.end",
+    );
+    // Shockley current at 405 mV and 27 C.
+    for method in ["trbdf2", "be"] {
+        let (_, log) = deterministic_transient(&deck, &["--method", method]);
+        close(measurement(&log, "i9"), -63.14e-9, 0.2e-9);
+    }
+    let recovery = Deck::new(
+        "Reverse recovery with diffusion charge only
+Vin in 0 SIN(0 3.3 2.529e8 2.768e-9)
+R1 in a 7593
+D0 0 a dm
+.model dm D(is=1.373e-12 n=1.056 rs=1 tt=5.184e-9)
+.tran 5.53541414412e-10 2.76770707206e-7 uic
+.meas tran vmax max v(a)
+.end",
+    );
+    let (_, log) = deterministic_transient(&recovery, &["--method", "trbdf2"]);
+    close(measurement(&log, "vmax"), 3.3, 0.001);
+}
+
+#[test]
+fn shared_rail_keeps_current_control_for_a_parallel_diode() {
+    // The off MOS has a free storage terminal. Its charge says nothing
+    // about the Shockley current in the parallel path at 405 mV.
+    let deck = Deck::new(
+        "Shared rail
+V1 a 0 PWL(0 0 10u 0.45 20u 0)
+D1 a 0 dm
+.model dm D(is=1e-14 n=1)
+M1 a 0 x 0 nch W=1u L=1u
+.model nch nmos level=1 vto=1 kp=100u
+C1 x 0 1p
+R1 x 0 1k
+.tran 1u 20u
+.meas tran i9 FIND i(V1) AT=9u
+.end",
+    );
+    for method in ["trbdf2", "be"] {
+        let (_, log) = deterministic_transient(&deck, &["--method", method]);
+        close(measurement(&log, "i9"), -63.14e-9, 0.2e-9);
+    }
+}
+
+#[test]
+fn issue_1596_charge_storage_keeps_nonlinear_supply_current_control() {
+    let check = |extra: &str, args: &[&str]| {
+        let deck = Deck::new(&format!(
+            "Nonlinear supply current on a prescribed ramp
+V1 a 0 PWL(0 0 10u 0.75 20u 0)
+D1 a 0 dm
+.model dm D(is=1e-14 n=1)
+{extra}
+.tran 1u 20u
+.meas tran q INTEG i(V1) FROM=0 TO=20u
+.meas tran i95 FIND i(V1) AT=9.5u
+.end"
+        ));
+        for method in ["be", "trbdf2"] {
+            let (_, log) =
+                deterministic_transient(&deck, &[&["--method", method][..], args].concat());
+            // The capacitor adds 75 nA on the way up and zero net charge.
+            close(measurement(&log, "q"), -2.7029e-8, 5e-11);
+            close(measurement(&log, "i95"), -9.194e-3, 2e-5);
+        }
+    };
+    check("C9 a 0 1p", &[]);
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if lib.is_file() {
+        check(
+            "M9 dd dd 0 0 n W=1u L=0.1u
+V9 dd 0 1
+.model n nmos level=54 version=4.8.3 toxe=1.8e-9 vth0=0.4",
+            &["--osdi", lib.to_str().unwrap()],
+        );
+    }
+}
+
+#[test]
+fn issue_1697_delay_arrival_shares_a_rounded_corner_or_stop() {
+    for (corner, stop) in [
+        ("Vp p 0 PWL(0 0 20u 0 21u 1)\nRp p 0 1k", "21.2u"),
+        ("", "20u"),
+    ] {
+        let deck = Deck::new(&format!(
+            "Delay and differentiated sine
+V1 a 0 SIN(10 1 100k)
+{corner}
+R3 q 0 1k
+R4 s 0 1k
+.tran 2n {stop}
+.meas tran v20 find v(s) at=20u
+.meas tran vmax max v(s)
+.end"
+        ));
+        deck.write(
+            "dly.vams",
+            "module dly(inout electrical a, inout electrical q, inout electrical s);
+  analog begin
+    I(q) <+ -1m*absdelay(V(a), 0.5u);
+    I(s) <+ -ddt(1n*V(a));
+  end
+endmodule",
+        );
+        for method in ["trap", "trbdf2"] {
+            let (_, log) = deterministic_transient(
+                &deck,
+                &[
+                    "--typed-vams",
+                    "dly.vams",
+                    "--top",
+                    "dly",
+                    "--method",
+                    method,
+                ],
+            );
+            // At 20 us cos(2*pi*f*t) = 1. The peak is R*C*2*pi*f.
+            for name in ["v20", "vmax"] {
+                close(measurement(&log, name), std::f64::consts::TAU * 0.1, 0.001);
+            }
+        }
+    }
+}
+
+#[test]
 fn issue_1351_linear_capacitor_controls_lte_on_an_imposed_sine() {
     let sine = include_str!("../../../../tests/fixtures/issues/1351/sine.sp");
     let ripple = include_str!("../../../../tests/fixtures/issues/1351/ripple.sp");

@@ -961,3 +961,27 @@ Cload c 0 1p
         assert_eq!(chunk[first].at(10), chunk[second].at(10));
     }
 }
+
+#[test]
+fn issue_1366_noise_adjoint_refuses_unaccounted_passive_noise() {
+    for (device, code) in [
+        ("Y1 a 0 b 0 nport file=\"pad.s2p\"", "NPORT_UNSUPPORTED"),
+        (
+            "W1 a 0 b 0 N=1 L=1 RLGCMODEL=wm\n.model wm W MODELTYPE=RLGC N=1 LO=250n CO=100p RO=70 GO=0",
+            "TLINE_UNSUPPORTED",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "passive pad\nV1 in 0 DC 0 AC 1\nR1 in a 50\n{device}\nR2 b 0 50 noisy=0\n.noise v(b) V1 lin 1 100meg 100meg\n.end"
+        ));
+        std::fs::write(
+            f.0.join("pad.s2p"),
+            include_str!("../../../tests/fixtures/issues/933/pad.s2p"),
+        )
+        .unwrap();
+        let psd = sweep(&f, "noise", &[])["rows"].array()[0].at(1);
+        assert!((2.05e-19..2.08e-19).contains(&psd), "{psd}");
+        let report = f.run(&["noise", "test.sp", "--sens", "--rs", "R1", "--json"], 3);
+        assert!(report.contains(code) && report.contains("analysis=noise-sens"), "{report}");
+    }
+}

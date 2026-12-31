@@ -6,7 +6,7 @@ use crate::wave::raw::{self, Observable, RawAnalysis, RawPlot, Sample};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
-use zams_osdi::ModelInfo;
+use zams_osdi::{ModelInfo, SavedBias};
 use zams_solve::{linear::Backend, voltage, MosOperatingPoint, Node};
 
 const MOS_COLUMNS: [&str; 9] = [
@@ -123,13 +123,42 @@ const MOS_PARAMS: [&str; 16] = [
 ];
 
 enum DeviceOutput {
-    Native(String),
+    Native(String, f64),
     PspDrain,
     PspSource,
 }
 
+impl DeviceOutput {
+    fn native(
+        c: &Circuit,
+        index: usize,
+        info: ModelInfo<'_>,
+        observable: &Observable,
+        name: &str,
+    ) -> Result<Self> {
+        // PSP already includes MULT in its outputs. Only small-signal
+        // derivatives still need the simulator copy count at save time.
+        let psp = ModelFamily::classify(info.name) == ModelFamily::Psp103;
+        let scale = if psp
+            && (matches!(
+                observable.kind(),
+                raw::RawType::Conductance | raw::RawType::Capacitance
+            ) || info.opvars.iter().any(|op| {
+                op.name == name
+                    && name.starts_with(['c', 'C', 'g', 'G'])
+                    && matches!(op.units.as_deref(), Some("S" | "F"))
+            })) {
+            c.osdi_opvar_scale(index)?
+        } else {
+            1.
+        };
+        Ok(Self::Native(name.to_owned(), scale))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Signals {
+    uic: bool,
     pub names: Vec<String>,
     nodes: Vec<(usize, raw::BoundSignal)>,
     devices: BTreeMap<usize, Vec<(usize, DeviceOutput)>>,
@@ -141,6 +170,7 @@ pub(crate) struct Signals {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModelFamily {
     Bsim4Ecl,
+    Bsim6,
     Psp103,
     OtherPsp,
     OtherMos,
@@ -152,6 +182,8 @@ impl ModelFamily {
     pub(crate) fn classify(name: &str) -> Self {
         if name.eq_ignore_ascii_case("bsim4_ecl") {
             Self::Bsim4Ecl
+        } else if name.eq_ignore_ascii_case("bsim6") {
+            Self::Bsim6
         } else if zams_osdi::vbic_module(name).is_some() {
             Self::Vbic13
         } else if zams_osdi::mos::is_bsim3(name) || name.eq_ignore_ascii_case("bsim4va") {
@@ -176,15 +208,17 @@ impl ModelFamily {
     fn mos_outputs(self, info: ModelInfo<'_>) -> bool {
         // Other PSP descriptors use the same terminal aliases only when
         // they qualify through the general id/vgs fallback.
-        matches!(self, Self::Bsim4Ecl | Self::Psp103 | Self::OtherMos)
-            || (info
+        matches!(
+            self,
+            Self::Bsim4Ecl | Self::Bsim6 | Self::Psp103 | Self::OtherMos
+        ) || (info
+            .opvars
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case("id"))
+            && info
                 .opvars
                 .iter()
-                .any(|v| v.name.eq_ignore_ascii_case("id"))
-                && info
-                    .opvars
-                    .iter()
-                    .any(|v| v.name.eq_ignore_ascii_case("vgs")))
+                .any(|v| v.name.eq_ignore_ascii_case("vgs")))
     }
 }
 
@@ -267,8 +301,8 @@ impl MosProbe {
     }
 }
 
-fn mos_region(c: &Circuit, index: usize, x: &[f64], time: f64, polarity: f64) -> Result<f64> {
-    let values = c.opvars_at(index, x, time, MARGIN_KEYS)?;
+fn mos_region(c: &Circuit, index: usize, x: &[f64], bias: SavedBias, polarity: f64) -> Result<f64> {
+    let values = c.opvars_at(index, x, bias, MARGIN_KEYS)?;
     let m = mos_margins(c, index, polarity, values);
     if m.reversed.is_none() {
         return Err("region requires vds".into());
@@ -317,8 +351,6 @@ pub(super) fn mos_margins(
     values: [Option<f64>; MARGIN_KEYS.len()],
 ) -> Margins {
     let [vgs, vds, vth, vdsat, vgt, vsat, ng_gs, ng_ds, sdint] = values;
-    // Berkeley VON is normalized even on older engines whose terminal
-    // voltages are raw. A depletion threshold retains its negative sign.
     let sign = if vgt.is_some() { 1. } else { polarity };
     let ds = ng_ds.or_else(|| vds.map(|v| sign * v));
     let drive = ng_gs
@@ -328,11 +360,14 @@ pub(super) fn mos_margins(
     let family = c
         .osdi_model_info(index)
         .map(|info| ModelFamily::classify(info.name));
-    let berkeley = ng_gs.is_some() || family == Some(ModelFamily::Bsim4Ecl);
+    // BSIM6 VTH and Berkeley VON are already normalized even with raw
+    // terminal voltages. Keep the sign of a depletion threshold.
+    let normalized =
+        ng_gs.is_some() || matches!(family, Some(ModelFamily::Bsim4Ecl | ModelFamily::Bsim6));
     let overdrive = vgt.or_else(|| {
         drive
             .zip(vth)
-            .map(|(d, vt)| d - if berkeley { vt } else { sign * vt })
+            .map(|(d, vt)| d - if normalized { vt } else { sign * vt })
     });
     let headroom = vsat.or_else(|| ds.zip(vdsat).map(|(ds, sat)| ds.abs() - sat.abs()));
     let region = drive
@@ -511,7 +546,10 @@ impl Signals {
         defaults: &[Probe],
         labels: &[&str],
     ) -> Result<Self> {
-        let mut signals = Self::default();
+        let mut signals = Self {
+            uic: deck.uic,
+            ..Self::default()
+        };
         signals.bind_defaults(deck, c, defaults)?;
         if labels.is_empty() {
             signals.bind_default_opvars(deck, c)?;
@@ -562,7 +600,8 @@ impl Signals {
                     param: param.to_owned(),
                 };
                 if let Some(native) = observable.resolve_opvar(info) {
-                    self.add_opvar(index, DeviceOutput::Native(native.to_owned()), &observable);
+                    let output = DeviceOutput::native(c, index, info, &observable, native)?;
+                    self.add_opvar(index, output, &observable);
                 }
             }
         }
@@ -680,7 +719,7 @@ impl Signals {
         let output = match (ModelFamily::classify(info.name), param, native) {
             (ModelFamily::Psp103, "id", "ide") => DeviceOutput::PspDrain,
             (ModelFamily::Psp103, "is", "ise") => DeviceOutput::PspSource,
-            _ => DeviceOutput::Native(native.to_owned()),
+            _ => DeviceOutput::native(c, index, info, observable, native)?,
         };
         self.add_opvar(index, output, observable);
         Ok(())
@@ -711,7 +750,7 @@ impl Signals {
     }
 
     pub(crate) fn sample(&self, c: &Circuit, x: &[f64], values: &mut [f64]) -> Result<()> {
-        self.sample_at(c, x, 0., values)
+        self.sample_bias(c, x, SavedBias::Dc, values)
     }
 
     pub(crate) fn sample_at(
@@ -719,6 +758,22 @@ impl Signals {
         c: &Circuit,
         x: &[f64],
         time: f64,
+        values: &mut [f64],
+    ) -> Result<()> {
+        // The initial solution is a DC operating point unless UIC skipped it.
+        let bias = if time == 0. && !self.uic {
+            SavedBias::Dc
+        } else {
+            SavedBias::Tran(time)
+        };
+        self.sample_bias(c, x, bias, values)
+    }
+
+    fn sample_bias(
+        &self,
+        c: &Circuit,
+        x: &[f64],
+        bias: SavedBias,
         values: &mut [f64],
     ) -> Result<()> {
         for &(column, signal) in &self.nodes {
@@ -748,11 +803,11 @@ impl Signals {
                 let mut names = [""; N + 3];
                 for (i, (_, output)) in group.iter().enumerate() {
                     match output {
-                        DeviceOutput::Native(name) => names[i] = name,
+                        DeviceOutput::Native(name, _) => names[i] = name,
                         _ => names[N..].copy_from_slice(&["sdint", "ide", "ise"]),
                     }
                 }
-                let samples = c.opvars_at(index, x, time, names)?;
+                let samples = c.opvars_at(index, x, bias, names)?;
                 let [.., sdint, mut drain, mut source] = samples;
                 if sdint.is_some_and(|v| v < 0.) {
                     std::mem::swap(&mut drain, &mut source);
@@ -761,10 +816,10 @@ impl Signals {
                     let sample = match output {
                         DeviceOutput::PspDrain => drain,
                         DeviceOutput::PspSource => source,
-                        DeviceOutput::Native(name) if name == "region" && sample.is_none() => {
-                            Some(mos_region(c, index, x, time, self.polarity[&index])?)
+                        DeviceOutput::Native(name, _) if name == "region" && sample.is_none() => {
+                            Some(mos_region(c, index, x, bias, self.polarity[&index])?)
                         }
-                        DeviceOutput::Native(_) => sample,
+                        DeviceOutput::Native(_, scale) => sample.map(|x| x * scale),
                     };
                     values[*column] =
                         sample.ok_or_else(|| format!("missing opvar {}", self.names[*column]))?;
@@ -844,6 +899,11 @@ impl StreamOpvars {
             .nodes
             .iter()
             .any(|(_, raw::BoundSignal(p, n, _))| !nodes.contains(p) || !nodes.contains(n))
+            // MOS1 series resistors move the channel onto unnamed drain
+            // and source nodes. Check the terminals actually being sampled.
+            || signals.mos1.values().any(|probe| {
+                probe.device.model().terminals.iter().any(|p| !nodes.contains(p))
+            })
             || (0..x.len()).any(|i| {
                 !nodes.contains(&Node(i))
                     && (!signals.bsim4.is_empty() || circuit.osdi_node_name(i).is_some())

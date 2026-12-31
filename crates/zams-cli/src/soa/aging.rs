@@ -2,7 +2,7 @@ use super::{evaluate, quoted, verdict, LoadedDeck, Monitor, Result};
 use std::collections::BTreeMap;
 use std::io::Write;
 use zams_solve::{
-    aging::{BtiRecovery, Damage, HciLuckyElectron, StressLaw, ThermalHistory},
+    aging::{BtiRecovery, Damage, HciLuckyElectron, StressLaw, StressVoltage, ThermalHistory},
     Circuit, CircuitBuilder, DenseStep, ModelCard, Node, Source, GROUND,
 };
 
@@ -15,7 +15,7 @@ enum Law {
 pub(super) struct Exposure {
     law: Law,
     history: ThermalHistory,
-    pub(super) voltage: (Node, Node),
+    pub(super) voltage: StressVoltage,
     pub(super) time_resolved: bool,
     pub(super) current: Option<(Node, Node)>,
     damage: Damage,
@@ -447,7 +447,11 @@ pub(super) fn run(
     let sign = delvto_sign(card, mos.kind, polarity)?;
     let (fresh, history) = thermal(&deck, device, history, stop, cmin)?;
     let pin = |i: usize| fresh.node(&mos.nodes[i]).ok_or("missing aging terminal");
-    let voltage = (pin(if hci { 0 } else { 1 })?, pin(2)?);
+    let voltage = if !hci && card.is_mos1() {
+        StressVoltage::mos1(pin(1)?, pin(0)?, pin(2)?, polarity < 0.)
+    } else {
+        (pin(if hci { 0 } else { 1 })?, pin(2)?).into()
+    };
     let current = current
         .map(|probe| -> Result<_> {
             if !probe.to_ascii_lowercase().starts_with("i(") {

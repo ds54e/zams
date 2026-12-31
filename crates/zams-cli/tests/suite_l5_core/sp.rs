@@ -476,7 +476,11 @@ fn port_noise_rejects_ambiguous_units_and_invalid_settings_at_the_card() {
         ),
     ] {
         for bad in [
-            "noisetemp=27",
+            if file == "bad.scs" {
+                "noisetemp=27 noisetemp_k=290"
+            } else {
+                "noisetemp=27"
+            },
             "noisetemp_k=-1",
             "noisetemp_k=NaN",
             "noisetemp_k=inf",
@@ -490,7 +494,7 @@ fn port_noise_rejects_ambiguous_units_and_invalid_settings_at_the_card() {
                 "{bad}: {err}"
             );
             assert!(err.contains(&format!("{file}:2")), "{bad}: {err}");
-            if bad == "noisetemp=27" {
+            if bad.starts_with("noisetemp=27") {
                 assert!(
                     err.contains("noisetemp_k") && err.contains("Kelvin"),
                     "{err}"
@@ -1842,8 +1846,12 @@ Nmix out p pump 0 dut
                 .contains("unresolved HB PAC Jacobian harmonic 0"),
             "{coarse:?}"
         );
-        let resolved = success(run("4", "1"));
-        assert_eq!(resolved, success(run("4", "20")));
+        // K=4 avoids the sampling alias but still omits harmonic 16.
+        let truncated = run("4", "1");
+        assert!(!truncated.status.success() && truncated.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&truncated.stderr).contains("conversion energy"));
+        let resolved = success(run("16", "1"));
+        assert_eq!(resolved, success(run("16", "20")));
         let rows = csv(&resolved);
         assert_eq!(rows.len(), 1);
         assert_eq!(&rows[0][..3], &[1.25e6, 0., 1.25e6]);
@@ -3867,8 +3875,8 @@ simulator lang=spice
 O1 a 0 x 0 cable
 .model cable LTRA(len=1 r=10 l=250n g=0.004 c=100p)
 simulator lang=spectre
-pa (a 0) port num=1 r=50
-py (y 0) port num=2 r=50
+pa (a 0) port num=1 r=50 noisy=0
+py (y 0) port num=2 r=50 noisy=0
 delay (x 0 y 0) tline z0=50 td=1n
 pump (pump 0) vsource type=sine ampl=1 freq=1M
 tone hb fund=1M harms=2
@@ -3925,11 +3933,12 @@ Vlo lo 0 SIN(0 1 1meg)
 .hb 1meg 2
 .pnoise V(c) LIN 2 10k 20k"
     );
+    // Isolate the coupled line in both dialects for the top contributor check.
     let spectre = "simulator lang=spectre
-p1 (a 0) port num=1
-p2 (b 0) port num=2
-p3 (c 0) port num=3
-p4 (d 0) port num=4
+p1 (a 0) port num=1 noisy=0
+p2 (b 0) port num=2 noisy=0
+p3 (c 0) port num=3 noisy=0
+p4 (d 0) port num=4 noisy=0
 vlo (lo 0) vsource type=sine ampl=1 freq=1M
 w1 (a c b d 0 0) mtline len=0.1 r=[3 1 4] l=[250n 40n 250n] c=[100p -10p 100p]
 tone hb fund=1M harms=2
@@ -6376,4 +6385,297 @@ R1 a 0 50
         .iter()
         .any(|d| d["code"].string() == "NPORT_OUT_OF_BAND"
             && d["message"].string().contains("5.013e9 Hz")));
+}
+
+#[test]
+fn issue_1508_nport_resolves_milliohm_supply_impedance() {
+    use zams_solve::Complex64 as Z;
+    let bench = Bench::new();
+    let impedance = |hz: f64| {
+        let w = std::f64::consts::TAU * hz;
+        let one = Z::new(1., 0.);
+        let mut y = one / Z::new(1e-3, w * 20e-9);
+        if w > 0. {
+            for (r, l, c) in [
+                (10e-3, 3e-9, 330e-6),
+                (1.25e-3, 0.125e-9, 40e-6),
+                (1e-3, 0.03e-9, 1e-6),
+            ] {
+                y += one / Z::new(r, w * l - 1. / (w * c));
+            }
+        }
+        one / y
+    };
+    for reference in [50., 0.1] {
+        let mut data = format!("# HZ S RI R {reference}\n");
+        let z0 = Z::new(reference, 0.);
+        for hz in std::iter::once(0.).chain((0..=150).map(|i| 10f64.powf(3. + i as f64 / 30.))) {
+            let z = impedance(hz);
+            let s = (z - z0) / (z + z0);
+            data.push_str(&format!("{hz} {} {}\n", s.re, s.im));
+        }
+        fs::write(bench.0.join("supply.s1p"), data).unwrap();
+        let deck = "supply\nI1 0 a dc 0 ac 1\nY1 a 0 nport file=\"supply.s1p\"\n.ac dec 1 10k 100meg\n.end";
+        let rows = csv(&success(bench.analysis(
+            "ac",
+            "z.sp",
+            deck,
+            &["--probe", "v(a)"],
+        )));
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let expected = impedance(row[0]);
+            let error = (Z::new(row[1], row[2]) - expected).abs() / expected.abs();
+            assert!(error < 0.01, "Z0={reference} row={row:?} error={error}");
+        }
+    }
+}
+
+#[test]
+fn issue_1626_spectre_port_noise_temperature_is_independent_of_ambient() {
+    let b = Bench::new();
+    for (ambient, setting, kelvin) in [
+        (125., "", 290.),
+        (-40., "", 290.),
+        (125., "noisetemp=16.85", 290.),
+        (125., "noisetemp=tc", 233.15),
+        (125., "noisetemp=tc noisy=0", 0.),
+    ] {
+        let circuit = format!(
+            "simulator lang=spectre
+parameters tc=-40
+o options temp={ambient} tnom=27
+p1 (a 0) port r=50 num=1 {setting}
+r1 (a b) resistor r=50
+r2 (b 0) resistor r=1M"
+        );
+        let t = ambient + 273.15;
+        let expected = 4. * 1.380649e-23 * (50. * (kelvin + t) + 100_f64.powi(2) * t / 1e6)
+            / 1.0001_f64.powi(2);
+        for (cmd, cards) in [
+            ("noise", "n1 (b 0) noise freq=1k iprobe=p1"),
+            (
+                "hb",
+                "vlo (l 0) vsource type=sine ampl=1 freq=1M
+rl (l 0) resistor r=1k
+h1 hb fund=1M harms=2
+n1 (b 0) hbnoise start=1k stop=1k lin=1 maxsideband=0",
+            ),
+        ] {
+            let text = success(b.analysis(cmd, "noise.scs", &format!("{circuit}\n{cards}"), &[]));
+            close(cell(&text, 0, "output_psd") / expected, 1.);
+            if cmd == "hb" {
+                close(cell(&text, 0, "half_band_psd") / expected, 1.);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1689_conversion_rejects_unresolved_mixer_harmonics() {
+    let bench = Bench::new();
+    let single = include_str!("../../../../tests/fixtures/issues/1050/mix.sp")
+        .replace("Rn x", "Irf 0 x dc 0 ac 1m\nRn x");
+    let two = "two-tone conversion at (3,3)
+V1 a 0 sin(0 1 100meg)
+V2 b 0 sin(0 1 137meg)
+Irf 0 x dc 0 ac 1m
+Rn x 0 1k
+B1 out 0 V=v(x)*(1+(3*v(a)-4*v(a)^3)*(3*v(b)-4*v(b)^3))
+.end";
+    for (deck, tones, low, high) in [
+        (single.as_str(), ["--fund", "100meg"], "14", "15"),
+        (two, ["--tones", "100meg,137meg"], "5", "6"),
+    ] {
+        for mode in ["--pac", "--pxf"] {
+            let run = |order| {
+                bench.analysis(
+                    "hb",
+                    "mix.sp",
+                    deck,
+                    &[
+                        tones[0],
+                        tones[1],
+                        "--probe",
+                        "v(out)",
+                        mode,
+                        "10meg",
+                        "--source",
+                        "Irf",
+                        "--harmonics",
+                        order,
+                    ],
+                )
+            };
+            let rejected = run(low);
+            let error = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                !rejected.status.success() && rejected.stdout.is_empty(),
+                "{mode} K={low} silently dropped conversion"
+            );
+            assert!(
+                error.contains("conversion energy") && error.contains("harmonic"),
+                "{error}"
+            );
+            success(run(high));
+        }
+    }
+}
+
+#[test]
+fn issue_1690_measured_tank_jitter_is_independent_of_reference() {
+    use zams_solve::Complex64 as Z;
+    let bench = Bench::new();
+    let deck = "tank with a weakly coupled bias filter
+Yt a 0 nport file=\"tank.s1p\"
+B1 a 0 I=-3.6m*tanh(v(a))
+Rl a 0 4k
+Rb b 0 1k
+Cb b 0 1p
+B2 a 0 I=1e-7*v(b)*v(a)
+.end";
+    let args = [
+        "--autonomous",
+        "--fund",
+        "1.12g",
+        "--harmonics",
+        "15",
+        "--probe",
+        "v(a)",
+        "--pnoise",
+        "10k,10meg",
+    ];
+    for z0 in [5., 50., 500.] {
+        let mut data = format!("# HZ S RI R {z0}\n");
+        let g = Z::new(1. / z0, 0.);
+        for k in 0..=800 {
+            let f = k as f64 * 50e6;
+            let w = std::f64::consts::TAU * f;
+            let y = Z::new(1., 0.) / Z::new(3., w * 5e-9) + Z::new(0., w * 4e-12);
+            let s = (g - y) / (g + y);
+            data.push_str(&format!("{f} {} {}\n", s.re, s.im));
+        }
+        fs::write(bench.0.join("tank.s1p"), data).unwrap();
+        let text = success(bench.analysis("hb", "z.sp", deck, &args));
+        let f0 = cell(&text, 0, "f0_hz");
+        let c = cell(&text, 0, "diffusion_s");
+        let sigma = cell(&text, 0, "sigma_dT_s");
+        assert!((sigma / (c / f0).sqrt() - 1.).abs() < 1e-4, "{z0}: {text}");
+        assert!((sigma / 2.7909e-15 - 1.).abs() < 1e-4);
+        assert!((cell(&text, 1, "l_dbc_per_hz") + 159.594).abs() < 0.002);
+    }
+}
+
+#[test]
+fn issue_1720_filtered_bias_noise_in_osc_and_event_shooting() {
+    let b = Bench::new();
+    let rc = include_str!("../../../../tests/fixtures/issues/883/vco.sp");
+    let choke = include_str!("../../../../tests/fixtures/issues/883/choke.sp");
+    for (deck, expected) in [(rc, -154.21), (choke, -145.75)] {
+        let text = success(b.analysis(
+            "osc",
+            "tune.sp",
+            deck,
+            &[
+                "--probe",
+                "v(a)",
+                "--sens",
+                "Vtune",
+                "--frequency",
+                "10k",
+                "--format",
+                "json",
+            ],
+        ));
+        let doc = json::parse(&text);
+        let db = doc["phase_noise"].array()[0]["l_dbc_per_hz"].number();
+        assert!((db - expected).abs() < 0.05, "{text}");
+        if deck == rc {
+            assert!((doc["sigma_dT_s"].number() / 1.674e-14 - 1.).abs() < 0.02);
+        }
+    }
+
+    // The 1.6 Hz charging-current pole suppresses Rx noise by 76 dB at 10 kHz.
+    let deck = "relaxation oscillator with a filtered charging current
+Vb t 0 1
+Rx t x 1meg
+Cx x 0 100n
+G1 0 c x 0 1m
+Rc c 0 100k
+C1 c 0 1n
+S1 c 0 c 0 sm
+.model sm sw vt=0.5 vh=0.2 ron=50 roff=1e9
+.options method=trbdf2
+.tran 2n 20u uic
+.ic v(x)=1 v(c)=0
+.end";
+    let level = |deck: &str| {
+        let text = success(b.analysis(
+            "pnoise",
+            "event.sp",
+            deck,
+            &[
+                "--autonomous",
+                "--poincare",
+                "--period",
+                "0.45u",
+                "--frequency",
+                "10k",
+            ],
+        ));
+        cell(&text, 0, "l_dbc_per_hz")
+    };
+    let quiet = level(&deck.replace("1meg", "1meg noisy=0"));
+    let noisy = level(deck);
+    assert!((quiet + 137.17).abs() < 0.05, "{quiet}");
+    assert!((noisy - quiet).abs() < 0.01, "{noisy} vs {quiet}");
+}
+
+#[test]
+fn issue_1722_fast_relaxation_keeps_the_shooting_timing_weights() {
+    let b = Bench::new();
+    for (trip, capacitance, expected_db) in [
+        ("0.15", "1p", -80.47),
+        ("0.09", "0.3p", -78.94),
+        ("0.3", "1p", -80.39),
+    ] {
+        let deck = format!(
+            "asymmetric relaxation
+R1 v w 10k
+C1 w 0 1n
+Rg w g 100k
+Cg g 0 {capacitance}
+B1 0 v I=1e-3*0.5*(1-tanh(20*(v(g)-{trip}-0.4*v(v))))
+Ro v 0 1k
+Cf v 0 50p
+.ic v(w)=0
+.tran 4n 200u
+.end"
+        );
+        let text = success(b.analysis(
+            "pnoise",
+            "asym.sp",
+            &deck,
+            &[
+                "--autonomous",
+                "--probe",
+                "v(v)",
+                "--frequency",
+                "1,100,1k",
+                "--top-k",
+                "0",
+            ],
+        ));
+        let f0 = cell(&text, 0, "f0_hz");
+        let c = cell(&text, 0, "diffusion_s");
+        for (i, offset) in [1., 100., 1e3].into_iter().enumerate() {
+            let from_diffusion = 10. * (c * (f0 / offset).powi(2)).log10();
+            assert!(
+                (cell(&text, i, "l_dbc_per_hz") - from_diffusion).abs() < 0.01,
+                "{text}"
+            );
+        }
+        assert!((cell(&text, 2, "l_dbc_per_hz") - expected_db).abs() < 0.03);
+        assert!((cell(&text, 0, "sigma_dT_s") / (c / f0).sqrt() - 1.).abs() < 1e-6);
+    }
 }

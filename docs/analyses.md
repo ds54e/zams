@@ -81,6 +81,10 @@ point. White noise is included by default. Add `--flicker` for power laws
 and optionally `--noise-fmax` for the top pole in Hz. Both meshes use the
 same pole frequencies. A change in sigma above 2% at half step gives exit 5.
 
+With `.tran ... uic`, crossing and sampled noise use the same initial charge
+and flux as `sim`, including capacitor and inductor `ic=` values. Both meshes
+start with zero noise variance. Comparator input gain requires DC initialization.
+
 - `noise --netlist delay.sp --tdnoise --probe 'v(out)' --threshold .6 --direction rising`
   reports jitter in seconds. Use `--trigger 'v(clk)' --trigger-threshold .6`
   for delay jitter with correlated target and trigger. Each crossing is
@@ -156,6 +160,8 @@ phase-noise table. The separate LC example exercises the HB cross-check.
 Use `zams stb --loops amp.sp --json` to place Tian probes at E/G controls, MOS and JFET gates, OSDI M and N controls and BJT bases. The search follows switch resistances at the operating point, transmission lines, mutually coupled inductors and n-ports. Switch controls stay frozen. Tian measures the actual transmission. See [probe placement and coverage](limits.md#automatic-feedback-search) for shared gates and `--parasitics`. Skipped probes appear under `not_analyzed` and give exit 5. `--max-loops` defaults to 32.
 
 The grid comes from CLI overrides, `.stb`, `.ac` or 1 Hz to 1 THz with 100 intervals per decade. Across rising and falling crossings, `stb --loops` reports the lowest signed phase margin and its unity-gain frequency. It independently reports the lowest gain margin and its phase-crossing frequency. Null margins indicate missing crossings. `mismatch stb` uses the same selection on its own sweep and evaluates sigma and sensitivities at the selected crossings.
+
+Linear `stb` uses adaptive samples between requested frequencies to bracket crossings. The printed grid stays unchanged. Each row reports the lowest signed phase and gain margins in the interval ending at that row, each with its own crossing frequency. Samples below the sweep start establish the phase branch only. Use a denser sweep around narrow resonances to check convergence.
 
 Each probe leaves companion loops closed. Individual margins cannot establish overall stability. For a manual comparison use `stb --tian --probe Vtest` with a zero-volt series source in either orientation and the same sweep. Both use (Y12 + Y21) / (Y11 + Y22).
 

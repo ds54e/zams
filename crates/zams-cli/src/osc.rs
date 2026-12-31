@@ -115,14 +115,35 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     let circuit = deck.circuit()?;
     let names = parameters(&deck, &circuit, list.as_deref())?;
     let axes: Vec<_> = names.iter().map(String::as_str).collect();
-    let (orbit, result, mesh_error) = differentiate(&deck, circuit, options, workers, &axes)?;
+    let (orbit, mut result, mesh_error) =
+        differentiate(&deck, circuit.clone(), options, workers, &axes)?;
+    let mut table = crate::analysis::Table::default();
+    // MOS1 has a native PPV noise projection but is unsupported by the
+    // periodic device-noise sampler used for the bias correction.
+    let response = if circuit.transient_mos1_names().next().is_some() {
+        table.phase_warning = Some("MOS1 phase noise and jitter use zero-offset diffusion. Bias filtering is unavailable and may change both results.".into());
+        None
+    } else {
+        let response = circuit.shooting_phase_response(&orbit)?;
+        table.warn_phase_band(result.f0_hz, orbit.transverse_radius()?, &offsets, None);
+        if let Some(r) = &response {
+            result.sigma_c = r.period_variance(false)?.0.sqrt();
+        }
+        response
+    };
+    table.emit_phase_warning()?;
     let diffusion = PhaseDiffusion {
         c: result.c,
         f0_hz: result.f0_hz * orbit.probe_harmonic as f64,
     };
     let noise = offsets
         .into_iter()
-        .map(|df| diffusion.l_dbc_per_hz(df).map(|level| (df, level)))
+        .map(|df| match &response {
+            Some(r) => r
+                .white_noise_at(diffusion, df, false)
+                .map(|(level, _)| (df, level)),
+            None => diffusion.l_dbc_per_hz(df).map(|level| (df, level)),
+        })
         .collect::<zams_solve::Result<Vec<_>>>()?;
     outcome::phase(Exit::Output);
     report(json, &orbit, &result, mesh_error, &names, &noise)

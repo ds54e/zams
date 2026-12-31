@@ -133,7 +133,7 @@ pub(super) fn solve_checked(
     // A converged orbit can have a much wider conversion spectrum at a
     // quiet input. Verify the noise band before check can publish the PPV.
     if let Some(tolerance) = noise_tolerance {
-        super::noise::check_conversion_energy(circuit, &hb, tolerance)?;
+        super::noise::check_conversion_energy(circuit, &hb, tolerance, "noise")?;
     }
     check(deck, circuit, flags, diagnostics, &hb, options.probe)?;
     Ok((label, hb, options.probe))

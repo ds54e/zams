@@ -534,6 +534,14 @@ S1 out 0 out 0 360 2meg 0.6 {vh}
 }
 
 #[test]
+fn swcap_rejects_global_shunts_outside_the_stage() {
+    for option in ["rshunt=100k", "cshunt=20f"] {
+        let deck = stage(STAGE).replace("method=be", &format!("method=be {option}"));
+        rejected(&deck, &["--mode", "swcap", "--param", "Cs"], 3, "shunt");
+    }
+}
+
+#[test]
 fn swcap_requires_complete_precharge() {
     let deck = stage(STAGE);
     let ic = deck.lines().find(|line| line.starts_with(".ic ")).unwrap();

@@ -99,6 +99,35 @@ X1 d g cell
 .save v(g) @m.x1.m1[gm] @m.x1.m1[region] @m.x1.m1[id]";
 
 #[test]
+fn issue_1710_dc_raw_uses_intrinsic_mos1_terminals() {
+    for analysis in [
+        ".op",
+        ".dc vg 1 1.5 0.25",
+        ".dc vg 1 1.5 0.25 vd 1.5 1.8 0.3",
+    ] {
+        let b = Bench::new(&format!(
+            ".model nm nmos(level=1 vto=0.5 kp=200u lambda=0.02 rs=500 rd=300)
+M1 d g 0 0 nm w=20u l=1u
+Vd d 0 1.8
+Vg g 0 1.5
+.save v(d) v(g) i(vd) @m1[id] @m1[gm] @m1[vgs] @m1[vds] @m1[region]
+{analysis}"
+        ));
+        b.run(&["dc", "test.sp", "--raw-out", "test.raw", "--raw-ascii"]);
+        let raw = b.raw();
+        for (i, (supply, _)) in column(&raw, "i(vd)").into_iter().enumerate() {
+            let at = |key| column(&raw, key)[i].0;
+            let id = at("i(@m1[id])");
+            assert!(id > 0. && (id + supply).abs() < 1e-10, "{raw}");
+            assert!(at("@m1[gm]") > 0.);
+            assert_eq!(at("@m1[region]"), 2.);
+            assert!((at("v(@m1[vgs])") - (at("v(g)") - 500. * id)).abs() < 1e-7);
+            assert!((at("v(@m1[vds])") - (at("v(d)") - 800. * id)).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
 fn tran_recomputes_device_outputs_at_each_print_point() {
     let b = Bench::new(&format!(
         "{MOS}\nVd d 0 1.2\nVg g 0 pwl(0 0 4n 1.2)\n.tran 1n 4n"
@@ -764,6 +793,45 @@ M1 d g 0 0 dut w=10u l=1u nrd=1 nrs=1
     );
     assert!((column(&raw, "@m1[gm]")[0].0 - 5.405946829136639e-4).abs() < 1e-10);
     assert!(column(&raw, "i(@m1[is])")[0].0 > 0.);
+}
+
+#[test]
+fn issue_1717_saved_psp_small_signal_outputs_match_device_totals() {
+    let path = osdi_dir::osdi_dir().join("osdi/psp103.osdi");
+    if !path.is_file() {
+        return;
+    }
+    let lib = path.to_str().unwrap();
+    let b = Bench::new(
+        ".model np psp103va type=1
+Vd d 0 1.2
+Vg g 0 1
+M1 d g 0 0 np w=10u l=1u m=3
+.save i(vd) @m1[id] @m1[gm] @m1[gds] @m1[cgg] @m1[vth]
+.op",
+    );
+    let table = b.run(&["op", "test.sp", "--osdi", lib, "--devices"]);
+    let row: Vec<_> = table.lines().nth(1).unwrap().split(',').collect();
+    b.run(&[
+        "op",
+        "test.sp",
+        "--osdi",
+        lib,
+        "--raw-out",
+        "test.raw",
+        "--raw-ascii",
+    ]);
+    let raw = b.raw();
+    for (name, index) in [
+        ("@m1[gm]", 1),
+        ("@m1[gds]", 2),
+        ("v(@m1[vth])", 3),
+        ("@m1[cgg]", 5),
+        ("i(@m1[id])", 7),
+    ] {
+        let total: f64 = row[index].parse().unwrap();
+        assert_eq!(column(&raw, name)[0].0, total, "{name}");
+    }
 }
 
 #[test]

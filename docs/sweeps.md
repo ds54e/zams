@@ -121,6 +121,8 @@ DC and transient measurements count an arrival at a plateau once. To absorb solv
 
 `.tran TPRINT TSTOP [TSTART [TMAX]]` defaults to DC startup with optional clamps like `.ic V(out)=0`. Trailing `UIC`, `sim --uic` or Spectre `skipdc=yes` uses `.ic` and capacitor/inductor `ic=` values, defaulting to zero. Parallel inductors preserve their initial flux difference under UIC. DC sets it to zero. See [OSDI startup limits](limits.md#transient-startup-and-thermal-limits) and the [ring startup pulse](limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
 
+An inductor's `ic=` sets the current in each parallel copy. For example, `L1 out 0 1m ic=0.2m m=2` starts with 0.4 mA total and has an equivalent inductance of 0.5 mH. Parallel capacitors share the same initial voltage.
+
 ## Transient verification with ngspice
 
 Transient queries use print times and stop time. Recordings include the initial state if `TSTART` is zero. For fresh UIC runs, compare from the first positive print time because ngspice omits time zero.

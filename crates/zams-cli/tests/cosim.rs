@@ -6354,7 +6354,9 @@ fn external_runner_precedence_and_missing_diagnostic() {
     )
     .unwrap();
     success(report().output().unwrap());
-    fs::copy(
+    // As with Veryl, link the finished binary so a concurrent fork
+    // cannot inherit a writable descriptor and block exec with ETXTBSY.
+    fs::hard_link(
         mock,
         bin.join(zams_cli::env_compat::executable_path("zams-celox-cosim")),
     )

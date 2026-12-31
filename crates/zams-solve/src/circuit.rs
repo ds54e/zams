@@ -717,13 +717,14 @@ pub(crate) struct ChargeKnee {
     rising: bool,
 }
 
-/// Quantity compared across a discrete predicate in a derivative law.
+/// Quantity compared across a discrete predicate in a behavioral law.
 #[derive(Clone, Copy, Debug)]
 pub enum DerivativeLaw {
     /// The private rate row owns the charge or flux allowance.
     Argument(Node),
     Current,
     Voltage,
+    Resistance,
 }
 
 // A behavioral derivative has two private unknowns, z = argument and
@@ -1993,6 +1994,33 @@ impl CircuitBuilder {
         }
     }
 
+    // Rounding lead + shunt can cost EPSILON * lead / shunt in relative
+    // return accuracy. At 1e9 this is already about 2e-7.
+    const WEAK_RETURN_RATIO: f64 = 1e9;
+
+    fn dc_return_ratio(&self) -> f64 {
+        // A floating voltage source fixes only a difference, so a weak
+        // shunt can still set the common mode. A grounded supply already
+        // fixes the rail. Preserve its nodal transient stamps until the
+        // shunt is within a few rounding errors of disappearing.
+        if self.series_branch_mode == SeriesBranchMode::Dc
+            || self
+                .voltage_terminals
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&[p, n]| p != GROUND && n != GROUND)
+        {
+            Self::WEAK_RETURN_RATIO
+        } else {
+            1. / (8. * f64::EPSILON)
+        }
+    }
+
+    fn masks_dc_return(lead: f64, shunt: f64, ratio: f64) -> bool {
+        lead >= Self::DC_SERIES_LIMIT.recip() && shunt > 0. && lead >= ratio * shunt
+    }
+
     fn weak_return_links(&self, junctions: Option<&std::collections::BTreeSet<Node>>) -> Vec<bool> {
         // Only a diagonal conductance can mask a return in the same KCL row.
         // Compare separate stamps: subtracting the link from the assembled
@@ -2073,8 +2101,21 @@ impl CircuitBuilder {
         // diagonal. Recheck both ends to protect a series chain all the way
         // back to a strong return. Comparable mesh neighbours stop the walk.
         let mut promote = vec![false; self.linear_branches.len()];
-        let mut pending: Vec<_> = (0..incident.len()).collect();
-        while let Some(i) = pending.pop() {
+        // Only a physical shunt to ground starts a DC return walk. A
+        // device's GMIN, a feedback transconductance or synthetic RSHUNT
+        // must not change the dimension of a nodal Newton block.
+        let returns_only =
+            junctions.is_none() && self.series_branch_mode != SeriesBranchMode::SmallSignal;
+        let return_ratio = self.dc_return_ratio();
+        let mut pending: Vec<_> = if returns_only {
+            self.resistors.iter().filter_map(|&(p, n, r)| {
+                let (rail, _) = circuit_components::grounded_rail(p, n)?;
+                (r > 0. && rail.0 < incident.len()).then_some((rail.0, false))
+            }).collect()
+        } else {
+            (0..incident.len()).map(|i| (i, false)).collect()
+        };
+        while let Some((i, following)) = pending.pop() {
             let terms = &mut incident[i];
             let Some(term) = std::iter::from_fn(|| terms.pop()).find(|&t| !promote[t]) else {
                 continue;
@@ -2088,12 +2129,19 @@ impl CircuitBuilder {
             // In a transient, retain a series contact even with a finite
             // shunt. Peel chains of small resistors, stopping at a mesh
             // with competing low-resistance paths on both ends.
-            let series = self.series_branch_mode == SeriesBranchMode::Standard
+            let series = junctions.is_some()
+                && self.series_branch_mode == SeriesBranchMode::Standard
                 && terms.last().is_none_or(|&t| g(t) < Self::DC_SERIES_LIMIT.recip());
-            if series || g(term) >= 1e9 * other {
+            let weak = if returns_only && !following {
+                Self::masks_dc_return(g(term), other, return_ratio)
+            } else {
+                g(term) >= Self::WEAK_RETURN_RATIO * other
+                    && (!returns_only || g(term) >= Self::DC_SERIES_LIMIT.recip())
+            };
+            if series || weak {
                 promote[term] = true;
                 let (p, n, ..) = self.linear_branches[term];
-                pending.extend([p.0, n.0]);
+                pending.extend([(p.0, true), (n.0, true)]);
             } else {
                 terms.push(term);
             }
@@ -2112,6 +2160,23 @@ impl CircuitBuilder {
         }
         let weak = (self.series_branch_mode == SeriesBranchMode::SmallSignal)
             .then(|| self.weak_return_links(None));
+        // Skip the return walk on ordinary meshes. A diagonal can lose a
+        // shunt only when the individual stamps are widely separated.
+        let masked = matches!(
+            self.series_branch_mode,
+            SeriesBranchMode::Standard | SeriesBranchMode::Dc
+        ) && {
+            let peak = self
+                .stiff_links
+                .iter()
+                .map(|&(_, t, _)| self.linear_branches[t].4)
+                .fold(0., f64::max);
+            let ratio = self.dc_return_ratio();
+            self.resistors.iter().any(|&(p, n, r)| {
+                (p == GROUND || n == GROUND) && Self::masks_dc_return(peak, r.recip(), ratio)
+            })
+        };
+        let returns = masked.then(|| self.weak_return_links(None));
         // A nonlinear terminal couples the link into the HB Krylov product.
         // Subtracting two megasiemens terms there can swamp the correction
         // even when the time-domain residual uses the voltage difference.
@@ -2283,6 +2348,7 @@ impl CircuitBuilder {
             let nonlinear = terminals.contains(&p) || terminals.contains(&n);
             let promote = match &weak {
                 Some(links) => self.probe_stiff_links || links[term],
+                None if returns.as_ref().is_some_and(|links| links[term]) => true,
                 None if (r <= Self::NONLINEAR_SERIES_LIMIT
                     || r <= Self::DC_SERIES_LIMIT && supply_link(p, n))
                     && nonlinear
@@ -3072,7 +3138,6 @@ impl CircuitBuilder {
         log_is_scale: f64,
         copies: f64,
     ) -> Result<()> {
-        let level_one = model.foundry.is_some();
         let unit_area = model.foundry.map_or(1., |p| p.area);
         let area = crate::device::diode_area(unit_area, copies)?;
         let unit_isat = model.isat * unit_area * log_is_scale.exp();
@@ -3083,10 +3148,14 @@ impl CircuitBuilder {
         if !isat.is_finite() {
             return Err(error("invalid scaled diode parameters"));
         }
-        let breakdown = model
+        let mut breakdown = model
             .breakdown
             .map(|(bv, ibv)| Breakdown::new(bv, ibv, unit_isat, vt))
             .transpose()?;
+        let level_one = match &mut breakdown {
+            Some(b) if model.foundry.is_some() => b.set_level_one_onset(unit_isat, vt, kelvin)?,
+            _ => model.foundry.is_some(),
+        };
         if !model.rs.is_finite() || model.rs < 0. {
             return Err(error("diode RS must be finite and nonnegative"));
         }
@@ -3971,7 +4040,9 @@ impl CircuitBuilder {
             .iter()
             .any(|(p, n, s)| !valid(*p) || !valid(*n) || !s.valid())
             || self.diodes.iter().any(|d| {
-                let valid_is = d.isat > 0. || (d.area == 0. && d.isat == 0.);
+                let breakdown_only =
+                    d.breakdown.is_some() && d.nominal_is > 0. && d.unit_isat == 0.;
+                let valid_is = d.isat > 0. || (d.isat == 0. && (d.area == 0. || breakdown_only));
                 !valid(d.p) || !valid(d.n) || !(valid_is && d.vt > 0.)
             })
             || self.switches.iter().enumerate().any(|(i, s)| {
@@ -4337,7 +4408,13 @@ impl CircuitBuilder {
             // mesh for opaque devices with their own time dependence.
             memoryless_nonlinear_ramp: traits.nl_static
                 && !storage_rows.contains(&true)
-                && self.devices.iter().any(Device::can_bend_ramp)
+                && (self.devices.iter().any(Device::can_bend_ramp)
+                    || self.arenas.iter().any(|a| {
+                        !a.model_uses_abstime()
+                            && !a.has_accept()
+                            && !a.has_events()
+                            && !a.has_absdelay()
+                    }))
                 && self.sources.iter().any(|(_, _, source)| {
                     matches!(
                         source,
@@ -4918,6 +4995,7 @@ struct NumericalPlans {
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
     exp_projection: std::sync::OnceLock<Vec<(f64, f64)>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
+    storage_controlled_currents: std::sync::OnceLock<Vec<bool>>,
     weak_floating_return: std::sync::OnceLock<bool>,
     diode_windings: std::sync::OnceLock<BTreeMap<Node, f64>>,
     rail_feeds: std::sync::OnceLock<WireDrops>,
@@ -5303,6 +5381,7 @@ enum Analysis {
     // Preserve the exact source factor in native sample identities.
     SourceStep(u64),
     Ac,
+    Noise,
     Tran,
 }
 impl Analysis {
@@ -5403,7 +5482,7 @@ fn evaluate_cleared(
         enable_lim: mode.limit,
         tran: mode.analysis == Analysis::Tran,
     };
-    if mode.analysis == Analysis::Ac {
+    if matches!(mode.analysis, Analysis::Ac | Analysis::Noise) {
         dev.evaluate_ac(&point, out)
     } else {
         dev.evaluate(&point, out)
@@ -14597,6 +14676,20 @@ impl Circuit {
     pub fn osdi_node_name(&self, index: usize) -> Option<&str> {
         self.core.layouts.iter().find_map(|l| l.node_name(index))
     }
+    /// Can an interior sample be solved without advancing native history?
+    /// The caller must also exclude storage and delayed circuit elements.
+    pub fn can_project_osdi(&self) -> bool {
+        !self.core.stateful
+            && !self.core.osdi_accept
+            && !self.core.osdi_events
+            && !self.core.osdi_absdelay
+            && self
+                .core
+                .recipes
+                .iter()
+                .all(|(_, report)| report.time_independent && report.periodic_memoryless())
+    }
+
     /// Native terminal voltages without native charge history. A static
     /// output law can jump within a dense step, even with an external load.
     pub fn algebraic_osdi_pins(&self) -> &[bool] {
@@ -16807,6 +16900,23 @@ impl Circuit {
         })
     }
 
+    // Free storage already controls the trajectory in a dynamic network.
+    // Use the same path test as supply quadrature to retain current control
+    // on independent nonlinear loads, even on a shared rail. Diffusion
+    // charge can vanish in reverse bias and cannot provide that check.
+    pub(crate) fn storage_controlled_current(&self, i: usize) -> bool {
+        self.core.plans.storage_controlled_currents.get_or_init(|| {
+            if !self.has_storage() || self.has_diffusion() {
+                return vec![false; self.core.init.len()];
+            }
+            let mut covered = self.core.current_rows.clone();
+            for (_, branch) in self.prescribed_current_rows() {
+                covered[branch] = false;
+            }
+            covered
+        })[i]
+    }
+
     pub(crate) fn drives_differentiated_charge(&self, i: usize) -> bool {
         // Every series branch can carry the same differentiated charge.
         // Ground terminates the path, so independent supplies do
@@ -17160,6 +17270,21 @@ impl Circuit {
         let cap = self.transient_charge().lin.get(i, i);
         (cap != 0.).then_some(cap)
     }
+    // Identify independent linear storage once per restart, without
+    // scanning every source again for each row in the charge stencil.
+    pub(crate) fn free_linear_storage(&self) -> Vec<bool> {
+        let mut free: Vec<_> = (0..self.core.init.len())
+            .map(|i| self.core.q.kind[i] == StorageKind::Linear && !self.core.native_storage[i])
+            .collect();
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            let [p, n] = [p, n].map(|node| self.core.representative(node));
+            if let Some((rail, _)) = circuit_components::grounded_rail(p, n) {
+                free[rail.0] = false;
+            }
+        }
+        free
+    }
     // A local RC estimate is meaningful for a grounded linear storage row.
     // Coupled plates and device charge need the full trial solution.
     pub(crate) fn startup_rc(&self, i: usize) -> Option<(f64, f64)> {
@@ -17179,13 +17304,13 @@ impl Circuit {
             .as_deref()
             .unwrap_or(&self.core.capacitors)
     }
-    pub(crate) fn has_nonlinear_devices_and_caps(&self) -> bool {
-        // After the first ramp sample, bound curvature in algebraic
-        // outputs even when there are no charge rows to drive LTE.
+    pub(crate) fn needs_feedback_control(&self) -> bool {
+        // A winding contributes flux history but cannot bound interpolation
+        // error at the output of a separate nonlinear resistive stage.
         self.core.memoryless_nonlinear_ramp
             || (self.traits().nl_static
                 && !self.core.devices.is_empty()
-                && !self.core.capacitors.is_empty())
+                && (!self.core.capacitors.is_empty() || self.has_inductors()))
     }
     pub(crate) fn has_diodes(&self) -> bool {
         !self.core.diodes.is_empty()
@@ -17813,8 +17938,13 @@ impl Circuit {
     /// no node can cross the outermost supply. This says nothing about current
     /// peaks, or even the time at which the voltage reaches its maximum.
     pub fn soa_voltage_bound(&self, p: Node, n: Node) -> Option<f64> {
-        let c = &self.core;
         let (node, _) = circuit_components::grounded_rail(p, n)?;
+        let (low, high) = self.soa_rail_range(node)?;
+        Some(low.abs().max(high.abs()))
+    }
+
+    pub(crate) fn soa_rail_range(&self, node: Node) -> Option<(f64, f64)> {
+        let c = &self.core;
         if *c.current_rows.get(node.0)?
             || !c.ic_nodes.is_empty()
             || !c.capacitor_ic.is_empty()
@@ -17837,20 +17967,33 @@ impl Circuit {
         {
             return None;
         }
-        let mut bound = 0_f64;
+        let (mut low, mut high) = (0_f64, 0_f64);
         for law in &c.kvl {
             let (_, _, a, b, _) = c.linear_branches[law.voltage_term];
-            circuit_components::grounded_rail(a, b)?;
-            let peak = match &c.sources[law.source?].2 {
-                Source::Dc(v) => v.abs(),
-                Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) =>
-                    points.iter().map(|(_, v)| v.abs()).fold(0., f64::max),
-                Source::Pulse(p) => p.lo.abs().max(p.hi.abs()),
-                Source::Analytic(w) => w.absolute_bound()?,
+            let (_, sign) = circuit_components::grounded_rail(a, b)?;
+            let mut include = |v: f64| {
+                low = low.min(sign * v);
+                high = high.max(sign * v);
             };
-            bound = bound.max(peak);
+            match &c.sources[law.source?].2 {
+                Source::Dc(v) => include(*v),
+                Source::Pwl(points) | Source::RepeatingPwl(RepeatingPwl { points, .. }) => {
+                    for &(_, v) in points {
+                        include(v);
+                    }
+                }
+                Source::Pulse(p) => {
+                    include(p.lo);
+                    include(p.hi);
+                }
+                Source::Analytic(w) => {
+                    let peak = w.absolute_bound()?;
+                    include(-peak);
+                    include(peak);
+                }
+            }
         }
-        Some(bound)
+        Some((low, high))
     }
 
     pub(crate) fn has_driven_nonlinear_component(&self, time: f64, uic: bool) -> bool {
@@ -18344,6 +18487,11 @@ impl Circuit {
     // the ordinary PWL mesh for prescribed voltages and affine feedthrough.
     // Branch currents aren't part of the algebraic voltage error estimate.
     fn needs_ramp_samples(&self, start: f64, end: f64) -> bool {
+        // A compiled I(V) law can be nonlinear even without a charge row.
+        // Its stamp at the initial bias cannot prove an affine transfer.
+        if self.algebraic_osdi_pins().contains(&true) {
+            return true;
+        }
         let mut bias = self.core.init.clone();
         let mut rails = BTreeMap::new();
         for (law, index) in self.startup_voltage_sources() {
@@ -18426,6 +18574,78 @@ impl Circuit {
             })
             .min_by(f64::total_cmp)
             .filter(|&h| !self.core.memoryless_nonlinear_ramp || self.needs_ramp_samples(t, t + h))
+    }
+
+    // For two resistively terminated windings, scaling currents by
+    // sqrt(L) gives a normalized inductance matrix with smallest eigenvalue
+    // 1 - |k|. Thus (1 - |k|) min(L/R) bounds both time constants from
+    // below. Return the two ungrounded terminals for voltage error control.
+    pub(crate) fn loaded_winding_pair(&self) -> Option<([Node; 2], f64)> {
+        let c = &self.core;
+        if !c.coupled_windings
+            || self.traits().nonlinear()
+            || c.controlled_sources != 0
+            || c.kvl.len() != 3
+            || !c.devices.is_empty()
+            || !c.capacitors.is_empty()
+            || !c.shorts.is_empty()
+            || !self.switches.is_empty()
+            || !self.drivers.is_empty()
+            || !self.transitions.is_empty()
+            || self.has_delay_history()
+            || !c.smooth.is_empty()
+            || !c.norton_ports.is_empty()
+            || !c.rf_ports.is_empty()
+            || !c.layouts.is_empty()
+        {
+            return None;
+        }
+        let ([wa, wb], [r1, r2], [_]) = (&c.inductors[..], &c.resistors[..], &c.sources[..]) else {
+            return None;
+        };
+        let &(ap, an, Node(a), la) = wa;
+        let &(bp, bn, Node(b), lb) = wb;
+        let (law, _) = self.startup_voltage_sources().next()?;
+        let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+        let (drive, _) = circuit_components::grounded_rail(p, n)?;
+        let (&(p, n, load), &(u, v, series)) = if r1.0 == GROUND || r1.1 == GROUND {
+            (r1, r2)
+        } else {
+            (r2, r1)
+        };
+        let (out, _) = circuit_components::grounded_rail(p, n)?;
+        let (x, _) = circuit_components::grounded_rail(ap, an)?;
+        let (y, _) = circuit_components::grounded_rail(bp, bn)?;
+        let (input, lp, ls) = if out == y {
+            (x, la, lb)
+        } else if out == x {
+            (y, lb, la)
+        } else {
+            return None;
+        };
+        if x == y
+            || drive == out
+            || drive == input
+            || series <= 0.
+            || load <= 0.
+            || ![(input, drive), (drive, input)].contains(&(u, v))
+        {
+            return None;
+        }
+        let k = c.q.lin.get(a, b).abs() / (lp.sqrt() * ls.sqrt());
+        let tau = (1. - k) * (lp / series).min(ls / load);
+        Some(([x, y], tau))
+    }
+
+    pub(crate) fn fast_winding_ramp(&self, t: f64, first: &[f64]) -> Option<f64> {
+        let (_, tau) = self.loaded_winding_pair()?;
+        if self.inductor_branches().any(|i| first[i.0] != 0.)
+            || self.core.sources[0].2.value(t) != 0.
+        {
+            return None;
+        }
+        self.source_ramp_duration(t)
+            .filter(|&duration| duration <= tau)
     }
 
     // For a single grounded RC driven directly by a voltage ramp, the
@@ -18782,6 +19002,21 @@ impl Circuit {
         self.source_limit = SourceLimit::Normal;
     }
 
+    // A reset can supply an impulse only if its voltage reaches a storage
+    // terminal through ideal constraints. Meyer charge lives on private
+    // rate rows, so include its physical pins in the same connectivity walk.
+    pub(crate) fn pwl_reset_drives_charge(&self, t: f64) -> bool {
+        let rows = (0..self.core.init.len()).filter(|&i| self.differential(i));
+        let pins = self
+            .meyer_gates()
+            .flat_map(|gate| &gate.nodes[..4])
+            .filter(|&&pin| pin != GROUND)
+            .map(|&pin| self.core.representative(pin).0);
+        self.capacitive_drives_for(rows.chain(pins)).into_iter().any(|i| {
+            matches!(&self.core.sources[i].2, Source::RepeatingPwl(p) if p.reset_level(t).is_some())
+        })
+    }
+
     // Only the projection launching the next interval needs the repeat level.
     pub(crate) fn after_pwl_jump(&self, t: f64) -> Option<Self> {
         self.pwl_resets_at(t).next().map(|_| Self {
@@ -18998,23 +19233,20 @@ impl Circuit {
         self.channels.iter().any(|c| c.arrival_near(t))
     }
 
-    // Repeated additions of TD can put a smooth reflection on either
-    // side of a source edge. Allow one rounding per flight within the
+    // Repeated additions of TD can put a smooth reflection or delay tap
+    // on either side of a source edge. Allow one rounding per flight within the
     // integrator's endpoint window. Keep jumps and other events exact.
     fn smooth_line_near(&self, arrival: f64, edge: f64) -> bool {
         let start = arrival.next_down();
         self.core
-            .tlines
-            .iter()
+            .delays()
             .zip(self.line_history.iter())
-            .any(|(line, h)| {
-                let td = line.spec.td;
+            .any(|(td, h)| {
                 let additions = (edge / td).max(8.);
                 (arrival - edge).abs() <= (additions * f64::EPSILON * edge).min(0.25 * td)
                     && h.corner(arrival)
             })
             && !self.line_jump_arrives(arrival)
-            && !self.tap_corner(arrival)
             && self.next_source_break(start) != Some(arrival)
             && self.next_drive_break(start) != Some(arrival)
             && self.next_segmented_break(start) != Some(arrival)
@@ -19064,7 +19296,7 @@ impl Circuit {
             next = self.next_step_break(next, limit)?;
         }
         if next - t <= slack
-            && !self.core.tlines.is_empty()
+            && !self.line_history.is_empty()
             && self.next_source_break(t.next_down()) == Some(t)
         {
             while next < limit && next - t <= slack && self.smooth_line_near(next, t) {
@@ -19077,7 +19309,7 @@ impl Circuit {
     // An early arrival can share the next source corner or requested stop.
     // Moving the cap here preserves the integrator's history restart.
     pub(crate) fn coincident_line_end(&self, corner: f64, limit: f64, latest: f64) -> Option<f64> {
-        if self.core.tlines.is_empty() {
+        if self.line_history.is_empty() {
             return None;
         }
         let edge = self.next_source_break(corner).unwrap_or(limit).min(limit);
@@ -22582,6 +22814,43 @@ impl Circuit {
         }
     }
 
+    // Integrate the DAE across startup: Q+ - Q- + G_alg * impulse = 0.
+    // A source current may also drive a controlled source, or a private
+    // derivative may deliver current to both plates. The left nullspace
+    // eliminates all impulse amplitudes, retaining the weighted charge
+    // constraints without mixing impulses into the finite state or rates.
+    fn impulse_constraints(
+        g: &Matrix,
+        sources: &UicSources,
+        charge: impl Fn(&[usize]) -> JumpEquation,
+    ) -> Result<Vec<JumpEquation>> {
+        let mut transpose = Matrix::new(g.dim());
+        for i in 0..g.dim() {
+            for &(j, value) in g.row(i) {
+                if sources.impulse_columns[j] {
+                    transpose.add(j, i, value);
+                }
+            }
+        }
+        let weights = crate::linear::jump_nullspace(&transpose)?;
+        let mut constraints = BTreeMap::new();
+        for (i, &released) in sources.released.iter().enumerate() {
+            if !released || sources.holds.nodes.contains(&i) {
+                continue;
+            }
+            let (row, rhs, atol) = charge(&[i]);
+            for &(k, w) in weights.row(i) {
+                let (sum, b, floor) = constraints.entry(k).or_insert_with(JumpEquation::default);
+                for (&j, &value) in &row {
+                    *sum.entry(j).or_default() += w * value;
+                }
+                *b += w * rhs;
+                *floor += w.abs() * atol;
+            }
+        }
+        Ok(constraints.into_values().collect())
+    }
+
     fn solve_jump_trial(
         &self,
         t: f64,
@@ -22735,6 +23004,9 @@ impl Circuit {
             (r, rhs, atol)
         };
         if let Some(sources) = target.sources {
+            if !sources.impulse_columns.is_empty() {
+                equations.extend(Self::impulse_constraints(g, sources, charge_equation)?);
+            }
             for rows in &sources.supernodes {
                 equations.push(charge_equation(rows));
             }
@@ -23397,9 +23669,13 @@ struct UicHolds {
     floating: Vec<Vec<usize>>,
 }
 
+type JumpEquation = (BTreeMap<usize, f64>, f64, f64);
+
 #[derive(Default)]
 pub(crate) struct UicSources {
     holds: UicHolds,
+    // Columns that can carry impulses in a coupled source network.
+    impulse_columns: Vec<bool>,
     // Differential rows whose individual charge may change by an impulse.
     released: Vec<bool>,
     // Ungrounded components still conserve the sum of their nodal charges.

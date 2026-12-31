@@ -1021,6 +1021,10 @@ fn periodic_stb(
     let circuit = circuit(deck)?;
     let resistances = deck.resistances(&circuit)?;
     let sim = stb_simulator(circuit, config, flags, &resistances)?;
+    // For a fixed G+sC pencil use the same adaptive Tian brackets as
+    // ordinary STB. Shooting still validates the probe and supplies modes.
+    let linear =
+        sim.circuit.is_purely_linear_for_lu_reuse() || is_linear_mutual(deck, &sim.circuit);
     let (points, multipliers) = if sim.circuit.has_discrete_switches() {
         let orbit = crate::periodic::shoot_event(&sim, period, flags, &resistances)?;
         let report = orbit
@@ -1035,14 +1039,10 @@ fn periodic_stb(
         (report.points, orbit.refined_multipliers)
     } else {
         let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
-        let linear_mutual = is_linear_mutual(deck, &sim.circuit);
-        let mut report = orbit.pstb_with_workers(
-            if linear_mutual { &[] } else { frequencies },
-            probe,
-            workers,
-        )?;
+        let report =
+            orbit.pstb_with_workers(if linear { &[] } else { frequencies }, probe, workers)?;
 
-        if linear_mutual {
+        if linear {
             let max_hz = frequencies.iter().copied().fold(0., f64::max);
             let mut previous = None;
             for (time, _) in orbit.samples() {
@@ -1051,9 +1051,6 @@ fn periodic_stb(
                 }
                 previous = Some(time);
             }
-            report.points =
-                sim.circuit
-                    .stb_sweep_with_workers(frequencies, probe, workers, &Backend::Auto)?;
         }
 
         // A fast growing mode can appear to decay on the TR-BDF2 mesh.
@@ -1071,7 +1068,7 @@ fn periodic_stb(
         }
         (report.points, report.multipliers)
     };
-    if points.len() != frequencies.len() {
+    if !linear && points.len() != frequencies.len() {
         return Err("incomplete periodic STB sweep".into());
     }
     table.columns(
@@ -1083,17 +1080,32 @@ fn periodic_stb(
     let mut trace = StabilityTrace::default();
     let output_file = raw_output(deck, flags)?;
     let mut samples = Vec::new();
-    for point in points {
-        let fields = trace.sample(point.frequency_hz, point.return_ratio)?;
+    let mut emit = |hz, fields: [Option<f64>; 8]| {
         if output_file.is_some() {
-            let gain = point.return_ratio;
-            samples.push([Real(point.frequency_hz), Complex(gain.re, gain.im)]);
+            samples.push([Real(hz), Complex(fields[0].unwrap(), fields[1].unwrap())]);
         }
         let missing = table.missing();
         table.row_with(|out| {
-            write!(out, "\"tian_sideband_0\",{},", point.frequency_hz).unwrap();
+            write!(out, "\"tian_sideband_0\",{hz},").unwrap();
             write_numbers(out, fields, missing);
         });
+    };
+    if linear {
+        trace.batch(
+            frequencies,
+            |grid| {
+                sim.circuit
+                    .stb_sweep_with_workers(grid, probe, workers, &Backend::Auto)
+            },
+            emit,
+        )?;
+    } else {
+        for point in points {
+            emit(
+                point.frequency_hz,
+                trace.sample(point.frequency_hz, point.return_ratio)?,
+            );
+        }
     }
     // Each spectrum belongs to the same deck point and orbit as its trace.
     // Include algebraic (zero) modes, even for a sweep without any crossings.
@@ -1135,8 +1147,10 @@ pub(super) const STB_COLUMNS: [&str; 8] = [
 pub(super) struct StabilityTrace {
     // Single probes can resolve arbitrarily small nonzero gains.
     phase_floor: f64,
-    // Frequency, linear magnitude and unwrapped phase on the requested grid.
+    // Frequency, linear magnitude and unwrapped phase on the refined grid.
     previous: Option<(f64, f64, f64)>,
+    // Lowest signed margins and their crossings since the last requested row.
+    pending: [Option<f64>; 4],
     phase: Option<f64>,
     // Include hidden samples when locating each passband entry.
     last_magnitude: f64,
@@ -1226,8 +1240,7 @@ fn needs_refinement(
     peak_slope > MAX_PHASE.max(resolution) || (curved && change > resolution)
 }
 
-// Refine once for all modes. Only requested samples contribute to margin
-// brackets or diagnostics. Extra data (mode conversion) travels with the gain.
+// Refine once for all modes. Extra data (mode conversion) travels with the gain.
 #[derive(Clone, Copy)]
 struct PhasePoint<const N: usize, T> {
     frequency_hz: f64,
@@ -1378,6 +1391,10 @@ fn phase_batch<const N: usize, T: Copy>(
                 if right.gains.iter().any(|gain| gain.abs() > 0.) {
                     next.push((mid, right));
                 }
+            } else {
+                // At a leaf these probes won't reappear as child midpoints.
+                // Either can expose a crossing missed by both endpoints.
+                history.extend([quarter, three_quarters]);
             }
         }
         intervals = next;
@@ -1461,15 +1478,13 @@ impl StabilityTrace {
         };
         phase_batch(hz, self.last_point, solve, |point, requested| {
             let gain = point.gains[0];
-            if requested {
+            if let Some(row) = self.refined_sample(point.frequency_hz, gain, requested)? {
                 // Check the first requested point only, across all frequency batches.
                 if self.last_point.is_none() && gain.re < 0. {
                     self.negative_start = Some((point.frequency_hz, gain));
                 }
-                emit(point.frequency_hz, self.sample(point.frequency_hz, gain)?);
+                emit(point.frequency_hz, row);
                 self.last_point = Some(point);
-            } else {
-                self.track_phase(point.frequency_hz, gain);
             }
             Ok(())
         })
@@ -1488,6 +1503,31 @@ impl StabilityTrace {
     // for AC-coupled entries and crossings near the negative real axis.
     fn rising_lag(&self, margin: f64) -> bool {
         self.subunity_dc && self.phase_origin.unwrap_or(0.) == 0. && margin > 90.
+    }
+
+    fn refined_sample(
+        &mut self,
+        hz: f64,
+        gain: Complex64,
+        requested: bool,
+    ) -> Result<Option<[Option<f64>; 8]>> {
+        // Warm-up below the requested band only establishes the phase branch.
+        if !requested && self.previous.is_none() {
+            // A nominally open AC-coupled bridge can leave a tiny negative
+            // residue at DC. Do not anchor the entire sweep one turn below
+            // its first resolved sample. Explicit DC requests still count.
+            if hz > 0. || gain.abs() > BRIDGE_ROUNDOFF {
+                self.track_phase(hz, gain);
+            }
+            return Ok(None);
+        }
+        let mut row = self.sample(hz, gain)?;
+        Self::keep_lowest(&mut self.pending, row);
+        if !requested {
+            return Ok(None);
+        }
+        row[4..].copy_from_slice(&std::mem::take(&mut self.pending));
+        Ok(Some(row))
     }
 
     fn unwrap_phase(&mut self, gain: Complex64) -> f64 {

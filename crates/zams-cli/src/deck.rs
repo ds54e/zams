@@ -500,6 +500,19 @@ impl ProbePaths {
 }
 
 impl LoadedDeck {
+    // These analyses rebuild the model from element cards. Global shunts
+    // are added later by the circuit builder and have no corresponding card.
+    pub(crate) fn reject_global_shunts(&self, analysis: &str) -> Result<()> {
+        for key in ["rshunt", "cshunt"] {
+            if let Some(value) = self.options.get(key) {
+                if key == "rshunt" || crate::expr::scalar(value)? != 0. {
+                    return Err(format!("{analysis} does not support .options {key}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// XWF2 keeps operating temperature alongside the other run coordinates.
     /// An alter can introduce a temperature after the first run's header.
     pub(crate) fn wave_temperature(&self) -> Result<Option<f64>> {

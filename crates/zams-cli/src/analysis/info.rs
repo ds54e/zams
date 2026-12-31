@@ -76,6 +76,7 @@ struct InfoRow {
     headroom_kind: &'static str,
     gm: Option<f64>,
     gds: Option<f64>,
+    ft: Option<f64>,
     caps: TerminalCaps,
     nets: Vec<String>,
     volts: Vec<f64>,
@@ -119,6 +120,7 @@ fn rows(
     let extras = deck.spectre_mos1_names().map(|name| (name, 'm', None));
     for (order, (name, letter, element)) in ordinary.chain(extras).enumerate() {
         let path = deck.probe_name(name).to_owned();
+        let mut ft = None;
         let (kind, region, reversed, vov, headroom, headroom_kind, gm, gds, caps) = if let Some(e) =
             element.filter(|e| crate::deck::osdi_instance(deck, e))
         {
@@ -137,13 +139,7 @@ fn rows(
             }
             let family = op::ModelFamily::classify(info.name);
             let scale = c.osdi_opvar_scale(i)?;
-            // A custom model can export gm/gds per copy or already
-            // scaled. Compare like quantities with the assembled Cgg.
-            let stamp = if matches!(family, op::ModelFamily::Other | op::ModelFamily::OtherPsp)
-                && scale == 1.
-                && c.osdi_mos_terminals(i).is_some()
-                && c.osdi_width_multiplier(i)? != 1.
-            {
+            let stamp = if c.osdi_use_mos_stamp(i, scale)? {
                 c.osdi_mos_admittance(i, x)
                     .map(|(caps, gm, gds)| (caps, Some((gm, gds))))
             } else {
@@ -158,8 +154,11 @@ fn rows(
                 Err(err) => return Err(format!("{path}: {err}").into()),
             };
             if family == op::ModelFamily::Vbic13 {
-                let [gm, go, bc, be, ce] =
-                    c.info_opvars(i, x, ["gm", "go", "vbc", "vbe", "vce"])?;
+                // The VBIC adapter already pairs intrinsic gm with its
+                // junction capacitances before reducing the external pins.
+                let [gm, go, bc, be, ce, native_ft] =
+                    c.info_opvars(i, x, ["gm", "go", "vbc", "vbe", "vce", "ft"])?;
+                ft = native_ft.filter(|&value| value > 0. && gm.is_some_and(|g| g > 0.));
                 // VBIC differentiates with respect to Vbc. At fixed Vbe,
                 // Vbc = Vbe - Vce, so the output conductance is -go.
                 let gds = go.map(|v| -v);
@@ -210,6 +209,7 @@ fn rows(
             } else {
                 let pins = [0, 1, 2].map(|i| voltage(x, caps.nodes[i]));
                 let p = deck.jfet_point(e, pins, caps)?;
+                ft = p.ft;
                 let region = p.vov.map(|u| {
                     if u <= 0. {
                         0.
@@ -239,6 +239,7 @@ fn rows(
                 bipolar += 1;
                 c.bjt_point(bipolar - 1, x)?
             };
+            ft = p.ft;
             let region = if let Some(u) = p.vov {
                 op::region(p.drive, u, p.headroom)
             } else {
@@ -282,6 +283,7 @@ fn rows(
             headroom_kind,
             gm,
             gds,
+            ft,
             caps,
             nets,
             volts,
@@ -741,13 +743,12 @@ impl InfoRow {
             .take(4)
             .map(String::as_str)
             .eq(["d", "g", "s", "b"]);
-        let input = (mos || self.kind == "jfet" || self.headroom_kind == "vbc").then(|| c.c[n + 1]);
-        let ft = self
-            .gm
-            .zip(input)
-            .filter(|(g, c)| *g > 0. && *c > 0. && g.is_finite() && c.is_finite())
-            .map(|(g, c)| g / (std::f64::consts::TAU * c))
-            .filter(|v| v.is_finite());
+        let ft = if mos && self.kind == "osdi" {
+            self.gm
+                .and_then(|gm| zams_solve::DevicePoint::transition_frequency(gm, c.c[n + 1]))
+        } else {
+            self.ft
+        };
         if ft.is_none() {
             status.push("fT unavailable");
         }

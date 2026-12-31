@@ -442,17 +442,20 @@ Vfm f 0 SFFM(0 1 200meg .25 10meg)
 .tran .25n 6n";
     let probes = "v(out),v(gate),v(n),v(s),v(e),v(f)";
     let single = output(&b, "sim", body, probes, "1");
-    assert_eq!(single.lines().count(), 1 + 4 * 24);
-    for (row, amp) in single
-        .lines()
-        .skip(4)
-        .step_by(24)
-        .zip([0.75, 1., 1.25, 1.5])
-    {
-        let fields: Vec<f64> = row.split(',').map(|s| s.parse().unwrap()).collect();
-        assert!(fields.iter().all(|v| v.is_finite()));
-        // At 1 ns the first PWL point at the repeated time still owns the endpoint.
-        assert_eq!((fields[0], fields[3], fields[4]), (amp, amp, 1.));
+    let rows: Vec<_> = single.lines().skip(1).collect();
+    assert_eq!(rows.len(), 4 * 24);
+    for (run, amp) in rows.as_chunks::<24>().0.iter().zip([0.75, 1., 1.25, 1.5]) {
+        for cycle in run.as_chunks::<12>().0 {
+            // The incoming 1 V knot owns the endpoint. The ramp down
+            // starts from the outgoing 2 V level.
+            let fields: Vec<f64> = cycle[3].split(',').map(|s| s.parse().unwrap()).collect();
+            assert!(fields.iter().all(|v| v.is_finite()));
+            assert_eq!((fields[0], fields[3], fields[4]), (amp, amp, 1.));
+            for (index, expected) in [(2, 0.75), (4, 1.75)] {
+                let level: f64 = cycle[index].split(',').nth(4).unwrap().parse().unwrap();
+                assert!((level - expected).abs() < 1e-12, "{}", cycle[index]);
+            }
+        }
     }
     assert_eq!(single, output(&b, "sim", body, probes, "4"));
     let explicit = body
