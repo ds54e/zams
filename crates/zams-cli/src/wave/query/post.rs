@@ -21,6 +21,7 @@ pub(super) use four::spectral_delta;
 struct Probe {
     label: String,
     terminals: Option<[String; 2]>,
+    typed_device: Option<String>,
 }
 // A cosim island is a case-sensitive map key. Only the local SPICE
 // name after the first dot is case-insensitive.
@@ -61,7 +62,21 @@ impl Probe {
             .and_then(|s| s.strip_suffix(')'))
             .and_then(|s| s.split_once(','))
             .map(|(a, b)| [format!("v({})", a.trim()), format!("v({})", b.trim())]);
-        Self { label, terminals }
+        // Measurements bind device operands as @device[param]. RAW names
+        // include the electrical type, while native recordings can be bare.
+        let typed_device = if label.starts_with('@') {
+            crate::wave::raw::Observable::parse(&label)
+                .ok()
+                .map(|obs| obs.canonical_name())
+                .filter(|name| name != &label)
+        } else {
+            None
+        };
+        Self {
+            label,
+            terminals,
+            typed_device,
+        }
     }
     fn resolve(&mut self, r: &Recording) -> Result<Input> {
         let index = if let Some([a, b]) = &self.terminals {
@@ -69,6 +84,11 @@ impl Probe {
                 return Ok(Input(terminal(r, a)?, terminal(r, b)?));
             };
             Some(i)
+        } else if let Some(typed) = &self.typed_device {
+            match find_column(r, &self.label)? {
+                Some(i) => Some(i),
+                None => terminal(r, typed)?,
+            }
         } else {
             terminal(r, &self.label)?
         };
@@ -269,6 +289,7 @@ pub(super) fn run(
     let mut wanted = vec!["time_s".to_owned()];
     for p in probes.iter().flatten() {
         wanted.push(p.label.clone());
+        wanted.extend(p.typed_device.iter().cloned());
         if let Some(pair) = &p.terminals {
             wanted.extend_from_slice(pair);
         }

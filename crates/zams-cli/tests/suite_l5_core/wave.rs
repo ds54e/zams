@@ -100,6 +100,30 @@ fn invalid_wave_inputs_fail_with_a_single_diagnostic_and_no_report() {
 }
 
 #[test]
+fn issue_1601_wave_meas_resolves_recorded_device_columns() {
+    let f = Fixture::new();
+    let mut w = f.writer(
+        "dev",
+        &["time_s", "i(@r1[i])", "v(@m1[vgs])", "@r1[p]", "@m1[id]"],
+    );
+    w.row(&[0., 1., 2., 3., 4.]).unwrap();
+    w.row(&[1., 5., 0., 0., 0.]).unwrap();
+    w.finish().unwrap();
+    for (probe, expected) in [
+        ("i(@r1[i])", 5.),
+        ("@r1[i]", 5.),
+        ("v(@m1[vgs])", 2.),
+        ("@m1[vgs]", 2.),
+        ("@r1[p]", 3.),
+        ("@m1[id]", 4.),
+    ] {
+        let card = format!(".meas tran m max {probe}");
+        let report = f.post(&["meas", "dev", "--meas", &card]);
+        assert_eq!(report["measurements"]["m"].number(), expected, "{probe}");
+    }
+}
+
+#[test]
 fn valid_wave_measurements_and_query_keep_exact_values() {
     let f = Fixture::new();
     let mut w = f.writer("a", &["time_s", "rail", "v(out)"]);
