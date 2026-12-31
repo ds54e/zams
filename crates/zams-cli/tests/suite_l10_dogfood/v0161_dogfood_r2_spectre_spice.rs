@@ -3209,6 +3209,33 @@ R5 out 0 1k
 }
 
 #[test]
+fn mixed_temperature_steps_keep_their_target_when_rebuilt_per_row() {
+    let swept = [27., 27., 50., 50.];
+    for (axis, param, ambient) in [
+        (".temp 27 50", [3.; 4], swept),
+        (".step temp list 27 50", [3.; 4], swept),
+        (".step param temp list 27 50", swept, [27.; 4]),
+    ] {
+        let deck = Deck::new(&format!(
+            "simulator lang=spectre
+Rz (z 0) resistor r=1k
+simulator lang=spice
+.param temp=3 x=0
+V1 a 0 {{temp}}
+V2 b 0 {{temper}}
+V3 c 0 {{x}}
+{axis}
+.step param x list 1 2
+.op"
+        ));
+        let csv = deck.deterministic_sweep("dc", "v(a),v(b),v(c)");
+        assert_eq!(column(&csv, "v(a)"), param, "{csv}");
+        assert_eq!(column(&csv, "v(b)"), ambient, "{csv}");
+        assert_eq!(column(&csv, "v(c)"), [1., 2., 1., 2.], "{csv}");
+    }
+}
+
+#[test]
 fn issue_1879_spectre_alter_supersedes_scalar_temp_for_later_analyses() {
     let deck = Deck::new(
         "simulator lang=spectre

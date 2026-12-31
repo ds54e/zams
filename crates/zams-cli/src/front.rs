@@ -7580,6 +7580,8 @@ pub(super) struct StepGrid {
     pub(super) shape: SweepGrid,
     // Spectre resolves bare source targets before lowering the devices.
     pub(super) source_steps: BTreeSet<String>,
+    // Keep the original SPICE spelling when regenerating singleton axes.
+    pub(super) explicit_temp: bool,
     lists: BTreeMap<usize, StepList>,
     statistical: bool,
 }
@@ -8197,6 +8199,7 @@ impl<'a> GridPlan<'a> {
                     .map(|(key, v)| (key.clone(), v))
                     .collect()
             };
+            let mut explicit_temp = false;
             for &(cmd, args, at) in &self.axes {
                 let mut parameters = parameters;
                 let step = if cmd.eq_ignore_ascii_case(".step") {
@@ -8204,6 +8207,7 @@ impl<'a> GridPlan<'a> {
                 } else {
                     None
                 };
+                explicit_temp |= step.is_some_and(StepHeader::selects_temp_parameter);
                 let temperature = cmd.eq_ignore_ascii_case(".temp")
                     || step.is_some_and(|s| grid.is_temperature(&lowercase(s.name)));
                 let mut defs = Cow::Borrowed(self.defs.as_ref());
@@ -8526,6 +8530,7 @@ impl<'a> GridPlan<'a> {
             }
             let grid = StepGrid {
                 source_steps: source_steps.clone(),
+                explicit_temp,
                 shape: grid,
                 lists,
                 statistical,

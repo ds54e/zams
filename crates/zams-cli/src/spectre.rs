@@ -2290,10 +2290,13 @@ impl Template {
                 let name = SpiceTemplate::spice_card_name(name, args);
                 if name.eq_ignore_ascii_case(".step") {
                     // bind_steps already chose the device operand or parameter.
-                    // Only V/I biases still need native element binding.
-                    if let Some(step) = crate::front::step_header(args)
-                        .filter(|s| !s.explicit_param && !s.name.starts_with(['v', 'V', 'i', 'I']))
-                    {
+                    // Preserve native V/I bindings and bare temperature steps.
+                    // Adding PARAM to .step temp can target a .param instead.
+                    if let Some(step) = crate::front::step_header(args).filter(|s| {
+                        !s.explicit_param
+                            && !s.name.eq_ignore_ascii_case("temp")
+                            && !s.name.starts_with(['v', 'V', 'i', 'I'])
+                    }) {
                         let (first, rest) = crate::cards::positional(args);
                         card.text = if first == step.name {
                             format!(".step param {args}")
@@ -2662,11 +2665,10 @@ impl Template {
         if self.row_text.is_some() {
             use std::fmt::Write;
             suffix.push_str("\nsimulator lang=spice\n");
+            let grid = self.dynamic_grid.as_ref();
             for (name, value) in bindings {
-                let prefix = if self
-                    .dynamic_grid
-                    .as_ref()
-                    .is_some_and(|g| g.source_steps.contains(name))
+                let prefix = if grid.is_some_and(|g| g.source_steps.contains(name))
+                    || (name == "temp" && !grid.is_some_and(|g| g.explicit_temp))
                 {
                     ""
                 } else {
