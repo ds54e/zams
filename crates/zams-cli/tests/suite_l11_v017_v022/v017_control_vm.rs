@@ -2913,6 +2913,54 @@ fn zero_ac_phasor_has_finite_positive_powers() {
 }
 
 #[test]
+fn issue_1506_alter_replaces_bjt_and_jfet_positional_area() {
+    let deck = "alter area
+Vb b 0 0.65
+Vg g 0 0
+Vc c 0 2
+Vd d 0 5
+DEVICE
+.model qm npn is=1e-16 bf=100
+.model jm njf vto=-2 beta=1m
+.control
+op
+print i(SRC)
+alter @DEV[area] = 6
+op
+print i(SRC)
+.endc
+.end";
+    for (card, src, initial) in [
+        ("Q1 c b 0 qm 2", "vc", -1.64095e-5),
+        ("Q1 c b 0 0 qm 2", "vc", -1.64095e-5),
+        ("Q1 c b 0 0 qm off 2", "vc", -1.64095e-5),
+        ("Q1 (c b 0) qm {1+1} off m=2", "vc", -3.28190e-5),
+        ("J1 d g 0 jm 2", "vd", -8e-3),
+        ("J1 (d g 0) jm 2 off m=2", "vd", -16e-3),
+    ] {
+        let text = deck
+            .replace("DEVICE", card)
+            .replace("DEV", &card[..2])
+            .replace("SRC", src);
+        both_modes(&text, |_, out| {
+            let currents = printed(out, &format!("i({src})"));
+            assert_eq!(currents.len(), 2);
+            assert!((currents[0] / initial - 1.).abs() < 1e-5, "{out}");
+            assert!((currents[1] / currents[0] - 3.).abs() < 1e-6, "{out}");
+        });
+    }
+
+    // Without an area, the fifth token is a model following a substrate.
+    let text = deck
+        .replace("DEVICE", "Q1 c b 0 0 qm")
+        .replace("DEV", "q1")
+        .replace("SRC", "vc");
+    let out = Bench::new().run(&text);
+    let currents = printed(&out, "i(vc)");
+    assert!((currents[1] / currents[0] - 6.).abs() < 1e-5, "{out}");
+}
+
+#[test]
 fn alter_replaces_positional_gain_and_diode_area() {
     let gain = include_str!("../../../../tests/fixtures/issues/0958/gain.cir");
     both_modes(gain, |_, out| assert_eq!(printed(out, "v(e)"), [2., 5.]));

@@ -12826,7 +12826,7 @@ impl<'a> Expansion<'a> {
                     })
                     .ok_or_else(|| edit.missing(name))?;
                 let line = bins::Card::materialize_for_edit(lines[index], &b.bin_cards);
-                replacements.push((index, edit.apply(line, true, |_, _| false)?));
+                replacements.push((index, edit.apply_model(line)?));
             }
             for (index, line) in &replacements {
                 selected[*index] = line;
@@ -13138,6 +13138,10 @@ impl<'a> Expansion<'a> {
                     continue;
                 }
             }
+            // OFF can precede or follow a positional area. Remove it before
+            // both control edits and pin binding count BJT operands.
+            let without_off = instance::without_bjt_off(l, &frames).map_err(|e| located(l, e))?;
+            let l = without_off.as_ref().unwrap_or(l);
             let bjt_area = |model: &str, area: &str| {
                 let model = model.to_ascii_lowercase();
                 Frame::model(&frames, &model).is_some() && scope.value(area, key).is_ok()
@@ -13154,19 +13158,21 @@ impl<'a> Expansion<'a> {
                 self.edited.insert(name.to_owned());
                 // A bare value can be a parameter. Only a matching model
                 // in the selected instance's scope makes it a model name.
-                edited = changes.apply(l, false, |kind, name| {
-                    Frame::declaration(&frames, &name.to_ascii_lowercase())
-                        .and_then(|(_, line)| {
-                            passive::model_kind(model_parts(split(&line.text).1).0)
-                        })
-                        .is_some_and(|model| model.eq_ignore_ascii_case(kind))
-                })?;
+                edited = changes.apply_device(
+                    l,
+                    |kind, name| {
+                        Frame::declaration(&frames, &name.to_ascii_lowercase())
+                            .and_then(|(_, line)| {
+                                passive::model_kind(model_parts(split(&line.text).1).0)
+                            })
+                            .is_some_and(|model| model.eq_ignore_ascii_case(kind))
+                    },
+                    bjt_area,
+                )?;
                 &edited
             } else {
                 l
             };
-            let without_off = instance::without_bjt_off(l, &frames).map_err(|e| located(l, e))?;
-            let l = without_off.as_ref().unwrap_or(l);
             // Deferred FILE cards need the same normalized terminals and
             // options as prebound cards before pin rebinding and M extraction.
             let file_source = self

@@ -771,7 +771,16 @@ pub(super) fn control_devices(
                 text: std::mem::take(&mut line.text),
                 source: Some(line.origin.clone()),
             };
-            line.text = edit.apply(&card, false, |_, _| false)?.text;
+            line.text = edit
+                .apply_device(
+                    &card,
+                    |_, _| false,
+                    |model, area| {
+                        masters.contains(&model.to_ascii_lowercase())
+                            && !masters.contains(&area.to_ascii_lowercase())
+                    },
+                )?
+                .text;
             continue;
         }
         let words = fields(&line.text)?;
