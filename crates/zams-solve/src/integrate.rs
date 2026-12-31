@@ -5835,7 +5835,10 @@ impl Simulator {
                 && c.active_spans().is_none()
                 && c.storage_source_corner(t, self.config.adaptive)
                 && (matches!(method, Method::BackwardEuler | Method::TrBdf2)
-                    || !c.nonlinear_nodal_charge());
+                    || !c.nonlinear_nodal_charge()
+                    // A current ramp fixes the outgoing winding voltage
+                    // even if another node stores nonlinear charge.
+                    || (self.at_initial_dc() && c.initial_winding_corner()));
         // A SPICE voltage clamp replaces KCL only during DC. Keep the
         // published DC point, but start the outgoing polynomial and history
         // on the unconstrained manifold, even on a fixed mesh.

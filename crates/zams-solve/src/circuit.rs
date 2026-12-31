@@ -18712,18 +18712,25 @@ impl Circuit {
                 .get_or_init(|| self.capacitive_drives())
                 .iter()
                 .any(|&index| changed(&self.core.sources[index].2)))
-            // L(i) uses a derivative auxiliary instead of a scalar winding
-            // stamp, but the same current slope fixes its outgoing voltage.
-            || ((!self.core.inductors.is_empty() || self.core.has_winding_laws)
-                && self.core.sources.iter().any(|(p, n, source)| {
-                    // Voltage sources inject into a branch row. Independent
-                    // currents inject into nodal KCL (in either orientation).
-                    (*p == GROUND || !self.source_branch(p.0))
-                        && [*p, *n]
-                            .into_iter()
-                            .any(|node| node != GROUND && !self.differential(node.0))
-                        && changed(source)
-                }))
+            || self.winding_drive_changes(changed)
+    }
+
+    pub(crate) fn initial_winding_corner(&self) -> bool {
+        self.winding_drive_changes(|source| source.slope(0.) != 0.)
+    }
+
+    fn winding_drive_changes(&self, changed: impl Fn(&Source) -> bool) -> bool {
+        // L(i) uses a derivative auxiliary with the same outgoing voltage constraint.
+        (!self.core.inductors.is_empty() || self.core.has_winding_laws)
+            && self.core.sources.iter().any(|(p, n, source)| {
+                // Voltage sources inject into a branch row. Independent
+                // currents inject into nodal KCL (in either orientation).
+                (*p == GROUND || !self.source_branch(p.0))
+                    && [*p, *n]
+                        .into_iter()
+                        .any(|node| node != GROUND && !self.differential(node.0))
+                    && changed(source)
+            })
     }
 
     // With exact cancellation of self capacitance, a row storing only

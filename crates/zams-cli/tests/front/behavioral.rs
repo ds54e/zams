@@ -2693,3 +2693,28 @@ endmodule"#,
         close(measurement(&log, "peak"), 1., 1e-4);
     }
 }
+
+#[test]
+fn issue_1576_current_ramp_sets_the_initial_winding_voltage_with_diode_charge() {
+    for coil in ["R1 a l 0.1\nL1 l 0 10m", "L1 a 0 10m Rser=0.1"] {
+        for charge in ["cjo=10p", "tt=1n"] {
+            let deck = Deck::new(&format!(
+                "independent coil and charged diode
+I1 0 a PULSE(0 100m 0 1u 1u 10u 100u)
+{coil}
+Vb y 0 1
+Rb y z 1k
+D1 z 0 dm
+.model dm d({charge})
+.tran 1u 2u
+.meas tran peak MAX v(a)
+.end"
+            ));
+            for method in ["trap", "gear"] {
+                let (_, log) = deterministic_transient(&deck, &["--method", method]);
+                // At the ramp end L di/dt + Ri = 1000 V + 10 mV.
+                close(measurement(&log, "peak"), 1000.01, 1e-4);
+            }
+        }
+    }
+}
