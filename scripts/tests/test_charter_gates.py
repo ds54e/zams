@@ -856,7 +856,7 @@ class DocsLock(GateTest):
         # Supply the inputs to the version gate, without changing the checkout.
         self.copy_workspace()
         for path in ("scripts/check_docs.sh", "scripts/workspace_lock.py", "scripts/cargo_toml.py",
-                     "scripts/check_workspace_dag.py", "scripts/rust_source.py",
+                     "scripts/check_docs_bench_sep.py", "scripts/check_workspace_dag.py", "scripts/rust_source.py",
                      "crates/zams-cli/src/cosim/map/schema.rs",
                      "docs/cosim-checks.md", "tests_icarus_vpi/solver_bridge/Cargo.lock",
                      CAPI + "Cargo.toml"):

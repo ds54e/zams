@@ -28,6 +28,7 @@ from scripts.workspace_lock import check_lock, external_pins, member_dirs
 
 if sys.version_info < (3, 9):
     sys.exit("check_docs needs Python 3.9 or newer")
+from scripts import check_docs_bench_sep as bench
 from scripts.check_workspace_dag import CURRENT, check_lock_edges
 
 try:
@@ -86,11 +87,12 @@ package_version = cli["version"]
 if package_version == {"workspace": True}:
     package_version = workspace["package"]["version"]
 ver = read("VERSION")
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
-    fail("VERSION must contain exactly the release number")
+try:
+    ver_tuple = bench.parse_version(ver)
+except ValueError as error:
+    fail(f"VERSION: {error}")
 if package_version != ver:
     fail(f"Cargo version {package_version} != VERSION {ver}")
-ver_tuple = tuple(int(x) for x in ver.split("."))
 
 # Check Zams package pins without changing independent bridge or dependency versions.
 def check_lock_versions(path, packages=None):
@@ -133,9 +135,19 @@ for crate, dep in parse_toml(read(capi_manifest)).get("dependencies", {}).items(
     if not isinstance(dep, dict) or "path" not in dep:
         fail(f"{capi_manifest}: expected a path dependency for {crate}")
 
-# The latest measured SAR ADC release stays pinned until the next AWS run.
+# Apply the benchmark policy before the stable release pins, including for RCs.
+notes = f".github/release-notes/v{ver}.md"
+changelog = read("CHANGELOG.md")
+try:
+    bench.check_release(ver_tuple, notes, read(notes), changelog)
+except (OSError, ValueError) as error:
+    fail(str(error))
+
+# The SAR ADC archive stays pinned independently of the current release.
 sar_version = "0.67.0"
 readme = read("README.md")
+if "## Benchmarks" in readme:
+    fail("README.md must not include a front-page Benchmarks section")
 if re.search(r"\bv\d+\.\d+\.\d+\b", readme):
     fail("README.md must stay release-invariant (no pinned release versions)")
 if re.search(r"^\|", readme, re.M):
@@ -254,7 +266,6 @@ for path in ("docs/cosim.md", ".github/workflows/release.yml", "scripts/build_li
             fail(f"{path}: wrong toolchain for cargo +{version} {args}")
 
 # Changelog parity, descending order and stale draft markers
-changelog = open("CHANGELOG.md", encoding="utf-8").read()
 headings = [legacy or dated for legacy, dated in re.findall(
     r'^## (?:\[(\d+\.\d+\.\d+)\]|v?(\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$)', changelog, re.M)]
 if not headings:
@@ -290,7 +301,6 @@ paths = read(allowlist).splitlines() if allowlist.exists() else []
 tracked = set(subprocess.check_output(
     ["git", "--literal-pathspecs", "ls-files", "-z", "--error-unmatch", "--", *paths]
 ).decode().split("\0")) - {""}
-notes = f".github/release-notes/v{ver}.md"
 for rel in ("docs/cli-help.txt", "docs/benchmarks.json", notes):
     if rel not in tracked:
         fail(f"missing tracked public reference: {rel}")
@@ -323,6 +333,10 @@ old_map = re.compile(
     r"|\b(?:maps?|pins\.json)\b[^.\n]{0,80}\bschema_version[`\" :=]+[12]\b", re.I
 )
 for rel, txt in current_docs.items():
+    try:
+        bench.check_links(rel, txt)
+    except ValueError as error:
+        fail(str(error))
     stale = retired_tokens.search(txt)
     if stale:
         fail(f"{rel}: retired token {stale[0]!r}")
@@ -926,7 +940,7 @@ def check_aws_run(label, run, previous, evidence, unified, version):
     if run["in_c_bypass_hits"] != run["in_c_residual_bypass_hits"] + run["in_c_jacobian_bypass_hits"]:
         fail(f"{label} {preset}: incorrect BSIM4 bypass total")
 
-def check_readme_benchmarks(aws, overview):
+def check_legacy_release_benchmarks(aws, overview):
     expected = ["| Extraction | Simulator (8T) | Wall | vs ngspice | Max edge Δ / RMSE |",
                 "| --- | --- | ---: | ---: | ---: |"]
     reltol = f"(`reltol={aws['reltol']}`)"
@@ -943,8 +957,6 @@ def check_readme_benchmarks(aws, overview):
             expected.append(f"| {label} | Zams `{preset}` {settings} | {zams:.2f} s | {speedup}× | "
                             f"{run['max_abs_edge_ps']:.2f} ps / {run['rmse_mv']:.3f} mV |")
 
-    if "## Benchmarks" in readme:
-        fail("README.md must not include a front-page Benchmarks section")
     release_summary = benchmark_section(notes, f"## Benchmarks (v{sar_version} AWS EC2 `c8a.2xlarge`)")
     if "\n".join(expected) not in release_summary:
         fail(f"{notes}: expected SAR ADC table matching benchmarks.json")
@@ -1164,8 +1176,8 @@ def check_aws(aws, version, previous=None):
     elif harness:
         conditions = ["median of 3 unprofiled runs", "3 Full-RC runs and 2 C-only runs",
                       f"reltol >= {aws['mx_reltol_min']}", f"{aws['mx_lte']} LTE", f"{aws['mx_ticer_ghz']} GHz TICER"]
-    if current:
-        check_readme_benchmarks(aws, overview)
+    if current and ver_tuple < bench.SEPARATION:
+        check_legacy_release_benchmarks(aws, overview)
     for value in (f"Zams v{version}", aws["circuit"], aws["platform"], aws["instance"], aws["cpu"],
                   aws["architecture"], "CPU only", "8 threads", f"reltol={aws['reltol']}", *conditions):
         if value not in summary:

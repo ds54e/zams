@@ -1,10 +1,15 @@
 # Benchmark evidence
 
-[benchmarks.json](benchmarks.json) stores the current AWS measurements under `aws_sar_adc` and previous releases under versioned keys such as `aws_sar_adc_v0420`. The top-level `version` and `baseline` identify the older [release comparisons](benchmarks-history.md#release-comparisons). See [benchmark history](benchmarks-history.md) for earlier runs.
+## Scope
+
+From v0.77.0 onward, Zams maintains only local internal benchmarks. Public cross-simulator comparative benchmarks live in [`oss-spice-bench`](https://github.com/ds54e/oss-spice-bench).
+
+[benchmarks.json](benchmarks.json) stores the frozen v0.67.0 snapshot under `aws_sar_adc` and earlier runs under versioned keys such as `aws_sar_adc_v0420`. The top-level `version` and `baseline` identify the older [release comparisons](benchmarks-history.md#release-comparisons).
 
 ## v0.67.0 SKY130 11-bit SAR ADC
+> Historical AWS archive — describes v0.67.0 only, not current performance.
 
-The published Zams v0.67.0 Linux binary (`cargo build --release`, thin LTO) and ngspice-47 KLU each ran with 8 threads on the same AWS EC2 `c8a.2xlarge` host (AMD EPYC 9R45, Zen 5, 8 vCPUs, CPU only, `0.001%` host steal). Every Zams and ngspice wall time is the median of 3 fresh unprofiled runs on this instance (`v0.68.0` changes no solver code, so these measurements apply directly).
+The published Zams v0.67.0 Linux binary (`cargo build --release`, thin LTO) and ngspice-47 KLU each ran with 8 threads on the same AWS EC2 `c8a.2xlarge` host (AMD EPYC 9R45, Zen 5, 8 vCPUs, CPU only, `0.001%` host steal). Every Zams and ngspice wall time is the median of 3 fresh unprofiled runs on this instance.
 
 Both decks cover **5 conversions over 976.6 ns** (exactly `976.5625 ns`, `.tran 50p 976.5625n 0 50p`). Full-RC PEX has 23,742 nodes and 606 BSIM4 OSDI devices and uses `--step-ladder on`.
 
@@ -115,7 +120,7 @@ and waveform RMSE together before drawing conclusions about timing.
 
 ## Published evidence
 
-- [Current results](#v0670-sky130-11-bit-sar-adc), [earlier measurements](benchmarks-history.md) and [model qualification](benchmarks-history.md#qualification).
+- [Archived v0.67.0 results](#v0670-sky130-11-bit-sar-adc), [earlier measurements](benchmarks-history.md) and [model qualification](benchmarks-history.md#qualification).
 - [v0.6.0 sealed report](status.md), [case results and hashes](status.json), [host timings](timings.json) and [seal](status.sha256). The 60 open-PDK circuits use typical corners and 27 °C. The sampled DC/transient voltage bound is 2 mV. AC and noise use separate frequency metrics.
 - [v0.5.2 sealed subsystems](subsystems.md), [machine results](subsystems.json) and [seal](subsystems.sha256).
 
