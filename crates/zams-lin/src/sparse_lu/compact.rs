@@ -165,11 +165,39 @@ struct Scatter<I> {
     // Dense suffix: four first L slots per tile. The column length
     // determines how many lanes are live in the last tile.
     tiles: Vec<[I; 4]>,
-    #[cfg(any(test, feature = "test-support"))]
     scalar: bool,
 }
 
 impl<I: Copy + Into<u32>> Scatter<I> {
+    fn use_scalar(&mut self, cols: &mut [Header], rows: &[usize])
+    where
+        I: Default + TryFrom<usize>,
+    {
+        // Recreate prefix maps from symbolic rows, independent of the packed
+        // groups. The original slot-width and work bounds still apply.
+        let slot = |i| I::try_from(i).ok().expect("validated compact slot");
+        let mut slots = vec![I::default(); cols.len()];
+        self.lower.clear();
+        self.destinations.clear();
+        for k in 0..cols.len() {
+            let (previous, tail) = cols.split_at_mut(k);
+            let c = &mut tail[0];
+            c.update_start = self.lower.len() as u32;
+            c.dst_start = self.destinations.len() as u32;
+            for (i, &row) in rows[c.start..c.end].iter().enumerate() {
+                slots[row] = slot(i);
+            }
+            for &p in &rows[c.start..c.start + c.indexed as usize] {
+                let pred = &previous[p];
+                let lower = pred.diag + 1..pred.end;
+                self.lower.push([slot(lower.start), slot(lower.len())]);
+                self.destinations
+                    .extend(rows[lower].iter().map(|&r| slots[r]));
+            }
+        }
+        self.scalar = true;
+    }
+
     fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
         let count = c.indexed as usize;
         let dense = c.diag - c.start - count;
@@ -180,7 +208,6 @@ impl<I: Copy + Into<u32>> Scatter<I> {
                 &self.destinations[c.dst_start as usize..],
             )
         };
-        #[cfg(any(test, feature = "test-support"))]
         if self.scalar {
             let (indexed, mut rows) = indexed();
             let x = &mut x[..c.end - c.start];
@@ -427,16 +454,17 @@ impl CompactPattern {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn uses_u32(&self) -> bool {
         matches!(self.products, Products::U32(_))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Opt into one-pivot updates and serial substitution for comparison.
+    /// Only the oracle needs explicit destinations for band and packed prefixes.
+    #[doc(hidden)]
     pub fn use_scalar(&mut self) {
         match &mut self.products {
-            Products::U16(p) => p.scalar = true,
-            Products::U32(p) => p.scalar = true,
+            Products::U16(p) => p.use_scalar(&mut self.cols, &self.rows),
+            Products::U32(p) => p.use_scalar(&mut self.cols, &self.rows),
         }
     }
 
@@ -511,7 +539,7 @@ impl CompactPattern {
             // rounding up their suffixes uses at most MAX_SLOTS / 3 tiles.
             let tile_start = u16::try_from(tiles.len()).ok()?;
             let dst_start = destinations.len() as u32;
-            if split != 0 && (!band || cfg!(any(test, feature = "test-support"))) {
+            if split != 0 && !band {
                 for (s, &row) in c.rows.iter().enumerate() {
                     slots[row] = I::try_from(s).ok()?;
                 }
@@ -527,12 +555,11 @@ impl CompactPattern {
                 // diagonal slot, so the first offset always fits.
                 let offset = I::try_from(lower.start).ok()?;
                 if u < split {
-                    // Tests retain the independent one-pivot oracle.
-                    if pack_prefix && !cfg!(any(test, feature = "test-support")) {
+                    if pack_prefix {
                         continue;
                     }
                     products.push([offset, I::try_from(lower.len()).ok()?]);
-                    if band && !cfg!(any(test, feature = "test-support")) {
+                    if band {
                         continue;
                     }
                     for m in lower {
@@ -594,7 +621,6 @@ impl CompactPattern {
                 packed,
                 destinations,
                 tiles,
-                #[cfg(any(test, feature = "test-support"))]
                 scalar: false,
             }),
             scratch_len,
@@ -778,7 +804,6 @@ impl Compact {
     }
 
     pub fn has_sweep(&self) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
         if match &self.pattern.products {
             Products::U16(p) => p.scalar,
             Products::U32(p) => p.scalar,
@@ -1316,6 +1341,37 @@ mod tests {
             assert_eq!(col.values[1], 1.);
             // A fused update would leave 2^-54 in each lower slot.
             assert!(col.values[2..].iter().all(|v| v.to_bits() == 0));
+        }
+    }
+
+    #[test]
+    fn only_scalar_plans_store_explicit_packed_and_band_destinations() {
+        let perm: Vec<_> = (0..9).collect();
+        for (pivot, kind) in [(3, Prefix::Packed), (4, Prefix::Band)] {
+            // Each predecessor updates the next four rows of one full column.
+            let column = |k: usize| {
+                let (rows, diagonal) = if k < pivot {
+                    (&perm[k..k + 5], 0)
+                } else if k == pivot {
+                    (perm.as_slice(), pivot)
+                } else {
+                    (&perm[k..=k], 0)
+                };
+                (ColumnPattern { rows, diagonal }, rows)
+            };
+            let fill = (0..perm.len()).map(|k| column(k).1.len()).sum();
+            let mut pattern = CompactPattern::new(&perm, fill, column).unwrap();
+            assert!(pattern.cols[pivot].kind == kind);
+            let counts = |p: &CompactPattern| match &p.products {
+                Products::U16(s) => (s.lower.len(), s.destinations.len()),
+                Products::U32(s) => (s.lower.len(), s.destinations.len()),
+            };
+            assert_eq!(
+                counts(&pattern),
+                (if kind == Prefix::Band { pivot } else { 0 }, 0)
+            );
+            pattern.use_scalar();
+            assert_eq!(counts(&pattern), (pivot, 4 * pivot));
         }
     }
 

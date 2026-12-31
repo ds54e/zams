@@ -513,7 +513,7 @@ impl FlatSolvePlan {
 }
 
 impl PanelPattern {
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn remove_scatter_cache(&mut self) -> usize {
         for col in &mut self.cols {
             col.scatter = NONE;

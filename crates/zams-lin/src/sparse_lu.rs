@@ -17,7 +17,6 @@ pub mod stale_lu_gmres;
 pub mod supernodal;
 mod triplets;
 
-#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use triplets::check as check_triplets;
 

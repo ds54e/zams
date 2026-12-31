@@ -107,8 +107,12 @@ cargo test --offline --locked --manifest-path "$core" --workspace
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --offline --locked --workspace
 
-# Test the research solvers separately and keep them out of the default CLI.
+# Keep test support and research solvers out of the default CLI.
 cli_features=$(cargo tree --offline --locked -e features -p zams-cli --format '{f}')
+if [[ $cli_features == *test-support* ]]; then
+  echo "The shipped zams-cli graph must not enable test-support" >&2
+  exit 1
+fi
 if [[ $cli_features == *legacy-islands* ]]; then
   echo "The default zams-cli build must not enable legacy-islands" >&2
   exit 1

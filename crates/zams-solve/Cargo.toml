@@ -19,9 +19,6 @@ zams-lin = { path = "../zams-lin" }
 zams-osdi = { path = "../zams-osdi" }
 zams-pattern = { path = "../zams-pattern" }
 
-[dev-dependencies]
-zams-lin = { path = "../zams-lin", features = ["test-support"] }
-
 [[bench]]
 name = "k8_heap"
 harness = false

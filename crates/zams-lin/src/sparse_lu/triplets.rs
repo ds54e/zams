@@ -181,7 +181,6 @@ impl CscPattern {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 mod reference {
     use super::*;
 
@@ -220,7 +219,6 @@ mod reference {
         assert_eq!(values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), bits);
     }
 }
-#[cfg(any(test, feature = "test-support"))]
 pub use reference::check;
 
 #[cfg(test)]

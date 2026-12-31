@@ -5,10 +5,6 @@ version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
 
-[features]
-# Inspection hooks for the solver's cross-layer unit tests.
-test-support = []
-
 [dependencies]
 zams-api = { path = "../zams-api" }
 zams-pattern = { path = "../zams-pattern" }
