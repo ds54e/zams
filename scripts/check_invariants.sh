@@ -27,7 +27,8 @@ import pathlib, re, subprocess, sys
 
 base = sys.argv[1]
 sys.path.insert(0, sys.argv[2])
-from check_workspace_dag import check_lock, workspace
+from check_workspace_dag import CURRENT, check_lock_edges, workspace
+from workspace_lock import check_lock
 
 def git(*args):
     return subprocess.check_output(['git', *args]).decode(errors='surrogateescape')
@@ -56,8 +57,8 @@ if closing:
 
 # Enforce the exact workspace and external pins even when the base is HEAD.
 try:
-    check_lock()
-    workspace()
+    members = workspace()
+    check_lock_edges(check_lock(members))
 except (OSError, ValueError, KeyError, TypeError) as error:
     sys.exit(str(error))
 
@@ -71,7 +72,7 @@ if 'name = "zams-pattern"' not in expected:
     solve = (f'[[package]]\nname = "zams-solve"\nversion = "{version}"\n'
              'dependencies = [\n "zams-api",\n "zams-osdi",\n')
     expected = expected.replace(solve + ']', pattern + solve + ' "zams-pattern",\n]', 1)
-if pathlib.Path('Cargo.lock').read_bytes() != expected.encode():
+if members.keys() == CURRENT.keys() and pathlib.Path('Cargo.lock').read_bytes() != expected.encode():
     sys.exit('Cargo.lock changed beyond the G1 split or workspace version bump')
 
 # Count raw identifiers and test templates such as fn $name() as well.

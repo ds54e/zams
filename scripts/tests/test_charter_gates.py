@@ -48,7 +48,7 @@ class GateTest(unittest.TestCase):
         shutil.copy2(ROOT / path, target)
 
     def copy_workspace(self):
-        for path in ("Cargo.toml", "Cargo.lock", "VERSION"):
+        for path in ("Cargo.lock", "Cargo.toml", "VERSION"):
             self.copy(path)
         for manifest in ROOT.glob("crates/*/Cargo.toml"):
             self.copy(manifest.relative_to(ROOT))
@@ -459,14 +459,60 @@ class CrateRootCopies(GateTest):
                 self.verify(self.remove_wrapper(), fail=True)
 
 
+class WorkspaceLock(GateTest):
+    def setUp(self):
+        super().setUp()
+        self.copy_workspace()
+        self.write("crates/zams-detmath/src/lib.rs", "#![forbid(unsafe_code)]")
+        self.base = self.commit()
+        self.lock = (self.repo / "Cargo.lock").read_text()
+
+    def gates(self, lock, error=None):
+        self.write("Cargo.lock", lock)
+        self.check(sys.executable, SCRIPTS / "check_workspace_dag.py", "--base", self.base, error=error)
+        self.check(SCRIPTS / "check_invariants.sh", self.base, error=error)
+
+    def test_workspace_additions_use_declared_package_names(self):
+        version = (self.repo / "VERSION").read_text()
+        manifest = (self.repo / "Cargo.toml").read_text()
+        lock = self.lock
+        for name in ("zams-ir", "zams-lin", "zams-front"):
+            directory = "crates/" + name.removeprefix("zams-")
+            manifest = manifest.replace("members = [", f'members = ["{directory}",')
+            self.write(directory + "/Cargo.toml", f'[package]\nname = "{name}"\nversion.workspace = true\n')
+            self.write(directory + "/src/lib.rs", "#![forbid(unsafe_code)]")
+            lock += f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        self.write("Cargo.toml", manifest)
+        self.gates(self.lock)  # Local lock entries may be a strict subset.
+        self.gates(lock)
+
+    def test_undeclared_local_and_incomplete_external(self):
+        self.gates(self.lock + '\n[[package]]\nname = "zams-pattern"\nversion = "1"\n',
+                   "undeclared or duplicate workspace package zams-pattern")
+        for field in ("checksum", "source"):
+            self.gates(self.lock + f'{field} = "unexpected"\n', "unexpected external pins")
+
+    def test_exact_external_multiset(self):
+        first = "[[package]]" + self.lock.split("[[package]]")[1]
+        for lock in (self.lock + first, self.lock + first.replace("cfg-if", "fourth"),
+                     self.lock.replace(first, "")):
+            self.gates(lock, "unexpected external pins")
+        for name in ("cfg-if", "libloading", "windows-link"):
+            package = self.lock.split(f'name = "{name}"', 1)[1].split("[[package]]")[0]
+            for field in ("version", "source", "checksum"):
+                with self.subTest(package=name, field=field):
+                    changed = package.replace(f'{field} = "', f'{field} = "changed-')
+                    self.gates(self.lock.replace(package, changed, 1), f"unexpected external pins for ['{name}']")
+
+
 class DocsLock(GateTest):
     def setUp(self):
         super().setUp()
         # Supply the inputs to the version gate, without changing the checkout.
-        for path in ("scripts/check_docs.sh", "scripts/check_workspace_dag.py",
-                     "scripts/cargo_toml.py", "scripts/rust_source.py",
-                     "Cargo.toml", "VERSION", "Cargo.lock",
-                     "crates/zams-cli/Cargo.toml", "crates/zams-cli/src/cosim/map/schema.rs",
+        self.copy_workspace()
+        for path in ("scripts/check_docs.sh", "scripts/workspace_lock.py", "scripts/cargo_toml.py",
+                     "scripts/check_workspace_dag.py", "scripts/rust_source.py",
+                     "crates/zams-cli/src/cosim/map/schema.rs",
                      "docs/cosim-checks.md", "tests_icarus_vpi/solver_bridge/Cargo.lock",
                      CAPI + "Cargo.toml"):
             self.copy(path)
@@ -476,7 +522,7 @@ class DocsLock(GateTest):
     def test_root_requires_pattern_and_exact_pins(self):
         lock = (self.repo / "Cargo.lock").read_text()
         self.write("Cargo.lock", lock.replace('name = "zams-pattern"', 'name = "zams-api"'))
-        self.check("./scripts/check_docs.sh", error="Cargo.lock: expected exactly")
+        self.check("./scripts/check_docs.sh", error="Cargo.lock: undeclared or duplicate workspace package")
         self.write("Cargo.lock", lock.replace("1.0.5", "1.0.6"))
         self.check("./scripts/check_docs.sh", error="Cargo.lock: unexpected external pins")
         self.write("Cargo.lock", lock)
@@ -493,6 +539,11 @@ class DocsLock(GateTest):
         self.write(capi, lock + '\n[[package]]\nname = "extra"\nversion = "1.0.0"\n'
                    'source = "registry+https://example.invalid"\n')
         self.check("./scripts/check_docs.sh", error=capi + ": unexpected external crates ['extra']")
+
+    def test_root_pin_checked_even_if_capi_matches(self):
+        for path in ("Cargo.lock", CAPI + "Cargo.lock"):
+            self.write(path, (ROOT / path).read_text().replace("4e7648", "000000"))
+        self.check("./scripts/check_docs.sh", error="Cargo.lock: unexpected external pins for ['cfg-if']")
 
     def test_requires_capi_lock(self):
         capi = CAPI + "Cargo.lock"

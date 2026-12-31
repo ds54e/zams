@@ -115,7 +115,7 @@ class WorkspaceGraph(GateTest):
         lock = (self.repo / "Cargo.lock").read_text()
         for name in ("zams-api", "zams-lin"):
             self.write("Cargo.lock", lock.replace('name = "zams-pattern"', f'name = "{name}"'))
-            self.dag(error="expected exactly")
+            self.dag(error="undeclared or duplicate workspace package")
         self.write("Cargo.lock", lock.replace(' "zams-pattern",', ' "zams-api",'))
         self.dag(error="expected zams-solve dependencies")
 
@@ -190,8 +190,8 @@ class WorkspaceGraph(GateTest):
         lock = (self.repo / "Cargo.lock").read_text()
         extra = '\n[[package]]\nname = "extra"\nversion = "1.0"\nsource = "registry+other"\n'
         duplicate = "[[package]]" + lock.split("[[package]]")[1]
-        # Keep the line count fixed so the pin checks see the extra packages.
-        for change in (lock.replace("\n\n", "\n", extra.count("\n")) + extra,
+        for change in (lock + extra, lock + duplicate,
+                       lock.replace("\n\n", "\n", extra.count("\n")) + extra,
                        lock.replace("\n\n", "\n", duplicate.count("\n")) + duplicate,
                        lock.replace("1.0.5", "1.0.6"), lock.replace("registry+", "git+", 1),
                        lock.replace("4e7648", "000000")):
@@ -203,6 +203,16 @@ class WorkspaceGraph(GateTest):
         for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text", lock[:-1] + "\r"):
             self.write("Cargo.lock", change)
             self.dag(error="70 lines ending with a newline")
+
+    def test_lock_layout_does_not_change_package_identity(self):
+        # Declared additions use the semantic pin budget beyond the G1 layout.
+        self.package("zams-ir")
+        with (self.repo / "Cargo.lock").open("a") as out:
+            out.write('\n[[package]]\nname = "zams-ir"\nversion = "1"\n')
+        lock = (self.repo / "Cargo.lock").read_text()
+        for change in (lock + "\n", lock.rstrip("\n"), lock + "# trailing text"):
+            self.write("Cargo.lock", change)
+            self.dag()
 
     def test_external_edges_are_package_specific_in_lock_and_manifest(self):
         dep = '[dependencies]\nloader = { package = "libloading", version = "0.8.9" }'

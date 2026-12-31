@@ -21,13 +21,14 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from scripts.workspace_lock import check_lock, external_pins, member_dirs
+
 if sys.version_info < (3, 9):
     sys.exit("check_docs needs Python 3.9 or newer")
-from scripts.check_workspace_dag import CURRENT, check_lock
+from scripts.check_workspace_dag import CURRENT, check_lock_edges
 
 try:
     from tomllib import loads as parse_toml
@@ -92,26 +93,27 @@ if package_version != ver:
 ver_tuple = tuple(int(x) for x in ver.split("."))
 
 # Check Zams package pins without changing independent bridge or dependency versions.
-def check_lock_versions(path):
+def check_lock_versions(path, packages=None):
     if not Path(path).is_file():
         fail(f"{path}: missing required lockfile")
-    packages = parse_toml(read(path))["package"]
+    if packages is None:
+        packages = parse_toml(read(path))["package"]
     versions = [p["version"] for p in packages if p["name"].startswith("zams-")]
     if set(versions) != {ver}:
         fail(f"{path}: expected Zams package versions {ver}, got {versions}")
     return packages
 
-def external_pins(packages):
-    return Counter((p["name"], p["version"], p["source"], p.get("checksum"))
-                   for p in packages if "source" in p)
-
-# Share the DAG gate's exact package roster, versions, edges and external pins.
-if Counter(workspace["members"]) != Counter(f"crates/{name}" for name in CURRENT):
-    fail(f"Cargo.toml: expected workspace members {sorted(CURRENT)}")
+# Keep the root dependency budget independent of the optional runner workspaces.
 try:
-    root_pins = external_pins(check_lock())
-except (OSError, ValueError, KeyError, TypeError) as error:
+    directories = list(member_dirs(workspace))
+    if (len(directories) != len(set(directories))
+            or not {Path("crates") / name for name in CURRENT}.issubset(directories)):
+        fail(f"Cargo.toml: expected workspace members {sorted(CURRENT)}")
+    packages = check_lock()
+    check_lock_edges(packages)
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
     fail(str(error))
+root_pins = external_pins(check_lock_versions("Cargo.lock", packages))
 external = sorted(pin[:2] for pin in root_pins.elements())
 
 for path in ("tests_icarus_vpi/solver_bridge/Cargo.lock",
@@ -191,7 +193,7 @@ if len(defaults) != 1:
 rust = defaults.pop()
 if workspace["package"].get("rust-version", rust) != rust:
     fail("workspace rust-version differs from public CI")
-for member in workspace["members"]:
+for member in member_dirs(workspace):
     msrv = parse_toml(read(f"{member}/Cargo.toml"))["package"].get("rust-version", rust)
     if msrv not in (rust, {"workspace": True}):
         fail(f"{member}: rust-version differs from public CI")
