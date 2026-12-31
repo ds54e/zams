@@ -2,6 +2,21 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.77.0] - 2027-01-01
+
+### Breaking CLI and Contract Changes (Rev. 3.1)
+- Cut over transient presets to the canonical 4-preset ladder (`cx` default, `ax`, `mx`, `vx`) and the Expert-4 option surface; retired legacy flags, aliases, `ngspice` argv[0] personality, and unlisted `ZAMS_*` environment variables now fail closed (exit 2) with migration hints and emit a single `zams.result/3` `ERROR`/`INCOMPLETE` document under `--json`.
+- Replaced `zams.result/2` with `zams.result/3` carrying observed `SOLVPOL2` policy digests (`solvpol2_sha256`), `topology_digest`, `artifact_digest`, `permanent_shunt_siemens`, `determinism` (`thread_count`, `trajectory_hash`, `fp_control_word_ok`), and causal `rules_lock` verification.
+- Bound `SOLVPOL2` digests into analog checkpoints, prefix caches, and campaign resume manifests; legacy checkpoints and stale resumes are rejected with exit 3.
+- Default `--threads` (including `check --erc`) and study `--jobs` are now serial (`1`) unless explicitly requested; `--probe` and `.save` in transients no longer alter the initial charge law.
+
+### Added and Improved
+- Extracted deterministic sparse linear algebra (`Csc`, sparse LU, ordering, and scalar oracle selection) into the new workspace crate `zams-lin` with zero-ULP parity across worker counts.
+- Added coupled insulated-gate DC charge-and-channel closure (`0.0 S` permanent artificial nodal shunt, excluding non-quasi-static BSIM3/4 gates) and damped Gmin / bistable feedback-pair handling for floating extracted PEX inputs.
+- Resolved all remaining P2 compatibility and analysis issues (`#1506`, `#1507`, `#1513`, `#1521`, `#1528`, `#1530`, `#1532`, `#1537`, `#1538`): positional BJT/JFET `alter` areas, `altermod` parameter aliases, nested Spectre `dc param=` sweeps, `.control` `.step` multi-analysis `meas` plots, `check scope` transient startup views, `compat` mismatch/noise sensitivity device reporting, case-sensitive study island overrides, scoped SPICE `.func`/nominal `agauss` expansion, and lazy Spectre `?:` branch evaluation.
+- Added opt-in Rule B parallel T3 overlap (`ZAMS_PARALLEL_T3=1`), separated public cross-simulator benchmarks to `oss-spice-bench` (`docs/benchmarks.md`), and added the strict real-silicon Open-PDK replay harness (`scripts/dev/replay_scoreboard.py` and `scripts/dev/verify_replay.py`).
+- Unified TR-BDF2 adjoint history weights across terminal, checkpoint, and cell sensitivities while preserving established moving-step rounding.
+
 ## v0.76.0 (2026-12-31)
 
 This P0/P1 correctness sweep covers solver startup, model evaluation and analysis results. See the [release notes](.github/release-notes/v0.76.0.md) for changes that can affect existing decks.

@@ -61,7 +61,7 @@ def cli_verdict(doc, code):
     """COMPLETED is provisional until the binary grid and replay checks pass."""
     if code == 1:
         return "FAIL"
-    if (doc["schema"] != "zams.result/2" or type(doc["exit_code"]) is not int
+    if (doc["schema"] not in ("zams.result/2", "zams.result/3") or type(doc["exit_code"]) is not int
             or doc["exit_code"] != code or not isinstance(doc["checks"], list)
             or not isinstance(doc["summary"], dict)):
         return "INCOMPLETE"
