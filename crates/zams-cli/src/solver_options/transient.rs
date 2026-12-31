@@ -540,10 +540,11 @@ impl SolverOptions {
     }
 
     pub fn configure_policy(&self, config: &mut Config) {
-        config.mx_step_policy = Some(match self.mode {
-            LegacyV076 => config.reduced_newton,
-            CanonicalRev31 => self.preset != Preset::Cx,
-        });
+        // Legacy latency and reference step control also consult the live circuit.
+        config.mx_step_policy = match self.mode {
+            LegacyV076 => None,
+            CanonicalRev31 => Some(self.preset != Preset::Cx),
+        };
         config.preserve_chgtol = self.mode == CanonicalRev31;
         config.sparse_lu_mode = self.sparse_lu_mode;
         config.ordering_policy = self.ordering_policy;
@@ -554,6 +555,21 @@ impl SolverOptions {
 pub(crate) fn apply_preset(flags: &mut Flags) -> Result<(Preset, Option<f64>, TralConfig)> {
     let options = resolve_preset(LegacyV076, Sim, flags)?;
     Ok((options.preset, options.rc_fmax, options.tral_defaults))
+}
+
+#[test]
+fn legacy_step_policy_defers_to_the_solver() -> Result<()> {
+    for preset in ["cx", "ax", "mx", "vx"] {
+        let mut flags = Flags::from([("--preset".into(), preset.into())]);
+        let solver = resolve_preset(LegacyV076, Sim, &mut flags)?;
+        let mut config = Config {
+            mx_step_policy: Some(true),
+            ..Default::default()
+        };
+        solver.configure_analysis(&mut config);
+        assert_eq!(config.mx_step_policy, None, "{preset}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
