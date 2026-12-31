@@ -18157,6 +18157,17 @@ impl Circuit {
                     .any(|(i, kind)| *kind == StorageKind::Device && !self.source_branch(i)))
     }
 
+    // A behavioral flux law stores -Phi on the branch row. Its rate
+    // changes when a current constraint projects the winding voltage.
+    pub(crate) fn winding_voltage_jump(&self, before: &[f64], after: &[f64]) -> bool {
+        self.core.has_winding_laws
+            && self.core.q.kind.iter().enumerate().any(|(i, kind)| {
+                *kind == StorageKind::Device
+                    && self.source_branch(i)
+                    && (after[i] - before[i]).abs() > self.flow_atol(i)
+            })
+    }
+
     // A constant ideal voltage drop transmits a slope to the other terminal.
     // Ground ends a path. Joining through it would couple unrelated supplies.
     fn capacitive_drives(&self) -> Vec<usize> {

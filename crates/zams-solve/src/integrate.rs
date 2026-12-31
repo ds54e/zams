@@ -6253,9 +6253,14 @@ impl Simulator {
         }
         if trap_currents {
             c.recover_plate_currents(t..end, &first, &mut mid, &mut last, &mut endpoint.flow);
-            // Recover instantaneous currents at fixed charge. The incoming
-            // endpoint of a corner still belongs to the preceding segment.
-            if project_exp && !c.is_corner(end) && incoming.is_none() {
+            // An Euler restart gives the average voltage across a nonlinear
+            // winding. Seeding Trap with that average makes the error alternate
+            // on every following step. Recover the instantaneous voltage at
+            // fixed flux, just as for plate currents at fixed charge.
+            let project_flux =
+                spice && restart && corner && c.winding_voltage_jump(&sample.qdot, &qdot);
+            // A corner's incoming endpoint still belongs to the preceding segment.
+            if (project_exp || project_flux) && !c.is_corner(end) && incoming.is_none() {
                 let right = c.jump_with_current(
                     end,
                     &last,

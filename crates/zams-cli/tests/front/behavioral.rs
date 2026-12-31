@@ -570,6 +570,32 @@ fn measurement(log: &str, name: &str) -> f64 {
 }
 
 #[test]
+fn trap_uses_instantaneous_winding_voltage_after_each_ramp_restart() {
+    let deck = Deck::new(
+        "Differential inductance on two current ramps
+I1 0 a PWL(0 0 1u 1m 2u 0)
+L1 a 0 L='1u*(1+1000*i(L1))'
+.tran 1n 2u
+.meas tran early FIND v(a) AT=10p
+.meas tran rise FIND v(a) AT=0.5u
+.meas tran turn FIND v(a) AT=1.00001u
+.meas tran fall FIND v(a) AT=1.5u
+.end",
+    );
+    let (_, log) = deterministic_transient(&deck, &["--method", "trap"]);
+    // V = L(i) di/dt with slopes of +1000 and -1000 A/s. Check both
+    // the first 10 ps and the midpoint of each ramp for alternating error.
+    for (name, expected) in [
+        ("early", 1.00001e-3),
+        ("rise", 1.5e-3),
+        ("turn", -1.99999e-3),
+        ("fall", -1.5e-3),
+    ] {
+        close(measurement(&log, name), expected, 1e-11);
+    }
+}
+
+#[test]
 fn issue_1406_differential_storage_conserves_charge_and_flux() {
     let cap = "* AC-coupled varactor: no net charge can reach node o
 V1 a 0 PULSE(0 2 0.1u 20n 20n 0.4u 1u)
