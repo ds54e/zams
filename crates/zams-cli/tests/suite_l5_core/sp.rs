@@ -5573,6 +5573,36 @@ fn shooting_fundamental(wave: &str, hz: f64) -> f64 {
 }
 
 #[test]
+fn floquet_ignores_pinned_supply_charge_but_keeps_fast_load_poles() {
+    let bench = Bench::new();
+    let deck = "stiff RC divider
+V1 in 0 DC 0 AC 1 SIN(0 1 1meg)
+C0 in 0 10p
+R1 in out 5m
+C1 in out 1f
+RL out 0 50
+.tran 5n 1u
+.end";
+    let hb = ["--probe", "v(out)", "--fund", "1meg", "--harmonics", "3"];
+    let expected = 50. / 50.005;
+    let spectrum = success(bench.analysis("hb", "rc.sp", deck, &hb));
+    close(cell(&spectrum, 1, "amplitude"), expected);
+    let wave = success(bench.analysis(
+        "pss",
+        "rc.sp",
+        deck,
+        &["--probe", "v(out)", "--period", "1u"],
+    ));
+    assert!((shooting_fundamental(&wave, 1e6) - expected).abs() < 1e-8);
+
+    // Negative load conductance exceeds both resistors' conductances.
+    let active = deck.replace(".end", "G1 0 out out 0 300\n.end");
+    let rejected = bench.analysis("hb", "active.sp", &active, &hb);
+    assert_eq!(rejected.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unstable orbit"));
+}
+
+#[test]
 fn issue_2145_ac_coupled_follower_keeps_both_charge_plates() {
     let bench = Bench::new();
     for (tf, cap, beta) in [
