@@ -57,11 +57,11 @@ impl Circuit {
             trace.lock().unwrap().failed = Some((x.to_vec(), t, history));
         }
     }
-    pub(super) fn record_stage(
+    pub(super) fn record_stage<T>(
         &self,
         stage: &'static str,
-        solve: impl FnOnce() -> Result<Vec<f64>>,
-    ) -> Result<Vec<f64>> {
+        solve: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let Some(trace) = &self.doctor else {
             return solve();
         };

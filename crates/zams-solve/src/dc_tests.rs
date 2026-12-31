@@ -1454,9 +1454,16 @@ fn large_osdi_turn_on_gives_gmin_the_full_thread_budget() -> Result<()> {
     Ok(())
 }
 
+fn cross_coupled_pair(b: &mut CircuitBuilder, dd: Node, q: Node, qb: Node) {
+    use crate::MosType::{Nmos, Pmos};
+    for (d, g) in [(q, qb), (qb, q)] {
+        b.mos1(Mos1::new(Pmos, d, g, dd, dd));
+        b.mos1(Mos1::new(Nmos, d, g, GROUND, GROUND));
+    }
+}
+
 #[test]
 fn damped_gmin_splits_independent_unstable_pairs_and_releases_the_seed() -> Result<()> {
-    use crate::MosType::{Nmos, Pmos};
     let mut b = CircuitBuilder::new();
     let dd = b.node("rail");
     b.voltage(dd, GROUND, Source::Dc(1.8));
@@ -1464,10 +1471,7 @@ fn damped_gmin_splits_independent_unstable_pairs_and_releases_the_seed() -> Resu
     for _ in 0..3 {
         let q = b.private_node();
         let qb = b.private_node();
-        for (d, g) in [(q, qb), (qb, q)] {
-            b.mos1(Mos1::new(Pmos, d, g, dd, dd));
-            b.mos1(Mos1::new(Nmos, d, g, GROUND, GROUND));
-        }
+        cross_coupled_pair(&mut b, dd, q, qb);
         pairs.push((q, qb));
     }
     let c = b.build()?;
@@ -1481,12 +1485,68 @@ fn damped_gmin_splits_independent_unstable_pairs_and_releases_the_seed() -> Resu
     }
     let j = path.tangent(&mid)?;
     assert_eq!(path.unstable_pairs(&j).count(), pairs.len());
-    let root = path.gmin_with_damped_anchor(&c.initial())?;
+    let (root, split_pairs) = path.gmin_with_damped_anchor(&c.initial())?;
+    assert_eq!(split_pairs, pairs.len());
     for (q, qb) in pairs {
         assert!((root[q.0] - root[qb.0]).abs() > 1.7);
     }
     assert!(path.stable_feedback(&path.tangent(&root)?));
     assert!(c.accept_dc_root(0., &root, DcTerms::CLEAN).is_ok());
+    Ok(())
+}
+
+#[test]
+fn damped_gmin_splits_follow_latch_bias_in_both_row_orders() -> Result<()> {
+    for delta in [1e-8_f64, -1e-8] {
+        for reversed in [false, true] {
+            let mut b = CircuitBuilder::new();
+            let dd = b.node("rail");
+            b.voltage(dd, GROUND, Source::Dc(1.8));
+            let first = b.node(if reversed { "qb" } else { "q" });
+            let second = b.node(if reversed { "q" } else { "qb" });
+            cross_coupled_pair(&mut b, dd, first, second);
+            let (q, qb) = if reversed {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            b.current(qb, q, Source::Dc(delta));
+            let c = b.build()?;
+            let stop = AtomicBool::new(false);
+            let mut path = search(&c, &stop);
+            let (root, split_pairs) = path.gmin_with_damped_anchor(&c.initial())?;
+            let diff = root[q.0] - root[qb.0];
+            assert_eq!(split_pairs, 1, "delta={delta} reversed={reversed}");
+            assert!(
+                diff * delta.signum() > 1.7,
+                "delta={delta} reversed={reversed} diff={diff}"
+            );
+            assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn damped_gmin_split_fully_releases_a_high_impedance_node() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let dd = b.node("rail");
+    b.voltage(dd, GROUND, Source::Dc(1.8));
+    let q = b.node("q");
+    let qb = b.node("qb");
+    cross_coupled_pair(&mut b, dd, q, qb);
+    let weak = b.node("weak");
+    b.resistor(weak, GROUND, 1e12);
+    b.current(GROUND, weak, Source::Dc(1e-13));
+    let c = b.build()?;
+    let stop = AtomicBool::new(false);
+    let mut path = search(&c, &stop);
+    let (root, split_pairs) = path.gmin_with_damped_anchor(&c.initial())?;
+    assert_eq!(split_pairs, 1);
+    assert!((root[q.0] - root[qb.0]).abs() > 1.7);
+    // Even the last 1e-18 S continuation shunt would lose about 1e-7 V.
+    assert!((root[weak.0] - 0.1).abs() < 1e-12);
+    assert!(c.dc_balanced(0., &root, DcTerms::CLEAN)?);
     Ok(())
 }
 
@@ -1509,7 +1569,8 @@ fn damped_gmin_anchor_releases_weak_nodes_and_rejects_a_missing_path() -> Result
             continue;
         }
         // Leaving even a pS in the equation would change either voltage.
-        let x = trial?;
+        let (x, split_pairs) = trial?;
+        assert_eq!(split_pairs, 0);
         assert!((x[drain.0] - 1e-13 / conductance).abs() < 1e-12);
         assert!(c.dc_balanced(0., &x, DcTerms::CLEAN)?);
         assert_eq!(c.accept_dc_root(0., &x, DcTerms::CLEAN).unwrap().open, 0);

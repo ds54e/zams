@@ -11855,6 +11855,8 @@ pub struct DcStats {
     pub clean_warning: Option<&'static str>,
     /// Independent, charge-certified open coordinates at the selected root.
     pub clean_open_modes: usize,
+    /// Bistable pairs assigned a state by the accepted Gmin recovery.
+    pub split_pairs: usize,
     pub steps: DcSteps,
     /// 0 for Newton, 1 for Gmin, 2 for sources, 3 for PTA, 4 for arclength,
     /// 5 for SCC, 6 for nested source stepping, 7 for implicit PTC, 8 for latch SCC.

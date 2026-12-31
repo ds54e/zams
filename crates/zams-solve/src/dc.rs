@@ -2659,15 +2659,23 @@ impl Circuit {
                     search.resume()?;
                     match trial {
                         Err(e) if is_fatal_osdi_error(&e) => return Err(e),
-                        Ok(root)
+                        Ok((root, split_pairs))
                             if matches!(self.dc_balanced(t, &root, terms), Ok(true))
                                 && self
                                     .accept_dc_root(t, &root, terms)
                                     .is_ok_and(|r| r.open == 0 && !r.index_two) =>
                         {
+                            if split_pairs > 0 {
+                                let plural = if split_pairs == 1 { "" } else { "s" };
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "warning: DC assigned a state to {split_pairs} bistable pair{plural}. Use .ic or .nodeset to choose the state."
+                                );
+                            }
                             let mut w = self.workspace.lock().unwrap();
                             w.dc_stats.steps = path.steps;
                             w.dc_stats.stage = 1;
+                            w.dc_stats.split_pairs = split_pairs;
                             return Ok(root);
                         }
                         _ => (),
@@ -3757,22 +3765,22 @@ impl<'a> DcSearch<'a> {
         Ok(root)
     }
 
-    fn gmin_with_damped_anchor(&mut self, seed: &[f64]) -> Result<Vec<f64>> {
+    fn gmin_with_damped_anchor(&mut self, seed: &[f64]) -> Result<(Vec<f64>, usize)> {
         let g = 1e-3;
-        let x = self.newton(seed, DcTerms { g, ..self.terms })?;
+        let anchor = self.newton(seed, DcTerms { g, ..self.terms })?;
         let release = DcTerms {
             watchdog: Watchdog::Disabled,
             ..self.terms
         };
-        let root = self.reduce_gmin(x, g, release)?;
+        let root = self.reduce_gmin(anchor.clone(), g, release)?;
         let j = self.tangent(&root)?;
         if self.stable_feedback(&j) {
-            return Ok(root);
+            return Ok((root, 0));
         }
 
         // A symmetric equilibrium can pass KCL even when the differential
-        // mode of every latch is unstable. Split independent pairs in row
-        // order in the seed only. Leave overlapping loops to cold PTC.
+        // mode of every latch is unstable. Split only independent pairs
+        // in the seed. Leave overlapping loops to cold PTC.
         let c = self.circuit;
         let mut fixed = vec![false; root.len()];
         let (mut lo, mut hi) = (0_f64, 0_f64);
@@ -3786,6 +3794,8 @@ impl<'a> DcSearch<'a> {
             }
         }
         let mut split = root;
+        let mut split_pairs = 0;
+        let vntol = c.core.tolerances[2];
         for (i, k) in self.unstable_pairs(&j) {
             if lo == hi
                 || [i, k].iter().any(|&r| {
@@ -3796,16 +3806,25 @@ impl<'a> DcSearch<'a> {
             }
             fixed[i] = true;
             fixed[k] = true;
-            split[i] = lo;
-            split[k] = hi;
-            std::mem::swap(&mut lo, &mut hi);
+            // The released saddle can move against the input bias. Use
+            // the pre-bifurcation sign and alternate row order only on ties.
+            let bias = anchor[i] - anchor[k];
+            let i_high = if bias.abs() > vntol {
+                bias > 0.
+            } else {
+                split_pairs % 2 == 1
+            };
+            let (low, high) = if i_high { (k, i) } else { (i, k) };
+            split[low] = lo;
+            split[high] = hi;
+            split_pairs += 1;
         }
         // Restart at the weakest regularization and require full release.
         let x = self.gmin_steps(&split, GMIN_FLOOR, Watchdog::Disabled)?;
         if !self.stable_feedback(&self.tangent(&x)?) {
             return Err(error("unstable differential mode after Gmin release"));
         }
-        Ok(x)
+        Ok((x, split_pairs))
     }
 
     fn gmin(&mut self, seed: &[f64], g: f64) -> Result<Vec<f64>> {
