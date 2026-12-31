@@ -12,6 +12,50 @@ use crate::{
 };
 use std::{fmt::Write, io::Write as _};
 use zams_cli::campaign::LedgerReader;
+use zams_solve::high_sigma::Proposal;
+
+/// A completed shard supplies the same coordinates and deck-dependent
+/// quantities as a live point. All trial reductions use the common reader.
+pub(super) trait Case {
+    fn coordinates(&self) -> (&str, f64, &super::Flags);
+    fn proposal(&self) -> Option<&Proposal>;
+    fn rank(
+        &self,
+        name: &str,
+        column: usize,
+        sigma: Option<f64>,
+        count: usize,
+        top: usize,
+        runs: u64,
+    ) -> Result<String>;
+}
+
+impl Case for Point<'_> {
+    fn coordinates(&self) -> (&str, f64, &super::Flags) {
+        (&self.corner.name, self.temperature, &self.overrides)
+    }
+
+    fn proposal(&self) -> Option<&Proposal> {
+        self.sampling.as_ref().map(|s| &s.proposal)
+    }
+
+    fn rank(
+        &self,
+        name: &str,
+        column: usize,
+        sigma: Option<f64>,
+        count: usize,
+        top: usize,
+        _: u64,
+    ) -> Result<String> {
+        let result = match ranking(self, name, column, sigma, count) {
+            Ok(rank) => rank,
+            Err(e) if super::fatal_error(e.as_ref()) => return Err(e),
+            Err(e) => Ranking::unranked(e.to_string()),
+        };
+        Ok(rank_json(result, top))
+    }
+}
 
 fn ranking(
     point: &Point,
@@ -217,16 +261,14 @@ impl Samples {
     fn emit(
         &mut self,
         csv: &mut String,
-        point: Option<(usize, &Point)>,
+        point: Option<(usize, &dyn Case)>,
         names: &[String],
         top: Option<usize>,
     ) -> Result<String> {
         let quote = |s: &str| hb::quoted(s, false);
         let (mut json, prefix) = if let Some((index, p)) = point {
-            let corner = &p.corner.name;
-            let temp = p.temperature;
-            let axes = p
-                .overrides
+            let (corner, temp, overrides) = p.coordinates();
+            let axes = overrides
                 .iter()
                 .map(|(k, v)| format!("{}:{v}", quoted(k)))
                 .collect::<Vec<_>>()
@@ -297,12 +339,7 @@ impl Samples {
                 csv.push(',');
                 if let Some((_, p)) = point {
                     // The adjoint can be undefined even when every MC draw solved.
-                    let result = match ranking(p, name, i, sigma, count) {
-                        Ok(rank) => rank,
-                        Err(e) if super::fatal_error(e.as_ref()) => return Err(e),
-                        Err(e) => Ranking::unranked(e.to_string()),
-                    };
-                    let rank = rank_json(result, k);
+                    let rank = p.rank(name, i, sigma, count, k, runs)?;
                     write!(json, r#","ranking":{rank}"#).unwrap();
                     csv.push_str(&quote(&rank));
                 }
@@ -316,7 +353,7 @@ impl Samples {
 
 pub(super) fn render(
     reader: &LedgerReader,
-    points: &[Point],
+    points: &[impl Case],
     fp: &CampaignFingerprint,
     runs: u64,
     specs: &[String],
@@ -424,15 +461,15 @@ fn extrapolate(p: [f64; 3]) -> Option<[f64; 3]> {
 
 pub(super) fn high_sigma(
     reader: &LedgerReader,
-    points: &[Point],
+    points: &[impl Case],
     fp: &CampaignFingerprint,
     runs: u64,
     specs: &[String],
     limits: &[Limit],
 ) -> Result<(String, String, Option<&'static str>)> {
     use zams_solve::high_sigma::{Moments, Reason};
-    let scaled = points[0].sampling.as_ref().unwrap().scaled;
     let method = &fp.settings["method"];
+    let scaled = method == "scaled_sigma_extrapolation";
     let mut csv = "point_index,method,status,reason,p_hat,solver_failures,assertion_failures,assertion_unknown\n".to_string();
     let mut rows = Vec::new();
     let mut veto = None;
@@ -442,12 +479,12 @@ pub(super) fn high_sigma(
         .filter(|r| r.trial_index < runs);
     use crate::json_number as number;
     for (i, p) in points.iter().enumerate() {
-        let sampling = p.sampling.as_ref().unwrap();
-        let prop = &sampling.proposal;
-        if sampling.unsupported() {
+        let (corner, temperature, _) = p.coordinates();
+        let prop = p.proposal().ok_or("missing high-sigma proposal")?;
+        if prop.veto == Some(Reason::UnsupportedDistribution) {
             let reason = Reason::UnsupportedDistribution.label();
             veto.get_or_insert(reason);
-            rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"inconclusive","reason":"{reason}","p_hat":null,"trials":0}}"#,quoted(&p.corner.name),p.temperature));
+            rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{temperature},"status":"inconclusive","reason":"{reason}","p_hat":null,"trials":0}}"#,quoted(corner)));
             writeln!(csv, "{i},{method},inconclusive,{reason},null,0,0,0").unwrap();
             continue;
         }
@@ -471,7 +508,7 @@ pub(super) fn high_sigma(
             violations += u64::from(violated);
             unknown += u64::from(matches!(trial.status, TrialStatus::AssertionUnknown(_)));
             let failed = joint_failure(trial, limits);
-            let (_, w) = sampling.draw(run);
+            let w = if scaled { 1. } else { prop.sample(run).1 };
             joint.record(w, failed);
             for (m, l) in marginal.iter_mut().zip(limits) {
                 m.record(
@@ -546,7 +583,7 @@ pub(super) fn high_sigma(
             why.unwrap_or("")
         )
         .unwrap();
-        rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"{status}","reason":{},"p_hat":{probability},"solver_failures":{solver_failed},"assertion_failures":{violations},"assertion_unknown":{unknown},{detail}}}"#,quoted(&p.corner.name),p.temperature,why.map_or_else(||"null".into(),quoted)));
+        rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{temperature},"status":"{status}","reason":{},"p_hat":{probability},"solver_failures":{solver_failed},"assertion_failures":{violations},"assertion_unknown":{unknown},{detail}}}"#,quoted(corner),why.map_or_else(||"null".into(),quoted)));
     }
     let specs = crate::quoted_list(specs);
     let status = if veto.is_some() {

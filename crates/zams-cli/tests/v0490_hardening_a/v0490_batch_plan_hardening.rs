@@ -853,3 +853,362 @@ R1 a 0 1k
         assert!((sigma / thermal - 1.).abs() < 0.2, "{sigma}");
     }
 }
+
+fn shard_fixture() -> Case {
+    let c = Case::new();
+    c.write("ss.inc", ".param shift=-0.1\n");
+    c.write("ff.inc", ".param shift=0.1\n");
+    c.write(
+        "draws.sp",
+        "* shard campaign
+.param supply=1 delta=agauss(0,0.01,1)
+V1 out 0 {supply+shift+temper/1k+delta}
+R1 out 0 1k
+.op
+.end\n",
+    );
+    c
+}
+
+const MATRIX: &[&str] = &[
+    "--netlist",
+    "draws.sp",
+    "--analysis",
+    "dc",
+    "--probe",
+    "v(out)",
+    "--corner",
+    "ss=ss.inc",
+    "--corner",
+    "ff=ff.inc",
+    "--set",
+    "supply=1.2,1",
+    "--temp",
+    "27,-40",
+    "--seed",
+    "29",
+    "--runs",
+    "19",
+];
+
+#[test]
+fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
+    let c = shard_fixture();
+    let run = |dir: &str, threads: &str, extra: &[&str]| {
+        c.run(
+            &[
+                &["campaign"][..],
+                MATRIX,
+                &[
+                    "--spec",
+                    "v(out) > 0.7",
+                    "--threads",
+                    threads,
+                    "--campaign",
+                    dir,
+                ],
+                extra,
+            ]
+            .concat(),
+            0,
+        )
+    };
+    let full = run("full", "1", &[]);
+    for m in [1, 3, 4, 10] {
+        let root = format!("parts-{m}");
+        let mut files = Vec::new();
+        for k in 1..=m {
+            let dir = format!("{root}/{k}");
+            let part = format!("{k}/{m}");
+            let text = run(&dir, ["1", "4", "8"][(k - 1) % 3], &["--shard", &part]);
+            let doc = json::parse(&text);
+            let summary = &doc["summary"];
+            assert_eq!(summary["shard_index"].number(), k as f64);
+            assert_eq!(summary["shard_count"].number(), m as f64);
+            assert_eq!(summary["total_cases"].number(), 8.);
+            assert_eq!(summary["rank_top_k"].number(), 0.);
+            assert!(summary["global_case_indices"]
+                .array()
+                .iter()
+                .map(|j| j.number() as usize)
+                .eq((k - 1..8).step_by(m)));
+            if k > 8 {
+                assert_eq!(
+                    fs::metadata(c.0.join(&dir).join("trials.zlg"))
+                        .unwrap()
+                        .len(),
+                    40
+                );
+            }
+            files.push(format!("{dir}/shard.json"));
+        }
+        let dir = format!("merged-{m}");
+        let mut args = vec!["campaign", "--campaign", &dir, "--merge-shards"];
+        if m == 3 {
+            args.extend(files.iter().rev().map(String::as_str));
+        } else {
+            args.push(&root);
+        }
+        assert_eq!(c.run(&args, 0), full);
+        // Serial full and canonical merged ledgers must match down to the
+        // padded trial words, frame indices, checksums and fingerprint.
+        for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
+            assert_eq!(
+                fs::read(c.0.join(&dir).join(file)).unwrap(),
+                fs::read(c.0.join("full").join(file)).unwrap(),
+                "{m}: {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn campaign_shards_reject_invalid_incomplete_or_inconsistent_inputs() {
+    let c = shard_fixture();
+    for bad in ["0/3", "4/3", "1/0", "abc", "-1/2", "1/2/3", "1/2.5"] {
+        c.reject(&["campaign", "--shard", bad], 2, "--shard");
+    }
+    c.reject(&["campaign", "--shard"], 2, "--shard");
+    c.reject(&["campaign", "--merge-shards"], 2, "--merge-shards");
+    for extra in [&[][..], &["--shard", "1/1"]] {
+        c.reject(
+            &[
+                &["campaign"][..],
+                MATRIX,
+                &["--campaign", "out", "--rank-top-k", "0"],
+                extra,
+            ]
+            .concat(),
+            2,
+            "--rank-top-k requires a positive",
+        );
+        assert!(!c.0.join("out").exists());
+    }
+    let run = |dir: &str, part: &str, extra: &[&str]| {
+        c.run(
+            &[
+                &["study", "mc"][..],
+                MATRIX,
+                &["--campaign", dir, "--shard", part],
+                extra,
+            ]
+            .concat(),
+            0,
+        )
+    };
+    run("a", "1/3", &[]);
+    run("b", "2/3", &[]);
+    run("c", "3/3", &[]);
+    run("other", "2/3", &["--spec", "v(out) > 0"]);
+    run("four", "2/4", &[]);
+    c.write("ff.inc", ".param shift=0.125\n");
+    run("changed", "2/3", &[]);
+    let reject = |paths: &[&str], message| {
+        let args = [
+            &["study", "mc", "--campaign", "out", "--merge-shards"][..],
+            paths,
+        ]
+        .concat();
+        c.reject(&args, 3, message);
+        assert!(!c.0.join("out").exists());
+    };
+    reject(&["a", "c"], "missing shard 2/3");
+    reject(&["a", "a", "c"], "duplicate shard 1/3");
+    reject(&["a", "four", "c"], "shard_count");
+    reject(&["a", "other", "c"], "fingerprint");
+    reject(&["a", "changed", "c"], "fingerprint");
+    let saved = c.read("b/shard.json");
+    c.write("b/shard.json", &saved.replace("[1, 4, 7]", "[0, 4, 7]"));
+    reject(&["a", "b", "c"], "global_case_indices");
+    c.write("b/shard.json", &saved);
+    let path = c.0.join("b/trials.zlg");
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..40]).unwrap();
+    reject(&["a", "b", "c"], "missing or unexpected shard chunks");
+    fs::write(&path, [&bytes[..], &bytes[40..]].concat()).unwrap();
+    reject(&["a", "b", "c"], "duplicate shard record");
+}
+
+#[test]
+fn campaign_shards_reproduce_failed_checks_after_removing_inputs() {
+    let c = shard_fixture();
+    let invoke = |args: &[&str], code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args(["study", "mc", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        out.stdout
+    };
+    let trial = |dir: &str, extra: &[&str], code| {
+        invoke(
+            &[MATRIX, &["--spec", "v(out) > 2", "--campaign", dir], extra].concat(),
+            code,
+        )
+    };
+    let full = trial("full", &[], 1);
+    trial("p", &["--shard", "1/2"], 0);
+    trial("q", &["--shard", "2/2"], 0);
+    fs::remove_file(c.0.join("draws.sp")).unwrap();
+    assert_eq!(invoke(&["--merge-shards", "q", "p"], 1), full);
+}
+
+// Compare against a fresh serial run. Shard capture succeeds even when the
+// resulting campaign reports failed or inconclusive checks.
+fn compare_shards(c: &Case, name: &str, options: &[&str], code: i32) -> json::Json {
+    let run = |dir: &str, args: &[&str], expected| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args(["campaign", "--json", "--campaign", dir])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{dir}: {out:?}");
+        out.stdout
+    };
+    let args = [
+        &["--analysis", "dc", "--probe", "v(out)", "--seed", "34"][..],
+        options,
+    ]
+    .concat();
+    let full = run(name, &[&args[..], &["--threads", "1"]].concat(), code);
+    let root = format!("{name}-parts");
+    for k in 1..=2 {
+        run(
+            &format!("{root}/{k}"),
+            &[&args[..], &["--shard", &format!("{k}/2"), "--threads", "4"]].concat(),
+            0,
+        );
+    }
+    let out = format!("{name}-merged");
+    assert_eq!(run(&out, &["--merge-shards", &root], code), full);
+    for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
+        assert!(
+            fs::read(c.0.join(&out).join(file)).unwrap()
+                == fs::read(c.0.join(name).join(file)).unwrap(),
+            "{name}: merged {file} differs from serial"
+        );
+    }
+    json::parse(std::str::from_utf8(&full).unwrap())
+}
+
+#[test]
+fn campaign_shards_use_the_global_stopping_look_and_high_sigma_proposals() {
+    let c = Case::new();
+    c.write(
+        "normal.sp",
+        "normal\nV1 out 0 {agauss(0,1,1)}\nR1 out 0 1k\n.end\n",
+    );
+    let normal = |name, runs, spec, options: &[&str], code| {
+        compare_shards(
+            &c,
+            name,
+            &[
+                &[
+                    "--netlist",
+                    "normal.sp",
+                    "--temp",
+                    "27,-40,77",
+                    "--runs",
+                    runs,
+                    "--spec",
+                    spec,
+                ][..],
+                options,
+            ]
+            .concat(),
+            code,
+        )
+    };
+    let stop = ["--auto-stop", "--min-yield", "0.5"];
+    let multi = normal("multi", "256", "v(out) < 0", &stop, 5);
+    assert_eq!(multi["summary"]["points"].array().len(), 3);
+    assert!(multi["summary"]["runs"].number() > 64.);
+    let middle = normal("middle", "256", "v(out) < 0.6", &stop, 0);
+    assert_eq!(middle["summary"]["runs"].number(), 128.);
+    let early = normal(
+        "early",
+        "128",
+        "v(out) < 6",
+        &[&stop[..], &["--rank-top-k", "2"]].concat(),
+        0,
+    );
+    assert_eq!(early["summary"]["runs"].number(), 64.);
+    normal("rare", "128", "v(out) < 6", &["--high-sigma"], 5);
+    normal("scaled", "128", "v(out) < 6", &["--scaled-sigma"], 5);
+}
+
+#[test]
+fn campaign_shard_rankings_use_finite_samples_across_trial_statuses() {
+    let c = Case::new();
+    // The quadratic response exposes both sigma and the count-dependent
+    // threshold. The opaque transient leaves the RC assertion undecidable.
+    c.write(
+        "test.sp",
+        "quadratic draw
+V1 out 0 {agauss(0,1,1)^2}
+R1 out 0 1k
+Vdraw draw 0 {agauss(0.5,1,1)}
+Rcheck draw draw r='1k*(v(draw)-0.25)'
+Vin in 0 PWL(0 0 1n 1)
+R2 in sig 1k
+C1 sig 0 1p
+.tran 100p 1n
+.assert v(sig) 1.1
+.assert v(out) 1.1
+Bopaque x 0 v=exp(-1e24*(time-0.345n)^2)
+.end\n",
+    );
+    let report = compare_shards(
+        &c,
+        "ranked",
+        &["--netlist", "test.sp", "--runs", "31", "--rank-top-k", "2"],
+        4,
+    );
+    let point = &report["summary"]["points"].array()[0];
+    for key in ["assertion_failures", "assertion_unknown", "solver_failures"] {
+        assert!(point[key].number() > 0., "{key}");
+    }
+    let metric = &point["metrics"].array()[0];
+    let count = metric["count"].number();
+    assert_eq!(count, 31. - point["solver_failures"].number());
+    let rank = &metric["ranking"];
+    assert_eq!(rank["status"].string(), "nonlinear");
+    assert_eq!(rank["campaign_sigma"].number(), metric["sigma"].number());
+    assert_eq!(rank["threshold"].number(), 3. / (2. * count).sqrt() + 0.10);
+}
+
+#[test]
+fn campaign_shards_preserve_zero_dimension_and_unsupported_proposals() {
+    for (deck, dimension, veto) in [
+        ("constant\nV1 out 0 1\nR1 out 0 1k\n.end\n", 0., "no_gradient"),
+        (
+            "simulator lang=spectre
+parameters a=0 b=0
+statistics { process { vary a dist=gauss std=1 vary b dist=gauss std=1 correlate param=[a b] cc=1 truncate tr=4 } }
+Source (out 0) vsource dc=(a+b)\n",
+            2.,
+            "unsupported_distribution",
+        ),
+    ] {
+        let c = Case::new();
+        c.write("test.sp", deck);
+        let report = compare_shards(
+            &c,
+            "rare",
+            &["--netlist", "test.sp", "--runs", "31", "--high-sigma", "--spec", "v(out) < 6"],
+            5,
+        );
+        let shard = json::parse(&c.read("rare-parts/1/shard.json"));
+        let case = &shard["cases"].array()[0];
+        assert_eq!(case["dimension"].number(), dimension);
+        assert_eq!(case["veto"].string(), veto);
+        let point = &report["summary"]["points"].array()[0];
+        assert_eq!(point["reason"].string(), veto);
+        if veto == "unsupported_distribution" {
+            assert_eq!(point["trials"].number(), 0.);
+        }
+    }
+}

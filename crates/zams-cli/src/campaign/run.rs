@@ -8,13 +8,14 @@ mod corner;
 mod high;
 #[path = "report.rs"]
 mod report;
+mod shard;
 #[path = "stop.rs"]
 mod stop;
 
 use super::{
     mc::{
         scalar::{ScalarRequest, TrialOverride},
-        summary::Spec,
+        summary::{Limit as MetricLimit, Spec},
     },
     DeckPlan, Flags, Result,
 };
@@ -30,7 +31,7 @@ use std::{
 };
 use zams_cli::campaign::{
     binary_identity, select_spot_check_chunk, Campaign, CampaignError, CampaignFingerprint,
-    PointFingerprint, StartMode, Trial, TrialStatus, CHUNK_TRIALS,
+    LedgerReader, PointFingerprint, StartMode, Trial, TrialStatus, CHUNK_TRIALS,
 };
 
 const HELP: &str = "Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
@@ -40,6 +41,22 @@ const HELP: &str = "Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     --campaign DIR [--resume] [--threads N] [--rank-top-k K]
     [--auto-stop --min-yield P [--alpha 0.05]]
     [--high-sigma [--scaled-sigma]] [--threshold V [--trigger EXPR]]
+    [--shard K/M] [--json]
+       zams campaign [--shard K/M] [same options as study mc]
+       zams campaign --merge-shards PART... [--campaign DIR] [--threads N] [--json]
+Both commands accept --shard and --merge-shards.
+Use a distinct --campaign DIR for each shard. K and M are integers, 1 <= K <= M.
+Case i is the zero-based PVT point in campaign order, including all its MC trials.
+Shard K/M takes i = K-1, K-1+M, ... with the original seed and trial numbers.
+shard.json records shard_index, shard_count, total_cases, global_case_indices
+and campaign_fingerprint. Keep it with campaign.json and trials.zlg.
+Supply all M directories or shard.json paths in any order, or their parent
+directory. Include empty tail shards. Merge checks coverage before reporting.
+Shard exit 0 means capture succeeded. Merge evaluates specs and stopping rules
+across the full matrix. With --auto-stop, each shard samples up to --runs.
+Merge writes report.json and report.csv in a new --campaign DIR or prints
+the report without DIR. Match --threads for identical --json provenance.
+Merged trials.zlg matches a fresh, unsharded serial run (--threads 1) byte for byte.
 Auto-stop compares joint yield to P (0 < P < 1). Looks double from 64 to --runs.
 Use --alpha for the total error budget across all points (default 0.05).
 High-sigma uses fixed N defensive mixture IS. Scaled sigma is extrapolation only.
@@ -60,6 +77,7 @@ struct Point<'a> {
     corner: &'a Corner,
     plan: &'a DeckPlan<'a>,
     index: usize,
+    selected: bool,
     // The probe and its adjoint both refer to the final bias on the curve.
     probe_index: usize,
     request: ScalarRequest<'a>,
@@ -250,10 +268,11 @@ trait Work: Sync {
 }
 impl Work for Point<'_> {
     fn supported(&self) -> bool {
-        !self
-            .sampling
-            .as_ref()
-            .is_some_and(high::Sampling::unsupported)
+        self.selected
+            && !self
+                .sampling
+                .as_ref()
+                .is_some_and(high::Sampling::unsupported)
     }
     fn chunk(&self, id: u32, metrics: &[String]) -> Result<Vec<Trial>> {
         let first = u64::from(id) * CHUNK_TRIALS as u64;
@@ -437,6 +456,12 @@ fn campaign_error(e: CampaignError, resume: bool) -> Box<dyn std::error::Error> 
 }
 
 pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Result<()> {
+    let args: Vec<_> = args.into_iter().collect();
+    if !extract {
+        if let Some(start) = args.iter().position(|arg| arg == "--merge-shards") {
+            return shard::merge(args, start);
+        }
+    }
     let mut specs = Vec::new();
     let mut corners = Vec::new();
     let Some(mut flags) = crate::parse_flags_with(
@@ -457,6 +482,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
             "--variation",
             "--spec",
             "--campaign",
+            "--shard",
             "--resume",
             "--auto-stop",
             "--alpha",
@@ -490,7 +516,15 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
         )?;
         return Ok(());
     };
+    let shard = flags
+        .remove("--shard")
+        .as_deref()
+        .map(shard::Shard::parse)
+        .transpose()?;
     let request = if extract {
+        if shard.is_some() {
+            return Err("--shard requires study mc or campaign".into());
+        }
         Some(corner::Request::parse(&mut flags, &mut specs)?)
     } else {
         if ["--extract", "--beta", "--replay", "--out"]
@@ -608,6 +642,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
             }
             let point = Point {
                 sampling: None,
+                selected: shard.is_none_or(|s| s.contains(points.len())),
                 corner,
                 plan,
                 index,
@@ -636,11 +671,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
             points.push(point);
         }
     }
-    let mut limits = Vec::new();
-    for spec in &specs {
-        let n = metrics.len();
-        limits.push(Spec::parse(spec)?.bind(&mut metrics, n, false)?);
-    }
+    let limits = bind_specs(&specs, &mut metrics)?;
     if let Some(request) = request {
         return request.run(&points, &metrics, &specs, &limits, seed, threads);
     }
@@ -662,18 +693,19 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
             }
         }
         for (i, p) in points.iter_mut().enumerate() {
+            if !p.selected {
+                continue;
+            }
             p.prepare(&metrics, &limits, seed, scaled)?;
-            let proposal = &p.sampling.as_ref().unwrap().proposal;
-            settings.insert(
-                format!("proposal.{i}"),
-                format!("defensive=0.1 scales={:?} {proposal:?}", high::SCALES),
-            );
+            if shard.is_none() {
+                lock_proposal(&mut settings, i, &p.sampling.as_ref().unwrap().proposal);
+            }
         }
     }
     if let Some(rule) = &rule {
         rule.lock(&mut settings, &specs, points.len());
     }
-    let fp = CampaignFingerprint {
+    let mut fp = CampaignFingerprint {
         binary_identity: binary_identity()?.into(),
         analysis_kind: analysis.clone(),
         solver_flags: BTreeMap::from([("threads".into(), "1".into())]),
@@ -687,6 +719,10 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
         .iter()
         .map(Point::fingerprint)
         .collect::<Result<Vec<_>>>()?;
+    let recipe = Recipe { runs, specs, top };
+    if let Some(part) = shard {
+        part.bind(&mut fp, &fingerprints, &recipe);
+    }
     if !resume {
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent).map_err(crate::outcome::output)?;
@@ -694,27 +730,87 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
     }
     let mut ledger =
         Campaign::open(&dir, &fp, &fingerprints, resume).map_err(|e| campaign_error(e, resume))?;
+    if let Some(part) = shard {
+        solve(&mut ledger, &points, &fp.metric_names, runs, threads, true)?;
+        return part.publish(&dir, ledger, &points, &fp, &recipe, rule.as_ref());
+    }
     let (runs, metadata) = if let Some(rule) = rule {
-        rule.run(&mut ledger, &points, &fp.metric_names, threads, &limits)?
+        rule.run(&mut ledger, points.len(), &limits, |ledger, n, first| {
+            solve(ledger, &points, &fp.metric_names, n, threads, first)?;
+            Ok(ledger.reader())
+        })?
     } else {
         solve(&mut ledger, &points, &fp.metric_names, runs, threads, true)?;
         (runs, String::new())
     };
-    let (csv, json, reason) = if high {
-        report::high_sigma(ledger.reader(), &points, &fp, runs, &specs, &limits)?
-    } else {
+    let result = recipe.render(ledger.reader(), &points, &fp, &limits, runs, &metadata)?;
+    publish(Some(ledger), result)
+}
+
+fn bind_specs(specs: &[String], metrics: &mut Vec<String>) -> Result<Vec<MetricLimit>> {
+    specs
+        .iter()
+        .map(|spec| Spec::parse(spec)?.bind(metrics, metrics.len(), false))
+        .collect()
+}
+
+fn lock_proposal(settings: &mut Flags, i: usize, proposal: &zams_solve::high_sigma::Proposal) {
+    settings.insert(
+        format!("proposal.{i}"),
+        format!("defensive=0.1 scales={:?} {proposal:?}", high::SCALES),
+    );
+}
+
+fn is_high_sigma(fp: &CampaignFingerprint) -> bool {
+    matches!(
+        fp.settings.get("method").map(String::as_str),
+        Some("defensive_mixture_is" | "scaled_sigma_extrapolation")
+    )
+}
+
+type Report = (String, String, Option<&'static str>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Recipe {
+    runs: u64,
+    specs: Vec<String>,
+    top: Option<u64>,
+}
+
+impl Recipe {
+    fn render(
+        &self,
+        reader: &LedgerReader,
+        points: &[impl report::Case],
+        fp: &CampaignFingerprint,
+        limits: &[MetricLimit],
+        runs: u64,
+        metadata: &str,
+    ) -> Result<Report> {
+        if is_high_sigma(fp) {
+            return report::high_sigma(reader, points, fp, runs, &self.specs, limits);
+        }
         let (csv, mut json) =
-            report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?;
-        json.insert_str(1, &metadata);
-        (csv, json, None)
-    };
-    ledger
-        .publish_reports(&csv, &json)
-        .map_err(crate::outcome::output)?;
+            report::render(reader, points, fp, runs, &self.specs, limits, self.top)?;
+        json.insert_str(1, metadata);
+        Ok((csv, json, None))
+    }
+}
+
+fn publish(mut ledger: Option<Campaign>, (csv, json, reason): Report) -> Result<()> {
+    if let Some(ledger) = &mut ledger {
+        ledger
+            .publish_reports(&csv, &json)
+            .map_err(crate::outcome::output)?;
+    }
     if crate::outcome::json() {
         writeln!(crate::outcome::stdout(), "{json}")?;
+    } else if ledger.is_none() {
+        write!(std::io::stdout(), "{json}")?;
     }
-    ledger.close().map_err(crate::outcome::output)?;
+    if let Some(ledger) = ledger {
+        ledger.close().map_err(crate::outcome::output)?;
+    }
     if let Some(reason) = reason {
         return Err(crate::Exit::Inconclusive.error(format!("inconclusive: {reason}")));
     }

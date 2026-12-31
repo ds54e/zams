@@ -2261,6 +2261,22 @@ Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     --campaign DIR [--resume] [--threads N] [--rank-top-k K]
     [--auto-stop --min-yield P [--alpha 0.05]]
     [--high-sigma [--scaled-sigma]] [--threshold V [--trigger EXPR]]
+    [--shard K/M] [--json]
+       zams campaign [--shard K/M] [same options as study mc]
+       zams campaign --merge-shards PART... [--campaign DIR] [--threads N] [--json]
+Both commands accept --shard and --merge-shards.
+Use a distinct --campaign DIR for each shard. K and M are integers, 1 <= K <= M.
+Case i is the zero-based PVT point in campaign order, including all its MC trials.
+Shard K/M takes i = K-1, K-1+M, ... with the original seed and trial numbers.
+shard.json records shard_index, shard_count, total_cases, global_case_indices
+and campaign_fingerprint. Keep it with campaign.json and trials.zlg.
+Supply all M directories or shard.json paths in any order, or their parent
+directory. Include empty tail shards. Merge checks coverage before reporting.
+Shard exit 0 means capture succeeded. Merge evaluates specs and stopping rules
+across the full matrix. With --auto-stop, each shard samples up to --runs.
+Merge writes report.json and report.csv in a new --campaign DIR or prints
+the report without DIR. Match --threads for identical --json provenance.
+Merged trials.zlg matches a fresh, unsharded serial run (--threads 1) byte for byte.
 Auto-stop compares joint yield to P (0 < P < 1). Looks double from 64 to --runs.
 Use --alpha for the total error budget across all points (default 0.05).
 High-sigma uses fixed N defensive mixture IS. Scaled sigma is extrapolation only.
