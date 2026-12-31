@@ -407,6 +407,19 @@ fn compat_validates_single_analysis_hspice_sweeps_without_solving() {
 }
 
 #[test]
+fn issue_1592_monte_sweep_accepts_tabs_between_fields() {
+    let b = Bench::new();
+    for analysis in [".dc V1 0 1 1", ".ac lin 2 1k 2k", ".tran 1n 3n", ".dc"] {
+        let deck = format!(
+            "monte\n.param r=agauss(1k,100,3)\nV1 x 0 1 ac 1\nR1 x 0 {{r}}\n{analysis} sweep monte=3\n.end"
+        );
+        let expected = b.deck(&deck);
+        assert_eq!(expected.matches("\"analysis\":").count(), 3);
+        assert_eq!(b.deck(&deck.replace(" sweep", "\tSwEeP")), expected);
+    }
+}
+
+#[test]
 fn m44_shared_state_never_crosses_alter_data_monte() {
     let b = Bench::new();
     let base="* sweep\n.param x=1 y=0 random=agauss(1,0.1,1)\nV1 out 0 {x+random}\nR1 out 0 1k\n.save v(out)";

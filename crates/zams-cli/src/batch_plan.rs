@@ -1403,10 +1403,11 @@ impl BatchPlan {
                     if !bias_window && monte.replace(n).is_some() {
                         return Err(crate::front::located(line, "duplicate monte").into());
                     }
-                    let mut body = before.trim();
-                    if body.to_ascii_lowercase().ends_with(" sweep") {
-                        body = body[..body.len() - 6].trim();
-                    }
+                    let body = before.trim();
+                    let body = body
+                        .rsplit_once(char::is_whitespace)
+                        .filter(|(_, last)| last.eq_ignore_ascii_case("sweep"))
+                        .map_or(body, |(args, _)| args.trim_end());
                     line.text = if body.eq_ignore_ascii_case(".dc") {
                         ".op".into()
                     } else {
