@@ -1287,7 +1287,7 @@ impl Epoch<'_> {
 // copies. Check unconditional declarations before either can hide an error.
 // Guarded models still belong to the selected body of each instance.
 pub(super) fn declarations(lines: &[Line]) -> Result<front::Declarations> {
-    let declarations = front::Declarations::collect(lines, true)?;
+    let declarations = front::Declarations::unconditional(lines)?;
     let mut guards = super::parameters::Guards::default();
     let mut openings = Vec::new();
     for (i, line) in lines.iter().enumerate() {

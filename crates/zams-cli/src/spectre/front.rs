@@ -351,7 +351,7 @@ fn forwards_dc(cell: &[Line], primary: usize, args: &[&str]) -> Result<bool> {
 
 impl SweepSources {
     pub(super) fn collect(lines: &[Line]) -> Result<Self> {
-        let declarations = Declarations::collect(lines, true)?;
+        let declarations = Declarations::unconditional(lines)?;
         let mut names = vec![SourceNames::default(); declarations.scopes.len()];
         let primitives_only = BTreeSet::new();
         let mut inline = BTreeMap::new();
@@ -1035,6 +1035,13 @@ impl Scope {
         }
         own.insert(key, (master, spice)).is_none()
     }
+
+    fn declare_model(&mut self, line: &Line, name: &str, master: Master) -> Result<()> {
+        if !self.declare(name.to_ascii_lowercase(), master, line.spice) {
+            return Err(format!("{}: duplicate model {name}", line.origin).into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn model_name(line: &Line) -> Option<&str> {
@@ -1073,7 +1080,11 @@ impl Declarations {
 
     // Only unconditional models can hide an outer cell before instance binding.
     // Defer guarded models, validation and duplicate checks to the selected body.
-    pub(super) fn collect(lines: &[Line], cells_only: bool) -> Result<Self> {
+    pub(super) fn unconditional(lines: &[Line]) -> Result<Self> {
+        Self::collect(lines, true)
+    }
+
+    fn collect(lines: &[Line], cells_only: bool) -> Result<Self> {
         let mut scopes = vec![Scope::default()];
         let mut va = Vec::new();
         let mut current = 0;
@@ -1093,11 +1104,11 @@ impl Declarations {
         let mut masters = vec![BTreeMap::new()];
         for (index, line) in lines.iter().enumerate() {
             scope_at.push(current);
-            let (cmd, args) = split(&line.text);
-            let at = |e| super::located(Some(&line.origin), e);
             if cells_only && guards.guarded(line) {
                 continue;
             }
+            let (cmd, args) = split(&line.text);
+            let at = |e| super::located(Some(&line.origin), e);
             if !line.spice {
                 if matches!(cmd, "subckt" | "model") {
                     let name = crate::front::subckt_name(args);
@@ -1137,10 +1148,7 @@ impl Declarations {
             if cells_only {
                 if let Some(name) = model_name(line) {
                     // Only the distinction between cell and non-cell matters here.
-                    if !scopes[current].declare(name.to_ascii_lowercase(), Master::Osdi, line.spice)
-                    {
-                        return Err(format!("{}: duplicate model {name}", line.origin).into());
-                    }
+                    scopes[current].declare_model(line, name, Master::Osdi)?;
                     continue;
                 }
                 if !line.opens_cell() && !line.closes_cell() {
@@ -1283,9 +1291,7 @@ impl Declarations {
                                 .insert(base.to_ascii_lowercase(), native);
                         }
                     }
-                    if !scopes[current].declare(name.to_ascii_lowercase(), native, line.spice) {
-                        return Err(format!("{}: duplicate model {name}", line.origin).into());
-                    }
+                    scopes[current].declare_model(line, name, native)?;
                 }
                 "global" | "parameters" | ".global" | ".param" => (),
                 "ic" | "nodeset" if matches!(tail, [_, "=", ..]) => (),
