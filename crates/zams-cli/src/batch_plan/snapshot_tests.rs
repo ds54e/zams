@@ -1,11 +1,8 @@
-#[cfg(test)]
 use super::{
     snapshot::{columns, noise_power, AnalysisKind, Deck, Error},
     FileKind, Plot, RawAnalysis,
 };
-#[cfg(test)]
 use crate::Result;
-#[cfg(test)]
 use std::{collections::BTreeMap, path::Path};
 
 #[test]

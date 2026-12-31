@@ -10,7 +10,7 @@ def run(binary, directory, grid):
     fixture = Path(__file__).resolve().parents[1] / "tests/cosim/pmic/buck_ldo"
     directory.mkdir()
     stdout = check_output([
-        binary, "cosim", "--top", "buck_control", "--sv-backend", "icarus",
+        binary, "cosim", "--top", "buck_control", "--digital-backend", "icarus",
         "--netlist", fixture.with_suffix(".sp"), "--sv", fixture.with_suffix(".sv"),
         "--connect", fixture.with_suffix(".json"), "--wave-grid", grid,
         "--threads", "1", "--max-step", "20n", "--errpreset", "liberal", "--profile"

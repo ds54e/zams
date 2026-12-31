@@ -96,21 +96,51 @@ fn sim_profiles_condensation_only_when_timed() {
     let (_, disabled) = run(&["--profile", "--preset", "cx"]);
     let (profiled, log) = run(&["--profile", "--preset", "ax"]);
     assert_eq!(plain, profiled);
-    assert!(!quiet.contains("profile condense "));
-    assert!(!disabled.contains("profile condense "));
-    assert!(!log.contains("profile condense "));
-    for profile in [disabled, log] {
+    assert!(!quiet.contains("profile schur "), "{quiet}");
+    assert!(!disabled.contains("profile schur "), "{disabled}");
+    assert!(!log.contains("profile schur "), "{log}");
+
+    // A capacitor-only node takes the timed Schur path in the full solver.
+    bench.write(
+        "test.sp",
+        "Capacitive star
+V1 in 0 PWL(0 1 1n 2 2n 1)
+R1 in x0 1k
+C1 in a 2p
+C2 a 0 1p
+C3 a x0 1p
+C4 x0 0 1p
+.tran 10p 2n
+.end",
+    );
+    let (plain, quiet) = run(&["--preset", "cx"]);
+    let (profiled, timed) = run(&["--profile", "--preset", "cx"]);
+    assert_eq!(plain, profiled);
+    assert!(!quiet.contains("profile schur "), "{quiet}");
+    let seconds = |line: &str, field: &str| {
+        let value = line
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(field))
+            .unwrap_or_else(|| panic!("missing {field} in {line}"))
+            .parse::<f64>()
+            .unwrap();
+        assert!(value.is_finite() && value >= 0., "{line}");
+        value
+    };
+    let schur = timed
+        .lines()
+        .find(|line| line.starts_with("profile schur "))
+        .unwrap_or_else(|| panic!("missing Schur timings in {timed}"));
+    assert!(
+        seconds(schur, "reduce_s=") + seconds(schur, "expand_s=") > 0.,
+        "{schur}"
+    );
+    for profile in [disabled, log, timed] {
         assert!(profile.contains("profile solver step_ladder="), "{profile}");
         assert!(!profile.contains("condense="), "{profile}");
         let mut phases = 0;
         for line in profile.lines().filter(|s| s.starts_with("profile phase=")) {
-            let wall = line
-                .split_whitespace()
-                .find_map(|s| s.strip_prefix("wall_s="))
-                .unwrap()
-                .parse::<f64>()
-                .unwrap();
-            assert!(wall.is_finite() && wall >= 0.);
+            seconds(line, "wall_s=");
             phases += 1;
         }
         assert!(phases > 0);

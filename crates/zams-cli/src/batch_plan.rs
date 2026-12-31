@@ -23,6 +23,7 @@ mod bisection;
 mod control_vm;
 #[cfg(test)]
 pub(crate) mod snapshot;
+#[cfg(test)]
 mod snapshot_tests;
 pub(crate) use control_vm::{
     alter_args, alter_path, check_expression, check_vector_list, saved_vector, select_control,

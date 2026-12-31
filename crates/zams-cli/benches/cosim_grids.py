@@ -14,7 +14,7 @@ def measure(zams, bundle, work, name):
     models = bundle / "decks/ihp_sg13g2_lv_flat.mod"
     deck = deck.replace("@MODELS@", str(models)).replace("@DEVICES@", str(tests / "silicon_corpus/devices.inc"))
     (work / "dut.sp").write_text(deck)
-    common = [zams, "cosim", "--mode", "event", "--sv-backend", "icarus", "--profile",
+    common = [zams, "cosim", "--mode", "event", "--digital-backend", "icarus", "--profile",
               "--netlist", "dut.sp", "--osdi", bundle / "osdi/psp103.osdi", "--top", name,
               "--sv", fixtures / f"{name}.sv", "--connect", fixtures / f"{name}.json"]
     reference = None

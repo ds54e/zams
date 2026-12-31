@@ -64,7 +64,7 @@ impl<'a> Fixture<'a> {
         success(
             self.b.run(&[
                 "cosim",
-                "--sv-backend",
+                "--digital-backend",
                 "icarus",
                 "--mode",
                 mode,

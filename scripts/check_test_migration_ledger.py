@@ -105,6 +105,10 @@ def guards(attributes):
 def test_record(path, function, inherited, target=None, included=False, sound=False, paths=(), alias=None):
     attrs = function.attributes
     cfg = guards(inherited + function.inherited + attrs)
+    # rustc --test already sets cfg(test) for every test in this harness.
+    # Keep all other clauses, including any feature or platform restrictions.
+    if target and target.default_target and target.test_enabled and target.harness_enabled:
+        cfg = cfg - {frozenset({("test",)})}
     ignored = any(a and a[0] == "ignore" for a in attrs)
     behavior = tuple(a for a in attrs if a and a[0] not in ("doc", "allow", "cfg", "test"))
     return Test(path.as_posix(), function.modules, function.name, cfg, ignored, behavior,

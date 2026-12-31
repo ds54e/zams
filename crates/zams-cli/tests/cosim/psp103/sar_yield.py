@@ -72,13 +72,13 @@ def check(zams, bundle, xezim):
               "--probe", ",".join(f"d(trim[{i}])" for i in range(4))]
     mc = [zams, "mc", "--analysis", "cosim", "--source", "Voffset", "--mean", "0",
           "--sigma", "0.080", "--seed", "137", "--runs", str(RUNS), *common]
-    baseline = run([*mc, "--threads", "1", "--sv-backend", "icarus"], ".")
+    baseline = run([*mc, "--threads", "1", "--digital-backend", "icarus"], ".")
     for backend, binary in [("icarus", "iverilog"), ("xezim", xezim)]:
         for threads in [1, 20]:
             if backend == "icarus" and threads == 1:
                 continue
-            assert baseline == run([*mc, "--threads", str(threads), "--sv-backend", backend,
-                                    "--sv-bin", binary], "."), (backend, threads)
+            assert baseline == run([*mc, "--threads", str(threads), "--digital-backend", backend,
+                                    "--digital-bin", binary], "."), (backend, threads)
     rows = list(csv.DictReader(StringIO(baseline)))
     assert [int(r["run"]) for r in rows] == list(range(RUNS))
     for row in rows:
@@ -91,7 +91,7 @@ def check(zams, bundle, xezim):
             work = Path(tmp)
             dut = work / "dut.sp"
             dut.write_text(template.replace("Voffset offset 0 0", "Voffset offset 0 " + row["source_value"]))
-            cold = run([zams, "cosim", *common, "--threads", "1", "--sv-backend", "icarus"], work)
+            cold = run([zams, "cosim", *common, "--threads", "1", "--digital-backend", "icarus"], work)
             for key in ["committed_trajectory_hash", "event_log_hash"]:
                 assert f"{key}={row[key]}" in cold.splitlines(), (row["run"], key, cold)
             try:

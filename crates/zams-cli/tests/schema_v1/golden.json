@@ -234,7 +234,7 @@
   ],
   "cosim": [
     {
-      "argv": ["mc", "--analysis", "cosim", "--runs", "1", "--netlist", "sweep.sp", "--sv", "drive.sv", "--top", "drive", "--sv-backend", "icarus", "--sv-bin", "iverilog", "--connect", "map.json", "--probe", "v(out),r(level)"],
+      "argv": ["mc", "--analysis", "cosim", "--runs", "1", "--netlist", "sweep.sp", "--sv", "drive.sv", "--top", "drive", "--digital-backend", "icarus", "--digital-bin", "iverilog", "--connect", "map.json", "--probe", "v(out),r(level)"],
       "json": {
         "schema_version": 1,
         "columns": ["load", "run", "status", "v(out)", "r(level)", "vmax", "committed_trajectory_hash", "event_log_hash"],
@@ -246,7 +246,7 @@
     },
     {
       "argv": ["cosim", "--sweep", "--netlist", "sweep.sp", "--sv", "drive.sv", "--top", "drive",
-               "--sv-backend", "icarus", "--sv-bin", "iverilog", "--connect", "map.json", "--probe", "v(out),r(level)"],
+               "--digital-backend", "icarus", "--digital-bin", "iverilog", "--connect", "map.json", "--probe", "v(out),r(level)"],
       "json": {
         "schema_version": 1,
         "columns": ["load", "point", "v(out)", "r(level)", "vmax", "committed_trajectory_hash", "event_log_hash"],

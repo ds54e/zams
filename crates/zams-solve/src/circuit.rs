@@ -73,12 +73,12 @@ mod flux;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "circuit/schur.rs"]
 mod schur;
-use schur::reduced;
-use schur::lanczos3d::{Band, LanczosBlock, ModalPencil};
 use reduced::modal::{ModalOptions, ModalPassiveBlock};
 #[doc(hidden)]
 pub use reduced::PassiveSchur;
 pub(crate) use reduced::PASSIVE_BORDER_TAG;
+use schur::lanczos3d::{Band, LanczosBlock, ModalPencil};
+use schur::reduced;
 #[path = "tline.rs"]
 mod tline;
 use tline::Line;

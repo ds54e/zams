@@ -16,7 +16,7 @@ Run `zams <cmd> --help` for flags on any command, or inspect the offline transcr
 - [Models and PDKs](pdk.md) — Use built-in BSIM4, export passive RC or stage and qualify a kit.
 - [Co-simulation](cosim.md) — Connect HDL, map pins, choose a runner and restore a run.
 - [Co-simulation checks](cosim-checks.md) — Set timing limits, observe RTL, inspect supply rails and sample AC or loop gain.
-- [Integrations](integrations.md) — Run SPICE from C or Python and use Xschem, CACE, GTKWave or Surfer.
+- [Integrations](integrations.md) — Use Xschem, CACE, GTKWave or Surfer with Zams.
 
 ## Reference
 
@@ -33,5 +33,5 @@ Run `zams <cmd> --help` for flags on any command, or inspect the offline transcr
 
 ## Libraries and examples
 
-- [C99 and Python libraries (`libzams` / `pyzams`)](../tools/zams-capi/README.md)
+- [Legacy C99 and Python clients for an external `libzams` ABI 2 library](../tools/zams-capi/README.md)
 - [Standalone examples and characterization guides](../crates/zams-cli/examples/README.md)

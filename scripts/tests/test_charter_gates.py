@@ -364,6 +364,18 @@ class TestDispositions(GateTest):
         self.git("add", self.dest)
         self.invariants()
 
+    def test_move_into_test_module_preserves_harness_coverage(self):
+        dest = SOLVE + "regression.rs"
+        self.record(self.move.replace(self.dest, dest))
+        (self.repo / self.source).unlink()
+        self.write(dest, self.case)
+        self.write(LIB, "#[cfg(test)] mod regression;")
+        self.verify()
+        for guard in ("not(test)", "all(test, unix)", 'all(test, feature = "extra")'):
+            with self.subTest(guard=guard):
+                self.write(LIB, f"#[cfg({guard})] mod regression;")
+                self.verify("incompatible or reused move")
+
     def test_move_cannot_reuse_a_copy_or_narrow_coverage(self):
         self.record(self.move)
         self.write(self.dest, self.case)
