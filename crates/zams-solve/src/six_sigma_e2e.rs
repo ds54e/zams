@@ -1520,6 +1520,37 @@ M2 out minus 0 0 nm w=1u l=1u
     }
 
     #[test]
+    fn yield_saturated_buffer_tracks_the_internal_inverter_trip() -> Result<()> {
+        let deck = ".param vt=0.4
+.model n1 nmos level=1 vto={vt} kp=200u lambda=0.05
+.model n nmos level=1 vto=0.4 kp=200u lambda=0.05
+.model p pmos level=1 vto=-0.4 kp=100u lambda=0.05
+Vdd vdd 0 1.2
+Vin a 0 0.54
+Mn1 b a 0 0 n1 w=2u l=1u
+Mp1 b a vdd vdd p w=4u l=1u
+Mn2 c b 0 0 n w=2u l=1u
+Mp2 c b vdd vdd p w=4u l=1u
+.end";
+        // Equal overdrives put both nodes at half supply at vt = 0.28 V.
+        for sd in [0.020, 0.015, 0.010, 0.005, 0.018] {
+            for (node, spec) in [("b", Spec::Lower(0.6)), ("c", Spec::Upper(0.6))] {
+                let a = SixSigmaDesignAnalyzer::new(
+                    deck,
+                    &[("vt", Normal(sd))],
+                    &["vt"],
+                    Objective::Dc(node),
+                    spec,
+                )?;
+                let mpp = a.solve_mpp(a.nominal_design(), &config(1, 0))?;
+                assert!((mpp.u_star[0] + 0.12 / sd).abs() < 1e-9, "{mpp:?}");
+                assert!((mpp.grad_beta_wrt_p.unwrap()[0] * sd - 1.).abs() < 1e-10);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hot_mos_threshold_spread_matches_the_operating_point_limit() -> Result<()> {
         let deck = ".param vt=0.5
 V1 g 0 1

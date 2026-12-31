@@ -348,6 +348,37 @@ fn search(
     let mut step = point.step()?;
     let mut t = 1.;
     let mut nearest_failure: Option<Point> = None;
+    let min_fraction = 2_f64.powi(-24);
+    // On a saturated output even the shortest backtrack can be hundreds
+    // of sigma away. Expand along the projection from the probe scale
+    // instead. A bracket supplies a new tangent, not a stationarity test.
+    let mut fraction = cfg.start_radius / norm(&step);
+    if kind == SearchKind::Standalone
+        && point.state.g > 0.
+        && fraction > 0.
+        && fraction < min_fraction
+    {
+        while fraction < 1. {
+            let trial = evaluate(
+                point
+                    .u
+                    .iter()
+                    .zip(&step)
+                    .map(|(u, d)| u + fraction * d)
+                    .collect(),
+            )?;
+            if trial.state.g <= 0. {
+                let (_, start) = trial.crossing(nominal, cfg, evaluate)?;
+                nearest_failure = Some(trial);
+                if let Some(start) = start {
+                    point = start;
+                    step = point.step()?;
+                }
+                break;
+            }
+            fraction *= 2.;
+        }
+    }
     for iteration in 0..=cfg.max_iterations {
         let length = norm(&step);
         if length <= cfg.tolerance && point.beta > 0. {
@@ -366,7 +397,7 @@ fn search(
         }
         let mut outside = false;
         loop {
-            if t < 2_f64.powi(-24) {
+            if t < min_fraction {
                 let outcome = if outside {
                     SearchOutcome::OutsideRadius
                 } else {
