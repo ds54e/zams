@@ -786,6 +786,10 @@ impl Params {
             (_, v) if v.starts_with(['"', '\'']) => Ok(value),
             ("type", "n") => Ok("1".into()),
             ("type", "p") => Ok("-1".into()),
+            // Spectre tokenization can separate a function from its argument
+            // list. Keep the whole RHS together across SPICE model parsing,
+            // where a free parenthesized group starts another set of keys.
+            _ if value.contains('(') => Ok(format!("({})", expression(&value)?)),
             _ => expression(&value),
         }
     }
@@ -1722,7 +1726,7 @@ impl Declarations {
                 if *ty == "resistor" && params.0.keys().any(|k| k != "r" && k != "res") {
                     return Err("unsupported resistor model parameter, specify a nominal r".into());
                 }
-                spice(format!(".model {name} {kind} {}", params.render(false)?))
+                spice(format!(".model {name} {kind} {}", params.render(true)?))
             }
             ["model", name, ty, rest @ ..] => {
                 let mut p = Params::model(name, rest)?;
