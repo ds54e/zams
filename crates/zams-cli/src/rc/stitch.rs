@@ -848,11 +848,17 @@ fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<Matche
     // on a selected path. Keep unavailable entries to detect ambiguities.
     let mut masters = BTreeMap::new();
     let mut calls = BTreeMap::new();
+    let mut deferred = BTreeSet::new();
     let mut depth = 0usize;
     for (i, line) in lines.iter().enumerate() {
         let (cmd, args) = split(&line.text);
         let cmd = cmd.to_ascii_lowercase();
         match cmd.as_str() {
+            // Local includes are expanded when the wrapper is instantiated.
+            // Only scopes we rewrite need a fully visible body here.
+            ".lib" | ".inc" | ".include" if scope != 0 => {
+                deferred.insert(scope);
+            }
             ".alter" | ".lib" | ".inc" | ".include" => return Err(bad()),
             ".if" => {
                 // Replacement removes the device body, so its branch choices
@@ -939,6 +945,9 @@ fn match_scope(lines: &[SpiceLine], req: &Request, cell: &Cell) -> Result<Matche
         if scope != index {
             return Err(bad());
         }
+    }
+    if deferred.contains(&index) || chain.iter().any(|(scope, _)| deferred.contains(scope)) {
+        return Err(bad());
     }
     Ok(MatchedScope {
         index,

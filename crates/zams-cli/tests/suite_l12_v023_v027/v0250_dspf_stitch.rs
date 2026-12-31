@@ -712,6 +712,36 @@ fn cosim_and_mc_apply_the_same_stitch_as_the_include_card() {
 }
 
 #[test]
+fn issue_1544_stitch_keeps_the_model_include_in_a_child_wrapper() {
+    let model = ".model n nmos level=1 kp=100u vto=0.4";
+    let wrapper = ".subckt nfet d g s b w=1u l=1u
+.include card.inc
+m1 d g s b n w={w} l={l}
+.ends";
+    let deck = DECK
+        .replace(model, wrapper)
+        .replace("m1 y a 0 0 n ", "x1 y a 0 0 nfet ");
+    let c = Case::new(&deck);
+    c.write("card.inc", model);
+    c.write(
+        "x.dspf",
+        &DSPF.replace("M1", "X1").replace("0 0 n ", "0 0 nfet "),
+    );
+    let value = rows(&c.run(DC, 0))[0].at(0);
+    assert!((value - 0.64).abs() < 1e-6);
+    c.write(
+        "d.sp",
+        &deck.replace("x1 a y inv", ".dspf_include x.dspf inst=x1\nx1 a y inv"),
+    );
+    assert_eq!(rows(&c.run(&DC[..4], 0))[0].at(0), value);
+    c.write(
+        "d.sp",
+        &deck.replace(".subckt inv a y", ".subckt inv a y\n.inc card.inc"),
+    );
+    fails(&c, DC, 1);
+}
+
+#[test]
 fn stitch_only_restricts_conditions_that_can_change_the_target() {
     let c = Case::new(DECK);
     c.write("x.dspf", DSPF);
