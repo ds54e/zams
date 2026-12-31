@@ -352,7 +352,7 @@ impl Circuit {
         analysis: ConstraintAnalysis,
         clamps: &[Node],
     ) -> Result<Option<StructuralSingularity>> {
-        use crate::sparse_lu::{match_columns, CscPattern};
+        use crate::sparse_lu::{CscPattern, match_columns};
         // Read symbolic support only. A device can have a zero derivative at
         // this iterate and a nonzero one at the solution.
         let csc = if analysis == ConstraintAnalysis::Jump {
@@ -561,6 +561,17 @@ impl Circuit {
     /// Only a path to ground can change the component's total charge.
     pub(crate) fn uic_sources(&self) -> Result<UicSources> {
         self.projection_sources(VoltageProjection::Startup)
+    }
+
+    // A chain of independent sources can prescribe a plate voltage even
+    // when its own source has no ground terminal. Floating source trees
+    // still have a free common mode and must retain their total charge.
+    pub(crate) fn prescribed_charge_rows(&self) -> Result<Vec<bool>> {
+        let mut sources = self.uic_sources()?;
+        for i in sources.supernodes.into_iter().flatten() {
+            sources.released[i] = false;
+        }
+        Ok(sources.released)
     }
 
     pub(crate) fn voltage_jump_sources(&self) -> Result<UicSources> {
@@ -1196,10 +1207,11 @@ mod tests {
             if initial == 0.5 {
                 assert!((sim?.voltage(out) - 0.5).abs() < 1e-12);
             } else {
-                assert!(sim
-                    .unwrap_err()
-                    .to_string()
-                    .contains("initial condition out"));
+                assert!(
+                    sim.unwrap_err()
+                        .to_string()
+                        .contains("initial condition out")
+                );
             }
         }
         Ok(())
