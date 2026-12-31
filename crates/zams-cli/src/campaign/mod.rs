@@ -129,7 +129,7 @@ fn only_lock(dir: &Path) -> io::Result<bool> {
         && entries.next().transpose()?.is_none())
 }
 
-fn manifest(fp: &CampaignFingerprint, points: &[PointFingerprint]) -> String {
+pub(crate) fn manifest(fp: &CampaignFingerprint, points: &[PointFingerprint]) -> String {
     let points = points
         .iter()
         .map(|p| format!(r#""{}""#, p.hex()))

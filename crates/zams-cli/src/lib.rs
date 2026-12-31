@@ -356,6 +356,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
+        Some("campaign") => analysis::campaign::run(false, args),
         Some("yield" | "six-sigma") => yield_signoff::run(args),
         Some("fork") => fork_study::run(args.as_slice()),
         Some("fom") => analog_fom::run(args.as_slice()),

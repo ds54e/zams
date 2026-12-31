@@ -2,6 +2,7 @@
 use super::super::mc::summary::Limit;
 use super::*;
 use crate::{spectre::statistics::normal::survival, Exit};
+use zams_cli::campaign::LedgerReader;
 use zams_solve::high_sigma::beta;
 
 pub(super) struct Rule {
@@ -153,22 +154,27 @@ impl Rule {
         }
     }
 
-    pub fn run(
+    pub(super) fn prefixes(&self, points: usize) -> impl Iterator<Item = u64> {
+        self.looks(points).into_iter().map(|look| look.n)
+    }
+
+    // Both live and merged campaigns spend alpha across the full matrix.
+    // Shards capture to n_max so every possible global prefix is available.
+    pub(super) fn run<T>(
         &self,
-        ledger: &mut Campaign,
-        points: &[Point],
-        metrics: &[String],
-        threads: usize,
+        source: &mut T,
+        points: usize,
         limits: &[Limit],
+        mut prefix: impl FnMut(&mut T, u64, bool) -> Result<&LedgerReader>,
     ) -> Result<(u64, String)> {
-        let mut decisions = vec![None; points.len()];
+        let mut decisions = vec![None; points];
         let mut stop = 0;
-        for look in self.looks(points.len()) {
+        for look in self.looks(points) {
             let n = look.n;
-            solve(ledger, points, metrics, n, threads, stop == 0)?;
+            let reader = prefix(source, n, stop == 0)?;
             stop = n;
-            let mut counts = vec![(0, 0); points.len()];
-            for row in ledger.reader().collect_ordered() {
+            let mut counts = vec![(0, 0); points];
+            for row in reader.collect_ordered() {
                 if row.trial_index >= n {
                     continue;
                 }

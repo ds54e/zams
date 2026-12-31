@@ -853,3 +853,271 @@ R1 a 0 1k
         assert!((sigma / thermal - 1.).abs() < 0.2, "{sigma}");
     }
 }
+
+fn shard_fixture() -> Case {
+    let c = Case::new();
+    c.write("ss.inc", ".param shift=-0.1\n");
+    c.write("ff.inc", ".param shift=0.1\n");
+    c.write(
+        "draws.sp",
+        "* shard campaign
+.param supply=1 delta=agauss(0,0.01,1)
+V1 out 0 {supply+shift+temper/1k+delta}
+R1 out 0 1k
+.op
+.end\n",
+    );
+    c
+}
+
+const MATRIX: &[&str] = &[
+    "--netlist",
+    "draws.sp",
+    "--analysis",
+    "dc",
+    "--probe",
+    "v(out)",
+    "--corner",
+    "ss=ss.inc",
+    "--corner",
+    "ff=ff.inc",
+    "--set",
+    "supply=1.2,1",
+    "--temp",
+    "27,-40",
+    "--seed",
+    "29",
+    "--runs",
+    "19",
+];
+
+#[test]
+fn campaign_shards_preserve_every_trial_word_and_canonical_reports() {
+    let c = shard_fixture();
+    let run = |dir: &str, threads: &str, extra: &[&str]| {
+        c.run(
+            &[
+                &["campaign"][..],
+                MATRIX,
+                &[
+                    "--spec",
+                    "v(out) > 0.7",
+                    "--threads",
+                    threads,
+                    "--campaign",
+                    dir,
+                ],
+                extra,
+            ]
+            .concat(),
+            0,
+        )
+    };
+    let full = run("full", "1", &[]);
+    for m in [1, 3, 4, 10] {
+        let root = format!("parts-{m}");
+        let mut files = Vec::new();
+        for k in 1..=m {
+            let dir = format!("{root}/{k}");
+            let part = format!("{k}/{m}");
+            let text = run(&dir, ["1", "4", "8"][(k - 1) % 3], &["--shard", &part]);
+            let doc = json::parse(&text);
+            let summary = &doc["summary"];
+            assert_eq!(summary["shard_index"].number(), k as f64);
+            assert_eq!(summary["shard_count"].number(), m as f64);
+            assert_eq!(summary["total_cases"].number(), 8.);
+            assert!(summary["global_case_indices"]
+                .array()
+                .iter()
+                .map(|j| j.number() as usize)
+                .eq((k - 1..8).step_by(m)));
+            if k > 8 {
+                assert_eq!(
+                    fs::metadata(c.0.join(&dir).join("trials.zlg"))
+                        .unwrap()
+                        .len(),
+                    40
+                );
+            }
+            files.push(format!("{dir}/shard.json"));
+        }
+        let dir = format!("merged-{m}");
+        let mut args = vec!["campaign", "--campaign", &dir, "--merge-shards"];
+        if m == 3 {
+            args.extend(files.iter().rev().map(String::as_str));
+        } else {
+            args.push(&root);
+        }
+        assert_eq!(c.run(&args, 0), full);
+        // Serial full and canonical merged ledgers must match down to the
+        // padded trial words, frame indices, checksums and fingerprint.
+        for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
+            assert_eq!(
+                fs::read(c.0.join(&dir).join(file)).unwrap(),
+                fs::read(c.0.join("full").join(file)).unwrap(),
+                "{m}: {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn campaign_shards_reject_invalid_incomplete_or_inconsistent_inputs() {
+    let c = shard_fixture();
+    for bad in ["0/3", "4/3", "1/0", "abc", "-1/2", "1/2/3", "1/2.5"] {
+        c.reject(&["campaign", "--shard", bad], 2, "--shard");
+    }
+    c.reject(&["campaign", "--shard"], 2, "--shard");
+    c.reject(&["campaign", "--merge-shards"], 2, "--merge-shards");
+    let run = |dir: &str, part: &str, extra: &[&str]| {
+        c.run(
+            &[
+                &["study", "mc"][..],
+                MATRIX,
+                &["--campaign", dir, "--shard", part],
+                extra,
+            ]
+            .concat(),
+            0,
+        )
+    };
+    run("a", "1/3", &[]);
+    run("b", "2/3", &[]);
+    run("c", "3/3", &[]);
+    run("other", "2/3", &["--spec", "v(out) > 0"]);
+    run("four", "2/4", &[]);
+    c.write("ff.inc", ".param shift=0.125\n");
+    run("changed", "2/3", &[]);
+    let reject = |paths: &[&str], message| {
+        let args = [
+            &["study", "mc", "--campaign", "out", "--merge-shards"][..],
+            paths,
+        ]
+        .concat();
+        c.reject(&args, 3, message);
+        assert!(!c.0.join("out").exists());
+    };
+    reject(&["a", "c"], "missing shard 2/3");
+    reject(&["a", "a", "c"], "duplicate shard 1/3");
+    reject(&["a", "four", "c"], "shard_count");
+    reject(&["a", "other", "c"], "fingerprint");
+    reject(&["a", "changed", "c"], "fingerprint");
+    let saved = c.read("b/shard.json");
+    c.write("b/shard.json", &saved.replace("[1, 4, 7]", "[0, 4, 7]"));
+    reject(&["a", "b", "c"], "global_case_indices");
+    c.write("b/shard.json", &saved);
+    let path = c.0.join("b/trials.zlg");
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..40]).unwrap();
+    reject(&["a", "b", "c"], "missing or unexpected shard chunks");
+    fs::write(&path, [&bytes[..], &bytes[40..]].concat()).unwrap();
+    reject(&["a", "b", "c"], "duplicate shard record");
+}
+
+#[test]
+fn campaign_shards_reproduce_failed_checks_after_removing_inputs() {
+    let c = shard_fixture();
+    let invoke = |args: &[&str], code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args(["study", "mc", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        out.stdout
+    };
+    let trial = |dir: &str, extra: &[&str], code| {
+        invoke(
+            &[MATRIX, &["--spec", "v(out) > 2", "--campaign", dir], extra].concat(),
+            code,
+        )
+    };
+    let full = trial("full", &[], 1);
+    trial("p", &["--shard", "1/2"], 0);
+    trial("q", &["--shard", "2/2"], 0);
+    fs::remove_file(c.0.join("draws.sp")).unwrap();
+    assert_eq!(invoke(&["--merge-shards", "q", "p"], 1), full);
+}
+
+#[test]
+fn campaign_shards_use_the_global_stopping_look_and_high_sigma_proposals() {
+    let c = Case::new();
+    c.write(
+        "normal.sp",
+        "normal\nV1 out 0 {agauss(0,1,1)}\nR1 out 0 1k\n.end\n",
+    );
+    for (name, options) in [
+        (
+            "early",
+            &["--auto-stop", "--min-yield", "0.5", "--rank-top-k", "2"][..],
+        ),
+        ("rare", &["--high-sigma"][..]),
+        ("scaled", &["--scaled-sigma"][..]),
+    ] {
+        let run = |dir: &str, extra: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&c.0)
+                .args([
+                    "campaign",
+                    "--json",
+                    "--analysis",
+                    "dc",
+                    "--probe",
+                    "v(out)",
+                    "--netlist",
+                    "normal.sp",
+                    "--runs",
+                    "128",
+                    "--temp",
+                    "27,-40,77",
+                    "--seed",
+                    "34",
+                    "--spec",
+                    "v(out) < 6",
+                    "--campaign",
+                    dir,
+                ])
+                .args(options)
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        let full = run(name, &["--threads", "1"]);
+        assert!(matches!(full.status.code(), Some(0 | 5)), "{full:?}");
+        if name == "early" {
+            let report = json::parse(std::str::from_utf8(&full.stdout).unwrap());
+            assert_eq!(report["summary"]["runs"].number(), 64.);
+        }
+        let root = format!("{name}-parts");
+        for k in 1..=2 {
+            let part = run(
+                &format!("{root}/{k}"),
+                &["--shard", &format!("{k}/2"), "--threads", "4"],
+            );
+            assert!(part.status.success(), "{part:?}");
+        }
+        let out = format!("{name}-merged");
+        let merged = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&c.0)
+            .args([
+                "campaign",
+                "--json",
+                "--merge-shards",
+                &root,
+                "--campaign",
+                &out,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(merged.status, full.status, "{merged:?}");
+        assert_eq!(merged.stdout, full.stdout);
+        for file in ["campaign.json", "report.json", "report.csv", "trials.zlg"] {
+            assert_eq!(
+                fs::read(c.0.join(&out).join(file)).unwrap(),
+                fs::read(c.0.join(name).join(file)).unwrap(),
+                "{name}: {file}"
+            );
+        }
+    }
+}

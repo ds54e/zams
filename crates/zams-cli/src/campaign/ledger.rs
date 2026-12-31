@@ -74,7 +74,46 @@ impl LedgerReader {
         let mut header = MAGIC_VERSION.to_vec();
         header.extend(fp.digest());
         let file = File::open(dir.join("trials.zlg"))?;
-        Ok(replay(&file, false, &header, points, fp.metric_names.len())?.0)
+        Ok(replay(
+            &file,
+            Replay::ReadOnly,
+            &header,
+            points,
+            fp.metric_names.len(),
+        )?
+        .0)
+    }
+
+    /// Shards have a fixed matrix and budget. Neither stale generations nor
+    /// duplicate frames (even byte-equal ones) belong to a completed shard.
+    pub(crate) fn add_shard(
+        &mut self,
+        dir: &Path,
+        fp: &CampaignFingerprint,
+        points: &[PointFingerprint],
+        expected: impl Iterator<Item = (u32, u32)>,
+    ) -> Result<()> {
+        let mut header = MAGIC_VERSION.to_vec();
+        header.extend(fp.digest());
+        let file = crate::source_text::open_input_file(&dir.join("trials.zlg"))?;
+        let (part, _) = replay(&file, Replay::Shard, &header, points, fp.metric_names.len())?;
+        if !part.chunks.keys().copied().eq(expected) {
+            return Err(CampaignError::InvalidChunk(
+                "missing or unexpected shard chunks",
+            ));
+        }
+        for (key, trials) in part.chunks {
+            if self.chunks.insert(key, trials).is_some() {
+                return Err(CampaignError::InvalidChunk("overlapping shard chunks"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ordered_chunks(&self) -> impl Iterator<Item = (u32, u32, &[Trial])> {
+        self.chunks
+            .iter()
+            .map(|(&(i, id), trials)| (i, id, trials.as_slice()))
     }
 
     pub fn chunk(&self, point_index: u32, chunk_id: u32) -> Option<&[Trial]> {
@@ -260,11 +299,18 @@ fn contains_later_record(bytes: &[u8]) -> bool {
         })
 }
 
+#[derive(PartialEq)]
+enum Replay {
+    Recover,
+    ReadOnly,
+    Shard,
+}
+
 /// Do not mutate the file until the entire preceding history has passed
 /// framing, checksum and duplicate checks.
 fn replay(
     file: &File,
-    recover: bool,
+    mode: Replay,
     header: &[u8],
     points: &[PointFingerprint],
     metrics: usize,
@@ -326,6 +372,11 @@ fn replay(
         let point = points
             .get(chunk.index as usize)
             .ok_or_else(|| corrupt("unknown point index"))?;
+        if mode == Replay::Shard
+            && (point.digest() != chunk.point || reader.chunks.contains_key(&key))
+        {
+            return Err(corrupt("mismatched or duplicate shard record"));
+        }
         if point.digest() == chunk.point {
             if reader
                 .chunk(chunk.index, chunk.id)
@@ -348,7 +399,7 @@ fn replay(
         offset += len as u64;
     }
     if offset != size {
-        if !recover {
+        if mode != Replay::Recover {
             return Err(CampaignError::Corrupt {
                 offset,
                 reason: "incomplete tail in read-only campaign".into(),
@@ -419,7 +470,7 @@ impl Writer {
             // Windows requires write access to truncate a torn tail. The caller
             // holds the campaign lock across recovery and the append-only reopen.
             let recovery_file = OpenOptions::new().read(true).write(true).open(path)?;
-            replay(&recovery_file, true, &header, points, metrics)?
+            replay(&recovery_file, Replay::Recover, &header, points, metrics)?
         } else {
             (LedgerReader::default(), 0)
         };
