@@ -548,6 +548,9 @@ pub(crate) fn sample_hierarchy<'a>(
         pending_network: layout.network.as_deref(),
         ..Default::default()
     };
+    root.parameter_temp = coordinates.contains_key("temp")
+        && root.params.spice_temp(expansion.spectre_hierarchy.as_ref())
+        && layout.selects_temp_parameter();
     let mut out = Vec::new();
     expansion.render(&root, &[], Scope::point(coordinates), &mut out)?;
     if let Some(pins) = expansion.pins.take() {

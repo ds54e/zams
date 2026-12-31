@@ -3236,6 +3236,29 @@ V3 c 0 {{x}}
 }
 
 #[test]
+fn guarded_mixed_sweep_selects_the_explicit_temp_parameter() {
+    let deck = Deck::new(
+        "simulator lang=spectre
+Rz (z 0) resistor r=1k
+simulator lang=spice
+.param temp=3
+V1 a 0 {temp}
+V2 b 0 {temper}
+.if (temp==3)
+V3 c 0 1
+.else
+V3 c 0 2
+.endif
+.step param temp list 3 4
+.op",
+    );
+    let csv = deck.deterministic_sweep("dc", "v(a),v(b),v(c)");
+    assert_eq!(column(&csv, "v(a)"), [3., 4.], "{csv}");
+    assert_eq!(column(&csv, "v(b)"), [27., 27.], "{csv}");
+    assert_eq!(column(&csv, "v(c)"), [1., 2.], "{csv}");
+}
+
+#[test]
 fn issue_1879_spectre_alter_supersedes_scalar_temp_for_later_analyses() {
     let deck = Deck::new(
         "simulator lang=spectre

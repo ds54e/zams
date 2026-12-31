@@ -388,6 +388,7 @@ pub(super) fn select_spectre(
     crate::spectre::expression_temperatures(&mut root.params.defs, None);
     let replay = Replay::new(layout);
     let spice_temp = root.params.spice_temp(Some(&replay));
+    root.parameter_temp = spice_temp && grid.explicit_temp;
     let mut expansion = Expansion {
         spectre_hierarchy: Some(replay),
         ..Default::default()
@@ -396,7 +397,7 @@ pub(super) fn select_spectre(
         let Some(run) = parent(index)? else { continue };
         let mut coordinates = grid.spectre_coordinates(index, Env::new())?;
         coordinates.retain(|name, _| !grid.source_steps.contains(name));
-        if let Some(&t) = coordinates.get("temp") {
+        if let Some(&t) = coordinates.get("temp").filter(|_| !root.parameter_temp) {
             coordinates.insert("temper".into(), t);
             if spice_temp {
                 coordinates.remove("temp");
@@ -11986,7 +11987,7 @@ impl<'a> Expansion<'a> {
             // A swept temp replaces the option. Otherwise an authored temp
             // must not capture temper, even when selected by a later guard.
             defs.entry("temper".into()).or_insert_with(|| {
-                if scope.overrides.contains_key("temp") {
+                if !b.parameter_temp && scope.overrides.contains_key("temp") {
                     "temp".into()
                 } else {
                     ambient.into()
@@ -12236,7 +12237,11 @@ impl<'a> Expansion<'a> {
             replay.swept_temperature = if implicit_temper {
                 swept_spice_temperature(b, &scope.overrides)
             } else {
-                scope.overrides.get("temp").copied()
+                scope
+                    .overrides
+                    .get("temp")
+                    .filter(|_| !b.parameter_temp)
+                    .copied()
             };
             if !b.params.defs.contains_key("temp") {
                 if let Some(temp) = replay.swept_temperature {

@@ -1219,6 +1219,19 @@ pub(crate) struct Hierarchy {
 }
 
 impl Hierarchy {
+    // The translated hierarchy holds .spectre_card indices in place of
+    // step cards. Recover the target from the original top-level cards.
+    pub(crate) fn selects_temp_parameter(&self) -> bool {
+        let mut scope = super::sweep::ScopeDepth::default();
+        self.cards.iter().any(|line| {
+            let (cmd, args) = split(&line.text);
+            scope.top_level(line)
+                && line.spice
+                && cmd.eq_ignore_ascii_case(".step")
+                && front::step_header(args).is_some_and(|step| step.selects_temp_parameter())
+        })
+    }
+
     pub(super) fn has_spice_draws(&self) -> bool {
         self.lines.iter().any(|line| {
             let (cmd, args) = split(&line.text);
