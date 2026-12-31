@@ -151,6 +151,14 @@ class PackOpusAudit(unittest.TestCase):
                       'checksum = "' + "0" * 64 + '"\n')
         self.pack(head=self.commit(), error="Cargo.lock")
 
+    def test_lock_size_must_match_workspace_roster(self):
+        lock = self.repo / "Cargo.lock"
+        legacy = lock.read_bytes()
+        current = (ROOT / "Cargo.lock").read_bytes()
+        for invalid in (legacy + b"\n" * 5, current.replace(b'zams-pattern', b'zams-api')):
+            lock.write_bytes(invalid)
+            self.pack(head=self.commit(), error="head Cargo.lock")
+
     def test_sealed_document(self):
         with (self.repo / "docs/status.md").open("a") as out:
             out.write("\nseed\n")

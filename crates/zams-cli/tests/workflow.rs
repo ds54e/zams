@@ -5530,14 +5530,19 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     let (before_publish, publish) = release.split_once("\n  publish:\n").unwrap();
     let (before_verify, verify) = before_publish.split_once("\n  verify:\n").unwrap();
     let (build, smoke) = before_verify.split_once("\n  linux-smoke:\n").unwrap();
-    let (build, package) = build.split_once("\n  package-cosim-runners:\n").unwrap();
+    let (producers, package) = build.split_once("\n  package-cosim-runners:\n").unwrap();
+    let (build, promote) = producers.split_once("\n  promote-fetch:\n").unwrap();
     assert!(build.contains("on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"));
     assert!(build.contains("github.repository == 'ds54e/zams'"));
     assert!(!before_publish.contains("contents: write"));
     assert!(!before_publish.contains("gh release"));
     assert!(!before_publish.contains("secrets."));
-    assert!(verify.contains("needs: [preflight, build, package-cosim-runners, linux-smoke]"));
-    assert!(!verify.contains("if:"));
+    assert!(verify.starts_with(concat!(
+        "    needs: [preflight, package-cosim-runners, linux-smoke]\n",
+        "    if: >-\n",
+        "      !cancelled() && needs.preflight.result == 'success' &&\n",
+        "      needs.package-cosim-runners.result == 'success' && needs.linux-smoke.result == 'success'\n"
+    )));
     let (download, archive_checks) = verify.split_once("      - &verify-archives\n").unwrap();
     assert!(
         download.contains("      - &download-archives\n        uses: actions/download-artifact@")
@@ -5585,28 +5590,48 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             actions.push(action);
         }
     }
-    assert_eq!(
-        actions,
-        [
-            "actions/checkout",
-            "actions/checkout",
-            "actions/upload-artifact",
-            "actions/upload-artifact",
-            "actions/upload-artifact",
-            "actions/checkout",
-            "actions/download-artifact",
-            "actions/download-artifact",
-            "actions/upload-artifact",
-            "actions/download-artifact",
-            "actions/download-artifact",
-            "actions/download-artifact",
-            "actions/checkout"
-        ]
-    );
+    let mut expected = vec![
+        "actions/checkout",
+        "actions/checkout",
+        "actions/upload-artifact",
+        "actions/upload-artifact",
+        "actions/upload-artifact",
+        "actions/checkout",
+    ];
+    // Promotion mirrors two OSDI smoke fixtures, four CLIs and six runner inputs.
+    expected.extend(["actions/upload-artifact"; 12]);
+    expected.extend([
+        "actions/checkout",
+        "actions/download-artifact",
+        "actions/download-artifact",
+        "actions/upload-artifact",
+        "actions/download-artifact",
+        "actions/download-artifact",
+        "actions/download-artifact",
+        "actions/checkout",
+    ]);
+    assert_eq!(actions, expected);
     assert!(build.contains("needs: preflight"));
     assert!(build.contains("actions/workflows/public-ci.yml/runs?head_sha="));
     assert!(build.contains("package: [cli, cosim-veryl, cosim-celox]"));
-    assert!(package.contains("needs: [preflight, build]"));
+    assert!(build.contains("if: github.event_name == 'push' || inputs.promote_dry_run_id == ''"));
+    assert!(promote.starts_with(concat!(
+        "    needs: preflight\n",
+        "    if: github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != ''\n"
+    )));
+    let (before_upload, _) = promote
+        .split_once("uses: actions/upload-artifact@")
+        .unwrap();
+    assert!(before_upload.contains("run: python3 scripts/verify_release_promotion.py"));
+    for job in [package, smoke] {
+        assert!(job.contains("needs: [preflight, build, promote-fetch]"));
+    }
+    assert!(package.contains(concat!(
+        "if: &inputs-ready >-\n",
+        "      !cancelled() && needs.preflight.result == 'success' &&\n",
+        "      ((needs.build.result == 'success' && needs.promote-fetch.result == 'skipped' && inputs.promote_dry_run_id == '') ||\n",
+        "       (needs.build.result == 'skipped' && needs.promote-fetch.result == 'success' && inputs.promote_dry_run_id != ''))\n"
+    )));
     for backend in ["veryl", "celox"] {
         assert!(package.contains(&format!("name: intermediate-cosim-{backend}-")));
     }
@@ -5626,12 +5651,12 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
     assert!(checks.contains("--version") && checks.contains(&format!(r#""$bin" {DIVIDER_SMOKE}"#)));
     assert!(checks.contains("scripts/archive_smoke.py --zams"));
     assert!(checks.contains("ZAMS_BIN=") && checks.contains("./scripts/check_docs.sh"));
-    assert!(smoke.contains("needs: [preflight, build]"));
+    assert!(smoke.contains("if: *inputs-ready"));
     for image in ["almalinux:8", "ubuntu:22.04", "debian:12", "almalinux:9"] {
         assert!(smoke.contains(image));
     }
     assert!(smoke.contains("./zams pdk inspect --osdi ./resistor.osdi"));
-    for job in [build, package, smoke, verify, publish] {
+    for job in [build, promote, package, smoke, verify, publish] {
         assert!(job.contains("RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}"));
     }
     for marker in [
@@ -5647,9 +5672,12 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
             "{marker}"
         );
     }
-    assert!(
-        publish.starts_with("    if: github.event_name == 'push' && github.ref_type == 'tag'\n")
-    );
+    assert!(publish.starts_with(concat!(
+        "    if: >-\n",
+        "      !cancelled() && needs.preflight.result == 'success' && needs.verify.result == 'success' &&\n",
+        "      ((github.event_name == 'push' && github.ref_type == 'tag') ||\n",
+        "       (github.event_name == 'workflow_dispatch' && inputs.promote_dry_run_id != '' && inputs.promote_tag != ''))\n"
+    )));
     assert!(publish.contains("needs: [preflight, verify]"));
     assert!(publish.contains("permissions:\n      contents: write"));
     let (before_upload, upload) = publish
@@ -5657,6 +5685,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         .unwrap();
     let (before_signing, _) = before_upload.split_once("secrets.").unwrap();
     assert!(before_signing.contains("      - *download-archives\n      - *verify-archives\n"));
+    assert!(before_upload.trim_end().ends_with("check_promotion_refs"));
     assert!(upload.contains("--draft --verify-tag --notes-file .github/release-notes/v${VER}.md"));
     assert!(!upload.contains("--generate-notes"));
     let (_, downloaded) = upload
@@ -5667,6 +5696,7 @@ fn release_workflow_verifies_both_linux_archives_before_publication() {
         .unwrap();
     assert!(verified.contains(r#"cmp dist/SHA256SUMS "$downloaded/SHA256SUMS""#));
     assert!(verified.contains("sha256sum --check --strict SHA256SUMS"));
+    assert!(verified.trim_end().ends_with("check_promotion_refs"));
     assert!(publish.contains("--draft=false"));
 }
 
