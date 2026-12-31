@@ -46,7 +46,14 @@ pub fn handles(args: &[String]) -> bool {
             || deck_name(first)
             || matches!(
                 first.as_str(),
-                "--accuracy" | "-b" | "--batch" | "-r" | "-o" | "--out" | "--json"
+                "--strict-dc-float"
+                    | "--accuracy"
+                    | "-b"
+                    | "--batch"
+                    | "-r"
+                    | "-o"
+                    | "--out"
+                    | "--json"
             )
             || first.starts_with("--out=")
             || first.starts_with("-o"))
@@ -82,9 +89,9 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg {
                 "-b" | "--batch" => self.batch = true,
-                "--ngspice-compat" => {
+                "--ngspice-compat" | "--strict-dc-float" => {
                     if self.overrides.insert(arg.into(), "on".into()).is_some() {
-                        return Err("duplicate --ngspice-compat".into());
+                        return Err(format!("duplicate {arg}").into());
                     }
                 }
                 "--json" => self.json = true,
@@ -1834,6 +1841,12 @@ impl BatchPlan {
                     }
                 }
                 *failure = Exit::Exec;
+                deck.plan_floats(
+                    &mut circuit,
+                    kind,
+                    &self.flags,
+                    step.writes.iter().map(|w| &w.request),
+                )?;
                 let readings = solve(
                     &deck,
                     circuit,

@@ -66,7 +66,7 @@ pub(super) fn bind(
             _ => false,
         };
         visit_model_params(raw, |k, expr| {
-            let x = model_value(&expr.join(" "), k)?;
+            let x = model_value(zams_solve::ModelToken::lex(&expr.join(" ")).text(), k)?;
             match k.to_ascii_lowercase().as_str() {
                 "it" => threshold = x,
                 "ih" => hysteresis = x,

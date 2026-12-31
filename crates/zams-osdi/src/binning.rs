@@ -82,6 +82,14 @@ fn covers(x: f64, lo: f64, hi: f64) -> bool {
     (x >= lo || at(x, lo)) && (x <= hi || at(x, hi))
 }
 
+/// ngspice-47 INPgetModBin accepts distances strictly below one nanometre
+/// from either edge. Use only for an unambiguous BSIM3 gap, after the
+/// ordinary selection so adjacent bins keep their exact ownership.
+pub fn bsim3_edge_match([lmin, lmax, wmin, wmax]: [f64; 4], l: f64, w: f64) -> bool {
+    let near = |x: f64, lo: f64, hi: f64| x > 0. && lo - x < 1e-9 && x - hi < 1e-9;
+    near(l, lmin, lmax) && near(w, wmin, wmax)
+}
+
 /// Select a visible model by scaled length and width in metres. Lower edges
 /// are inclusive. Upper edges are inclusive unless another bin covers the
 /// point beyond that edge. At the deepest matching scope, overlaps report

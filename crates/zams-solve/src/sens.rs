@@ -937,7 +937,7 @@ impl<const EXTRAPOLATE: bool> ParameterStencil<EXTRAPOLATE> {
             let arena = match scope {
                 ParamScope::Instance => {
                     let mut side = base.clone();
-                    side.instance.push((axis.into(), v));
+                    side.instance.make_mut().push((axis.into(), v));
                     side.build()?
                 }
                 ParamScope::Model => {

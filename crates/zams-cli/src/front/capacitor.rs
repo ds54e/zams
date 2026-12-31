@@ -15,16 +15,6 @@ pub(super) struct Geometry {
     ic: Option<f64>,
 }
 
-pub(super) fn model_field(field: &str) -> Result<&str> {
-    Ok(match field {
-        "cox" => "cj",
-        "capsw" => "cjsw",
-        "w" => "defw",
-        "cap" | "cj" | "cjsw" | "tc1" | "tc2" | "tnom" | "defw" | "short" | "narrow" => field,
-        _ => return Err(format!("unsupported capacitor model parameter {field}").into()),
-    })
-}
-
 // A positional capacitance may appear on either side of the model name.
 pub(super) fn instance_override(
     fields: &mut Vec<&str>,

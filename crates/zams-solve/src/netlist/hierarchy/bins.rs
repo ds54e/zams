@@ -2,7 +2,7 @@
 use super::{error, ModelBinding, ModelCard, Result, Scope};
 use crate::circuit::Bsim;
 use std::collections::BTreeMap;
-use zams_osdi::binning::{select_bin, BinBounds, ModelBin};
+use zams_osdi::binning::{bsim3_edge_match, select_bin, BinBounds, BinError, ModelBin};
 
 pub(in crate::netlist) fn base_name(name: &str) -> Option<&str> {
     let (base, suffix) = name.rsplit_once('.')?;
@@ -14,7 +14,7 @@ pub(in crate::netlist) fn base_name(name: &str) -> Option<&str> {
 pub(super) struct Bin {
     name: String,
     bounds: BinBounds,
-    bsim4: bool,
+    bsim: Option<Bsim>,
     cmg: bool,
     scaled: bool,
 }
@@ -25,7 +25,7 @@ impl Bin {
             name: binding.name.clone(),
             bounds,
             cmg: card.model_type.eq_ignore_ascii_case("bsimcmg_va"),
-            bsim4: Bsim::from_card(&card.model_type, &card.numeric) == Some(Bsim::Bsim4),
+            bsim: Bsim::from_card(&card.model_type, &card.numeric),
             scaled: binding.scaled,
         }
     }
@@ -121,7 +121,11 @@ impl BinFamily {
             let nf = super::super::number(nf)?;
             crate::device::positive_parameter(base, "nf", nf)?;
             // Use only visible members, including replacements in child scopes.
-            if self.bins.values().all(|(_, bin)| bin.bsim4) {
+            if self
+                .bins
+                .values()
+                .all(|(_, bin)| bin.bsim == Some(Bsim::Bsim4))
+            {
                 if nf.fract() != 0. {
                     return Err(error(format!("expected integer nf for {base}, got {nf}")));
                 }
@@ -139,8 +143,20 @@ impl BinFamily {
             bounds: bin.bounds,
             depth: *depth,
         });
-        let selected =
-            select_bin(bins, l, w).map_err(|e| error(format!("{e} for {base} at L={l} W={w}")))?;
+        let selected = select_bin(bins, l, w)
+            .or_else(|e| {
+                if e == BinError::Gap {
+                    let mut nearby = self.bins.values().filter(|(_, bin)| {
+                        bin.bsim == Some(Bsim::Bsim3)
+                            && bsim3_edge_match(bin.bounds.as_array(), l, w)
+                    });
+                    if let (Some((_, bin)), None) = (nearby.next(), nearby.next()) {
+                        return Ok(bin.name.as_str());
+                    }
+                }
+                Err(e)
+            })
+            .map_err(|e| error(format!("{e} for {base} at L={l} W={w}")))?;
         // Level cards apply the deck scale at setup. A native member of
         // a mixed family expects SI geometry, with total W independent of NF.
         let factor = if scaled
@@ -330,7 +346,7 @@ mod tests {
                 name,
                 Some(Bin {
                     name: name.into(),
-                    bsim4: false,
+                    bsim: None,
                     cmg: false,
                     scaled: false,
                     bounds: BinBounds::new(length.start, length.end, width.start, width.end)

@@ -17,6 +17,7 @@ mod model_pool;
 use bins::{Bin, BinFamily};
 use expansion::{Compiler, Paths};
 pub(super) use expansion::{ElementView, Expansion};
+pub(super) use model_pool::compact_model;
 use model_pool::ModelPool;
 
 // Reading and dropping nested definitions uses the worker stack. Instance
@@ -2174,16 +2175,6 @@ fn primitive_card(card: &Card) -> bool {
     )
 }
 
-// Keep bare release identifiers identical to the quoted strings emitted by
-// front ends and their compiled bin caches. OSDI knows the descriptor type.
-fn dotted_release(value: &str) -> bool {
-    let text = value.trim_matches('\'');
-    text.matches('.').count() == 2
-        && text
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-}
-
 // An opaque native model can declare string-valued fields. Preserve literal
 // identifiers and quoted filenames while allowing parameter expressions there.
 fn model_string(value: &str) -> bool {
@@ -2210,7 +2201,15 @@ pub(super) fn model_assignments(
     kind: &str,
     w: &[&str],
 ) -> Result<Vec<(String, String)>> {
-    let params = device_params(w, |key| SpiceTemplate::is_ltra_flag(kind, key))?;
+    let mut params = device_params(w, |key| SpiceTemplate::is_ltra_flag(kind, key))?;
+    if (kind.eq_ignore_ascii_case("r") || kind.eq_ignore_ascii_case("res"))
+        && super::ResistorGeometry::select(&mut params)
+    {
+        eprintln!(
+            "warning: .model {name}: {}",
+            super::ResistorGeometry::DL_WARNING
+        );
+    }
     let mut seen = BTreeSet::new();
     for (key, _) in &params {
         if !seen.insert(key) {

@@ -29,8 +29,9 @@ use crate::tral::{Anchor, Baseline, Gauge};
 use bsim4_soa::{Input as Bsim4Input, Lane8, Params as Bsim4Params, SimdF64, Tile as Bsim4Tile};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use zams_osdi::{
@@ -224,6 +225,7 @@ pub(super) struct Libraries {
     tral_local_wake: Option<bool>,
     loaded: Vec<LoadedLibrary>,
     pub(super) recipes: Vec<(ArenaRecipe, PurityReport)>,
+    instance_pool: InstancePool,
     certificates: Arc<QualificationCache>,
     models: ModelCards,
 }
@@ -304,6 +306,16 @@ fn missing_bsim4(descriptor: &str) -> crate::api::AmsError {
 }
 
 impl CircuitBuilder {
+    pub(crate) fn model_descriptor<'a>(&self, card: &'a crate::ModelCard) -> Result<Option<(&OsdiLibrary, &'a str)>> {
+        let kind = card.model_type.as_str();
+        let name = if let Some(family) = Bsim::from_card(kind, &card.numeric) {
+            family.descriptor(kind, &card.numeric, &card.strings, &self.libraries)?
+        } else {
+            zams_osdi::vbic_descriptor(kind, &card.numeric, |name| self.libraries.find_model(name).is_some()).unwrap_or(kind)
+        };
+        Ok(self.libraries.find_model(name).map(|loaded| (loaded.library.as_ref(), name)))
+    }
+
     /// Force the built-in quasi-static BSIM4 evaluator for subsequent BSIM4
     /// cards, even when a descriptor has been loaded. The default prefers
     /// loaded descriptors. Unsupported cards require explicit OSDI setup.
@@ -791,6 +803,142 @@ const MAX_MODEL_CARDS: usize = 1024;
 
 type ModelCards = Arc<std::sync::Mutex<BTreeMap<ModelCard, zams_osdi::InstanceTemplate>>>;
 
+// Builder-local indices. Only the shared lists survive circuit assembly.
+// IDs follow first use in deck order, independent of the hash seed.
+#[derive(Default)]
+struct InternTable<K, V> {
+    ids: HashMap<K, u32>,
+    values: Vec<V>,
+}
+
+impl<K: Eq + std::hash::Hash, V> InternTable<K, V> {
+    fn intern(&mut self, key: K, build: impl FnOnce(&K) -> V) -> Result<u32> {
+        use std::collections::hash_map::Entry;
+        match self.ids.entry(key) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let id = u32::try_from(self.values.len())
+                    .map_err(|_| error("too many distinct OSDI instance inputs"))?;
+                self.values.push(build(entry.key()));
+                entry.insert(id);
+                Ok(id)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct InstancePool {
+    symbols: InternTable<Arc<str>, Arc<str>>,
+    numeric: InternTable<Vec<(u32, u64)>, NumericInputs>,
+    strings: InternTable<Vec<(u32, u32)>, StringInputs>,
+}
+
+impl InstancePool {
+    fn symbol(&mut self, text: &str) -> Result<u32> {
+        if let Some(&id) = self.symbols.ids.get(text) {
+            return Ok(id);
+        }
+        self.symbols.intern(text.into(), Arc::clone)
+    }
+
+    // Preserve every assignment, including aliases and repeated names. A
+    // stencil searches backwards and setup replays the list forwards.
+    fn numeric(&mut self, inputs: &[(String, f64)]) -> Result<NumericInputs> {
+        let key = inputs
+            .iter()
+            .map(|(name, v)| Ok((self.symbol(name)?, v.to_bits())))
+            .collect::<Result<Vec<_>>>()?;
+        let symbols = &self.symbols.values;
+        let id = self.numeric.intern(key, |key| {
+            key.iter()
+                .map(|&(k, bits)| (symbols[k as usize].clone(), f64::from_bits(bits)))
+                .collect()
+        })?;
+        Ok(self.numeric.values[id as usize].clone())
+    }
+
+    fn strings(&mut self, inputs: &[(String, String)]) -> Result<StringInputs> {
+        let key = inputs
+            .iter()
+            .map(|(name, v)| Ok((self.symbol(name)?, self.symbol(v)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let symbols = &self.symbols.values;
+        let id = self.strings.intern(key, |key| {
+            key.iter()
+                .map(|&(k, v)| (symbols[k as usize].clone(), symbols[v as usize].clone()))
+                .collect()
+        })?;
+        Ok(self.strings.values[id as usize].clone())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct InstanceList<T, View = ()> {
+    entries: Arc<Vec<(Arc<str>, T)>>,
+    view: View,
+}
+
+type NumericInputs = InstanceList<f64, Arc<OnceLock<Vec<(String, f64)>>>>;
+type StringInputs = InstanceList<Arc<str>>;
+
+impl<T, View: Default> FromIterator<(Arc<str>, T)> for InstanceList<T, View> {
+    fn from_iter<I: IntoIterator<Item = (Arc<str>, T)>>(iter: I) -> Self {
+        Self {
+            entries: Arc::new(iter.into_iter().collect()),
+            view: View::default(),
+        }
+    }
+}
+
+// Setup and fingerprints borrow the interned entries directly.
+impl<'a, T, View> IntoIterator for &'a InstanceList<T, View> {
+    type Item = &'a (Arc<str>, T);
+    type IntoIter = std::slice::Iter<'a, (Arc<str>, T)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl<T, View> InstanceList<T, View> {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl std::ops::Deref for StringInputs {
+    type Target = [(Arc<str>, Arc<str>)];
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+// The BSIM4 and planar selectors accept String slices, as does the sweep
+// comparison. Materialize one read-only view per distinct list on demand.
+impl std::ops::Deref for NumericInputs {
+    type Target = [(String, f64)];
+    fn deref(&self) -> &Self::Target {
+        self.view.get_or_init(|| {
+            self.entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), *v))
+                .collect()
+        })
+    }
+}
+
+impl NumericInputs {
+    pub(super) fn make_mut(&mut self) -> &mut Vec<(Arc<str>, f64)> {
+        self.view = Arc::default();
+        Arc::make_mut(&mut self.entries)
+    }
+}
+
 /// Reapply the original card through native setup so all pointer slots bind to
 /// this worker's storage. Never copy a live model or instance byte block.
 #[derive(Clone)]
@@ -807,8 +955,8 @@ pub(super) struct ArenaRecipe {
     pub(super) model: Arc<str>,
     pub(super) inputs: Arc<ModelInputs>,
     pub(super) entity_seed: u32,
-    pub(super) instance: Vec<(String, f64)>,
-    pub(super) instance_strings: Box<[(String, String)]>,
+    pub(super) instance: NumericInputs,
+    pub(super) instance_strings: StringInputs,
     pub(super) terminals: Arc<[u32]>,
     pub(super) first: u32,
     pub(super) temp_c: f64,
@@ -956,6 +1104,16 @@ fn nominal_warning(
 }
 
 impl ArenaRecipe {
+    pub(super) fn uic_bsim4(&self) -> bool {
+        self.model.eq_ignore_ascii_case("bsim4_ecl")
+            && self.library.model_info().any(StrictDevice::berkeley)
+            && self.instance_strings.is_empty()
+            && !self
+                .instance
+                .iter()
+                .any(|(key, _)| key.to_ascii_lowercase().starts_with("ic"))
+    }
+
     // Replay all inputs (including aliases) so the last assignment wins in
     // card units. For an omitted axis the post-setup default is only a
     // candidate. The stencil checks its explicit center against the original.
@@ -2104,8 +2262,8 @@ impl CircuitBuilder {
             library: lib.clone(),
             model: card.model.clone(),
             inputs,
-            instance,
-            instance_strings: instance_strings.into_boxed_slice(),
+            instance: self.libraries.instance_pool.numeric(&instance)?,
+            instance_strings: self.libraries.instance_pool.strings(&instance_strings)?,
             terminals: terms.into(),
             first,
             temp_c: temperature,
@@ -7122,6 +7280,25 @@ impl BoundLayout {
             .filter_map(|(&row, &internal)| internal.then_some(row))
     }
 
+    // The Berkeley adapter advertises the union of resistive and reactive
+    // coordinates. Its quasi-static charge publication only writes intrinsic
+    // D/S/G/B, the two junctions and a distinct mid-gate when present.
+    pub(super) fn bsim4_charge_nodes(&self) -> Option<[Node; 7]> {
+        let map = &self.layout.node_mapping;
+        if map.len() != 11 || self.layout.entries.len() != 62 {
+            return None;
+        }
+        let mid = if map[7] == map[1] { 6 } else { 7 };
+        Some([4, 5, 6, 8, 9, 10, mid].map(|i| {
+            let slot = map[i];
+            if slot == abi::GROUND {
+                GROUND
+            } else {
+                Node(self.rows[slot as usize])
+            }
+        }))
+    }
+
     pub(super) fn absolute_storage_rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.layout
             .absolute_storage
@@ -8161,6 +8338,15 @@ impl Circuit {
 }
 
 impl Native {
+    // Only on a freshly allocated numerical workspace. Its generic
+    // tangent cache is private even when the arena owns model history.
+    // Adapter policy on the shared pool must never be changed here.
+    pub(super) fn disable_sample_bypass(&mut self) -> bool {
+        self.bypass = None;
+        let arenas = self.pool.lock().unwrap();
+        arenas.bsim4_preset == 0 && arenas.strict.is_empty() && self.vx.is_none()
+    }
+
     pub(super) fn snapshot_bypass(&self) -> Option<Arc<BypassSnapshot>> {
         let arenas = self.pool.lock().unwrap();
         if arenas.bsim4_preset == 0 {
@@ -11073,6 +11259,19 @@ impl Native {
             && same_state(&self.x, x)
     }
 
+    // A private callback can advance its history even on an unlimited
+    // residual. Re-evaluating the accepted endpoint needs the inputs to
+    // that callback. Never rewind across a different sample or arena write.
+    pub(super) fn restore_dc_inputs(&self, t: f64, x: &[f64], gmin: f64) -> Result<()> {
+        let mut arenas = self.pool.lock().unwrap();
+        if !arenas.history_dependent.is_empty()
+            && self.same_sample(t, x, Analysis::Dc, gmin, &arenas)
+        {
+            arenas.restore(&self.residual_history)?;
+        }
+        Ok(())
+    }
+
     // The unlimited balance check owns the flow, while q and local_charge
     // remain in this workspace. Validate and capture under one arena lock.
     pub(super) fn sample_endpoint(
@@ -11735,8 +11934,10 @@ impl Native {
                 || (matches!(form, StampForm::Standalone)
                     && tangent_source != TangentSource::FrozenEndpoint));
         arenas.invalidate()?;
-        // Replay these inputs for a Jacobian upgrade or endpoint recheck.
-        if !mode.limit && (!need_jacobian || bypass) {
+        // A DC recovery lane can also certify its root with a full
+        // Jacobian. Keep that sample's inputs for the independent audit.
+        let replay_dc = mode.analysis == Analysis::Dc && !arenas.history_dependent.is_empty();
+        if !mode.limit && (!need_jacobian || bypass || replay_dc) {
             arenas.save_history(&mut self.residual_history, self.workers)?;
         }
         // Use the same per-descriptor rounding in scalar and colored trials.
@@ -18124,6 +18325,90 @@ mod tests {
     }
 
     #[test]
+    fn instance_recipe_preserves_duplicates_through_stencils_and_forks() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let pins = [b.node("d"), b.node("g"), GROUND, GROUND];
+        let params = [("w".into(), 1e-6), ("l".into(), 2e-6), ("w".into(), 3e-6)];
+        for _ in 0..2 {
+            b.add_osdi_instance("mos4", &[], &[], &params, &pins, 27.)?;
+        }
+        let original = b.build()?;
+        let mut stencils = original.geometry_stencils(0, "m1")?;
+        let width = &mut stencils[0];
+        assert_eq!(width.value, 3e-6);
+        let read = |a: &mut OsdiArena| a.get_real_param(ParamScope::Instance, "w").unwrap();
+        assert!(read(&mut width.fine.plus) > width.value);
+        assert!(read(&mut width.fine.minus) < width.value);
+
+        let edited = original.worker_clone_with_recipe(&[(0, "W", 4e-6)])?;
+        assert_eq!(read(&mut edited.core.recipes[0].0.build()?), 4e-6);
+        for recipe in [
+            &original.core.recipes[0].0,
+            &original.core.recipes[1].0,
+            &edited.core.recipes[1].0,
+        ] {
+            assert!(recipe.instance.iter().map(|(k, v)| (&**k, *v)).eq([
+                ("w", 1e-6),
+                ("l", 2e-6),
+                ("w", 3e-6)
+            ]));
+            assert_eq!(read(&mut recipe.build()?), 3e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn instance_recipe_preserves_signed_zero_and_omission() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let pins = [b.node("d"), b.node("g"), GROUND, GROUND];
+        for v in [0., -0., 0.] {
+            b.add_osdi_instance("mos4", &[], &[], &[("delvto".into(), v)], &pins, 27.)?;
+        }
+        b.add_osdi_instance("mos4", &[], &[], &[], &pins, 27.)?;
+        let c = b.build()?;
+        for ((recipe, _), v) in c.core.recipes.iter().zip([0_f64, -0., 0.]) {
+            assert_eq!(recipe.instance[0].1.to_bits(), v.to_bits());
+            let mut arena = recipe.build()?;
+            let actual = arena
+                .get_real_param(ParamScope::Instance, "delvto")
+                .unwrap();
+            assert_eq!(actual.to_bits(), v.to_bits());
+        }
+        assert!(c.core.recipes[3].0.instance.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn instance_recipe_replay_keeps_native_strings_alive_after_drop() -> Result<()> {
+        let mut b = delayed_resistor("resistor")?;
+        let pins = [b.node("p"), GROUND];
+        let mut card = b.prepare_osdi_model("resistor", &[], &[], None, &pins)?;
+        let labels = [("first", "Ω"), ("first", "Ω"), ("Ω", "first")];
+        card.reserve_instances(labels.len())?;
+        for (a, z) in labels {
+            let strings = vec![("label".into(), a.into()), ("label".into(), z.into())];
+            b.add_osdi_instance_at(&mut card, vec![], strings, &pins, 27., None)?;
+        }
+        let mut arenas = Vec::new();
+        for ((recipe, _), (a, z)) in b.libraries.recipes.iter().zip(labels) {
+            assert!(recipe.instance_strings.iter().map(|(_, v)| &**v).eq([a, z]));
+            arenas.push(recipe.clone().build()?);
+        }
+        drop(b);
+        drop(card);
+        for (_, expected) in labels.into_iter().rev() {
+            let mut arena = arenas.pop().unwrap();
+            let image = arena.snapshot();
+            arena.restore(&image).map_err(native_error)?;
+            let label = arena
+                .get_string_param(ParamScope::Instance, "label")
+                .unwrap();
+            assert_eq!(label, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_bsim4_does_not_alias_osdi_sensitivity_targets() -> Result<()> {
         let mut b = mock_mos_builder()?;
         let pins = [b.node("d"), b.node("g"), GROUND, GROUND];
@@ -21977,6 +22262,24 @@ mod tests {
         assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
         c.sample_endpoint(0., &x, report, true)?;
         assert_eq!(c.newton_timing().osdi_residual_evals, before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn clean_dc_audit_replays_private_inputs_without_advancing_history() -> Result<()> {
+        let c = mixed_modes()?;
+        let branch = c.branch("vd").unwrap().0;
+        // Each call to the stateful MOS adds 10 uA to its next drain
+        // current. Start away from cold history and solve twice.
+        c.flow(0., &c.initial())?;
+        for _ in 0..2 {
+            let before = f64::from_bits(hidden(&c));
+            let root = c.dc(0., &Backend::Sparse)?;
+            // The undriven pad also returns 0.1 V through its 1 Tohm leg.
+            assert!((root[branch] + before + 0.1 / 1e12).abs() < 1e-15);
+            assert_eq!(c.dc_stats().clean_warning, None);
+            assert_eq!(f64::from_bits(hidden(&c)), before + 1e-5);
+        }
         Ok(())
     }
 

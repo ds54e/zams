@@ -286,6 +286,23 @@ impl OsdiLibrary {
             .map(|param| param.id)
     }
 
+    /// Scalar input type, using the descriptor's canonical and alias lookup.
+    pub fn parameter_type(&self, descriptor: &str, name: &str) -> Option<crate::ParamType> {
+        use crate::ParamType;
+        use crate::abi::{PARA_TY_INT, PARA_TY_MASK, PARA_TY_REAL, PARA_TY_STR};
+        let model = self
+            .models
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(descriptor))?;
+        let param = model.input_parameter(name)?;
+        match param.flags & PARA_TY_MASK {
+            PARA_TY_REAL => Some(ParamType::Real),
+            PARA_TY_INT => Some(ParamType::Int),
+            PARA_TY_STR => Some(ParamType::Str),
+            _ => None,
+        }
+    }
+
     /// Scope declared by the descriptor, excluding operating-point outputs.
     pub fn parameter_scope(&self, descriptor: &str, name: &str) -> Option<crate::ParamScope> {
         use crate::abi::{PARA_KIND_INST, PARA_KIND_MASK, PARA_KIND_MODEL};

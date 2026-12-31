@@ -304,21 +304,33 @@ impl Compiled {
             if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return None;
             }
-            if name == "version"
-                && rhs.matches('.').count() > 1
-                && rhs.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            {
-                card.strings.push((name, rhs));
+            if name == "version" {
+                card.strings
+                    .push((name, zams_solve::ModelToken::lex(&rhs).text().into()));
                 continue;
             }
+            let Some(ty) =
+                zams_solve::ModelSchema::new(&card.model_type, None, None).parameter(&name)
+            else {
+                // A literal with no lexical reads can travel with a compiled
+                // bin. Preserve its spelling until the descriptor is known.
+                if zams_solve::expr::numeric_token_len(&rhs) != rhs.len() {
+                    return None;
+                }
+                card.strings.push((name, rhs));
+                continue;
+            };
             let value = if grouped_operand(&rhs) {
+                if ty == zams_osdi::ParamType::Int {
+                    return None;
+                }
                 let expr = Expr::parse(&rhs).ok()?;
                 dynamic.push((card.numeric.len(), rhs, expr));
                 0.
             } else {
                 rhs.parse::<f64>().ok().filter(|x| x.is_finite())?
             };
-            card.numeric.push((name, value));
+            card.numeric.push((name, ty.numeric(value)?));
         }
         Some(Self {
             card: Arc::new(card),
@@ -876,7 +888,11 @@ impl Card {
         for (i, field) in BIN_BOUNDS.iter().enumerate() {
             bounds[i] = match self.literals[i] {
                 Some(x) => x,
-                None => value(&self.bounds[i], env, key.named(field))?,
+                None => value(
+                    zams_solve::ModelToken::lex(&self.bounds[i]).text(),
+                    env,
+                    key.named(field),
+                )?,
             };
         }
         validate_bounds(name, bounds)?;
@@ -927,7 +943,7 @@ impl VisibleFamily<'_, '_> {
         for family in families {
             for (i, (name, _)) in family.family.members.iter().enumerate() {
                 if family.visible(i) {
-                    if !family.member_is_bsim4(name, seed)? {
+                    if !matches!(family.member_level(name, seed)?, Some(14. | 54.)) {
                         return Ok(false);
                     }
                     found = true;
@@ -937,12 +953,20 @@ impl VisibleFamily<'_, '_> {
         Ok(found)
     }
 
-    fn member_is_bsim4(&self, name: &str, seed: DrawKey) -> Result<bool> {
+    fn member_level(&self, name: &str, seed: DrawKey) -> Result<Option<f64>> {
         let frame = self.frame;
         let card = &frame.table.bins[name].card;
         let (kind, params) = model_parts(split(&card.line.text).1);
         if !kind.eq_ignore_ascii_case("nmos") && !kind.eq_ignore_ascii_case("pmos") {
-            return Ok(kind.eq_ignore_ascii_case("bsim4_ecl") || kind.eq_ignore_ascii_case("bsim4"));
+            return Ok(
+                if kind.eq_ignore_ascii_case("bsim4_ecl") || kind.eq_ignore_ascii_case("bsim4") {
+                    Some(54.)
+                } else if zams_osdi::mos::is_bsim3(kind) {
+                    Some(49.)
+                } else {
+                    None
+                },
+            );
         }
         // Cache only the expression. Its value belongs to the declaring
         // scope, and the rest of the body need not be bound or expanded.
@@ -967,7 +991,7 @@ impl VisibleFamily<'_, '_> {
             card.level.get_or_init(|| level)
         };
         let Some(expr) = level else {
-            return Ok(false);
+            return Ok(None);
         };
         let expr = match &frame.functions {
             Some(functions) => functions.expression(expr)?,
@@ -975,7 +999,7 @@ impl VisibleFamily<'_, '_> {
         };
         let scope = &frame.scope;
         let level = model_level(name, &expr, &scope.env, seed.named(&scope.path).named(name))?;
-        Ok(matches!(level, 14. | 54.))
+        Ok(Some(level))
     }
 
     fn visible(&self, i: usize) -> bool {
@@ -1179,7 +1203,7 @@ impl Bins {
             .fold(f64::NEG_INFINITY, f64::max);
 
         // Edges span all visible depths. The deepest matching depth wins.
-        for f in families {
+        for f in &families {
             let family = f.family;
             let mut matches = f.covering(l, w).filter(|&i| {
                 let [_, hi, _, wide] = family.members[i].1;
@@ -1209,7 +1233,31 @@ impl Bins {
             });
             return Ok(Some((f.id, key(first))));
         }
-        Err(format!("bin gap for {name} at L={l} W={w}").into())
+        // The indexed lookup found a gap. Only inspect levels for visible
+        // candidates near the edges, without evaluating any model payload.
+        let gap = || format!("bin gap for {name} at L={l} W={w}");
+        let mut nearby = None;
+        for f in families {
+            for (i, (key, bounds)) in f.family.members.iter().enumerate() {
+                if zams_osdi::binning::bsim3_edge_match(*bounds, l, w)
+                    && f.visible(i)
+                    && matches!(f.member_level(key, seed)?, Some(8. | 49. | 53.))
+                {
+                    if nearby.is_some() {
+                        return Err(gap().into());
+                    }
+                    nearby = Some((f.id, key, *bounds));
+                }
+            }
+        }
+        let (id, key, bounds) = nearby.ok_or_else(gap)?;
+        cells.push(BinCell {
+            model: key.clone(),
+            bounds,
+            length: l,
+            width: w,
+        });
+        Ok(Some((id, key)))
     }
 
     pub fn render(self, lines: &mut Vec<SpiceLine>, data: &mut Expansion<'_>) -> Result<()> {
@@ -1637,6 +1685,45 @@ M1 d d 0 0 nch l=1u w=1u
             format!("{:?}", deck.elements()),
             format!("{:?}", deck.models),
         ))
+    }
+
+    #[test]
+    fn bsim3_scaled_edge_matches_agree_with_solver() -> Result<()> {
+        let second =
+            ".model p.1 pmos level=49 version=3.2 lmin=151n lmax=152n wmin=139.5n wmax=140.5n";
+        for (level, l, w, extra, expected) in [
+            (49, ".1507", ".1391", "", Some("p%2e0")),
+            (49, ".1490", ".1410", "", Some("p%2e0")),
+            (49, ".1516", ".1400", "", None),
+            (49, ".1500", ".1384", "", None),
+            (54, ".1507", ".1400", "", None),
+            // Ambiguous near matches cannot fill a gap or displace an exact match.
+            (49, ".1507", ".1400", second, None),
+            (49, ".1511", ".1400", second, Some("p%2e1")),
+        ] {
+            let src = format!(
+                ".option scale=1u
+.model p.0 pmos level={level} version=3.2 lmin=149.5n lmax=150.5n wmin=139.5n wmax=140.5n
+{extra}
+M1 d g s b p l={l} w={w}"
+            );
+            let solver = zams_solve::parse_spice_str(&format!("edge\n{src}"), None);
+            let cli = Template::new(&cards(&src), 0)?
+                .elaborate(0, &mut BTreeSet::new())
+                .map(|pair| pair.0);
+            for result in [
+                solver.map_err(|e| e.to_string()),
+                cli.map_err(|e| e.to_string()),
+            ] {
+                match (result, expected) {
+                    (Ok(deck), Some(model)) => assert_eq!(deck.elements()[0].args[0], model),
+                    (Err(e), None) => assert!(e.contains("bin gap"), "{e}"),
+                    (Err(e), Some(_)) => panic!("unexpected bin error for L={l} W={w}: {e}"),
+                    (Ok(_), None) => panic!("expected bin gap for level={level} L={l} W={w}"),
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

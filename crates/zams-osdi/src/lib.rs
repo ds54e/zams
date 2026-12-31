@@ -16,6 +16,33 @@
 //! [OsdiArena::noise_tape] records all sources on a frequency grid.
 //! [OsdiArena::white_noise] also returns the intrinsic [Bsim4ChannelNoise]
 //! at the same bias for periodic and clocked noise evaluation.
+/// Scalar model input types. Version identifiers retain their spelling until
+/// a descriptor explicitly requests conversion at the ABI boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamType {
+    Real,
+    Int,
+    Str,
+    Version,
+}
+
+impl ParamType {
+    /// Allow a few ulps of scale-factor roundoff without rounding a value
+    /// outside the ABI range back onto an i32 endpoint.
+    pub fn numeric(self, value: f64) -> Option<f64> {
+        match self {
+            Self::Real => Some(value),
+            Self::Int => {
+                let nearest = value.round();
+                ((f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value)
+                    && (value - nearest).abs() <= 4. * f64::EPSILON * nearest.abs())
+                .then_some(nearest)
+            }
+            Self::Str | Self::Version => None,
+        }
+    }
+}
+
 pub mod abi;
 mod arena;
 pub use arena::opvars::PinStamp;

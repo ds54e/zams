@@ -697,6 +697,7 @@ impl Circuit {
             return Ok(UicSources::default());
         }
         Ok(UicSources {
+            implicit_start: event_trial,
             holds,
             impulse_columns: Vec::new(),
             released,

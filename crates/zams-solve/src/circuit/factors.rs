@@ -467,6 +467,7 @@ pub(super) struct LinearKey {
 impl LinearKey {
     pub(super) fn new(circuit: &Circuit, k: f64, workers: usize, plan: &Backend) -> Option<Self> {
         if !(k.is_finite() && k > 0.)
+            || circuit.star_mesh.is_some()
             || circuit.sparse_lu_mode != crate::SparseLuMode::CrossStageRefactor
             || !circuit.is_purely_linear_for_lu_reuse()
         {

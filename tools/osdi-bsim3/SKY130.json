@@ -1,0 +1,14 @@
+{
+  "source": "oss-spice-bench",
+  "revision": "manifest-freeze-v0.1",
+  "files": {
+    "libs.tech/ngspice/corners/tt/specialized_cells.spice": "d05daea0ab4040860de53628efdfae191fb156dea60fa28c36ed75153a3931ac",
+    "libs.tech/ngspice/parameters/invariant.spice": "9f47fd02e7d4010fc3eccc59420bf8f2ec86aa8b5ee68d677d150a6ff405f12e",
+    "libs.ref/sky130_fd_pr/spice/sky130_fd_pr__special_nfet_pass.pm3.spice": "6eff84cc53c1fc0f356cb275d637a6fdc4c3de85f684e98a1cc52f79fb09e84d",
+    "libs.ref/sky130_fd_pr/spice/sky130_fd_pr__special_nfet_pass__mismatch.corner.spice": "6211325195acde110081a7ebe0485df31921a5185a9d2147f5e616e1985aec55",
+    "libs.ref/sky130_fd_pr/spice/sky130_fd_pr__special_nfet_latch.pm3.spice": "7236d469160e3145eb1c0a89e83e3536c362a43225c0b784a41a4383d19a86b3",
+    "libs.ref/sky130_fd_pr/spice/sky130_fd_pr__special_nfet_latch__mismatch.corner.spice": "2fa340dc33350ac2aefedccc380019570a23ac0ad03d269817f8c8ac21cf9749",
+    "libs.ref/sky130_fd_pr/spice/sky130_fd_pr__special_pfet_pass.pm3.spice": "870772ef31ed3d28faf8c59ee49c02ecfebb72a2c7c0195b9a093ad46edd83bb",
+    "libs.ref/sky130_fd_pr/spice/sky130_fd_pr__special_pfet_pass__mismatch.corner.spice": "bb99a70b955889fed57f81f0eb63a935c4a969a9d71c8386f407099a9c914b65"
+  }
+}

@@ -42,6 +42,7 @@ Inspect the circuit's structural pattern and ideal voltage laws at the observati
   --analysis  Select a single analysis. Static inspection defaults to DC or initial DC for .tran.
               With --live and no selection or time, run all active .op, .dc, .tran, .ac and .noise
               analyses, defaulting to DC if none are present.
+  --strict-dc-float  Require a conductive DC reference for transient and AC solves.
   --time      Observation time in seconds (default 0). Initial DC runs at time 0.
   --live      Run the selected solve and report the original driver lines on failure.
               Select one deck point. Multiple .step or .temp points are refused.
@@ -103,6 +104,7 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
         &[
             "--netlist",
             "--analysis",
+            "--strict-dc-float",
             "--time",
             "--live",
             "--threads",
@@ -509,6 +511,26 @@ fn inspect_deck(
     if deck.elements().is_empty() && c.initial().is_empty() {
         return Err(crate::outcome::input("deck contains no circuit elements"));
     }
+    // The automatic diagnostic run audits the conductive startup, including
+    // unsaved open outputs. Explicit transient runs can exercise the closure.
+    let tran = matches!(
+        analysis,
+        ConstraintAnalysis::Transient | ConstraintAnalysis::InitialDc
+    );
+    if live
+        && (matches!(solve, Solve::Ac)
+            || analysis == ConstraintAnalysis::Transient && flags.contains_key("--analysis"))
+    {
+        let kind = if tran {
+            crate::cards::Analysis::Tran
+        } else {
+            crate::cards::Analysis::Ac
+        };
+        deck.bind_float_policy(&mut c, kind, flags, std::iter::empty())?;
+        if let Some(note) = c.charge_closure_note() {
+            eprintln!("{note}");
+        }
+    }
     if live {
         if report.doctor {
             if flags.contains_key("--threads") {
@@ -632,6 +654,24 @@ fn inspect_deck(
     };
     let conflict = c.ideal_constraint_conflict(t, analysis);
     writeln!(crate::outcome::stdout(), "{analysis:?} at t={t} s")?;
+    let startup = if tran && !deck.uic {
+        Some((crate::cards::Analysis::Tran, "sim"))
+    } else if !flags.contains_key("--analysis") && deck.tran.is_none() && deck.ac.is_some() {
+        Some((crate::cards::Analysis::Ac, "ac"))
+    } else {
+        None
+    };
+    if let Some((kind, command)) = startup {
+        let mut probe = c.clone();
+        match deck.bind_float_policy(&mut probe, kind, flags, std::iter::empty()) {
+            Ok(()) => {
+                if let Some(note) = probe.charge_closure_note() {
+                    writeln!(crate::outcome::stdout(), "{command} startup uses {note}")?;
+                }
+            }
+            Err(reason) => writeln!(crate::outcome::stdout(), "{command} startup: {reason}")?,
+        }
+    }
     if let Some(names) = &floating {
         writeln!(
             crate::outcome::stdout(),
