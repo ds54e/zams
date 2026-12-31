@@ -1363,6 +1363,12 @@ fn phase_batch<const N: usize, T: Copy>(
             return Err("incomplete STB refinement sweep".into());
         }
         let (groups, _) = samples.as_chunks::<4>();
+        // A transmission zero has no phase, and a delayed stopband can
+        // wind indefinitely. Keep resolving those turns while both children
+        // fit. At the limit reserve the remaining work for intervals where
+        // at least one probe comes within 40 dB of unity or exceeds it.
+        let limited = depth + 1 == MAX_DEPTH || budget < 2 * intervals.len();
+        let stopband = if limited { 0.01 } else { 1e-6 };
         for ((left, right), &[quarter, mid, nearby, three_quarters]) in
             intervals.into_iter().zip(groups)
         {
@@ -1379,7 +1385,7 @@ fn phase_batch<const N: usize, T: Copy>(
                 if !bridge_noise
                     && [left, quarter, mid, nearby, three_quarters, right]
                         .iter()
-                        .all(|p| p.gains[i].abs() < 1e-6)
+                        .all(|p| p.gains[i].abs() < stopband)
                 {
                     return false;
                 }
