@@ -8582,6 +8582,7 @@ impl ScopedName {
 // mutates Expr, so only unbound trees live here and each use gets a copy.
 #[derive(Default)]
 struct ExprCache {
+    live: RefCell<HashMap<String, Expr>>,
     parsed: RefCell<HashMap<String, Expr>>,
     #[cfg(test)]
     hits: std::cell::Cell<usize>,
@@ -8589,15 +8590,30 @@ struct ExprCache {
 
 impl ExprCache {
     fn parse(&self, raw: &str, seed: DrawKey) -> Result<Expr> {
-        if let Some(expr) = self.parsed.borrow().get(raw) {
+        self.cached(&self.parsed, raw, || parse_expression(raw, Some(seed)))
+    }
+
+    fn passive(&self, raw: &str, seed: DrawKey) -> Result<Expr> {
+        self.cached(&self.live, raw, || {
+            Expr::parse_live_with(raw, Some(seed), crate::expr::scalar, false)
+        })
+    }
+
+    fn cached(
+        &self,
+        cache: &RefCell<HashMap<String, Expr>>,
+        raw: &str,
+        parse: impl FnOnce() -> Result<Expr>,
+    ) -> Result<Expr> {
+        if let Some(expr) = cache.borrow().get(raw) {
             #[cfg(test)]
             self.hits.set(self.hits.get() + 1);
             return Ok(expr.clone());
         }
-        let expr = parse_expression(raw, Some(seed))?;
+        let expr = parse()?;
         // The parser embeds Gaussian samples and records frozen draw sites.
         if !statistical_expression(raw) {
-            self.parsed.borrow_mut().insert(raw.into(), expr.clone());
+            cache.borrow_mut().insert(raw.into(), expr.clone());
         }
         Ok(expr)
     }
@@ -8798,7 +8814,8 @@ impl Scope {
         if globals.contains(n) {
             return ScopedName::flat(&zams_solve::escape_spice_name(n));
         }
-        if zams_solve::spice_terminal_instance(n).is_some_and(|head| self.instances.contains(head))
+        if n.split_once('.')
+            .is_some_and(|(head, tail)| !tail.is_empty() && self.instances.contains(head))
         {
             return ScopedName::flat(&self.path_to(n));
         }
@@ -10778,9 +10795,7 @@ impl<'a> Expansion<'a> {
             let expr = if charge_or_flux {
                 Expr::parse_live(nominal, false)?
             } else {
-                scope
-                    .expressions
-                    .parse(&live_powers(nominal)?, seed.named(kind))?
+                scope.expressions.passive(nominal, seed.named(kind))?
             };
             let extra = storage::law(
                 &cmd,
@@ -10795,8 +10810,7 @@ impl<'a> Expansion<'a> {
             return Ok(None);
         }
         if kind == "r" && behavioral_resistance(nominal) {
-            let law = live_powers(nominal)?;
-            let mut resistance = scope.expressions.parse(&law, seed.named(kind))?;
+            let mut resistance = scope.expressions.passive(nominal, seed.named(kind))?;
             if self.reference {
                 // ngspice's behavioral R ignores the subcircuit TNOM. Apply
                 // the scoped correction once, keeping the live resistance law.
@@ -11055,7 +11069,7 @@ impl<'a> Expansion<'a> {
             }
         }
         let parse_par = |body: &str| -> Result<Expr> {
-            let mut expr = Expr::parse_with_numbers(body.trim(), None, number)?;
+            let mut expr = Expr::parse_live_with(body.trim(), None, number, false)?;
             expr.bind(&mut |term| match term {
                 Expr::Name(key) => Ok(Expr::Number(lookup(&scope.env, key)?)),
                 _ => Ok(scope.behavior_probe(term, &self.globals)),

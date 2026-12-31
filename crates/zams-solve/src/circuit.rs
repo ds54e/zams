@@ -1548,18 +1548,34 @@ fn resolve_probe(names: &crate::names::Nodes, name: &str) -> Option<Node> {
     if matches!(name.as_str(), "0" | "gnd") {
         return Some(GROUND);
     }
-    names.get(&name).copied().or_else(|| {
-        name.match_indices('.')
-            .rev()
-            .map(|(i, _)| i + 1)
-            .chain([0])
-            .find_map(|i| {
-                let escaped = crate::escape_spice_name(&name[i..]);
-                (escaped != name[i..])
-                    .then(|| names.get(&format!("{}{escaped}", &name[..i])).copied())
-                    .flatten()
-            })
-    })
+    names
+        .get(&name)
+        .copied()
+        .or_else(|| {
+            name.match_indices('.')
+                .rev()
+                .map(|(i, _)| i + 1)
+                .chain([0])
+                .find_map(|i| {
+                    let escaped = crate::escape_spice_name(&name[i..]);
+                    (escaped != name[i..])
+                        .then(|| names.get(&format!("{}{escaped}", &name[..i])).copied())
+                        .flatten()
+                })
+        })
+        .or_else(|| {
+            // The instance itself may contain literal dots. Keep exact paths
+            // distinct and accept a printed path only when it is unambiguous.
+            let (parent, _) = name.rsplit_once('.')?;
+            if !parent.contains('.') {
+                return None;
+            }
+            let mut matches = names
+                .iter()
+                .filter(|(key, _)| key.contains("%2e") && key.replace("%2e", ".") == name);
+            let (_, &node) = matches.next()?;
+            matches.next().is_none().then_some(node)
+        })
 }
 
 impl CircuitBuilder {

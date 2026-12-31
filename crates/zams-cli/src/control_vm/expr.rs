@@ -303,8 +303,17 @@ impl std::error::Error for UnknownVector {}
 // The VM and compat must resolve aliases against the same saved names.
 // Prefer literal matches, including names with a device-type prefix.
 pub(crate) fn saved_vector<T>(key: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    saved_vector_or_variable(key, get, None)
+}
+
+fn saved_vector_or_variable<T>(
+    key: &str,
+    get: impl Fn(&str) -> Option<T>,
+    variable: Option<T>,
+) -> Option<T> {
     get(key)
         .or_else(|| get(&format!("v({key})")))
+        .or(variable)
         .or_else(|| {
             get(&format!(
                 "i({})",
@@ -338,8 +347,12 @@ impl State {
             .filter(|(p, _)| self.plots.contains_key(*p))
             .unwrap_or((&self.current, name));
         let p = &self.plots[plot];
+        // A node keeps its bare spelling, but an implicit branch alias
+        // must not hide a supply variable. op1.vin still selects the plot.
+        let constant = self.plots["const"].vars.get(key);
+        let variable = constant.filter(|_| name == key);
         if let Some(v) =
-            saved_vector(key, |name| p.vars.get(name)).or_else(|| self.plots["const"].vars.get(key))
+            saved_vector_or_variable(key, |name| p.vars.get(name), variable).or(constant)
         {
             return Ok(v.clone());
         }
@@ -360,6 +373,36 @@ impl State {
             }
             _ => Err(UnknownVector(format!("unknown vector {name} in {plot}")).into()),
         }
+    }
+    pub(super) fn eval_accepted(&self, s: &str) -> Result<Vector> {
+        Context::Accepted(self).eval(s)
+    }
+
+    fn accepted_vector(&self, name: &str) -> Result<Vector> {
+        let (plot, key) = name
+            .split_once('.')
+            .filter(|(p, _)| self.plots.contains_key(*p))
+            .unwrap_or((&self.current, name));
+        let p = &self.plots[plot];
+        if p.let_names.contains(key) || self.plots["const"].vars.contains_key(key) {
+            // A one-element variable broadcasts like a literal, even if it
+            // was constructed with an index scale (e.g. unitvec(1)).
+            let mut v = self.lookup(name)?;
+            if v.data.len() == 1 {
+                v.scale = None;
+                return Ok(v);
+            }
+        } else if plot == self.current {
+            if p.restricted_saves {
+                self.lookup(name)?;
+            }
+            if let Some((_, values)) = p.accepted.columns.get(key) {
+                let mut v = Vector::real(values.iter().map(|v| v.value).collect());
+                v.scale = Some(p.accepted.scale.clone());
+                return Ok(v);
+            }
+        }
+        Err(UnknownVector(format!("{name} requires plot samples")).into())
     }
     pub(super) fn eval(&self, s: &str) -> Result<Vector> {
         Context::Plot(self).eval(s)
@@ -460,6 +503,7 @@ pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> 
 
 enum Context<'a> {
     Plot(&'a State),
+    Accepted(&'a State),
     Limit(&'a State),
     Check(&'a dyn Fn(&str) -> Result<()>),
 }
@@ -510,7 +554,7 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn units(&self) -> Units {
         match self.context {
-            Context::Plot(state) | Context::Limit(state) => state.units,
+            Context::Plot(state) | Context::Accepted(state) | Context::Limit(state) => state.units,
             Context::Check(_) => Units::Native,
         }
     }
@@ -526,7 +570,7 @@ impl Parser<'_> {
         if self.depth > 64 {
             return Err("control expression too deep".into());
         }
-        let mut a = if let Some((op, prec)) = core::prefix(&mut self.s, min) {
+        let mut a = if let Some((op, prec)) = crate::expr::live_prefix(&mut self.s, min) {
             self.expr(prec, active)?.unary(op, self.units())?
         } else {
             self.atom(active)?
@@ -578,8 +622,9 @@ impl Parser<'_> {
             match self.context {
                 Context::Limit(state) if active => return state.lookup_limit(name),
                 Context::Plot(state) if active => return state.lookup(name),
+                Context::Accepted(state) if active => return state.accepted_vector(name),
                 Context::Check(check) => check(name)?,
-                Context::Plot(_) | Context::Limit(_) => (),
+                Context::Plot(_) | Context::Accepted(_) | Context::Limit(_) => (),
             }
             Ok(Vector::scalar(0.))
         };
@@ -729,6 +774,8 @@ fn shared_scalar_expression_parity() -> Result<()> {
     assert_eq!(control.scalar("log10(10)")?, 1.);
     let ln_e = format!("ln({})", std::f64::consts::E);
     assert_eq!(control.scalar(&ln_e)?, 1.);
+    assert_eq!(control.scalar("2^-3^2")?, 1. / 512.);
+    assert_eq!(Expr::parse("2^-3^2")?.constant_value()?, 1. / 64.);
     let cases = "
         nint(2.5) nint(-2.5) nint(3.5) nint(-0.5) round(2.5) round(-2.5)
         abs(-0) sgn(-0) sign(-2) int(-1.9) floor(-1.2) ceil(-1.2) sqrt(2)
@@ -736,7 +783,7 @@ fn shared_scalar_expression_parity() -> Result<()> {
         acos(.7) atan(.7) sinh(.7) cosh(.7) tanh(.7) atan2(0,0) atan2(-3,4)
         hypot(3,4) pow(-2,3) pwr(-2,3) pwrs(-4,.5) limit(4,-2,3)
         min(4,-1,0) max(-1,4,0) min(-0,0) max(0,-0) not(0) !1 !0
-        -2^2 2**3^2 2^3**2 2^3^2 2**3**2 2^-3^2 2^(3^2) +1+3*4-5/2
+        -2^2 2**3^2 2^3**2 2^3^2 2**3**2 2^(3^2) +1+3*4-5/2
         -7%3 8%3*2 1<2 2<=2 1>2 2>=2 1==2 2!=2 1==2<3 1||0&&0
         0?1:1?2:3 if(0,1/0,3) 1?2:limit(0,2,1) 0&&1/0 1||1/0
         1e-325T 1g 1MeGOhm 1k 1M 3mil 1e-319mil 1.5uF 3n 3000pS 1F

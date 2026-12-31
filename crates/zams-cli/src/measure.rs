@@ -2643,12 +2643,13 @@ R1 x 0 1k
         let x = circuit.node("x").unwrap();
         let mut readings = start(&deck.measures, "tran", &circuit)?;
         let mut resets = Vec::new();
+        let config = crate::sim::control::transient_config(&deck, &circuit, 0)?;
         crate::sim::control::transient(
             &deck,
             circuit,
-            0,
+            config,
             &mut readings,
-            |_, _| Ok(()),
+            |_| Ok(()),
             |time, _, read| {
                 if time == 2e-9 || time == 4e-9 {
                     resets.push(read(x));

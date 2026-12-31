@@ -684,3 +684,18 @@ RL out 0 10meg
         "{ugf} {pm}"
     );
 }
+
+#[test]
+fn issue_1420_amplifier_honors_control_temperature() {
+    let figures = |settings: &str| {
+        let deck = AMP.replace(".end", &format!("{settings}\n.end"));
+        let doc = json::parse(&run("analog", &deck, &["--freq", "10"], "1"));
+        ["gain_db", "output_offset_v"].map(|name| metric(&doc, name)["value"].number())
+    };
+    let hot = figures(".options temp=125");
+    assert_ne!(hot, figures(""));
+    assert_eq!(
+        figures(".control\noption temp=125\nop\nprint v(out)\n.endc"),
+        hot
+    );
+}

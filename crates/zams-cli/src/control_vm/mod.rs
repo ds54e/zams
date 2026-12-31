@@ -2,6 +2,7 @@
 //! currently elaborated circuit and stage all files until the program exits.
 mod expr;
 mod flow;
+mod fourier;
 mod output;
 use super::*;
 use crate::measure::{MeasOutcome, Operand};
@@ -20,7 +21,7 @@ pub(super) struct Text {
     case_start: usize,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Scale {
     bias: bool,
     name: String,
@@ -53,12 +54,56 @@ struct Data {
     source: Option<Metadata>,
 }
 
+// A probe can be chosen after the solve by a literal set or foreach.
+// Enumerate independent names in v($a,$b) lazily. Repeated occurrences of
+// the same variable always select the same value.
+fn probe_choices<'a>(
+    mut key: &'a str,
+    choices: &'a BTreeMap<String, BTreeSet<String>>,
+) -> Result<impl Iterator<Item = String> + 'a> {
+    let mut parts = Vec::new();
+    let mut vars = BTreeMap::new();
+    let mut count = 1usize;
+    while let Some((before, tail)) = key.split_once('$') {
+        let n = tail
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            .count();
+        let (var, rest) = tail.split_at(n);
+        let Some(values) = choices.get(var) else {
+            // The caller can still try a value already defined at solve time.
+            count = 0;
+            break;
+        };
+        let braced = usize::from(before.ends_with('{') && rest.starts_with('}'));
+        parts.push((&before[..before.len() - braced], var));
+        key = &rest[braced..];
+        vars.entry(var).or_insert_with(|| {
+            let stride = count;
+            count = count.saturating_mul(values.len());
+            (stride, values.iter().collect::<Vec<_>>())
+        });
+    }
+    crate::limits::points("control probe choices", count)?;
+    Ok((0..count).map(move |i| {
+        let mut name = String::new();
+        for &(prefix, var) in &parts {
+            let (stride, values) = &vars[var];
+            name.push_str(prefix);
+            name.push_str(values[(i / stride) % values.len()]);
+        }
+        name.push_str(key);
+        name
+    }))
+}
+
 // Named limits can change after the solve. Retain just the native operands
 // of those commands on a shared time axis, separate from the print grid.
 #[derive(Default)]
 struct Accepted {
     start: f64,
-    times: Vec<f64>,
+    scale: Rc<Scale>,
+    fourier: fourier::Fourier,
     columns: BTreeMap<String, (raw::BoundSignal, Vec<Operand>)>,
 }
 
@@ -90,28 +135,71 @@ impl Accepted {
         Ok(fields.join(" "))
     }
 
-    fn bind(&mut self, text: &str, deck: &LoadedDeck, c: &Circuit) {
+    fn bind(
+        &mut self,
+        text: &str,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        choices: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<()> {
         // A placeholder lets the measurement grammar identify probes even
         // before a loop variable or an earlier measurement has a value. A
         // WHEN expression containing a second probe still needs both inputs.
-        let Ok(spec) = native_tran(text, |term| {
+        let limit = |term: &str| {
             let term = term.to_ascii_lowercase();
             if term.contains("v(") || term.contains("i(") {
                 return Err("expected a scalar limit".into());
             }
             Ok(0.)
-        }) else {
-            return;
         };
-        for signal in spec.signals().into_iter().flatten() {
-            let key = signal.label();
-            if self.columns.contains_key(&key) {
-                continue;
+        if let Ok(spec) = native_tran(text, limit) {
+            for signal in spec.signals().into_iter().flatten() {
+                self.bind_key(&signal.label(), deck, c, choices)?;
             }
-            if let Ok(probe) = raw::bind_signal(deck, c, &key) {
-                self.columns.insert(key, (probe, Vec::new()));
+        } else if let Ok(spec) = measure::Measure::control("tran", cards::split(text).1, limit) {
+            // Visit the leaves of inline expressions, leaving let vectors
+            // and other computed results on their original plot grid.
+            let keys = std::cell::RefCell::new(BTreeSet::new());
+            for signal in spec.signals().into_iter().flatten() {
+                if let crate::deck::Probe::Voltage(expr) = &signal.probe {
+                    let _ = check_expression(expr, |key| {
+                        keys.borrow_mut().insert(key.to_owned());
+                        Ok(())
+                    });
+                }
+            }
+            for key in keys.into_inner() {
+                self.bind_key(&key, deck, c, choices)?;
             }
         }
+        Ok(())
+    }
+
+    fn bind_key(
+        &mut self,
+        key: &str,
+        deck: &LoadedDeck,
+        c: &Circuit,
+        choices: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<()> {
+        let key = key
+            .split_once('.')
+            .filter(|(prefix, _)| {
+                prefix
+                    .strip_prefix("tran")
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+            })
+            .map_or(key, |(_, tail)| tail);
+        for name in probe_choices(key, choices)? {
+            if self.columns.contains_key(&name) {
+                continue;
+            }
+            if let Some(probe) = saved_vector(&name, |label| raw::bind_signal(deck, c, label).ok())
+            {
+                self.columns.insert(name, (probe, Vec::new()));
+            }
+        }
+        Ok(())
     }
 
     fn replay(&self, mut spec: measure::Measure) -> Option<MeasOutcome> {
@@ -126,7 +214,7 @@ impl Accepted {
         }
         spec.default_tran_start(self.start);
         let mut reading = spec.accumulator();
-        for (i, &time) in self.times.iter().enumerate() {
+        for (i, &time) in self.scale.axis.iter().enumerate() {
             let probes = columns.map(|col| col.map_or(Operand::default(), |v| v[i]));
             reading.record(time, spec.project_operands(time, probes));
         }
@@ -216,6 +304,8 @@ pub(super) struct State {
     wr: raw::Wrdata,
     devices: BTreeSet<String>,
     tran_commands: BTreeSet<String>,
+    four_commands: BTreeSet<String>,
+    probe_choices: BTreeMap<String, BTreeSet<String>>,
     tran_readings_only: bool,
     pub(super) analyses_only: bool,
     tran_samples_before: usize,
@@ -428,6 +518,8 @@ impl State {
         // solver drops the circuit, using the same sampler as .save.
         let mut devices = BTreeSet::new();
         let mut tran_commands = BTreeSet::new();
+        let mut four_commands = BTreeSet::new();
+        let mut probe_choices = BTreeMap::<String, BTreeSet<String>>::new();
         let mut tran_readings_only = true;
         let mut analyses_only = true;
         for (_, text) in program {
@@ -447,6 +539,31 @@ impl State {
                     "meas" | "measure" => cards::split(args).0.eq_ignore_ascii_case("tran"),
                     _ => false,
                 };
+            // A script can select its probe after the transient has finished.
+            // Keep the literal choices so only those columns need recording.
+            if cmd == "foreach" {
+                let (var, list) = cards::split(args);
+                if let Ok(values) = crate::front::tokens(list) {
+                    probe_choices
+                        .entry(var.to_ascii_lowercase())
+                        .or_default()
+                        .extend(values.into_iter().map(str::to_ascii_lowercase));
+                }
+            } else if cmd == "set" {
+                if let Ok(fields) = crate::front::comma_fields(args) {
+                    for assignment in fields.windows(3) {
+                        if let [var, "=", value] = assignment {
+                            probe_choices
+                                .entry(var.to_ascii_lowercase())
+                                .or_default()
+                                .insert(value.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            if matches!(cmd.as_str(), "fourier" | "four") {
+                four_commands.insert(args.to_owned());
+            }
             if matches!(cmd.as_str(), "meas" | "measure") {
                 let (analysis, body) = cards::split(args);
                 if analysis.eq_ignore_ascii_case("tran") {
@@ -507,6 +624,8 @@ impl State {
             wr: Default::default(),
             devices,
             tran_commands,
+            four_commands,
+            probe_choices,
             tran_readings_only,
             analyses_only,
             tran_samples_before: 0,
@@ -529,6 +648,10 @@ impl State {
         let mut pending = Vec::new();
         self.accepted = Accepted {
             start: deck.tran_start,
+            scale: Rc::new(Scale {
+                name: "time".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         for body in &self.tran_commands {
@@ -536,19 +659,26 @@ impl State {
             // parameter can be shadowed by a let before the command runs.
             if body.contains('$') {
                 let template = Accepted::template(body)?;
-                let expanded = self.expand(&template).unwrap_or(template);
-                let text = format!("tran {expanded}");
-                self.accepted.bind(&text, deck, c);
+                self.accepted
+                    .bind(&format!("tran {template}"), deck, c, &self.probe_choices)?;
+                if let Ok(expanded) = self.expand(&template) {
+                    self.accepted.bind(
+                        &format!("tran {expanded}"),
+                        deck,
+                        c,
+                        &self.probe_choices,
+                    )?;
+                }
                 continue;
             }
             let text = format!("tran {body}");
             let Ok(mut spec) = native_tran(&text, crate::expr::measurement_scalar) else {
-                self.accepted.bind(&text, deck, c);
+                self.accepted.bind(&text, deck, c, &self.probe_choices)?;
                 continue;
             };
             if spec.signals().iter().all(Option::is_none)
                 || spec.bind_names(deck).is_err()
-                || spec.start(c).is_err()
+                || spec.start_in_deck(deck, c).is_err()
             {
                 continue;
             }
@@ -560,20 +690,18 @@ impl State {
         Ok(pending)
     }
 
-    pub(super) fn accepted_sample(&mut self, time: f64, state: &[f64]) -> Result<()> {
+    pub(super) fn accepted_sample(
+        &mut self,
+        time: f64,
+        read: &dyn Fn(zams_solve::Node) -> f64,
+    ) -> Result<()> {
         let trace = &mut self.accepted;
         if trace.columns.is_empty() {
             return Ok(());
         }
-        let sample = |&raw::BoundSignal(p, n, law): &_| {
-            Operand::sample(
-                law,
-                zams_solve::voltage(state, p),
-                zams_solve::voltage(state, n),
-            )
-        };
+        let sample = |&raw::BoundSignal(p, n, law): &_| Operand::sample(law, read(p), read(n));
         // Adjacent steps share an endpoint. Keep both sides of actual jumps.
-        if trace.times.last() == Some(&time)
+        if trace.scale.axis.last() == Some(&time)
             && trace
                 .columns
                 .values()
@@ -582,7 +710,7 @@ impl State {
             return Ok(());
         }
         self.budget.reserve(0, trace.columns.len() + 1, 0)?;
-        trace.times.push(time);
+        Rc::make_mut(&mut trace.scale).axis.push(time);
         for (probe, values) in trace.columns.values_mut() {
             values.push(sample(probe));
         }
@@ -1299,8 +1427,31 @@ impl State {
         &self,
         p: &Data,
         spec: &measure::Measure,
-        publish: impl FnMut(Option<f64>, MeasOutcome),
+        mut publish: impl FnMut(Option<f64>, MeasOutcome),
     ) -> Result<()> {
+        if !p.accepted.columns.is_empty() && spec.signals().iter().any(Option::is_some) {
+            // A non-scalar let vector requires the print grid. Propagate evaluation
+            // errors instead of retrying the expression at different times.
+            let measured = spec.on_vectors(
+                &p.accepted.scale.axis,
+                &[],
+                |key, _| {
+                    let v = self.eval_accepted(key)?;
+                    Ok(v.data
+                        .iter()
+                        .map(|z| Operand {
+                            value: z.re,
+                            scale: 0.,
+                        })
+                        .collect())
+                },
+                &mut publish,
+            );
+            match measured {
+                Err(e) if e.is::<expr::UnknownVector>() => (),
+                result => return result,
+            }
+        }
         spec.on_vectors(
             &p.scale.axis,
             &p.scale.outer,
@@ -1456,21 +1607,8 @@ impl State {
             p.output = plots.len();
             plots.push(Plot {
                 file: file.clone(),
-                kind: FileKind::Raw,
                 append: p.output > 0,
-                control_case: None,
-                title: String::new(),
-                analysis: src.analysis,
-                dc_label: None,
-                encoding: Encoding::Binary,
-                labels: vec![],
-                nodes: vec![],
-                bias: None,
-                values: vec![],
-                coordinates: Default::default(),
-                samples: vec![],
-                data: None,
-                custom: None,
+                ..Plot::empty_raw(src.analysis)
             });
         }
         let index = p.output;
@@ -1704,7 +1842,102 @@ struct Session<'a> {
     index: usize,
 }
 
+impl Plot {
+    fn empty_raw(analysis: RawAnalysis) -> Self {
+        Self {
+            file: PathBuf::new(),
+            kind: FileKind::Raw,
+            append: false,
+            control_case: None,
+            title: String::new(),
+            analysis,
+            dc_label: None,
+            encoding: Encoding::Binary,
+            labels: vec![],
+            nodes: vec![],
+            bias: None,
+            values: vec![],
+            coordinates: Default::default(),
+            samples: vec![],
+            data: None,
+            custom: None,
+        }
+    }
+}
+
 impl Session<'_> {
+    fn fourier(&mut self, vm: &mut State, args: &str, step: usize) -> Result<()> {
+        let current = vm.current.clone();
+        let selected = vm.sweep_plots(&current);
+        vm.begin_step();
+        for name in selected {
+            // Measurements and let bindings can differ at each sweep point.
+            vm.current = name;
+            let expanded = vm.expand(args)?;
+            let source = &vm.plots[&vm.current];
+            let meta = source
+                .source
+                .as_ref()
+                .filter(|s| s.analysis == RawAnalysis::Tran)
+                .ok_or("fourier requires a current transient plot")?;
+            let mut run = Run {
+                analysis: "four",
+                coordinates: meta.coordinates.clone(),
+                ..Run::default()
+            };
+            let output = self.plots.len();
+            let empty = || Plot {
+                title: meta.title.clone(),
+                coordinates: meta.coordinates.clone(),
+                ..Plot::empty_raw(RawAnalysis::Four)
+            };
+            let mut plot = empty();
+            source.record_fourier(&expanded, &mut run, &mut plot, &mut self.plan.failure)?;
+            let mut data = Data {
+                run: self.report.runs.len(),
+                output,
+                samples: plot.samples.len(),
+                params: source.params.clone(),
+                saved: plot.labels.clone(),
+                source: Some(Metadata {
+                    analysis: RawAnalysis::Four,
+                    axes: 1,
+                    ..meta.clone()
+                }),
+                ..Data::default()
+            };
+            vm.budget.reserve(1, data.samples + data.params.len(), 0)?;
+            data.store_vectors(&plot, 1, false, false);
+            data.setup_axes(&plot, 1, "frequency".into());
+            for dest in &self.plan.steps[step].writes {
+                if !dest.request.all() {
+                    return Err("four requires the complete result".into());
+                }
+                vm.raw_budget.reserve(1, data.samples, 0)?;
+                let mut plot = Plot {
+                    labels: plot.labels.clone(),
+                    samples: plot.samples.clone(),
+                    ..empty()
+                };
+                plot.file.clone_from(&dest.request.file);
+                plot.kind = dest.kind;
+                plot.append = dest.request.append || output > 0;
+                plot.encoding = if vm.ascii || matches!(dest.request.format, Format::Raw(true)) {
+                    Encoding::Ascii
+                } else {
+                    Encoding::Binary
+                };
+                self.plots.push(plot);
+            }
+            let key = vm.plot_name("four");
+            vm.plots.insert(key.clone(), data);
+            vm.sweeps.last_mut().unwrap().push(key);
+            self.report.runs.push(run);
+        }
+        vm.current = current;
+        Ok(())
+    }
+
     fn step(&mut self, i: usize, vm: &mut State) -> Result<()> {
         match self
             .plan
@@ -1863,6 +2096,13 @@ impl Session<'_> {
                 if cmd.eq_ignore_ascii_case("print") || cmd.eq_ignore_ascii_case("echo") {
                     return vm.display(cmd.eq_ignore_ascii_case("echo"), args, self.plan);
                 }
+                let site = (origin.file.clone(), origin.line);
+                let dispatch = self.plan.cases[self.index].dispatch.get(&site).cloned();
+                if let Some(range) = &dispatch {
+                    if cmd.eq_ignore_ascii_case("fourier") || cmd.eq_ignore_ascii_case("four") {
+                        return self.fourier(vm, args, range.start);
+                    }
+                }
                 let command = cmd.to_ascii_lowercase();
                 if matches!(command.as_str(), "alter" | "alterparam" | "altermod") {
                     return vm.alter(origin, &command, args);
@@ -1873,8 +2113,7 @@ impl Session<'_> {
                     vm.expand(args)?
                 };
                 let args = expanded.as_str();
-                let site = (origin.file.clone(), origin.line);
-                if let Some(range) = self.plan.cases[self.index].dispatch.get(&site).cloned() {
+                if let Some(range) = dispatch {
                     // Keep the deck points of earlier sweeps together for
                     // meas dc after op. Explicit plot selection still isolates a point.
                     vm.group_start = self.report.runs.len();

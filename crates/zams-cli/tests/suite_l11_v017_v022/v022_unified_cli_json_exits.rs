@@ -1596,14 +1596,15 @@ C9 q.r 0 1n";
     assert!(control["diagnostics"].array().is_empty());
     assert!(control["summary"]["console"].string().contains("half = 5."));
 
-    // The top-level literal now owns the dotted spelling. Keep the two
-    // probe labels distinct so neither silently reads the other voltage.
+    // Declare the top-level literal explicitly. Without the global,
+    // X1.vp.n1 is a connection to the child (issue 1433).
     b.write(
         "overlap.sp",
-        &format!("{cell}\nR3 in X1.vp.n1 1k\nR4 X1.vp.n1 0 2k\n.end"),
+        &format!("{cell}\n.global X1.vp.n1\nR3 in X1.vp.n1 1k\nR4 X1.vp.n1 0 2k\n.end"),
     );
     let op = b.run(&["op", "overlap.sp"], 0);
-    assert!(op.contains("v(x1.vp%2en1),v(x1.vp.n1)"), "{op}");
+    assert!(op.contains("v(x1%2evp%2en1),v(x1.vp%2en1)"), "{op}");
+    assert!(op.contains(",0.6666666666666666,0.5,"), "{op}");
 }
 
 #[test]

@@ -2780,3 +2780,394 @@ echo own $&v(out)
         assert_eq!(raw.windows(9).filter(|w| *w == b"Plotname:").count(), 2);
     });
 }
+
+#[test]
+fn issue_1429_signed_exponents_match_live_sources_in_passives_par_and_let() {
+    let b = Bench::new();
+    let bias = "signed exponents\nVx x 0 -1.5\nR0 x 0 1k";
+    let law = "2^-v(x)^2";
+    let expected = 2f64.powf(-2.25);
+    check_measurements(
+        &format!(
+            "{bias}
+I1 0 out 1m
+R1 out 0 R='1k*{law}'
+.tran 1n 2n
+.meas tran resistance find v(out) at=1n
+.meas tran expression find par('{law}') at=1n
+.end"
+        ),
+        false,
+        &[(0, "resistance", expected), (0, "expression", expected)],
+    );
+    b.run(&format!(
+        "{bias}\n.control\nop\nlet a={law}\necho $&a > result\n.endc\n.end"
+    ));
+    assert!((b.numbers("result")[0] - expected).abs() < 1e-12);
+    let ac = |expr: &str| {
+        let deck = format!(
+            "{bias}
+I1 0 c ac 1
+R1 c 0 1g
+C1 c 0 C='1p*{expr}'
+I2 0 l ac 1
+L1 l 0 L='1u*{expr}'
+.ac lin 1 1meg 1meg
+.print ac vm(c) vm(l)
+.end"
+        );
+        success(
+            b.command(&deck)
+                .args(["bench.sp", "-o", "cl.csv"])
+                .output()
+                .unwrap(),
+        );
+        b.read("cl.csv")
+    };
+    assert_eq!(ac("2**-v(x)^2"), ac("2^(-(v(x)^2))"));
+}
+
+#[test]
+fn issue_1454_control_device_measurements_match_accepted_card_readings() {
+    let b = Bench::new();
+    let circuit = "edge
+V1 a 0 PULSE(0 5 1.03u 10n 10n 2u 5u)
+V2 a b 0
+R1 b c 100
+C1 c 0 100p
+M1 d c 0 0 nm W=10u L=1u
+Vd dd 0 5
+V3 dd d 0
+.model nm NMOS(level=1 vto=0.6 kp=2e-4)
+.save all @r1[i] @r1[p] @m1[id]
+.tran 0.1u 5u";
+    let commands = "meas tran peak max @r1[i]
+meas tran charge integ @r1[i] from=0 to=2u
+meas tran drain find @m1[id] at=1.045u
+meas tran power max @r1[p]";
+    let cards = b.run(&format!(
+        "{circuit}\n{}\n.end",
+        commands.replace("meas ", ".meas ")
+    ));
+    assert!(printed(&cards, ".meas peak")[0] > 0.031);
+    both_modes(
+        &format!("{circuit}\n.control\nrun\n{commands}\n.endc\n.end"),
+        |_, out| {
+            for name in ["peak", "charge", "drain", "power"] {
+                let label = format!(".meas {name}");
+                assert_eq!(printed(out, &label), printed(&cards, &label), "{out}");
+            }
+        },
+    );
+}
+
+#[test]
+fn issue_1454_named_and_inline_probes_see_pulses_between_print_samples() {
+    let deck = "coarse grid
+v1 in 0 pwl(0 0 1.03u 0 1.04u 5 1.06u 5 1.07u 0)
+r1 in out1 1k
+r2 out1 x 1k
+v2 x 0 0
+r3 in out2 1k
+r4 out2 0 3k
+r5 in out3 3k
+r6 out3 0 1k
+.control
+tran 0.1u 5u
+set target=out3
+meas tran late max v($target)
+foreach n out1 out2
+  meas tran var_$n max v($n)
+end
+meas tran branch max v2#branch
+meas tran bare max out1
+meas tran quoted max 'v(out1)'
+meas tran plot max tran1.v(out1)
+meas tran diff max v(in)-v(out1)
+let sampled=v(out1)
+meas tran grid max sampled
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        for (key, expected) in [
+            ("late", 1.25),
+            ("var_out1", 2.5),
+            ("var_out2", 3.75),
+            ("branch", 0.0025),
+            ("bare", 2.5),
+            ("quoted", 2.5),
+            ("plot", 2.5),
+            ("diff", 2.5),
+            ("grid", 0.),
+        ] {
+            assert_eq!(printed(out, &format!(".meas {key}")), [expected], "{out}");
+        }
+    });
+}
+
+#[test]
+fn issue_1454_scalar_let_and_const_broadcast_between_print_samples() {
+    let deck = "narrow pulse
+V1 in 0 pwl(0 0 1.03u 0 1.04u 5 1.06u 5 1.07u 0)
+R1 in 0 1k
+.control
+let gain=3
+tran 0.1u 5u
+let k=2
+meas tran pk max v(in)*k
+meas tran scaled max gain*v(in)
+meas tran qualified max v(in)*const.gain
+let single=unitvec(1)
+meas tran indexed max v(in)*single
+let sampled=v(in)
+meas tran grid max sampled*k
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [10.], "{out}");
+        assert_eq!(printed(out, ".meas scaled"), [15.], "{out}");
+        assert_eq!(printed(out, ".meas qualified"), [15.], "{out}");
+        assert_eq!(printed(out, ".meas indexed"), [5.], "{out}");
+        assert_eq!(printed(out, ".meas grid"), [0.], "{out}");
+    });
+}
+
+#[test]
+fn issue_1454_accepted_expressions_start_at_tstart() {
+    let deck = "exclude startup
+V1 in 0 pwl(0 10 1m 10 1.5m 1)
+R1 in 0 1k
+.control
+tran 1u 3m 2m
+meas tran pk max v(in)*2
+meas tran area integ v(in)*2
+meas tran slope max deriv(v(in))
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [2.], "{out}");
+        assert_eq!(printed(out, ".meas area"), [0.002], "{out}");
+        assert_eq!(printed(out, ".meas slope"), [0.], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_expands_foreach_probes_after_tran() {
+    let deck = "choose a divider
+V1 in 0 sin(0 1 1k)
+R1 in out1 1k
+R2 out1 0 1k
+R3 in out2 1k
+R4 out2 0 3k
+.control
+tran 1u 3m
+foreach n out1 out2
+  fourier 1k v($n)
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(out1))"), [0.5], "{out}");
+        assert_eq!(printed(out, "h1(v(out2))"), [0.75], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_uses_late_set_on_the_selected_plot() {
+    let deck = "change the selection
+V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.control
+set n=in
+tran 1u 3m
+alter r2=3k
+tran 1u 3m
+set n=out
+set freq=1k
+four $freq v($n)
+setplot tran1
+set ref=in
+fourier 1k v($n) v($ref,$n)
+meas tran pk max v(out)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "h1(v(out))"), [0.75, 0.5], "{out}");
+        assert_eq!(printed(out, "h1(v(in,out))"), [0.5], "{out}");
+        assert_eq!(printed(out, ".meas pk"), [0.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_uses_the_measured_period_of_each_transient() {
+    let deck = "measure the tone after a coarse print run
+.param hz=1k
+V1 in 0 sin(0 1 {hz})
+R1 in out 1k
+R2 out 0 1k
+.step param hz list 1k 2k
+.control
+tran 1m 4m
+meas tran per trig v(out) val=0 rise=1 targ v(out) val=0 rise=2
+let f0 = 1/per
+alter r2=3k
+fourier $&f0 v(out)
+print length(v(out))
+.endc
+.end";
+    let cases = deck
+        .replace(".step param hz list 1k 2k", "")
+        .replace(".endc\n.end", ".endc\n.alter faster\n.param hz=2k\n.end");
+    for input in [deck, &cases] {
+        both_modes(input, |_, out| {
+            assert_eq!(printed(out, "length(v(out))"), [5., 5.], "{out}");
+            let periods = printed(out, ".meas per");
+            let peaks = printed(out, "h1(v(out))");
+            assert_eq!(periods.len(), 2, "{out}");
+            assert_eq!(peaks.len(), 2, "{out}");
+            for (i, period) in [0.001, 0.0005].into_iter().enumerate() {
+                assert!((periods[i] - period).abs() < 1e-10, "{out}");
+                assert!((peaks[i] - 0.5).abs() < 1e-6, "{out}");
+            }
+        });
+    }
+}
+
+#[test]
+fn issue_1460_late_frequencies_clip_the_dense_trace_to_the_final_period() {
+    let deck = "two print samples, both at zero crossings
+V1 in 0 sin(0 1 1k)
+R1 in out 1k
+R2 out 0 1k
+.control
+tran 1m 3m 2m
+set n=out
+foreach freq 1k 2k
+  fourier $freq v($n) i(v1)
+end
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        // The second window covers only the negative half-cycle.
+        let pi = std::f64::consts::PI;
+        for (key, expected) in [
+            ("h0(v(out))", [0., -1. / pi]),
+            ("h1(v(out))", [0.5, 2. / (3. * pi)]),
+            ("h1(i(v1))", [0.0005, 2e-3 / (3. * pi)]),
+        ] {
+            let actual = printed(out, key);
+            assert_eq!(actual.len(), 2, "{out}");
+            for (value, reference) in actual.into_iter().zip(expected) {
+                assert!(
+                    (value - reference).abs() < 1e-7 * expected[1].abs(),
+                    "{out}"
+                );
+            }
+        }
+    });
+    let err = Bench::new().fail(&deck.replace("freq 1k 2k", "freq 500"));
+    assert!(err.contains("complete fundamental period"), "{err}");
+}
+
+#[test]
+fn issue_1460_fourier_uses_selected_transient_after_edits_and_reset() {
+    let deck = "stored divider
+v1 in 0 sin(0 1 1k)
+r1 in out 1k
+r2 out 0 1k
+.control
+tran 1u 3m 0 1u
+alter r2=3k
+fourier 1k v(out)
+meas tran pk max v(out)
+tran 1u 3m 0 1u
+reset
+set temp=100
+fourier 1k v(out)
+setplot tran1
+fourier 1k v(out)
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, ".meas pk"), [0.5]);
+        assert_eq!(printed(out, "h1(v(out))"), [0.5, 0.75, 0.5], "{out}");
+    });
+}
+
+#[test]
+fn issue_1460_fourier_keeps_all_stepped_plots_for_later_commands() {
+    let deck = "stepped divider
+.param rr=1k
+V1 in 0 sin(0 1 10k)
+R1 in out {rr}
+R2 out 0 1k
+.step param rr list 1k 3k
+.save v(out)
+.control
+tran 1u 200u
+alter r2=3k
+fourier 10k v(out)
+meas tran pk max v(out)
+let m=maximum(v(out))
+print m
+wrdata step.txt v(out)
+.endc
+.end";
+    let cases = deck
+        .replace(".step param rr list 1k 3k", "")
+        .replace(".endc\n.end", ".endc\n.alter load\n.param rr=3k\n.end");
+    for input in [deck, &cases] {
+        both_modes(input, |b, out| {
+            for key in [".meas pk", "m", "h1(v(out))"] {
+                assert_eq!(printed(out, key), [0.5, 0.25], "{out}");
+            }
+            assert_eq!(b.read("step.txt").lines().count(), 402);
+        });
+    }
+}
+
+#[test]
+fn issue_1461_source_alias_cannot_hide_a_supply_variable() {
+    let deck = "voltage gain
+vin in 0 dc 0.5
+r1 in out 1k
+r2 out 0 1k
+.control
+let vin = 2
+alter vin = vin
+op
+let gain = v(out)/vin
+print vin gain i(vin) vin#branch op1.vin
+.endc
+.end";
+    both_modes(deck, |_, out| {
+        assert_eq!(printed(out, "vin"), [2.], "{out}");
+        assert_eq!(printed(out, "gain"), [0.5]);
+        for branch in ["i(vin)", "vin#branch", "op1.vin"] {
+            assert_eq!(printed(out, branch), [-1e-3]);
+        }
+    });
+}
+
+#[test]
+fn issue_1461_supply_loop_advances_across_operating_points() {
+    let deck = r#"supply loop
+vdd vcc 0 dc 0
+r1 vcc out 1k
+r2 out 0 1k
+.control
+let vdd = 1
+while vdd < 3.5
+alter vdd = vdd
+op
+echo "vdd $&vdd vcc $&v(vcc)"
+let vdd = vdd + 1
+end
+.endc
+.end"#;
+    both_modes(deck, |_, out| {
+        let rows: Vec<_> = out.lines().filter(|s| s.starts_with("vdd ")).collect();
+        assert_eq!(rows, ["vdd 1 vcc 1", "vdd 2 vcc 2", "vdd 3 vcc 3"]);
+    });
+}

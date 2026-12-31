@@ -36,7 +36,7 @@ const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 
 #[derive(Default)]
 struct Block {
-    instances: BTreeMap<String, Option<SourceLine>>,
+    instances: BTreeMap<String, usize>,
     globals: Vec<String>,
     // A selected operating card, unlike a local .param temper, also
     // supplies the physical temperature of devices in this instance.
@@ -752,11 +752,11 @@ fn block(
             }
             _ => {
                 if card.kind.unwrap_or(cmd.as_bytes()[0]) == b'x' {
-                    if let Some(first) = body.instances.insert(cmd.clone(), card.source.clone()) {
+                    if let Some(first) = body.instances.insert(cmd.clone(), body.cards.len()) {
                         return Err(super::duplicate_name(
                             "subcircuit instance",
                             cmd,
-                            first.as_ref(),
+                            body.cards[first].source.as_ref(),
                             card.source.as_ref(),
                         ));
                     }
@@ -887,14 +887,60 @@ impl Scope<'_> {
     }
     // Ports already carry their caller's encoding.
     fn local_terminal<'b>(&self, name: &'b str) -> std::borrow::Cow<'b, str> {
-        if super::spice_terminal_instance(name).is_some_and(|head| {
-            self.lexical
-                .last()
-                .is_some_and(|frame| frame.block.instances.contains_key(head))
-        }) {
-            name.into()
+        let Some((head, tail)) = name.split_once('.') else {
+            return super::escape_spice_name(name);
+        };
+        let Some(frame) = self
+            .lexical
+            .last()
+            .filter(|f| !tail.is_empty() && f.block.instances.contains_key(head))
+        else {
+            return super::escape_spice_name(name);
+        };
+        if !tail.contains('.') {
+            return name.into();
+        }
+        // Follow declared calls only. Once a component is a net, any
+        // remaining dots belong to its local name, even on forward uses.
+        let mut blocks: Vec<_> = self.lexical.iter().map(|f| f.block).collect();
+        let mut block = frame.block;
+        let mut local = name;
+        while let Some((instance, rest)) = local.split_once('.') {
+            let Some(&slot) = block.instances.get(instance) else {
+                break;
+            };
+            local = rest;
+            if !local.contains('.') {
+                break;
+            }
+            let Some(master) = fields_with_pins(&block.cards[slot].args, 0..pin_limit(b'x'))
+                .and_then(|w| header(&w))
+                .ok()
+                .and_then(|(mut names, _)| names.pop())
+            else {
+                break;
+            };
+            let Some((i, child)) = blocks
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, b)| b.children.get(&master).map(|child| (i, child)))
+            else {
+                break;
+            };
+            blocks.truncate(i + 1);
+            blocks.push(child);
+            block = child;
+        }
+        if local.contains('.') {
+            format!(
+                "{}{}",
+                &name[..name.len() - local.len()],
+                local.replace('.', "%2e")
+            )
+            .into()
         } else {
-            super::escape_spice_name(name)
+            name.into()
         }
     }
     fn node(&self, name: &str, globals: &BTreeSet<String>, paths: &Paths) -> String {
