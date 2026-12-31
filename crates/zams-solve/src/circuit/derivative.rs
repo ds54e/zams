@@ -183,8 +183,8 @@ impl CircuitBuilder {
                 rate += sign * wave.slope(time);
                 if let Some(c) = curvature {
                     slope = slope.map(|s| s + sign * c.slope(t));
-                } else if matches!(wave, Source::Analytic(_)) {
-                    slope = None;
+                } else if let Source::Analytic(w) = wave {
+                    slope = slope.zip(w.exp_curvature(time)).map(|(s, a)| s + sign * a);
                 }
             }
             (rate, slope)

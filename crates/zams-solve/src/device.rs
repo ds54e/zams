@@ -434,6 +434,11 @@ pub trait DeviceEval: Send + Sync {
     fn has_constant_jacobian(&self) -> bool {
         false
     }
+    /// Can each private ddt argument be differentiated with constant
+    /// weights? The outer source may still multiply a rate by a live input.
+    fn has_affine_derivative_arguments(&self) -> bool {
+        self.has_constant_jacobian()
+    }
     /// Identify an incremental shunt g0 ± f(u) at a free node, where
     /// every control u has prescribed voltage. Return the node, whether
     /// f is added, and an identity for f including its control connections.

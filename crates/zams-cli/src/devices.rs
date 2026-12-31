@@ -2200,6 +2200,27 @@ fn discrete_guards(
     }
 }
 
+fn voltage_product_rate(arg: &Expr, nodes: &[Node]) -> Option<Expr> {
+    let Expr::Op(op, a, b) = arg else {
+        return None;
+    };
+    difference_inputs(a, nodes)?;
+    let rate = |x: &Expr| Expr::Call("ddt".into(), vec![x.clone()]);
+    let mul = |x, y| Expr::Op("*".into(), Box::new(x), Box::new(y));
+    if (op == "*" && a == b) || (op == "^" && **b == Expr::Number(2.)) {
+        return Some(mul(mul(Expr::Number(2.), *a.clone()), rate(a)));
+    }
+    if op != "*" {
+        return None;
+    }
+    difference_inputs(b, nodes)?;
+    Some(Expr::Op(
+        "+".into(),
+        Box::new(mul(*a.clone(), rate(b))),
+        Box::new(mul(*b.clone(), rate(a))),
+    ))
+}
+
 // Give each ddt its own pair of equations, z = arg and y - dz/dt = 0.
 // The explicit z keeps the charge Jacobian constant even for time-only
 // arguments. The ordinary DAE machinery handles DC, AC and time history.
@@ -2242,6 +2263,23 @@ fn bind_derivatives(
                 if let Some(rate) = prescribed_derivative(&args[0], b, nodes) {
                     *expr = rate;
                     return true;
+                }
+                // Differentiate voltage products before allocating private
+                // states. The outer KVL then retains the product rule even
+                // at zero bias. Keep charge and winding histories intact.
+                if voltage {
+                    if let Some(product) = voltage_product_rate(&args[0], nodes) {
+                        *expr = product;
+                        return bind_derivatives(
+                            expr,
+                            b,
+                            nodes,
+                            derivatives,
+                            transient,
+                            voltage,
+                            gain,
+                        );
+                    }
                 }
             }
             let mut found = false;
@@ -2313,8 +2351,11 @@ impl DeviceEval for Behavior {
     }
 
     fn has_constant_jacobian(&self) -> bool {
-        affine_load(&self.expr, self.resistor.is_some())
-            && self.derivatives.iter().all(|(_, arg)| affine_law(arg))
+        affine_load(&self.expr, self.resistor.is_some()) && self.has_affine_derivative_arguments()
+    }
+
+    fn has_affine_derivative_arguments(&self) -> bool {
+        self.derivatives.iter().all(|(_, arg)| affine_law(arg))
     }
 
     fn shunt_modulation(&self, pinned: &[bool]) -> Option<(Node, bool, String)> {

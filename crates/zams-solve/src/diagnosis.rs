@@ -594,20 +594,45 @@ impl Circuit {
         if !c.q.derivatives.iter().any(|d| d.flux && d.gain != 0.) {
             return feedback;
         }
-        // A shunt adds voltage terms to KCL, but the meter current still
-        // depends on the law's current. Follow current columns only, stopping
-        // at storage rows where a change of charge can supply the current.
-        let mut currents = circuit_components::Components::new(c.init.len());
+        // Orient each independent voltage tree toward ground. A change at
+        // a pinned junction flows into its supply (possibly a zero-volt
+        // meter), never sideways into another load on that rail.
+        let mut edges = BTreeMap::<Node, Vec<_>>::new();
+        for (law, _) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = c.linear_branches[law.voltage_term];
+            edges.entry(p).or_default().push((n, law.row.0));
+            edges.entry(n).or_default().push((p, law.row.0));
+        }
+        let mut pinned = BTreeMap::new();
+        let mut pending = vec![GROUND];
+        while let Some(node) = pending.pop() {
+            for (next, branch) in edges.remove(&node).unwrap_or_default() {
+                if edges.contains_key(&next) {
+                    pinned.insert(next.0, branch);
+                    pending.push(next);
+                }
+            }
+        }
+        let mut currents = BTreeMap::<usize, Vec<usize>>::new();
         for i in 0..c.init.len() {
-            if self.source_branch(i) || !c.q.pat.row_is_empty(i) {
+            if self.source_branch(i) {
                 continue;
             }
             let mut branches = c.g.row(i).iter().filter_map(|&(j, v)| {
                 (v != 0. && self.source_branch(j) && c.q.pat.row_is_empty(j)).then_some(j)
             });
-            if let Some(first) = branches.next() {
-                for other in branches {
-                    currents.join(first, other);
+            if let Some(&supply) = pinned.get(&i) {
+                for other in branches.filter(|&j| j != supply) {
+                    currents.entry(other).or_default().push(supply);
+                }
+            } else if c.q.pat.row_is_empty(i) {
+                // Storage can supply the current at a free node. Without
+                // storage, even a shunted junction couples series meters.
+                if let Some(first) = branches.next() {
+                    for other in branches {
+                        currents.entry(first).or_default().push(other);
+                        currents.entry(other).or_default().push(first);
+                    }
                 }
             }
         }
@@ -615,28 +640,41 @@ impl Circuit {
             let dev = &device.0;
             let pins = dev.nodes();
             let [GROUND, row, ..] = *pins else { continue };
-            let Some(indices) = c.q.derivative_outputs.get(&row.0) else { continue };
-            let Some(outputs) = self.voltage_source_pins(row.0) else { continue };
-            let current = currents.root(row.0);
+            let Some(indices) = c.q.derivative_outputs.get(&row.0) else {
+                continue;
+            };
+            let Some(outputs) = self.voltage_source_pins(row.0) else {
+                continue;
+            };
+            let mut affected = BTreeSet::new();
+            let mut pending = vec![row.0];
+            while let Some(branch) = pending.pop() {
+                if affected.insert(branch) {
+                    pending.extend(currents.get(&branch).into_iter().flatten().copied());
+                }
+            }
             let start = rates.len();
             for &index in indices {
                 let d = c.q.derivatives[index];
-                let Some(z) = pins.iter().position(|&n| n == d.state) else { continue };
+                let Some(z) = pins.iter().position(|&n| n == d.state) else {
+                    continue;
+                };
                 // Test only differentiated inputs. A feedforward ddt(v(in))
                 // can drive a capacitor even if the outer law reads v(out).
                 if pins.iter().enumerate().any(|(col, &pin)| {
                     pin != GROUND
                         && dev.resist_entry(z, col)
-                        && (outputs.contains(&c.representative(pin))
-                            || currents.root(pin.0) == current)
+                        && (outputs.contains(&c.representative(pin)) || affected.contains(&pin.0))
                 }) {
                     feedback.insert(row);
                     rates.truncate(start);
                     break;
                 }
-                if dev.has_constant_jacobian()
+                if dev.has_affine_derivative_arguments()
                     && dev.is_time_invariant()
-                    && outputs.iter().any(|&p| p != GROUND && self.differential(p.0))
+                    && outputs
+                        .iter()
+                        .any(|&p| p != GROUND && self.differential(p.0))
                 {
                     rates.push(d);
                 }

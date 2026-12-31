@@ -120,7 +120,13 @@ impl AnalyticWaveform {
                 (Shape::sin(a, b, tone, arg(4, 0.)), delay, delay)
             }
             "exp" => {
-                let td = nonzero(2, step);
+                // A specified rise time permits an explicit zero onset.
+                // With default rise parameters, keep the print-step delay.
+                let td = if arg(3, 0.) > 0. {
+                    arg(2, step)
+                } else {
+                    nonzero(2, step)
+                };
                 let rise = nonzero(3, step);
                 let fall = nonzero(5, step);
                 if rise <= 0. || fall <= 0. {
@@ -253,6 +259,27 @@ impl AnalyticWaveform {
             } if damping >= 0. => Some(offset.abs() + amplitude.abs()),
             _ => None,
         }
+    }
+
+    /// Right curvature of an EXP drive, including at the first sample.
+    pub(crate) fn exp_curvature(&self, time: f64) -> Option<f64> {
+        let Shape::Exp {
+            initial,
+            pulsed,
+            rise,
+            fall,
+        } = self.shape
+        else {
+            return None;
+        };
+        let tail = |delay: f64, tau: f64| {
+            if time < delay {
+                0.
+            } else {
+                ((delay - time) / tau).exp() / tau / tau
+            }
+        };
+        Some((pulsed - initial) * (tail(self.delays[1], fall) - tail(self.delays[0], rise)))
     }
 
     /// Closed-form derivative of a sinusoidal drive on its active interval.

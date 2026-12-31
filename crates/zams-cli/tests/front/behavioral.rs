@@ -3284,6 +3284,84 @@ C1 a 0 1p
 }
 
 #[test]
+fn issue_1599_uic_ddt_shared_rail_feedforward() {
+    let deck = Deck::new(
+        "Shared rail feedforward
+V1 src 0 1
+Vs src m 0
+R1 m in 10k
+C0 in 0 1p
+B1 a src V=50u*ddt(i(Vs))
+C1 a 0 1p
+.tran 20p 20n uic
+.meas tran initial find v(a) at=0
+.meas tran tau find v(a) at=10n",
+    );
+    let log = replay_transient(&deck, "v(a)", &[]);
+    // Vs supplies only the input RC. V1 absorbs the C1 load current.
+    close(measurement(&log, "initial"), 0.5, 1e-12);
+    close(
+        measurement(&log, "tau"),
+        1. - 0.5 / std::f64::consts::E,
+        5e-7,
+    );
+}
+
+#[test]
+fn issue_1599_uic_ddt_grounded_meter_carries_feedback() {
+    let deck = Deck::new(
+        "Grounded meter feedback
+I1 0 a 1m
+C1 a 0 1n
+B1 a b V=1u*ddt(i(Vs))
+Vs b 0 0
+.tran 1n 100n uic
+.meas tran initial find v(a) at=0
+.meas tran meter find i(Vs) at=50n",
+    );
+    let log = replay_transient(&deck, "v(a),i(Vs)", &[]);
+    close(measurement(&log, "initial"), 0., 1e-12);
+    let phase = 50e-9 / 1e-15_f64.sqrt();
+    close(measurement(&log, "meter"), 1e-3 * (1. - phase.cos()), 2e-7);
+}
+
+#[test]
+fn issue_1599_uic_ddt_quadratic_argument() {
+    let deck = Deck::new(
+        "Quadratic argument
+V1 src 0 1
+R1 src in 10k
+C0 in 0 1p
+B1 a 0 V=10n*ddt(v(in)*v(in))
+C1 a 0 1p
+.tran 20p 20n uic
+.meas tran load find i(b1) at=0
+.meas tran tau find v(a) at=10n",
+    );
+    let log = replay_transient(&deck, "v(a),i(b1)", &[]);
+    // At zero bias the entire slope comes from 2*T*(Vin')^2.
+    close(measurement(&log, "load"), -2e-4, 1e-12);
+    let e = (-1_f64).exp();
+    close(measurement(&log, "tau"), 2. * (1. - e) * e, 5e-7);
+}
+
+#[test]
+fn issue_1599_uic_ddt_exponential_drive() {
+    let deck = Deck::new(
+        "EXP prescribed source
+V1 in 0 EXP(0 1 0 10n 1 1)
+B1 a 0 V=10n*ddt(v(in))
+C1 a 0 1p
+.tran 20p 20n uic
+.meas tran load find i(b1) at=0
+.meas tran tau find v(a) at=10n",
+    );
+    let log = replay_transient(&deck, "v(a),i(b1)", &[]);
+    close(measurement(&log, "load"), 1e-4, 1e-12);
+    close(measurement(&log, "tau"), (-1_f64).exp(), 5e-7);
+}
+
+#[test]
 fn issue_1599_uic_ddt_recovers_differential_load_current() {
     for (reference, scale) in [("Vr ref 0 0.25", 0.), ("R2 src ref 20k\nC2 ref 0 1p", 0.5)] {
         let deck = Deck::new(&format!(

@@ -24166,6 +24166,49 @@ impl Circuit {
         Ok(constraints.into_values().collect())
     }
 
+    // Express an affine ddt argument in terms of free RC voltages.
+    // Prescribed ramps have zero curvature. Other prescribed waveforms
+    // need their own second derivative and cannot use this reduction.
+    fn uic_rate_inputs(
+        &self,
+        g: &Matrix,
+        z: usize,
+        prescribed: &impl Fn(Node, Node) -> bool,
+    ) -> Option<BTreeMap<usize, f64>> {
+        let mut inputs = BTreeMap::new();
+        for &(i, minus_k) in g.row(z) {
+            if i == z || minus_k == 0. || prescribed(Node(i), GROUND) {
+                continue;
+            }
+            if self.source_branch(i) {
+                // Eliminate a series meter via the linear, storage-free
+                // KCL on its load side. The rail itself has zero curvature.
+                let pin = self.voltage_source_pins(i)?.into_iter().find(|&p| {
+                    p != GROUND
+                        && prescribed(p, GROUND)
+                        && self.core.q.pat.row_is_empty(p.0)
+                        && g.get(p.0, i) != 0.
+                        && g.row(p.0).iter().all(|&(j, v)| {
+                            v == self.core.g.get(p.0, j) && (j == i || !self.source_branch(j))
+                        })
+                })?;
+                let factor = minus_k / g.get(pin.0, i);
+                for &(j, v) in g.row(pin.0) {
+                    if j != i && v != 0. && !prescribed(Node(j), GROUND) {
+                        *inputs.entry(j).or_default() += factor * v;
+                    }
+                }
+            } else if self.is_prescribed_voltage(Node(i), GROUND) {
+                // A curved prescribed input is not a free RC state.
+                return None;
+            } else {
+                *inputs.entry(i).or_default() -= minus_k;
+            }
+        }
+        inputs.retain(|_, k| *k != 0.);
+        (!inputs.is_empty()).then_some(inputs)
+    }
+
     fn solve_jump_trial(
         &self,
         t: f64,
@@ -24494,15 +24537,17 @@ impl Circuit {
         if let Some(sources) = target.sources.filter(|s| target.uic && !s.rates.is_empty()) {
             let prescribed = self.prescribed_stresses();
             'rate: for d in &sources.rates {
-                let mut row = BTreeMap::from([(n + d.rate.0, 1.)]);
+                let Some(inputs) = self.uic_rate_inputs(g, d.state.0, &prescribed) else {
+                    continue;
+                };
                 let mut rhs = 0.;
-                for &(i, minus_k) in g.row(d.state.0) {
-                    if i == d.state.0 || minus_k == 0. || prescribed(Node(i), GROUND) {
-                        continue;
-                    }
-                    let Some((cap, _)) = self.startup_rc(i) else { continue 'rate };
+                let mut row = BTreeMap::from([(n + d.rate.0, 1.)]);
+                for (i, k) in inputs {
+                    let Some((cap, _)) = self.startup_rc(i) else {
+                        continue 'rate;
+                    };
                     let (input, drive, _) = derivative(&[i]);
-                    let weight = -minus_k / cap;
+                    let weight = k / cap;
                     for (j, v) in input {
                         *row.entry(j).or_default() += weight * v;
                     }
@@ -25125,7 +25170,11 @@ impl<'a> JumpCharge<'a> {
     }
 
     fn released(self, row: usize) -> bool {
-        self.sources.is_some_and(|s| s.released[row])
+        // The private argument of a feedforward law follows the solved
+        // input (including a meter current), not its unsolved UIC guess.
+        self.sources.is_some_and(|s| {
+            s.released[row] || (self.uic && s.rates.iter().any(|d| d.rate.0 == row))
+        })
     }
 }
 
