@@ -3473,13 +3473,55 @@ Co out 0 20f
             .collect()
     }
 
-    fn edges(wave: &[(f64, f64)]) -> Vec<f64> {
+    fn edges(wave: &[(f64, f64)], level: f64) -> Vec<f64> {
         wave.windows(2)
             .filter_map(|pair| {
                 let [(t, v), (u, w)] = [pair[0], pair[1]];
-                ((v < 0.9) != (w < 0.9)).then(|| t + (u - t) * (0.9 - v) / (w - v))
+                ((v < level) != (w < level)).then(|| t + (u - t) * (level - v) / (w - v))
             })
             .collect()
+    }
+
+    #[test]
+    fn default_and_cx_refine_colpitts_diffusion_without_gear() {
+        // The BJT in the autonomous phase noise fixture needs current
+        // refinement even after the tank reaches steady oscillation.
+        let deck = "BJT Colpitts
+Vcc vcc 0 5
+L1 vcc tank 50n
+Rp vcc tank 3k
+C1 tank e 10p
+C2 e 0 40p
+Q1 tank b e qn
+Vb b 0 1.6
+Re e 0 1k
+Ik 0 tank PWL(0 0 1n 1m 3n 1m 4n 0)
+.model qn npn is=1e-16 bf=120 rb=30 re=1 rc=5 cje=0.2p cjc=0.1p tf=10p vaf=60
+.print tran v(tank)
+.tran 10p 80n 0 5p
+.end";
+        let f = Fixture::new();
+        let path = f.0.join("bench.sp");
+        let steady = |csv: &str| {
+            let trace = samples(csv);
+            let tail = &trace[4000..];
+            let crossings = edges(tail, 5.);
+            let hi = tail.iter().map(|p| p.1).reduce(f64::max).unwrap();
+            let lo = tail.iter().map(|p| p.1).reduce(f64::min).unwrap();
+            assert_eq!(crossings.len(), 20);
+            (hi - lo, (crossings[18] - crossings[0]) / 9.)
+        };
+        fs::write(&path, deck.replace("0 5p\n.end", "0 0.5p\n.end")).unwrap();
+        let (swing, period) = steady(&f.success(&["sim", "bench.sp"]));
+        fs::write(path, deck).unwrap();
+        for preset in [&[][..], &["--preset", "cx"]] {
+            let (csv, log) = replay(&f, preset);
+            assert_ne!(log_field(&log, "ringing="), "0");
+            assert_eq!(log_field(&log, "damping_steps="), "0", "{log}");
+            let (v, p) = steady(&csv);
+            assert!((v / swing - 1.).abs() < 1e-5, "{v} vs {swing}");
+            assert!((p / period - 1.).abs() < 1e-5, "{p} vs {period}");
+        }
     }
 
     #[test]
@@ -3506,14 +3548,14 @@ Cz z 0 100f
 .tran 1p 2n 0 1p UIC
 .end";
         fs::write(&path, deck.replace("1p UIC", "50f UIC")).unwrap();
-        let expected = edges(&samples(&f.success(&["sim", "bench.sp"])));
+        let expected = edges(&samples(&f.success(&["sim", "bench.sp"])), 0.9);
         assert_eq!(expected.len(), 19);
         fs::write(path, deck).unwrap();
         for preset in [&[][..], &["--preset", "cx"]] {
             let (csv, log) = replay(&f, preset);
             assert_ne!(log_field(&log, "probe_pairs="), "0");
             assert_eq!(log_field(&log, "damping_steps="), "0", "{log}");
-            let crossings = edges(&samples(&csv));
+            let crossings = edges(&samples(&csv), 0.9);
             assert_eq!(crossings.len(), expected.len());
             for (t, u) in crossings.iter().zip(&expected) {
                 assert!((t - u).abs() < 0.2e-12, "{t} vs {u}");
@@ -3530,7 +3572,7 @@ Cz z 0 100f
         fs::write(&path, PEX.replace("0 5p\n.end", "0 50f\n.end")).unwrap();
         let reference =
             samples(&f.success(&["sim", "bench.sp", "--method", "trbdf2", "--reltol", "1e-7"]));
-        let expected = edges(&reference);
+        let expected = edges(&reference, 0.9);
         assert_eq!(expected.len(), 20);
         fs::write(path, PEX).unwrap();
         for preset in [&[][..], &["--preset", "cx"]] {
@@ -3550,7 +3592,7 @@ Cz z 0 100f
                 assert_eq!(t, u);
                 assert!((v - w).abs() < 0.002, "{t}: {v} vs {w}");
             }
-            let crossings = edges(&actual);
+            let crossings = edges(&actual, 0.9);
             assert_eq!(crossings.len(), expected.len());
             for (t, u) in crossings.iter().zip(&expected) {
                 assert!((t - u).abs() < 0.02e-12, "{t} vs {u}");

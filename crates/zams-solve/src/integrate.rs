@@ -867,6 +867,8 @@ impl SparseLinearCharge {
 enum Ringing {
     Quiet,
     Damp,
+    // Reject and subdivide without switching the whole circuit to Gear.
+    Refine,
     Retry,
 }
 
@@ -4007,15 +4009,22 @@ impl Simulator {
         if tm <= self.time || tm >= end {
             return Ok(Ringing::Quiet);
         }
-        // Only soften adaptive default/cx RC trials. The RC screen
-        // excludes magnetic storage even in an active oscillator where
-        // the passive energy test alone cannot protect the tank.
-        let prev_h = self.time - old.time;
-        let cx = rc_budget.is_some()
+        let cx = method == Method::SpiceTrap
+            && self.adaptive_analog()
             && !self.config.reduced_step_control
             && c.reduced_preset.is_none()
             && self.config.errpreset == ErrPreset::Moderate
-            && self.config.min_step < self.config.max_step
+            && self.config.min_step < self.config.max_step;
+        // The passive energy screen cannot account for the active
+        // devices sustaining an LC oscillator. Only RC may arm Damp.
+        let active_lc = cx
+            && c.has_inductors()
+            && c.has_nonlinear_devices_and_caps()
+            && !c.has_diodes()
+            && c.switches.is_empty()
+            && tm - self.time >= self.config.min_step;
+        let prev_h = self.time - old.time;
+        let cx_rc = cx && rc_budget.is_some()
             && err <= 1.
             && (0.8 * prev_h..=1.25 * prev_h).contains(&h)
             // At a coarse absolute clock the rounded split can be uneven.
@@ -4076,7 +4085,7 @@ impl Simulator {
             correct_midpoint(history);
             let half = trap(end, k, &mid, history);
             c.recycle_solution(mid);
-            if cx {
+            if cx_rc {
                 // Save the midpoint flow in the spent RHS buffer.
                 std::mem::swap(&mut scratch.history, &mut scratch.residual.r);
             }
@@ -4129,7 +4138,7 @@ impl Simulator {
                     && (d1 + flow[i]).abs()
                         > self.config.trtol.unwrap_or(7.)
                             * (c.flow_atol(i) + self.config.rtol * d0.abs().max(d1.abs()));
-                (unresolved && !(cx && smooth_turn(i, d0, d1)))
+                (unresolved && !(cx_rc && smooth_turn(i, d0, d1)))
                     || rate_reverses(i, d1, -flow[i])
                     || opposed(x[i] - self.x[i], last[i] - self.x[i])
             };
@@ -4152,7 +4161,14 @@ impl Simulator {
                 if !confirmed(i) {
                     return false;
                 }
-                if !(mx || (cx && resolved_ripple(i)))
+                // A transistor's diffusion current can require refinement
+                // even when the tank voltage is resolved. Honour the cut
+                // without dissipating magnetic energy in a Gear interval.
+                if active_lc && c.diffusion_row(i) && (x[i] - last[i]).abs() <= voltage_tol(i) {
+                    verdict = Ringing::Refine;
+                    return false;
+                }
+                if !(mx || (cx_rc && resolved_ripple(i)))
                     || significant_crossing(i, self.x[i], x[i])
                     || significant_crossing(i, x[i], last[i])
                     || significant_crossing(i, x[i] - self.x[i], last[i] - self.x[i])
@@ -4174,7 +4190,7 @@ impl Simulator {
         // failed probe and a confirmed rejection roll back to the accepted
         // image in the retry loop or on exit from step_with_break.
         let verdict = refine()?;
-        if verdict != Ringing::Retry {
+        if matches!(verdict, Ringing::Quiet | Ringing::Damp) {
             c.native_restore(&scratch.endpoint.native)?;
         }
         Ok(verdict)
@@ -8384,10 +8400,10 @@ impl Simulator {
             } else {
                 Ringing::Quiet
             };
-            if decay || trap_ringing == Ringing::Retry {
+            if decay || matches!(trap_ringing, Ringing::Retry | Ringing::Refine) {
                 if decay {
                     force_restart = true;
-                } else if method == Method::SpiceTrap {
+                } else if method == Method::SpiceTrap && trap_ringing == Ringing::Retry {
                     method = Method::Gear2;
                     if mx {
                         damping = MX_DAMP_STEPS;
@@ -8458,7 +8474,8 @@ impl Simulator {
                         }
                     }
                 } else {
-                    // BDF2 itself can overshoot a fast pole on a coarse mesh.
+                    // Subdivide a magnetic transient on Trap, or a BDF2
+                    // overshoot that survived the initial switch to Gear.
                     let shorter = self.time + (0.5 * h).max(self.config.min_step);
                     if shorter >= end || shorter <= self.time {
                         // At the smallest representable/allowed step, discard
